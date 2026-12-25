@@ -66,6 +66,15 @@ The setting maps to Codex's `service_tier` / `fast_mode`. The Run menu also
 shows the reasoning levels supported by the selected model and the thread's
 access setting.
 
+**Goals and reviews.** Codex works towards a `/goal` by itself, also between your
+messages, when it can't ask you anything. So a goal needs **Full access**. In a
+supervised chat Verde doesn't set one, and pauses one that is still active before
+it sends your next message or command; `/goal active` goes on with it once the
+chat has full access again. A goal Codex sets itself in a supervised chat is
+paused too. `/review` runs with the chat's access and is refused whatever would
+need your approval. In a supervised chat with Codex before 0.179, it is refused
+if Codex still has the chat open with full access.
+
 ## Claude Code
 
 Install [Claude Code](https://docs.anthropic.com/en/docs/claude-code) and log in

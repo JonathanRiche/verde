@@ -224,13 +224,20 @@ pub fn decide(access: Access, loaded: ?bool, how: Loaded, brings: bool, temp_fit
     return if (what == .something) error.CodexProjectBusy else error.CodexProjectStays;
 }
 
+/// What the settings a chat was loaded with say.
+pub const Limits = struct {
+    /// Its commands have a temp folder of their own (`chat_temp`).
+    temp: bool = false,
+    /// They are a supervised chat's.
+    supervised: bool = false,
+};
+
 const Note = struct {
     how: Loaded,
     /// Where Codex loaded the chat, and where it was used last.
     loaded_in: []const u8,
     used_in: []const u8,
-    /// Whether its commands have a temp folder of their own (`chat_temp`).
-    temp: bool = false,
+    limits: Limits = .{},
 
     fn free(self: Note) void {
         for ([_][]const u8{ self.loaded_in, self.used_in }) |folder| gpa.free(folder);
@@ -299,22 +306,22 @@ fn put(thread_id: []const u8, how: Loaded, loaded_in: []const u8, used_in: []con
         return notes.put(gpa, name, .{ .how = how, .loaded_in = first, .used_in = second });
     };
     known.free();
-    known.* = .{ .how = how, .loaded_in = first, .used_in = second, .temp = known.temp };
+    known.* = .{ .how = how, .loaded_in = first, .used_in = second, .limits = known.limits };
 }
 
-pub fn hasTemp(server: u64, thread_id: []const u8) bool {
+pub fn limits(server: u64, thread_id: []const u8) Limits {
     mutex.lock();
     defer mutex.unlock();
-    if (!switchTo(server)) return false;
-    return if (notes.get(thread_id)) |known| known.temp else false;
+    if (!switchTo(server)) return .{};
+    return if (notes.get(thread_id)) |known| known.limits else .{};
 }
 
 /// To be called after `note`.
-pub fn noteTemp(server: u64, thread_id: []const u8, has: bool) void {
+pub fn noteLimits(server: u64, thread_id: []const u8, now: Limits) void {
     mutex.lock();
     defer mutex.unlock();
     if (switchTo(server)) if (notes.getPtr(thread_id)) |known| {
-        known.temp = has;
+        known.limits = now;
     };
 }
 

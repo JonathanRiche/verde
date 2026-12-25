@@ -359,6 +359,7 @@ pub const Client = struct {
     /// How long, in seconds, the user's own config lets Verde's tools take, if
     /// it says so. Otherwise Codex is told to wait for the person.
     verde_timeout: ?u32 = null,
+    review_follows_access: bool = false,
     /// While set, `watched_unload` turns true when Codex says it unloaded this
     /// thread. Borrowed.
     watched_thread: ?[]const u8 = null,
@@ -367,7 +368,7 @@ pub const Client = struct {
     /// out what the project brings along.
     loaded_left_out: ?bool = null,
     /// And whether it named a temp folder of the chat's own (`chat_temp`).
-    loaded_temp: ?bool = null,
+    loaded_limits: ?codex_project.Limits = null,
     /// For the chat, once its message is accepted (`codex_project`).
     left_out_line: ?[]u8 = null,
     next_request_id: u64 = 1,
@@ -619,7 +620,9 @@ pub const Client = struct {
         }
 
         runtime_log.trace("codex.sendPrompt ensuring thread loaded thread_id_len={d}", .{thread_id.len});
-        try self.ensureThreadLoaded(thread_id, setup_wait);
+        if (supervised and request.thread_id != null and !request.mid_task_reply) {
+            if (try self.loadSupervised(thread_id, setup_wait)) tellGoalPaused(request);
+        } else try self.ensureThreadLoaded(thread_id, setup_wait);
         if (supervised and request.thread_id != null) try self.confirmPersonDecides(thread_id, request.cwd, setup_wait);
         if (self.left_out_line) |line| {
             if (request.on_stream_event) |on_event| if (!request.mid_task_reply)
@@ -718,8 +721,8 @@ pub const Client = struct {
         request: provider_types.RunSlashCommandRequest,
     ) !provider_types.RunSlashCommandResult {
         const thread_id = request.thread_id orelse return error.MissingThreadId;
-        try self.ensureConnected();
-        try self.ensureThreadLoaded(thread_id, .{ .idle_timeout_ms = RPC_IDLE_TIMEOUT_MS, .supervised = request.supervised });
+        self.loadForCommand(thread_id, request.supervised) catch |err|
+            return self.slashTextResultAlloc(allocator, "Goal", "Codex goal not changed.", codex_reviewer.refusalText(err) orelse return err);
         if (request.supervised) try self.sayFullAccessBefore(thread_id, request) else try codex_full_access.note(self.owned_server_generation orelse 0, thread_id, false);
 
         const args = std.mem.trim(u8, request.args, " \t\r\n");
@@ -735,11 +738,13 @@ pub const Client = struct {
             return self.slashGoalResultAlloc(allocator, "Codex goal cleared.", payload);
         }
 
-        // From here on Codex may work towards the goal by itself.
-        if ((self.loaded_threads.get(thread_id) orelse codex_reviewer.Answer{}).asks and
-            (!isGoalStatus(args) or std.mem.eql(u8, args, "active")))
-            self.confirmPersonDecides(thread_id, request.cwd, RPC_WAIT) catch |err|
-                return self.slashTextResultAlloc(allocator, "Goal", "Codex goal not set.", codex_reviewer.refusalText(err) orelse return err);
+        // From here on Codex works towards the goal by itself, also between
+        // messages, when nobody is there to answer it.
+        if (!isGoalStatus(args) or std.mem.eql(u8, args, "active")) {
+            if (request.supervised) return self.slashTextResultAlloc(allocator, "Goal", "Codex goal not set.", GOAL_NEEDS_FULL_ACCESS);
+            const now = try self.changeAccess(thread_id, false);
+            if (now == null or now.?.asks) return self.slashTextResultAlloc(allocator, "Goal", "Codex goal not set.", "Codex still has this chat as supervised. Send a message first, then set the goal again.");
+        }
 
         if (isGoalStatus(args)) {
             const payload = try self.callRpcForResultAlloc("thread/goal/set", .{
@@ -761,14 +766,31 @@ pub const Client = struct {
         return self.slashGoalResultAlloc(allocator, "Codex goal updated.", payload);
     }
 
+    fn loadForCommand(self: *Client, thread_id: []const u8, supervised: bool) !void {
+        try self.ensureConnected();
+        const wait: ReadWait = .{ .idle_timeout_ms = RPC_IDLE_TIMEOUT_MS, .supervised = supervised };
+        if (supervised) _ = try self.loadSupervised(thread_id, wait) else try self.ensureThreadLoaded(thread_id, wait);
+    }
+
+    /// A review never asks, so its sandbox and rules are all that counts.
+    fn prepareReview(self: *Client, thread_id: []const u8, request: provider_types.RunSlashCommandRequest) !void {
+        try self.loadForCommand(thread_id, request.supervised);
+        // An older one goes by what the chat was loaded with.
+        if (request.supervised and !self.review_follows_access and !codex_project.limits(self.owned_server_generation orelse 0, thread_id).supervised) return error.CodexReviewTooOld;
+        const now = try self.changeAccess(thread_id, request.supervised);
+        if (!request.supervised) return;
+        if (if (now) |answer| answer.unlimited else self.review_follows_access) return error.CodexReviewerNotConfirmed;
+        try self.confirmPersonDecides(thread_id, request.cwd, RPC_WAIT);
+    }
+
     fn runCompactSlashCommand(
         self: *Client,
         allocator: std.mem.Allocator,
         request: provider_types.RunSlashCommandRequest,
     ) !provider_types.RunSlashCommandResult {
         const thread_id = request.thread_id orelse return error.MissingThreadId;
-        try self.ensureConnected();
-        try self.ensureThreadLoaded(thread_id, .{ .idle_timeout_ms = RPC_IDLE_TIMEOUT_MS, .supervised = request.supervised });
+        self.loadForCommand(thread_id, request.supervised) catch |err|
+            return self.slashTextResultAlloc(allocator, "Compact", "Thread context not compacted.", codex_reviewer.refusalText(err) orelse return err);
 
         try self.callThreadCompactAndWait(thread_id);
 
@@ -786,16 +808,18 @@ pub const Client = struct {
         request: provider_types.RunSlashCommandRequest,
     ) !provider_types.RunSlashCommandResult {
         const thread_id = request.thread_id orelse return error.MissingThreadId;
-        try self.ensureConnected();
-        try self.ensureThreadLoaded(thread_id, .{ .idle_timeout_ms = RPC_IDLE_TIMEOUT_MS, .supervised = request.supervised });
+        self.prepareReview(thread_id, request) catch |err|
+            return self.slashTextResultAlloc(allocator, "Review", "Codex review not started.", codex_reviewer.refusalText(err) orelse if (err == error.CodexReviewTooOld) REVIEW_TOO_OLD else return err);
         if (request.supervised) try self.sayFullAccessBefore(thread_id, request) else try codex_full_access.note(self.owned_server_generation orelse 0, thread_id, false);
 
-        const review_text = try self.callReviewStartAndWait(allocator, thread_id, request.args);
-        defer allocator.free(review_text);
-        const body = if (std.mem.trim(u8, review_text, &std.ascii.whitespace).len == 0)
+        const review = try self.callReviewStartAndWait(allocator, thread_id, request);
+        defer allocator.free(review.text);
+        const found = if (std.mem.trim(u8, review.text, &std.ascii.whitespace).len == 0)
             "Codex review completed with no findings."
         else
-            review_text;
+            review.text;
+        const body = if (review.refused) try std.mem.concat(allocator, u8, &.{ found, REVIEW_REFUSED }) else found;
+        defer if (review.refused) allocator.free(body);
 
         return self.slashTextResultAlloc(
             allocator,
@@ -819,8 +843,8 @@ pub const Client = struct {
                 "Codex shell commands run unsandboxed with full access. To confirm, use:\n\n/shell confirm <command>",
             );
         };
-        try self.ensureConnected();
-        try self.ensureThreadLoaded(thread_id, .{ .idle_timeout_ms = RPC_IDLE_TIMEOUT_MS, .supervised = request.supervised });
+        self.loadForCommand(thread_id, request.supervised) catch |err|
+            return self.slashTextResultAlloc(allocator, "Shell", "Shell command was not run.", codex_reviewer.refusalText(err) orelse return err);
 
         const output = try self.callShellCommandAndWait(allocator, thread_id, command);
         defer allocator.free(output);
@@ -1627,6 +1651,7 @@ pub const Client = struct {
             self.chat_keys = initializedChatKeySupport(self.allocator, payload, builtin.os.tag);
             self.reviewer = codex_reviewer.support(self.allocator, payload);
             self.codex_minor = codex_reviewer.minorVersion(self.allocator, payload);
+            self.review_follows_access = codex_reviewer.reviewFollowsAccess(self.allocator, payload);
 
             try self.sendNotification("initialized", .{});
             self.initialized = true;
@@ -1664,7 +1689,7 @@ pub const Client = struct {
         if (supervised and !how.clean()) return error.CodexProjectUnanswered;
         try self.rememberLoadedThread(id, parsed.value);
         if (temp) |path| chat_temp.bind(path, id);
-        codex_project.noteTemp(server, id, temp != null);
+        codex_project.noteLimits(server, id, .{ .temp = temp != null, .supervised = supervised });
         if (given) |turn| {
             if (codex_chat_keys.bind(turn, self.owned_server_generation orelse 0, id)) |_|
                 settleChatKey(turn, .given, "sent with the new chat")
@@ -1867,7 +1892,7 @@ pub const Client = struct {
         const request = wait.request;
         var plan: ThreadResume = .{
             .service_tier = if (request) |value| value.service_tier else null,
-            // A command such as /goal doesn't know the access. Full access asks nobody.
+            // For a command `changeAccess` sets the rest. Full access asks nobody.
             .person_reviews = if (request) |value| !shouldAutoApproveRequest(value) else true,
         };
         const turn: ?codex_chat_keys.Turn = if (request) |value| chatKeyTurn(value) else null;
@@ -1951,7 +1976,7 @@ pub const Client = struct {
             .command => if (wait.supervised != null) chat_temp.ensureAlloc(self.allocator, thread_id) else chat_temp.existingAlloc(self.allocator, thread_id),
         };
         const how = codex_project.howLoaded(server, thread_id);
-        const has_temp = codex_project.hasTemp(server, thread_id);
+        const has_temp = codex_project.limits(server, thread_id).temp;
         const temp_fits = if (access == .full) !has_temp else has_temp or plan.temp == null;
         // Only a turn carries limits of its own, so a supervised command isn't
         // sent without a clear answer.
@@ -2013,7 +2038,7 @@ pub const Client = struct {
         self.watched_thread = thread_id;
         self.watched_unload = false;
         self.loaded_left_out = null;
-        self.loaded_temp = null;
+        self.loaded_limits = null;
         defer self.watched_thread = null;
         if (plan.key != .now) {
             const payload = try self.resumeThreadOnceAlloc(thread_id, plan, null, wait);
@@ -2222,7 +2247,7 @@ pub const Client = struct {
             if (maybe_payload) |result| {
                 if (self.watched_unload) {
                     self.loaded_left_out = plan.leavesOut(sent);
-                    self.loaded_temp = plan.temp != null and plan.sendsConfig(sent);
+                    self.loaded_limits = plan.limits(sent);
                 }
                 return result;
             } else |err| switch (err) {
@@ -2261,7 +2286,7 @@ pub const Client = struct {
         const now_left_out = self.loaded_left_out orelse if (plan.loads) plan.leavesOut(null) else null;
         if (now_left_out) |left_out| {
             const how = try self.noteLoaded(server, thread_id, parsed.value, brought, left_out);
-            codex_project.noteTemp(server, thread_id, self.loaded_temp orelse (plan.temp != null and plan.sendsConfig(null)));
+            codex_project.noteLimits(server, thread_id, self.loaded_limits orelse plan.limits(null));
             if (access != .full and !how.clean()) return if (how == .with) error.CodexProjectUnanswered else error.CodexProjectUnknown;
         } else if (loaded != null) {
             codex_project.kept(server, thread_id, before);
@@ -2289,6 +2314,95 @@ pub const Client = struct {
         defer self.allocator.free(reload_payload);
 
         try self.rememberLoadedThread(thread_id, parsed.value);
+    }
+
+    /// Loads a supervised chat's thread so that nothing goes on by itself in it
+    /// that nobody could be asked about, or that may do more. True when a goal
+    /// was paused for that.
+    fn loadSupervised(self: *Client, thread_id: []const u8, wait: ReadWait) !bool {
+        // Codex takes up an active goal as soon as it loads the thread.
+        const paused = try self.pauseActiveGoal(thread_id, wait);
+        try self.ensureThreadLoaded(thread_id, wait);
+        const now = self.loaded_threads.get(thread_id) orelse return paused;
+        if (!now.running) return paused;
+        // A prompt would join the running turn, with that turn's access. The
+        // goal's turn may also wait for an answer nobody was asked for.
+        if (paused) try self.stopLastTurn(thread_id, wait) else if (now.unlimited) return error.CodexStillUnlimited;
+        return paused;
+    }
+
+    fn pauseActiveGoal(self: *Client, thread_id: []const u8, wait: ReadWait) !bool {
+        {
+            const payload = self.callRpcForResultAllocWait("thread/goal/get", .{ .threadId = thread_id }, wait) catch |err| switch (err) {
+                // Codex without goals, or with goals turned off.
+                error.CodexRpcFailed => return false,
+                else => return err,
+            };
+            defer self.allocator.free(payload);
+            const parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, payload, .{});
+            defer parsed.deinit();
+            if (!codex_reviewer.goalIsActive(parsed.value)) return false;
+        }
+        const payload = self.callRpcForResultAllocWait("thread/goal/set", .{ .threadId = thread_id, .status = "paused" }, wait) catch |err| return switch (err) {
+            error.CodexRpcFailed => error.CodexGoalNotPaused,
+            else => err,
+        };
+        defer self.allocator.free(payload);
+        const parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, payload, .{});
+        defer parsed.deinit();
+        return if (codex_reviewer.goalIsActive(parsed.value)) error.CodexGoalNotPaused else true;
+    }
+
+    fn stopLastTurn(self: *Client, thread_id: []const u8, wait: ReadWait) !void {
+        const payload = self.callRpcForResultAllocWait("thread/turns/list", .{ .threadId = thread_id, .limit = 1 }, wait) catch |err| return switch (err) {
+            error.CodexRpcFailed => error.CodexStillUnlimited,
+            else => err,
+        };
+        defer self.allocator.free(payload);
+        const parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, payload, .{});
+        defer parsed.deinit();
+        const turns = getObjectField(parsed.value, "data") orelse return error.CodexStillUnlimited;
+        if (turns != .array or turns.array.items.len == 0) return error.CodexStillUnlimited;
+        const turn = turns.array.items[0];
+        // It ended by itself meanwhile.
+        if (!std.mem.eql(u8, getOptionalObjectString(turn, "status") orelse "", "inProgress")) return;
+        const answered = self.callRpcForResultAllocWait("turn/interrupt", .{ .threadId = thread_id, .turnId = getOptionalObjectString(turn, "id") orelse return error.CodexStillUnlimited }, wait) catch |err| return switch (err) {
+            error.CodexRpcFailed => error.CodexStillUnlimited,
+            else => err,
+        };
+        self.allocator.free(answered);
+    }
+
+    /// Gives a loaded thread the access of its chat, which otherwise only a
+    /// message does, and returns what Codex says it has then. Null when this
+    /// Codex can't change it without one.
+    fn changeAccess(self: *Client, thread_id: []const u8, supervised: bool) !?codex_reviewer.Answer {
+        const temp = if (supervised) chat_temp.existingAlloc(self.allocator, thread_id) else null;
+        defer if (temp) |path| self.allocator.free(path);
+        // The limits a message has (`writeTurnPolicyOverrides`).
+        const changed = if (supervised) self.callRpcForResultAlloc("thread/settings/update", .{
+            .threadId = thread_id,
+            .approvalPolicy = "on-request",
+            .sandboxPolicy = .{
+                .type = "workspaceWrite",
+                .writableRoots = if (temp) |path| @as([]const []const u8, &.{path}) else &.{},
+                .excludeSlashTmp = true,
+                .excludeTmpdirEnvVar = true,
+            },
+            .approvalsReviewer = "user",
+        }) else self.callRpcForResultAlloc("thread/settings/update", .{
+            .threadId = thread_id,
+            .approvalPolicy = "never",
+            .sandboxPolicy = .{ .type = "dangerFullAccess" },
+        });
+        self.allocator.free(changed catch |err| return if (err == error.CodexRpcFailed) null else err);
+        const payload = try self.callRpcForResultAlloc("thread/resume", .{ .threadId = thread_id, .excludeTurns = true });
+        defer self.allocator.free(payload);
+        const parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, payload, .{});
+        defer parsed.deinit();
+        const now = codex_reviewer.answer(parsed.value);
+        if (self.loaded_threads.getPtr(thread_id)) |known| known.* = now;
+        return now;
     }
 
     /// Lets a supervised turn start only once Codex said that a person answers
@@ -2419,6 +2533,7 @@ pub const Client = struct {
     ) ![]u8 {
         const request_id = try self.sendTurnStartRequest(thread_id, request);
         var turn_started = false;
+        var told_goal_paused = false;
         var started_turn_id: ?[]u8 = null;
         defer if (started_turn_id) |turn_id| allocator.free(turn_id);
         var reply: std.ArrayList(u8) = .empty;
@@ -2487,6 +2602,13 @@ pub const Client = struct {
                 return error.CodexReviewerTookOver;
             };
             if (try self.placeServerRequest(&unplaced, root, message, thread_id, request)) continue;
+            // The agent may set itself a goal. Once this turn is over nobody
+            // could answer what Codex asks on the way to it.
+            if (!shouldAutoApproveRequest(request)) if (codex_reviewer.goalStarted(root)) |goal_thread| {
+                _ = try self.sendRequest("thread/goal/set", .{ .threadId = goal_thread, .status = "paused" });
+                if (!told_goal_paused) tellGoalPaused(request);
+                told_goal_paused = true;
+            };
             if (try self.maybeHandleServerRequest(root, request)) {
                 continue;
             }
@@ -2977,9 +3099,20 @@ pub const Client = struct {
         self: *Client,
         allocator: std.mem.Allocator,
         thread_id: []const u8,
-        args: []const u8,
-    ) ![]u8 {
-        const id = try self.sendReviewStartRequest(thread_id, args);
+        request: provider_types.RunSlashCommandRequest,
+    ) !struct { text: []u8, refused: bool } {
+        const id = try self.sendReviewStartRequest(thread_id, request.args);
+        // Codex waits for an answer to what it asks, which older versions do
+        // here. A command can't show a card.
+        var refused = false;
+        const answers: provider_types.SendPromptRequest = .{
+            .prompt = "",
+            .approval_policy = if (request.supervised) .on_request else .never,
+            .stream_context = &refused,
+            .on_approval_request = if (request.supervised) refuseInCommand else approveAll,
+        };
+        var unplaced: UnplacedRequests = .{ .allocator = self.allocator, .asks_a_person = false };
+        defer unplaced.deinit();
         var response_received = false;
         var review_text: std.ArrayList(u8) = .empty;
         defer review_text.deinit(allocator);
@@ -2993,6 +3126,8 @@ pub const Client = struct {
             defer parsed.deinit();
 
             const root = parsed.value;
+            if (try self.placeServerRequest(&unplaced, root, message, thread_id, answers)) continue;
+            if (try self.maybeHandleServerRequest(root, answers)) continue;
             if (extractReviewCompletedText(root, thread_id)) |text| {
                 review_text.clearRetainingCapacity();
                 try review_text.appendSlice(allocator, text);
@@ -3019,7 +3154,7 @@ pub const Client = struct {
             }
 
             if (response_received and isThreadCompactionIdle(root, thread_id)) {
-                return review_text.toOwnedSlice(allocator);
+                return .{ .text = try review_text.toOwnedSlice(allocator), .refused = refused };
             }
         }
     }
@@ -3225,7 +3360,7 @@ pub const Client = struct {
             if (parseServerRequestId(root) == null) return false;
             const params = getObjectField(root, "params") orelse .null;
             const about = getOptionalObjectString(params, "threadId") orelse
-                return !mayAnswerUnplaced(serverRequestKind(method), request);
+                return !unplaced.mayAnswer(serverRequestKind(method), request);
             if (std.mem.eql(u8, about, thread_id)) return false;
             const owned = try self.allocator.dupe(u8, message);
             errdefer self.allocator.free(owned);
@@ -3247,7 +3382,7 @@ pub const Client = struct {
             .thread => true,
             // Another chat's.
             .none => false,
-            .unknown => mayAnswerUnplaced(serverRequestKind(getOptionalObjectString(parsed.value, "method").?), request),
+            .unknown => unplaced.mayAnswer(serverRequestKind(getOptionalObjectString(parsed.value, "method").?), request),
         };
         if (answers) {
             _ = try self.maybeHandleServerRequest(parsed.value, request);
@@ -3415,6 +3550,12 @@ const ThreadResume = struct {
     /// Whether the resume carries a `config`, and with it what is left out.
     fn sendsConfig(self: *const ThreadResume, sent: ?*const SentKey) bool {
         return sent != null or self.load_anew or (self.loads and self.supervised);
+    }
+
+    /// What the chat has once Codex loaded it with this resume.
+    fn limits(self: *const ThreadResume, sent: ?*const SentKey) codex_project.Limits {
+        const sends = self.sendsConfig(sent);
+        return .{ .temp = sends and self.temp != null, .supervised = sends and self.supervised };
     }
 
     /// Nothing that would make Codex load the thread anew.
@@ -4645,6 +4786,35 @@ fn isShellCommandCompleted(root: std.json.Value, thread_id: []const u8) bool {
     const item = getObjectField(params, "item") orelse return false;
     const item_type = getOptionalObjectString(item, "type") orelse return false;
     return std.mem.eql(u8, item_type, "commandExecution");
+}
+
+const GOAL_NEEDS_FULL_ACCESS =
+    "Codex works towards a goal by itself, also between your messages, and can't ask you anything then. " ++
+    "So a supervised chat can't have an active goal. Send what you want as a normal message, or give the chat full access first. " ++
+    "If it already has full access, update the Verde app you are using.";
+
+const REVIEW_TOO_OLD =
+    "Nothing was run. This chat is supervised, and this version of Codex may run /review with more access than that. " ++
+    "Update Codex, or ask for the review in a normal message.";
+
+const REVIEW_REFUSED =
+    "\n\nCodex wanted to do something during the review that needs your approval. A slash command can't ask you, so it was refused. " ++
+    "If it is needed, ask for it in a normal message.";
+
+fn tellGoalPaused(request: provider_types.SendPromptRequest) void {
+    if (request.on_stream_event) |on_event| on_event(request.stream_context, .{ .message = .{
+        .title = "Goal paused",
+        .body = "This chat is supervised, and Codex can't ask you anything while it works towards a goal by itself. With full access, /goal active goes on with it.",
+    } });
+}
+
+fn approveAll(_: ?*anyopaque, _: provider_types.ApprovalRequest) provider_types.ApprovalDecision {
+    return .approve;
+}
+
+fn refuseInCommand(refused: ?*anyopaque, _: provider_types.ApprovalRequest) provider_types.ApprovalDecision {
+    @as(*bool, @ptrCast(@alignCast(refused.?))).* = true;
+    return .deny;
 }
 
 fn isGoalStatus(args: []const u8) bool {
@@ -5901,6 +6071,8 @@ const UnplacedRequests = struct {
     const Item = struct { message: []u8, read_id: u64 };
 
     allocator: std.mem.Allocator,
+    /// False for a slash command, which decides by itself.
+    asks_a_person: bool = true,
     items: std.ArrayList(Item) = .empty,
 
     fn deinit(self: *UnplacedRequests) void {
@@ -5911,6 +6083,19 @@ const UnplacedRequests = struct {
     fn indexOf(self: *const UnplacedRequests, read_id: u64) ?usize {
         for (self.items.items, 0..) |item, index| if (item.read_id == read_id) return index;
         return null;
+    }
+
+    /// Whether a turn answers a request nobody can place. A turn with somebody to
+    /// ask does, or the chat that waits for it would hang. Verde never approves one
+    /// by itself.
+    fn mayAnswer(self: *const UnplacedRequests, kind: ServerRequestKind, request: provider_types.SendPromptRequest) bool {
+        const person = self.asks_a_person and request.on_approval_request != null;
+        return switch (kind) {
+            .command_approval, .file_change_approval, .permissions_approval => person and !shouldAutoApproveRequest(request),
+            .mcp_elicitation => person,
+            // Verde can't do these, so it says so.
+            .dynamic_tool, .unsupported => true,
+        };
     }
 };
 
@@ -5926,18 +6111,6 @@ fn threadParent(root: std.json.Value) ThreadParent {
     const sub_agent = getObjectField(source, "subAgent") orelse return .none;
     const spawned = getObjectField(sub_agent, "thread_spawn") orelse return .unknown;
     return .{ .thread = getOptionalObjectString(spawned, "parent_thread_id") orelse return .unknown };
-}
-
-/// Whether a turn answers a request nobody can place. A turn with somebody to
-/// ask does, or the chat that waits for it would hang. Verde never approves one
-/// by itself.
-fn mayAnswerUnplaced(kind: ServerRequestKind, request: provider_types.SendPromptRequest) bool {
-    return switch (kind) {
-        .command_approval, .file_change_approval, .permissions_approval => !shouldAutoApproveRequest(request) and request.on_approval_request != null,
-        .mcp_elicitation => request.on_approval_request != null,
-        // Verde can't do these, so it says so.
-        .dynamic_tool, .unsupported => true,
-    };
 }
 
 /// Collab children run as their own app-server threads, which this connection
@@ -8265,11 +8438,14 @@ const FakeCodexChats = struct {
     /// Its answer to `turn/start`, if that is an error.
     refuses_turn: ?[]const u8 = null,
     /// Told while a turn runs.
-    during_turn: ?enum { sub_agent_review, other_reviewer } = null,
+    during_turn: ?enum { sub_agent_review, other_reviewer, goal } = null,
+    /// It pauses no goal, and changes no access without a message.
+    keeps_goal: bool = false,
+    keeps_access: bool = false,
     /// 0.125.0: a sub-agent's parent stands in its source.
     parent_in_source: bool = false,
-    /// Asked while a turn runs, for the thread it names if any. The turn ends
-    /// once the client answered one more request, of its own thread.
+    /// Asked while a turn or a review runs, for the thread it names if any. That
+    /// ends once the client answered one more request, of its own thread.
     asks: ?struct { method: []const u8, thread: ?[]const u8 } = null,
     chats: [8]Chat = @splat(.{}),
     count: usize = 0,
@@ -8304,6 +8480,9 @@ const FakeCodexChats = struct {
         parent: ?usize = null,
         /// Without a parent.
         source: []const u8 = "\"appServer\"",
+        full_access: bool = false,
+        running: bool = false,
+        goal_active: bool = false,
 
         fn cwd(self: *const Chat) []const u8 {
             return if (self.cwd_len == 0) "/repo" else self.cwd_storage[0..self.cwd_len];
@@ -8360,7 +8539,13 @@ const FakeCodexChats = struct {
             else
                 "{\"requirements\":null}"));
         } else if (is(method, "thread/settings/update")) {
-            self.named(params).reviewer = self.reviewerFor(getOptionalObjectString(params, "approvalsReviewer"));
+            if (self.keeps_access) {
+                try out.append(arena, try arena.print("{{\"id\":{d},\"error\":{{\"code\":-32600,\"message\":\"unknown variant\"}}}}", .{id}));
+                return out.items;
+            }
+            const chat = self.named(params);
+            chat.reviewer = self.reviewerFor(getOptionalObjectString(params, "approvalsReviewer"));
+            if (getOptionalObjectString(params, "approvalPolicy")) |policy| chat.full_access = is(policy, "never");
             try out.append(arena, try ok(arena, id, "{}"));
         } else if (is(method, "thread/loaded/list") and self.says_loaded == .not_at_all) {
             return out.items;
@@ -8368,6 +8553,15 @@ const FakeCodexChats = struct {
             try out.append(arena, try ok(arena, id, "{}"));
         } else if (is(method, "thread/loaded/list") and self.says_loaded == .with_an_error) {
             try out.append(arena, try arena.print("{{\"id\":{d},\"error\":{{\"code\":-32603,\"message\":\"busy\"}}}}", .{id}));
+        } else if (is(method, "thread/goal/get") or is(method, "thread/goal/set")) {
+            const chat = self.named(params);
+            if (is(method, "thread/goal/set") and !self.keeps_goal) chat.goal_active = !is(getOptionalObjectString(params, "status") orelse "active", "paused");
+            try out.append(arena, try ok(arena, id, if (chat.goal_active) "{\"goal\":{\"objective\":\"g\",\"status\":\"active\"}}" else "{\"goal\":{\"objective\":\"g\",\"status\":\"paused\"}}"));
+        } else if (is(method, "thread/turns/list")) {
+            try out.append(arena, try ok(arena, id, if (self.named(params).running) "{\"data\":[{\"id\":\"old\",\"status\":\"inProgress\"}]}" else "{\"data\":[{\"id\":\"old\",\"status\":\"completed\"}]}"));
+        } else if (is(method, "review/start")) {
+            try out.append(arena, try ok(arena, id, "{}"));
+            if (self.asks == null) try out.append(arena, LAST_TURN_OVER) else try self.ask(arena, &out);
         } else if (is(method, "thread/loaded/list")) {
             if (self.says_loaded == .late) sleepMs(CHAT_KEY_IDLE_TIMEOUT_MS + 300);
             var ids: std.ArrayList(u8) = .empty;
@@ -8415,7 +8609,7 @@ const FakeCodexChats = struct {
             if (!chat.loaded or (overrides and !self.open_elsewhere)) {
                 if (chat.loaded) try out.append(arena, try notLoaded(arena, index));
                 if (chat.background) chat.killed = true;
-                chat.* = .{ .loaded = true, .killed = chat.killed, .parent = chat.parent, .source = chat.source, .tier = tier orelse chat.tier, .reviewer = if (named_reviewer == null and chat.reviewer != null) chat.reviewer else self.reviewerFor(named_reviewer), .loads = chat.loads + 1, .left_out = if (config) |value| getObjectField(value, "projects") != null else false, .cwd_storage = chat.cwd_storage, .cwd_len = chat.cwd_len };
+                chat.* = .{ .loaded = true, .killed = chat.killed, .parent = chat.parent, .source = chat.source, .tier = tier orelse chat.tier, .reviewer = if (named_reviewer == null and chat.reviewer != null) chat.reviewer else self.reviewerFor(named_reviewer), .loads = chat.loads + 1, .left_out = if (config) |value| getObjectField(value, "projects") != null else false, .cwd_storage = chat.cwd_storage, .cwd_len = chat.cwd_len, .full_access = if (starting) false else chat.full_access, .running = chat.running, .goal_active = chat.goal_active };
                 chat.enter(params);
                 if (config) |value| chat.limited = value.object.contains("sandbox_workspace_write.exclude_slash_tmp") and value.object.contains("sandbox_workspace_write.exclude_tmpdir_env_var") and value.object.contains("sandbox_workspace_write.writable_roots") and
                     std.mem.eql(u8, getOptionalObjectString(value, "sandbox_mode") orelse "", "workspace-write") and std.mem.eql(u8, getOptionalObjectString(value, "approval_policy") orelse "", "on-request");
@@ -8435,7 +8629,13 @@ const FakeCodexChats = struct {
             chat.open = true;
             if (!starting and !self.says_resumed) return out.items;
             const reviewer = if (self.says_reviewer) try arena.print(",\"approvalsReviewer\":\"{s}\"", .{chat.reviewer orelse self.reviewerFor(null)}) else "";
-            try out.append(arena, try ok(arena, id, try arena.print("{{\"thread\":{{\"id\":\"c-{d}\"}},\"cwd\":\"{s}\",\"approvalPolicy\":\"on-request\"{s}}}", .{ index, chat.cwd(), reviewer })));
+            try out.append(arena, try ok(arena, id, try arena.print("{{\"thread\":{{\"id\":\"c-{d}\",\"status\":{{\"type\":\"{s}\"}}}},\"cwd\":\"{s}\",\"approvalPolicy\":\"{s}\"{s}}}", .{
+                index,
+                if (chat.running) "active" else "idle",
+                chat.cwd(),
+                if (chat.full_access) "never" else "on-request",
+                reviewer,
+            })));
         } else if (is(method, "thread/unsubscribe")) {
             self.named(params).open = false;
             try out.append(arena, try ok(arena, id, "{\"status\":\"unsubscribed\"}"));
@@ -8450,14 +8650,19 @@ const FakeCodexChats = struct {
                 return out.items;
             }
             try out.append(arena, try ok(arena, id, "{\"turn\":{\"id\":\"t\"}}"));
-            if (self.asks) |question| {
-                const about = if (question.thread) |name| try arena.print("\"threadId\":\"{s}\",", .{name}) else "";
-                try out.append(arena, try arena.print("{{\"id\":900,\"method\":\"{s}\",\"params\":{{{s}\"serverName\":\"s\",\"message\":\"m\",\"command\":\"x\"}}}}", .{ question.method, about }));
-                if (question.thread == null or is(question.thread.?, "c-0")) try out.append(arena, LAST_QUESTION);
+            if (self.asks != null) {
+                try self.ask(arena, &out);
                 return out.items;
             }
             if (self.during_turn) |what| {
+                if (what == .goal) {
+                    // Codex says so again and again while it works.
+                    for (0..2) |_| try out.append(arena, try arena.print("{{\"method\":\"thread/goal/updated\",\"params\":{{\"threadId\":\"c-{d}\",\"goal\":{{\"status\":\"active\"}}}}}}", .{index}));
+                    try out.append(arena, try arena.print("{{\"method\":\"turn/completed\",\"params\":{{\"threadId\":\"c-{d}\",\"turn\":{{\"id\":\"t\",\"status\":\"completed\"}}}}}}", .{index}));
+                    return out.items;
+                }
                 try out.append(arena, switch (what) {
+                    .goal => unreachable,
                     .sub_agent_review => "{\"method\":\"item/autoApprovalReview/started\",\"params\":{\"threadId\":\"kid\",\"turnId\":\"kid-turn\"}}",
                     .other_reviewer => try arena.print("{{\"method\":\"thread/settings/updated\",\"params\":{{\"threadId\":\"c-{d}\",\"threadSettings\":{{\"approvalPolicy\":\"on-request\",\"approvalsReviewer\":\"auto_review\"}}}}}}", .{index}),
                 });
@@ -8472,7 +8677,15 @@ const FakeCodexChats = struct {
         return arena.print("{{\"method\":\"thread/status/changed\",\"params\":{{\"threadId\":\"c-{d}\",\"status\":{{\"type\":\"notLoaded\"}}}}}}", .{index});
     }
 
+    fn ask(self: *const FakeCodexChats, arena: std.mem.Allocator, out: *std.ArrayList([]const u8)) !void {
+        const question = self.asks.?;
+        const about = if (question.thread) |name| try arena.print("\"threadId\":\"{s}\",", .{name}) else "";
+        try out.append(arena, try arena.print("{{\"id\":900,\"method\":\"{s}\",\"params\":{{{s}\"serverName\":\"s\",\"message\":\"m\",\"command\":\"x\"}}}}", .{ question.method, about }));
+        if (question.thread == null or std.mem.eql(u8, question.thread.?, "c-0")) try out.append(arena, LAST_QUESTION);
+    }
+
     const LAST_QUESTION = "{\"id\":901,\"method\":\"later/kind\",\"params\":{\"threadId\":\"c-0\"}}";
+    const LAST_TURN_OVER = "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"c-0\",\"turn\":{\"id\":\"t\",\"status\":\"completed\"}}}";
 
     /// The client's answer to a request of Codex's.
     fn answered(self: *FakeCodexChats, id: i64, raw: []const u8) !?[]const u8 {
@@ -8480,7 +8693,7 @@ const FakeCodexChats = struct {
         defer self.mutex.unlock();
         try self.log.appendSlice(std.testing.allocator, raw);
         try self.log.append(std.testing.allocator, '\n');
-        return if (id == 901) "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"c-0\",\"turn\":{\"id\":\"t\",\"status\":\"completed\"}}}" else null;
+        return if (id == 901) LAST_TURN_OVER else null;
     }
 
     fn reviewerFor(self: *const FakeCodexChats, named_reviewer: ?[]const u8) []const u8 {
@@ -8631,6 +8844,8 @@ test "a Codex chat says once that it had full access before" {
             chat.earlier = chat.begun();
             var client = try Client.init(allocator, .{ .launch_on_connect = false });
             defer client.deinit();
+            // A supervised chat gets no goal.
+            const begins: usize = if (id == .goal and supervised) 0 else 1;
             const result = try client.runSlashCommand(allocator, .{
                 .command = id,
                 .thread_id = "c-0",
@@ -8641,11 +8856,11 @@ test "a Codex chat says once that it had full access before" {
                 .stream_context = chat,
             });
             result.deinit(allocator);
-            try std.testing.expectEqual(chat.earlier + 1, chat.begun());
+            try std.testing.expectEqual(chat.earlier + begins, chat.begun());
         }
 
         fn begun(chat: *@This()) usize {
-            return chat.codex.asked("\"turn/start\"") + chat.codex.asked("\"review/start\"") + chat.codex.asked("\"thread/goal/set\"");
+            return chat.codex.asked("\"turn/start\"") + chat.codex.asked("\"review/start\"") + chat.codex.asked("\"thread/goal/set\"") - chat.codex.asked("\"status\":\"paused\"");
         }
 
         fn said(chat: *@This(), count: usize) !void {
@@ -8653,7 +8868,7 @@ test "a Codex chat says once that it had full access before" {
             chat.lines = 0;
         }
     };
-    var t: ChatKeyTest = .{};
+    var t: ChatKeyTest = .{ .codex = .{ .version = "0.180.0" } };
     try t.start(true);
     defer t.stop();
     var seen: Chat = .{ .codex = &t.codex };
@@ -9403,9 +9618,9 @@ test "a supervised Codex chat's messages and commands go by neither the project'
         defer client.deinit();
         t.codex.clearLog();
         if (client.runSlashCommand(allocator, .{ .thread_id = "c-0", .command = command, .raw_text = "", .args = "", .supervised = supervised })) |result| {
-            result.deinit(allocator);
-            try std.testing.expect(!supervised);
-        } else |err| try std.testing.expect(supervised and err == error.CodexProjectUnanswered);
+            defer result.deinit(allocator);
+            try std.testing.expectEqual(supervised, std.mem.eql(u8, codex_reviewer.refusalText(error.CodexProjectUnanswered).?, result.transcript_body.?));
+        } else |err| return err;
         try std.testing.expectEqual(@as(usize, if (supervised) 0 else 1), t.codex.asked("\"thread/resume\""));
     };
     // The same in a project without settings, whether or not Verde knows how
@@ -9425,9 +9640,9 @@ test "a supervised Codex chat's messages and commands go by neither the project'
         defer client.deinit();
         t.codex.clearLog();
         if (client.runSlashCommand(allocator, .{ .thread_id = "c-0", .command = command, .raw_text = "", .args = "", .supervised = supervised })) |ran| {
-            ran.deinit(allocator);
-            try std.testing.expect(!supervised);
-        } else |err| try std.testing.expect(supervised and err == error.CodexProjectUnanswered);
+            defer ran.deinit(allocator);
+            try std.testing.expectEqual(supervised, std.mem.eql(u8, codex_reviewer.refusalText(error.CodexProjectUnanswered).?, ran.transcript_body.?));
+        } else |err| return err;
         try std.testing.expectEqual(@as(usize, if (supervised) 0 else 1), t.codex.asked("\"thread/resume\""));
     };
 }
@@ -9566,19 +9781,129 @@ test "a busy Codex chat changes to a person's answers without being loaded anew"
     try std.testing.expect(!t.codex.chats[0].killed);
 }
 
-test "a goal starts only once a person decides" {
+test "a Codex goal is set only with full access" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
-    var t: ChatKeyTest = .{ .codex = .{ .allows_only = "auto_review", .count = 1 } };
-    try t.start(true);
-    defer t.stop();
-    var client = try Client.init(std.testing.allocator, .{ .launch_on_connect = false });
-    defer client.deinit();
-    for ([_][]const u8{ "ship it", "active" }) |args| {
-        const result = try client.runSlashCommand(std.testing.allocator, .{ .command = .goal, .thread_id = "c-0", .raw_text = "/goal", .args = args });
+    for ([_]struct { supervised: bool, keeps_access: bool = false, sets: usize }{
+        .{ .supervised = true, .sets = 0 },
+        .{ .supervised = false, .sets = 1 },
+        // Codex would go on with the access of the last message.
+        .{ .supervised = false, .keeps_access = true, .sets = 0 },
+    }) |case| for ([_][]const u8{ "ship it", "active" }) |args| {
+        var t: ChatKeyTest = .{ .codex = .{ .count = 1, .keeps_access = case.keeps_access } };
+        try t.start(true);
+        defer t.stop();
+        var client = try Client.init(std.testing.allocator, .{ .launch_on_connect = false });
+        defer client.deinit();
+        const result = try client.runSlashCommand(std.testing.allocator, .{ .command = .goal, .thread_id = "c-0", .raw_text = "/goal", .args = args, .supervised = case.supervised });
         defer result.deinit(std.testing.allocator);
-        try std.testing.expectEqualStrings("Codex goal not set.", result.notice.?);
+        try std.testing.expectEqual(case.sets, t.codex.asked("\"thread/goal/set\""));
+        try std.testing.expectEqual(case.sets == 0, std.mem.eql(u8, "Codex goal not set.", result.notice.?));
+        try std.testing.expectEqual(case.sets == 1, t.codex.chats[0].full_access);
+    };
+}
+
+test "nothing goes on by itself in a supervised Codex chat" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const Told = struct {
+        fn event(context: ?*anyopaque, what: provider_types.StreamEvent) void {
+            const told: *usize = @ptrCast(@alignCast(context.?));
+            if (what == .message and std.mem.eql(u8, what.message.title, "Goal paused")) told.* += 1;
+        }
+    };
+    const Case = struct { chat: FakeCodexChats.Chat, keeps_goal: bool = false, sets_goal: bool = false, refusal: ?anyerror = null, pauses: usize = 0, stops: usize = 0 };
+    for ([_]Case{
+        .{ .chat = .{ .loaded = true } },
+        .{ .chat = .{ .loaded = true, .goal_active = true, .full_access = true }, .pauses = 1 },
+        // Loading it would take the goal up again.
+        .{ .chat = .{ .goal_active = true, .full_access = true }, .pauses = 1 },
+        .{ .chat = .{ .loaded = true, .goal_active = true, .full_access = true, .running = true }, .pauses = 1, .stops = 1 },
+        .{ .chat = .{ .loaded = true, .goal_active = true, .running = true }, .pauses = 1, .stops = 1 },
+        .{ .chat = .{ .loaded = true, .goal_active = true }, .keeps_goal = true, .refusal = error.CodexGoalNotPaused, .pauses = 1 },
+        // A turn without a goal ends by itself. A supervised one is joined.
+        .{ .chat = .{ .loaded = true, .full_access = true, .running = true }, .refusal = error.CodexStillUnlimited },
+        .{ .chat = .{ .loaded = true, .running = true } },
+        // The agent sets itself a goal.
+        .{ .chat = .{ .loaded = true }, .sets_goal = true, .pauses = 2 },
+    }) |case| {
+        var t: ChatKeyTest = .{ .codex = .{ .count = 1, .keeps_goal = case.keeps_goal, .during_turn = if (case.sets_goal) .goal else null } };
+        t.codex.chats[0] = case.chat;
+        try t.start(true);
+        defer t.stop();
+        var told: usize = 0;
+        const result = ChatKeyTest.prompt(.{ .prompt = "hi", .thread_id = "c-0", .approval_policy = .on_request, .sandbox_mode = .workspace_write, .stream_context = &told, .on_stream_event = Told.event });
+        if (result) |reply| {
+            std.testing.allocator.free(reply.thread_id);
+            std.testing.allocator.free(reply.reply_text);
+            try std.testing.expect(case.refusal == null);
+        } else |err| {
+            try std.testing.expectEqual(case.refusal orelse return err, err);
+            try std.testing.expect(codex_reviewer.refusalText(err) != null);
+        }
+        try std.testing.expectEqual(@as(usize, if (case.refusal == null) 1 else 0), t.codex.asked("\"turn/start\""));
+        try std.testing.expectEqual(case.pauses, t.codex.asked("\"thread/goal/set\""));
+        try std.testing.expectEqual(case.stops, t.codex.asked("\"turn/interrupt\""));
+        try std.testing.expectEqual(@as(usize, if (case.pauses != 0 and case.refusal == null) 1 else 0), told);
+        if (case.chat.goal_active) try std.testing.expect(std.mem.indexOf(u8, t.codex.log.items, "\"paused\"").? < std.mem.indexOf(u8, t.codex.log.items, "\"thread/resume\"") orelse std.math.maxInt(usize));
+
+        // With full access a goal goes on.
+        if (case.sets_goal) continue;
+        t.codex.clearLog();
+        const full = try ChatKeyTest.prompt(.{ .prompt = "hi", .thread_id = "c-0", .approval_policy = .never, .sandbox_mode = .danger_full_access });
+        std.testing.allocator.free(full.thread_id);
+        std.testing.allocator.free(full.reply_text);
+        try std.testing.expectEqual(@as(usize, 0), t.codex.asked("\"thread/goal/"));
     }
-    try std.testing.expectEqual(@as(usize, 0), t.codex.asked("thread/goal/set"));
+}
+
+test "a Codex review has the chat's access and gets an answer to everything" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const COMMAND = "item/commandExecution/requestApproval";
+    const MCP = "mcpServer/elicitation/request";
+    const Case = struct { version: []const u8 = "0.180.0", supervised: bool, asks: ?[]const u8 = null, thread: ?[]const u8 = "c-0", answers: bool = true, keeps_access: bool = false, loaded: bool = false, runs: bool = true };
+    for ([_]Case{
+        .{ .supervised = true },
+        .{ .supervised = true, .asks = COMMAND },
+        // An older one goes by what the chat was loaded with.
+        .{ .supervised = true, .version = "0.146.0" },
+        .{ .supervised = true, .version = "0.146.0", .loaded = true, .runs = false },
+        .{ .supervised = true, .keeps_access = true, .runs = false },
+        .{ .supervised = false },
+        .{ .supervised = false, .asks = COMMAND },
+        .{ .supervised = false, .version = "0.146.0", .asks = COMMAND },
+        .{ .supervised = false, .keeps_access = true },
+        // Its sub-agent, another chat's, and one Codex doesn't know.
+        .{ .supervised = true, .asks = COMMAND, .thread = "c-1" },
+        .{ .supervised = true, .asks = MCP, .thread = "c-1" },
+        .{ .supervised = false, .asks = COMMAND, .thread = "c-1" },
+        .{ .supervised = true, .asks = COMMAND, .thread = "c-3", .answers = false },
+        .{ .supervised = false, .asks = COMMAND, .thread = "c-3", .answers = false },
+        .{ .supervised = false, .asks = MCP, .thread = "c-3", .answers = false },
+        .{ .supervised = true, .asks = COMMAND, .thread = "x", .answers = false },
+        .{ .supervised = false, .asks = COMMAND, .thread = "x", .answers = false },
+        .{ .supervised = false, .asks = MCP, .thread = "x", .answers = false },
+        .{ .supervised = false, .asks = MCP, .thread = null, .answers = false },
+    }) |case| {
+        errdefer std.debug.print("{?s} {?s} {}\n", .{ case.asks, case.thread, case.supervised });
+        var t: ChatKeyTest = .{ .codex = .{ .count = 4, .version = case.version, .keeps_access = case.keeps_access } };
+        if (case.asks) |method| t.codex.asks = .{ .method = method, .thread = case.thread };
+        t.codex.chats[0].full_access = case.supervised;
+        t.codex.chats[0].loaded = case.loaded;
+        t.codex.chats[1].parent = 0;
+        t.codex.chats[3].parent = 2;
+        try t.start(true);
+        defer t.stop();
+        var client = try Client.init(std.testing.allocator, .{ .launch_on_connect = false });
+        defer client.deinit();
+        const result = try client.runSlashCommand(std.testing.allocator, .{ .command = .review, .thread_id = "c-0", .raw_text = "/review", .args = "", .supervised = case.supervised });
+        defer result.deinit(std.testing.allocator);
+        try std.testing.expectEqual(case.runs, t.codex.asked("\"review/start\"") == 1);
+        try std.testing.expectEqual(case.runs, std.mem.eql(u8, "Codex review completed.", result.notice.?));
+        if (case.runs and !case.keeps_access) try std.testing.expectEqual(!case.supervised, t.codex.chats[0].full_access);
+        const answered = case.asks != null and case.answers;
+        try std.testing.expectEqual(@as(usize, if (answered) 1 else 0), t.codex.asked("{\"id\":900"));
+        try std.testing.expectEqual(@as(usize, if (answered and !case.supervised) 1 else 0), t.codex.asked("\"accept\""));
+        try std.testing.expectEqual(answered and case.supervised, std.mem.endsWith(u8, result.transcript_body.?, REVIEW_REFUSED));
+    }
 }
 
 test "each Codex chat gets its own key once and keeps it across turns" {
