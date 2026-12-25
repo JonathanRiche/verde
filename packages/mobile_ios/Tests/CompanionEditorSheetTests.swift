@@ -26,10 +26,53 @@ final class CompanionEditorSheetTests: XCTestCase {
         window.rootViewController = UIHostingController(rootView: Color.clear.sheet(isPresented: .constant(true)) { editor })
         window.makeKeyAndVisible()
         self.window = window
-        try await waitUntil("editor sheet", timeout: 10) {
-            window.rootViewController?.presentedViewController.map { !$0.isBeingPresented } ?? false
+        let start = Date()
+        var appeared: TimeInterval?
+        func presented() -> Bool {
+            guard let sheet = window.rootViewController?.presentedViewController else { return false }
+            if appeared == nil { appeared = Date().timeIntervalSince(start) }
+            return !sheet.isBeingPresented
+        }
+        try await waitUntil("editor sheet", timeout: 10) { presented() }
+        if !presented() {
+            // Already failed: says whether the sheet never came, came late, or is stuck on its way up.
+            let first = appeared.map { String(format: "first seen after %.1f s", $0) } ?? "never seen"
+            print("editor sheet: \(first); \(diagnosis(window, scene))")
+            let until = Date().addingTimeInterval(5)
+            while !presented() && Date() < until { try await Task.sleep(nanoseconds: 50_000_000) }
+            print("editor sheet: \(presented() ? "up" : "still not up") after up to 5 s more; \(diagnosis(window, scene))")
         }
         return try XCTUnwrap(window.rootViewController?.presentedViewController)
+    }
+
+    /// The presentation as UIKit holds it, its running animations, and every window in the scene (one
+    /// left by an earlier test shows here).
+    private func diagnosis(_ window: UIWindow, _ scene: UIWindowScene) -> String {
+        var parts = ["scene \(scene.activationState.rawValue)", "animations enabled \(UIView.areAnimationsEnabled)"]
+        if let sheet = window.rootViewController?.presentedViewController {
+            parts.append("sheet \(String(describing: type(of: sheet)).prefix(60)) being presented \(sheet.isBeingPresented) dismissed \(sheet.isBeingDismissed)")
+            var moving: [String] = []
+            var view = sheet.viewIfLoaded
+            parts.append("in window \(view?.window === window)")
+            while let next = view {
+                if let keys = next.layer.animationKeys(), !keys.isEmpty {
+                    moving.append("\(String(describing: type(of: next)).prefix(40)) \(keys) at \(next.layer.presentation()?.frame ?? .null) to \(next.layer.frame)")
+                }
+                view = next.superview
+            }
+            parts.append("animating \(moving)")
+        } else {
+            parts.append("no sheet")
+        }
+        let transition = window.rootViewController?.transitionCoordinator ?? window.rootViewController?.presentedViewController?.transitionCoordinator
+        parts.append(transition.map { "transition \($0.percentComplete) of \($0.transitionDuration) s, animated \($0.isAnimated), interactive \($0.isInteractive), cancelled \($0.isCancelled)" } ?? "no transition")
+        let windows = scene.windows.map { other in
+            "\(String(describing: type(of: other)).prefix(40))@\(other.windowLevel.rawValue)\(other === window ? " this test's" : "")"
+                + "\(other.isHidden ? " hidden" : "")\(other.isKeyWindow ? " key" : "")"
+                + "\(other.rootViewController?.presentedViewController == nil ? "" : " presenting")"
+        }
+        parts.append("windows \(windows)")
+        return parts.joined(separator: ", ")
     }
 
     func testMemoryEditorCanOnlyBeSwipedAwayWithoutChanges() async throws {
