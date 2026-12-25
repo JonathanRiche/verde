@@ -6540,13 +6540,13 @@ fn approvalItemId(params: std.json.Value) []const u8 {
 const ApprovalSort = enum { command, file_change, permissions };
 
 fn handleApprovalRequest(self: *Client, sort: ApprovalSort, root: std.json.Value, request_id: std.json.Value, request: provider_types.SendPromptRequest) !void {
+    const params = getObjectField(root, "params") orelse std.json.Value.null;
     const decision: provider_types.ApprovalDecision = if (shouldAutoApproveRequest(request))
         .approve
     else if (request.on_approval_request != null) blk: {
         var arena_state: std.heap.ArenaAllocator = .init(self.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        const params = getObjectField(root, "params") orelse std.json.Value.null;
         const details = switch (sort) {
             .command => try codex_approval.command(arena, params, request.cwd),
             .file_change => try codex_approval.fileChange(arena, params, request.cwd, &self.file_changes),
@@ -6562,6 +6562,8 @@ fn handleApprovalRequest(self: *Client, sort: ApprovalSort, root: std.json.Value
         break :blk try askPerson(self, request_id, request, details, if (sort == .permissions) null else row);
     } else .deny;
 
+    // Codex takes any other answer to this one as a no.
+    if (sort == .permissions) return respondToServerRequest(request_id, self, codex_approval.grant(params, decision));
     try respondToServerRequest(request_id, self, .{
         .decision = approvalDecisionString(decision),
     });
@@ -8677,10 +8679,13 @@ const FakeCodexChats = struct {
     fn ask(self: *const FakeCodexChats, arena: std.mem.Allocator, out: *std.ArrayList([]const u8)) !void {
         const question = self.asks.?;
         const about = if (question.thread) |name| try arena.print("\"threadId\":\"{s}\",", .{name}) else "";
-        try out.append(arena, try arena.print("{{\"id\":900,\"method\":\"{s}\",\"params\":{{{s}\"serverName\":\"s\",\"message\":\"m\",\"command\":\"x\"}}}}", .{ question.method, about }));
+        try out.append(arena, try arena.print("{{\"id\":900,\"method\":\"{s}\",\"params\":{{{s}\"serverName\":\"s\",\"message\":\"m\",\"command\":\"x\",\"permissions\":{s}}}}}", .{ question.method, about, MORE_ACCESS }));
         if (question.thread == null or std.mem.eql(u8, question.thread.?, "c-0")) try out.append(arena, LAST_QUESTION);
     }
 
+    const MORE_ACCESS = "{\"network\":null,\"fileSystem\":{\"read\":null,\"write\":[\"/a\"]}}";
+    const GIVES_ACCESS = "{\"id\":900,\"result\":{\"permissions\":" ++ MORE_ACCESS ++ ",\"scope\":\"turn\"}}";
+    const GIVES_NOTHING = "{\"id\":900,\"result\":{\"permissions\":{},\"scope\":\"turn\"}}";
     const LAST_QUESTION = "{\"id\":901,\"method\":\"later/kind\",\"params\":{\"threadId\":\"c-0\"}}";
     const LAST_TURN_OVER = "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"c-0\",\"turn\":{\"id\":\"t\",\"status\":\"completed\"}}}";
 
@@ -9500,7 +9505,7 @@ test "a Codex turn answers only for its own conversation and sub-agents" {
                 std.testing.allocator.free(result.reply_text);
                 try std.testing.expectEqual(@as(usize, if (expected == .person) 1 else 0), cards);
                 try std.testing.expectEqual(@as(usize, if (expected == .nobody) 0 else 1), t.codex.asked("{\"id\":900"));
-                const yes = t.codex.asked("\"decision\":\"accept\"");
+                const yes = t.codex.asked("\"decision\":\"accept\"") + t.codex.asked(FakeCodexChats.GIVES_ACCESS);
                 try std.testing.expectEqual(@as(usize, if (run == 0 and expected == .itself and method.ptr != TOOL.ptr and method.ptr != LATER.ptr) 1 else 0), yes);
             }
         }
@@ -9761,6 +9766,47 @@ test "a Codex chat's temp folder stays the same from its first message on" {
         std.testing.allocator.free(result.thread_id);
         std.testing.allocator.free(result.reply_text);
         try std.testing.expect(t.codex.chats[2].temp == null and t.codex.chats[2].limited);
+    }
+}
+
+test "more access for Codex is what the request named and for one turn, or none" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const Person = struct {
+        decision: provider_types.ApprovalDecision,
+        asked: usize = 0,
+
+        fn decide(context: ?*anyopaque, request: provider_types.ApprovalRequest) provider_types.ApprovalDecision {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            if (request.details.?.kind == .permissions) self.asked += 1;
+            return self.decision;
+        }
+    };
+    var t: ChatKeyTest = .{ .codex = .{ .count = 1, .asks = .{ .method = "item/permissions/requestApproval", .thread = "c-0" } } };
+    try t.start(true);
+    defer t.stop();
+    for ([_]struct { full_access: bool = false, person: ?provider_types.ApprovalDecision, gives: bool }{
+        .{ .person = .approve, .gives = true },
+        .{ .person = .deny, .gives = false },
+        // A title or a commit message has nobody to ask.
+        .{ .person = null, .gives = false },
+        .{ .full_access = true, .person = .deny, .gives = true },
+    }) |case| {
+        errdefer std.debug.print("{any}\n", .{case});
+        t.codex.clearLog();
+        var person: Person = .{ .decision = case.person orelse .deny };
+        const result = try ChatKeyTest.prompt(.{
+            .prompt = "hi",
+            .thread_id = "c-0",
+            .approval_policy = if (case.full_access) .never else .on_request,
+            .sandbox_mode = if (case.full_access) .danger_full_access else .workspace_write,
+            .stream_context = &person,
+            .on_approval_request = if (case.person == null) null else Person.decide,
+        });
+        std.testing.allocator.free(result.thread_id);
+        std.testing.allocator.free(result.reply_text);
+        try std.testing.expectEqual(@as(usize, @intFromBool(case.person != null and !case.full_access)), person.asked);
+        try std.testing.expectEqual(@as(usize, 1), t.codex.asked("{\"id\":900"));
+        try std.testing.expectEqual(@as(usize, 1), t.codex.asked(if (case.gives) FakeCodexChats.GIVES_ACCESS else FakeCodexChats.GIVES_NOTHING));
     }
 }
 

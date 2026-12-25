@@ -146,8 +146,117 @@ fn inFolder(path: []const u8, folder: ?[]const u8) []const u8 {
 pub fn permissions(arena: Allocator, params: Value, folder: ?[]const u8) Error!Details {
     var notes: std.ArrayList([]const u8) = .empty;
     try noteFolder(arena, &notes, params, folder);
-    return .{ .agent = AGENT, .kind = .permissions, .input = object(params, "permissions"), .says = string(params, "reason"), .notes = notes.items };
+    const asked = object(params, "permissions");
+    if (asked) |access| try noteAccess(arena, &notes, access);
+    return .{ .agent = AGENT, .kind = .permissions, .input = asked, .says = string(params, "reason"), .notes = notes.items };
 }
+
+/// The answer to a request for more access. A yes gives what the request named,
+/// which is what the person was shown, and a no gives nothing.
+pub const Grant = struct {
+    permissions: Value = .{ .object = .empty },
+    /// Codex could also keep it for as long as the conversation is loaded.
+    scope: []const u8 = "turn",
+};
+
+pub fn grant(params: Value, decision: types.ApprovalDecision) Grant {
+    const asked = object(params, "permissions") orelse return .{};
+    // The person can't have seen all of a shortened one.
+    if (decision == .deny or tool_json.isShortened(asked)) return .{};
+    return .{ .permissions = asked };
+}
+
+/// Says in words what the request names, and for how long.
+fn noteAccess(arena: Allocator, notes: *std.ArrayList([]const u8), asked: Value) Error!void {
+    var access: Access = .{};
+    var parts = asked.object.iterator();
+    while (parts.next()) |part| {
+        const value = part.value_ptr.*;
+        if (value == .null) continue;
+        if (std.mem.eql(u8, part.key_ptr.*, "network")) {
+            const enabled = field(value, "enabled") orelse .null;
+            if (enabled == .bool) access.network = enabled.bool else access.unclear = true;
+        } else if (std.mem.eql(u8, part.key_ptr.*, "fileSystem") and value == .object) {
+            try access.readFiles(arena, value);
+        } else access.unclear = true;
+    }
+    for ([_]struct { []const u8, []const []const u8 }{
+        .{ "To change, with everything inside", access.write.items },
+        .{ "To read, with everything inside", access.read.items },
+        .{ "Not", access.deny.items },
+    }) |line| if (line[1].len > 0)
+        try notes.append(arena, try std.fmt.allocPrint(arena, "{s}: {s}.", .{ line[0], try std.mem.join(arena, ", ", line[1]) }));
+    if (access.network) try notes.append(arena, "To use the network, with any address.");
+    if (access.unclear) try notes.append(arena, "Verde can't say all of it in words, so read the request itself.");
+    try notes.append(arena, "If allowed, this lasts until its current turn ends. A command still running then keeps it.");
+}
+
+const Access = struct {
+    write: std.ArrayList([]const u8) = .empty,
+    read: std.ArrayList([]const u8) = .empty,
+    deny: std.ArrayList([]const u8) = .empty,
+    network: bool = false,
+    unclear: bool = false,
+
+    /// Newer versions name the same folders twice: in `entries`, and in `read`
+    /// and `write` as older ones do.
+    fn readFiles(self: *Access, arena: Allocator, files: Value) Error!void {
+        var parts = files.object.iterator();
+        while (parts.next()) |part| {
+            const key = part.key_ptr.*;
+            const value = part.value_ptr.*;
+            if (value == .null or std.mem.eql(u8, key, "globScanMaxDepth")) continue;
+            const entries = std.mem.eql(u8, key, "entries");
+            if (value != .array or !(entries or self.list(key) != null)) {
+                self.unclear = true;
+                continue;
+            }
+            for (value.array.items) |item| {
+                const to = self.list(if (entries) string(item, "access") orelse "" else key);
+                const place = try placeAlloc(arena, if (entries) field(item, "path") orelse .null else item);
+                if (to == null or place == null) {
+                    self.unclear = true;
+                    continue;
+                }
+                for (to.?.items) |known| {
+                    if (std.mem.eql(u8, known, place.?)) break;
+                } else try to.?.append(arena, place.?);
+            }
+        }
+    }
+
+    fn list(self: *Access, access: []const u8) ?*std.ArrayList([]const u8) {
+        if (std.mem.eql(u8, access, "write")) return &self.write;
+        if (std.mem.eql(u8, access, "read")) return &self.read;
+        // 0.125.0 says `none`.
+        if (std.mem.eql(u8, access, "deny") or std.mem.eql(u8, access, "none")) return &self.deny;
+        return null;
+    }
+};
+
+/// A path in quotes, or Verde's words for a place that Codex has a name for.
+fn placeAlloc(arena: Allocator, path: Value) Error!?[]const u8 {
+    const kind = string(path, "type") orelse "";
+    const text = if (path == .string) path.string else string(path, if (std.mem.eql(u8, kind, "glob_pattern")) "pattern" else "path");
+    if (text) |own| {
+        if (std.mem.eql(u8, own, "/")) return WHOLE_COMPUTER;
+        return try std.json.Stringify.valueAlloc(arena, own, .{});
+    }
+    const value = object(path, "value") orelse return null;
+    if (string(value, "subpath") != null) return null;
+    const special = string(value, "kind") orelse return null;
+    for ([_][2][]const u8{
+        .{ "root", WHOLE_COMPUTER },
+        .{ "project_roots", "the folders of the project" },
+        .{ "current_working_directory", "the folder it works in" },
+        .{ "tmpdir", "the folder for temporary files" },
+        .{ "slash_tmp", "\"/tmp\"" },
+        .{ "minimal", "what programs need of the system" },
+    }) |known| if (std.mem.eql(u8, special, known[0])) return known[1];
+    return null;
+}
+
+const WHOLE_COMPUTER = "the whole computer";
 
 /// A yes or no question of a server Codex is connected to, or of Codex itself
 /// before it uses a tool there.
@@ -271,4 +380,51 @@ test "Codex asks for a connected tool with its input, and passes on a server's q
     try testing.expectEqual(types.ApprovalKind.question, question.kind);
     try testing.expectEqualStrings("files (MCP server)", question.speaker.?);
     try testing.expectEqualStrings("Go on?", question.says.?);
+}
+
+test "a Codex request for more access is said in words, and a yes gives just that for one turn" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const LASTS = "If allowed, this lasts until its current turn ends. A command still running then keeps it.";
+    const UNCLEAR = "Verde can't say all of it in words, so read the request itself.";
+    for ([_]struct { asks: []const u8, notes: []const []const u8 }{
+        .{
+            .asks = "{\"network\":null,\"fileSystem\":{\"read\":null,\"write\":[\"/a\",\"/b, c\"],\"entries\":[{\"path\":{\"type\":\"path\",\"path\":\"/a\"},\"access\":\"write\"},{\"path\":{\"type\":\"path\",\"path\":\"/b, c\"},\"access\":\"write\"}]}}",
+            .notes = &.{ "To change, with everything inside: \"/a\", \"/b, c\".", LASTS },
+        },
+        // As 0.115.0 asks.
+        .{ .asks = "{\"network\":{\"enabled\":true},\"fileSystem\":{\"read\":[\"/a\"],\"write\":null},\"macos\":null}", .notes = &.{ "To read, with everything inside: \"/a\".", "To use the network, with any address.", LASTS } },
+        .{
+            .asks = "{\"fileSystem\":{\"entries\":[{\"path\":{\"type\":\"special\",\"value\":{\"kind\":\"root\"}},\"access\":\"read\"},{\"path\":{\"type\":\"glob_pattern\",\"pattern\":\"/a/*.env\"},\"access\":\"deny\"}],\"write\":[\"/\"]}}",
+            .notes = &.{ "To change, with everything inside: the whole computer.", "To read, with everything inside: the whole computer.", "Not: \"/a/*.env\".", LASTS },
+        },
+        // What Verde doesn't know is never left out silently.
+        .{ .asks = "{\"camera\":true}", .notes = &.{ UNCLEAR, LASTS } },
+        .{ .asks = "{\"network\":{\"hosts\":[\"a\"]}}", .notes = &.{ UNCLEAR, LASTS } },
+        .{ .asks = "{\"fileSystem\":{\"run\":[\"/a\"]}}", .notes = &.{ UNCLEAR, LASTS } },
+        .{ .asks = "{\"fileSystem\":{\"entries\":[{\"path\":{\"type\":\"path\",\"path\":\"/a\"},\"access\":\"own\"}]}}", .notes = &.{ UNCLEAR, LASTS } },
+        .{ .asks = "{\"fileSystem\":{\"entries\":[{\"path\":{\"type\":\"special\",\"value\":{\"kind\":\"project_roots\",\"subpath\":\"x\"}},\"access\":\"read\"}]}}", .notes = &.{ UNCLEAR, LASTS } },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.asks});
+        const params = try testValue(arena, try std.fmt.allocPrint(arena, "{{\"cwd\":\"/work\",\"reason\":\"why\",\"permissions\":{s}}}", .{case.asks}));
+        const details = try permissions(arena, params, "/work");
+        try testing.expectEqual(case.notes.len, details.notes.len);
+        for (case.notes, details.notes) |expected, note| try testing.expectEqualStrings(expected, note);
+        const shown = try tool_json.valueAlloc(arena, details.input.?, .{});
+        try testing.expectEqualStrings(case.asks, shown);
+        const yes = grant(params, .approve);
+        try testing.expectEqualStrings(shown, try tool_json.valueAlloc(arena, yes.permissions, .{}));
+        try testing.expectEqualStrings("turn", yes.scope);
+        const no = grant(params, .deny);
+        try testing.expectEqualStrings("{}", try tool_json.valueAlloc(arena, no.permissions, .{}));
+        try testing.expectEqualStrings("turn", no.scope);
+    }
+    // Nothing to show, nothing to give.
+    const empty = try testValue(arena, "{\"permissions\":\"all\"}");
+    try testing.expect((try permissions(arena, empty, null)).input == null);
+    try testing.expectEqual(@as(usize, 0), grant(empty, .approve).permissions.object.count());
+    // Nor can a person have seen all of one that is cut.
+    const deep = try testValue(arena, try tool_json.nestedAlloc(arena, tool_json.MAX_DEPTH + 5, "{\"permissions\":", "}"));
+    try testing.expectEqual(@as(usize, 0), grant(deep, .approve).permissions.object.count());
 }
