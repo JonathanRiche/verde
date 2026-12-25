@@ -96,6 +96,10 @@ export interface ComposerCommandContext {
   provider: string
   project_path: string
   thread_id: string | null
+  /** The chat and the access level shown for it; the daemon compares it with the saved one. */
+  workspace_id: string
+  local_thread_id?: string
+  access_mode: string
 }
 
 /**
@@ -183,7 +187,7 @@ export function createComposerCommands<Pane>(deps: {
         throw new Error('The chat provider or working directory changed. Select the command again.')
       }
       const result = await request<SlashCommandResult>(pane, 'provider.slash.run', {
-        ...context, command: parsed.command.id, raw_text: draft.trim(), args: parsed.args,
+        ...current, command: parsed.command.id, raw_text: draft.trim(), args: parsed.args,
       })
       if (typeof result.handled !== 'boolean') throw new Error('Invalid slash-command result')
       if (result.notice) deps.notice(result.notice)

@@ -2508,7 +2508,12 @@ export function createAppStore() {
       if (profile === 'local' && repository_id === 'primary' && !thread.repository_cwd && project_path !== ws.path) throw new Error('The workspace repository root changed. Reload the workspace before running commands.')
       const currentRuntime = profile === 'local' ? readiness.providerRuntimeId() : remoteRuntime()
       if (routeKey !== composerRouteKey(pane) || runtime !== currentRuntime) throw new Error('The chat route changed. Select the command again.')
-      return { provider: thread.provider ?? pane.provider ?? 'codex', project_path, thread_id: thread.provider_thread_id ?? pane.provider_thread_id ?? null }
+      return {
+        provider: thread.provider ?? pane.provider ?? 'codex', project_path,
+        thread_id: thread.provider_thread_id ?? pane.provider_thread_id ?? null,
+        workspace_id: ws.workspace_id, local_thread_id: pane.thread_id,
+        access_mode: routeThread(pane).access_mode ?? pane.access_mode ?? 'full_access',
+      }
     },
   })
   const [slashStates, setSlashStates] = createSignal<Record<string, { pending: boolean; result: SlashCommandResult | null }>>({})

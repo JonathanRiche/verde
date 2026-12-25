@@ -36,6 +36,23 @@ function fixture(responses = [], context = { provider: 'codex', project_path: '/
 }
 const catalog = (rows = commands) => ({ result: { provider: 'codex', commands: rows } })
 
+test('a command says its chat and the access level shown when it is sent', async () => {
+  let access_mode = 'full_access'
+  const context = { provider: 'codex', project_path: '/repo', thread_id: null, workspace_id: 'ws', local_thread_id: 'chat' }
+  const calls = []
+  const api = createComposerCommands({
+    key: () => 'pane', context: async () => ({ ...context, access_mode }), notice: () => {},
+    call: async (_pane, method, params) => {
+      calls.push({ method, params })
+      // The level can change while the commands are loading.
+      access_mode = 'supervised'
+      return method === 'provider.slash.list' ? catalog([{ ...commands[0], requires_thread: false }]) : { result: { handled: true } }
+    },
+  })
+  expect((await api.submitSlashCommand('pane', '/compact')).handled).toBe(true)
+  expect(calls[1]).toEqual({ method: 'provider.slash.run', params: { ...context, access_mode: 'supervised', command: 'compact', raw_text: '/compact', args: '' } })
+})
+
 test('disabled, unknown and thread-required commands never execute', async () => {
   for (const [rows, input, threadId] of [
     [[{ ...commands[0], availability: 'disabled' }], '/compact', 'id'],
