@@ -1685,6 +1685,20 @@ function claudeOwnProjectServers(request) {
   return Object.fromEntries(Object.entries(project?.mcpServers ?? {}).filter(([name]) => !project.disabledMcpServers?.includes?.(name)));
 }
 
+// Hands those servers over again. True when this Claude Code can't take them.
+async function addClaudeOwnProjectServers(options, request) {
+  if (!options.settingSources || request.mid_task_reply) return false;
+  try {
+    const own = claudeOwnProjectServers(request);
+    if (Object.keys(own).length === 0) return false;
+    const takesThem = await claudeTakesSessionMcp(request, CLAUDE_VERSION_PATIENT_TIMEOUT_MS);
+    if (takesThem) options.mcpServers = { ...own, ...options.mcpServers };
+    return takesThem === false;
+  } catch {
+    return false; // The chat goes on without them.
+  }
+}
+
 function claudeManagedFolder() {
   if (process.platform === "darwin") return "/Library/Application Support/ClaudeCode";
   if (process.platform === "win32") return "C:\\Program Files\\ClaudeCode";
@@ -2389,26 +2403,38 @@ async function handleClaudeUsageSlashCommand(sdk, request) {
   await handleClaudeDispatchSlashCommand(sdk, request);
 }
 
-// A slash command has nobody to ask, so Claude Code refuses a long-running
-// command that needs approval. Says so, and what to do instead.
-function claudeSlashRefusalResult(commandName, sessionId, commands, outputText) {
-  const names = [...commands].map((command) => `\`${command.replace(/\s+/g, " ").trim()}\``).join(", ");
-  const text = `Claude couldn't start ${names}, because a slash command can't ask you for approval. To run it, ask for it in a normal message in this chat.`;
+const CLAUDE_REFUSALS_SHOWN = 5;
+const CLAUDE_REFUSAL_LENGTH = 200;
+
+// What a refused tool call would have done, in a few words.
+function claudeCallName(toolName, toolInput) {
+  const command = toolInput?.command ?? toolInput?.file_path ?? toolInput?.url;
+  const name = String(typeof command === "string" ? command : toolName).replace(/[\s`]+/g, " ").trim();
+  return name.length > CLAUDE_REFUSAL_LENGTH ? `${name.slice(0, CLAUDE_REFUSAL_LENGTH)}…` : name;
+}
+
+// A slash command has nobody to ask, so Claude Code refuses what needs
+// approval. Says so, and what to do instead.
+function claudeSlashRefusalResult(commandName, sessionId, calls, outputText) {
+  const shown = [...calls].slice(0, CLAUDE_REFUSALS_SHOWN);
+  const more = calls.size - shown.length;
+  const names = shown.map((name) => `\`${name}\``).join(", ") + (more > 0 ? ` and ${more} more` : "");
+  const text = `Claude couldn't do this: ${names}. It needs your approval, and a slash command can't ask you. Ask for it in a normal message in this chat.`;
   return {
     type: "result",
     handled: true,
     thread_id: sessionId,
-    notice: `Claude /${commandName} couldn't start a command.`,
+    notice: `Claude /${commandName} couldn't do everything.`,
     transcript_title: `Claude /${commandName}`,
     transcript_body: outputText ? `${text}\n\n${outputText}` : text,
   };
 }
 
-// The long-running command in a command file's own shell line, when Claude Code
-// stopped the slash command because that line needs approval.
+// The command in a command file's own shell line, when Claude Code stopped the
+// slash command because that line needs approval.
 function refusedClaudeShellLine(outputText) {
   const line = /^Shell command permission check failed for pattern "([\s\S]+?)": .*requires approval/.exec(outputText)?.[1];
-  return line ? longRunningClaudeCommand("bash", { command: line.replace(/^(```)?!`?|`+$/g, "").trim() }) : null;
+  return line ? line.replace(/^(```)?!`?|`+$/g, "").trim() : null;
 }
 
 async function handleClaudeDispatchSlashCommand(sdk, request) {
@@ -2416,12 +2442,15 @@ async function handleClaudeDispatchSlashCommand(sdk, request) {
   const commandName = slashName(prompt);
   const stderrChunks = [];
   const options = buildClaudeOptions(request);
+  // Nobody can answer a card here. Without one to ask, Claude Code refuses.
+  delete options.canUseTool;
+  await addClaudeOwnProjectServers(options, request);
   options.stderr = (data) => {
     if (typeof data === "string" && data.length > 0) stderrChunks.push(data);
   };
   let sessionId = request.thread_id ?? null;
   const neededApproval = new Set();
-  const refusedCommands = new Set();
+  const refusedCalls = new Set();
 
   const query = sdk.query({ prompt, options });
   try {
@@ -2433,7 +2462,8 @@ async function handleClaudeDispatchSlashCommand(sdk, request) {
       write({
         type: "result",
         handled: false,
-        notice: `Claude Code does not expose /${commandName} for this session.`,
+        // The command may be one of the project's.
+        notice: `Claude Code does not expose /${commandName} for this session.${options.settingSources ? ` ${CLAUDE_LEFT_OUT}` : ""}`,
       });
       return;
     }
@@ -2469,8 +2499,7 @@ async function handleClaudeDispatchSlashCommand(sdk, request) {
       }
       if (message?.type === "result") {
         for (const denial of message.permission_denials ?? []) {
-          const command = longRunningClaudeCommand(denial.tool_name, denial.tool_input);
-          if (command !== null && neededApproval.has(denial.tool_use_id)) refusedCommands.add(command);
+          if (neededApproval.has(denial.tool_use_id)) refusedCalls.add(claudeCallName(denial.tool_name, denial.tool_input));
         }
         sessionId = message.session_id ?? sessionId;
         if (typeof message.result === "string") reply = message.result;
@@ -2494,9 +2523,9 @@ async function handleClaudeDispatchSlashCommand(sdk, request) {
     }
 
     const shellLine = refusedClaudeShellLine(outputText);
-    if (shellLine !== null) refusedCommands.add(shellLine);
-    if (refusedCommands.size > 0) {
-      write(claudeSlashRefusalResult(commandName, sessionId, refusedCommands, outputText));
+    if (shellLine !== null) refusedCalls.add(claudeCallName("Bash", { command: shellLine }));
+    if (refusedCalls.size > 0) {
+      write(claudeSlashRefusalResult(commandName, sessionId, refusedCalls, outputText));
       return;
     }
 
@@ -2511,8 +2540,8 @@ async function handleClaudeDispatchSlashCommand(sdk, request) {
   } catch (err) {
     // Claude Code can end with an error after a refusal; the refusal is the
     // part that helps.
-    if (refusedCommands.size > 0) {
-      write(claudeSlashRefusalResult(commandName, sessionId, refusedCommands, err?.message ?? String(err)));
+    if (refusedCalls.size > 0) {
+      write(claudeSlashRefusalResult(commandName, sessionId, refusedCalls, err?.message ?? String(err)));
       return;
     }
     const stderr = stderrChunks.join("").trim();
@@ -2544,17 +2573,7 @@ async function handleClaudeSendPrompt(sdk, request) {
     // Verde must know before Claude's first tool call.
     else write({ type: "chat_key_withheld" });
   }
-  let ownServersLeftOut = false;
-  if (options.settingSources && !request.mid_task_reply) {
-    try {
-      const own = claudeOwnProjectServers(request);
-      if (Object.keys(own).length > 0) {
-        const takesThem = await claudeTakesSessionMcp(request, CLAUDE_VERSION_PATIENT_TIMEOUT_MS);
-        if (takesThem) options.mcpServers = { ...own, ...options.mcpServers };
-        ownServersLeftOut = takesThem === false;
-      }
-    } catch { /* The chat goes on without them. */ }
-  }
+  const ownServersLeftOut = await addClaudeOwnProjectServers(options, request);
   let notice = claudeSupervisedNotice(options, request, ownServersLeftOut);
   const query = sdk.query({
     // A string prompt makes the SDK close stdin after Claude's first result,

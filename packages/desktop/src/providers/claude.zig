@@ -233,6 +233,8 @@ pub const Client = struct {
             .raw_text = request.raw_text,
             .args = request.args,
             .cwd = if (request.cwd) |cwd| cwd else self.config.cwd,
+            .approval_policy = @tagName(if (request.supervised) provider_types.ApprovalPolicy.on_request else .never),
+            .sandbox_mode = @tagName(if (request.supervised) provider_types.SandboxMode.workspace_write else .danger_full_access),
             .claude_executable = self.config.claude_executable,
         }, null);
         defer response.deinit(self.allocator);

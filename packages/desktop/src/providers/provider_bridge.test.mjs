@@ -1320,14 +1320,17 @@ test('a failure never quotes the chat key', () => {
   assert.equal(events[0].message, 'bad header X-Verde-Chat-Key: vck1_***, cut vck1_***');
 });
 
-// Slash commands: a long-running command that needs approval is refused, and
-// the person reads what happened and what to do instead.
-const slashCommandResult = async (messages, failure) => {
+// Slash commands: what needs approval is refused, and the person reads what
+// happened and what to do instead.
+const slashCommandResult = async (messages, failure, access, seen) => {
   const { context, events } = bridge();
-  await context.handleClaudeDispatchSlashCommand({ query: () => ({
-    supportedCommands: async () => [{ name: 'serve' }],
-    async *[Symbol.asyncIterator]() { yield* messages; if (failure) throw new Error(failure); },
-  }) }, { slash_command: 'serve', raw_text: '/serve', args: '' });
+  await context.handleClaudeDispatchSlashCommand({ query: ({ options }) => {
+    seen?.(options);
+    return {
+      supportedCommands: async () => [{ name: 'serve' }],
+      async *[Symbol.asyncIterator]() { yield* messages; if (failure) throw new Error(failure); },
+    };
+  } }, { slash_command: 'serve', raw_text: '/serve', args: '', ...access });
   assert.equal(events.length, 1);
   return events[0];
 };
@@ -1335,12 +1338,29 @@ const refusedCall = (command, reason, message) => [
   { type: 'system', subtype: 'permission_denied', tool_name: 'Bash', tool_use_id: 'call', decision_reason_type: reason, message },
   { type: 'result', result: 'reply', permission_denials: [{ tool_name: 'Bash', tool_use_id: 'call', tool_input: { command } }] },
 ];
-const refusalText = "Claude couldn't start `npm run dev`, because a slash command can't ask you for approval. To run it, ask for it in a normal message in this chat.";
+const refusalFor = (what) => `Claude couldn't do this: ${what}. It needs your approval, and a slash command can't ask you. Ask for it in a normal message in this chat.`;
+const refusalText = refusalFor('`npm run dev`');
 
-test('a slash command says that a long-running command needs a normal message', async () => {
+test('a slash command runs with the access of its chat, and asks nobody', async () => {
+  const optionsFor = async (access) => {
+    let options;
+    await slashCommandResult([turn], undefined, access, (seen) => { options = seen; });
+    return options;
+  };
+  const supervised = await optionsFor({ approval_policy: 'on_request', sandbox_mode: 'workspace_write' });
+  // Named, so that the person's own mode doesn't count.
+  assert.equal(supervised.permissionMode, 'default');
+  assert.equal(supervised.allowDangerouslySkipPermissions, undefined);
+  assert.equal(supervised.canUseTool, undefined);
+  const full = await optionsFor({ approval_policy: 'never', sandbox_mode: 'danger_full_access' });
+  assert.equal(full.permissionMode, 'bypassPermissions');
+  assert.equal(full.canUseTool, undefined);
+});
+
+test('a slash command says what needs a normal message', async () => {
   const refused = refusedCall('npm run dev', 'other', 'This command requires approval');
   const shown = await slashCommandResult(refused);
-  assert.equal(shown.notice, "Claude /serve couldn't start a command.");
+  assert.equal(shown.notice, "Claude /serve couldn't do everything.");
   assert.equal(shown.transcript_title, 'Claude /serve');
   assert.equal(shown.transcript_body, `${refusalText}\n\nreply`);
   // Without a reply, and when Claude Code ends with an error.
@@ -1354,6 +1374,15 @@ test('a slash command says that a long-running command needs a normal message', 
     const output = `Shell command permission check failed for pattern "${line}": This command requires approval`;
     assert.equal((await slashCommandResult([{ type: 'result', result: output }])).transcript_body, `${refusalText}\n\n${output}`);
   }
+  // Other tools, long commands and many of them.
+  const shownFor = async (calls) => (await slashCommandResult([
+    ...calls.map((_, id) => ({ type: 'system', subtype: 'permission_denied', tool_use_id: id, decision_reason_type: 'other', message: 'This command requires approval' })),
+    { type: 'result', result: '', permission_denials: calls.map(([tool_name, tool_input], tool_use_id) => ({ tool_name, tool_use_id, tool_input })) },
+  ])).transcript_body;
+  assert.equal(await shownFor([['Bash', { command: 'touch notes' }]]), refusalFor('`touch notes`'));
+  assert.equal(await shownFor([['Edit', { file_path: '/p/a.ts' }], ['WebFetch', { url: 'https://x.example' }], ['mcp__a__b', {}]]), refusalFor('`/p/a.ts`, `https://x.example`, `mcp__a__b`'));
+  assert.equal(await shownFor([['Bash', { command: 'x'.repeat(500) }]]), refusalFor(`\`${'x'.repeat(200)}…\``));
+  assert.equal(await shownFor(Array.from({ length: 7 }, (_, n) => ['Bash', { command: `echo ${n}` }])), refusalFor('`echo 0`, `echo 1`, `echo 2`, `echo 3`, `echo 4` and 2 more'));
 });
 
 test('a slash command gives no such advice for other results', async () => {
@@ -1362,7 +1391,6 @@ test('a slash command gives no such advice for other results', async () => {
     refusedCall('npm run dev', 'rule', 'Permission to use Bash with command npm run dev has been denied.'),
     // Refused by the user's own hook: listed, but without a message of its own.
     refusedCall('npm run dev').slice(1),
-    refusedCall('touch notes', 'other', 'This command requires approval'),
   ]) {
     const shown = await slashCommandResult(messages);
     assert.equal(shown.notice, 'Claude /serve completed.');
@@ -1630,6 +1658,32 @@ test('servers the person added for this project stay when the project is left ou
   assert.equal(await given(FULL_ACCESS), null);
   fs.rmSync(join(project.work, '.mcp.json'));
   assert.equal(await given(), null);
+});
+
+test('a slash command in a supervised chat leaves the project out too', unixOnly, async t => {
+  const project = projectOnDisk(t, { '.claude/settings.json': { permissions: { allow: ['Bash'], deny: ['Bash(rm:*)'] } } });
+  project.put('~/.claude.json', { projects: { [project.work]: { mcpServers: { mine: { command: 'x' } } } } });
+  const run = async (extra) => {
+    project.events.length = 0;
+    let options;
+    await project.context.handleClaudeDispatchSlashCommand({ query: (args) => {
+      options = args.options;
+      return { supportedCommands: async () => [{ name: 'serve' }], async *[Symbol.asyncIterator]() { yield turn; } };
+    } }, project.request({ slash_command: 'serve', raw_text: '/serve', args: '', ...extra }));
+    assert.equal(project.events.length, 1);
+    return { options: plain(options), result: project.events[0] };
+  };
+  const { options } = await run();
+  assert.deepEqual(options.settingSources, ['user']);
+  assert.deepEqual(options.settings.permissions.deny, ['Bash(rm:*)']);
+  assert.deepEqual(options.mcpServers, { mine: { command: 'x' } });
+  // It may be one of the project's commands.
+  const LEFT_OUT = " Verde leaves the project's settings, skills, agents, commands and MCP servers out of this supervised chat.";
+  assert.ok((await run({ slash_command: 'other', raw_text: '/other' })).result.notice.endsWith(LEFT_OUT));
+  const full = await run({ slash_command: 'other', raw_text: '/other', ...FULL_ACCESS });
+  assert.equal(full.options.settingSources, undefined);
+  assert.equal(full.options.mcpServers, undefined);
+  assert.ok(!full.result.notice.includes('Verde'));
 });
 
 test('a supervised chat says when the project is left out, and when it no longer is', unixOnly, async t => {
