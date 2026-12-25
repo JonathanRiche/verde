@@ -3,7 +3,6 @@ package dev.verdeai.app
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import dev.verdeai.core.*
@@ -206,6 +205,10 @@ internal class ComposerModel(
     /** A send, slash command or attachment change is being handed to the core. */
     var busy by mutableStateOf(false)
         private set
+    /** A message is on its way: until the host answers, the draft still is that message. */
+    val sending: Boolean get() = busy || chat.latestComposer()?.send_operation?.state == "pending"
+    /** Set while the mic writes into this draft ([CompanionVoice]): true when it takes Send over, so the words go out once. */
+    var dictation: (() -> Boolean)? = null
     /** Immediate presentation while the core persists/reprojects a selection. */
     var pendingSelection by mutableStateOf<ChatSelection?>(null)
         private set
@@ -453,6 +456,7 @@ internal class ComposerModel(
 
     /** Send, steer/interrupt/queue, `!` shell confirmation or `/command`, depending on the draft and turn. */
     fun submit() {
+        if (dictation?.invoke() == true) return
         val name = askName
         val hook = companionAsk
         val draft = field.text
@@ -477,25 +481,31 @@ internal class ComposerModel(
 
     /** One send with a chosen follow-up kind (long-press Send while a turn runs). */
     fun submitAs(kind: EventFollowupSubmitKind) {
+        if (dictation?.invoke() == true) return
         submitDraft(voice = false, chosen = kind)
     }
 
     /**
      * Sends a finished voice transcript as a spoken turn (`voice = true`, so the agent answers
      * briefly for read-aloud). [replace] swaps the whole draft (the mic already wrote partials
-     * into it); otherwise the words are appended to any unsent draft.
+     * into it); otherwise the words are appended to any unsent draft. [send] false only leaves them there.
      */
-    fun sendSpoken(text: String, replace: Boolean = false) {
+    fun sendSpoken(text: String, replace: Boolean = false, send: Boolean = true) {
         val words = text.trim()
         if (words.isEmpty()) return
         scope.launch {
             val ready = withTimeoutOrNull(ASK_WAIT_MS) { chat.state.first { it.composer != null && it.thread != null } }
+            // The message before this one is waited for however long it takes: words added to its
+            // draft now would keep the core from clearing it, and send it twice.
+            val waited = sending
+            while (sending) delay(SEND_POLL_MS)
+            if (waited) adopt(chat.latestComposer()?.draft)
             val before = if (replace) "" else field.text.trimEnd()
             val next = if (before.isEmpty()) words else before + "\n\n" + words
             edit(TextFieldValue(next, TextRange(next.length)))
             if (ready == null) { notice = "Couldn't reach this chat yet. What you said is in the draft."; return@launch }
-            // A send already on its way: wait for it so these words are not dropped by `busy`.
-            withTimeoutOrNull(ASK_WAIT_MS) { snapshotFlow { busy }.first { !it } }
+            // The message before was refused and is back in the draft: the user decides about both.
+            if (!send || (waited && before.isNotEmpty())) { notice = "Added to your draft. Send when ready."; return@launch }
             submitDraft(voice = true)
         }
     }
@@ -760,6 +770,7 @@ internal class ComposerModel(
         const val SEARCH_DELAY_MS = 200L
         const val SLASH_WAIT_MS = 5_000L
         const val ASK_WAIT_MS = 15_000L
+        const val SEND_POLL_MS = 50L
         const val OUTCOME_WAIT_MS = 30_000L
         /**
          * Images per message: the host's own limit, MAX_ATTACHMENTS_PER_TURN = 16 in

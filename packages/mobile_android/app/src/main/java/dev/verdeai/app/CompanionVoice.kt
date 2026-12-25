@@ -194,6 +194,8 @@ internal sealed interface TalkEvent {
     data class Move(val outside: Boolean) : TalkEvent
     data object Release : TalkEvent
     data object Cancel : TalkEvent
+    /** Verde left the foreground: unlike [Cancel], the user didn't take the words back. */
+    data object Leave : TalkEvent
     data class Partial(val text: String) : TalkEvent
     data class Final(val text: String) : TalkEvent
     data class Error(val code: Int) : TalkEvent
@@ -204,6 +206,8 @@ internal sealed interface TalkEffect {
     data object Stop : TalkEffect
     data object Abort : TalkEffect
     data class Send(val text: String) : TalkEffect
+    /** Leaves the words in the draft without sending them. */
+    data class Keep(val text: String) : TalkEffect
     data class Failed(val message: String) : TalkEffect
 }
 
@@ -228,6 +232,8 @@ internal fun talkStep(state: TalkState, event: TalkEvent): TalkStep = when (stat
         is TalkEvent.Partial -> TalkStep(state.copy(partial = event.text.ifBlank { state.partial }))
         is TalkEvent.Final -> TalkStep(state.copy(partial = event.text.ifBlank { state.partial }, ended = true))
         TalkEvent.Cancel -> TalkStep(TalkState.Idle, listOf(TalkEffect.Abort))
+        TalkEvent.Leave -> TalkStep(TalkState.Idle, listOf(
+            if (state.cancelArmed || state.partial.isBlank()) TalkEffect.Abort else TalkEffect.Keep(state.partial.trim())))
         TalkEvent.Release -> when {
             state.cancelArmed -> TalkStep(TalkState.Idle, listOf(TalkEffect.Abort))
             state.ended -> TalkStep(TalkState.Idle, if (state.partial.isBlank()) listOf(TalkEffect.Failed(talkError(SpeechRecognizer.ERROR_NO_MATCH)))
@@ -245,7 +251,9 @@ internal fun talkStep(state: TalkState, event: TalkEvent): TalkStep = when (stat
         }
         is TalkEvent.Error -> TalkStep(TalkState.Idle, if (state.partial.isBlank()) listOf(TalkEffect.Failed(talkError(event.code)))
             else listOf(TalkEffect.Send(state.partial.trim())))
-        TalkEvent.Cancel -> TalkStep(TalkState.Idle, listOf(TalkEffect.Abort))
+        // Already released to send: what was heard so far goes out instead of being dropped.
+        TalkEvent.Cancel, TalkEvent.Leave -> TalkStep(TalkState.Idle, listOf(
+            if (state.partial.isBlank()) TalkEffect.Abort else TalkEffect.Send(state.partial.trim())))
         else -> TalkStep(state)
     }
 }
@@ -527,7 +535,9 @@ internal class CompanionVoice(private val context: Context) : ViewModel() {
         stopSpeaking()
         mutableError.value = null
         target = model
-        draftBefore = if (liveDraft) model.composer.field.text else null
+        // While a message is going out the field still shows it; the words join only once it is gone.
+        draftBefore = if (liveDraft && !model.composer.sending) model.composer.field.text else null
+        if (liveDraft) model.composer.dictation = { target === model && takeSend() }
         dispatch(TalkEvent.Press)
     }
 
@@ -536,6 +546,19 @@ internal class CompanionVoice(private val context: Context) : ViewModel() {
     fun cancel() = dispatch(TalkEvent.Cancel)
     fun toggle(model: TranscriptModel, liveDraft: Boolean) = if (talk.value is TalkState.Idle) press(model, liveDraft) else release()
     fun clearError() { mutableError.value = null }
+
+    /** Send tapped in the composer while the mic writes into it: the words go out as the spoken turn, once. */
+    private fun takeSend(): Boolean {
+        val heard = when (val state = talk.value) {
+            TalkState.Idle -> return false
+            is TalkState.Listening -> state.partial
+            is TalkState.Finishing -> state.partial
+        }
+        // Nothing heard yet: the typed text is what the user sends.
+        if (heard.isBlank()) { cancel(); return false }
+        release()
+        return true
+    }
 
     private fun onRecognizer(event: TalkEvent) {
         val state = talk.value
@@ -566,6 +589,13 @@ internal class CompanionVoice(private val context: Context) : ViewModel() {
             is TalkEffect.Send -> {
                 input.release()
                 send(model, effect.text)
+            }
+            is TalkEffect.Keep -> {
+                input.cancel()
+                mutableLevel.value = 0f
+                val before = draftBefore
+                draftBefore = null
+                model?.composer?.sendSpoken(if (before == null) effect.text else joinDraft(before, effect.text), replace = before != null, send = false)
             }
             is TalkEffect.Failed -> {
                 input.release()
@@ -648,9 +678,9 @@ internal class CompanionVoice(private val context: Context) : ViewModel() {
         armed.value = false
     }
 
-    /** Verde left the foreground: stop listening and speaking. */
+    /** Verde left the foreground: stop listening and speaking. What was said stays. */
     fun pause() {
-        if (talk.value !is TalkState.Idle) dispatch(TalkEvent.Cancel)
+        if (talk.value !is TalkState.Idle) dispatch(TalkEvent.Leave)
         stopSpeaking()
     }
 

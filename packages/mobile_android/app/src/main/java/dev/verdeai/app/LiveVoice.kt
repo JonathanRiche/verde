@@ -8,6 +8,7 @@ import dev.verdeai.core.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.*
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -157,19 +158,16 @@ internal class LiveVoice(
     private var mic: LiveMic? = null
     @Volatile private var lastActivity = 0L
     private var transcript: LiveTranscript? = null
-    /** Ended sessions with lines not yet stored (offline, host gone); retried when the host is ready. */
-    private val unsaved = ArrayList<LiveTranscript>()
+    /** The companion a call is with; its text never goes to another one. A null id means the active one. */
+    private data class CallTarget(val hostId: String?, val companionId: String?)
+    /** Ended sessions with lines not yet stored (no conversation yet, refused, offline); retried until they are. */
+    private val unsaved = ArrayList<Pair<LiveTranscript, CallTarget>>()
+    private var saver: Job? = null
     private val saveLock = kotlinx.coroutines.sync.Mutex()
 
     init {
         // The ongoing-call notification's Hang up, or verde swiped away from Recents.
         LiveCalls.hangUp = hangUp
-        // Saved transcripts that failed (offline, background) go out once the host is ready again.
-        viewModelScope.launch {
-            browse.map { it.host?.phase == "ready" && it.networkAvailable }.distinctUntilChanged().collect { ready ->
-                if (ready && unsaved.isNotEmpty()) flushUnsaved()
-            }
-        }
         viewModelScope.launch {
             browse.map { it.hostId }.distinctUntilChanged().collectLatest { id ->
                 stop()
@@ -238,20 +236,22 @@ internal class LiveVoice(
         val name = entry?.name.orEmpty()
         val record = LiveTranscript(assistantAuthor = liveAssistantAuthor(name))
         transcript = record
+        val target = CallTarget(statusHostId, activeCompanionId)
         val started = System.currentTimeMillis()
         // Like a phone call: keeps going while verde is in the background, with a notification to return to it.
         val call = LiveCalls.started(context, name)
         activeCallToken = call
         job = viewModelScope.launch {
             // Long sessions save as they go; every ending (End, background, silence, error) saves the rest.
-            val ticker = launch { while (isActive) { delay(LIVE_SAVE_INTERVAL_MS); saveActive() } }
+            val ticker = launch { while (isActive) { delay(LIVE_SAVE_INTERVAL_MS); saveActive(target) } }
             // Communication mode and routing come up while the desktop mints the session, not after.
             audio.hold(this)
             try { converseLoop(record, started) } finally {
                 ticker.cancel()
                 endCall(call)
+                // Before anything that suspends: End cancels this job, and whatever follows a suspension is skipped.
+                finishTranscript(record, target)
                 audio.drop()
-                finishTranscript(record)
             }
         }
     }
@@ -286,9 +286,13 @@ internal class LiveVoice(
     // ---- Saving the conversation as text ----
 
 
-    /** The companion thread transcripts are saved to. */
-    private fun saveTarget(): Pair<String, String>? = companion.state.value.active
-        ?.takeIf { it.thread_id.isNotEmpty() && it.workspace_id.isNotEmpty() }?.let { it.workspace_id to it.thread_id }
+    /** The thread [target]'s transcripts are saved to; null while it has none or another host is selected. */
+    private fun saveTarget(target: CallTarget): Pair<String, String>? {
+        val state = companion.state.value
+        if (target.hostId == null || browse.value.hostId != target.hostId || state.hostId != target.hostId) return null
+        val entry = if (target.companionId == null) state.active else state.companions?.firstOrNull { it.id == target.companionId }
+        return entry?.takeIf { it.thread_id.isNotEmpty() && it.workspace_id.isNotEmpty() }?.let { it.workspace_id to it.thread_id }
+    }
 
     /** A companion turn is streaming in that thread: periodic saves wait so lines don't land mid-reply. */
     private fun companionTurnRunning(target: Pair<String, String>): Boolean {
@@ -297,25 +301,41 @@ internal class LiveVoice(
         return thread != null && activeTurn(thread.status)
     }
 
-    private suspend fun saveActive() {
+    private suspend fun saveActive(call: CallTarget) {
         val record = transcript ?: return
-        val target = saveTarget() ?: return
+        val target = saveTarget(call) ?: return
         if (companionTurnRunning(target)) return
         saveLock.withLockSafe { save(record, target, final = false) }
     }
 
-    private fun finishTranscript(record: LiveTranscript) {
+    private fun finishTranscript(record: LiveTranscript, target: CallTarget) {
         if (transcript === record) transcript = null
         if (record.pending(final = true).isEmpty()) return
-        unsaved += record
-        viewModelScope.launch { flushUnsaved() }
+        unsaved += record to target
+        if (saver?.isActive == true) return
+        // Lines keep their keys, so a save whose answer was lost doesn't store them twice.
+        saver = viewModelScope.launch {
+            var pause = SAVE_RETRY_MS
+            while (true) {
+                flushUnsaved()
+                if (unsaved.isEmpty()) break
+                val before = saveState()
+                // Sooner when the host comes back or the companion gets its conversation.
+                val changed = withTimeoutOrNull(pause) { combine(browse, companion.state) { _, _ -> saveState() }.first { it != before } }
+                pause = if (changed != null) SAVE_RETRY_MS else minOf(pause * 2, MAX_SAVE_RETRY_MS)
+            }
+        }
     }
 
+    /** What decides whether waiting transcripts can be saved. */
+    private fun saveState() = browse.value.let { it.host?.phase == "ready" && it.networkAvailable } to unsaved.map { saveTarget(it.second) }
+
     /** Saves every ended session's remaining lines; anything that fails stays queued for the next try. */
-    private suspend fun flushUnsaved() = saveLock.withLockSafe {
-        val target = saveTarget() ?: return@withLockSafe
-        val done = unsaved.filter { save(it, target, final = true) }
-        unsaved.removeAll(done.toSet())
+    private suspend fun flushUnsaved() = saveLock.withLock {
+        for (item in unsaved.toList()) {
+            val target = saveTarget(item.second) ?: continue
+            if (save(item.first, target, final = true)) unsaved.remove(item)
+        }
     }
 
     /** Sends the record's pending lines in batches; true when nothing is left to save. */
@@ -713,6 +733,8 @@ internal class LiveVoice(
         const val APPROVAL_WAIT_MS = 15_000L
         const val ASK_WAIT_MS = 30 * 60_000L
         const val SAVE_WAIT_MS = 60_000L
+        const val SAVE_RETRY_MS = 5_000L
+        const val MAX_SAVE_RETRY_MS = 60_000L
         /** Mic level that counts as the user talking for the silence timeout. */
         const val SPEECH_LEVEL = .08f
     }
