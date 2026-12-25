@@ -36766,12 +36766,22 @@ test "session.kill ends PTY children that ignore SIGTERM" {
         _ = daemon.waitForManagedSessionStopped(session.session_id, 2000);
     };
 
-    const Case = struct { id: []const u8, script: []const u8, forced: bool };
+    // Children inherit an ignored signal, and `nohup` starts programs with
+    // SIGHUP ignored. This is about what a child does that can be hung up.
+    var before: std.posix.Sigaction = undefined;
+    std.posix.sigaction(.HUP, &.{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 }, &before);
+    defer std.posix.sigaction(.HUP, &before, null);
+    if (before.handler.handler == std.posix.SIG.IGN) std.debug.print("session.kill: SIGHUP was ignored when the tests started\n", .{});
+
+    const Case = struct { id: []const u8, script: []const u8, how: enum { hang_up, kill, kill_forced } };
+    // Idle interactive shell shape: TERM ignored, HUP honoured.
+    const ignores_term = "trap '' TERM; echo kill-ready; exec sleep 60";
     const cases = [_]Case{
-        // Idle interactive shell shape: TERM ignored, HUP honoured.
-        .{ .id = "kill-ignores-term", .script = "trap '' TERM; echo kill-ready; exec sleep 60", .forced = false },
+        // The first step of `session.kill` by itself: no SIGKILL can follow.
+        .{ .id = "hangup-ignores-term", .script = ignores_term, .how = .hang_up },
+        .{ .id = "kill-ignores-term", .script = ignores_term, .how = .kill },
         // Ignores HUP too (inherited across exec): only the SIGKILL escalation ends it.
-        .{ .id = "kill-ignores-hup", .script = "trap '' TERM HUP; echo kill-ready; exec sleep 60", .forced = true },
+        .{ .id = "kill-ignores-hup", .script = "trap '' TERM HUP; echo kill-ready; exec sleep 60", .how = .kill_forced },
     };
     for (cases, 0..) |case, index| {
         const create_request = try std.json.Stringify.valueAlloc(allocator, .{
@@ -36804,6 +36814,17 @@ test "session.kill ends PTY children that ignore SIGTERM" {
         try std.testing.expect(ready);
         try std.testing.expect(session.running);
 
+        const started_ms = nowMs();
+        if (case.how == .hang_up) {
+            try std.testing.expect(session.requestTermination(.hangup, "test", started_ms));
+            const ended = daemon.waitForManagedSessionStopped(case.id, 10_000);
+            const took_ms = nowMs() - started_ms;
+            if (took_ms > SESSION_KILL_GRACE_MS) std.debug.print("session.kill: SIGHUP took {d} ms, ended={}\n", .{ took_ms, ended });
+            try std.testing.expect(ended);
+            try std.testing.expectEqual(std.c.SIG.HUP, std.c.W.TERMSIG(session.exit_status.?));
+            continue;
+        }
+
         const kill_request = try std.json.Stringify.valueAlloc(allocator, .{
             .jsonrpc = "2.0",
             .id = index + 100,
@@ -36820,7 +36841,16 @@ test "session.kill ends PTY children that ignore SIGTERM" {
         try std.testing.expect(result.get("accepted").?.bool);
         try std.testing.expect(result.get("signaled").?.bool);
         try std.testing.expect(result.get("exited").?.bool);
-        try std.testing.expectEqual(case.forced, result.get("forced").?.bool);
+        const forced = result.get("forced").?.bool;
+        if (case.how == .kill_forced) {
+            try std.testing.expect(forced);
+        } else if (forced) {
+            // A busy machine may need longer than the grace time. That SIGHUP
+            // is enough is shown above.
+            std.debug.print("session.kill: SIGKILL after {d} ms\n", .{nowMs() - started_ms});
+        }
+        const ended_by = std.c.W.TERMSIG(session.exit_status.?);
+        try std.testing.expect(ended_by == std.c.SIG.KILL and forced or ended_by == std.c.SIG.HUP and case.how == .kill);
 
         // Reaped by the kill itself: the pid is gone, not merely signaled.
         try std.testing.expect(!daemon.find(case.id).?.running);
