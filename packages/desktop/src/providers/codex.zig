@@ -2185,6 +2185,8 @@ pub const Client = struct {
         // routing table dies with it.
         var collab_agents: CollabAgentTracker = .{ .allocator = self.allocator };
         defer collab_agents.deinit();
+        var unplaced: UnplacedRequests = .{ .allocator = self.allocator };
+        defer unplaced.deinit();
 
         // True once the accepted turn has produced any message after its
         // turn/start response; before that, total socket silence can only mean
@@ -2242,6 +2244,7 @@ pub const Client = struct {
                 self.stopTakenOverTurn(thread_id, started_turn_id, taken);
                 return error.CodexReviewerTookOver;
             };
+            if (try self.placeServerRequest(&unplaced, root, message, thread_id, request)) continue;
             if (try self.maybeHandleServerRequest(root, request)) {
                 continue;
             }
@@ -2959,6 +2962,56 @@ pub const Client = struct {
         }
 
         return true;
+    }
+
+    /// A turn answers only for its own conversation and the sub-agents below it.
+    /// For any other thread it asks Codex for the parents first, without
+    /// waiting: the turn's own messages arrive on the same connection. True
+    /// when `root` is dealt with here.
+    fn placeServerRequest(
+        self: *Client,
+        unplaced: *UnplacedRequests,
+        root: std.json.Value,
+        message: []const u8,
+        thread_id: []const u8,
+        request: provider_types.SendPromptRequest,
+    ) !bool {
+        if (getOptionalObjectString(root, "method")) |method| {
+            if (parseServerRequestId(root) == null) return false;
+            const params = getObjectField(root, "params") orelse .null;
+            const about = getOptionalObjectString(params, "threadId") orelse
+                return !mayAnswerUnplaced(serverRequestKind(method), request);
+            if (std.mem.eql(u8, about, thread_id)) return false;
+            const owned = try self.allocator.dupe(u8, message);
+            errdefer self.allocator.free(owned);
+            try unplaced.items.append(self.allocator, .{ .message = owned, .read_id = try self.requestThreadParent(about) });
+            return true;
+        }
+
+        const index = unplaced.indexOf(parseMessageId(root) orelse return false) orelse return false;
+        const parent = threadParent(root);
+        if (parent == .thread and !std.mem.eql(u8, parent.thread, thread_id)) {
+            unplaced.items.items[index].read_id = try self.requestThreadParent(parent.thread);
+            return true;
+        }
+        const item = unplaced.items.swapRemove(index);
+        defer self.allocator.free(item.message);
+        const parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, item.message, .{});
+        defer parsed.deinit();
+        const answers = switch (parent) {
+            .thread => true,
+            // Another chat's.
+            .none => false,
+            .unknown => mayAnswerUnplaced(serverRequestKind(getOptionalObjectString(parsed.value, "method").?), request),
+        };
+        if (answers) {
+            _ = try self.maybeHandleServerRequest(parsed.value, request);
+        } else runtime_log.diagnostic("left a Codex request to the chat it belongs to", .{});
+        return true;
+    }
+
+    fn requestThreadParent(self: *Client, thread_id: []const u8) !u64 {
+        return self.sendRequest("thread/read", .{ .threadId = thread_id, .includeTurns = false });
     }
 
     fn maybeHandleServerRequest(self: *Client, root: std.json.Value, request: provider_types.SendPromptRequest) !bool {
@@ -5499,6 +5552,51 @@ fn emitSubAgentActivityItem(
     return true;
 }
 
+/// Server requests of threads that may be another chat's, while Codex is asked
+/// for the thread's parents.
+const UnplacedRequests = struct {
+    const Item = struct { message: []u8, read_id: u64 };
+
+    allocator: std.mem.Allocator,
+    items: std.ArrayList(Item) = .empty,
+
+    fn deinit(self: *UnplacedRequests) void {
+        for (self.items.items) |item| self.allocator.free(item.message);
+        self.items.deinit(self.allocator);
+    }
+
+    fn indexOf(self: *const UnplacedRequests, read_id: u64) ?usize {
+        for (self.items.items, 0..) |item, index| if (item.read_id == read_id) return index;
+        return null;
+    }
+};
+
+const ThreadParent = union(enum) { thread: []const u8, none, unknown };
+
+/// `root` is the answer to `thread/read`. Older Codex versions name the parent
+/// in the thread's source.
+fn threadParent(root: std.json.Value) ThreadParent {
+    const thread = getObjectField(getObjectField(root, "result") orelse return .unknown, "thread") orelse return .unknown;
+    if (getOptionalObjectString(thread, "parentThreadId")) |parent| return .{ .thread = parent };
+    const source = getObjectField(thread, "source") orelse return .unknown;
+    if (source == .string) return if (std.mem.eql(u8, source.string, "unknown")) .unknown else .none;
+    const sub_agent = getObjectField(source, "subAgent") orelse return .none;
+    const spawned = getObjectField(sub_agent, "thread_spawn") orelse return .unknown;
+    return .{ .thread = getOptionalObjectString(spawned, "parent_thread_id") orelse return .unknown };
+}
+
+/// Whether a turn answers a request nobody can place. A turn with somebody to
+/// ask does, or the chat that waits for it would hang. Verde never approves one
+/// by itself.
+fn mayAnswerUnplaced(kind: ServerRequestKind, request: provider_types.SendPromptRequest) bool {
+    return switch (kind) {
+        .command_approval, .file_change_approval, .permissions_approval => !shouldAutoApproveRequest(request) and request.on_approval_request != null,
+        .mcp_elicitation => request.on_approval_request != null,
+        // Verde can't do these, so it says so.
+        .dynamic_tool, .unsupported => true,
+    };
+}
+
 /// Collab children run as their own app-server threads, which this connection
 /// is not subscribed to: their items arrive only when the server does tag them
 /// with the child `threadId`, otherwise they must be read back per thread. The
@@ -7690,7 +7788,10 @@ const FakeAppServer = struct {
 
             const message = try std.json.parseFromSliceLeaky(std.json.Value, arena, payload, .{});
             const id = message.object.get("id") orelse continue;
-            const method = message.object.get("method").?.string;
+            const method = if (message.object.get("method")) |value| value.string else {
+                if (try self.chats.?.answered(id.integer, payload)) |reply| try send(stream, reply);
+                continue;
+            };
             if (self.chats) |chats| {
                 for (try chats.answer(arena, id.integer, method, message.object.get("params") orelse .null, payload)) |reply| try send(stream, reply);
                 continue;
@@ -7747,6 +7848,11 @@ const FakeCodexChats = struct {
     refuses_turn: ?[]const u8 = null,
     /// Told while a turn runs.
     during_turn: ?enum { sub_agent_review, other_reviewer } = null,
+    /// 0.125.0: a sub-agent's parent stands in its source.
+    parent_in_source: bool = false,
+    /// Asked while a turn runs, for the thread it names if any. The turn ends
+    /// once the client answered one more request, of its own thread.
+    asks: ?struct { method: []const u8, thread: ?[]const u8 } = null,
     chats: [8]Chat = @splat(.{}),
     count: usize = 0,
     /// Every request, one per line.
@@ -7768,6 +7874,8 @@ const FakeCodexChats = struct {
         loads: usize = 0,
         /// Index of the chat whose sub-agent this is.
         parent: ?usize = null,
+        /// Without a parent.
+        source: []const u8 = "\"appServer\"",
     };
 
     fn deinit(self: *FakeCodexChats) void {
@@ -7824,13 +7932,19 @@ const FakeCodexChats = struct {
         } else if (is(method, "thread/backgroundTerminals/list")) {
             const chat = self.named(params);
             try out.append(arena, try ok(arena, id, if (chat.background) "{\"data\":[{\"itemId\":\"i\"}],\"nextCursor\":null}" else "{\"data\":[],\"nextCursor\":null}"));
+        } else if (is(method, "thread/read") and !std.mem.startsWith(u8, getOptionalObjectString(params, "threadId").?, "c-")) {
+            try out.append(arena, try arena.print("{{\"id\":{d},\"error\":{{\"code\":-32600,\"message\":\"thread not found\"}}}}", .{id}));
+            if (self.asks != null) try out.append(arena, LAST_QUESTION);
         } else if (is(method, "thread/read")) {
             const parent = self.named(params).parent;
             const name = getOptionalObjectString(params, "threadId").?;
-            try out.append(arena, try ok(arena, id, if (parent) |index|
+            defer if (self.asks != null and (parent orelse 0) == 0) out.append(arena, LAST_QUESTION) catch unreachable;
+            try out.append(arena, try ok(arena, id, if (parent != null and self.parent_in_source)
+                try arena.print("{{\"thread\":{{\"id\":\"{s}\",\"source\":{{\"subAgent\":{{\"thread_spawn\":{{\"parent_thread_id\":\"c-{d}\",\"depth\":1}}}}}}}}}}", .{ name, parent.? })
+            else if (parent) |index|
                 try arena.print("{{\"thread\":{{\"id\":\"{s}\",\"source\":{{\"subAgent\":{{}}}},\"sessionId\":\"c-{d}\",\"parentThreadId\":\"c-{d}\"}}}}", .{ name, index, index })
             else
-                try arena.print("{{\"thread\":{{\"id\":\"{s}\",\"source\":\"appServer\",\"sessionId\":\"{s}\"}}}}", .{ name, name })));
+                try arena.print("{{\"thread\":{{\"id\":\"{s}\",\"source\":{s},\"sessionId\":\"{s}\"}}}}", .{ name, self.named(params).source, name })));
         } else if (is(method, "thread/start") or is(method, "thread/resume")) {
             const starting = is(method, "thread/start");
             const config = getObjectField(params, "config");
@@ -7849,7 +7963,7 @@ const FakeCodexChats = struct {
             if (!chat.loaded or (overrides and !self.open_elsewhere)) {
                 if (chat.loaded) try out.append(arena, try arena.print("{{\"method\":\"thread/status/changed\",\"params\":{{\"threadId\":\"c-{d}\",\"status\":{{\"type\":\"notLoaded\"}}}}}}", .{index}));
                 if (chat.background) chat.killed = true;
-                chat.* = .{ .loaded = true, .killed = chat.killed, .parent = chat.parent, .tier = tier orelse chat.tier, .reviewer = if (named_reviewer == null and chat.reviewer != null) chat.reviewer else self.reviewerFor(named_reviewer), .loads = chat.loads + 1 };
+                chat.* = .{ .loaded = true, .killed = chat.killed, .parent = chat.parent, .source = chat.source, .tier = tier orelse chat.tier, .reviewer = if (named_reviewer == null and chat.reviewer != null) chat.reviewer else self.reviewerFor(named_reviewer), .loads = chat.loads + 1 };
                 if (config) |value| if (getOptionalObjectString(value, "mcp_servers.verde.http_headers.X-Verde-Chat-Key")) |key| {
                     chat.key = key[0..chat_keys.KEY_LEN].*;
                     // The key never goes without where it may go.
@@ -7870,6 +7984,12 @@ const FakeCodexChats = struct {
                 return out.items;
             }
             try out.append(arena, try ok(arena, id, "{\"turn\":{\"id\":\"t\"}}"));
+            if (self.asks) |question| {
+                const about = if (question.thread) |name| try arena.print("\"threadId\":\"{s}\",", .{name}) else "";
+                try out.append(arena, try arena.print("{{\"id\":900,\"method\":\"{s}\",\"params\":{{{s}\"serverName\":\"s\",\"message\":\"m\",\"command\":\"x\"}}}}", .{ question.method, about }));
+                if (question.thread == null or is(question.thread.?, "c-0")) try out.append(arena, LAST_QUESTION);
+                return out.items;
+            }
             if (self.during_turn) |what| {
                 try out.append(arena, switch (what) {
                     .sub_agent_review => "{\"method\":\"item/autoApprovalReview/started\",\"params\":{\"threadId\":\"kid\",\"turnId\":\"kid-turn\"}}",
@@ -7880,6 +8000,17 @@ const FakeCodexChats = struct {
             try out.append(arena, try arena.print("{{\"method\":\"turn/completed\",\"params\":{{\"threadId\":\"c-{d}\",\"turn\":{{\"id\":\"t\",\"status\":\"completed\"}}}}}}", .{index}));
         } else try out.append(arena, try ok(arena, id, "{}"));
         return out.items;
+    }
+
+    const LAST_QUESTION = "{\"id\":901,\"method\":\"later/kind\",\"params\":{\"threadId\":\"c-0\"}}";
+
+    /// The client's answer to a request of Codex's.
+    fn answered(self: *FakeCodexChats, id: i64, raw: []const u8) !?[]const u8 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        try self.log.appendSlice(std.testing.allocator, raw);
+        try self.log.append(std.testing.allocator, '\n');
+        return if (id == 901) "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"c-0\",\"turn\":{\"id\":\"t\",\"status\":\"completed\"}}}" else null;
     }
 
     fn reviewerFor(self: *const FakeCodexChats, named_reviewer: ?[]const u8) []const u8 {
@@ -8044,6 +8175,81 @@ test "a supervised Codex chat sends no prompt until Codex says that a person dec
             std.testing.allocator.free(result.reply_text);
             try std.testing.expectEqual(@as(usize, 1), t.codex.asked("\"turn/start\""));
             try std.testing.expectEqual(@as(usize, 0), t.codex.asked("approvalsReviewer"));
+        }
+    }
+}
+
+test "a Codex turn answers only for its own conversation and sub-agents" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const COMMAND = "item/commandExecution/requestApproval";
+    const FILE = "item/fileChange/requestApproval";
+    const PERMISSIONS = "item/permissions/requestApproval";
+    const MCP = "mcpServer/elicitation/request";
+    const TOOL = "item/tool/call";
+    const LATER = "later/kind";
+    const Answer = enum { itself, person, nobody };
+    const Case = struct { thread: ?[]const u8, methods: []const []const u8 = &.{COMMAND}, full: Answer, supervised: Answer, unattended: Answer, parent_in_source: bool = false };
+    const approvals: []const []const u8 = &.{ COMMAND, FILE, PERMISSIONS };
+    const cases = [_]Case{
+        // The conversation, its sub-agent and that one's.
+        .{ .thread = "c-0", .full = .itself, .supervised = .person, .unattended = .itself },
+        .{ .thread = "c-1", .full = .itself, .supervised = .person, .unattended = .itself },
+        .{ .thread = "c-2", .methods = approvals, .full = .itself, .supervised = .person, .unattended = .itself },
+        .{ .thread = "c-2", .methods = &.{MCP}, .full = .person, .supervised = .person, .unattended = .itself },
+        .{ .thread = "c-2", .methods = &.{ TOOL, LATER }, .full = .itself, .supervised = .itself, .unattended = .itself },
+        .{ .thread = "c-1", .full = .itself, .supervised = .person, .unattended = .itself, .parent_in_source = true },
+        .{ .thread = "c-2", .full = .itself, .supervised = .person, .unattended = .itself, .parent_in_source = true },
+        // Another chat, its sub-agent and that one's.
+        .{ .thread = "c-3", .full = .nobody, .supervised = .nobody, .unattended = .nobody },
+        .{ .thread = "c-4", .full = .nobody, .supervised = .nobody, .unattended = .nobody },
+        .{ .thread = "c-5", .methods = &.{ COMMAND, FILE, PERMISSIONS, MCP, TOOL, LATER }, .full = .nobody, .supervised = .nobody, .unattended = .nobody },
+        .{ .thread = "c-4", .full = .nobody, .supervised = .nobody, .unattended = .nobody, .parent_in_source = true },
+        .{ .thread = "c-5", .full = .nobody, .supervised = .nobody, .unattended = .nobody, .parent_in_source = true },
+        // Codex can't say whose it is, or named no thread.
+        .{ .thread = "x", .methods = approvals, .full = .nobody, .supervised = .person, .unattended = .nobody },
+        .{ .thread = "x", .methods = &.{MCP}, .full = .person, .supervised = .person, .unattended = .nobody },
+        .{ .thread = "c-6", .full = .nobody, .supervised = .person, .unattended = .nobody },
+        .{ .thread = "c-7", .full = .nobody, .supervised = .person, .unattended = .nobody },
+        .{ .thread = null, .full = .nobody, .supervised = .person, .unattended = .nobody },
+        .{ .thread = null, .methods = &.{LATER}, .full = .itself, .supervised = .itself, .unattended = .itself },
+    };
+    const Person = struct {
+        fn decide(context: ?*anyopaque, _: provider_types.ApprovalRequest) provider_types.ApprovalDecision {
+            const cards: *usize = @ptrCast(@alignCast(context.?));
+            cards.* += 1;
+            return .deny;
+        }
+    };
+    for (cases) |case| {
+        // Each its own: the owned server of a test lives for a minute.
+        var t: ChatKeyTest = .{ .codex = .{ .count = 8, .parent_in_source = case.parent_in_source } };
+        for ([_]?usize{ null, 0, 1, null, 3, 4 }, 0..) |parent, index| t.codex.chats[index].parent = parent;
+        t.codex.chats[6].source = "\"unknown\"";
+        t.codex.chats[7].source = "{\"subAgent\":\"review\"}";
+        try t.start(true);
+        defer t.stop();
+        for (case.methods) |method| {
+            for ([_]Answer{ case.full, case.supervised, case.unattended }, 0..) |expected, run| {
+                errdefer std.debug.print("{?s} {s} {d}\n", .{ case.thread, method, run });
+                t.codex.asks = .{ .method = method, .thread = case.thread };
+                t.codex.clearLog();
+                var cards: usize = 0;
+                const result = try ChatKeyTest.prompt(.{
+                    .prompt = "hi",
+                    .thread_id = "c-0",
+                    .approval_policy = if (run == 0) .never else .on_request,
+                    .sandbox_mode = if (run == 0) .danger_full_access else .workspace_write,
+                    .stream_context = &cards,
+                    // A title or a commit message has nobody to ask.
+                    .on_approval_request = if (run == 2) null else Person.decide,
+                });
+                std.testing.allocator.free(result.thread_id);
+                std.testing.allocator.free(result.reply_text);
+                try std.testing.expectEqual(@as(usize, if (expected == .person) 1 else 0), cards);
+                try std.testing.expectEqual(@as(usize, if (expected == .nobody) 0 else 1), t.codex.asked("{\"id\":900"));
+                const yes = t.codex.asked("\"decision\":\"accept\"");
+                try std.testing.expectEqual(@as(usize, if (run == 0 and expected == .itself and method.ptr != TOOL.ptr and method.ptr != LATER.ptr) 1 else 0), yes);
+            }
         }
     }
 }
