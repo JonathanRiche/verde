@@ -6,10 +6,12 @@
 //! response (`_meta.modelState`) rather than through ACP `configOptions`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const acp = @import("acp.zig");
 const platform_process = @import("../platform/process.zig");
 const platform_runtime = @import("platform_runtime");
 const process_env = @import("../platform/env.zig");
+const provider_cli_version = @import("cli_version.zig");
 const provider_mcp = @import("mcp.zig");
 const provider_types = @import("types.zig");
 const runtime_log = @import("../runtime/log.zig");
@@ -35,6 +37,9 @@ const SESSION_CLOSE_REQUEST_ID: i64 = 15;
 /// Auth probes spawn the full ACP agent; a wedged handshake must end before
 /// the next readiness poll instead of piling up.
 const AUTH_PROBE_DEADLINE_MS: u64 = 10_000;
+
+/// Oldest Grok release Verde runs supervised chats with.
+const MIN_SUPERVISED_VERSION = "0.2.14";
 
 const ACP_HARNESS: acp.Harness = .{
     .cursor_extensions_enabled = true,
@@ -176,7 +181,10 @@ fn cancelAckWatchdog(generation: u64) void {
 const SpawnOptions = struct {
     model: ?[]const u8 = null,
     effort: ?[]const u8 = null,
-    always_approve: bool = false,
+    approval: Approval = .unset,
+
+    /// `unset` is for processes that never run a turn.
+    const Approval = enum { unset, ask, always_approve };
 };
 
 const ReasoningEffort = provider_types.ReasoningEffort;
@@ -658,10 +666,11 @@ pub const Client = struct {
         const spawn_effort = if (request.reasoning_effort) |effort| clampEffortForModel(cached_efforts, effort) else null;
         const effort_arg = if (spawn_effort) |effort| reasoningEffortArg(effort, cached_efforts) else null;
 
+        const approval: SpawnOptions.Approval = if (acp.shouldAutoApprovePermission(request)) .always_approve else .ask;
         var proc = try self.spawnAcp(allocator, .{
             .model = model_arg,
             .effort = effort_arg,
-            .always_approve = acp.shouldAutoApprovePermission(request),
+            .approval = approval,
         });
         defer proc.deinit();
         defer clearRegistration(&proc.process);
@@ -678,7 +687,9 @@ pub const Client = struct {
 
         var read_buffer: [16 * 1024]u8 = undefined;
         var reader = proc.process.child.stdout.?.reader(proc.threaded.io(), &read_buffer);
-        const capabilities = try authenticate(&proc, &reader);
+        const info = try authenticateWithInfo(&proc, &reader, null);
+        if (approval == .ask and !info.supports_supervised) return error.GrokTooOldForSupervised;
+        const capabilities = info.capabilities;
         state.capabilities = capabilities;
         try proc.writeLine(try acp.makeTurnSessionRequestAlloc(allocator, 2, capabilities, .{
             .cwd = cwd,
@@ -828,17 +839,23 @@ fn mapAcpError(err: anyerror) anyerror {
     };
 }
 
-// The model/effort/approval flags belong to `grok agent`, ahead of the `stdio`
-// subcommand.
+// The model/effort/always-approve flags belong to `grok agent`, ahead of the
+// `stdio` subcommand; `--permission-mode` belongs to `grok` itself.
 fn buildArgv(storage: *[10][]const u8, executable: []const u8, options: SpawnOptions) []const []const u8 {
     var len: usize = 0;
     storage[len] = executable;
     len += 1;
     storage[len] = "--no-auto-update";
     len += 1;
+    // A supervised turn states its permission mode on every start and resume.
+    if (options.approval == .ask) {
+        storage[len] = "--permission-mode";
+        storage[len + 1] = "default";
+        len += 2;
+    }
     storage[len] = "agent";
     len += 1;
-    if (options.always_approve) {
+    if (options.approval == .always_approve) {
         storage[len] = "--always-approve";
         len += 1;
     }
@@ -873,6 +890,7 @@ fn reasoningEffortArg(effort: provider_types.ReasoningEffort, supported: ?Effort
 const AuthInfo = struct {
     capabilities: acp.Capabilities = .{},
     subscription_tier: ?[]u8 = null,
+    supports_supervised: bool = true,
 
     fn deinit(self: *AuthInfo, allocator: std.mem.Allocator) void {
         if (self.subscription_tier) |tier| allocator.free(tier);
@@ -891,6 +909,7 @@ fn authenticateWithInfo(proc: *acp.Process, reader: anytype, tier_allocator: ?st
     const allocator = proc.allocator;
     try proc.writeLine(try acp.makeInitializeRequestAlloc(allocator, 1));
     var capabilities: acp.Capabilities = .{};
+    var supports_supervised = true;
     var auth_sent = false;
     while (try acp.takeLineAlloc(allocator, reader)) |line| {
         defer allocator.free(line);
@@ -901,6 +920,7 @@ fn authenticateWithInfo(proc: *acp.Process, reader: anytype, tier_allocator: ?st
         const id = acp.responseId(parsed.value) orelse continue;
         if (id == 1 and !auth_sent) {
             capabilities = acp.parseCapabilities(parsed.value);
+            supports_supervised = supportsSupervised(parsed.value);
             // Also refresh the per-model effort cache and the live slash
             // command list; a missing catalog is not an authentication failure.
             if (parseAvailableModelsAlloc(allocator, parsed.value)) |models| {
@@ -913,10 +933,20 @@ fn authenticateWithInfo(proc: *acp.Process, reader: anytype, tier_allocator: ?st
             auth_sent = true;
         } else if (id == AUTHENTICATE_REQUEST_ID and auth_sent) {
             const tier = if (tier_allocator) |ta| try parseSubscriptionTierAlloc(ta, parsed.value) else null;
-            return .{ .capabilities = capabilities, .subscription_tier = tier };
+            return .{ .capabilities = capabilities, .subscription_tier = tier, .supports_supervised = supports_supervised };
         }
     }
     return error.AcpFailed;
+}
+
+/// Whether the version in the `initialize` response is new enough for
+/// supervised chats. Every known release reports one; an unreadable version
+/// counts as new enough, so a changed format does not stop every chat.
+fn supportsSupervised(value: std.json.Value) bool {
+    const result = acp.getObjectField(value, "result") orelse return true;
+    const meta = acp.getObjectField(result, "_meta") orelse return true;
+    const version = acp.getOptionalObjectString(meta, "agentVersion") orelse return true;
+    return (provider_cli_version.compareInstalled(version, MIN_SUPERVISED_VERSION) orelse return true) != .lt;
 }
 
 /// Extracts `result._meta.subscription_tier` from the Grok `authenticate` response.
@@ -1191,7 +1221,7 @@ test "parseAvailableModelsAlloc keeps per-model reasoning efforts and clamps req
 
 test "grok buildArgv passes --always-approve in Full Access and supports max effort when advertised" {
     var storage: [10][]const u8 = undefined;
-    const full = buildArgv(&storage, "grok", .{ .model = "grok-4.7", .effort = "high", .always_approve = true });
+    const full = buildArgv(&storage, "grok", .{ .model = "grok-4.7", .effort = "high", .approval = .always_approve });
     try std.testing.expectEqual(@as(usize, 9), full.len);
     try std.testing.expectEqualStrings("--always-approve", full[3]);
     try std.testing.expectEqualStrings("--model", full[4]);
@@ -1200,9 +1230,9 @@ test "grok buildArgv passes --always-approve in Full Access and supports max eff
     try std.testing.expectEqualStrings("high", full[7]);
     try std.testing.expectEqualStrings("stdio", full[8]);
 
-    const supervised = buildArgv(&storage, "grok", .{});
-    try std.testing.expectEqual(@as(usize, 4), supervised.len);
-    try std.testing.expectEqualStrings("stdio", supervised[3]);
+    const plain = buildArgv(&storage, "grok", .{});
+    try std.testing.expectEqual(@as(usize, 4), plain.len);
+    try std.testing.expectEqualStrings("stdio", plain[3]);
 
     var with_max: EffortSet = .empty;
     with_max.insert(.max);
@@ -1211,6 +1241,27 @@ test "grok buildArgv passes --always-approve in Full Access and supports max eff
     var without_max: EffortSet = .empty;
     without_max.insert(.xhigh);
     try std.testing.expectEqualStrings("xhigh", reasoningEffortArg(.max, without_max));
+}
+
+test "grok buildArgv states the permission mode for a supervised turn" {
+    var storage: [10][]const u8 = undefined;
+    const argv = buildArgv(&storage, "grok", .{ .model = "grok-4.7", .effort = "high", .approval = .ask });
+    const expected = [_][]const u8{ "grok", "--no-auto-update", "--permission-mode", "default", "agent", "--model", "grok-4.7", "--reasoning-effort", "high", "stdio" };
+    try std.testing.expectEqual(expected.len, argv.len);
+    for (expected, argv) |want, got| try std.testing.expectEqualStrings(want, got);
+}
+
+test "grok supervised turns need a recent enough version" {
+    const allocator = std.testing.allocator;
+    for ([_]struct { []const u8, bool }{
+        .{ "0.1.202", false }, .{ "0.2.13", false }, .{ "0.2.14", true }, .{ "1.0.116", true }, .{ "2.0.25", true }, .{ "", true },
+    }) |case| {
+        const raw = try allocator.print("{{\"id\":1,\"result\":{{\"_meta\":{{\"agentVersion\":\"{s}\"}}}}}}", .{case[0]});
+        defer allocator.free(raw);
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(case[1], supportsSupervised(parsed.value));
+    }
 }
 
 test "grok parses subscription_tier and model description" {
@@ -1248,6 +1299,47 @@ test "grok concurrent session registry tracks independent turns" {
     try std.testing.expectEqual(&first, sessionForIdLocked("grok-s1").?.child);
     try std.testing.expectEqual(&second, sessionForIdLocked("grok-s2").?.child);
     try std.testing.expect(sessionForIdLocked("grok-s1").?.generation != sessionForIdLocked("grok-s2").?.generation);
+}
+
+test "grok supervised turns on an old version ask for an update, full access runs" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Answers like an old release, and notes how each process was started.
+    const executable = try acp.writeTestScriptAlloc(allocator, tmp.dir,
+        \\#!/bin/sh
+        \\echo "$@" >> "$(dirname "$0")/args"
+        \\while read -r line; do
+        \\  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+        \\  case "$line" in
+        \\  *'"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"authMethods":[{"id":"cached_token"}],"agentCapabilities":{"loadSession":true},"_meta":{"agentVersion":"0.2.13"}}}\n' "$id" ;;
+        \\  *'"session/'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s-1"}}\n' "$id"
+        \\    echo session >> "$(dirname "$0")/args" ;;
+        \\  *) printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+        \\  esac
+        \\done
+        \\
+    );
+    defer allocator.free(executable);
+    var client = try Client.init(allocator, .{ .executable = executable, .cwd = std.fs.path.dirname(executable).? });
+    defer client.deinit();
+    for ([_]?[]const u8{ null, "s-1" }) |thread_id| {
+        try std.testing.expectError(error.GrokTooOldForSupervised, client.sendPrompt(allocator, .{ .prompt = "hi", .thread_id = thread_id, .approval_policy = .on_request }));
+    }
+    const reply = try client.sendPrompt(allocator, .{ .prompt = "hi", .approval_policy = .never });
+    allocator.free(reply.thread_id);
+    allocator.free(reply.reply_text);
+
+    const args = try tmp.dir.readFileAlloc(std.testing.io, "args", allocator, .limited(4096));
+    defer allocator.free(args);
+    try std.testing.expectEqualStrings(
+        \\--no-auto-update --permission-mode default agent stdio
+        \\--no-auto-update --permission-mode default agent stdio
+        \\--no-auto-update agent --always-approve stdio
+        \\session
+        \\
+    , args);
 }
 
 test "grok turn fails when its agent is killed mid-reply" {

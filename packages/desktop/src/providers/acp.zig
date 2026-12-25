@@ -3525,6 +3525,11 @@ pub fn writeTestAgentAlloc(allocator: std.mem.Allocator, dir: std.Io.Dir, compti
         \\done
         \\
     ;
+    return writeTestScriptAlloc(allocator, dir, script);
+}
+
+/// Writes `script` as an executable test agent and returns its path.
+pub fn writeTestScriptAlloc(allocator: std.mem.Allocator, dir: std.Io.Dir, script: []const u8) ![]u8 {
     const io = std.testing.io;
     try dir.writeFile(io, .{ .sub_path = "test-agent", .data = script });
     const dir_path = try dir.realPathFileAlloc(io, ".", allocator);
