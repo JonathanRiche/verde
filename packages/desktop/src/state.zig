@@ -3213,6 +3213,8 @@ fn paletteComposerPromptEvent(context: ?*anyopaque, event: palette.ComposerPromp
             if (thread.access_mode == next) return;
             thread.access_mode = next;
             state.markDirty();
+            // The daemon goes by the saved level for slash commands, so save now.
+            if (!builtin.is_test) state.flushDirtyNow();
         },
         .stop_clicked => {
             if (state.currentThread().isSendPendingForUi()) state.abortCurrentThreadSend();
@@ -13653,11 +13655,17 @@ pub const AppState = struct {
         errdefer page_alloc.free(pref_path);
         const project_path = try page_alloc.dupe(u8, execution_target.cwd());
         errdefer page_alloc.free(project_path);
+        const workspace_id = try page_alloc.dupe(u8, self.currentProject().id);
+        errdefer page_alloc.free(workspace_id);
+        const local_thread_id = try page_alloc.dupe(u8, thread.local_thread_id);
+        errdefer page_alloc.free(local_thread_id);
         request.* = .{
             .provider = thread.provider,
             .harness = thread.harness,
             .pref_path = pref_path,
             .project_path = project_path,
+            .workspace_id = workspace_id,
+            .local_thread_id = local_thread_id,
             .thread_id = if (thread.provider_thread_id) |thread_id| try page_alloc.dupe(u8, thread_id) else null,
             .command = command.id,
             .raw_text = try page_alloc.dupe(u8, raw_text),

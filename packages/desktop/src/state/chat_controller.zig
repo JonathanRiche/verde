@@ -5413,9 +5413,7 @@ pub fn pollSlashCommand(self: anytype) bool {
     if (next_status != .idle) {
         self.finishSlashCommandThread();
     }
-    if (display_name) |name| {
-        std.heap.page_allocator.free(name);
-    }
+    defer if (display_name) |name| std.heap.page_allocator.free(name);
 
     switch (next_status) {
         .completed => {
@@ -5426,7 +5424,13 @@ pub fn pollSlashCommand(self: anytype) bool {
         .failed => {
             if (error_message) |message| {
                 defer std.heap.page_allocator.free(message);
-                self.setSidebarNotice(message);
+                // The reason can be longer than a notice shows.
+                self.applySlashCommandResult(project_index, thread_index, .{
+                    .handled = true,
+                    .notice = message,
+                    .transcript_title = display_name orelse "Provider command",
+                    .transcript_body = message,
+                });
             } else {
                 self.setSidebarNotice("Slash command failed.");
             }

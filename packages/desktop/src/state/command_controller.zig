@@ -47,6 +47,8 @@ pub const SlashCommandWorkerRequest = struct {
     harness: Harness,
     pref_path: []u8,
     project_path: []u8,
+    workspace_id: []u8,
+    local_thread_id: []u8,
     thread_id: ?[]u8,
     command: provider_types.ProviderSlashCommandId,
     raw_text: []u8,
@@ -127,6 +129,8 @@ pub fn slashCommandWorker(state: *SlashCommandState, request: *SlashCommandWorke
     defer {
         page_alloc.free(request.project_path);
         page_alloc.free(request.pref_path);
+        page_alloc.free(request.workspace_id);
+        page_alloc.free(request.local_thread_id);
         if (request.thread_id) |thread_id| page_alloc.free(thread_id);
         page_alloc.free(request.raw_text);
         page_alloc.free(request.args);
@@ -138,7 +142,9 @@ pub fn slashCommandWorker(state: *SlashCommandState, request: *SlashCommandWorke
         .{ @tagName(request.provider), @tagName(request.command), if (request.thread_id) |thread_id| thread_id.len else 0 },
     );
 
-    const result = runSlashCommandWorker(page_alloc, request);
+    var refusal: ?[]u8 = null;
+    defer if (refusal) |text| page_alloc.free(text);
+    const result = runSlashCommandWorker(page_alloc, request, &refusal);
 
     state.mutex.lock();
     defer state.mutex.unlock();
@@ -152,7 +158,7 @@ pub fn slashCommandWorker(state: *SlashCommandState, request: *SlashCommandWorke
     } else |err| {
         runtime_log.diagnostic("slash command worker failed provider={s} command={s}: {s}", .{ @tagName(request.provider), @tagName(request.command), @errorName(err) });
         state.result = null;
-        state.error_message = formatSlashCommandError(page_alloc, request.provider, err) catch null;
+        state.error_message = slashCommandErrorText(page_alloc, request.provider, err, refusal) catch null;
         state.status = .failed;
     }
 }
@@ -160,6 +166,7 @@ pub fn slashCommandWorker(state: *SlashCommandState, request: *SlashCommandWorke
 fn runSlashCommandWorker(
     allocator: std.mem.Allocator,
     request: *const SlashCommandWorkerRequest,
+    refusal: *?[]u8,
 ) !provider_types.RunSlashCommandResult {
     if (request.harness != .local_cli) return error.UnsupportedHarnessMode;
     var transport: daemon_client.HeadlessTransport = .{
@@ -174,9 +181,12 @@ fn runSlashCommandWorker(
         .command = request.command,
         .raw_text = request.raw_text,
         .args = request.args,
+        .workspace_id = request.workspace_id,
+        .local_thread_id = request.local_thread_id,
         .access_mode = request.access_mode,
     });
     defer parsed.deinit();
+    if (parsed.response.err) |refused| refusal.* = try allocator.dupe(u8, refused.message);
     const response = try client.decodeProviderSlashRun(&parsed);
     if (response.provider != providerProtocolTag(request.provider)) {
         response.result.deinit(allocator);
@@ -198,6 +208,33 @@ fn providerProtocolTag(provider: Provider) provider_types.Provider {
         .muse => .muse,
         .custom_acp => .custom_acp,
     };
+}
+
+/// The daemon answers with a sentence where it can say what happened, and with
+/// the name of the error otherwise.
+fn slashCommandErrorText(allocator: std.mem.Allocator, provider: Provider, err: anyerror, refusal: ?[]const u8) ![]u8 {
+    const text = refusal orelse return formatSlashCommandError(allocator, provider, err);
+    if (std.mem.indexOfScalar(u8, text, ' ') != null) return allocator.dupe(u8, text);
+    inline for (.{ error.UnsupportedOperation, error.ConnectionClosed, error.NotConnected, error.WebSocketUpgradeRejected, error.FileNotFound }) |known| {
+        if (std.mem.eql(u8, text, @errorName(known))) return formatSlashCommandError(allocator, provider, known);
+    }
+    return formatSlashCommandError(allocator, provider, err);
+}
+
+test "a failed slash command says what the daemon said" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { Provider, anyerror, ?[]const u8, []const u8 }{
+        .{ .codex, error.RemoteError, "A goal needs full access.", "A goal needs full access." },
+        .{ .codex, error.RemoteError, "FileNotFound", "The codex executable was not found on PATH." },
+        .{ .grok, error.RemoteError, "UnsupportedOperation", "Grok does not support this slash command yet." },
+        .{ .grok, error.RemoteError, "GrokAcpFailed", "Grok slash command failed." },
+        .{ .codex, error.NotConnected, null, "Could not connect to Codex app-server." },
+    };
+    for (cases) |case| {
+        const text = try slashCommandErrorText(allocator, case[0], case[1], case[2]);
+        defer allocator.free(text);
+        try std.testing.expectEqualStrings(case[3], text);
+    }
 }
 
 fn formatSlashCommandError(allocator: std.mem.Allocator, provider: Provider, err: anyerror) ![]u8 {
