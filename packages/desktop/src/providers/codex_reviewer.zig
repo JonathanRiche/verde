@@ -28,6 +28,11 @@ pub const Refusal = error{
     CodexReviewerTooOld,
     CodexReviewerForApps,
     CodexReviewerTookOver,
+    CodexProjectBusy,
+    CodexProjectStays,
+    CodexProjectUnknown,
+    CodexProjectTooOld,
+    CodexProjectUnanswered,
 };
 
 pub fn refusalText(err: anyerror) ?[]const u8 {
@@ -37,22 +42,34 @@ pub fn refusalText(err: anyerror) ?[]const u8 {
         error.CodexReviewerTooOld => "Not sent. This chat is supervised, but this version of Codex can't confirm that you are the one who answers its approval requests. Nothing was run. Update Codex, then send again.",
         error.CodexReviewerForApps => "Not sent. This chat is supervised, but your Codex settings let its automatic reviewer answer for at least one app. Nothing was run. In Codex's config.toml, remove approvals_reviewer under [apps] or set it to \"user\", then send again.",
         error.CodexReviewerTookOver => "Stopped. While this supervised chat was working, Codex handed your approval requests to its automatic reviewer. A command or tool may have run without your answer, so check what changed. Update Codex and Verde before you send again.",
+        error.CodexProjectBusy => "Not sent. This supervised chat was opened with the project's own Codex settings, which could approve commands or start programs without asking you. Verde can't leave them out while something this chat started is still running. Stop it or let it finish, then send again. You can also start a new chat or give this one full access.",
+        error.CodexProjectStays => "Not sent. This supervised chat was opened with the project's own Codex settings, which could approve commands or start programs without asking you, and this version of Codex can't leave them out of a chat that is already open. Start a new chat or give this one full access. After a restart of Verde, this chat can go on.",
+        error.CodexProjectUnknown => "Not sent. Verde can't tell whether this supervised chat was opened with the project's own Codex settings, which could approve commands or start programs without asking you. Start a new chat or give this one full access. After a restart of Verde, this chat can go on.",
+        error.CodexProjectTooOld => "Not sent. This project has its own Codex settings, which could approve commands or start programs without asking you, and this version of Codex can't leave them out of supervised chats. Update Codex, then send again. You can also give this chat full access.",
+        error.CodexProjectUnanswered => "Not sent. Codex didn't answer in time, so Verde couldn't check whether this project's own Codex settings are left out of this supervised chat. Wait a moment and send again. Or give this chat full access.",
         else => null,
     };
 }
 
+/// `payload` is the answer to `initialize`.
+pub fn support(allocator: std.mem.Allocator, payload: []const u8) Support {
+    const minor = minorVersion(allocator, payload) orelse return .answers;
+    if (minor >= 115) return .answers;
+    return if (minor >= 113) .silent else .none;
+}
+
+/// The 180 in 0.180.0. Null for 1.0 and later, and where it can't be told.
 /// `payload` is the answer to `initialize`. Its user agent starts with
 /// `<our client name>/<version> (`.
-pub fn support(allocator: std.mem.Allocator, payload: []const u8) Support {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, payload, .{}) catch return .answers;
+pub fn minorVersion(allocator: std.mem.Allocator, payload: []const u8) ?u64 {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, payload, .{}) catch return null;
     defer parsed.deinit();
-    const agent = string(field(parsed.value, "userAgent")) orelse return .answers;
-    const slash = std.mem.indexOfScalar(u8, agent, '/') orelse return .answers;
+    const agent = string(field(parsed.value, "userAgent")) orelse return null;
+    const slash = std.mem.indexOfScalar(u8, agent, '/') orelse return null;
     const rest = agent[slash + 1 ..];
-    const version = std.SemanticVersion.parse(rest[0 .. std.mem.indexOfScalar(u8, rest, ' ') orelse rest.len]) catch return .answers;
+    const version = std.SemanticVersion.parse(rest[0 .. std.mem.indexOfScalar(u8, rest, ' ') orelse rest.len]) catch return null;
     // A local build calls itself 0.0.0.
-    if (version.major != 0 or version.minor == 0 or version.minor >= 115) return .answers;
-    return if (version.minor >= 113) .silent else .none;
+    return if (version.major != 0 or version.minor == 0) null else version.minor;
 }
 
 /// `result` is what `thread/start` or `thread/resume` answered.

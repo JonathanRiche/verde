@@ -2314,6 +2314,7 @@ test {
     _ = @import("providers/codex_chat_keys.zig");
     _ = @import("providers/codex_launch.zig");
     _ = @import("providers/codex_peer.zig");
+    _ = @import("providers/codex_project.zig");
     _ = @import("providers/codex_reviewer.zig");
     _ = @import("providers/codex_stop.zig");
     _ = @import("providers/cursor.zig");
