@@ -287,8 +287,14 @@ credential or `META_API_KEY` is set.
 Verde drives Muse through the Muse Session Protocol that `muse serve` exposes
 (newline-delimited JSON-RPC over stdio), starting
 `muse serve --trust-workspace` once per turn and resuming the same Muse
-session for follow-up turns. **Full access** threads add `--disable-sandbox`;
-supervised threads route each Muse approval request to Verde's approval card.
+session for follow-up turns. **Full access** threads add `--disable-sandbox`.
+Supervised threads run with Muse's **Ask me** permissions, whatever your own Muse
+default is, and each approval request Muse sends becomes an approval card in Verde.
+Muse runs commands it considers safe inside its sandbox without asking.
+Verde sets these permissions at every turn, also after you switch a chat from full
+access. If Muse doesn't confirm them, Verde doesn't send the message and the chat
+says why. Supervised threads need Muse 1.4.9 or newer; after an update, a stopped
+chat goes on where it was.
 
 The model picker lists the models Muse reports (for example `muse-wonder-1.0`,
 the default, and `muse-ember-1.0`); some require a Muse Code Power or Maximum

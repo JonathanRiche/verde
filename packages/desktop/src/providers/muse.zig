@@ -102,6 +102,17 @@ const session_in_use_max_attempts: usize = 40;
 const OPAQUE_HISTORY_NOTICE =
     "Muse could not replay this thread's private reasoning history. Starting a fresh Muse session.";
 
+/// Muse's built-in "Ask me" profile and the approval mode that goes with it.
+/// Every supervised turn sets both and starts only once Muse reports them back;
+/// see `setupReport` for the one difference.
+const SUPERVISED_PROFILE = ":ask-me";
+const SUPERVISED_APPROVAL_MODE = "onRequest";
+/// 1.4.9 is the first release known to confirm every supervised chat. Verde goes
+/// by what Muse reports, not by its version.
+const SUPERVISION_UNCONFIRMED_NOTICE =
+    "Your message was not sent. This chat is supervised, and Muse did not confirm its \"Ask me\" permissions. " ++
+    "Supervised chats need Muse 1.4.9 or newer: update Muse, then send the message again. If Muse is already up to date, your organization's Muse settings may not allow \"Ask me\" approvals.";
+
 /// Probe ticks to wait, after the last background workload settles, for the
 /// turn Muse starts to deliver its result. Muse starts it within milliseconds;
 /// the grace only bounds a settle that never wakes the session.
@@ -211,7 +222,7 @@ pub const Client = struct {
         defer proc.deinit();
         var read_buffer: [16 * 1024]u8 = undefined;
         var reader = proc.process.child.stdout.?.reader(proc.threaded.io(), &read_buffer);
-        try handshake(&proc, allocator, &reader);
+        try handshake(&proc, allocator, &reader, false);
         try proc.writeLine(try makeEmptyRequestAlloc(allocator, 2, "model/list"));
         try proc.closeStdin();
         while (try acp.takeLineAlloc(allocator, &reader)) |raw_line| {
@@ -315,7 +326,8 @@ pub const Client = struct {
 
         var read_buffer: [16 * 1024]u8 = undefined;
         var reader = proc.process.child.stdout.?.reader(proc.threaded.io(), &read_buffer);
-        try handshake(&proc, allocator, &reader);
+        const supervised = isSupervised(request);
+        try handshake(&proc, allocator, &reader, supervised);
 
         const cwd = try self.cwdAbsoluteAllocForRequest(allocator, request);
         defer allocator.free(cwd);
@@ -325,10 +337,11 @@ pub const Client = struct {
         defer allocator.free(setup_command_id);
         const approval_mode = approvalModeForPolicy(request.approval_policy);
         if (request.thread_id) |thread_id| {
-            try proc.writeLine(try makeSessionResumeRequestAlloc(allocator, 2, setup_command_id, thread_id, connection));
+            try proc.writeLine(try makeSessionResumeRequestAlloc(allocator, 2, setup_command_id, thread_id, supervised, connection));
         } else {
             // Muse 1.0.3 selects approval on the wire. 1.0.2 sealed it at
-            // host start and rejected explicit modes; retry without the field.
+            // host start and rejected explicit modes; a full access chat retries
+            // without the field.
             try proc.writeLine(try makeSessionStartRequestAlloc(
                 allocator,
                 2,
@@ -340,7 +353,8 @@ pub const Client = struct {
             ));
         }
 
-        const session_id = waitForSessionSetupAlloc(allocator, &reader, request.thread_id) catch |err| blk: {
+        const session_id = waitForSessionSetupAlloc(allocator, &reader, request.thread_id, setupReport(request)) catch |err| blk: {
+            if (supervised) return refuseUnconfirmed(request, err);
             if (request.thread_id != null or err != error.MuseApprovalModeRejected) return err;
             const retry_command_id = try uuidV7Alloc(allocator, proc.threaded.io());
             defer allocator.free(retry_command_id);
@@ -353,9 +367,16 @@ pub const Client = struct {
                 null,
                 connection,
             ));
-            break :blk try waitForSessionSetupAlloc(allocator, &reader, request.thread_id);
+            break :blk try waitForSessionSetupAlloc(allocator, &reader, request.thread_id, .not_needed);
         };
         errdefer allocator.free(session_id);
+        if (supervised) {
+            // Set on every turn, so the chat's current access always applies.
+            const mode_command_id = try uuidV7Alloc(allocator, proc.threaded.io());
+            defer allocator.free(mode_command_id);
+            try proc.writeLine(try makeSessionSetApprovalModeRequestAlloc(allocator, 3, mode_command_id, session_id));
+            waitForSupervisedMode(allocator, &reader) catch |err| return refuseUnconfirmed(request, err);
+        }
         if (request.on_thread_id) |callback| callback(request.stream_context, session_id);
 
         var active: ActiveProcesses.Entry = .{
@@ -395,6 +416,7 @@ pub const Client = struct {
         var background_work: std.StringHashMapUnmanaged(void) = .empty;
         defer deinitStringSet(allocator, &background_work);
         var background_settled = false;
+        var approval_answer_id: i64 = 100;
         // Muse names a workflow child only while it is scheduled.
         var workflow_labels: std.StringHashMapUnmanaged([]u8) = .empty;
         defer deinitStringMap(allocator, &workflow_labels);
@@ -503,6 +525,7 @@ pub const Client = struct {
 
             const method = acp.getOptionalObjectString(frame, "method") orelse continue;
             const params = acp.getObjectField(frame, "params") orelse continue;
+            if (isToolCallPreview(params)) continue;
             if (std.mem.eql(u8, method, "session/viewHealthChanged")) {
                 if (std.mem.eql(u8, acp.getOptionalObjectString(params, "sessionId") orelse "", session_id) and
                     std.mem.eql(u8, acp.getOptionalObjectString(params, "health") orelse "", "unavailable"))
@@ -571,9 +594,11 @@ pub const Client = struct {
                     try rememberWorkflowLabels(allocator, &workflow_labels, item);
                     emitItemEvent(request, item, &workflow_labels);
                 }
-            } else if (std.mem.eql(u8, method, "approval/requested") or std.mem.eql(u8, method, "approval/updated")) {
+            } else if (std.mem.eql(u8, method, "approval/requested")) {
                 emitApprovalProgress(request, params);
-                try decideApproval(allocator, &proc, request, params);
+                try decideApproval(allocator, &proc, request, params, &approval_answer_id);
+            } else if (std.mem.eql(u8, method, "approval/updated")) {
+                if (approvalStillOpen(params)) try decideApproval(allocator, &proc, request, params, &approval_answer_id);
             } else if (std.mem.eql(u8, method, "session/todoListChanged")) {
                 emitTodoEvent(request, params);
             } else if (std.mem.eql(u8, method, "session/tokenUsage")) {
@@ -844,46 +869,83 @@ fn emitRetryEvent(request: provider_types.SendPromptRequest, params: std.json.Va
 }
 
 fn writeInitialize(proc: *acp.Process) !void {
-    try proc.writeLine(try makeInitializeRequestAlloc(proc.allocator, 1));
+    try proc.writeLine(try makeInitializeRequestAlloc(proc.allocator, 1, false));
     try proc.writeLine(try makeInitializedNotificationAlloc(proc.allocator));
 }
 
-fn handshake(proc: *acp.Process, allocator: std.mem.Allocator, reader: anytype) !void {
-    try proc.writeLine(try makeInitializeRequestAlloc(proc.allocator, 1));
-    try waitForResponseIdAlloc(allocator, reader, 1);
+fn handshake(proc: *acp.Process, allocator: std.mem.Allocator, reader: anytype, supervised: bool) !void {
+    try proc.writeLine(try makeInitializeRequestAlloc(proc.allocator, 1, supervised));
+    const response = try waitForResponseAlloc(allocator, reader, 1);
+    defer response.deinit();
     try proc.writeLine(try makeInitializedNotificationAlloc(proc.allocator));
 }
 
-fn waitForResponseIdAlloc(allocator: std.mem.Allocator, reader: anytype, expected_id: i64) !void {
+fn isSupervised(request: provider_types.SendPromptRequest) bool {
+    return (request.approval_policy orelse .on_request) != .never;
+}
+
+const SetupReport = enum { not_needed, if_known, needed };
+
+/// A quick reply about a running task runs in a new session and has every
+/// request refused, in full access chats too. Muse 1.4.2 and older have no
+/// permissions report; tried with 1.4.2, such a new session asked and kept its
+/// sandbox on the approval mode alone, so quick replies go on working there.
+/// That was shown for nothing else: every other supervised turn needs the report.
+fn setupReport(request: provider_types.SendPromptRequest) SetupReport {
+    if (!isSupervised(request)) return .not_needed;
+    return if (request.mid_task_reply and request.thread_id == null) .if_known else .needed;
+}
+
+fn refuseUnconfirmed(request: provider_types.SendPromptRequest, err: anyerror) anyerror {
+    if (err != error.MuseSupervisionUnconfirmed and err != error.MuseApprovalModeRejected) return err;
+    if (request.on_failure) |callback| callback(request.stream_context, SUPERVISION_UNCONFIRMED_NOTICE);
+    return error.MuseSupervisionUnconfirmed;
+}
+
+/// The caller owns the parsed response.
+fn waitForResponseAlloc(allocator: std.mem.Allocator, reader: anytype, expected_id: i64) !std.json.Parsed(std.json.Value) {
     while (try acp.takeLineAlloc(allocator, reader)) |raw_line| {
         defer allocator.free(raw_line);
         const line = std.mem.trim(u8, raw_line, " \t\r");
         if (line.len == 0) continue;
-        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
-        defer parsed.deinit();
-        if (acp.responseId(parsed.value) != expected_id) continue;
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{ .allocate = .alloc_always });
+        errdefer parsed.deinit();
+        if (acp.responseId(parsed.value) != expected_id) {
+            parsed.deinit();
+            continue;
+        }
         try failIfRpcError(parsed.value);
-        return;
+        return parsed;
     }
     return error.MuseProtocolFailed;
 }
 
-fn waitForSessionSetupAlloc(allocator: std.mem.Allocator, reader: anytype, existing_id: ?[]const u8) ![]u8 {
-    while (try acp.takeLineAlloc(allocator, reader)) |raw_line| {
-        defer allocator.free(raw_line);
-        const line = std.mem.trim(u8, raw_line, " \t\r");
-        if (line.len == 0) continue;
-        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
-        defer parsed.deinit();
-        if (acp.responseId(parsed.value) != 2) continue;
-        failIfRpcError(parsed.value) catch |err| return err;
-        if (existing_id) |session_id| return allocator.dupe(u8, session_id);
-        const result = acp.getObjectField(parsed.value, "result") orelse return error.MuseProtocolFailed;
-        const session = acp.getObjectField(result, "session") orelse return error.MuseProtocolFailed;
-        const session_id = acp.getOptionalObjectString(session, "sessionId") orelse return error.MuseProtocolFailed;
-        return allocator.dupe(u8, session_id);
-    }
-    return error.MuseProtocolFailed;
+fn waitForSessionSetupAlloc(allocator: std.mem.Allocator, reader: anytype, existing_id: ?[]const u8, report: SetupReport) ![]u8 {
+    const response = try waitForResponseAlloc(allocator, reader, 2);
+    defer response.deinit();
+    if (report != .not_needed and !reportsSupervised(response.value, report)) return error.MuseSupervisionUnconfirmed;
+    if (existing_id) |session_id| return allocator.dupe(u8, session_id);
+    const result = acp.getObjectField(response.value, "result") orelse return error.MuseProtocolFailed;
+    const session = acp.getObjectField(result, "session") orelse return error.MuseProtocolFailed;
+    const session_id = acp.getOptionalObjectString(session, "sessionId") orelse return error.MuseProtocolFailed;
+    return allocator.dupe(u8, session_id);
+}
+
+fn reportsSupervised(response: std.json.Value, report: SetupReport) bool {
+    const result = acp.getObjectField(response, "result") orelse return false;
+    const session = acp.getObjectField(result, "session") orelse return false;
+    const state = acp.getObjectField(session, "permissionState") orelse return report == .if_known;
+    return std.mem.eql(u8, acp.getOptionalObjectString(state, "profileId") orelse "", SUPERVISED_PROFILE) and
+        std.mem.eql(u8, acp.getOptionalObjectString(state, "reviewerAuthority") orelse "", "human");
+}
+
+fn waitForSupervisedMode(allocator: std.mem.Allocator, reader: anytype) !void {
+    const response = waitForResponseAlloc(allocator, reader, 3) catch |err|
+        return if (err == error.MuseProtocolFailed) error.MuseSupervisionUnconfirmed else err;
+    defer response.deinit();
+    const result = acp.getObjectField(response.value, "result") orelse return error.MuseSupervisionUnconfirmed;
+    const effective = acp.getObjectField(result, "effectiveMode") orelse return error.MuseSupervisionUnconfirmed;
+    if (!std.mem.eql(u8, acp.getOptionalObjectString(effective, "mode") orelse "", SUPERVISED_APPROVAL_MODE)) return error.MuseSupervisionUnconfirmed;
 }
 
 fn failIfRpcError(value: std.json.Value) !void {
@@ -894,6 +956,8 @@ fn failIfRpcError(value: std.json.Value) !void {
         if (std.mem.eql(u8, acp.getOptionalObjectString(data, "kind") orelse "", "capabilityRequired") and
             std.mem.eql(u8, acp.getOptionalObjectString(data, "capability") orelse "", "sessionMcp"))
             return error.MuseSessionMcpCapabilityRequired;
+        if (std.mem.startsWith(u8, acp.getOptionalObjectString(data, "reason") orelse "", "permission_profile"))
+            return error.MuseSupervisionUnconfirmed;
     }
     if (containsAuthHint(message)) return error.MuseSignedOut;
     if (isApprovalModeRejected(message)) return error.MuseApprovalModeRejected;
@@ -925,7 +989,7 @@ fn isApprovalModeRejected(message: []const u8) bool {
 fn approvalModeForPolicy(policy: ?provider_types.ApprovalPolicy) ?[]const u8 {
     return switch (policy orelse .on_request) {
         .never => "allowAll",
-        .on_request => "onRequest",
+        .on_request => SUPERVISED_APPROVAL_MODE,
     };
 }
 
@@ -1279,6 +1343,13 @@ fn isPausedItem(item: std.json.Value) bool {
     return paused == .bool and paused.bool;
 }
 
+/// A call's arguments while the model still writes them. The call itself
+/// follows as a `toolCall` item with the same call id.
+fn isToolCallPreview(params: std.json.Value) bool {
+    const item = acp.getObjectField(params, "item") orelse return false;
+    return std.mem.eql(u8, acp.getOptionalObjectString(item, "kind") orelse "", "toolCallArguments");
+}
+
 fn emitItemEvent(
     request: provider_types.SendPromptRequest,
     item: std.json.Value,
@@ -1491,18 +1562,33 @@ fn toolStatus(status: []const u8) provider_types.ToolCallStatus {
     return .unknown;
 }
 
+/// Muse reports every decision back as an update. A command with several parts
+/// then names the next part to decide; after the last one it names that same
+/// part again and is settled.
+fn approvalStillOpen(params: std.json.Value) bool {
+    const change = acp.getObjectField(params, "change") orelse return true;
+    if (!std.mem.eql(u8, acp.getOptionalObjectString(change, "kind") orelse "", "stageResolved")) return true;
+    const decided = acp.getObjectField(change, "requirementId") orelse return true;
+    const current = acp.getObjectField(params, "currentRequirementId") orelse return true;
+    return acp.getOptionalObjectInteger(decided, "sourceIndex") != acp.getOptionalObjectInteger(current, "sourceIndex");
+}
+
+/// Each answer takes its own request id: Muse may still be handling the last one.
 fn decideApproval(
     allocator: std.mem.Allocator,
     proc: *acp.Process,
     request: provider_types.SendPromptRequest,
     params: std.json.Value,
+    answer_id: *i64,
 ) !void {
     const approval_id = acp.getOptionalObjectString(params, "approvalId") orelse return error.MuseProtocolFailed;
     const requirement = acp.getObjectField(params, "currentRequirementId") orelse return error.MuseProtocolFailed;
     const choices = acp.getObjectField(params, "availableChoices") orelse return error.MuseProtocolFailed;
     if (choices != .array) return error.MuseProtocolFailed;
-    const tool_name = acp.getOptionalObjectString(params, "toolName") orelse "Muse tool";
-    const raw_args = acp.getOptionalObjectString(params, "rawArgs") orelse "";
+    // Only the first request for a call names its tool; an update has the subject.
+    const command = if (acp.getObjectField(params, "subject")) |subject| acp.getOptionalObjectString(subject, "command") else null;
+    const tool_name = acp.getOptionalObjectString(params, "toolName") orelse if (command != null) "bash" else "Muse tool";
+    const raw_args = acp.getOptionalObjectString(params, "rawArgs") orelse command orelse "";
     const decision = if ((request.approval_policy orelse .on_request) == .never)
         provider_types.ApprovalDecision.approve
     else if (request.on_approval_request) |callback|
@@ -1512,7 +1598,8 @@ fn decideApproval(
     const choice_id = chooseApprovalChoice(choices.array.items, decision) orelse return error.MuseProtocolFailed;
     const command_id = try uuidV7Alloc(allocator, proc.threaded.io());
     defer allocator.free(command_id);
-    try proc.writeLine(try makeApprovalDecisionRequestAlloc(allocator, 80, command_id, params, requirement, choice_id));
+    try proc.writeLine(try makeApprovalDecisionRequestAlloc(allocator, answer_id.*, command_id, params, requirement, choice_id));
+    answer_id.* += 1;
 }
 
 fn chooseApprovalChoice(choices: []const std.json.Value, decision: provider_types.ApprovalDecision) ?[]const u8 {
@@ -1570,7 +1657,7 @@ fn reasoningEffortName(model: ?[]const u8, effort: provider_types.ReasoningEffor
     };
 }
 
-fn makeInitializeRequestAlloc(allocator: std.mem.Allocator, id: i64) ![]u8 {
+fn makeInitializeRequestAlloc(allocator: std.mem.Allocator, id: i64, supervised: bool) ![]u8 {
     var writer: std.Io.Writer.Allocating = .init(allocator);
     errdefer writer.deinit();
     var json: std.json.Stringify = .{ .writer = &writer.writer, .options = .{} };
@@ -1587,7 +1674,12 @@ fn makeInitializeRequestAlloc(allocator: std.mem.Allocator, id: i64) ![]u8 {
     // Inline MCP configuration on session/start and session/resume requires
     // this negotiated MSP capability before Muse accepts either request.
     try json.objectField("capabilities");
-    try json.write(.{ .requestedCapabilities = &[_][]const u8{"sessionMcp"} });
+    const capabilities = [_][]const u8{"sessionMcp"};
+    // Muse reports a session's permissions only on its experimental surface.
+    if (supervised)
+        try json.write(.{ .requestedCapabilities = &capabilities, .experimentalApi = true })
+    else
+        try json.write(.{ .requestedCapabilities = &capabilities });
     try json.endObject();
     try json.endObject();
     return writer.toOwnedSlice();
@@ -1721,13 +1813,19 @@ fn makeSessionStartRequestAlloc(
     if (approval_mode) |mode| {
         try json.objectField("approvalMode");
         try json.write(mode);
+        if (std.mem.eql(u8, mode, SUPERVISED_APPROVAL_MODE)) try writeSupervisedProfile(&json);
     }
     try json.endObject();
     try json.endObject();
     return writer.toOwnedSlice();
 }
 
-fn makeSessionResumeRequestAlloc(allocator: std.mem.Allocator, id: i64, command_id: []const u8, session_id: []const u8, connection: ?mcp.HttpConnection) ![]u8 {
+fn writeSupervisedProfile(json: *std.json.Stringify) !void {
+    try json.objectField("permissionProfile");
+    try json.write(SUPERVISED_PROFILE);
+}
+
+fn makeSessionResumeRequestAlloc(allocator: std.mem.Allocator, id: i64, command_id: []const u8, session_id: []const u8, supervised: bool, connection: ?mcp.HttpConnection) ![]u8 {
     var writer: std.Io.Writer.Allocating = .init(allocator);
     errdefer writer.deinit();
     var json: std.json.Stringify = .{ .writer = &writer.writer, .options = .{} };
@@ -1739,11 +1837,21 @@ fn makeSessionResumeRequestAlloc(allocator: std.mem.Allocator, id: i64, command_
     try json.objectField("sessionId");
     try json.write(session_id);
     try writeMcpConfig(&json, connection);
+    if (supervised) try writeSupervisedProfile(&json);
     try json.objectField("excludeItems");
     try json.write(true);
     try json.endObject();
     try json.endObject();
     return writer.toOwnedSlice();
+}
+
+fn makeSessionSetApprovalModeRequestAlloc(allocator: std.mem.Allocator, id: i64, command_id: []const u8, session_id: []const u8) ![]u8 {
+    return std.json.Stringify.valueAlloc(allocator, .{
+        .jsonrpc = "2.0",
+        .id = id,
+        .method = "session/setApprovalMode",
+        .params = .{ .commandId = command_id, .sessionId = session_id, .mode = SUPERVISED_APPROVAL_MODE },
+    }, .{});
 }
 
 fn makeSessionSetModelRequestAlloc(
@@ -2236,7 +2344,7 @@ test "Muse session start and resume carry enabled Verde MCP configuration" {
     const endpoint: mcp.HttpConnection = .{ .url = @constCast("http://127.0.0.1:4321/mcp"), .authorization = @constCast("Bearer fixture") };
     const start = try makeSessionStartRequestAlloc(a, 1, "cmd", "/tmp/fixture", null, null, endpoint);
     defer a.free(start);
-    const resumed = try makeSessionResumeRequestAlloc(a, 2, "cmd", "session", endpoint);
+    const resumed = try makeSessionResumeRequestAlloc(a, 2, "cmd", "session", false, endpoint);
     defer a.free(resumed);
     for ([_][]const u8{ start, resumed }) |raw| {
         const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
@@ -2254,7 +2362,7 @@ test "Muse session start and resume carry enabled Verde MCP configuration" {
     defer mcp.setTurnChatKey(null);
     const keyed_start = try makeSessionStartRequestAlloc(a, 1, "cmd", "/tmp/fixture", null, null, endpoint);
     defer a.free(keyed_start);
-    const keyed_resume = try makeSessionResumeRequestAlloc(a, 2, "cmd", "session", endpoint);
+    const keyed_resume = try makeSessionResumeRequestAlloc(a, 2, "cmd", "session", false, endpoint);
     defer a.free(keyed_resume);
     for ([_][]const u8{ keyed_start, keyed_resume }, [_][]const u8{ start, resumed }) |raw, plain| {
         const with = ",\"X-Verde-Chat-Key\":\"" ++ comptime @as([key.len]u8, @splat('k')) ++ "\"";
@@ -2263,7 +2371,7 @@ test "Muse session start and resume carry enabled Verde MCP configuration" {
         defer a.free(without);
         try std.testing.expectEqualStrings(plain, without);
     }
-    const disabled = try makeSessionResumeRequestAlloc(a, 3, "cmd", "session", null);
+    const disabled = try makeSessionResumeRequestAlloc(a, 3, "cmd", "session", false, null);
     defer a.free(disabled);
     const parsed = try std.json.parseFromSlice(std.json.Value, a, disabled, .{});
     defer parsed.deinit();
@@ -2325,7 +2433,7 @@ test "Muse Ember configured model controls effort on resumed turns" {
 
 test "Muse initialize requests session MCP before configuring sessions" {
     const a = std.testing.allocator;
-    const raw = try makeInitializeRequestAlloc(a, 1);
+    const raw = try makeInitializeRequestAlloc(a, 1, false);
     defer a.free(raw);
     const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
     defer parsed.deinit();
@@ -2343,4 +2451,273 @@ test "Muse session MCP rejection retains a specific failure reason" {
     , .{});
     defer parsed.deinit();
     try std.testing.expectError(error.MuseSessionMcpCapabilityRequired, failIfRpcError(parsed.value));
+}
+
+/// What one fixture run left behind. Muse is a script that records what it is
+/// sent and answers from the given lines.
+const FixtureRun = struct {
+    args: []u8,
+    sent: []u8,
+    notice: []const u8,
+    thread_id: bool,
+    answered: bool,
+    commands: usize,
+    asked: usize = 0,
+    asked_unnamed: bool = false,
+
+    fn deinit(self: FixtureRun, a: std.mem.Allocator) void {
+        a.free(self.args);
+        a.free(self.sent);
+    }
+
+    /// The parameters Verde sent with `method`, or null when it never sent it.
+    fn params(self: FixtureRun, arena: std.mem.Allocator, method: []const u8) !?std.json.Value {
+        var lines = std.mem.tokenizeScalar(u8, self.sent, '\n');
+        while (lines.next()) |line| {
+            const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{});
+            if (std.mem.eql(u8, acp.getOptionalObjectString(value, "method") orelse "", method)) return acp.getObjectField(value, "params");
+        }
+        return null;
+    }
+};
+
+const FixtureMuse = struct {
+    version: []const u8 = "1.5.5",
+    setup: []const u8 = "{\"id\":2,\"result\":{\"session\":{\"sessionId\":\"s1\",\"approvalMode\":{\"mode\":\"onRequest\"},\"permissionState\":{\"profileId\":\":ask-me\",\"reviewerAuthority\":\"human\"}}}}",
+    mode: []const u8 = "{\"id\":3,\"result\":{\"applyOutcome\":\"completed\",\"effectiveMode\":{\"mode\":\"onRequest\"}}}",
+    /// How many decisions the fixture's command needs.
+    decisions: []const u8 = "0",
+};
+
+fn runFixture(a: std.mem.Allocator, muse: FixtureMuse, base: provider_types.SendPromptRequest) !FixtureRun {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const script =
+        \\#!/bin/sh
+        \\printf '%s\n' "$*" > "$0.args"
+        \\decided=0; needed=$(cat "$0.decisions"); used=' '
+        \\finish() {
+        \\  echo '{"method":"item/started","params":{"item":{"kind":"toolCallArguments","itemId":"p1","turnId":"t1","callId":"c1","tool":"bash","status":"inProgress"}}}'
+        \\  echo '{"method":"item/completed","params":{"item":{"kind":"toolCallArguments","itemId":"p1","turnId":"t1","callId":"c1","tool":"bash","status":"completed"}}}'
+        \\  echo '{"method":"item/completed","params":{"item":{"kind":"toolCall","itemId":"i1","turnId":"t1","callId":"c1","tool":"bash","status":"completed"}}}'
+        \\  echo '{"method":"item/completed","params":{"item":{"kind":"agentMessage","itemId":"m1","turnId":"t1","text":"done"}}}'
+        \\  echo '{"method":"turn/completed","params":{"turnId":"t1","terminal":"completed"}}'
+        \\}
+        \\approval() {
+        \\  printf '{"method":"approval/%s","params":{"sessionId":"s1","approvalId":"a1","currentRequirementId":{"approvalId":"a1","sourceIndex":%s},"availableChoices":[{"choiceId":"allow_once","decision":"approved","scope":"once"},{"choiceId":"abort","decision":"abort","scope":"once"}],"subject":{"kind":"shell","command":"one && two"}%s}}\n' "$1" "$2" "$3"
+        \\}
+        \\while IFS= read -r line; do
+        \\  printf '%s\n' "$line" >> "$0.sent"
+        \\  case "$line" in
+        \\    *'"method":"initialize"'*) printf '{"id":1,"result":{"serverInfo":{"name":"muse","version":"%s"}}}\n' "$(cat "$0.version")" ;;
+        \\    *'"method":"session/start"'* | *'"method":"session/resume"'*) cat "$0.setup" ;;
+        \\    *'"method":"session/setApprovalMode"'*) cat "$0.mode" ;;
+        \\    *'"method":"turn/start"'*)
+        \\      echo '{"id":5,"result":{"turnId":"t1"}}'
+        \\      if [ "$needed" = 0 ]; then finish; else approval requested 0 ',"toolName":"bash","toolCallId":"c1","rawArgs":"one && two"'; fi ;;
+        \\    *'"method":"approval/decide"'*)
+        \\      id=${line#*'"id":'}; id=${id%%,*}
+        \\      case "$used" in *" $id "*) printf '{"id":%s,"error":{"code":-32600,"message":"request id in use"}}\n' "$id"; continue ;; esac
+        \\      used="$used$id "
+        \\      decided=$((decided + 1)); next=$decided
+        \\      [ "$decided" -ge "$needed" ] && next=$((needed - 1))
+        \\      approval updated $next ',"change":{"kind":"stageResolved","decision":"approved","requirementId":{"approvalId":"a1","sourceIndex":'$((decided - 1))'}}'
+        \\      printf '{"id":%s,"result":{"status":"accepted"}}\n' "$id"
+        \\      [ "$decided" = "$needed" ] && finish ;;
+        \\  esac
+        \\done
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "muse", .data = script, .flags = .{ .permissions = .fromMode(0o755) } });
+    inline for (.{ "version", "setup", "mode", "decisions" }) |name| {
+        const line = try a.print("{s}\n", .{@field(muse, name)});
+        defer a.free(line);
+        try tmp.dir.writeFile(io, .{ .sub_path = "muse." ++ name, .data = line });
+    }
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(cwd);
+    const executable = try std.fs.path.join(a, &.{ cwd, "muse" });
+    defer a.free(executable);
+
+    var run: FixtureRun = .{ .args = &.{}, .sent = &.{}, .notice = "", .thread_id = false, .answered = false, .commands = 0 };
+    var request = base;
+    request.prompt = "fixture prompt";
+    request.stream_context = &run;
+    request.on_failure = struct {
+        fn note(context: ?*anyopaque, text: []const u8) void {
+            // Every notice under test is a constant.
+            const target: *FixtureRun = @ptrCast(@alignCast(context.?));
+            target.notice = if (std.mem.eql(u8, text, SUPERVISION_UNCONFIRMED_NOTICE)) SUPERVISION_UNCONFIRMED_NOTICE else "another notice";
+        }
+    }.note;
+    request.on_thread_id = struct {
+        fn note(context: ?*anyopaque, _: []const u8) void {
+            const target: *FixtureRun = @ptrCast(@alignCast(context.?));
+            target.thread_id = true;
+        }
+    }.note;
+    request.on_approval_request = struct {
+        fn note(context: ?*anyopaque, approval: provider_types.ApprovalRequest) provider_types.ApprovalDecision {
+            const target: *FixtureRun = @ptrCast(@alignCast(context.?));
+            target.asked += 1;
+            if (!std.mem.eql(u8, approval.title, "bash") or !std.mem.eql(u8, approval.body, "one && two")) target.asked_unnamed = true;
+            return .approve;
+        }
+    }.note;
+    request.on_stream_event = struct {
+        fn note(context: ?*anyopaque, event: provider_types.StreamEvent) void {
+            const target: *FixtureRun = @ptrCast(@alignCast(context.?));
+            if (event == .tool_call and event.tool_call.kind == .execute) target.commands += 1;
+        }
+    }.note;
+    var client = try Client.init(a, .{ .executable = executable, .cwd = cwd });
+    defer client.deinit();
+    if (client.sendPrompt(a, request)) |result| {
+        run.answered = std.mem.eql(u8, result.reply_text, "done");
+        a.free(result.thread_id);
+        a.free(result.reply_text);
+    } else |_| {}
+    run.args = try tmp.dir.readFileAlloc(io, "muse.args", a, .limited(4096));
+    errdefer a.free(run.args);
+    run.sent = try tmp.dir.readFileAlloc(io, "muse.sent", a, .limited(64 * 1024));
+    return run;
+}
+
+const SUPERVISED_SETUP_FROM_FULL_ACCESS = "{\"id\":2,\"result\":{\"session\":{\"sessionId\":\"s1\",\"approvalMode\":{\"mode\":\"allowAll\"},\"permissionState\":{\"profileId\":\":ask-me\",\"reviewerAuthority\":\"human\"}}}}";
+
+test "Muse supervised turns set who approves on every start and resume" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const Case = struct { muse: FixtureMuse = .{}, request: provider_types.SendPromptRequest };
+    for ([_]Case{
+        .{ .request = .{ .prompt = "", .approval_policy = .on_request, .sandbox_mode = .workspace_write } },
+        .{ .request = .{ .prompt = "" } },
+        .{ .request = .{ .prompt = "", .approval_policy = .on_request, .thread_id = "s1" } },
+        // A chat that was switched to supervised.
+        .{ .muse = .{ .setup = SUPERVISED_SETUP_FROM_FULL_ACCESS }, .request = .{ .prompt = "", .approval_policy = .on_request, .thread_id = "s1" } },
+    }) |case| {
+        const run = try runFixture(a, case.muse, case.request);
+        defer run.deinit(a);
+        var arena: std.heap.ArenaAllocator = .init(a);
+        defer arena.deinit();
+        try std.testing.expectEqualStrings("serve --trust-workspace\n", run.args);
+        const initialize = (try run.params(arena.allocator(), "initialize")).?;
+        try std.testing.expect(acp.getObjectField(acp.getObjectField(initialize, "capabilities").?, "experimentalApi").?.bool);
+        const setup = (try run.params(arena.allocator(), if (case.request.thread_id == null) "session/start" else "session/resume")).?;
+        try std.testing.expectEqualStrings(":ask-me", acp.getOptionalObjectString(setup, "permissionProfile").?);
+        const mode = (try run.params(arena.allocator(), "session/setApprovalMode")).?;
+        try std.testing.expectEqualStrings("onRequest", acp.getOptionalObjectString(mode, "mode").?);
+        try std.testing.expectEqualStrings("s1", acp.getOptionalObjectString(mode, "sessionId").?);
+        // Both are settled before the prompt goes out.
+        try std.testing.expect(std.mem.indexOf(u8, run.sent, "session/setApprovalMode").? < std.mem.indexOf(u8, run.sent, "turn/start").?);
+        try std.testing.expect(run.answered and run.thread_id);
+        try std.testing.expectEqualStrings("", run.notice);
+        // The argument preview is not a card of its own.
+        try std.testing.expectEqual(1, run.commands);
+    }
+}
+
+test "Muse supervised turns stop before the prompt when Muse does not confirm" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const ok: FixtureMuse = .{};
+    for ([_]FixtureMuse{
+        // Another profile or reviewer than Verde asked for.
+        .{ .setup = "{\"id\":2,\"result\":{\"session\":{\"sessionId\":\"s1\",\"permissionState\":{\"profileId\":\":auto-review\",\"reviewerAuthority\":\"autoReview\"}}}}" },
+        .{ .setup = "{\"id\":2,\"result\":{\"session\":{\"sessionId\":\"s1\",\"permissionState\":{\"profileId\":\":ask-me\",\"reviewerAuthority\":\"autoReview\"}}}}" },
+        .{ .setup = "{\"id\":2,\"result\":{\"session\":{\"sessionId\":\"s1\",\"permissionState\":{\"profileId\":null,\"reviewerAuthority\":\"human\"}}}}" },
+        // No report, whatever the release.
+        .{ .setup = "{\"id\":2,\"result\":{\"session\":{\"sessionId\":\"s1\",\"permissionState\":null}}}" },
+        .{ .setup = "{\"id\":2,\"result\":{\"session\":{\"sessionId\":\"s1\"}}}" },
+        .{ .version = "1.4.2", .setup = "{\"id\":2,\"result\":{\"session\":{\"sessionId\":\"s1\"}}}" },
+        .{ .version = "", .setup = "{\"id\":2,\"result\":{\"session\":{\"sessionId\":\"s1\"}}}" },
+        // Muse refuses the profile or the mode.
+        .{ .setup = "{\"id\":2,\"error\":{\"code\":-32030,\"message\":\"command rejected: no such profile\",\"data\":{\"kind\":\"commandRejected\",\"reason\":\"permission_profile_unknown\"}}}" },
+        .{ .setup = "{\"id\":2,\"error\":{\"code\":-32602,\"message\":\"approvalMode is not supported\"}}" },
+        .{ .mode = "{\"id\":3,\"error\":{\"code\":-32601,\"message\":\"method not found\"}}" },
+        // The mode did not change.
+        .{ .mode = "{\"id\":3,\"result\":{\"effectiveMode\":{\"mode\":\"allowAll\"}}}" },
+        .{ .setup = ok.setup, .mode = "{\"id\":3,\"result\":{}}" },
+    }) |muse| for ([_]?[]const u8{ null, "s1" }) |thread_id| {
+        errdefer std.debug.print("version={s} setup={s} mode={s}\n", .{ muse.version, muse.setup, muse.mode });
+        const run = try runFixture(a, muse, .{ .prompt = "", .approval_policy = .on_request, .thread_id = thread_id });
+        defer run.deinit(a);
+        try std.testing.expect(std.mem.indexOf(u8, run.sent, "turn/start") == null);
+        try std.testing.expect(std.mem.indexOf(u8, run.sent, "fixture prompt") == null);
+        try std.testing.expectEqual(1, std.mem.count(u8, run.sent, if (thread_id == null) "session/start" else "session/resume"));
+        try std.testing.expect(!run.answered and !run.thread_id);
+        try std.testing.expectEqualStrings(SUPERVISION_UNCONFIRMED_NOTICE, run.notice);
+    };
+}
+
+// Only a quick reply in a session of its own may go ahead without a report; see
+// `setupReport`.
+test "Muse quick replies work without a permissions report, other supervised turns don't" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const Case = struct { session: []const u8, mode: []const u8 = (FixtureMuse{}).mode, thread_id: ?[]const u8 = null, quick: bool = true, sent: bool };
+    for ([_]Case{
+        .{ .session = "", .sent = true },
+        .{ .session = ",\"permissionState\":{\"profileId\":\":ask-me\",\"reviewerAuthority\":\"human\"}", .sent = true },
+        .{ .session = ",\"permissionState\":null", .sent = false },
+        .{ .session = ",\"permissionState\":{\"profileId\":\":auto-review\",\"reviewerAuthority\":\"autoReview\"}", .sent = false },
+        .{ .session = "", .mode = "{\"id\":3,\"result\":{\"effectiveMode\":{\"mode\":\"allowAll\"}}}", .sent = false },
+        // Neither a continued session nor any other supervised turn.
+        .{ .session = "", .thread_id = "s1", .sent = false },
+        .{ .session = "", .quick = false, .sent = false },
+    }) |case| {
+        errdefer std.debug.print("session={s} mode={s}\n", .{ case.session, case.mode });
+        const setup = try a.print("{{\"id\":2,\"result\":{{\"session\":{{\"sessionId\":\"s1\"{s}}}}}}}", .{case.session});
+        defer a.free(setup);
+        const run = try runFixture(a, .{ .setup = setup, .mode = case.mode }, .{ .prompt = "", .approval_policy = .on_request, .mid_task_reply = case.quick, .thread_id = case.thread_id });
+        defer run.deinit(a);
+        try std.testing.expectEqual(case.sent, std.mem.indexOf(u8, run.sent, "turn/start") != null);
+        try std.testing.expectEqual(case.sent, run.answered);
+        try std.testing.expect(std.mem.indexOf(u8, run.sent, "\"permissionProfile\":\":ask-me\"") != null);
+    }
+}
+
+test "Muse full access turns keep their requests and need no confirmation" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    for ([_]?[]const u8{ null, "s1" }) |thread_id| {
+        const run = try runFixture(a, .{ .version = "1.4.2", .setup = "{\"id\":2,\"result\":{\"session\":{\"sessionId\":\"s1\"}}}" }, .{
+            .prompt = "",
+            .approval_policy = .never,
+            .sandbox_mode = .danger_full_access,
+            .thread_id = thread_id,
+        });
+        defer run.deinit(a);
+        var arena: std.heap.ArenaAllocator = .init(a);
+        defer arena.deinit();
+        try std.testing.expectEqualStrings("serve --trust-workspace --disable-sandbox\n", run.args);
+        for ([_][]const u8{ "experimentalApi", "permissionProfile", "session/setApprovalMode" }) |absent| {
+            try std.testing.expect(std.mem.indexOf(u8, run.sent, absent) == null);
+        }
+        const setup = (try run.params(arena.allocator(), if (thread_id == null) "session/start" else "session/resume")).?;
+        try std.testing.expectEqualStrings(if (thread_id == null) "allowAll" else "", acp.getOptionalObjectString(setup, "approvalMode") orelse "");
+        try std.testing.expect(run.answered and run.thread_id);
+        try std.testing.expectEqualStrings("", run.notice);
+    }
+}
+
+// The fixture refuses a request id it has seen before.
+test "Muse asks once for each decision and finishes the turn" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    inline for (.{ "1", "2", "3" }, 1..) |decisions, count| {
+        const supervised = try runFixture(a, .{ .decisions = decisions }, .{ .prompt = "", .approval_policy = .on_request });
+        defer supervised.deinit(a);
+        try std.testing.expectEqual(count, supervised.asked);
+        try std.testing.expect(!supervised.asked_unnamed);
+        try std.testing.expectEqual(count, std.mem.count(u8, supervised.sent, "approval/decide"));
+        try std.testing.expect(supervised.answered);
+
+        const full = try runFixture(a, .{ .decisions = decisions }, .{ .prompt = "", .approval_policy = .never, .thread_id = "s1" });
+        defer full.deinit(a);
+        try std.testing.expectEqual(0, full.asked);
+        try std.testing.expectEqual(count, std.mem.count(u8, full.sent, "approval/decide"));
+        try std.testing.expect(full.answered);
+    }
 }
