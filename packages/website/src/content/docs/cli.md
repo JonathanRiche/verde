@@ -475,10 +475,11 @@ verde schedule access <schedule-id> supervised|full_access [--json]
   child.
 - **Access.** New chats a run opens have full access unless `--access supervised`
   is given. For a task an agent creates, they get at most the access that agent
-  has. A task also becomes supervised when a supervised agent changes its prompt,
-  workspace, provider or model. `list` and `show` say when a task is supervised,
-  and `access` sets it to what you want. Only you can use `access`, not an agent.
-  A Verde from before this ignores the setting and runs the task with full access.
+  has, with [one exception](/docs/chat#configure-a-run). A task also becomes
+  supervised when a supervised agent changes its prompt, workspace, provider or
+  model. `list` and `show` say when a task is supervised, and `access` sets it to
+  what you want. Only you can use `access`, not an agent. A Verde from before this
+  ignores the setting and runs the task with full access.
 - `run` fires a task now without moving its next run; a one-time task is used
   up. `--disabled` creates a task paused; `enable` and `disable` toggle it.
 - `--name` defaults to the first line of the prompt.

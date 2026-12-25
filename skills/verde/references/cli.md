@@ -64,7 +64,7 @@ instead.
 
 Run by an agent, `chat open` can't tell which chat it is for, so while any
 supervised chat runs the new one is supervised too. Prefer the `open_chat` tool,
-which gives it your own access level.
+which gives it your running turn's access level.
 
 `chat open` runs the new chat in the background: it is listed in the desktop
 sidebar while it works, with no pane or tabspace and no focus change. Pass

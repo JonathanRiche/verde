@@ -68,6 +68,9 @@ A chat that an agent opens gets at most the access of the chat that opened it, s
 a supervised chat can only open supervised ones, and none with OpenCode, Pi or a
 custom agent. This also holds for the chats of schedules an agent creates. See
 [scheduled tasks](/docs/cli#scheduled-tasks) for how to change the access of one.
+There is an exception for now: something a supervised chat left running, such as
+a background command, can sometimes still open a chat or add a schedule with full
+access after the chat has finished its turn.
 
 Access is saved per thread. A change made while a turn is running, on any
 device, is kept when the turn ends, and messages that are already waiting then

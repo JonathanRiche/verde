@@ -1,5 +1,5 @@
-//! Which access level a chat gets when an agent opens it: never more than the
-//! chat that opens it has.
+//! Which access level a chat gets when an agent opens it: at most the level of
+//! the running turn that opens it. Known gaps are named at the end.
 //!
 //! - A person opens chats as before, and nothing here applies. Who counts as
 //!   one is decided like for approvals (approval_policy.zig).
@@ -17,7 +17,11 @@
 //!   always change that.
 //!
 //! Sending work to a chat that already has full access is not covered, and nor
-//! is an agent posing as a person (approval_policy.zig says how).
+//! is an agent posing as a person (approval_policy.zig says how). Nor is what a
+//! supervised chat left running once its turn has ended, where it shows no key:
+//! tools in a Codex chat without one, and the `verde` command with any agent. By
+//! then nothing counts that chat, so it can open chats, and create, change and
+//! run schedules, with full access.
 
 const std = @import("std");
 const provider_types = @import("../providers/types.zig");
