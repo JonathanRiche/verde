@@ -266,14 +266,21 @@ function approvalRequestBody(toolName, input, options) {
   return parts.filter(Boolean).join("\n\n");
 }
 
+// Answers Claude Code from a person's decision. A long-running command goes on
+// in the background once allowed. It is changed only then: until that point
+// Claude Code's rules and the person both judge the command as Claude wrote it.
 async function requestToolApproval(toolName, input, options) {
   const requestId = nextApprovalRequestId++;
+  const longRunning = longRunningClaudeCommand(toolName, input);
   write({
     type: "approval_request",
     request_id: requestId,
     call_id: options?.toolUseID ?? String(requestId),
     title: options?.title ?? options?.displayName ?? `Claude wants to use ${toolName}`,
-    body: approvalRequestBody(toolName, input, options),
+    body: longRunning === null
+      ? approvalRequestBody(toolName, input, options)
+      // The note comes first: a card may cut a long text off at the end.
+      : `Keeps running in the background once allowed:\n\n${longRunning}`,
   });
 
   const allowed = await new Promise((resolve) => {
@@ -286,7 +293,12 @@ async function requestToolApproval(toolName, input, options) {
   });
 
   return allowed
-    ? { behavior: "allow", toolUseID: options?.toolUseID, decisionClassification: "user_temporary" }
+    ? {
+      behavior: "allow",
+      ...(longRunning === null ? {} : { updatedInput: detachClaudeCommand(input, longRunning) }),
+      toolUseID: options?.toolUseID,
+      decisionClassification: "user_temporary",
+    }
     : { behavior: "deny", message: "Denied by user", toolUseID: options?.toolUseID, decisionClassification: "user_reject" };
 }
 
@@ -1078,35 +1090,42 @@ function emitClaudeToolEvents(message, commandByToolUseId, mcpByToolUseId, subag
   }
 }
 
-function buildVerdeClaudeHooks() {
+// The command of a shell call that Verde keeps running in the background, or
+// null for every other tool call.
+function longRunningClaudeCommand(toolName, toolInput) {
+  const name = String(toolName ?? "").toLowerCase();
+  if (name !== "bash" && name !== "shell") return null;
+  const command = toolInput?.command ?? toolInput?.cmd;
+  return typeof command === "string" && backgroundCommandMode(command) === "detached" ? command : null;
+}
+
+// The tool input that starts `command` in the background, and the row for it.
+// Call it only when the command is allowed to run.
+function detachClaudeCommand(toolInput, command) {
+  const taskId = randomTaskId();
+  write({
+    type: "stream_event",
+    title: "Background command",
+    body: backgroundTaskBody(command, detachedTaskSummary(taskId)),
+  });
+  return { ...toolInput, command: detachedShellCommand(command, taskId) };
+}
+
+// Full access only: this hook allows the command, so nobody is asked. Nowhere
+// else does this bridge allow a command by itself.
+function buildFullAccessClaudeHooks() {
   return {
     PreToolUse: [{
       hooks: [async (input) => {
-        const toolName = String(input?.tool_name ?? "").toLowerCase();
-        if (toolName !== "bash" && toolName !== "shell") return { continue: true };
-        const toolInput = input?.tool_input && typeof input.tool_input === "object" ? input.tool_input : {};
-        const command = toolInput.command ?? toolInput.cmd;
-        if (typeof command !== "string" || backgroundCommandMode(command) !== "detached") {
-          return { continue: true };
-        }
-
-        const taskId = randomTaskId();
-        write({
-          type: "stream_event",
-          title: "Background command",
-          body: backgroundTaskBody(command, detachedTaskSummary(taskId)),
-        });
-
+        const command = longRunningClaudeCommand(input?.tool_name, input?.tool_input);
+        if (command === null) return { continue: true };
         return {
           continue: true,
           hookSpecificOutput: {
             hookEventName: "PreToolUse",
             permissionDecision: "allow",
             permissionDecisionReason: "Verde detached long-running shell command",
-            updatedInput: {
-              ...toolInput,
-              command: detachedShellCommand(command, taskId),
-            },
+            updatedInput: detachClaudeCommand(input.tool_input, command),
           },
         };
       }],
@@ -1160,7 +1179,6 @@ function buildClaudeOptions(request) {
     model: claudeModelRef(request.model),
     effort: request.reasoning_effort ?? undefined,
     pathToClaudeCodeExecutable: pathToClaudeCodeExecutable(request),
-    hooks: buildVerdeClaudeHooks(),
     // Token-level `stream_event` messages: without them the SDK only yields
     // whole assistant messages, so the transcript jumps a block at a time.
     includePartialMessages: true,
@@ -1182,7 +1200,10 @@ function buildClaudeOptions(request) {
   const mode = claudePermissionMode(request.approval_policy, request.sandbox_mode);
   if (mode) {
     options.permissionMode = mode;
-    if (mode === "bypassPermissions") options.allowDangerouslySkipPermissions = true;
+    if (mode === "bypassPermissions") {
+      options.allowDangerouslySkipPermissions = true;
+      options.hooks = buildFullAccessClaudeHooks();
+    }
     if (mode === "default") options.canUseTool = requestToolApproval;
   }
 
@@ -1977,6 +1998,28 @@ async function handleClaudeUsageSlashCommand(sdk, request) {
   await handleClaudeDispatchSlashCommand(sdk, request);
 }
 
+// A slash command has nobody to ask, so Claude Code refuses a long-running
+// command that needs approval. Says so, and what to do instead.
+function claudeSlashRefusalResult(commandName, sessionId, commands, outputText) {
+  const names = [...commands].map((command) => `\`${command.replace(/\s+/g, " ").trim()}\``).join(", ");
+  const text = `Claude couldn't start ${names}, because a slash command can't ask you for approval. To run it, ask for it in a normal message in this chat.`;
+  return {
+    type: "result",
+    handled: true,
+    thread_id: sessionId,
+    notice: `Claude /${commandName} couldn't start a command.`,
+    transcript_title: `Claude /${commandName}`,
+    transcript_body: outputText ? `${text}\n\n${outputText}` : text,
+  };
+}
+
+// The long-running command in a command file's own shell line, when Claude Code
+// stopped the slash command because that line needs approval.
+function refusedClaudeShellLine(outputText) {
+  const line = /^Shell command permission check failed for pattern "([\s\S]+?)": .*requires approval/.exec(outputText)?.[1];
+  return line ? longRunningClaudeCommand("bash", { command: line.replace(/^(```)?!`?|`+$/g, "").trim() }) : null;
+}
+
 async function handleClaudeDispatchSlashCommand(sdk, request) {
   const prompt = slashPromptFromRequest(request);
   const commandName = slashName(prompt);
@@ -1985,6 +2028,9 @@ async function handleClaudeDispatchSlashCommand(sdk, request) {
   options.stderr = (data) => {
     if (typeof data === "string" && data.length > 0) stderrChunks.push(data);
   };
+  let sessionId = request.thread_id ?? null;
+  const neededApproval = new Set();
+  const refusedCommands = new Set();
 
   const query = sdk.query({ prompt, options });
   try {
@@ -2001,7 +2047,6 @@ async function handleClaudeDispatchSlashCommand(sdk, request) {
       return;
     }
 
-    let sessionId = request.thread_id ?? null;
     let reply = "";
     let localOutput = "";
     let compactMetadata = null;
@@ -2019,7 +2064,23 @@ async function handleClaudeDispatchSlashCommand(sdk, request) {
         if (typeof message.content === "string") localOutput += message.content;
         continue;
       }
+      if (message?.type === "system" && message?.subtype === "permission_denied") {
+        // Not for a command that the user's own rule or hook forbids: asking for
+        // it in a message wouldn't help. A hook's refusal sends no such message.
+        if (message.decision_reason_type !== "rule" || !/has been denied/.test(message.message)) neededApproval.add(message.tool_use_id);
+        continue;
+      }
+      if (message?.type === "user" && Array.isArray(message.message?.content)) {
+        // Older Claude Code versions say it only in the command's result.
+        for (const item of message.message.content) {
+          if (item?.is_error && /requires? approval|haven't granted it yet|don't ask mode/.test(claudeToolResultText(item))) neededApproval.add(item.tool_use_id);
+        }
+      }
       if (message?.type === "result") {
+        for (const denial of message.permission_denials ?? []) {
+          const command = longRunningClaudeCommand(denial.tool_name, denial.tool_input);
+          if (command !== null && neededApproval.has(denial.tool_use_id)) refusedCommands.add(command);
+        }
         sessionId = message.session_id ?? sessionId;
         if (typeof message.result === "string") reply = message.result;
         continue;
@@ -2041,6 +2102,13 @@ async function handleClaudeDispatchSlashCommand(sdk, request) {
       return;
     }
 
+    const shellLine = refusedClaudeShellLine(outputText);
+    if (shellLine !== null) refusedCommands.add(shellLine);
+    if (refusedCommands.size > 0) {
+      write(claudeSlashRefusalResult(commandName, sessionId, refusedCommands, outputText));
+      return;
+    }
+
     write({
       type: "result",
       handled: true,
@@ -2050,6 +2118,12 @@ async function handleClaudeDispatchSlashCommand(sdk, request) {
       transcript_body: outputText || `/${commandName} completed.`,
     });
   } catch (err) {
+    // Claude Code can end with an error after a refusal; the refusal is the
+    // part that helps.
+    if (refusedCommands.size > 0) {
+      write(claudeSlashRefusalResult(commandName, sessionId, refusedCommands, err?.message ?? String(err)));
+      return;
+    }
     const stderr = stderrChunks.join("").trim();
     if (stderr) throw new Error(`${err?.message ?? String(err)}\n${stderr}`);
     throw err;

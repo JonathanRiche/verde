@@ -273,6 +273,131 @@ test('workspace roots reach Claude on resumed turns without widening permission 
   assert.equal(options.allowDangerouslySkipPermissions, undefined);
 });
 
+// ---- Long-running commands ----
+
+const SUPERVISED = { approval_policy: 'on_request', sandbox_mode: 'workspace_write' };
+const FULL_ACCESS = { approval_policy: 'never', sandbox_mode: 'danger_full_access' };
+
+// Runs one shell call the way Claude Code decides it: Verde's hooks first, then
+// the person. `ran` is the input that would run, or null when it was refused.
+// `answer` gets each approval request before it is answered.
+async function runShellCall(command, { request = SUPERVISED, answer, agentID, platform = 'linux', toolInput = {} } = {}) {
+  const { context, events } = bridge();
+  Object.assign(context, { join, tmpdir: () => 'C:\\Temp', Buffer });
+  context.process.platform = platform;
+  const options = context.buildClaudeOptions(request);
+  const original = { command, description: 'Prepare the project', ...toolInput };
+  let input = original;
+  let allowed = options.permissionMode === 'bypassPermissions';
+  for (const { hooks } of options.hooks?.PreToolUse ?? []) for (const hook of hooks) {
+    const output = (await hook({ tool_name: 'Bash', tool_input: input })).hookSpecificOutput ?? {};
+    input = output.updatedInput ?? input;
+    if (output.permissionDecision === 'allow') allowed = true;
+  }
+  if (!allowed && options.canUseTool) {
+    const decision = options.canUseTool('Bash', input, { toolUseID: 'call', signal: new AbortController().signal, description: original.description, agentID });
+    const asked = events.find(e => e.type === 'approval_request');
+    context.handleInputLine(JSON.stringify({ type: 'approval_response', request_id: asked.request_id, decision: await answer(asked, events) }));
+    const result = await decision;
+    allowed = result.behavior === 'allow';
+    input = result.updatedInput ?? input;
+  }
+  return { ran: allowed ? input : null, original, events, asked: events.filter(e => e.type === 'approval_request') };
+}
+const backgroundRows = events => events.filter(e => e.title === 'Background command');
+
+const LONG_RUNNING = [
+  'npm run dev',
+  'cd web; bun run dev',
+  'npm run dev | tee dev.log',
+];
+
+for (const agentID of [undefined, 'child']) {
+  test(`a supervised chat asks before a long-running command, and shows all of it${agentID ? ' (sub-agent)' : ''}`, { timeout: 2000 }, async () => {
+    for (const command of LONG_RUNNING) {
+      const { ran, events, asked } = await runShellCall(command, { agentID, answer: (request, soFar) => {
+        assert.ok(request.body.endsWith(`\n\n${command}`), command);
+        assert.match(request.body, /^Keeps running in the background/);
+        assert.equal(soFar.length, 1);
+        return 'deny';
+      } });
+      assert.equal(asked.length, 1, command);
+      assert.equal(ran, null, command);
+      // Refused: nothing says that it started.
+      assert.deepEqual(events.map(e => e.type), ['approval_request']);
+    }
+  });
+}
+
+for (const [level, request] of [['supervised', SUPERVISED], ['full-access', FULL_ACCESS]]) {
+  test(`a long-running command of a ${level} chat starts, keeps running, shows up and can be stopped`, { timeout: 15000, skip: process.platform === 'win32' }, async () => {
+    const dir = fs.mkdtempSync(join(tmpdir(), 'verde-bridge-long-'));
+    const file = join(dir, 'started');
+    const until = async done => { for (let i = 0; i < 200 && !done(); i += 1) await new Promise(resolve => setTimeout(resolve, 20)); assert.ok(done()); };
+    let paths = [], pid = 0;
+    const alive = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
+    try {
+      const command = 'npm run dev';
+      // The stand-in for npm, read by the login shell that runs the command.
+      fs.writeFileSync(join(dir, '.profile'), `npm() { touch '${file}'; exec sleep 60; }\n`);
+      const { ran, original, events, asked } = await runShellCall(command, { request, toolInput: { timeout: 5000 }, answer: () => 'approve' });
+      assert.equal(asked.length, level === 'supervised' ? 1 : 0);
+      assert.equal(fs.existsSync(file), false);
+      const [row, ...more] = backgroundRows(events);
+      assert.equal(more.length, 0);
+      assert.ok(row.body.startsWith(`${command}\n\nVerde task ID: vbg`));
+      paths = ['command', 'log', 'pid'].map(kind => `/tmp/verde-claude-bg-${/task ID: (\w+)/.exec(row.body)[1]}.${kind}`);
+      assert.deepEqual({ ...ran, command: null }, { ...original, command: null });
+
+      // Claude's shell call returns at once; the command goes on without it.
+      const output = execFileSync('/bin/sh', ['-c', ran.command], { encoding: 'utf8', timeout: 5000, env: { ...process.env, HOME: dir } });
+      pid = Number(/^Verde background task vbg\w+ started\. PID: (\d+)\./.exec(output)[1]);
+      assert.equal(readFileSync(paths[2], 'utf8').trim(), String(pid));
+      await until(() => fs.existsSync(file));
+      assert.ok(alive());
+
+      execFileSync('/bin/sh', ['-c', /^Stop command: (.*)$/m.exec(row.body)[1]]);
+      await until(() => !alive());
+    } finally {
+      if (pid && alive()) process.kill(pid, 'SIGKILL');
+      for (const path of paths) fs.rmSync(path, { force: true });
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
+test('on Windows the approval shows the command, not its encoded launcher', { timeout: 2000 }, async () => {
+  const command = 'npm run dev -- --port 3000';
+  const { ran, asked } = await runShellCall(command, { platform: 'win32', answer: () => 'approve' });
+  assert.ok(asked[0].body.endsWith(`\n\n${command}`));
+  assert.doesNotMatch(asked[0].body, /EncodedCommand/);
+  assert.match(ran.command, /^powershell\.exe .* -EncodedCommand /);
+});
+
+test('a full-access chat starts a long-running command in the background without asking', { timeout: 2000 }, async () => {
+  for (const command of LONG_RUNNING) {
+    const { ran, events, asked } = await runShellCall(command, { request: FULL_ACCESS });
+    assert.equal(asked.length, 0, command);
+    assert.equal(backgroundRows(events).length, 1, command);
+    assert.match(ran.command, /setsid sh -lc '/);
+  }
+});
+
+test('other commands are asked for and run as they are', { timeout: 2000 }, async () => {
+  const { ran, original, events, asked } = await runShellCall('npm run build', { answer: () => 'approve' });
+  assert.equal(asked[0].body, 'Prepare the project');
+  assert.deepEqual(ran, original);
+  assert.equal(backgroundRows(events).length, 0);
+});
+
+test('only a full-access chat has a hook that allows commands', () => {
+  const { context } = bridge();
+  for (const request of [SUPERVISED, {}, { approval_policy: 'never' }, { mid_task_reply: true }]) {
+    assert.equal(context.buildClaudeOptions(request).hooks?.PreToolUse, undefined);
+  }
+  assert.equal(context.buildClaudeOptions(FULL_ACCESS).hooks.PreToolUse.length, 1);
+});
+
 const signInRequired = 'Claude Code is not signed in. Sign in, then send your message again.';
 test('signed-out Claude reports sign-in instead of the synthetic stop reason', { timeout: 2000 }, async () => {
   const { context } = bridge();
@@ -1144,4 +1269,54 @@ test('a failure never quotes the chat key', () => {
   const { context, events } = bridge();
   vm.runInContext('fail', context)(`bad header X-Verde-Chat-Key: ${CHAT_KEY}, cut ${CHAT_KEY.slice(0, 20)}`);
   assert.equal(events[0].message, 'bad header X-Verde-Chat-Key: vck1_***, cut vck1_***');
+});
+
+// Slash commands: a long-running command that needs approval is refused, and
+// the person reads what happened and what to do instead.
+const slashCommandResult = async (messages, failure) => {
+  const { context, events } = bridge();
+  await context.handleClaudeDispatchSlashCommand({ query: () => ({
+    supportedCommands: async () => [{ name: 'serve' }],
+    async *[Symbol.asyncIterator]() { yield* messages; if (failure) throw new Error(failure); },
+  }) }, { slash_command: 'serve', raw_text: '/serve', args: '' });
+  assert.equal(events.length, 1);
+  return events[0];
+};
+const refusedCall = (command, reason, message) => [
+  { type: 'system', subtype: 'permission_denied', tool_name: 'Bash', tool_use_id: 'call', decision_reason_type: reason, message },
+  { type: 'result', result: 'reply', permission_denials: [{ tool_name: 'Bash', tool_use_id: 'call', tool_input: { command } }] },
+];
+const refusalText = "Claude couldn't start `npm run dev`, because a slash command can't ask you for approval. To run it, ask for it in a normal message in this chat.";
+
+test('a slash command says that a long-running command needs a normal message', async () => {
+  const refused = refusedCall('npm run dev', 'other', 'This command requires approval');
+  const shown = await slashCommandResult(refused);
+  assert.equal(shown.notice, "Claude /serve couldn't start a command.");
+  assert.equal(shown.transcript_title, 'Claude /serve');
+  assert.equal(shown.transcript_body, `${refusalText}\n\nreply`);
+  // Without a reply, and when Claude Code ends with an error.
+  assert.equal((await slashCommandResult([refused[0], { ...refused[1], result: '' }])).transcript_body, refusalText);
+  assert.equal((await slashCommandResult(refused, 'stopped')).transcript_body, `${refusalText}\n\nstopped`);
+  // An older Claude Code says it only in the command's result.
+  const older = { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'call', content: 'This command requires approval', is_error: true }] } };
+  assert.equal((await slashCommandResult([older, refused[1]])).transcript_body, `${refusalText}\n\nreply`);
+  // A shell line in the command file itself.
+  for (const line of ['!`npm run dev`', '```!\nnpm run dev\n```']) {
+    const output = `Shell command permission check failed for pattern "${line}": This command requires approval`;
+    assert.equal((await slashCommandResult([{ type: 'result', result: output }])).transcript_body, `${refusalText}\n\n${output}`);
+  }
+});
+
+test('a slash command gives no such advice for other results', async () => {
+  for (const messages of [
+    [{ type: 'result', result: 'reply', permission_denials: [] }],
+    refusedCall('npm run dev', 'rule', 'Permission to use Bash with command npm run dev has been denied.'),
+    // Refused by the user's own hook: listed, but without a message of its own.
+    refusedCall('npm run dev').slice(1),
+    refusedCall('touch notes', 'other', 'This command requires approval'),
+  ]) {
+    const shown = await slashCommandResult(messages);
+    assert.equal(shown.notice, 'Claude /serve completed.');
+    assert.equal(shown.transcript_body, 'reply');
+  }
 });
