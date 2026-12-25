@@ -33,6 +33,12 @@ const MAX_IMPORT_PAGES = 500;
 const POLL_INTERVAL_MS: u64 = 150;
 const MAX_POLL_ATTEMPTS = 24_000;
 const EMPTY_IDLE_GRACE_POLLS: usize = 16;
+/// A sub-agent that ends reports to the chat, which then takes one more round.
+/// The hand-over takes milliseconds, so rest counts only when seen twice.
+const SUBAGENT_REST_POLLS: usize = 2;
+const MAX_SUBAGENT_DEPTH: usize = 16;
+const SUBAGENT_STOP_INTERVAL_MS: u64 = 50;
+const MAX_SUBAGENT_STOP_ATTEMPTS: usize = 40;
 /// Working-tree diffs run `git diff` inside the service; sample them every
 /// ~1.5s instead of on every poll tick.
 const DIFF_POLL_STRIDE: usize = 10;
@@ -320,8 +326,41 @@ pub const Client = struct {
         };
     }
 
+    /// Stops the chat and every sub-agent it started.
     pub fn interruptThread(self: *Client, request: provider_types.InterruptThreadRequest) !void {
-        const path = try self.apiPathAlloc("/session/{s}/interrupt", .{request.thread_id}, null);
+        const chat_result = self.interruptSession(request.thread_id);
+        self.interruptSubagents(request.thread_id) catch |err| {
+            log.warn("failed to stop OpenCode sub-agents: {s}", .{@errorName(err)});
+        };
+        return chat_result;
+    }
+
+    /// OpenCode stops one session at a time, and a stopped sub-agent still
+    /// reports back, which wakes the chat once more. Bounded, so an OpenCode
+    /// that does not react cannot hold up the stop.
+    fn interruptSubagents(self: *Client, session_id: []const u8) !void {
+        var sessions: ChatSessions = .{ .allocator = self.allocator, .session_id = session_id };
+        defer sessions.deinit();
+
+        var attempt: usize = 0;
+        while (attempt < MAX_SUBAGENT_STOP_ATTEMPTS) : (attempt += 1) {
+            try self.refreshChatSessions(&sessions);
+            // The second look covers a sub-agent that was just being started.
+            if (!sessions.had_subagents and attempt > 0) return;
+            if (sessions.had_subagents and sessions.rest_polls >= SUBAGENT_REST_POLLS) return;
+            for (sessions.working_subagents.items) |subagent_id| {
+                self.interruptSession(subagent_id) catch |err| {
+                    log.warn("failed to stop an OpenCode sub-agent: {s}", .{@errorName(err)});
+                };
+            }
+            if (sessions.had_subagents and sessions.chat_active) try self.interruptSession(session_id);
+            if (self.poll_interval_ms > 0) sleepMs(SUBAGENT_STOP_INTERVAL_MS);
+        }
+        log.warn("OpenCode sub-agents still work after stop", .{});
+    }
+
+    fn interruptSession(self: *Client, session_id: []const u8) !void {
+        const path = try self.apiPathAlloc("/session/{s}/interrupt", .{session_id}, null);
         defer self.allocator.free(path);
 
         const response = try self.requestJson(.POST, path, "{}");
@@ -452,6 +491,9 @@ pub const Client = struct {
         var last_task_summary: ?[]u8 = null;
         defer if (last_task_summary) |summary| self.allocator.free(summary);
 
+        var sessions: ChatSessions = .{ .allocator = self.allocator, .session_id = session_id };
+        defer sessions.deinit();
+
         var prompt_listed = false;
         var attempt: usize = 0;
         while (attempt < MAX_POLL_ATTEMPTS) : (attempt += 1) {
@@ -464,7 +506,7 @@ pub const Client = struct {
                 };
                 return error.OpencodeTurnInterrupted;
             }
-            const has_pending_permissions = try self.handlePendingPermissions(session_id, request, &handled_permission_ids);
+            const has_pending_permissions = try self.handlePendingPermissions(session_id, .chat, request, &handled_permission_ids);
             var latest_snapshot = try self.fetchAssistantSnapshot(self.allocator, session_id, user_message_id, &prompt_listed);
             defer latest_snapshot.deinit(self.allocator);
 
@@ -483,19 +525,30 @@ pub const Client = struct {
                 std.mem.trim(u8, streamed_text, &std.ascii.whitespace).len > 0 or
                 latest_snapshot.hasRenderableContent();
 
-            if (!has_pending_permissions and (stream_terminal or latest_snapshot.isTerminalForPrompt())) {
-                break;
+            // Read after the reply: a sub-agent is at work before the round
+            // that started it ends, so none is overlooked here.
+            try self.refreshChatSessions(&sessions);
+            for (sessions.working_subagents.items) |subagent_id| {
+                _ = try self.handlePendingPermissions(subagent_id, .subagent, request, &handled_permission_ids);
             }
 
-            if (!has_pending_permissions and event_stream_context == null) {
-                const active = try self.sessionIsActive(session_id);
-                if (!active and has_output_activity) break;
-                if (!active and attempt + 1 >= EMPTY_IDLE_GRACE_POLLS) break;
-            } else if (!has_pending_permissions and attempt + 1 >= EMPTY_IDLE_GRACE_POLLS and attempt % DIFF_POLL_STRIDE == 0) {
-                // The SSE subscription can miss a terminal event that fires
-                // before it connects (an execution that fails immediately),
-                // so periodically confirm the session is still running.
-                if (!try self.sessionIsActive(session_id)) break;
+            // Sub-agents work in the background while the chat's own round
+            // ends; the turn lasts until they are done and the chat has
+            // answered their reports.
+            if (!has_pending_permissions and sessions.working_subagents.items.len == 0) {
+                const at_rest = sessions.rest_polls >= if (sessions.had_subagents) SUBAGENT_REST_POLLS else 1;
+                const round_ended = stream_terminal or latest_snapshot.isTerminalForPrompt();
+                if (round_ended and (at_rest or !sessions.had_subagents)) break;
+
+                if (event_stream_context == null) {
+                    if (at_rest and has_output_activity) break;
+                    if (at_rest and attempt + 1 >= EMPTY_IDLE_GRACE_POLLS) break;
+                } else if (attempt + 1 >= EMPTY_IDLE_GRACE_POLLS and attempt % DIFF_POLL_STRIDE == 0) {
+                    // The SSE subscription can miss a terminal event that fires
+                    // before it connects (an execution that fails immediately),
+                    // so periodically confirm the session is still running.
+                    if (at_rest) break;
+                }
             }
 
             if (self.poll_interval_ms > 0) sleepMs(self.poll_interval_ms);
@@ -654,9 +707,13 @@ pub const Client = struct {
         return self.allocator.dupe(u8, response.body);
     }
 
+    /// Answers what one session waits for; `requester` says whether that is the
+    /// chat itself or a sub-agent. OpenCode takes an answer only through the
+    /// session that asked.
     fn handlePendingPermissions(
         self: *Client,
         session_id: []const u8,
+        requester: PermissionRequester,
         request: provider_types.SendPromptRequest,
         handled_permission_ids: *std.ArrayList([]u8),
     ) !bool {
@@ -688,7 +745,7 @@ pub const Client = struct {
             const decision: provider_types.ApprovalDecision = if (try workspaceDirectoryApproved(self.allocator, item, request.workspace_roots)) .approve else switch (request.approval_policy orelse .on_request) {
                 .never => .approve,
                 .on_request => if (request.on_approval_request) |on_approval_request|
-                    try self.requestPermissionApproval(item, request_id, request.stream_context, on_approval_request)
+                    try self.requestPermissionApproval(item, request_id, requester, request.stream_context, on_approval_request)
                 else
                     .deny,
             };
@@ -704,11 +761,16 @@ pub const Client = struct {
         self: *Client,
         value: std.json.Value,
         request_id: []const u8,
+        requester: PermissionRequester,
         context: ?*anyopaque,
         on_approval_request: *const fn (?*anyopaque, provider_types.ApprovalRequest) provider_types.ApprovalDecision,
     ) !provider_types.ApprovalDecision {
         const action = getOptionalObjectString(value, "action") orelse "permission";
-        const title = try std.fmt.allocPrint(self.allocator, "OpenCode wants {s} permission", .{action});
+        const asking = switch (requester) {
+            .chat => "OpenCode",
+            .subagent => "An OpenCode sub-agent",
+        };
+        const title = try std.fmt.allocPrint(self.allocator, "{s} wants {s} permission", .{ asking, action });
         defer self.allocator.free(title);
 
         const body = try buildPermissionBody(self.allocator, value);
@@ -739,7 +801,9 @@ pub const Client = struct {
         const response = try self.requestJson(.POST, path, body);
         defer self.allocator.free(response.body);
 
-        if (response.status != .ok and response.status != .no_content) {
+        // Not found: answered in the user's own OpenCode window meanwhile, or
+        // the session that asked has ended.
+        if (response.status != .ok and response.status != .no_content and response.status != .not_found) {
             return error.OpencodeRequestFailed;
         }
     }
@@ -789,7 +853,9 @@ pub const Client = struct {
         return snapshot;
     }
 
-    fn sessionIsActive(self: *Client, session_id: []const u8) !bool {
+    /// Reads which sessions the service is running (one that waits for an
+    /// answer counts as running) and keeps the ones that belong to this chat.
+    fn refreshChatSessions(self: *Client, sessions: *ChatSessions) !void {
         const path = try self.apiPathAlloc("/session/active", .{}, null);
         defer self.allocator.free(path);
         const response = try self.requestJson(.GET, path, null);
@@ -800,9 +866,51 @@ pub const Client = struct {
         var parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, response.body, .{});
         defer parsed.deinit();
 
-        const active = getObjectField(parsed.value, "data") orelse return false;
-        if (active != .object) return false;
-        return active.object.get(session_id) != null;
+        sessions.chat_active = false;
+        sessions.working_subagents.clearRetainingCapacity();
+        const active = getObjectField(parsed.value, "data") orelse .null;
+        if (active == .object) {
+            for (active.object.keys()) |id| {
+                if (std.mem.eql(u8, id, sessions.session_id)) {
+                    sessions.chat_active = true;
+                } else if (try self.sessionDescendsFromChat(sessions, id, 0) orelse false) {
+                    // The map owns the id for as long as `sessions` lives.
+                    try sessions.working_subagents.append(sessions.allocator, sessions.descends.getKey(id).?);
+                }
+            }
+        }
+        if (sessions.working_subagents.items.len > 0) sessions.had_subagents = true;
+        const at_rest = !sessions.chat_active and sessions.working_subagents.items.len == 0;
+        sessions.rest_polls = if (at_rest) sessions.rest_polls + 1 else 0;
+    }
+
+    /// Follows `parentID` upwards, so a sub-agent's own sub-agents count too.
+    /// The service also runs other chats and the user's own window, whose
+    /// sessions are not this chat's. Null when a session cannot be read; the
+    /// next look asks again.
+    fn sessionDescendsFromChat(self: *Client, sessions: *ChatSessions, session_id: []const u8, depth: usize) anyerror!?bool {
+        if (sessions.descends.get(session_id)) |known| return known;
+        if (depth >= MAX_SUBAGENT_DEPTH) return null;
+
+        const path = try self.apiPathAlloc("/session/{s}", .{session_id}, null);
+        defer self.allocator.free(path);
+        const response = try self.requestJson(.GET, path, null);
+        defer self.allocator.free(response.body);
+        if (response.status != .ok) return null;
+
+        var parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, response.body, .{});
+        defer parsed.deinit();
+        const session = getObjectField(parsed.value, "data") orelse return null;
+        const descends = descends: {
+            const parent_id = getOptionalObjectString(session, "parentID") orelse break :descends false;
+            if (std.mem.eql(u8, parent_id, sessions.session_id)) break :descends true;
+            break :descends try self.sessionDescendsFromChat(sessions, parent_id, depth + 1) orelse return null;
+        };
+
+        const owned_id = try sessions.allocator.dupe(u8, session_id);
+        errdefer sessions.allocator.free(owned_id);
+        try sessions.descends.put(sessions.allocator, owned_id, descends);
+        return descends;
     }
 
     fn fetchAllMessagesAlloc(self: *Client, allocator: std.mem.Allocator, session_id: []const u8) ![]provider_types.ChatMessage {
@@ -1198,6 +1306,31 @@ const AssistantSnapshot = struct {
         if (self.message_id == null) return false;
         if (std.mem.trim(u8, self.text, &std.ascii.whitespace).len > 0) return true;
         return self.error_message != null;
+    }
+};
+
+const PermissionRequester = enum { chat, subagent };
+
+/// Which of the service's running sessions belong to one chat. OpenCode gives
+/// every sub-agent a session of its own, linked by `parentID`.
+const ChatSessions = struct {
+    allocator: std.mem.Allocator,
+    session_id: []const u8,
+    /// Session id → whether it descends from `session_id`. A session never
+    /// changes its parent, so each one is looked up once.
+    descends: std.StringHashMapUnmanaged(bool) = .empty,
+    chat_active: bool = false,
+    /// Sub-agents that work or wait right now; the ids belong to `descends`.
+    working_subagents: std.ArrayListUnmanaged([]const u8) = .empty,
+    had_subagents: bool = false,
+    /// Consecutive looks at which neither the chat nor a sub-agent was running.
+    rest_polls: usize = 0,
+
+    fn deinit(self: *ChatSessions) void {
+        var it = self.descends.keyIterator();
+        while (it.next()) |id| self.allocator.free(id.*);
+        self.descends.deinit(self.allocator);
+        self.working_subagents.deinit(self.allocator);
     }
 };
 
@@ -3235,6 +3368,60 @@ test "workspace directory approval checks real roots and never grants other tool
     }
 }
 
+/// A sub-agent of the sub-agent `ses_child` of the chat `ses_1`. It runs until
+/// its permission request is answered or it is stopped; the chat then takes
+/// one more round. A session of another chat runs next to them all the time.
+const FakeSubagent = struct {
+    const Answer = enum(u8) { none, once, reject };
+
+    /// Requests at which the chat still works after the sub-agent has ended.
+    chat_rounds: usize = 3,
+    ended: bool = false,
+    answer: std.atomic.Value(Answer) = .init(.none),
+    interrupts: std.atomic.Value(usize) = .init(0),
+    other_session_touched: std.atomic.Value(bool) = .init(false),
+
+    fn respond(self: *FakeSubagent, path: []const u8, request_body: []const u8) ?[]const u8 {
+        if (std.mem.startsWith(u8, path, "/api/session/ses_other/")) self.other_session_touched.store(true, .release);
+        if (std.mem.eql(u8, path, "/api/session/active")) {
+            if (!self.ended) return "{\"data\":{\"ses_other\":{},\"ses_grandchild\":{}}}";
+            if (self.chat_rounds == 0) return "{\"data\":{\"ses_other\":{}}}";
+            self.chat_rounds -= 1;
+            // First the moment in which nothing of the chat runs.
+            if (self.chat_rounds == 2) return "{\"data\":{\"ses_other\":{}}}";
+            return "{\"data\":{\"ses_other\":{},\"ses_1\":{}}}";
+        }
+        if (std.mem.eql(u8, path, "/api/session/ses_grandchild")) return "{\"data\":{\"id\":\"ses_grandchild\",\"parentID\":\"ses_child\"}}";
+        if (std.mem.eql(u8, path, "/api/session/ses_child")) return "{\"data\":{\"id\":\"ses_child\",\"parentID\":\"ses_1\"}}";
+        if (std.mem.eql(u8, path, "/api/session/ses_other")) return "{\"data\":{\"id\":\"ses_other\"}}";
+        if (std.mem.eql(u8, path, "/api/session/ses_grandchild/permission")) {
+            if (self.ended) return "{\"data\":[]}";
+            return
+            \\{"data":[{"id":"per_1","sessionID":"ses_grandchild","action":"shell","resources":["make"]}]}
+            ;
+        }
+        if (std.mem.eql(u8, path, "/api/session/ses_grandchild/permission/per_1/reply")) {
+            self.answer.store(if (std.mem.indexOf(u8, request_body, "once") != null) .once else .reject, .release);
+            self.ended = true;
+            return "{}";
+        }
+        if (std.mem.eql(u8, path, "/api/session/ses_grandchild/interrupt")) {
+            _ = self.interrupts.fetchAdd(1, .acq_rel);
+            self.ended = true;
+            return "{}";
+        }
+        if (std.mem.eql(u8, path, "/api/session/ses_1/message")) {
+            if (self.chat_rounds > 0) return
+            \\{"data":[{"id":"idle_1","type":"idle","outcome":"succeeded"},{"id":"msg_a1","type":"assistant","finish":"stop","content":[{"type":"text","text":"started"}]},{"id":"msg_user","type":"user","text":"hello"}]}
+            ;
+            return
+            \\{"data":[{"id":"idle_2","type":"idle","outcome":"succeeded"},{"id":"msg_a2","type":"assistant","finish":"stop","content":[{"type":"text","text":"built"}]},{"id":"syn_1","type":"synthetic","text":"report"},{"id":"idle_1","type":"idle","outcome":"succeeded"},{"id":"msg_a1","type":"assistant","finish":"stop","content":[{"type":"text","text":"started"}]},{"id":"msg_user","type":"user","text":"hello"}]}
+            ;
+        }
+        return null;
+    }
+};
+
 /// Loopback stand-in for the OpenCode service routes `waitForPromptResult`
 /// polls. Bodies are fixed per fixture; interrupts are counted.
 const FakeOpenCodeService = struct {
@@ -3248,7 +3435,8 @@ const FakeOpenCodeService = struct {
     /// Served for the first requests instead, while `earlier_polls` lasts.
     earlier_messages_body: []const u8 = "",
     earlier_polls: usize = 0,
-    active_body: []const u8,
+    active_body: []const u8 = "{\"data\":{}}",
+    subagent: ?FakeSubagent = null,
 
     fn start(self: *FakeOpenCodeService) !void {
         const io = self.threaded.io();
@@ -3287,8 +3475,17 @@ const FakeOpenCodeService = struct {
         var server: std.http.Server = .init(&reader.interface, &writer.interface);
         var request = try server.receiveHead();
         const target = request.head.target;
-        const path = target[0 .. std.mem.indexOfScalar(u8, target, '?') orelse target.len];
-        const body = if (std.mem.endsWith(u8, path, "/interrupt")) blk: {
+        // Reading the body reuses the buffer the target points into.
+        const path = try std.testing.allocator.dupe(u8, target[0 .. std.mem.indexOfScalar(u8, target, '?') orelse target.len]);
+        defer std.testing.allocator.free(path);
+        var request_body_buf: [1024]u8 = undefined;
+        const request_body = if (request.head.content_length != null)
+            try request.readerExpectNone(&request_body_buf).allocRemaining(std.testing.allocator, .limited(request_body_buf.len))
+        else
+            "";
+        defer std.testing.allocator.free(request_body);
+        const subagent_body = if (self.subagent) |*subagent| subagent.respond(path, request_body) else null;
+        const body = if (subagent_body) |text| text else if (std.mem.endsWith(u8, path, "/interrupt")) blk: {
             _ = self.interrupts.fetchAdd(1, .acq_rel);
             break :blk "{}";
         } else if (std.mem.endsWith(u8, path, "/permission"))
@@ -3313,6 +3510,17 @@ const FakeOpenCodeSink = struct {
     polls: usize = 0,
     failure_buffer: [256]u8 = undefined,
     failure_len: usize = 0,
+    approvals: usize = 0,
+    approval_title_buffer: [128]u8 = undefined,
+    approval_title_len: usize = 0,
+
+    fn approve(context: ?*anyopaque, request: provider_types.ApprovalRequest) provider_types.ApprovalDecision {
+        const self: *FakeOpenCodeSink = @ptrCast(@alignCast(context orelse return .deny));
+        self.approvals += 1;
+        self.approval_title_len = @min(request.title.len, self.approval_title_buffer.len);
+        @memcpy(self.approval_title_buffer[0..self.approval_title_len], request.title[0..self.approval_title_len]);
+        return .approve;
+    }
 
     fn shouldStop(context: ?*anyopaque) bool {
         const self: *FakeOpenCodeSink = @ptrCast(@alignCast(context orelse return false));
@@ -3424,6 +3632,63 @@ test "OpenCode stop ends a turn the service never finishes" {
         client.waitForPromptResult(std.testing.allocator, "ses_1", "msg_user", "", request, &stream_context),
     );
     try std.testing.expectEqual(@as(usize, 1), service.interrupts.load(.acquire));
+}
+
+test "OpenCode sub-agents ask in their chat and keep its turn open" {
+    const cases = [_]struct { policy: provider_types.ApprovalPolicy, person: bool, asked: usize, answer: FakeSubagent.Answer }{
+        .{ .policy = .on_request, .person = true, .asked = 1, .answer = .once },
+        // Without a person to ask, supervised means no.
+        .{ .policy = .on_request, .person = false, .asked = 0, .answer = .reject },
+        // The user's own OpenCode rules can ask in a full-access chat too.
+        .{ .policy = .never, .person = true, .asked = 0, .answer = .once },
+    };
+    for (cases) |case| {
+        var service: FakeOpenCodeService = .{
+            .threaded = .init(std.testing.allocator, .{}),
+            .messages_body = "",
+            .subagent = .{},
+        };
+        try service.start();
+        defer service.stop();
+        var client = try fakeOpenCodeClient(&service);
+        defer client.deinit();
+
+        var sink: FakeOpenCodeSink = .{};
+        const reply = try client.waitForPromptResult(std.testing.allocator, "ses_1", "msg_user", "", .{
+            .prompt = "hello",
+            .stream_context = &sink,
+            .approval_policy = case.policy,
+            .on_approval_request = if (case.person) FakeOpenCodeSink.approve else null,
+        }, null);
+        defer std.testing.allocator.free(reply);
+        // The reply is the one the chat gives after the sub-agent's report.
+        try std.testing.expectEqualStrings("built", reply);
+        try std.testing.expectEqual(case.asked, sink.approvals);
+        try std.testing.expectEqual(case.answer, service.subagent.?.answer.load(.acquire));
+        try std.testing.expect(!service.subagent.?.other_session_touched.load(.acquire));
+        if (case.asked > 0) try std.testing.expectEqualStrings(
+            "An OpenCode sub-agent wants shell permission",
+            sink.approval_title_buffer[0..sink.approval_title_len],
+        );
+    }
+}
+
+test "OpenCode stop ends the chat's sub-agents and no other session" {
+    var service: FakeOpenCodeService = .{
+        .threaded = .init(std.testing.allocator, .{}),
+        .messages_body = "",
+        .subagent = .{},
+    };
+    try service.start();
+    defer service.stop();
+    var client = try fakeOpenCodeClient(&service);
+    defer client.deinit();
+
+    try client.interruptThread(.{ .thread_id = "ses_1" });
+    try std.testing.expectEqual(@as(usize, 1), service.subagent.?.interrupts.load(.acquire));
+    // The chat itself, once more for each look at which the report woke it.
+    try std.testing.expectEqual(@as(usize, 3), service.interrupts.load(.acquire));
+    try std.testing.expect(!service.subagent.?.other_session_touched.load(.acquire));
 }
 
 test "OpenCode follow-up waits for its own prompt instead of taking the last reply" {
