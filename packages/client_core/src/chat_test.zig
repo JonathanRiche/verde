@@ -3832,6 +3832,82 @@ test "a chat on a model the host no longer lists still changes its other setting
     try eql("high", (try shownSelection(&f)).effort.?);
 }
 
+/// A codex chat running `effort`, with a live list of one model with effort choices and one without.
+fn openCodex(f: *Fixture, effort: ?[]const u8, stored: ?[]const u8) !void {
+    try hostWrites(f, .{ .provider = "codex", .model_ref = "gpt-6-sol", .reasoning_effort = effort });
+    _ = try f.intent("thread_open", .{});
+    _ = try f.storage(stored, false);
+    try f.recorded("chat.message.list", @embedFile("fixtures/chat/page-0.json"));
+    try f.reply("provider.models.list", .{ .models = .{
+        .{ .model_id = "gpt-6-sol", .model_name = "GPT-6 Sol", .codex_effort_values = .{ "low", "medium", "high" } },
+        .{ .model_id = "gpt-6-plain", .model_name = "GPT-6 Plain", .reasoning_supported = false },
+    } });
+    try drainStorage(f);
+}
+
+fn expectEffort(f: *Fixture, want: ?[]const u8) !void {
+    try eql(want orelse "(none)", (try shownSelection(f)).effort orelse "(none)");
+}
+
+test "a picked Default effort is shown as picked and sent as unset" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try openCodex(&f, "high", null);
+    try expectEffort(&f, "high");
+    try pick(&f, .{ .effort = @as(?[]const u8, "") });
+    // Null would read as "nothing known", and a companion would keep its old effort.
+    try expectEffort(&f, "");
+    // It stays picked while other settings change, and until the host has it.
+    try pick(&f, .{ .access = @as(?[]const u8, "supervised") });
+    try expectEffort(&f, "");
+    // The host never sees "": an unset effort is its default.
+    try f.draft("Continue");
+    _ = try f.intent("send", .{ .draft_revision = try draftRevision(&f) });
+    try f.reply("daemon.client.register", .{ .client_id = "client" });
+    const sent = p.get(try f.params("chat.thread.upsert"), "thread");
+    try expect(p.get(sent, "reasoning_effort") == .null);
+    try expect(p.get(sent, "reasoning_variant") == .null);
+    try f.reply("chat.thread.upsert", .{ .store_revision = 2 });
+    try expect(p.get(try f.params("chat.turn.start"), "reasoning_effort") == .null);
+}
+
+test "an effort nobody picked, or a model without effort choices, never reads as Default" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try openCodex(&f, null, null);
+    try expectEffort(&f, null);
+    // The fallback pick for a model that lacks the old effort sends none.
+    try pick(&f, .{ .effort = @as(?[]const u8, null) });
+    try expectEffort(&f, null);
+    try pick(&f, .{ .model = @as(?[]const u8, "gpt-6-plain"), .effort = @as(?[]const u8, "") });
+    try expectEffort(&f, null);
+    // Default first, then a model without choices: nothing is picked any more.
+    try pick(&f, .{ .model = @as(?[]const u8, "gpt-6-sol"), .effort = @as(?[]const u8, "") });
+    try expectEffort(&f, "");
+    try pick(&f, .{ .model = @as(?[]const u8, "gpt-6-plain") });
+    try expectEffort(&f, null);
+}
+
+test "a stored Default effort counts as picked only until the chat runs it" {
+    // The last `effort` is the one the host had when the draft was stored.
+    const stored =
+        \\{{"version":1,"revision":5,"text":"","inputs":[],"selection":{{"provider":"codex","model":"gpt-6-sol","effort":"","access":null,"speed":null}},"selection_base":{{"provider":"codex","model":"gpt-6-sol","effort":{s},"access":null,"speed":null}}}}
+    ;
+    const Case = struct { stored: []const u8, host: ?[]const u8, shown: ?[]const u8 };
+    for ([_]Case{
+        .{ .stored = "\"high\"", .host = "high", .shown = "" },
+        .{ .stored = "\"high\"", .host = "low", .shown = "low" },
+        .{ .stored = "\"high\"", .host = null, .shown = null },
+        .{ .stored = "null", .host = null, .shown = null },
+        .{ .stored = "null", .host = "high", .shown = "high" },
+    }) |case| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        try openCodex(&f, case.host, try std.fmt.allocPrint(f.a(), stored, .{case.stored}));
+        try expectEffort(&f, case.shown);
+    }
+}
+
 test "an older host's listed `default` can still be picked for Claude" {
     var f = try Fixture.init();
     defer f.deinit();

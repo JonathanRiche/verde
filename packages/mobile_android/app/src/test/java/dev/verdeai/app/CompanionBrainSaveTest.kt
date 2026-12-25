@@ -3,6 +3,7 @@ package dev.verdeai.app
 import android.os.Looper
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.lifecycle.ViewModel
@@ -39,6 +40,7 @@ class CompanionBrainSaveTest {
     private val core = BrainCore()
     private val browse = MutableStateFlow(BrowseState(hostId = "alpha", row = HostRow(SavedHost("alpha", "Studio"), core.row)))
     private lateinit var chat: TranscriptModel
+    private lateinit var companion: CompanionModel
 
     @After fun cleanup() { compose.runOnUiThread { models.clear() } }
 
@@ -51,10 +53,10 @@ class CompanionBrainSaveTest {
     /** Lets everything a save could still trigger happen. */
     private fun settle() { repeat(20) { shadowOf(Looper.getMainLooper()).idle(); compose.waitForIdle(); Thread.sleep(10) } }
 
-    private fun openCompanion() {
+    private fun openCompanion(sheet: Boolean = false) {
         store.values[HostsModel.CATALOG_KEY] = CoreJson.encodeToString(HostCatalog(listOf(SavedHost("alpha", "Studio")), "alpha"))
         lateinit var hosts: HostsModel
-        lateinit var companion: CompanionModel
+        lateinit var manage: ManageModel
         compose.runOnUiThread {
             hosts = make(HostsModel::class.java) {
                 HostsModel(store) { saved ->
@@ -66,13 +68,15 @@ class CompanionBrainSaveTest {
         core.host = hosts.currentCoreOrNull("alpha")!!
         compose.runOnUiThread {
             companion = make(CompanionModel::class.java) { CompanionModel(hosts, browse) }
+            manage = make(ManageModel::class.java) { ManageModel(hosts, browse) }
             chat = make(TranscriptModel::class.java) { TranscriptModel(hosts, browse, WS, THREAD) }
         }
         await("companion") { companion.state.value.companions != null }
         compose.setContent {
             val state by companion.state.collectAsState()
             val seen by browse.collectAsState()
-            CompanionScreen("juniper", companion, seen, companionSnapshot(state, seen), chat, voice = null, onBack = {},
+            if (sheet) CompanionBrainSheet(companion, manage, seen, chat) {}
+            else CompanionScreen("juniper", companion, seen, companionSnapshot(state, seen), chat, voice = null, onBack = {},
                 onOpenChat = { _, _ -> }, onCitation = { _, _ -> }, onEdit = {}, onRoutines = {})
         }
         await("chat") { chat.state.value.composer != null && chat.state.value.thread != null }
@@ -121,6 +125,48 @@ class CompanionBrainSaveTest {
         compose.onNodeWithTag(COMPOSER_NOTICE).assertDoesNotExist()
     }
 
+    /** The core shows a picked Default as "" and an effort nobody picked as null. */
+    @Test fun aPickedDefaultEffortIsSaved() {
+        openCompanion()
+        pick(ComposerPicker.Effort, "")
+        await("save") { core.companion.effort == "" }
+        settle()
+        assertEquals("", core.updates.single().effort)
+        compose.onNodeWithTag(COMPOSER_NOTICE).assertDoesNotExist()
+    }
+
+    @Test fun aDefaultEffortPickedInTheBrainSheetIsSaved() {
+        openCompanion(sheet = true)
+        // Touches don't reach a sheet's own window here.
+        compose.onNodeWithText("Default").performSemanticsAction(SemanticsActions.OnClick) { it() }
+        compose.onNodeWithText("Use this brain").assertIsEnabled().performSemanticsAction(SemanticsActions.OnClick) { it() }
+        await("save") { core.updates.isNotEmpty() }
+        settle()
+        assertEquals("", core.companion.effort)
+    }
+
+    @Test fun aHandOffTakesAPickedDefaultEffort() {
+        openCompanion()
+        val target = ChatSelection(provider = "claude", model = "opus")
+        compose.runOnUiThread { companion.applyBrain(core.companion, target.copy(effort = ""), BrainChange.HandOff, chat) {} }
+        await("switch") { core.switches.size == 1 }
+        settle()
+        compose.runOnUiThread { companion.applyBrain(core.companion, target, BrainChange.HandOff, chat) {} }
+        await("second switch") { core.switches.size == 2 }
+        assertEquals(listOf("", null), core.switches.map { it.effort })
+    }
+
+    @Test fun anUnknownEffortLeavesTheSavedOne() {
+        openCompanion()
+        pick(ComposerPicker.Speed, "on")
+        await("save") { core.companion.speed == "on" }
+        core.selection = core.selection.copy(effort = null)
+        pick(ComposerPicker.Speed, "off")
+        await("save") { core.companion.speed == "off" }
+        settle()
+        assertEquals("medium", core.companion.effort)
+    }
+
     @Test fun anOlderRefusalDoesNotUndoANewerChoice() {
         openCompanion()
         core.hold = true
@@ -158,6 +204,7 @@ class CompanionBrainSaveTest {
     private class BrainCore : CoreBridge {
         private val operations = ConcurrentHashMap<String, Operation>()
         val updates = CopyOnWriteArrayList<EventCompanionUpdate>()
+        val switches = CopyOnWriteArrayList<EventCompanionBrainSwitch>()
         @Volatile var answer: (EventCompanionUpdate) -> String? = { null }
         /** Updates wait for [release]. */
         @Volatile var hold = false
@@ -194,6 +241,10 @@ class CompanionBrainSaveTest {
                     updates += e
                     if (hold) { held = e; operations[e.intent_id] = Operation(e.intent_id, "pending", null) } else update(e)
                 }
+                is EventCompanionBrainSwitch -> {
+                    switches += e
+                    operations[e.intent_id] = Operation(e.intent_id, "succeeded", null)
+                }
                 else -> Unit
             }
             val scopes = listOf("hosts", "operations", COMPANION_SELECTOR, chatSelector("thread", WS, THREAD), chatSelector("composer", WS, THREAD))
@@ -202,7 +253,11 @@ class CompanionBrainSaveTest {
         override fun query(host: Long, selector: String): ByteArray = when {
             selector == "operations" -> CoreJson.encodeToString(OperationsQuery(1, "1", OperationsView(operations.values.toList()), null))
             selector == COMPANION_SELECTOR -> CoreJson.encodeToString(CompanionQuery(1, "1",
-                CompanionView(loaded = true, active_id = "juniper", companions = listOf(companion), crew = CompanionCrew()), null))
+                CompanionView(loaded = true, can_edit = true, active_id = "juniper", companions = listOf(companion), crew = CompanionCrew()), null))
+            selector == "manage" -> CoreJson.encodeToString(ManageQuery(1, "1", ManageView(emptyList(), ManageDirectory(), ManageNewChat(workspace_id = WS,
+                selection = ChatSelection(provider = "codex", model = "gpt-6-sol"), providers = listOf(ChatChoice("codex", "Codex")),
+                catalogs = ChatCatalogs(models = listOf(ChatChoice("gpt-6-sol", "GPT-6 Sol")), efforts = listOf(ChatChoice("", "Default"), ChatChoice("medium", "Medium")))),
+                can_manage_workspaces = true, can_create_threads = true), null))
             selector.startsWith("thread:") -> fixture("thread-rich")
             selector.startsWith("composer:") -> {
                 val base = CoreJson.parseToJsonElement(fixture("composer-idle")).jsonObject

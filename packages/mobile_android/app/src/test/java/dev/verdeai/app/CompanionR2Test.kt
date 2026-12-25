@@ -56,6 +56,10 @@ class CompanionR2Test {
         assertNull(brainPatch(e, ChatSelection(provider = "codex", model = "gpt")))
         assertEquals(CompanionPatch(effort = "high", speed = "fast"), brainPatch(e, ChatSelection(provider = "codex", model = "gpt", effort = "high", speed = "fast")))
         assertEquals(CompanionPatch(model = "gpt-mini"), brainPatch(e, ChatSelection(provider = "codex", model = "gpt-mini")))
+        // "" is a picked Default; null is "nothing known" and leaves the saved effort alone.
+        val high = e.copy(effort = "high")
+        assertEquals(CompanionPatch(effort = ""), brainPatch(high, ChatSelection(provider = "codex", model = "gpt", effort = "")))
+        assertNull(brainPatch(high, ChatSelection(provider = "codex", model = "gpt")))
         // Never clears provider or model.
         assertNull(brainPatch(e, ChatSelection(provider = null, model = null)))
         assertNull(brainPatch(e, ChatSelection(provider = "codex", model = "")))

@@ -114,7 +114,7 @@ internal fun CompanionBrainSheet(companion: CompanionModel, manage: ManageModel,
             }
             catalog?.catalogs?.efforts?.takeIf { it.isNotEmpty() }?.let { efforts ->
                 VerdeSection("Effort")
-                ChoiceChips(efforts, draft.effort ?: "", !busy) { touched = true; draft = draft.copy(effort = it.ifEmpty { null }) }
+                ChoiceChips(efforts, draft.effort ?: "", !busy) { touched = true; draft = draft.copy(effort = it) }
             }
             catalog?.catalogs?.speeds?.takeIf { it.size > 1 }?.let { speeds ->
                 VerdeSection("Speed")

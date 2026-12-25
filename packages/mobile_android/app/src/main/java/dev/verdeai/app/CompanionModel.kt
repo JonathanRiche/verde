@@ -194,11 +194,14 @@ internal fun askedAdding(asked: Map<String, List<String>>, workspaceId: String, 
     return asked + (key to (asked[key].orEmpty().filter { it != companionId } + companionId))
 }
 
-/** What the composer's [selection] changes in [entry]'s brain; null when nothing (never clears provider or model). */
+/**
+ * What the composer's [selection] changes in [entry]'s brain; null when nothing (never clears provider
+ * or model). An effort of "" is a picked Default; the core sends null when nobody picked one.
+ */
 internal fun brainPatch(entry: CompanionEntry, selection: ChatSelection): CompanionPatch? {
     val provider = selection.provider?.takeIf { it.isNotEmpty() } ?: return null
     return CompanionPatch(provider = provider, model = selection.model?.takeIf { it.isNotEmpty() },
-        effort = selection.effort?.takeIf { it.isNotEmpty() }, speed = selection.speed?.takeIf { it.isNotEmpty() }).against(entry)
+        effort = selection.effort, speed = selection.speed?.takeIf { it.isNotEmpty() }).against(entry)
 }
 
 /**
@@ -706,7 +709,7 @@ internal class CompanionSession(private val core: CompanionCore, private val sco
         // The daemon requires an explicit model (Revision R1); a switch never clears it.
         if (provider.isBlank() || model.isNullOrBlank()) return "invalid_params"
         val id = dispatch { n, w, id -> EventCompanionBrainSwitch(now_ms = n, wall_time_ms = w, intent_id = id, companion_id = companionId,
-            provider = provider, model = model, brief = brief, effort = effort?.ifEmpty { null }, speed = speed?.ifEmpty { null }) } ?: return "rejected"
+            provider = provider, model = model, brief = brief, effort = effort, speed = speed?.ifEmpty { null }) } ?: return "rejected"
         val op = settled(id, SAVE_TIMEOUT_MS) ?: return "timeout"
         return if (op.state == "succeeded") null else op.error?.code ?: "failed"
     }

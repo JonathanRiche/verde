@@ -473,8 +473,10 @@ fn metadata(t: *const Thread) store.Thread {
     if (!eq(next_provider, out.provider)) out.provider_thread_id = null;
     out.provider = next_provider;
     out.model_ref = t.saved.selection.model;
-    out.reasoning_effort = if (eq(out.provider, "cursor") or eq(out.provider, "opencode")) null else t.saved.selection.effort;
-    out.reasoning_variant = if (eq(out.provider, "cursor") or eq(out.provider, "opencode")) t.saved.selection.effort else null;
+    // A picked Default ("") is an unset effort on the host.
+    const effort = if (t.saved.selection.effort) |v| (if (v.len > 0) v else null) else null;
+    out.reasoning_effort = if (eq(out.provider, "cursor") or eq(out.provider, "opencode")) null else effort;
+    out.reasoning_variant = if (eq(out.provider, "cursor") or eq(out.provider, "opencode")) effort else null;
     out.access_mode = t.saved.selection.access;
     out.fast_mode = t.saved.selection.speed;
     return out;
@@ -940,7 +942,6 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
     }
     if (eq(tag, "composer_select")) {
         var selection = try h.decode(m.Selection, tx.allocator(), event);
-        if (selection.effort != null and selection.effort.?.len == 0) selection.effort = null;
         if (selection.provider == null) selection.provider = t.saved.selection.provider;
         const picked = selection.model;
         selection.model = c.canonicalModel(selection.provider, picked);
@@ -950,6 +951,8 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
         // that is no longer listed; that must not block its other settings.
         const same_model = same_provider and optEq(selection.model, current.model);
         const catalogs = try c.catalogs(tx.allocator(), selection, if (same_provider) t.dynamic_models else .null, .null);
+        // "" is a picked Default, kept apart from null (nobody picked) only where Default is on offer.
+        if (eq(selection.effort orelse "", "") and !c.contains(catalogs.efforts, "")) selection.effort = null;
         if (catalogs.models.len == 0 or !(same_model or c.contains(catalogs.models, selection.model) or c.contains(catalogs.models, picked)) or
             !(c.contains(catalogs.efforts, selection.effort) or (same_model and optEq(selection.effort, current.effort))) or
             !(c.contains(catalogs.access, selection.access) or optEq(selection.access, current.access)) or
@@ -1330,6 +1333,8 @@ pub fn complete(tx: *h.Transaction, pending: h.Pending, event: V) E!bool {
             t.saved.selection.model = c.canonicalModel(t.saved.selection.provider, t.saved.selection.model);
             if (t.saved.selection_base) |*base| base.model = c.canonicalModel(base.provider, base.model);
             try reconcileSelection(tx, i, t.metadata);
+            // A stored Default the chat already runs is no new pick: it must not undo what a companion saved since.
+            if (hostSelection(t.metadata).effort == null and eq(t.saved.selection.effort orelse "", "")) t.saved.selection.effort = null;
             t.loaded = true;
             if (t.dirty) try persist(tx, i);
         } else {
