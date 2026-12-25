@@ -1401,8 +1401,12 @@ pub const Client = struct {
     /// A Codex that runs with a password goes on asking for it, also when the
     /// system stops saying who holds a connection. The chat then still connects,
     /// without counting as locked, because a new app-server would end what other
-    /// chats run in this one. Should another program have the port after all,
-    /// Codex no longer listens there and the password opens nothing.
+    /// chats run in this one. Should another program have the connection after
+    /// all, it gets the password, which only this one Codex takes. It also gets
+    /// the prompt and answers in Codex's place, as with a Codex without a
+    /// password. On Linux and macOS Codex must have stopped listening for that;
+    /// on Windows two programs can share a port, so it may still be running. A
+    /// chat key is never sent here: that takes a connection that is recognised.
     fn tryConnectWebSocket(
         self: *Client,
         uri: std.Uri,
@@ -8536,6 +8540,22 @@ test "a program on the port of a silent Codex never sees a password" {
     defer std.testing.allocator.free(launches);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, launches, "ws://127.0.0.1:0\n"));
     try std.testing.expectEqual(@as(u32, 1), shared_server_state.lock_retry.failures);
+}
+
+test "a moment without free file handles does not end the running Codex" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    defer shutdownOwnedServer();
+    const url = "ws://127.0.0.1:1";
+    const token = try newSocketToken();
+    try adoptOwnedServerForTest(url, &token);
+    var token_buffer: [SOCKET_TOKEN_LEN]u8 = undefined;
+    {
+        const handles = try codex_peer.NoFreeHandles.begin();
+        defer handles.end();
+        try std.testing.expect(ownedServerAccess(url, &token_buffer, false) != null);
+    }
+    try std.testing.expect(shared_server_state.child != null and shared_server_state.socket_locked);
+    try std.testing.expect(ownedServerAccess(url, &token_buffer, false).? != null);
 }
 
 test "a program that has the port instead of Codex is never told the password" {

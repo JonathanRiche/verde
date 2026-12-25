@@ -37,9 +37,27 @@ pub const Process = struct {
     /// As the system counts it. Tells a reused pid apart.
     started: u64,
 
+    /// True also when the system could not be asked just now, for instance
+    /// without a free file handle: nothing may be stopped for that.
     pub fn isRunning(self: Process) bool {
-        return system.startTime(self.pid) == self.started;
+        return self.state() != .ended;
     }
+
+    fn state(self: Process) enum { running, ended, unknown } {
+        return switch (system.startTime(self.pid)) {
+            .at => |started| if (started == self.started) .running else .ended,
+            .ended => .ended,
+            .unknown => .unknown,
+        };
+    }
+};
+
+const StartTime = union(enum) {
+    at: u64,
+    /// The system says there is no such process, or only what is left of one.
+    ended,
+    /// It did not answer.
+    unknown,
 };
 
 /// Tests listen in their own process, which no child of theirs could be.
@@ -60,8 +78,12 @@ pub fn findListener(child: *const platform_process.OwnedChild, port: u16) ?Proce
     return null;
 }
 
+/// Null also when the system does not say.
 pub fn identify(pid: u32) ?Process {
-    return .{ .pid = pid, .started = system.startTime(pid) orelse return null };
+    return switch (system.startTime(pid)) {
+        .at => |started| .{ .pid = pid, .started = started },
+        .ended, .unknown => null,
+    };
 }
 
 pub const Holder = enum { server, other, unknown };
@@ -75,8 +97,12 @@ pub fn connectionHolder(server: Process, local_port: u16, port: u16, deadline: D
         const holder = (if (builtin.is_test) test_holder else null) orelse
             system.connectionHolder(server.pid, local_port, port);
         // Asked after the connection, so the pid was still its own then.
-        if (!server.isRunning()) return .other;
-        if (holder != .unknown) return holder;
+        switch (server.state()) {
+            .running => if (holder != .unknown) return holder,
+            .ended => return .other,
+            // The pid may have been reused, so it proves nothing for Codex.
+            .unknown => if (holder == .other) return .other,
+        }
         if (deadline.passed()) return .unknown;
         platform_runtime.sleepMillis(POLL_MS);
     }
@@ -94,8 +120,8 @@ const system = switch (builtin.os.tag) {
     .macos => macos,
     .windows => windows,
     else => struct {
-        fn startTime(_: u32) ?u64 {
-            return null;
+        fn startTime(_: u32) StartTime {
+            return .unknown;
         }
     },
 };
@@ -115,10 +141,25 @@ const linux = struct {
         inode: u64,
     };
 
-    fn startTime(pid: u32) ?u64 {
-        const stat = codex_orphans.readStat(pid) orelse return null;
+    fn startTime(pid: u32) StartTime {
+        var path_buffer: [32]u8 = undefined;
+        const path = std.fmt.bufPrintSentinel(&path_buffer, "/proc/{d}/stat", .{pid}, 0) catch return .unknown;
+        const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+        if (fd < 0) return unanswered(std.posix.errno(fd));
+        defer _ = std.c.close(fd);
+        var buffer: [1024]u8 = undefined;
+        const len = std.c.read(fd, &buffer, buffer.len);
+        if (len < 0) return unanswered(std.posix.errno(len));
+        const stat = codex_orphans.parseStat(buffer[0..@intCast(len)]) orelse return .unknown;
         // A zombie has closed everything already.
-        return if (stat.state == 'Z' or stat.state == 'X') null else stat.start_time;
+        return if (stat.state == 'Z' or stat.state == 'X') .ended else .{ .at = stat.start_time };
+    }
+
+    fn unanswered(reason: std.posix.E) StartTime {
+        return switch (reason) {
+            .NOENT, .SRCH => .ended,
+            else => .unknown,
+        };
     }
 
     fn findListener(child: *const platform_process.OwnedChild, port: u16) ?u32 {
@@ -318,11 +359,14 @@ const macos = struct {
     extern "c" fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buffer: ?*anyopaque, size: c_int) c_int;
     extern "c" fn proc_pidfdinfo(pid: c_int, fd: c_int, flavor: c_int, buffer: ?*anyopaque, size: c_int) c_int;
 
-    fn startTime(pid: u32) ?u64 {
+    fn startTime(pid: u32) StartTime {
         var info: BsdInfo = undefined;
-        if (proc_pidinfo(@intCast(pid), PROC_PIDTBSDINFO, 0, &info, @sizeOf(BsdInfo)) != @sizeOf(BsdInfo)) return null;
-        if (info.status == SZOMB) return null;
-        return info.start_seconds *% 1_000_000 +% info.start_microseconds;
+        const filled = proc_pidinfo(@intCast(pid), PROC_PIDTBSDINFO, 0, &info, @sizeOf(BsdInfo));
+        // It returns 0 for an error, and the reason is in errno.
+        if (filled <= 0) return if (std.c._errno().* == @backingInt(std.c.E.SRCH)) .ended else .unknown;
+        if (filled != @sizeOf(BsdInfo)) return .unknown;
+        if (info.status == SZOMB) return .ended;
+        return .{ .at = info.start_seconds *% 1_000_000 +% info.start_microseconds };
     }
 
     fn findListener(child: *const platform_process.OwnedChild, port: u16) ?u32 {
@@ -391,6 +435,7 @@ const windows = struct {
     const STATE_TIME_WAIT = 11;
     const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
     const SYNCHRONIZE = 0x00100000;
+    const WAIT_OBJECT_0 = 0;
     const WAIT_TIMEOUT = 258;
 
     /// MIB_TCPROW_OWNER_PID. Addresses and ports are in network byte order.
@@ -417,14 +462,20 @@ const windows = struct {
     extern "kernel32" fn GetProcessTimes(process: HANDLE, creation: *u64, exit: *u64, kernel: *u64, user: *u64) callconv(.winapi) BOOL;
     extern "kernel32" fn IsProcessInJob(process: HANDLE, job: ?HANDLE, result: *BOOL) callconv(.winapi) BOOL;
 
-    fn startTime(pid: u32) ?u64 {
-        const process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, .FALSE, pid) orelse return null;
+    fn startTime(pid: u32) StartTime {
+        // It calls a pid that no process has an invalid parameter.
+        const process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, .FALSE, pid) orelse
+            return if (std.os.windows.GetLastError() == .INVALID_PARAMETER) .ended else .unknown;
         defer std.os.windows.CloseHandle(process);
         // Its exit code could be the very number that means "still running".
-        if (WaitForSingleObject(process, 0) != WAIT_TIMEOUT) return null;
+        switch (WaitForSingleObject(process, 0)) {
+            WAIT_TIMEOUT => {},
+            WAIT_OBJECT_0 => return .ended,
+            else => return .unknown,
+        }
         var times: [4]u64 align(8) = @splat(0);
-        if (GetProcessTimes(process, &times[0], &times[1], &times[2], &times[3]) == .FALSE) return null;
-        return times[0];
+        if (GetProcessTimes(process, &times[0], &times[1], &times[2], &times[3]) == .FALSE) return .unknown;
+        return .{ .at = times[0] };
     }
 
     /// Everything the child started is in its job, and nothing else is.
@@ -574,10 +625,10 @@ test "only the process that accepted a connection is its holder" {
     var listener = try TestListener.init(false);
     defer listener.server.deinit(testing.io);
     const own_pid: u32 = @intCast(std.c.getpid());
-    const own: Process = .{ .pid = own_pid, .started = linux.startTime(own_pid).? };
+    const own: Process = .{ .pid = own_pid, .started = linux.startTime(own_pid).at };
     var other_child = try testChild("exec sleep 60");
     defer other_child.kill(testing.io);
-    const other: Process = .{ .pid = other_child.processId().?, .started = linux.startTime(other_child.processId().?).? };
+    const other: Process = .{ .pid = other_child.processId().?, .started = linux.startTime(other_child.processId().?).at };
 
     const address = try std.Io.net.IpAddress.parse("127.0.0.1", listener.port());
     const stream = try address.connect(testing.io, .{ .mode = .stream });
@@ -594,6 +645,63 @@ test "only the process that accepted a connection is its holder" {
     try testing.expect(portIsTaken(other, listener.port()));
     // The same number, but not the same process.
     try testing.expectEqual(Holder.other, connectionHolder(.{ .pid = own.pid, .started = own.started + 1 }, local_port, listener.port(), .after(5_000)));
+}
+
+/// Leaves this process without a free file handle until it is put back.
+pub const NoFreeHandles = struct {
+    before: std.posix.rlimit,
+
+    pub fn begin() !NoFreeHandles {
+        const before = try std.posix.getrlimit(.NOFILE);
+        try std.posix.setrlimit(.NOFILE, .{ .cur = 0, .max = before.max });
+        return .{ .before = before };
+    }
+    pub fn end(self: NoFreeHandles) void {
+        std.posix.setrlimit(.NOFILE, self.before) catch @panic("cannot restore the limit of file handles");
+    }
+};
+
+test "a process that cannot be asked about has not ended, and is not recognised" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    defer test_holder = null;
+    var listener = try TestListener.init(false);
+    defer listener.server.deinit(testing.io);
+    const port = listener.port();
+    const own = identify(@intCast(std.c.getpid())).?;
+    const stream = try connectFrom(try std.Io.net.IpAddress.parse("127.0.0.1", 0), port);
+    defer stream.close(testing.io);
+    const accepted = try listener.server.accept(testing.io);
+    defer accepted.close(testing.io);
+    const local_port = accepted.socket.address.getPort();
+
+    {
+        const handles = try NoFreeHandles.begin();
+        defer handles.end();
+        try testing.expect(own.isRunning());
+        try testing.expect(!portIsTaken(own, port));
+        try testing.expectEqual(Holder.unknown, connectionHolder(own, local_port, port, .after(30)));
+        // Only a clear yes is one, whatever the table of connections said.
+        test_holder = .server;
+        try testing.expectEqual(Holder.unknown, connectionHolder(own, local_port, port, .after(30)));
+        test_holder = null;
+        // A new Codex is not noted without knowing which process it is.
+        try testing.expect(identify(own.pid) == null);
+    }
+    try testing.expectEqual(Holder.server, connectionHolder(own, local_port, port, .after(5_000)));
+
+    // What has ended is still seen to have, before and after it is reaped.
+    var child = try testChild("exec sleep 60");
+    const ended = identify(child.processId().?).?;
+    _ = std.c.kill(@intCast(ended.pid), .KILL);
+    for (0..500) |_| {
+        if (!ended.isRunning()) break;
+        platform_runtime.sleepMillis(10);
+    }
+    try testing.expect(!ended.isRunning());
+    child.kill(testing.io);
+    try testing.expect(!ended.isRunning());
+    try testing.expect(portIsTaken(ended, port));
+    try testing.expectEqual(Holder.other, connectionHolder(ended, local_port, port, .after(30)));
 }
 
 test "a connection from the same port at another address is not taken for ours" {
