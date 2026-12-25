@@ -18,6 +18,7 @@ const platform_runtime = @import("platform_runtime");
 const provider_types = @import("types.zig");
 const image_type = @import("../chat/image_type.zig");
 const cursor_extensions = @import("cursor_extensions.zig");
+const tool_json = @import("tool_json.zig");
 
 pub const MAX_LINE_BYTES = 16 * 1024 * 1024;
 pub const MCP_TOOL_NAME_FIELD = "_verdeMcpTool";
@@ -2352,7 +2353,7 @@ fn toolEventAlloc(allocator: std.mem.Allocator, update: std.json.Value) !?ToolEv
     errdefer if (error_text) |value| allocator.free(value);
     const locations = try toolLocationsAlloc(allocator, update);
     errdefer if (locations) |value| allocator.free(value);
-    const raw_full = try jsonValueCompactAlloc(allocator, update);
+    const raw_full = try tool_json.valueAlloc(allocator, update, .{});
     const raw = if (raw_full.len <= 16 * 1024) raw_full else blk: {
         allocator.free(raw_full);
         break :blk try allocator.dupe(u8, "");
@@ -2570,7 +2571,7 @@ fn toolFieldsAlloc(
             },
             .array => |array| {
                 if (array.items.len == 0) continue;
-                const json = try jsonValueCompactAlloc(allocator, field);
+                const json = try tool_json.valueAlloc(allocator, field, .{});
                 const trimmed = std.mem.trim(u8, json, &std.ascii.whitespace);
                 if (trimmed.len == 0) {
                     allocator.free(json);
@@ -2599,19 +2600,11 @@ fn jsonObjectForToolDisplayAlloc(
     while (fields.next()) |field| {
         if (std.mem.eql(u8, field.key_ptr.*, MCP_TOOL_NAME_FIELD)) continue;
         try stringify.objectField(field.key_ptr.*);
-        try stringify.write(field.value_ptr.*);
+        try tool_json.write(&stringify, field.value_ptr.*);
     }
     try stringify.endObject();
     const json = try writer.toOwnedSlice();
     return @as(?[]u8, json);
-}
-
-fn jsonValueCompactAlloc(allocator: std.mem.Allocator, value: std.json.Value) ![]u8 {
-    var writer: std.Io.Writer.Allocating = .init(allocator);
-    errdefer writer.deinit();
-    var stringify: std.json.Stringify = .{ .writer = &writer.writer, .options = .{} };
-    try stringify.write(value);
-    return writer.toOwnedSlice();
 }
 
 fn getTrimmedObjectString(value: std.json.Value, key: []const u8) ?[]const u8 {
@@ -3001,6 +2994,20 @@ test "toolEvent maps ACP titles, kinds, statuses, and inputs" {
         if (case.status) |status| try std.testing.expectEqual(status, event.status.?);
         if (case.input) |input| try std.testing.expectEqualStrings(input, event.input.?);
     }
+}
+
+test "toolEvent keeps tool input and output of any depth" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const deep = try tool_json.nestedAlloc(arena, 300, "[", "]");
+    const payload = try arena.print(
+        \\{{"title":"Tool","rawInput":{{"path":"a.txt","data":{s}}},"rawOutput":{s}}}
+    , .{ deep, deep });
+    const event = (try toolEventAlloc(arena, try std.json.parseFromSliceLeaky(std.json.Value, arena, payload, .{}))).?;
+    try std.testing.expect(std.mem.startsWith(u8, event.input.?, "{\"path\":\"a.txt\",\"data\":[["));
+    try std.testing.expect(std.mem.indexOf(u8, event.input.?, "[\"…\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, event.output.?, "[\"…\"]") != null);
 }
 
 test "handleSendPromptLine accepts session/load response without sessionId" {

@@ -13,6 +13,7 @@ const platform_runtime = @import("platform_runtime");
 const process_env = @import("../platform/env.zig");
 const provider_types = @import("types.zig");
 const image_type = @import("../chat/image_type.zig");
+const tool_json = @import("tool_json.zig");
 
 const log = std.log.scoped(.native_opencode);
 
@@ -1650,6 +1651,7 @@ const ChildSubagent = struct {
 };
 
 fn stringifyAlloc(allocator: std.mem.Allocator, value: anytype) ![]u8 {
+    if (@TypeOf(value) == std.json.Value) return tool_json.valueAlloc(allocator, value, .{});
     var writer: std.Io.Writer.Allocating = .init(allocator);
     errdefer writer.deinit();
     var stringify: std.json.Stringify = .{
@@ -3439,6 +3441,29 @@ test "OpenCode child subagent activity streams into the parent task transcript" 
     // The `<subagent …>` result marker never carries the answer, so the card's
     // Output is restored from the child's last block.
     try std.testing.expectEqualStrings("The router lives in web_app.", capture.output());
+}
+
+test "OpenCode tool input that is very deep is shortened" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const deep = try tool_json.nestedAlloc(arena, 300, "[", "]");
+    const properties = try std.json.parseFromSliceLeaky(std.json.Value, arena, try arena.print("{{\"id\":\"call\",\"input\":{{\"data\":{s}}}}}", .{deep}), .{});
+
+    const Capture = struct {
+        shortened: bool = false,
+        fn handle(context: ?*anyopaque, event: provider_types.StreamEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            if (event == .tool_call) self.shortened = std.mem.indexOf(u8, event.tool_call.input orelse "", "[\"…\"]") != null;
+        }
+    };
+    var capture: Capture = .{};
+    try std.testing.expect(try emitToolCalled(arena, .{ .prompt = "", .stream_context = &capture, .on_stream_event = Capture.handle }, "edit", properties));
+    try std.testing.expect(capture.shortened);
+
+    // The same call by an agent of the agent.
+    const input = (try childToolInputAlloc(arena, .edit, getObjectField(properties, "input").?)).?;
+    try std.testing.expect(std.mem.indexOf(u8, input, "[\"…\"]") != null);
 }
 
 test "OpenCode ignores sessions that are not linked to a running task call" {

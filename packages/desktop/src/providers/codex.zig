@@ -20,6 +20,7 @@ const platform_runtime = @import("platform_runtime");
 const process_env = @import("../platform/env.zig");
 const provider_types = @import("types.zig");
 const runtime_log = @import("../runtime/log.zig");
+const tool_json = @import("tool_json.zig");
 // runtime_log is a no-op in the daemon; lifecycle lines that explain a
 // stuck thread must reach the daemon's stderr log.
 const lifecycle_log = std.log.scoped(.codex);
@@ -4125,6 +4126,7 @@ const Frame = struct {
 };
 
 fn stringifyAlloc(allocator: std.mem.Allocator, value: anytype) ![]u8 {
+    if (@TypeOf(value) == std.json.Value) return tool_json.valueAlloc(allocator, value, .{});
     var writer: std.Io.Writer.Allocating = .init(allocator);
     errdefer writer.deinit();
     var stringify: std.json.Stringify = .{
@@ -5869,7 +5871,7 @@ fn writeMcpToolArguments(writer: *std.Io.Writer, arguments: std.json.Value) !voi
                 }
                 try writer.print("{s}: ", .{entry.key_ptr.*});
                 var stringify: std.json.Stringify = .{ .writer = writer, .options = .{} };
-                try stringify.write(value);
+                try tool_json.write(&stringify, value);
             }
         },
         else => return writeMcpPrettyJson(writer, arguments),
@@ -5878,7 +5880,7 @@ fn writeMcpToolArguments(writer: *std.Io.Writer, arguments: std.json.Value) !voi
 
 fn writeMcpPrettyJson(writer: *std.Io.Writer, value: std.json.Value) !void {
     var stringify: std.json.Stringify = .{ .writer = writer, .options = .{ .whitespace = .indent_2 } };
-    try stringify.write(value);
+    try tool_json.write(&stringify, value);
 }
 
 fn hasMcpBlockStringArgument(object: std.json.ObjectMap) bool {
@@ -7651,6 +7653,34 @@ test "file change items emit edit lifecycle and diff events" {
     try std.testing.expectEqual(@as(usize, 1), capture.diff_count);
     try std.testing.expectEqualStrings("/work/test.ts", capture.diff_path.?);
     try std.testing.expect(std.mem.indexOf(u8, capture.diff_patch.?, "+new") != null);
+}
+
+test "very deep MCP arguments and results are shortened" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const deep = try tool_json.nestedAlloc(arena, 300, "{\"a\":[", "]}");
+    // Alone, as pretty JSON; beside a long text, one line for each argument.
+    for ([_][]const u8{ "", "\"text\":\"one\\ntwo\"," }) |beside| {
+        const payload = try arena.print(
+            \\{{"type":"mcpToolCall","id":"m","server":"files","tool":"edit","arguments":{{{s}"data":{s}}},"result":{{"structuredContent":{s}}}}}
+        , .{ beside, deep, deep });
+        const item = try std.json.parseFromSliceLeaky(std.json.Value, arena, payload, .{});
+        const input = (try formatMcpToolCallInputAlloc(arena, item)).?;
+        try std.testing.expect(std.mem.startsWith(u8, input, "files.edit\n"));
+        try std.testing.expect(std.mem.indexOf(u8, input, "\"…\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, (try formatMcpToolCallOutputAlloc(arena, item)).?, "\"…\"") != null);
+
+        // The same call by an agent of the agent.
+        var agents: CollabAgentTracker = .{ .allocator = std.testing.allocator };
+        defer agents.deinit();
+        var entry: std.Io.Writer.Allocating = .init(arena);
+        try std.testing.expect(try writeChildTranscriptEntry(arena, &agents, "child", "parent", item, true, &entry.writer));
+        try std.testing.expect(std.mem.indexOf(u8, entry.written(), "…") != null);
+    }
+    // A result that is neither text nor structured is written as a whole.
+    const other = try std.json.parseFromSliceLeaky(std.json.Value, arena, try arena.print("{{\"result\":{{\"other\":{s}}}}}", .{deep}), .{});
+    try std.testing.expect(std.mem.indexOf(u8, (try formatMcpToolCallOutputAlloc(arena, other)).?, "\"…\"") != null);
 }
 
 test "MCP calls emit lifecycle tool call updates" {

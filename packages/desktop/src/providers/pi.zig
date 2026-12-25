@@ -14,6 +14,7 @@ const provider_types = @import("types.zig");
 const supervised_notice = @import("supervised_notice.zig");
 const image_type = @import("../chat/image_type.zig");
 const runtime_log = @import("../runtime/log.zig");
+const tool_json = @import("tool_json.zig");
 
 const MAX_RPC_LINE_BYTES = 8 * 1024 * 1024;
 const MAX_IMAGE_FILE_BYTES = 16 * 1024 * 1024;
@@ -691,7 +692,7 @@ pub const Client = struct {
         var input_json: ?[]u8 = null;
         defer if (input_json) |value| self.allocator.free(value);
         if (args) |value| {
-            input_json = std.json.Stringify.valueAlloc(self.allocator, value, .{}) catch null;
+            input_json = tool_json.valueAlloc(self.allocator, value, .{}) catch null;
         }
         emitToolCall(request, .{
             .call_id = call_id,
@@ -1517,6 +1518,29 @@ test "pi bash tool events author exact command rows" {
     try std.testing.expectEqualStrings("ls -la", capture.messageBody());
     try std.testing.expectEqual(@as(usize, 0), capture.tool_count);
     try std.testing.expectEqual(@as(usize, 0), turn.bash_commands.items.len);
+}
+
+test "pi tool input that is very deep is shortened" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var client = try Client.init(std.testing.allocator, .{});
+    defer client.deinit();
+    var turn: TurnState = .{};
+    defer turn.deinit(std.testing.allocator);
+    const Capture = struct {
+        shortened: bool = false,
+        fn handle(context: ?*anyopaque, event: provider_types.StreamEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            if (event == .tool_call) self.shortened = std.mem.indexOf(u8, event.tool_call.input orelse "", "[\"…\"]") != null;
+        }
+    };
+    var capture: Capture = .{};
+    const line = try arena.print(
+        \\{{"type":"tool_execution_start","toolCallId":"call_1","toolName":"edit","args":{{"data":{s}}}}}
+    , .{try tool_json.nestedAlloc(arena, 300, "[", "]")});
+    try testHandleLine(&client, &turn, .{ .prompt = "", .stream_context = &capture, .on_stream_event = Capture.handle }, line);
+    try std.testing.expect(capture.shortened);
 }
 
 test "pi assistant message_end stopReason error fails the turn" {

@@ -2331,5 +2331,6 @@ test {
     _ = @import("providers/pi.zig");
     _ = @import("providers/mcp.zig");
     _ = @import("providers/supervised_notice.zig");
+    _ = @import("providers/tool_json.zig");
     _ = @import("providers/usage.zig");
 }
