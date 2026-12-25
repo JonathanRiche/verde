@@ -36,6 +36,12 @@ struct TranscriptScreen: View {
         return button.isShown(companionEntry, adaptive: adaptive) ? button : nil
     }
 
+    /// iOS 26 adds 14 points of glass around a bar label, which keeps the button at its 50 points.
+    private var agentsLabelWidth: CGFloat {
+        if #available(iOS 26.0, *) { return 36 }
+        return 44
+    }
+
     /// "workspace · Device": the device that owns this chat (the route's host).
     private var chatPlace: String? {
         let workspace: String? = browse.state.workspaces?.items.first { $0.workspace_id == workspaceID }?.label
@@ -82,8 +88,13 @@ struct TranscriptScreen: View {
         .toolbar {
             ChatLeadingToolbar(toggle: adaptive.tier.docked ? sidebarToggle : nil, face: companionButton)
             ToolbarItem(placement: .topBarTrailing) {
-                Button("Agents", systemImage: "person.2") { agentsOpen.toggle() }
-                    .frame(minWidth: 44, minHeight: 44).accessibilityLabel("Show linked agents")
+                // A sized label like the other bar buttons, so SwiftUI draws and names it. As a plain
+                // title + symbol, iOS 26 made its own bar button, which was called "person.2" when
+                // accessibility came on after the bar was built.
+                Button { agentsOpen.toggle() } label: {
+                    Image(systemName: "person.2").frame(minWidth: agentsLabelWidth, minHeight: 44).contentShape(Rectangle())
+                }
+                .accessibilityLabel("Show linked agents")
             }
             // S10: [back] [sidebar] [companion] title … [Agents] [⋯]. Only wide windows add the Commit button;
             // phones reach Git through ⋯ and keep its sheets mounted in the background.
