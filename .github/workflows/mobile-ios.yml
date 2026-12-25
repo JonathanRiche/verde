@@ -95,18 +95,28 @@ jobs:
           print(max(runtimes, key=lambda r: tuple(map(int, r["version"].split("."))))["identifier"])')
           filters=()
           for name in $ONLY_TESTING; do filters+=("-only-testing:$name"); done
+          # What the simulator showed: a picture every two seconds, and the capture tests' own when asked for.
+          shots="$RUNNER_TEMP/shots"
+          mkdir -p "$shots"
+          if [[ $ONLY_TESTING == *NavScreenshotTests* ]]; then export TEST_RUNNER_VERDE_NAV_SHOTS="$shots"; fi
           failed=0
           for ((run = 1; run <= RUNS; run++)); do
             # A fresh device each time, as in an upload run.
             device=$(xcrun simctl create "Verde-test-$run" com.apple.CoreSimulator.SimDeviceType.iPhone-16 "$runtime")
             log="$RUNNER_TEMP/run-$run.log"
             result=passed
+            while sleep 2; do
+              xcrun simctl io "$device" screenshot --type=jpeg "$shots/run-$run-$(date -u +%H%M%S).jpg" >/dev/null 2>&1 || true
+            done &
+            camera=$!
             xcodebuild "${args[@]}" -destination "platform=iOS Simulator,id=$device" \
               -destination-timeout 120 -parallel-testing-enabled NO \
               -maximum-concurrent-test-simulator-destinations 1 \
               -test-timeouts-enabled YES -default-test-execution-time-allowance 60 \
               -maximum-test-execution-time-allowance 120 \
               ${filters[@]+"${filters[@]}"} test-without-building 2>&1 | tee "$log" || result=failed
+            kill "$camera" 2>/dev/null || true
+            wait "$camera" 2>/dev/null || true
             # A filter that matches nothing must not count as a pass.
             grep -qE "^Test Case .* passed" "$log" || result=failed
             if [[ $result == failed ]]; then failed=$((failed + 1)); fi
@@ -116,6 +126,14 @@ jobs:
           done
           echo "$failed of $RUNS failed" | tee -a "$GITHUB_STEP_SUMMARY"
           [[ $failed == 0 ]]
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: simulator-shots
+          path: ${{ runner.temp }}/shots
+          if-no-files-found: ignore
+          retention-days: 5
 
   upload:
     # Also skipped when any other input is set without test_only: an upload only builds its own commit.
