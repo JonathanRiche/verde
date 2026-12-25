@@ -42,6 +42,15 @@ struct TranscriptScreen: View {
         return 44
     }
 
+    /// The Agents symbol as the system drew it in its own bar button: 17 points, a step heavier on
+    /// iOS 26. Without this it takes the app's 15-point text font and text colour. The bar already sets
+    /// a larger image scale, so none is set here.
+    private var agentsSymbol: some View {
+        var weight = Font.Weight.regular
+        if #available(iOS 26.0, *) { weight = .medium }
+        return Image(systemName: "person.2").font(.system(size: 17, weight: weight)).foregroundStyle(VerdeTheme.accent)
+    }
+
     /// "workspace · Device": the device that owns this chat (the route's host).
     private var chatPlace: String? {
         let workspace: String? = browse.state.workspaces?.items.first { $0.workspace_id == workspaceID }?.label
@@ -92,7 +101,7 @@ struct TranscriptScreen: View {
                 // title + symbol, iOS 26 made its own bar button, which was called "person.2" when
                 // accessibility came on after the bar was built.
                 Button { agentsOpen.toggle() } label: {
-                    Image(systemName: "person.2").frame(minWidth: agentsLabelWidth, minHeight: 44).contentShape(Rectangle())
+                    agentsSymbol.frame(minWidth: agentsLabelWidth, minHeight: 44).contentShape(Rectangle())
                 }
                 .accessibilityLabel("Show linked agents")
             }
