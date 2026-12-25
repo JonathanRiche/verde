@@ -251,7 +251,7 @@ Optional values below may be null. These are new local names, not RPC names.
 | `question_answer` | Send the card `id` and `answers:[{id,selected:[string],other?,text?}]`. For an advertised action send `answers:[]` and `action` set to `snooze`, `dismiss` or `delegate`. Requires `chat.questions.v1` and `chat:write`. After success query `questions:<intent_id>` for the card in `data`. Remove `resolved`, `snoozed`, `dismissed` and `delegated` cards from open lists. Both question intents share a memory-only cache of the eight most recent successful responses. Refresh the list if a reply has expired. |
 | `approval_decide` | `workspace_id,thread_id,turn_id,call_id,decision:approve|deny`; explicit current approval only. |
 | `shell_prepare` / `shell_confirm` | `workspace_id,thread_id,command` / `confirmation_id,accept`; confirmation is bound to exact command, cwd, host and thread. |
-| `slash_search` / `slash_run` | `workspace_id,thread_id,query` / `workspace_id,thread_id,command,args`; use daemon catalogs. |
+| `slash_search` / `slash_run` | `workspace_id,thread_id,query` / `workspace_id,thread_id,command,args`; use daemon catalogs. A command runs with the access the chat shows; a raised one is saved on the host first. |
 | `mention_search` | `workspace_id,thread_id,query`; latest query wins; no local file reads. |
 | `terminal_create` | `workspace_id,cwd,cols,rows`; daemon session only (paired mobile uses `session.*`). |
 | `terminal_attach` / `terminal_detach` | `terminal_id`; subscribe/unsubscribe local pumping, does not kill the remote session. |

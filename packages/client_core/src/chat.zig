@@ -17,7 +17,7 @@ const E = h.ApiError;
 const eq = h.eq;
 const add = c.append;
 const A = std.mem.Allocator;
-const Kind = enum { page, legacy, tail, followup_tail, followup_page, followup_legacy, register, upsert, create, append, commit, start, cancel, approve, steer, ask, shell, slash_list, slash_run, model_list, mentions, history, react, question_list, question_answer };
+const Kind = enum { page, legacy, tail, followup_tail, followup_page, followup_legacy, register, upsert, create, append, commit, start, cancel, approve, steer, ask, shell, slash_list, slash_register, slash_access, slash_run, model_list, mentions, history, react, question_list, question_answer };
 const Request = struct { id: u64, thread: usize, kind: Kind, intent: []const u8 = "", cursor: ?[]const u8 = null, reconcile: bool = false, epoch: u64 = 0 };
 /// `orchestration_note` for a `send`/queued follow-up with `voice: true` (exact text is a
 /// cross-platform contract; the daemon appends it to the provider prompt only).
@@ -40,6 +40,7 @@ const FollowupCheck = struct {
     user_message_id: ?[]const u8 = null,
     committed_store_revision: ?u64 = null,
 };
+const SlashRun = struct { intent: []const u8, command: []const u8, args: []const u8 };
 pub const Thread = struct {
     workspace_id: []const u8,
     id: []const u8,
@@ -84,6 +85,8 @@ pub const Thread = struct {
     followup_check: ?FollowupCheck = null,
     dynamic_models: V = .null,
     slash: V = .null,
+    /// A slash command that waits until the host has saved the access picked for it.
+    slash_waiting: ?SlashRun = null,
     mentions: []const m.Mention = &.{},
     search_epoch: u64 = 0,
     catalog_epoch: u64 = 0,
@@ -509,6 +512,26 @@ fn upsert(tx: *h.Transaction, i: usize) E!void {
         return;
     }
     try call(tx, i, .upsert, "chat.thread.upsert", .{ .workspace_id = t.workspace_id, .thread = send.settings, .mutation = .{ .client_id = tx.state.chat.client_id.?, .request_key = send.turn_id } }, true, send.intent);
+}
+/// The host runs a slash command with the access it has saved for the chat, at most.
+/// A higher pick is saved first; a lower one goes with the command.
+fn runSlash(tx: *h.Transaction, i: usize, run: SlashRun) E!void {
+    const t = &tx.state.chat.threads[i];
+    const a = tx.allocator();
+    // No level is full access, here and on the host.
+    const access = t.saved.selection.access orelse "full_access";
+    if (eq(access, "full_access") and eq(t.metadata.access_mode orelse "", "supervised")) {
+        t.slash_waiting = run;
+        const client_id = tx.state.chat.client_id orelse return call(tx, i, .slash_register, "daemon.client.register", .{ .persistent = false }, true, run.intent);
+        var settings = t.metadata;
+        settings.messages = &.{};
+        settings.message_offset = 0;
+        settings.access_mode = access;
+        const request_key = try std.fmt.allocPrint(a, "mobile-slash:{s}:{d}", .{ tx.state.config.session_nonce, tx.state.next_id });
+        return call(tx, i, .slash_access, "chat.thread.upsert", .{ .workspace_id = t.workspace_id, .thread = settings, .mutation = .{ .client_id = client_id, .request_key = request_key } }, true, run.intent);
+    }
+    t.slash_waiting = null;
+    try call(tx, i, .slash_run, "provider.slash.run", .{ .provider = t.saved.selection.provider orelse t.metadata.provider, .project_path = t.cwd, .thread_id = t.metadata.provider_thread_id, .command = run.command, .args = run.args, .raw_text = try std.fmt.allocPrint(a, "/{s} {s}", .{ run.command, run.args }), .workspace_id = t.workspace_id, .local_thread_id = t.id, .access_mode = access }, true, run.intent);
 }
 fn beginSend(tx: *h.Transaction, i: usize, intent_id: []const u8, followup: bool, voice: bool) E!void {
     const t = &tx.state.chat.threads[i];
@@ -1227,7 +1250,11 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
             reject(tx, id, "provider_thread_required");
             return true;
         };
-        try call(tx, i, .slash_run, "provider.slash.run", .{ .provider = t.saved.selection.provider orelse t.metadata.provider, .project_path = t.cwd, .thread_id = t.metadata.provider_thread_id, .command = command, .args = p.s(event, "args"), .raw_text = try std.fmt.allocPrint(tx.allocator(), "/{s} {s}", .{ command, p.s(event, "args") }) }, true, id);
+        if (t.slash_waiting != null) {
+            reject(tx, id, "slash_command_waiting");
+            return true;
+        }
+        try runSlash(tx, i, .{ .intent = id, .command = command, .args = p.s(event, "args") });
     } else if (std.mem.startsWith(u8, tag, "followup_")) {
         const f = if (t.saved.followup) |*f| f else {
             reject(tx, id, "followup_unavailable");
@@ -2042,6 +2069,8 @@ fn failed(tx: *h.Transaction, request: Request, failure: h.LocalError, fallback:
                 try persist(tx, request.thread);
             };
         }
+    } else if (request.kind == .slash_register or request.kind == .slash_access) {
+        t.slash_waiting = null;
     } else if (request.kind == .steer) {
         if (t.saved.followup) |*f| {
             if (fallback and !f.paused) {
@@ -2199,6 +2228,16 @@ fn receiveResult(tx: *h.Transaction, request: Request, result: V) E!void {
         },
         .model_list => {
             if (request.epoch == t.catalog_epoch) t.dynamic_models = result;
+        },
+        .slash_register => {
+            const id = p.s(result, "client_id");
+            if (id.len == 0) return failed(tx, request, err("invalid_client"), false);
+            tx.state.chat.client_id = id;
+            return runSlash(tx, i, t.slash_waiting.?);
+        },
+        .slash_access => {
+            t.metadata.access_mode = "full_access";
+            return runSlash(tx, i, t.slash_waiting.?);
         },
         .slash_run => {
             const body = if (p.get(result, "result") == .object) p.get(result, "result") else result;

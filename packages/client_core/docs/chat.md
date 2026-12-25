@@ -37,8 +37,11 @@ Approval state comes from snapshots and tails, including explicit null
 resolution by another client. Decisions must identify the current turn and
 call. Stop remains pending until tail confirms terminal status. Shell commands
 require a confirmation bound to the command and route and both chat:write and
-terminal:write. Slash runs use the current daemon catalog; mentions and history
-use query generations so late results cannot replace a newer search.
+terminal:write. Slash runs use the current daemon catalog. They send the chat and
+its shown access, because the host runs a command with the access it has saved for
+the chat at most, and as in a supervised chat when a client sends none. A pick that
+raises the access is saved with `chat.thread.upsert` before the command goes out.
+Mentions and history use query generations so late results cannot replace a newer search.
 
 ## Persistence and follow-ups
 

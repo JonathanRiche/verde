@@ -4205,6 +4205,64 @@ test "the host echoing a send does not undo a setting picked right after it" {
     try eql("medium", (try shownSelection(&f)).effort.?);
 }
 
+test "a slash command runs with the access the chat shows, saved first when it was raised" {
+    const Case = struct { chat: ?[]const u8, picked: ?[]const u8 = null, saves: bool = false, runs: []const u8 };
+    for ([_]Case{
+        .{ .chat = "supervised", .runs = "supervised" },
+        .{ .chat = "full_access", .runs = "full_access" },
+        .{ .chat = null, .runs = "full_access" },
+        .{ .chat = "full_access", .picked = "supervised", .runs = "supervised" },
+        .{ .chat = "supervised", .picked = "full_access", .saves = true, .runs = "full_access" },
+    }) |case| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        try hostWrites(&f, .{ .access_mode = case.chat });
+        try openClaude(&f, "opus");
+        if (case.picked) |access| try pick(&f, .{ .access = @as(?[]const u8, access) });
+        // The list is loaded again after a change of settings.
+        _ = try f.intent("slash_search", .{ .query = "" });
+        try f.reply("provider.slash.list", .{ .provider = "claude", .commands = .{.{ .id = "compact", .name = "/compact", .summary = "Compact", .usage = "/compact", .availability = "available", .requires_thread = false }} });
+
+        const command = .{ .command = "compact", .args = "now" };
+        _ = try f.intent("slash_run", command);
+        try expect(countRpc(&f, "provider.slash.run") == @intFromBool(!case.saves));
+        if (case.saves) {
+            // One command waits at a time.
+            const second = try std.fmt.allocPrint(f.a(), "intent-{d}", .{f.serial});
+            _ = try f.intent("slash_run", command);
+            try eql("failed", receiptState(&f, second).?);
+            if (countRpc(&f, "daemon.client.register") > 0) try f.reply("daemon.client.register", .{ .client_id = "client" });
+            const saved = p.get(try f.params("chat.thread.upsert"), "thread");
+            try eql("full_access", p.s(saved, "access_mode"));
+            try eql(thread, p.s(saved, "local_thread_id"));
+            try f.reply("chat.thread.upsert", .{ .store_revision = 2 });
+        } else try expect(countRpc(&f, "chat.thread.upsert") == 0);
+
+        const run = try f.params("provider.slash.run");
+        try eql(case.runs, p.s(run, "access_mode"));
+        try eql(ws, p.s(run, "workspace_id"));
+        try eql(thread, p.s(run, "local_thread_id"));
+        try eql("/compact now", p.s(run, "raw_text"));
+        try f.reply("provider.slash.run", .{ .result = .{ .handled = true, .notice = "Done" } });
+    }
+
+    // A level that can't be saved doesn't leave the command waiting.
+    var f = try Fixture.init();
+    defer f.deinit();
+    try hostWrites(&f, .{ .access_mode = "supervised" });
+    try openClaude(&f, "opus");
+    try pick(&f, .{ .access = @as(?[]const u8, "full_access") });
+    _ = try f.intent("slash_search", .{ .query = "" });
+    try f.reply("provider.slash.list", .{ .provider = "claude", .commands = .{.{ .id = "compact", .name = "/compact", .summary = "Compact", .usage = "/compact", .availability = "available", .requires_thread = false }} });
+    const id = try std.fmt.allocPrint(f.a(), "intent-{d}", .{f.serial});
+    _ = try f.intent("slash_run", .{ .command = "compact", .args = "" });
+    if (countRpc(&f, "daemon.client.register") > 0) try f.reply("daemon.client.register", .{ .client_id = "client" });
+    _ = try f.response("chat.thread.upsert", .null, .{ .code = "forbidden", .message = "no" });
+    try eql("failed", receiptState(&f, id).?);
+    try expect(f.host.state.chat.threads[0].slash_waiting == null);
+    try expect(countRpc(&f, "provider.slash.run") == 0);
+}
+
 test "a waiting follow-up doesn't undo that the chat was lowered, but keeps the access picked for it" {
     const Case = struct { chat: []const u8, picked: ?[]const u8 = null, lowered: enum { no, here, elsewhere }, runs: []const u8 };
     for ([_]Case{
