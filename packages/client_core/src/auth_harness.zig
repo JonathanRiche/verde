@@ -492,7 +492,10 @@ fn reconnects(outage: i64) !void {
 /// Answers a probe and everything up to the token. The batch asks for `core.status` and a ticket.
 fn signIn(f: *Fixture, probe: V) !V {
     const discovery = try find(try peer(f, probe, null), "http_request");
-    return f.token(try find(try f.response(discovery, 200, .{ .access_protocol_version = 1, .runtime_id = runtime_id, .instance_id = instance_id, .https_url = "https://host.example", .wss_url = "wss://host.example/ws", .capabilities = .{"access.pair.v1"} }), "http_request"));
+    return f.token(try find(try discovered(f, discovery), "http_request"));
+}
+fn discovered(f: *Fixture, discovery: V) !V {
+    return f.response(discovery, 200, .{ .access_protocol_version = 1, .runtime_id = runtime_id, .instance_id = instance_id, .https_url = "https://host.example", .wss_url = "wss://host.example/ws", .capabilities = .{"access.pair.v1"} });
 }
 /// Answers `core.status` with the least a host may say (the iOS test of a real broken handshake
 /// sends the same) and returns the `core.capabilities` request.
@@ -523,6 +526,78 @@ test "any number of failed or interrupted handshakes leaves room for a good one"
         }
         try shakeHands(&f, try signIn(&f, probe));
     }
+}
+
+test "a proxy that answers 502 everywhere never ends the pairing, and verde keeps trying by itself" {
+    const Step = enum { discovery, token, ticket, rpc };
+    for ([_]u16{ 502, 503, 504 }) |status| for (std.enums.values(Step)) |step| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        var probe = try relaunched(&f);
+        const began = f.now;
+        var signed_in: V = undefined;
+        var ticket: ?V = null;
+        var tries: usize = 0;
+        while (f.now - began < 10 * 60_000) : (tries += 1) {
+            var refused: V = undefined;
+            if (ticket) |open| {
+                refused = open;
+            } else {
+                refused = try find(try peer(&f, probe, null), "http_request");
+                if (step != .discovery) refused = try find(try discovered(&f, refused), "http_request");
+                if (step == .ticket or step == .rpc) {
+                    signed_in = try f.token(refused);
+                    refused = try findUrl(signed_in, if (step == .rpc) "/api/rpc" else "/auth/websocket-ticket");
+                }
+            }
+            const timer = try named(try f.response(refused, status, .{ .proxy = "Bad Gateway" }), "auth_retry");
+            try expect(get(timer, "delay_ms").integer <= 30_500);
+            try expect(h.eq(f.host.state.auth_state, "paired") and !f.host.state.auth.blocked);
+            try expect(f.host.state.auth.credential != null and f.host.state.host_error.?.retryable);
+            const next = try f.fire(timer);
+            switch (step) {
+                .ticket => ticket = try findUrl(next, "/auth/websocket-ticket"),
+                // The session's own checks are still good; only the token is asked for again.
+                .token => {
+                    refused = try findUrl(next, "/auth/access-token");
+                    probe = refused;
+                    ticket = refused;
+                },
+                else => probe = try find(next, "tls_probe"),
+            }
+        }
+        try expect(tries >= 20);
+        // The computer is back.
+        switch (step) {
+            .discovery, .rpc => try shakeHands(&f, try signIn(&f, probe)),
+            .token => try shakeHands(&f, try f.token(probe)),
+            .ticket => {
+                _ = try find(try f.response(ticket.?, 200, .{ .access_protocol_version = 1, .ticket = secret, .expires_at_ms = f.now + 30000 }), "ws_open");
+                try shakeHands(&f, signed_in);
+            },
+        }
+    };
+}
+
+test "a live session survives a proxy that refuses its websocket and its new token" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const signed_in = try signIn(&f, try relaunched(&f));
+    try shakeHands(&f, signed_in);
+    const refresh = try named(signed_in, "auth_refresh");
+    var ticket = try findUrl(signed_in, "/auth/websocket-ticket");
+    // What a phone reports when the upgrade is answered with a 502.
+    for (0..20) |_| {
+        const opened = try find(try f.response(ticket, 200, .{ .access_protocol_version = 1, .ticket = secret, .expires_at_ms = f.now + 30000 }), "ws_open");
+        const timer = try named(try f.event("ws_closed", .{ .socket_id = get(opened, "effect_id").string, .generation = get(opened, "generation").string, .code = @as(?u16, null), .clean = false, .@"error" = .{ .kind = "network", .code = "unknown" } }), "auth_retry");
+        ticket = try findUrl(try f.fire(timer), "/auth/websocket-ticket");
+    }
+    f.now += get(refresh, "delay_ms").integer;
+    var mint = try findUrl(try f.event("timer_fired", .{ .timer_id = get(refresh, "timer_id").string, .generation = get(refresh, "generation").string }), "/auth/access-token");
+    for (0..20) |_| mint = try findUrl(try f.fire(try named(try f.response(mint, 502, .{}), "auth_retry")), "/auth/access-token");
+    try expect(h.eq(f.host.state.auth_state, "paired") and !f.host.state.auth.blocked);
+    _ = try findUrl(try f.token(mint), "/auth/websocket-ticket");
+    try expect(h.link.ready(&f.host.state) and f.host.state.host_error == null);
 }
 
 test "a computer that stays off is tried less often after three minutes, until something changes" {

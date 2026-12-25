@@ -834,11 +834,11 @@ open and has a new pass.
 
 What happens when something goes wrong:
 
-- **The rule:** a slice that was accepted and then breaks counts, and so does an answer
-  that can't be used (such as a 206). Every other failure of a slice is free: a
-  `timeout` or lost connection before the answer, a refused connection, 408, 425, 429
-  and 5xx. What ends a download that gets nothing is five minutes without anything
-  from the host.
+- **The rule:** a slice that was accepted and then breaks counts, and so does an
+  answer that can't be used (such as a 206) or that says the host failed (500,
+  505–599). Every other failure of a slice is free: a `timeout` or lost connection
+  before the answer, a refused connection, 408, 425, 429, 502, 503 and 504. What ends
+  a download that gets nothing is five minutes without anything from the host.
 - **A failure that counts** may have cost a whole slice of mobile data. The slice is
   asked for again after about 0.5, 1, 2, 4 and 8 s; its sixth such failure without any
   slice of the download being saved in between fails the download. Saved slices stay,
@@ -847,10 +847,10 @@ What happens when something goes wrong:
   least 30 s, as when the OS gives up one whose turn hasn't come. One that is refused
   sooner is repeated after about 1, 2, 4, 8 and 16 s, then every 30 s. A saved slice
   lets all the others go at once. When the host is connected again after a drop,
-  whatever waits after a free failure goes at once.
-- **A pass request that gets no answer** is free in the same way. An answer is not:
-  408, 425, 429 and 5xx are retried five times in a row, after about 0.5, 1, 2, 4 and
-  8 s.
+  whatever waits after a free failure goes at once, but at most once a minute.
+- **A pass request that gets no answer**, or 502, 503 or 504, is free in the same way.
+  Other answers are not: 408, 425, 429, 500 and 505–599 are retried five times in a
+  row, after about 0.5, 1, 2, 4 and 8 s.
 - **Nothing arrives at all:** with verde open and nothing else to wait for, the
   download fails with `timeout` once neither an accepted answer nor a byte has arrived
   for five minutes, for any `system` download of this host: they share its turns, so
@@ -884,10 +884,20 @@ What happens when something goes wrong:
 - 206 is joined only if start, last byte, total and validator all match. 200, another
   total or another validator starts from zero. 416 finishes only when every byte
   of the same version is present. More than five versions in one download fail.
-- A dropped or stalled `app` attempt, 408/425/429 and 5xx back off and retry, five times in
-  a row; an attempt that adds 64 KiB resets the count. Waiting for the network or
-  host costs nothing. After three failed connections in a row the core re-checks
-  the host connection once, without a new count.
+- A dropped or stalled `app` attempt, 408, 425, 429, 500 and 505–599 back off and
+  retry, five times in a row; an attempt that adds 64 KiB resets the count. Waiting
+  for the network or host costs nothing. After three failed connections in a row the
+  core re-checks the host connection once, without a new count.
+- **502, 503 and 504 mean "not right now"** and use up no retry, in either transport.
+  A proxy such as Tailscale Serve answers so while verde restarts, and the gateway's
+  own 503s pass too. The next try comes after about 1, 2, 4, 8 and 16 s, then every 30
+  s. A `system` download has its five minutes. An `app` one re-checks the host
+  connection at the third such answer in a row. If the host is really away, it waits
+  with `waiting_for: host` for as long as that takes. If the host is connected and
+  still answers so for five minutes, the download fails with `server_unavailable`, and
+  Retry continues: verde restarts in far less, so waiting longer would only hide that
+  something is wrong.
+- 501 isn't repeated: a host that doesn't know the request won't learn it by waiting.
 - 409 and 412 mean another version and start from zero. 401 gets one fresh token (or pass). 403, 404/410, a TLS identity failure and
   full storage are not retried automatically.
 - A file edited while it is being sent: before the last bytes the gateway checks the

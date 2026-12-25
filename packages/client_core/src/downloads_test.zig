@@ -1161,14 +1161,248 @@ test "an answer other than a pass still ends the download after five retries" {
     defer f.deinit();
     var ask = try only(try f.startWith("s1", PATH, "system", null), "http_request");
     for (0..downloads.MAX_RETRIES) |_| {
-        _ = try passReply(&f, ask, 503, "{}");
+        _ = try passReply(&f, ask, 500, "{}");
         // A reconnect frees only what was lost, not what the host refused.
         try f.drop(false);
         try expectEqual(0, count(try f.connect("token-1"), "http_request"));
         ask = try only(try f.fire(), "http_request");
     }
-    _ = try passReply(&f, ask, 503, "{}");
+    _ = try passReply(&f, ask, 500, "{}");
     try eql("server_unavailable", (try f.view("s1")).@"error".?.code);
+}
+
+/// A host with one real file behind a proxy. While `down` holds a status, that is every answer.
+const Computer = struct {
+    f: *Fixture,
+    transport: []const u8,
+    down: ?u16 = null,
+    source: []u8,
+    saved: []u8,
+    open: std.ArrayList(V) = .empty,
+    made: usize = 0,
+
+    const SIZE: i64 = 2 * SLICE + 3 * MB;
+    const PASS = std.fmt.comptimePrint("{{\"pass\":\"secret-pass\",\"expires_in_ms\":3600000,\"size\":{d},\"etag\":\"\\\"v1\\\"\"}}", .{SIZE});
+
+    fn init(f: *Fixture, transport: []const u8) !Computer {
+        const c: Computer = .{ .f = f, .transport = transport, .source = try f.a().alloc(u8, SIZE), .saved = try f.a().alloc(u8, SIZE) };
+        var random = std.Random.DefaultPrng.init(7);
+        random.random().bytes(c.source);
+        @memset(c.saved, 0);
+        return c;
+    }
+    /// Collects the download's own requests: passes, slices and `app` attempts.
+    fn take(c: *Computer, batch: V) !void {
+        for (batch.object.get("effects").?.array.items) |e| {
+            const mine = h.eq(str(e, "type"), "download_fetch") or (h.eq(str(e, "type"), "http_request") and std.mem.endsWith(u8, str(e, "url"), "/api/file/pass"));
+            if (!mine) continue;
+            try c.open.append(c.f.a(), e);
+            c.made += 1;
+        }
+    }
+    fn answer(c: *Computer, e: V) !void {
+        const f = c.f;
+        const pass = h.eq(str(e, "type"), "http_request");
+        if (c.down) |status| {
+            if (pass) return c.take(try passReply(f, e, status, "Bad Gateway"));
+            try c.take(try f.respond(e, status, &.{.{ .name = "Content-Length", .value = "11" }}));
+            return c.take(try f.done(e, int(e, "offset"), "cancelled"));
+        }
+        if (pass) return c.take(try passReply(f, e, 200, PASS));
+        return c.send(e, if (h.eq(c.transport, "system")) int(e, "end") else SIZE, null);
+    }
+    /// Sends the file from where the request asks up to `until`, and then ends or breaks.
+    fn send(c: *Computer, e: V, until: i64, failure: ?[]const u8) !void {
+        const from = int(e, "offset");
+        const total = try std.fmt.allocPrint(c.f.a(), "{d}", .{SIZE});
+        const reply = if (h.eq(c.transport, "system"))
+            try c.f.respond(e, 200, try sliceAnswer(c.f, e, ETAG))
+        else if (from == 0)
+            try c.f.respond(e, 200, &.{ .{ .name = "Content-Length", .value = total }, .{ .name = "ETag", .value = ETAG } })
+        else
+            try c.f.partial(e, from, SIZE, ETAG);
+        try expectEqual(from, int(try only(reply, "download_write"), "offset"));
+        @memcpy(c.saved[@intCast(from)..@intCast(until)], c.source[@intCast(from)..@intCast(until)]);
+        try c.take(reply);
+        try c.take(try c.f.done(e, until, failure));
+    }
+    /// Answers everything until `until` or the end of the download. When verde checks the host
+    /// itself, one that is `connected` signs in again at once; otherwise this returns.
+    fn run(c: *Computer, until: i64, connected: bool) !void {
+        while (c.f.now < until) {
+            const item = try c.f.view("s1");
+            if (item.state == .failed or item.state == .finished) return;
+            if (c.open.items.len > 0) {
+                try c.answer(c.open.orderedRemove(0));
+            } else if (c.f.host.state.rpc.bearer == null) {
+                try expectEqual(.host, item.waiting_for.?);
+                if (!connected) return;
+                try c.take(try c.f.connect("token-1"));
+            } else try c.take(try c.f.fire());
+        }
+    }
+    /// The computer is back: the download ends by itself, with the right bytes.
+    fn finishes(c: *Computer) !void {
+        c.down = null;
+        try c.run(std.math.maxInt(i64), true);
+        const item = try c.f.view("s1");
+        try expectEqual(.finished, item.state);
+        try expectEqual(SIZE, item.received);
+        const Sha256 = std.crypto.hash.sha2.Sha256;
+        var sums: [2][Sha256.digest_length]u8 = undefined;
+        Sha256.hash(c.source, &sums[0], .{});
+        Sha256.hash(c.saved, &sums[1], .{});
+        try std.testing.expectEqualSlices(u8, &sums[0], &sums[1]);
+    }
+};
+
+test "a computer behind a proxy that answers 502, 503 or 504 is waited for, at any point of a download" {
+    const When = enum { start, retry, halfway, new_pass };
+    for ([_]u16{ 502, 503, 504 }, [_]i64{ 240_000, 40_000, 40_000 }) |status, outage| for ([_][]const u8{ "system", "app" }) |transport| for (std.enums.values(When)) |when| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        var c = try Computer.init(&f, transport);
+        const system = h.eq(transport, "system");
+        if (when == .start) c.down = status;
+        try c.take(try f.startWith("s1", PATH, transport, null));
+        if (when == .retry) {
+            c.down = status;
+            try c.run(f.now + 2 * downloads.QUIET_LIMIT_MS, true);
+            const failed = try f.view("s1");
+            try expectEqual(.failed, failed.state);
+            try expect(failed.@"error".?.retryable);
+            try c.take(try f.act("download_retry", "s1"));
+        } else if (when != .start) {
+            // One slice, or a part of the stream, is there when the computer goes.
+            if (system) try c.answer(c.open.orderedRemove(0));
+            const first = c.open.orderedRemove(0);
+            try c.send(first, if (system) int(first, "end") else 5 * MB, if (system) null else "network");
+            c.down = status;
+            if (when == .new_pass) f.wall += 60 * 60 * 1000;
+        }
+        const kept = (try f.view("s1")).received;
+        c.made = 0;
+        try c.run(f.now + outage, true);
+        // Nothing given up and nothing lost, and no busy loop: about 1, 3, 7, 15, 31, 61 s and so on.
+        const waiting = try f.view("s1");
+        try expect(waiting.state != .failed);
+        try expectEqual(kept, waiting.received);
+        const files: usize = if (system) 3 else 1;
+        try expect(c.made >= 3 and c.made <= 17 * files);
+        try c.finishes();
+    };
+}
+
+test "an app download waits without a limit while its host is away behind a proxy" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var c = try Computer.init(&f, "app");
+    try c.take(try f.startWith("s1", PATH, "app", null));
+    try c.send(c.open.orderedRemove(0), 5 * MB, "network");
+    c.down = 502;
+    // After a few of these answers verde checks the host itself, which the proxy refuses too.
+    const since = f.now;
+    try c.run(since + 60_000, false);
+    try expect(f.now - since < 10_000);
+    try expect(f.host.state.rpc.bearer == null);
+    for (0..60) |_| {
+        waited(&f, 60_000);
+        try c.take(try f.event("retry_connection", .{ .intent_id = try std.fmt.allocPrint(f.a(), "r-{d}", .{f.now}) }));
+    }
+    try expectEqual(0, c.open.items.len);
+    try expectEqual(.host, (try f.view("s1")).waiting_for.?);
+    try expectEqual(5 * MB, (try f.view("s1")).received);
+    // That hour doesn't count: a file route that needs another minute gets it.
+    try c.take(try f.connect("token-2"));
+    c.down = 503;
+    try c.run(f.now + 60_000, true);
+    try c.finishes();
+}
+
+test "a connected host that keeps answering 503 ends an app download after five minutes" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var c = try Computer.init(&f, "app");
+    try c.take(try f.startWith("s1", PATH, "app", null));
+    try c.send(c.open.orderedRemove(0), 5 * MB, "network");
+    c.down = 503;
+    const since = f.now;
+    try c.run(since + 2 * downloads.QUIET_LIMIT_MS, true);
+    try expect(f.now - since >= downloads.QUIET_LIMIT_MS and f.now - since <= downloads.QUIET_LIMIT_MS + 60_000);
+    const failed = try f.view("s1");
+    try expectEqual(.failed, failed.state);
+    try eql("server_unavailable", failed.@"error".?.code);
+    try eql("The host couldn't send this file.", failed.@"error".?.message);
+    try expect(failed.@"error".?.retryable and failed.can_resume);
+    try c.take(try f.act("download_retry", "s1"));
+    try c.finishes();
+}
+
+test "real errors still end a download soon and with their message" {
+    const Case = struct { status: u16, attempts: usize, code: []const u8, message: []const u8 };
+    const broken = "The host couldn't send this file.";
+    for ([_]Case{
+        .{ .status = 403, .attempts = 1, .code = "forbidden", .message = "The host refused access to this file." },
+        .{ .status = 404, .attempts = 1, .code = "not_found", .message = "This file no longer exists on the host." },
+        .{ .status = 501, .attempts = 1, .code = "invalid_response", .message = "The host's answer couldn't be used." },
+        .{ .status = 500, .attempts = 6, .code = "server_unavailable", .message = broken },
+        .{ .status = 505, .attempts = 6, .code = "server_unavailable", .message = broken },
+        .{ .status = 599, .attempts = 6, .code = "server_unavailable", .message = broken },
+    }) |case| for ([_][]const u8{ "app", "pass", "slices" }) |kind| {
+        // For a pass, a plain 404 comes from a host without passes.
+        if (case.status == 404 and h.eq(kind, "pass")) continue;
+        var f = try Fixture.init();
+        defer f.deinit();
+        var c = try Computer.init(&f, if (h.eq(kind, "app")) "app" else "system");
+        try c.take(try f.startWith("s1", PATH, c.transport, null));
+        if (h.eq(kind, "slices")) try c.answer(c.open.orderedRemove(0));
+        c.down = case.status;
+        const since = f.now;
+        c.made = 0;
+        try c.run(since + 60_000, true);
+        try expect(f.now - since < 20_000);
+        try expect(c.made + 1 >= case.attempts);
+        const failed = try f.view("s1");
+        try expectEqual(.failed, failed.state);
+        try eql(case.code, failed.@"error".?.code);
+        try eql(case.message, failed.@"error".?.message);
+    };
+}
+
+test "a host that hands out tickets again and again but no files isn't flooded" {
+    for ([_][]const u8{ "system", "app" }) |transport| for ([_]bool{ false, true }) |pass| {
+        if (pass and h.eq(transport, "app")) continue;
+        var f = try Fixture.init();
+        defer f.deinit();
+        var c = try Computer.init(&f, transport);
+        try c.take(try f.startWith("s1", PATH, transport, null));
+        if (h.eq(transport, "system") and !pass) try c.answer(c.open.orderedRemove(0));
+        c.down = 503;
+        c.made = 0;
+        const since = f.now;
+        while (f.now - since < 280_000) {
+            try f.drop(false);
+            try c.take(try c.f.connect("token-1"));
+            while (c.open.items.len > 0) try c.answer(c.open.orderedRemove(0));
+            const next = f.now + 1_000;
+            while (nextRetry(&f)) |at| {
+                if (at > next) break;
+                try c.take(try f.fire());
+                while (c.open.items.len > 0) try c.answer(c.open.orderedRemove(0));
+            }
+            f.now = @max(f.now, next);
+        }
+        try expect((try f.view("s1")).state != .failed);
+        // Six times a minute at most, not once a second.
+        const files: usize = if (h.eq(transport, "system") and !pass) 3 else 1;
+        try expect(c.made <= 7 * 5 * files);
+        try c.finishes();
+    };
+}
+
+fn nextRetry(f: *Fixture) ?i64 {
+    for (f.host.state.pending) |p| if (p.kind == .timer and h.eq(p.purpose, "download_retry")) return p.deadline;
+    return null;
 }
 
 test "refused slices go as soon as the host is connected again, broken ones after their delay" {
