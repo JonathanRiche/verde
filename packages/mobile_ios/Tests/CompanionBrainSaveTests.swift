@@ -131,6 +131,19 @@ final class CompanionBrainSaveTests: XCTestCase {
         XCTAssertNil(input.notice)
     }
 
+    /// The chat has no effort of its own, so its composer shows Auto while the companion has "medium"
+    /// saved. Picking Auto there must still save it.
+    func testAutoPickedWhileAutoIsShownIsSaved() async throws {
+        try await openCompanion()
+        XCTAssertNil(input.displayedSelection?.effort)
+        input.select(.effort, "")
+        try await waitUntil("save", timeout: 10) { self.rpc.updates.count == 1 }
+        try await settle()
+        XCTAssertEqual(rpc.updates.first?["effort"] as? String, "")
+        XCTAssertEqual(rpc.updates.count, 1)
+        XCTAssertNil(input.notice)
+    }
+
     func testAnOlderRefusalDoesNotUndoANewerChoice() async throws {
         try await openCompanion()
         rpc.hold = true

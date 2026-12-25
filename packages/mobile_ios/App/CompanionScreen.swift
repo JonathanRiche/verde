@@ -1316,10 +1316,11 @@ struct CompanionConversation: View {
                         trailing: AnyView(CompanionMicButton(voice: voice, name: name) { sendVoice($0, model) }))
     }
 
-    /// The composer's model, effort and speed, to notice changes.
+    /// The composer's model, effort and speed, to notice changes. A picked Default effort ("") isn't the
+    /// same as none picked (nil): both show Auto, but only the pick is saved.
     private func selectionKey(_ model: TranscriptModel) -> String? {
         guard let selection = model.input.displayedSelection else { return nil }
-        return [selection.provider ?? "", selection.model ?? "", selection.effort ?? "", selection.speed ?? ""].joined(separator: "|")
+        return [selection.provider ?? "", selection.model ?? "", selection.effort.map { "picked " + $0 } ?? "", selection.speed ?? ""].joined(separator: "|")
     }
 
     private func brainName(_ model: TranscriptModel) -> String? {
