@@ -1154,6 +1154,26 @@ fn clampCount(value: i64) u32 {
     return @intCast(std.math.clamp(value, 0, std.math.maxInt(u32)));
 }
 
+/// What a daemon's refusal of a companion change means, for known codes.
+pub fn errorText(code: []const u8) ?[]const u8 {
+    const messages = [_]struct { code: []const u8, text: []const u8 }{
+        .{ .code = "invalid_name", .text = "Names need 1 to 32 characters." },
+        .{ .code = "duplicate_name", .text = "Another companion already uses that name." },
+        .{ .code = "too_many_companions", .text = "You already have eight companions." },
+        .{ .code = "invalid_look", .text = "This Verde doesn't know that look yet." },
+        .{ .code = "invalid_shape", .text = "This Verde doesn't know that shape yet." },
+        .{ .code = "invalid_color", .text = "That color isn't valid." },
+        .{ .code = "invalid_scope", .text = "Pick at least one workspace, or choose All workspaces." },
+        .{ .code = "not_found", .text = "That companion no longer exists." },
+        .{ .code = "stale_revision", .text = "Another device changed this companion first. Try again." },
+        .{ .code = "companion_busy", .text = "Wait for the companion's current turn to finish first." },
+        .{ .code = "invalid_params", .text = "The daemon couldn't use that value." },
+        .{ .code = "memory_conflict", .text = "The file changed since you started editing." },
+    };
+    for (messages) |entry| if (std.mem.eql(u8, entry.code, code)) return entry.text;
+    return null;
+}
+
 /// Trims whitespace, drops control characters, and clips to capacity on a
 /// UTF-8 boundary.
 pub fn cleanName(raw: []const u8) []const u8 {

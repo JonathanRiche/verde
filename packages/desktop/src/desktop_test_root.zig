@@ -98,6 +98,7 @@ test {
     _ = @import("ui/companion_text_editor.zig");
     _ = @import("state/remote_companion_sync.zig");
     _ = @import("state/remote_companion_outbox.zig");
+    _ = @import("state/remote_companion_change.zig");
     _ = @import("state/companion_rules.zig");
     _ = @import("state/schedules_sync.zig");
     _ = @import("state/composer_mentions.zig");

@@ -66,6 +66,7 @@ const companion_roster_mod = @import("state/companion_roster.zig");
 const companion_memory_mod = @import("state/companion_memory.zig");
 const companion_sync_mod = @import("state/companion_sync.zig");
 const remote_companion_sync_mod = @import("state/remote_companion_sync.zig");
+const remote_companion_change_mod = @import("state/remote_companion_change.zig");
 const schedules_sync_mod = @import("state/schedules_sync.zig");
 const live_voice_controller_mod = @import("state/live_voice_controller.zig");
 const linked_chats_controller = @import("state/linked_chats_controller.zig");
@@ -14450,6 +14451,7 @@ pub const AppState = struct {
             },
         }
         self.companion_sync.pump(self.storage.pref_path, roster.loaded, unixTimestampMs());
+        defer self.noteRemoteCompanionChange();
         if (self.runtime_service) |service| {
             if (self.companion_controller.visibility == .sidecar_open or self.companionMainViewActive()) {
                 if (self.companion_roster.activeConst()) |entry| {
@@ -14502,6 +14504,19 @@ pub const AppState = struct {
         const on_screen = if (self.companion_controller.visibility == .sidecar_open) self.companion_roster.activeConst() else null;
         var buf: [320]u8 = undefined;
         if (outbox.takeUnseenFailure(on_screen, &buf)) |message| self.setSidebarNotice(message);
+    }
+
+    /// Says why a companion on a paired machine was not renamed or deleted: in
+    /// her panel when it is on screen, else as a notice that names her.
+    fn noteRemoteCompanionChange(self: *AppState) void {
+        const failure = self.remote_companion_sync.change.takeFailure() orelse return;
+        const on_screen = if (self.companion_controller.visibility == .sidecar_open) self.companion_roster.activeConst() else null;
+        if (on_screen) |entry| if (entry.id.eql(failure.companion_id.slice()) and entry.profile_id.eql(failure.profile_id.slice())) {
+            self.companion_controller.ui_error = failure.text;
+            return self.markDirty();
+        };
+        var buf: [320]u8 = undefined;
+        self.setSidebarNotice(std.fmt.bufPrint(&buf, "{s}: {s}", .{ failure.name.slice(), failure.text }) catch failure.text);
     }
 
     fn applyCompanionList(self: *AppState, json: []const u8) void {
@@ -14699,22 +14714,7 @@ pub const AppState = struct {
     }
 
     fn companionErrorMessage(code: []const u8) []const u8 {
-        const messages = [_]struct { code: []const u8, text: []const u8 }{
-            .{ .code = "invalid_name", .text = "Names need 1 to 32 characters." },
-            .{ .code = "duplicate_name", .text = "Another companion already uses that name." },
-            .{ .code = "too_many_companions", .text = "You already have eight companions." },
-            .{ .code = "invalid_look", .text = "This Verde doesn't know that look yet." },
-            .{ .code = "invalid_shape", .text = "This Verde doesn't know that shape yet." },
-            .{ .code = "invalid_color", .text = "That color isn't valid." },
-            .{ .code = "invalid_scope", .text = "Pick at least one workspace, or choose All workspaces." },
-            .{ .code = "not_found", .text = "That companion no longer exists." },
-            .{ .code = "stale_revision", .text = "Another device changed this companion first. Try again." },
-            .{ .code = "companion_busy", .text = "Wait for the companion's current turn to finish first." },
-            .{ .code = "invalid_params", .text = "The daemon couldn't use that value." },
-            .{ .code = "memory_conflict", .text = "The file changed since you started editing." },
-        };
-        for (messages) |entry| if (std.mem.eql(u8, entry.code, code)) return entry.text;
-        return "The daemon refused that change.";
+        return companion_roster_mod.errorText(code) orelse "The daemon refused that change.";
     }
 
     /// Finds the local workspace holding each companion's daemon-created
@@ -16301,15 +16301,7 @@ pub const AppState = struct {
         }
         const companion = self.companion_roster.activeConst() orelse return;
         if (companion.is_remote) {
-            if (self.runtime_service) |service| {
-                if (!self.remote_companion_sync.deleteRemoteCompanion(service, companion)) {
-                    panel.ui_error = "Could not delete companion on its home device.";
-                }
-            } else {
-                panel.ui_error = "This companion's home device is not connected.";
-            }
-            self.afterCompanionRosterChange();
-            return;
+            return self.changeRemoteCompanion(companion, .delete, "");
         }
         if (self.activeCompanionThread()) |thread| {
             if (thread.isSendPendingForUi()) {
@@ -16320,6 +16312,14 @@ pub const AppState = struct {
         }
         _ = self.companion_sync.enqueue(.delete, .{ .id = companion.id.slice() });
         self.afterCompanionRosterChange();
+    }
+
+    /// Asks a companion's own machine for a change. Nothing is shown as done
+    /// until it has agreed; `noteRemoteCompanionChange` tells of a refusal.
+    fn changeRemoteCompanion(self: *AppState, companion: *const companion_roster_mod.Companion, kind: remote_companion_change_mod.Kind, name: []const u8) void {
+        const started = self.remote_companion_sync.change.begin(companion, kind, name, self.runtime_service != null, unixTimestampMs());
+        self.afterCompanionRosterChange();
+        if (!started) self.companion_controller.ui_error = "Your last change is still waiting for an answer.";
     }
 
     /// Puts the composer into rename mode, prefilled with the current name.
@@ -16390,18 +16390,9 @@ pub const AppState = struct {
         }
         self.companion_controller.rename_mode = false;
         if (self.companion_roster.active()) |companion| {
+            if (companion.is_remote) return self.changeRemoteCompanion(companion, .rename, name);
             companion.name.set(name);
-            if (companion.is_remote) {
-                if (self.runtime_service) |service| {
-                    if (!self.remote_companion_sync.renameRemoteCompanion(service, companion, companion.name.slice())) {
-                        self.companion_controller.ui_error = "Could not rename companion on its home device.";
-                    }
-                } else {
-                    self.companion_controller.ui_error = "This companion's home device is not connected.";
-                }
-            } else {
-                self.sendCompanionPatch(.{ .id = companion.id.slice(), .name = companion.name.slice() });
-            }
+            self.sendCompanionPatch(.{ .id = companion.id.slice(), .name = companion.name.slice() });
         }
         self.afterCompanionRosterChange();
     }

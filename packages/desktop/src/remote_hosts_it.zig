@@ -30,6 +30,7 @@ const connection = @import("runtime/connection.zig");
 const RuntimeService = @import("runtime/service.zig");
 const companion_roster = @import("state/companion_roster.zig");
 const RemoteCompanionSync = @import("state/remote_companion_sync.zig");
+const remote_companion_change = @import("state/remote_companion_change.zig");
 const pair_client = @import("runtime/pair_client.zig");
 const zqlite = @import("zqlite");
 const paired_clients = @import("web_gateway_paired_clients");
@@ -934,6 +935,19 @@ const DesktopClient = struct {
             try self.io.sleep(.fromMilliseconds(5), .awake);
         }
         return error.DesktopStillSending;
+    }
+
+    /// Renames or deletes, and waits for the answer. Returns why it was
+    /// refused, or null once the desktop shows B's companions again.
+    fn change(self: *DesktopClient, id: []const u8, kind: remote_companion_change.Kind, name: []const u8) !?[]const u8 {
+        if (!self.sync.change.begin(try self.companion(id), kind, name, true, platform_runtime.unixTimestampMs())) return error.DesktopDidNotChange;
+        const deadline = platform_runtime.unixTimestampMs() + 40_000;
+        while (platform_runtime.unixTimestampMs() < deadline) {
+            try self.poll();
+            if (self.sync.change.pending == null) return if (self.sync.change.takeFailure()) |failure| failure.text else null;
+            try self.io.sleep(.fromMilliseconds(5), .awake);
+        }
+        return error.DesktopStillChanging;
     }
 
     fn draft(self: *DesktopClient, id: []const u8) ![]const u8 {
@@ -1998,6 +2012,31 @@ pub fn run(
         }
         if (!std.mem.eql(u8, try watch.draft(fern_id), "not allowed")) return error.T19RefusalLostTheText;
         if (try sentOnB(conn_b, fern_thread, "not allowed") != 0) return error.T19RefusedYetSent;
+
+        // Nor may it rename or delete her; the other desktop may.
+        for ([_]remote_companion_change.Kind{ .rename, .delete }, [_][]const u8{
+            "Not renamed: lightning doesn't let this device do that.",
+            "Not deleted: lightning doesn't let this device do that.",
+        }) |kind, expected| {
+            const told = try watch.change(fern_id, kind, "Moss") orelse return error.T19ChangeRefusalNotReported;
+            if (!std.mem.eql(u8, told, expected)) {
+                std.debug.print("T19 change refusal: {s}\n", .{told});
+                return error.T19ChangeRefusalReason;
+            }
+            if (!(try watch.companion(fern_id)).name.eql("Fern")) return error.T19ShowsRefusedChange;
+        }
+        if (try desktop.change(fern_id, .rename, "Moss")) |told| {
+            std.debug.print("T19 rename: {s}\n", .{told});
+            return error.T19NotRenamed;
+        }
+        const renamed_by = platform_runtime.unixTimestampMs() + 10_000;
+        while (!(try desktop.companion(fern_id)).name.eql("Moss")) {
+            if (platform_runtime.unixTimestampMs() > renamed_by) return error.T19RenameNotShown;
+        }
+        if (try desktop.change(fern_id, .delete, "")) |told| {
+            std.debug.print("T19 delete: {s}\n", .{told});
+            return error.T19NotDeleted;
+        }
         std.debug.print("remote_hosts_it: PASS T19 (the desktop's companion panel sends to B)\n", .{});
     }
 

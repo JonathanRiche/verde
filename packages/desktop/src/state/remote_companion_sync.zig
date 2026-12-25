@@ -12,6 +12,7 @@ const Self = @This();
 const std = @import("std");
 const roster_mod = @import("companion_roster.zig");
 const outbox_mod = @import("remote_companion_outbox.zig");
+const change_mod = @import("remote_companion_change.zig");
 const runtime_service_mod = @import("../runtime/service.zig");
 const skill_uses = @import("skill_uses.zig");
 
@@ -198,7 +199,6 @@ pub const RemoteChatView = struct {
     loading: bool = false,
     error_message: roster_mod.Text(160) = .{},
     in_flight_read: ?runtime_service_mod.RpcTicket = null,
-    in_flight_action: ?runtime_service_mod.RpcTicket = null,
     last_read_ms: i64 = 0,
 
     pub fn matches(self: *const RemoteChatView, host_id: []const u8, companion_id: []const u8) bool {
@@ -219,6 +219,8 @@ trackers: [MAX_REMOTE_PROFILES]ProfileTracker = @as([MAX_REMOTE_PROFILES]Profile
 tracker_count: usize = 0,
 /// Unsent text and messages on their way, for every remote companion.
 outbox: outbox_mod.Outbox = .{},
+/// A rename or delete waiting for its companion's machine.
+change: change_mod.Change = .{},
 active_remote_chat: RemoteChatView = .{},
 /// Bumped whenever `active_remote_chat` changes, so the panel rebuilds its
 /// frame only when the remote transcript or its status actually moved.
@@ -447,7 +449,12 @@ pub fn poll(
         self.active_chat_revision +%= 1;
         changed = true;
     }
-    // Collect active remote companion chat reads/mutations and create catalog/create RPCs.
+    if (self.change.step(allocator, service, now_ms)) {
+        // Show the companions as they are on her machine now.
+        for (self.trackers[0..self.tracker_count]) |*t| t.last_list_ms = 0;
+        changed = true;
+    }
+    // Collect active remote companion chat reads and create catalog/create RPCs.
     if (self.pollActiveRemoteChat(allocator, service)) {
         self.active_chat_revision +%= 1;
         changed = true;
@@ -504,7 +511,7 @@ pub fn poll(
             changed = true;
         }
 
-        if (tracker.in_flight != null or now_ms < tracker.next_retry_ms or self.outbox.needsProfile(snap.profile_id)) continue;
+        if (tracker.in_flight != null or now_ms < tracker.next_retry_ms or self.messageOrChangeWaits(snap.profile_id)) continue;
 
         const companions_due = just_reconnected or tracker.last_list_ms == 0 or (now_ms - tracker.last_list_ms >= REFRESH_INTERVAL_MS);
         if (companions_due) {
@@ -599,6 +606,11 @@ const KnownMachines = struct {
     }
 };
 
+/// What the person asked for goes before every reader of the one request slot.
+fn messageOrChangeWaits(self: *const Self, profile_id: []const u8) bool {
+    return self.outbox.needsProfile(profile_id) or self.change.needsProfile(profile_id);
+}
+
 /// Lets go of a request nobody waits for any more. Its unread answer would
 /// keep the host's one request slot taken, and every later message out.
 fn abandon(service: *runtime_service_mod, ticket: ?runtime_service_mod.RpcTicket) void {
@@ -617,7 +629,6 @@ pub fn openRemoteCompanion(
     if (host_id.len == 0) return false;
     if (!self.active_remote_chat.matches(host_id, entry.id.slice())) {
         abandon(service, self.active_remote_chat.in_flight_read);
-        abandon(service, self.active_remote_chat.in_flight_action);
         self.active_remote_chat.resetFor(host_id, entry.id.slice(), entry.home_workspace_id.slice(), entry.thread_id.slice());
     }
     self.active_chat_revision +%= 1;
@@ -643,7 +654,7 @@ pub fn refreshActiveRemoteChat(
 ) bool {
     if (!entry.is_remote or !entry.host_online) return false;
     if (!self.active_remote_chat.matches(entry.profile_id.slice(), entry.id.slice())) return false;
-    if (self.outbox.needsProfile(entry.profile_id.slice()) or !activeReadDue(&self.active_remote_chat, now_ms)) return false;
+    if (self.messageOrChangeWaits(entry.profile_id.slice()) or !activeReadDue(&self.active_remote_chat, now_ms)) return false;
     return self.beginActiveRead(service, now_ms);
 }
 
@@ -679,40 +690,6 @@ pub fn sendRemotePrompt(
 ) !bool {
     self.active_chat_revision +%= 1;
     return self.outbox.send(allocator, entry, prompt, box, now_ms);
-}
-
-/// Routes a remote companion rename (`companion.update`) to its authoritative home daemon.
-pub fn renameRemoteCompanion(
-    self: *Self,
-    service: *runtime_service_mod,
-    entry: *const roster_mod.Companion,
-    new_name: []const u8,
-) bool {
-    if (!entry.is_remote or !entry.host_online or new_name.len == 0) return false;
-    const host_id = entry.profile_id.slice();
-    if (host_id.len == 0) return false;
-    const ticket = service.beginRpc(host_id, "companion.update", .{
-        .id = entry.id.slice(),
-        .name = new_name,
-    }) catch return false;
-    self.active_remote_chat.in_flight_action = ticket;
-    return true;
-}
-
-/// Routes a remote companion delete (`companion.delete`) to its authoritative home daemon.
-pub fn deleteRemoteCompanion(
-    self: *Self,
-    service: *runtime_service_mod,
-    entry: *const roster_mod.Companion,
-) bool {
-    if (!entry.is_remote or !entry.host_online) return false;
-    const host_id = entry.profile_id.slice();
-    if (host_id.len == 0) return false;
-    const ticket = service.beginRpc(host_id, "companion.delete", .{
-        .id = entry.id.slice(),
-    }) catch return false;
-    self.active_remote_chat.in_flight_action = ticket;
-    return true;
 }
 
 /// Fetches provider & model choices strictly from the selected remote Home daemon.
@@ -971,15 +948,6 @@ fn pollActiveRemoteChat(
                 },
                 .failed, .canceled => {},
             }
-            changed = true;
-        }
-    }
-    if (self.active_remote_chat.in_flight_action) |ticket| {
-        if (service.takeRpcResult(ticket) catch null) |res_const| {
-            var res = res_const;
-            defer res.deinit();
-            self.active_remote_chat.in_flight_action = null;
-            if (self.findTracker(self.active_remote_chat.host_id.slice())) |t| t.last_list_ms = 0;
             changed = true;
         }
     }

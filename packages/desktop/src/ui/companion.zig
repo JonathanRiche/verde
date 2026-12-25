@@ -10289,6 +10289,41 @@ test "a message to a paired machine that is not sent stays in its own companion'
     try std.testing.expectEqualStrings("for Moss", state.remote_companion_sync.outbox.draft(&state.companion_roster.entries[1]));
 }
 
+test "a companion on a paired machine keeps her name until it agrees, and a refused change says why" {
+    const allocator = std.testing.allocator;
+    theme.applyTheme(1.0);
+    var state: runtime.AppState = undefined;
+    try testState(allocator, &state);
+    defer deinitTestState(allocator, &state);
+    var storage: @typeInfo(@TypeOf(state.storage)).pointer.child = undefined;
+    storage.pref_path = "/tmp/verde-companion-ui-unused";
+    state.storage = &storage;
+    // Never ask a real daemon for the list.
+    state.companion_roster.loaded = true;
+    state.companion_sync.last_list_started_ms = std.math.maxInt(i64);
+    addTestCompanion(&state, 0, "cmp_fern", "Fern");
+    const fern = &state.companion_roster.entries[0];
+    fern.is_remote = true;
+    fern.profile_id.set("prof-lightning");
+    fern.host_label.set("Lightning");
+    openTestPanel(&state, 1360.0, 860.0);
+
+    state.finishCompanionRename("Moss");
+    try std.testing.expectEqualStrings("Fern", fern.name.slice());
+    try std.testing.expectEqualStrings("Not renamed: Lightning is offline.", errorMessage(&state));
+    render(&state, 1360.0, 860.0);
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Not renamed: Lightning is offline."));
+
+    state.removeActiveCompanion();
+    state.removeActiveCompanion();
+    try std.testing.expectEqualStrings("Not deleted: Lightning is offline.", errorMessage(&state));
+
+    // With the panel closed the notice names her.
+    state.companion_controller.visibility = .collapsed_chip;
+    state.finishCompanionRename("Moss");
+    try std.testing.expectEqualStrings("Fern: Not renamed: Lightning is offline.", std.mem.sliceTo(&state.sidebar_notice_storage, 0));
+}
+
 test "full view needs-you cards carry their actions and activity and memory render" {
     const allocator = std.testing.allocator;
     theme.applyTheme(1.0);
