@@ -237,7 +237,7 @@ struct CompanionBubbleLayer: View {
             }
             Task { @MainActor in
                 if let text = await voice.finish() {
-                    voice.pendingPrompt = text
+                    voice.hold(text)
                     open()
                 } else if let notice = voice.notice {
                     showChip(notice)

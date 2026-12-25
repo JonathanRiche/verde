@@ -129,6 +129,7 @@ final class CompanionNavigationTests: XCTestCase {
         let harness: ChatHarness
         let navigation: AppNavigation
         let companion: CompanionModel
+        let voice: CompanionVoice
         let window: UIWindow
     }
 
@@ -156,7 +157,7 @@ final class CompanionNavigationTests: XCTestCase {
         self.window = window
         traceStart = Date()
         tracedAt = traceStart
-        let shell = Shell(harness: harness, navigation: navigation, companion: companion, window: window)
+        let shell = Shell(harness: harness, navigation: navigation, companion: companion, voice: voice, window: window)
         // The first root-view launch in a full run can take well over 10 s to show the roster (the
         // roster arrives, just late); the screenshot tests allow 30 s for the same first launch.
         let roster = await poll(seconds: 30) { companion.active != nil }
@@ -704,5 +705,37 @@ final class CompanionNavigationTests: XCTestCase {
         XCTAssertFalse(AdaptivePanes(width: 390, sidebarCollapsed: false).tier.docked)
         XCTAssertEqual(model.input.text, "Draft kept across sidebar toggle")
         XCTAssertEqual(model.input.selection, NSRange(location: 6, length: 4))
+    }
+
+    // MARK: Words said before there is a conversation
+
+    private func textShown(_ words: String, in view: UIView) -> Bool {
+        if (view as? UITextView)?.text == words || (view as? UITextField)?.text == words { return true }
+        return view.subviews.contains { textShown(words, in: $0) }
+    }
+
+    /// Hold-to-talk on a companion that has no chat yet: the words land in its message field and stay
+    /// there, unsent, also after the screen was closed and opened again.
+    func testATranscriptWithoutAConversationStaysInTheMessageField() async throws {
+        let shell = try await launch(width: 402, rpc: OneCompanionRPC(threadID: ""))
+        let words = "Check the build on Lightning"
+        shell.voice.pendingPrompt = words
+        for visit in 1...2 {
+            var pushed = false
+            for _ in 0..<3 where !pushed {
+                try await settleSteadily(shell)
+                shell.navigation.openCompanion(host: companionRoute.host)
+                pushed = await poll(seconds: 5) { shell.navigation.path == [self.companionRoute] && self.stackSettled(shell) }
+                if !pushed { shell.navigation.path = [] }
+            }
+            XCTAssertTrue(pushed, "visit \(visit); \(diagnosis(shell))")
+            try await waitUntil("words in the field, visit \(visit)", timeout: 10) { self.textShown(words, in: shell.window) }
+            // The refused send has settled by now, and the words are still there.
+            try await Task.sleep(for: .milliseconds(500))
+            XCTAssertTrue(textShown(words, in: shell.window))
+            shell.navigation.path = []
+            try await settleSteadily(shell)
+        }
+        XCTAssertEqual(shell.harness.core.events.count { if case .send = $0 { return true }; return false }, 0)
     }
 }

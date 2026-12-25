@@ -543,6 +543,21 @@ final class CompanionModel {
         return nil
     }
 
+    /// The chat of companion `id` (nil: the active one) on `host`, never another companion's. Reads
+    /// the list once when it isn't there; nil while there is none or another host is selected.
+    func chat(of id: String?, host: String?) async -> (workspace: String, thread: String)? {
+        func known() -> (workspace: String, thread: String)? {
+            guard let host, browse.hostID == host else { return nil }
+            guard let row = id.map({ id in companions.first { $0.id == id } }) ?? active,
+                  !row.thread_id.isEmpty, let workspace = workspace(of: row) else { return nil }
+            return (workspace, row.thread_id)
+        }
+        if let chat = known() { return chat }
+        guard let host, browse.hostID == host else { return nil }
+        await refresh()
+        return known()
+    }
+
     // MARK: Every companion (R2 Companions tab)
 
     // MARK: R2 panels (their own selectors; the core keeps them live once read)

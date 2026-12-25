@@ -464,7 +464,6 @@ struct CompanionMainScreen: View {
     @State private var creating = false
     @State private var confirmDelete = false
     @State private var switcherOpen = false
-    @State private var pendingPrompt: String?
     @State private var error: String?
     @State private var editingMemory: CompanionMemoryFile?
     /// R4 "Show workspace scope in companion header" (default off).
@@ -714,7 +713,8 @@ struct CompanionMainScreen: View {
             let summary = model.crewSummary(for: conversation.workspace, threadID: conversation.thread, companionID: row.id)
             let links = model.resolvedCrewLinks(for: conversation.workspace, threadID: conversation.thread, companionID: row.id)
             CompanionConversation(browse: browse, voice: voice, name: row.name, workspaceID: conversation.workspace,
-                                  threadID: conversation.thread, pendingPrompt: $pendingPrompt, onHosts: onHosts,
+                                  threadID: conversation.thread,
+                                  starterKey: CompanionVoice.starterKey(host: browse.hostID, companion: row.id), onHosts: onHosts,
                                   openBrain: { brainSheet = true }, brainResolved: { model.resolvedBrainName = $0 },
                                   selectionChanged: { picked, effort, speed in
                                       Task { await model.saveBrainSettings(model: picked, effort: effort, speed: speed) }
@@ -728,15 +728,9 @@ struct CompanionMainScreen: View {
                 .environment(\.companionLiveStatus, CompanionLiveStatus(appearance: row.appearance, name: row.name))
         } else {
             CompanionStarter(busy: model.saving, name: row.name, voice: voice, browse: browse,
-                             activeThreadID: row.thread_id.isEmpty ? nil : row.thread_id, send: { prompt in
-                pendingPrompt = prompt
-                if await model.ensureConversation() != nil { return true }
-                pendingPrompt = nil
-                return false
-            }, sendVoice: { transcript in
-                voice.pendingPrompt = transcript
-                Task { if await model.ensureConversation() == nil { voice.pendingPrompt = nil } }
-            })
+                             activeThreadID: row.thread_id.isEmpty ? nil : row.thread_id,
+                             draftKey: CompanionVoice.starterKey(host: browse.hostID, companion: row.id),
+                             ensure: { [host = browse.hostID] in await model.chat(of: row.id, host: host) != nil })
         }
     }
 

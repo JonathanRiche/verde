@@ -15,13 +15,12 @@ final class TranscriptScrollMemory {
 
 /// The companion surface's state that must outlive one view of it. Its full-size screen is rebuilt
 /// when the window changes size class, when a chat pushed over it is popped, and when it is closed
-/// and opened again, so the open panel, a pending prompt, the companions browser (open, its screen
+/// and opened again, so the open panel, the companions browser (open, its screen
 /// and tab), the conversation's model (with the unsaved draft) and the reading position live
 /// here, owned by the root view.
 @MainActor @Observable
 final class CompanionSurfaceState {
     var panel: CompanionPanel?
-    var pendingPrompt: String?
     var companionsOpen = false
     /// Stable host+companion identity of the currently targeted companion (prevents wrong-host fallback).
     var selectedTarget: CompanionIdentity?
@@ -123,7 +122,7 @@ struct CompanionSheet: View {
     /// Shows the chat list (all activity).
     let showHome: () -> Void
     let onHosts: () -> Void
-    /// Panel, pending prompt, companions browser and conversation, kept across rebuilds of this screen.
+    /// Panel, companions browser and conversation, kept across rebuilds of this screen.
     @Bindable var surface: CompanionSurfaceState
     /// Opens a row on the device that owns it (the needs list spans every paired device).
     var openOnDevice: ((HostRoute) -> Void)? = nil
@@ -479,7 +478,7 @@ struct CompanionSheet: View {
         let links = model.resolvedCrewLinks(for: workspace, threadID: thread, companionID: active.id, hostID: hostPrefix.isEmpty ? nil : hostPrefix)
         return CompanionConversation(
             browse: scopedBrowse, voice: voice, name: active.name, workspaceID: workspace,
-            threadID: thread, pendingPrompt: $surface.pendingPrompt, onHosts: onHosts,
+            threadID: thread, starterKey: CompanionVoice.starterKey(host: hostPrefix, companion: active.id), onHosts: onHosts,
             openBrain: { brainPicker = true }, surface: surface, brainResolved: { model.resolvedBrainName = $0 },
             selectionChanged: { picked, effort, speed in
                 Task { await model.saveBrainSettings(model: picked, effort: effort, speed: speed) }
@@ -499,15 +498,9 @@ struct CompanionSheet: View {
         let hostPrefix = effectiveHostID ?? browse.hostID ?? ""
         let scopedBrowse = hostPrefix.isEmpty ? browse : browse.pinned(hostPrefix)
         return CompanionStarter(busy: model.saving, name: active.name, voice: voice, browse: scopedBrowse,
-                                activeThreadID: active.thread_id.isEmpty ? nil : active.thread_id, send: { prompt in
-            surface.pendingPrompt = prompt
-            if await model.ensureConversation() != nil { return true }
-            surface.pendingPrompt = nil
-            return false
-        }, sendVoice: { transcript in
-            voice.pendingPrompt = transcript
-            Task { if await model.ensureConversation() == nil { voice.pendingPrompt = nil } }
-        })
+                                activeThreadID: active.thread_id.isEmpty ? nil : active.thread_id,
+                                draftKey: CompanionVoice.starterKey(host: hostPrefix, companion: active.id),
+                                ensure: { await model.chat(of: active.id, host: hostPrefix) != nil })
     }
 
     private func conversationFor(_ entry: CompanionRow) -> (workspace: String, thread: String)? {
@@ -1047,20 +1040,40 @@ private struct SuggestionList: View {
 }
 
 /// Before the companion's chat exists: suggestions and the same single-row composer shape.
-/// Sending creates the chat in the companion's home workspace and hands the prompt over.
+/// Sending waits for the chat in the companion's home workspace, which then takes the message. Until
+/// then typed and spoken words stay in `voice.starters`, also while this screen is closed.
 struct CompanionStarter: View {
     let busy: Bool
     let name: String
     let voice: CompanionVoice
     var browse: BrowseModel? = nil
     var activeThreadID: String? = nil
-    /// False when there is no conversation to send it to; the text then stays.
-    let send: @MainActor (String) async -> Bool
-    let sendVoice: (String) -> Void
+    /// This companion's draft in `voice.starters`.
+    let draftKey: String
+    /// True once this companion has a chat to send to.
+    let ensure: @MainActor () async -> Bool
     @Environment(\.companionEntry) private var companionEntry
-    @State private var text = ""
     @State private var draftMentions: [MentionDraftChip] = []
     @State private var draftMentionSubtitles: [String] = []
+
+    private var text: String {
+        get { voice.starters[draftKey]?.text ?? "" }
+        nonmutating set { voice.starters[draftKey, default: StarterDraft()].text = newValue }
+    }
+    private var sending: Bool { voice.starters[draftKey]?.prompt != nil }
+
+    private func send(_ prompt: String, spoken: Bool = false) {
+        Task {
+            await voice.sendStarter(draftKey, prompt: prompt, spoken: spoken, ensure: ensure)
+            // Something said while that was refused joins the draft.
+            takeHeld()
+        }
+    }
+
+    /// Words from this screen's mic, or handed over by the bubble.
+    private func takeHeld() {
+        if let words = voice.takeHeld(into: draftKey) { send(words, spoken: true) }
+    }
 
     private var mentionToken: ComposerToken? {
         guard !voice.listening else { return nil }
@@ -1081,7 +1094,7 @@ struct CompanionStarter: View {
     }
 
     private var canSendStarter: Bool {
-        !busy && (!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !draftMentions.isEmpty)
+        !busy && !sending && (!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !draftMentions.isEmpty)
     }
 
     private func acceptStarterMention(_ suggestion: ComposerSuggestion, token: ComposerToken) {
@@ -1118,7 +1131,8 @@ struct CompanionStarter: View {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Ask \(name) to run or check anything across your workspaces.")
                         .font(VerdeTheme.ui(14)).foregroundStyle(VerdeTheme.muted)
-                    SuggestionList(enabled: !busy) { prompt in Task { _ = await send(prompt) } }
+                    // A suggestion is a whole message; it never replaces one the user started.
+                    SuggestionList(enabled: !busy && text.isEmpty) { send($0) }
                 }.padding(14)
             }
             .liveTranscriptAnchor()
@@ -1139,7 +1153,7 @@ struct CompanionStarter: View {
                     DraftMentionChipsStrip(
                         chips: draftMentions,
                         subtitleForIndex: starterSubtitle(at:),
-                        disabled: busy,
+                        disabled: busy || sending,
                         remove: removeStarterMention(at:)
                     )
                 }
@@ -1151,7 +1165,8 @@ struct CompanionStarter: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
                     } else {
-                        TextField("Message \(name)…", text: $text, axis: .vertical)
+                        TextField("Message \(name)…", text: Binding(get: { text }, set: { text = $0 }), axis: .vertical)
+                            .disabled(sending)
                             .lineLimit(1...6)
                             .font(VerdeTheme.ui(15))
                             .accessibilityIdentifier("companion-starter-input")
@@ -1162,21 +1177,15 @@ struct CompanionStarter: View {
                 .background(VerdeTheme.alternate, in: RoundedRectangle(cornerRadius: 18))
                 HStack(spacing: 2) {
                     Spacer(minLength: 4)
-                    CompanionMicButton(voice: voice, name: name, send: sendVoice).disabled(busy)
+                    CompanionMicButton(voice: voice, name: name) { voice.hold($0); takeHeld() }.disabled(busy || sending)
                     Button {
                         let expanded = ComposerMentions.expand(draft: text, chips: draftMentions)
                         let prompt = expanded.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !prompt.isEmpty else { return }
-                        let sent = text
-                        Task {
-                            guard await send(prompt), text == sent else { return }
-                            text = ""
-                            draftMentions.removeAll()
-                            draftMentionSubtitles.removeAll()
-                        }
+                        send(prompt)
                     } label: {
                         Group {
-                            if busy { ProgressView() }
+                            if busy || sending { ProgressView() }
                             else {
                                 Image(systemName: "arrow.up").font(.system(size: 15, weight: .bold)).foregroundStyle(VerdeTheme.background)
                                     .frame(width: 32, height: 32).background(VerdeTheme.accent, in: Circle())
@@ -1193,6 +1202,7 @@ struct CompanionStarter: View {
             .background(VerdeTheme.panel)
             .overlay(alignment: .top) { Divider().overlay(VerdeTheme.border) }
         }
+        .onChange(of: voice.pendingPrompt, initial: true) { _, _ in takeHeld() }
     }
 }
 
@@ -1203,7 +1213,8 @@ struct CompanionConversation: View {
     let name: String
     let workspaceID: String
     let threadID: String
-    @Binding var pendingPrompt: String?
+    /// This companion's first message in `voice.starters`, from before the chat existed.
+    let starterKey: String
     let onHosts: () -> Void
     /// The composer's brain label opens Settings → Brain.
     let openBrain: () -> Void
@@ -1253,6 +1264,7 @@ struct CompanionConversation: View {
                         voice.observe(rows: model.thread?.rows ?? [], turnActive: model.state.turn != nil,
                                       policy: effectiveReadAloud(stored: readAloud, voiceOverRunning: UIAccessibility.isVoiceOverRunning))
                     }
+                    .onChange(of: voice.starters[starterKey], initial: true) { _, _ in takeStarter() }
                     .onChange(of: voice.pendingPrompt, initial: true) { _, _ in takeVoicePrompt() }
             } else {
                 Spacer()
@@ -1271,19 +1283,17 @@ struct CompanionConversation: View {
             }
             if let model { surface?.show(model) }
             model?.setVisible(true)
-            if let prompt = pendingPrompt {
-                pendingPrompt = nil
-                model?.input.ask(prompt)
-            }
+            takeStarter()
             takeVoicePrompt()
         }
         .onDisappear {
             // A rebuilt screen shares the model (and may appear first): only the last one to go hides it.
             if let model, let surface, !surface.hide(model) { return }
             model?.setVisible(false)
-            // Leaving the companion stops listening and speaking; a mic notice ("No microphone
+            // Leaving the companion stops listening and speaking (what was heard so far stays as a
+            // draft, never sent by itself); a mic notice ("No microphone
             // is available.") goes with the screen (I6-4).
-            voice.cancel()
+            if let heard = voice.interrupt() { model?.input.ask(heard, send: false) }
             voice.leave()
             voice.notice = nil
         }
@@ -1321,7 +1331,17 @@ struct CompanionConversation: View {
                                   model: selection?.model, defaultLabel: view.catalogs.default_model_label)
     }
 
-    /// A transcript handed over from the bubble (or the starter) goes out as a voice turn.
+    /// The first message from before this chat existed: sent if the user had asked to, else a draft.
+    private func takeStarter() {
+        guard let model, let first = voice.starters.removeValue(forKey: starterKey) else { return }
+        if let prompt = first.prompt {
+            if first.spoken { sendVoice(prompt, model) } else { model.input.ask(prompt) }
+        } else if !first.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            model.input.ask(first.text, send: false)
+        }
+    }
+
+    /// A transcript handed over from the bubble goes out as a voice turn.
     private func takeVoicePrompt() {
         guard let model, let prompt = voice.pendingPrompt else { return }
         voice.pendingPrompt = nil

@@ -94,6 +94,31 @@ final class ComposerTests: XCTestCase {
         chat.stop(); await harness.close()
     }
 
+    /// The first spoken message has no answer yet (a slow or lost connection) when the user speaks again.
+    func testASecondSpokenMessageWaitsForTheFirstAndIsSentOnce() async throws {
+        let harness = ChatHarness()
+        try await harness.launch()
+        let chat = TranscriptModel(browse: harness.browse, workspaceID: chatWS, threadID: chatThread)
+        chat.start(); chat.setVisible(true)
+        try await waitUntil { chat.input.view != nil && chat.thread != nil }
+        let model = chat.input
+        func drafts() -> [String] { harness.core.events.all.compactMap { if case .draft_set(let value) = $0 { return value.text }; return nil } }
+        func sends() -> Int { harness.core.events.count { if case .send = $0 { return true }; return false } }
+        model.ask("First", voice: true)
+        try await waitUntil("first send") { sends() == 1 && !model.busy && model.pending }
+        model.ask("Second", voice: true)
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(sends(), 1)
+        harness.deliver { $0.completeSend() }
+        try await waitUntil("second send") { sends() == 2 && !model.busy }
+        harness.deliver { $0.completeSend() }
+        try await waitUntil("settled") { !model.pending }
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(drafts(), ["First", "Second"])
+        XCTAssertEqual(sends(), 2)
+        chat.stop(); await harness.close()
+    }
+
     // MARK: Ask agent hand-off (file/diff viewer selections)
 
     func testAskAppendsToAnUnsentDraftWithoutSending() async throws {

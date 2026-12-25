@@ -364,7 +364,7 @@ private struct CompanionHeaderFace: View {
             if cancelled { entry.voice.cancel(); return }
             Task { @MainActor in
                 if let text = await entry.voice.finish() {
-                    entry.voice.pendingPrompt = text
+                    entry.voice.hold(text)
                     open()
                 }
             }

@@ -115,6 +115,18 @@ final class LiveVoice {
     @ObservationIgnored private var record: LiveTranscript?
     @ObservationIgnored private var lastSaved = Date()
     @ObservationIgnored private var saving = false
+    /// An ended call with lines the desktop hasn't stored, and the companion it was with.
+    private struct EndedCall {
+        var record: LiveTranscript
+        let host: String?
+        let companion: String?
+    }
+    /// Kept until stored (no chat yet, a refused save, no connection); in memory only.
+    @ObservationIgnored private var ended: [EndedCall] = []
+    @ObservationIgnored private var saver: Task<Void, Never>?
+    /// The first pause before another try; it doubles up to `maxSaveRetry`.
+    @ObservationIgnored var saveRetry: Duration = .seconds(5)
+    static let maxSaveRetry: Duration = .seconds(60)
     static let saveInterval: TimeInterval = 120
 
     init(companion: CompanionModel, speech: CompanionVoice, audioSession: LiveAudioSession = .shared) {
@@ -251,23 +263,25 @@ final class LiveVoice {
     private func note(_ text: String) { record?.system(text, at: now) }
 
     /// Saves finished, unsaved lines into the companion chat. During the session this waits while a
-    /// companion turn is streaming there; at the end everything goes. Saves are idempotent by key.
+    /// companion turn is streaming there; at the end everything goes (`keep`). Saves are idempotent by key.
     private func flushTranscript(final: Bool) {
         guard var current = record else { return }
         if final {
             current.finish()
-            record = current
-        } else if companion.conversationBusy || saving {
+            record = nil
+            keep(current, host: statusHostID, companion: activeCompanionID)
             return
         }
+        if companion.conversationBusy || saving { return }
         let lines = current.unsaved
         guard !lines.isEmpty else { return }
         lastSaved = Date()
         saving = true
         let sessionID = current.sessionID
         let companion = self.companion
+        let target = activeCompanionID, host = statusHostID
         Task { [weak self] in
-            if let conversation = await companion.ensureConversation() {
+            if let conversation = await companion.chat(of: target, host: host) {
                 let client = LiveVoiceClient(browse: companion.browse)
                 for batch in transcriptBatches(lines) {
                     guard await client.saveTranscript(workspaceID: conversation.workspace, threadID: conversation.thread,
@@ -277,6 +291,38 @@ final class LiveVoice {
             }
             self?.saving = false
         }
+    }
+
+    /// Saves an ended call, trying again until the desktop has every line. Lines keep their keys, so
+    /// a save whose answer was lost doesn't store them twice.
+    func keep(_ record: LiveTranscript, host: String?, companion id: String?) {
+        guard !record.unsaved.isEmpty else { return }
+        ended.append(EndedCall(record: record, host: host, companion: id))
+        guard saver == nil else { return }
+        saver = Task { [weak self] in
+            var pause = self?.saveRetry ?? Self.maxSaveRetry
+            while let self {
+                await self.saveEnded()
+                if self.ended.isEmpty { self.saver = nil; return }
+                try? await Task.sleep(for: pause)
+                pause = min(pause * 2, Self.maxSaveRetry)
+            }
+        }
+    }
+
+    private func saveEnded() async {
+        for call in ended {
+            guard let chat = await companion.chat(of: call.companion, host: call.host) else { continue }
+            let client = LiveVoiceClient(browse: companion.browse)
+            for batch in transcriptBatches(call.record.unsaved) {
+                guard companion.browse.hostID == call.host, let key = batch.last?.key,
+                      await client.saveTranscript(workspaceID: chat.workspace, threadID: chat.thread,
+                                                  sessionID: call.record.sessionID, lines: batch),
+                      let index = ended.firstIndex(where: { $0.record.sessionID == call.record.sessionID }) else { break }
+                ended[index].record.markSaved(through: key)
+            }
+        }
+        ended.removeAll { $0.record.unsaved.isEmpty }
     }
 
     private func teardown() {

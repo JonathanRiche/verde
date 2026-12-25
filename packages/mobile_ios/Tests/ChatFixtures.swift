@@ -119,6 +119,19 @@ final class ChatCore: HostCore {
     func setThreadLocked(_ name: String) { _thread = name }
     func operation(_ id: String, _ state: String, _ error: LocalError? = nil) { locked { setOperation(id, state, error) } }
 
+    /// The host took the pending send.
+    func completeSend() {
+        locked {
+            guard let id = draftView?.send_operation?.intent_id else { return }
+            draftView?.send_operation = CoreOperation(intent_id: id, state: "succeeded", error: nil)
+            setOperation(id, "succeeded")
+        }
+    }
+
+    /// How many `companion_transcript_save` intents fail before one is stored.
+    var refuseSaves: Int { get { locked { _refuseSaves } } set { locked { _refuseSaves = newValue } } }
+    private var _refuseSaves = 0
+
     func completeSelection() throws {
         lock.lock(); defer { lock.unlock() }
         guard let event = heldSelection else { return }
@@ -225,6 +238,11 @@ final class ChatCore: HostCore {
                 setOperation(e.intent_id, "succeeded")
             }
         case .skill_close: openedSkill = nil
+        case .companion_transcript_save(let e):
+            if _refuseSaves > 0 {
+                _refuseSaves -= 1
+                setOperation(e.intent_id, "failed", LocalError(code: "offline", message: ""))
+            } else { setOperation(e.intent_id, "succeeded") }
         case .approval_decide(let e):
             if let onDecide = _onDecide { onDecide(self, e.intent_id) }
             else { _thread = "approval-pending"; setOperation(e.intent_id, "pending") }

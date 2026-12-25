@@ -241,16 +241,19 @@ final class ComposerModel {
     /// Ask-agent hand-off from the file/diff viewers: once the chat and its draft load, sends
     /// `prompt` (as a follow-up when a turn is running). An unsent draft is never replaced: the
     /// text is appended to it instead, for the user to send.
-    /// `voice` marks a spoken Companion turn (see `chatSendEvent`).
-    func ask(_ prompt: String, wait: Duration = ComposerModel.askWait, voice: Bool = false) {
+    /// `voice` marks a spoken Companion turn (see `chatSendEvent`); `send: false` only adds to the draft.
+    func ask(_ prompt: String, wait: Duration = ComposerModel.askWait, voice: Bool = false, send: Bool = true) {
         Task { [weak self] in
             let deadline = ContinuousClock.now.advanced(by: wait)
-            while let self, self.view == nil || self.chat.thread == nil, ContinuousClock.now < deadline {
+            // A message still going out is waited for however long it takes: until the host answers,
+            // the draft is that message, and text added to it would be dropped or send it twice.
+            while let self, !self.chat.closed,
+                  self.busy || self.pending || ((self.view == nil || self.chat.thread == nil) && ContinuousClock.now < deadline) {
                 try? await Task.sleep(for: .milliseconds(50))
             }
             guard let self else { return }
             let ready = view != nil && chat.thread != nil
-            if ready, let draft = view?.draft, draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, draft.attachments.isEmpty,
+            if send, ready, let draft = view?.draft, draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, draft.attachments.isEmpty,
                generation == savedGeneration, text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 edit(prompt, selection: NSRange(location: (prompt as NSString).length, length: 0))
                 submit(voice: voice)

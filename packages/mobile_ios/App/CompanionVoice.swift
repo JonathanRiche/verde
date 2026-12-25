@@ -15,6 +15,16 @@ func microphoneAvailable() -> Bool {
     return AVCaptureDevice.default(for: .audio) != nil
 }
 
+/// What the user typed or said to a companion whose chat doesn't exist yet (`CompanionStarter`). It
+/// stays here, whatever happens to the screen, until that chat takes it (`CompanionConversation`).
+struct StarterDraft: Equatable {
+    var text = ""
+    /// The message being sent; nil while it is only a draft.
+    var prompt: String?
+    /// Spoken, so the chat sends it as a voice turn.
+    var spoken = false
+}
+
 /*
  * Companion voice, phase 1: on-device speech-to-text (Speech framework, server recognition only
  * when the user allows it) and spoken replies (AVSpeechSynthesizer). Audio callbacks run off the
@@ -35,6 +45,8 @@ final class CompanionVoice {
     var notice: String?
     /// A transcript from the bubble, sent by the sheet's composer once it opens.
     var pendingPrompt: String?
+    /// Unsent first messages by `starterKey`; in memory only.
+    var starters: [String: StarterDraft] = [:]
     /// Live voice owns audio: no reading aloud meanwhile.
     @ObservationIgnored var suspended = false
 
@@ -143,10 +155,58 @@ final class CompanionVoice {
         return text.isEmpty ? nil : text
     }
 
+    /// Once the user asked to send (`finishing`) the words are no longer dropped: `finish` delivers
+    /// them, also when the screen closes meanwhile.
     func cancel() {
-        guard phase != .idle else { return }
+        guard listening else { return }
         stopAudio()
         reset()
+    }
+
+    /// The screen closed while listening: stops, and returns what was heard so it can stay as a draft.
+    func interrupt() -> String? {
+        // `starting` has heard nothing yet; `finalText` is still the previous recording's.
+        guard phase == .listening else { cancel(); return nil }
+        let text = (finalText ?? partial).trimmingCharacters(in: .whitespacesAndNewlines)
+        cancel()
+        return text.isEmpty ? nil : text
+    }
+
+    // MARK: Messages waiting for a chat
+
+    static func starterKey(host: String?, companion: String) -> String { (host ?? "") + "\n" + companion }
+
+    /// Keeps a transcript until a chat takes it, after any that still waits.
+    func hold(_ words: String) {
+        pendingPrompt = pendingPrompt.map { $0 + "\n\n" + words } ?? words
+    }
+
+    /// Moves the held transcript into a starter's draft. Returns it when it should go out right away;
+    /// next to text the user hadn't sent it only joins the draft. A send in progress leaves it held.
+    func takeHeld(into key: String) -> String? {
+        guard starters[key]?.prompt == nil, let words = pendingPrompt else { return nil }
+        pendingPrompt = nil
+        let before = (starters[key]?.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        starters[key] = StarterDraft(text: before.isEmpty ? words : before + "\n\n" + words)
+        guard before.isEmpty else { notice = "Added to your draft. Send when ready."; return nil }
+        return words
+    }
+
+    /// Sends a first message: `ensure` is true once the companion has a chat, which then takes the
+    /// message when it shows. Without one the draft stays, for the user to send again.
+    func sendStarter(_ key: String, prompt: String, spoken: Bool, ensure: () async -> Bool) async {
+        guard starters[key]?.prompt == nil else { return }
+        var draft = starters[key] ?? StarterDraft()
+        if draft.text.isEmpty { draft.text = prompt }
+        draft.prompt = prompt
+        draft.spoken = spoken
+        starters[key] = draft
+        notice = nil
+        if await ensure() { return }
+        // Gone: the chat appeared after all and took it.
+        guard starters[key] != nil else { return }
+        starters[key]?.prompt = nil
+        notice = "This chat isn't ready yet. Your message is kept. Try again in a moment."
     }
 
     private func received(_ text: String?, final: Bool, failed: Bool, session current: Int) {
