@@ -128,17 +128,19 @@ const BoundListener = struct {
 };
 
 fn bindLoopback(io: std.Io, preferred_port: u16) !BoundListener {
-    if (try tryBind(io, preferred_port)) |listener| return .{ .listener = listener, .port = preferred_port };
+    if (try tryBind(io, preferred_port, loopback_listener.listen)) |listener| return .{ .listener = listener, .port = preferred_port };
     var offset: u16 = 0;
     while (offset < endpoint_mod.PORT_SCAN_COUNT) : (offset += 1) {
         const port = endpoint_mod.DEFAULT_PORT + offset;
         if (port == preferred_port) continue;
-        if (try tryBind(io, port)) |listener| return .{ .listener = listener, .port = port };
+        if (try tryBind(io, port, loopback_listener.listen)) |listener| return .{ .listener = listener, .port = port };
     }
     return error.McpHttpPortUnavailable;
 }
 
-fn tryBind(io: std.Io, port: u16) !?std.Io.net.Server {
+/// Null when this port can't be had, for whatever reason: one odd port must not
+/// keep the daemon from starting.
+fn tryBind(io: std.Io, port: u16, comptime listen: @TypeOf(loopback_listener.listen)) !?std.Io.net.Server {
     const address = try std.Io.net.IpAddress.parse("127.0.0.1", port);
     if (comptime builtin.os.tag == .windows) {
         // A refused loopback connect probe surfaces as error.Unexpected after
@@ -153,9 +155,15 @@ fn tryBind(io: std.Io, port: u16) !?std.Io.net.Server {
     // Nobody may join this port: requests carry the bearer token and chat
     // keys. Provider MCP clients keep this URL across daemon restarts, so it
     // is bound again although the previous daemon's connections linger.
-    return loopback_listener.listen(io, address, .{}) catch |err| switch (err) {
+    return listen(io, address, .{}) catch |err| switch (err) {
         error.AddressInUse => null,
-        else => |other| return other,
+        error.Canceled => |canceled| return canceled,
+        // Windows has more answers to an exclusive bind than are known here.
+        // Sharing the port instead is never the way out.
+        else => |other| {
+            log.warn("MCP HTTP port {d} skipped, it cannot be bound: {s}", .{ port, @errorName(other) });
+            return null;
+        },
     };
 }
 
@@ -819,6 +827,29 @@ test "the chat key header is passed on whole, once, or as a key that proves noth
         else
             try std.testing.expect(headers.chatKeyValue() == null);
     }
+}
+
+test "a port that fails to bind in an unexpected way is skipped, not shared" {
+    const io = std.testing.io;
+    var probe = try loopback_listener.listen(io, .{ .ip4 = .loopback(0) }, .{});
+    const port = probe.socket.address.getPort();
+    probe.deinit(io);
+    const Listen = struct {
+        var fails: loopback_listener.Error = error.Unexpected;
+        fn listen(_: std.Io, _: std.Io.net.IpAddress, _: loopback_listener.Options) loopback_listener.Error!std.Io.net.Server {
+            return fails;
+        }
+    };
+    for ([_]loopback_listener.Error{ error.Unexpected, error.SystemResources, error.AccessDenied, error.AddressInUse }) |failure| {
+        Listen.fails = failure;
+        try std.testing.expect(try tryBind(io, port, Listen.listen) == null);
+        // Nothing was left listening there.
+        try std.testing.expect(!loopbackListenerActive(io, &.{ .ip4 = .loopback(port) }));
+    }
+    Listen.fails = error.Canceled;
+    try std.testing.expectError(error.Canceled, tryBind(io, port, Listen.listen));
+    var server = (try tryBind(io, port, loopback_listener.listen)).?;
+    server.deinit(io);
 }
 
 test "nobody shares the MCP port, and a restart gets it back" {
