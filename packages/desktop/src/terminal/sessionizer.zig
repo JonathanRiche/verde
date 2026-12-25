@@ -40390,7 +40390,8 @@ test "workspace.attach refuses identity mismatches, missing folders and folders 
         .{ .workspace_id = "w1", .path = repo.root, .suffix = "", .role = "primary", .expect = "\"https://github.com/owner/other.git\"", .code = headless.protocol.ERR_IDENTITY_MISMATCH },
         .{ .workspace_id = "w2", .path = bare.root, .suffix = "", .role = "primary", .expect = "\"https://github.com/owner/repo.git\"", .code = headless.protocol.ERR_IDENTITY_MISMATCH },
         .{ .workspace_id = "w3", .path = repo.root, .suffix = "/missing", .role = "primary", .expect = "null", .code = headless.protocol.ERR_NOT_FOUND },
-        .{ .workspace_id = "w4", .path = repo.root, .suffix = "/file.txt", .role = "primary", .expect = "null", .code = headless.protocol.ERR_NOT_FOUND },
+        // Off Linux a file can't be told from a link, which is never followed.
+        .{ .workspace_id = "w4", .path = repo.root, .suffix = "/file.txt", .role = "primary", .expect = "null", .code = if (builtin.os.tag == .linux) headless.protocol.ERR_NOT_FOUND else headless.protocol.ERR_PATH_OUTSIDE_ROOTS },
         .{ .workspace_id = "w5", .path = outside_base, .suffix = "/elsewhere", .role = "primary", .expect = "null", .code = headless.protocol.ERR_PATH_OUTSIDE_ROOTS },
         .{ .workspace_id = "w6", .path = repo.root, .suffix = "/../../..", .role = "primary", .expect = "null", .code = headless.protocol.ERR_INVALID_PARAMS },
         .{ .workspace_id = "w7", .path = repo.root, .suffix = "", .role = "owner", .expect = "null", .code = headless.protocol.ERR_INVALID_PARAMS },

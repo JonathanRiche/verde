@@ -523,11 +523,15 @@ test "the reader ends with its server, even if something keeps the pipe open" {
     defer write_end.close(testing.io);
     const watch = try OutputWatch.start(.{ .handle = pipe[0], .flags = .{ .nonblocking = false } }, .listen_port);
     watch.release();
-    // Nobody reads any more once the other end reports an error.
+    // Once nobody reads any more, Linux reports ERR for this end and macOS HUP,
+    // and macOS only when asked about writing. Until then the empty pipe is
+    // ready at once, so the pause is needed.
     const deadline: Deadline = .after(30_000);
     while (!deadline.passed()) {
-        var fds = [_]std.posix.pollfd{.{ .fd = pipe[1], .events = 0, .revents = 0 }};
-        if (try std.posix.poll(&fds, 20) != 0 and fds[0].revents & std.posix.POLL.ERR != 0) return;
+        var fds = [_]std.posix.pollfd{.{ .fd = pipe[1], .events = std.posix.POLL.OUT, .revents = 0 }};
+        _ = try std.posix.poll(&fds, 0);
+        if (fds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.HUP) != 0) return;
+        platform_runtime.sleepMillis(POLL_MS);
     }
     return error.ReaderStillRunning;
 }

@@ -365,6 +365,10 @@ fn readPrefix(arena: std.mem.Allocator, io: std.Io, file: std.Io.File, len: u64)
 // ---------------------------------------------------------------------------
 // Tests
 
+/// Linux follows a link that stays inside the root. Elsewhere no link is
+/// followed, so links are left out of lists and refused by name.
+const FOLLOWS_INNER_LINKS = builtin.os.tag == .linux;
+
 const TestFixture = struct {
     tmp: std.testing.TmpDir,
     arena_state: std.heap.ArenaAllocator,
@@ -406,6 +410,19 @@ const TestFixture = struct {
         items[0] = .{ .id = "home", .name = "root", .path = self.root };
         return items;
     }
+
+    /// The folder beside the root is as `init` made it.
+    fn expectOutsideUntouched(self: *TestFixture) !void {
+        const io = std.testing.io;
+        var outside = try self.tmp.dir.openDir(io, "outside", .{ .iterate = true });
+        defer outside.close(io);
+        var it = outside.iterate();
+        var count: usize = 0;
+        while (try it.next(io)) |_| count += 1;
+        try std.testing.expectEqual(@as(usize, 1), count);
+        const secret = try outside.readFileAlloc(io, "secret.txt", self.arena_state.allocator(), .limited(64));
+        try std.testing.expectEqualStrings("secret", secret);
+    }
 };
 
 test "files list sorts folders first, hides .git and confines symlinks" {
@@ -420,24 +437,45 @@ test "files list sorts folders first, hides .git and confines symlinks" {
         if (entry.kind == .directory) try names.append(a, '/');
         try names.append(a, ' ');
     }
-    try std.testing.expectEqualStrings("src/ src-link/ Zeta/ A.md b-link.txt b.txt ", names.items);
+    try std.testing.expectEqualStrings(
+        if (FOLLOWS_INNER_LINKS) "src/ src-link/ Zeta/ A.md b-link.txt b.txt " else "src/ Zeta/ A.md b.txt ",
+        names.items,
+    );
     try std.testing.expectEqualStrings("home", result.root.?);
     try std.testing.expectEqualStrings("", result.path.?);
     try std.testing.expectEqualStrings("src", result.entries[0].path);
-    try std.testing.expect(result.entries[1].symlink);
-    try std.testing.expectEqual(@as(u64, 6), result.entries[5].size);
-    try std.testing.expectEqual(@as(u64, 6), result.entries[4].size);
+    try std.testing.expectEqual(@as(u64, 6), result.entries[result.entries.len - 1].size);
 
-    const nested = try list(a, io, f.roots(), "home", "./src-link/", null);
+    const nested = try list(a, io, f.roots(), "home", "./src/", null);
     try std.testing.expectEqual(@as(usize, 2), nested.entries.len);
-    try std.testing.expectEqualStrings("src-link", nested.path.?);
-    try std.testing.expectEqualStrings("src-link/nested", nested.entries[0].path);
+    try std.testing.expectEqualStrings("src", nested.path.?);
+    try std.testing.expectEqualStrings("src/nested", nested.entries[0].path);
+    if (FOLLOWS_INNER_LINKS) {
+        try std.testing.expect(result.entries[1].symlink);
+        try std.testing.expectEqual(@as(u64, 6), result.entries[4].size);
+        const linked = try list(a, io, f.roots(), "home", "./src-link/", null);
+        try std.testing.expectEqual(@as(usize, 2), linked.entries.len);
+        try std.testing.expectEqualStrings("src-link", linked.path.?);
+        try std.testing.expectEqualStrings("src-link/nested", linked.entries[0].path);
+    } else {
+        try std.testing.expectError(error.NotDir, list(a, io, f.roots(), "home", "./src-link/", null));
+        try std.testing.expectError(error.NotDir, list(a, io, f.roots(), "home", "src-link/nested", null));
+    }
 
     const capped = try list(a, io, f.roots(), "home", "", 2);
     try std.testing.expectEqual(@as(usize, 2), capped.entries.len);
     try std.testing.expect(capped.truncated);
 
-    try std.testing.expectError(error.PathOutsideRoots, list(a, io, f.roots(), "home", "escape", null));
+    // Off Linux an outside link is refused like any other link.
+    try std.testing.expectError(if (FOLLOWS_INNER_LINKS) error.PathOutsideRoots else error.NotDir, list(a, io, f.roots(), "home", "escape", null));
+    // One link further in is no way out either.
+    try f.tmp.dir.symLink(io, "../../outside", "root/src/nested/up", .{ .is_directory = true });
+    try f.tmp.dir.symLink(io, f.base, "root/src/nested/absolute", .{ .is_directory = true });
+    const deep = try list(a, io, f.roots(), "home", "src/nested", null);
+    try std.testing.expectEqual(@as(usize, 0), deep.entries.len);
+    for ([_][]const u8{ "src/nested/up", "src/nested/absolute", "src/nested/absolute/outside" }) |path| {
+        try std.testing.expect(std.meta.isError(list(a, io, f.roots(), "home", path, null)));
+    }
     try std.testing.expectError(error.InvalidPath, list(a, io, f.roots(), "home", "../outside", null));
     try std.testing.expectError(error.InvalidPath, list(a, io, f.roots(), "home", f.base, null));
     try std.testing.expectError(error.RootNotFound, list(a, io, f.roots(), "nope", "", null));
@@ -465,8 +503,15 @@ test "files read classifies, caps and confines" {
     try std.testing.expect(capped.truncated);
     try std.testing.expectEqual(@as(u64, 6), capped.size);
 
-    const linked = try read(a, io, f.roots(), "home", "b-link.txt", .{});
-    try std.testing.expectEqualStrings("hello\n", linked.content);
+    if (FOLLOWS_INNER_LINKS) {
+        const linked = try read(a, io, f.roots(), "home", "b-link.txt", .{});
+        try std.testing.expectEqualStrings("hello\n", linked.content);
+        const through = try read(a, io, f.roots(), "home", "src-link/main.zig", .{});
+        try std.testing.expectEqualStrings("const x = 1;\n", through.content);
+    } else {
+        try std.testing.expectError(error.PathOutsideRoots, read(a, io, f.roots(), "home", "b-link.txt", .{}));
+        try std.testing.expectError(error.FileNotFound, read(a, io, f.roots(), "home", "src-link/main.zig", .{}));
+    }
 
     try f.tmp.dir.writeFile(io, .{ .sub_path = "root/blob.dat", .data = "ab\x00cd" });
     const blob = try read(a, io, f.roots(), "home", "blob.dat", .{});
@@ -485,6 +530,10 @@ test "files read classifies, caps and confines" {
     try std.testing.expectError(error.NotFile, read(a, io, f.roots(), "home", "src", .{}));
     try std.testing.expectError(error.NotFile, read(a, io, f.roots(), "home", "", .{}));
     try std.testing.expectError(error.PathOutsideRoots, read(a, io, f.roots(), "home", "escape.txt", .{}));
+    // Off Linux a linked folder in the middle of a path isn't a folder.
+    try std.testing.expectError(if (FOLLOWS_INNER_LINKS) error.PathOutsideRoots else error.FileNotFound, read(a, io, f.roots(), "home", "escape/secret.txt", .{}));
+    try f.tmp.dir.symLink(io, try std.fs.path.join(a, &.{ f.base, "outside/secret.txt" }), "root/absolute.txt", .{});
+    try std.testing.expectError(error.PathOutsideRoots, read(a, io, f.roots(), "home", "absolute.txt", .{}));
     try std.testing.expectError(error.InvalidPath, read(a, io, f.roots(), "home", "../outside/secret.txt", .{}));
     try std.testing.expectError(error.InvalidPath, read(a, io, f.roots(), "home", "/etc/passwd", .{}));
 }
@@ -551,7 +600,10 @@ test "files write refuses escapes, non-text, large and new files" {
     try std.testing.expectError(error.InvalidPath, write(a, io, f.roots(), "home", "../outside/secret.txt", "x", &secret));
     try std.testing.expectError(error.InvalidPath, write(a, io, f.roots(), "home", f.root, "x", &hash));
     try std.testing.expectError(error.NotFile, write(a, io, f.roots(), "home", "escape.txt", "x", &secret));
-    try std.testing.expectError(error.PathOutsideRoots, write(a, io, f.roots(), "home", "escape/secret.txt", "x", &secret));
+    // Off Linux a linked folder in the middle of a path isn't a folder.
+    try std.testing.expectError(if (FOLLOWS_INNER_LINKS) error.PathOutsideRoots else error.FileNotFound, write(a, io, f.roots(), "home", "escape/secret.txt", "x", &secret));
+    try std.testing.expect(std.meta.isError(write(a, io, f.roots(), "home", "escape/new.txt", "x", &secret)));
+    try f.expectOutsideUntouched();
     // A symlink inside the root is not written through either.
     try std.testing.expectError(error.NotFile, write(a, io, f.roots(), "home", "b-link.txt", "x", &hash));
     try std.testing.expectError(error.FileNotFound, write(a, io, f.roots(), "home", "new.txt", "x", &hash));
