@@ -1274,6 +1274,7 @@ pub const Manager = struct {
                             else => .resource,
                         };
                         try self.invalidateExecution(entry, failure, now_ms);
+                        if (err == error.MissingRuntimeCredential) entry.failure_override = .missing_credential;
                     };
                 } else if (entry.rpc_task == null and entry.access_task == null and !terminalLaneHoldsRelay(entry) and heartbeatDue(entry, now_ms)) {
                     self.startHeartbeat(entry) catch |err| {
@@ -1439,6 +1440,7 @@ pub const Manager = struct {
             .mint_access_token => {
                 var key_buffer: DeviceSecretKeyBuffer = undefined;
                 const credential = self.secrets.get(deviceSecretKey(&key_buffer, entry.owned_profile.id)) orelse {
+                    if (entry.connection_state.phase() == .ready) return error.MissingRuntimeCredential;
                     _ = try entry.connection_state.failAttempt(
                         generation,
                         .authentication,
@@ -1446,13 +1448,24 @@ pub const Manager = struct {
                         reconnectJitter(entry, generation),
                     );
                     entry.failure_override = .missing_credential;
-                    entry.supervisor.stop();
-                    return error.MissingRuntimeCredential;
+                    if (entry.tunnel_owned) entry.supervisor.stop();
+                    return;
                 };
                 const device_id = switch (entry.owned_profile.access) {
-                    .paired_device => |device| device.device_id orelse return error.MissingRuntimeCredential,
-                    .connect => |link| link.device_id orelse return error.MissingRuntimeCredential,
+                    .paired_device => |device| device.device_id,
+                    .connect => |link| link.device_id,
                     else => return error.ProfileAccessMismatch,
+                } orelse {
+                    if (entry.connection_state.phase() == .ready) return error.MissingRuntimeCredential;
+                    _ = try entry.connection_state.failAttempt(
+                        generation,
+                        .authentication,
+                        now_ms,
+                        reconnectJitter(entry, generation),
+                    );
+                    entry.failure_override = .missing_credential;
+                    if (entry.tunnel_owned) entry.supervisor.stop();
+                    return;
                 };
                 path = access_protocol.HTTP_ACCESS_TOKEN_PATH;
                 authorization = try pair_client.deviceAuthorizationAlloc(self.allocator, device_id, credential);
@@ -1493,7 +1506,7 @@ pub const Manager = struct {
                     reconnectJitter(entry, generation),
                 );
                 entry.failure_override = .resource;
-                entry.supervisor.stop();
+                if (entry.tunnel_owned) entry.supervisor.stop();
             }
             return err;
         };
@@ -3774,6 +3787,54 @@ test "transient and wrong-service failures preserve paired device credentials" {
     try manager.retry(configured.id, 1_300);
     try std.testing.expect(!entry.device_auth_rejected);
     try std.testing.expect(manager.snapshot(configured.id).?.failure_reason == null);
+}
+
+test "missing device credential during mint fails cleanly without throwing from poll or invalidating ready transition" {
+    // Connecting phase: missing device credential transitions to failed once
+    // and does not abort poll() or re-run on subsequent polls.
+    {
+        var configured = try createPairedDirectTestProfile("Missing cred connecting");
+        defer configured.deinit(std.testing.allocator);
+        var manager = try Manager.init(std.testing.allocator, std.testing.io, &.{configured}, .{ .durable_credentials = false });
+        defer manager.deinit();
+
+        const entry = manager.findEntry(configured.id).?;
+        const generation = try entry.connection_state.enable();
+        entry.tunnel_generation = generation;
+
+        try manager.poll(1_000);
+        const snap1 = manager.snapshot(configured.id).?;
+        try std.testing.expectEqual(connection.Phase.failed, snap1.phase);
+        try std.testing.expectEqual(FailureReason.authentication_required, snap1.failure_reason.?);
+        try std.testing.expect(entry.failure_override == .missing_credential);
+        try std.testing.expect(!snap1.automatic_retry_scheduled);
+
+        // Subsequent polls stay failed without counting another attempt.
+        try manager.poll(2_000);
+        const snap2 = manager.snapshot(configured.id).?;
+        try std.testing.expectEqual(connection.Phase.failed, snap2.phase);
+        try std.testing.expectEqual(FailureReason.authentication_required, snap2.failure_reason.?);
+    }
+
+    // Ready phase: access-token refresh with a missing device credential must
+    // return MissingRuntimeCredential (not InvalidConnectionTransition) so
+    // pollEntry invalidates as authentication rather than transient resource.
+    {
+        var configured = try createPairedDirectTestProfile("Missing cred ready");
+        defer configured.deinit(std.testing.allocator);
+        var manager = try Manager.init(std.testing.allocator, std.testing.io, &.{configured}, .{ .durable_credentials = false });
+        defer manager.deinit();
+
+        const entry = manager.findEntry(configured.id).?;
+        const generation = try entry.connection_state.enable();
+        entry.tunnel_generation = generation;
+        entry.connection_state.state = .ready;
+
+        try std.testing.expectError(
+            error.MissingRuntimeCredential,
+            manager.startAccessTask(entry, .mint_access_token, 1_000),
+        );
+    }
 }
 
 test "session authentication during device mint preserves credential and requires sign in" {
