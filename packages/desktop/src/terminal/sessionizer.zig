@@ -27640,6 +27640,7 @@ fn workspaceFilesErrorResponse(allocator: std.mem.Allocator, id_value: std.json.
         error.FileNotFound => errorResponseAlloc(allocator, id_value, workspace_files_protocol.ERR_NOT_FOUND, "file or folder not found"),
         error.NotDir => errorResponseAlloc(allocator, id_value, workspace_files_protocol.ERR_NOT_DIRECTORY, "path is not a folder"),
         error.NotFile => errorResponseAlloc(allocator, id_value, workspace_files_protocol.ERR_NOT_FILE, "path is not a regular file"),
+        error.BelongsToGit => errorResponseAlloc(allocator, id_value, workspace_files_protocol.ERR_PATH_OUTSIDE_ROOTS, "This belongs to git, so it can't be opened or changed here."),
         error.Conflict => errorResponseAlloc(allocator, id_value, workspace_files_protocol.ERR_CONFLICT, "file changed since it was read"),
         error.TooLarge => errorResponseAlloc(allocator, id_value, workspace_files_protocol.ERR_TOO_LARGE, "file is too large to edit remotely"),
         error.NotText => errorResponseAlloc(allocator, id_value, workspace_files_protocol.ERR_NOT_TEXT, "only text files can be edited"),

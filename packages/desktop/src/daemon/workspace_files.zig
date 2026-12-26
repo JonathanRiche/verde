@@ -2,8 +2,9 @@
 //! `workspace.files.write` (see headless workspace_files_protocol.zig). Clients address `(root id,
 //! root-relative path)`; everything is opened beneath the root's descriptor
 //! (openat2 RESOLVE_BENEATH on Linux, a no-follow component walk elsewhere),
-//! so client paths and symlinks never escape. All returned strings belong to
-//! the caller's arena.
+//! so client paths and symlinks never escape. What git keeps for itself is
+//! neither shown nor changed: its settings name commands that git runs, and its
+//! remotes can hold sign-ins. All returned strings belong to the caller's arena.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -14,7 +15,7 @@ const workspace_folders = @import("../workspace/folders.zig");
 
 const proto = headless.workspace_files_protocol;
 
-pub const Error = std.mem.Allocator.Error || error{ InvalidPath, RootNotFound, PathOutsideRoots, FileNotFound, NotDir, NotFile };
+pub const Error = std.mem.Allocator.Error || error{ InvalidPath, RootNotFound, PathOutsideRoots, FileNotFound, NotDir, NotFile, BelongsToGit };
 pub const WriteError = Error || error{ Conflict, TooLarge, NotText, InvalidContent, WriteFailed };
 
 /// Workspace home first (id `home`), then enabled `verde.toml` folders (id =
@@ -114,6 +115,43 @@ fn openBeneath(allocator: std.mem.Allocator, io: std.Io, root: std.Io.Dir, relat
     return result;
 }
 
+/// Whether the real `path` is git's own: anything named `.git`, which is a file
+/// in a linked worktree, or a folder git keeps its data in, whatever its name.
+/// The path must come from what was opened, so links and other spellings of the
+/// name lead here too.
+fn belongsToGit(io: std.Io, path: []const u8) bool {
+    var parts = std.fs.path.componentIterator(path);
+    while (parts.next()) |part| if (std.ascii.eqlIgnoreCase(part.name, ".git")) return true;
+    var folder: ?[]const u8 = path;
+    while (folder) |name| : (folder = std.fs.path.dirname(name)) if (isGitFolder(io, name)) return true;
+    return false;
+}
+
+/// How git tells one: a repository's own folder, or that of a linked worktree.
+fn isGitFolder(io: std.Io, path: []const u8) bool {
+    var dir = std.Io.Dir.openDirAbsolute(io, path, .{}) catch return false;
+    defer dir.close(io);
+    const has = struct {
+        fn has(inner: std.Io.Dir, inner_io: std.Io, name: []const u8) bool {
+            _ = inner.statFile(inner_io, name, .{}) catch return false;
+            return true;
+        }
+    }.has;
+    return has(dir, io, "HEAD") and (has(dir, io, "commondir") or (has(dir, io, "objects") and has(dir, io, "refs")));
+}
+
+fn refuseGitFile(io: std.Io, file: std.Io.File) Error!void {
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const len = file.realPath(io, &buffer) catch return error.BelongsToGit;
+    if (belongsToGit(io, buffer[0..len])) return error.BelongsToGit;
+}
+
+fn refuseGitFolder(io: std.Io, dir: std.Io.Dir) Error!void {
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const len = dir.realPath(io, &buffer) catch return error.BelongsToGit;
+    if (belongsToGit(io, buffer[0..len])) return error.BelongsToGit;
+}
+
 fn lessThan(_: void, a: proto.Entry, b: proto.Entry) bool {
     if (a.kind != b.kind) return a.kind == .directory;
     return std.ascii.lessThanIgnoreCase(a.name, b.name);
@@ -128,12 +166,13 @@ pub fn list(arena: std.mem.Allocator, io: std.Io, roots: []const proto.Root, roo
     const cap: usize = @min(@max(limit orelse proto.DEFAULT_LIST_ENTRIES, 1), proto.MAX_LIST_ENTRIES);
     const dir: std.Io.Dir = .{ .handle = try openBeneath(arena, io, located.base, located.relative(), true) };
     defer dir.close(io);
+    try refuseGitFolder(io, dir);
 
     var entries: std.ArrayList(proto.Entry) = .empty;
     var truncated = false;
     var iterator = dir.iterate();
     while (iterator.next(io) catch return error.PathOutsideRoots) |entry| {
-        if (std.mem.eql(u8, entry.name, ".git")) continue;
+        if (std.ascii.eqlIgnoreCase(entry.name, ".git")) continue;
         if (!std.unicode.utf8ValidateSlice(entry.name)) continue;
         if (entries.items.len >= cap) {
             truncated = true;
@@ -239,6 +278,7 @@ pub fn read(arena: std.mem.Allocator, io: std.Io, roots: []const proto.Root, roo
     };
     const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
     defer file.close(io);
+    try refuseGitFile(io, file);
     const stat = file.stat(io) catch return error.FileNotFound;
     if (stat.kind != .file) return error.NotFile;
 
@@ -305,6 +345,8 @@ pub fn write(arena: std.mem.Allocator, io: std.Io, roots: []const proto.Root, ro
         else => err,
     } };
     defer parent.close(io);
+    if (std.ascii.eqlIgnoreCase(name, ".git")) return error.BelongsToGit;
+    try refuseGitFolder(io, parent);
     // The rename replaces the directory entry, so a symlinked target would
     // turn into a regular file; refuse rather than write through it.
     const entry = parent.statFile(io, name, .{ .follow_symlinks = false }) catch |err| return switch (err) {
@@ -631,4 +673,53 @@ test "files write refuses escapes, non-text, large and new files" {
     try std.testing.expectError(error.TooLarge, write(a, io, f.roots(), "home", "big.txt", "x", &proto.sha256Hex(big)));
     try std.testing.expectError(error.TooLarge, write(a, io, f.roots(), "home", "b.txt", big, &hash));
     try std.testing.expectEqualStrings("hello\n", (try read(a, io, f.roots(), "home", "b.txt", .{})).content);
+}
+
+test "what git keeps for itself is neither listed, read nor written" {
+    var f = try TestFixture.init();
+    defer f.deinit();
+    const a = f.arena_state.allocator();
+    const io = std.testing.io;
+    const text = "[core]\n";
+    const hash = proto.sha256Hex(text);
+    const dir = f.tmp.dir;
+    // A repository, one kept under another name with a worktree beside it, and
+    // a folder that only looks a little like one.
+    for ([_][]const u8{ "root/sub/.git/hooks", "root/shared/objects", "root/shared/refs", "root/shared/worktrees/w", "root/w", "root/notes/refs", "root/.GIT-notes" }) |path| try dir.createDirPath(io, path);
+    for ([_][]const u8{ "root/.git/config", "root/sub/.git/config", "root/sub/.git/hooks/pre-push", "root/shared/HEAD", "root/shared/config", "root/shared/worktrees/w/config", "root/w/.git", "root/notes/HEAD", "root/notes/config", "root/.GIT-notes/config", "root/.gitignore" }) |path|
+        try dir.writeFile(io, .{ .sub_path = path, .data = text });
+    try dir.symLink(io, ".git", "root/plain-name", .{ .is_directory = true });
+    try dir.symLink(io, "sub/.git/config", "root/settings.txt", .{});
+
+    for ([_][]const u8{ ".git", "sub/.git", "sub/.git/hooks", "shared", "shared/worktrees/w" }) |path|
+        try std.testing.expectError(error.BelongsToGit, list(a, io, f.roots(), "home", path, null));
+    for ([_][]const u8{ ".git/config", "sub/.git/config", "sub/.git/hooks/pre-push", "./sub//.git/config", "shared/config", "shared/worktrees/w/config", "w/.git" }) |path| {
+        errdefer std.debug.print("{s}\n", .{path});
+        try std.testing.expectError(error.BelongsToGit, read(a, io, f.roots(), "home", path, .{}));
+        try std.testing.expectError(error.BelongsToGit, write(a, io, f.roots(), "home", path, "x", &hash));
+    }
+    // Off Linux a linked folder isn't followed at all.
+    if (FOLLOWS_INNER_LINKS) {
+        try std.testing.expectError(error.BelongsToGit, list(a, io, f.roots(), "home", "plain-name", null));
+        try std.testing.expectError(error.BelongsToGit, read(a, io, f.roots(), "home", "plain-name/config", .{}));
+        try std.testing.expectError(error.BelongsToGit, write(a, io, f.roots(), "home", "plain-name/config", "x", &hash));
+        try std.testing.expectError(error.BelongsToGit, read(a, io, f.roots(), "home", "settings.txt", .{}));
+    }
+    // Another spelling of the name, where the file system takes it for the same
+    // one and where it is a folder of its own.
+    dir.createDirPath(io, "root/case/.GIT") catch {};
+    try dir.writeFile(io, .{ .sub_path = "root/case/.GIT/config", .data = text });
+    try std.testing.expectError(error.BelongsToGit, read(a, io, f.roots(), "home", "case/.GIT/config", .{}));
+    try std.testing.expectError(error.BelongsToGit, write(a, io, f.roots(), "home", "case/.GIT/config", "x", &hash));
+    try std.testing.expectEqual(@as(usize, 0), (try list(a, io, f.roots(), "home", "case", null)).entries.len);
+    // A folder named in `verde.toml` can be git's own as well.
+    const inside = try a.dupe(proto.Root, &.{.{ .id = "x", .name = "x", .path = try std.fs.path.join(a, &.{ f.root, ".git" }) }});
+    try std.testing.expectError(error.BelongsToGit, read(a, io, inside, "x", "config", .{}));
+
+    for ([_][]const u8{ "notes/config", ".GIT-notes/config", ".gitignore" }) |path| {
+        const before = try read(a, io, f.roots(), "home", path, .{});
+        _ = try write(a, io, f.roots(), "home", path, "changed\n", before.sha256.?);
+    }
+    try std.testing.expectEqualStrings(text, try dir.readFileAlloc(io, "root/.git/config", a, .limited(64)));
+    try std.testing.expectEqualStrings(text, try dir.readFileAlloc(io, "root/shared/config", a, .limited(64)));
 }
