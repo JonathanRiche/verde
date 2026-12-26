@@ -6,6 +6,7 @@ const p = @import("projection.zig");
 pub const models = @import("chat_models.zig");
 const m = models;
 const c = @import("chat_catalogs.zig");
+const chat_index = @import("chat_index.zig");
 const store = @import("headless").store_protocol;
 const apply = @import("verde_remote").transcript_apply;
 const wire = @import("wire.zig");
@@ -17,14 +18,14 @@ const E = h.ApiError;
 const eq = h.eq;
 const add = c.append;
 const A = std.mem.Allocator;
-const Kind = enum { page, legacy, tail, followup_tail, followup_page, followup_legacy, register, upsert, create, append, commit, start, cancel, approve, steer, ask, shell, slash_list, slash_register, slash_access, slash_run, model_list, mentions, history, react, question_list, question_answer };
+const Kind = enum { page, legacy, tail, followup_tail, followup_page, followup_legacy, register, upsert, create, append, commit, start, cancel, approve, steer, ask, shell, slash_list, slash_run, access_register, access_read, access_save, model_list, mentions, history, react, question_list, question_answer };
 const Request = struct { id: u64, thread: usize, kind: Kind, intent: []const u8 = "", cursor: ?[]const u8 = null, reconcile: bool = false, epoch: u64 = 0 };
 /// `orchestration_note` for a `send`/queued follow-up with `voice: true` (exact text is a
 /// cross-platform contract; the daemon appends it to the provider prompt only).
 pub const VOICE_NOTE = "<voice_turn>The user spoke this message aloud from their phone and will hear your reply read aloud. Start with one short spoken acknowledgement sentence before using tools. Keep the reply brief and conversational: plain sentences, no markdown, no code blocks, no tables, no lists of file paths; say numbers and names naturally. Put anything long in a follow-up chat instead of reading it out.</voice_turn>";
 /// `route`: the manifest route `chat.turn.start` used for a thread without repository metadata.
 const Send = struct { intent: []const u8, revision: u64, text: []const u8, inputs: []const wire.AttachmentInput, settings: store.Thread, turn_id: []const u8, message_id: []const u8, attachments: []const m.Attachment = &.{}, index: usize = 0, offset: usize = 0, chunk: usize = 0, sent_bytes: usize = 0, followup: bool = false, voice: bool = false, route: ?ManifestRoute = null, reply: ?m.Reply = null };
-const Saved = struct { version: u32 = 1, revision: u64 = 0, text: []const u8 = "", inputs: []const wire.AttachmentInput = &.{}, selection: m.Selection = .{}, selection_base: ?m.Selection = null, followup: ?m.Followup = null, followup_inputs: []const wire.AttachmentInput = &.{}, followup_settings: ?store.Thread = null, route: []const u8 = "", reply: ?m.Reply = null, followup_reply: ?m.Reply = null };
+const Saved = struct { version: u32 = 1, revision: u64 = 0, text: []const u8 = "", inputs: []const wire.AttachmentInput = &.{}, selection: m.Selection = .{}, selection_base: ?m.Selection = null, supervise: bool = false, access_revision: u64 = 0, followup: ?m.Followup = null, followup_inputs: []const wire.AttachmentInput = &.{}, followup_settings: ?store.Thread = null, route: []const u8 = "", reply: ?m.Reply = null, followup_reply: ?m.Reply = null };
 const ReactionOverride = struct { message_id: []const u8, reactions: []const m.Reaction };
 const ReactionPending = struct { intent: []const u8, message_id: []const u8, before: ?[]const m.Reaction };
 /// In-flight read-only evidence check for an unconfirmed follow-up (`followup_retry`).
@@ -41,6 +42,8 @@ const FollowupCheck = struct {
     committed_store_revision: ?u64 = null,
 };
 const SlashRun = struct { intent: []const u8, command: []const u8, args: []const u8 };
+/// `turn`: one was running then. `listed_ms`: the first list since.
+const AccessConfirmed = struct { access: []const u8, turn: bool, listed_ms: ?i64 = null };
 pub const Thread = struct {
     workspace_id: []const u8,
     id: []const u8,
@@ -87,6 +90,19 @@ pub const Thread = struct {
     slash: V = .null,
     /// A slash command that waits until the host has saved the access picked for it.
     slash_waiting: ?SlashRun = null,
+    /// The access being saved on the host right now (`saveAccess`).
+    access_saving: ?[]const u8 = null,
+    access_attempts: u8 = 0,
+    access_conflicts: u8 = 0,
+    access_retry_at: i64 = 0,
+    /// The access the host has confirmed since the app started (`listedAccess`).
+    access_confirmed: ?AccessConfirmed = null,
+    /// Supervised was already saved a second time for this pick.
+    access_again: bool = false,
+    /// The access was picked since the app started, so an older record doesn't count.
+    access_picked: bool = false,
+    /// Why the access that was picked isn't the one that counts; stays until the next pick or message.
+    access_error: ?h.LocalError = null,
     mentions: []const m.Mention = &.{},
     search_epoch: u64 = 0,
     catalog_epoch: u64 = 0,
@@ -227,6 +243,17 @@ fn attachPendingWatch(tx: *h.Transaction) E!void {
     tx.changed = true;
     try startWatch(tx, i, w.intent);
 }
+/// After a restart, loads the chats whose switch to Supervised still has to reach the host.
+fn attachUnsaved(tx: *h.Transaction) E!void {
+    for (tx.state.chat_index.unsaved) |item| {
+        const found = ensure(tx, item.workspace_id, item.thread_id) catch |e| switch (e) {
+            error.OutOfMemory => return e,
+            else => continue,
+        };
+        // Removed on the host.
+        if (found == null and tx.state.sync.has_catalog and !tx.state.stale and !tx.state.sync.loading and tx.state.sync.@"error" == null) try chat_index.forget(tx, item);
+    }
+}
 /// Attaches a `focus` / `thread_open` that arrived before sync finished listing its thread.
 /// Once sync is ready with a complete catalog and still does not list it, fails `thread_unavailable`.
 fn attachPendingFocus(tx: *h.Transaction) E!void {
@@ -310,7 +337,9 @@ fn reconcileSelection(tx: *h.Transaction, i: usize, latest: store.Thread) E!void
     const t = &tx.state.chat.threads[i];
     const selection = hostSelection(latest);
     if (t.saved.selection_base) |base| if (sameSelection(base, selection)) return;
-    const merged = try mergeSelection(tx.allocator(), t, selection);
+    var merged = try mergeSelection(tx.allocator(), t, selection);
+    // Another device's older choice doesn't undo a switch to Supervised that is still on its way.
+    if (t.saved.supervise) merged.access = SUPERVISED;
     t.saved.selection_base = selection;
     t.selection_sent = null;
     if (!sameSelection(t.saved.selection, merged)) {
@@ -456,9 +485,10 @@ fn paceTail(tx: *h.Transaction, i: usize, progressed: bool) void {
 fn armRetry(tx: *h.Transaction) E!void {
     const now = tx.state.now_ms orelse 0;
     var due: i64 = std.math.maxInt(i64);
-    for (tx.state.chat.threads) |t| if (t.retry_at > now and t.retry_at < due) {
-        due = t.retry_at;
-    };
+    for (tx.state.chat.threads) |t| {
+        if (t.retry_at > now and t.retry_at < due) due = t.retry_at;
+        if (t.saved.supervise and t.access_retry_at > now and t.access_retry_at < due) due = t.access_retry_at;
+    }
     if (due == std.math.maxInt(i64)) return;
     for (tx.state.pending) |pending| if (pending.kind == .timer and eq(pending.purpose, "chat_retry") and pending.deadline <= due) return;
     try tx.setTimer("chat_retry", @intCast(@min(due - now, std.math.maxInt(u32))));
@@ -511,24 +541,198 @@ fn upsert(tx: *h.Transaction, i: usize) E!void {
         try call(tx, i, .register, "daemon.client.register", .{ .persistent = false }, true, send.intent);
         return;
     }
-    try call(tx, i, .upsert, "chat.thread.upsert", .{ .workspace_id = t.workspace_id, .thread = send.settings, .mutation = .{ .client_id = tx.state.chat.client_id.?, .request_key = send.turn_id } }, true, send.intent);
+    var settings = send.settings;
+    // Left out, the host keeps the level or takes full access, depending on its version.
+    settings.access_mode = settings.access_mode orelse FULL_ACCESS;
+    try call(tx, i, .upsert, "chat.thread.upsert", .{ .workspace_id = t.workspace_id, .thread = settings, .mutation = .{ .client_id = tx.state.chat.client_id.?, .request_key = send.turn_id } }, true, send.intent);
 }
-/// The host runs a slash command with the access it has saved for the chat, at most.
-/// A higher pick is saved first; a lower one goes with the command.
+const SUPERVISED = "supervised";
+const FULL_ACCESS = "full_access";
+/// What the composer calls Supervised until the host has confirmed it.
+pub const SUPERVISED_UNSAVED = "Supervised (not saved yet)";
+fn supervised(access: ?[]const u8) bool {
+    return eq(access orelse FULL_ACCESS, SUPERVISED);
+}
+/// Whether a switch to Supervised on this phone hasn't reached the host. Until the chat's
+/// record has been read after a restart, the index says so (`chat_index.State.unsaved`), and
+/// before that is read, any chat may have one.
+pub fn superviseWaits(state: *const h.State, thread_id: []const u8) bool {
+    for (state.chat.threads) |t| if (eq(t.id, thread_id) and (t.loaded or t.storage_id == null)) return t.saved.supervise;
+    for (state.chat_index.unsaved) |item| if (eq(item.thread_id, thread_id)) return true;
+    return !state.chat_index.loaded;
+}
+/// The index lists the chat, but its record couldn't be read or doesn't say so.
+pub fn superviseFromIndex(tx: *h.Transaction, i: usize) E!void {
+    const t = &tx.state.chat.threads[i];
+    if (t.access_picked or t.access_confirmed != null) return;
+    t.saved.supervise = true;
+    t.saved.selection.access = SUPERVISED;
+    try persist(tx, i);
+}
+/// Why the last switch of this chat's access failed, for what waited for it.
+pub fn accessError(state: *const h.State, thread_id: []const u8) ?h.LocalError {
+    for (state.chat.threads) |t| if (eq(t.id, thread_id)) return t.access_error;
+    return null;
+}
+/// Saves only the chat's access. The host stores whole rows and its lists leave out what another
+/// device typed there, so the row is read first and written back with nothing else changed.
+fn saveAccess(tx: *h.Transaction, i: usize, access: []const u8, intent_id: []const u8) E!void {
+    const t = &tx.state.chat.threads[i];
+    t.access_saving = access;
+    if (tx.state.chat.client_id == null) return call(tx, i, .access_register, "daemon.client.register", .{ .persistent = false }, true, intent_id);
+    try call(tx, i, .access_read, "chat.thread.get", .{ .workspace_id = t.workspace_id, .local_thread_id = t.id, .message_limit = @as(u32, 0) }, false, intent_id);
+}
+fn writeAccess(tx: *h.Transaction, request: Request, result: V) E!void {
+    const i = request.thread;
+    const t = &tx.state.chat.threads[i];
+    const access = t.access_saving.?;
+    // Picked again while the row was read.
+    if (supervised(access) != supervised(t.saved.selection.access)) {
+        t.access_saving = null;
+        return if (t.slash_waiting) |run| runSlash(tx, i, run);
+    }
+    if (p.get(result, "thread") != .object) return accessFailed(tx, request, err("invalid_thread"));
+    var row = std.json.parseFromValueLeaky(store.Thread, tx.allocator(), p.get(result, "thread"), .{ .ignore_unknown_fields = true }) catch |e| {
+        if (e == error.OutOfMemory) return error.OutOfMemory;
+        return accessFailed(tx, request, err("invalid_thread"));
+    };
+    const revision = p.uint(p.get(result, "store_revision"));
+    if (supervised(access) == supervised(row.access_mode)) return accessSaved(tx, i, revision);
+    // The answer leaves these out, and the write would clear them.
+    const listed = @import("sync.zig").sourceThread(tx.state.sync.snapshot, t.workspace_id, t.id);
+    if (listed != .null) {
+        const full = std.json.parseFromValueLeaky(store.Thread, tx.allocator(), listed, .{ .ignore_unknown_fields = true }) catch |e| return h.mapError(e);
+        row.draft_image = full.draft_image;
+        row.draft_images = full.draft_images;
+        row.tui_dock_id = full.tui_dock_id;
+    }
+    row.messages = &.{};
+    row.message_offset = 0;
+    row.access_mode = access;
+    // Another write since the read makes this one a conflict, and the row is read again. On a host
+    // where that keeps happening the switch counts more than the rest of the row. Each write has its
+    // own key: the host refuses a known key whose row changed, and one it already applied shows in
+    // the row that is read first.
+    const expected = if (supervised(access) and t.access_conflicts >= 3) null else revision;
+    try call(tx, i, .access_save, "chat.thread.upsert", .{ .workspace_id = t.workspace_id, .thread = row, .mutation = .{ .client_id = tx.state.chat.client_id.?, .request_key = try std.fmt.allocPrint(tx.allocator(), "mobile-access:{s}:{d}", .{ tx.state.config.session_nonce, tx.state.next_id }), .expected_store_revision = expected } }, true, request.intent);
+}
+fn accessSaved(tx: *h.Transaction, i: usize, revision: ?u64) E!void {
+    const t = &tx.state.chat.threads[i];
+    const access = t.access_saving.?;
+    t.access_saving = null;
+    t.access_attempts = 0;
+    t.access_conflicts = 0;
+    if (supervised(access)) t.saved.supervise = false;
+    try hostHas(tx, i, access, revision orelse 0);
+    if (t.slash_waiting) |run| try runSlash(tx, i, run);
+}
+/// Takes the access the host has for the chat as what its list will say.
+fn hostHas(tx: *h.Transaction, i: usize, access: []const u8, revision: u64) E!void {
+    const t = &tx.state.chat.threads[i];
+    t.metadata.access_mode = access;
+    if (t.saved.selection_base) |*base| base.access = access;
+    if (t.selection_sent) |*sent| sent.access = access;
+    t.saved.access_revision = revision;
+    t.access_confirmed = .{ .access = access, .turn = active(t) or running(tx, t) };
+    try persist(tx, i);
+}
+fn running(tx: *h.Transaction, t: *const Thread) bool {
+    for (p.rows(p.get(tx.state.sync.snapshot, "turns"))) |turn| if (eq(p.s(turn, "workspace_id"), t.workspace_id) and eq(p.s(turn, "local_thread_id"), t.id) and activeStatus(p.s(turn, "status"))) return true;
+    return false;
+}
+/// Hosts up to v0.1.137 can write back the full access of a message they had just accepted when
+/// Supervised was saved. That takes a moment; later it is somebody's choice.
+const ACCESS_AGAIN_MS = 30_000;
+/// The chat's access as the host lists it, unless the list is older than what the host confirmed.
+fn listedAccess(tx: *h.Transaction, i: usize, listed: ?[]const u8) E!?[]const u8 {
+    const t = &tx.state.chat.threads[i];
+    if ((tx.state.sync.catalog_revision orelse 0) < t.saved.access_revision) if (t.saved.selection_base) |base| return base.access;
+    const confirmed = if (t.access_confirmed) |*latest| latest else return listed;
+    const now = tx.state.now_ms orelse 0;
+    if (confirmed.listed_ms == null) confirmed.listed_ms = now;
+    if (confirmed.turn and supervised(confirmed.access) and !supervised(listed) and supervised(t.saved.selection.access) and !t.access_again and now - confirmed.listed_ms.? < ACCESS_AGAIN_MS) {
+        t.access_again = true;
+        t.saved.supervise = true;
+        try persist(tx, i);
+    }
+    return listed;
+}
+/// The host answered and won't save it, as opposed to not reaching it, it being busy or restarting.
+fn refused(failure: h.LocalError) bool {
+    if (failure.retryable or failure.retry_after_ms != null or !eq(failure.domain, "rpc")) return false;
+    inline for (.{ "conflict", "runtime_identity_mismatch", "invalid_state" }) |code| if (eq(failure.rpc_code orelse "", code)) return false;
+    return true;
+}
+fn accessDenied(failure: h.LocalError) bool {
+    return eq(failure.rpc_code orelse "", "access_denied");
+}
+fn accessFailed(tx: *h.Transaction, request: Request, failure: h.LocalError) E!void {
+    const t = &tx.state.chat.threads[request.thread];
+    const access = t.access_saving.?;
+    t.access_saving = null;
+    if (eq(failure.rpc_code orelse "", "conflict") and t.access_conflicts < 3) {
+        t.access_conflicts += 1;
+        return saveAccess(tx, request.thread, access, request.intent);
+    }
+    t.access_conflicts = 0;
+    if (!supervised(access) and accessDenied(failure)) {
+        try raiseRefused(tx, request.thread);
+        // The host runs it supervised anyway.
+        return if (t.slash_waiting) |run| runSlash(tx, request.thread, run);
+    }
+    if (t.slash_waiting) |run| {
+        // The command never goes out with a level the host didn't confirm.
+        t.slash_waiting = null;
+        operation(tx, run.intent, "failed", failure);
+        t.@"error" = failure;
+    }
+    if (!t.saved.supervise) return;
+    if (!refused(failure)) {
+        // Kept until the host has it. A lost connection goes on as soon as it is back.
+        t.access_attempts +|= 1;
+        const delay = failure.retry_after_ms orelse @as(u32, 500) << @intCast(@min(t.access_attempts, 6));
+        t.access_retry_at = if (rpc.cancelled(failure) or eq(failure.rpc_code orelse "", "runtime_identity_mismatch")) 0 else (tx.state.now_ms orelse 0) + delay;
+        return;
+    }
+    t.saved.supervise = false;
+    t.access_attempts = 0;
+    t.@"error" = null;
+    t.saved.selection.access = t.metadata.access_mode;
+    t.saved.revision += 1;
+    if (!supervised(t.metadata.access_mode)) {
+        t.access_error = .{ .domain = "lifecycle", .code = "access_not_saved", .message = "Couldn't switch to Supervised, so this chat still has Full access." };
+        // It waited for the switch, so it doesn't go out at the old level by itself.
+        if (t.saved.followup) |*f| if (eq(f.delivery, "unsent")) {
+            f.paused = true;
+            f.@"error" = t.access_error;
+        };
+    }
+    try persist(tx, request.thread);
+}
+/// A phone paired with Chat access can't raise a chat's level: show the level that counts.
+fn raiseRefused(tx: *h.Transaction, i: usize) E!void {
+    const t = &tx.state.chat.threads[i];
+    // Nothing was saved, so any list read from now on is right.
+    try hostHas(tx, i, SUPERVISED, (tx.state.sync.catalog_revision orelse 0) + 1);
+    t.access_again = true;
+    if (supervised(t.saved.selection.access)) return;
+    t.saved.selection.access = SUPERVISED;
+    t.saved.revision += 1;
+    t.@"error" = null;
+    t.access_error = .{ .domain = "lifecycle", .code = "access_not_raised", .message = "This phone is paired with Chat access, so this chat stays Supervised." };
+    try persist(tx, i);
+}
+/// The host runs a slash command with the access it has saved for the chat, at most, and an older
+/// host with exactly that one, so a level it doesn't have yet is saved first.
 fn runSlash(tx: *h.Transaction, i: usize, run: SlashRun) E!void {
     const t = &tx.state.chat.threads[i];
     const a = tx.allocator();
     // No level is full access, here and on the host.
-    const access = t.saved.selection.access orelse "full_access";
-    if (eq(access, "full_access") and eq(t.metadata.access_mode orelse "", "supervised")) {
+    const access = t.saved.selection.access orelse FULL_ACCESS;
+    if (t.saved.supervise or supervised(access) != supervised(t.metadata.access_mode)) {
         t.slash_waiting = run;
-        const client_id = tx.state.chat.client_id orelse return call(tx, i, .slash_register, "daemon.client.register", .{ .persistent = false }, true, run.intent);
-        var settings = t.metadata;
-        settings.messages = &.{};
-        settings.message_offset = 0;
-        settings.access_mode = access;
-        const request_key = try std.fmt.allocPrint(a, "mobile-slash:{s}:{d}", .{ tx.state.config.session_nonce, tx.state.next_id });
-        return call(tx, i, .slash_access, "chat.thread.upsert", .{ .workspace_id = t.workspace_id, .thread = settings, .mutation = .{ .client_id = client_id, .request_key = request_key } }, true, run.intent);
+        if (t.access_saving == null) return saveAccess(tx, i, access, run.intent);
+        return operation(tx, run.intent, "pending", null);
     }
     t.slash_waiting = null;
     try call(tx, i, .slash_run, "provider.slash.run", .{ .provider = t.saved.selection.provider orelse t.metadata.provider, .project_path = t.cwd, .thread_id = t.metadata.provider_thread_id, .command = run.command, .args = run.args, .raw_text = try std.fmt.allocPrint(a, "/{s} {s}", .{ run.command, run.args }), .workspace_id = t.workspace_id, .local_thread_id = t.id, .access_mode = access }, true, run.intent);
@@ -543,6 +747,7 @@ fn beginSend(tx: *h.Transaction, i: usize, intent_id: []const u8, followup: bool
     // access was lowered since, here or on another device, that counts.
     if (followup and eq(t.saved.selection.access orelse "", "supervised")) t.send.?.settings.access_mode = "supervised";
     t.send_intent = intent_id;
+    t.access_error = null;
     const sending = hostSelection(t.send.?.settings);
     if (t.saved.selection_base) |base| t.selection_sent = if (sameSelection(base, sending)) null else sending;
     t.overlay = &.{};
@@ -984,6 +1189,21 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
             reject(tx, id, "invalid_selection");
             return true;
         }
+        // A switch to Supervised is saved at once (`pump`), any other level goes with the next message.
+        const lowered = supervised(selection.access) and !supervised(current.access);
+        t.saved.supervise = supervised(selection.access) and (t.saved.supervise or lowered);
+        if (supervised(selection.access) != supervised(current.access)) {
+            t.access_again = false;
+            t.access_picked = true;
+            t.access_attempts = 0;
+            t.access_conflicts = 0;
+            t.access_retry_at = 0;
+            t.access_error = null;
+        }
+        // A message that is still being uploaded runs with it too.
+        if (lowered and !exists(tx, i, .start)) if (t.send) |*sending| {
+            sending.settings.access_mode = SUPERVISED;
+        };
         t.saved.selection = selection;
         t.saved.revision += 1;
         t.edited = true;
@@ -1319,6 +1539,8 @@ pub fn complete(tx: *h.Transaction, pending: h.Pending, event: V) E!bool {
         if (t.storage_id == null or !eq(t.storage_id.?, pending.id)) continue;
         t.storage_id = null;
         tx.changed = true;
+        const unsaved = pending.kind == .store_get and chat_index.lists(&tx.state, t.workspace_id, t.id);
+        if (unsaved) try superviseFromIndex(tx, i);
         if (p.get(event, "error") != .null) {
             t.@"error" = .{ .domain = "storage", .code = "chat_storage_failed", .message = "Draft or follow-up could not be saved.", .retryable = true };
             t.dirty = true;
@@ -1341,13 +1563,26 @@ pub fn complete(tx: *h.Transaction, pending: h.Pending, event: V) E!bool {
                     t.@"error" = err("invalid_saved_chat");
                     return true;
                 }
-                if (!t.edited) t.saved = saved else {
+                if (!t.edited) {
+                    t.saved = saved;
+                    // Picked in an app that only sent it with the next message.
+                    if (saved.selection_base) |base| if (supervised(saved.selection.access) and !supervised(base.access)) {
+                        t.saved.supervise = true;
+                    };
+                } else {
                     t.saved.followup = saved.followup;
                     t.saved.followup_inputs = saved.followup_inputs;
                     t.saved.followup_settings = saved.followup_settings;
                     t.saved.followup_reply = saved.followup_reply;
                     t.saved.route = saved.route;
+                    if (saved.selection_base) |base| if (t.access_confirmed == null and (tx.state.sync.catalog_revision orelse 0) < saved.access_revision) {
+                        t.saved.access_revision = saved.access_revision;
+                        if (t.saved.selection_base) |*current| current.access = base.access;
+                        if (!t.access_picked) t.saved.selection.access = base.access;
+                    };
+                    if (saved.supervise) try superviseFromIndex(tx, i);
                 }
+                if (unsaved) try superviseFromIndex(tx, i);
                 if (t.saved.followup) |*f| {
                     f.paused = true;
                     if (eq(f.delivery, "sending")) f.delivery = "uncertain";
@@ -1361,6 +1596,7 @@ pub fn complete(tx: *h.Transaction, pending: h.Pending, event: V) E!bool {
             // Drafts saved before `default` became `opus` compare equal to the host's settings.
             t.saved.selection.model = c.canonicalModel(t.saved.selection.provider, t.saved.selection.model);
             if (t.saved.selection_base) |*base| base.model = c.canonicalModel(base.provider, base.model);
+            t.metadata.access_mode = try listedAccess(tx, i, t.metadata.access_mode);
             try reconcileSelection(tx, i, t.metadata);
             // A stored Default the chat already runs is no new pick: it must not undo what a companion saved since.
             if (hostSelection(t.metadata).effort == null and eq(t.saved.selection.effort orelse "", "")) t.saved.selection.effort = null;
@@ -1592,7 +1828,8 @@ fn replySupported(state: *const h.State) bool {
     return false;
 }
 fn canAsk(state: *const h.State, t: *const Thread) bool {
-    if (!active(t) or t.turn.?.stop_pending or t.saved.inputs.len != 0 or t.saved.reply != null) return false;
+    // It can't carry a level, so it waits for a switch to Supervised to be saved.
+    if (!active(t) or t.turn.?.stop_pending or t.saved.inputs.len != 0 or t.saved.reply != null or t.saved.supervise) return false;
     if (!eq(t.metadata.harness, "local_cli")) return false;
     const enabled = p.get(p.get(p.get(state.sync.snapshot, "config"), "chat"), "mid_task_replies");
     if (enabled == .bool and !enabled.bool) return false;
@@ -1978,6 +2215,7 @@ fn failed(tx: *h.Transaction, request: Request, failure: h.LocalError, fallback:
         return;
     }
     const rpc_code = failure.rpc_code orelse "";
+    if (request.kind == .access_register or request.kind == .access_read or request.kind == .access_save) return accessFailed(tx, request, failure);
     if (request.kind == .ask and eq(rpc_code, "rate_limited")) {
         var limited = failure;
         limited.message = "Wait for the current reply or try again shortly. Your draft is kept.";
@@ -2069,8 +2307,6 @@ fn failed(tx: *h.Transaction, request: Request, failure: h.LocalError, fallback:
                 try persist(tx, request.thread);
             };
         }
-    } else if (request.kind == .slash_register or request.kind == .slash_access) {
-        t.slash_waiting = null;
     } else if (request.kind == .steer) {
         if (t.saved.followup) |*f| {
             if (fallback and !f.paused) {
@@ -2078,7 +2314,7 @@ fn failed(tx: *h.Transaction, request: Request, failure: h.LocalError, fallback:
                 f.delivery = "unsent";
             } else {
                 const code = failure.rpc_code orelse "";
-                f.delivery = if (eq(code, "forbidden") or eq(code, "insufficient_scope") or eq(code, "invalid_params") or eq(code, "not_found")) "unsent" else "uncertain";
+                f.delivery = if (eq(code, "access_denied") or eq(code, "forbidden") or eq(code, "insufficient_scope") or eq(code, "invalid_params") or eq(code, "not_found")) "unsent" else "uncertain";
             }
             f.@"error" = failure;
             f.can_pull_back = eq(f.delivery, "unsent");
@@ -2099,13 +2335,17 @@ fn failed(tx: *h.Transaction, request: Request, failure: h.LocalError, fallback:
             try persist(tx, request.thread);
         };
         for (t.overlay) |*r| @constCast(r).delivery = "failed";
+        const raised = !supervised(t.send.?.settings.access_mode);
         t.send = null;
+        // The text stays, for the user to send. Other calls are denied for other reasons.
+        if (raised and request.kind == .upsert and accessDenied(failure)) try raiseRefused(tx, request.thread);
     }
 }
 fn receiveResult(tx: *h.Transaction, request: Request, result: V) E!void {
     const i = request.thread;
     const t = &tx.state.chat.threads[i];
-    t.@"error" = null;
+    // Saving the access in the background says nothing about the chat's own error.
+    if (request.kind != .access_register and request.kind != .access_read and request.kind != .access_save) t.@"error" = null;
     switch (request.kind) {
         .page, .legacy => {
             t.loading = false;
@@ -2229,16 +2469,14 @@ fn receiveResult(tx: *h.Transaction, request: Request, result: V) E!void {
         .model_list => {
             if (request.epoch == t.catalog_epoch) t.dynamic_models = result;
         },
-        .slash_register => {
+        .access_register => {
             const id = p.s(result, "client_id");
             if (id.len == 0) return failed(tx, request, err("invalid_client"), false);
             tx.state.chat.client_id = id;
-            return runSlash(tx, i, t.slash_waiting.?);
+            return saveAccess(tx, i, t.access_saving.?, request.intent);
         },
-        .slash_access => {
-            t.metadata.access_mode = "full_access";
-            return runSlash(tx, i, t.slash_waiting.?);
-        },
+        .access_read => return writeAccess(tx, request, result),
+        .access_save => return accessSaved(tx, i, p.uint(p.get(result, "store_revision"))),
         .slash_run => {
             const body = if (p.get(result, "result") == .object) p.get(result, "result") else result;
             if (p.get(body, "handled") != .bool) return failed(tx, request, err("invalid_slash_result"), false);
@@ -2391,6 +2629,7 @@ pub fn pump(tx: *h.Transaction) E!void {
     try attachPendingWatch(tx);
     try attachPendingFocus(tx);
     if (!online(tx)) return;
+    try attachUnsaved(tx);
     if (tx.state.rpc.instance_id) |instance| {
         if (s.instance_id != null and !eq(s.instance_id.?, instance)) {
             for (s.threads) |*t| {
@@ -2408,6 +2647,7 @@ pub fn pump(tx: *h.Transaction) E!void {
         for (tx.state.sync.catalog) |item| {
             if (!eq(p.s(item, "workspace_id"), t.workspace_id) or !eq(p.s(item, "local_thread_id"), t.id)) continue;
             var latest = std.json.parseFromValueLeaky(store.Thread, tx.allocator(), item, .{ .ignore_unknown_fields = true }) catch |e| return h.mapError(e);
+            latest.access_mode = try listedAccess(tx, i, latest.access_mode);
             // A listing from before our accepted turn still lacks its committed route; keep it.
             if (latest.profile_id == null and latest.runtime_id == null and latest.repository_id == null and latest.repository_cwd == null) {
                 latest.profile_id = t.metadata.profile_id;
@@ -2442,6 +2682,8 @@ pub fn pump(tx: *h.Transaction) E!void {
                 t.metadata.provider_thread_id = latest.provider_thread_id;
             }
         }
+        if (t.saved.supervise and (t.loaded or t.storage_id == null) and t.send == null and t.access_saving == null and t.access_retry_at <= (tx.state.now_ms orelse 0) and
+            tx.state.rpc.calls.len + tx.state.rpc.results.len + 8 < h.MAX_PENDING) try saveAccess(tx, i, SUPERVISED, "");
         // A different client can start another turn after the one we tailed.
         // Finish durable reconciliation first, and never revive that same turn
         // from a snapshot which still reports it running after its final tail.
@@ -2466,8 +2708,9 @@ pub fn pump(tx: *h.Transaction) E!void {
         }
         if (t.followup_dispatch and t.storage_id == null and t.loaded and t.saved.followup != null) {
             const f = &t.saved.followup.?;
-            const eligible = (eq(f.kind, "steer") and eq(f.state, "pending") and active(t)) or
-                (!active(t) and t.turn != null and (eq(t.turn.?.status, "completed") or (eq(f.kind, "interrupt") and terminal(t.turn.?.status))));
+            // A switch to Supervised goes first.
+            const eligible = !t.saved.supervise and ((eq(f.kind, "steer") and eq(f.state, "pending") and active(t)) or
+                (!active(t) and t.turn != null and (eq(t.turn.?.status, "completed") or (eq(f.kind, "interrupt") and terminal(t.turn.?.status)))));
             if (eligible and !f.paused and eq(f.delivery, "unsent") and !eq(f.state, "not_delivered") and eq(t.saved.route, try route(tx.allocator(), t))) {
                 f.delivery = "sending";
                 f.can_pull_back = false;
@@ -2496,6 +2739,7 @@ pub fn holdsIntent(state: *const State, id: []const u8) bool {
         if (t.saved.followup != null and eq(t.followup_intent, id)) return true;
         if (t.send_intent) |intent_id| if (eq(intent_id, id)) return true;
         if (t.send) |send| if (eq(send.intent, id)) return true;
+        if (t.slash_waiting) |run| if (eq(run.intent, id)) return true;
         for (t.storage_intents) |intent_id| if (eq(intent_id, id)) return true;
     }
     return false;
@@ -2548,7 +2792,15 @@ pub fn queryJson(a: A, state: *const h.State, selector: []const u8) E!?[]u8 {
         if (state.auth.credential) |credential| for (credential.scopes) |s| if (eq(s, "chat:write")) {
             can_write = true;
         };
-        return try h.encode(a, m.ComposerView{ .draft = .{ .revision = try decimal(a, t.saved.revision), .text = t.saved.text, .attachments = if (t.send != null and t.send.?.revision == t.saved.revision) try sendAttachments(a, t.send.?) else try attachments(a, t.saved.inputs), .persisted = t.loaded and !t.dirty and t.storage_id == null }, .selection = t.saved.selection, .catalogs = try c.favorites(a, try c.catalogs(a, t.saved.selection, t.dynamic_models, t.slash), t.saved.selection.provider orelse t.metadata.provider, p.get(state.sync.snapshot, "config")), .mentions = t.mentions, .provider_ready = state.rpc.phase == .ready, .can_send = can_write and state.rpc.bearer != null and state.rpc.phase == .ready and state.lifecycle == .foreground and t.loaded and t.send == null and !active(t), .can_stop = can_write and active(t) and !t.turn.?.stop_pending, .send_operation = op, .followup = followup, .shell_confirmation = t.confirmation, .@"error" = t.@"error", .reply = t.saved.reply, .can_reply = replySupported(state), .can_ask = can_write and canAsk(state, t) });
+        var catalogs = try c.favorites(a, try c.catalogs(a, t.saved.selection, t.dynamic_models, t.slash), t.saved.selection.provider orelse t.metadata.provider, p.get(state.sync.snapshot, "config"));
+        if (t.saved.supervise) {
+            const levels = try a.dupe(m.Choice, catalogs.access);
+            for (levels) |*level| if (eq(level.id, SUPERVISED)) {
+                level.label = SUPERVISED_UNSAVED;
+            };
+            catalogs.access = levels;
+        }
+        return try h.encode(a, m.ComposerView{ .draft = .{ .revision = try decimal(a, t.saved.revision), .text = t.saved.text, .attachments = if (t.send != null and t.send.?.revision == t.saved.revision) try sendAttachments(a, t.send.?) else try attachments(a, t.saved.inputs), .persisted = t.loaded and !t.dirty and t.storage_id == null }, .selection = t.saved.selection, .catalogs = catalogs, .mentions = t.mentions, .provider_ready = state.rpc.phase == .ready, .can_send = can_write and state.rpc.bearer != null and state.rpc.phase == .ready and state.lifecycle == .foreground and t.loaded and t.send == null and !active(t), .can_stop = can_write and active(t) and !t.turn.?.stop_pending, .send_operation = op, .followup = followup, .shell_confirmation = t.confirmation, .@"error" = t.@"error" orelse t.access_error, .reply = t.saved.reply, .can_reply = replySupported(state), .can_ask = can_write and canAsk(state, t) });
     }
     var rows_list: std.ArrayList(m.Row) = .empty;
     try rows_list.ensureTotalCapacity(a, t.rows.len + t.overlay.len);
@@ -2791,7 +3043,7 @@ fn sameComposerView(a: Thread, b: Thread, before: *const h.State, before_idx: us
         equal(V, a.dynamic_models, b.dynamic_models) and equal(V, a.slash, b.slash) and
         equal([]const m.Mention, a.mentions, b.mentions) and
         equal(?m.ShellConfirmation, a.confirmation, b.confirmation) and
-        equal(?h.LocalError, a.@"error", b.@"error") and
+        equal(?h.LocalError, a.@"error", b.@"error") and equal(?h.LocalError, a.access_error, b.access_error) and
         eq(a.metadata.provider, b.metadata.provider) and
         active(&a) == active(&b) and a_stop == b_stop and
         hasInFlightSend(before, before_idx, &a) == hasInFlightSend(after, after_idx, &b);

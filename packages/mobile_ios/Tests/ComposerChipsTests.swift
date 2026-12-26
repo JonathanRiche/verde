@@ -159,6 +159,7 @@ final class ComposerChipPlanTests: XCTestCase {
         XCTAssertEqual(composerShortLabel(.speed, id: "off", label: "Normal"), "Std")
         XCTAssertEqual(composerShortLabel(.speed, id: "on", label: "Fast"), "Fast")
         XCTAssertEqual(composerShortLabel(.access, id: "supervised", label: "Supervised"), "Ask")
+        XCTAssertEqual(composerShortLabel(.access, id: "supervised", label: "Supervised (not saved yet)"), "Supervised (not saved yet)")
         XCTAssertEqual(composerShortLabel(.access, id: "full_access", label: "Full access"), "Full")
     }
 }

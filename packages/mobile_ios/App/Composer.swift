@@ -210,7 +210,8 @@ func composerShortLabel(_ kind: ComposerPicker, id: String?, label: String) -> S
         default: return String(label.prefix(4))
         }
     case .speed: return value == "on" ? "Fast" : "Std"
-    case .access: return value == "supervised" ? "Ask" : "Full"
+    // Until the computer has saved it, the label says so and isn't shortened away.
+    case .access: return value != "supervised" ? "Full" : ["Supervised", "supervised"].contains(label) ? "Ask" : label
     default: return label
     }
 }

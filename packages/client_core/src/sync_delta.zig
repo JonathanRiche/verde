@@ -39,6 +39,7 @@ pub const Checkpoint = struct {
     cursor: []const u8,
     snapshot: V,
     catalog: []const V,
+    catalog_revision: ?u64 = null,
 };
 
 pub const State = struct {
@@ -372,6 +373,7 @@ pub fn persist(tx: *h.Transaction) E!void {
         .cursor = try std.fmt.allocPrint(tx.allocator(), "{d}", .{s.cursor.?}),
         .snapshot = s.snapshot,
         .catalog = s.catalog,
+        .catalog_revision = s.catalog_revision,
     });
     const k = try key(tx);
     if (bytes.len > CHECKPOINT_MAX) {
@@ -423,6 +425,7 @@ fn restore(tx: *h.Transaction, encoded: []const u8) E!void {
     s.* = .{ .delta = d };
     s.snapshot = saved.snapshot;
     s.catalog = saved.catalog;
+    s.catalog_revision = saved.catalog_revision;
     s.has_catalog = true;
     s.cursor = cursor;
     s.nonce = saved.nonce;

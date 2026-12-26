@@ -424,6 +424,11 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, id: []const u8, event: V) E!v
         if (c.blank(r.text) or r.text.len > MAX_ASK_BYTES or !std.unicode.utf8ValidateSlice(r.text)) return c.receipt(tx, id, "failed", c.failure("invalid_params", "Write a message of up to 16 KB."));
         // The asking chat is optional, but both ids or neither.
         if ((r.workspace_id == null) != (r.thread_id == null)) return c.receipt(tx, id, "failed", c.failure("invalid_params", "Ask from an open chat."));
+        // It runs in the companion's chat and can't carry a level.
+        for (s.view.companions) |item| if (eq(item.id, companion_id) and @import("chat.zig").superviseWaits(&tx.state, item.thread_id)) {
+            @import("chat_index.zig").need(tx);
+            return c.receipt(tx, id, "failed", c.still_saving);
+        };
         try params.put(a, "text", .{ .string = r.text });
         if (r.workspace_id) |w| {
             if (!c.ref(w) or !c.ref(r.thread_id.?)) return c.receipt(tx, id, "failed", c.failure("invalid_params", "Ask from an open chat."));

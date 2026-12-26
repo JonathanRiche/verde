@@ -1755,6 +1755,28 @@ test "K-14 contract: real core pairs, syncs, runs an approval turn, and signs ou
         try std.testing.expectEqualStrings("K-14 renamed", str(get(read, "thread"), "title"));
     }
 
+    // A switch to Supervised reaches the daemon without a message; full access goes with the next one.
+    for ([_][]const u8{ "supervised", "full_access" }) |access| {
+        var selection = try h.parse(core.scratch.allocator(), try h.encode(core.scratch.allocator(), get(try core.query(try composerSelector(&core)), "selection")));
+        try std.testing.expect(!h.eq(str(selection, "access"), access));
+        const id = if (h.eq(access, "supervised")) "k14-supervised" else "k14-full";
+        try selection.object.put(core.scratch.allocator(), "access", .{ .string = access });
+        try selection.object.put(core.scratch.allocator(), "intent_id", .{ .string = id });
+        try selection.object.put(core.scratch.allocator(), "workspace_id", .{ .string = workspace_id });
+        try selection.object.put(core.scratch.allocator(), "thread_id", .{ .string = thread_id });
+        try core.intent("composer_select", selection);
+        try saved(&core, id);
+        try core.waitFor("Supervised saved on the host", step_timeout_ms, {}, struct {
+            fn pred(k: *Core, _: void) !bool {
+                for (items(get(get(try k.query(try composerSelector(k)), "catalogs"), "access"))) |level| if (h.eq(str(level, "id"), "supervised")) return h.eq(str(level, "label"), "Supervised");
+                return false;
+            }
+        }.pred);
+        const row = get(try core.rpcCall("chat.thread.get", .{ .workspace_id = workspace_id, .local_thread_id = thread_id }, false), "thread");
+        try std.testing.expectEqualStrings("supervised", str(row, "access_mode"));
+        try std.testing.expectEqualStrings("K-14 renamed", str(row, "title"));
+    }
+
     try companionSpeeds(&core);
     try companionEfforts(&core);
 

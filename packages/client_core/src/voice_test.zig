@@ -29,6 +29,7 @@ const Fixture = struct {
         try rpc.attachBearer(&tx, "fixture-token", "0123456789abcdef0123456789abcdef", "fixture-pin");
         tx.state.rpc.instance_id = "00112233445566778899aabbccddeeff";
         tx.state.rpc.phase = .ready;
+        tx.state.chat_index.loaded = true;
         const output = try tx.commit(&host, std.testing.allocator);
         std.testing.allocator.free(output);
         return .{ .arena = .init(std.testing.allocator), .host = host };
@@ -401,4 +402,21 @@ test "providers carry voice options; old hosts fall back to bare voice ids" {
     try eql("Ara", p.s(old[0], "id"));
     try eql("Ara", p.s(old[0], "name"));
     try eql("Rex", p.s(old[1], "name"));
+}
+
+test "a voice request carries a switch to Supervised that isn't saved yet" {
+    var f = try Fixture.init(all_scopes);
+    defer f.deinit();
+    {
+        var tx = try h.Transaction.init(&f.host);
+        defer tx.deinit();
+        tx.state.chat.threads = try tx.allocator().alloc(@import("chat.zig").Thread, 1);
+        tx.state.chat.threads[0] = .{ .workspace_id = "ws", .id = "moss", .cwd = "/fixture", .metadata = .{ .local_thread_id = "moss", .title = "Moss" }, .loaded = true, .access_saving = "supervised", .saved = .{ .supervise = true } };
+        _ = try tx.commit(&f.host, f.a());
+    }
+    _ = try f.intent("voice_request_submit", .{ .workspace_id = "ws", .thread_id = "moss", .prompt = "go" });
+    // Saved meanwhile, but the settings the host answers with are from before.
+    f.host.state.chat.threads[0].saved.supervise = false;
+    _ = try f.reply("chat.thread.get", "{\"thread\":{\"provider\":\"muse\",\"harness\":\"local_cli\",\"access_mode\":\"full_access\"}}");
+    try eql("supervised", p.s(try f.params("chat.turn.start"), "access_mode"));
 }

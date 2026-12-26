@@ -39,8 +39,25 @@ call. Stop remains pending until tail confirms terminal status. Shell commands
 require a confirmation bound to the command and route and both chat:write and
 terminal:write. Slash runs use the current daemon catalog. They send the chat and
 its shown access, because the host runs a command with the access it has saved for
-the chat at most, and as in a supervised chat when a client sends none. A pick that
-raises the access is saved with `chat.thread.upsert` before the command goes out.
+the chat at most, and as in a supervised chat when a client sends none. Older hosts
+ignore what is sent, so an access the host doesn't have yet is saved before the
+command goes out. If the host answers `access_denied` to a raise (a phone paired with
+Chat), the command runs supervised.
+
+A switch to Supervised is saved at once; any other access goes with the next
+message. The core reads the row (`chat.thread.get` without messages) and writes it
+back with only `access_mode` changed (`chat.thread.upsert`, guarded by the store
+revision), because the lists leave out the draft typed on another device. Draft
+images aren't in that answer and come from the snapshot. Until the host has it, the
+choice reads "Supervised (not saved yet)", a follow-up and New conversation wait, and
+messages, slash commands and voice requests carry or save it themselves. It is stored
+with the thread record and in `chat_index` (`unsaved`), so after a restart it is sent
+once connected, without opening the chat. If the host refuses it, the composer shows
+the access that counts and says why; a waiting follow-up pauses.
+
+Hosts up to v0.1.137 can write back the full access of a message they had just
+accepted. If a turn was running at the save and the lists read in the 30 s after it say
+full access, Supervised is saved once more. A list older than the save is ignored.
 Mentions and history use query generations so late results cannot replace a newer search.
 
 ## Persistence and follow-ups

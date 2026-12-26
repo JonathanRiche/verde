@@ -506,6 +506,7 @@ test "delta checkpoint restores a cold start without snapshots and rejects forei
     try storeValue(&cold, stored);
     try expect(cold.state.rpc.calls.len == 0 and cold.state.stale);
     try expect(cold.state.sync.cursor.? == 8);
+    try expect(tx.state.sync.catalog_revision != null and cold.state.sync.catalog_revision.? == tx.state.sync.catalog_revision.?);
     const before = cold.effects.items.len;
     const cold_socket = try openSocket(&cold);
     try wsMessage(&cold, cold_socket, d_hello);
