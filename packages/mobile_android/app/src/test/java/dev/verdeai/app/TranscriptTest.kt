@@ -71,7 +71,6 @@ class TranscriptTest {
         assertEquals(listOf(listOf("a", "b"), listOf("c"), listOf("d")), items.map { item -> item.rows.map { it.id } })
         assertTrue(isBackgroundRow(task("e", "running")))
         assertFalse(isBackgroundRow(ChatRow(id = "f", role = "system", body = "Ran command")))
-        assertEquals(listOf("Running", "Finished", "Failed", "Stopped"), listOf("running", "completed", "failed", "stopped").map(::backgroundStatusLabel))
         assertEquals("2 background tasks running", runningTasksLabel(2))
         assertEquals("1 background task running", runningTasksLabel(1))
         assertEquals("1 h ago", backgroundAge(task("g", "completed").background!!, 1_000L + 3_600_000L))

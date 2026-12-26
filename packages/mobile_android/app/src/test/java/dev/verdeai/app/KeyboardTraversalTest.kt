@@ -1,6 +1,5 @@
 package dev.verdeai.app
 
-import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.text.BasicTextField
@@ -55,28 +54,6 @@ class KeyboardTraversalTest {
         compose.onNodeWithTag("drawer").assertIsFocused()
         listOf("host", "row0", "row1", "row2", "drawer").forEach { tag -> tab(); compose.onNodeWithTag(tag).assertIsFocused() }
         listOf("row2", "row1", "row0", "host", "drawer").forEach { tag -> tab(true); compose.onNodeWithTag(tag).assertIsFocused() }
-    }
-
-    @Test fun bubbleJoinsTheCycleAndReverseReturnsToTheLastRow() {
-        val header = FocusRequester(); val body = FocusRequester(); val bubble = FocusRequester()
-        compose.setContent {
-            androidx.compose.material3.Scaffold(topBar = {
-                Row(Modifier.focusRequester(header).keyboardRegion(body, bubble)) {
-                    Button({}, Modifier.testTag("drawer")) { Text("Drawer") }
-                    Button({}, Modifier.testTag("host")) { Text("Host") }
-                }
-            }) { padding ->
-                Column(Modifier.padding(padding).focusRequester(body).keyboardRegion(header)) {
-                    Column {
-                        repeat(2) { i -> Button({}, Modifier.testTag("row$i")) { Text("Chat $i") } }
-                    }
-                    Text("Bubble", Modifier.focusRequester(bubble).keyboardBridge(header).focusable().testTag("bubble"))
-                }
-            }
-        }
-        compose.runOnIdle { header.requestFocus() }
-        listOf("host", "row0", "row1", "bubble", "drawer").forEach { tag -> tab(); compose.onNodeWithTag(tag).assertIsFocused() }
-        listOf("bubble", "row1", "row0", "host", "drawer").forEach { tag -> tab(true); compose.onNodeWithTag(tag).assertIsFocused() }
     }
 
     @Test fun composerTabLeavesForHeaderAndReverseReturnsToLastControl() {

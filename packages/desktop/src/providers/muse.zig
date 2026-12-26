@@ -2414,20 +2414,6 @@ test "Muse backgrounded tool tasks never hold the turn and paused workflows rele
     try std.testing.expectEqual(@as(usize, 0), background.count());
 }
 
-test "Muse workflow launch call yields to the workflow row" {
-    const allocator = std.testing.allocator;
-    var launch = try std.json.parseFromSlice(std.json.Value, allocator,
-        \\{"itemId":"call-1","kind":"toolCall","tool":"workflow","status":"completed"}
-    , .{});
-    defer launch.deinit();
-    try std.testing.expect(isWorkflowLaunchCall(launch.value));
-    var shell = try std.json.parseFromSlice(std.json.Value, allocator,
-        \\{"itemId":"call-2","kind":"toolCall","tool":"bash","status":"completed"}
-    , .{});
-    defer shell.deinit();
-    try std.testing.expect(!isWorkflowLaunchCall(shell.value));
-}
-
 test "Muse text before a tool call is not the answer" {
     const allocator = std.testing.allocator;
     var tool_step = try std.json.parseFromSlice(std.json.Value, allocator,

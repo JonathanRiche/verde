@@ -8216,14 +8216,13 @@ const FakeAppServer = struct {
     }
 
     fn send(stream: std.Io.net.Stream, text: []const u8) !void {
-        if (text.len < 126) {
-            try streamWriteAll(stream, &.{ 0x81, @intCast(text.len) });
-        } else {
-            var header: [4]u8 = .{ 0x81, 126, 0, 0 };
-            std.mem.writeInt(u16, header[2..], @intCast(text.len), .big);
-            try streamWriteAll(stream, &header);
-        }
-        try streamWriteAll(stream, text);
+        var header: [4]u8 = .{ 0x81, 126, 0, 0 };
+        const header_len: usize = if (text.len < 126) 2 else 4;
+        if (text.len < 126) header[1] = @intCast(text.len) else std.mem.writeInt(u16, header[2..], @intCast(text.len), .big);
+        // One write: TCP holds a second one back until the first is acknowledged, 40 ms per reply.
+        const frame = try std.mem.concat(allocator, u8, &.{ header[0..header_len], text });
+        defer allocator.free(frame);
+        try streamWriteAll(stream, frame);
     }
 };
 

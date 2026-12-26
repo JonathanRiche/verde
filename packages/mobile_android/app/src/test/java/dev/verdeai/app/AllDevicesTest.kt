@@ -163,9 +163,6 @@ class AllDevicesTest {
         // Each row names its workspace and device.
         compose.onNode(hasTestTag(rowTag("sls", WS_VERDE, "s1"))).assert(hasContentDescription("verde", substring = true))
             .assert(hasContentDescription("SLS", substring = true))
-        // No bottom bar, drawer or top-bar host pill.
-        assertFalse(exists(hasContentDescription("Open workspace drawer")))
-        assertFalse(exists(hasTestTag("bottom-tab-Home")))
     }
 
     @Test fun oneReviewStaysAboveDoneAndTheSheetSwitchesThePreview() {

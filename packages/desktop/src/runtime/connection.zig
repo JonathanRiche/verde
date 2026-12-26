@@ -25,7 +25,3 @@ pub const validateRuntimeStatus = remote.validateRuntimeStatus;
 pub const reconnectDelayMs = remote.reconnectDelayMs;
 pub const validateRuntimeId = remote.validateRuntimeId;
 pub const Connection = remote.Connection;
-
-test {
-    _ = remote;
-}

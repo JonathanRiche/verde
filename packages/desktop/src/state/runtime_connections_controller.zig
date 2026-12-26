@@ -2988,7 +2988,6 @@ test "Pair link rejects query secrets duplicates and non-origin hosts" {
 test "nearby method focus walks rows, refresh, then methods in display order" {
     try std.testing.expectEqual(WizardMethod.connect, METHOD_DISPLAY_ORDER[0]);
     try std.testing.expect(WizardMethod.ssh.advanced());
-    try std.testing.expect(std.mem.indexOf(u8, WizardMethod.connect.description(), "later") == null);
     try std.testing.expect(methodFocusEql(.{ .nearby = 1 }, .{ .nearby = 1 }));
     try std.testing.expect(!methodFocusEql(.{ .nearby = 1 }, .{ .nearby = 2 }));
     try std.testing.expect(!methodFocusEql(.{ .method = .pair }, .rescan));

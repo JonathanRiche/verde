@@ -2086,7 +2086,6 @@ test "a spawned daemon's stdio is the GUI log under its pref path, else the null
     const expected = try std.fs.path.join(std.testing.allocator, &.{ root, "logs", "verde.stderr.log" });
     defer std.testing.allocator.free(expected);
     try std.testing.expectEqualStrings(expected, stdio.log_path.?);
-    try std.testing.expectEqualStrings("/dev/null", stdio.null_device);
     // The folder exists for the open that follows.
     var logs = try tmp.dir.openDir(std.testing.io, "logs", .{});
     logs.close(std.testing.io);

@@ -2777,7 +2777,7 @@ test "conversation tail glides toward a streaming tail and stops when the user s
     try std.testing.expect(!companion.conversation_follow_tail);
 }
 
-test "crew strip label formats singular, plural, combined, and empty without em-dashes" {
+test "crew strip label formats singular, plural, combined, and empty" {
     var buf: [96]u8 = undefined;
     try std.testing.expectEqualStrings("", formatCrewStripLabel(&buf, 0, 0));
     try std.testing.expectEqualStrings("1 crew working", formatCrewStripLabel(&buf, 1, 0));
@@ -2787,10 +2787,6 @@ test "crew strip label formats singular, plural, combined, and empty without em-
     try std.testing.expectEqualStrings("1 crew working · 1 needs you", formatCrewStripLabel(&buf, 1, 1));
     try std.testing.expectEqualStrings("4 crews working · 1 needs you", formatCrewStripLabel(&buf, 4, 1));
     try std.testing.expectEqualStrings("4 crews working · 2 need you", formatCrewStripLabel(&buf, 4, 2));
-    for ([_][2]usize{ .{ 1, 0 }, .{ 4, 0 }, .{ 0, 1 }, .{ 0, 2 }, .{ 4, 1 }, .{ 2, 3 } }) |pair| {
-        const label = formatCrewStripLabel(&buf, pair[0], pair[1]);
-        try std.testing.expect(std.mem.indexOf(u8, label, "—") == null);
-    }
 }
 
 test "crew ring state reflects live crew and crew index priority and Escape closes crew strip" {

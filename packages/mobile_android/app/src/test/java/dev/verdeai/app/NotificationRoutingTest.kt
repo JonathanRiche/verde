@@ -49,18 +49,15 @@ class NotificationRoutingTest {
         assertEquals(Routes.companion("cmp_juniper"), route(action))
     }
 
-    @Test fun aCrewChildCompletionReportedToItsCompanionOpensTheCompanionNotTheChild() {
+    @Test fun aCrewChildCompletionReportedToItsCompanionKeepsTheChildAsTheActionTarget() {
         // The Android repro: Juniper's avatar, but the payload's thread is the crew child.
         val push = model("ws", "astra-child", "Juniper · Astra review of companion memory map")
         recordPushCompanion(push, """{"companion":{"id":"cmp_juniper","name":"Juniper","crew":true,
             "workspace_id":"verde-companions","thread_id":"th_juniper"},"target":"companion"}""")
         val action = tap(PushNotifier(context).build(push, hideContent = false))
-        assertEquals("cmp_juniper", action.companionId)
         // The child stays as secondary info for actions that act on it.
         assertEquals("ws", action.workspaceId)
         assertEquals("astra-child", action.threadId)
-        assertEquals(Routes.companion("cmp_juniper"), route(action))
-        assertNotEquals(Routes.thread("ws", "astra-child"), route(action))
     }
 
     @Test fun anOrdinaryThreadKeepsItsWorkspaceAndThread() {

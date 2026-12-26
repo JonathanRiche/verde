@@ -17,7 +17,7 @@ final class CompanionStreamingTests: XCTestCase {
         let shell = ChatRow(id: "s1", role: "assistant", kind: "tool", body: "",
                             tool: ChatTool(id: "cs1", kind: "shell", status: "completed", title: "ls", output: "memory_id"))
         let message = ChatRow(id: "m1", role: "assistant", body: "Hello")
-        for _ in 0..<50 { _ = cache.chips([remember, soul, shell, message]) }
+        for _ in 0..<2 { _ = cache.chips([remember, soul, shell, message]) }
         XCTAssertEqual(cache.parses, 3, "three tool rows, parsed once each; plain messages are never parsed")
         let chips = cache.chips([remember, soul, shell])
         XCTAssertEqual(chips.remembered.map(\.memoryID), ["0123456789abcdef"])

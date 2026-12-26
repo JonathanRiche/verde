@@ -511,12 +511,6 @@ it('opens a public link from a script-free desktop or phone landing page', async
   expect(html).toContain(slug + '.localhost:8787 · file · 1 file · 5 B · expires in')
   expect(html).toContain('href="verde://links/open?slug=' + slug + '">Open in Verde</a>')
   expect(html).not.toContain('paired computer')
-  expect(html).toContain('Nothing runs automatically')
-  expect(html).toContain('mailto:abuse@verdeai.link')
-  expect(html).toContain('curl -fsSL https://openverde.ai/install.sh | sh')
-  expect(html).toContain('irm https://openverde.ai/install.ps1 | iex')
-  expect(html.match(/https:\/\/openverde.ai\/#install/g)).toHaveLength(3)
-  expect(html.match(/https:\/\/openverde.ai\/#mobile/g)).toHaveLength(2)
   expect(html).not.toContain('No Verde app yet?')
   for (const agent of ['iPhone', 'iPad', 'Android']) {
     const mobile = await (await anonymous(path, agent)).text()
@@ -623,20 +617,6 @@ it('uses the same public access rules for landing pages and manifests', async ()
     .bind(Date.now(), expired.slug)
     .run()
   await check(expired.slug, 410, 'gone')
-})
-
-it('uses the real Verde mark in the badge, the /open page and page headers', async () => {
-  const mark = 'M155 18.46 297.5 100.73v164.54L155 347.54'
-  const link = await publish({ 'index.html': '<body>Hi</body>', 'notes.txt': 'n' })
-  const site = await (await send(link.url)).text()
-  expect(site.split(mark).length - 1).toBe(2) // badge brand + collapsed state
-  expect(site).not.toContain('class="leaf"')
-  const open = await (await send(base + '/open/' + link.slug)).text()
-  expect(open).toContain(mark)
-  expect(open).toContain('aria-hidden="true"')
-  expect(open).not.toMatch(/<script/i)
-  const listing = await (await send(link.url + 'missing-dir/')).text()
-  expect(listing).toContain(mark)
 })
 
 it('normalizes names and refuses brands, phishing terms, look-alikes and reserved labels', () => {

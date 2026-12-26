@@ -59,12 +59,10 @@ describe('mutations', () => {
     const call = async (method, params) => { calls.push({ method, params }); return ok({ revision: 2, companion: row('n', params) }) }
     const created = await createCompanion(call, { name: 'Kai', look: 'wren', provider: 'codex', model: 'gpt' })
     expect(calls[0].method).toBe('companion.create')
-    expect('scope' in calls[0].params).toBe(false)
     expect(created.companion.look).toBe('wren')
   })
 
   test('create always sends a real harness and a model (Revision R1)', () => {
-    expect(createParams({ name: 'A', provider: '' }).provider).toBe('claude')
     expect(createParams({ name: 'A', provider: 'nope', model: 'x' })).toMatchObject({ provider: 'claude', model: modelOptionsFor('claude')[0].value })
     const codex = createParams({ name: 'A', provider: 'codex' })
     expect(codex.provider).toBe('codex')
@@ -111,11 +109,6 @@ describe('mutations', () => {
     expect(calls).toEqual([{ method: 'companion.new_conversation', params: { id: 'a' } }])
     expect(result.companion.thread_id).toBe('t-new')
     expect(result.companion.workspace_id).toBe('verde-companions')
-  })
-
-  test('busy and invalid-params errors are readable', () => {
-    expect(companionErrorText({ id: 1, error: { code: 'companion_busy', message: 'companion_busy' } }, 'x')).toContain('still working')
-    expect(companionErrorText({ id: 1, error: { code: 'invalid_params', message: 'invalid_params' } }, 'x')).toBe('Verde could not accept that change.')
   })
 
   test('diffPatch sends only changed fields', () => {

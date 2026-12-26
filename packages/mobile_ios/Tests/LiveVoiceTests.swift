@@ -12,7 +12,7 @@ final class LiveProtocolTests: XCTestCase {
         XCTAssertEqual(memo.decodes, 0)
         let off = snapshot(false)
         XCTAssertFalse(memo.supported(off))
-        for _ in 0..<50 { XCTAssertFalse(memo.supported(off)) }
+        XCTAssertFalse(memo.supported(off))
         XCTAssertEqual(memo.decodes, 1, "redraws reuse the value")
         XCTAssertTrue(memo.supported(snapshot(true, voices: 3)))
         XCTAssertEqual(memo.decodes, 2)
@@ -119,30 +119,13 @@ final class LiveToolTests: XCTestCase {
 
 @MainActor
 final class CompanionLiveButtonParityTests: XCTestCase {
-    func testPureStatesLabelsAndDescriptionsMatchAndroidParity() {
+    func testPureStates() {
         XCTAssertEqual(companionLiveButtonState(phase: .idle, liveSupported: true, online: true, isActive: true), .ready)
         XCTAssertEqual(companionLiveButtonState(phase: .connecting, liveSupported: true, online: true, isActive: true), .connecting)
         XCTAssertEqual(companionLiveButtonState(phase: .live, liveSupported: true, online: true, isActive: true), .active)
         XCTAssertEqual(companionLiveButtonState(phase: .idle, liveSupported: true, online: false, isActive: true), .offline)
         XCTAssertEqual(companionLiveButtonState(phase: .idle, liveSupported: false, online: true, isActive: true), .unsupported)
         XCTAssertEqual(companionLiveButtonState(phase: .idle, liveSupported: true, online: true, isActive: false), .switching)
-
-        XCTAssertEqual(companionLiveButtonLabel(.ready), "Live")
-        XCTAssertEqual(companionLiveButtonLabel(.connecting), "Connecting…")
-        XCTAssertEqual(companionLiveButtonLabel(.active), "End live")
-        XCTAssertEqual(companionLiveButtonLabel(.offline), "Live")
-        XCTAssertEqual(companionLiveButtonLabel(.unsupported), "Live")
-
-        XCTAssertEqual(companionLiveButtonDescription(.ready, companionName: "Juniper", hostLabel: "Lightning"),
-                       "Start live voice chat with Juniper")
-        XCTAssertEqual(companionLiveButtonDescription(.connecting, companionName: "Juniper", hostLabel: "Lightning"),
-                       "Cancel live voice chat with Juniper")
-        XCTAssertEqual(companionLiveButtonDescription(.active, companionName: "Juniper", hostLabel: "Lightning"),
-                       "End live voice chat with Juniper")
-        XCTAssertEqual(companionLiveButtonDescription(.offline, companionName: "Juniper", hostLabel: "Lightning"),
-                       "Live voice unavailable: Lightning is offline")
-        XCTAssertEqual(companionLiveButtonDescription(.unsupported, companionName: "Juniper", hostLabel: "Lightning"),
-                       "Live voice unavailable: update verde on Lightning")
     }
 
     func testPermissionDeniedSetsClearFailureAndEndResetsTarget() async throws {

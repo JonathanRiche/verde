@@ -68,7 +68,6 @@ final class CompanionsTabTests: XCTestCase {
         XCTAssertEqual(companionScopePill(limited, labels: labels), "↔ 3 workspaces")
         XCTAssertEqual(companionWorkingPill(3), "3 working")
         XCTAssertNil(companionWorkingPill(0))
-        XCTAssertEqual(CompanionMainTab.allCases.map(\.label), ["Chat", "Needs you", "Activity", "Routines", "Memory", "Skills", "Rules", "Crew"])
     }
 
     func testCrewByWorkspace() {
@@ -129,19 +128,6 @@ final class CompanionsTabTests: XCTestCase {
         guard case .bool(true)? = params["routines_freely"], case .string("high")? = params["effort"], case .string("")? = params["speed"] else {
             return XCTFail("routines_freely, effort and speed travel")
         }
-        XCTAssertNil(params["budget_limit"], "R4: no budget")
-        XCTAssertEqual(CompanionIntent.tag(.crewIndexRefresh), "companion_crew_index_refresh")
-        XCTAssertEqual(CompanionIntent.tag(.accessResolve), "companion_access_resolve")
-        XCTAssertEqual(CompanionIntent.tag(.memoryUndo), "companion_memory_undo")
-    }
-
-    func testAskSendsFlatContext() throws {
-        let event = try CompanionIntent.make(.ask, intentID: "i", params: JSONEncoder().encode(JSONValue.object([
-            "id": .string("a"), "text": .string("@Juniper look"), "workspace_id": .string("w1"), "thread_id": .string("t1")])))
-        XCTAssertEqual(event.0, "companion_ask")
-        guard case .string("w1")? = event.1["workspace_id"], case .string("t1")? = event.1["thread_id"] else { return XCTFail("context") }
-        XCTAssertEqual(companionAskedText(name: "Juniper", status: "started"), "Asked Juniper")
-        XCTAssertEqual(companionAskedText(name: "Juniper", status: "queued"), "Asked Juniper · queued")
     }
 
     func testCrewAttentionPrefersTheDaemonsField() {
@@ -166,7 +152,6 @@ final class CompanionsTabTests: XCTestCase {
         XCTAssertEqual(companionCardActions(CompanionNeedsYouCard(kind: "workspace_request", request_id: "r"), name: "Juniper"),
                        ["Allow once", "Add to Juniper's workspaces", "Deny"])
         XCTAssertEqual(companionCardActions(CompanionNeedsYouCard(kind: "routine_proposal", schedule_id: "s"), name: "Juniper"), ["Approve", "Deny"])
-        XCTAssertNil(CompanionNeedsYouCard(kind: "budget").cardKind, "R4: budget cards are gone")
         XCTAssertNil(CompanionNeedsYouCard(kind: "something_new").cardKind)
     }
 
@@ -226,6 +211,5 @@ final class CompanionsTabTests: XCTestCase {
         XCTAssertEqual(card.cardKind, .selfChange)
         XCTAssertEqual(companionCardActions(card, name: "Juniper"), ["Approve", "Deny"])
         XCTAssertEqual(companionCardTitle(card, name: "Juniper"), "Juniper wants to change: Autonomy to Autonomous")
-        XCTAssertEqual(CompanionIntent.tag(.selfChangeResolve), "companion_self_change_resolve")
     }
 }

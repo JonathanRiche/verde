@@ -29,28 +29,6 @@ class ThreadViewDecoderTest {
         }
     }
 
-    @Test fun loadedTranscriptDecodeCadenceBenchmark() {
-        val saved = List(1000) { row("saved-$it", "History prose. ".repeat(100)) } +
-            listOf(CoreJson.encodeToJsonElement(ChatRow("tool", "system", kind = "tool", body = "x".repeat(2_600_000),
-                tool = ChatTool("call", "execute", "completed", output = "x".repeat(2_600_000)))))
-        val pages = List(40) { view(saved + row("live", "**word** ".repeat(it + 1))) }
-        // Warm up both paths; report host timings, never assert a device-independent time budget.
-        val decoder = ThreadViewDecoder()
-        repeat(3) { CoreJson.decodeFromJsonElement<ThreadQuery>(pages[0]); decoder.decode(pages[0]) }
-        val before = pages.map { page ->
-            val started = System.nanoTime()
-            assertNotNull(CoreJson.decodeFromJsonElement<ThreadQuery>(page).data)
-            (System.nanoTime() - started) / 1_000_000.0
-        }.sorted()
-        val after = pages.map { page ->
-            val started = System.nanoTime()
-            assertNotNull(decoder.decode(page))
-            (System.nanoTime() - started) / 1_000_000.0
-        }.sorted()
-        println("stream-decode host rows=${saved.size} before_ms p50=${before[20]} p95=${before[38]} after_ms p50=${after[20]} p95=${after[38]}")
-        assertEquals(CoreJson.decodeFromJsonElement<ThreadQuery>(pages.last()).data, decoder.decode(pages.last()))
-    }
-
     @Test fun replacedReorderedAndRemovedRowsNeverReuseOldContent() {
         val a = row("a", "before")
         val b = row("b", "second")

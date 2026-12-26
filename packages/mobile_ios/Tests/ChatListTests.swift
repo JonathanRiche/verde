@@ -287,14 +287,6 @@ final class ChatListTests: XCTestCase {
         XCTAssertEqual(transcriptBanner(state, 0)?.error, true)
     }
 
-    func testRoutesCarryTheirHost() {
-        let a = HostRoute(host: "lightning", route: .thread(workspace: "w", thread: "t"))
-        let b = HostRoute(host: "sls", route: .thread(workspace: "w", thread: "t"))
-        XCTAssertNotEqual(a, b, "Same ids on two devices are two routes")
-        XCTAssertEqual(adaptivePath([a], opening: b, docked: true), [b])
-        XCTAssertEqual(adaptivePath([a], opening: b, docked: false), [a, b])
-    }
-
     /// The orchestrating icon follows the core's label alone: an idle parent keeps it while a child works.
     func testOrchestratingLabelReachesTheRowBesideItsOtherMarks() {
         var parent = thread("lw", "p", "Parent", at: 900, state: "idle", pinned: true, pinnedAt: 1)

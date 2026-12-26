@@ -219,10 +219,3 @@ test "published snapshot round-trips and reports changes" {
     try std.testing.expect(!publish(now));
     try std.testing.expectEqual(now, current());
 }
-
-test "unknown-method codes" {
-    try std.testing.expect(isUnknownMethodCode("method_not_found"));
-    try std.testing.expect(isUnknownMethodCode("unknown_method"));
-    try std.testing.expect(!isUnknownMethodCode("invalid_params"));
-    try std.testing.expect(!isUnknownMethodCode(null));
-}

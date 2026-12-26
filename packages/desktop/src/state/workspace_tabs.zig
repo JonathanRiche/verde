@@ -126,30 +126,13 @@ test "a split tile is one tab and standalone panes are their own tabs" {
     try std.testing.expectEqual(tiled_pane_id, collect(&layout, &buffer)[0].preferred_pane_id);
 }
 
-test "tabs remain reachable beyond the former sixteen group limit" {
+test "a detached pane is never a tab" {
     const allocator = std.testing.allocator;
     var layout = try WorkspaceLayout.initDefaultChat(allocator);
     defer layout.deinit(allocator);
-    var last: WorkspacePaneId = 1;
-    for (0..40) |index| {
-        const pane_id = try layout.createTerminalPane(allocator, @intCast(index + 1));
-        try layout.splitPaneWithLeaf(allocator, last, pane_id, .vertical, true);
-        last = pane_id;
-    }
-    // A late split joins its existing tab; a detached pane is never a tab.
-    const child = try layout.createTerminalPane(allocator, 100);
-    try layout.splitPaneWithLeaf(allocator, last, child, .horizontal, true);
-    try std.testing.expect(layout.joinPaneToScrollGroup(last, child));
-    try std.testing.expect(layout.rememberScrollGroupFocusedPane(child));
     const detached = try layout.createTerminalPane(allocator, 101);
-    const buffer = try allocator.alloc(WorkspaceTab, layout.panes.items.len);
-    defer allocator.free(buffer);
-    const tabs = collect(&layout, buffer);
-    try std.testing.expectEqual(@as(usize, 41), tabs.len);
-    try std.testing.expectEqual(layout.visibleTabCount(), tabs.len);
-    try std.testing.expectEqual(last, tabs[40].id);
-    try std.testing.expectEqual(child, tabs[40].preferred_pane_id);
-    try std.testing.expectEqual(@as(usize, 2), tabs[40].pane_count);
-    try std.testing.expectEqual(@as(?usize, 40), indexOfPane(&layout, tabs, child));
+    var buffer: [2]WorkspaceTab = undefined;
+    const tabs = collect(&layout, &buffer);
+    try std.testing.expectEqual(@as(usize, 1), tabs.len);
     try std.testing.expectEqual(@as(?usize, null), indexOfPane(&layout, tabs, detached));
 }

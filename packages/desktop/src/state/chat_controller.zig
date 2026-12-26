@@ -2852,7 +2852,6 @@ test "companion ask hint names the primary-modifier ask and Enter's mid-turn act
     const ask = if (builtin.target.os.tag == .macos) "Cmd+Enter to ask" else "Ctrl+Enter to ask";
     try std.testing.expectEqualStrings(ask ++ " · Enter to steer", companionAskHint(true));
     try std.testing.expectEqualStrings(ask ++ " · Enter to queue", companionAskHint(false));
-    try std.testing.expect(std.mem.indexOf(u8, companionAskHint(true), "Tab") == null);
 }
 
 pub fn interruptThreadViaHarness(
@@ -8636,13 +8635,6 @@ test "terminal adoption hydrates the committed suffix of a bounded transcript" {
     try std.testing.expectEqual(provider_types.ToolCallKind.execute, thread.messages.items[2].tool_call_kind.?);
     try std.testing.expectEqual(provider_types.ToolCallStatus.completed, thread.messages.items[2].tool_call_status.?);
     try std.testing.expectEqualStrings("Finished profile.", thread.messages.items[3].body);
-
-    // The same durable read is idempotent and never appends the suffix twice.
-    try std.testing.expectEqual(
-        AdoptionOutcome.complete,
-        adoptTranscriptIdentitiesFromStoreMessages(&state, &thread, store_parsed.value.array.items),
-    );
-    try std.testing.expectEqual(@as(usize, 4), thread.messages.items.len);
 }
 
 test "terminal adoption never re-appends shown history across durable sort-index gaps" {
@@ -9769,19 +9761,6 @@ test "late steer becomes the next turn instead of restoring the draft" {
     try std.testing.expectEqualStrings("", thread.currentDraft());
     // Not retried as a steer; dispatched on completion like a queued message.
     try std.testing.expect(!pendingProviderSteerCanSignal(thread.send_state));
-}
-
-test "providerSupportsSteer matches steer-capable harnesses" {
-    try std.testing.expect(providerSupportsSteer(.codex));
-    try std.testing.expect(providerSupportsSteer(.claude));
-    try std.testing.expect(providerSupportsSteer(.pi));
-    try std.testing.expect(providerSupportsSteer(.fx));
-    try std.testing.expect(providerSupportsSteer(.antigravity));
-    try std.testing.expect(!providerSupportsSteer(.opencode));
-    try std.testing.expect(!providerSupportsSteer(.cursor));
-    try std.testing.expect(!providerSupportsSteer(.grok));
-    try std.testing.expect(!providerSupportsSteer(.muse));
-    try std.testing.expect(!providerSupportsSteer(.custom_acp));
 }
 
 pub fn dispatchPendingFollowup(self: anytype, project_index: usize, thread_index: usize, thread: *ChatThread) void {

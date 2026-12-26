@@ -122,6 +122,8 @@ val buildJvmCore by tasks.registering(Exec::class) {
 }
 tasks.withType<Test>().configureEach {
     dependsOn(buildJvmCore)
+    // One process ran every Robolectric class in turn and left most of the runner idle.
+    maxParallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(1, 4)
     // Native changes must invalidate host tests even when Kotlin is unchanged.
     inputs.dir(coreDirectory.dir("zig-out/lib/jvm"))
         .withPropertyName("hostNativeCore")

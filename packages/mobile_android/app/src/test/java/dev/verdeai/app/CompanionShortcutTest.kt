@@ -1,10 +1,7 @@
 package dev.verdeai.app
 
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.requiredWidth
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -66,18 +63,5 @@ class CompanionShortcutTest {
         shown = null
         compose.waitForIdle()
         compose.onNodeWithTag(DRAWER_COMPANIONS).assertDoesNotExist()
-    }
-
-    @Test fun appearanceSettingsListTheCompanionTogglesInOrder() {
-        compose.setContent {
-            VerdeTheme {
-                Column(Modifier.verticalScroll(rememberScrollState())) { AppearanceSettingsSection() }
-            }
-        }
-        val tags = listOf("companion-shortcuts", "companion-bubble-setting", "companion-header-scope", "companion-match-theme", "companion-reduce-motion")
-        val tops = tags.map { compose.onNodeWithTag(it).assertExists().fetchSemanticsNode().boundsInRoot.top }
-        assertEquals(tops.sorted(), tops)
-        compose.onNodeWithTag("companion-shortcuts").assert(SemanticsMatcher.expectValue(
-            androidx.compose.ui.semantics.SemanticsProperties.ToggleableState, androidx.compose.ui.state.ToggleableState.On))
     }
 }

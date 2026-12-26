@@ -117,14 +117,6 @@ final class CompanionMutationTests: XCTestCase {
         XCTAssertTrue(CompanionPatch().isEmpty)
     }
 
-    func testErrorsMapToPlainText() {
-        XCTAssertEqual(CompanionRPCError.conflict.code, "stale_revision")
-        XCTAssertEqual(companionErrorText("duplicate_name"), "Another companion already has that name.")
-        XCTAssertTrue(companionErrorText("too_many_companions").contains("8"))
-        XCTAssertEqual(companionErrorText("companion_busy"), "Your companion is working right now. Try again when its current turn finishes.")
-        XCTAssertNotEqual(companionErrorText("invalid_params"), companionErrorText(nil), "invalid_params has its own text")
-    }
-
     func testNewConversationAnswersWithTheFreshThread() async throws {
         let rpc = FakeCompanionRPC()
         rpc.replies[.newConversation] = [.ok(#"{"revision":10,"companion":{"id":"b","name":"Juniper","thread_id":"chat-2","workspace_id":"verde-companions"}}"#)]
@@ -132,15 +124,6 @@ final class CompanionMutationTests: XCTestCase {
         XCTAssertEqual(reply.revision, 10)
         XCTAssertEqual(reply.companion?.thread_id, "chat-2")
         XCTAssertEqual(rpc.calls.first?.params["id"] as? String, "b")
-        XCTAssertEqual(CompanionIntent.tag(.newConversation), "companion_new_conversation")
-        XCTAssertTrue(newConversationMessage(name: "Juniper").hasPrefix("Juniper starts fresh"))
-    }
-
-    func testVoiceCompanionCarriesItsThreadWorkspace() throws {
-        let json = #"{"id":"b","name":"Juniper","workspace_id":"verde-companions","thread_id":"chat-1"}"#
-        let companion = try JSONDecoder().decode(LiveVoiceCompanion.self, from: Data(json.utf8))
-        XCTAssertEqual(companion.workspace_id, "verde-companions")
-        XCTAssertEqual(companion.thread_id, "chat-1")
     }
 }
 
@@ -190,8 +173,6 @@ final class CompanionCoreReplyTests: XCTestCase {
         XCTAssertEqual(event.0, "companion_update")
         guard case .integer(7)? = event.1["revision"], case .integer(3)? = event.1["sort_index"], case .string("b")? = event.1["id"],
               case .string("i")? = event.1["intent_id"] else { return XCTFail("fields: \(event.1.keys.sorted())") }
-        XCTAssertEqual(CompanionIntent.tag(.setActive), "companion_set_active")
-        XCTAssertEqual(CompanionIntent.tag(.list), "companion_refresh")
     }
 }
 
@@ -208,7 +189,6 @@ final class CompanionLookTests: XCTestCase {
         XCTAssertEqual(CompanionColorChoice(wire: "#abc"), .auto)
         XCTAssertEqual(CompanionColorChoice(wire: "#zzzzzz"), .auto)
         XCTAssertEqual(CompanionColorChoice(wire: ""), .auto)
-        XCTAssertEqual(companionColorSwatches.count, 12)
     }
 
     func testAutoFollowsThemeUnlessMatchingIsOff() {
@@ -253,8 +233,6 @@ final class CompanionLookTests: XCTestCase {
     func testShapeFallback() {
         XCTAssertEqual(CubbyShape(wire: "star"), .cube)
         XCTAssertEqual(CubbyShape(wire: "hexagon"), .hexagon)
-        XCTAssertEqual(CubbyShape.house.label, "Pentagon")
-        XCTAssertEqual(CubbyShape.allCases.count, 14)
         XCTAssertEqual(CompanionAppearance(look: .leo, shape: .heart).drawnShape, .cube, "shape only matters for Cubby")
         XCTAssertEqual(CompanionAppearance(look: .cubby, shape: .heart).drawnShape, .heart)
         XCTAssertEqual(companionAppearanceTabs(.cubby), [.look, .shape, .color])

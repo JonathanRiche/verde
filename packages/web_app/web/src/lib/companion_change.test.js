@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import {
-  LEGACY_TEXT, changeCopyText, changeIdFromMessage, changeLines, changeTitle, classifyChangeError, createChangeCache,
+  changeCopyText, changeIdFromMessage, changeLines, changeTitle, classifyChangeError, createChangeCache,
   extraChangeChip, fetchChange, parseChange, requestedChange,
 } from './companion_change'
 
@@ -125,7 +125,6 @@ describe('R10 loading', () => {
 
 describe('R10 legacy', () => {
   test('requested change lists the call input, without tokens', () => {
-    expect(LEGACY_TEXT).toBe("Details weren't recorded for this change (it happened before Verde kept change history).")
     const lines = requestedChange(row('update_soul', { caller_token: 'secret', append: 'Be a teammate', mode: 'append', n: 2 }, { ok: true }))
     expect(lines).toEqual([{ name: 'append', value: 'Be a teammate' }, { name: 'mode', value: 'append' }, { name: 'n', value: '2' }])
     expect(requestedChange({ body: 'Output:\nnothing' })).toEqual([])

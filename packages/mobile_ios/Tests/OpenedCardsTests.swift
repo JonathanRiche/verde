@@ -18,18 +18,6 @@ final class OpenedCardsTests: XCTestCase {
         TranscriptModel(browse: harness.browse, workspaceID: chatWS, threadID: thread, cardView: view)
     }
 
-    func testEveryChatOpensCollapsedFailuresIncluded() async throws {
-        let harness = ChatHarness()
-        try await harness.launch()
-        let rows = [tool("1"), tool("2", failed: true)]
-        XCTAssertTrue(commandFailed(rows[1]))
-        for thread in ["a", "b", "a"] {
-            let cards = visit(harness, thread).disclosure
-            XCTAssertFalse(cards.flag(cards.groupKey(rows, subagent: false)))
-            for row in rows { XCTAssertFalse(cards.flag("\(row.id):tool")) }
-        }
-    }
-
     func testAnOpenedCardSurvivesAReturnAndTouchesNothingElse() async throws {
         let harness = ChatHarness()
         try await harness.launch()

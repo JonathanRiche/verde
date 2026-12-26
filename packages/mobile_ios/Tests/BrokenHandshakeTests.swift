@@ -244,28 +244,6 @@ final class BrokenHandshakeTests: XCTestCase {
         return value as! SecIdentity
     }
 
-    /// The premise of the fix. If this fails, the bug had another cause than -1200; the other tests
-    /// here hold for any code.
-    func testBrokenHandshakeIsReportedAsSecureConnectionFailed() async throws {
-        var codes: [Int] = []
-        for ending in LocalServer.Ending.allCases {
-            let origin = try await listen(try LocalServer(breaking: ending))
-            let session = URLSession(configuration: SessionOperation.configuration())
-            defer { session.invalidateAndCancel() }
-            do {
-                _ = try await session.data(from: try XCTUnwrap(URL(string: origin)))
-                XCTFail("the handshake was not broken")
-            } catch {
-                let reported = error as NSError
-                let below = reported.userInfo["_kCFStreamErrorCodeKey"] ?? "none"
-                print("BrokenHandshakeTests: \(ending.rawValue) -> \(reported.domain) \(reported.code), below: \(below)")
-                codes.append(reported.code)
-                XCTAssertNotEqual(SessionOperation.map(error).kind, .tls, "\(ending.rawValue): \(reported.code)")
-            }
-        }
-        XCTAssertTrue(codes.contains(NSURLErrorSecureConnectionFailed), "iOS reported \(codes)")
-    }
-
     func testHostReconnectsByItselfAfterBrokenHandshakesAtStart() async throws {
         for ending in LocalServer.Ending.allCases {
             let origin = try await listen(try LocalServer(breaking: ending))

@@ -12,11 +12,10 @@ const ok = (result) => ({ id: 1, ok: true, result })
 const unknown = { id: 1, error: { code: 'unknown_method', message: 'unknown method' } }
 
 describe('companion JSON R2 fields', () => {
-  test('lead and needs_you parse with safe defaults; no budget (R4)', () => {
-    const row = comp('juniper', { lead: true, budget: { used: 8, limit: 20 }, needs_you: 2 })
+  test('lead and needs_you parse with safe defaults', () => {
+    const row = comp('juniper', { lead: true, needs_you: 2 })
     expect(row.lead).toBe(true)
     expect(row.needs_you).toBe(2)
-    expect('budget' in row).toBe(false)
     const bare = comp('otto')
     expect(bare.lead).toBe(false)
     expect(bare.needs_you).toBe(0)

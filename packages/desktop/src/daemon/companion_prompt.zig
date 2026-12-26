@@ -1147,19 +1147,7 @@ fn baselineNoteAlloc(conn: zqlite.Conn, allocator: std.mem.Allocator, pref_path:
     return try std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ note, handoff });
 }
 
-fn nowNs() i96 {
-    return std.Io.Clock.awake.now(std.testing.io).nanoseconds;
-}
-
-fn usOf(ns: i96) u64 {
-    return @intCast(@max(@divTrunc(ns, 1000), 0));
-}
-
-fn estTokens(bytes: usize) usize {
-    return (bytes + 3) / 4;
-}
-
-test "companion prompt R9 benchmark: 20 turns, one provider switch, one compaction" {
+test "companion prompt R9: 20 turns, one provider switch, one compaction" {
     var env: TestEnv = undefined;
     try env.init();
     defer env.deinit();
@@ -1193,9 +1181,6 @@ test "companion prompt R9 benchmark: 20 turns, one provider switch, one compacti
     const turns = 20;
     const switch_turn = 8;
     const compact_turn = 14;
-    const Row = struct { reason: Reason, base: usize, r9: usize, base_reads: usize, r9_reads: usize, base_ns: i96, r9_ns: i96 };
-    var rows: [turns]Row = undefined;
-    const sizes = .{ .soul = BENCH_SOUL.len, .user = BENCH_USER.len, .memory = BENCH_MEMORY.len };
     var provider: []const u8 = "codex";
     var base_bytes_total: usize = 0;
     var r9_bytes_total: usize = 0;
@@ -1210,13 +1195,9 @@ test "companion prompt R9 benchmark: 20 turns, one provider switch, one compacti
         // The provider reported a compaction during the previous turn.
         if (n == compact_turn) _ = try markCompacted(conn, companions.HOME_WORKSPACE_ID, thread, now);
 
-        var started = nowNs();
         const base = try baselineNoteAlloc(conn, std.testing.allocator, env.pref, companions.HOME_WORKSPACE_ID, thread);
-        const base_ns = nowNs() - started;
         defer std.testing.allocator.free(base);
-        started = nowNs();
         const note = (try noteForTurnAlloc(conn, std.testing.allocator, env.pref, companions.HOME_WORKSPACE_ID, thread, .{ .provider = provider, .now_ms = now, .io = std.testing.io })).?;
-        const r9_ns = nowNs() - started;
         defer std.testing.allocator.free(note.text);
         const r9 = note.text;
         const full = note.reason.tier() == .session_start;
@@ -1247,13 +1228,6 @@ test "companion prompt R9 benchmark: 20 turns, one provider switch, one compacti
         // The baseline never carries the rule or the commitment.
         try std.testing.expect(std.mem.indexOf(u8, base, RULE_TEXT) == null);
 
-        // Expected file reads (an estimate of model behavior): the baseline
-        // persona says to read SOUL/USER/MEMORY whenever a session starts
-        // (turn 1, the switch, the compaction); R9 inlines SOUL/USER and its
-        // snapshot, so it reads MEMORY.md only for the recall on turn 5.
-        const base_reads: usize = if (full) sizes.soul + sizes.user + sizes.memory else 0;
-        const r9_reads: usize = if (n == 5) sizes.memory else 0;
-        rows[index] = .{ .reason = note.reason, .base = base.len, .r9 = r9.len, .base_reads = base_reads, .r9_reads = r9_reads, .base_ns = base_ns, .r9_ns = r9_ns };
         base_bytes_total += base.len;
         r9_bytes_total += r9.len;
 
@@ -1263,26 +1237,6 @@ test "companion prompt R9 benchmark: 20 turns, one provider switch, one compacti
         try env.appendMessage(thread, n * 2 + 1, "assistant", if (n == 5 or n == 17) "Richetech v0.10.0, on Play internal testing." else "Still waiting on Play review; nothing needs you.");
     }
 
-    var totals: Row = .{ .reason = .warm, .base = 0, .r9 = 0, .base_reads = 0, .r9_reads = 0, .base_ns = 0, .r9_ns = 0 };
-    std.debug.print("\nR9 benchmark (tokens = ceil(bytes/4), an estimate; reads = expected file bytes the model reads)\n", .{});
-    std.debug.print("turn reason            base_B  r9_B  base_tok r9_tok  base_read_tok r9_read_tok  base_us r9_us\n", .{});
-    for (rows, 1..) |row, n| {
-        std.debug.print("{d:>4} {s:<16} {d:>7} {d:>5} {d:>8} {d:>6} {d:>14} {d:>11} {d:>8} {d:>5}\n", .{
-            n,                         @tagName(row.reason),    row.base,          row.r9,          estTokens(row.base), estTokens(row.r9),
-            estTokens(row.base_reads), estTokens(row.r9_reads), usOf(row.base_ns), usOf(row.r9_ns),
-        });
-        totals.base += row.base;
-        totals.r9 += row.r9;
-        totals.base_reads += row.base_reads;
-        totals.r9_reads += row.r9_reads;
-        totals.base_ns += row.base_ns;
-        totals.r9_ns += row.r9_ns;
-    }
-    std.debug.print("total                 {d:>7} {d:>5} {d:>8} {d:>6} {d:>14} {d:>11} {d:>8} {d:>5}\n", .{
-        totals.base,                  totals.r9,                  estTokens(totals.base), estTokens(totals.r9),
-        estTokens(totals.base_reads), estTokens(totals.r9_reads), usOf(totals.base_ns),   usOf(totals.r9_ns),
-    });
-    std.debug.print("prompt+reads est. tokens: baseline {d}, R9 {d}\n", .{ estTokens(totals.base) + estTokens(totals.base_reads), estTokens(totals.r9) + estTokens(totals.r9_reads) });
     try std.testing.expect(r9_bytes_total < base_bytes_total);
 }
 

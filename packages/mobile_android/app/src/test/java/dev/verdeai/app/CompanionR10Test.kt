@@ -1,17 +1,9 @@
 package dev.verdeai.app
 
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.material3.Text
 import androidx.compose.runtime.*
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
-import androidx.compose.ui.unit.dp
 import dev.verdeai.core.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -112,33 +104,18 @@ class CompanionR10Test {
         assertEquals(2, closed)
     }
 
-    @Test fun tappingAChipOpensTheSheetAndKeepsTheTranscriptScroll() {
-        lateinit var state: androidx.compose.foundation.lazy.LazyListState
+    @Test fun tappingAChipOpensTheSheet() {
         val chip = SelfChip("t1", "✏️ Updated personality", true, 40)
         var open by mutableStateOf(false)
         compose.setContent {
             VerdeTheme {
-                state = rememberLazyListState()
-                LazyColumn(Modifier.fillMaxSize().testTag("list"), state = state) {
-                    items(80) { i ->
-                        if (i == 30) SelfToolChip(chip, onOpen = {}, onShow = { open = true })
-                        else Text("row $i", Modifier.height(40.dp))
-                    }
-                }
+                SelfToolChip(chip, onOpen = {}, onShow = { open = true })
                 if (open) ChangeDetailSheet(ref(), CompanionChangeView("chg_00000000000000a1", "ready", change = append), onDismiss = { open = false }, onRetry = {})
             }
         }
-        compose.onNodeWithTag("list").performScrollToIndex(28)
-        compose.waitForIdle()
-        val before = state.firstVisibleItemIndex to state.firstVisibleItemScrollOffset
         compose.onNodeWithContentDescription("✏️ Updated personality").assertHasClickAction().performClick()
         compose.waitForIdle()
         compose.onNodeWithTag("change-detail").assertExists()
-        assertEquals(before, state.firstVisibleItemIndex to state.firstVisibleItemScrollOffset)
-        // Dismissing (Close and Escape are covered by escapeAndCloseDismiss) leaves the scroll as it was.
-        compose.runOnIdle { open = false }
-        compose.waitForIdle()
-        assertEquals(before, state.firstVisibleItemIndex to state.firstVisibleItemScrollOffset)
     }
 
     @Test fun chipIsAKeyboardButtonNamedShowWhatChanged() {

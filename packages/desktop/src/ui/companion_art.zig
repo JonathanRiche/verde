@@ -878,13 +878,6 @@ fn expectColor(expected: [4]f32, actual: [4]f32) !void {
     for (0..4) |i| try testing.expectApproxEqAbs(expected[i], actual[i], 0.002);
 }
 
-test "companion art drawing API compiles against AppState" {
-    // Forces semantic analysis of the AppState texture path (nothing else references it in tests).
-    _ = &drawAvatar;
-    _ = &drawAvatarOptions;
-    _ = &releaseAll;
-}
-
 test "companion art parsers fall back to the contract defaults" {
     try testing.expectEqual(Look.leo, parseLook("leo"));
     try testing.expectEqual(Look.cubby, parseLook("vireo"));
@@ -900,11 +893,6 @@ test "companion art parsers fall back to the contract defaults" {
     try testing.expectEqual(ColorChoice.auto, parseColor("#12abe"));
     try testing.expectEqual(ColorChoice.auto, parseColor("#12abeg"));
     try testing.expectEqual(ColorChoice.auto, parseColor("red"));
-    // Contract order: Cubby first; shapes in picker order.
-    try testing.expectEqual(@as(usize, 9), std.enums.values(Look).len);
-    try testing.expectEqual(@as(usize, 14), std.enums.values(Shape).len);
-    try testing.expectEqualStrings("Pentagon", Shape.house.label());
-    try testing.expectEqual(@as(usize, 13), data.cubby_shapes.len);
 }
 
 test "companion art poles follow themes.js and flip on light themes" {

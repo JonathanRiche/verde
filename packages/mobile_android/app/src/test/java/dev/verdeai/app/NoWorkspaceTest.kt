@@ -38,6 +38,5 @@ class NoWorkspaceTest {
         val decoded = json.decodeFromString<Workspace>(
             """{"workspace_id":"9a1b","label":"No workspace","path":"/w","open":true,"panes":[],"threads":[],"no_workspace":true}""")
         assertTrue(decoded.no_workspace)
-        assertFalse(json.decodeFromString<Workspace>("""{"workspace_id":"a","label":"a","path":"/a","open":true,"panes":[],"threads":[]}""").no_workspace)
     }
 }

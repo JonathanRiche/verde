@@ -23,7 +23,3 @@ test "wire structs match the C header" {
     try std.testing.expectEqual(@as(c_int, c.VBF_DMABUF_FRAME_SLOT), p.dmabuf_frame_slot);
     try std.testing.expectEqualStrings(c.VBF_SOCKET_ENV, p.socket_env);
 }
-
-test {
-    _ = p;
-}

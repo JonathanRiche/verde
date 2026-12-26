@@ -21,10 +21,8 @@ class CompanionShortcutLogicTest {
         assertFalse(homeCompanionCardVisible(shortcut(0, status = CompanionsStatus.Loading)))
         assertFalse(homeCompanionCardVisible(shortcut(0, status = CompanionsStatus.Unsupported)))
         assertFalse(homeCompanionCardVisible(null))
-        assertEquals("Companions, create your first companion", companionShortcutLabel(shortcut(0)))
         assertEquals("Companions, 2 need you", companionShortcutLabel(shortcut(2, needs = 2)))
         assertEquals("Companions", companionShortcutLabel(shortcut(2)))
-        assertEquals("Companions, $COMPANIONS_UPDATE_TEXT", companionShortcutLabel(shortcut(0, status = CompanionsStatus.Unsupported)))
     }
 
     @Test fun statusFollowsTheCoreView() {

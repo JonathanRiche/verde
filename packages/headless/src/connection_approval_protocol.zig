@@ -21,13 +21,6 @@ pub fn isMethod(method: []const u8) bool {
     return std.mem.startsWith(u8, method, METHOD_PREFIX);
 }
 
-test "the whole family is recognised, known or not" {
-    for (METHODS) |method| try std.testing.expect(isMethod(method));
-    try std.testing.expect(isMethod("connection.approval.added_later"));
-    try std.testing.expect(!isMethod("connection.approval"));
-    try std.testing.expect(!isMethod("chat.turn.approve"));
-}
-
 test "no paired device scope or preset reaches an approval method" {
     const access = @import("access_protocol.zig");
     for (METHODS) |method| {

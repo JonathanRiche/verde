@@ -36,13 +36,6 @@ class CompanionR2Test {
         assertEquals("↔ 2 workspaces", scopePillText(entry("a", "A", scope = CompanionScope.`selected`, ids = listOf("w1", "w2"))))
     }
 
-    @Test fun budgetHasNoUiOnAndroid() {
-        // R4: budget cards are neither shown nor counted.
-        assertFalse(visibleCard(CompanionNeedsYouCard("budget")))
-        assertTrue(visibleCard(CompanionNeedsYouCard("approval")))
-        assertEquals(listOf("a"), inlineCards(listOf(CompanionNeedsYouCard("budget", "b"), CompanionNeedsYouCard("routine_proposal", "a")), "own").map { it.id })
-    }
-
     @Test fun theCompanionsWorkspaceIsNeverAUserWorkspace() {
         val all = workspaces + ws(COMPANIONS_WORKSPACE_ID, "Companions")
         assertEquals(listOf("w1", "w2", "w3"), userWorkspaces(all).map { it.workspace_id })
@@ -161,7 +154,7 @@ class CompanionR2Test {
         } finally { scope.cancel() }
     }
 
-    @Test fun companionsTabShowsCardsWithStatusBudgetAndNew() {
+    @Test fun companionsTabShowsCardsWithStatusAndNew() {
         val view = CompanionView(loaded = true, can_edit = true, active_id = "a", crew = CompanionCrew(),
             companions = listOf(entry("a", "Juniper", lead = true), entry("b", "Otto", needs = 1)))
         val state = CompanionUiState(view = view)
@@ -174,7 +167,6 @@ class CompanionR2Test {
             }
         }
         compose.onNodeWithTag("companion-card-a").assertContentDescriptionEquals("Juniper, lead, Idle \u00b7 All workspaces").performClick()
-        compose.onAllNodesWithText("8/20 today", substring = true).assertCountEquals(0)
         assertEquals("a", opened)
         compose.onNodeWithTag("companion-card-b").assertContentDescriptionContains("1 needs you", substring = true)
         compose.onNodeWithTag(COMPANION_NEW).performClick()

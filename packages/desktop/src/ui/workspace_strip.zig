@@ -1882,10 +1882,9 @@ test "workspace strip tabs follow tiles: a split tile is one tab and activation 
     try std.testing.expect(tabLabel(&state, 0, tabs[0], &term_title_buf).len > 0);
 }
 
-test "context-workspace rule excludes Companions workspace from strip, Active, Open, Files, and Changes" {
+test "context-workspace rule excludes Companions workspace from strip, Active, Open, and Files" {
     const composer_mentions = @import("../state/composer_mentions.zig");
     const file_viewer_controller = @import("../state/file_viewer_controller.zig");
-    const workspace_changes_controller = @import("../state/workspace_changes_controller.zig");
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1917,12 +1916,8 @@ test "context-workspace rule excludes Companions workspace from strip, Active, O
     state.companion_view_return_id.set("ws_real");
     try std.testing.expect(state.companionMainViewActive());
     try std.testing.expectEqual(@as(?usize, 1), state.contextWorkspaceIndex());
-    // Files and Changes resolve against ws_real, never verde-companions.
+    // Files resolve against ws_real.
     try std.testing.expectEqual(file_viewer_controller.RootsStatus.loading, file_viewer_controller.fileViewerRootsState(&state).status);
-    workspace_changes_controller.refreshWorkspaceChanges(&state, 0);
-    if (state.workspace_changes.workspace_id) |ws_id| {
-        try std.testing.expectEqualStrings("ws_real", ws_id);
-    }
     // Needs-you overlay clears workspace pane selection so only Needs you highlights.
     state.project_controller.selected_index = 1;
     const real_pane = state.project_controller.projects.items[1].workspace_layout.focused_pane_id orelse return error.TestExpectedEqual;

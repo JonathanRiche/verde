@@ -687,19 +687,3 @@ fn utf8SafePrefix(text: []const u8, max_bytes: usize) []const u8 {
     while (end > 0 and (text[end] & 0xC0) == 0x80) end -= 1;
     return text[0..end];
 }
-
-test "rewind sheet status labels cover every file status" {
-    inline for (@typeInfo(protocol.FileStatus).@"enum".field_values) |field_value| {
-        const file: protocol.PreviewFile = .{
-            .root = "/r",
-            .repo_name = "r",
-            .path = "a",
-            .status = @fromBackingInt(@intCast(field_value)),
-            .action = .write,
-            .attribution = .mine,
-            .default_selected = false,
-            .selectable = false,
-        };
-        try std.testing.expect(statusLabel(file).len != 0);
-    }
-}

@@ -333,7 +333,8 @@ fn androidLibcFile(b: *std.Build, sysroot: []const u8, triple: []const u8) []con
 /// Reflection runs at comptime; generated cache files are compared without touching sources.
 fn addModelSteps(b: *std.Build, options: *std.Build.Step.Options) void {
     // Use the core's module wiring so registry entries can refer to shared types.
-    const module = createCoreModule(b, b.graph.host, .safe, options);
+    // The output is built at comptime, so optimizing the generator only costs time.
+    const module = createCoreModule(b, b.graph.host, .debug, options);
     module.root_source_file = b.path("src/generate_models.zig");
     const generator = b.addExecutable(.{ .name = "generate-models", .root_module = module, .use_llvm = true });
     const kotlin_run = b.addRunArtifact(generator);

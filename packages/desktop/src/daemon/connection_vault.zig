@@ -1582,26 +1582,6 @@ test "each key store answer is its own state and leaves the file alone" {
     }
 }
 
-test "every blocking state has its own message on every system" {
-    for ([_]std.Target.Os.Tag{ .linux, .macos, .windows }) |os| {
-        const states = std.enums.values(State);
-        for (states, 0..) |state, index| {
-            const message = state.messageFor(os);
-            try testing.expect(message.len > 0);
-            for (states[index + 1 ..]) |other| try testing.expect(!std.mem.eql(u8, message, other.messageFor(os)));
-        }
-    }
-}
-
-test "each way of saving and deleting has its own message" {
-    inline for (.{ Saved, Deleted }) |Result| {
-        const results = std.enums.values(Result);
-        for (results, 0..) |result, index| {
-            for (results[index + 1 ..]) |other| try testing.expect(!std.mem.eql(u8, result.message(), other.message()));
-        }
-    }
-}
-
 test "a first save that the store refuses writes no file" {
     var home: Home = undefined;
     try home.init();

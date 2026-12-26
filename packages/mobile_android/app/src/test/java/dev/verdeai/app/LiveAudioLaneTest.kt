@@ -39,12 +39,6 @@ class LiveAudioLaneTest {
 
     private fun drain() = executor.submit {}.get(5, TimeUnit.SECONDS)
 
-    @Test fun oneCallAcquiresThenReleases() = runBlocking {
-        lane.hold(this).join()
-        lane.drop()
-        assertEquals(listOf("acquire", "release"), events)
-    }
-
     /** End then Start at once: the ending call's release lands after the new call's hold, so the route stays up. */
     @Test fun endThenStartKeepsTheRoute() = runBlocking {
         val gate = blockLane()

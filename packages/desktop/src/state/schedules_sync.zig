@@ -472,8 +472,6 @@ test "schedule once repeats name the weekday only within the week" {
     try std.testing.expect(soon.once.this_week);
     const later = parseRepeat(try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), "{\"kind\":\"once\",\"at_ms\":1793430000000}", .{}), now);
     try std.testing.expect(!later.once.this_week);
-    const local = localStamp(1_792_440_000_000).?;
-    try std.testing.expect(local.weekday <= 6 and local.hour <= 23 and local.month >= 1);
     try std.testing.expect(parseClock("24:00") == null);
     try std.testing.expectEqual(@as(u8, 7), parseClock("07:45").?.hour);
 }

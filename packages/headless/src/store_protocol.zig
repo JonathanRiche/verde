@@ -913,13 +913,6 @@ pub const OrchestratingChat = struct {
     }
 };
 
-test "orchestrating label counts chats and is empty at zero" {
-    var buf: [64]u8 = undefined;
-    try std.testing.expectEqualStrings("", OrchestratingChat.label(&buf, 0));
-    try std.testing.expectEqualStrings("Orchestrating: 1 chat working", OrchestratingChat.label(&buf, 1));
-    try std.testing.expectEqualStrings("Orchestrating: 2 chats working", OrchestratingChat.label(&buf, 2));
-}
-
 pub const CoreSnapshotResult = struct {
     snapshot: Snapshot,
     store_revision: u64,

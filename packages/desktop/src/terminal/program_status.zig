@@ -997,7 +997,7 @@ test "program status publishes the change at process exit without waiting out th
     try testing.expect(pane.nextPublication(1002) == null);
 }
 
-test "program status names providers and notification titles" {
+test "program status names providers and statuses the store knows" {
     const db_types = @import("../db/types.zig");
     for ([_][]const u8{ "claude-code", "codex", "opencode", "cursor-agent", "grok", "amp", "pi", "agy" }) |app| {
         const provider = surfaceProviderForApp(app).?;
@@ -1007,10 +1007,6 @@ test "program status names providers and notification titles" {
     inline for (@typeInfo(SurfaceStatus).@"enum".field_names) |field_name| {
         try testing.expect(std.meta.stringToEnum(db_types.SurfaceStatus, field_name) != null);
     }
-    var buffer: [96]u8 = undefined;
-    try testing.expectEqualStrings("Claude Code needs permission", eventTitle(&buffer, "claude-code", .{ .status = .waiting, .kind = .permission }));
-    try testing.expectEqualStrings("terraform finished", eventTitle(&buffer, "terraform", .{ .status = .done }));
-    try testing.expectEqualStrings("Program needs you", eventTitle(&buffer, "", .{ .status = .waiting }));
 }
 
 test "program status keeps a bounded, bidi-free message" {

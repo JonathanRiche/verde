@@ -1240,9 +1240,6 @@ test "color parses, formats, and falls back to original when theme matching is o
     try std.testing.expectEqualStrings("auto", Color.parse("teal").format(&buffer));
     try std.testing.expect(Color.effective(.auto, false).eql(.original));
     try std.testing.expect(Color.effective(.auto, true).eql(.auto));
-    try std.testing.expectEqual(@as(usize, 12), Color.SWATCHES.len);
-    try std.testing.expectEqual(Look.cubby, Look.all[0]);
-    try std.testing.expectEqualStrings("Pentagon", Shape.house.label());
 }
 
 test "result id extraction and the legacy file is deleted idempotently" {

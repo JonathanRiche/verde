@@ -130,24 +130,6 @@ test('one finished agent does not close input while another is running', { timeo
 
 const state = value => ({ type: 'system', subtype: 'session_state_changed', state: value });
 
-test('a result before idle keeps input open so steering still reaches Claude', { timeout: 2000 }, async () => {
-  const { context, events } = bridge();
-  await context.handleClaudeSendPrompt({ async *query({ prompt }) {
-    const input = prompt[Symbol.asyncIterator]();
-    await input.next();
-    yield state('running');
-    yield turn;
-    // Claude Code keeps working after this result until it reports idle.
-    await new Promise(setImmediate);
-    context.handleInputLine(JSON.stringify({ type: 'steer_prompt', request_id: 1, prompt: 'change course' }));
-    assert.equal(events.find(e => e.request_id === 1)?.accepted, true);
-    assert.equal((await input.next()).value.message.content[0].text, 'change course');
-    yield turn;
-    yield state('idle');
-    assert.equal((await input.next()).done, true);
-  } }, { prompt: 'test' });
-});
-
 test('a steer between the result and idle keeps input open for its reply', { timeout: 2000 }, async () => {
   const { context, events } = bridge();
   await context.handleClaudeSendPrompt({ async *query({ prompt }) {

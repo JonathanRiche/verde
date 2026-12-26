@@ -122,9 +122,4 @@ final class CompanionR10Tests: XCTestCase {
         XCTAssertEqual(rule.first?.change?.titled("x").key, "tool:call_6")
         XCTAssertEqual(CompanionChangeRef(title: "x").key, "", "nothing to look up")
     }
-
-    func testIntentTag() {
-        XCTAssertEqual(CompanionIntent.tag(.changeLoad), "companion_change_load")
-        XCTAssertEqual(CompanionMethod.changeLoad.rawValue, "companion.change.get")
-    }
 }

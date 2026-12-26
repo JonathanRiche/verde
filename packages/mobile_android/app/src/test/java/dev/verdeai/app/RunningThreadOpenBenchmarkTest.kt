@@ -98,7 +98,7 @@ class RunningThreadOpenBenchmarkTest {
         compose.waitForIdle()
     }
 
-    @Test fun benchmarkExistingRunningThreadWith24CollapsedToolsColdAndWarm() {
+    @Test fun openingARunningThreadLoadsNothingExtraAndNeverFlashes() {
         launch()
         val mirage = cores["mirage"]!!
 
@@ -110,42 +110,23 @@ class RunningThreadOpenBenchmarkTest {
         compose.waitForIdle()
 
         // --- 1) Cold cross-host tap: Lightning -> mirage · SLS running thread (history + 24 collapsed tools) ---
-        val retryBeforeCold = mirage.retryConnectionCount.get()
+        val eventsBeforeCold = mirage.events.size
         val loadOlderBeforeCold = mirage.loadOlderCount.get()
-        val pageFetchesBeforeCold = mirage.pageFetchCount.get()
-        val tailFetchesBeforeCold = mirage.tailFetchCount.get()
-        val tCold = System.nanoTime()
         compose.onNode(listRow("mirage", MIRAGE_WS, MIRAGE_THREAD), useUnmergedTree = true).performClick()
-        var coldFirstHistoryMs = -1L
-        var coldRetryDuringFirstHistory = -1
-        var sawLoadingCold = false
-        await {
-            if (hasTextVisible("Loading conversation")) sawLoadingCold = true
-            if (coldFirstHistoryMs < 0 && hasTextVisible("Earlier SLS territory brief")) {
-                coldFirstHistoryMs = (System.nanoTime() - tCold) / 1_000_000
-                coldRetryDuringFirstHistory = mirage.retryConnectionCount.get() - retryBeforeCold
-            }
-            hasDescVisible("24 tool calls")
-        }
-        val coldLiveToolsMs = (System.nanoTime() - tCold) / 1_000_000
+        await { hasTextVisible("Earlier SLS territory brief") && hasDescVisible("24 tool calls") }
         // Let any unsolicited follow-up effects (loadOlder, returningRefresh) land.
         Thread.sleep(100)
         shadowOf(Looper.getMainLooper()).idle()
         compose.waitForIdle()
-        val coldRetryCount = mirage.retryConnectionCount.get() - retryBeforeCold
         val coldLoadOlderCount = mirage.loadOlderCount.get() - loadOlderBeforeCold
-        val coldPageFetches = mirage.pageFetchCount.get() - pageFetchesBeforeCold
-        val coldTailFetches = mirage.tailFetchCount.get() - tailFetchesBeforeCold
 
         // --- 2) Cold tap: Turn #1 running thread (0 committed messages, 24 running tool calls) ---
         var turn1SawEmpty = false
-        val tTurn1 = System.nanoTime()
         compose.onNode(listRow("mirage", MIRAGE_WS, TURN1_THREAD), useUnmergedTree = true).performClick()
         await {
             if (hasTextVisible("No messages yet")) turn1SawEmpty = true
             hasDescVisible("24 tool calls") && hasTextVisible("Package Turn 1 territory PDFs")
         }
-        val turn1LiveToolsMs = (System.nanoTime() - tTurn1) / 1_000_000
         compose.waitForIdle()
 
         // --- 3) Warm reopen: switch to Lightning, then tap BACK to mirage · SLS running thread ---
@@ -153,41 +134,26 @@ class RunningThreadOpenBenchmarkTest {
         await { hasTextVisible("Lightning baseline reply") }
         compose.waitForIdle()
 
-        val retryBeforeWarm = mirage.retryConnectionCount.get()
+        val eventsBeforeWarm = mirage.events.size
         val pageFetchesBeforeWarm = mirage.pageFetchCount.get()
-        val tWarm = System.nanoTime()
         compose.onNode(listRow("mirage", MIRAGE_WS, MIRAGE_THREAD), useUnmergedTree = true).performClick()
-        var warmFirstHistoryMs = -1L
-        var warmRetryDuringFirstHistory = -1
+        var warmHistoryShown = false
         var warmSawLoading = false
         await {
             if (hasTextVisible("Loading conversation")) warmSawLoading = true
-            if (warmFirstHistoryMs < 0 && hasTextVisible("Earlier SLS territory brief")) {
-                warmFirstHistoryMs = (System.nanoTime() - tWarm) / 1_000_000
-                warmRetryDuringFirstHistory = mirage.retryConnectionCount.get() - retryBeforeWarm
-            }
-            warmFirstHistoryMs >= 0 && mirage.pageFetchCount.get() > pageFetchesBeforeWarm
+            if (!warmHistoryShown) warmHistoryShown = hasTextVisible("Earlier SLS territory brief")
+            warmHistoryShown && mirage.pageFetchCount.get() > pageFetchesBeforeWarm
         }
-        val warmRefreshMs = (System.nanoTime() - tWarm) / 1_000_000
         compose.waitForIdle()
-        val warmRetryCount = mirage.retryConnectionCount.get() - retryBeforeWarm
-
-        println(
-            "RUNNING_THREAD_BENCHMARK " +
-                "coldFirstHistoryMs=$coldFirstHistoryMs coldLiveToolsMs=$coldLiveToolsMs coldLoading=$sawLoadingCold " +
-                "coldRetryDuringHistory=$coldRetryDuringFirstHistory coldRetryTotal=$coldRetryCount coldLoadOlder=$coldLoadOlderCount coldPages=$coldPageFetches coldTails=$coldTailFetches " +
-                "turn1LiveToolsMs=$turn1LiveToolsMs turn1SawEmpty=$turn1SawEmpty " +
-                "warmFirstHistoryMs=$warmFirstHistoryMs warmRefreshMs=$warmRefreshMs warmLoading=$warmSawLoading warmRetryDuringHistory=$warmRetryDuringFirstHistory warmRetryTotal=$warmRetryCount"
-        )
 
         assertEquals("Opening a thread with 24 collapsed tool calls must not fire unsolicited loadOlder before scroll", 0, coldLoadOlderCount)
         assertFalse("Turn #1 running thread must not flash 'No messages yet.' while live tail is loading", turn1SawEmpty)
         assertFalse("Warm reopen must render cached history immediately without flashing loading spinner", warmSawLoading)
-        assertEquals("Healthy returning host refresh must yield until initial thread history loads", 0, coldRetryDuringFirstHistory)
-        assertEquals("Warm cross-host reopen must not race a background catalog refresh before cached history renders", 0, warmRetryDuringFirstHistory)
+        assertEquals("A returning host opens the tapped thread before its background refresh", "focus:$MIRAGE_THREAD", mirage.events.drop(eventsBeforeCold).firstOrNull())
+        assertEquals("A warm reopen opens the tapped thread before the background refresh", "focus:$MIRAGE_THREAD", mirage.events.drop(eventsBeforeWarm).firstOrNull())
     }
 
-    @Test fun benchmarkLightningLargeStreamingThreadVsMirageCrossHostWarmReopen() {
+    @Test fun reopeningALargeRunningThreadOnAnotherHostLoadsNothingExtra() {
         launch()
         val lightning = cores["lightning"]!!
         val mirage = cores["mirage"]!!
@@ -200,68 +166,41 @@ class RunningThreadOpenBenchmarkTest {
         compose.waitForIdle()
 
         // --- 1) Cold cross-host open: Mirage running -> Lightning large running streaming thread ---
-        val lRetryBeforeCold = lightning.retryConnectionCount.get()
+        val lEventsBeforeCold = lightning.events.size
         val lLoadOlderBeforeCold = lightning.loadOlderCount.get()
-        val tLightningCold = System.nanoTime()
         compose.onNode(listRow("lightning", "ws_lightning", LIGHTNING_RUNNING_THREAD), useUnmergedTree = true).performClick()
-        var lightningColdHistoryMs = -1L
-        var lightningColdRetryDuringHistory = -1
-        await {
-            if (lightningColdHistoryMs < 0 && hasTextVisible("Checkpoint summary 7")) {
-                lightningColdHistoryMs = (System.nanoTime() - tLightningCold) / 1_000_000
-                lightningColdRetryDuringHistory = lightning.retryConnectionCount.get() - lRetryBeforeCold
-            }
-            hasTextVisible("Lightning live streaming progress")
-        }
-        val lightningColdLiveMs = (System.nanoTime() - tLightningCold) / 1_000_000
+        await { hasTextVisible("Checkpoint summary 7") && hasTextVisible("Lightning live streaming progress") }
         Thread.sleep(100)
         shadowOf(Looper.getMainLooper()).idle()
         compose.waitForIdle()
         val lightningColdLoadOlder = lightning.loadOlderCount.get() - lLoadOlderBeforeCold
 
         // --- 2) Cross-host warm reopen: Lightning running -> Mirage running (warm) -> Lightning running (warm) ---
-        val tMirageWarm = System.nanoTime()
         var mirageWarmLoading = false
         compose.onNode(listRow("mirage", MIRAGE_WS, MIRAGE_THREAD), useUnmergedTree = true).performClick()
         await {
             if (hasTextVisible("Loading conversation")) mirageWarmLoading = true
             hasTextVisible("Earlier SLS territory brief") && hasDescVisible("24 tool calls")
         }
-        val mirageWarmMs = (System.nanoTime() - tMirageWarm) / 1_000_000
         compose.waitForIdle()
 
         val lPageBeforeWarm = lightning.pageFetchCount.get()
-        val lRetryBeforeWarm = lightning.retryConnectionCount.get()
-        val tLightningWarm = System.nanoTime()
+        val lEventsBeforeWarm = lightning.events.size
         var lightningWarmLoading = false
-        var lightningWarmFirstMs = -1L
-        var lightningWarmRetryDuringFirst = -1
+        var lightningWarmShown = false
         compose.onNode(listRow("lightning", "ws_lightning", LIGHTNING_RUNNING_THREAD), useUnmergedTree = true).performClick()
         await {
             if (hasTextVisible("Loading conversation")) lightningWarmLoading = true
-            if (lightningWarmFirstMs < 0 && hasTextVisible("Lightning live streaming progress")) {
-                lightningWarmFirstMs = (System.nanoTime() - tLightningWarm) / 1_000_000
-                lightningWarmRetryDuringFirst = lightning.retryConnectionCount.get() - lRetryBeforeWarm
-            }
-            lightningWarmFirstMs >= 0 && lightning.pageFetchCount.get() > lPageBeforeWarm
+            if (!lightningWarmShown) lightningWarmShown = hasTextVisible("Lightning live streaming progress")
+            lightningWarmShown && lightning.pageFetchCount.get() > lPageBeforeWarm
         }
-        val lightningWarmRefreshMs = (System.nanoTime() - tLightningWarm) / 1_000_000
         compose.waitForIdle()
 
-        println(
-            "LIGHTNING_VS_MIRAGE_BENCHMARK " +
-                "lightningColdHistoryMs=$lightningColdHistoryMs lightningColdLiveMs=$lightningColdLiveMs " +
-                "lightningColdLoadOlder=$lightningColdLoadOlder lightningColdRetryDuringHistory=$lightningColdRetryDuringHistory " +
-                "mirageWarmMs=$mirageWarmMs mirageWarmLoading=$mirageWarmLoading " +
-                "lightningWarmFirstMs=$lightningWarmFirstMs lightningWarmRefreshMs=$lightningWarmRefreshMs " +
-                "lightningWarmLoading=$lightningWarmLoading lightningWarmRetryDuringFirst=$lightningWarmRetryDuringFirst"
-        )
-
         assertEquals("Lightning 32-collapsed-tool tail must not fire unsolicited loadOlder on open", 0, lightningColdLoadOlder)
-        assertEquals("Lightning returning refresh must yield until initial history loads", 0, lightningColdRetryDuringHistory)
+        assertEquals("A returning Lightning opens the tapped thread before its background refresh", "focus:$LIGHTNING_RUNNING_THREAD", lightning.events.drop(lEventsBeforeCold).firstOrNull())
         assertFalse("Warm reopen to Mirage running thread must not flash loading spinner", mirageWarmLoading)
         assertFalse("Warm reopen to Lightning large running thread must not flash loading spinner", lightningWarmLoading)
-        assertEquals("Warm reopen to Lightning must not race returningRefresh before cached history renders", 0, lightningWarmRetryDuringFirst)
+        assertEquals("A warm reopen to Lightning opens the thread before the background refresh", "focus:$LIGHTNING_RUNNING_THREAD", lightning.events.drop(lEventsBeforeWarm).firstOrNull())
     }
 
     private class BenchSignals : AppSignals {
@@ -285,10 +224,10 @@ class RunningThreadOpenBenchmarkTest {
     ) : CoreBridge {
         @Volatile var freed = false
         @Volatile var synced = false
-        val retryConnectionCount = AtomicInteger(0)
+        /** Opened threads and connection refreshes, in the order they reached the core. */
+        val events = java.util.concurrent.CopyOnWriteArrayList<String>()
         val loadOlderCount = AtomicInteger(0)
         val pageFetchCount = AtomicInteger(0)
-        val tailFetchCount = AtomicInteger(0)
 
         private var rev = 1L
         private val timerSeq = AtomicInteger(0)
@@ -331,7 +270,7 @@ class RunningThreadOpenBenchmarkTest {
                     }
                 }
                 is EventRetryConnection -> {
-                    retryConnectionCount.incrementAndGet()
+                    events += "retry"
                     operations[e.intent_id] = Operation(e.intent_id, "pending", null)
                     effects += timer(400L, "sync_refresh") {
                         operations[e.intent_id] = Operation(e.intent_id, "succeeded", null)
@@ -349,6 +288,7 @@ class RunningThreadOpenBenchmarkTest {
                     val ws = e.workspace_id
                     val th = e.thread_id
                     if (ws != null && th != null) {
+                        events += "focus:$th"
                         val threadSel = chatSelector("thread", ws, th)
                         val compSel = chatSelector("composer", ws, th)
                         loadingPage[th] = true
@@ -368,7 +308,6 @@ class RunningThreadOpenBenchmarkTest {
                             (saved.id == "lightning" && th == LIGHTNING_RUNNING_THREAD)
                         if (isRunningThread && (tailPagesLoaded[th] ?: 0) < 3) {
                             fun scheduleTail(pageNum: Int): EffectSetTimer = timer(if (pageNum == 1) rttMs * 2 else rttMs, "tail:$th:$pageNum") {
-                                tailFetchCount.incrementAndGet()
                                 tailPagesLoaded[th] = pageNum
                                 val out = mutableListOf<Effect>(
                                     EffectStateChanged("s-${nextRev()}", "1", rev.toString(), listOf(threadSel, compSel))

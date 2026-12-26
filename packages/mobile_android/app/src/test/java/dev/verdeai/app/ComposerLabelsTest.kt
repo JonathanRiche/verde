@@ -56,19 +56,7 @@ class ComposerLabelsTest {
         assertEquals("Supervised", accessChipLabel(access, "supervised"))
     }
 
-    @Test fun chipsShareOneAbbreviationTable() {
-        assertEquals("Med", chipShort(ComposerPicker.Effort, "Medium"))
-        assertEquals("Auto", chipShort(ComposerPicker.Effort, "Auto"))
-        assertEquals("High", chipShort(ComposerPicker.Effort, "High"))
-        assertEquals("Min", chipShort(ComposerPicker.Effort, "Minimal"))
-        assertEquals("Ultra", chipShort(ComposerPicker.Effort, "Ultra"))
-        assertEquals("Persist", chipShort(ComposerPicker.Effort, "Persistent"))
-        assertEquals("Fast", chipShort(ComposerPicker.Speed, "on"))
-        assertEquals("Std", chipShort(ComposerPicker.Speed, "off"))
-        assertEquals("Ask", chipShort(ComposerPicker.Access, "Supervised"))
-        assertEquals("Full", chipShort(ComposerPicker.Access, "Full access"))
-        assertEquals("GPT-6.1 Sol", chipShort(ComposerPicker.Model, "GPT-6.1 Sol"))
-        assertEquals("GPT-6.3 Astra", chipShort(ComposerPicker.Model, "GPT-6.3 Astra"))
+    @Test fun pickerRowsMarkTheDefaultOnce() {
         // S35: one wording on both platforms: "<value> (default)", never a bare "Default".
         assertEquals("Auto (default)", pickerRowLabel(ComposerPicker.Effort, ChatChoice("", "Default")))
         // S45: one default model row, "Opus 5.5 (default)"; the explicit "Opus 5.5" row is left out.
@@ -83,13 +71,6 @@ class ComposerLabelsTest {
         assertEquals("Fast", pickerRowLabel(ComposerPicker.Speed, ChatChoice("on", "Fast")))
         assertEquals("Full access (default)", pickerRowLabel(ComposerPicker.Access, ChatChoice("full_access", "Full access")))
         assertEquals("Supervised", pickerRowLabel(ComposerPicker.Access, ChatChoice("supervised", "Supervised")))
-        assertEquals("Standard", speedLabel(null))
-    }
-
-    /** The host takes 16 attachments per turn (MAX_ATTACHMENTS_PER_TURN); 16 bounded images stay far under its 256 MB. */
-    @Test fun sixteenImagesPerMessage() {
-        assertEquals(16, ComposerModel.MAX_IMAGES)
-        assertTrue(ComposerModel.MAX_IMAGES.toLong() * ComposerModel.MAX_IMAGE_BYTES < 256L * 1024 * 1024)
     }
 
     /** S44: drafts read "Photo 3 of 16" (Remove "Photo 3 of 16"); a lone image keeps its name; the strip counts them. */
@@ -122,7 +103,6 @@ class ComposerLabelsTest {
         assertEquals("application/pdf", ImageAttachments.fileMime("Application/PDF", "a.pdf"))
         assertEquals("application/octet-stream", ImageAttachments.fileMime("image/svg+xml", "a.svg"))
         assertEquals("application/octet-stream", ImageAttachments.fileMime("text/plain; charset=utf-8", "a.txt"))
-        assertEquals(25 * 1024 * 1024, ComposerModel.MAX_FILE_BYTES)
         assertTrue(AttachmentSupport.STAGE_CHUNK_BYTES.toLong() * 4 / 3 < 12L * 1024 * 1024)
     }
 

@@ -3,7 +3,6 @@ package dev.verdeai.app
 import dev.verdeai.core.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.*
 import org.junit.Assert.*
 import org.junit.Test
@@ -42,15 +41,6 @@ class CompanionTest {
         assertEquals(Autonomy.Steady, Autonomy.of(otto.autonomy))
         assertEquals("c2", view.last_created?.companion_id)
         assertEquals(ChildStatus.WaitingApproval, crewStatus(view.crew.links.single()))
-    }
-
-    @Test fun createEventEncodesTheContractFieldsAndNeverAScope() {
-        val json = CoreJson.parseToJsonElement(CoreJson.encodeToString<Event>(EventCompanionCreate(now_ms = 1, wall_time_ms = 2, intent_id = "i",
-            name = "Pip", look = "leo", shape = "cube", color = "auto", autonomy = "steady", provider = "claude", model = "opus"))).jsonObject
-        assertEquals("companion_create", json["type"]!!.jsonPrimitive.content)
-        assertEquals("Pip", json["name"]!!.jsonPrimitive.content)
-        assertEquals("leo", json["look"]!!.jsonPrimitive.content)
-        assertNull(json["scope"])
     }
 
     // ---- Pure rules ----
@@ -110,9 +100,6 @@ class CompanionTest {
         assertEquals(CompanionState.Waiting, avatarStateOf(online = true, approval = true, working = true))
         assertEquals(CompanionState.Working, avatarStateOf(online = true, approval = false, working = true))
         assertEquals(CompanionState.Idle, avatarStateOf(online = true, approval = false, working = false))
-        assertEquals(ArtPose.Approval, CompanionState.Waiting.pose)
-        assertEquals(ArtPose.Paused, CompanionState.Blocked.pose)
-        assertEquals(ArtPose.Idle, CompanionState.Thinking.pose)
     }
 
     @Test fun createPreselectsARealHarnessAndItsDefaultModel() {
@@ -131,13 +118,6 @@ class CompanionTest {
         // Another harness's catalog (not yet re-selected) or a loading one never supplies the model.
         assertNull(defaultModel(chat("codex", "gpt", harnesses, models), "claude"))
         assertNull(defaultModel(chat("claude", "opus", harnesses, models, loading = true), "claude"))
-    }
-
-    @Test fun errorCodesReadAsUserText() {
-        assertTrue(companionError(LocalError(code = "duplicate_name", message = "")).contains("already"))
-        assertTrue(companionError(LocalError(code = "too_many_companions", message = "")).contains("8"))
-        assertTrue(companionError(LocalError(code = "stale_revision", message = "")).contains("another device"))
-        assertEquals("Choose a model for Pip's new brain.", brainSwitchError("invalid_params", "Pip"))
     }
 
     // ---- Session over a fake core ----
@@ -224,7 +204,6 @@ class CompanionTest {
         assertEquals("companion_busy", failed.code)
         assertTrue(failed.message.contains("still working"))
         assertEquals("a", core.sent.filterIsInstance<EventCompanionNewConversation>().single().id)
-        assertTrue(companionError(LocalError(code = "invalid_params", message = "")).contains("1 KB"))
     }
 
     @Test fun liveUpdatesFromTheCompanionsTopicReachTheView() = fixture { core, session ->

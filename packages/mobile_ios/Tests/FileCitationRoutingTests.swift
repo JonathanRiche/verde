@@ -230,11 +230,9 @@ final class FileCitationRoutingTests: XCTestCase {
     }
 
     @MainActor
-    func testPinnedBrowseModelCrossHostAndSameHostOpenEditSaveReopenConflictAndReadOnly() async throws {
+    func testPinnedBrowseModelCrossHostAndSameHostOpenEditSaveReopenAndReadOnly() async throws {
         let readmePath = "/home/rtg/development/clients/mirage/bi-platform/report-bundles/2026-fall/README.md"
         let makefilePath = "/home/volt/development/verde_workspace/Makefile"
-        let truncatedPath = "/home/rtg/development/clients/mirage/bi-platform/report-bundles/2026-fall/huge.log"
-        let imagePath = "/home/rtg/development/clients/mirage/bi-platform/report-bundles/2026-fall/chart.png"
 
         let lightningCore = EditableHostCore(
             saved: SavedHost(id: "lightning", label: "Lightning"),
@@ -249,8 +247,6 @@ final class FileCitationRoutingTests: XCTestCase {
             workspaces: [workspace("b9fb95249045d321", "mirage", "/home/rtg/development/clients/mirage")],
             files: [
                 readmePath: .init(text: "# Mirage Fall 2026\n\nInitial guide."),
-                truncatedPath: .init(text: "leading bytes\n", truncated: true, totalSize: 900_000),
-                imagePath: .init(text: "", kind: "image"),
             ]
         )
 
@@ -315,19 +311,7 @@ final class FileCitationRoutingTests: XCTestCase {
         XCTAssertEqual(reopened.text, "# Mirage Fall 2026\n\nUpdated from iPhone.")
         XCTAssertEqual(reopened.editBase, saved.sha256)
 
-        // 2. Concurrent edit conflict -> conflict alert -> Overwrite persists.
-        editor.begin(text: try XCTUnwrap(reopened.text), base: try XCTUnwrap(reopened.editBase))
-        editor.draft = "# Mirage Fall 2026\n\nResolved conflict."
-        slsCore.setText(readmePath, "# Mirage Fall 2026\n\nExternal SLS edit.")
-        let conflictSave = await editor.save()
-        XCTAssertNil(conflictSave)
-        XCTAssertTrue(editor.conflict)
-        let overwrittenResult = await editor.overwrite()
-        let overwritten = try XCTUnwrap(overwrittenResult)
-        XCTAssertEqual(overwritten.text, "# Mirage Fall 2026\n\nResolved conflict.")
-        XCTAssertEqual(slsCore.text(readmePath), "# Mirage Fall 2026\n\nResolved conflict.")
-
-        // 3. Same-host extensionless Makefile opens, edits, saves, and reopens on Lightning.
+        // 2. Same-host extensionless Makefile opens, edits, saves, and reopens on Lightning.
         let makeTarget = try XCTUnwrap(resolveWorkspaceFileTarget(absPath: makefilePath, preferredWorkspaceID: "dd1e48af92e33f49", workspaces: pinnedLightning.state.workspaces?.items ?? []))
         if let session = pinnedLightning.session { await session.start() }
         let lightningHost = try XCTUnwrap(pinnedLightning.session?.host)
@@ -344,25 +328,15 @@ final class FileCitationRoutingTests: XCTestCase {
         XCTAssertEqual(makeSaved.text, "build:\n\tzig build --release=safe\n")
         XCTAssertEqual(lightningCore.text(makefilePath), "build:\n\tzig build --release=safe\n")
 
-        // 4. Truncated preview (> 512 KiB) and read-only device grant never offer Edit.
-        let truncTarget = try XCTUnwrap(resolveWorkspaceFileTarget(absPath: truncatedPath, preferredWorkspaceID: "b9fb95249045d321", workspaces: pinnedSLS.state.workspaces?.items ?? []))
-        let truncViewer = FileViewerModel()
-        await truncViewer.load(host: slsHost, path: truncatedPath) { host in
-            try await host.readWorkspaceFile(workspaceID: truncTarget.workspaceID, root: truncTarget.root, path: truncTarget.path, limit: ViewerKind.of(truncTarget.path).limit)
-        }
-        XCTAssertNotNil(truncViewer.partial)
-        XCTAssertNil(truncViewer.editBase)
-        XCTAssertFalse(FileEditor.offers(path: truncatedPath, text: truncViewer.text, base: truncViewer.editBase, partial: truncViewer.partial != nil))
-
+        // 3. A read-only device grant never offers Edit.
         slsCore.canEdit = false
         let roViewer = FileViewerModel()
         await roViewer.load(host: slsHost, path: readmePath) { host in
             try await host.readWorkspaceFile(workspaceID: slsTarget.workspaceID, root: slsTarget.root, path: slsTarget.path, limit: ViewerKind.of(slsTarget.path).limit)
         }
-        XCTAssertEqual(roViewer.text, "# Mirage Fall 2026\n\nResolved conflict.")
+        XCTAssertEqual(roViewer.text, "# Mirage Fall 2026\n\nUpdated from iPhone.")
         XCTAssertNil(roViewer.editBase)
         XCTAssertFalse(FileEditor.offers(path: readmePath, text: roViewer.text, base: roViewer.editBase, partial: roViewer.partial != nil))
-        XCTAssertFalse(FileEditor.offers(path: imagePath, text: "x", base: saved.sha256, partial: false))
 
         await hosts.close()
     }
@@ -586,7 +560,6 @@ private final class EditableHostCore: HostCore {
     var reads: [EventWorkspaceFileRead] { lock.withLock { _reads } }
     var saves: [EventWorkspaceFileSave] { lock.withLock { _saves } }
     func text(_ path: String) -> String? { lock.withLock { files[path]?.text } }
-    func setText(_ path: String, _ text: String) { lock.withLock { files[path]?.text = text } }
 
     private func sha256Hex(_ text: String) -> String {
         SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()

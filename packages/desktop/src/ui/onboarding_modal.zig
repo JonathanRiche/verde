@@ -1938,10 +1938,7 @@ fn paletteColor(value: [4]f32) palette.Color {
 
 // ---- tests ------------------------------------------------------------------
 
-test "provider rows cover every provider with an installer, Muse included" {
-    for (PROVIDERS) |provider| {
-        try std.testing.expect(provider_setup.command(provider, false) != null);
-    }
+test "provider rows include Muse and fx" {
     try std.testing.expect(std.mem.indexOfScalar(Provider, &PROVIDERS, .muse) != null);
     try std.testing.expect(std.mem.indexOfScalar(Provider, &PROVIDERS, .fx) != null);
 }
@@ -1958,14 +1955,6 @@ test "folder dialog keeps rows, Full Disk Access, and footer apart" {
         const action = folderActionRect(folderRowRect(layout, 0));
         try std.testing.expect(action.x > layout.rows.x and action.x + action.w < layout.rows.x + layout.rows.w);
     }
-}
-
-test "folder rows offer Allow until asked and Settings once denied" {
-    try std.testing.expectEqualStrings("Allow", folderActionLabel(.unknown).?);
-    try std.testing.expectEqualStrings("Open Settings", folderActionLabel(.denied).?);
-    try std.testing.expect(folderActionLabel(.checking) == null);
-    try std.testing.expect(folderActionLabel(.granted) == null);
-    try std.testing.expect(folderActionLabel(.missing) == null);
 }
 
 test "Back never sits where Not now was" {

@@ -11,7 +11,3 @@ pub const FinalWorkerOutcome = remote.FinalWorkerOutcome;
 pub const apply = remote.apply;
 pub const applyEvents = remote.applyEvents;
 pub const freeMessages = remote.freeMessages;
-
-test {
-    _ = remote;
-}

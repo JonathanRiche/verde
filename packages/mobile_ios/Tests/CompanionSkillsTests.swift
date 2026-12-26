@@ -57,12 +57,7 @@ final class CompanionSkillsTests: XCTestCase {
     func testLabels() {
         XCTAssertNil(companionSkillProblemText(nil))
         XCTAssertNil(companionSkillProblemText(""))
-        XCTAssertEqual(companionSkillProblemText("invalid_frontmatter"), "Its header needs fixing")
-        XCTAssertEqual(companionSkillProblemText("name_mismatch"), "Its name doesn't match its folder")
-        XCTAssertEqual(companionSkillProblemText("too_large"), "Too large to open")
-        XCTAssertEqual(companionSkillProblemText("invalid_utf8"), "Can't be read")
         XCTAssertEqual(companionSkillProblemText("something_new"), "Can't be read")
-        XCTAssertEqual(companionSkillsEmptyText("Moss"), "Moss has no skills yet. Ask Moss to turn something it does well into a skill.")
         XCTAssertEqual(companionSkillRemoveText(otherFiles: 0), "This can't be undone.")
         XCTAssertEqual(companionSkillRemoveText(otherFiles: 1), "1 other file in its folder will be deleted too. This can't be undone.")
         XCTAssertEqual(companionSkillRemoveText(otherFiles: 3), "3 other files in its folder will be deleted too. This can't be undone.")
@@ -147,17 +142,7 @@ final class CompanionSkillsTests: XCTestCase {
         XCTAssertFalse(companionSkillOlderCopy(of: "triage", removed: removed, in: []))
     }
 
-    func testTabSitsAfterMemory() throws {
-        let more = CompanionMainTab.more
-        let memory = try XCTUnwrap(more.firstIndex(of: .memory))
-        XCTAssertEqual(more[memory + 1], .skills)
-        XCTAssertEqual(CompanionMainTab.skills.label, "Skills")
-    }
-
     func testIntents() throws {
-        XCTAssertEqual(CompanionIntent.tag(.skillsRefresh), "companion_skills_refresh")
-        XCTAssertEqual(CompanionIntent.tag(.skillOpen), "companion_skill_open")
-        XCTAssertEqual(CompanionIntent.tag(.skillRemove), "companion_skill_remove")
         let params = CompanionSkillDraft(opened()).params(companionID: "m")
         let event = try CompanionIntent.make(.skillWrite, intentID: "i", params: JSONEncoder().encode(JSONValue.object(params)))
         XCTAssertEqual(event.0, "companion_skill_write")

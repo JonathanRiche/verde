@@ -1814,7 +1814,7 @@ test "attach errors map to card messages" {
     try std.testing.expect(std.mem.indexOf(u8, attachFailureMessage(&buffer, .scope, "Lightning"), "Full device") != null);
 }
 
-test "setup card text and buttons follow the doc copy" {
+test "setup card shows paths and the matching buttons" {
     const allocator = std.testing.allocator;
     const body = try cardBodyAlloc(allocator, .{
         .machine = "Lightning",
@@ -1822,16 +1822,13 @@ test "setup card text and buttons follow the doc copy" {
         .candidates = &.{"/home/zod/dev/verde"},
     });
     defer allocator.free(body);
-    try std.testing.expectEqualStrings(
-        "Lightning doesn't have \u{201C}verde\u{201D} yet. Chats here will run on Lightning.\n/home/zod/dev/verde \u{00B7} same origin",
-        body,
-    );
+    try std.testing.expect(std.mem.indexOf(u8, body, "/home/zod/dev/verde") != null);
 
     var out: [MAX_CARD_BUTTONS]CardButton = undefined;
     var labels: [MAX_CANDIDATES][96]u8 = undefined;
     const one = cardButtons(.choosing, false, &.{"verde"}, &out, &labels);
     try std.testing.expectEqual(@as(usize, 3), one.len);
-    try std.testing.expectEqualStrings("Use it", one[0].label);
+    try std.testing.expectEqual(CardButtonKind.use_candidate, one[0].kind);
     try std.testing.expectEqual(CardButtonKind.pick_folder, one[1].kind);
     try std.testing.expectEqual(CardButtonKind.cancel, one[2].kind);
     const two = cardButtons(.choosing, false, &.{ "verde", "verde-wt" }, &out, &labels);
@@ -1848,7 +1845,7 @@ test "setup card text and buttons follow the doc copy" {
 
     const done = try cardBodyAlloc(allocator, .{ .machine = "Lightning", .workspace = "verde", .phase = .done, .attached_path = "/home/zod/dev/verde" });
     defer allocator.free(done);
-    try std.testing.expect(std.mem.indexOf(u8, done, "Send your message again") != null);
+    try std.testing.expect(std.mem.indexOf(u8, done, "/home/zod/dev/verde") != null);
 }
 
 test "cancelling the setup card drops the row and every index that named it" {

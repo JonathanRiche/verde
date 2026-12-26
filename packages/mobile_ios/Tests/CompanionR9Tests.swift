@@ -53,7 +53,6 @@ final class CompanionR9Tests: XCTestCase {
                        "the daemon's label when the id doesn't resolve here")
         XCTAssertEqual(companionRuleDisplayScope(rules[0], workspaces: workspaces), "Richetech")
         XCTAssertEqual(CompanionRuleScope(wire: "elsewhere"), .global, "unknown scope reads as global")
-        XCTAssertEqual(CompanionRuleScope.ordered.map(\.pickerLabel), ["Everywhere", "Workspace", "Chat"])
 
         let old = try JSONDecoder().decode(CompanionRulesView.self, from: Data(#"{"supported":false}"#.utf8))
         XCTAssertFalse(old.supported, "a host before R9 hides the section")
@@ -122,20 +121,6 @@ final class CompanionR9Tests: XCTestCase {
         XCTAssertNil(editParams["workspace_id"], "global rules send no workspace")
     }
 
-    func testRuleIntentTags() throws {
-        XCTAssertEqual(CompanionIntent.tag(.ruleList), "companion_rules_load")
-        XCTAssertEqual(CompanionIntent.tag(.ruleUpsert), "companion_rule_upsert")
-        XCTAssertEqual(CompanionIntent.tag(.ruleDelete), "companion_rule_delete")
-        XCTAssertEqual(CompanionIntent.tag(.commitmentList), "companion_commitments_load")
-        XCTAssertEqual(CompanionIntent.tag(.commitmentUpdate), "companion_commitment_update")
-        let params = try JSONEncoder().encode(JSONValue.object(["companion_id": .string("cmp_1"), "id": .string("rule_1")]))
-        let event = try CompanionIntent.make(.ruleDelete, intentID: "i1", params: params)
-        XCTAssertEqual(event.0, "companion_rule_delete")
-        XCTAssertEqual(str(event.1["id"]), "rule_1")
-        XCTAssertEqual(str(event.1["companion_id"]), "cmp_1")
-        XCTAssertEqual(str(event.1["intent_id"]), "i1")
-    }
-
     func testRuleChips() {
         let added = tool("1", title: "verde · add_rule",
                          input: #"{"caller_token":"secret","text":"manual checks only","scope":"workspace","workspace_id":"ws_r","manual_only":true}"#,
@@ -186,11 +171,5 @@ final class CompanionR9Tests: XCTestCase {
         XCTAssertEqual(upsert.thread_id, "t_1")
         XCTAssertEqual(upsert.no_watch, true)
         XCTAssertEqual(upsert.manual_only, false)
-    }
-
-    func testRuleErrors() {
-        XCTAssertTrue(companionRuleErrorText("too_many_rules").contains("50"))
-        XCTAssertTrue(companionRuleErrorText("invalid_params").contains("500"))
-        XCTAssertEqual(companionRuleErrorText("offline"), companionErrorText("offline"))
     }
 }

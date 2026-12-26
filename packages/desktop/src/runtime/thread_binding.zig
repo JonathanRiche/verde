@@ -12,7 +12,3 @@ pub const SelectResult = remote.SelectResult;
 pub const ThreadBinding = remote.ThreadBinding;
 pub const validateSelection = remote.validateSelection;
 pub const validateRuntimeId = remote.validateRuntimeId;
-
-test {
-    _ = remote;
-}

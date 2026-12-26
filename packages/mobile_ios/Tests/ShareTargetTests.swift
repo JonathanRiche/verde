@@ -45,8 +45,7 @@ final class ShareTargetTests: XCTestCase {
         let bigURL = srcDir.appendingPathComponent("huge.pdf")
         fm.createFile(atPath: bigURL.path, contents: nil)
         let handle = try FileHandle(forWritingTo: bigURL)
-        let oneMB = Data(repeating: 0x41, count: 1024 * 1024)
-        for _ in 0..<26 { try handle.write(contentsOf: oneMB) }
+        try handle.truncate(atOffset: 26 * 1024 * 1024)
         try handle.close()
 
         let zipURL = srcDir.appendingPathComponent("bundle.zip")

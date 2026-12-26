@@ -56,6 +56,7 @@ jobs:
           xcode=$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)
           sudo xcode-select -s "$xcode"
           xcodebuild -version
+          echo "XCODE_BUILD=$(xcodebuild -version | awk '/Build version/ { print $3 }')" >> "$GITHUB_ENV"
 
       - name: Install Zig and XcodeGen
         run: |
@@ -71,7 +72,15 @@ jobs:
           key: ios-zig-${{ env.ZIG_VERSION }}-${{ hashFiles('packages/client_core/build.zig', 'packages/client_core/build.zig.zon') }}
           restore-keys: ios-zig-${{ env.ZIG_VERSION }}-
 
+      # The core an upload built from the same sources. This job never saves one, as above.
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: core
+        with:
+          path: packages/client_core/zig-out/lib/VerdeClient.xcframework
+          key: ios-core-${{ env.ZIG_VERSION }}-${{ env.XCODE_BUILD }}-${{ hashFiles('.github/workflows/mobile-ios.yml', 'packages/client_core/**', 'packages/headless/**', 'packages/zig_dif/**', 'packages/zig_markdown/**', 'packages/zig_treesitter/**') }}
+
       - name: Build VerdeClient.xcframework
+        if: steps.core.outputs.cache-hit != 'true'
         working-directory: packages/client_core
         run: zig build ios-xcframework --release=safe
 
@@ -152,6 +161,7 @@ jobs:
           xcode=$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)
           sudo xcode-select -s "$xcode"
           xcodebuild -version
+          echo "XCODE_BUILD=$(xcodebuild -version | awk '/Build version/ { print $3 }')" >> "$GITHUB_ENV"
 
       - name: Install Zig and XcodeGen
         run: |
@@ -166,9 +176,25 @@ jobs:
           key: ios-zig-${{ env.ZIG_VERSION }}-${{ hashFiles('packages/client_core/build.zig', 'packages/client_core/build.zig.zon') }}
           restore-keys: ios-zig-${{ env.ZIG_VERSION }}-
 
+      # Many runs change only the app. The key covers everything that goes into the core, so only an exact
+      # match skips its build: the packages it is made of, the flags in this file, Zig and Xcode.
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: core
+        with:
+          path: packages/client_core/zig-out/lib/VerdeClient.xcframework
+          key: ios-core-${{ env.ZIG_VERSION }}-${{ env.XCODE_BUILD }}-${{ hashFiles('.github/workflows/mobile-ios.yml', 'packages/client_core/**', 'packages/headless/**', 'packages/zig_dif/**', 'packages/zig_markdown/**', 'packages/zig_treesitter/**') }}
+
       - name: Build VerdeClient.xcframework
+        if: steps.core.outputs.cache-hit != 'true'
         working-directory: packages/client_core
         run: zig build ios-xcframework --release=safe
+
+      # Right after the build, so that a run whose tests fail still saves the next one the time.
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        if: steps.core.outputs.cache-hit != 'true'
+        with:
+          path: packages/client_core/zig-out/lib/VerdeClient.xcframework
+          key: ${{ steps.core.outputs.cache-primary-key }}
 
       - name: Test on a disposable simulator
         run: bash packages/mobile_ios/scripts/xcode.sh test

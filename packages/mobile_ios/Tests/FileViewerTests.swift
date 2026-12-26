@@ -27,8 +27,6 @@ final class FileViewerTests: XCTestCase {
         XCTAssertTrue(html.contains("<img alt=\"\" src=\"data:image/svg+xml;base64,"))
         XCTAssertFalse(html.contains("<script"))
         XCTAssertEqual(FileProblem.of("too_large", limit: 2 * 1024 * 1024).detail, "This file is over the 2 MB limit for viewing on the phone. Download it or open it on your computer.")
-        XCTAssertEqual(FileProblem.of("unsupported", limit: 1).title, "No preview for this file type")
-        XCTAssertEqual(FileProblem.of("timeout", limit: 1).title, "Host took too long")
         XCTAssertEqual(FileProblem.of(nil, limit: 1), .failed)
     }
     func testFileErrorsAndHTMLIsolation() {
@@ -58,7 +56,6 @@ final class FileViewerTests: XCTestCase {
         XCTAssertEqual(previewMime("script.js", reported: nil), "text/javascript")
         XCTAssertEqual(previewMime("audio.mp3", reported: nil), "audio/mpeg")
         XCTAssertTrue(isolatedHTML("<body/>").contains("linked files couldn't load"))
-        XCTAssertFalse(isolatedHTML("<body/>").contains("Linked files aren't loaded"))
     }
     func testPreviewStreamForwardsChunksWithoutCoreBodiesOrByteCaps() throws {
         let session = URLSession(configuration: .ephemeral)

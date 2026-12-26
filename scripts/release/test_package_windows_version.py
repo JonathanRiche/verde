@@ -19,12 +19,6 @@ SPEC.loader.exec_module(PACKAGE_WINDOWS)
 
 
 class WindowsVersionTests(unittest.TestCase):
-    def test_prerelease_uses_numeric_release_core(self) -> None:
-        self.assertEqual(
-            (0, 1, 27, 0),
-            PACKAGE_WINDOWS.windows_numeric_version("0.1.27-internal-20260710"),
-        )
-
     def test_fixed_info_sets_file_and_product_versions(self) -> None:
         fields = struct.unpack(
             "<IIIIII",

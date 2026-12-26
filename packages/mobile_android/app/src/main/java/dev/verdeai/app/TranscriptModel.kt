@@ -623,14 +623,19 @@ internal class TranscriptModel(
         }
     }
 
-    private suspend inline fun <reified Q, T> utility(selector: String, limit: Int = MAX_RENDER_SELECTOR, crossinline data: (Q) -> T?): RenderResult<T> {
-        if (selector.length > limit) return RenderResult(null)
-        val host = core ?: return RenderResult(null)
-        return try {
-            val response = host.renderQuery(selector)
-            withContext(Dispatchers.Default) { RenderResult(data(CoreJson.decodeFromJsonElement<Q>(response))) }
-        } catch (e: CancellationException) { throw e } catch (_: Exception) { RenderResult(null) }
-    }
+    /**
+     * Returns on the main thread, which owns [renders] and Compose state. The screens call this from
+     * there anyway; a Compose test's effects would otherwise go on wherever the core answered.
+     */
+    private suspend inline fun <reified Q, T> utility(selector: String, limit: Int = MAX_RENDER_SELECTOR, crossinline data: (Q) -> T?): RenderResult<T> =
+        withContext(Dispatchers.Main.immediate) {
+            val host = core
+            if (selector.length > limit || host == null) return@withContext RenderResult<T>(null)
+            try {
+                val response = host.renderQuery(selector)
+                withContext(Dispatchers.Default) { RenderResult(data(CoreJson.decodeFromJsonElement<Q>(response))) }
+            } catch (e: CancellationException) { throw e } catch (_: Exception) { RenderResult(null) }
+        }
 
     override fun onCleared() {
         if (composerModel.isInitialized()) composer.flushDetached()

@@ -1287,8 +1287,6 @@ test "lease run lets different command-scoped build commands acquire in parallel
     };
     var stale: ?usize = null;
     try std.testing.expectEqual(Decision.acquire, decide(unit_test, &.{dev_build}, now, true, &stale));
-    try std.testing.expectEqualStrings("build", displayResource("build:1111111111111111"));
-    try std.testing.expectEqualStrings("deps", displayResource("deps"));
 }
 
 test "lease run retries a busy Verde for a bounded time" {

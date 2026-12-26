@@ -56,10 +56,6 @@ describe('look and shape fallback', () => {
     }
   })
 
-  test('Cubby is first in the picker order', () => {
-    expect(COMPANION_LOOKS[0]).toBe('cubby')
-  })
-
   test('blocked uses the paused pose and waiting the approval pose', () => {
     const idle = drawLook('sprout', 'idle').svg
     const blocked = drawLook('sprout', 'blocked').svg

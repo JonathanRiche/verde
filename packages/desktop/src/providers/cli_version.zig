@@ -298,7 +298,6 @@ test "grok 2.x uses unified release channel and agent-host paths are not Cursor"
     try std.testing.expectEqualStrings("https://x.ai/cli/unified/latest", latestSourceForInstalled("grok", "grok 2.0.15 [unified]").?.url);
     try std.testing.expectEqualStrings("https://x.ai/cli/stable", latestSourceForInstalled("grok", null).?.url);
 
-    try std.testing.expect(isGrokAgentPath("/home/u/.grok/bin/agent"));
     try std.testing.expect(isGrokAgentPath("/home/u/.local/bin/agent-host"));
     try std.testing.expect(isGrokAgentPath("/home/u/.grok/downloads/agent-host-2.0.15-linux-x86_64"));
     try std.testing.expect(isGrokAgentPath("C:\\Users\\u\\bin\\agent-host.exe"));

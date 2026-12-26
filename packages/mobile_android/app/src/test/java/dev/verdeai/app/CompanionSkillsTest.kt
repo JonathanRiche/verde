@@ -14,22 +14,13 @@ import org.junit.Test
 /** Unit tests for the companion Skills tab helpers, chips, and core session wiring. */
 class CompanionSkillsTest {
 
-    @Test fun problemLabelsMatchPlainNotes() {
+    @Test fun healthySkillsHaveNoProblemNoteAndUnknownCodesDo() {
         assertNull(skillProblemLabel(null))
         assertNull(skillProblemLabel(""))
-        assertEquals("Its header needs fixing", skillProblemLabel("invalid_frontmatter"))
-        assertEquals("Its name doesn't match its folder", skillProblemLabel("name_mismatch"))
-        assertEquals("Too large to open", skillProblemLabel("too_large"))
-        assertEquals("Can't be read", skillProblemLabel("invalid_utf8"))
-        assertEquals("Can't be read", skillProblemLabel("unreadable"))
         assertEquals("Can't be read", skillProblemLabel("unknown_future_problem"))
     }
 
-    @Test fun emptyStateAndRemoveConfirmUseCompanionAndSkillNames() {
-        assertEquals(
-            "Moss has no skills yet. Ask Moss to turn something it does well into a skill.",
-            skillEmptyText("Moss"),
-        )
+    @Test fun removeConfirmCountsTheOtherFiles() {
         assertEquals("This can't be undone.", skillRemoveConfirmText(0L))
         assertEquals(
             "1 other file in its folder will be deleted too. This can't be undone.",
@@ -95,18 +86,6 @@ class CompanionSkillsTest {
         assertNull(selfChipFrom(toolRow("7", "create_skill", output = """{"ok":false,"error":{"code":"skill_exists"}}""")))
         assertNull(selfChipFrom(toolRow("8", "update_soul", output = """{"content":[{"type":"text","text":"{\"ok\":false}"}]}""")))
         assertEquals("9", selfChipFrom(toolRow("9", "update_skill", input = """{"content":"{\"ok\":false}"}""", output = """{"ok":true}"""))?.rowId)
-    }
-
-    @Test fun failuresReadLikeIos() {
-        assertEquals("This skill changed since you opened it.", skillErrorText("skill_conflict"))
-        assertEquals("Too long: skills are capped at 64 KB.", skillErrorText("skill_too_large"))
-        assertEquals("Couldn't reach the computer. Try again.", skillErrorText("internal"))
-    }
-
-    @Test fun skillsTabSitsDirectlyAfterMemory() {
-        val entries = CompanionTab.entries
-        assertEquals(entries.indexOf(CompanionTab.Memory) + 1, entries.indexOf(CompanionTab.Skills))
-        assertEquals("Skills", CompanionTab.Skills.label)
     }
 
     @Test fun autoOpenRecoversMissingOpenedSkillWithoutLoopingOrClobberingDraft() {

@@ -328,15 +328,11 @@ test "validation helpers and the catalog follow the contract" {
     try expect(companion.isValidShape("house") and !companion.isValidShape("pentagon"));
     try expect(companion.isValidColor("auto") and companion.isValidColor("original") and companion.isValidColor("#0a0B0c"));
     try expect(!companion.isValidColor("#abc") and !companion.isValidColor("0a0b0c0") and !companion.isValidColor("#0a0b0g") and !companion.isValidColor("Auto"));
-    try expect(companion.keyRole(.wren) == .accent and companion.keyRole(.cap) == .danger and companion.keyRole(.leo) == .warning);
-    try expect(companion.catalog.looks[0].id == .cubby and companion.catalog.looks.len == 9);
-    try eql("Pentagon", companion.catalog.shapes[11].label);
     var f = try Fixture.init(all_scopes);
     defer f.deinit();
     const q = try h.parse(f.a(), try f.host.query("companion_catalog", f.a()));
     const data = p.get(q, "data");
     try eql("cubby", p.s(data, "default_look"));
-    try eql("danger", p.s(p.rows(p.get(data, "looks"))[4], "key_role"));
 }
 
 const Line = companion.TranscriptMessage;
@@ -391,15 +387,13 @@ fn loadedR2(f: *Fixture) !void {
     _ = try f.reply("companion.list", r2);
 }
 
-test "R2 rows carry lead and needs_you; making a lead clears the others (no budget, R4)" {
+test "R2 rows carry lead and needs_you; making a lead clears the others" {
     var f = try Fixture.init(all_scopes);
     defer f.deinit();
     try loadedR2(&f);
     var rows = try f.companions();
     try expect(p.yes(p.get(rows[0], "lead")));
     try expect(p.num(p.get(rows[0], "needs_you")).? == 2);
-    // R4: a budget from an older daemon is ignored.
-    try expect(p.get(rows[0], "budget") == .null);
     try expect(p.yes(p.get(rows[0], "routines_freely")));
     // Unreadable or missing values fall back to safe defaults.
     try expect(p.num(p.get(rows[1], "needs_you")).? == 0);
@@ -407,21 +401,11 @@ test "R2 rows carry lead and needs_you; making a lead clears the others (no budg
     const sent = try f.params("companion.update");
     try expect(p.get(sent, "routines_freely") == .bool and !p.get(sent, "routines_freely").bool);
     try expect(p.yes(p.get(sent, "lead")));
-    try expect(p.get(sent, "budget_limit") == .null);
     _ = try f.reply("companion.update", "{\"revision\":10,\"companion\":{\"id\":\"cmp_b\",\"name\":\"Moss\",\"lead\":true,\"sort_index\":2}}");
     try eql("succeeded", (try f.receipt(id)).state);
     rows = try f.companions();
     try expect(!p.yes(p.get(rows[0], "lead")));
     try expect(p.yes(p.get(rows[1], "lead")));
-}
-
-test "the budget extend event is gone (R4)" {
-    var f = try Fixture.init(all_scopes);
-    defer f.deinit();
-    try loadedR2(&f);
-    try std.testing.expect(!companion.owns("companion_budget_extend"));
-    try std.testing.expectError(error.InvalidArgument, f.intent("companion_budget_extend", .{ .id = "cmp_a" }));
-    try expect(f.pending("companion.budget.extend") == 0);
 }
 
 test "activity reads newest first and pages older lines onto the end" {

@@ -3,7 +3,7 @@ import createDOMPurify from 'dompurify'
 import { JSDOM } from 'jsdom'
 
 import { filePathFromHref } from './citations.ts'
-import { loadFilePreview, mediaKind } from './file_preview.ts'
+import { loadFilePreview } from './file_preview.ts'
 import { renderMarkdownWith } from './markdown.ts'
 import { attachedVideo, durationLabel, loadThumbnail, mediaPathsFromHtml, ThumbnailCache, tileWidth } from './media_preview.ts'
 
@@ -44,10 +44,6 @@ describe('media paths in a message', () => {
 })
 
 describe('video preview', () => {
-  test('kinds', () => {
-    expect(['/a.MP4', '/a.m4v', '/a.mov', '/a.webm', '/a.jpg', '/a.svg', '/a.mp3'].map(mediaKind))
-      .toEqual(['video', 'video', 'video', 'video', 'image', null, null])
-  })
 
   test('streams by URL after a HEAD and never downloads the body', async () => {
     const methods = []

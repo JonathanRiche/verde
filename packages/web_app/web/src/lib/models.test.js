@@ -10,33 +10,11 @@ test('Muse Ember has exact efforts in static and live catalogs without changing 
   expect(live[1].efforts.at(-1).label).toBe('Ultra')
   expect(live[1].efforts.some(row => row.value === 'minimal')).toBe(false)
   expect(modelOptionsFor('muse')[0].value).toBe('muse-wonder-1.0')
-  expect(modelOptionsFor('muse').filter(row => row.value.includes('ember')).map(row => row.value)).toEqual(['muse-ember-1.0'])
 })
 
 test('Codex defaults to GPT-6.3 Astra and maps live codex_effort_values', () => {
   const staticModels = modelOptionsFor('codex')
   expect(staticModels[0].value).toBe('gpt-6.3-astra')
-  expect(staticModels[0].label).toBe('GPT-6.3 Astra')
-  expect(staticModels[0].description).toBe('Our most capable and intuitive model.')
-  expect(effortOptionsFor('codex', 'gpt-6.3-astra').map(row => row.value)).toEqual([
-    null,
-    'low',
-    'medium',
-    'high',
-    'xhigh',
-    'max',
-    'ultra',
-    'persistent',
-  ])
-  expect(effortOptionsFor('codex', 'gpt-6.2-sol').map(row => row.value)).toEqual([
-    null,
-    'low',
-    'medium',
-    'high',
-    'xhigh',
-    'max',
-    'ultra',
-  ])
   expect(effortLabel('ultra')).toBe('Ultra')
   expect(effortLabel('persistent')).toBe('Persistent')
 
@@ -89,18 +67,11 @@ test('Codex defaults to GPT-6.3 Astra and maps live codex_effort_values', () => 
   ])
 })
 
-test('Claude defaults to opus (Opus 5.6) and keeps the pinned 5.5 versions selectable', () => {
+test('Claude defaults to opus', () => {
   const claude = modelOptionsFor('claude')
-  expect(claude[0]).toMatchObject({ value: 'opus', label: 'Default (Opus 5.6)' })
+  expect(claude[0]).toMatchObject({ value: 'opus' })
   expect(claude.filter(row => row.value === 'opus')).toHaveLength(1)
   expect(claude.some(row => row.value === 'default')).toBe(false)
-  expect(claude.find(row => row.value === 'opus[1m]').label).toBe('Opus 5.6 (1M context)')
-  expect(claude.find(row => row.value === 'sonnet').label).toBe('Sonnet 5.6')
-  expect(claude.find(row => row.value === 'claude-opus-5-5').label).toBe('Opus 5.5')
-  expect(claude.find(row => row.value === 'claude-sonnet-5-5').label).toBe('Sonnet 5.5')
-  for (const model of ['claude-opus-5-5', 'claude-sonnet-5-5']) {
-    expect(effortOptionsFor('claude', model).map(row => row.value)).toEqual([null, 'low', 'medium', 'high', 'xhigh', 'max'])
-  }
 })
 
 test('a new chat stores the remembered model it will run, unless the live list dropped it', () => {

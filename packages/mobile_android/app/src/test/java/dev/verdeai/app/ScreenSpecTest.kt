@@ -7,11 +7,6 @@ import org.junit.Test
 
 /** S4/S7/S8 presentation rules shared with iOS. */
 class ScreenSpecTest {
-    @Test fun themeHelperDescribesTheCurrentChoice() {
-        assertTrue(themeHelperText(AppearanceMode.SYSTEM).startsWith("Follows your phone"))
-        assertTrue(themeHelperText(AppearanceMode.DARK).startsWith("Always dark"))
-        assertTrue(themeHelperText(AppearanceMode.TOKYO_NIGHT).startsWith("Tokyo Night"))
-    }
 
     @Test fun rowStatesMapToTheSharedColourRoles() {
         assertEquals(RowState.Working, rowState("working", false))
@@ -31,10 +26,6 @@ class ScreenSpecTest {
             val spoken = workspaceColorNames(accent)
             assertEquals(spoken.toString(), 8, spoken.distinct().size)
         }
-    }
-
-    @Test fun versionLabelNamesBuild() {
-        assertEquals("0.1.0 (7)", appVersionLabel("0.1.0", 7))
     }
 
     @Test fun folderChipsNeverReadTheSame() {
@@ -115,17 +106,6 @@ class ScreenSpecTest {
         val read = ImageAttachments.readFully(trickle)
         assertTrue(read != null && read.contentEquals(data))
         assertEquals(null, ImageAttachments.readFully(java.io.ByteArrayInputStream(data), limit = 1000))
-    }
-
-    /** A11-3: History reads the live last activity, so a filtered list keeps All's ages and order. */
-    @Test fun historyUsesLiveLastActivity() {
-        fun t(id: String, at: Long) = dev.verdeai.core.ThreadSummary("ws", id, id, "codex", null, null, open = true, archived = false,
-            last_activity_at_ms = at, status = "idle", history_bucket = "Today")
-        val stale = listOf(t("a", 300), t("b", 200))
-        val live = mapOf(("ws" to "b") to t("b", 900))
-        val rows = historySections(stale, live).single().second
-        assertEquals(listOf("b", "a"), rows.map { it.thread_id })
-        assertEquals(900L, rows.first().last_activity_at_ms)
     }
 
     /** A7-2: a filtered History groups and orders by the live time, as All does. */

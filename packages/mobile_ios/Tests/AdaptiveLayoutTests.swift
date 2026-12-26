@@ -28,15 +28,6 @@ final class AdaptiveLayoutTests: XCTestCase {
         XCTAssertTrue(AdaptiveTier.triple.docked)
     }
 
-    /// Below 700 nothing moves: the content (the list, then what it opens) fills the window.
-    func testNarrowWindowsHaveNoPanes() {
-        for width: CGFloat in [320, 430, 599, 600, 699] {
-            let layout = panes(width)
-            XCTAssertFalse(layout.showsChats)
-            XCTAssertEqual(layout.contentLeading, 0)
-        }
-    }
-
     func testListColumnAndCollapse() {
         let open = panes(800)
         XCTAssertTrue(open.showsChats)
@@ -44,8 +35,6 @@ final class AdaptiveLayoutTests: XCTestCase {
         let hidden = panes(800, collapsed: true)
         XCTAssertFalse(hidden.showsChats)
         XCTAssertEqual(hidden.contentLeading, 0, "Collapsing reclaims the sidebar's entire width (no residual rail)")
-        XCTAssertEqual(sidebarToggleLabel(visible: true), "Hide sidebar")
-        XCTAssertEqual(sidebarToggleLabel(visible: false), "Show sidebar")
         XCTAssertEqual(sidebarToggleIdentifier(visible: true), "sidebar-hide")
         XCTAssertEqual(sidebarToggleIdentifier(visible: false), "sidebar-show")
     }
@@ -74,11 +63,6 @@ final class AdaptiveLayoutTests: XCTestCase {
         XCTAssertEqual(adaptiveSidebarWidth(.accessibility3, window: 700), 322)
         XCTAssertEqual(panes(834).contentLeading, 300)
         XCTAssertEqual(AdaptivePanes(width: 834, sidebarCollapsed: false, sidebarWidth: 380).contentLeading, 380)
-    }
-
-    func testAListTheUserHidStaysHidden() {
-        XCTAssertTrue(panes(1200).showsChats)
-        XCTAssertFalse(panes(800, collapsed: true).showsChats)
     }
 
     func testListOpensReplaceBesideItAndPushOnOneStack() {

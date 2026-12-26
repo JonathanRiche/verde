@@ -62,8 +62,6 @@ class CompanionR9Test {
         assertFalse(rulesHidden(null, null))
         assertFalse(rulesHidden(CompanionRulesView(supported = false), CompanionCommitmentsView()))
         assertTrue(rulesHidden(CompanionRulesView(supported = false), CompanionCommitmentsView(supported = false)))
-        assertEquals("Update verde on your computer to use companion rules.", ruleError("method_not_found"))
-        assertEquals("A companion can keep up to 50 rules.", ruleError("too_many_rules"))
     }
 
     private fun tool(id: String, title: String, input: String, output: String? = null, status: String = "completed") =

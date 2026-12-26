@@ -420,10 +420,6 @@ test "gateway request and response bounds are enforced" {
     );
 }
 
-test {
-    _ = protocol;
-}
-
 test "Unix transport preserves cancellation through buffered readers and writers" {
     const Fixture = struct {
         cancel_write: bool,

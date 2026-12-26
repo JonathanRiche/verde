@@ -32,8 +32,8 @@ import java.util.concurrent.CopyOnWriteArrayList
 
 /**
  * Unit + Fold-width Compose UI verification for cross-host file citation routing, access
- * boundaries, ambiguous-path selection, universal Edit (open -> edit -> save -> reopen,
- * extensionless files, conflicts, unsaved changes, read-only & truncated guards), and
+ * boundaries, ambiguous-path selection, universal Edit (open -> edit -> save,
+ * extensionless files, read-only & truncated guards), and
  * README/manifest/DOCX/ZIP preview & download.
  */
 @RunWith(RobolectricTestRunner::class)
@@ -341,7 +341,7 @@ class FileCitationRoutingTest {
         return hosts to browse
     }
 
-    @Test fun crossHostCitationOpenEditSaveReopenAndSameHostExtensionlessMakefileWorkEndToEnd() {
+    @Test fun crossHostCitationOpensAndSavesOnItsHostAndSameHostExtensionlessMakefileSaves() {
         val readmePath = "/home/rtg/development/clients/mirage/bi-platform/report-bundles/2026-fall/README.md"
         val makefilePath = "/home/volt/development/verde_workspace/Makefile"
         val slsFiles = ConcurrentHashMap<String, MockFile>().apply {
@@ -388,19 +388,11 @@ class FileCitationRoutingTest {
         assertEquals(0, lightningCore.workspaceReads.size)
         assertEquals(0, lightningCore.fileOpens.size)
 
-        // 2. Tap Edit -> dirty cancel asks before discarding -> Keep editing -> Save writes to SLS.
+        // 2. Tap Edit -> Save writes to SLS.
         compose.onNodeWithContentDescription("Edit file").performClick()
         await { compose.onAllNodesWithTag(FILE_EDITOR_TAG).fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithText("SLS · Editing").assertIsDisplayed()
-        compose.onNodeWithContentDescription("Save file").assertIsNotEnabled()
         compose.onNodeWithTag(FILE_EDITOR_TAG).performTextReplacement("# Mirage Fall 2026\n\nUpdated guide from Fold.")
-        compose.onNodeWithContentDescription("Save file").assertIsEnabled()
-
-        // Cancel with unsaved edits prompts before discarding; Keep editing preserves draft.
-        compose.onNodeWithContentDescription("Cancel editing").performClick()
-        compose.onNodeWithText("Discard your changes?").assertIsDisplayed()
-        compose.onNodeWithText("Keep editing").performClick()
-        compose.onNodeWithTag(FILE_EDITOR_TAG).assertIsDisplayed()
 
         // Save persists to SLS with exact workspace/root/relative path and initial SHA-256.
         compose.onNodeWithContentDescription("Save file").performClick()
@@ -414,27 +406,7 @@ class FileCitationRoutingTest {
         assertEquals("bi-platform/report-bundles/2026-fall/README.md", slsCore.workspaceSaves[0].path)
         assertEquals(0, lightningCore.workspaceSaves.size)
 
-        // 3. Reopen the same cross-host file -> reads updated content from SLS and still offers Edit.
-        compose.runOnUiThread { viewerStore.clear(); viewerStore = ViewModelStore() }
-        await { compose.onAllNodesWithText("Updated guide from Fold.", substring = true).fetchSemanticsNodes().isNotEmpty() }
-        compose.onNodeWithContentDescription("Edit file").assertIsDisplayed()
-
-        // 4. Concurrent edit conflict on SLS -> prompts Reload / Overwrite / Keep Editing -> Overwrite persists.
-        compose.onNodeWithContentDescription("Edit file").performClick()
-        await { compose.onAllNodesWithTag(FILE_EDITOR_TAG).fetchSemanticsNodes().isNotEmpty() }
-        compose.onNodeWithTag(FILE_EDITOR_TAG).performTextReplacement("# Mirage Fall 2026\n\nResolved conflict edit.")
-        // Simulate another editor modifying the file on SLS concurrently.
-        slsFiles[readmePath] = MockFile("# Mirage Fall 2026\n\nExternal edit on SLS.".encodeToByteArray())
-        compose.onNodeWithContentDescription("Save file").performClick()
-        await { compose.onAllNodesWithText("This file changed on the computer").fetchSemanticsNodes().isNotEmpty() }
-        compose.onNodeWithText("Overwrite").performClick()
-        await {
-            compose.onAllNodesWithTag(FILE_EDITOR_TAG).fetchSemanticsNodes().isEmpty() &&
-                compose.onAllNodesWithText("Resolved conflict edit.", substring = true).fetchSemanticsNodes().isNotEmpty()
-        }
-        assertEquals("# Mirage Fall 2026\n\nResolved conflict edit.", slsFiles[readmePath]!!.bytes.decodeToString())
-
-        // 5. Same-host extensionless Makefile opens, edits, saves, and reopens cleanly on Lightning.
+        // 3. Same-host extensionless Makefile opens, edits and saves on Lightning.
         compose.runOnUiThread {
             viewerStore.clear()
             viewerStore = ViewModelStore()

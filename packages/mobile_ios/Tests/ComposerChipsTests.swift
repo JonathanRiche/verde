@@ -150,20 +150,9 @@ final class ComposerChipPlanTests: XCTestCase {
         XCTAssertFalse(names.contains { $0.hasPrefix("Color") })
         XCTAssertEqual(newChatMenuLabel("Effort", ChatChoice(id: "", label: "Default")), "Auto (default)")
     }
-
-    func testShortLabelTable() {
-        XCTAssertEqual(composerShortLabel(.effort, id: "", label: "Default"), "Auto")
-        XCTAssertEqual(composerShortLabel(.effort, id: "medium", label: "Medium"), "Med")
-        XCTAssertEqual(composerShortLabel(.effort, id: "ultra", label: "Ultra"), "Ultra")
-        XCTAssertEqual(composerShortLabel(.effort, id: "persistent", label: "Persistent"), "Persist")
-        XCTAssertEqual(composerShortLabel(.speed, id: "off", label: "Normal"), "Std")
-        XCTAssertEqual(composerShortLabel(.speed, id: "on", label: "Fast"), "Fast")
-        XCTAssertEqual(composerShortLabel(.access, id: "supervised", label: "Supervised"), "Ask")
-        XCTAssertEqual(composerShortLabel(.access, id: "full_access", label: "Full access"), "Full")
-    }
 }
 
-/// Multi-select attach: what fits under the per-message limit, and Android's notice for the rest.
+/// Multi-select attach: what fits under the per-message limit.
 final class ComposerImageLimitTests: XCTestCase {
     func testPicksFillTheRoomLeftAndFlagTheRest() {
         // The host's limit (attachment_protocol.zig MAX_ATTACHMENTS_PER_TURN).
@@ -175,10 +164,8 @@ final class ComposerImageLimitTests: XCTestCase {
         XCTAssertTrue(composerImagesThatFit(picked: 1, existing: 16) == (0, true))
         XCTAssertTrue(composerImagesThatFit(picked: 0, existing: 1) == (0, false))
         XCTAssertTrue(composerImagesThatFit(picked: 3, existing: 2, max: 4) == (2, true))
-        XCTAssertEqual(composerImageLimitNotice, "Up to 16 images per message.")
         XCTAssertEqual(composerImageName(index: 0, of: 1), "Photo")
         XCTAssertEqual(composerImageName(index: 15, of: 16), "Photo 16")
-        XCTAssertEqual(composerImageCount(16), "16 photos")
         XCTAssertEqual(composerImageSpokenName(index: 2, of: 16), "Photo 3 of 16")
     }
 }

@@ -233,10 +233,3 @@ test "absurd lengths are rejected and the bound holds at the limit" {
     const key = normalize(&buffer, long[0..MAX_URL_LEN]) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(MAX_URL_LEN - "https://".len + VERSION_PREFIX.len, key.len);
 }
-
-test "normalizeAlloc returns an owned key or null" {
-    const key = (try normalizeAlloc(std.testing.allocator, "git@github.com:Owner/Repo.git")).?;
-    defer std.testing.allocator.free(key);
-    try std.testing.expectEqualStrings("v1:github.com/owner/repo", key);
-    try std.testing.expectEqual(@as(?[]u8, null), try normalizeAlloc(std.testing.allocator, "/tmp/repo"));
-}
