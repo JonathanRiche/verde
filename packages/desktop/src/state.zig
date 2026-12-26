@@ -47,6 +47,7 @@ const NavigationHistory = @import("state/navigation_history.zig");
 pub const workspace_tabs = @import("state/workspace_tabs.zig");
 const provider_models = @import("state/provider_models.zig");
 const chat_types = @import("state/chat_types.zig");
+const waiting_messages = @import("state/waiting_messages.zig");
 const state_sync = @import("state/sync.zig");
 const state_ui_types = @import("state/ui_types.zig");
 pub const folder_browser = @import("state/folder_browser.zig");
@@ -1702,6 +1703,105 @@ test "waiting messages: a refresh leaves a streaming answer's laid-out body alon
     defer current.pending_transcript_body = null;
     try std.testing.expect(replacement.isSendPending());
     try std.testing.expectEqual(@as(?*chat_types.TranscriptMarkdownBody, &body), replacement.pending_transcript_body);
+}
+
+test "waiting messages: a chat closed, archived or moved elsewhere gets them once it is open again" {
+    const Thread = headless.store.Thread;
+    const Workspace = headless.store.Workspace;
+    const waiting: Thread = .{ .local_thread_id = "waiting-thread", .title = "Waiting" };
+    var put_away = waiting;
+    put_away.archived = true;
+    const other: Thread = .{ .local_thread_id = "other-thread", .title = "Other" };
+    const third: Thread = .{ .local_thread_id = "third-thread", .title = "Third" };
+    const here: Workspace = .{ .workspace_id = "here", .label = "Here", .path = "/tmp/here", .threads = &.{ waiting, other } };
+    const there: Workspace = .{ .workspace_id = "there", .label = "There", .path = "/tmp/there", .threads = &.{third} };
+    var here_without = here;
+    here_without.threads = &.{other};
+    var here_archived = here;
+    here_archived.threads = &.{ other, put_away };
+    var here_closed = here;
+    here_closed.threads = &.{};
+    here_closed.archived = true;
+    var there_with = there;
+    there_with.threads = &.{ third, waiting };
+    const cases = [_]struct { moved: bool = false, archived_here: bool = false, reopened_here: bool = false, after: [2]Workspace }{
+        .{ .after = .{ here_without, there } },
+        .{ .after = .{ here_archived, there } },
+        .{ .after = .{ here_closed, there } },
+        .{ .moved = true, .after = .{ here_without, there_with } },
+        .{ .archived_here = true, .after = .{ here_without, there } },
+        .{ .archived_here = true, .after = .{ here_archived, there } },
+        .{ .archived_here = true, .reopened_here = true, .after = .{ here, there } },
+    };
+    for (cases) |case| {
+        const allocator = std.testing.allocator;
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+        var storage = try Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+        defer storage.deinit();
+        var state = try AppState.init(allocator, &storage, app_config.AppConfig{}, .{
+            .gl_texture_uploads_enabled = false,
+            .browser_textures_enabled = false,
+        });
+        defer {
+            state.lifecycle.clearDirty();
+            state.deinit();
+        }
+        const Refresh = struct {
+            fn run(app: *AppState, revision: u64, workspaces: []const Workspace) !void {
+                app.lifecycle.dirty = false;
+                try app.applyDaemonProjectionRefresh(.{
+                    .snapshot = .{ .store_revision = revision, .workspaces = workspaces },
+                    .store_revision = revision,
+                    .envelope = .{ .instance_nonce = "waiting-messages", .registry_revision = revision },
+                    .change_cursor = revision,
+                });
+                // The composer Verde filled is not saved yet.
+                app.lifecycle.dirty = true;
+                app.chat_controller.waiting_messages.next_try_ms = 0;
+                waiting_messages.poll(app);
+            }
+        };
+        try Refresh.run(&state, 1, &.{ here, there });
+        const chat = &state.project_controller.projects.items[0].threads.items[0];
+        chat.send_state.status = .pending;
+        try std.testing.expect(chat_controller.storeThreadFollowupPrompt(&state, 0, 0, "message A"));
+        try std.testing.expect(chat_controller.returnFollowupsToComposer(&state, 0, chat));
+        try std.testing.expect(chat_controller.storeThreadFollowupPrompt(&state, 0, 0, "message B"));
+        chat.send_state.status = .idle;
+
+        const File = struct {
+            fn hasBoth(dir: std.Io.Dir) !void {
+                const bytes = try dir.readFileAlloc(std.testing.io, "waiting-messages.json", allocator, .unlimited);
+                defer allocator.free(bytes);
+                for ([_][]const u8{ "message A", "message B" }) |text| try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, text));
+            }
+        };
+        if (case.archived_here) {
+            state.archiveThreadAtIndex(0, 0);
+            const project = &state.project_controller.projects.items[0];
+            const archived = &project.archived_threads.items[0];
+            try std.testing.expectEqualStrings("waiting-thread", archived.local_thread_id);
+            // Nothing is left in the chat that could start.
+            try std.testing.expect(!archived.hasWaitingMessages());
+            // The history loads a second copy and leaves the first where it is.
+            if (case.reopened_here) try project.threads.insert(allocator, 0, try persistence.buildThreadFromPersisted(allocator, .{ .local_thread_id = "waiting-thread", .title = "Waiting" }));
+            waiting_messages.poll(&state);
+            try std.testing.expectEqual(@as(usize, if (case.reopened_here) 0 else 2), state.chat_controller.waiting_messages.unplaced.items.len);
+            if (case.reopened_here) try std.testing.expectEqualStrings("message B\n\nmessage A", project.threads.items[0].currentDraft());
+            try File.hasBoth(tmp.dir);
+        }
+        try Refresh.run(&state, 2, &case.after);
+        try File.hasBoth(tmp.dir);
+        if (!case.moved) try Refresh.run(&state, 3, &.{ here, there });
+        const again = if (case.moved) &state.project_controller.projects.items[1].threads.items[1] else &state.project_controller.projects.items[0].threads.items[0];
+        try std.testing.expectEqualStrings("waiting-thread", again.local_thread_id);
+        try std.testing.expectEqualStrings("message B\n\nmessage A", again.currentDraft());
+        try std.testing.expect(!again.hasWaitingMessages());
+        try std.testing.expectEqual(@as(usize, 0), state.chat_controller.waiting_messages.unplaced.items.len);
+    }
 }
 
 test "lazy-tail refresh during a pending daemon turn keeps the live rows" {
@@ -5902,6 +6002,7 @@ pub const AppState = struct {
         // starts. The composite snapshot remains authoritative for durable
         // state, but a live turn must be visible immediately after relaunch.
         state.restoreDaemonChatTurnsOnLaunch();
+        waiting_messages.load(&state);
         state.loadSidebarScope();
         state.loadSidebarPins();
         state.loadTiledWebThreads();
@@ -8573,6 +8674,8 @@ pub const AppState = struct {
         self.markWorkspaceDirty(target_index);
         self.syncRenameBuffer();
         self.markDirty();
+        // What waits in this chat is filed under its workspace.
+        self.saveWaitingMessages();
         self.setSidebarNotice(if (owned_cwd != null) "Chat moved. It keeps working in its original folder." else "Chat moved.");
         return true;
     }
@@ -8876,6 +8979,7 @@ pub const AppState = struct {
         var archived_thread = project.removeThreadAtIndex(thread_index);
         archived_thread.archived = true;
         project.archived_threads.appendAssumeCapacity(archived_thread);
+        waiting_messages.keepFromArchivedChat(self, project, &project.archived_threads.items[project.archived_threads.items.len - 1]);
         project.invalidateSidebarThreadCache();
 
         if (project.threads.items.len == 0) {
@@ -9320,6 +9424,7 @@ pub const AppState = struct {
     pub const storeDraftDuringSend = chat_controller.storeDraftDuringSend;
     pub const pendingFollowupCards = chat_controller.pendingFollowupCards;
     pub const returnAllFollowupsForClose = chat_controller.returnAllFollowupsForClose;
+    pub const saveWaitingMessages = waiting_messages.save;
     pub const pendingFollowupHint = chat_controller.pendingFollowupHint;
     pub const companionFollowupHint = chat_controller.companionFollowupHint;
     pub const interruptThreadViaHarness = chat_controller.interruptThreadViaHarness;
@@ -18965,10 +19070,9 @@ pub const AppState = struct {
             thread.draft_image = followup.images.orderedRemove(0);
             std.mem.swap(std.ArrayList(ChatImageAttachment), &thread.draft_extra_images, &followup.images);
         }
-        self.resetComposerInputWidget();
+        chat_controller.noteComposerRefilled(self, self.project_controller.selected_index, thread);
         self.composer_controller.composer.focused = true;
         self.composer_controller.focused = true;
-        self.markDirty();
         self.setSidebarNotice(if (chat_controller.providerSupportsSteer(thread.provider))
             "Editing follow-up. Press Enter to steer, or Tab to queue."
         else
@@ -20180,6 +20284,8 @@ pub const AppState = struct {
         const prepared_seed = try self.storage.prepareCompositeSnapshotSeed(envelope, cursor, result.store_revision);
         var seed_owned = true;
         errdefer if (seed_owned) self.storage.discardPreparedCompositeSnapshotSeed(prepared_seed);
+
+        try waiting_messages.keepFromReplacedChats(self, &staged.project_controller);
 
         // All fallible staging is complete. Move GUI-owned runtime state only
         // at this infallible publication boundary so an earlier staging error

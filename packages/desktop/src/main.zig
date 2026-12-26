@@ -4520,6 +4520,40 @@ test "waiting messages: closing the app keeps what waits" {
     try std.testing.expect(!thread.isSendPending());
 }
 
+test "waiting messages: the file follows a chat to another workspace" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try AppState.init(allocator, &storage, app_config.AppConfig{}, .{
+        .gl_texture_uploads_enabled = false,
+        .browser_textures_enabled = false,
+    });
+    defer state.deinit();
+    defer state.lifecycle.clearDirty();
+    const db_types = @import("db/types.zig");
+    const threads = [_]db_types.PersistedThread{.{ .title = "Waiting", .local_thread_id = "waiting-thread", .provider = .opencode, .committed = false }};
+    const others = [_]db_types.PersistedThread{.{ .title = "Other", .local_thread_id = "other-thread", .provider = .opencode }};
+    const projects = [_]db_types.PersistedProject{
+        .{ .id = "from-here", .label = "From", .path = "/tmp/from", .threads = &threads },
+        .{ .id = "to-there", .label = "To", .path = "/tmp/to", .threads = &others },
+    };
+    try state.applyPersisted(.{ .projects = &projects });
+    const source = &state.project_controller.projects.items[0];
+    source.threads.items[0].send_state.status = .pending;
+    state.setDraft("message A");
+    state.queueOrSteerDraftDuringSend();
+    source.threads.items[0].send_state.status = .idle;
+    try std.testing.expect(state.moveChatPaneToProject(0, source.workspace_layout.visibleChatPaneIdForThread(0).?, 1));
+    const bytes = try tmp.dir.readFileAlloc(std.testing.io, "waiting-messages.json", allocator, .unlimited);
+    defer allocator.free(bytes);
+    try std.testing.expect(std.mem.find(u8, bytes, "message A") != null and std.mem.find(u8, bytes, "to-there") != null);
+    try std.testing.expect(std.mem.find(u8, bytes, "from-here") == null);
+}
+
 test "waiting messages: a chat they wait in is not closed, running or not" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -4552,6 +4586,51 @@ test "waiting messages: a chat they wait in is not closed, running or not" {
     try std.testing.expect(std.mem.find(u8, state.projectImportNotice(), "still waits") != null);
     try std.testing.expectEqualStrings("waiting-thread", project.threads.items[0].local_thread_id);
     try std.testing.expectEqualStrings("message A", project.threads.items[0].send_state.pending_followups.items[0].prompt);
+}
+
+test "waiting messages: the app gives them back after a crash" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    const db_types = @import("db/types.zig");
+    const chat_controller = @import("state/chat_controller.zig");
+    const threads = [_]db_types.PersistedThread{.{ .title = "Waiting", .local_thread_id = "waiting-thread", .provider = .opencode }};
+    const projects = [_]db_types.PersistedProject{.{ .id = "waiting-workspace", .label = "Waiting", .path = "/tmp/waiting", .threads = &threads }};
+    {
+        var crashing = try AppState.init(allocator, &storage, app_config.AppConfig{}, .{
+            .gl_texture_uploads_enabled = false,
+            .browser_textures_enabled = false,
+        });
+        defer crashing.deinit();
+        try crashing.applyPersisted(.{ .projects = &projects });
+        crashing.lifecycle.dirty = true;
+        chat_controller.markAdoptionTerminalRepairForTest(&crashing, "waiting-workspace", "waiting-thread", "waiting-repair");
+        defer chat_controller.clearAdoptionRepairForTest("waiting-workspace", "waiting-thread", "waiting-repair");
+        try crashing.handoffDirtyStateForShutdown();
+        const thread = &crashing.project_controller.projects.items[0].threads.items[0];
+        thread.send_state.status = .pending;
+        for ([_][]const u8{ "message A", "message B" }) |text| {
+            crashing.setDraft(text);
+            crashing.queueOrSteerDraftDuringSend();
+        }
+        thread.send_state.status = .idle;
+        // Nothing gets a chance to save what is in memory only.
+        chat_controller.forgetFollowupsForTest(allocator, thread);
+        crashing.lifecycle.clearDirty();
+    }
+    var state = try AppState.init(allocator, &storage, app_config.AppConfig{}, .{
+        .gl_texture_uploads_enabled = false,
+        .browser_textures_enabled = false,
+    });
+    defer state.deinit();
+    defer state.lifecycle.clearDirty();
+    const thread = &state.project_controller.projects.items[0].threads.items[0];
+    try std.testing.expectEqualStrings("message A\n\nmessage B", thread.currentDraft());
+    try std.testing.expect(!thread.isSendPending());
 }
 
 test "waiting messages: pulling one card back leaves the others waiting" {

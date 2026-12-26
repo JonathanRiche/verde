@@ -8,6 +8,7 @@
 //! ownership to the bounded durable spool.
 
 const std = @import("std");
+const waiting_messages = @import("waiting_messages.zig");
 const builtin = @import("builtin");
 const platform_runtime = @import("platform_runtime");
 const db_types = @import("../db/types.zig");
@@ -1029,6 +1030,8 @@ pub fn flushDirtyBlocking(self: anytype) void {
 /// controller untouched so an interactive close request can be retried.
 pub fn handoffDirtyStateForShutdown(self: anytype) !void {
     if (@hasDecl(std.meta.Child(@TypeOf(self)), "returnAllFollowupsForClose")) self.returnAllFollowupsForClose();
+    // The drafts hold the waiting messages once they are saved.
+    defer if (@hasDecl(std.meta.Child(@TypeOf(self)), "saveWaitingMessages")) waiting_messages.poll(self);
     if (!self.lifecycle.dirty or self.lifecycle.dirty_spooled) {
         clearCloseDurabilityNoticeAfterSuccess(self);
         return;
