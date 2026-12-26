@@ -1064,8 +1064,10 @@ fn paneCommandResponse(allocator: std.mem.Allocator, id_value: std.json.Value, s
         else
             return try errorResponseAlloc(allocator, id_value, "invalid_request", "invalid split kind");
     } else if (std.mem.eql(u8, command, "resize")) {
-        const first: app_state.WorkspacePaneId = @intCast(intParam(params, "first") orelse return try errorResponseAlloc(allocator, id_value, "invalid_request", "pane.resize requires first"));
-        const second: app_state.WorkspacePaneId = @intCast(intParam(params, "second") orelse return try errorResponseAlloc(allocator, id_value, "invalid_request", "pane.resize requires second"));
+        const first: app_state.WorkspacePaneId = u32Param(params, "first") orelse
+            return try errorResponseAlloc(allocator, id_value, "invalid_request", "pane.resize requires first");
+        const second: app_state.WorkspacePaneId = u32Param(params, "second") orelse
+            return try errorResponseAlloc(allocator, id_value, "invalid_request", "pane.resize requires second");
         const axis = parseAxis(stringParam(params, "axis") orelse "horizontal") orelse
             return try errorResponseAlloc(allocator, id_value, "invalid_request", "invalid resize axis");
         const ratio = floatParam(params, "ratio") orelse return try errorResponseAlloc(allocator, id_value, "invalid_request", "pane.resize requires ratio");
@@ -2454,7 +2456,8 @@ fn terminalCommandResponse(allocator: std.mem.Allocator, id_value: std.json.Valu
         });
     }
     if (std.mem.eql(u8, command, "tail")) {
-        const max_bytes = @as(usize, @intCast((intParam(params, "lines") orelse 200) * 240));
+        const max_bytes = tailMaxBytesParam(params) orelse
+            return try errorResponseAlloc(allocator, id_value, "invalid_request", "terminal.tail lines must be a non-negative integer");
         const output = (try state.terminalPaneOutputTailForProject(target.project_index, target.pane_id, max_bytes)) orelse
             return try errorResponseAlloc(allocator, id_value, "not_found", "terminal output not found");
         defer state.allocator.free(output);
@@ -2685,7 +2688,8 @@ fn processCommandResponse(allocator: std.mem.Allocator, id_value: std.json.Value
     }
     if (std.mem.eql(u8, command, "logs")) {
         const name = stringParam(params, "name") orelse return try errorResponseAlloc(allocator, id_value, "invalid_request", "process.logs requires --name");
-        const max_bytes = @as(usize, @intCast((intParam(params, "lines") orelse 200) * 240));
+        const max_bytes = tailMaxBytesParam(params) orelse
+            return try errorResponseAlloc(allocator, id_value, "invalid_request", "process.logs lines must be a non-negative integer");
         const output = (try state.managedProcessLogs(project_index, name, max_bytes)) orelse
             return try errorResponseAlloc(allocator, id_value, "not_found", "process logs not found");
         defer state.allocator.free(output);
@@ -2772,7 +2776,7 @@ fn resolvePaneTarget(state: *app_state.AppState, params: std.json.Value) ?PaneTa
         return .{ .project_index = project_index, .pane_id = pane_id };
     }
     const pane_id_raw = intParam(params, "pane") orelse intParam(params, "pane_id") orelse return null;
-    const pane_id: app_state.WorkspacePaneId = @intCast(pane_id_raw);
+    const pane_id: app_state.WorkspacePaneId = std.math.cast(app_state.WorkspacePaneId, pane_id_raw) orelse return null;
     if (project.workspace_layout.paneById(pane_id) == null) return null;
     return .{ .project_index = project_index, .pane_id = pane_id };
 }
@@ -5048,6 +5052,13 @@ fn u64Param(params: std.json.Value, name: []const u8) ?u64 {
     return @intCast(value);
 }
 
+fn tailMaxBytesParam(params: std.json.Value) ?usize {
+    if (!paramIsNonNull(params, "lines")) return 200 * 240;
+    const lines = intParam(params, "lines") orelse return null;
+    const count = std.math.cast(usize, lines) orelse return null;
+    return std.math.mul(usize, count, 240) catch null;
+}
+
 fn surfaceCommitProof(params: std.json.Value) ?app_state.SurfaceCommitProof {
     return .{
         .request_key = stringParam(params, "store_request_key") orelse return null,
@@ -5630,4 +5641,82 @@ test "chat.open listed_model maps a provider.models.list row onto a picker optio
     try std.testing.expect(try parseListedModel(a, try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"listed_model\":null}", .{})) == null);
     try std.testing.expectError(error.InvalidListedModel, parseListedModel(a, try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"listed_model\":\"opus\"}", .{})));
     try std.testing.expectError(error.InvalidListedModel, parseListedModel(a, try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"listed_model\":{\"model_id\":\"\"}}", .{})));
+}
+
+test "IPC number validation rejects negative and out-of-range pane ids and line counts" {
+    const allocator = std.testing.allocator;
+    var state: app_state.AppState = undefined;
+    state.allocator = allocator;
+    state.project_controller.projects = .empty;
+    state.project_controller.selected_index = 0;
+    defer {
+        for (state.project_controller.projects.items) |*project| project.deinit(allocator);
+        state.project_controller.projects.deinit(allocator);
+    }
+
+    var project = try app_state.Project.init(allocator, "num-check", "Num check", "/tmp/num-check", 0);
+    const term_pane_id = try project.workspace_layout.createTerminalPane(allocator, 1);
+    try project.workspace_layout.splitPaneWithLeaf(allocator, project.workspace_layout.focused_pane_id orelse 1, term_pane_id, .horizontal, false);
+    state.project_controller.projects.append(allocator, project) catch |err| {
+        project.deinit(allocator);
+        return err;
+    };
+
+    // resolvePaneTarget with negative and > u32::MAX pane ids.
+    for ([_][]const u8{
+        "{\"workspace\":\"num-check\",\"pane\":-1}",
+        "{\"workspace\":\"num-check\",\"pane\":5000000000}",
+        "{\"workspace\":\"num-check\",\"pane_id\":-5}",
+    }) |json_text| {
+        var params = try std.json.parseFromSlice(std.json.Value, allocator, json_text, .{});
+        defer params.deinit();
+        try std.testing.expect(resolvePaneTarget(&state, params.value) == null);
+    }
+
+    // pane.resize with negative and > u32::MAX first/second pane ids.
+    for ([_][]const u8{
+        "{\"workspace\":\"num-check\",\"focused\":true,\"first\":-1,\"second\":1,\"ratio\":0.5}",
+        "{\"workspace\":\"num-check\",\"focused\":true,\"first\":5000000000,\"second\":1,\"ratio\":0.5}",
+        "{\"workspace\":\"num-check\",\"focused\":true,\"first\":1,\"second\":-2,\"ratio\":0.5}",
+        "{\"workspace\":\"num-check\",\"focused\":true,\"first\":1,\"second\":5000000000,\"ratio\":0.5}",
+    }) |json_text| {
+        var params = try std.json.parseFromSlice(std.json.Value, allocator, json_text, .{});
+        defer params.deinit();
+        const resp = try paneCommandResponse(allocator, .{ .integer = 1 }, &state, params.value, "resize");
+        defer allocator.free(resp);
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, resp, .{});
+        defer parsed.deinit();
+        try std.testing.expect(!parsed.value.object.get("ok").?.bool);
+        try std.testing.expectEqualStrings("invalid_request", parsed.value.object.get("error").?.object.get("code").?.string);
+    }
+
+    // terminal.tail with negative and overflowing line counts.
+    for ([_][]const u8{ "-1", "9223372036854775807", "\"bad\"" }) |lines_raw| {
+        const json_text = try std.fmt.allocPrint(allocator, "{{\"workspace\":\"num-check\",\"pane\":{d},\"lines\":{s}}}", .{ term_pane_id, lines_raw });
+        defer allocator.free(json_text);
+        var params = try std.json.parseFromSlice(std.json.Value, allocator, json_text, .{});
+        defer params.deinit();
+        const resp = try terminalCommandResponse(allocator, .{ .integer = 2 }, &state, params.value, "tail");
+        defer allocator.free(resp);
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, resp, .{});
+        defer parsed.deinit();
+        try std.testing.expect(!parsed.value.object.get("ok").?.bool);
+        try std.testing.expectEqualStrings("invalid_request", parsed.value.object.get("error").?.object.get("code").?.string);
+    }
+
+    // process.logs with negative and overflowing line counts.
+    for ([_][]const u8{
+        "{\"workspace\":\"num-check\",\"name\":\"web\",\"lines\":-1}",
+        "{\"workspace\":\"num-check\",\"name\":\"web\",\"lines\":9223372036854775807}",
+        "{\"workspace\":\"num-check\",\"name\":\"web\",\"lines\":\"bad\"}",
+    }) |json_text| {
+        var params = try std.json.parseFromSlice(std.json.Value, allocator, json_text, .{});
+        defer params.deinit();
+        const resp = try processCommandResponse(allocator, .{ .integer = 3 }, &state, params.value, "logs");
+        defer allocator.free(resp);
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, resp, .{});
+        defer parsed.deinit();
+        try std.testing.expect(!parsed.value.object.get("ok").?.bool);
+        try std.testing.expectEqualStrings("invalid_request", parsed.value.object.get("error").?.object.get("code").?.string);
+    }
 }
