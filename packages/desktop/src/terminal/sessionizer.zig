@@ -22607,7 +22607,8 @@ fn privateFilterResponse(daemon: *Daemon, arena: std.mem.Allocator, id_value: st
         },
         .unchecked => try chat_private.withoutTextAlloc(arena, arena, text, chat_private.UNCHECKED),
     } else null;
-    return try okValueResponse(daemon.allocator, id_value, .{ .active = hidden != .none, .response = blanked });
+    const caller: ?chat_starters.Chat = if (agent) |marks| try provenAgent(daemon, arena, marks) else null;
+    return try okValueResponse(daemon.allocator, id_value, .{ .active = hidden != .none, .response = blanked, .caller = caller });
 }
 
 /// Best effort, after an agent's call linked a chat: the link stands either
@@ -47555,6 +47556,61 @@ test "no chat is private until marked, and a marked one shows other agents nothi
     // Off again, everybody reads it again.
     try t.mark("secret", false);
     try std.testing.expect(T.has(try t.ask(direct[0].method, direct[0].params, strangers[0]), "buy tulip bulbs"));
+}
+
+test "the daemon tells an agent which chat its key proves, and nothing else changes" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    const root = std.fs.path.dirname(db_path).?;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const T = ChatsTest;
+    const t = try T.init(&daemon, arena, root);
+    defer chat_private.forgetSeenForTest(.none);
+    const old_turn = try ApprovalTest.paused(&daemon, "boss-0", "ws", "boss");
+    const expired = try arena.dupe(u8, &try daemon.chat_keys.issueForTurn(allocator, T.chat("boss"), "boss-0"));
+    const boss = "{\"workspace_id\":\"ws\",\"thread_id\":\"boss\"}";
+    const Ask = struct {
+        /// `before` is all there was in the answer before it named the caller.
+        fn expect(chats: ChatsTest, caller: []const u8, params: []const u8, before: []const u8, proven: []const u8) !void {
+            const answer = try chats.ask(request_caller.METHOD_FILTER, params, caller);
+            errdefer std.debug.print("{s} answered {s}\n", .{ caller, answer });
+            try std.testing.expect(std.mem.startsWith(u8, answer, try std.fmt.allocPrint(chats.arena, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{{s},", .{before})));
+            try std.testing.expect(std.mem.endsWith(u8, answer, try std.fmt.allocPrint(chats.arena, ",\"caller\":{s}}}}}", .{proven})));
+        }
+    };
+    // While its turn runs the key is good, and afterwards it is not, although
+    // the chat goes on working in another turn.
+    try Ask.expect(t, try t.withKey(expired), "{}", "\"active\":false,\"response\":null", boss);
+    old_turn.status = .completed;
+
+    const both = try std.fmt.allocPrint(arena, "{{\"via_agent\":true,\"chat_key\":\"{s}\",\"caller_token\":\"{s}\"}}", .{ t.peer, try caller_token.mintAlloc(arena, "ws", "boss") });
+    const in_params = try std.fmt.allocPrint(arena, "{{\"via_mcp\":true,\"chat_key\":\"{s}\"}}", .{t.boss});
+    const from_app = "{\"response\":\"{\\\"local_thread_id\\\":\\\"peer\\\"}\"}";
+    const shown = "\"response\":\"{\\\"local_thread_id\\\":\\\"peer\\\"}\"";
+    // Before any chat is private, and with one that is.
+    for ([_]bool{ false, true }) |private| {
+        if (private) try t.mark("secret", true);
+        const none = if (private) "\"active\":true,\"response\":null" else "\"active\":false,\"response\":null";
+        try Ask.expect(t, try t.withKey(t.boss), "{}", none, boss);
+        try Ask.expect(t, "{\"via_agent\":true}", in_params, none, boss);
+        try Ask.expect(t, try t.withKey(t.boss), from_app, if (private) "\"active\":true," ++ shown else "\"active\":false," ++ shown, boss);
+        // An old key, a made-up one, two proofs that disagree, none, garbage.
+        for ([_][]const u8{ try t.withKey(expired), try t.withKey("vck1_nope"), try t.withKey("vck1_" ++ comptime @as([64]u8, @splat('0'))), both, "{\"via_agent\":true}", "true" }) |caller|
+            try Ask.expect(t, caller, "{}", none, "null");
+        // A bad key is not made good by one elsewhere.
+        try Ask.expect(t, try t.withKey(expired), in_params, none, "null");
+        // A person's app.
+        try Ask.expect(t, "", "{}", "\"active\":false,\"response\":null", "null");
+    }
 }
 
 test "a chat that turns private while an agent waits for its next words says none" {

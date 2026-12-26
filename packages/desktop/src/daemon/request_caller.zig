@@ -15,7 +15,8 @@ pub const FIELD = "caller";
 /// Asks the daemon to hide private chats in what the desktop app answered: to
 /// the daemon the app is the person, so the app itself hides nothing.
 /// `{response}` in, `{active, response}` out; without `response` only `active`.
-/// Never an error for what the app has already done.
+/// Never an error for what the app has already done. `caller` is the chat this
+/// agent is proven to be, `{workspace_id, thread_id}`, or null.
 pub const METHOD_FILTER = "chat.private.filter";
 pub const PRIVATE_TITLE = "Private chat";
 
