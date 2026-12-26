@@ -1,21 +1,56 @@
 name: Mobile model staleness
 on:
-  pull_request: {}
+  pull_request:
+    # Everything the generator reads, and the two files it checks. Keep both lists the same.
+    paths:
+      - .github/workflows/mobile-models.yml
+      - packages/client_core/**
+      - packages/headless/**
+      - packages/zig_dif/**
+      - packages/zig_markdown/**
+      - packages/mobile_android/app/src/main/java/dev/verdeai/core/CoreModels.kt
+      - packages/mobile_ios/App/CoreModels.swift
   push:
     branches: [master]
+    paths:
+      - .github/workflows/mobile-models.yml
+      - packages/client_core/**
+      - packages/headless/**
+      - packages/zig_dif/**
+      - packages/zig_markdown/**
+      - packages/mobile_android/app/src/main/java/dev/verdeai/core/CoreModels.kt
+      - packages/mobile_ios/App/CoreModels.swift
 permissions:
   contents: read
 jobs:
   check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
+    env:
+      ZIG_VERSION: 0.17.1
+      ZIG_GLOBAL_CACHE_DIR: ${{ github.workspace }}/.cache/zig-global
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-      - name: Install Zig 0.17.1
+      # ziglang.org is sometimes so slow that the download alone ran into the job's time limit.
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: zig
+        with:
+          path: .cache/zig-toolchain
+          key: zig-toolchain-x86_64-linux-${{ env.ZIG_VERSION }}
+      - name: Install Zig
         run: |
-          curl -fL --retry 5 https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o zig.tar.xz
-          tar -xf zig.tar.xz
-          echo "$PWD/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
+          if [ ! -x .cache/zig-toolchain/zig ]; then
+            curl -fL --retry 5 --retry-delay 2 "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" -o zig.tar.xz
+            mkdir -p .cache/zig-toolchain
+            tar -xf zig.tar.xz -C .cache/zig-toolchain --strip-components=1
+          fi
+          echo "$PWD/.cache/zig-toolchain" >> "$GITHUB_PATH"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            .cache/zig-global
+            packages/client_core/zig-pkg
+          key: mobile-models-zig-${{ env.ZIG_VERSION }}-${{ hashFiles('packages/client_core/build.zig', 'packages/client_core/build.zig.zon') }}
       - name: Check committed native models
         working-directory: packages/client_core
         run: zig build models-check --release=safe
