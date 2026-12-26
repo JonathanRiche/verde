@@ -92,6 +92,7 @@ pub fn verifyOwnerDevice(
     if (device.max_access_mode != null) {
         return error.OwnerAuthorityRequired;
     }
+    if (device.preset) |preset| if (preset != .full) return error.OwnerAuthorityRequired;
 
     const intro_authorized = peer_intro_store.isDeviceAuthorized(conn, device.device_id) catch false;
 
@@ -552,6 +553,20 @@ test "peer intro: verifyOwnerDevice accepts uncapped Full device and rejects Cha
     var chat_params: std.json.ObjectMap = .empty;
     try chat_params.put(arena, "device_id", .{ .string = &chat_dev.device_id });
     try std.testing.expectError(error.OwnerAuthorityRequired, verifyOwnerDevice(std.testing.allocator, conn, .{ .object = chat_params }));
+
+    // Monitor has device:write, for its notifications.
+    var monitor_grant = try access_store.createPairingGrant(std.testing.io, conn, .{ .access_protocol_version = access.ACCESS_PROTOCOL_VERSION, .preset = .monitor }, 1_320);
+    defer monitor_grant.clear();
+    var monitor_dev = try access_store.exchangePairingGrant(std.testing.io, conn, .{
+        .access_protocol_version = access.ACCESS_PROTOCOL_VERSION,
+        .grant_id = &monitor_grant.grant_id,
+        .pairing_token = .{ .bytes = &monitor_grant.pairing_token },
+        .device_label = "Monitor",
+    }, 1_340);
+    defer monitor_dev.clear();
+    var monitor_params: std.json.ObjectMap = .empty;
+    try monitor_params.put(arena, "device_id", .{ .string = &monitor_dev.device_id });
+    try std.testing.expectError(error.OwnerAuthorityRequired, verifyOwnerDevice(std.testing.allocator, conn, .{ .object = monitor_params }));
 
     // 3. Supervised/capped device even with device:write -> rejected fail-closed.
     var sup_grant = try access_store.createPairingGrant(std.testing.io, conn, .{

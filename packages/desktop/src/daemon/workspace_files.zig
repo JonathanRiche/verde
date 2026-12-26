@@ -15,7 +15,7 @@ const workspace_folders = @import("../workspace/folders.zig");
 
 const proto = headless.workspace_files_protocol;
 
-pub const Error = std.mem.Allocator.Error || error{ InvalidPath, RootNotFound, PathOutsideRoots, FileNotFound, NotDir, NotFile, BelongsToGit };
+pub const Error = std.mem.Allocator.Error || error{ InvalidPath, RootNotFound, PathOutsideRoots, FileNotFound, NotDir, NotFile, BelongsToGit, NotForDevice };
 pub const WriteError = Error || error{ Conflict, TooLarge, NotText, InvalidContent, WriteFailed };
 
 /// Workspace home first (id `home`), then enabled `verde.toml` folders (id =
@@ -150,6 +150,24 @@ fn refuseGitFolder(io: std.Io, dir: std.Io.Dir) Error!void {
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
     const len = dir.realPath(io, &buffer) catch return error.BelongsToGit;
     if (belongsToGit(io, buffer[0..len])) return error.BelongsToGit;
+}
+
+/// Whether the file is an ordinary one of the workspace. Names that begin with
+/// a dot, and `verde.toml`, are where programs keep what they run and with which
+/// rights, and folders that `verde.toml` adds may lie anywhere.
+fn writableByDevice(io: std.Io, folder: []const u8, parent: std.Io.Dir, name: []const u8) bool {
+    var home = std.Io.Dir.openDirAbsolute(io, folder, .{}) catch return false;
+    defer home.close(io);
+    var home_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var parent_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const home_path = home_buffer[0 .. home.realPath(io, &home_buffer) catch return false];
+    const parent_path = parent_buffer[0 .. parent.realPath(io, &parent_buffer) catch return false];
+    if (!std.mem.startsWith(u8, parent_path, home_path)) return false;
+    const below = parent_path[home_path.len..];
+    if (below.len > 0 and !std.fs.path.isSep(below[0]) and !std.fs.path.isSep(home_path[home_path.len - 1])) return false;
+    var parts = std.mem.tokenizeAny(u8, below, "/\\");
+    while (parts.next()) |part| if (part[0] == '.') return false;
+    return name[0] != '.' and !std.ascii.eqlIgnoreCase(name, workspace_folders.CONFIG_FILENAME);
 }
 
 fn lessThan(_: void, a: proto.Entry, b: proto.Entry) bool {
@@ -328,6 +346,12 @@ pub fn read(arena: std.mem.Allocator, io: std.Io, roots: []const proto.Root, roo
 /// with the same permission bits, syncs, re-checks the base, then renames it
 /// over the target. Never creates, deletes or follows a symlinked target.
 pub fn write(arena: std.mem.Allocator, io: std.Io, roots: []const proto.Root, root_id: []const u8, requested: []const u8, content: []const u8, base_sha256: []const u8) WriteError!proto.WriteResult {
+    return writeOnlyIn(null, arena, io, roots, root_id, requested, content, base_sha256);
+}
+
+/// `write` for a device limited to supervised work, which gets no further than
+/// `only_in`, the workspace's own folder.
+pub fn writeOnlyIn(only_in: ?[]const u8, arena: std.mem.Allocator, io: std.Io, roots: []const proto.Root, root_id: []const u8, requested: []const u8, content: []const u8, base_sha256: []const u8) WriteError!proto.WriteResult {
     if (!proto.validSha256Hex(base_sha256)) return error.InvalidContent;
     if (content.len > proto.MAX_WRITE_BYTES) return error.TooLarge;
     if (!proto.writableText(content)) return error.InvalidContent;
@@ -347,6 +371,7 @@ pub fn write(arena: std.mem.Allocator, io: std.Io, roots: []const proto.Root, ro
     defer parent.close(io);
     if (std.ascii.eqlIgnoreCase(name, ".git")) return error.BelongsToGit;
     try refuseGitFolder(io, parent);
+    if (only_in) |folder| if (!writableByDevice(io, folder, parent, name)) return error.NotForDevice;
     // The rename replaces the directory entry, so a symlinked target would
     // turn into a regular file; refuse rather than write through it.
     const entry = parent.statFile(io, name, .{ .follow_symlinks = false }) catch |err| return switch (err) {
@@ -722,4 +747,48 @@ test "what git keeps for itself is neither listed, read nor written" {
     }
     try std.testing.expectEqualStrings(text, try dir.readFileAlloc(io, "root/.git/config", a, .limited(64)));
     try std.testing.expectEqualStrings(text, try dir.readFileAlloc(io, "root/shared/config", a, .limited(64)));
+}
+
+test "a limited device writes ordinary files below the workspace's own folder" {
+    var f = try TestFixture.init();
+    defer f.deinit();
+    const a = f.arena_state.allocator();
+    const io = std.testing.io;
+    const text = "before\n";
+    const hash = proto.sha256Hex(text);
+    for ([_][]const u8{ "root/.config/sub", "root/src/.hidden", "root-other" }) |path| try f.tmp.dir.createDirPath(io, path);
+    for ([_][]const u8{ "root/plain.txt", "root/src/plain.txt", "root/.envrc", "root/verde.toml", "root/src/VERDE.toml", "root/.config/sub/a.txt", "root/src/.hidden/a.txt", "root-other/a.txt", "outside/a.txt" }) |path|
+        try f.tmp.dir.writeFile(io, .{ .sub_path = path, .data = text });
+    try f.tmp.dir.symLink(io, ".config/sub", "root/linked", .{ .is_directory = true });
+    const roots = try a.dupe(proto.Root, &.{
+        f.roots()[0],
+        // Folders that `verde.toml` adds.
+        .{ .id = "beside", .name = "beside", .path = try std.fs.path.join(a, &.{ f.base, "root-other" }) },
+        .{ .id = "hidden", .name = "hidden", .path = try std.fs.path.join(a, &.{ f.root, ".config" }) },
+        .{ .id = "src", .name = "src", .path = try std.fs.path.join(a, &.{ f.root, "src" }) },
+    });
+    for ([_]struct { []const u8, []const u8, bool }{
+        .{ "home", ".envrc", false },
+        .{ "home", "verde.toml", false },
+        .{ "home", "src/VERDE.toml", false },
+        .{ "home", ".config/sub/a.txt", false },
+        .{ "home", "src/.hidden/a.txt", false },
+        .{ "beside", "a.txt", false },
+        .{ "hidden", "sub/a.txt", false },
+        .{ "home", "plain.txt", true },
+        .{ "src", "plain.txt", true },
+    }) |case| {
+        errdefer std.debug.print("{s} {s}\n", .{ case[0], case[1] });
+        const written = writeOnlyIn(f.root, a, io, roots, case[0], case[1], "after\n", &hash);
+        if (case[2]) {
+            _ = try written;
+        } else {
+            try std.testing.expectError(error.NotForDevice, written);
+            // The computer itself may.
+            _ = try write(a, io, roots, case[0], case[1], text, &hash);
+        }
+    }
+    if (FOLLOWS_INNER_LINKS) try std.testing.expectError(error.NotForDevice, writeOnlyIn(f.root, a, io, roots, "home", "linked/a.txt", "after\n", &hash));
+    // A workspace folder that is gone allows nothing.
+    try std.testing.expectError(error.NotForDevice, writeOnlyIn("/nonexistent/verde", a, io, roots, "home", "plain.txt", text, &proto.sha256Hex("after\n")));
 }

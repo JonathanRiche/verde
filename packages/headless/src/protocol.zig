@@ -457,6 +457,7 @@ pub const RUNTIME_CAPABILITY_NAMES = RUNTIME_CAPABILITY_NAMES_BASE ++
         workspace_files_protocol.WRITE_CAPABILITY,
         COMPANION_REMOTE_HOSTS_CAPABILITY,
         ACCESS_ACTOR_CAPABILITY,
+        ACCESS_DEVICE_LIMIT_CAPABILITY,
         CHAT_REPLY_TO_CAPABILITY,
         DEVICE_CLIENT_INFO_CAPABILITY,
         PEER_INTRODUCE_CAPABILITY,
@@ -517,6 +518,13 @@ pub const CHAT_SKILL_USES_CAPABILITY: []const u8 = "chat.skill_uses.v1";
 /// chat opened here from a paired machine stays supervised, and so do the
 /// chats it opens.
 pub const CHAT_OPENER_ACCESS_CAPABILITY: []const u8 = "chat.opener_access.v1";
+/// The daemon applies `access_protocol.LimitedUse` to a paired device that is
+/// limited to supervised work, and reads the gateway's `_gateway_actor` on every
+/// method. A gateway forwards nothing but reads from such a device without it.
+pub const ACCESS_DEVICE_LIMIT_CAPABILITY: []const u8 = "access.device_limit.v1";
+/// The `orchestration_note` of a message spoken on a phone. The host takes no
+/// other note from a device limited to supervised work.
+pub const VOICE_TURN_NOTE = "<voice_turn>The user spoke this message aloud from their phone and will hear your reply read aloud. Start with one short spoken acknowledgement sentence before using tools. Keep the reply brief and conversational: plain sentences, no markdown, no code blocks, no tables, no lists of file paths; say numbers and names naturally. Put anything long in a follow-up chat instead of reading it out.</voice_turn>";
 /// `device.client_info.report`: a paired phone reports its app version, build
 /// and allowlisted troubleshooting settings (gateway-bound to the device);
 /// store-backed. Clients report only when the host advertises this.

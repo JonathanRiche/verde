@@ -59,6 +59,7 @@ pub const Error = error{
     CommitFailed,
     MissingIdentity,
     TurnsRunning,
+    HookWouldRun,
     BranchCreateFailed,
 };
 
@@ -78,6 +79,9 @@ pub const Git = struct {
     arena: std.mem.Allocator,
     env: std.process.Environ.Map,
     executable: []const u8,
+    /// Off for a device limited to supervised work: a hook is a program that a
+    /// supervised agent may have written without asking, and runs unasked.
+    runs_hooks: bool = true,
 
     pub fn init(arena: std.mem.Allocator) Error!Git {
         var env = process_env.buildAugmentedEnvMap(arena) catch return error.GitUnavailable;
@@ -113,11 +117,11 @@ pub const Git = struct {
     };
 
     pub fn run(self: *Git, cwd: []const u8, args: []const []const u8, options: RunOptions) Error!Result {
-        const argv = self.arena.alloc([]const u8, args.len + 3) catch return error.OutOfMemory;
+        const settings: []const []const u8 = if (self.runs_hooks) &.{ "-c", "core.quotepath=off" } else &.{ "-c", "core.quotepath=off", "-c", "core.hooksPath=/dev/null" };
+        const argv = self.arena.alloc([]const u8, 1 + settings.len + args.len) catch return error.OutOfMemory;
         argv[0] = self.executable;
-        argv[1] = "-c";
-        argv[2] = "core.quotepath=off";
-        @memcpy(argv[3..], args);
+        @memcpy(argv[1..][0..settings.len], settings);
+        @memcpy(argv[1 + settings.len ..], args);
 
         // Per-call env deltas without disturbing the shared map.
         if (options.read_only) {
@@ -2244,7 +2248,48 @@ pub const CommitInput = struct {
     /// Sanitized preferred name (see `sanitizeFeatureBranchName`); when set
     /// the commit lands on a new, uniquely named branch created at HEAD.
     new_branch: ?[]const u8 = null,
+    runs_hooks: bool = true,
 };
+
+pub const HOOK_REFUSAL = "Git would run a hook here, a program that belongs to this repository. This device can't start programs. Use the computer.";
+
+/// Leaves hooks off for a limited device, or says that one of `names` would have
+/// run: what the person counts on must not be skipped without a word. Null asks
+/// for any hook.
+fn withoutHooks(git: *Git, root: []const u8, names: ?[]const []const u8) Error!enum { off, would_run } {
+    defer git.runs_hooks = false;
+    const configured = try git.run(root, &.{ "config", "--get-regexp", "^hook\\." }, .{});
+    if (configured.exit_code != 1) return .would_run;
+    const asked = try git.run(root, &.{ "rev-parse", "--git-path", "hooks" }, .{});
+    if (!asked.ok()) return .would_run;
+    const folder = std.fs.path.resolve(git.arena, &.{ root, std.mem.trimEnd(u8, asked.stdout, "\r\n") }) catch return error.OutOfMemory;
+    var threaded = std.Io.Threaded.init_single_threaded;
+    const io = threaded.io();
+    var dir = std.Io.Dir.openDirAbsolute(io, folder, .{ .iterate = true }) catch |err| return switch (err) {
+        error.FileNotFound, error.NotDir => .off,
+        else => .would_run,
+    };
+    defer dir.close(io);
+    if (names) |wanted| {
+        for (wanted) |name| if (isProgram(io, dir, name)) return .would_run;
+        return .off;
+    }
+    var entries = dir.iterate();
+    while (entries.next(io) catch return .would_run) |entry| {
+        if (!std.mem.endsWith(u8, entry.name, ".sample") and isProgram(io, dir, entry.name)) return .would_run;
+    }
+    return .off;
+}
+
+/// Git leaves out a hook that nobody may execute.
+fn isProgram(io: std.Io, dir: std.Io.Dir, name: []const u8) bool {
+    const stat = dir.statFile(io, name, .{}) catch return false;
+    if (stat.kind != .file) return false;
+    return if (comptime std.Io.File.Permissions.has_executable_bit) stat.permissions.toMode() & 0o111 != 0 else true;
+}
+
+const COMMIT_HOOKS = [_][]const u8{ "reference-transaction", "post-index-change" };
+const PUSH_HOOKS = [_][]const u8{ "pre-push", "reference-transaction" };
 
 /// Commit the selected hunks of one repository. Runs git; call unlocked.
 pub fn commitRepo(arena: std.mem.Allocator, input: CommitInput) Error!RepoCommitResult {
@@ -2255,6 +2300,7 @@ pub fn commitRepo(arena: std.mem.Allocator, input: CommitInput) Error!RepoCommit
     var git = try Git.init(arena);
     defer git.deinit();
     const root = repo.root;
+    if (!input.runs_hooks and try withoutHooks(&git, root, if (input.push) &(COMMIT_HOOKS ++ PUSH_HOOKS) else &COMMIT_HOOKS) == .would_run) return error.HookWouldRun;
 
     var add_paths: std.ArrayList([]const u8) = .empty;
     var committed_paths: std.ArrayList([]const u8) = .empty;
@@ -2548,17 +2594,20 @@ pub fn push(git: *Git, root: []const u8) Error!PushOutcome {
 }
 
 /// Push `root`'s current branch (see `push`). Never touches the working tree.
-pub fn pushRepo(arena: std.mem.Allocator, root: []const u8) Error!PushOutcome {
+pub fn pushRepo(arena: std.mem.Allocator, root: []const u8, runs_hooks: bool) Error!PushOutcome {
     var git = try Git.init(arena);
     defer git.deinit();
+    if (!runs_hooks and try withoutHooks(&git, root, &PUSH_HOOKS) == .would_run) return .{ .status = .failed, .message = HOOK_REFUSAL };
     return push(&git, root);
 }
 
 /// `git pull --rebase --autostash` then push. Refused while chats are running
 /// in the repository because autostash rewrites the shared working tree.
-pub fn pullAndPush(arena: std.mem.Allocator, root: []const u8) Error!PushOutcome {
+pub fn pullAndPush(arena: std.mem.Allocator, root: []const u8, runs_hooks: bool) Error!PushOutcome {
     var git = try Git.init(arena);
     defer git.deinit();
+    // A rebase runs most of them.
+    if (!runs_hooks and try withoutHooks(&git, root, null) == .would_run) return .{ .status = .failed, .message = HOOK_REFUSAL };
     const pulled = try git.run(root, &.{ "pull", "--rebase", "--autostash" }, .{ .read_only = false, .timeout_ms = PUSH_TIMEOUT_MS });
     if (!pulled.ok()) {
         return .{ .status = .failed, .message = lastNonEmptyLine(pulled.stderr) orelse "git pull --rebase failed" };
@@ -3309,6 +3358,88 @@ test "a first commit works, but not over one made at the same moment" {
     _ = try repo.runGit(&.{ "update-ref", "-d", "HEAD" });
     _ = try commitNewFile(&repo, &review, null);
     try testing.expectEqualStrings("from verde", try repo.runGit(&.{ "log", "--format=%s", "main" }));
+}
+
+test "a limited device pushes and commits only where git runs no hook" {
+    if (!std.Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    var repo = (try TestRepo.init()) orelse return error.SkipZigTest;
+    defer repo.deinit();
+    var remote = (try TestRepo.init()) orelse return error.SkipZigTest;
+    defer remote.deinit();
+    const arena = repo.arena_state.allocator();
+    _ = try remote.runGit(&.{ "config", "receive.denyCurrentBranch", "ignore" });
+    try repo.write("a.txt", "1\n");
+    try repo.commitAll("init");
+    _ = try repo.runGit(&.{ "remote", "add", "origin", remote.root });
+    // The same whatever the computer's own git settings say.
+    _ = try repo.runGit(&.{ "config", "core.hooksPath", ".git/hooks" });
+    _ = try repo.runGit(&.{ "push", "-q", "-u", "origin", "main" });
+
+    const S = struct {
+        fn hook(r: *TestRepo, name: []const u8, runnable: bool) !void {
+            var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+            defer threaded.deinit();
+            const io = threaded.io();
+            try r.tmp.dir.createDirPath(io, ".git/hooks");
+            var buffer: [128]u8 = undefined;
+            const path = try std.fmt.bufPrint(&buffer, ".git/hooks/{s}", .{name});
+            try r.tmp.dir.writeFile(io, .{ .sub_path = path, .data = "#!/bin/sh\necho ran >> \"$(git rev-parse --show-toplevel)/ran\"\n", .flags = .{ .permissions = .fromMode(if (runnable) 0o755 else 0o644) } });
+        }
+        fn remove(r: *TestRepo, name: []const u8) !void {
+            var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+            defer threaded.deinit();
+            var buffer: [128]u8 = undefined;
+            try r.tmp.dir.deleteFile(threaded.io(), try std.fmt.bufPrint(&buffer, ".git/hooks/{s}", .{name}));
+        }
+        fn ran(r: *TestRepo) bool {
+            var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+            defer threaded.deinit();
+            _ = r.tmp.dir.statFile(threaded.io(), "ran", .{}) catch return false;
+            return true;
+        }
+        fn asks(r: *TestRepo, names: ?[]const []const u8) !bool {
+            var git = try Git.init(r.arena_state.allocator());
+            defer git.deinit();
+            const answer = try withoutHooks(&git, r.root, names);
+            try testing.expect(!git.runs_hooks);
+            return answer == .would_run;
+        }
+    };
+    // A sample and one nobody may execute aren't run by git either.
+    try S.hook(&repo, "pre-push.sample", true);
+    try S.hook(&repo, "pre-push", false);
+    try testing.expect(!try S.asks(&repo, &PUSH_HOOKS));
+    try testing.expect(!try S.asks(&repo, null));
+    try S.remove(&repo, "pre-push");
+    try S.hook(&repo, "pre-push", true);
+    try testing.expect(try S.asks(&repo, &PUSH_HOOKS));
+    try testing.expect(!try S.asks(&repo, &COMMIT_HOOKS));
+    try testing.expect(try S.asks(&repo, null));
+    for ([_]PushOutcome{ try pushRepo(arena, repo.root, false), try pullAndPush(arena, repo.root, false) }) |refused| {
+        try testing.expectEqual(.failed, refused.status);
+        try testing.expectEqualStrings(HOOK_REFUSAL, refused.message.?);
+    }
+    try testing.expect(!S.ran(&repo));
+    // One in a folder that the repository names, and one that its settings name.
+    try S.remove(&repo, "pre-push");
+    try testing.expect(!try S.asks(&repo, null));
+    _ = try repo.runGit(&.{ "config", "hook.check.command", "touch ran" });
+    try testing.expect(try S.asks(&repo, &PUSH_HOOKS));
+    _ = try repo.runGit(&.{ "config", "--remove-section", "hook.check" });
+    try testing.expect(!try S.asks(&repo, null));
+    try testing.expectEqual(.pushed, (try pushRepo(arena, repo.root, false)).status);
+
+    // A commit made this way runs few hooks, but `reference-transaction` is one.
+    try repo.write("a.txt", "2\n");
+    const claims = [_]ClaimView{.{ .path = "a.txt", .workspace_id = "ws", .thread_id = "c", .unclear = false }};
+    var review = try buildReview(testing.allocator, .{ .id = "r", .workspace_id = "ws", .thread_id = "c", .repos = &.{.{ .root = repo.root, .claims = &claims }}, .now_ms = 1 });
+    defer review.deinit();
+    const input: CommitInput = .{ .review = &review, .selection = .{ .root = repo.root, .files = &.{.{ .path = "a.txt" }} }, .message = "second", .push = false, .nonce = 9, .runs_hooks = false };
+    try S.hook(&repo, "reference-transaction", true);
+    try testing.expectError(error.HookWouldRun, commitRepo(arena, input));
+    try testing.expect(!S.ran(&repo));
+    try S.remove(&repo, "reference-transaction");
+    try testing.expectEqual(@as(usize, 1), (try commitRepo(arena, input)).files);
 }
 
 test "branch names sanitize like feature slugs and avoid collisions" {

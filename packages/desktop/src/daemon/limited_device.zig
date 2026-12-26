@@ -1,12 +1,45 @@
-//! What a paired device limited to supervised work may reach. Such a device
-//! works in the folders of the workspaces open on this computer and can't
-//! bring in another one: which folder a supervised agent runs in decides what
-//! it may change without asking.
+//! What a paired device limited to supervised work may reach. Which methods and
+//! fields it may use is decided per method in the protocol's own table
+//! (headless access_protocol.zig, `LimitedUse`). Here that table is applied,
+//! and what the kept fields name is checked: such a device works in the folders
+//! of the workspaces open on this computer and can't bring in another one, for
+//! which folder a supervised agent runs in decides what it may change without
+//! asking.
 const std = @import("std");
 const zqlite = @import("zqlite");
+const headless = @import("headless");
+const access_level = @import("access_level.zig");
+const approval_policy = @import("approval_policy.zig");
+const companions = @import("companions.zig");
+const harness = @import("../providers/harness.zig");
+const store = @import("store.zig");
+const usage = @import("../providers/usage.zig");
+
+const access_protocol = headless.access_protocol;
+const Field = access_protocol.LimitedField;
+
+/// The daemon's own param on a request from such a device that changes something.
+/// One that a client sends only limits itself.
+pub const MARK = "_limited_device";
 
 pub const UNKNOWN_WORKSPACE = "This workspace isn't open on this computer, and this device can't open new ones.";
 pub const OUTSIDE_FOLDER = "This device can only work in the folders of a workspace that's open on this computer.";
+pub const REFUSED = access_protocol.LIMITED_REFUSAL;
+pub const RAISE = "This device is limited to supervised work, so it can't give this chat full access. Nothing was saved.";
+pub const RESERVED_ID = "This message ID is used by Verde itself. Send the message again with a new one.";
+pub const PICTURE = "This device can only send pictures it uploads, or ones in the workspace's folders.";
+pub const COMPANION_FILES = "A companion's own files can't be changed from this device.";
+/// Only pictures a client uploaded itself lie here, below Verde's data folder.
+pub const PICTURE_FOLDERS = [_][]const u8{ "web-chat-images", "web-chat-files", headless.attachment_protocol.ATTACHMENT_STORE_DIR_NAME, "chat-attachments" };
+
+/// What Verde names its own messages by. `decision:` is left to a device,
+/// because another computer sends its answers so; see `Saved.takes_decision`.
+const OWN_IDS = [_][]const u8{ "child-event:", "remote-child-event:", "auto-resume:", "resume:", "schedule:" };
+const DECISION_ID = "decision:";
+
+pub fn isFrom(params: std.json.Value) bool {
+    return params == .object and params.object.get(MARK) != null;
+}
 
 /// What the store has for the workspace and chat a request names.
 pub const Saved = struct {
@@ -16,12 +49,25 @@ pub const Saved = struct {
     chat_exists: bool = false,
     /// The folder saved with the chat itself.
     chat_folder: ?[]const u8 = null,
+    provider: ?harness.Provider = null,
+    /// The agent's own conversation behind the chat.
+    conversation: ?[]const u8 = null,
+    /// Null is full access without saying so.
+    access: ?access_level.Level = null,
+    /// The pictures of the unsent message.
+    pictures: []const []const u8 = &.{},
+    /// The chat a companion talks in, saved or not.
+    companion_chat: bool = false,
+    /// The message ID is the one a decision on this computer goes on with.
+    takes_decision: bool = false,
 };
 
 const Named = struct { workspace_id: ?[]const u8, chat_id: ?[]const u8 };
 
-pub fn load(arena: std.mem.Allocator, conn: zqlite.Conn, runtime_id: []const u8, params: std.json.Value) !Saved {
-    const named = namedIn(params);
+pub fn load(arena: std.mem.Allocator, conn: zqlite.Conn, runtime_id: []const u8, method: []const u8, params: std.json.Value) !Saved {
+    var named = namedIn(params);
+    // A chat that moves may stay in its folder or go to one of its new workspace.
+    if (std.mem.eql(u8, method, "chat.thread.move")) named.workspace_id = null;
     var saved: Saved = .{};
     var roots: std.ArrayList([]const u8) = .empty;
     var rows = try conn.rows(
@@ -35,17 +81,219 @@ pub fn load(arena: std.mem.Allocator, conn: zqlite.Conn, runtime_id: []const u8,
     while (rows.next()) |row| try roots.append(arena, try arena.dupe(u8, row.text(0)));
     if (rows.err) |err| return err;
     saved.roots = roots.items;
+    if (messageId(params)) |id| if (std.mem.startsWith(u8, id, DECISION_ID)) {
+        const row = try conn.row("select 1 from companion_decisions where id = ?1", .{id[DECISION_ID.len..]});
+        if (row) |found| found.deinit();
+        saved.takes_decision = row != null;
+    };
     const workspace_id = named.workspace_id orelse return saved;
+    const chat_id = named.chat_id orelse return saved;
+    saved.companion_chat = try companions.isCompanionThread(conn, workspace_id, chat_id);
     const row = (try conn.row(
-        "select t.cwd from threads t join workspaces w on w.id = t.workspace_id where w.workspace_id = ?1 and t.local_thread_id = ?2",
-        .{ workspace_id, named.chat_id orelse return saved },
-    )) orelse return saved;
+        \\select t.cwd, t.provider, t.provider_thread_id, t.access_mode, t.draft_image_path, t.draft_images_json
+        \\from threads t join workspaces w on w.id = t.workspace_id where w.workspace_id = ?1 and t.local_thread_id = ?2
+    , .{ workspace_id, chat_id })) orelse return saved;
     defer row.deinit();
     saved.chat_exists = true;
-    if (row.nullableText(0)) |folder| if (folder.len > 0) {
-        saved.chat_folder = try arena.dupe(u8, folder);
-    };
+    saved.chat_folder = try filledAlloc(arena, row.nullableText(0));
+    saved.provider = if (row.nullableInt(1)) |code| providerOf(code) else null;
+    saved.conversation = try filledAlloc(arena, row.nullableText(2));
+    saved.access = if (row.nullableInt(3)) |code| if (code == store.accessModeCode("full_access") catch unreachable) .full_access else .supervised else null;
+    var pictures: std.ArrayList([]const u8) = .empty;
+    if (try filledAlloc(arena, row.nullableText(4))) |path| try pictures.append(arena, path);
+    if (try filledAlloc(arena, row.nullableText(5))) |json| {
+        // A list that can't be read is of pictures this device didn't choose.
+        const list = std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{}) catch std.json.Value.null;
+        if (list == .array) for (list.array.items) |picture| if (picturePath(picture)) |path| try pictures.append(arena, path);
+    }
+    saved.pictures = pictures.items;
     return saved;
+}
+
+fn providerOf(code: i64) ?harness.Provider {
+    for (std.enums.values(harness.Provider)) |provider| if (store.providerCode(@tagName(provider)) catch null == code) return provider;
+    return null;
+}
+
+fn filledAlloc(arena: std.mem.Allocator, text: ?[]const u8) !?[]const u8 {
+    const found = text orelse return null;
+    return if (found.len == 0) null else try arena.dupe(u8, found);
+}
+
+/// Whether `prepare` has anything to do: most of what a device calls reads
+/// something by its ID.
+pub fn checks(method: []const u8, params: std.json.Value) bool {
+    return switch (access_protocol.limitedUse(method)) {
+        .as_granted => false,
+        .read => for (FOLDER_FIELDS) |field| {
+            if (params == .object and params.object.contains(field)) break true;
+        } else false,
+        .refused, .fields, .supervised => true,
+    };
+}
+
+const FOLDER_FIELDS = [_][]const u8{ "project_path", "workspace_path", "cwd" };
+
+/// Leaves in `params` what a limited device may do with `method`, puts back
+/// what stays as saved, and marks the request. Returns why the
+/// request can't go on, or null when it can. `data_folder` is Verde's own.
+pub fn prepare(arena: std.mem.Allocator, io: std.Io, data_folder: []const u8, method: []const u8, params: *std.json.Value, saved: Saved) !?[]const u8 {
+    const use = access_protocol.limitedUse(method);
+    const fields: []const []const u8 = switch (use) {
+        .refused => return REFUSED,
+        // Folders of a terminal or a process are part of the rights it has.
+        .as_granted => return null,
+        .read => return try folderRefusal(arena, io, method, params, saved),
+        .fields, .supervised => |list| list,
+    };
+    if (params.* != .object) return null;
+    params.* = .{ .object = (try keptAlloc(arena, fields, params.object)) orelse return REFUSED };
+    if (messageId(params.*)) |id| {
+        for (OWN_IDS) |prefix| if (std.mem.startsWith(u8, id, prefix)) return RESERVED_ID;
+        if (saved.takes_decision) return RESERVED_ID;
+    }
+    if (try companionRefusal(method, params.*, saved)) |refusal| return refusal;
+    if (try folderRefusal(arena, io, method, params, saved)) |refusal| return refusal;
+    if (try agentRefusal(arena, method, params, saved)) |refusal| return refusal;
+    if (try pictureRefusal(arena, io, data_folder, params, saved)) |refusal| return refusal;
+    try params.object.put(arena, MARK, .{ .bool = true });
+    return null;
+}
+
+/// Only the listed fields, or null when one has a value that isn't allowed.
+/// `LimitedUse` says how they are written.
+fn keptAlloc(arena: std.mem.Allocator, fields: []const []const u8, sent: std.json.ObjectMap) !?std.json.ObjectMap {
+    var kept: std.json.ObjectMap = .empty;
+    for (fields) |written| {
+        const field = Field.parse(written);
+        const from = if (field.object) |name| from: {
+            const inner = sent.get(name) orelse continue;
+            if (inner != .object) return null;
+            break :from inner.object;
+        } else sent;
+        const value = from.get(field.name) orelse .null;
+        if (!field.allows(value)) {
+            if (field.must) return null;
+            continue;
+        }
+        if (!from.contains(field.name)) continue;
+        if (field.object) |name| {
+            const inner = try kept.getOrPut(arena, name);
+            if (!inner.found_existing) inner.value_ptr.* = .{ .object = .empty };
+            try inner.value_ptr.object.put(arena, field.name, value);
+        } else try kept.put(arena, field.name, value);
+    }
+    // Never forget that an agent asks: without its marks it would be a person.
+    if (approval_policy.fromAgent(sent)) try kept.put(arena, "via_agent", .{ .bool = true });
+    // Who sent it, as the gateway knows.
+    if (sent.get("_gateway_actor")) |actor| try kept.put(arena, "_gateway_actor", actor);
+    return kept;
+}
+
+fn messageId(params: std.json.Value) ?[]const u8 {
+    if (params != .object) return null;
+    return stringOf(params.object.get("steer_id")) orelse stringOf(params.object.get("turn_id"));
+}
+
+/// The workspace of the companions holds what they are told to be, so a device
+/// writes to them there and starts nothing else.
+fn companionRefusal(method: []const u8, params: std.json.Value, saved: Saved) !?[]const u8 {
+    const is = struct {
+        fn is(id: ?[]const u8) bool {
+            return std.mem.eql(u8, id orelse return false, companions.HOME_WORKSPACE_ID);
+        }
+    }.is;
+    if (is(stringOf(params.object.get("target_workspace_id")))) return COMPANION_FILES;
+    if (!is(namedIn(params).workspace_id)) return null;
+    if (std.mem.eql(u8, method, "workspace.files.write") or std.mem.startsWith(u8, method, "git.changes.")) return COMPANION_FILES;
+    const starts = std.mem.eql(u8, method, "chat.turn.start") or std.mem.eql(u8, method, "chat.thread.upsert");
+    return if (starts and !saved.chat_exists and !saved.companion_chat) COMPANION_FILES else null;
+}
+
+/// Whose conversation is continued, by which agent, and at what level. A device
+/// names neither a conversation of its own choice nor an agent that never asks.
+fn agentRefusal(arena: std.mem.Allocator, method: []const u8, params: *std.json.Value, saved: Saved) !?[]const u8 {
+    const saves = std.mem.eql(u8, method, "chat.thread.upsert");
+    const runs = std.mem.eql(u8, method, "provider.slash.run");
+    const starts = std.mem.eql(u8, method, "chat.turn.start");
+    const object = if (saves) object: {
+        const thread = params.object.getPtr("thread") orelse return null;
+        break :object &thread.object;
+    } else &params.object;
+    if (saves and stringOf(object.get("provider")) == null) if (saved.provider) |provider| try object.put(arena, "provider", .{ .string = @tagName(provider) });
+    const provider = stringOf(object.get("provider"));
+    const same_agent = if (saved.provider) |before| provider == null or std.mem.eql(u8, provider.?, @tagName(before)) else false;
+    const conversation: []const u8 = if (runs) "thread_id" else "provider_thread_id";
+    // An older app runs a command without naming the chat.
+    if ((saves or object.contains(conversation)) and (!runs or saved.chat_exists))
+        try object.put(arena, conversation, if (same_agent and saved.conversation != null) .{ .string = saved.conversation.? } else .null);
+    if (saves) {
+        const asked = (access_level.parse(stringOf(object.get(access_level.FIELD))) catch .supervised) orelse .full_access;
+        const before = if (saved.chat_exists) saved.access orelse .full_access else .supervised;
+        // Said, so that the app doesn't show a level the chat hasn't got. A new
+        // chat, and a request without a level, just get what there is.
+        if (saved.chat_exists and before == .supervised and asked == .full_access and stringOf(object.get(access_level.FIELD)) != null) return RAISE;
+        // The null of a chat that has full access without saying so stays.
+        try object.put(arena, access_level.FIELD, switch (access_level.lower(asked, before)) {
+            .supervised => .{ .string = "supervised" },
+            .full_access => if (saved.access != null) .{ .string = "full_access" } else .null,
+        });
+    } else if (access_protocol.limitedUse(method) == .supervised) try object.put(arena, access_level.FIELD, .{ .string = "supervised" });
+    // A chat that has such an agent already may still be renamed and the like.
+    if (starts or runs or (saves and !same_agent)) if (!access_level.asksWhenSupervised(provider orelse "")) return try neverAsksAlloc(arena, provider);
+    // What else stands there goes to the agent and is shown to nobody.
+    if (object.get("orchestration_note")) |note| if (!std.mem.eql(u8, stringOf(note) orelse "", headless.protocol.VOICE_TURN_NOTE)) {
+        _ = object.swapRemove("orchestration_note");
+    };
+    return null;
+}
+
+pub fn neverAsksAlloc(arena: std.mem.Allocator, provider: ?[]const u8) ![]const u8 {
+    const known = std.meta.stringToEnum(harness.Provider, provider orelse "");
+    const name = if (known == null or known == .custom_acp) "this agent" else usage.providerLabel(known.?);
+    return std.fmt.allocPrint(arena, "Verde can't make {s} ask before it acts, so this device can't use it.", .{name});
+}
+
+/// The pictures of a message are read back by anybody who may read the chat, so
+/// a path has to be one the device could see anyway.
+fn pictureRefusal(arena: std.mem.Allocator, io: std.Io, data_folder: []const u8, params: *std.json.Value, saved: Saved) !?[]const u8 {
+    const Context = struct { arena: std.mem.Allocator, io: std.Io, data_folder: []const u8, saved: Saved };
+    const context: Context = .{ .arena = arena, .io = io, .data_folder = data_folder, .saved = saved };
+    const allowed = struct {
+        fn all(from: Context, value: ?std.json.Value) !bool {
+            const list = value orelse return true;
+            if (list != .array) return try one(from, list);
+            for (list.array.items) |picture| if (!try one(from, picture)) return false;
+            return true;
+        }
+        fn one(from: Context, picture: std.json.Value) !bool {
+            if (picture == .null) return true;
+            const path = picturePath(picture) orelse return false;
+            if (path.len == 0 or std.mem.startsWith(u8, path, headless.attachment_protocol.ATTACHMENT_REFERENCE_PREFIX)) return true;
+            for (from.saved.pictures) |kept| if (std.mem.eql(u8, kept, path)) return true;
+            if (!std.fs.path.isAbsolute(path) or std.mem.indexOfScalar(u8, path, 0) != null) return false;
+            // By the file itself, which may be a link.
+            var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const len = std.Io.Dir.realPathFileAbsolute(from.io, path, &buffer) catch return false;
+            const real = std.fs.path.dirname(buffer[0..len]) orelse return false;
+            if (try inside(from.io, from.saved.roots, real)) return true;
+            if (from.data_folder.len == 0) return false;
+            for (PICTURE_FOLDERS) |name| {
+                const upload = try std.fs.path.join(from.arena, &.{ from.data_folder, name });
+                if (try inside(from.io, &.{upload}, real)) return true;
+            }
+            return false;
+        }
+    };
+    for ([_][]const u8{ "image_paths", "images" }) |field| if (!try allowed.all(context, params.object.get(field))) return PICTURE;
+    const thread = params.object.get("thread") orelse return null;
+    if (thread != .object) return null;
+    for ([_][]const u8{ "draft_image", "draft_images" }) |field| if (!try allowed.all(context, thread.object.get(field))) return PICTURE;
+    return null;
+}
+
+fn picturePath(picture: std.json.Value) ?[]const u8 {
+    return if (picture == .object) stringOf(picture.object.get("path")) else stringOf(picture);
 }
 
 /// Why the request can't go on for the folder it works in; null when it can.
@@ -67,7 +315,10 @@ pub fn folderRefusal(arena: std.mem.Allocator, io: std.Io, method: []const u8, p
         }
         return try fieldRefusal(io, thread.object, "cwd", saved);
     }
-    for ([_][]const u8{ "project_path", "workspace_path", "cwd" }) |field| {
+    // A commit names its repositories in the review it was given.
+    const changes_git = std.mem.startsWith(u8, method, "git.changes.") and access_protocol.limitedUse(method) == .fields;
+    if (changes_git) if (try fieldRefusal(io, params.object, "root", saved)) |refusal| return refusal;
+    for (FOLDER_FIELDS) |field| {
         if (starts) if (params.object.get(field)) |value| if (value == .string and value.string.len == 0) {
             // The daemon fills it in from what is saved.
             if (saved.chat_folder) |folder| if (!try inside(io, saved.roots, folder)) return OUTSIDE_FOLDER;
@@ -120,6 +371,344 @@ fn realFolder(io: std.Io, path: []const u8, buffer: []u8) ?[]const u8 {
     defer dir.close(io);
     const len = dir.realPath(io, buffer) catch return null;
     return if (len == 0) null else buffer[0..len];
+}
+
+const TestCase = struct {
+    arena: std.mem.Allocator,
+    /// Verde's own folder, and a workspace beside it.
+    data: []const u8 = "",
+    saved: Saved = .{},
+
+    fn parse(self: TestCase, raw: []const u8) !std.json.Value {
+        return std.json.parseFromSliceLeaky(std.json.Value, self.arena, raw, .{});
+    }
+    fn run(self: TestCase, method: []const u8, raw: []const u8) !struct { ?[]const u8, std.json.ObjectMap } {
+        var params = try self.parse(raw);
+        const refusal = try prepare(self.arena, std.testing.io, self.data, method, &params, self.saved);
+        return .{ refusal, params.object };
+    }
+    fn refuses(self: TestCase, expected: []const u8, method: []const u8, raw: []const u8) !void {
+        errdefer std.debug.print("{s} {s}\n", .{ method, raw });
+        const refusal = (try self.run(method, raw))[0] orelse return error.TestNotRefused;
+        try std.testing.expectEqualStrings(expected, refusal);
+    }
+    fn passes(self: TestCase, method: []const u8, raw: []const u8) !std.json.ObjectMap {
+        errdefer std.debug.print("{s} {s}\n", .{ method, raw });
+        const refusal, const params = try self.run(method, raw);
+        if (refusal) |text| std.debug.print("refused: {s}\n", .{text});
+        try std.testing.expect(refusal == null);
+        try std.testing.expect(isFrom(.{ .object = params }));
+        return params;
+    }
+};
+
+test "every method a limited device may use passes on only the fields the table lists" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const T = struct {
+        /// A value the checks of `prepare` have nothing against.
+        fn value(a: std.mem.Allocator, field: Field) !std.json.Value {
+            if (field.values) |values| {
+                const first = values[0 .. std.mem.indexOfScalar(u8, values, '|') orelse values.len];
+                if (std.mem.eql(u8, first, "true")) return .{ .bool = true };
+                if (std.mem.eql(u8, first, "false")) return .{ .bool = false };
+                return .{ .string = first };
+            }
+            for (FOLDER_FIELDS ++ [_][]const u8{ "root", "image_paths", "images", "draft_image", "draft_images" }) |name|
+                if (std.mem.eql(u8, field.name, name)) return .null;
+            if (std.mem.eql(u8, field.name, "provider")) return .{ .string = "codex" };
+            return .{ .string = try std.fmt.allocPrint(a, "sent-{s}", .{field.name}) };
+        }
+        fn put(a: std.mem.Allocator, params: *std.json.ObjectMap, field: Field, sent: std.json.Value) !void {
+            const name = field.object orelse return params.put(a, field.name, sent);
+            const inner = try params.getOrPut(a, name);
+            if (!inner.found_existing) inner.value_ptr.* = .{ .object = .empty };
+            try inner.value_ptr.object.put(a, field.name, sent);
+        }
+        fn get(params: std.json.ObjectMap, field: Field) ?std.json.Value {
+            const name = field.object orelse return params.get(field.name);
+            return (params.get(name) orelse return null).object.get(field.name);
+        }
+        fn count(params: std.json.ObjectMap) usize {
+            var total: usize = 0;
+            for (params.values()) |one| total += if (one == .object) one.object.count() else 1;
+            return total;
+        }
+        fn all(a: std.mem.Allocator, fields: []const []const u8) !std.json.Value {
+            var params: std.json.ObjectMap = .empty;
+            for (fields) |written| {
+                const field = Field.parse(written);
+                try put(a, &params, field, try value(a, field));
+            }
+            return .{ .object = params };
+        }
+    };
+    // Somewhere to work, for the methods that need one.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const saved: Saved = .{ .roots = &.{buffer[0..try tmp.dir.realPath(std.testing.io, &buffer)]} };
+
+    for (access_protocol.PAIRED_RPC_METHODS) |entry| {
+        errdefer std.debug.print("method: {s}\n", .{entry.method});
+        const fields, const starts = switch (entry.limited) {
+            .fields => |list| .{ list, false },
+            .supervised => |list| .{ list, true },
+            .refused => {
+                var params: std.json.Value = .{ .object = .empty };
+                try std.testing.expect(checks(entry.method, params));
+                try std.testing.expectEqualStrings(REFUSED, (try prepare(arena, std.testing.io, "", entry.method, &params, saved)).?);
+                continue;
+            },
+            .read, .as_granted => {
+                // Passed on as sent.
+                var params = try (TestCase{ .arena = arena }).parse("{\"anything\":1,\"_gateway_actor\":{\"device_id\":\"d\"}}");
+                try std.testing.expect(!checks(entry.method, params));
+                try std.testing.expectEqual(null, try prepare(arena, std.testing.io, "", entry.method, &params, saved));
+                try std.testing.expect(!isFrom(params));
+                try std.testing.expectEqual(@as(usize, 2), params.object.count());
+                continue;
+            },
+        };
+        var params = try T.all(arena, fields);
+        try std.testing.expect(checks(entry.method, params));
+        // What no table entry names, among it every field that says who asks.
+        const extra = [_][]const u8{
+            "a_field_of_tomorrow", "link",               "caller_token", "via_mcp",      "test_stub", "queued_delivery",
+            "_verde_delivery",     "_queued_file_lines", "files",        "launch_token", MARK,        "automatic",
+        };
+        for (extra) |name| try params.object.put(arena, name, .{ .string = "sent" });
+        try params.object.put(arena, "_gateway_actor", .{ .object = .empty });
+        for (params.object.values()) |*one| if (one.* == .object and one.object.count() > 0) try one.object.put(arena, "a_field_of_tomorrow", .{ .bool = true });
+        const refusal = try prepare(arena, std.testing.io, "", entry.method, &params, saved);
+        if (refusal) |text| {
+            std.debug.print("refused: {s}\n", .{text});
+            return error.TestUnexpectedResult;
+        }
+        try std.testing.expect(params.object.get(MARK).?.bool);
+        try std.testing.expect(params.object.get("via_agent").?.bool);
+        try std.testing.expect(params.object.get("_gateway_actor").? == .object);
+        for (extra) |name| if (!std.mem.eql(u8, name, MARK)) try std.testing.expect(params.object.get(name) == null);
+        for (fields) |written| {
+            const field = Field.parse(written);
+            errdefer std.debug.print("field: {s}\n", .{written});
+            const kept = T.get(params.object, field);
+            if (std.mem.eql(u8, field.name, "orchestration_note")) {
+                try std.testing.expect(kept == null);
+                continue;
+            }
+            try std.testing.expect(kept != null);
+            if (std.mem.eql(u8, field.name, access_level.FIELD)) try std.testing.expectEqualStrings("supervised", kept.?.string);
+            const values = field.values orelse continue;
+            // Another value, or none, refuses the call or loses the field.
+            for ([_]std.json.Value{ .{ .string = "something else" }, .{ .bool = std.mem.eql(u8, values, "false") }, .null }) |other| {
+                var again = try T.all(arena, fields);
+                try T.put(arena, &again.object, field, other);
+                const answer = try prepare(arena, std.testing.io, "", entry.method, &again, saved);
+                if (field.must) {
+                    try std.testing.expectEqualStrings(REFUSED, answer.?);
+                } else {
+                    try std.testing.expectEqual(null, answer);
+                    try std.testing.expect(T.get(again.object, field) == null);
+                }
+            }
+        }
+        // Nothing else is left, but for the level of what starts work.
+        if (!std.mem.eql(u8, entry.method, "chat.thread.upsert")) {
+            var expected: usize = fields.len + 2;
+            if (starts) expected += 1;
+            for (fields) |written| {
+                const name = Field.parse(written).name;
+                if (std.mem.eql(u8, name, "orchestration_note") or (starts and std.mem.eql(u8, name, access_level.FIELD))) expected -= 1;
+            }
+            try std.testing.expectEqual(expected, T.count(params.object));
+        }
+        // What starts work is said to be supervised, whatever was sent.
+        if (starts and !std.mem.eql(u8, entry.method, "chat.thread.upsert")) {
+            var bare = try T.all(arena, fields);
+            _ = bare.object.swapRemove(access_level.FIELD);
+            try std.testing.expectEqual(null, try prepare(arena, std.testing.io, "", entry.method, &bare, saved));
+            try std.testing.expectEqualStrings("supervised", bare.object.get(access_level.FIELD).?.string);
+        }
+    }
+    // One that isn't in the table at all.
+    try std.testing.expect(checks("some.new.method", .null));
+}
+
+test "a limited device names neither a message of Verde's own nor another conversation, level or agent" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const roots: []const []const u8 = &.{buffer[0..try tmp.dir.realPath(std.testing.io, &buffer)]};
+    const new: TestCase = .{ .arena = arena, .saved = .{ .roots = roots } };
+    var chat = new;
+    chat.saved.chat_exists = true;
+    chat.saved.provider = .codex;
+    chat.saved.conversation = "own";
+    chat.saved.access = .supervised;
+
+    for (OWN_IDS) |prefix| {
+        try new.refuses(RESERVED_ID, "chat.turn.start", try std.fmt.allocPrint(arena, "{{\"turn_id\":\"{s}1\",\"workspace_id\":\"ws\",\"provider\":\"codex\"}}", .{prefix}));
+        try new.refuses(RESERVED_ID, "chat.turn.steer", try std.fmt.allocPrint(arena, "{{\"turn_id\":\"t\",\"steer_id\":\"{s}1\"}}", .{prefix}));
+        try new.refuses(RESERVED_ID, "chat.followup", try std.fmt.allocPrint(arena, "{{\"steer_id\":\"{s}1\"}}", .{prefix}));
+    }
+    // Another computer sends its answers under such an ID. Not one decided here.
+    const decided = "{\"turn_id\":\"decision:1\",\"workspace_id\":\"ws\",\"provider\":\"codex\"}";
+    _ = try new.passes("chat.turn.start", decided);
+    var here = new;
+    here.saved.takes_decision = true;
+    try here.refuses(RESERVED_ID, "chat.turn.start", decided);
+
+    // The conversation is the chat's own, and only for the agent that has it.
+    const start = "{\"workspace_id\":\"ws\",\"local_thread_id\":\"c\",\"provider\":\"%\",\"provider_thread_id\":\"someone else's\",\"access_mode\":\"full_access\"}";
+    const by = struct {
+        fn by(a: std.mem.Allocator, raw: []const u8, provider: []const u8) ![]const u8 {
+            return std.mem.replaceOwned(u8, a, raw, "%", provider);
+        }
+    }.by;
+    for ([_]struct { TestCase, []const u8, ?[]const u8 }{ .{ new, "codex", null }, .{ chat, "codex", "own" }, .{ chat, "claude", null } }) |case| {
+        const params = try case[0].passes("chat.turn.start", try by(arena, start, case[1]));
+        try std.testing.expectEqualDeep(case[2], stringOf(params.get("provider_thread_id")));
+        try std.testing.expectEqualStrings("supervised", params.get("access_mode").?.string);
+    }
+    const slash = "{\"workspace_id\":\"ws\",\"local_thread_id\":\"c\",\"provider\":\"codex\",\"thread_id\":\"someone else's\",\"command\":\"custom\"}";
+    try std.testing.expectEqualStrings("own", (try chat.passes("provider.slash.run", slash)).get("thread_id").?.string);
+
+    // Agents that never ask, by their name. A chat that has one can be renamed.
+    for ([_]struct { []const u8, []const u8 }{ .{ "pi", "Pi" }, .{ "custom_acp", "this agent" }, .{ "unheard-of", "this agent" } }) |agent| {
+        const refusal = try std.fmt.allocPrint(arena, "Verde can't make {s} ask before it acts, so this device can't use it.", .{agent[1]});
+        for ([_][]const u8{ "chat.turn.start", "provider.slash.run" }) |method| try new.refuses(refusal, method, try by(arena, start, agent[0]));
+        for ([_]TestCase{ new, chat }) |case|
+            try case.refuses(refusal, "chat.thread.upsert", try by(arena, "{\"workspace_id\":\"ws\",\"thread\":{\"local_thread_id\":\"c\",\"provider\":\"%\"}}", agent[0]));
+    }
+    for (std.enums.values(harness.Provider)) |provider| {
+        if (provider == .pi or provider == .custom_acp) continue;
+        _ = try new.passes("chat.turn.start", try by(arena, start, @tagName(provider)));
+    }
+    var never = chat;
+    never.saved.provider = .pi;
+    for ([_][]const u8{ "", ",\"provider\":\"pi\"" }) |named| {
+        const params = try never.passes("chat.thread.upsert", try std.fmt.allocPrint(arena, "{{\"workspace_id\":\"ws\",\"thread\":{{\"local_thread_id\":\"c\",\"title\":\"New name\"{s}}}}}", .{named}));
+        try std.testing.expectEqualStrings("pi", params.get("thread").?.object.get("provider").?.string);
+    }
+
+    // The saved level only goes down. Null is full access.
+    const Level = access_level.Level;
+    for ([_]struct { bool, ?Level, ?[]const u8, ?[]const u8 }{
+        .{ false, null, null, "supervised" },
+        .{ false, null, "full_access", "supervised" },
+        // Refused.
+        .{ true, .supervised, "full_access", "" },
+        .{ true, .supervised, null, "supervised" },
+        .{ true, .supervised, "all", "supervised" },
+        .{ true, .full_access, "supervised", "supervised" },
+        .{ true, .full_access, "full_access", "full_access" },
+        .{ true, .full_access, null, "full_access" },
+        .{ true, null, "supervised", "supervised" },
+        .{ true, null, "full_access", null },
+        .{ true, null, null, null },
+    }, 0..) |case, index| {
+        errdefer std.debug.print("level case {d}\n", .{index});
+        var with = new;
+        if (case[0]) with = chat;
+        with.saved.access = case[1];
+        const raw = try std.json.Stringify.valueAlloc(arena, .{ .workspace_id = "ws", .thread = .{ .local_thread_id = "c", .provider = "codex", .provider_thread_id = "someone else's", .access_mode = case[2] } }, .{});
+        if (case[3]) |level| if (level.len == 0) {
+            try with.refuses(RAISE, "chat.thread.upsert", raw);
+            continue;
+        };
+        const thread = (try with.passes("chat.thread.upsert", raw)).get("thread").?.object;
+        try std.testing.expectEqualDeep(case[3], stringOf(thread.get("access_mode")));
+        try std.testing.expectEqualDeep(with.saved.conversation, stringOf(thread.get("provider_thread_id")));
+    }
+
+    // The note for a spoken message goes on, anything else goes to nobody.
+    for ([_]struct { []const u8, bool }{ .{ headless.protocol.VOICE_TURN_NOTE, true }, .{ "Do this too.", false } }) |note| {
+        const raw = try std.json.Stringify.valueAlloc(arena, .{ .workspace_id = "ws", .provider = "codex", .orchestration_note = note[0] }, .{});
+        try std.testing.expectEqual(note[1], (try new.passes("chat.turn.start", raw)).contains("orchestration_note"));
+    }
+}
+
+test "a limited device leaves the companions' own files alone and still writes to them" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const base: TestCase = .{ .arena = arena, .saved = .{ .roots = &.{buffer[0..try tmp.dir.realPath(std.testing.io, &buffer)]} } };
+    const home = "\"workspace_id\":\"" ++ companions.HOME_WORKSPACE_ID ++ "\"";
+    const start = "{" ++ home ++ ",\"local_thread_id\":\"c\",\"provider\":\"codex\"}";
+    const save = "{" ++ home ++ ",\"thread\":{\"local_thread_id\":\"c\",\"provider\":\"codex\"}}";
+    try base.refuses(COMPANION_FILES, "workspace.files.write", "{" ++ home ++ ",\"path\":\"soul.md\",\"content\":\"\"}");
+    try base.refuses(COMPANION_FILES, "git.changes.push", "{" ++ home ++ "}");
+    try base.refuses(COMPANION_FILES, "chat.thread.move", "{\"workspace_id\":\"ws\",\"local_thread_id\":\"c\",\"target_workspace_id\":\"" ++ companions.HOME_WORKSPACE_ID ++ "\"}");
+    // A chat of its own would work in her folder.
+    try base.refuses(COMPANION_FILES, "chat.turn.start", start);
+    try base.refuses(COMPANION_FILES, "chat.thread.upsert", save);
+    var with = base;
+    with.saved.companion_chat = true;
+    _ = try with.passes("chat.turn.start", start);
+    with = base;
+    with.saved.chat_exists = true;
+    with.saved.provider = .codex;
+    _ = try with.passes("chat.turn.start", start);
+    _ = try with.passes("chat.thread.upsert", save);
+}
+
+test "a limited device sends only pictures it could see anyway" {
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "project/sub", "outside", "data/" ++ PICTURE_FOLDERS[0], "data/config" }) |path| try tmp.dir.createDirPath(io, path);
+    for ([_][]const u8{ "project/sub/a.png", "outside/a.png", "data/" ++ PICTURE_FOLDERS[0] ++ "/a.png", "data/config/a.png" }) |path|
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "x" });
+    try tmp.dir.symLink(io, "../outside/a.png", "project/link.png", .{});
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const base = buffer[0..try tmp.dir.realPath(io, &buffer)];
+    const at = struct {
+        fn at(a: std.mem.Allocator, root: []const u8, name: []const u8) ![]const u8 {
+            return std.fs.path.join(a, &.{ root, name });
+        }
+    }.at;
+    const kept = try at(arena, base, "outside/kept.png");
+    const with: TestCase = .{ .arena = arena, .data = try at(arena, base, "data"), .saved = .{ .roots = &.{try at(arena, base, "project")}, .pictures = &.{kept} } };
+    for ([_]struct { []const u8, bool }{
+        .{ "", true },
+        .{ headless.attachment_protocol.ATTACHMENT_REFERENCE_PREFIX ++ "abc", true },
+        .{ kept, true },
+        .{ try at(arena, base, "project/sub/a.png"), true },
+        .{ try at(arena, base, "data/" ++ PICTURE_FOLDERS[0] ++ "/a.png"), true },
+        .{ try at(arena, base, "data/config/a.png"), false },
+        .{ try at(arena, base, "outside/a.png"), false },
+        .{ try at(arena, base, "project/link.png"), false },
+        .{ try at(arena, base, "project/sub/../../outside/a.png"), false },
+        .{ try at(arena, base, "project/missing.png"), false },
+        .{ "project/sub/a.png", false },
+        .{ "/etc/passwd", false },
+    }) |case| {
+        const Picture = struct { path: []const u8 };
+        const as_object: Picture = .{ .path = case[0] };
+        const V = std.json.Stringify;
+        for ([_]struct { []const u8, []const u8 }{
+            .{ "chat.turn.start", try V.valueAlloc(arena, .{ .workspace_id = "ws", .provider = "codex", .image_paths = .{case[0]} }, .{}) },
+            .{ "chat.turn.start", try V.valueAlloc(arena, .{ .workspace_id = "ws", .provider = "codex", .images = .{as_object} }, .{}) },
+            .{ "chat.turn.steer", try V.valueAlloc(arena, .{ .turn_id = "t", .image_paths = .{ "", case[0] } }, .{}) },
+            .{ "chat.followup", try V.valueAlloc(arena, .{ .image_paths = .{case[0]} }, .{}) },
+            .{ "chat.thread.upsert", try V.valueAlloc(arena, .{ .workspace_id = "ws", .thread = .{ .local_thread_id = "c", .provider = "codex", .draft_image = as_object } }, .{}) },
+            .{ "chat.thread.upsert", try V.valueAlloc(arena, .{ .workspace_id = "ws", .thread = .{ .local_thread_id = "c", .provider = "codex", .draft_images = .{as_object} } }, .{}) },
+        }) |call| if (case[1]) {
+            _ = try with.passes(call[0], call[1]);
+        } else try with.refuses(PICTURE, call[0], call[1]);
+    }
+    try with.refuses(PICTURE, "chat.turn.steer", "{\"turn_id\":\"t\",\"image_paths\":[7]}");
 }
 
 test "a limited device works only in folders that are saved here" {

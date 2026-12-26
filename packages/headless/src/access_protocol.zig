@@ -238,7 +238,7 @@ pub fn scopeMask(values: []const []const u8) !u16 {
     var mask: u16 = 0;
     for (values) |value| {
         const scope = try parseScope(value);
-        mask |= @as(u16, 1) << @intFromEnum(scope);
+        mask |= @as(u16, 1) << @backingInt(scope);
     }
     return mask;
 }
@@ -250,7 +250,7 @@ pub fn scopeNamesAlloc(allocator: std.mem.Allocator, mask: u16) ![][]const u8 {
     const names = try allocator.alloc([]const u8, @popCount(mask));
     var index: usize = 0;
     inline for (std.meta.tags(Scope)) |scope| {
-        const bit = @as(u16, 1) << @intFromEnum(scope);
+        const bit = @as(u16, 1) << @backingInt(scope);
         if (mask & bit != 0) {
             names[index] = scope.wireName();
             index += 1;
@@ -272,7 +272,7 @@ pub fn scopeMaskContains(authorized: u16, requested: u16) bool {
 }
 
 pub fn scopeBit(scope: Scope) u16 {
-    return @as(u16, 1) << @intFromEnum(scope);
+    return @as(u16, 1) << @backingInt(scope);
 }
 
 const SNAPSHOT_READ_MASK: u16 = scopeBit(.runtime_read) |
@@ -288,7 +288,104 @@ pub fn webSocketBootstrapScopeMask() u16 {
 pub const PairedRpcMethod = struct {
     method: []const u8,
     scope_mask: u16,
+    /// What is left of it for a device limited to supervised work. No default:
+    /// a new method has to decide.
+    limited: LimitedUse,
 };
+
+/// Methods whose handler reads which device calls. On every other one the
+/// gateway's stamp only serves `LimitedUse`, and the daemon takes it off again.
+pub fn readsDevice(method: []const u8) bool {
+    for ([_][]const u8{
+        "links.open",               "chat.turn.start",   "chat.thread.upsert", "chat.subagent.open",
+        "chat.question.answer",     "chat.turn.approve", "chat.turn.cancel",   "chat.turn.steer",
+        "chat.turn.mid_task_reply", "chat.followup",
+    }) |name| if (std.mem.eql(u8, method, name)) return true;
+    return false;
+}
+
+/// How a device whose limit is supervised may use a method. The daemon applies
+/// it (desktop/src/daemon/limited_device.zig), because only there is every way
+/// a message takes known.
+///
+/// Fields name what is passed on, and the rest is dropped:
+/// - `name`, or `thread.name` for one inside an object;
+/// - `name=a|b` has to be one of these, or the call is refused;
+/// - `name?a|b` is dropped unless it is one of these.
+///
+/// A new field therefore has no effect for such a device until it is listed.
+/// List one that says what to do next, not one that names a folder, a file, an
+/// agent's conversation or another chat, unless the daemon checks it.
+pub const LimitedUse = union(enum) {
+    /// Only reads, or touches nothing but the device's own entry.
+    read,
+    /// Rights a limited device can't be given any more, kept where it has them.
+    as_granted,
+    /// Starts nothing, now or later.
+    fields: []const []const u8,
+    /// Starts work, or decides how later work runs. The daemon marks the call,
+    /// and everything it leads to is supervised.
+    supervised: []const []const u8,
+    refused,
+};
+
+pub fn limitedUse(method: []const u8) LimitedUse {
+    for (PAIRED_RPC_METHODS) |entry| if (std.mem.eql(u8, method, entry.method)) return entry.limited;
+    return .refused;
+}
+
+/// One entry of `LimitedUse.fields`, taken apart.
+pub const LimitedField = struct {
+    object: ?[]const u8,
+    name: []const u8,
+    values: ?[]const u8,
+    /// Whether another value refuses the call; otherwise the field is dropped.
+    must: bool,
+
+    pub fn parse(written: []const u8) LimitedField {
+        const end = std.mem.indexOfAny(u8, written, "=?") orelse written.len;
+        const path = written[0..end];
+        const dot = std.mem.indexOfScalar(u8, path, '.');
+        return .{
+            .object = if (dot) |at| path[0..at] else null,
+            .name = if (dot) |at| path[at + 1 ..] else path,
+            .values = if (end == written.len) null else written[end + 1 ..],
+            .must = end < written.len and written[end] == '=',
+        };
+    }
+
+    pub fn allows(self: LimitedField, value: std.json.Value) bool {
+        const text = switch (value) {
+            .string => |string| string,
+            .bool => |set| if (set) "true" else "false",
+            else => return self.values == null,
+        };
+        var all = std.mem.splitScalar(u8, self.values orelse return true, '|');
+        while (all.next()) |one| if (std.mem.eql(u8, one, text)) return true;
+        return false;
+    }
+};
+
+/// What a refused level says too (desktop/src/daemon/access_level.zig).
+pub const LIMITED_REFUSAL_CODE = "access_denied";
+pub const LIMITED_REFUSAL = "This device is limited to supervised work, so it can't do this. Use the computer, or a device with full access.";
+
+/// Whether the table alone refuses a limited device's call. The daemon checks
+/// more; this is for a gateway in front of one that knows no table.
+pub fn refusedForLimited(method: []const u8, params: std.json.Value) bool {
+    const fields = switch (limitedUse(method)) {
+        .read, .as_granted => return false,
+        .refused => return true,
+        .fields, .supervised => |list| list,
+    };
+    for (fields) |written| {
+        const field = LimitedField.parse(written);
+        if (!field.must) continue;
+        const from = if (field.object) |name| (if (params == .object) params.object.get(name) orelse .null else .null) else params;
+        if (!field.allows(if (from == .object) from.object.get(field.name) orelse .null else .null)) return true;
+    }
+    return false;
+}
 
 const RUNTIME_READ: u16 = scopeBit(.runtime_read);
 const CHAT_READ: u16 = scopeBit(.chat_read);
@@ -311,247 +408,267 @@ const GIT_COMMIT: u16 = CHAT_WRITE | REPOSITORY_READ;
 /// the desktop app. Mobile uses workspace.upsert, chat.subagent.open,
 /// chat.thread.* and session.* instead; GUI-only lifecycle gaps need new RPCs.
 pub const PAIRED_RPC_METHODS = [_]PairedRpcMethod{
-    .{ .method = "core.snapshot", .scope_mask = SNAPSHOT_READ_MASK },
-    .{ .method = "core.changes", .scope_mask = SNAPSHOT_READ_MASK },
+    .{ .method = "core.snapshot", .scope_mask = SNAPSHOT_READ_MASK, .limited = .read },
+    .{ .method = "core.changes", .scope_mask = SNAPSHOT_READ_MASK, .limited = .read },
     // K-16 WebSocket delta opt-in. The gateway answers it on the feed socket
     // itself (never forwarded to the daemon, refused on /api/rpc), under the
     // same scope as the core.changes stream it configures.
-    .{ .method = "core.changes.mode", .scope_mask = SNAPSHOT_READ_MASK },
+    .{ .method = "core.changes.mode", .scope_mask = SNAPSHOT_READ_MASK, .limited = .read },
 
-    .{ .method = "core.status", .scope_mask = RUNTIME_READ },
-    .{ .method = "core.capabilities", .scope_mask = RUNTIME_READ },
-    .{ .method = "status", .scope_mask = RUNTIME_READ },
-    .{ .method = "provider.models.list", .scope_mask = RUNTIME_READ },
-    .{ .method = "provider.slash.list", .scope_mask = RUNTIME_READ },
-    .{ .method = "providers.status", .scope_mask = RUNTIME_READ },
+    .{ .method = "core.status", .scope_mask = RUNTIME_READ, .limited = .read },
+    .{ .method = "core.capabilities", .scope_mask = RUNTIME_READ, .limited = .read },
+    .{ .method = "status", .scope_mask = RUNTIME_READ, .limited = .read },
+    .{ .method = "provider.models.list", .scope_mask = RUNTIME_READ, .limited = .read },
+    .{ .method = "provider.slash.list", .scope_mask = RUNTIME_READ, .limited = .read },
+    .{ .method = "providers.status", .scope_mask = RUNTIME_READ, .limited = .read },
     // Plan limits of the runtime's provider accounts: read-only and turn-free,
     // like the provider inventory above.
-    .{ .method = "providers.usage", .scope_mask = RUNTIME_READ },
-    .{ .method = "daemon.storeStatus", .scope_mask = RUNTIME_READ },
+    .{ .method = "providers.usage", .scope_mask = RUNTIME_READ, .limited = .read },
+    .{ .method = "daemon.storeStatus", .scope_mask = RUNTIME_READ, .limited = .read },
     // The gateway intercepts registration and answers with its own bounded,
     // non-persistent identity; caller params are never forwarded.
-    .{ .method = "daemon.client.register", .scope_mask = RUNTIME_READ },
+    .{ .method = "daemon.client.register", .scope_mask = RUNTIME_READ, .limited = .read },
 
-    .{ .method = "chat.thread.get", .scope_mask = CHAT_READ },
-    .{ .method = "chat.thread.list", .scope_mask = CHAT_READ },
-    .{ .method = "chat.message.list", .scope_mask = CHAT_READ },
-    .{ .method = "chat.question.list", .scope_mask = CHAT_READ },
-    .{ .method = "chat.links.list", .scope_mask = CHAT_READ },
+    .{ .method = "chat.thread.get", .scope_mask = CHAT_READ, .limited = .read },
+    .{ .method = "chat.thread.list", .scope_mask = CHAT_READ, .limited = .read },
+    .{ .method = "chat.message.list", .scope_mask = CHAT_READ, .limited = .read },
+    .{ .method = "chat.question.list", .scope_mask = CHAT_READ, .limited = .read },
+    .{ .method = "chat.links.list", .scope_mask = CHAT_READ, .limited = .read },
     // Image previews: only images a message in the named thread carries.
-    .{ .method = "chat.attachment.read", .scope_mask = CHAT_READ },
+    .{ .method = "chat.attachment.read", .scope_mask = CHAT_READ, .limited = .read },
     // Skill text: only skills a tool call in the named thread opened.
-    .{ .method = "chat.skill.read", .scope_mask = CHAT_READ },
+    .{ .method = "chat.skill.read", .scope_mask = CHAT_READ, .limited = .read },
     // The machine Companions: who the user's companions are, their looks,
     // brains, scope, standing orders, and which thread each one talks through.
-    .{ .method = "companion.list", .scope_mask = CHAT_READ },
+    .{ .method = "companion.list", .scope_mask = CHAT_READ, .limited = .read },
     // Companions R2: activity log, memory files, crew index, needs-you cards.
-    .{ .method = "companion.activity.list", .scope_mask = CHAT_READ },
-    .{ .method = "companion.memory.read", .scope_mask = CHAT_READ },
-    .{ .method = "companion.crew.list", .scope_mask = CHAT_READ },
-    .{ .method = "companion.needs_you.list", .scope_mask = CHAT_READ },
+    .{ .method = "companion.activity.list", .scope_mask = CHAT_READ, .limited = .read },
+    .{ .method = "companion.memory.read", .scope_mask = CHAT_READ, .limited = .read },
+    .{ .method = "companion.crew.list", .scope_mask = CHAT_READ, .limited = .read },
+    .{ .method = "companion.needs_you.list", .scope_mask = CHAT_READ, .limited = .read },
     // Standing rules, commitments and the recovery snapshot (contract R9).
-    .{ .method = "companion.rule.list", .scope_mask = CHAT_READ },
-    .{ .method = "companion.commitment.list", .scope_mask = CHAT_READ },
-    .{ .method = "companion.snapshot.get", .scope_mask = CHAT_READ },
+    .{ .method = "companion.rule.list", .scope_mask = CHAT_READ, .limited = .read },
+    .{ .method = "companion.commitment.list", .scope_mask = CHAT_READ, .limited = .read },
+    .{ .method = "companion.snapshot.get", .scope_mask = CHAT_READ, .limited = .read },
     // Pending user decisions (missed-decision follow-up).
-    .{ .method = "companion.decision.list", .scope_mask = CHAT_READ },
-    .{ .method = "companion.decision.settings.get", .scope_mask = CHAT_READ },
+    .{ .method = "companion.decision.list", .scope_mask = CHAT_READ, .limited = .read },
+    .{ .method = "companion.decision.settings.get", .scope_mask = CHAT_READ, .limited = .read },
     // A companion's private skills.
-    .{ .method = "companion.skill.list", .scope_mask = CHAT_READ },
-    .{ .method = "companion.skill.read", .scope_mask = CHAT_READ },
+    .{ .method = "companion.skill.list", .scope_mask = CHAT_READ, .limited = .read },
+    .{ .method = "companion.skill.read", .scope_mask = CHAT_READ, .limited = .read },
     // Change-chip detail: what one self-change did (contract R10).
-    .{ .method = "companion.change.get", .scope_mask = CHAT_READ },
-    .{ .method = "companion.change.for_tool", .scope_mask = CHAT_READ },
+    .{ .method = "companion.change.get", .scope_mask = CHAT_READ, .limited = .read },
+    .{ .method = "companion.change.for_tool", .scope_mask = CHAT_READ, .limited = .read },
     // Scheduled tasks: prompts the daemon sends into chats later or on a repeat.
-    .{ .method = "schedule.list", .scope_mask = CHAT_READ },
+    .{ .method = "schedule.list", .scope_mask = CHAT_READ, .limited = .read },
     // Real-time voice: list providers (never keys) and mint short-lived
     // provider session tokens; configuring a key needs chat:write.
-    .{ .method = "voice.providers", .scope_mask = CHAT_READ },
-    .{ .method = "chat.tasks.get", .scope_mask = CHAT_READ },
-    .{ .method = "chat.tasks.watch", .scope_mask = CHAT_READ },
-    .{ .method = "chat.turn.list", .scope_mask = CHAT_READ },
-    .{ .method = "chat.turn.tail", .scope_mask = CHAT_READ },
-    .{ .method = "provider.threads.list", .scope_mask = CHAT_READ },
+    .{ .method = "voice.providers", .scope_mask = CHAT_READ, .limited = .read },
+    .{ .method = "chat.tasks.get", .scope_mask = CHAT_READ, .limited = .read },
+    .{ .method = "chat.tasks.watch", .scope_mask = CHAT_READ, .limited = .read },
+    .{ .method = "chat.turn.list", .scope_mask = CHAT_READ, .limited = .read },
+    .{ .method = "chat.turn.tail", .scope_mask = CHAT_READ, .limited = .read },
+    .{ .method = "provider.threads.list", .scope_mask = CHAT_READ, .limited = .read },
 
     // Composer shell mode appends to the transcript and executes arbitrary
     // commands, so it needs both chat and terminal write authority.
-    .{ .method = "chat.shell.run", .scope_mask = CHAT_WRITE | TERMINAL_WRITE },
+    .{ .method = "chat.shell.run", .scope_mask = CHAT_WRITE | TERMINAL_WRITE, .limited = .{ .fields = &.{ "workspace_id", "local_thread_id", "command", "confirmed", "project_path", "repository_id", "relative_cwd" } } },
 
     // Staged attachment uploads share the chat-write authority of the turn
     // that will claim them. Named through the protocol constants so the
     // advertised chat.attachments.v1 capability and this allowlist cannot
     // drift apart silently (see the protocol.zig reachability test).
-    .{ .method = "chat.links.create", .scope_mask = CHAT_WRITE },
-    .{ .method = "companion.create", .scope_mask = CHAT_WRITE },
-    .{ .method = "companion.update", .scope_mask = CHAT_WRITE },
-    .{ .method = "companion.delete", .scope_mask = CHAT_WRITE },
-    .{ .method = "companion.set_active", .scope_mask = CHAT_WRITE },
-    .{ .method = "companion.new_conversation", .scope_mask = CHAT_WRITE },
-    .{ .method = "companion.memory.write", .scope_mask = CHAT_WRITE },
-    .{ .method = "companion.memory.undo", .scope_mask = CHAT_WRITE },
-    .{ .method = "companion.memory.remember", .scope_mask = CHAT_WRITE },
-    .{ .method = "companion.memory.forget", .scope_mask = CHAT_WRITE },
-    .{ .method = "companion.journal.append", .scope_mask = CHAT_WRITE },
-    .{ .method = "companion.routine.propose", .scope_mask = CHAT_WRITE },
-    .{ .method = "companion.routine.resolve", .scope_mask = CHAT_WRITE },
-    .{ .method = "companion.access.request", .scope_mask = CHAT_WRITE },
-    .{ .method = "companion.access.resolve", .scope_mask = CHAT_WRITE },
-    .{ .method = "companion.ask", .scope_mask = CHAT_WRITE },
+    .{ .method = "chat.links.create", .scope_mask = CHAT_WRITE, .limited = .refused },
+    .{ .method = "companion.create", .scope_mask = CHAT_WRITE, .limited = .refused },
+    .{ .method = "companion.update", .scope_mask = CHAT_WRITE, .limited = .refused },
+    .{ .method = "companion.delete", .scope_mask = CHAT_WRITE, .limited = .refused },
+    .{ .method = "companion.set_active", .scope_mask = CHAT_WRITE, .limited = .{ .fields = &.{"id"} } },
+    .{ .method = "companion.new_conversation", .scope_mask = CHAT_WRITE, .limited = .refused },
+    .{ .method = "companion.memory.write", .scope_mask = CHAT_WRITE, .limited = .refused },
+    .{ .method = "companion.memory.undo", .scope_mask = CHAT_WRITE, .limited = .refused },
+    .{ .method = "companion.memory.remember", .scope_mask = CHAT_WRITE, .limited = .refused },
+    .{ .method = "companion.memory.forget", .scope_mask = CHAT_WRITE, .limited = .refused },
+    .{ .method = "companion.journal.append", .scope_mask = CHAT_WRITE, .limited = .refused },
+    .{ .method = "companion.routine.propose", .scope_mask = CHAT_WRITE, .limited = .refused },
+    .{ .method = "companion.routine.resolve", .scope_mask = CHAT_WRITE, .limited = .{ .fields = &.{ "id", "schedule_id", "approve=false" } } },
+    .{ .method = "companion.access.request", .scope_mask = CHAT_WRITE, .limited = .refused },
+    .{ .method = "companion.access.resolve", .scope_mask = CHAT_WRITE, .limited = .{ .fields = &.{ "id", "request_id", "action=deny" } } },
+    .{ .method = "companion.ask", .scope_mask = CHAT_WRITE, .limited = .{ .supervised = &.{ "id", "text", "context" } } },
     // Companion self-modification (contract R5).
-    .{ .method = "companion.self.update_soul", .scope_mask = CHAT_WRITE },
-    .{ .method = "companion.self.update_user", .scope_mask = CHAT_WRITE },
-    .{ .method = "companion.self.update_profile", .scope_mask = CHAT_WRITE },
-    .{ .method = "companion.self.set_autonomy", .scope_mask = CHAT_WRITE },
-    .{ .method = "companion.self.set_scope", .scope_mask = CHAT_WRITE },
-    .{ .method = "companion.self.finish_setup", .scope_mask = CHAT_WRITE },
-    .{ .method = "companion.self_change.resolve", .scope_mask = CHAT_WRITE },
+    .{ .method = "companion.self.update_soul", .scope_mask = CHAT_WRITE, .limited = .refused },
+    .{ .method = "companion.self.update_user", .scope_mask = CHAT_WRITE, .limited = .refused },
+    .{ .method = "companion.self.update_profile", .scope_mask = CHAT_WRITE, .limited = .refused },
+    .{ .method = "companion.self.set_autonomy", .scope_mask = CHAT_WRITE, .limited = .refused },
+    .{ .method = "companion.self.set_scope", .scope_mask = CHAT_WRITE, .limited = .refused },
+    .{ .method = "companion.self.finish_setup", .scope_mask = CHAT_WRITE, .limited = .refused },
+    .{ .method = "companion.self_change.resolve", .scope_mask = CHAT_WRITE, .limited = .{ .fields = &.{ "id", "request_id", "approve=false" } } },
     // Emoji reactions on chat messages (contract R8).
-    .{ .method = "chat.message.react", .scope_mask = CHAT_WRITE },
+    .{ .method = "chat.message.react", .scope_mask = CHAT_WRITE, .limited = .{ .fields = &.{ "workspace_id", "thread_id", "local_thread_id", "message_id", "emoji", "on" } } },
     // Standing rules, commitments and the recovery snapshot (contract R9).
-    .{ .method = "companion.rule.upsert", .scope_mask = CHAT_WRITE },
-    .{ .method = "companion.rule.delete", .scope_mask = CHAT_WRITE },
-    .{ .method = "companion.commitment.create", .scope_mask = CHAT_WRITE },
-    .{ .method = "companion.commitment.update", .scope_mask = CHAT_WRITE },
-    .{ .method = "companion.snapshot.set", .scope_mask = CHAT_WRITE },
+    .{ .method = "companion.rule.upsert", .scope_mask = CHAT_WRITE, .limited = .refused },
+    .{ .method = "companion.rule.delete", .scope_mask = CHAT_WRITE, .limited = .refused },
+    .{ .method = "companion.commitment.create", .scope_mask = CHAT_WRITE, .limited = .refused },
+    .{ .method = "companion.commitment.update", .scope_mask = CHAT_WRITE, .limited = .{ .fields = &.{ "id", "commitment_id", "companion_id", "status=done|dropped" } } },
+    .{ .method = "companion.snapshot.set", .scope_mask = CHAT_WRITE, .limited = .refused },
     // Pending user decisions (missed-decision follow-up).
-    .{ .method = "companion.decision.create", .scope_mask = CHAT_WRITE },
-    .{ .method = "companion.decision.update", .scope_mask = CHAT_WRITE },
-    .{ .method = "companion.decision.resolve", .scope_mask = CHAT_WRITE },
-    .{ .method = "companion.decision.settings.set", .scope_mask = CHAT_WRITE },
+    .{ .method = "companion.decision.create", .scope_mask = CHAT_WRITE, .limited = .refused },
+    .{ .method = "companion.decision.update", .scope_mask = CHAT_WRITE, .limited = .{ .fields = &.{
+        "id", "companion_id", "decision_id", "user_scope", "action=dismiss|snooze|unsnooze|retire|obsolete", "snooze_ms", "snoozed_until_ms",
+    } } },
+    .{ .method = "companion.decision.resolve", .scope_mask = CHAT_WRITE, .limited = .refused },
+    .{ .method = "companion.decision.settings.set", .scope_mask = CHAT_WRITE, .limited = .refused },
     // A companion's private skills: the user's edits and its own tools.
-    .{ .method = "companion.skill.write", .scope_mask = CHAT_WRITE },
-    .{ .method = "companion.skill.remove", .scope_mask = CHAT_WRITE },
-    .{ .method = "companion.self.create_skill", .scope_mask = CHAT_WRITE },
-    .{ .method = "companion.self.update_skill", .scope_mask = CHAT_WRITE },
-    .{ .method = "companion.self.remove_skill", .scope_mask = CHAT_WRITE },
+    .{ .method = "companion.skill.write", .scope_mask = CHAT_WRITE, .limited = .refused },
+    .{ .method = "companion.skill.remove", .scope_mask = CHAT_WRITE, .limited = .refused },
+    .{ .method = "companion.self.create_skill", .scope_mask = CHAT_WRITE, .limited = .refused },
+    .{ .method = "companion.self.update_skill", .scope_mask = CHAT_WRITE, .limited = .refused },
+    .{ .method = "companion.self.remove_skill", .scope_mask = CHAT_WRITE, .limited = .refused },
     // Moves a companion's conversation to another provider with a handoff.
-    .{ .method = "companion.brain.switch", .scope_mask = CHAT_WRITE },
-    .{ .method = "schedule.create", .scope_mask = CHAT_WRITE },
-    .{ .method = "schedule.update", .scope_mask = CHAT_WRITE },
-    .{ .method = "schedule.delete", .scope_mask = CHAT_WRITE },
-    .{ .method = "schedule.run", .scope_mask = CHAT_WRITE },
-    .{ .method = "voice.session.create", .scope_mask = CHAT_WRITE },
-    .{ .method = "voice.provider.configure", .scope_mask = CHAT_WRITE },
-    .{ .method = "chat.subagent.open", .scope_mask = CHAT_WRITE },
-    .{ .method = "chat.links.clear", .scope_mask = CHAT_WRITE },
-    .{ .method = "chat.tasks.blocked", .scope_mask = CHAT_WRITE },
-    .{ .method = "chat.tasks.milestone", .scope_mask = CHAT_WRITE },
-    .{ .method = "chat.tasks.resume", .scope_mask = CHAT_WRITE },
-    .{ .method = "chat.tasks.retitle", .scope_mask = CHAT_WRITE },
-    .{ .method = "chat.turn.start", .scope_mask = CHAT_WRITE },
-    .{ .method = "provider.slash.run", .scope_mask = CHAT_WRITE },
-    .{ .method = attachment_protocol.METHOD_CHAT_ATTACHMENT_CREATE, .scope_mask = CHAT_WRITE },
-    .{ .method = attachment_protocol.METHOD_CHAT_ATTACHMENT_APPEND, .scope_mask = CHAT_WRITE },
-    .{ .method = attachment_protocol.METHOD_CHAT_ATTACHMENT_COMMIT, .scope_mask = CHAT_WRITE },
-    .{ .method = "chat.question.answer", .scope_mask = CHAT_WRITE },
-    .{ .method = "chat.turn.approve", .scope_mask = CHAT_WRITE },
-    .{ .method = "chat.turn.steer", .scope_mask = CHAT_WRITE },
-    .{ .method = "chat.turn.mid_task_reply", .scope_mask = CHAT_WRITE },
-    .{ .method = "chat.followup", .scope_mask = CHAT_WRITE },
-    .{ .method = "chat.turn.cancel", .scope_mask = CHAT_WRITE },
-    .{ .method = "chat.turn.consume", .scope_mask = CHAT_WRITE },
-    .{ .method = "chat.turn.record", .scope_mask = CHAT_WRITE },
-    .{ .method = "chat.thread.upsert", .scope_mask = CHAT_WRITE },
-    .{ .method = "chat.thread.close", .scope_mask = CHAT_WRITE },
-    .{ .method = "chat.thread.review", .scope_mask = CHAT_WRITE },
-    .{ .method = "chat.thread.move", .scope_mask = CHAT_WRITE },
-    .{ .method = "chat.thread.archive.set", .scope_mask = CHAT_WRITE },
-    .{ .method = "provider.thread.sync", .scope_mask = CHAT_WRITE },
-    .{ .method = "provider.title.generate", .scope_mask = CHAT_WRITE },
-    .{ .method = "chat.draft.set", .scope_mask = CHAT_WRITE },
-    .{ .method = "chat.message.append", .scope_mask = CHAT_WRITE },
-    .{ .method = "surface.upsert", .scope_mask = CHAT_WRITE },
-    .{ .method = "surface.clear", .scope_mask = CHAT_WRITE },
-    .{ .method = "notification.chatCompletion.upsert", .scope_mask = CHAT_WRITE },
-    .{ .method = "notification.chatCompletion.clear", .scope_mask = CHAT_WRITE },
+    .{ .method = "companion.brain.switch", .scope_mask = CHAT_WRITE, .limited = .refused },
+    .{ .method = "schedule.create", .scope_mask = CHAT_WRITE, .limited = .refused },
+    .{ .method = "schedule.update", .scope_mask = CHAT_WRITE, .limited = .{ .fields = &.{ "id", "enabled=false" } } },
+    .{ .method = "schedule.delete", .scope_mask = CHAT_WRITE, .limited = .{ .fields = &.{"id"} } },
+    .{ .method = "schedule.run", .scope_mask = CHAT_WRITE, .limited = .refused },
+    .{ .method = "voice.session.create", .scope_mask = CHAT_WRITE, .limited = .{ .fields = &.{ "provider", "model", "voice", "companion_id", "reads_approvals" } } },
+    .{ .method = "voice.provider.configure", .scope_mask = CHAT_WRITE, .limited = .refused },
+    .{ .method = "chat.subagent.open", .scope_mask = CHAT_WRITE, .limited = .refused },
+    .{ .method = "chat.links.clear", .scope_mask = CHAT_WRITE, .limited = .{ .fields = &.{ "workspace_id", "parent_thread_id", "link_id", "completed_only" } } },
+    .{ .method = "chat.tasks.blocked", .scope_mask = CHAT_WRITE, .limited = .refused },
+    .{ .method = "chat.tasks.milestone", .scope_mask = CHAT_WRITE, .limited = .refused },
+    .{ .method = "chat.tasks.resume", .scope_mask = CHAT_WRITE, .limited = .refused },
+    .{ .method = "chat.tasks.retitle", .scope_mask = CHAT_WRITE, .limited = .{ .fields = &.{ "workspace_id", "local_thread_id", "title" } } },
+    .{ .method = "chat.turn.start", .scope_mask = CHAT_WRITE, .limited = .{ .supervised = &.{
+        "turn_id",  "workspace_id", "local_thread_id",    "message_id",             "prompt",            "project_path",               "cwd",                      "repository_id",      "relative_cwd", "thread_title",
+        "provider", "harness",      "provider_thread_id", "model_ref",              "reasoning_effort",  "opencode_reasoning_variant", "cursor_model_params_json", "fast_mode",          "access_mode",  "attachments",
+        "images",   "image_paths",  "reply_to",           "require_provider_ready", "reasoning_changed", "on_behalf_of",               "task_owner?voice|remote",  "orchestration_note",
+    } } },
+    .{ .method = "provider.slash.run", .scope_mask = CHAT_WRITE, .limited = .{ .supervised = &.{
+        "provider", "project_path", "thread_id", "command", "raw_text", "args", "workspace_id", "local_thread_id", "access_mode",
+    } } },
+    .{ .method = attachment_protocol.METHOD_CHAT_ATTACHMENT_CREATE, .scope_mask = CHAT_WRITE, .limited = .{ .fields = &.{ "mime", "byte_size", "name" } } },
+    .{ .method = attachment_protocol.METHOD_CHAT_ATTACHMENT_APPEND, .scope_mask = CHAT_WRITE, .limited = .{ .fields = &.{ "attachment_id", "offset", "data" } } },
+    .{ .method = attachment_protocol.METHOD_CHAT_ATTACHMENT_COMMIT, .scope_mask = CHAT_WRITE, .limited = .{ .fields = &.{"attachment_id"} } },
+    .{ .method = "chat.question.answer", .scope_mask = CHAT_WRITE, .limited = .{ .supervised = &.{ "id", "answers", "action" } } },
+    .{ .method = "chat.turn.approve", .scope_mask = CHAT_WRITE, .limited = .{ .fields = &.{ "turn_id", "call_id", "decision" } } },
+    .{ .method = "chat.turn.steer", .scope_mask = CHAT_WRITE, .limited = .{ .supervised = &.{
+        "turn_id", "steer_id", "prompt", "image_paths", "reply_to", "followup_if_queued", "access_mode",
+    } } },
+    .{ .method = "chat.turn.mid_task_reply", .scope_mask = CHAT_WRITE, .limited = .{ .supervised = &.{ "turn_id", "steer_id", "prompt" } } },
+    .{ .method = "chat.followup", .scope_mask = CHAT_WRITE, .limited = .{ .supervised = &.{
+        "workspace_id", "local_thread_id", "prompt", "steer_id", "image_paths", "reply_to", "access_mode",
+    } } },
+    .{ .method = "chat.turn.cancel", .scope_mask = CHAT_WRITE, .limited = .{ .fields = &.{ "turn_id", "followup_pending" } } },
+    .{ .method = "chat.turn.consume", .scope_mask = CHAT_WRITE, .limited = .{ .fields = &.{"turn_id"} } },
+    .{ .method = "chat.turn.record", .scope_mask = CHAT_WRITE, .limited = .read },
+    .{ .method = "chat.thread.upsert", .scope_mask = CHAT_WRITE, .limited = .{ .supervised = &.{
+        "mutation",                 "workspace_id",          "thread.local_thread_id", "thread.title",            "thread.archived",           "thread.committed",   "thread.pinned",
+        "thread.pinned_at_ms",      "thread.reviewed_at_ms", "thread.reviewed_by",     "thread.last_activity_at", "thread.provider_thread_id", "thread.model_ref",   "thread.reasoning_effort",
+        "thread.reasoning_variant", "thread.fast_mode",      "thread.access_mode",     "thread.provider",         "thread.harness",            "thread.tui_dock_id", "thread.cwd",
+        "thread.profile_id",        "thread.runtime_id",     "thread.repository_id",   "thread.repository_cwd",   "thread.draft",              "thread.draft_image", "thread.draft_images",
+    } } },
+    .{ .method = "chat.thread.close", .scope_mask = CHAT_WRITE, .limited = .{ .fields = &.{ "mutation", "workspace_id", "local_thread_id" } } },
+    .{ .method = "chat.thread.review", .scope_mask = CHAT_WRITE, .limited = .{ .fields = &.{ "mutation", "workspace_id", "local_thread_id", "reviewed_at_ms", "reviewed_by" } } },
+    .{ .method = "chat.thread.move", .scope_mask = CHAT_WRITE, .limited = .{ .fields = &.{ "mutation", "workspace_id", "local_thread_id", "target_workspace_id", "cwd" } } },
+    .{ .method = "chat.thread.archive.set", .scope_mask = CHAT_WRITE, .limited = .{ .fields = &.{ "mutation", "workspace_id", "local_thread_id", "archived" } } },
+    .{ .method = "provider.thread.sync", .scope_mask = CHAT_WRITE, .limited = .{ .fields = &.{ "workspace_id", "local_thread_id", "provider_thread_id" } } },
+    .{ .method = "provider.title.generate", .scope_mask = CHAT_WRITE, .limited = .refused },
+    .{ .method = "chat.draft.set", .scope_mask = CHAT_WRITE, .limited = .{ .fields = &.{ "mutation", "workspace_id", "local_thread_id", "text", "append" } } },
+    .{ .method = "chat.message.append", .scope_mask = CHAT_WRITE, .limited = .{ .fields = &.{
+        "mutation",              "workspace_id",       "thread_id", "message.message_id", "message.role", "message.author", "message.body", "message.created_at_ms",
+        "message.updated_at_ms", "message.sort_index",
+    } } },
+    .{ .method = "surface.upsert", .scope_mask = CHAT_WRITE, .limited = .refused },
+    .{ .method = "surface.clear", .scope_mask = CHAT_WRITE, .limited = .refused },
+    .{ .method = "notification.chatCompletion.upsert", .scope_mask = CHAT_WRITE, .limited = .refused },
+    .{ .method = "notification.chatCompletion.clear", .scope_mask = CHAT_WRITE, .limited = .refused },
 
-    .{ .method = "session.list", .scope_mask = TERMINAL_READ },
-    .{ .method = "session.inspect", .scope_mask = TERMINAL_READ },
-    .{ .method = "session.tail", .scope_mask = TERMINAL_READ },
-    .{ .method = "session.tail.batch", .scope_mask = TERMINAL_READ },
-    .{ .method = "session.screen", .scope_mask = TERMINAL_READ },
+    .{ .method = "session.list", .scope_mask = TERMINAL_READ, .limited = .read },
+    .{ .method = "session.inspect", .scope_mask = TERMINAL_READ, .limited = .read },
+    .{ .method = "session.tail", .scope_mask = TERMINAL_READ, .limited = .read },
+    .{ .method = "session.tail.batch", .scope_mask = TERMINAL_READ, .limited = .read },
+    .{ .method = "session.screen", .scope_mask = TERMINAL_READ, .limited = .read },
 
-    .{ .method = "session.create", .scope_mask = TERMINAL_WRITE },
-    .{ .method = "session.attach", .scope_mask = TERMINAL_WRITE },
-    .{ .method = "session.detach", .scope_mask = TERMINAL_WRITE },
-    .{ .method = "session.write", .scope_mask = TERMINAL_WRITE },
-    .{ .method = "session.resize", .scope_mask = TERMINAL_WRITE },
-    .{ .method = "session.kill", .scope_mask = TERMINAL_WRITE },
-    .{ .method = "session.cleanup", .scope_mask = TERMINAL_WRITE },
+    .{ .method = "session.create", .scope_mask = TERMINAL_WRITE, .limited = .as_granted },
+    .{ .method = "session.attach", .scope_mask = TERMINAL_WRITE, .limited = .as_granted },
+    .{ .method = "session.detach", .scope_mask = TERMINAL_WRITE, .limited = .as_granted },
+    .{ .method = "session.write", .scope_mask = TERMINAL_WRITE, .limited = .as_granted },
+    .{ .method = "session.resize", .scope_mask = TERMINAL_WRITE, .limited = .as_granted },
+    .{ .method = "session.kill", .scope_mask = TERMINAL_WRITE, .limited = .as_granted },
+    .{ .method = "session.cleanup", .scope_mask = TERMINAL_WRITE, .limited = .as_granted },
 
-    .{ .method = "workspace.resolve", .scope_mask = REPOSITORY_READ },
-    .{ .method = "workspace.list", .scope_mask = REPOSITORY_READ },
-    .{ .method = "workspace.repository.manifest.get", .scope_mask = REPOSITORY_READ },
-    .{ .method = "workspace.directory.list", .scope_mask = REPOSITORY_READ },
-    .{ .method = "workspace.files.search", .scope_mask = REPOSITORY_READ },
-    .{ .method = "workspace.files.list", .scope_mask = REPOSITORY_READ },
-    .{ .method = "workspace.files.read", .scope_mask = REPOSITORY_READ },
+    .{ .method = "workspace.resolve", .scope_mask = REPOSITORY_READ, .limited = .read },
+    .{ .method = "workspace.list", .scope_mask = REPOSITORY_READ, .limited = .read },
+    .{ .method = "workspace.repository.manifest.get", .scope_mask = REPOSITORY_READ, .limited = .read },
+    .{ .method = "workspace.directory.list", .scope_mask = REPOSITORY_READ, .limited = .read },
+    .{ .method = "workspace.files.search", .scope_mask = REPOSITORY_READ, .limited = .read },
+    .{ .method = "workspace.files.list", .scope_mask = REPOSITORY_READ, .limited = .read },
+    .{ .method = "workspace.files.read", .scope_mask = REPOSITORY_READ, .limited = .read },
     // Saving an edited text file changes the working tree like a commit does,
     // so it needs the same chat:write + repository:read pair.
-    .{ .method = "workspace.files.write", .scope_mask = GIT_COMMIT },
-    .{ .method = "git.changes.summary", .scope_mask = REPOSITORY_READ },
-    .{ .method = "git.changes.status", .scope_mask = REPOSITORY_READ },
-    .{ .method = "git.changes.review", .scope_mask = REPOSITORY_READ },
-    .{ .method = "git.changes.commit_message", .scope_mask = REPOSITORY_READ },
-    .{ .method = "git.changes.workspace", .scope_mask = REPOSITORY_READ },
-    .{ .method = "git.changes.file_patch", .scope_mask = REPOSITORY_READ },
-    .{ .method = "git.changes.commit", .scope_mask = GIT_COMMIT },
-    .{ .method = "git.changes.push", .scope_mask = GIT_COMMIT },
-    .{ .method = "git.changes.pull_push", .scope_mask = GIT_COMMIT },
-    .{ .method = "git.changes.pr_prepare", .scope_mask = REPOSITORY_READ },
-    .{ .method = "git.changes.pr_message", .scope_mask = REPOSITORY_READ },
-    .{ .method = "git.changes.pr_create", .scope_mask = GIT_COMMIT },
-    .{ .method = "git.changes.pr_status", .scope_mask = REPOSITORY_READ },
+    .{ .method = "workspace.files.write", .scope_mask = GIT_COMMIT, .limited = .{ .fields = &.{ "workspace_id", "root", "path", "content", "base_sha256" } } },
+    .{ .method = "git.changes.summary", .scope_mask = REPOSITORY_READ, .limited = .read },
+    .{ .method = "git.changes.status", .scope_mask = REPOSITORY_READ, .limited = .read },
+    .{ .method = "git.changes.review", .scope_mask = REPOSITORY_READ, .limited = .read },
+    .{ .method = "git.changes.commit_message", .scope_mask = REPOSITORY_READ, .limited = .read },
+    .{ .method = "git.changes.workspace", .scope_mask = REPOSITORY_READ, .limited = .read },
+    .{ .method = "git.changes.file_patch", .scope_mask = REPOSITORY_READ, .limited = .read },
+    .{ .method = "git.changes.commit", .scope_mask = GIT_COMMIT, .limited = .{ .fields = &.{ "review_id", "message", "selections", "push", "new_branch", "branch_name" } } },
+    .{ .method = "git.changes.push", .scope_mask = GIT_COMMIT, .limited = .{ .fields = &.{ "workspace_id", "root", "local_thread_id", "request_id" } } },
+    .{ .method = "git.changes.pull_push", .scope_mask = GIT_COMMIT, .limited = .{ .fields = &.{ "workspace_id", "root", "local_thread_id" } } },
+    .{ .method = "git.changes.pr_prepare", .scope_mask = REPOSITORY_READ, .limited = .read },
+    .{ .method = "git.changes.pr_message", .scope_mask = REPOSITORY_READ, .limited = .read },
+    .{ .method = "git.changes.pr_create", .scope_mask = GIT_COMMIT, .limited = .{ .fields = &.{ "workspace_id", "root", "local_thread_id", "title", "body", "draft" } } },
+    .{ .method = "git.changes.pr_status", .scope_mask = REPOSITORY_READ, .limited = .read },
     // Marking ready acts on the chat's own PR, like pr_create. pr_merge is
     // appended below from PR_MERGE_PAIRED_SCOPE_MASK (owner-only for now).
-    .{ .method = "git.changes.pr_ready", .scope_mask = GIT_COMMIT },
+    .{ .method = "git.changes.pr_ready", .scope_mask = GIT_COMMIT, .limited = .{ .fields = &.{ "workspace_id", "root", "number", "local_thread_id" } } },
     // Rewind preview reads the chat's files and freezes an in-memory plan,
     // like a commit review. `chat.rewind.apply` / `chat.rewind.undo` write the
     // working tree and stay owner-only (desktop) in v1: not listed here.
-    .{ .method = "chat.rewind.preview", .scope_mask = GIT_COMMIT },
+    .{ .method = "chat.rewind.preview", .scope_mask = GIT_COMMIT, .limited = .{ .fields = &.{ "workspace_id", "local_thread_id", "message_id" } } },
     // Issue intake reads only the workspace's own GitHub remotes (the daemon
     // refuses any other repository), like pr_prepare reads PRs; linking an
     // issue to a chat is chat metadata.
-    .{ .method = "issue.list", .scope_mask = REPOSITORY_READ },
-    .{ .method = "issue.view", .scope_mask = REPOSITORY_READ },
-    .{ .method = "chat.issue.link", .scope_mask = CHAT_WRITE },
+    .{ .method = "issue.list", .scope_mask = REPOSITORY_READ, .limited = .read },
+    .{ .method = "issue.view", .scope_mask = REPOSITORY_READ, .limited = .read },
+    .{ .method = "chat.issue.link", .scope_mask = CHAT_WRITE, .limited = .{ .fields = &.{ "workspace_id", "local_thread_id", "ref", "linked" } } },
     // config.commit.set is owner-only, like config.ui.set and
     // config.favoriteModel.set: shared settings are not paired-device RPCs.
 
-    .{ .method = "links.open", .scope_mask = REPOSITORY_WRITE | CHAT_WRITE },
-    .{ .method = "workspace.create", .scope_mask = REPOSITORY_WRITE },
-    .{ .method = "workspace.close", .scope_mask = REPOSITORY_WRITE },
-    .{ .method = "workspace.upsert", .scope_mask = REPOSITORY_WRITE },
-    .{ .method = "workspace.reorder", .scope_mask = REPOSITORY_WRITE },
-    .{ .method = "workspace.repository.upsert", .scope_mask = REPOSITORY_WRITE },
-    .{ .method = "workspace.repository.remove", .scope_mask = REPOSITORY_WRITE },
-    .{ .method = "workspace.repository.default.set", .scope_mask = REPOSITORY_WRITE },
-    .{ .method = "workspace.repository.binding.upsert", .scope_mask = REPOSITORY_WRITE },
-    .{ .method = "workspace.attach", .scope_mask = REPOSITORY_WRITE },
-    .{ .method = "workspace.repository.binding.remove", .scope_mask = REPOSITORY_WRITE },
+    .{ .method = "links.open", .scope_mask = REPOSITORY_WRITE | CHAT_WRITE, .limited = .refused },
+    .{ .method = "workspace.create", .scope_mask = REPOSITORY_WRITE, .limited = .refused },
+    .{ .method = "workspace.close", .scope_mask = REPOSITORY_WRITE, .limited = .refused },
+    .{ .method = "workspace.upsert", .scope_mask = REPOSITORY_WRITE, .limited = .refused },
+    .{ .method = "workspace.reorder", .scope_mask = REPOSITORY_WRITE, .limited = .refused },
+    .{ .method = "workspace.repository.upsert", .scope_mask = REPOSITORY_WRITE, .limited = .refused },
+    .{ .method = "workspace.repository.remove", .scope_mask = REPOSITORY_WRITE, .limited = .refused },
+    .{ .method = "workspace.repository.default.set", .scope_mask = REPOSITORY_WRITE, .limited = .refused },
+    .{ .method = "workspace.repository.binding.upsert", .scope_mask = REPOSITORY_WRITE, .limited = .refused },
+    .{ .method = "workspace.attach", .scope_mask = REPOSITORY_WRITE, .limited = .refused },
+    .{ .method = "workspace.repository.binding.remove", .scope_mask = REPOSITORY_WRITE, .limited = .refused },
 
     // Self-service and push calls are bound to the authenticated device by the gateway.
-    .{ .method = METHOD_DEVICE_SELF_GET, .scope_mask = scopeBit(.device_read) },
+    .{ .method = METHOD_DEVICE_SELF_GET, .scope_mask = scopeBit(.device_read), .limited = .read },
     // Signing out must remain available to default (non-device:write) grants.
-    .{ .method = METHOD_DEVICE_SELF_REVOKE, .scope_mask = scopeBit(.device_read) },
+    .{ .method = METHOD_DEVICE_SELF_REVOKE, .scope_mask = scopeBit(.device_read), .limited = .read },
     // Describes only the calling device, like self-service; legacy grants have device:read.
-    .{ .method = METHOD_DEVICE_CLIENT_INFO_REPORT, .scope_mask = scopeBit(.device_read) },
-    .{ .method = "device.push.register", .scope_mask = scopeBit(.device_write) },
-    .{ .method = "device.push.unregister", .scope_mask = scopeBit(.device_write) },
-    .{ .method = "device.push.test", .scope_mask = scopeBit(.device_write) },
+    .{ .method = METHOD_DEVICE_CLIENT_INFO_REPORT, .scope_mask = scopeBit(.device_read), .limited = .read },
+    .{ .method = "device.push.register", .scope_mask = scopeBit(.device_write), .limited = .read },
+    .{ .method = "device.push.unregister", .scope_mask = scopeBit(.device_write), .limited = .read },
+    .{ .method = "device.push.test", .scope_mask = scopeBit(.device_write), .limited = .read },
     // Owner-authorized peer host introductions require device:write (Full preset)
     // and are further restricted by the daemon to uncapped owner devices.
-    .{ .method = METHOD_PEER_INTRODUCE_STATUS, .scope_mask = scopeBit(.device_write) },
-    .{ .method = METHOD_PEER_INTRODUCE_GRANT, .scope_mask = scopeBit(.device_write) },
-    .{ .method = METHOD_PEER_INTRODUCE_ACCEPT, .scope_mask = scopeBit(.device_write) },
+    .{ .method = METHOD_PEER_INTRODUCE_STATUS, .scope_mask = scopeBit(.device_write), .limited = .read },
+    .{ .method = METHOD_PEER_INTRODUCE_GRANT, .scope_mask = scopeBit(.device_write), .limited = .refused },
+    .{ .method = METHOD_PEER_INTRODUCE_ACCEPT, .scope_mask = scopeBit(.device_write), .limited = .refused },
 
     // Managed processes run arbitrary project commands, so they sit behind
     // their own opt-in scopes rather than terminal or repository authority.
-    .{ .method = "process.list", .scope_mask = PROCESS_READ },
-    .{ .method = "process.definitions", .scope_mask = PROCESS_READ },
-    .{ .method = "process.start", .scope_mask = PROCESS_WRITE },
-    .{ .method = "process.restart", .scope_mask = PROCESS_WRITE },
-    .{ .method = "process.stop", .scope_mask = PROCESS_WRITE },
+    .{ .method = "process.list", .scope_mask = PROCESS_READ, .limited = .read },
+    .{ .method = "process.definitions", .scope_mask = PROCESS_READ, .limited = .read },
+    .{ .method = "process.start", .scope_mask = PROCESS_WRITE, .limited = .as_granted },
+    .{ .method = "process.restart", .scope_mask = PROCESS_WRITE, .limited = .as_granted },
+    .{ .method = "process.stop", .scope_mask = PROCESS_WRITE, .limited = .as_granted },
 } ++ PR_MERGE_PAIRED_ENTRY;
 
 /// Who may merge a pull request from a paired device: `git.changes.pr_merge`,
@@ -566,7 +683,7 @@ pub const METHOD_PR_MERGE: []const u8 = "git.changes.pr_merge";
 pub const PR_MERGE_OWNER_ONLY_MESSAGE: []const u8 = "Merging is only available on the computer running Verde.";
 
 const PR_MERGE_PAIRED_ENTRY = if (PR_MERGE_PAIRED_SCOPE_MASK) |mask|
-    [1]PairedRpcMethod{.{ .method = METHOD_PR_MERGE, .scope_mask = mask }}
+    [1]PairedRpcMethod{.{ .method = METHOD_PR_MERGE, .scope_mask = mask, .limited = .refused }}
 else
     [0]PairedRpcMethod{};
 
@@ -1130,6 +1247,60 @@ test "links.open requires both repository:write and chat:write" {
     try std.testing.expect(!scopeMaskContains(repository, required));
     try std.testing.expect(!scopeMaskContains(chat, required));
     try std.testing.expect(scopeMaskContains(repository | chat, required));
+}
+
+test "every paired method decides what a device limited to supervised work may do with it" {
+    const writes = CHAT_WRITE | TERMINAL_WRITE | REPOSITORY_WRITE | PROCESS_WRITE;
+    for (PAIRED_RPC_METHODS, 0..) |entry, index| {
+        errdefer std.debug.print("method: {s}\n", .{entry.method});
+        for (PAIRED_RPC_METHODS[0..index]) |earlier| try std.testing.expect(!std.mem.eql(u8, earlier.method, entry.method));
+        const fields = switch (entry.limited) {
+            .fields, .supervised => |list| list,
+            .refused => continue,
+            .as_granted => {
+                try std.testing.expect(entry.scope_mask == TERMINAL_WRITE or entry.scope_mask == PROCESS_WRITE);
+                continue;
+            },
+            .read => {
+                // Those that write only the device's own entry, by name.
+                if (entry.scope_mask & writes != 0) for ([_][]const u8{"chat.turn.record"}) |own| {
+                    if (std.mem.eql(u8, entry.method, own)) break;
+                } else return error.TestMethodWrites;
+                continue;
+            },
+        };
+        try std.testing.expect(fields.len > 0);
+        for (fields, 0..) |written, at| {
+            errdefer std.debug.print("field: {s}\n", .{written});
+            const name = written[0 .. std.mem.indexOfAny(u8, written, "=?") orelse written.len];
+            try std.testing.expect(LimitedField.parse(written).name.len > 0);
+            if (name.len < written.len) try std.testing.expect(written.len > name.len + 1);
+            for (fields[0..at]) |earlier| try std.testing.expect(!std.mem.eql(u8, name, earlier[0 .. std.mem.indexOfAny(u8, earlier, "=?") orelse earlier.len]));
+            // The daemon's own params and what says that an agent asks.
+            try std.testing.expect(name[0] != '_');
+            for ([_][]const u8{ "caller_token", "via_agent", "via_mcp", "launch_token", "caller_workspace_id", "caller_thread_id" }) |mark|
+                try std.testing.expect(!std.mem.eql(u8, name, mark));
+        }
+    }
+    try std.testing.expect(limitedUse("a.method.of.tomorrow") == .refused);
+
+    const Case = struct { []const u8, []const u8, bool };
+    for ([_]Case{
+        .{ "schedule.create", "{}", true },
+        .{ "a.method.of.tomorrow", "{}", true },
+        .{ "chat.thread.get", "null", false },
+        .{ "chat.turn.start", "{\"access_mode\":\"full_access\"}", false },
+        .{ "companion.routine.resolve", "{\"approve\":false}", false },
+        .{ "companion.routine.resolve", "{\"approve\":true}", true },
+        .{ "companion.routine.resolve", "{}", true },
+        .{ "companion.routine.resolve", "[]", true },
+        .{ "companion.access.resolve", "{\"action\":\"deny\"}", false },
+        .{ "companion.access.resolve", "{\"action\":\"add\"}", true },
+    }) |case| {
+        var params = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, case[1], .{});
+        defer params.deinit();
+        try std.testing.expectEqual(case[2], refusedForLimited(case[0], params.value));
+    }
 }
 
 test "paired RPC scope policy is exact and fails closed" {

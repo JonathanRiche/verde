@@ -6910,7 +6910,7 @@ fn watchLoweredCodexChats(conn: zqlite.Conn) !void {
     );
 }
 
-fn accessModeCode(value: []const u8) !i64 {
+pub fn accessModeCode(value: []const u8) !i64 {
     if (std.mem.eql(u8, value, "full_access")) return 0;
     if (std.mem.eql(u8, value, "supervised")) return 1;
     return error.InvalidParams;

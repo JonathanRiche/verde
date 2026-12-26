@@ -291,6 +291,8 @@ pub fn createPairingGrant(
     const preset: ?access.PairingPreset = if (request.scopes.len == 0) request.preset orelse .full else null;
     const scope_mask = try access.scopeMask(if (preset) |value| value.scopes() else request.scopes);
     const cap = if (preset) |value| value.maxAccessMode() orelse request.max_access_mode else request.max_access_mode;
+    // A terminal and a process do what they are told without asking anybody.
+    if (cap == .supervised and scope_mask & (access.scopeBit(.terminal_write) | access.scopeBit(.process_write)) != 0) return error.SupervisedDeviceRights;
 
     var issued: IssuedPairingGrant = .{
         .grant_id = try secureHex(access.GRANT_ID_BYTES, io),
@@ -1440,7 +1442,7 @@ test "preset column migration keeps legacy masks and new defaults persist caps" 
     try std.testing.expectEqual(@as(?access.PairingPreset, .full), full.preset);
     try std.testing.expectEqual(try access.scopeMask(&access.ALL_SCOPE_NAMES), full.scope_mask);
     try std.testing.expect(full.max_access_mode == null);
-    var custom = try createPairingGrant(std.testing.io, conn, .{ .access_protocol_version = 1, .scopes = &access.ALL_SCOPE_NAMES, .max_access_mode = .supervised }, 4000);
+    var custom = try createPairingGrant(std.testing.io, conn, .{ .access_protocol_version = 1, .scopes = access.PairingPreset.chat.scopes(), .max_access_mode = .supervised }, 4000);
     defer custom.clear();
     try std.testing.expect(custom.preset == null);
     var device = try exchangePairingGrant(std.testing.io, conn, .{ .access_protocol_version = 1, .grant_id = &custom.grant_id, .pairing_token = .{ .bytes = &custom.pairing_token }, .device_label = "Custom capped" }, 5000);
@@ -1452,6 +1454,26 @@ test "preset column migration keeps legacy masks and new defaults persist caps" 
     try std.testing.expectEqual(@as(?access.AccessMode, .supervised), stored.max_access_mode);
     try std.testing.expect(stored.preset == null);
     try std.testing.expectError(error.DuplicateAccessScope, createPairingGrant(std.testing.io, conn, .{ .access_protocol_version = 1, .preset = .chat, .scopes = &access.ALL_SCOPE_NAMES }, 6000));
+}
+
+test "a device limited to supervised work is given no terminal and no processes" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(std.testing.io, &buffer);
+    const path = try std.fs.path.joinZ(std.testing.allocator, &.{ buffer[0..len], "rights.sqlite" });
+    defer std.testing.allocator.free(path);
+    const conn = try zqlite.open(path, zqlite.OpenFlags.Create | zqlite.OpenFlags.EXResCode);
+    defer conn.close();
+    try initialize(conn);
+    for ([_][]const []const u8{ &.{ "chat:write", "terminal:write" }, &.{"process:write"}, &access.ALL_SCOPE_NAMES }) |scopes| {
+        try std.testing.expectError(error.SupervisedDeviceRights, createPairingGrant(std.testing.io, conn, .{ .access_protocol_version = 1, .scopes = scopes, .max_access_mode = .supervised }, 1000));
+        var full = try createPairingGrant(std.testing.io, conn, .{ .access_protocol_version = 1, .scopes = scopes, .max_access_mode = .full_access }, 1000);
+        full.clear();
+    }
+    try std.testing.expectError(error.SupervisedDeviceRights, createPairingGrant(std.testing.io, conn, .{ .access_protocol_version = 1, .preset = .full, .max_access_mode = .supervised }, 1000));
+    var chat = try createPairingGrant(std.testing.io, conn, .{ .access_protocol_version = 1, .preset = .chat }, 1000);
+    chat.clear();
 }
 
 test "pairing defaults: new pairings default to Full, explicit presets preserved, existing devices unchanged" {

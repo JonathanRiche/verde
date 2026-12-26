@@ -17558,6 +17558,10 @@ fn accessAdminErrorResponse(
             .code = headless.protocol.ERR_INVALID_PARAMS,
             .message = "invalid access administration params",
         },
+        error.SupervisedDeviceRights => .{
+            .code = headless.protocol.ERR_INVALID_PARAMS,
+            .message = "A device limited to supervised work can't get terminal:write or process:write. Leave these out, or leave out the limit.",
+        },
         error.TooManyActivePairingGrants,
         error.PairingGrantRetentionLimitReached,
         error.TooManyActiveDevices,
@@ -22740,20 +22744,24 @@ fn fromLimitedDevice(daemon: *Daemon, params: std.json.Value) !bool {
 
 /// What a limited device doesn't get done (daemon/limited_device.zig).
 fn limitedDeviceRefusal(daemon: *Daemon, arena: std.mem.Allocator, id_value: std.json.Value, method: []const u8, params: *std.json.Value) !?[]u8 {
-    if (!try fromLimitedDevice(daemon, params.*)) return null;
+    const limited = try fromLimitedDevice(daemon, params.*);
+    defer if (params.* == .object and !access_protocol.readsDevice(method)) {
+        _ = params.object.orderedRemove("_gateway_actor");
+    };
+    if (!limited or !limited_device.checks(method, params.*)) return null;
     const saved = saved: {
         const service = pinStoreService(daemon) orelse return try storeErrorResponse(daemon.allocator, id_value, error.StoreUnavailable);
         defer _ = service.lifetime_pins.fetchSub(1, .monotonic);
         lockStoreService(service);
         defer service.mutex.unlock();
-        break :saved limited_device.load(arena, service.store.conn, daemon.runtime_id, params.*) catch |err| switch (err) {
+        break :saved limited_device.load(arena, service.store.conn, daemon.runtime_id, method, params.*) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return try storeErrorResponse(daemon.allocator, id_value, error.StoreUnavailable),
         };
     };
     // Outside the store's lock: a folder may sit on a slow drive.
     var threaded = std.Io.Threaded.init_single_threaded;
-    const refusal = (try limited_device.folderRefusal(arena, threaded.io(), method, params, saved)) orelse return null;
+    const refusal = (try limited_device.prepare(arena, threaded.io(), daemon.pref_path, method, params, saved)) orelse return null;
     return try errorResponseAlloc(daemon.allocator, id_value, access_level.REFUSAL_CODE, refusal);
 }
 
@@ -27666,7 +27674,7 @@ fn workspaceFilesBrowseResponse(daemon: *Daemon, id_value: std.json.Value, metho
     if (roots.len == 0) return try errorResponseAlloc(allocator, id_value, workspace_files_protocol.ERR_ROOT_NOT_FOUND, "workspace folder is unavailable");
     const root_id = request.root orelse return try okValueResponse(allocator, id_value, workspace_files_protocol.ListResult{ .roots = roots });
     if (is_write) {
-        const result = workspace_files.write(arena, io, roots, root_id, request.path.?, request.content.?, request.base_sha256.?) catch |err|
+        const result = workspace_files.writeOnlyIn(if (limited_device.isFrom(params)) home else null, arena, io, roots, root_id, request.path.?, request.content.?, request.base_sha256.?) catch |err|
             return try workspaceFilesErrorResponse(allocator, id_value, err);
         return try okValueResponse(allocator, id_value, result);
     }
@@ -27689,6 +27697,7 @@ fn workspaceFilesErrorResponse(allocator: std.mem.Allocator, id_value: std.json.
         error.NotDir => errorResponseAlloc(allocator, id_value, workspace_files_protocol.ERR_NOT_DIRECTORY, "path is not a folder"),
         error.NotFile => errorResponseAlloc(allocator, id_value, workspace_files_protocol.ERR_NOT_FILE, "path is not a regular file"),
         error.BelongsToGit => errorResponseAlloc(allocator, id_value, workspace_files_protocol.ERR_PATH_OUTSIDE_ROOTS, "This belongs to git, so it can't be opened or changed here."),
+        error.NotForDevice => errorResponseAlloc(allocator, id_value, access_level.REFUSAL_CODE, "This device can't change this file. It can change files in the workspace's own folder, but no hidden ones and not verde.toml."),
         error.Conflict => errorResponseAlloc(allocator, id_value, workspace_files_protocol.ERR_CONFLICT, "file changed since it was read"),
         error.TooLarge => errorResponseAlloc(allocator, id_value, workspace_files_protocol.ERR_TOO_LARGE, "file is too large to edit remotely"),
         error.NotText => errorResponseAlloc(allocator, id_value, workspace_files_protocol.ERR_NOT_TEXT, "only text files can be edited"),
@@ -29039,6 +29048,7 @@ fn gitChangesCommitError(err: git_changes.Error) struct { code: []const u8, mess
         error.NothingSelected, error.InvalidSelection => .{ .code = headless.protocol.ERR_INVALID_PARAMS, .message = "The selection does not match the review." },
         error.BranchCreateFailed => .{ .code = git_changes_protocol.ERR_BRANCH_CREATE_FAILED, .message = "The new branch could not be created. Nothing was committed." },
         error.NotARepository => .{ .code = headless.protocol.ERR_INVALID_PARAMS, .message = "Not a git repository." },
+        error.HookWouldRun => .{ .code = access_level.REFUSAL_CODE, .message = git_changes.HOOK_REFUSAL },
         else => .{ .code = headless.protocol.ERR_CAPABILITY_UNAVAILABLE, .message = "git could not create the commit." },
     };
 }
@@ -29101,6 +29111,7 @@ fn gitChangesCommitResponse(daemon: *Daemon, id_value: std.json.Value, params: s
             .push = request.push,
             .nonce = nonce,
             .new_branch = branch_base,
+            .runs_hooks = !limited_device.isFrom(params),
         }) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             const mapped = gitChangesCommitError(err);
@@ -29318,7 +29329,7 @@ fn gitChangesPullPushResponse(daemon: *Daemon, id_value: std.json.Value, params:
             return try errorResponseAlloc(allocator, id_value, git_changes_protocol.ERR_TURNS_RUNNING, "A chat is still working in this repository. Pull & push once it finishes.");
         }
     }
-    const outcome = git_changes.pullAndPush(arena, request.root) catch |err| switch (err) {
+    const outcome = git_changes.pullAndPush(arena, request.root, !limited_device.isFrom(params)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_CAPABILITY_UNAVAILABLE, "git is not available"),
     };
@@ -29409,7 +29420,7 @@ fn gitChangesPushResponse(daemon: *Daemon, id_value: std.json.Value, params: std
         }
     };
 
-    const outcome = git_changes.pushRepo(arena, request.root) catch |err| switch (err) {
+    const outcome = git_changes.pushRepo(arena, request.root, !limited_device.isFrom(params)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_CAPABILITY_UNAVAILABLE, "git is not available"),
     };
@@ -46194,6 +46205,201 @@ test "a device limited to supervised works only in folders of a workspace that i
         .provider = "codex",
     });
     try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(strayed));
+}
+
+test "every param of a method that a limited device may use is either in the table or left out on purpose" {
+    const store_types = headless.store_protocol;
+    const git_types = headless.git_changes_protocol;
+    const Read = union(enum) {
+        /// The params as a type, with the nested object the table goes into.
+        type: []const []const u8,
+        /// Functions of this file that read the params by name.
+        functions: []const []const u8,
+        /// Read by name inside the function of a whole group. Compared by hand.
+        by_hand,
+    };
+    const S = struct {
+        fn fieldsOf(comptime T: type, comptime nested: ?[]const u8) []const []const u8 {
+            @setEvalBranchQuota(20_000);
+            var names: []const []const u8 = &.{};
+            for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types) |name, Field| {
+                if (nested != null and std.mem.eql(u8, name, nested.?)) {
+                    for (@typeInfo(Field).@"struct".field_names) |inner| names = names ++ .{name ++ "." ++ inner};
+                } else names = names ++ .{name};
+            }
+            const all = names;
+            return all;
+        }
+        /// The names a function of this file reads from the params.
+        fn namesIn(a: std.mem.Allocator, source: []const u8, function: []const u8) ![]const []const u8 {
+            const head = try std.fmt.allocPrint(a, "fn {s}(", .{function});
+            const start = std.mem.indexOf(u8, source, head) orelse return error.TestFunctionMissing;
+            const line = if (std.mem.lastIndexOfScalar(u8, source[0..start], '\n')) |at| at + 1 else 0;
+            var indent: usize = 0;
+            while (source[line + indent] == ' ') indent += 1;
+            const end = std.mem.indexOfPos(u8, source, start, try std.fmt.allocPrint(a, "\n{s}}}\n", .{source[line..][0..indent]})) orelse return error.TestFunctionMissing;
+            const body = source[start..end];
+            var names: std.ArrayList([]const u8) = .empty;
+            for ([_][]const u8{ "object.get(\"", "object.getPtr(\"", "object.contains(\"", "fields.get(\"", "params, \"", "object, \"", "params, arena, \"" }) |before| {
+                var from: usize = 0;
+                while (std.mem.indexOfPos(u8, body, from, before)) |at| {
+                    const name_at = at + before.len;
+                    from = std.mem.indexOfScalarPos(u8, body, name_at, '"').?;
+                    try names.append(a, body[name_at..from]);
+                }
+            }
+            return names.items;
+        }
+        fn has(list: []const []const u8, name: []const u8) bool {
+            for (list) |written| if (std.mem.eql(u8, written[0 .. std.mem.indexOfAny(u8, written, "=?") orelse written.len], name)) return true;
+            return false;
+        }
+    };
+    const Case = struct { []const u8, Read, []const []const u8 };
+    // What says who asks, and what only the daemon sends itself.
+    const marks = [_][]const u8{ "caller_token", "link", "_gateway_actor" };
+    // The last list is what such a device can't say.
+    const cases = [_]Case{
+        .{
+            "chat.turn.start", .{ .functions = &.{ "chatTurnStartResponseUnruled", "queueAgentTurnIfThreadBusy", "createChatTurnFromParamsWithFallback", "resolveChatExecutionRoute" } },
+            &.{
+                "_queued_file_lines", "_verde_delivery",  "queued_delivery", "test_stub",
+                // Files are read from any path. Work for another chat is a link's.
+                "files",              "parent_thread_id",
+                // Older than `images`.
+                "image",
+            },
+        },
+        // "The turn was steered by Verde", and two fields of an answer.
+        .{ "chat.turn.steer", .{ .functions = &.{"chatTurnSteerResponseUnruled"} }, &.{ "automatic", "error", "message" } },
+        .{ "chat.turn.mid_task_reply", .{ .functions = &.{"midTaskReplyResponse"} }, &.{} },
+        .{ "chat.followup", .{ .functions = &.{"chatFollowupResponse"} }, &.{} },
+        .{ "chat.turn.approve", .{ .functions = &.{"chatTurnApproveResponse"} }, &.{} },
+        .{ "chat.turn.cancel", .{ .functions = &.{"chatTurnCancelResponse"} }, &.{} },
+        .{ "chat.turn.consume", .{ .functions = &.{"chatTurnConsumeResponse"} }, &.{} },
+        // The list of questions reads `thread_id`.
+        .{ "chat.question.answer", .{ .functions = &.{"questionResponse"} }, &.{"thread_id"} },
+        .{ "chat.message.react", .{ .functions = &.{"chatMessageReactResponse"} }, &.{} },
+        .{ headless.attachment_protocol.METHOD_CHAT_ATTACHMENT_CREATE, .{ .functions = &.{"chatAttachmentCreateResponse"} }, &.{} },
+        .{ headless.attachment_protocol.METHOD_CHAT_ATTACHMENT_APPEND, .{ .functions = &.{"chatAttachmentAppendResponse"} }, &.{} },
+        .{ headless.attachment_protocol.METHOD_CHAT_ATTACHMENT_COMMIT, .{ .functions = &.{"chatAttachmentCommitResponse"} }, &.{} },
+        // Settings of `voice.config.set`, which is refused.
+        .{ "voice.session.create", .{ .functions = &.{"voiceResponse"} }, &.{ "api_key", "make_default" } },
+        // The text of a chat, its messages and its issues have methods of their own.
+        .{ "chat.thread.upsert", .{ .type = comptime S.fieldsOf(store_types.ThreadUpsertRequest, "thread") }, &.{ "thread.message_offset", "thread.messages", "thread.issues" } },
+        // Only text. The rest is what an agent did, or a file by its path.
+        .{ "chat.message.append", .{ .type = comptime S.fieldsOf(store_types.MessageAppendRequest, "message") }, &.{
+            "message.images", "message.image",     "message.tool_call_id", "message.tool_call_kind", "message.tool_call_status",
+            "message.sender", "message.reactions", "message.reply_to",     "message.files",          "message.skill_uses",
+        } },
+        .{ "chat.thread.close", .{ .type = comptime S.fieldsOf(store_types.ThreadCloseRequest, null) }, &.{} },
+        .{ "chat.thread.review", .{ .type = comptime S.fieldsOf(store_types.ThreadReviewRequest, null) }, &.{} },
+        .{ "chat.thread.move", .{ .type = comptime S.fieldsOf(store_types.ThreadMoveRequest, null) }, &.{} },
+        .{ "chat.thread.archive.set", .{ .type = comptime S.fieldsOf(store_types.ThreadArchiveSetRequest, null) }, &.{} },
+        .{ "chat.draft.set", .{ .type = comptime S.fieldsOf(store_types.ChatDraftSetRequest, null) }, &.{} },
+        .{ "chat.shell.run", .{ .type = comptime S.fieldsOf(store_types.ShellRunRequest, null) }, &.{} },
+        .{ "provider.slash.run", .{ .type = comptime S.fieldsOf(headless.providers_protocol.SlashRunRequest, null) }, &.{} },
+        .{ "provider.thread.sync", .{ .type = comptime S.fieldsOf(headless.providers_protocol.ThreadSyncRequest, null) }, &.{} },
+        .{ "workspace.files.write", .{ .type = comptime S.fieldsOf(headless.workspace_files_protocol.WriteRequest, null) }, &.{} },
+        .{ "git.changes.commit", .{ .type = comptime S.fieldsOf(git_types.CommitRequest, null) }, &.{} },
+        .{ "git.changes.push", .{ .type = comptime S.fieldsOf(git_types.PushRequest, null) }, &.{} },
+        .{ "git.changes.pull_push", .{ .type = comptime S.fieldsOf(git_types.PullPushRequest, null) }, &.{} },
+        .{ "git.changes.pr_create", .{ .type = comptime S.fieldsOf(git_types.PrCreateRequest, null) }, &.{} },
+        .{ "git.changes.pr_ready", .{ .type = comptime S.fieldsOf(git_types.PrReadyRequest, null) }, &.{} },
+        .{ "chat.rewind.preview", .{ .type = comptime S.fieldsOf(rewind_protocol.PreviewRequest, null) }, &.{} },
+        .{ "chat.issue.link", .{ .type = comptime S.fieldsOf(headless.issue_protocol.ChatIssueLinkRequest, null) }, &.{} },
+        .{ "companion.set_active", .by_hand, &.{} },
+        .{ "companion.routine.resolve", .by_hand, &.{} },
+        .{ "companion.access.resolve", .by_hand, &.{} },
+        .{ "companion.self_change.resolve", .by_hand, &.{} },
+        .{ "companion.ask", .by_hand, &.{} },
+        .{ "companion.commitment.update", .by_hand, &.{} },
+        .{ "companion.decision.update", .by_hand, &.{} },
+        .{ "schedule.update", .by_hand, &.{} },
+        .{ "schedule.delete", .by_hand, &.{} },
+        .{ "chat.links.clear", .by_hand, &.{} },
+        .{ "chat.tasks.retitle", .by_hand, &.{} },
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const source = @embedFile("sessionizer.zig");
+    var missing = false;
+    for (access_protocol.PAIRED_RPC_METHODS) |entry| {
+        const listed = switch (entry.limited) {
+            .fields, .supervised => |list| list,
+            .read, .as_granted, .refused => continue,
+        };
+        const case = for (cases) |case| {
+            if (std.mem.eql(u8, case[0], entry.method)) break case;
+        } else {
+            std.debug.print("{s} has no entry in this test\n", .{entry.method});
+            missing = true;
+            continue;
+        };
+        const names = switch (case[1]) {
+            .type => |names| names,
+            .functions => |functions| names: {
+                var all: std.ArrayList([]const u8) = .empty;
+                for (functions) |function| try all.appendSlice(arena, try S.namesIn(arena, source, function));
+                try std.testing.expect(all.items.len > 0);
+                break :names all.items;
+            },
+            .by_hand => continue,
+        };
+        for (names) |name| if (!S.has(listed, name) and !S.has(case[2], name) and !S.has(&marks, name)) {
+            std.debug.print("{s} reads \"{s}\", which no limited device gets through. List it in access_protocol.zig or here.\n", .{ entry.method, name });
+            missing = true;
+        };
+        for (case[2]) |name| try std.testing.expect(!S.has(listed, name) and S.has(names, name));
+    }
+    try std.testing.expect(!missing);
+}
+
+test "a device limited to supervised gets the table's answer from the daemon, whatever gateway passes it on" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.createDirPath(io, "project/.claude");
+    for ([_][]const u8{ "project/notes.md", "project/verde.toml", "project/.claude/settings.json" }) |path| try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "x" });
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    daemon.test_force_chat_stub = true;
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const A = AccessTest;
+    try A.addWorkspace(&daemon, try std.fs.path.join(arena, &.{ root, "project" }));
+    const limited = try A.device(&daemon, arena, .supervised);
+    const full = try A.device(&daemon, arena, null);
+    const S = struct {
+        fn message(reply: std.json.Value) []const u8 {
+            return (reply.object.get("error") orelse return "").object.get("message").?.string;
+        }
+        fn write(d: *Daemon, a: std.mem.Allocator, device_id: []const u8, path: []const u8) !std.json.Value {
+            return A.from(d, a, device_id, "workspace.files.write", .{ .workspace_id = "ws", .root = "home", .path = path, .content = "y", .base_sha256 = &headless.workspace_files_protocol.sha256Hex("x") });
+        }
+    };
+    for (access_protocol.PAIRED_RPC_METHODS) |entry| if (entry.limited == .refused) {
+        errdefer std.debug.print("method: {s}\n", .{entry.method});
+        const reply = try A.from(&daemon, arena, limited, entry.method, .{ .workspace_id = "ws", .id = "x" });
+        try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(reply));
+        try std.testing.expectEqualStrings(limited_device.REFUSED, S.message(reply));
+    };
+
+    // Ordinary files of the workspace, and none that tell a program what to do.
+    for ([_][]const u8{ "verde.toml", ".claude/settings.json" }) |path| {
+        try std.testing.expect(testPrErrorCode(try S.write(&daemon, arena, limited, path)).len > 0);
+        _ = try testIssueResult(try S.write(&daemon, arena, full, path));
+    }
+    _ = try testIssueResult(try S.write(&daemon, arena, limited, "notes.md"));
 }
 
 test "a slash command has full access only where the chat has it saved and the app shows nothing less" {

@@ -2234,7 +2234,7 @@ fn handleRpc(
         try respondJson(request, .not_implemented, unsupported);
         return;
     }
-    var verified_policy: ?@import("paired_clients.zig").Manager.VerifiedPolicy = null;
+    var verified_policy: VerifiedPolicy = .{};
     if (auth_context == .pair) {
         // Feed controls only exist on the WebSocket that owns the feed.
         const policy: PairedRpcPolicy = if (websocketOnlyRpcMethod(parsed.request.method))
@@ -2276,7 +2276,7 @@ fn handleRpc(
     }
 
     const result = (if (auth_context == .pair)
-        callPairedRpcWithPolicy(allocator, daemon, auth, auth_context.pair, trimmed, verified_policy)
+        callPairedRpc(allocator, daemon, auth, auth_context.pair, trimmed, verified_policy)
     else
         daemon.callRaw(trimmed)) catch |err| {
         if (err == error.Canceled) return error.Canceled;
@@ -2370,10 +2370,22 @@ fn runtimeTargetAfterBootstrap(
     allocator: std.mem.Allocator,
     daemon: *daemon_mod.Daemon,
 ) !SessionRuntimeTarget {
+    return (try runtimeAfterBootstrap(allocator, daemon)).target;
+}
+
+const DaemonRuntime = struct { target: SessionRuntimeTarget, limits_devices: bool };
+
+fn runtimeAfterBootstrap(allocator: std.mem.Allocator, daemon: *daemon_mod.Daemon) !DaemonRuntime {
     const status = try daemon.callMethod("core.status", daemon_mod.Daemon.EmptyObject{});
     defer allocator.free(status.json);
-    if (!rpcSucceeded(allocator, status.json)) return error.DaemonUnavailable;
-    return SessionRuntimeTarget.fromStatusEnvelope(allocator, status.json);
+    var parsed = try headless.parseResponse(allocator, status.json);
+    defer parsed.deinit();
+    if (!parsed.response.isOk()) return error.DaemonUnavailable;
+    const result = parsed.response.result orelse return error.InvalidRuntimeStatus;
+    return .{
+        .target = try SessionRuntimeTarget.fromStatusResult(result),
+        .limits_devices = statusAdvertisesCapability(result, headless.protocol.ACCESS_DEVICE_LIMIT_CAPABILITY),
+    };
 }
 
 fn rpcRequestMissingRequiredTarget(request: headless.protocol.Request) bool {
@@ -2550,18 +2562,20 @@ const WsSession = struct {
         };
     }
 
-    fn rpcAllowed(self: *WsSession, method: []const u8) bool {
+    /// What the daemon says about the device for this method, or null when the
+    /// session may not call it.
+    fn rpcPolicy(self: *WsSession, method: []const u8) ?VerifiedPolicy {
         return switch (self.authentication) {
-            .owner_bearer, .owner_session => true,
+            .owner_bearer, .owner_session => .{},
             .pair => |claims| switch (pairedRpcPolicy(method, claims.scope_mask)) {
-                .forbidden, .insufficient_scope => false,
-                .authorize => |required_mask| authorizePairClaims(
+                .forbidden, .insufficient_scope => null,
+                .authorize => |required_mask| authorizePairClaimsPolicy(
                     self.allocator,
                     self.daemon,
                     self.auth,
                     claims,
                     required_mask,
-                ),
+                ) catch null,
             },
         };
     }
@@ -2640,7 +2654,7 @@ fn serveWebSocket(
                     session.send(encoded) catch {};
                     continue;
                 }
-                if (!session.rpcAllowed(parsed.request.method)) {
+                const verified = session.rpcPolicy(parsed.request.method) orelse {
                     const encoded = try headless.encodeErrorResponse(
                         allocator,
                         parsed.request.id,
@@ -2650,7 +2664,7 @@ fn serveWebSocket(
                     defer allocator.free(encoded);
                     session.send(encoded) catch {};
                     continue;
-                }
+                };
                 if (rpcRequestMissingRequiredTarget(parsed.request)) {
                     const encoded = try headless.encodeErrorResponse(
                         allocator,
@@ -2684,7 +2698,7 @@ fn serveWebSocket(
                 }
 
                 const result = (if (session.authentication == .pair)
-                    callPairedRpc(allocator, daemon, auth, session.authentication.pair, trimmed)
+                    callPairedRpc(allocator, daemon, auth, session.authentication.pair, trimmed, verified)
                 else
                     session.daemon.callRaw(trimmed)) catch |err| {
                     if (err == error.Canceled) return error.Canceled;
@@ -3017,17 +3031,13 @@ fn pairedRpcPolicy(method: []const u8, scope_mask: u16) PairedRpcPolicy {
     return .{ .authorize = required_mask };
 }
 
-fn callPairedRpc(allocator: std.mem.Allocator, daemon: *daemon_mod.Daemon, auth: *auth_mod.Service, claims: auth_mod.PairClaims, raw: []const u8) !daemon_mod.CallResult {
-    return callPairedRpcWithPolicy(allocator, daemon, auth, claims, raw, null);
-}
-
-fn callPairedRpcWithPolicy(
+fn callPairedRpc(
     allocator: std.mem.Allocator,
     daemon: *daemon_mod.Daemon,
     auth: *auth_mod.Service,
     claims: auth_mod.PairClaims,
     raw: []const u8,
-    verified: ?@import("paired_clients.zig").Manager.VerifiedPolicy,
+    verified: VerifiedPolicy,
 ) !daemon_mod.CallResult {
     return .{ .json = try auth.paired_clients.forwardWithPolicy(allocator, daemon.io, claims, raw, daemon, verified) };
 }
@@ -3074,7 +3084,7 @@ fn authorizeApiContextPolicy(
     context: AuthContext,
     required_mask: u16,
     request: *std.http.Server.Request,
-) !?@import("paired_clients.zig").Manager.VerifiedPolicy {
+) !?VerifiedPolicy {
     switch (context) {
         .owner_bearer, .owner_session => return .{},
         .pair => |claims| {
@@ -3110,10 +3120,10 @@ fn authorizePairClaimsPolicy(
     auth: *auth_mod.Service,
     claims: auth_mod.PairClaims,
     required_mask: u16,
-) error{DaemonUnavailable}!?@import("paired_clients.zig").Manager.VerifiedPolicy {
+) error{DaemonUnavailable}!?VerifiedPolicy {
     if (claims.deadline_ms <= auth_mod.nowMillis(daemon.io)) return null;
     return switch (checkPairedDevice(allocator, daemon, auth, &claims.device_id, required_mask)) {
-        .authorized => |max_mode| .{ .max_access_mode = max_mode },
+        .authorized => |policy| policy,
         .rejected => null,
         .unavailable => error.DaemonUnavailable,
     };
@@ -3130,22 +3140,23 @@ fn checkPairedDevice(
 ) DeviceAuthorizationStatus {
     const scope_names = headless.access_protocol.scopeNamesAlloc(allocator, required_mask) catch return .unavailable;
     defer allocator.free(scope_names);
+    const runtime = runtimeAfterBootstrap(allocator, daemon) catch return .unavailable;
     const params: headless.access_protocol.DeviceAuthorizeRequest = .{
         .access_protocol_version = headless.access_protocol.ACCESS_PROTOCOL_VERSION,
         .device_id = device_id,
         .required_scopes = scope_names,
     };
-    const result = callMethodTargetedAfterBootstrap(
-        allocator,
-        daemon,
+    const result = daemon.callMethodTargeted(
         headless.access_protocol.METHOD_DAEMON_DEVICE_AUTHORIZE,
         params,
+        runtime.target.borrowed(),
     ) catch return .unavailable;
     defer {
         std.crypto.secureZero(u8, result.json);
         allocator.free(result.json);
     }
-    const status = deviceAuthorizationStatus(allocator, result.json, device_id, required_mask);
+    var status = deviceAuthorizationStatus(allocator, result.json, device_id, required_mask);
+    if (status == .authorized) status.authorized.daemon_limits = runtime.limits_devices;
     if (status == .rejected) {
         auth.pair_credentials.clearDeviceCredentials(daemon.io, device_id) catch {};
         auth.paired_clients.closeDevice(allocator, daemon.io, daemon, device_id) catch |err| {
@@ -3155,8 +3166,10 @@ fn checkPairedDevice(
     return status;
 }
 
+const VerifiedPolicy = @import("paired_clients.zig").Manager.VerifiedPolicy;
+
 const DeviceAuthorizationStatus = union(enum) {
-    authorized: ?headless.access_protocol.AccessMode,
+    authorized: VerifiedPolicy,
     rejected,
     unavailable,
 };
@@ -3184,7 +3197,7 @@ fn deviceAuthorizationStatus(
     if (typed.value.access_protocol_version != headless.access_protocol.ACCESS_PROTOCOL_VERSION or
         !std.mem.eql(u8, typed.value.device_id, expected_device_id)) return .unavailable;
     const actual_mask = headless.access_protocol.scopeMask(typed.value.scopes) catch return .unavailable;
-    return if (actual_mask == expected_mask) .{ .authorized = typed.value.max_access_mode } else .unavailable;
+    return if (actual_mask == expected_mask) .{ .authorized = .{ .max_access_mode = typed.value.max_access_mode } } else .unavailable;
 }
 
 const RequestEnvelope = enum {
@@ -4255,7 +4268,7 @@ test "paired gateway forwards structured questions for every pairing preset" {
     // HTTP 403 `forbidden` (the mobile core's `scope_denied`) while the newer
     // daemon advertised chat.questions.v1 through the unfiltered capability
     // pass-through. Questions are method-scoped: the thread filter must not
-    // change the decision, and listing is never actor-stamped.
+    // change the decision.
     const access = headless.access_protocol;
     const FakeDaemon = struct {
         pub fn callRaw(_: *@This(), raw: []const u8) !daemon_mod.CallResult {
@@ -4304,8 +4317,11 @@ test "paired gateway forwards structured questions for every pairing preset" {
         var actual = try std.json.parseFromSlice(std.json.Value, allocator, forwarded, .{});
         defer actual.deinit();
         try std.testing.expectEqualStrings("chat.question.list", actual.value.object.get("method").?.string);
-        const want = try std.json.Stringify.valueAlloc(allocator, expected.value.object.get("params").?, .{});
+        // Only the name of the device is added, and an empty list has no room for it.
+        const params = expected.value.object.get("params").?;
+        const want = try std.json.Stringify.valueAlloc(allocator, if (params == .array) std.json.Value{ .object = .empty } else params, .{});
         defer allocator.free(want);
+        try std.testing.expect(actual.value.object.getPtr("params").?.object.swapRemove("_gateway_actor"));
         const got = try std.json.Stringify.valueAlloc(allocator, actual.value.object.get("params").?, .{});
         defer allocator.free(got);
         try std.testing.expectEqualStrings(want, got);
@@ -4690,14 +4706,14 @@ test "device management is available to owners and denied to every paired scope"
     for ([_][]const u8{ access.METHOD_DEVICE_LIST, access.METHOD_DEVICE_REVOKE }) |method| {
         try std.testing.expect(!blockedRpcMethod(method));
         try std.testing.expectEqual(PairedRpcPolicy.forbidden, pairedRpcPolicy(method, 0xffff));
-        // rpcAllowed's owner branches do not borrow the transport or daemon.
+        // rpcPolicy's owner branches do not borrow the transport or daemon.
         var session: WsSession = undefined;
         session.authentication = .{ .owner_session = @splat('a') };
-        try std.testing.expect(session.rpcAllowed(method));
+        try std.testing.expect(session.rpcPolicy(method) != null);
         session.authentication = .owner_bearer;
-        try std.testing.expect(session.rpcAllowed(method));
+        try std.testing.expect(session.rpcPolicy(method) != null);
         session.authentication = .{ .pair = .{ .device_id = @splat('b'), .scope_mask = 0xffff, .deadline_ms = 1000 } };
-        try std.testing.expect(!session.rpcAllowed(method));
+        try std.testing.expect(session.rpcPolicy(method) == null);
     }
     for ([_][]const u8{ access.METHOD_DEVICE_SELF_GET, access.METHOD_DEVICE_SELF_REVOKE }) |method| {
         try std.testing.expect(!blockedRpcMethod(method));
@@ -4931,7 +4947,7 @@ test "a file pass reads slices of one version of one file for its paired device 
     var env = std.process.Environ.Map.init(t.allocator);
     defer env.deinit();
     const Devices = struct {
-        status: DeviceAuthorizationStatus = .{ .authorized = null },
+        status: DeviceAuthorizationStatus = .{ .authorized = .{} },
         fn check(self: @This(), device_id: *const [32]u8, scope: headless.access_protocol.Scope) DeviceAuthorizationStatus {
             std.testing.expectEqual(@as([32]u8, @splat('a')), device_id.*) catch return .unavailable;
             std.testing.expectEqual(headless.access_protocol.Scope.repository_read, scope) catch return .unavailable;
@@ -5094,7 +5110,7 @@ test "a slice waits without its handler and passes every check again when its tu
         status: *const std.atomic.Value(u8),
         fn check(self: @This(), _: *const [32]u8, _: headless.access_protocol.Scope) DeviceAuthorizationStatus {
             return switch (self.status.load(.acquire)) {
-                0 => .{ .authorized = null },
+                0 => .{ .authorized = .{} },
                 1 => .rejected,
                 else => .unavailable,
             };

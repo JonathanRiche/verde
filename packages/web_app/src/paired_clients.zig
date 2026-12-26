@@ -6,22 +6,14 @@ const protocol = @import("headless").protocol;
 
 pub const ACCESS_CAP_NOTICE = "This device is limited to approval-required access. The request was clamped to supervised mode; shell commands require explicit approval.";
 /// Reserved params field owned by the gateway (`access.actor.v1`). Always
-/// stripped from client input and stamped by the gateway on mutating chat RPCs.
+/// stripped from client input and stamped by the gateway.
 pub const GATEWAY_ACTOR_FIELD = "_gateway_actor";
 
-/// Mutating chat RPCs that receive the gateway-authenticated device actor stamp.
-pub fn isActorStampedChatMethod(method: []const u8) bool {
-    return std.mem.eql(u8, method, "links.open") or
-        std.mem.eql(u8, method, "chat.turn.start") or
-        std.mem.eql(u8, method, "chat.thread.upsert") or
-        std.mem.eql(u8, method, "chat.subagent.open") or
-        std.mem.eql(u8, method, "chat.question.answer") or
-        std.mem.eql(u8, method, "chat.turn.approve") or
-        std.mem.eql(u8, method, "chat.turn.cancel") or
-        std.mem.eql(u8, method, "chat.turn.steer") or
-        std.mem.eql(u8, method, "chat.turn.mid_task_reply") or
-        std.mem.eql(u8, method, "chat.followup");
-}
+/// The calls that an older daemon knows the stamp on. A newer one takes it on
+/// every call (`protocol.ACCESS_DEVICE_LIMIT_CAPABILITY`).
+const isActorStampedChatMethod = access.readsDevice;
+/// The daemon behind this gateway is an older one that is still running.
+const RESTART_NEEDED = "Restart Verde on the computer to use this from here.";
 
 pub const Manager = struct {
     const Entry = struct {
@@ -39,6 +31,9 @@ pub const Manager = struct {
 
     pub const VerifiedPolicy = struct {
         max_access_mode: ?access.AccessMode = null,
+        /// The daemon knows what a limited device may do, and takes the stamp
+        /// on every call.
+        daemon_limits: bool = true,
     };
 
     /// Re-read the durable device policy for every execution request. Tokens
@@ -63,12 +58,21 @@ pub const Manager = struct {
         defer parsed.deinit();
         const root = &parsed.value.object;
         const method = root.get("method").?.string;
+        const stamps_all = if (verified) |policy| policy.daemon_limits else true;
+        if (!stamps_all and verified.?.max_access_mode == .supervised) {
+            // The daemon limits nothing itself yet, so here what can be told
+            // from the call alone. Messages go on as they did before.
+            const id = root.get("id") orelse .null;
+            if (access.refusedForLimited(method, root.get("params") orelse .null))
+                return encodedError(allocator, id, access.LIMITED_REFUSAL_CODE, access.LIMITED_REFUSAL);
+            if (needsDaemonChecks(method)) return encodedError(allocator, id, protocol.ERR_CAPABILITY_UNAVAILABLE, RESTART_NEEDED);
+        }
         const shell = std.mem.eql(u8, method, "chat.shell.run");
         const slash = std.mem.eql(u8, method, "provider.slash.run");
         if (!shell and !slash and !std.mem.eql(u8, method, "chat.turn.start"))
-            return self.forwardUnchecked(allocator, io, claims, raw, daemon);
+            return self.forwardUnchecked(allocator, io, claims, raw, daemon, stamps_all);
         const target: ?protocol.RequestTarget = if (root.get("target")) |value|
-            protocol.parseRequestTarget(value) catch return self.forwardUnchecked(allocator, io, claims, raw, daemon)
+            protocol.parseRequestTarget(value) catch return self.forwardUnchecked(allocator, io, claims, raw, daemon, stamps_all)
         else
             null;
         const max_access_mode: ?access.AccessMode = if (verified) |v| v.max_access_mode else blk: {
@@ -99,20 +103,20 @@ pub const Manager = struct {
             break :blk policy.value.max_access_mode;
         };
         if (max_access_mode != .supervised)
-            return self.forwardUnchecked(allocator, io, claims, raw, daemon);
-        const params = root.getPtr("params") orelse return self.forwardUnchecked(allocator, io, claims, raw, daemon);
-        if (params.* != .object) return self.forwardUnchecked(allocator, io, claims, raw, daemon);
+            return self.forwardUnchecked(allocator, io, claims, raw, daemon, stamps_all);
+        const params = root.getPtr("params") orelse return self.forwardUnchecked(allocator, io, claims, raw, daemon, stamps_all);
+        if (params.* != .object) return self.forwardUnchecked(allocator, io, claims, raw, daemon, stamps_all);
         if (slash) {
             // An older app doesn't name the chat a notice would go to.
             try params.object.put(parsed.arena.allocator(), "access_mode", .{ .string = "supervised" });
             const lowered = try std.json.Stringify.valueAlloc(allocator, parsed.value, .{});
             defer allocator.free(lowered);
-            return self.forwardUnchecked(allocator, io, claims, lowered, daemon);
+            return self.forwardUnchecked(allocator, io, claims, lowered, daemon, stamps_all);
         }
         const requested = params.object.get("access_mode") orelse .null;
         // Missing, null and unrecognized values all mean full_access to the daemon.
         const clamped = shell or requested != .string or !std.mem.eql(u8, requested.string, "supervised");
-        if (!clamped) return self.forwardUnchecked(allocator, io, claims, raw, daemon);
+        if (!clamped) return self.forwardUnchecked(allocator, io, claims, raw, daemon, stamps_all);
         if (!shell) try params.object.put(parsed.arena.allocator(), "access_mode", .{ .string = "supervised" });
 
         // A durable system row makes the policy visible to every client, including
@@ -147,14 +151,14 @@ pub const Manager = struct {
         // and the retry can repair the notice without starting another turn.
         const encoded = try std.json.Stringify.valueAlloc(allocator, parsed.value, .{});
         defer allocator.free(encoded);
-        const started = if (!shell) try self.forwardUnchecked(allocator, io, claims, encoded, daemon) else null;
+        const started = if (!shell) try self.forwardUnchecked(allocator, io, claims, encoded, daemon, stamps_all) else null;
         defer if (started) |value| allocator.free(value);
         if (started) |value| {
             var accepted = try std.json.parseFromSlice(std.json.Value, allocator, value, .{});
             defer accepted.deinit();
             if (accepted.value.object.contains("error")) return allocator.dupe(u8, value);
         }
-        var appended = try self.forwardUnchecked(allocator, io, claims, notice, daemon);
+        var appended = try self.forwardUnchecked(allocator, io, claims, notice, daemon, stamps_all);
         defer allocator.free(appended);
         // Acceptance stages a new thread on the daemon worker. Wait only for
         // that short race; all other persistence failures are returned intact.
@@ -162,7 +166,7 @@ pub const Manager = struct {
             var attempt: usize = 0;
             while (attempt < 40 and try missingNoticeThread(allocator, appended)) : (attempt += 1) {
                 try std.Io.sleep(io, .fromMilliseconds(25), .awake);
-                const retry = try self.forwardUnchecked(allocator, io, claims, notice, daemon);
+                const retry = try self.forwardUnchecked(allocator, io, claims, notice, daemon, stamps_all);
                 allocator.free(appended);
                 appended = retry;
             }
@@ -183,7 +187,18 @@ pub const Manager = struct {
             }, .{});
         }
         if (started) |value| return allocator.dupe(u8, value);
-        return self.forwardUnchecked(allocator, io, claims, encoded, daemon);
+        return self.forwardUnchecked(allocator, io, claims, encoded, daemon, stamps_all);
+    }
+
+    /// Which file is written, and whether git runs a program of the repository,
+    /// only the daemon can say.
+    fn needsDaemonChecks(method: []const u8) bool {
+        for ([_][]const u8{ "workspace.files.write", "git.changes.commit", "git.changes.push", "git.changes.pull_push" }) |name| if (std.mem.eql(u8, method, name)) return true;
+        return false;
+    }
+
+    fn encodedError(allocator: std.mem.Allocator, id: std.json.Value, code: []const u8, message: []const u8) ![]u8 {
+        return std.json.Stringify.valueAlloc(allocator, .{ .jsonrpc = "2.0", .id = id, .@"error" = .{ .code = code, .message = message } }, .{});
     }
 
     fn missingNoticeThread(allocator: std.mem.Allocator, raw: []const u8) !bool {
@@ -198,24 +213,29 @@ pub const Manager = struct {
     /// Called only after method scope and device authorization, for both transports.
     /// Registration parameters are gateway-owned; mutation identities cannot be
     /// borrowed from another session (including an owner browser).
-    fn forwardUnchecked(self: *Manager, allocator: std.mem.Allocator, io: std.Io, claims: auth.PairClaims, raw: []const u8, daemon: anytype) ![]u8 {
+    fn forwardUnchecked(self: *Manager, allocator: std.mem.Allocator, io: std.Io, claims: auth.PairClaims, raw: []const u8, daemon: anytype, stamps_all: bool) ![]u8 {
         var parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{ .allocate = .alloc_always });
         defer parsed.deinit();
         const root = &parsed.value.object;
         const method = root.get("method").?.string;
         const arena = parsed.arena.allocator();
 
-        // Always strip client-supplied gateway actor field; stamp the
-        // authenticated device_id on mutating chat RPCs (`access.actor.v1`).
+        // Always strip client-supplied gateway actor field, and stamp the
+        // authenticated device_id: the daemon limits a device by it.
         var actor_modified = false;
         if (root.getPtr("params")) |p| {
             if (p.* == .object) {
                 if (p.object.swapRemove(GATEWAY_ACTOR_FIELD)) actor_modified = true;
             }
         }
-        if (isActorStampedChatMethod(method)) {
-            if (!root.contains("params") or root.get("params").? == .null)
+        if (stamps_all or isActorStampedChatMethod(method)) {
+            const given = root.get("params") orelse .null;
+            // The phone apps send an empty list where a call has no params.
+            if (given == .null or (given == .array and given.array.items.len == 0))
                 try root.put(arena, "params", .{ .object = .empty });
+            // Nothing else takes a list, and it can't say which device sent it.
+            if (stamps_all and root.get("params").? != .object)
+                return encodedError(allocator, root.get("id") orelse .null, protocol.ERR_INVALID_PARAMS, "params must be an object");
             if (root.getPtr("params")) |p| {
                 if (p.* == .object) {
                     var actor_obj: std.json.ObjectMap = .empty;
@@ -718,7 +738,7 @@ test "gateway stamps _gateway_actor on mutating chat RPCs and strips spoofed val
     defer parsed_reply.deinit();
     try std.testing.expectEqualStrings(&claims.device_id, parsed_reply.value.object.get("params").?.object.get(GATEWAY_ACTOR_FIELD).?.object.get("device_id").?.string);
 
-    // Spoofed _gateway_actor on a read RPC is stripped completely.
+    // On a read it is overwritten as well: a list may start an agent in a folder.
     const spoofed_read =
         \\{"id":2,"method":"workspace.list","params":{"_gateway_actor":{"device_id":"spoofed"}}}
     ;
@@ -726,5 +746,48 @@ test "gateway stamps _gateway_actor on mutating chat RPCs and strips spoofed val
     defer a.free(out_read);
     var parsed_read = try std.json.parseFromSlice(std.json.Value, a, out_read, .{});
     defer parsed_read.deinit();
-    try std.testing.expect(!parsed_read.value.object.get("params").?.object.contains(GATEWAY_ACTOR_FIELD));
+    try std.testing.expectEqualStrings(&claims.device_id, parsed_read.value.object.get("params").?.object.get(GATEWAY_ACTOR_FIELD).?.object.get("device_id").?.string);
+}
+
+test "every forwarded call names its device, and an older daemon gets nothing the table refuses" {
+    const Echo = struct {
+        calls: usize = 0,
+        pub fn callRaw(self: *@This(), raw: []const u8) !@import("daemon.zig").CallResult {
+            self.calls += 1;
+            if (std.mem.indexOf(u8, raw, "daemon.client.register") != null) return .{ .json = try std.testing.allocator.dupe(u8, "{\"result\":{\"client_id\":\"c\"}}") };
+            // The gateway's own note that it lowered a message's level.
+            if (std.mem.indexOf(u8, raw, "access-cap:") != null) return .{ .json = try std.testing.allocator.dupe(u8, "{\"result\":{}}") };
+            return .{ .json = try std.testing.allocator.dupe(u8, raw) };
+        }
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const claims: auth.PairClaims = .{ .device_id = @splat('e'), .scope_mask = 0xffff, .deadline_ms = auth.nowMillis(std.testing.io) + 60000 };
+    var manager: Manager = .{};
+    var daemon: Echo = .{};
+    for (access.PAIRED_RPC_METHODS) |entry| {
+        errdefer std.debug.print("method: {s}\n", .{entry.method});
+        // The gateway answers this one itself.
+        if (std.mem.eql(u8, entry.method, "daemon.client.register")) continue;
+        for ([_][]const u8{ "", ",\"params\":null", ",\"params\":[]", ",\"params\":{\"_gateway_actor\":{\"device_id\":\"spoofed\"}}" }) |params| {
+            const raw = try std.fmt.allocPrint(arena, "{{\"id\":1,\"method\":\"{s}\"{s}}}", .{ entry.method, params });
+            const sent = try manager.forwardWithPolicy(std.testing.allocator, std.testing.io, claims, raw, &daemon, .{});
+            defer std.testing.allocator.free(sent);
+            const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, sent, .{});
+            try std.testing.expectEqualStrings(&claims.device_id, parsed.object.get("params").?.object.get(GATEWAY_ACTOR_FIELD).?.object.get("device_id").?.string);
+        }
+        const before = daemon.calls;
+        const listed = try manager.forwardWithPolicy(std.testing.allocator, std.testing.io, claims, try std.fmt.allocPrint(arena, "{{\"id\":1,\"method\":\"{s}\",\"params\":[1]}}", .{entry.method}), &daemon, .{});
+        defer std.testing.allocator.free(listed);
+        try std.testing.expectEqual(before, daemon.calls);
+
+        const old = try manager.forwardWithPolicy(std.testing.allocator, std.testing.io, claims, try std.fmt.allocPrint(arena, "{{\"id\":1,\"method\":\"{s}\",\"params\":{{\"workspace_id\":\"w\",\"local_thread_id\":\"t\"}}}}", .{entry.method}), &daemon, .{ .max_access_mode = .supervised, .daemon_limits = false });
+        defer std.testing.allocator.free(old);
+        const refused = access.refusedForLimited(entry.method, .null);
+        const restart = !refused and Manager.needsDaemonChecks(entry.method);
+        try std.testing.expectEqual(refused, std.mem.indexOf(u8, old, access.LIMITED_REFUSAL) != null);
+        try std.testing.expectEqual(restart, std.mem.indexOf(u8, old, RESTART_NEEDED) != null);
+        try std.testing.expectEqual(refused or restart, daemon.calls == before);
+    }
 }

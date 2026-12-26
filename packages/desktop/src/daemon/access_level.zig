@@ -60,6 +60,12 @@ pub fn asksFirst(provider: provider_types.Provider) bool {
     };
 }
 
+/// Whether a person's supervised chat with this agent asks before it acts:
+/// those above, and OpenCode under the rules Verde gives it.
+pub fn asksWhenSupervised(provider: []const u8) bool {
+    return asksFirstNamed(provider) or std.mem.eql(u8, provider, "opencode");
+}
+
 pub fn asksFirstNamed(provider: []const u8) bool {
     return asksFirst(std.meta.stringToEnum(provider_types.Provider, provider) orelse return false);
 }
