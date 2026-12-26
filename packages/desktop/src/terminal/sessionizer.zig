@@ -33485,7 +33485,8 @@ fn dispatchRemoteDecisionContinuationLocked(
         return finish.retry(daemon, arena, svc, decision, "oom", now);
 
     // Step 4: Durable outbox write (`sending`) BEFORE calling B.
-    {
+    // `finish` takes the store lock itself, so it runs after this block.
+    const outbox_error: ?anyerror = blk: {
         lockStoreService(svc);
         defer svc.mutex.unlock();
         _ = remote_hosts_store.upsertRemoteLink(svc.store.conn, arena, .{
@@ -33514,10 +33515,10 @@ fn dispatchRemoteDecisionContinuationLocked(
             .companion_id = companion.id,
             .prompt_json = start_params_json,
             .now_ms = now,
-        }) catch |err| {
-            return finish.retry(daemon, arena, svc, decision, @errorName(err), now);
-        };
-    }
+        }) catch |err| break :blk err;
+        break :blk null;
+    };
+    if (outbox_error) |err| return finish.retry(daemon, arena, svc, decision, @errorName(err), now);
 
     // Step 5: Send `chat.turn.start` with deterministic `turn_id = identity`.
     var start_outcome = daemon.remote_hosts.call(.foreground, resolved.profile_id, host_runtime_id, resolved.instance_id, "chat.turn.start", .{ .object = start_params }) catch |err| {
@@ -43553,6 +43554,31 @@ test "companion decisions remote crew continuation end-to-end: offline retry, dr
             });
             try d.remote_hosts.hydrateDeviceCredential(pid, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
         }
+        /// A call that never returns ends the test process: it may hold the
+        /// store lock, which the teardown needs too.
+        fn rpcInTime(d: *Daemon, a: std.mem.Allocator, method: []const u8, params: anytype) !std.json.Value {
+            const Call = struct {
+                daemon: *Daemon,
+                request: []const u8,
+                response: anyerror![]u8 = error.Unanswered,
+                done: std.atomic.Value(bool) = .init(false),
+                fn run(self: *@This()) void {
+                    self.response = self.daemon.handleRequest(self.request);
+                    self.done.store(true, .release);
+                }
+            };
+            var call: Call = .{ .daemon = d, .request = try std.json.Stringify.valueAlloc(a, .{ .id = 1, .method = method, .params = params }, .{}) };
+            const thread = try std.Thread.spawn(.{}, Call.run, .{&call});
+            const deadline = nowMs() + 10_000;
+            while (!call.done.load(.acquire)) {
+                if (nowMs() >= deadline) std.debug.panic("{s} never answered", .{method});
+                sleepMs(5);
+            }
+            thread.join();
+            const response = try call.response;
+            defer d.allocator.free(response);
+            return std.json.parseFromSliceLeaky(std.json.Value, a, response, .{ .allocate = .alloc_always });
+        }
     };
 
     var saved_runtime_id: []const u8 = "";
@@ -43706,6 +43732,37 @@ test "companion decisions remote crew continuation end-to-end: offline retry, dr
         try std.testing.expect(dup.get("continuation_dispatched").?.bool);
         try std.testing.expectEqual(@as(u32, 2), mock_b.turn_start_calls.load(.acquire));
         try std.testing.expect(!decisionContinuationsDue(&daemon));
+
+        // The database refuses to queue a decision's answer: it is put off, not
+        // stuck, and goes out once the database works again.
+        const c3 = try H.ok(try testPrRpc(&daemon, arena, companion_decisions.METHOD_CREATE, .{
+            .caller_token = token,
+            .title = "Announce the release",
+            .question = "Announce it?",
+            .origin_kind = "crew",
+            .runtime_id = REMOTE_RUNTIME_ID,
+            .workspace_id = "ws-remote",
+            .thread_id = "remote-crew-1",
+            .blocking = true,
+        }));
+        const starts = mock_b.turn_start_calls.load(.acquire);
+        const conn = svc.store.conn;
+        try conn.execNoArgs("create temp trigger fail_insert before insert on remote_tasks begin select raise(fail,'test'); end");
+        const res3 = try H.ok(try H.rpcInTime(&daemon, arena, companion_decisions.METHOD_RESOLVE, .{
+            .caller_token = token,
+            .id = c3.get("decision").?.object.get("id").?.string,
+            .answer = "Yes, announce it.",
+            .route_to_target = true,
+        }));
+        try std.testing.expectEqualStrings("deferred", res3.get("continuation_outcome").?.string);
+        _ = try H.ok(try H.rpcInTime(&daemon, arena, companion_decisions.METHOD_LIST, .{ .companion_id = juniper_id }));
+        try std.testing.expectEqual(starts, mock_b.turn_start_calls.load(.acquire));
+        try conn.execNoArgs("drop trigger fail_insert");
+        try conn.execNoArgs("update companion_decisions set continuation_next_retry_at_ms=0 where continuation_state='pending'");
+        dispatchDecisionContinuationsForTest(&daemon);
+        try std.testing.expectEqual(starts + 1, mock_b.turn_start_calls.load(.acquire));
+        dispatchDecisionContinuationsForTest(&daemon);
+        try std.testing.expectEqual(starts + 1, mock_b.turn_start_calls.load(.acquire));
     }
 }
 
