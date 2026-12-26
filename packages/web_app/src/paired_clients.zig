@@ -12,8 +12,6 @@ pub const GATEWAY_ACTOR_FIELD = "_gateway_actor";
 /// The calls that an older daemon knows the stamp on. A newer one takes it on
 /// every call (`protocol.ACCESS_DEVICE_LIMIT_CAPABILITY`).
 const isActorStampedChatMethod = access.readsDevice;
-/// The daemon behind this gateway is an older one that is still running.
-const RESTART_NEEDED = "Restart Verde on the computer to use this from here.";
 
 pub const Manager = struct {
     const Entry = struct {
@@ -54,19 +52,23 @@ pub const Manager = struct {
         daemon: anytype,
         verified: ?VerifiedPolicy,
     ) ![]u8 {
+        if (verified) |policy| if (!policy.daemon_limits and policy.max_access_mode == .supervised) {
+            const call = switch (try checkForOlderDaemon(allocator, raw, daemon)) {
+                .answer => |answer| return answer,
+                .call => |call| call,
+            };
+            defer allocator.free(call);
+            return self.forwardCapped(allocator, io, claims, call, daemon, verified);
+        };
+        return self.forwardCapped(allocator, io, claims, raw, daemon, verified);
+    }
+
+    fn forwardCapped(self: *Manager, allocator: std.mem.Allocator, io: std.Io, claims: auth.PairClaims, raw: []const u8, daemon: anytype, verified: ?VerifiedPolicy) ![]u8 {
         var parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{ .allocate = .alloc_always });
         defer parsed.deinit();
         const root = &parsed.value.object;
         const method = root.get("method").?.string;
         const stamps_all = if (verified) |policy| policy.daemon_limits else true;
-        if (!stamps_all and verified.?.max_access_mode == .supervised) {
-            // The daemon limits nothing itself yet, so here what can be told
-            // from the call alone. Messages go on as they did before.
-            const id = root.get("id") orelse .null;
-            if (access.refusedForLimited(method, root.get("params") orelse .null))
-                return encodedError(allocator, id, access.LIMITED_REFUSAL_CODE, access.LIMITED_REFUSAL);
-            if (needsDaemonChecks(method)) return encodedError(allocator, id, protocol.ERR_CAPABILITY_UNAVAILABLE, RESTART_NEEDED);
-        }
         const shell = std.mem.eql(u8, method, "chat.shell.run");
         const slash = std.mem.eql(u8, method, "provider.slash.run");
         if (!shell and !slash and !std.mem.eql(u8, method, "chat.turn.start"))
@@ -190,11 +192,67 @@ pub const Manager = struct {
         return self.forwardUnchecked(allocator, io, claims, encoded, daemon, stamps_all);
     }
 
-    /// Which file is written, and whether git runs a program of the repository,
-    /// only the daemon can say.
-    fn needsDaemonChecks(method: []const u8) bool {
-        for ([_][]const u8{ "workspace.files.write", "git.changes.commit", "git.changes.push", "git.changes.pull_push" }) |name| if (std.mem.eql(u8, method, name)) return true;
+    const Checked = union(enum) { answer: []u8, call: []u8 };
+
+    /// The daemon limits nothing itself: it is an older one that is still
+    /// running. So here what can be told without it. What only it could check,
+    /// such as folders, stays open until it restarts, and the rest goes on as it
+    /// did before.
+    fn checkForOlderDaemon(allocator: std.mem.Allocator, raw: []const u8, daemon: anytype) !Checked {
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{ .allocate = .alloc_always });
+        defer parsed.deinit();
+        const arena = parsed.arena.allocator();
+        const root = &parsed.value.object;
+        const method = root.get("method").?.string;
+        const id = root.get("id") orelse .null;
+        if (access.refusedForLimited(method, root.get("params") orelse .null))
+            return .{ .answer = try encodedError(allocator, id, access.LIMITED_REFUSAL_CODE, access.LIMITED_REFUSAL) };
+        const params = root.getPtr("params") orelse return .{ .call = try allocator.dupe(u8, raw) };
+        if (params.* != .object) return .{ .call = try allocator.dupe(u8, raw) };
+        switch (try access.limitedCall(arena, method, params.object)) {
+            .refused => |text| return .{ .answer = try encodedError(allocator, id, access.LIMITED_REFUSAL_CODE, text) },
+            .passes => |kept| params.* = .{ .object = kept },
+        }
+        if (std.mem.eql(u8, method, "chat.thread.upsert") and try raisesChat(allocator, arena, root, daemon))
+            return .{ .answer = try encodedError(allocator, id, access.LIMITED_REFUSAL_CODE, access.LIMITED_RAISE) };
+        return .{ .call = try std.json.Stringify.valueAlloc(allocator, parsed.value, .{}) };
+    }
+
+    /// Whether the call names full access for a chat that is supervised. One
+    /// that names no level would raise it with an older daemon, so it gets the
+    /// level the chat has.
+    fn raisesChat(allocator: std.mem.Allocator, arena: std.mem.Allocator, root: *std.json.ObjectMap, daemon: anytype) !bool {
+        const params = root.getPtr("params").?;
+        const thread = params.object.getPtr("thread") orelse return false;
+        if (thread.* != .object) return false;
+        const named = thread.object.get("access_mode") orelse .null;
+        if (named == .string and std.mem.eql(u8, named.string, "supervised")) return false;
+        const workspace = params.object.get("workspace_id") orelse return false;
+        const chat = thread.object.get("local_thread_id") orelse return false;
+        if (workspace != .string or chat != .string) return false;
+        const query = try std.json.Stringify.valueAlloc(allocator, .{
+            .id = root.get("id") orelse .null,
+            .target = root.get("target"),
+            .method = "chat.thread.get",
+            .params = .{ .workspace_id = workspace.string, .local_thread_id = chat.string, .message_limit = 0 },
+        }, .{ .emit_null_optional_fields = false });
+        defer allocator.free(query);
+        const found = try daemon.callRaw(query);
+        defer allocator.free(found.json);
+        // A chat that can't be read, or isn't there yet, is saved as before.
+        const reply = std.json.parseFromSliceLeaky(std.json.Value, arena, found.json, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return false,
+        };
+        const level = field(field(field(reply, "result"), "thread"), "access_mode");
+        if (level != .string or !std.mem.eql(u8, level.string, "supervised")) return false;
+        if (named != .null) return true;
+        try thread.object.put(arena, "access_mode", .{ .string = "supervised" });
         return false;
+    }
+
+    fn field(value: std.json.Value, name: []const u8) std.json.Value {
+        return if (value == .object) value.object.get(name) orelse .null else .null;
     }
 
     fn encodedError(allocator: std.mem.Allocator, id: std.json.Value, code: []const u8, message: []const u8) ![]u8 {
@@ -785,9 +843,98 @@ test "every forwarded call names its device, and an older daemon gets nothing th
         const old = try manager.forwardWithPolicy(std.testing.allocator, std.testing.io, claims, try std.fmt.allocPrint(arena, "{{\"id\":1,\"method\":\"{s}\",\"params\":{{\"workspace_id\":\"w\",\"local_thread_id\":\"t\"}}}}", .{entry.method}), &daemon, .{ .max_access_mode = .supervised, .daemon_limits = false });
         defer std.testing.allocator.free(old);
         const refused = access.refusedForLimited(entry.method, .null);
-        const restart = !refused and Manager.needsDaemonChecks(entry.method);
         try std.testing.expectEqual(refused, std.mem.indexOf(u8, old, access.LIMITED_REFUSAL) != null);
-        try std.testing.expectEqual(restart, std.mem.indexOf(u8, old, RESTART_NEEDED) != null);
-        try std.testing.expectEqual(refused or restart, daemon.calls == before);
+        // All else works: the old daemon may run on for days. A shell command
+        // is asked about first, as ever.
+        if (!std.mem.eql(u8, entry.method, "chat.shell.run")) try std.testing.expectEqual(refused, std.mem.indexOf(u8, old, "\"error\"") != null);
+        try std.testing.expectEqual(refused, daemon.calls == before);
+    }
+}
+
+test "in front of an older daemon the gateway checks what it can tell itself, and the rest works as before" {
+    const Old = struct {
+        /// The level of the chat asked for; null when it isn't there.
+        level: ?[]const u8 = null,
+        last: [2048]u8 = undefined,
+        len: usize = 0,
+        pub fn callRaw(self: *@This(), raw: []const u8) !@import("daemon.zig").CallResult {
+            const a = std.testing.allocator;
+            if (std.mem.indexOf(u8, raw, "daemon.client.register") != null) return .{ .json = try a.dupe(u8, "{\"result\":{\"client_id\":\"c\"}}") };
+            if (std.mem.indexOf(u8, raw, "access-cap:") != null) return .{ .json = try a.dupe(u8, "{\"result\":{}}") };
+            if (std.mem.indexOf(u8, raw, "\"chat.thread.get\"") != null) {
+                try std.testing.expect(std.mem.indexOf(u8, raw, "\"local_thread_id\":\"written\"") != null);
+                const level = self.level orelse return .{ .json = try a.dupe(u8, "{\"error\":{\"code\":\"resource_not_found\"}}") };
+                return .{ .json = try std.fmt.allocPrint(a, "{{\"result\":{{\"thread\":{{\"access_mode\":{s}}}}}}}", .{level}) };
+            }
+            self.len = raw.len;
+            @memcpy(self.last[0..raw.len], raw);
+            return .{ .json = try a.dupe(u8, "{\"result\":{}}") };
+        }
+    };
+    const a = std.testing.allocator;
+    const claims: auth.PairClaims = .{ .device_id = @splat('f'), .scope_mask = 0xffff, .deadline_ms = auth.nowMillis(std.testing.io) + 60000 };
+    var manager: Manager = .{};
+    const Case = struct {
+        method: []const u8,
+        params: []const u8,
+        level: ?[]const u8 = null,
+        /// The refusal, or null when the call goes on.
+        says: ?[]const u8 = null,
+        /// What the daemon gets and what it doesn't.
+        with: []const u8 = "",
+        without: []const u8 = "\"nothing of the kind\"",
+    };
+    const full = "\"access_mode\":\"full_access\"";
+    const supervised = "\"access_mode\":\"supervised\"";
+    for ([_]Case{
+        .{ .method = "chat.turn.start", .params = "{\"workspace_id\":\"w\",\"local_thread_id\":\"t\",\"turn_id\":\"x\",\"parent_thread_id\":\"boss\",\"access_mode\":\"full_access\"}", .with = supervised, .without = "boss" },
+        .{ .method = "chat.turn.start", .params = "{\"workspace_id\":\"w\",\"local_thread_id\":\"t\",\"turn_id\":\"x\",\"_verde_delivery\":true,\"access_mode\":\"supervised\"}", .with = supervised, .without = "_verde_delivery" },
+        .{ .method = "chat.turn.start", .params = "{\"workspace_id\":\"w\",\"local_thread_id\":\"t\",\"turn_id\":\"schedule:x\"}", .says = access.LIMITED_RESERVED_ID },
+        .{ .method = "chat.turn.start", .params = "{\"workspace_id\":\"w\",\"local_thread_id\":\"t\",\"turn_id\":\"decision:x\"}", .with = supervised },
+        .{ .method = "chat.followup", .params = "{\"steer_id\":\"child-event:x\"}", .says = access.LIMITED_RESERVED_ID },
+        .{ .method = "chat.turn.steer", .params = "{\"turn_id\":\"x\",\"steer_id\":\"s\",\"automatic\":true}", .with = "\"steer_id\":\"s\"", .without = "automatic" },
+        .{ .method = "provider.slash.run", .params = "{\"provider\":\"codex\",\"command\":\"goal\",\"access_mode\":\"full_access\"}", .with = supervised, .without = full },
+        .{ .method = "provider.slash.run", .params = "{\"provider\":\"codex\",\"command\":\"shell\"}", .says = access.LIMITED_SHELL },
+        .{ .method = "chat.turn.approve", .params = "{\"turn_id\":\"x\",\"call_id\":\"c\",\"decision\":\"approve\"}", .with = "\"approve\"" },
+        .{ .method = "chat.turn.approve", .params = "{\"turn_id\":\"x\",\"call_id\":\"c\",\"decision\":\"approve\",\"answered_by\":\"agent\"}", .says = access.LIMITED_AGENT_ANSWER },
+        // An agent stays one, whatever becomes of its token.
+        .{ .method = "chat.turn.approve", .params = "{\"turn_id\":\"x\",\"call_id\":\"c\",\"caller_token\":\"k\"}", .with = "\"via_agent\":true", .without = "caller_token" },
+        .{ .method = "chat.turn.cancel", .params = "{\"turn_id\":\"x\"}", .with = "\"x\"" },
+        // A turn that Verde started.
+        .{ .method = "chat.turn.approve", .params = "{\"turn_id\":\"schedule:x\",\"call_id\":\"c\"}", .with = "schedule:x" },
+        .{ .method = "chat.turn.cancel", .params = "{\"turn_id\":\"child-event:x\"}", .with = "child-event:x" },
+        .{ .method = "chat.question.answer", .params = "{\"id\":\"q\",\"answers\":[]}", .with = "\"q\"" },
+        .{ .method = "workspace.files.write", .params = "{\"workspace_id\":\"w\",\"root\":\"home\",\"path\":\"notes.md\",\"content\":\"y\"}", .with = "notes.md" },
+        .{ .method = "git.changes.push", .params = "{\"workspace_id\":\"w\"}", .with = "\"w\"" },
+        .{ .method = "schedule.update", .params = "{\"id\":\"s\",\"enabled\":true}", .says = access.LIMITED_REFUSAL },
+        .{ .method = "schedule.update", .params = "{\"id\":\"s\",\"enabled\":false,\"prompt\":\"other\"}", .with = "\"enabled\":false", .without = "other" },
+        // The chat that is written counts, not one named beside it.
+        .{ .method = "chat.thread.upsert", .level = "\"supervised\"", .params = "{\"workspace_id\":\"w\",\"local_thread_id\":\"other\",\"thread\":{\"local_thread_id\":\"written\",\"access_mode\":\"full_access\"}}", .says = access.LIMITED_RAISE },
+        .{ .method = "chat.thread.upsert", .level = "\"supervised\"", .params = "{\"workspace_id\":\"w\",\"thread\":{\"local_thread_id\":\"written\",\"title\":\"T\"}}", .with = supervised },
+        .{ .method = "chat.thread.upsert", .level = "\"supervised\"", .params = "{\"workspace_id\":\"w\",\"thread\":{\"local_thread_id\":\"written\",\"access_mode\":\"supervised\"}}", .with = supervised },
+        .{ .method = "chat.thread.upsert", .level = "\"full_access\"", .params = "{\"workspace_id\":\"w\",\"thread\":{\"local_thread_id\":\"written\",\"access_mode\":\"full_access\"}}", .with = full },
+        .{ .method = "chat.thread.upsert", .level = "null", .params = "{\"workspace_id\":\"w\",\"thread\":{\"local_thread_id\":\"written\",\"title\":\"T\"}}", .with = "\"T\"", .without = supervised },
+        .{ .method = "chat.thread.upsert", .params = "{\"workspace_id\":\"w\",\"thread\":{\"local_thread_id\":\"written\",\"access_mode\":\"full_access\"}}", .with = full },
+    }, 0..) |case, index| {
+        errdefer std.debug.print("case {d}: {s}\n", .{ index, case.method });
+        var daemon: Old = .{ .level = case.level };
+        const raw = try std.fmt.allocPrint(a, "{{\"id\":1,\"method\":\"{s}\",\"params\":{s}}}", .{ case.method, case.params });
+        defer a.free(raw);
+        const answer = try manager.forwardWithPolicy(a, std.testing.io, claims, raw, &daemon, .{ .max_access_mode = .supervised, .daemon_limits = false });
+        defer a.free(answer);
+        const got = daemon.last[0..daemon.len];
+        if (case.says) |text| {
+            try std.testing.expect(std.mem.indexOf(u8, answer, text) != null and std.mem.indexOf(u8, answer, access.LIMITED_REFUSAL_CODE) != null);
+            try std.testing.expectEqual(@as(usize, 0), got.len);
+            continue;
+        }
+        try std.testing.expect(std.mem.indexOf(u8, answer, "\"error\"") == null);
+        try std.testing.expect(std.mem.indexOf(u8, got, case.with) != null);
+        try std.testing.expect(std.mem.indexOf(u8, got, case.without) == null);
+
+        // A device without a limit is none of the gateway's business.
+        const free = try manager.forwardWithPolicy(a, std.testing.io, claims, raw, &daemon, .{ .daemon_limits = false });
+        defer a.free(free);
+        try std.testing.expect(std.mem.indexOf(u8, free, "\"error\"") == null);
     }
 }

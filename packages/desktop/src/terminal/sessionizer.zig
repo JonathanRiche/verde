@@ -3737,6 +3737,9 @@ pub const Daemon = struct {
         const guarded: ?request_caller.Marks = if (request_caller.answersNoChat(method) or request_caller.isDaemonStatus(method)) null else agent;
         if (guarded) |marks| if (try privateChatRefusal(self, parsed.arena.allocator(), id_value, marks, method, &params)) |refusal| return refusal;
         if (agent) |marks| if (try deviceWorkRefusal(self, parsed.arena.allocator(), id_value, marks, method, &params)) |refusal| return refusal;
+        // Any mark makes an answer an agent's, here and where it is passed on to.
+        if (agent != null and params == .object and std.mem.eql(u8, method, "chat.turn.approve") and !approval_policy.fromAgent(params.object))
+            try params.object.put(parsed.arena.allocator(), "via_agent", .{ .bool = true });
         if (try limitedDeviceRefusal(self, parsed.arena.allocator(), id_value, method, &params)) |refusal| return refusal;
 
         // Remote transports require a target. Only untargeted local socket
@@ -21690,8 +21693,11 @@ fn forwardRemoteTurnRpc(
         } else if (std.mem.eql(u8, rpc_method, "chat.turn.approve")) {
             if (params.object.get("call_id")) |v| try forward_params.put(arena, "call_id", v);
             if (params.object.get("decision")) |v| try forward_params.put(arena, "decision", v);
-            // The other computer takes only a person's from some devices.
-            try forward_params.put(arena, limited_device.ANSWERED_BY, .{ .string = if (via_mcp) "agent" else "person" });
+            // The other computer takes only a person's from some devices. What a
+            // third computer passed on stays what it said, or an agent's.
+            const said = params.object.get(limited_device.ANSWERED_BY) orelse .null;
+            const by_person = !via_mcp and (said == .null or std.mem.eql(u8, jsonString(said) orelse "", "person"));
+            try forward_params.put(arena, limited_device.ANSWERED_BY, .{ .string = if (by_person) "person" else "agent" });
         } else if (std.mem.eql(u8, rpc_method, "chat.turn.cancel")) {
             if (params.object.get("followup_pending")) |v| try forward_params.put(arena, "followup_pending", v);
         }
@@ -47177,6 +47183,96 @@ test "a chat that works for a limited device gets no more done than the device" 
     S.ends(work);
     try std.testing.expectEqualStrings(limited_device.AGENT_UNCLEAR, S.says(try S.asks(daemon, arena, "process.stop", .{ .process_id = "p" }, work_key)));
     S.ends(own);
+}
+
+test "an answer that names an agent beside its params is an agent's" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: SwitchTest = undefined;
+    try t.start();
+    defer t.stop();
+    const daemon = &t.daemon;
+    const turn = try ApprovalTest.paused(daemon, "asks", "ws", "asks");
+    for ([_]struct { []const u8, bool }{
+        .{ ",\"caller\":{\"via_agent\":true}", false },
+        .{ ",\"caller\":\"garbled\"", false },
+        .{ "", true },
+    }) |case| {
+        const response = try handleSessionizerRequestBytes(daemon, try arena.print("{{\"id\":1,\"method\":\"chat.turn.approve\",\"params\":{{\"turn_id\":\"asks\",\"call_id\":\"call\",\"decision\":\"approve\"}}{s}}}", .{case[0]}));
+        defer daemon.allocator.free(response);
+        try std.testing.expectEqual(case[1], turn.approval_decision != null);
+        try std.testing.expectEqual(!case[1], std.mem.indexOf(u8, response, approval_policy.REFUSAL_CODE) != null);
+    }
+    lockTurn(turn);
+    turn.status = .completed;
+    turn.worker_done = true;
+    turn.mutex.unlock();
+}
+
+test "behind an older gateway a limited device writes, answers and stops as before" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: SwitchTest = undefined;
+    try t.start();
+    defer t.stop();
+    const daemon = &t.daemon;
+    const A = AccessTest;
+    const root = daemon.pref_path;
+    const phone = try A.device(daemon, arena, .supervised);
+    // The calls it names the device on. It doesn't on the others.
+    const named = [_][]const u8{
+        "links.open",               "chat.turn.start",   "chat.thread.upsert", "chat.subagent.open",
+        "chat.question.answer",     "chat.turn.approve", "chat.turn.cancel",   "chat.turn.steer",
+        "chat.turn.mid_task_reply", "chat.followup",
+    };
+    for (access_protocol.PAIRED_RPC_METHODS) |entry| {
+        const is_named = for (named) |method| {
+            if (std.mem.eql(u8, method, entry.method)) break true;
+        } else false;
+        try std.testing.expectEqual(is_named, access_protocol.readsDevice(entry.method));
+    }
+
+    // It writes. That gateway has set the level already, and adds a line.
+    _ = try testIssueResult(try A.open(daemon, arena, "full", "codex", "full_access", .{}));
+    for ([_][]const u8{ "full", "new" }) |chat| {
+        const turn_id = try arena.print("{s}-1", .{chat});
+        _ = try testIssueResult(try A.from(daemon, arena, phone, "chat.turn.start", .{
+            .turn_id = turn_id,
+            .workspace_id = "ws",
+            .local_thread_id = chat,
+            .project_path = root,
+            .prompt = "work",
+            .thread_title = "Work",
+            .provider = "codex",
+            .harness = "local_cli",
+            .access_mode = "supervised",
+        }));
+        try std.testing.expectEqual(access_level.Level.supervised, (try A.settled(daemon, turn_id)).request.access_mode);
+        _ = try testIssueResult(try testPrRpc(daemon, arena, "chat.message.append", .{
+            .mutation = .{ .client_id = A.client[0..A.client_len], .request_key = turn_id },
+            .workspace_id = "ws",
+            .thread_id = chat,
+            .message = .{ .message_id = try arena.print("access-cap:{s}", .{turn_id}), .role = "system", .author = "Verde", .body = "limited" },
+        }));
+    }
+    try std.testing.expectEqualStrings("full_access", try A.saved(daemon, arena, "full"));
+
+    // It answers a request, and stops a chat.
+    const asking = try ApprovalTest.paused(daemon, "asking", "ws", "asking");
+    _ = try testIssueResult(try A.from(daemon, arena, phone, "chat.turn.approve", .{ .turn_id = "asking", .call_id = "call", .decision = "approve" }));
+    try std.testing.expect(asking.approval_decision.? == .approve);
+    _ = try testIssueResult(try A.from(daemon, arena, phone, "chat.turn.cancel", .{ .turn_id = "asking" }));
+    try std.testing.expect(asking.cancel_requested);
+    lockTurn(asking);
+    asking.worker_done = true;
+    asking.mutex.unlock();
+
+    // What it doesn't name the device on is done as before.
+    const link = .{ .workspace_id = "ws", .parent_thread_id = "full", .local_thread_id = "new" };
+    try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(try A.from(daemon, arena, phone, "chat.links.create", link)));
+    try std.testing.expect((try testIssueResult(try testPrRpc(daemon, arena, "chat.links.create", link))).get("linked").?.bool);
 }
 
 test "a paired computer's device limited to supervised passes on a person's answer only" {

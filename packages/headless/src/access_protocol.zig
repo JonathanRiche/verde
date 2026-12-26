@@ -369,6 +369,93 @@ pub const LimitedField = struct {
 /// What a refused level says too (desktop/src/daemon/access_level.zig).
 pub const LIMITED_REFUSAL_CODE = "access_denied";
 pub const LIMITED_REFUSAL = "This device is limited to supervised work, so it can't do this. Use the computer, or a device with full access.";
+pub const LIMITED_RAISE = "This device is limited to supervised work, so it can't give this chat full access. Nothing was saved.";
+pub const LIMITED_SHELL = "Shell commands run outside the agent's sandbox, so this device can't run them. Ask for the command in a normal message.";
+pub const LIMITED_RESERVED_ID = "This message ID is used by Verde itself. Send the message again with a new one.";
+pub const LIMITED_AGENT_ANSWER = "This device can only pass on a person's answer to a request, not an agent's. The user can answer it.";
+
+/// Says on a passed on answer who gave it: "person" or "agent".
+pub const ANSWERED_BY = "answered_by";
+/// What Verde names its own messages by. `decision:` is missing, because
+/// another computer sends its answers so; the daemon knows its own.
+pub const OWN_MESSAGE_IDS = [_][]const u8{ "child-event:", "remote-child-event:", "auto-resume:", "resume:", "schedule:" };
+
+/// Whether the call is an agent's. Anything but absent, null or false is a
+/// mark: a garbled one must not turn an agent into a person, and nor may a
+/// token or key that proves nothing.
+pub fn fromAgent(params: std.json.ObjectMap) bool {
+    for ([_][]const u8{ "via_mcp", "via_agent", "caller_token", "chat_key" }) |name| {
+        switch (params.get(name) orelse .null) {
+            .null => {},
+            .bool => |value| if (value) return true,
+            else => return true,
+        }
+    }
+    return false;
+}
+
+pub const LimitedCall = union(enum) {
+    /// What is left of the params.
+    passes: std.json.ObjectMap,
+    /// Why it doesn't go on.
+    refused: []const u8,
+};
+
+/// What a limited device's call with fields of its own comes to, as far as the
+/// call alone says. The daemon asks this first and then checks what the fields
+/// name; a gateway asks it in front of a daemon that doesn't.
+pub fn limitedCall(arena: std.mem.Allocator, method: []const u8, sent: std.json.ObjectMap) error{OutOfMemory}!LimitedCall {
+    const fields = switch (limitedUse(method)) {
+        .read, .as_granted => return .{ .passes = sent },
+        .refused => return .{ .refused = LIMITED_REFUSAL },
+        .fields, .supervised => |list| list,
+    };
+    const kept = (try keptAlloc(arena, fields, sent)) orelse return .{ .refused = LIMITED_REFUSAL };
+    if (limitedMessageId(method, kept)) |id| for (OWN_MESSAGE_IDS) |prefix| if (std.mem.startsWith(u8, id, prefix)) return .{ .refused = LIMITED_RESERVED_ID };
+    // A computer that doesn't say who answered is an older one.
+    if (kept.get(ANSWERED_BY)) |by| if (by != .null and !isText(by, "person")) return .{ .refused = LIMITED_AGENT_ANSWER };
+    if (std.mem.eql(u8, method, "provider.slash.run")) if (kept.get("command")) |command| if (isText(command, "shell")) return .{ .refused = LIMITED_SHELL };
+    return .{ .passes = kept };
+}
+
+/// The ID a device gives a message it sends. On all other calls `turn_id` names
+/// a turn that is there, which Verde may have started.
+pub fn limitedMessageId(method: []const u8, params: std.json.ObjectMap) ?[]const u8 {
+    const id = params.get(if (std.mem.eql(u8, method, "chat.turn.start")) "turn_id" else "steer_id") orelse return null;
+    return if (id == .string) id.string else null;
+}
+
+fn isText(value: std.json.Value, text: []const u8) bool {
+    return value == .string and std.mem.eql(u8, value.string, text);
+}
+
+/// Only the listed fields, or null when one has a value that isn't allowed.
+/// `LimitedUse` says how they are written.
+fn keptAlloc(arena: std.mem.Allocator, fields: []const []const u8, sent: std.json.ObjectMap) error{OutOfMemory}!?std.json.ObjectMap {
+    var kept: std.json.ObjectMap = .empty;
+    for (fields) |written| {
+        const field = LimitedField.parse(written);
+        const from = if (field.object) |name| from: {
+            const inner = sent.get(name) orelse continue;
+            if (inner != .object) return null;
+            break :from inner.object;
+        } else sent;
+        const value = from.get(field.name) orelse .null;
+        if (!field.allows(value)) {
+            if (field.must) return null;
+            continue;
+        }
+        if (!from.contains(field.name)) continue;
+        if (field.object) |name| {
+            const inner = try kept.getOrPut(arena, name);
+            if (!inner.found_existing) inner.value_ptr.* = .{ .object = .empty };
+            try inner.value_ptr.object.put(arena, field.name, value);
+        } else try kept.put(arena, field.name, value);
+    }
+    // Never forget that an agent asks: without its marks it would be a person.
+    if (fromAgent(sent)) try kept.put(arena, "via_agent", .{ .bool = true });
+    return kept;
+}
 
 /// Whether the table alone refuses a limited device's call. The daemon checks
 /// more; this is for a gateway in front of one that knows no table.

@@ -14,6 +14,7 @@ const companions = @import("companions.zig");
 const harness = @import("../providers/harness.zig");
 const store = @import("store.zig");
 const usage = @import("../providers/usage.zig");
+const workspace_files = @import("workspace_files.zig");
 
 const access_protocol = headless.access_protocol;
 const Field = access_protocol.LimitedField;
@@ -25,9 +26,9 @@ pub const MARK = "_limited_device";
 pub const UNKNOWN_WORKSPACE = "This workspace isn't open on this computer, and this device can't open new ones.";
 pub const OUTSIDE_FOLDER = "This device can only work in the folders of a workspace that's open on this computer.";
 pub const REFUSED = access_protocol.LIMITED_REFUSAL;
-pub const RAISE = "This device is limited to supervised work, so it can't give this chat full access. Nothing was saved.";
-pub const SHELL = "Shell commands run outside the agent's sandbox, so this device can't run them. Ask for the command in a normal message.";
-pub const RESERVED_ID = "This message ID is used by Verde itself. Send the message again with a new one.";
+pub const RAISE = access_protocol.LIMITED_RAISE;
+pub const SHELL = access_protocol.LIMITED_SHELL;
+pub const RESERVED_ID = access_protocol.LIMITED_RESERVED_ID;
 pub const PICTURE = "This device can only send pictures it uploads, or ones in the workspace's folders.";
 pub const OWN_TEXT = "This chat is working with full access. From this device you can pick one of the answers offered, or send your own words as a message.";
 pub const NEVER_ASKS = "Verde can't make this chat's agent ask before it acts, so this device can't answer it. Use the computer.";
@@ -43,13 +44,11 @@ pub const PICTURE_FOLDERS = [_][]const u8{ "web-chat-images", "web-chat-files", 
 /// device, whose request to it is all the reason it has.
 pub const AGENT_REFUSED = "This chat is working for a device that is limited to supervised work, so this isn't available to it. The user can do it on the computer.";
 pub const AGENT_UNCLEAR = "A chat is working for a device that is limited to supervised work, and Verde can't tell whether this comes from that chat. Try again when it's done, or ask the user to do it.";
-pub const AGENT_ANSWER = "This device can only pass on a person's answer to a request, not an agent's. The user can answer it.";
-/// Says on a passed on answer who gave it: "person" or "agent".
-pub const ANSWERED_BY = "answered_by";
+pub const AGENT_ANSWER = access_protocol.LIMITED_AGENT_ANSWER;
+pub const ANSWERED_BY = access_protocol.ANSWERED_BY;
 
-/// What Verde names its own messages by. `decision:` is left to a device,
-/// because another computer sends its answers so; see `Saved.takes_decision`.
-const OWN_IDS = [_][]const u8{ "child-event:", "remote-child-event:", "auto-resume:", "resume:", "schedule:" };
+const OWN_IDS = access_protocol.OWN_MESSAGE_IDS;
+/// Another computer sends its answers under such an ID; see `Saved.takes_decision`.
 const DECISION_ID = "decision:";
 
 pub fn isFrom(params: std.json.Value) bool {
@@ -163,7 +162,7 @@ pub fn load(arena: std.mem.Allocator, conn: zqlite.Conn, runtime_id: []const u8,
     while (rows.next()) |row| try roots.append(arena, try arena.dupe(u8, row.text(0)));
     if (rows.err) |err| return err;
     saved.roots = roots.items;
-    if (messageId(params)) |id| if (std.mem.startsWith(u8, id, DECISION_ID)) {
+    if (params == .object) if (access_protocol.limitedMessageId(method, params.object)) |id| if (std.mem.startsWith(u8, id, DECISION_ID)) {
         const row = try conn.row("select 1 from companion_decisions where id = ?1", .{id[DECISION_ID.len..]});
         if (row) |found| found.deinit();
         saved.takes_decision = row != null;
@@ -296,62 +295,28 @@ const FOLDER_FIELDS = [_][]const u8{ "project_path", "workspace_path", "cwd" };
 /// request can't go on, or null when it can. `data_folder` is Verde's own.
 pub fn prepare(arena: std.mem.Allocator, io: std.Io, data_folder: []const u8, method: []const u8, params: *std.json.Value, saved: Saved) !?[]const u8 {
     const use = access_protocol.limitedUse(method);
-    const fields: []const []const u8 = switch (use) {
+    switch (use) {
         .refused => return REFUSED,
         // Folders of a terminal or a process are part of the rights it has.
         .as_granted => return null,
         .read => return try folderRefusal(arena, io, method, params, saved),
-        .fields, .supervised => |list| list,
-    };
-    if (params.* != .object) return null;
-    params.* = .{ .object = (try keptAlloc(arena, fields, params.object)) orelse return REFUSED };
-    if (messageId(params.*)) |id| {
-        for (OWN_IDS) |prefix| if (std.mem.startsWith(u8, id, prefix)) return RESERVED_ID;
-        if (saved.takes_decision) return RESERVED_ID;
+        .fields, .supervised => {},
     }
-    // A computer that doesn't say who answered is an older one.
-    if (params.object.get(ANSWERED_BY)) |by| if (by != .null and !std.mem.eql(u8, stringOf(by) orelse "", "person")) return AGENT_ANSWER;
+    if (params.* != .object) return null;
+    const actor = params.object.get("_gateway_actor");
+    params.* = .{ .object = switch (try access_protocol.limitedCall(arena, method, params.object)) {
+        .refused => |text| return text,
+        .passes => |kept| kept,
+    } };
+    // Who sent it, as the gateway knows.
+    if (actor) |device| try params.object.put(arena, "_gateway_actor", device);
+    if (saved.takes_decision) return RESERVED_ID;
     if (try companionRefusal(method, params.*, saved)) |refusal| return refusal;
     if (try folderRefusal(arena, io, method, params, saved)) |refusal| return refusal;
     if (try agentRefusal(arena, method, params, saved)) |refusal| return refusal;
     if (try pictureRefusal(arena, io, data_folder, params, saved)) |refusal| return refusal;
     try params.object.put(arena, MARK, .{ .bool = true });
     return null;
-}
-
-/// Only the listed fields, or null when one has a value that isn't allowed.
-/// `LimitedUse` says how they are written.
-fn keptAlloc(arena: std.mem.Allocator, fields: []const []const u8, sent: std.json.ObjectMap) !?std.json.ObjectMap {
-    var kept: std.json.ObjectMap = .empty;
-    for (fields) |written| {
-        const field = Field.parse(written);
-        const from = if (field.object) |name| from: {
-            const inner = sent.get(name) orelse continue;
-            if (inner != .object) return null;
-            break :from inner.object;
-        } else sent;
-        const value = from.get(field.name) orelse .null;
-        if (!field.allows(value)) {
-            if (field.must) return null;
-            continue;
-        }
-        if (!from.contains(field.name)) continue;
-        if (field.object) |name| {
-            const inner = try kept.getOrPut(arena, name);
-            if (!inner.found_existing) inner.value_ptr.* = .{ .object = .empty };
-            try inner.value_ptr.object.put(arena, field.name, value);
-        } else try kept.put(arena, field.name, value);
-    }
-    // Never forget that an agent asks: without its marks it would be a person.
-    if (approval_policy.fromAgent(sent)) try kept.put(arena, "via_agent", .{ .bool = true });
-    // Who sent it, as the gateway knows.
-    if (sent.get("_gateway_actor")) |actor| try kept.put(arena, "_gateway_actor", actor);
-    return kept;
-}
-
-fn messageId(params: std.json.Value) ?[]const u8 {
-    if (params != .object) return null;
-    return stringOf(params.object.get("steer_id")) orelse stringOf(params.object.get("turn_id"));
 }
 
 /// The workspace of the companions holds what they are told to be, so a device
@@ -400,7 +365,6 @@ fn agentRefusal(arena: std.mem.Allocator, method: []const u8, params: *std.json.
     } else if (access_protocol.limitedUse(method) == .supervised) try object.put(arena, access_level.FIELD, .{ .string = "supervised" });
     // A chat that has such an agent already may still be renamed and the like.
     if (starts or runs or (saves and !same_agent)) if (!access_level.asksWhenSupervised(provider orelse "")) return try neverAsksAlloc(arena, provider);
-    if (runs and std.mem.eql(u8, stringOf(object.get("command")) orelse "", "shell")) return SHELL;
     // What else stands there goes to the agent and is shown to nobody.
     if (object.get("orchestration_note")) |note| if (!std.mem.eql(u8, stringOf(note) orelse "", headless.protocol.VOICE_TURN_NOTE)) {
         _ = object.swapRemove("orchestration_note");
@@ -435,6 +399,8 @@ fn pictureRefusal(arena: std.mem.Allocator, io: std.Io, data_folder: []const u8,
             // By the file itself, which may be a link.
             var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
             const len = std.Io.Dir.realPathFileAbsolute(from.io, path, &buffer) catch return false;
+            // Read back by nobody through `workspace.files` either.
+            if (workspace_files.belongsToGit(from.io, buffer[0..len])) return false;
             const real = std.fs.path.dirname(buffer[0..len]) orelse return false;
             if (try inside(from.io, from.saved.roots, real)) return true;
             if (from.data_folder.len == 0) return false;
@@ -744,6 +710,13 @@ test "a limited device names neither a message of Verde's own nor another conver
         try new.refuses(RESERVED_ID, "chat.turn.steer", try std.fmt.allocPrint(arena, "{{\"turn_id\":\"t\",\"steer_id\":\"{s}1\"}}", .{prefix}));
         try new.refuses(RESERVED_ID, "chat.followup", try std.fmt.allocPrint(arena, "{{\"steer_id\":\"{s}1\"}}", .{prefix}));
     }
+    // A turn that Verde started is answered, stopped and written into like any.
+    for (OWN_IDS ++ [_][]const u8{DECISION_ID}) |prefix| {
+        for ([_][]const u8{ "chat.turn.approve", "chat.turn.cancel", "chat.turn.consume" }) |method|
+            _ = try chat.passes(method, try std.fmt.allocPrint(arena, "{{\"turn_id\":\"{s}1\",\"call_id\":\"c\"}}", .{prefix}));
+        for ([_][]const u8{ "chat.turn.steer", "chat.turn.mid_task_reply" }) |method|
+            _ = try chat.passes(method, try std.fmt.allocPrint(arena, "{{\"turn_id\":\"{s}1\",\"steer_id\":\"s\"}}", .{prefix}));
+    }
     // Another computer sends its answers under such an ID. Not one decided here.
     const decided = "{\"turn_id\":\"decision:1\",\"workspace_id\":\"ws\",\"provider\":\"codex\"}";
     _ = try new.passes("chat.turn.start", decided);
@@ -857,10 +830,11 @@ test "a limited device sends only pictures it could see anyway" {
     const arena = arena_state.allocator();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    for ([_][]const u8{ "project/sub", "outside", "data/" ++ PICTURE_FOLDERS[0], "data/config" }) |path| try tmp.dir.createDirPath(io, path);
-    for ([_][]const u8{ "project/sub/a.png", "outside/a.png", "data/" ++ PICTURE_FOLDERS[0] ++ "/a.png", "data/config/a.png" }) |path|
+    for ([_][]const u8{ "project/sub", "project/.git", "outside", "data/" ++ PICTURE_FOLDERS[0], "data/config" }) |path| try tmp.dir.createDirPath(io, path);
+    for ([_][]const u8{ "project/sub/a.png", "project/.git/a.png", "outside/a.png", "data/" ++ PICTURE_FOLDERS[0] ++ "/a.png", "data/config/a.png" }) |path|
         try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "x" });
     try tmp.dir.symLink(io, "../outside/a.png", "project/link.png", .{});
+    try tmp.dir.symLink(io, ".git/a.png", "project/git.png", .{});
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const base = buffer[0..try tmp.dir.realPath(io, &buffer)];
     const at = struct {
@@ -879,6 +853,8 @@ test "a limited device sends only pictures it could see anyway" {
         .{ try at(arena, base, "data/config/a.png"), false },
         .{ try at(arena, base, "outside/a.png"), false },
         .{ try at(arena, base, "project/link.png"), false },
+        .{ try at(arena, base, "project/.git/a.png"), false },
+        .{ try at(arena, base, "project/git.png"), false },
         .{ try at(arena, base, "project/sub/../../outside/a.png"), false },
         .{ try at(arena, base, "project/missing.png"), false },
         .{ "project/sub/a.png", false },

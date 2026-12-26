@@ -686,11 +686,23 @@ chat it comes from is treated the same way. Companions can still take notes.
 - Schedules that such a device made with an older Verde stay as they are. Look
   through them once.
 
-**After an update** the full protection starts when both the Verde service and
-the gateway run the new version. While only one of them does, messages are
-supervised as in v0.1.137; a new gateway also refuses the methods in the
-list above, and says that Verde has to be restarted where only the service can
-check.
+**After an update** the protection is complete only once Verde's service has
+been restarted; it can run on for days, and the gateway may be the new one
+already. Until then the device keeps working as with v0.1.137: what it starts
+is supervised. The new gateway refuses by itself what it can tell from the call:
+the methods in the list above, shell commands, giving a supervised chat full
+access, and an answer that an agent gave. What only the service can check stays
+open until the restart:
+
+- which folder, conversation, picture or file a call names, and whether git
+  would run a hook;
+- agents that never ask;
+- answers in its own words, and steering a turn that runs with full access;
+- what its work leads to later, and what the agents that work for it may do.
+
+With an older gateway and a restarted service the device keeps working too. The
+service then applies the limit to messages, answers, approvals and chat
+settings, and the rest is as in v0.1.137.
 
 Which method belongs to which group is decided in one table,
 `PAIRED_RPC_METHODS` in `packages/headless/src/access_protocol.zig`. A method

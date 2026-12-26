@@ -119,7 +119,7 @@ fn openBeneath(allocator: std.mem.Allocator, io: std.Io, root: std.Io.Dir, relat
 /// in a linked worktree, or a folder git keeps its data in, whatever its name.
 /// The path must come from what was opened, so links and other spellings of the
 /// name lead here too.
-fn belongsToGit(io: std.Io, path: []const u8) bool {
+pub fn belongsToGit(io: std.Io, path: []const u8) bool {
     var parts = std.fs.path.componentIterator(path);
     while (parts.next()) |part| if (std.ascii.eqlIgnoreCase(part.name, ".git")) return true;
     var folder: ?[]const u8 = path;

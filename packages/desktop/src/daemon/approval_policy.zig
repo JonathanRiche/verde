@@ -32,7 +32,6 @@
 
 const std = @import("std");
 const Chat = @import("caller_token.zig").Caller;
-const CHAT_KEY_FIELD = @import("chat_keys.zig").FIELD;
 
 pub const REFUSAL_CODE = "access_denied";
 pub const REFUSAL =
@@ -63,19 +62,7 @@ pub const Caller = union(enum) {
     chat: Party,
 };
 
-/// Whether the call is an agent's. Anything but absent, null or false is a
-/// mark: a garbled one must not turn an agent into a person, and nor may a
-/// token or key that proves nothing.
-pub fn fromAgent(params: std.json.ObjectMap) bool {
-    for ([_][]const u8{ "via_mcp", "via_agent", "caller_token", CHAT_KEY_FIELD }) |name| {
-        switch (params.get(name) orelse .null) {
-            .null => {},
-            .bool => |value| if (value) return true,
-            else => return true,
-        }
-    }
-    return false;
-}
+pub const fromAgent = @import("headless").access_protocol.fromAgent;
 
 /// What the daemon knows about the turn asked about.
 pub const Target = union(enum) {

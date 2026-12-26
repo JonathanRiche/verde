@@ -1497,6 +1497,7 @@ pub fn run(
             .decision = "deny",
         }, cmp_token);
         if (deny_mcp.is_error) return error.T4cDenyFailed;
+        if (!bridge.last_approval_by_agent.load(.acquire)) return error.T4cDenyNotNamedAnAgents;
         try releaseCompanion(io, &client_a, "juniper-works-2");
         try waitTurnTerminalOnClient(io, &client_b, t4c);
         try waitRemoteTaskState(io, runner_a.daemon(), conn_a, t4c, "completed");
@@ -1504,7 +1505,27 @@ pub fn run(
         const tail_4c_json = try std.json.Stringify.valueAlloc(arena, tail_4c.response.result.?, .{});
         if (std.mem.indexOf(u8, tail_4c_json, "stub-denied") == null) return error.T4cDenyNotDeliveredToStub;
 
-        std.debug.print("remote_hosts_it: PASS T4 (approval MCP + direct RPC + deny)\n", .{});
+        // 4d: What a third computer passed on through A stays an agent's.
+        const t4d_sent = "remote-it-t4d";
+        const t4d = try remote_hosts_store.derivedTurnId(arena, cmp_id, t4d_sent);
+        const s4d = try callMcpTool(arena, io, "send_chat_message", .{
+            .host = "lightning",
+            .workspace_id = "ws-b",
+            .local_thread_id = remote_thread_t3,
+            .parent_thread_id = cmp_thread,
+            .turn_id = t4d_sent,
+            .prompt = "orchestration approval",
+        }, cmp_token);
+        if (s4d.is_error) return error.T4dSendFailed;
+        try waitRemoteTaskState(io, runner_a.daemon(), conn_a, t4d, "waiting_approval");
+        bridge.last_approval_by_agent.store(false, .release);
+        var passed_on = try client_a.call("chat.turn.approve", .{ .turn_id = t4d, .call_id = "orch-approval", .decision = "approve", .answered_by = "agent" });
+        if (!passed_on.response.isOk()) return error.T4dApproveFailed;
+        if (!bridge.last_approval_by_agent.load(.acquire)) return error.T4dApprovalNotNamedAnAgents;
+        try waitTurnTerminalOnClient(io, &client_b, t4d);
+        try waitRemoteTaskState(io, runner_a.daemon(), conn_a, t4d, "completed");
+
+        std.debug.print("remote_hosts_it: PASS T4 (approval MCP + direct RPC + deny + passed on)\n", .{});
     }
 
     // =========================================================================
