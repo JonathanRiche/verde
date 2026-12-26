@@ -615,7 +615,8 @@ grant and cannot be combined with `--preset`.
   and writes, and device writes; no access-mode cap.
 - **Chat:** runtime, chat, terminal, repository and device reads, chat writes
   (including approvals), and device writes for push; no process scopes,
-  terminal writes or repository writes. Turns are capped at `supervised`.
+  terminal writes or repository writes. Limited to supervised work, see
+  [below](#devices-limited-to-supervised-work).
 - **Monitor:** all read scopes plus device writes for push; no chat, terminal,
   repository or process writes.
 
@@ -626,15 +627,79 @@ send the selected enum as `preset` in `daemon.access.pairing.create`, with
 Grant create/list/exchange and device list/self responses expose nullable
 `preset` and `max_access_mode`. Existing records remain custom/legacy
 (`preset: null`) with unchanged scopes and no cap. Custom scope requests may
-set `max_access_mode: "supervised"` independently.
+set `max_access_mode: "supervised"` too, but not together with
+`terminal:write` or `process:write`. Grants made before that rule keep what
+they have, and their terminals and processes are not supervised.
 
-The paired-client gateway reads the stored cap for each `chat.turn.start`
-and `chat.shell.run`. Over-cap (including omitted/default) turn modes become
-`supervised`; shell execution under that cap requires `confirmed: true`.
-The gateway persists a system notice in the chat transcript. Notices for
-turn starts use a stable message identity so retries do not duplicate them.
-The Chat preset itself lacks terminal-write authority, so shell requests
-are scope-denied before cap enforcement. Owner requests are unchanged.
+### Devices limited to supervised work
+
+This is every device paired with **Chat**, or with a custom grant that has
+`max_access_mode: "supervised"`. The daemon looks the limit up on every call,
+so it doesn't depend on what the device says about itself.
+
+**What such a device can do**
+
+- Read chats, companions, schedules, files, changes and terminals, as far as
+  its scopes go.
+- Write in chats. The work it starts is supervised, also in a chat that has
+  full access; the chat keeps its own level. That holds while the message
+  waits, after a restart of Verde, for what a chat goes on with after an
+  answer, and for the turn a parent chat gets for the report.
+- Lower the level of a chat. Raising it is refused.
+- Approve or deny requests, stop chats, and pick one of the answers a question
+  offers. In a chat that is working with full access it can't answer in its
+  own words; it can send them as a message.
+- Decline what a companion asks for, and pause or delete a schedule.
+- Save files in the workspace's own folder, except `verde.toml` and anything
+  whose path has a name starting with a dot. Commit, push, and pull and push,
+  unless git would run a hook of that repository. Git LFS works through such a
+  hook, so repositories that use it are pushed from the computer.
+
+**What it can't do**
+
+- Join a turn that runs with full access. The message is sent when that turn
+  is done.
+- Use an agent that never asks: Pi and custom agents. It can still read and
+  stop their chats.
+- Work outside the folders of the workspaces that are open on the computer. A
+  chat that the user keeps in another folder can't be continued from it.
+- Open workspaces, or create, change or run schedules.
+- Create a companion or change what one is told to be, start a new
+  conversation with her, or allow her more.
+- Name a picture on the computer by its path, unless it lies in a workspace.
+
+**Agents that work for it** get no more done than the device. They read, answer
+for themselves and hand on supervised work. Terminals, processes, the browser,
+approvals, schedules, pairing and settings are refused, over MCP and with the
+`verde` command. While such a chat is at work, a call that doesn't prove which
+chat it comes from is treated the same way. Companions can still take notes.
+
+**What the limit doesn't do**
+
+- It keeps things from happening unasked. Whoever holds the device can approve
+  what its chats ask for, so a lost device should be revoked.
+- What an agent wrote stays. Files that a supervised chat changed may later be
+  run or followed by the user or by a chat with full access, and Codex and a
+  companion's own chat change files in their folder without asking.
+- A chat is one conversation. Text the device wrote in it is still there when
+  the next message comes with full access.
+- Schedules that such a device made with an older Verde stay as they are. Look
+  through them once.
+
+**After an update** the full protection starts when both the Verde service and
+the gateway run the new version. While only one of them does, messages are
+supervised as in v0.1.137; a new gateway also refuses the methods in the
+list above, and says that Verde has to be restarted where only the service can
+check.
+
+Which method belongs to which group is decided in one table,
+`PAIRED_RPC_METHODS` in `packages/headless/src/access_protocol.zig`. A method
+can't be added without that decision, and a field that isn't listed there is
+dropped. `packages/desktop/src/daemon/limited_device.zig` applies it.
+
+When a message was sent with more access than the device has, the chat gets a
+system line about it. Its identity is stable, so a retry doesn't add another.
+Shell execution by a device of the older kind needs `confirmed: true`.
 
 ## Pairing by approval
 

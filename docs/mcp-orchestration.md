@@ -100,6 +100,10 @@ result's `access_mode` says what the chat got, and `access_note` why.
 - Agents you connected to `verde mcp` yourself, outside Verde's chats, follow
   this rule once they have been restarted.
 
+- A chat that works for a device limited to supervised work gets fewer tools,
+  and what it hands on is held to the same limit. See
+  [Devices limited to supervised work](serve-pair-connect.md#devices-limited-to-supervised-work).
+
 Nothing changes for chats the user opens in an app or at a shell prompt. The
 rule is `packages/desktop/src/daemon/access_level.zig`. It covers opening chats,
 not sending work to a chat that already has full access, and it can't see an

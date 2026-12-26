@@ -88,12 +88,13 @@ Errors return MCP `isError: true` with stable `code`, plain-language `message`, 
 ## Audit and destination attribution
 
 - **On A:** Every host-qualified companion call appends a `remote` entry to `companion_log` (host label, `runtime_id`, tool, target ids, outcome, refusal reason) scrubbed with `scrubAlloc` (secrets, `vct1.` tokens, and `verde://pair` links are redacted). Refused non-companion calls log at daemon warning level. Forwarded approvals record whether the user or a companion decided.
-- **On B (`access.actor.v1`):** The gateway strips any client-supplied `_gateway_actor` field and stamps `_gateway_actor: { device_id }` on mutating chat RPCs (`chat.turn.start`, `chat.thread.upsert`, `chat.subagent.open`, `chat.turn.approve`, `chat.turn.cancel`, `chat.turn.steer`, `chat.followup`). When B advertises `access.actor.v1`, A may include length-bounded display-only `on_behalf_of` (`kind`, `name`, `origin_runtime_id`, `origin_label`). B records the acting `device_id` in `remote_message_actors` and display sender attribution (`"<Name> on <origin_label>"`) in `message_senders`.
+- **On B (`access.actor.v1`):** The gateway strips any client-supplied `_gateway_actor` field and stamps `_gateway_actor: { device_id }` on every RPC it forwards. B's daemon reads the device's limit by it. When B advertises `access.actor.v1`, A may include length-bounded display-only `on_behalf_of` (`kind`, `name`, `origin_runtime_id`, `origin_label`). B records the acting `device_id` in `remote_message_actors` and display sender attribution (`"<Name> on <origin_label>"`) in `message_senders`.
 
 ## Compatibility
 
 - All tables are additive side tables created at store open (no SQLite schema version bump, no `PROTOCOL_VERSION` bump).
 - Capabilities: `companion.remote_hosts.v1` (origin) and `access.actor.v1` (destination).
+- When A is paired with B as **Chat**, B treats it like any [device limited to supervised work](serve-pair-connect.md#devices-limited-to-supervised-work). A passes `answered_by: "person" | "agent"` along with an answer to a tool request, and B takes only a person's from such a device. An A on v0.1.137 or older doesn't say who answered; its answers count as a person's.
 - Against an older B lacking these capabilities, A skips `on_behalf_of` attribution and falls back from `chat.tasks.watch` to `chat.turn.tail` (`chat.turns.v1`).
 
 ## Testing
