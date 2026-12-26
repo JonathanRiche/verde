@@ -26,6 +26,7 @@ pub const UNKNOWN_WORKSPACE = "This workspace isn't open on this computer, and t
 pub const OUTSIDE_FOLDER = "This device can only work in the folders of a workspace that's open on this computer.";
 pub const REFUSED = access_protocol.LIMITED_REFUSAL;
 pub const RAISE = "This device is limited to supervised work, so it can't give this chat full access. Nothing was saved.";
+pub const SHELL = "Shell commands run outside the agent's sandbox, so this device can't run them. Ask for the command in a normal message.";
 pub const RESERVED_ID = "This message ID is used by Verde itself. Send the message again with a new one.";
 pub const PICTURE = "This device can only send pictures it uploads, or ones in the workspace's folders.";
 pub const OWN_TEXT = "This chat is working with full access. From this device you can pick one of the answers offered, or send your own words as a message.";
@@ -399,6 +400,7 @@ fn agentRefusal(arena: std.mem.Allocator, method: []const u8, params: *std.json.
     } else if (access_protocol.limitedUse(method) == .supervised) try object.put(arena, access_level.FIELD, .{ .string = "supervised" });
     // A chat that has such an agent already may still be renamed and the like.
     if (starts or runs or (saves and !same_agent)) if (!access_level.asksWhenSupervised(provider orelse "")) return try neverAsksAlloc(arena, provider);
+    if (runs and std.mem.eql(u8, stringOf(object.get("command")) orelse "", "shell")) return SHELL;
     // What else stands there goes to the agent and is shown to nobody.
     if (object.get("orchestration_note")) |note| if (!std.mem.eql(u8, stringOf(note) orelse "", headless.protocol.VOICE_TURN_NOTE)) {
         _ = object.swapRemove("orchestration_note");
@@ -763,6 +765,8 @@ test "a limited device names neither a message of Verde's own nor another conver
     }
     const slash = "{\"workspace_id\":\"ws\",\"local_thread_id\":\"c\",\"provider\":\"codex\",\"thread_id\":\"someone else's\",\"command\":\"custom\"}";
     try std.testing.expectEqualStrings("own", (try chat.passes("provider.slash.run", slash)).get("thread_id").?.string);
+
+    try chat.refuses(SHELL, "provider.slash.run", "{\"workspace_id\":\"ws\",\"local_thread_id\":\"c\",\"provider\":\"codex\",\"command\":\"shell\",\"raw_text\":\"/shell ls\",\"args\":\"ls\"}");
 
     // Agents that never ask, by their name. A chat that has one can be renamed.
     for ([_]struct { []const u8, []const u8 }{ .{ "pi", "Pi" }, .{ "custom_acp", "this agent" }, .{ "unheard-of", "this agent" } }) |agent| {

@@ -5710,6 +5710,7 @@ pub const Daemon = struct {
         var thread_upsert_caller_token: ?[]const u8 = null;
         var thread_upsert_caller: ?chat_starters.Chat = null;
         var thread_upsert_limit: ?access_level.Limit = null;
+        var thread_upsert_by_limited_device = false;
         var thread_upsert_parent_thread_id: ?[]const u8 = null;
         var decoded_workspace_list: ?store_protocol.WorkspaceListRequest = null;
         var decoded_repository_manifest: ?store_protocol.WorkspaceRepositoryManifestRequest = null;
@@ -6014,6 +6015,7 @@ pub const Daemon = struct {
                 };
                 thread_upsert_caller = try provenCaller(self, arena, params.object);
                 thread_upsert_limit = try openerLimit(self, arena, params.object);
+                thread_upsert_by_limited_device = limited_device.isFrom(params);
             }
             if (req) |value| decoded_mutation = .{ .thread_upsert = value };
         } else if (std.mem.eql(u8, method, store_protocol.METHOD_CHAT_THREAD_ARCHIVE_SET)) {
@@ -6514,6 +6516,19 @@ pub const Daemon = struct {
                 .refused => |message| return try errorResponseAlloc(self.allocator, id_value, access_level.REFUSAL_CODE, message),
             }
         };
+
+        // The chat may have become supervised since such a device's call was
+        // checked. Nothing can change it between here and the write.
+        if (thread_upsert_by_limited_device and mutation == .thread_upsert) {
+            const req = &mutation.thread_upsert;
+            const saved = savedAccess(service.store.conn, arena, req.workspace_id, req.thread.local_thread_id) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return try storeErrorResponse(self.allocator, id_value, error.StoreUnavailable),
+            };
+            if (saved) |chat| if (chat.level == .supervised) {
+                req.thread.access_mode = "supervised";
+            };
+        }
 
         // Enforce companion workspace scope before daemon-direct thread upsert
         // writes anything to SQLite (contract R2 workspace access).
@@ -46824,6 +46839,144 @@ test "what a device limited to supervised sends runs supervised, and the chat ke
         try std.testing.expect(!working.from_limited_device);
         S.end(daemon, working);
     }
+}
+
+test "a phone limited to supervised hears about a level what its app was built for" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: SwitchTest = undefined;
+    try t.start();
+    defer t.stop();
+    const daemon = &t.daemon;
+    const A = AccessTest;
+    const phone = try A.device(daemon, arena, .supervised);
+    const root = daemon.pref_path;
+    const S = struct {
+        fn save(d: *Daemon, a: std.mem.Allocator, device: []const u8, chat: []const u8, level: ?[]const u8) !std.json.Value {
+            A.requests += 1;
+            return A.from(d, a, device, store_protocol.METHOD_CHAT_THREAD_UPSERT, .{
+                .mutation = .{ .request_key = try std.fmt.allocPrint(a, "phone:{d}", .{A.requests}), .client_id = A.client[0..A.client_len] },
+                .workspace_id = "ws",
+                .thread = .{ .local_thread_id = chat, .title = "Renamed", .model_ref = "picked", .provider = "codex", .harness = "local_cli", .access_mode = level },
+            });
+        }
+        /// Title and model.
+        fn rest(d: *Daemon, a: std.mem.Allocator, chat: []const u8) ![]const u8 {
+            const svc = d.store_service.?;
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            const row = (try svc.store.conn.row("select title, coalesce(model_ref, '') from threads where local_thread_id = ?1", .{chat})) orelse return "missing";
+            defer row.deinit();
+            return std.fmt.allocPrint(a, "{s}/{s}", .{ row.text(0), row.text(1) });
+        }
+        /// Refused for good, in words a person can read. A phone repeats
+        /// `store_busy` and `store_unavailable`.
+        fn refused(reply: std.json.Value, text: []const u8) !void {
+            try std.testing.expectEqualStrings("access_denied", testPrErrorCode(reply));
+            try std.testing.expectEqualStrings(text, reply.object.get("error").?.object.get("message").?.string);
+        }
+    };
+
+    // What the chat has ("missing" is a new one, "unset" means full access),
+    // what the phone names, and what the chat has then. Null is a refusal.
+    for ([_]struct { []const u8, ?[]const u8, ?[]const u8 }{
+        .{ "supervised", "full_access", null },
+        .{ "supervised", null, "supervised" },
+        .{ "supervised", "supervised", "supervised" },
+        .{ "full_access", null, "full_access" },
+        .{ "full_access", "full_access", "full_access" },
+        .{ "full_access", "supervised", "supervised" },
+        .{ "unset", null, "unset" },
+        .{ "unset", "full_access", "unset" },
+        .{ "unset", "supervised", "supervised" },
+        .{ "missing", "full_access", "supervised" },
+        .{ "missing", null, "supervised" },
+        .{ "missing", "supervised", "supervised" },
+    }, 0..) |case, index| {
+        const chat = try std.fmt.allocPrint(arena, "saves-{d}", .{index});
+        errdefer std.debug.print("{s}\n", .{chat});
+        if (!std.mem.eql(u8, case[0], "missing"))
+            _ = try testIssueResult(try A.open(daemon, arena, chat, "codex", if (std.mem.eql(u8, case[0], "unset")) null else case[0], .{}));
+        try std.testing.expectEqualStrings(case[0], try A.saved(daemon, arena, chat));
+        const before = try S.rest(daemon, arena, chat);
+        const reply = try S.save(daemon, arena, phone, chat, case[1]);
+        if (case[2]) |level| {
+            _ = try testIssueResult(reply);
+            try std.testing.expectEqualStrings(level, try A.saved(daemon, arena, chat));
+            try std.testing.expectEqualStrings("Renamed/picked", try S.rest(daemon, arena, chat));
+        } else {
+            try S.refused(reply, limited_device.RAISE);
+            try std.testing.expectEqualStrings("supervised", try A.saved(daemon, arena, chat));
+            try std.testing.expectEqualStrings(before, try S.rest(daemon, arena, chat));
+        }
+    }
+
+    // A message and a command with full access are no error. They run
+    // supervised, and the chat keeps its level.
+    for ([_][]const u8{ "supervised", "full_access" }) |level| {
+        const chat = try std.fmt.allocPrint(arena, "runs-{s}", .{level});
+        errdefer std.debug.print("{s}\n", .{chat});
+        _ = try testIssueResult(try A.open(daemon, arena, chat, "codex", level, .{}));
+        _ = try testIssueResult(try A.from(daemon, arena, phone, "chat.turn.start", .{
+            .turn_id = chat,
+            .workspace_id = "ws",
+            .local_thread_id = chat,
+            .project_path = root,
+            .prompt = "work",
+            .thread_title = "Work",
+            .provider = "codex",
+            .harness = "local_cli",
+            .access_mode = "full_access",
+        }));
+        try std.testing.expectEqual(access_level.Level.supervised, (try A.settled(daemon, chat)).request.access_mode);
+        try std.testing.expectEqualStrings(level, try A.saved(daemon, arena, chat));
+
+        // As far as before the agent's own program, which a test doesn't start.
+        const raw = try std.json.Stringify.valueAlloc(arena, .{
+            .provider = "codex",
+            .project_path = root,
+            .thread_id = null,
+            .command = "review",
+            .raw_text = "/review",
+            .args = "",
+            .workspace_id = "ws",
+            .local_thread_id = chat,
+            .access_mode = "full_access",
+            ._gateway_actor = .{ .device_id = phone },
+        }, .{});
+        var params = try std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{});
+        try std.testing.expect(try limitedDeviceRefusal(daemon, arena, .{ .integer = 1 }, "provider.slash.run", &params) == null);
+        const command = try parseDaemonParams(headless.providers_protocol.SlashRunRequest, arena, params);
+        try std.testing.expect(SlashCommandChat.find(daemon, arena, command.value).supervised);
+        try std.testing.expectEqualStrings(level, try A.saved(daemon, arena, chat));
+    }
+
+    // Other refusals have the same code.
+    const base = .{ .turn_id = "no", .workspace_id = "ws", .local_thread_id = "runs-full_access", .prompt = "work", .thread_title = "Work", .harness = "local_cli", .access_mode = "supervised" };
+    const Start = struct {
+        fn of(d: *Daemon, a: std.mem.Allocator, device: []const u8, from: @TypeOf(base), folder: []const u8, provider: []const u8) !std.json.Value {
+            var params = try std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, from, .{}), .{});
+            try params.object.put(a, "project_path", .{ .string = folder });
+            try params.object.put(a, "provider", .{ .string = provider });
+            return A.from(d, a, device, "chat.turn.start", params);
+        }
+    };
+    try S.refused(try Start.of(daemon, arena, phone, base, root, "pi"), "Verde can't make Pi ask before it acts, so this device can't use it.");
+    try S.refused(try Start.of(daemon, arena, phone, base, "/", "codex"), limited_device.OUTSIDE_FOLDER);
+    for ([_]struct { []const u8, []const u8, []const u8 }{
+        .{ "shell", root, limited_device.SHELL },
+        .{ "review", "/", limited_device.OUTSIDE_FOLDER },
+    }) |case| try S.refused(try A.from(daemon, arena, phone, "provider.slash.run", .{
+        .provider = "codex",
+        .project_path = case[1],
+        .command = case[0],
+        .raw_text = "/x",
+        .args = "ls",
+        .workspace_id = "ws",
+        .local_thread_id = "runs-full_access",
+        .access_mode = "full_access",
+    }), case[2]);
 }
 
 test "a chat that works for a limited device gets no more done than the device" {
