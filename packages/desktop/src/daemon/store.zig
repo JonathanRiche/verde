@@ -15,6 +15,7 @@ const schema = @import("../db/schema.zig");
 const access_store = @import("access_store.zig");
 const chat_private = @import("chat_private.zig");
 const chat_starters = @import("chat_starters.zig");
+const limited_device = @import("limited_device.zig");
 const schedules = @import("schedules.zig");
 const connect_store = @import("connect_store.zig");
 const skill_uses = @import("skill_uses.zig");
@@ -515,6 +516,7 @@ pub const Store = struct {
         const companions_v2_reset = @import("companions.zig").initialize(conn) catch |err| return mapOpenError(err);
         @import("chat_origins.zig").initialize(conn) catch |err| return mapOpenError(err);
         chat_private.initialize(conn);
+        limited_device.initialize(conn) catch |err| return mapOpenError(err);
         watchLoweredCodexChats(conn) catch |err| return mapOpenError(err);
         @import("remote_hosts_store.zig").initialize(conn) catch |err| return mapOpenError(err);
         @import("peer_intro_store.zig").initialize(conn) catch |err| return mapOpenError(err);

@@ -28,6 +28,12 @@ pub const REFUSED = access_protocol.LIMITED_REFUSAL;
 pub const RAISE = "This device is limited to supervised work, so it can't give this chat full access. Nothing was saved.";
 pub const RESERVED_ID = "This message ID is used by Verde itself. Send the message again with a new one.";
 pub const PICTURE = "This device can only send pictures it uploads, or ones in the workspace's folders.";
+pub const OWN_TEXT = "This chat is working with full access. From this device you can pick one of the answers offered, or send your own words as a message.";
+pub const NEVER_ASKS = "Verde can't make this chat's agent ask before it acts, so this device can't answer it. Use the computer.";
+pub const DELEGATE = "This device can't hand a decision to a companion. Pick an answer, or use the computer.";
+/// Instead of what a chat reports, where the chat it reports to has an agent
+/// that never asks.
+pub const REPORT = "This chat answered a message from a device that is limited to supervised work. Its answer isn't passed on, because this chat's agent can't be made to ask before it acts. The person can open the chat to read it.";
 pub const COMPANION_FILES = "A companion's own files can't be changed from this device.";
 /// Only pictures a client uploaded itself lie here, below Verde's data folder.
 pub const PICTURE_FOLDERS = [_][]const u8{ "web-chat-images", "web-chat-files", headless.attachment_protocol.ATTACHMENT_STORE_DIR_NAME, "chat-attachments" };
@@ -38,7 +44,74 @@ const OWN_IDS = [_][]const u8{ "child-event:", "remote-child-event:", "auto-resu
 const DECISION_ID = "decision:";
 
 pub fn isFrom(params: std.json.Value) bool {
-    return params == .object and params.object.get(MARK) != null;
+    if (params != .object) return false;
+    return switch (params.object.get(MARK) orelse .null) {
+        .null => false,
+        .bool => |set| set,
+        else => true,
+    };
+}
+
+/// The turns that work for such a device, by their ID, also ones that are still
+/// to start. What they lead to is asked here: a turn resumed after a restart,
+/// their report to another chat, what goes on when a question is answered.
+const SCHEMA_SQL: [:0]const u8 =
+    \\create table if not exists limited_device_turns (turn_id text primary key) without rowid;
+;
+
+pub fn initialize(conn: zqlite.Conn) !void {
+    try conn.execNoArgs(SCHEMA_SQL);
+}
+
+/// Whether it wasn't known before.
+pub fn remember(conn: zqlite.Conn, turn_id: []const u8) !bool {
+    try conn.exec("insert or ignore into limited_device_turns(turn_id) values(?1)", .{turn_id});
+    return conn.changes() > 0;
+}
+
+/// Only what `remember` just added, when nothing came of it.
+pub fn forget(conn: zqlite.Conn, turn_id: []const u8) void {
+    conn.exec("delete from limited_device_turns where turn_id = ?1", .{turn_id}) catch {};
+}
+
+/// True as well when it can't be read.
+pub fn remembered(conn: zqlite.Conn, turn_id: []const u8) bool {
+    const row = (conn.row("select 1 from limited_device_turns where turn_id = ?1", .{turn_id}) catch return true) orelse return false;
+    row.deinit();
+    return true;
+}
+
+/// Whether the last thing done in a chat was for such a device, so that what
+/// wakes the chat to go on with it is for that device too.
+pub fn lastWorkedFor(conn: zqlite.Conn, workspace_id: []const u8, thread_id: []const u8) bool {
+    const row = (conn.row(
+        "select turn_id in (select turn_id from limited_device_turns) from chat_turns where workspace_id = ?1 and local_thread_id = ?2 order by started_at_ms desc limit 1",
+        .{ workspace_id, thread_id },
+    ) catch return true) orelse return false;
+    defer row.deinit();
+    return row.int(0) != 0;
+}
+
+/// Whether the agent of this chat asks before it acts once its turn is
+/// supervised. A chat that isn't saved yet says so when its turn starts.
+pub fn agentAsks(conn: zqlite.Conn, workspace_id: []const u8, thread_id: []const u8) bool {
+    const row = (conn.row(
+        "select t.provider from threads t join workspaces w on w.id = t.workspace_id where w.workspace_id = ?1 and t.local_thread_id = ?2",
+        .{ workspace_id, thread_id },
+    ) catch return false) orelse return true;
+    defer row.deinit();
+    const provider = providerOf(row.nullableInt(0) orelse return false) orelse return false;
+    return access_level.asksWhenSupervised(@tagName(provider));
+}
+
+/// Whether the answers to a question hold more than the choices it offers.
+pub fn hasOwnText(params: std.json.Value) bool {
+    const answers = params.object.get("answers") orelse return false;
+    if (answers != .array) return false;
+    for (answers.array.items) |answer| if (answer == .object) for ([_][]const u8{ "text", "other" }) |field| {
+        if ((answer.object.get(field) orelse .null) != .null) return true;
+    };
+    return false;
 }
 
 /// What the store has for the workspace and chat a request names.
