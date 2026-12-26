@@ -42,6 +42,8 @@ pub const Entry = struct {
     delivery_due_ms: ?i64,
     turn_running: bool = false,
     turn_stopped: bool = false,
+    /// An answer waits for word whether it was received (`HOLD_MS`).
+    held: bool = false,
     notify: bool = false,
     dispatch_continuation: bool = false,
 
@@ -197,40 +199,80 @@ pub fn get(conn: zqlite.Conn, arena: Allocator, params: Value, now: i64) !Entry 
     // Stop an orphaned MCP ask_user poll once its originating turn is no longer
     // active, while keeping the open decision visible for the user to answer.
     if (std.mem.eql(u8, entry.card.status, "open") and !entry.turn_running) return error.ResourceNotFound;
-    // Record that the waiting ask_user call picked up a resolved answer in-turn
-    // so turn completion does not dispatch a duplicate continuation.
-    if (std.mem.eql(u8, entry.card.status, "resolved") and entry.turn_running) {
-        try conn.exec(
-            \\update companion_decisions set continuation_state='dispatched',continuation_dispatched_at_ms=?,continuation_turn_id=?
-            \\where id=? and status='resolved' and continuation_state='none' and continuation_dispatched_at_ms is null
-        , .{ now, entry.card.turn_id, entry.card.id });
-    }
-    // A dismissal is read once too, or the same question asked again later in
-    // the turn would be answered by the old card instead of the person.
-    if (std.mem.eql(u8, entry.card.status, "dismissed"))
-        try conn.exec("update companion_decisions set continuation_dispatched_at_ms=? where id=? and status='dismissed' and continuation_dispatched_at_ms is null", .{ now, entry.card.id });
+    // The tool that asks says afterwards whether its agent got the answer
+    // (`received`, `release`). Until then the end of the turn leaves it alone.
+    // An older tool only reads, and has the answer with that.
+    const hold = params.object.get("hold") orelse Value{ .bool = false };
+    if (hold != .bool) return error.InvalidParams;
+    if (hold.bool) {
+        if (std.mem.eql(u8, entry.card.status, "resolved") and entry.turn_running) {
+            try conn.exec(
+                \\update companion_decisions set continuation_state='held',continuation_next_retry_at_ms=?
+                \\where id=? and status='resolved' and continuation_state in ('none','held') and continuation_dispatched_at_ms is null
+            , .{ now + HOLD_MS, entry.card.id });
+            entry.held = true;
+        }
+    } else try markRead(conn, &entry, now, false);
     // A directly asking companion is already waiting in this call. Returning
     // delegation to that same turn avoids waiting for a second idle turn.
     if (entry.route == .delegated and entry.card.answers == null and std.mem.eql(u8, entry.source_thread, entry.card.thread_id)) entry.card.status = "delegated";
     return entry;
 }
 
-/// Hands back an answer that `get` gave to a tool whose agent had already hung
-/// up. `deliver` when it must now go out as a message, because the turn is over;
-/// before that, the end of the turn sees to it (promoteUnclaimedResolvedForTurn).
-/// Neither happens in a turn the person stopped.
-pub fn release(conn: zqlite.Conn, arena: Allocator, params: Value, now: i64) !struct { entry: Entry, deliver: bool } {
-    const entry = try find(conn, arena, try required(params, "id"));
-    const turn = try required(params, "turn_id");
-    if (!std.mem.eql(u8, entry.source_thread, try required(params, "thread_id")) or !std.mem.eql(u8, entry.card.turn_id, turn)) return error.ResourceNotFound;
+/// The agent has the answer: no message brings it again. A dismissal counts
+/// once too, or the same question asked again later in the turn would be
+/// answered by the old card instead of the person. `planned`: also what is
+/// waiting to go out as a message.
+fn markRead(conn: zqlite.Conn, entry: *const Entry, now: i64, planned: bool) !void {
     try conn.exec(
-        \\update companion_decisions set continuation_state='none',continuation_dispatched_at_ms=null,continuation_turn_id=null
-        \\where id=? and ((status='resolved' and continuation_state='dispatched' and continuation_turn_id=turn_id)
-        \\ or (status='dismissed' and continuation_dispatched_at_ms is not null))
-    , .{entry.card.id});
+        \\update companion_decisions set continuation_state='dispatched',continuation_dispatched_at_ms=?,continuation_turn_id=turn_id,continuation_next_retry_at_ms=null
+        \\where id=? and status='resolved' and (continuation_state='held' or (?=1 and continuation_state='none') or (?=1 and continuation_state='pending')) and continuation_dispatched_at_ms is null
+    , .{ now, entry.card.id, @as(i64, @intFromBool(entry.turn_running)), @as(i64, @intFromBool(planned)) });
+    try conn.exec("update companion_decisions set continuation_dispatched_at_ms=? where id=? and status='dismissed' and continuation_dispatched_at_ms is null", .{ now, entry.card.id });
+}
+
+/// How long an answer waits for word from the tool that holds it. Longer than
+/// that tool tries to send word, so silence means that it is gone.
+const HOLD_MS = 2 * std.time.ms_per_min;
+
+fn findForTool(conn: zqlite.Conn, arena: Allocator, params: Value) !Entry {
+    const entry = try find(conn, arena, try required(params, "id"));
+    if (!std.mem.eql(u8, entry.source_thread, try required(params, "thread_id")) or
+        !std.mem.eql(u8, entry.card.turn_id, try required(params, "turn_id"))) return error.ResourceNotFound;
+    return entry;
+}
+
+/// The reply with the answer reached an agent that was still there.
+pub fn received(conn: zqlite.Conn, arena: Allocator, params: Value, now: i64) !Entry {
+    const entry = try findForTool(conn, arena, params);
+    // Also when a message with it is planned already but hasn't gone out: that
+    // happens when the word comes late, or when another call handed it back.
+    try markRead(conn, &entry, now, true);
+    return entry;
+}
+
+/// Hands back an answer whose agent had already gone. `deliver` when it must now
+/// go out as a message, because the turn is over; before that, the end of the
+/// turn sees to it (promoteUnclaimedResolvedForTurn). Neither happens in a turn
+/// the person stopped.
+pub fn release(conn: zqlite.Conn, arena: Allocator, params: Value, now: i64) !struct { entry: Entry, deliver: bool } {
+    const entry = try findForTool(conn, arena, params);
+    try conn.exec("update companion_decisions set continuation_state='none',continuation_next_retry_at_ms=null where id=? and status='resolved' and continuation_state='held'", .{entry.card.id});
     const freed = conn.changes() == 1;
     const over = !entry.turn_running and !entry.turn_stopped;
-    return .{ .entry = entry, .deliver = freed and over and try promoteUnclaimedResolvedForTurn(conn, turn, now) };
+    return .{ .entry = entry, .deliver = freed and over and try promoteUnclaimedResolvedForTurn(conn, entry.card.turn_id, now) };
+}
+
+/// Hands back what tools held that ended without a word, with the daemon or
+/// their agent.
+pub fn releaseExpired(conn: zqlite.Conn, now: i64) !void {
+    try conn.exec(
+        \\update companion_decisions set continuation_key='decision:' || id,continuation_state='pending',continuation_attempts=0,
+        \\ continuation_last_error=null,continuation_next_retry_at_ms=?1,updated_at_ms=?1
+        \\where origin_kind='question' and status='resolved' and continuation_state='held' and continuation_next_retry_at_ms<=?1
+        \\ and coalesce((select status from chat_turns t where t.turn_id=companion_decisions.turn_id),'aborted') not in ('running','waiting_approval','aborted')
+    , .{now});
+    try conn.exec("update companion_decisions set continuation_state='none',continuation_next_retry_at_ms=null where status='resolved' and continuation_state='held' and continuation_next_retry_at_ms<=?", .{now});
 }
 
 fn hasLink(conn: zqlite.Conn, workspace: String, thread: String) !bool {
@@ -296,7 +338,7 @@ pub fn create(conn: zqlite.Conn, arena: Allocator, params: Value, now: i64) !Cre
         \\ and d.thread_id=? and d.turn_id=? and d.question=?
         \\ and (d.topic_key='escalated' or (d.title=? and d.waiting_on=? and d.relevance=?))
         \\ and (d.status='open' or (d.continuation_dispatched_at_ms is null
-        \\ and (d.status='dismissed' or d.continuation_state='none'))) order by d.rowid desc limit 1
+        \\ and (d.status='dismissed' or d.continuation_state in ('none','held')))) order by d.rowid desc limit 1
     , .{ thread, turn, encoded, title, ask, why })) |row| {
         defer row.deinit();
         return .{ .entry = (try read(conn, arena, row)) orelse return error.ResourceNotFound, .inserted = false };

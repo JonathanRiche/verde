@@ -1950,6 +1950,10 @@ fn writeMcpConfig(json: *std.json.Stringify, connection: ?mcp.HttpConnection, ca
         try json.objectField(mcp.CHAT_KEY_HEADER);
         try json.write(key);
     }
+    if (call_policy) {
+        try json.objectField(mcp.TOOL_TIMEOUT_HEADER);
+        try json.write(std.fmt.comptimePrint("{d}", .{mcp.PERSON_WAIT_SECONDS}));
+    }
     try json.endObject();
     try json.objectField("mode");
     try json.write("required");
@@ -2643,8 +2647,14 @@ test "Muse waits for the person where it lets Verde say so" {
     defer a.free(start);
     const resumed = try makeSessionResumeRequestAlloc(a, 2, "cmd", "session", false, endpoint, true);
     defer a.free(resumed);
-    for ([_][]const u8{ start, resumed }) |raw|
+    for ([_][]const u8{ start, resumed }) |raw| {
         try std.testing.expect(std.mem.indexOf(u8, raw, "\"mode\":\"required\",\"tools\":{\"ask_user\":{\"toolTimeoutSec\":86400}}") != null);
+        try std.testing.expect(std.mem.indexOf(u8, raw, "\"X-Verde-Tool-Timeout\":\"86400\"") != null);
+    }
+    // One that knows no such setting makes no promise.
+    const older = try makeSessionStartRequestAlloc(a, 1, "cmd", "/tmp/fixture", null, null, endpoint, false);
+    defer a.free(older);
+    for ([_][]const u8{ "toolTimeoutSec", "X-Verde-Tool-Timeout" }) |absent| try std.testing.expect(std.mem.indexOf(u8, older, absent) == null);
 }
 
 test "Muse session MCP rejection retains a specific failure reason" {

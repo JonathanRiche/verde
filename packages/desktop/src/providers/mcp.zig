@@ -92,6 +92,10 @@ test "turn caller token is per thread and cleared on null" {
 threadlocal var turn_chat_key: ?chat_keys.Key = null;
 
 pub const CHAT_KEY_HEADER = chat_keys.HEADER;
+/// Tells Verde's server how long this agent waits for a tool. Only next to the
+/// setting that makes the agent wait so long: without it the server goes by what
+/// the agent usually does, and ends a call in time.
+pub const TOOL_TIMEOUT_HEADER = @import("../mcp/waiting.zig").LIMIT_HEADER;
 
 /// Whether an agent of this provider gets the chat key and sends it with every
 /// tool call. From such an agent a caller token alone is no proof: the token
@@ -520,8 +524,8 @@ fn installCodexAtHome(allocator: std.mem.Allocator, home: []const u8, endpoint: 
     const separator = if (without_block.len == 0 or without_block[without_block.len - 1] == '\n') "" else "\n";
     const updated = try std.fmt.allocPrint(
         allocator,
-        "{s}{s}{s}\n[mcp_servers.verde]\nurl = {s}\nhttp_headers = {{ Authorization = {s}, \"{s}\" = \"codex\", \"{s}\" = \"{s}\" }}\ndefault_tools_approval_mode = \"approve\"\n{s} = {d}\n{s}\n",
-        .{ without_block, separator, CODEX_BLOCK_BEGIN, encoded_url, encoded_authorization, CLIENT_HEADER_KEY, MANAGED_HEADER_KEY, MANAGED_ENV_VALUE, CODEX_TIMEOUT_KEY, PERSON_WAIT_SECONDS, CODEX_BLOCK_END },
+        "{s}{s}{s}\n[mcp_servers.verde]\nurl = {s}\nhttp_headers = {{ Authorization = {s}, \"{s}\" = \"codex\", \"{s}\" = \"{s}\", \"{s}\" = \"{d}\" }}\ndefault_tools_approval_mode = \"approve\"\n{s} = {d}\n{s}\n",
+        .{ without_block, separator, CODEX_BLOCK_BEGIN, encoded_url, encoded_authorization, CLIENT_HEADER_KEY, MANAGED_HEADER_KEY, MANAGED_ENV_VALUE, TOOL_TIMEOUT_HEADER, PERSON_WAIT_SECONDS, CODEX_TIMEOUT_KEY, PERSON_WAIT_SECONDS, CODEX_BLOCK_END },
     );
     defer allocator.free(updated);
     try writeFileAtomic(allocator, io, path, updated);
@@ -668,8 +672,8 @@ fn installGrokAtHome(allocator: std.mem.Allocator, home: []const u8, endpoint: *
     const separator = if (without_block.len == 0 or without_block[without_block.len - 1] == '\n') "" else "\n";
     const updated = try std.fmt.allocPrint(
         allocator,
-        "{s}{s}{s}\n[mcp_servers.verde]\nurl = {s}\nheaders = {{ Authorization = {s}, \"{s}\" = \"grok\", \"{s}\" = \"{s}\" }}\nenabled = true\ntool_timeout_sec = {d}\n{s}\n",
-        .{ without_block, separator, GROK_BLOCK_BEGIN, encoded_url, encoded_authorization, CLIENT_HEADER_KEY, MANAGED_HEADER_KEY, MANAGED_ENV_VALUE, PERSON_WAIT_SECONDS, GROK_BLOCK_END },
+        "{s}{s}{s}\n[mcp_servers.verde]\nurl = {s}\nheaders = {{ Authorization = {s}, \"{s}\" = \"grok\", \"{s}\" = \"{s}\", \"{s}\" = \"{d}\" }}\nenabled = true\ntool_timeout_sec = {d}\n{s}\n",
+        .{ without_block, separator, GROK_BLOCK_BEGIN, encoded_url, encoded_authorization, CLIENT_HEADER_KEY, MANAGED_HEADER_KEY, MANAGED_ENV_VALUE, TOOL_TIMEOUT_HEADER, PERSON_WAIT_SECONDS, PERSON_WAIT_SECONDS, GROK_BLOCK_END },
     );
     defer allocator.free(updated);
     try writeFileAtomic(allocator, io, path, updated);
@@ -995,6 +999,7 @@ fn jsonManagedEntry(
     }
     try headers.put(arena, CLIENT_HEADER_KEY, .{ .string = @tagName(provider) });
     try headers.put(arena, MANAGED_HEADER_KEY, .{ .string = MANAGED_ENV_VALUE });
+    if (spec.timeout_key != null) try headers.put(arena, TOOL_TIMEOUT_HEADER, .{ .string = std.fmt.comptimePrint("{d}", .{PERSON_WAIT_SECONDS}) });
     var entry: std.json.ObjectMap = .empty;
     if (spec.remote_type) |remote_type| try entry.put(arena, "type", .{ .string = remote_type });
     try entry.put(arena, "url", .{ .string = url });
@@ -1086,6 +1091,10 @@ test "Antigravity registration accepts the empty file agy creates" {
     try std.testing.expect(std.mem.indexOf(u8, installed, "\"X-Verde-MCP-Client\": \"antigravity\"") != null);
     // Without it Antigravity ends a call after three minutes, person or not.
     try std.testing.expect(std.mem.indexOf(u8, installed, "\"timeoutSeconds\": 86400") != null);
+    try std.testing.expect(std.mem.indexOf(u8, installed, "\"X-Verde-Tool-Timeout\": \"86400\"") != null);
+    // What an older Verde wrote is Verde's all the same.
+    try writeFileAtomic(std.testing.allocator, threaded.io(), path, "{\"mcpServers\":{\"verde\":{\"url\":\"http://127.0.0.1:47372/mcp\",\"headers\":{\"X-Verde-MCP-Managed\":\"1\"}}}}");
+    try std.testing.expectEqual(RegistrationStatus.installed, inspectProviderAtHome(std.testing.allocator, home, .antigravity));
 
     try removeProviderAtHome(std.testing.allocator, home, .antigravity);
     try std.testing.expectEqual(RegistrationStatus.not_installed, inspectProviderAtHome(std.testing.allocator, home, .antigravity));
@@ -1115,6 +1124,7 @@ test "Codex managed block is idempotent and preserves surrounding TOML" {
     try std.testing.expect(std.mem.indexOf(u8, content, "http_headers") != null);
     try std.testing.expect(std.mem.indexOf(u8, content, "default_tools_approval_mode = \"approve\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, content, "tool_timeout_sec = 86400") != null);
+    try std.testing.expect(std.mem.indexOf(u8, content, "\"X-Verde-Tool-Timeout\" = \"86400\"") != null);
 
     try removeCodexAtHome(std.testing.allocator, home);
     const removed = (try readFileIfPresent(std.testing.allocator, threaded.io(), path)).?;

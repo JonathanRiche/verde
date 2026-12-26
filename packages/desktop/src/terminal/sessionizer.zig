@@ -22964,9 +22964,11 @@ fn questionResponse(daemon: *Daemon, id: std.json.Value, method: []const u8, par
     daemon.mutex.unlock();
     const svc = service orelse return error.StoreUnavailable;
     defer _ = svc.in_flight.fetchSub(1, .monotonic);
-    // Handing an answer back is part of closing down: it must survive it.
+    // What became of an answer is told while closing down too, or the next
+    // daemon would send one that has arrived.
     const releasing = std.mem.eql(u8, method, "chat.question.release");
-    if (!listing and !polling and !releasing and !accepting) return error.ShuttingDown;
+    const received = std.mem.eql(u8, method, "chat.question.received");
+    if (!listing and !polling and !releasing and !received and !accepting) return error.ShuttingDown;
 
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
@@ -22981,6 +22983,11 @@ fn questionResponse(daemon: *Daemon, id: std.json.Value, method: []const u8, par
             break :blk try decision_cards.withDecisions(conn, arena, thread, forms, nowMs());
         };
         return okValueResponseOmitNull(allocator, id, .{ .items = items });
+    }
+    if (received) {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        return okValueResponseOmitNull(allocator, id, (try chat_questions.received(conn, arena, params, nowMs())).card);
     }
     if (releasing) {
         const released = blk: {
@@ -23029,6 +23036,8 @@ fn questionResponse(daemon: *Daemon, id: std.json.Value, method: []const u8, par
         break :blk current;
     };
     const card = entry.card;
+    // The sweep looks after an answer whose tool never says what became of it.
+    if (entry.held) noteDecisionContinuationPending(daemon);
     if (continuation_decision) |decision| {
         noteDecisionContinuationPending(daemon);
         _ = dispatchDecisionContinuationOne(daemon, arena, svc, decision);
@@ -32991,7 +33000,7 @@ fn decisionContinuationsDue(daemon: *Daemon) bool {
     // lock-free until a decision resolves.
     const any_pending = blk: {
         const row = (conn.row(
-            "select 1 from companion_decisions where ((status='resolved' and continuation_dispatched_at_ms is null) or (status='open' and origin_kind='question')) and continuation_state='pending' limit 1",
+            "select 1 from companion_decisions where ((status='resolved' and continuation_dispatched_at_ms is null) or (status='open' and origin_kind='question')) and continuation_state in ('pending','held') limit 1",
             .{},
         ) catch break :blk true) orelse break :blk false;
         row.deinit();
@@ -33012,6 +33021,7 @@ fn dispatchDecisionContinuations(daemon: *Daemon, arena: std.mem.Allocator, svc:
     const due = blk: {
         lockStoreService(svc);
         defer svc.mutex.unlock();
+        chat_questions.releaseExpired(svc.store.conn, now) catch |err| log.warn("held answers were not handed back: {s}", .{@errorName(err)});
         break :blk companion_decisions.listPendingContinuations(svc.store.conn, arena, now, 32) catch |err| {
             log.warn("decision continuation scan failed: {s}", .{@errorName(err)});
             break :blk @as([]companion_decisions.Decision, &.{});
@@ -42645,17 +42655,24 @@ test "structured ask_user questions survive MCP timeout, resurface in pending_de
     _ = try H.result(try testPrRpc(&daemon, arena, "chat.question.get", .{ .id = q6_id, .thread_id = owner.thread_id, .turn_id = "t6" }));
     try std.testing.expect(!try chat_questions.promoteUnclaimedResolvedForTurn(store.conn, "t6", 850));
 
-    // The tool that read it had lost its agent: handed back, it is found again
-    // in the turn, and goes out as a message once that is over.
-    const handed = .{ .id = q6_id, .thread_id = owner.thread_id, .turn_id = "t6" };
-    try std.testing.expectEqualStrings("resource_not_found", testPrErrorCode(try testPrRpc(&daemon, arena, "chat.question.release", .{ .id = q6_id, .thread_id = "other", .turn_id = "t6" })));
-    _ = try H.result(try testPrRpc(&daemon, arena, "chat.question.release", handed));
+    // A tool of today only holds the answer until it knows whether its agent
+    // got it. The end of the turn leaves a held one alone.
     const again = .{ .thread_id = owner.thread_id, .turn_id = "t6", .title = "In-turn claimed", .questions = .{.{ .id = "ok", .kind = "yes_no", .question = "Proceed?" }} };
-    const refound = try H.result(try testPrRpc(&daemon, arena, "chat.question.create", again));
-    try std.testing.expectEqualStrings(q6_id, refound.get("id").?.string);
-    try std.testing.expectEqualStrings("resolved", refound.get("status").?.string);
+    const held_id = try arena.dupe(u8, (try H.result(try testPrRpc(&daemon, arena, "chat.question.create", again))).get("id").?.string);
+    try std.testing.expect(!std.mem.eql(u8, q6_id, held_id));
+    _ = try H.result(try testPrRpc(&daemon, arena, "chat.question.answer", .{ .id = held_id, .answers = .{.{ .id = "ok", .selected = .{"yes"} }} }));
+    const held = .{ .id = held_id, .thread_id = owner.thread_id, .turn_id = "t6" };
+    const take = .{ .id = held_id, .thread_id = owner.thread_id, .turn_id = "t6", .hold = true };
+    const Held = struct {
+        fn expect(conn: zqlite.Conn, a: std.mem.Allocator, companion: []const u8, card: []const u8, state: []const u8) !void {
+            try std.testing.expectEqualStrings(state, (try companion_decisions.findDecisionRow(conn, a, companion, null, card)).?.continuation_state);
+        }
+    };
+    _ = try H.result(try testPrRpc(&daemon, arena, "chat.question.get", take));
+    try Held.expect(store.conn, arena, owner.id, held_id, "held");
+    try std.testing.expect(!try chat_questions.promoteUnclaimedResolvedForTurn(store.conn, "t6", 850));
     // The same words about something else are another question, beside this
-    // answer that nobody has read and beside cards that are still open.
+    // held answer and beside cards that are still open.
     const Reworded = struct { thread_id: []const u8, turn_id: []const u8 = "t6", title: []const u8 = "In-turn claimed", ask: ?[]const u8 = null, why: ?[]const u8 = null, questions: @TypeOf(again.questions) };
     const reworded = [_]Reworded{
         .{ .thread_id = owner.thread_id, .questions = again.questions, .title = "Step 2" },
@@ -42669,37 +42686,91 @@ test "structured ask_user questions survive MCP timeout, resurface in pending_de
         try std.testing.expectEqualStrings("open", step.get("status").?.string);
         step_ids[n] = step.get("id").?.string;
         for (step_ids[0..n]) |earlier| try std.testing.expect(!std.mem.eql(u8, earlier, step_ids[n]));
-        try std.testing.expect(!std.mem.eql(u8, q6_id, step_ids[n]));
+        try std.testing.expect(!std.mem.eql(u8, held_id, step_ids[n]));
         // This one is the same again.
         try std.testing.expectEqualStrings(step_ids[n], (try H.result(try testPrRpc(&daemon, arena, "chat.question.create", words))).get("id").?.string);
     }
-    // Finding it does not take it. Reading it does, and then the very same words
-    // are a new question.
-    try std.testing.expectEqualStrings(q6_id, (try H.result(try testPrRpc(&daemon, arena, "chat.question.create", again))).get("id").?.string);
-    _ = try H.result(try testPrRpc(&daemon, arena, "chat.question.get", handed));
-    const fresh = try H.result(try testPrRpc(&daemon, arena, "chat.question.create", again));
-    try std.testing.expect(!std.mem.eql(u8, q6_id, fresh.get("id").?.string));
-    try std.testing.expectEqualStrings("open", fresh.get("status").?.string);
+    // Handed back, or still held for a call that was cut off, it is found again.
+    const other_turn = .{ .id = held_id, .thread_id = "other", .turn_id = "t6" };
+    for ([_][]const u8{ "chat.question.release", "chat.question.received" }) |method|
+        try std.testing.expectEqualStrings("resource_not_found", testPrErrorCode(try testPrRpc(&daemon, arena, method, other_turn)));
+    for (0..2) |_| {
+        const refound = try H.result(try testPrRpc(&daemon, arena, "chat.question.create", again));
+        try std.testing.expectEqualStrings(held_id, refound.get("id").?.string);
+        try std.testing.expectEqualStrings("resolved", refound.get("status").?.string);
+        _ = try H.result(try testPrRpc(&daemon, arena, "chat.question.release", held));
+        try Held.expect(store.conn, arena, owner.id, held_id, "none");
+    }
     // Not in a turn the person stopped.
+    _ = try H.result(try testPrRpc(&daemon, arena, "chat.question.get", take));
     try store.conn.execNoArgs("update chat_turns set status='aborted' where turn_id='t6'");
-    _ = try H.result(try testPrRpc(&daemon, arena, "chat.question.release", handed));
-    try std.testing.expectEqualStrings("none", (try companion_decisions.findDecisionRow(store.conn, arena, owner.id, null, q6_id)).?.continuation_state);
+    _ = try H.result(try testPrRpc(&daemon, arena, "chat.question.release", held));
+    try Held.expect(store.conn, arena, owner.id, held_id, "none");
+    // Handed back after the turn: it goes out as a message.
     try store.conn.execNoArgs("update chat_turns set status='running' where turn_id='t6'");
-    _ = try H.result(try testPrRpc(&daemon, arena, "chat.question.get", handed));
+    _ = try H.result(try testPrRpc(&daemon, arena, "chat.question.get", take));
     try store.conn.execNoArgs("update chat_turns set status='completed' where turn_id='t6'");
-    _ = try H.result(try testPrRpc(&daemon, arena, "chat.question.release", handed));
-    try std.testing.expectEqualStrings("pending", (try companion_decisions.findDecisionRow(store.conn, arena, owner.id, null, q6_id)).?.continuation_state);
-    // A closing daemon still takes it back, but no new question.
+    _ = try H.result(try testPrRpc(&daemon, arena, "chat.question.release", held));
+    try Held.expect(store.conn, arena, owner.id, held_id, "pending");
+    // Without a word from the tool it goes the same way, but not too early, and
+    // while the turn runs the end of the turn sees to it. The answer from t5 is
+    // due all along and must not count here.
+    try store.conn.exec("update companion_decisions set continuation_next_retry_at_ms=? where id=?", .{ nowMs() + std.time.ms_per_day, q5_id });
+    try store.conn.exec("update companion_decisions set continuation_state='none',continuation_next_retry_at_ms=null where id=?", .{held_id});
+    for ([_][]const u8{ "running", "aborted", "completed" }, [_][]const u8{ "none", "none", "pending" }) |status, after| {
+        try store.conn.execNoArgs("update chat_turns set status='running' where turn_id='t6'");
+        _ = try H.result(try testPrRpc(&daemon, arena, "chat.question.get", take));
+        try store.conn.exec("update chat_turns set status=? where turn_id='t6'", .{status});
+        try chat_questions.releaseExpired(store.conn, nowMs());
+        try Held.expect(store.conn, arena, owner.id, held_id, "held");
+        try std.testing.expect(!try companion_decisions.hasPendingContinuationsDue(store.conn, nowMs()));
+        try std.testing.expect(try companion_decisions.hasPendingContinuationsDue(store.conn, nowMs() + 3 * std.time.ms_per_min));
+        try chat_questions.releaseExpired(store.conn, nowMs() + 3 * std.time.ms_per_min);
+        try Held.expect(store.conn, arena, owner.id, held_id, after);
+    }
+    // Two calls wait for the card, and one whose agent may have cancelled hands
+    // back what it saw. In every order the other's word stands, also when it
+    // comes late: g get, r release, k received, e the turn ends, x two minutes.
+    for ([_][]const u8{ "gkgr", "grgk", "ggrk", "ggkr", "ggrek", "ggerk", "ggkre", "gexk" }) |order| {
+        errdefer std.debug.print("in order {s}\n", .{order});
+        try store.conn.execNoArgs("update chat_turns set status='running' where turn_id='t6'");
+        try store.conn.exec("update companion_decisions set continuation_state='none',continuation_dispatched_at_ms=null,continuation_next_retry_at_ms=null where id=?", .{held_id});
+        for (order) |step| switch (step) {
+            'g' => _ = try H.result(try testPrRpc(&daemon, arena, "chat.question.get", take)),
+            'r' => _ = try H.result(try testPrRpc(&daemon, arena, "chat.question.release", held)),
+            'k' => _ = try H.result(try testPrRpc(&daemon, arena, "chat.question.received", held)),
+            'x' => {
+                try chat_questions.releaseExpired(store.conn, nowMs() + 3 * std.time.ms_per_min);
+                try Held.expect(store.conn, arena, owner.id, held_id, "pending");
+            },
+            else => {
+                try store.conn.execNoArgs("update chat_turns set status='completed' where turn_id='t6'");
+                _ = try chat_questions.promoteUnclaimedResolvedForTurn(store.conn, "t6", nowMs());
+            },
+        };
+        try Held.expect(store.conn, arena, owner.id, held_id, "dispatched");
+        try std.testing.expect(!try companion_decisions.hasPendingContinuationsDue(store.conn, nowMs() + 3 * std.time.ms_per_min));
+    }
+    try store.conn.exec("update companion_decisions set continuation_dispatched_at_ms=null where id=?", .{held_id});
+    try store.conn.exec("update companion_decisions set continuation_next_retry_at_ms=750 where id=?", .{q5_id});
+    // A closing daemon still hears what became of an answer, but takes no question.
+    try store.conn.exec("update companion_decisions set continuation_state='held' where id=?", .{held_id});
     lockDaemon(&daemon);
     daemon.accepting_mutations = false;
     daemon.mutex.unlock();
-    _ = try H.result(try testPrRpc(&daemon, arena, "chat.question.release", handed));
+    _ = try H.result(try testPrRpc(&daemon, arena, "chat.question.received", held));
+    try Held.expect(store.conn, arena, owner.id, held_id, "dispatched");
+    _ = try H.result(try testPrRpc(&daemon, arena, "chat.question.release", held));
+    try Held.expect(store.conn, arena, owner.id, held_id, "dispatched");
     const refused = try testPrRpc(&daemon, arena, "chat.question.create", again);
     try std.testing.expectEqualStrings("invalid_state", testPrErrorCode(refused));
     try std.testing.expectEqualStrings(headless.protocol.SHUTTING_DOWN_MESSAGE, refused.object.get("error").?.object.get("message").?.string);
     lockDaemon(&daemon);
     daemon.accepting_mutations = true;
     daemon.mutex.unlock();
+    // Received, it is over: the same question is asked anew.
+    try store.conn.execNoArgs("update chat_turns set status='running' where turn_id='t6'");
+    try std.testing.expect(!std.mem.eql(u8, held_id, (try H.result(try testPrRpc(&daemon, arena, "chat.question.create", again))).get("id").?.string));
     // Out of the way of what follows.
     try store.conn.exec("delete from companion_decisions where turn_id='t6'", .{});
 

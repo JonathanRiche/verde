@@ -1195,7 +1195,7 @@ pub fn listPendingContinuations(conn: zqlite.Conn, arena: std.mem.Allocator, now
 pub fn hasPendingContinuationsDue(conn: zqlite.Conn, now_ms: i64) !bool {
     var row = (try conn.row(
         "select 1 from companion_decisions where ((status='resolved' and continuation_dispatched_at_ms is null) or (status='open' and origin_kind='question')) " ++
-            "and continuation_state='pending' and coalesce(continuation_next_retry_at_ms, 0) <= ? limit 1",
+            "and continuation_state in ('pending','held') and coalesce(continuation_next_retry_at_ms, 0) <= ? limit 1",
         .{now_ms},
     )) orelse return false;
     row.deinit();

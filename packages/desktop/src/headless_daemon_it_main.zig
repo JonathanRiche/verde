@@ -12914,6 +12914,12 @@ fn holdChatAtWork(io: std.Io, client: *headless.Client, workspace_id: []const u8
     var started = try client.call("chat.turn.start", .{ .turn_id = turn_id, .workspace_id = workspace_id, .local_thread_id = thread_id, .project_path = project_path, .thread_title = thread_id, .provider = "opencode", .harness = "local_cli", .prompt = "orchestration approval" });
     defer started.deinit();
     if (!started.response.isOk()) return error.HoldChatStart;
+    return waitChatHeld(io, client, turn_id);
+}
+
+/// The reply to `chat.turn.start` comes before the turn is stored. Only a turn
+/// that runs can ask or answer anything.
+fn waitChatHeld(io: std.Io, client: *headless.Client, turn_id: []const u8) !void {
     const deadline = platform_runtime.unixTimestampMs() + 10_000;
     while (true) {
         var tail = try client.call("chat.turn.tail", .{ .turn_id = turn_id });
@@ -13761,6 +13767,7 @@ fn runQuestionScenario(allocator: std.mem.Allocator, io: std.Io) !void {
         if (!thread.response.isOk()) return error.QuestionThread;
         var turn = try client.call("chat.turn.start", .{ .turn_id = provider, .workspace_id = "forms", .local_thread_id = provider, .project_path = pref, .thread_title = provider, .provider = provider, .harness = "local_cli", .prompt = "orchestration approval" });
         if (!turn.response.isOk()) return error.QuestionTurn;
+        try waitChatHeld(io, &client, provider);
         const choices = .{ .{ .id = "a", .label = "A" }, .{ .id = "b", .label = "B" } };
         const request = try mcpToolCallRequestAlloc(arena, @intCast(n), "ask_user", .{
             .turn_id = provider,
@@ -13794,6 +13801,7 @@ fn runQuestionScenario(allocator: std.mem.Allocator, io: std.Io) !void {
     }
     var turn = try client.call("chat.turn.start", .{ .turn_id = "late", .workspace_id = "forms", .local_thread_id = "codex", .project_path = pref, .thread_title = "codex", .provider = "codex", .harness = "local_cli", .prompt = "orchestration approval" });
     if (!turn.response.isOk()) return error.QuestionTurn;
+    try waitChatHeld(io, &client, "late");
     var late: LateQuestionIt = .{ .arena = arena, .io = io, .client = &client, .mcp = &mcp, .reader = &reader };
     try late.slowDaemon(daemon.id.?);
     try late.cancelled();
@@ -13808,10 +13816,13 @@ fn runQuestionScenario(allocator: std.mem.Allocator, io: std.Io) !void {
         var server = try mcp_http.start(allocator, pref, cli_main.handleMcpHttpRequest);
         defer server.deinit();
         try late.overHttp(server.state.endpoint);
+        try late.twoCalls(server.state.endpoint);
+        try late.aroundTheLimit(server.state.endpoint, client_id, pref);
     }
     var approved = try client.call("chat.turn.approve", .{ .turn_id = "late", .call_id = "orch-approval", .decision = "approve" });
     if (!approved.response.isOk()) return error.QuestionApprove;
     try waitChatTurnTerminal(io, &client, "late", true);
+    try late.expectToldOnce();
     std.debug.print("headless-daemon-it: structured MCP question scenarios ok (stub turns)\n", .{});
 }
 
@@ -13822,6 +13833,9 @@ const LateQuestionIt = struct {
     client: *headless.Client,
     mcp: *std.process.Child,
     reader: *McpChildReader,
+    /// See `twoCalls`.
+    told_once: [2][]const u8 = undefined,
+    untold: []const u8 = undefined,
 
     fn requestAlloc(self: *LateQuestionIt, id: u32, title: []const u8) ![]u8 {
         return mcpToolCallRequestAlloc(self.arena, id, "ask_user", .{
@@ -13900,7 +13914,7 @@ const LateQuestionIt = struct {
     }
 
     /// A message to the daemon's HTTP server, which most agents use.
-    fn post(self: *LateQuestionIt, endpoint: mcp_endpoint.Endpoint, body: []const u8) !std.Io.net.Stream {
+    fn post(self: *LateQuestionIt, endpoint: mcp_endpoint.Endpoint, headers: []const u8, body: []const u8) !std.Io.net.Stream {
         const address = try std.Io.net.IpAddress.parse("127.0.0.1", endpoint.port);
         const stream = try address.connect(self.io, .{ .mode = .stream });
         errdefer stream.close(self.io);
@@ -13909,7 +13923,7 @@ const LateQuestionIt = struct {
         try std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&patience));
         var buffer: [512]u8 = undefined;
         var writer = stream.writer(self.io, &buffer);
-        try writer.interface.print("POST /mcp HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {s}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {d}\r\n\r\n{s}", .{ endpoint.token, body.len, body });
+        try writer.interface.print("POST /mcp HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {s}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\n{s}Content-Length: {d}\r\n\r\n{s}", .{ endpoint.token, headers, body.len, body });
         try writer.interface.flush();
         return stream;
     }
@@ -13938,7 +13952,7 @@ const LateQuestionIt = struct {
     }
 
     fn overHttp(self: *LateQuestionIt, endpoint: mcp_endpoint.Endpoint) !void {
-        const stream = try self.post(endpoint, try self.requestAlloc(20, "Over HTTP?"));
+        const stream = try self.post(endpoint, "", try self.requestAlloc(20, "Over HTTP?"));
         defer stream.close(self.io);
         // Here without an answer: the agent hears at once that the call goes on.
         const head = try self.receive(stream, "\r\n\r\n");
@@ -13946,6 +13960,138 @@ const LateQuestionIt = struct {
         const id = try self.card();
         try self.answer(id);
         try self.expectStreamed(stream, 20, id);
+    }
+
+    /// An agent without a chat key cancels its call, stays connected and asks
+    /// again. For all Verde knows somebody else cancelled, so both calls wait for
+    /// the one card. Whichever sees the answer first, it comes once.
+    fn twoCalls(self: *LateQuestionIt, endpoint: mcp_endpoint.Endpoint) !void {
+        // The first call looks after 0.3, 0.9, 2.1 and 4.1 seconds, the second
+        // starts 0.6 later: 0.9, 1.5, 2.7 and 4.7. So one answer is seen by the
+        // second call first, the other by the first.
+        const answer_after = [_]i64{ 2_400, 3_400 };
+        for (answer_after, 0..) |after_ms, n| {
+            const request: u32 = @intCast(21 + 2 * n);
+            const title = try std.fmt.allocPrint(self.arena, "Go on, {d}?", .{n});
+            const started = sessionizer.monotonicNowMs();
+            const first = try self.post(endpoint, "", try self.requestAlloc(request, title));
+            defer first.close(self.io);
+            const id = try self.card();
+            const cancel = try self.post(endpoint, "", try std.fmt.allocPrint(self.arena, "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{{\"requestId\":{d}}}}}", .{request}));
+            defer cancel.close(self.io);
+            _ = try self.receive(cancel, null);
+            try self.until(started + 600);
+            const second = try self.post(endpoint, "", try self.requestAlloc(request + 1, title));
+            defer second.close(self.io);
+            try self.until(started + after_ms);
+            if (!std.mem.eql(u8, id, try self.card())) return error.QuestionAskedTwice;
+            try self.answer(id);
+            try self.expectStreamed(second, request + 1, id);
+            try self.expectStreamed(first, request, id);
+            self.told_once[n] = id;
+        }
+        // Nobody hears the answer to this one. It comes as a message once the
+        // turn is over, and by then a second copy of the others would have, too.
+        const leaving = try self.post(endpoint, "", try self.requestAlloc(29, "Still there?"));
+        self.untold = try self.card();
+        leaving.close(self.io);
+        try std.Io.sleep(self.io, .fromMilliseconds(500), .awake);
+        try self.answer(self.untold);
+    }
+
+    fn until(self: *LateQuestionIt, at_ms: i64) !void {
+        const now = sessionizer.monotonicNowMs();
+        if (now < at_ms) try std.Io.sleep(self.io, .fromMilliseconds(at_ms - now), .awake);
+    }
+
+    fn messageId(self: *LateQuestionIt, id: []const u8) ![]const u8 {
+        return std.fmt.allocPrint(self.arena, "decision:{s}", .{id});
+    }
+
+    /// Once the turn that asked has ended.
+    fn expectToldOnce(self: *LateQuestionIt) !void {
+        try waitChatTurnTerminal(self.io, self.client, try self.messageId(self.untold), true);
+        for (self.told_once) |id| {
+            const again = try self.client.call("chat.turn.tail", .{ .turn_id = try self.messageId(id), .after_seq = 0 });
+            if (again.response.isOk()) return error.QuestionToldTwice;
+        }
+    }
+
+    /// An agent that waits two seconds, and answers shortly before and after it
+    /// is sent away after one. Each arrives exactly once: as the result, or as
+    /// a message after the turn.
+    fn aroundTheLimit(self: *LateQuestionIt, endpoint: mcp_endpoint.Endpoint, client_id: []const u8, pref: []const u8) !void {
+        const Asked = struct {
+            /// When the person answers.
+            after_ms: i64,
+            /// The agent hangs up without a word, half a second after asking.
+            leaves: bool = false,
+            thread: []const u8 = "",
+            card: []const u8 = "",
+            stream: std.Io.net.Stream = undefined,
+            told: bool = false,
+        };
+        var asked = [_]Asked{ .{ .after_ms = 100 }, .{ .after_ms = 600, .leaves = true }, .{ .after_ms = 850 }, .{ .after_ms = 940 }, .{ .after_ms = 980 }, .{ .after_ms = 1_000 }, .{ .after_ms = 1_020 }, .{ .after_ms = 1_060 }, .{ .after_ms = 1_400 } };
+        for (&asked, 0..) |*one, n| {
+            one.thread = try std.fmt.allocPrint(self.arena, "limit-{d}", .{n});
+            const thread = try self.client.call(headless.store.METHOD_CHAT_THREAD_UPSERT, headless.store.ThreadUpsertRequest{
+                .mutation = .{ .request_key = one.thread, .client_id = client_id },
+                .workspace_id = "forms",
+                .thread = .{ .local_thread_id = one.thread, .title = one.thread, .provider = "codex", .harness = "local_cli" },
+            });
+            if (!thread.response.isOk()) return error.QuestionThread;
+            const turn = try self.client.call("chat.turn.start", .{ .turn_id = one.thread, .workspace_id = "forms", .local_thread_id = one.thread, .project_path = pref, .thread_title = one.thread, .provider = "codex", .harness = "local_cli", .prompt = "orchestration approval" });
+            if (!turn.response.isOk()) return error.QuestionTurn;
+            try waitChatHeld(self.io, self.client, one.thread);
+            const body = try mcpToolCallRequestAlloc(self.arena, @intCast(30 + n), "ask_user", .{
+                .turn_id = one.thread,
+                .thread_id = one.thread,
+                .title = "Soon?",
+                .questions = .{.{ .id = "q", .kind = "yes_no", .question = "Soon?" }},
+            });
+            const started = sessionizer.monotonicNowMs();
+            one.stream = try self.post(endpoint, "X-Verde-Tool-Timeout: 2\r\n", body);
+            one.card = for (0..400) |_| {
+                const list = try self.client.call("chat.question.list", .{ .thread_id = one.thread });
+                const items = (list.response.result orelse return error.QuestionList).object.get("items").?.array.items;
+                if (items.len == 1) break items[0].object.get("id").?.string;
+                try std.Io.sleep(self.io, .fromMilliseconds(5), .awake);
+            } else return error.QuestionTimeout;
+            if (one.leaves) {
+                try std.Io.sleep(self.io, .fromMilliseconds(500), .awake);
+                one.stream.close(self.io);
+            }
+            const now = sessionizer.monotonicNowMs() - started;
+            if (now < one.after_ms) try std.Io.sleep(self.io, .fromMilliseconds(one.after_ms - now), .awake);
+            try self.answer(one.card);
+            if (one.leaves) continue;
+            const reply = try self.receive(one.stream, null);
+            one.stream.close(self.io);
+            one.told = std.mem.indexOf(u8, reply, "\\\"status\\\":\\\"resolved\\\"") != null;
+            if (!one.told and std.mem.indexOf(u8, reply, "Do not ask the same question again.") == null) {
+                std.debug.print("headless-daemon-it: ask_user answered {s}\n", .{reply});
+                return error.QuestionResult;
+            }
+        }
+        if (!asked[0].told or asked[asked.len - 1].told) return error.QuestionLimit;
+        // The turns end only now, so none of the answers came after its turn.
+        for (asked) |one| {
+            const approved = try self.client.call("chat.turn.approve", .{ .turn_id = one.thread, .call_id = "orch-approval", .decision = "approve" });
+            if (!approved.response.isOk()) return error.QuestionApprove;
+            try waitChatTurnTerminal(self.io, self.client, one.thread, true);
+        }
+        for (asked) |one| {
+            if (!one.told) try waitChatTurnTerminal(self.io, self.client, try std.fmt.allocPrint(self.arena, "decision:{s}", .{one.card}), true);
+        }
+        // By now an answer that came twice would have started its turn, too.
+        for (asked) |one| {
+            if (!one.told) continue;
+            const second = try self.client.call("chat.turn.tail", .{ .turn_id = try std.fmt.allocPrint(self.arena, "decision:{s}", .{one.card}), .after_seq = 0 });
+            if (second.response.isOk()) {
+                std.debug.print("headless-daemon-it: answered after {d} ms, told twice\n", .{one.after_ms});
+                return error.QuestionToldTwice;
+            }
+        }
     }
 };
 

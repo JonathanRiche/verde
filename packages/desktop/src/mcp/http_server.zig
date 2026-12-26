@@ -51,6 +51,7 @@ pub const Server = struct {
         const state = self.state;
         const io = state.threaded.io();
         state.stopping.store(true, .release);
+        state.waits.closing.store(true, .release);
         // Closing an AFD listener under a pending accept completes it with
         // STATUS_CANCELLED, which std treats as unreachable and panics, so on
         // Windows wake the accept with a loopback connection before closing.
@@ -267,7 +268,7 @@ fn handleConnection(state: *State, stream: std.Io.net.Stream) void {
     var connection_writer = stream.writer(io, &send_buffer);
     var server: std.http.Server = .init(&connection_reader.interface, &connection_writer.interface);
     var request = server.receiveHead() catch return;
-    handleRequest(state, io, &request, stream.socket) catch |err| {
+    handleRequest(state, io, &request, stream) catch |err| {
         log.warn("MCP HTTP request failed: {s}", .{@errorName(err)});
     };
 }
@@ -286,6 +287,8 @@ const RequestHeaders = struct {
     client: [64]u8 = undefined,
     client_len: usize = 0,
     takes_events: bool = false,
+    tool_timeout: [16]u8 = undefined,
+    tool_timeout_len: usize = 0,
     caller: [512]u8 = undefined,
     caller_len: usize = 0,
     chat_key: [chat_keys.KEY_LEN]u8 = undefined,
@@ -368,6 +371,20 @@ const HttpWait = struct {
         return peerClosed(self.socket);
     }
 
+    /// Whether the client was still there for what was just sent to it. One that
+    /// has closed answers data with a reset.
+    fn wasHeard(self: *HttpWait, stream: std.Io.net.Stream) bool {
+        if (comptime builtin.os.tag == .windows) return true;
+        // It closes when it has read the end. One that takes its time is there.
+        stream.shutdown(self.wait.io, .send) catch return false;
+        var fds = [_]std.posix.pollfd{.{ .fd = self.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+        _ = std.posix.poll(&fds, 1_000) catch {};
+        var failure: c_int = 0;
+        var len: std.posix.socklen_t = @sizeOf(c_int);
+        if (std.c.getsockopt(self.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.ERROR, &failure, &len) != 0) return false;
+        return failure == 0;
+    }
+
     /// The last message of the stream. A cancelled call gets no answer.
     fn finish(self: *HttpWait, message: []const u8) !void {
         const body = &self.body.?;
@@ -391,7 +408,7 @@ fn peerClosed(socket: std.Io.net.Socket) bool {
     };
 }
 
-fn handleRequest(state: *State, io: std.Io, request: *std.http.Server.Request, socket: std.Io.net.Socket) !void {
+fn handleRequest(state: *State, io: std.Io, request: *std.http.Server.Request, stream: std.Io.net.Stream) !void {
     const started_ns = monotonicTimestampNs(io);
     var headers: RequestHeaders = .{};
     collectHeaders(request, &headers);
@@ -486,15 +503,18 @@ fn handleRequest(state: *State, io: std.Io, request: *std.http.Server.Request, s
             .token = waiting.progressToken(params),
             .beat = HttpWait.beat,
             .hungUp = HttpWait.hungUp,
+            .limit_ms = waiting.limitMs(client_name, if (headers.tool_timeout_len == 0) null else headers.tool_timeout[0..headers.tool_timeout_len]),
         },
         .allocator = state.allocator,
         .request = request,
-        .socket = socket,
+        .socket = stream.socket,
         // Verde's extension for Pi, as it is installed, asks for events and
         // reads only plain JSON.
         .streams = headers.takes_events and request.head.version == .@"HTTP/1.1" and !std.mem.eql(u8, client_name, "pi"),
         .protocol_version = protocol_version,
     };
+    defer call.wait.end();
+    defer call.wait.settle(false);
     const response = state.handler(state.allocator, io, body, .{
         .protocol_version = protocol_version,
         .client_name = client_name,
@@ -514,9 +534,10 @@ fn handleRequest(state: *State, io: std.Io, request: *std.http.Server.Request, s
     if (response) |bytes| {
         defer state.allocator.free(bytes);
         const message = std.mem.trimEnd(u8, bytes, "\r\n");
-        if (call.body != null) return call.finish(message);
-        if (call.wait.is(.gone)) return respondJson(request, .ok, message, protocol_version) catch {};
-        return respondJson(request, .ok, message, protocol_version);
+        const gone = call.wait.is(.gone);
+        const sent = if (call.body != null) call.finish(message) else respondJson(request, .ok, message, protocol_version);
+        if (call.wait.receipt != null) call.wait.settle(if (sent) |_| call.wasHeard(stream) else |_| false);
+        return if (gone) {} else sent;
     }
     return request.respond("", .{ .status = .accepted, .keep_alive = false });
 }
@@ -673,6 +694,8 @@ fn collectHeaders(request: *const std.http.Server.Request, out: *RequestHeaders)
             out.client_len = copyHeader(&out.client, header.value);
         } else if (std.ascii.eqlIgnoreCase(header.name, "accept")) {
             if (std.ascii.findIgnoreCase(header.value, "text/event-stream") != null) out.takes_events = true;
+        } else if (std.ascii.eqlIgnoreCase(header.name, waiting.LIMIT_HEADER)) {
+            out.tool_timeout_len = copyHeader(&out.tool_timeout, header.value);
         } else if (std.ascii.eqlIgnoreCase(header.name, "x-verde-caller")) {
             // Longer values are not tokens this daemon minted; drop them.
             out.caller_len = if (header.value.len <= out.caller.len) copyHeader(&out.caller, header.value) else 0;
@@ -990,6 +1013,14 @@ test "nobody shares the MCP port, and a restart gets it back" {
 const WaitTest = struct {
     var answered: std.atomic.Value(bool) = .init(false);
     var left: std.atomic.Value(u32) = .init(0);
+    /// Of those, how many heard that the server ends.
+    var closed: std.atomic.Value(u32) = .init(0);
+    /// Replies that reached their client, and those that did not.
+    var heard: std.atomic.Value(u32) = .init(0);
+    var unheard: std.atomic.Value(u32) = .init(0);
+    /// The tool does not look whether the client is still there.
+    var blind: std.atomic.Value(bool) = .init(false);
+    const LATE = "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"late\":true}}";
     const ANSWER = "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[]}}";
     const ASK = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"ask_user\",\"_meta\":{\"progressToken\":5}}}";
     const OTHER = "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/list\"}";
@@ -1002,12 +1033,31 @@ const WaitTest = struct {
         if (std.mem.eql(u8, body, OTHER)) return try allocator.dupe(u8, "{\"jsonrpc\":\"2.0\",\"id\":8,\"result\":{}}\n");
         const wait = context.wait.?;
         try wait.begin();
-        defer wait.end();
-        while (!answered.load(.acquire)) if (!wait.pause(20)) {
-            _ = left.fetchAdd(1, .acq_rel);
-            return error.CallerGone;
-        };
+        if (blind.load(.acquire)) {
+            while (!answered.load(.acquire)) try std.Io.sleep(std.testing.io, .fromMilliseconds(5), .awake);
+        } else while (!answered.load(.acquire)) {
+            if (!wait.pause(20)) {
+                _ = left.fetchAdd(1, .acq_rel);
+                if (wait.waits.closing.load(.acquire)) _ = closed.fetchAdd(1, .acq_rel);
+                return error.CallerGone;
+            }
+            if (wait.runsOut()) return try allocator.dupe(u8, LATE ++ "\n");
+        }
+        wait.receipt = .{ .context = &heard, .run = received };
         return try allocator.dupe(u8, ANSWER ++ "\n");
+    }
+
+    fn received(_: *anyopaque, reached: bool) void {
+        _ = (if (reached) &heard else &unheard).fetchAdd(1, .acq_rel);
+    }
+
+    fn expectReceipts(reached: u32, not_reached: u32) !void {
+        for (0..500) |_| {
+            if (heard.load(.acquire) == reached and unheard.load(.acquire) == not_reached) return;
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(10), .awake);
+        }
+        std.debug.print("reached {d}, not reached {d}\n", .{ heard.load(.acquire), unheard.load(.acquire) });
+        return error.TestUnexpectedResult;
     }
 
     server: Server,
@@ -1017,6 +1067,10 @@ const WaitTest = struct {
         const io = std.testing.io;
         answered.store(false, .release);
         left.store(0, .release);
+        closed.store(0, .release);
+        heard.store(0, .release);
+        unheard.store(0, .release);
+        blind.store(false, .release);
         var tmp = std.testing.tmpDir(.{});
         errdefer tmp.cleanup();
         var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -1102,6 +1156,8 @@ test "a waiting tool call answers with an event stream at once, and with JSON at
         const reply = try T.read(stream, &buffer, null);
         try std.testing.expect(std.mem.indexOf(u8, reply, "application/json") != null and std.mem.endsWith(u8, reply, "\r\n\r\n" ++ T.ANSWER));
     }
+    // Clients that keep the connection open have the reply all the same.
+    try T.expectReceipts(3, 0);
     try self.expectWaiting(0);
 }
 
@@ -1137,10 +1193,65 @@ test "a wait ends when its client hangs up or cancels, and when the server ends"
     try std.testing.expect(std.mem.endsWith(u8, silent, "0\r\n\r\n") and std.mem.indexOf(u8, silent, "\"id\":7") == null);
 
     const started = monotonicTimestampNs(io);
+    try std.testing.expectEqual(0, T.closed.load(.acquire));
     self.server.deinit();
     ended = true;
+    try std.testing.expectEqual(1, T.closed.load(.acquire));
     try std.testing.expect(elapsedMs(io, started) < 2_000);
     try std.testing.expectEqual(4, T.left.load(.acquire));
     // The client that is still there hears that something ended.
     try std.testing.expect(std.mem.indexOf(u8, try T.read(others, &buffer, null), "\"id\":7,\"error\"") != null);
+}
+
+test "a reply counts only when its client was still there" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const T = WaitTest;
+    var self = try T.begin();
+    defer self.tmp.cleanup();
+    defer self.server.deinit();
+    const io = std.testing.io;
+    var buffer: [4096]u8 = undefined;
+    T.blind.store(true, .release);
+    // It leaves after the tool looked for the last time: the reply is written
+    // all the same, to nobody.
+    const long = "X-Verde-Tool-Timeout: 86400\r\n";
+    for ([_][]const u8{ T.EVENTS, "", T.EVENTS ++ long }, 1..) |headers, n| {
+        T.answered.store(false, .release);
+        const leaving = try self.post(headers, T.ASK);
+        try self.expectWaiting(1);
+        if (std.mem.indexOf(u8, headers, "event-stream") != null) _ = try T.read(leaving, &buffer, "\"progress\":1}}\n\n");
+        leaving.close(io);
+        T.answered.store(true, .release);
+        try T.expectReceipts(@intCast(n - 1), @intCast(n));
+        try self.expectWaiting(0);
+        // The next one stays until it has the reply, and closes at once.
+        const staying = try self.post(headers, T.ASK);
+        // An event is whole with its empty line. What ends the stream has come
+        // with it, or closing now would look like having left.
+        const streams = std.mem.indexOf(u8, headers, "event-stream") != null;
+        const reply = try T.read(staying, &buffer, if (streams) T.ANSWER ++ "\n\n" else T.ANSWER);
+        try std.testing.expect(std.mem.indexOf(u8, reply, T.ANSWER) != null);
+        staying.close(io);
+        try T.expectReceipts(@intCast(n), @intCast(n));
+    }
+
+    // Cancelled while the reply is on its way: the client has dropped the call.
+    T.answered.store(false, .release);
+    const crossed = try self.post(T.EVENTS ++ T.KEY, T.ASK);
+    defer crossed.close(io);
+    try self.expectWaiting(1);
+    T.answered.store(true, .release);
+    _ = try T.read(crossed, &buffer, T.ANSWER);
+    const cancel = try self.post(T.EVENTS ++ T.KEY, T.CANCEL);
+    defer cancel.close(io);
+    try T.expectReceipts(3, 4);
+
+    // A client that gives up soon gets its reply before that.
+    T.blind.store(false, .release);
+    T.answered.store(false, .release);
+    const hurried = try self.post(T.EVENTS ++ "X-Verde-Tool-Timeout: 1\r\n", T.ASK);
+    defer hurried.close(io);
+    const started = monotonicTimestampNs(io);
+    try std.testing.expect(std.mem.indexOf(u8, try T.read(hurried, &buffer, null), T.LATE) != null);
+    try std.testing.expect(elapsedMs(io, started) < 1_000);
 }

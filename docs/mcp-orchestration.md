@@ -325,12 +325,24 @@ closes the wait.
 The call may take as long as the person does. Over HTTP it answers at once with
 an event stream and says every ten seconds that it is still waiting, as
 `notifications/progress` if the client sent a progress token. A client that
-does not accept `text/event-stream` gets plain JSON at the end. Verde also
-raises the tool timeout of its own server entry where an agent has such a
-setting. Antigravity uses it only for the server from its own file, so in Verde's
-chats its three minutes stay. An agent that stops waiting first gets the answer
-as a new message after its turn, unless you stopped that turn. The daemon keeps
+does not accept `text/event-stream` gets plain JSON at the end. The daemon keeps
 up to 128 questions waiting at a time.
+
+Some agents end a tool call after a fixed time, whatever they are sent. Verde
+raises that limit in its own server entry where the agent has such a setting,
+and says so with the header `X-Verde-Tool-Timeout` (seconds). Without the header
+the agent's usual limit counts. Antigravity uses the setting only for the server
+from its own file, so in Verde's chats its three minutes stay. Ten seconds before
+the limit the call returns with `status: "open"` and a `note`: the question stays
+open, the agent goes on without the answer and ends its turn, and the answer
+arrives as a new message. After that result, do not ask the same question again.
+
+An answer counts as delivered once the reply with it has reached a client that
+was still there. On Windows this is not checked: a reply that was sent counts.
+The tool reads the answer with `chat.question.get` and `hold: true`, and then
+calls `chat.question.received` or `chat.question.release`. An answer handed back,
+or held for two minutes without a word, goes out as a message once the turn is
+over, unless you stopped that turn.
 
 Crew forms go first to the owning companion. Call `answer_question` with
 the companion's `caller_token`, card `id` and `answers` only within previously

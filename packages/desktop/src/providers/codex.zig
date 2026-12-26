@@ -356,9 +356,9 @@ pub const Client = struct {
     reviewer: codex_reviewer.Support = .answers,
     /// The 180 in 0.180.0, if that can be told.
     codex_minor: ?u64 = null,
-    /// Whether Codex is to wait for the person's answer to `ask_user`. Not when
-    /// the user's own config says how long Verde's tools may take.
-    verde_waits: bool = true,
+    /// How long, in seconds, the user's own config lets Verde's tools take, if
+    /// it says so. Otherwise Codex is told to wait for the person.
+    verde_timeout: ?u32 = null,
     /// While set, `watched_unload` turns true when Codex says it unloaded this
     /// thread. Borrowed.
     watched_thread: ?[]const u8 = null,
@@ -1742,7 +1742,7 @@ pub const Client = struct {
         const cwd = request.cwd orelse return error.NoFolder;
         const url = try self.verdeUrlTakingKeyAlloc(cwd, null, request);
         errdefer self.allocator.free(url);
-        return .{ .url = url, .key = try codex_chat_keys.keyFor(turn, server, null, .{ .url = url, .cwd = cwd }), .waits = self.verde_waits };
+        return .{ .url = url, .key = try codex_chat_keys.keyFor(turn, server, null, .{ .url = url, .cwd = cwd }), .own_timeout = self.verde_timeout };
     }
 
     /// Whether the turn's chat works in a temp folder of its own
@@ -1781,7 +1781,7 @@ pub const Client = struct {
         var parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, payload, .{});
         defer parsed.deinit();
         if (!verdeTakesChatKey(parsed.value, url)) return error.OtherVerdeServer;
-        self.verde_waits = !verdeHasOwnTimeout(parsed.value);
+        self.verde_timeout = verdeOwnTimeout(parsed.value);
         return url;
     }
 
@@ -2055,7 +2055,7 @@ pub const Client = struct {
         var sent: SentKey = .{
             .url = place.url,
             .key = if (plan.turn) |turn| try codex_chat_keys.keyFor(turn, plan.server, thread_id, place) else plan.held_key.?,
-            .waits = self.verde_waits,
+            .own_timeout = self.verde_timeout,
         };
         defer std.crypto.secureZero(u8, &sent.key);
         return self.resumeThreadOnceAlloc(thread_id, plan, &sent, wait);
@@ -3357,8 +3357,8 @@ pub const Client = struct {
 const SentKey = struct {
     key: codex_chat_keys.Key,
     url: []const u8,
-    /// See `Client.verde_waits`.
-    waits: bool = true,
+    /// See `Client.verde_timeout`.
+    own_timeout: ?u32 = null,
 
     fn deinit(self: *SentKey, allocator: std.mem.Allocator) void {
         std.crypto.secureZero(u8, &self.key);
@@ -3519,10 +3519,13 @@ fn writeChatKeyConfig(stringify: *std.json.Stringify, sent: *const SentKey) !voi
     try stringify.objectField(verde ++ "http_headers." ++ provider_mcp.CHAT_KEY_HEADER);
     try stringify.write(@as([]const u8, &sent.key));
     // Also for a `verde` that was registered before this belonged to it.
-    if (sent.waits) {
+    if (sent.own_timeout == null) {
         try stringify.objectField(verde ++ provider_mcp.CODEX_TIMEOUT_KEY);
         try stringify.write(provider_mcp.PERSON_WAIT_SECONDS);
     }
+    var number: [10]u8 = undefined;
+    try stringify.objectField(verde ++ "http_headers." ++ provider_mcp.TOOL_TIMEOUT_HEADER);
+    try stringify.write(try std.fmt.bufPrint(&number, "{d}", .{sent.own_timeout orelse provider_mcp.PERSON_WAIT_SECONDS}));
 }
 
 /// Verde's MCP address, as it is registered with the providers.
@@ -3551,11 +3554,16 @@ fn initializedChatKeySupport(allocator: std.mem.Allocator, payload: []const u8, 
     return if (version.pre == null) .known else .unknown;
 }
 
-/// Whether the user has said how long Codex waits for Verde's tools.
-fn verdeHasOwnTimeout(result: std.json.Value) bool {
-    const servers = getObjectField(getObjectField(result, "config") orelse return false, "mcp_servers") orelse return false;
-    const verde = getObjectField(servers, "verde") orelse return false;
-    return (getObjectField(verde, provider_mcp.CODEX_TIMEOUT_KEY) orelse .null) != .null;
+/// How long Codex waits for Verde's tools by its config files, in seconds.
+fn verdeOwnTimeout(result: std.json.Value) ?u32 {
+    const servers = getObjectField(getObjectField(result, "config") orelse return null, "mcp_servers") orelse return null;
+    const verde = getObjectField(servers, "verde") orelse return null;
+    const seconds: f64 = switch (getObjectField(verde, provider_mcp.CODEX_TIMEOUT_KEY) orelse return null) {
+        .integer => |number| @floatFromInt(number),
+        .float => |number| number,
+        else => return null,
+    };
+    return @trunc(std.math.clamp(seconds, 1, 1e9));
 }
 
 /// Judges what `config/read` answered for a chat's folder.
@@ -8272,6 +8280,8 @@ const FakeCodexChats = struct {
         \\{"url":"http://127.0.0.1:4777/mcp","enabled":true,"command":null,"http_headers":{"Authorization":"Bearer x","X-Verde-MCP-Managed":"1"},"env_http_headers":null}
     ;
     const Chat = struct {
+        told_timeout: ?i64 = null,
+        promised: i64 = 0,
         loaded: bool = false,
         key: ?codex_chat_keys.Key = null,
         background: bool = false,
@@ -8414,6 +8424,8 @@ const FakeCodexChats = struct {
                 };
                 if (config) |value| if (getOptionalObjectString(value, "mcp_servers.verde.http_headers.X-Verde-Chat-Key")) |key| {
                     chat.key = key[0..chat_keys.KEY_LEN].*;
+                    chat.told_timeout = if (value.object.get("mcp_servers.verde.tool_timeout_sec")) |seconds| seconds.integer else null;
+                    chat.promised = try std.fmt.parseInt(i64, getOptionalObjectString(value, "mcp_servers.verde.http_headers.X-Verde-Tool-Timeout").?, 10);
                     // The key never goes without where it may go.
                     try std.testing.expectEqualStrings(URL, getOptionalObjectString(value, "mcp_servers.verde.url").?);
                     try std.testing.expectEqualStrings("local", getOptionalObjectString(value, "mcp_servers.verde.environment_id").?);
@@ -9817,7 +9829,7 @@ test "a Codex chat whose key ended gets a new one that reaches Codex" {
 test "a Codex chat that cannot take a key runs as before" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const verde = FakeCodexChats.OUR_VERDE;
-    const Case = struct { version: []const u8 = "0.146.0", verde: []const u8 = verde, layer: []const u8 = "user", project_verde: bool = false, locked: bool = true, cannot_lock: bool = false, keyed: bool = false, cannot: bool = false };
+    const Case = struct { version: []const u8 = "0.146.0", verde: []const u8 = verde, layer: []const u8 = "user", project_verde: bool = false, locked: bool = true, cannot_lock: bool = false, keyed: bool = false, cannot: bool = false, own_timeout: ?i64 = null };
     const headers = "{\"url\":\"" ++ FakeCodexChats.URL ++ "\",\"http_headers\":{\"X-Verde-MCP-Managed\":\"1\"";
     for ([_]Case{
         .{ .keyed = true },
@@ -9838,6 +9850,10 @@ test "a Codex chat that cannot take a key runs as before" {
         .{ .verde = "null" },
         .{ .verde = "{\"command\":\"verde\",\"args\":[\"mcp\"],\"env\":{\"VERDE_MCP_MANAGED\":\"1\"}}" },
         .{ .verde = headers ++ "},\"enabled\":false}" },
+        // As Verde writes it today, and with a limit of the person's own.
+        .{ .verde = headers ++ ",\"X-Verde-Tool-Timeout\":\"86400\"},\"tool_timeout_sec\":86400.0}", .keyed = true, .own_timeout = 86_400 },
+        .{ .verde = headers ++ ",\"X-Verde-Tool-Timeout\":\"86400\"},\"tool_timeout_sec\":45}", .keyed = true, .own_timeout = 45 },
+        .{ .verde = headers ++ "},\"tool_timeout_sec\":null}", .keyed = true },
         .{ .verde = headers ++ "}}", .keyed = true },
         .{ .verde = headers ++ "},\"environment_id\":null}", .keyed = true },
         .{ .verde = headers ++ "},\"environment_id\":\"local\"}", .keyed = true },
@@ -9859,6 +9875,12 @@ test "a Codex chat that cannot take a key runs as before" {
         try std.testing.expectEqual(expected, try t.turn("boss", "c-0", .fast));
         try std.testing.expectEqual(case.keyed, try t.holder(0) != null);
         if (!case.keyed) try std.testing.expectEqual(@as(usize, 0), t.codex.asked("mcp_servers"));
+        // Codex waits for the person unless its config says otherwise, and
+        // Verde's server hears what holds.
+        if (case.keyed) {
+            try std.testing.expectEqual(if (case.own_timeout == null) @as(?i64, provider_mcp.PERSON_WAIT_SECONDS) else null, t.codex.chats[0].told_timeout);
+            try std.testing.expectEqual(case.own_timeout orelse provider_mcp.PERSON_WAIT_SECONDS, t.codex.chats[0].promised);
+        }
     }
 
     // The entry changed hands while the chat was open: no more proof.

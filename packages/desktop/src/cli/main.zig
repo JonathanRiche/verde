@@ -5675,7 +5675,10 @@ pub fn handleMcp(allocator: std.mem.Allocator, out: output.Output, io: std.Io) !
     var server: McpStdio = .{ .allocator = allocator, .out = out, .io = io, .default_workspace = default_workspace, .default_owner = default_owner };
     // Without its client nobody hears an answer, so the end of input ends what
     // still waits for one.
-    defer server.asking.cancel(io);
+    defer {
+        server.waits.closing.store(true, .release);
+        server.asking.cancel(io);
+    }
 
     const stdin_file = std.Io.File.stdin();
     var read_buffer: [256 * 1024]u8 = undefined;
@@ -5754,6 +5757,8 @@ const McpStdio = struct {
         } };
         mcp_wait = &call.wait;
         defer mcp_wait = null;
+        defer call.wait.end();
+        defer call.wait.settle(false);
 
         const started_ns = platform_runtime.monotonicTimestampNs();
         var writer: std.Io.Writer.Allocating = .init(allocator);
@@ -5766,9 +5771,11 @@ const McpStdio = struct {
             const response = try modernizeMcpResponseAlloc(allocator, legacy_response);
             defer allocator.free(response);
             try self.write("{s}\n", .{response});
+            call.wait.settle(true);
             recordMcpOutcome(allocator, self.io, "stdio", "stdio", line, response, elapsedMs(started_ns));
         } else {
             try self.write("{s}", .{legacy_response});
+            call.wait.settle(true);
             recordMcpOutcome(allocator, self.io, "stdio", "stdio", line, legacy_response, elapsedMs(started_ns));
         }
     }
@@ -6493,7 +6500,7 @@ fn mcpToolsList(allocator: std.mem.Allocator, out: output.Output, id_value: std.
     try writeMcpTypedTool(&s, "present_chat", "Present an existing durable chat thread in the desktop GUI without changing focus. Use this to recover a headless or deferred open_chat result.", &CHAT_PRESENT_MCP_INPUTS);
     try writeMcpTypedTool(&s, "set_chat_draft", "Stage or append a composer draft without sending it. Address either a live pane_id or a durable local_thread_id.", &CHAT_DRAFT_SET_MCP_INPUTS);
     try writeMcpTypedTool(&s, "get_chat_draft", "Read a staged composer draft without sending it. Address either a live pane_id or a durable local_thread_id.", &CHAT_DRAFT_GET_MCP_INPUTS);
-    try writeMcpTypedTool(&s, "ask_user", "Wait for a structured decision in your current Verde chat. Supply title, ask and why in plain language. Crew questions go to the owning companion first. If the wait times out, the card stays open and Verde delivers the user's answer when they respond; do not duplicate it with record_decision. Only resolved answers authorize continuation. Dismissal never grants permission.", &.{
+    try writeMcpTypedTool(&s, "ask_user", "Wait for a structured decision in your current Verde chat. Supply title, ask and why in plain language. Crew questions go to the owning companion first. A result with status open means that nobody has answered yet: the card stays open, so do what does not depend on it and end your turn. Verde delivers the answer as a new message. Do not ask again, and do not duplicate it with record_decision. Only resolved answers authorize continuation. Dismissal never grants permission.", &.{
         .{ .name = "thread_id", .type_name = "string", .description = "Your Verde local thread id.", .required = true },
         .{ .name = "turn_id", .type_name = "string", .description = "Your current Verde turn id.", .required = true },
         .{ .name = "title", .type_name = "string", .description = "Short decision title (160 bytes maximum).", .required = true },
@@ -7478,7 +7485,7 @@ const QuestionDaemon = struct {
     /// leave its tool behind forever.
     silence_ms: u64 = 5 * std.time.ms_per_min,
 
-    fn call(self: *QuestionDaemon, method: []const u8, params: anytype) anyerror![]u8 {
+    fn call(self: *const QuestionDaemon, method: []const u8, params: anytype) anyerror![]u8 {
         if (std.mem.eql(u8, method, "chat.question.create")) return chatDaemonCallEnvelopeOnceAlloc(self.allocator, self.io, method, params);
         return chatDaemonRequestEnvelopeAlloc(self.allocator, method, params);
     }
@@ -7488,8 +7495,13 @@ const QuestionDaemon = struct {
 /// request arena between reads so human think time cannot park IPC workers.
 /// Cancellation/turn deletion makes get return a terminal error.
 ///
-/// The person's answer is taken by reading it, so this reads only while the
-/// client is there, and hands back what it took for one that left meanwhile.
+/// Reading the person's answer only holds it. The daemon hears afterwards
+/// whether the reply reached the agent (`QuestionReceipt`), and if not, or if it
+/// hears nothing, the answer goes out as a message.
+///
+/// An agent that gives up after a fixed time gets an ordinary result shortly
+/// before that (`mcp_waiting.limitMs`): the question stays open, and an answer
+/// comes as a message once its turn is over.
 fn mcpAskUser(
     allocator: std.mem.Allocator,
     daemon: anytype,
@@ -7513,18 +7525,24 @@ fn mcpAskUser(
     wait.begin() catch |err| switch (err) {
         error.TooManyWaiting => return mcpError(allocator, out, id_value, -32000, "Too many questions are waiting for an answer already. Ask this one in your reply instead."),
     };
-    defer wait.end();
 
     var card_id: ?[]u8 = null;
     defer if (card_id) |id| allocator.free(id);
-    // A read that broke off may have taken the answer all the same.
+    // A read that broke off may hold the answer all the same.
     var unsure = false;
     var silent_since: ?u64 = null;
     var delay: i64 = @min(300, daemon.pause_ms);
+    var note: [1024]u8 = undefined;
     while (true) {
+        if (wait.runsOut()) {
+            const id = card_id orelse return mcpError(allocator, out, id_value, -32000, "Verde could not ask the question yet. Ask it again.");
+            try mcpToolTextResult(allocator, out, id_value, try notAnsweredYet(&note, id), "ask_user");
+            if (unsure) try QuestionReceipt(@TypeOf(daemon)).leave(daemon, wait, thread, turn, id, false);
+            return;
+        }
         var problem: []const u8 = "";
         const reply = if (card_id) |id|
-            daemon.call("chat.question.get", .{ .thread_id = thread, .turn_id = turn, .id = id })
+            daemon.call("chat.question.get", .{ .thread_id = thread, .turn_id = turn, .id = id, .hold = true })
         else
             daemon.call("chat.question.create", std.json.Value{ .object = params });
         if (reply) |envelope| {
@@ -7542,11 +7560,12 @@ fn mcpAskUser(
                 } else if (open) {
                     unsure = false;
                 } else {
-                    // A client that perhaps cancelled gets the answer twice
-                    // rather than not at all.
-                    const heard = wait.wanted();
-                    if (!heard or wait.is(.doubted)) releaseQuestion(daemon, thread, turn, card_id.?, wait);
-                    return if (heard) mcpToolTextResult(allocator, out, id_value, envelope, "ask_user") else error.CallerGone;
+                    if (!wait.wanted()) {
+                        settleQuestion(daemon, thread, turn, card_id.?, wait.waits, "chat.question.release");
+                        return error.CallerGone;
+                    }
+                    try mcpToolTextResult(allocator, out, id_value, envelope, "ask_user");
+                    return QuestionReceipt(@TypeOf(daemon)).leave(daemon, wait, thread, turn, card_id.?, true);
                 }
             } else {
                 const refusal = parsed.value.object.get("error") orelse return error.InvalidResponse;
@@ -7580,7 +7599,7 @@ fn mcpAskUser(
             }
         }
         if (!wait.pause(delay)) {
-            if (unsure) releaseQuestion(daemon, thread, turn, card_id.?, wait);
+            if (unsure) settleQuestion(daemon, thread, turn, card_id.?, wait.waits, "chat.question.release");
             if (wait.is(.closing)) return mcpError(allocator, out, id_value, -32000, "Verde is closing. The question stays open, and its answer comes as a new message.");
             return error.CallerGone;
         }
@@ -7588,18 +7607,61 @@ fn mcpAskUser(
     }
 }
 
-/// An older daemon doesn't know the method and keeps the answer, as it always
-/// did. One that is closing gets a single try: it waits for this tool to end.
-fn releaseQuestion(daemon: anytype, thread: []const u8, turn: []const u8, id: []const u8, wait: *const mcp_waiting.Wait) void {
+fn notAnsweredYet(buffer: []u8, id: []const u8) ![]const u8 {
+    return std.fmt.bufPrint(buffer, "{{\"ok\":true,\"result\":{{\"id\":\"{s}\",\"status\":\"open\",\"note\":\"The person has not answered yet, and this call cannot wait longer. " ++
+        "The question stays open. Do what does not depend on the answer, then end your turn. The answer comes as a new message. " ++
+        "Do not ask the same question again.\"}}}}", .{id});
+}
+
+/// Tells the daemon what became of an answer, once the transport knows it.
+fn QuestionReceipt(comptime Daemon: type) type {
+    return struct {
+        daemon: Daemon,
+        arena: std.heap.ArenaAllocator,
+        thread: []const u8,
+        turn: []const u8,
+        id: []const u8,
+        waits: *const mcp_waiting.Waits,
+        /// The reply carries the answer. Otherwise it may be held without
+        /// anybody having seen it.
+        answered: bool,
+
+        const Self = @This();
+
+        fn leave(daemon: Daemon, wait: *mcp_waiting.Wait, thread: []const u8, turn: []const u8, id: []const u8, answered: bool) !void {
+            var arena: std.heap.ArenaAllocator = .init(daemon.allocator);
+            errdefer arena.deinit();
+            const a = arena.allocator();
+            const self = try a.create(Self);
+            self.* = .{ .daemon = daemon, .arena = undefined, .thread = try a.dupe(u8, thread), .turn = try a.dupe(u8, turn), .id = try a.dupe(u8, id), .waits = wait.waits, .answered = answered };
+            self.arena = arena;
+            wait.receipt = .{ .context = self, .run = run };
+        }
+
+        fn run(context: *anyopaque, received: bool) void {
+            const self: *Self = @ptrCast(@alignCast(context));
+            var arena = self.arena;
+            defer arena.deinit();
+            settleQuestion(self.daemon, self.thread, self.turn, self.id, self.waits, if (received and self.answered) "chat.question.received" else "chat.question.release");
+        }
+    };
+}
+
+/// An older daemon doesn't know these methods: there the answer was taken by
+/// reading it. Once this server is closing there is a single try: it waits for
+/// this tool to end, and its daemon may not answer any more. An answer that
+/// stays held goes out as a message after a while.
+fn settleQuestion(daemon: anytype, thread: []const u8, turn: []const u8, id: []const u8, waits: *const mcp_waiting.Waits, method: []const u8) void {
     for (0..10) |_| {
-        if (daemon.call("chat.question.release", .{ .thread_id = thread, .turn_id = turn, .id = id })) |envelope| {
+        if (daemon.call(method, .{ .thread_id = thread, .turn_id = turn, .id = id })) |envelope| {
             defer daemon.allocator.free(envelope);
             var parsed = std.json.parseFromSlice(std.json.Value, daemon.allocator, envelope, .{}) catch return;
             defer parsed.deinit();
             if (!questionRefusalPasses(parsed.value.object.get("error") orelse return)) return;
         } else |_| {}
-        if (wait.is(.closing)) return;
+        if (waits.closing.load(.acquire)) return;
         platform_runtime.sleepMillis(@intCast(@divTrunc(daemon.pause_ms, 2)));
+        if (waits.closing.load(.acquire)) return;
     }
 }
 
@@ -7841,8 +7903,7 @@ fn mcpToolsCall(
         return try mcpToolLiveTextResult(allocator, out, id_value, resolved, tool_name);
     }
     if (std.mem.eql(u8, tool_name, "ask_user")) {
-        var daemon: QuestionDaemon = .{ .allocator = allocator, .io = io };
-        return mcpAskUser(allocator, &daemon, out, id_value, arguments);
+        return mcpAskUser(allocator, QuestionDaemon{ .allocator = allocator, .io = io }, out, id_value, arguments);
     }
     if (std.mem.eql(u8, tool_name, "answer_question")) {
         const token = mcpCallerToken(arguments) orelse return mcpError(allocator, out, id_value, -32602, "answer_question requires a companion caller token");
@@ -13205,6 +13266,7 @@ const AskUserTest = struct {
     const ANSWERED = "{\"ok\":true,\"result\":{\"id\":\"dec_1\",\"status\":\"resolved\",\"answers\":[{\"id\":\"q\",\"selected\":[\"blue\"]}]}}";
     const BUSY = "{\"ok\":false,\"error\":{\"code\":\"store_busy\",\"message\":\"store is busy\"}}";
     const DRAINING = "{\"ok\":false,\"error\":{\"code\":\"invalid_state\",\"message\":\"" ++ headless.protocol.SHUTTING_DOWN_MESSAGE ++ "\"}}";
+    const UNKNOWN = "{\"ok\":false,\"error\":{\"code\":\"method_not_found\",\"message\":\"unknown method\"}}";
     const OVER = "{\"ok\":false,\"error\":{\"code\":\"resource_not_found\",\"message\":\"question or requesting turn not found\"}}";
 
     const Step = union(enum) { reply: []const u8, fails: anyerror };
@@ -13215,14 +13277,18 @@ const AskUserTest = struct {
         steps: []const Step,
         /// The client hangs up while this many requests have been made.
         leaves_at: usize = std.math.maxInt(usize),
+        /// Its time runs out then.
+        limit_at: usize = std.math.maxInt(usize),
         client: *Client,
         methods: std.ArrayList(u8) = .empty,
 
         fn call(self: *Scripted, method: []const u8, _: anytype) anyerror![]u8 {
             const at = self.methods.items.len;
-            // c, g or r: create, get, release.
-            try self.methods.append(self.allocator, method["chat.question.".len]);
+            // c, g, k or r: create, get, received ("kept"), release.
+            const name = method["chat.question.".len..];
+            try self.methods.append(self.allocator, if (std.mem.eql(u8, name, "received")) 'k' else name[0]);
             if (at + 1 >= self.leaves_at) self.client.gone = true;
+            if (at + 1 >= self.limit_at) self.client.wait.limit_ms = 0;
             return switch (self.steps[@min(at, self.steps.len - 1)]) {
                 .reply => |text| self.allocator.dupe(u8, text),
                 .fails => |err| err,
@@ -13255,16 +13321,21 @@ test "ask_user asks a slow, busy or restarting daemon again until the person has
         methods: []const u8,
         says: ?[]const u8 = "blue",
         doubted: bool = false,
+        /// The transport found the client gone while it sent the reply.
+        unheard: bool = false,
+        /// The server ends while the reply is on its way.
+        closes: bool = false,
+        limit_at: usize = std.math.maxInt(usize),
         leaves_at: usize = std.math.maxInt(usize),
         silence_ms: u64 = 5_000,
     };
     for ([_]Case{
-        .{ .steps = &.{ .{ .reply = T.OPEN }, .{ .reply = T.OPEN }, .{ .reply = T.ANSWERED } }, .methods = "cgg" },
+        .{ .steps = &.{ .{ .reply = T.OPEN }, .{ .reply = T.OPEN }, .{ .reply = T.ANSWERED } }, .methods = "cggk" },
         // Every way a call can go wrong, before and after the question is there.
-        .{ .steps = &.{ timeout, busy, .{ .reply = T.BUSY }, .{ .reply = T.DRAINING }, .{ .reply = T.OPEN }, .{ .reply = T.ANSWERED } }, .methods = "cccccg" },
-        .{ .steps = &.{ .{ .reply = T.OPEN }, timeout, busy, .{ .reply = T.BUSY }, .{ .fails = error.ConnectionResetByPeer }, .{ .fails = error.InvalidResponse }, .{ .reply = T.OPEN }, .{ .reply = T.ANSWERED } }, .methods = "cggggggg" },
+        .{ .steps = &.{ timeout, busy, .{ .reply = T.BUSY }, .{ .reply = T.DRAINING }, .{ .reply = T.OPEN }, .{ .reply = T.ANSWERED } }, .methods = "cccccgk" },
+        .{ .steps = &.{ .{ .reply = T.OPEN }, timeout, busy, .{ .reply = T.BUSY }, .{ .fails = error.ConnectionResetByPeer }, .{ .fails = error.InvalidResponse }, .{ .reply = T.OPEN }, .{ .reply = T.ANSWERED } }, .methods = "cgggggggk" },
         // Answered before the tool learned that it had asked: read, not asked anew.
-        .{ .steps = &.{ timeout, .{ .reply = T.ANSWERED }, .{ .reply = T.ANSWERED } }, .methods = "ccg" },
+        .{ .steps = &.{ timeout, .{ .reply = T.ANSWERED }, .{ .reply = T.ANSWERED } }, .methods = "ccgk" },
         // What does not pass ends the tool at once.
         .{ .steps = &.{.{ .reply = T.OVER }}, .methods = "c", .says = "resource_not_found" },
         .{ .steps = &.{ .{ .reply = T.OPEN }, .{ .reply = T.OVER } }, .methods = "cg", .says = "resource_not_found" },
@@ -13279,6 +13350,18 @@ test "ask_user asks a slow, busy or restarting daemon again until the person has
         // Nothing was taken, so nothing more is read.
         .{ .steps = &.{.{ .reply = T.OPEN }}, .methods = "cg", .says = null, .leaves_at = 2 },
         .{ .steps = &.{ .{ .reply = T.OPEN }, .{ .reply = T.ANSWERED }, .{ .reply = T.ANSWERED } }, .methods = "cgr", .doubted = true },
+        // The reply was sent, but its client had gone just then.
+        .{ .steps = &.{ .{ .reply = T.OPEN }, .{ .reply = T.ANSWERED }, busy, .{ .reply = T.ANSWERED } }, .methods = "cgrr", .unheard = true },
+        // Verde closes just then, and its daemon says nothing any more.
+        .{ .steps = &.{ .{ .reply = T.OPEN }, .{ .reply = T.ANSWERED }, busy }, .methods = "cgk", .closes = true },
+        .{ .steps = &.{ .{ .reply = T.OPEN }, .{ .reply = T.ANSWERED }, busy }, .methods = "cgr", .closes = true, .unheard = true },
+        // An older daemon counts the answer as taken, which it is.
+        .{ .steps = &.{ .{ .reply = T.OPEN }, .{ .reply = T.ANSWERED }, .{ .reply = T.UNKNOWN } }, .methods = "cgk" },
+        // The agent is about to give up: an ordinary result, and nothing taken.
+        .{ .steps = &.{ .{ .reply = T.OPEN }, .{ .reply = T.OPEN }, .{ .reply = T.ANSWERED } }, .methods = "c", .says = "Do not ask the same question again.", .limit_at = 1 },
+        // Perhaps held by the read that broke off, so handed back.
+        .{ .steps = &.{ .{ .reply = T.OPEN }, timeout, .{ .reply = T.OPEN } }, .methods = "cgr", .says = "Do not ask the same question again.", .limit_at = 2 },
+        .{ .steps = &.{timeout}, .methods = "c", .says = "Ask it again.", .limit_at = 1 },
     }) |case| {
         errdefer std.debug.print("expected calls {s}\n", .{case.methods});
         var waits: mcp_waiting.Waits = .{};
@@ -13286,7 +13369,7 @@ test "ask_user asks a slow, busy or restarting daemon again until the person has
         if (case.doubted) client.wait.state.store(.doubted, .release);
         mcp_wait = &client.wait;
         defer mcp_wait = null;
-        var daemon: T.Scripted = .{ .steps = case.steps, .client = &client, .leaves_at = case.leaves_at, .silence_ms = case.silence_ms };
+        var daemon: T.Scripted = .{ .steps = case.steps, .client = &client, .leaves_at = case.leaves_at, .limit_at = case.limit_at, .silence_ms = case.silence_ms };
         defer daemon.methods.deinit(allocator);
         var writer: std.Io.Writer.Allocating = .init(allocator);
         defer writer.deinit();
@@ -13294,7 +13377,13 @@ test "ask_user asks a slow, busy or restarting daemon again until the person has
         if (case.says) |text| {
             try result;
             try std.testing.expect(std.mem.indexOf(u8, writer.written(), text) != null);
+            // Not an error, or the agent takes it for a tool that is broken.
+            if (std.mem.indexOf(u8, text, "same question") != null) try std.testing.expect(std.mem.indexOf(u8, writer.written(), "\"isError\":true") == null);
         } else try std.testing.expectError(error.CallerGone, result);
+        // As the transport does once the reply is out.
+        waits.closing.store(case.closes, .release);
+        client.wait.settle(!case.unheard);
+        client.wait.end();
         try std.testing.expectEqualStrings(case.methods, daemon.methods.items);
         try std.testing.expectEqual(0, waits.count(std.testing.io));
     }

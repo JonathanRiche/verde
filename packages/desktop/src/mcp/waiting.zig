@@ -17,9 +17,48 @@ const BEAT_MS = 10_000;
 /// How soon a cancelled call or a closing daemon ends the wait.
 const SLICE_MS = 200;
 
+/// How long, in seconds, the agent waits for one of Verde's tools. Verde writes
+/// it into its own registration, next to the setting that makes it true.
+pub const LIMIT_HEADER = "X-Verde-Tool-Timeout";
+/// Time to look at the question once more and to answer, also with a daemon
+/// that takes its full timeout.
+const LIMIT_MARGIN_MS = 10_000;
+
+/// How long an agent waits when nothing says otherwise, whatever it is sent
+/// meanwhile. Tried with Cursor 2026.12.15, Antigravity 1.6.3, Codex 0.179.0,
+/// Muse 1.5.5, fx 0.0.20 and Node's `fetch`, which Pi's extension uses. Grok's
+/// is from its documentation. The others wait as long as they hear something.
+/// Antigravity's own file could raise its limit, but not for the server that a
+/// chat brings along, which carries the chat's key.
+fn usualLimitSeconds(client: []const u8) ?i64 {
+    const limits = std.StaticStringMap(i64).initComptime(.{
+        .{ "cursor", 60 },
+        .{ "antigravity", 180 },
+        .{ "codex", 300 },
+        .{ "muse", 300 },
+        .{ "pi", 300 },
+        .{ "fx", 600 },
+        .{ "grok", 6_000 },
+    });
+    return limits.get(client);
+}
+
+/// After which time a call must end by itself. `header` is what the client's
+/// registration says (`LIMIT_HEADER`).
+pub fn limitMs(client: []const u8, header: ?[]const u8) ?i64 {
+    const named = if (header) |text| std.fmt.parseInt(u32, text, 10) catch null else null;
+    // Nobody waits zero seconds: somebody edited the entry.
+    const seconds = (if (named == 0) null else named) orelse usualLimitSeconds(client) orelse return null;
+    const ms = @as(i64, seconds) * std.time.ms_per_s;
+    return ms - @min(LIMIT_MARGIN_MS, @divTrunc(ms, 2));
+}
+
 pub const Waits = struct {
     mutex: std.Io.Mutex = .init,
     all: [MAX_WAITING]?*Wait = @splat(null),
+    /// Set before the server ends its waits. It stays until each has ended, so
+    /// nothing may take long any more.
+    closing: std.atomic.Value(bool) = .init(false),
 
     /// `notifications/cancelled` from the client. `caller` is what proves who
     /// it is, "" when nothing does.
@@ -57,7 +96,12 @@ pub const Wait = struct {
     /// Tells the client that the call goes on. An error: it has hung up.
     beat: *const fn (wait: *Wait) anyerror!void,
     hungUp: *const fn (wait: *Wait) bool,
+    /// See `limitMs`.
+    limit_ms: ?i64 = null,
+    /// What wants to know whether the reply reached the client.
+    receipt: ?Receipt = null,
     state: std.atomic.Value(State) = .init(.wanted),
+    began_at: ?std.Io.Timestamp = null,
     beats: u64 = 0,
     beat_at: ?std.Io.Timestamp = null,
 
@@ -71,7 +115,15 @@ pub const Wait = struct {
         closing,
     };
 
+    pub const Receipt = struct {
+        context: *anyopaque,
+        run: *const fn (context: *anyopaque, received: bool) void,
+    };
+
+    /// Until `end`, which the transport calls once the reply is out, the client
+    /// can still cancel.
     pub fn begin(self: *Wait) error{TooManyWaiting}!void {
+        self.began_at = std.Io.Clock.awake.now(self.io);
         {
             self.waits.mutex.lockUncancelable(self.io);
             defer self.waits.mutex.unlock(self.io);
@@ -92,6 +144,21 @@ pub const Wait = struct {
         }
     }
 
+    /// The transport's word on the reply. A client that may have cancelled counts
+    /// as gone: better the answer twice than not at all.
+    pub fn settle(self: *Wait, sent: bool) void {
+        const receipt = self.receipt orelse return;
+        self.receipt = null;
+        receipt.run(receipt.context, sent and !self.is(.gone) and !self.is(.doubted));
+    }
+
+    /// Whether the client is about to give up, so that the call has to end now.
+    pub fn runsOut(self: *const Wait) bool {
+        const limit = self.limit_ms orelse return false;
+        const began = self.began_at orelse return false;
+        return began.durationTo(std.Io.Clock.awake.now(self.io)).toMilliseconds() >= limit;
+    }
+
     pub fn is(self: *const Wait, state: State) bool {
         return self.state.load(.acquire) == state;
     }
@@ -105,11 +172,13 @@ pub const Wait = struct {
         return false;
     }
 
-    /// Lets time pass. False as soon as the wait is over.
+    /// Lets time pass, but not past the client's limit. False as soon as the
+    /// wait is over.
     pub fn pause(self: *Wait, ms: i64) bool {
         var left = ms;
         while (left > 0) : (left -= SLICE_MS) {
             if (!self.wanted()) return false;
+            if (self.runsOut()) break;
             std.Io.sleep(self.io, .fromMilliseconds(@min(left, SLICE_MS)), .awake) catch {
                 self.set(.closing);
                 return false;
@@ -215,4 +284,27 @@ test "a cancelled call ends the wait of its own caller, and only a proven one" {
     try std.testing.expectError(error.TooManyWaiting, mine.begin());
     many[7].end();
     try mine.begin();
+}
+
+test "a call ends before its client gives up, by what the registration says or else by its name" {
+    const min = std.time.ms_per_min;
+    for ([_]struct { []const u8, ?[]const u8, ?i64 }{
+        // Nothing to fear from these while they hear something.
+        .{ "claude", null, null },
+        .{ "opencode", null, null },
+        .{ "somebody", null, null },
+        .{ "", null, null },
+        .{ "cursor", null, 50_000 },
+        .{ "antigravity", null, 170_000 },
+        .{ "fx", null, 10 * min - 10_000 },
+        // A block that an older Verde wrote names no limit, today's does.
+        .{ "codex", null, 5 * min - 10_000 },
+        .{ "codex", "86400", 24 * 60 * min - 10_000 },
+        .{ "codex", "12", 6_000 },
+        .{ "muse", "soon", 5 * min - 10_000 },
+        .{ "codex", "0", 5 * min - 10_000 },
+        .{ "claude", "0", null },
+        .{ "grok", null, 100 * min - 10_000 },
+        .{ "somebody", "30", 20_000 },
+    }) |case| try std.testing.expectEqual(case[2], limitMs(case[0], case[1]));
 }

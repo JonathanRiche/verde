@@ -362,10 +362,10 @@ test "paired chat questions require chat scopes and drain refuses answers" {
     try std.testing.expectEqual(access_protocol.scopeBit(.chat_read), access_protocol.requiredScopeMaskForRpc("chat.question.list").?);
     try std.testing.expectEqual(access_protocol.scopeBit(.chat_write), access_protocol.requiredScopeMaskForRpc("chat.question.answer").?);
     try std.testing.expect(access_protocol.requiredScopeMaskForRpc("chat.question.create") == null);
-    // Only the tool that asked reads and hands back an answer. Both have to count
-    // as reads although they write: that is what keeps other agents away from a
+    // Only the tool that asked reads an answer and says what became of it. All
+    // three have to count as reads although they write: that is what keeps other agents away from a
     // private chat's questions.
-    for ([_][]const u8{ "chat.question.get", "chat.question.release" }) |method| {
+    for ([_][]const u8{ "chat.question.get", "chat.question.received", "chat.question.release" }) |method| {
         try std.testing.expect(access_protocol.requiredScopeMaskForRpc(method) == null);
         try std.testing.expect(!isMutatingMethod(method));
     }
