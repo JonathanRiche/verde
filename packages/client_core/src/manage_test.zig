@@ -466,9 +466,27 @@ test "thread_pin toggles pinned state via chat.thread.upsert and retries conflic
     try f.reply("daemon.client.register", .{ .client_id = "c-1" });
     try f.reply("chat.thread.get", .{
         .store_revision = 4,
-        .thread = .{ .local_thread_id = "t-1", .title = "Pinned chat", .provider = "codex", .pinned = false },
+        .thread = .{
+            .local_thread_id = "t-1",
+            .title = "Pinned chat",
+            .provider = "codex",
+            .pinned = false,
+            .tui_dock_id = 3,
+            .draft_image = .{ .path = "/a.png", .mime = "image/png", .byte_size = 1 },
+            .draft_images = .{
+                .{ .path = "/a.png", .mime = "image/png", .byte_size = 1 },
+                .{ .path = "/b.png", .mime = "image/png", .byte_size = 2 },
+            },
+            .field_of_a_newer_host = true,
+        },
     });
     const upsert1 = try f.params("chat.thread.upsert");
+    // The save replaces the row, so the computer's draft goes back with it.
+    const saved = p.get(upsert1, "thread");
+    try expect(p.num(p.get(saved, "tui_dock_id")) == 3);
+    try eql("/a.png", p.s(p.get(saved, "draft_image"), "path"));
+    try expect(p.rows(p.get(saved, "draft_images")).len == 2);
+    try eql("/b.png", p.s(p.rows(p.get(saved, "draft_images"))[1], "path"));
     try expect(p.yes(p.get(p.get(upsert1, "thread"), "pinned")));
     try expect(p.num(p.get(p.get(upsert1, "thread"), "pinned_at_ms")) != null);
     try f.reject("chat.thread.upsert", "conflict", "stale revision");
@@ -485,6 +503,9 @@ test "thread_pin toggles pinned state via chat.thread.upsert and retries conflic
         .thread = .{ .local_thread_id = "t-1", .title = "Pinned chat", .provider = "codex", .pinned = true, .pinned_at_ms = 1000 },
     });
     const upsert2 = try f.params("chat.thread.upsert");
+    // A host that leaves the draft's images out gets none back.
+    try expect(p.get(p.get(upsert2, "thread"), "draft_image") == .null);
+    try expect(p.rows(p.get(p.get(upsert2, "thread"), "draft_images")).len == 0);
     try expect(!p.yes(p.get(p.get(upsert2, "thread"), "pinned")));
     try expect(p.get(p.get(upsert2, "thread"), "pinned_at_ms") == .null);
     try f.reply("chat.thread.upsert", .{ .store_revision = 7, .applied = true });

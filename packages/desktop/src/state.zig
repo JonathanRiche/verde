@@ -8698,6 +8698,9 @@ pub const AppState = struct {
             return;
         };
         thread.archived = false;
+        // Its terminal went when the chat was closed; another one may have
+        // the number now.
+        thread.tui_dock_id = null;
         if (self.lifecycle.cancelThreadClose(self.allocator, workspace_id, local_thread_id)) {
             runtime_log.trace("pending thread close cancelled by reopen thread={s}", .{local_thread_id});
         }

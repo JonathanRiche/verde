@@ -15438,7 +15438,8 @@ fn loadThreadGetResultBounded(
         \\       t.provider_thread_id, t.model_ref, t.reasoning_effort, t.reasoning_variant,
         \\       t.fast_mode, t.access_mode, t.provider, t.harness, t.id, t.draft, t.cwd,
         \\       t.profile_id, t.runtime_id, t.repository_id, t.repository_cwd,
-        \\       t.pinned, t.pinned_at_ms, t.reviewed_at_ms, t.reviewed_by
+        \\       t.pinned, t.pinned_at_ms, t.reviewed_at_ms, t.reviewed_by, t.tui_dock_id,
+        \\       t.draft_image_path, t.draft_image_mime, t.draft_image_byte_size, t.draft_images_json
         \\from threads t
         \\join workspaces w on w.id = t.workspace_id
         \\where w.workspace_id = ?1 and t.local_thread_id = ?2
@@ -15509,6 +15510,17 @@ fn loadThreadGetResultBounded(
     const reviewed_at_ms = meta.nullableInt(22);
     const reviewed_by = dupeOptionalText(allocator, meta.nullableText(23)) catch return error.OutOfMemory;
     errdefer if (reviewed_by) |value| allocator.free(value);
+    // Clients write this row back whole with `chat.thread.upsert`: a column
+    // missing here is cleared by their next rename or pin.
+    const draft_images = try decodeOwnedAttachmentList(
+        allocator,
+        meta.nullableText(25),
+        meta.nullableText(26),
+        meta.nullableInt(27),
+        meta.nullableText(28),
+    );
+    errdefer freeAttachmentArray(allocator, draft_images);
+    const draft_image: ?store_protocol.Attachment = if (draft_images.len > 0) draft_images[0] else null;
 
     var messages_list: std.ArrayListUnmanaged(store_protocol.Message) = .empty;
     errdefer {
@@ -15553,6 +15565,8 @@ fn loadThreadGetResultBounded(
     }) catch return error.StoreUnavailable;
     defer rows.deinit();
     var min_wire_bytes: usize = 128 + title.len + draft.len;
+    if (draft_image) |image| min_wire_bytes +|= image.path.len + image.mime.len;
+    for (draft_images) |image| min_wire_bytes +|= image.path.len + image.mime.len;
     while (rows.next()) |row| {
         if (max_wire_bytes) |limit_bytes| {
             const raw_body_len = row.text(4).len;
@@ -15603,7 +15617,10 @@ fn loadThreadGetResultBounded(
             .access_mode = if (meta.nullableInt(10)) |code| accessModeNameFromCode(code) else null,
             .provider = provider,
             .harness = harness_name,
+            .tui_dock_id = if (meta.nullableInt(24)) |value| (std.math.cast(u32, value) orelse null) else null,
             .draft = draft,
+            .draft_image = draft_image,
+            .draft_images = draft_images,
             .cwd = cwd,
             .profile_id = profile_id,
             .runtime_id = runtime_id,
@@ -15625,6 +15642,8 @@ fn freeThreadGetResult(allocator: std.mem.Allocator, result: store_protocol.Thre
     allocator.free(result.thread.provider);
     allocator.free(result.thread.harness);
     allocator.free(result.thread.draft);
+    // `draft_image` is the first of `draft_images`.
+    freeAttachmentArray(allocator, result.thread.draft_images);
     if (result.thread.cwd) |value| allocator.free(value);
     if (result.thread.profile_id) |value| allocator.free(value);
     if (result.thread.runtime_id) |value| allocator.free(value);
@@ -45144,6 +45163,162 @@ test "companion polish: silent replies stripped, companion bloat capped, and bou
     }, 64));
 }
 
+/// Every column of a chat's row, one `name=value` a line.
+fn testThreadRow(daemon: *Daemon, arena: std.mem.Allocator, thread_id: []const u8) ![]const u8 {
+    const service = daemon.store_service.?;
+    lockStoreService(service);
+    defer service.mutex.unlock();
+    const columns = (try service.store.conn.row(
+        "select group_concat('''' || name || '='' || quote(\"' || name || '\")', ' || char(10) || ') from pragma_table_info('threads')",
+        .{},
+    )).?;
+    defer columns.deinit();
+    const sql = try std.fmt.allocPrint(arena, "select {s} from threads where local_thread_id = ?1", .{columns.text(0)});
+    const row = (try service.store.conn.row(sql, .{thread_id})).?;
+    defer row.deinit();
+    return arena.dupe(u8, row.text(0));
+}
+
+test "a chat read with chat.thread.get and saved unchanged keeps its whole row" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var daemon = Daemon.init(allocator);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const client_id = try registerTestClientId(&daemon, allocator);
+    defer allocator.free(client_id);
+
+    _ = try testIssueResult(try testPrRpc(&daemon, arena, "workspace.upsert", .{
+        .mutation = .{ .request_key = "ws", .client_id = client_id },
+        .workspace = .{ .workspace_id = "ws", .label = "Project", .path = "/tmp/project" },
+    }));
+    _ = try testIssueResult(try testPrRpc(&daemon, arena, "chat.thread.upsert", .{
+        .mutation = .{ .request_key = "create", .client_id = client_id },
+        .workspace_id = "ws",
+        .thread = store_protocol.Thread{
+            .local_thread_id = "chat",
+            .title = "Draft with images",
+            .pinned = true,
+            .pinned_at_ms = 1_700_000_000_001,
+            .reviewed_at_ms = 1_700_000_000_002,
+            .reviewed_by = "Wren",
+            .last_activity_at = 1_700_000_000,
+            .provider_thread_id = "session-1",
+            .model_ref = "gpt-5.6-sol",
+            .reasoning_effort = "low",
+            .reasoning_variant = "none",
+            .fast_mode = "on",
+            .access_mode = "supervised",
+            .provider = "codex",
+            .tui_dock_id = 7,
+            .cwd = "/tmp/project/sub",
+            .profile_id = "local",
+            .runtime_id = daemon.runtime_id,
+            .repository_id = "primary",
+            .repository_cwd = "sub",
+            .draft = "look at these",
+            .draft_images = &.{
+                .{ .path = "/tmp/one.png", .mime = "image/png", .byte_size = 11 },
+                .{ .path = "/tmp/\"zwei\" ü.webp", .mime = "image/webp", .byte_size = 22 },
+                .{ .path = "/tmp/three.jpg", .mime = "image/jpeg", .byte_size = 33 },
+            },
+        },
+    }));
+    const before = try testThreadRow(&daemon, arena, "chat");
+    // A column nobody fills here would be lost without anybody noticing.
+    errdefer std.debug.print("{s}\n", .{before});
+    try std.testing.expect(std.mem.indexOf(u8, before, "=NULL") == null);
+
+    const read = try testIssueResult(try testPrRpc(&daemon, arena, "chat.thread.get", .{ .workspace_id = "ws", .local_thread_id = "chat", .message_limit = 0 }));
+    _ = try testIssueResult(try testPrRpc(&daemon, arena, "chat.thread.upsert", .{
+        .mutation = .{ .request_key = "save", .client_id = client_id },
+        .workspace_id = "ws",
+        .thread = read.get("thread").?,
+    }));
+    try std.testing.expectEqualStrings(before, try testThreadRow(&daemon, arena, "chat"));
+}
+
+test "a draft's images count toward the size limit of chat.thread.get" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var daemon = Daemon.init(allocator);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const store = &daemon.store_service.?.store;
+    _ = try store.upsertWorkspace(.{
+        .mutation = .{ .request_key = "ws", .client_id = "test" },
+        .workspace = .{ .workspace_id = "ws", .label = "Project", .path = "/tmp/project" },
+    });
+    var images: [8]store_protocol.Attachment = undefined;
+    for (&images, 0..) |*image, index| {
+        const path = try arena.alloc(u8, 4000);
+        @memset(path, 'a' + @as(u8, @intCast(index)));
+        path[0] = '/';
+        image.* = .{ .path = path, .mime = "image/png", .byte_size = index + 1 };
+    }
+    // The long message fits alone, not together with the images.
+    const long = try arena.alloc(u8, MAX_RESPONSE_BYTES - 16 * 1024);
+    @memset(long, 'x');
+    for ([_]struct { id: []const u8, images: []const store_protocol.Attachment }{
+        .{ .id = "plain", .images = &.{} },
+        .{ .id = "images", .images = &images },
+    }) |chat| {
+        _ = try store.upsertThread(.{
+            .mutation = .{ .request_key = chat.id, .client_id = "test" },
+            .workspace_id = "ws",
+            .thread = .{ .local_thread_id = chat.id, .title = "Long chat", .provider = "codex", .tui_dock_id = 7, .draft_images = chat.images },
+        });
+        for ([_][]const u8{ long, "the last words" }, 0..) |body, index| {
+            const id = try std.fmt.allocPrint(arena, "{s}-{d}", .{ chat.id, index });
+            _ = try store.appendMessage(.{
+                .mutation = .{ .request_key = id, .client_id = "test" },
+                .workspace_id = "ws",
+                .thread_id = chat.id,
+                .message = .{ .message_id = id, .role = "assistant", .author = "Codex", .body = body, .sort_index = index },
+            });
+        }
+    }
+    const plain = try testIssueResult(try testPrRpc(&daemon, arena, "chat.thread.get", .{ .workspace_id = "ws", .local_thread_id = "plain" }));
+    try std.testing.expectEqual(@as(usize, 2), plain.get("thread").?.object.get("messages").?.array.items.len);
+    const whole = try testPrRpc(&daemon, arena, "chat.thread.get", .{ .workspace_id = "ws", .local_thread_id = "images" });
+    try std.testing.expectEqualStrings("response_too_large", testPrErrorCode(whole));
+    // Fewer messages leave room for all of the row.
+    for ([_]std.json.Value{
+        try testPrRpc(&daemon, arena, "chat.thread.get", .{ .workspace_id = "ws", .local_thread_id = "images", .last_n = 1 }),
+        try testPrRpc(&daemon, arena, "chat.thread.get", .{ .workspace_id = "ws", .local_thread_id = "images", .message_limit = 0 }),
+    }) |reply| {
+        const row = (try testIssueResult(reply)).get("thread").?;
+        const thread = try std.json.parseFromValueLeaky(store_protocol.Thread, arena, row, .{});
+        try std.testing.expectEqualDeep(@as([]const store_protocol.Attachment, &images), thread.draft_images);
+        try std.testing.expectEqualDeep(@as(?store_protocol.Attachment, images[0]), thread.draft_image);
+        try std.testing.expectEqual(@as(?u32, 7), thread.tui_dock_id);
+    }
+
+    // Too large is known before the answer is written, and an answer that just
+    // fits is not refused.
+    const request: store_protocol.ThreadGetRequest = .{ .workspace_id = "ws", .local_thread_id = "images", .last_n = 1 };
+    const fits = try loadThreadGetResultBounded(arena, store, request, null);
+    const wire = try std.json.Stringify.valueAlloc(arena, fits, .{});
+    _ = try loadThreadGetResultBounded(arena, store, request, wire.len);
+    var path_bytes: usize = 0;
+    for (images) |image| path_bytes += image.path.len;
+    try std.testing.expectError(error.ResponseTooLarge, loadThreadGetResultBounded(allocator, store, request, path_bytes));
+}
+
 test "WAL read pool serves concurrent workspace.list and reads alongside writes without nested begin" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -47034,6 +47209,7 @@ const ChatsTest = struct {
                     .harness = "local_cli",
                     .provider_thread_id = try std.fmt.allocPrint(a, "session-{s}", .{id}),
                     .draft = if (std.mem.eql(u8, id, "secret")) "tulip draft" else "a draft",
+                    .draft_images = if (std.mem.eql(u8, id, "secret")) &.{.{ .path = "/pictures/tulip.png", .mime = "image/png" }} else &.{},
                 },
             });
             for ([_][]const u8{ "boss", "peer", "secret", "third" }) |id| _ = try svc.store.appendMessage(.{
@@ -47313,6 +47489,7 @@ test "no chat is private until marked, and a marked one shows other agents nothi
         for (strangers ++ owners) |caller| try std.testing.expectEqualStrings(answer.*, try t.ask(read.method, read.params, caller));
     }
     for (before[0..2]) |answer| try std.testing.expect(T.has(answer, "tulip"));
+    try std.testing.expect(T.has(before[0], "/pictures/tulip.png"));
 
     try t.mark("secret", true);
     // The person, the chat itself and its companion notice nothing.
