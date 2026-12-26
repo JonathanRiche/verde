@@ -839,6 +839,7 @@ pub const Client = struct {
         request: provider_types.RunSlashCommandRequest,
     ) !provider_types.RunSlashCommandResult {
         const thread_id = request.thread_id orelse return error.MissingThreadId;
+        if (request.supervised) return self.slashTextResultAlloc(allocator, "Shell", "Shell command was not run.", SHELL_NEEDS_FULL_ACCESS);
         const command = confirmedShellCommand(request.args) orelse {
             return self.slashTextResultAlloc(
                 allocator,
@@ -4806,6 +4807,10 @@ fn isShellCommandCompleted(root: std.json.Value, thread_id: []const u8) bool {
     const item_type = getOptionalObjectString(item, "type") orelse return false;
     return std.mem.eql(u8, item_type, "commandExecution");
 }
+
+const SHELL_NEEDS_FULL_ACCESS =
+    "Codex runs shell commands outside its sandbox, and this chat is supervised. " ++
+    "Ask Codex in a normal message to run the command, or give the chat full access first.";
 
 const GOAL_NEEDS_FULL_ACCESS =
     "Codex works towards a goal by itself, also between your messages, and can't ask you anything then. " ++
@@ -9824,6 +9829,24 @@ test "a busy Codex chat changes to a person's answers without being loaded anew"
     try std.testing.expectEqual(.given, try t.turn("boss", "c-0", null));
     try std.testing.expectEqualStrings("user", t.codex.chats[0].reviewer.?);
     try std.testing.expect(!t.codex.chats[0].killed);
+}
+
+test "a supervised Codex chat runs no shell command outside the sandbox" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var t: ChatKeyTest = .{ .codex = .{ .count = 1 } };
+    try t.start(true);
+    defer t.stop();
+    for ([_]bool{ true, false }) |supervised| for ([_][]const u8{ "confirm touch a", "touch a" }) |args| {
+        // Only a confirmed one with full access is run, which the fake can't.
+        if (!supervised and std.mem.startsWith(u8, args, "confirm")) continue;
+        var client = try Client.init(std.testing.allocator, .{ .launch_on_connect = false });
+        defer client.deinit();
+        const result = try client.runSlashCommand(std.testing.allocator, .{ .command = .shell, .thread_id = "c-0", .raw_text = "/shell", .args = args, .supervised = supervised });
+        defer result.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings("Shell command was not run.", result.notice.?);
+        try std.testing.expectEqual(supervised, std.mem.eql(u8, SHELL_NEEDS_FULL_ACCESS, result.transcript_body.?));
+    };
+    try std.testing.expectEqual(@as(usize, 0), t.codex.asked("shell"));
 }
 
 test "a Codex goal is set only with full access" {

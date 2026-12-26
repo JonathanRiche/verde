@@ -353,5 +353,5 @@ Workspace commands, available with every provider:
 Provider-native commands surface in the same picker:
 
 - **Claude Code** — `/usage`, `/compact [instructions]`, plus skill commands such as `/code-review`, `/debug`, `/loop`, `/batch`, and `/skills`.
-- **Codex** — `/usage`, `/compact`, `/goal [status|clear|…]`, `/review [changes|base <branch>|commit <sha>|custom …]`, and `/shell confirm <command>` (requires typed confirmation).
+- **Codex** — `/usage`, `/compact`, `/goal [status|clear|…]`, `/review [changes|base <branch>|commit <sha>|custom …]`, and `/shell confirm <command>` (requires typed confirmation and full access; it runs outside the sandbox).
 - **OpenCode, Cursor, Pi, FX, Grok** — no native slash commands yet; `/stack`, `/process`, and `//` still work.
