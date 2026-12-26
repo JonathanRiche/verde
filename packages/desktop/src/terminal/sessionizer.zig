@@ -12474,21 +12474,7 @@ pub const Daemon = struct {
         ) catch |err| return try providerTitleFailureResponse(self.allocator, id_value, @errorName(err));
         defer self.allocator.free(prompt);
 
-        const send_result = send_runner.run(self.allocator, .{
-            .provider = route.provider,
-            .harness_kind = .local_cli,
-            .project_path = request.cwd,
-            .cwd = request.cwd,
-            .prompt = prompt,
-            .model_ref = route.model_ref,
-            .reasoning_effort = if (route.configured) request.reasoning_effort else null,
-            .opencode_reasoning_variant = if (route.configured) request.reasoning_variant else null,
-            .fast_mode = if (request.fast and route.provider == .codex) .on else .off,
-            .access_mode = switch (request.access_mode) {
-                .supervised => .supervised,
-                .full_access => .full_access,
-            },
-        }, .{}) catch |err| return try providerTitleFailureResponse(self.allocator, id_value, providerErrorText(err));
+        const send_result = send_runner.run(self.allocator, titleRun(route, request, prompt), .{}) catch |err| return try providerTitleFailureResponse(self.allocator, id_value, providerErrorText(err));
         defer self.allocator.free(send_result.provider_thread_id);
         defer self.allocator.free(send_result.reply_text);
 
@@ -12512,6 +12498,22 @@ pub const Daemon = struct {
             .title = generated_title,
             .description = description,
         });
+    }
+
+    fn titleRun(route: ChatTitleRoute, request: headless.providers_protocol.TitleGenerateRequest, prompt: []const u8) send_runner.Request {
+        return .{
+            .provider = route.provider,
+            .harness_kind = .local_cli,
+            .project_path = request.cwd,
+            .cwd = request.cwd,
+            .prompt = prompt,
+            .model_ref = route.model_ref,
+            .reasoning_effort = if (route.configured) request.reasoning_effort else null,
+            .opencode_reasoning_variant = if (route.configured) request.reasoning_variant else null,
+            .fast_mode = if (request.fast and route.provider == .codex) .on else .off,
+            // The text comes from the caller, and a title needs no tools.
+            .access_mode = .supervised,
+        };
     }
 
     /// `provider.triage.run`: answers one self-contained prompt with the
@@ -31883,6 +31885,14 @@ fn titleProviderSignedIn(allocator: std.mem.Allocator, provider: harness.Provide
         .opencode => process_env.commandExists("opencode") and provider_offline_auth.opencode(allocator) == .signed_in,
         .claude, .cursor => nativeProviderInstalled(nativeProviderFromHarness(provider)),
         .pi, .fx, .grok, .muse, .custom_acp, .antigravity => false,
+    };
+}
+
+test "a chat title is written by a supervised agent, whatever the caller asks for" {
+    for ([_]@FieldType(headless.providers_protocol.TitleGenerateRequest, "access_mode"){ .supervised, .full_access }) |asked| for ([_]harness.Provider{ .codex, .opencode }) |provider| {
+        const run = Daemon.titleRun(.{ .provider = provider, .model_ref = null, .configured = true }, .{ .provider = provider, .access_mode = asked, .cwd = "/repo", .user_text = "", .assistant_text = "" }, "p");
+        try std.testing.expectEqual(send_runner.AccessMode.supervised, run.access_mode);
+        try std.testing.expectEqualStrings("p", run.prompt);
     };
 }
 

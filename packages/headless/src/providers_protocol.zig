@@ -179,6 +179,7 @@ pub const TitleGenerateRequest = struct {
     reasoning_effort: ?provider_types.ReasoningEffort = null,
     reasoning_variant: ?[]const u8 = null,
     fast: bool = false,
+    /// Always supervised, whatever is named here. Older apps still name it.
     access_mode: TitleAccessMode = .supervised,
     cwd: []const u8,
     user_text: []const u8,
