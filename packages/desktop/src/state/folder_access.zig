@@ -67,6 +67,9 @@ var statuses: [FOLDERS.len]std.atomic.Value(u8) = @splat(.init(@backingInt(Statu
 var revision: std.atomic.Value(u32) = .init(0);
 /// Bit per `Folder` waiting for the worker.
 var pending: std.atomic.Value(u8) = .init(0);
+/// A request sets `pending` and then reads this; a worker that leaves clears
+/// this and then reads `pending`. All four are `.seq_cst`: with less, both can
+/// read the old value, and the folder waits for a worker that is gone.
 var worker_running: std.atomic.Value(bool) = .init(false);
 
 pub fn status(folder: Folder) Status {
@@ -92,7 +95,7 @@ pub fn request(folder: Folder) void {
     if (status(folder) == .checking) return;
     // Mark first: the worker may finish the probe before this returns.
     setStatus(folder, .checking);
-    _ = pending.fetchOr(@as(u8, 1) << @backingInt(folder), .acq_rel);
+    _ = pending.fetchOr(@as(u8, 1) << @backingInt(folder), .seq_cst);
     ensureWorker();
 }
 
@@ -133,7 +136,7 @@ fn setStatus(folder: Folder, value: Status) void {
 }
 
 fn ensureWorker() void {
-    if (worker_running.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) return;
+    if (worker_running.cmpxchgStrong(false, true, .seq_cst, .seq_cst) != null) return;
     const thread = std.Thread.spawn(.{}, workerMain, .{}) catch {
         worker_running.store(false, .release);
         // No thread: report the queued folders as unanswered again.
@@ -154,9 +157,9 @@ fn workerMain() void {
     const home: []const u8 = if (std.c.getenv("HOME")) |value| std.mem.span(value) else "";
     while (true) {
         const folder = takePending() orelse {
-            worker_running.store(false, .release);
+            worker_running.store(false, .seq_cst);
             // A request that raced the shutdown above restarts the loop.
-            if (pending.load(.acquire) == 0) return;
+            if (pending.load(.seq_cst) == 0) return;
             if (worker_running.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) return;
             continue;
         };
