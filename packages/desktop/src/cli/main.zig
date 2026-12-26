@@ -37,6 +37,7 @@ const provider_models = @import("../state/provider_models.zig");
 const chat_threads = @import("../chat/threads.zig");
 const mcp_http = @import("../mcp/http_server.zig");
 const mcp_telemetry = @import("../mcp/telemetry.zig");
+const mcp_waiting = @import("../mcp/waiting.zig");
 const theme_package = @import("../theme/package.zig");
 const update_installer = @import("../app/update_installer.zig");
 const ui_theme = @import("../ui/theme.zig");
@@ -5671,9 +5672,10 @@ pub fn handleMcp(allocator: std.mem.Allocator, out: output.Output, io: std.Io) !
     var fallback_owner_buffer: [64]u8 = undefined;
     const fallback_owner = try std.fmt.bufPrint(&fallback_owner_buffer, "mcp:stdio:{d}", .{platform_runtime.processId()});
     const default_owner = getenvSlice("VERDE_MCP_OWNER") orelse getenvSlice("VERDE_SESSION_ID") orelse fallback_owner;
-    mcp_transport_caller_token = getenvSlice("VERDE_CALLER_TOKEN");
-    request_caller.current = .{ .caller_token = mcp_transport_caller_token };
-    defer request_caller.current = null;
+    var server: McpStdio = .{ .allocator = allocator, .out = out, .io = io, .default_workspace = default_workspace, .default_owner = default_owner };
+    // Without its client nobody hears an answer, so the end of input ends what
+    // still waits for one.
+    defer server.asking.cancel(io);
 
     const stdin_file = std.Io.File.stdin();
     var read_buffer: [256 * 1024]u8 = undefined;
@@ -5683,23 +5685,109 @@ pub fn handleMcp(allocator: std.mem.Allocator, out: output.Output, io: std.Io) !
         const raw_line = maybe_line orelse break;
         const line = std.mem.trim(u8, raw_line, " \t\r");
         if (line.len == 0) continue;
+        if (mcpLineWaits(allocator, io, &server.waits, line)) {
+            const own = try allocator.dupe(u8, line);
+            if (server.asking.concurrent(io, McpStdio.ask, .{ &server, own })) continue else |_| allocator.free(own);
+        }
+        try server.answer(line);
+    }
+}
+
+/// `verde mcp` on stdin and stdout. One message after the other, but a question
+/// to the person waits on a thread of its own: the other tools go on, and so
+/// does the reading of the message that cancels it.
+const McpStdio = struct {
+    allocator: std.mem.Allocator,
+    out: output.Output,
+    io: std.Io,
+    default_workspace: ?[]const u8,
+    default_owner: []const u8,
+    waits: mcp_waiting.Waits = .{},
+    asking: std.Io.Group = .init,
+    writing: std.Io.Mutex = .init,
+
+    const Wait = struct {
+        wait: mcp_waiting.Wait,
+        server: *McpStdio,
+
+        fn beat(wait: *mcp_waiting.Wait) anyerror!void {
+            const self: *Wait = @alignCast(@fieldParentPtr("wait", wait));
+            const message = try wait.progressAlloc(self.server.allocator) orelse return;
+            defer self.server.allocator.free(message);
+            try self.server.write("{s}\n", .{message});
+        }
+
+        fn hungUp(_: *mcp_waiting.Wait) bool {
+            return false;
+        }
+    };
+
+    fn ask(self: *McpStdio, line: []u8) std.Io.Cancelable!void {
+        defer self.allocator.free(line);
+        self.answer(line) catch |err| self.out.stderr("verde mcp: {s}\n", .{@errorName(err)}) catch {};
+    }
+
+    fn write(self: *McpStdio, comptime fmt: []const u8, values: anytype) !void {
+        self.writing.lockUncancelable(self.io);
+        defer self.writing.unlock(self.io);
+        try self.out.stdout(fmt, values);
+    }
+
+    fn answer(self: *McpStdio, line: []const u8) !void {
+        const allocator = self.allocator;
+        mcp_transport_caller_token = getenvSlice("VERDE_CALLER_TOKEN");
+        request_caller.current = .{ .caller_token = mcp_transport_caller_token };
+        defer request_caller.current = null;
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, line, .{}) catch null;
+        defer if (parsed) |*value| value.deinit();
+        const request: std.json.Value = if (parsed) |value| value.value else .null;
+        const params = if (request == .object) request.object.get("params") orelse .null else .null;
+        var call: Wait = .{ .server = self, .wait = .{
+            .io = self.io,
+            .waits = &self.waits,
+            .caller = MCP_STDIO_CLIENT,
+            .client = MCP_STDIO_CLIENT,
+            .id = if (request == .object) request.object.get("id") orelse .null else .null,
+            .token = mcp_waiting.progressToken(params),
+            .beat = Wait.beat,
+            .hungUp = Wait.hungUp,
+        } };
+        mcp_wait = &call.wait;
+        defer mcp_wait = null;
+
         const started_ns = platform_runtime.monotonicTimestampNs();
         var writer: std.Io.Writer.Allocating = .init(allocator);
         defer writer.deinit();
-        const captured: output.Output = .{ .io = io, .stdout_writer = &writer.writer };
-        const response_written = try handleMcpMessage(allocator, captured, io, line, default_workspace, default_owner);
-        if (!response_written) continue;
+        const captured: output.Output = .{ .io = self.io, .stdout_writer = &writer.writer };
+        const response_written = try handleMcpMessage(allocator, captured, self.io, line, self.default_workspace, self.default_owner);
+        if (!response_written or call.wait.is(.gone) or call.wait.is(.closing)) return;
         const legacy_response = writer.written();
         if (mcpRequestUsesModernProtocol(allocator, line)) {
             const response = try modernizeMcpResponseAlloc(allocator, legacy_response);
             defer allocator.free(response);
-            try out.stdout("{s}\n", .{response});
-            recordMcpOutcome(allocator, io, "stdio", "stdio", line, response, elapsedMs(started_ns));
+            try self.write("{s}\n", .{response});
+            recordMcpOutcome(allocator, self.io, "stdio", "stdio", line, response, elapsedMs(started_ns));
         } else {
-            try out.stdout("{s}", .{legacy_response});
-            recordMcpOutcome(allocator, io, "stdio", "stdio", line, legacy_response, elapsedMs(started_ns));
+            try self.write("{s}", .{legacy_response});
+            recordMcpOutcome(allocator, self.io, "stdio", "stdio", line, legacy_response, elapsedMs(started_ns));
         }
     }
+};
+
+/// The one client there is on stdin, which needs no proof of who it is.
+const MCP_STDIO_CLIENT = "stdio";
+
+/// Whether this message is a call that waits for the person. Hands a cancelled
+/// call to the one that waits.
+fn mcpLineWaits(allocator: std.mem.Allocator, io: std.Io, waits: *mcp_waiting.Waits, line: []const u8) bool {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, line, .{}) catch return false;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    const method = jsonString(parsed.value.object.get("method") orelse .null) orelse return false;
+    const params = parsed.value.object.get("params") orelse .null;
+    if (std.mem.eql(u8, method, "notifications/cancelled")) waits.cancelled(io, MCP_STDIO_CLIENT, MCP_STDIO_CLIENT, params);
+    return std.mem.eql(u8, method, "tools/call") and params == .object and
+        std.mem.eql(u8, jsonString(params.object.get("name") orelse .null) orelse "", "ask_user");
 }
 
 /// In-process adapter used by the daemon-owned Streamable HTTP listener.
@@ -5714,6 +5802,9 @@ threadlocal var mcp_transport_caller_token: ?[]const u8 = null;
 /// request to the daemon carries it (daemon/request_caller.zig); in `params` it
 /// goes only to those that act on it (daemon/chat_keys.zig).
 threadlocal var mcp_transport_chat_key: ?[]const u8 = null;
+
+/// The client's side of the tool call being handled, for a tool that waits.
+threadlocal var mcp_wait: ?*mcp_waiting.Wait = null;
 
 /// The transport's key while one message is handled. Codex shows one key for
 /// all calls on a chat's connection, and says in `_meta` which conversation made
@@ -5775,6 +5866,8 @@ pub fn handleMcpHttpRequest(
     defer mcp_transport_chat_key = null;
     request_caller.current = .{ .caller_token = context.caller_token, .chat_key = context.chat_key };
     defer request_caller.current = null;
+    mcp_wait = context.wait;
+    defer mcp_wait = null;
     if (context.internal_task_watch) {
         var parsed = try std.json.parseFromSlice(std.json.Value, allocator, request, .{});
         defer parsed.deinit();
@@ -7374,12 +7467,32 @@ fn questionCopy(a: std.mem.Allocator, arguments: std.json.Value) !std.json.Objec
     return copy;
 }
 
+/// The daemon as `ask_user` uses it. Tests put a slow or failing one here.
+const QuestionDaemon = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    /// Between two looks at the question.
+    pause_ms: i64 = 2_000,
+    /// How long to go on asking without a usable answer. A restart, a slow
+    /// disk or a crowd of agents pass; a daemon that is gone for good must not
+    /// leave its tool behind forever.
+    silence_ms: u64 = 5 * std.time.ms_per_min,
+
+    fn call(self: *QuestionDaemon, method: []const u8, params: anytype) anyerror![]u8 {
+        if (std.mem.eql(u8, method, "chat.question.create")) return chatDaemonCallEnvelopeOnceAlloc(self.allocator, self.io, method, params);
+        return chatDaemonRequestEnvelopeAlloc(self.allocator, method, params);
+    }
+};
+
 /// The MCP request remains in flight. Release the daemon connection and its
 /// request arena between reads so human think time cannot park IPC workers.
 /// Cancellation/turn deletion makes get return a terminal error.
+///
+/// The person's answer is taken by reading it, so this reads only while the
+/// client is there, and hands back what it took for one that left meanwhile.
 fn mcpAskUser(
     allocator: std.mem.Allocator,
-    io: std.Io,
+    daemon: anytype,
     out: output.Output,
     id_value: std.json.Value,
     arguments: std.json.Value,
@@ -7395,25 +7508,109 @@ fn mcpAskUser(
     try params.put(allocator, "thread_id", .{ .string = thread });
     try params.put(allocator, "turn_id", .{ .string = turn });
     try params.put(allocator, "questions", questions);
-    var response = chatDaemonCallEnvelopeAlloc(allocator, io, "chat.question.create", std.json.Value{ .object = params }) catch |err| return mcpChatDaemonError(allocator, out, id_value, err);
-    var delay: i64 = 300;
+
+    const wait = mcp_wait orelse return error.NothingToWaitOn;
+    wait.begin() catch |err| switch (err) {
+        error.TooManyWaiting => return mcpError(allocator, out, id_value, -32000, "Too many questions are waiting for an answer already. Ask this one in your reply instead."),
+    };
+    defer wait.end();
+
+    var card_id: ?[]u8 = null;
+    defer if (card_id) |id| allocator.free(id);
+    // A read that broke off may have taken the answer all the same.
+    var unsure = false;
+    var silent_since: ?u64 = null;
+    var delay: i64 = @min(300, daemon.pause_ms);
     while (true) {
-        const current = response;
-        defer allocator.free(current);
-        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, current, .{});
-        defer parsed.deinit();
-        const card = parsed.value.object.get("result") orelse .null;
-        const status = mcpArgString(card, "status") orelse "";
-        if (!std.mem.eql(u8, status, "open")) return mcpToolTextResult(allocator, out, id_value, current, "ask_user");
-        const id = mcpArgString(card, "id") orelse return error.InvalidResponse;
-        try std.Io.sleep(io, .fromMilliseconds(delay), .awake);
-        delay = @min(delay * 2, 2000);
-        response = chatDaemonCallEnvelopeAlloc(allocator, io, "chat.question.get", .{
-            .thread_id = thread,
-            .turn_id = turn,
-            .id = id,
-        }) catch |err| return mcpChatDaemonError(allocator, out, id_value, err);
+        var problem: []const u8 = "";
+        const reply = if (card_id) |id|
+            daemon.call("chat.question.get", .{ .thread_id = thread, .turn_id = turn, .id = id })
+        else
+            daemon.call("chat.question.create", std.json.Value{ .object = params });
+        if (reply) |envelope| {
+            defer allocator.free(envelope);
+            var parsed = try std.json.parseFromSlice(std.json.Value, allocator, envelope, .{});
+            defer parsed.deinit();
+            if (parsed.value.object.get("result")) |card| {
+                const open = std.mem.eql(u8, mcpArgString(card, "status") orelse "", "open");
+                silent_since = null;
+                if (card_id == null) {
+                    card_id = try allocator.dupe(u8, mcpArgString(card, "id") orelse return error.InvalidResponse);
+                    // Answered before this tool learned that it had asked. Only
+                    // reading it takes the answer.
+                    if (!open) continue;
+                } else if (open) {
+                    unsure = false;
+                } else {
+                    // A client that perhaps cancelled gets the answer twice
+                    // rather than not at all.
+                    const heard = wait.wanted();
+                    if (!heard or wait.is(.doubted)) releaseQuestion(daemon, thread, turn, card_id.?, wait);
+                    return if (heard) mcpToolTextResult(allocator, out, id_value, envelope, "ask_user") else error.CallerGone;
+                }
+            } else {
+                const refusal = parsed.value.object.get("error") orelse return error.InvalidResponse;
+                if (!questionRefusalPasses(refusal)) return mcpToolTextResult(allocator, out, id_value, envelope, "ask_user");
+                problem = "busy";
+            }
+        } else |err| switch (err) {
+            error.ChatCapabilityUnavailable,
+            error.DaemonReplacementBlocked,
+            error.IncompatibleDaemonProtocol,
+            error.MessageTooLarge,
+            error.OutOfMemory,
+            => return mcpChatDaemonError(allocator, out, id_value, err),
+            else => {
+                unsure = card_id != null;
+                problem = @errorName(err);
+            },
+        }
+        if (problem.len > 0) {
+            const now = platform_runtime.monotonicTimestampNs();
+            const since = silent_since orelse now;
+            silent_since = since;
+            if ((now -| since) / std.time.ns_per_ms >= daemon.silence_ms) {
+                var buffer: [256]u8 = undefined;
+                const text = try std.fmt.bufPrint(&buffer, "Verde gave no answer for {d} minutes ({s}). {s}", .{
+                    daemon.silence_ms / std.time.ms_per_min,
+                    problem,
+                    if (card_id != null) "The question stays open, and its answer comes as a new message." else "The question was not asked.",
+                });
+                return mcpError(allocator, out, id_value, -32000, text);
+            }
+        }
+        if (!wait.pause(delay)) {
+            if (unsure) releaseQuestion(daemon, thread, turn, card_id.?, wait);
+            if (wait.is(.closing)) return mcpError(allocator, out, id_value, -32000, "Verde is closing. The question stays open, and its answer comes as a new message.");
+            return error.CallerGone;
+        }
+        delay = @min(delay * 2, daemon.pause_ms);
     }
+}
+
+/// An older daemon doesn't know the method and keeps the answer, as it always
+/// did. One that is closing gets a single try: it waits for this tool to end.
+fn releaseQuestion(daemon: anytype, thread: []const u8, turn: []const u8, id: []const u8, wait: *const mcp_waiting.Wait) void {
+    for (0..10) |_| {
+        if (daemon.call("chat.question.release", .{ .thread_id = thread, .turn_id = turn, .id = id })) |envelope| {
+            defer daemon.allocator.free(envelope);
+            var parsed = std.json.parseFromSlice(std.json.Value, daemon.allocator, envelope, .{}) catch return;
+            defer parsed.deinit();
+            if (!questionRefusalPasses(parsed.value.object.get("error") orelse return)) return;
+        } else |_| {}
+        if (wait.is(.closing)) return;
+        platform_runtime.sleepMillis(@intCast(@divTrunc(daemon.pause_ms, 2)));
+    }
+}
+
+/// Whether the daemon may well say something else to the same request later.
+fn questionRefusalPasses(refusal: std.json.Value) bool {
+    const code = mcpArgString(refusal, "code") orelse return false;
+    for ([_][]const u8{ headless.protocol.ERR_STORE_BUSY, headless.protocol.ERR_STORE_UNAVAILABLE, headless.protocol.ERR_INTERNAL, "internal_error" }) |passing|
+        if (std.mem.eql(u8, code, passing)) return true;
+    return std.mem.eql(u8, code, headless.protocol.ERR_INVALID_STATE) and
+        (std.mem.eql(u8, mcpArgString(refusal, "message") orelse "", headless.protocol.SHUTTING_DOWN_MESSAGE) or
+            std.mem.eql(u8, mcpArgString(refusal, "reason") orelse "", "busy"));
 }
 
 fn mcpLinks(
@@ -7643,7 +7840,10 @@ fn mcpToolsCall(
         defer allocator.free(resolved);
         return try mcpToolLiveTextResult(allocator, out, id_value, resolved, tool_name);
     }
-    if (std.mem.eql(u8, tool_name, "ask_user")) return mcpAskUser(allocator, io, out, id_value, arguments);
+    if (std.mem.eql(u8, tool_name, "ask_user")) {
+        var daemon: QuestionDaemon = .{ .allocator = allocator, .io = io };
+        return mcpAskUser(allocator, &daemon, out, id_value, arguments);
+    }
     if (std.mem.eql(u8, tool_name, "answer_question")) {
         const token = mcpCallerToken(arguments) orelse return mcpError(allocator, out, id_value, -32602, "answer_question requires a companion caller token");
         const id = mcpArgString(arguments, "id") orelse return mcpError(allocator, out, id_value, -32602, "answer_question requires id");
@@ -8769,6 +8969,22 @@ fn chatDaemonCallEnvelopeOnceAlloc(
     var client = daemon_client.headlessClient(arena, &transport);
     try chatDaemonRequireCapability(&client);
 
+    var parsed = try client.call(method, params);
+    defer parsed.deinit();
+    return try daemonResponseEnvelopeAlloc(allocator, &parsed);
+}
+
+/// One request to a daemon that has already served this caller. It is a single
+/// connection, and never starts a daemon: one the person closed stays closed
+/// although a question still waits.
+fn chatDaemonRequestEnvelopeAlloc(allocator: std.mem.Allocator, method: []const u8, params: anytype) ![]u8 {
+    const pref_path = try prefPath(allocator);
+    defer allocator.free(pref_path);
+    var decode_arena = std.heap.ArenaAllocator.init(allocator);
+    defer decode_arena.deinit();
+    const arena = decode_arena.allocator();
+    var transport: daemon_client.HeadlessTransport = .{ .allocator = arena, .pref_path = pref_path };
+    var client = daemon_client.headlessClient(arena, &transport);
     var parsed = try client.call(method, params);
     defer parsed.deinit();
     return try daemonResponseEnvelopeAlloc(allocator, &parsed);
@@ -12982,6 +13198,106 @@ test "MCP ask_user exposes typed questions and companion answers" {
         seen += 1;
     }
     try std.testing.expectEqual(@as(usize, 2), seen);
+}
+
+const AskUserTest = struct {
+    const OPEN = "{\"ok\":true,\"result\":{\"id\":\"dec_1\",\"status\":\"open\"}}";
+    const ANSWERED = "{\"ok\":true,\"result\":{\"id\":\"dec_1\",\"status\":\"resolved\",\"answers\":[{\"id\":\"q\",\"selected\":[\"blue\"]}]}}";
+    const BUSY = "{\"ok\":false,\"error\":{\"code\":\"store_busy\",\"message\":\"store is busy\"}}";
+    const DRAINING = "{\"ok\":false,\"error\":{\"code\":\"invalid_state\",\"message\":\"" ++ headless.protocol.SHUTTING_DOWN_MESSAGE ++ "\"}}";
+    const OVER = "{\"ok\":false,\"error\":{\"code\":\"resource_not_found\",\"message\":\"question or requesting turn not found\"}}";
+
+    const Step = union(enum) { reply: []const u8, fails: anyerror };
+    const Scripted = struct {
+        allocator: std.mem.Allocator = std.testing.allocator,
+        pause_ms: i64 = 2,
+        silence_ms: u64 = 5_000,
+        steps: []const Step,
+        /// The client hangs up while this many requests have been made.
+        leaves_at: usize = std.math.maxInt(usize),
+        client: *Client,
+        methods: std.ArrayList(u8) = .empty,
+
+        fn call(self: *Scripted, method: []const u8, _: anytype) anyerror![]u8 {
+            const at = self.methods.items.len;
+            // c, g or r: create, get, release.
+            try self.methods.append(self.allocator, method["chat.question.".len]);
+            if (at + 1 >= self.leaves_at) self.client.gone = true;
+            return switch (self.steps[@min(at, self.steps.len - 1)]) {
+                .reply => |text| self.allocator.dupe(u8, text),
+                .fails => |err| err,
+            };
+        }
+    };
+    const Client = struct {
+        wait: mcp_waiting.Wait,
+        gone: bool = false,
+
+        fn beat(_: *mcp_waiting.Wait) anyerror!void {}
+        fn hungUp(wait: *mcp_waiting.Wait) bool {
+            const self: *Client = @alignCast(@fieldParentPtr("wait", wait));
+            return self.gone;
+        }
+    };
+};
+
+test "ask_user asks a slow, busy or restarting daemon again until the person has answered" {
+    const T = AskUserTest;
+    const allocator = std.testing.allocator;
+    var arguments = try std.json.parseFromSlice(std.json.Value, allocator,
+        \\{"thread_id":"chat","turn_id":"turn","title":"Colour","questions":[{"id":"q","kind":"yes_no","question":"Blue?"}]}
+    , .{});
+    defer arguments.deinit();
+    const timeout: T.Step = .{ .fails = error.ConnectionTimedOut };
+    const busy: T.Step = .{ .fails = error.SessionDaemonBusy };
+    const Case = struct {
+        steps: []const T.Step,
+        methods: []const u8,
+        says: ?[]const u8 = "blue",
+        doubted: bool = false,
+        leaves_at: usize = std.math.maxInt(usize),
+        silence_ms: u64 = 5_000,
+    };
+    for ([_]Case{
+        .{ .steps = &.{ .{ .reply = T.OPEN }, .{ .reply = T.OPEN }, .{ .reply = T.ANSWERED } }, .methods = "cgg" },
+        // Every way a call can go wrong, before and after the question is there.
+        .{ .steps = &.{ timeout, busy, .{ .reply = T.BUSY }, .{ .reply = T.DRAINING }, .{ .reply = T.OPEN }, .{ .reply = T.ANSWERED } }, .methods = "cccccg" },
+        .{ .steps = &.{ .{ .reply = T.OPEN }, timeout, busy, .{ .reply = T.BUSY }, .{ .fails = error.ConnectionResetByPeer }, .{ .fails = error.InvalidResponse }, .{ .reply = T.OPEN }, .{ .reply = T.ANSWERED } }, .methods = "cggggggg" },
+        // Answered before the tool learned that it had asked: read, not asked anew.
+        .{ .steps = &.{ timeout, .{ .reply = T.ANSWERED }, .{ .reply = T.ANSWERED } }, .methods = "ccg" },
+        // What does not pass ends the tool at once.
+        .{ .steps = &.{.{ .reply = T.OVER }}, .methods = "c", .says = "resource_not_found" },
+        .{ .steps = &.{ .{ .reply = T.OPEN }, .{ .reply = T.OVER } }, .methods = "cg", .says = "resource_not_found" },
+        .{ .steps = &.{.{ .fails = error.ChatCapabilityUnavailable }}, .methods = "c", .says = "chat" },
+        .{ .steps = &.{ .{ .reply = T.OPEN }, busy }, .methods = "cg", .says = "stays open", .silence_ms = 0 },
+        .{ .steps = &.{busy}, .methods = "c", .says = "was not asked", .silence_ms = 0 },
+        // Taken for a client that has left, so handed back.
+        .{ .steps = &.{ .{ .reply = T.OPEN }, .{ .reply = T.ANSWERED }, .{ .reply = T.ANSWERED } }, .methods = "cgr", .says = null, .leaves_at = 2 },
+        .{ .steps = &.{ .{ .reply = T.OPEN }, .{ .reply = T.ANSWERED }, busy, .{ .reply = T.ANSWERED } }, .methods = "cgrr", .says = null, .leaves_at = 2 },
+        // Perhaps taken: that reply never came.
+        .{ .steps = &.{ .{ .reply = T.OPEN }, timeout, .{ .reply = T.OPEN } }, .methods = "cgr", .says = null, .leaves_at = 2 },
+        // Nothing was taken, so nothing more is read.
+        .{ .steps = &.{.{ .reply = T.OPEN }}, .methods = "cg", .says = null, .leaves_at = 2 },
+        .{ .steps = &.{ .{ .reply = T.OPEN }, .{ .reply = T.ANSWERED }, .{ .reply = T.ANSWERED } }, .methods = "cgr", .doubted = true },
+    }) |case| {
+        errdefer std.debug.print("expected calls {s}\n", .{case.methods});
+        var waits: mcp_waiting.Waits = .{};
+        var client: T.Client = .{ .wait = .{ .io = std.testing.io, .waits = &waits, .caller = "", .client = "test", .id = .{ .integer = 1 }, .token = null, .beat = T.Client.beat, .hungUp = T.Client.hungUp } };
+        if (case.doubted) client.wait.state.store(.doubted, .release);
+        mcp_wait = &client.wait;
+        defer mcp_wait = null;
+        var daemon: T.Scripted = .{ .steps = case.steps, .client = &client, .leaves_at = case.leaves_at, .silence_ms = case.silence_ms };
+        defer daemon.methods.deinit(allocator);
+        var writer: std.Io.Writer.Allocating = .init(allocator);
+        defer writer.deinit();
+        const result = mcpAskUser(allocator, &daemon, .{ .io = std.testing.io, .stdout_writer = &writer.writer }, .{ .integer = 1 }, arguments.value);
+        if (case.says) |text| {
+            try result;
+            try std.testing.expect(std.mem.indexOf(u8, writer.written(), text) != null);
+        } else try std.testing.expectError(error.CallerGone, result);
+        try std.testing.expectEqualStrings(case.methods, daemon.methods.items);
+        try std.testing.expectEqual(0, waits.count(std.testing.io));
+    }
 }
 
 /// Answers as a daemon would, and keeps what it was asked.

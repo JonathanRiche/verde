@@ -4,6 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const endpoint_mod = @import("endpoint.zig");
 const telemetry = @import("telemetry.zig");
+const waiting = @import("waiting.zig");
 const chat_keys = @import("../daemon/chat_keys.zig");
 const loopback_listener = @import("../platform/loopback_listener.zig");
 
@@ -31,6 +32,8 @@ pub const RequestContext = struct {
     /// `X-Verde-Chat-Key` (daemon/chat_keys.zig): the calling turn's key,
     /// which the daemon looks up. Unverified until then.
     chat_key: ?[]const u8 = null,
+    /// For a tool that waits for a person.
+    wait: ?*waiting.Wait = null,
 };
 
 /// A null response means the JSON-RPC message was a notification.
@@ -85,6 +88,7 @@ const State = struct {
     pref_path: []u8,
     handler: Handler,
     subscriptions: std.atomic.Value(u32) = .init(0),
+    waits: waiting.Waits = .{},
     stopping: std.atomic.Value(bool) = .init(false),
     thread: std.Thread = undefined,
 };
@@ -263,7 +267,7 @@ fn handleConnection(state: *State, stream: std.Io.net.Stream) void {
     var connection_writer = stream.writer(io, &send_buffer);
     var server: std.http.Server = .init(&connection_reader.interface, &connection_writer.interface);
     var request = server.receiveHead() catch return;
-    handleRequest(state, io, &request) catch |err| {
+    handleRequest(state, io, &request, stream.socket) catch |err| {
         log.warn("MCP HTTP request failed: {s}", .{@errorName(err)});
     };
 }
@@ -281,6 +285,7 @@ const RequestHeaders = struct {
     name_len: usize = 0,
     client: [64]u8 = undefined,
     client_len: usize = 0,
+    takes_events: bool = false,
     caller: [512]u8 = undefined,
     caller_len: usize = 0,
     chat_key: [chat_keys.KEY_LEN]u8 = undefined,
@@ -321,7 +326,72 @@ const RequestHeaders = struct {
     }
 };
 
-fn handleRequest(state: *State, io: std.Io, request: *std.http.Server.Request) !void {
+/// One tool call that waits. A client that takes an event stream gets its
+/// headers at once and then something every few seconds; the others hear
+/// nothing until the end, as every client did before.
+const HttpWait = struct {
+    wait: waiting.Wait,
+    allocator: std.mem.Allocator,
+    request: *std.http.Server.Request,
+    socket: std.Io.net.Socket,
+    streams: bool,
+    protocol_version: []const u8,
+    buffer: [1024]u8 = undefined,
+    body: ?std.http.BodyWriter = null,
+
+    fn beat(wait: *waiting.Wait) anyerror!void {
+        const self: *HttpWait = @alignCast(@fieldParentPtr("wait", wait));
+        if (!self.streams) return;
+        if (self.body == null) self.body = try self.request.respondStreaming(&self.buffer, .{ .respond_options = .{
+            .keep_alive = false,
+            .extra_headers = &.{
+                .{ .name = "content-type", .value = "text/event-stream" },
+                .{ .name = "cache-control", .value = "no-cache" },
+                .{ .name = "x-accel-buffering", .value = "no" },
+                .{ .name = "mcp-protocol-version", .value = self.protocol_version },
+            },
+        } });
+        const body = &self.body.?;
+        // The comment keeps the connection; the message counts for clients that
+        // measure the call itself.
+        try body.writer.writeAll(": waiting for the answer\n\n");
+        if (try wait.progressAlloc(self.allocator)) |message| {
+            defer self.allocator.free(message);
+            try body.writer.print("event: message\ndata: {s}\n\n", .{message});
+        }
+        try body.writer.flush();
+        try body.flush();
+    }
+
+    fn hungUp(wait: *waiting.Wait) bool {
+        const self: *HttpWait = @alignCast(@fieldParentPtr("wait", wait));
+        return peerClosed(self.socket);
+    }
+
+    /// The last message of the stream. A cancelled call gets no answer.
+    fn finish(self: *HttpWait, message: []const u8) !void {
+        const body = &self.body.?;
+        if (self.wait.is(.gone)) return body.end() catch {};
+        try body.writer.print("event: message\ndata: {s}\n\n", .{message});
+        try body.end();
+    }
+};
+
+/// Whether the other end is closed, without waiting and without reading what it
+/// may still have sent.
+fn peerClosed(socket: std.Io.net.Socket) bool {
+    // Windows says it only to who writes, which every beat does.
+    if (comptime builtin.os.tag == .windows) return false;
+    var byte: [1]u8 = undefined;
+    const got = std.c.recv(socket.handle, &byte, 1, std.posix.MSG.PEEK | std.posix.MSG.DONTWAIT);
+    if (got >= 0) return got == 0;
+    return switch (std.posix.errno(got)) {
+        .AGAIN, .INTR => false,
+        else => true,
+    };
+}
+
+fn handleRequest(state: *State, io: std.Io, request: *std.http.Server.Request, socket: std.Io.net.Socket) !void {
     const started_ns = monotonicTimestampNs(io);
     var headers: RequestHeaders = .{};
     collectHeaders(request, &headers);
@@ -403,19 +473,50 @@ fn handleRequest(state: *State, io: std.Io, request: *std.http.Server.Request) !
         .client_name = client_name,
         .owner = owner,
     });
+    const caller_token: ?[]const u8 = if (headers.caller_len == 0) null else headers.caller[0..headers.caller_len];
+    const caller = headers.chatKeyValue() orelse caller_token orelse "";
+    if (std.mem.eql(u8, method, "notifications/cancelled")) state.waits.cancelled(io, caller, client_name, params);
+    var call: HttpWait = .{
+        .wait = .{
+            .io = io,
+            .waits = &state.waits,
+            .caller = caller,
+            .client = client_name,
+            .id = id_value,
+            .token = waiting.progressToken(params),
+            .beat = HttpWait.beat,
+            .hungUp = HttpWait.hungUp,
+        },
+        .allocator = state.allocator,
+        .request = request,
+        .socket = socket,
+        // Verde's extension for Pi, as it is installed, asks for events and
+        // reads only plain JSON.
+        .streams = headers.takes_events and request.head.version == .@"HTTP/1.1" and !std.mem.eql(u8, client_name, "pi"),
+        .protocol_version = protocol_version,
+    };
     const response = state.handler(state.allocator, io, body, .{
         .protocol_version = protocol_version,
         .client_name = client_name,
         .owner = owner,
-        .caller_token = if (headers.caller_len == 0) null else headers.caller[0..headers.caller_len],
+        .caller_token = caller_token,
         .chat_key = headers.chatKeyValue(),
+        .wait = &call.wait,
     }) catch |err| {
         recordHttpFailure(state, io, &headers, method, tool_name, -32603, @errorName(err), started_ns);
+        if (call.body != null) {
+            const message = try jsonRpcErrorAlloc(state.allocator, id_value, -32603, @errorName(err));
+            defer state.allocator.free(message);
+            return call.finish(message);
+        }
         return respondJsonRpcError(request, .internal_server_error, id_value, -32603, @errorName(err));
     };
     if (response) |bytes| {
         defer state.allocator.free(bytes);
-        return respondJson(request, .ok, std.mem.trimEnd(u8, bytes, "\r\n"), protocol_version);
+        const message = std.mem.trimEnd(u8, bytes, "\r\n");
+        if (call.body != null) return call.finish(message);
+        if (call.wait.is(.gone)) return respondJson(request, .ok, message, protocol_version) catch {};
+        return respondJson(request, .ok, message, protocol_version);
     }
     return request.respond("", .{ .status = .accepted, .keep_alive = false });
 }
@@ -570,6 +671,8 @@ fn collectHeaders(request: *const std.http.Server.Request, out: *RequestHeaders)
             out.name_len = copyHeader(&out.name, header.value);
         } else if (std.ascii.eqlIgnoreCase(header.name, "x-verde-mcp-client")) {
             out.client_len = copyHeader(&out.client, header.value);
+        } else if (std.ascii.eqlIgnoreCase(header.name, "accept")) {
+            if (std.ascii.findIgnoreCase(header.value, "text/event-stream") != null) out.takes_events = true;
         } else if (std.ascii.eqlIgnoreCase(header.name, "x-verde-caller")) {
             // Longer values are not tokens this daemon minted; drop them.
             out.caller_len = if (header.value.len <= out.caller.len) copyHeader(&out.caller, header.value) else 0;
@@ -713,24 +816,14 @@ fn respondJsonRpcError(
     code: i32,
     message: []const u8,
 ) !void {
-    var writer: std.Io.Writer.Allocating = .init(std.heap.page_allocator);
-    defer writer.deinit();
-    var stringify: std.json.Stringify = .{ .writer = &writer.writer, .options = .{} };
-    try stringify.beginObject();
-    try stringify.objectField("jsonrpc");
-    try stringify.write("2.0");
-    try stringify.objectField("id");
-    try writeJsonValue(&stringify, id_value);
-    try stringify.objectField("error");
-    try stringify.beginObject();
-    try stringify.objectField("code");
-    try stringify.write(code);
-    try stringify.objectField("message");
-    try stringify.write(message);
-    try stringify.endObject();
-    try stringify.endObject();
+    const encoded = try jsonRpcErrorAlloc(std.heap.page_allocator, id_value, code, message);
+    defer std.heap.page_allocator.free(encoded);
     const headers = [_]std.http.Header{.{ .name = "content-type", .value = "application/json; charset=utf-8" }};
-    try request.respond(writer.written(), .{ .status = status, .keep_alive = false, .extra_headers = &headers });
+    try request.respond(encoded, .{ .status = status, .keep_alive = false, .extra_headers = &headers });
+}
+
+fn jsonRpcErrorAlloc(allocator: std.mem.Allocator, id: std.json.Value, code: i32, message: []const u8) ![]u8 {
+    return std.json.Stringify.valueAlloc(allocator, .{ .jsonrpc = "2.0", .id = id, .@"error" = .{ .code = code, .message = message } }, .{});
 }
 
 fn respondUnsupportedProtocolVersion(
@@ -891,4 +984,163 @@ test "nobody shares the MCP port, and a restart gets it back" {
             _ = try reader.interface.discardRemaining();
         }
     }
+}
+
+/// A person who answers when the test says so, behind the real server.
+const WaitTest = struct {
+    var answered: std.atomic.Value(bool) = .init(false);
+    var left: std.atomic.Value(u32) = .init(0);
+    const ANSWER = "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[]}}";
+    const ASK = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"ask_user\",\"_meta\":{\"progressToken\":5}}}";
+    const OTHER = "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/list\"}";
+    const CANCEL = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":7}}";
+    const EVENTS = "Accept: application/json, text/event-stream\r\n";
+    const KEY = "X-Verde-Chat-Key: " ++ chat_keys.PREFIX ++ @as([64]u8, @splat('a')) ++ "\r\n";
+
+    fn handle(allocator: std.mem.Allocator, _: std.Io, body: []const u8, context: RequestContext) anyerror!?[]u8 {
+        if (std.mem.eql(u8, body, CANCEL)) return null;
+        if (std.mem.eql(u8, body, OTHER)) return try allocator.dupe(u8, "{\"jsonrpc\":\"2.0\",\"id\":8,\"result\":{}}\n");
+        const wait = context.wait.?;
+        try wait.begin();
+        defer wait.end();
+        while (!answered.load(.acquire)) if (!wait.pause(20)) {
+            _ = left.fetchAdd(1, .acq_rel);
+            return error.CallerGone;
+        };
+        return try allocator.dupe(u8, ANSWER ++ "\n");
+    }
+
+    server: Server,
+    tmp: std.testing.TmpDir,
+
+    fn begin() !WaitTest {
+        const io = std.testing.io;
+        answered.store(false, .release);
+        left.store(0, .release);
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
+        // A free port of its own: Verde itself may be running here.
+        var probe = try loopback_listener.listen(io, .{ .ip4 = .loopback(0) }, .{});
+        const port = probe.socket.address.getPort();
+        probe.deinit(io);
+        var kept = try endpoint_mod.loadOrCreateForPort(std.testing.allocator, io, root, port);
+        kept.deinit(std.testing.allocator);
+        return .{ .server = try start(std.testing.allocator, root, handle), .tmp = tmp };
+    }
+
+    fn post(self: *WaitTest, headers: []const u8, body: []const u8) !std.Io.net.Stream {
+        const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(self.server.endpoint().port) };
+        const stream = try address.connect(std.testing.io, .{ .mode = .stream });
+        errdefer stream.close(std.testing.io);
+        // Without an answer a read fails instead of hanging the tests.
+        const patience: std.posix.timeval = .{ .sec = 5, .usec = 0 };
+        try std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&patience));
+        var buffer: [1024]u8 = undefined;
+        var writer = stream.writer(std.testing.io, &buffer);
+        try writer.interface.print("POST /mcp HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {s}\r\nContent-Type: application/json\r\nX-Verde-MCP-Client: test\r\nContent-Length: {d}\r\n{s}\r\n{s}", .{ self.server.endpoint().token, body.len, headers, body });
+        try writer.interface.flush();
+        return stream;
+    }
+
+    /// What has arrived up to and with `last`, or up to the end.
+    fn read(stream: std.Io.net.Stream, buffer: []u8, last: ?[]const u8) ![]u8 {
+        var len: usize = 0;
+        while (len < buffer.len) {
+            const got = std.c.recv(stream.socket.handle, buffer[len..].ptr, buffer.len - len, 0);
+            if (got < 0) return error.NothingCame;
+            if (got == 0) break;
+            len += @intCast(got);
+            if (last) |text| if (std.mem.indexOf(u8, buffer[0..len], text) != null) break;
+        }
+        return buffer[0..len];
+    }
+
+    fn expectWaiting(self: *WaitTest, count: usize) !void {
+        for (0..500) |_| {
+            if (self.server.state.waits.count(std.testing.io) == count) return;
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(10), .awake);
+        }
+        return error.TestUnexpectedResult;
+    }
+};
+
+test "a waiting tool call answers with an event stream at once, and with JSON at the end where only that is read" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const T = WaitTest;
+    var self = try T.begin();
+    defer self.tmp.cleanup();
+    defer self.server.deinit();
+    const io = std.testing.io;
+    var buffer: [4096]u8 = undefined;
+
+    const events = try self.post(T.EVENTS, T.ASK);
+    defer events.close(io);
+    const head = try T.read(events, &buffer, "\"progress\":1}}\n\n");
+    try std.testing.expect(std.mem.startsWith(u8, head, "HTTP/1.1 200"));
+    for ([_][]const u8{ "content-type: text/event-stream\r\n", ": waiting for the answer\n\n", "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":5,\"progress\":1}}\n\n" }) |part|
+        try std.testing.expect(std.mem.indexOf(u8, head, part) != null);
+    try std.testing.expect(std.mem.indexOf(u8, head, T.ANSWER) == null);
+    // One that asks for JSON alone, and Pi's extension, which can't read more.
+    const plain = try self.post("Accept: application/json\r\n", T.ASK);
+    defer plain.close(io);
+    const pi = try self.post("Accept: application/json, text/event-stream\r\nX-Verde-MCP-Client: pi\r\n", T.ASK);
+    defer pi.close(io);
+    try self.expectWaiting(3);
+    // The waiting ones keep nothing from the others.
+    const other = try self.post(T.EVENTS, T.OTHER);
+    defer other.close(io);
+    const listed = try T.read(other, &buffer, null);
+    try std.testing.expect(std.mem.indexOf(u8, listed, "application/json") != null and std.mem.endsWith(u8, listed, "\"result\":{}}"));
+
+    T.answered.store(true, .release);
+    const rest = try T.read(events, &buffer, null);
+    try std.testing.expect(std.mem.indexOf(u8, rest, "event: message\ndata: " ++ T.ANSWER ++ "\n\n") != null);
+    try std.testing.expect(std.mem.endsWith(u8, rest, "0\r\n\r\n"));
+    for ([_]std.Io.net.Stream{ plain, pi }) |stream| {
+        const reply = try T.read(stream, &buffer, null);
+        try std.testing.expect(std.mem.indexOf(u8, reply, "application/json") != null and std.mem.endsWith(u8, reply, "\r\n\r\n" ++ T.ANSWER));
+    }
+    try self.expectWaiting(0);
+}
+
+test "a wait ends when its client hangs up or cancels, and when the server ends" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const T = WaitTest;
+    var self = try T.begin();
+    defer self.tmp.cleanup();
+    var ended = false;
+    defer if (!ended) self.server.deinit();
+    const io = std.testing.io;
+    var buffer: [4096]u8 = undefined;
+
+    for ([_][]const u8{ T.EVENTS, "" }) |headers| {
+        const stream = try self.post(headers, T.ASK);
+        try self.expectWaiting(1);
+        stream.close(io);
+        try self.expectWaiting(0);
+    }
+    try std.testing.expectEqual(2, T.left.load(.acquire));
+
+    // Cancelled with the connection left open, by the chat that asked.
+    const mine = try self.post(T.EVENTS ++ T.KEY, T.ASK);
+    defer mine.close(io);
+    const others = try self.post(T.EVENTS, T.ASK);
+    defer others.close(io);
+    try self.expectWaiting(2);
+    const cancel = try self.post(T.EVENTS ++ T.KEY, T.CANCEL);
+    defer cancel.close(io);
+    try std.testing.expect(std.mem.startsWith(u8, try T.read(cancel, &buffer, null), "HTTP/1.1 202"));
+    try self.expectWaiting(1);
+    const silent = try T.read(mine, &buffer, null);
+    try std.testing.expect(std.mem.endsWith(u8, silent, "0\r\n\r\n") and std.mem.indexOf(u8, silent, "\"id\":7") == null);
+
+    const started = monotonicTimestampNs(io);
+    self.server.deinit();
+    ended = true;
+    try std.testing.expect(elapsedMs(io, started) < 2_000);
+    try std.testing.expectEqual(4, T.left.load(.acquire));
+    // The client that is still there hears that something ended.
+    try std.testing.expect(std.mem.indexOf(u8, try T.read(others, &buffer, null), "\"id\":7,\"error\"") != null);
 }

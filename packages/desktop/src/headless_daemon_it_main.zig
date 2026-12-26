@@ -20,6 +20,7 @@ const caller_token = @import("daemon/caller_token.zig");
 const chat_private = @import("daemon/chat_private.zig");
 const request_caller = @import("daemon/request_caller.zig");
 const db_schema = @import("db/schema.zig");
+const mcp_endpoint = @import("mcp/endpoint.zig");
 const mcp_http = @import("mcp/http_server.zig");
 const transcript_apply = @import("chat/transcript_apply.zig");
 const zqlite = @import("zqlite");
@@ -13791,8 +13792,162 @@ fn runQuestionScenario(allocator: std.mem.Allocator, io: std.Io) !void {
         if (!approved.response.isOk()) return error.QuestionApprove;
         try waitChatTurnTerminal(io, &client, provider, true);
     }
+    var turn = try client.call("chat.turn.start", .{ .turn_id = "late", .workspace_id = "forms", .local_thread_id = "codex", .project_path = pref, .thread_title = "codex", .provider = "codex", .harness = "local_cli", .prompt = "orchestration approval" });
+    if (!turn.response.isOk()) return error.QuestionTurn;
+    var late: LateQuestionIt = .{ .arena = arena, .io = io, .client = &client, .mcp = &mcp, .reader = &reader };
+    try late.slowDaemon(daemon.id.?);
+    try late.cancelled();
+    {
+        // The test's daemon runs without an HTTP server, so this process serves
+        // it, on a port of its own: the usual ones belong to the person's Verde.
+        const any_port = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        var probe = try any_port.listen(io, .{});
+        const port = probe.socket.address.getPort();
+        probe.deinit(io);
+        _ = try mcp_endpoint.loadOrCreateForPort(arena, io, pref, port);
+        var server = try mcp_http.start(allocator, pref, cli_main.handleMcpHttpRequest);
+        defer server.deinit();
+        try late.overHttp(server.state.endpoint);
+    }
+    var approved = try client.call("chat.turn.approve", .{ .turn_id = "late", .call_id = "orch-approval", .decision = "approve" });
+    if (!approved.response.isOk()) return error.QuestionApprove;
+    try waitChatTurnTerminal(io, &client, "late", true);
     std.debug.print("headless-daemon-it: structured MCP question scenarios ok (stub turns)\n", .{});
 }
+
+/// What may come between a question and its answer, in one turn.
+const LateQuestionIt = struct {
+    arena: std.mem.Allocator,
+    io: std.Io,
+    client: *headless.Client,
+    mcp: *std.process.Child,
+    reader: *McpChildReader,
+
+    fn requestAlloc(self: *LateQuestionIt, id: u32, title: []const u8) ![]u8 {
+        return mcpToolCallRequestAlloc(self.arena, id, "ask_user", .{
+            .turn_id = "late",
+            .thread_id = "codex",
+            .title = title,
+            .questions = .{.{ .id = "q", .kind = "yes_no", .question = title }},
+        });
+    }
+
+    fn send(self: *LateQuestionIt, line: []const u8) !void {
+        try mcpChildWriteLine(self.io, self.mcp, line);
+    }
+
+    /// The one open card.
+    fn card(self: *LateQuestionIt) ![]const u8 {
+        for (0..400) |_| {
+            const list = try self.client.call("chat.question.list", struct {}{});
+            const items = (list.response.result orelse return error.QuestionList).object.get("items").?.array.items;
+            if (items.len > 1) return error.QuestionAskedTwice;
+            if (items.len == 1) return items[0].object.get("id").?.string;
+            try std.Io.sleep(self.io, .fromMilliseconds(25), .awake);
+        }
+        return error.QuestionTimeout;
+    }
+
+    fn answer(self: *LateQuestionIt, id: []const u8) !void {
+        const submitted = try self.client.call("chat.question.answer", .{ .id = id, .answers = .{.{ .id = "q", .selected = .{"yes"} }} });
+        if (!submitted.response.isOk()) return error.QuestionSubmit;
+    }
+
+    fn expectAnswer(self: *LateQuestionIt, reply: []const u8, request: i64, id: []const u8) !void {
+        errdefer std.debug.print("headless-daemon-it: ask_user answered {s}\n", .{reply});
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, self.arena, reply, .{});
+        if (parsed.object.get("id").?.integer != request) return error.QuestionReplyOrder;
+        const tool = try mcpToolTextFromResponseAlloc(self.arena, parsed);
+        const envelope = try std.json.parseFromSliceLeaky(std.json.Value, self.arena, tool.text, .{});
+        const got = envelope.object.get("result") orelse return error.QuestionResult;
+        if (!std.mem.eql(u8, got.object.get("id").?.string, id)) return error.QuestionMismatch;
+        if (!std.mem.eql(u8, got.object.get("status").?.string, "resolved")) return error.QuestionResult;
+    }
+
+    /// The daemon hangs for longer than a request to it may take, once before
+    /// the question is there and once while it waits.
+    fn slowDaemon(self: *LateQuestionIt, daemon: std.posix.pid_t) !void {
+        const hang: std.Io.Duration = .fromMilliseconds(5_400);
+        {
+            try std.posix.kill(daemon, .STOP);
+            defer std.posix.kill(daemon, .CONT) catch {};
+            try self.send(try self.requestAlloc(10, "Late?"));
+            // The tool that waits holds up no other message.
+            try self.send("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/list\"}");
+            const listed = try self.reader.readLineAlloc(self.arena, self.mcp, MCP_CHILD_READ_TIMEOUT_MS);
+            if (std.mem.indexOf(u8, listed, "\"id\":11,") == null) return error.QuestionBlocksOthers;
+            try std.Io.sleep(self.io, hang, .awake);
+        }
+        const id = try self.card();
+        {
+            try std.posix.kill(daemon, .STOP);
+            defer std.posix.kill(daemon, .CONT) catch {};
+            try std.Io.sleep(self.io, hang, .awake);
+        }
+        try self.answer(id);
+        try self.expectAnswer(try self.reader.readLineAlloc(self.arena, self.mcp, MCP_CHILD_READ_TIMEOUT_MS), 10, id);
+    }
+
+    /// The answer to a call that its agent gave up is there when it asks again.
+    fn cancelled(self: *LateQuestionIt) !void {
+        try self.send(try self.requestAlloc(12, "Again?"));
+        const id = try self.card();
+        try self.send("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":12}}");
+        try std.Io.sleep(self.io, .fromMilliseconds(500), .awake);
+        try self.answer(id);
+        try self.send(try self.requestAlloc(13, "Again?"));
+        try self.expectAnswer(try self.reader.readLineAlloc(self.arena, self.mcp, MCP_CHILD_READ_TIMEOUT_MS), 13, id);
+    }
+
+    /// A message to the daemon's HTTP server, which most agents use.
+    fn post(self: *LateQuestionIt, endpoint: mcp_endpoint.Endpoint, body: []const u8) !std.Io.net.Stream {
+        const address = try std.Io.net.IpAddress.parse("127.0.0.1", endpoint.port);
+        const stream = try address.connect(self.io, .{ .mode = .stream });
+        errdefer stream.close(self.io);
+        // A reply that never comes fails the scenario instead of hanging it.
+        const patience: std.posix.timeval = .{ .sec = MCP_CHILD_READ_TIMEOUT_MS / 1_000, .usec = 0 };
+        try std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&patience));
+        var buffer: [512]u8 = undefined;
+        var writer = stream.writer(self.io, &buffer);
+        try writer.interface.print("POST /mcp HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {s}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {d}\r\n\r\n{s}", .{ endpoint.token, body.len, body });
+        try writer.interface.flush();
+        return stream;
+    }
+
+    /// What has come up to and with `last`, or up to the end.
+    fn receive(self: *LateQuestionIt, stream: std.Io.net.Stream, last: ?[]const u8) ![]const u8 {
+        var all: std.ArrayList(u8) = .empty;
+        // Signs of life alone don't count as a reply either.
+        const started = sessionizer.monotonicNowMs();
+        while (sessionizer.monotonicNowMs() - started < MCP_CHILD_READ_TIMEOUT_MS) {
+            var buffer: [4096]u8 = undefined;
+            const got = std.c.recv(stream.socket.handle, &buffer, buffer.len, 0);
+            if (got < 0) return error.QuestionReplyTimeout;
+            if (got == 0) return all.items;
+            try all.appendSlice(self.arena, buffer[0..@intCast(got)]);
+            if (last) |text| if (std.mem.indexOf(u8, all.items, text) != null) return all.items;
+        }
+        return error.QuestionReplyTimeout;
+    }
+
+    fn expectStreamed(self: *LateQuestionIt, stream: std.Io.net.Stream, request: i64, id: []const u8) !void {
+        const body = try self.receive(stream, null);
+        const start = std.mem.lastIndexOf(u8, body, "data: ") orelse return error.QuestionResult;
+        const message = body[start + "data: ".len ..];
+        try self.expectAnswer(message[0 .. std.mem.indexOfScalar(u8, message, '\n') orelse return error.QuestionResult], request, id);
+    }
+
+    fn overHttp(self: *LateQuestionIt, endpoint: mcp_endpoint.Endpoint) !void {
+        const stream = try self.post(endpoint, try self.requestAlloc(20, "Over HTTP?"));
+        defer stream.close(self.io);
+        // Here without an answer: the agent hears at once that the call goes on.
+        const head = try self.receive(stream, "\r\n\r\n");
+        if (std.mem.indexOf(u8, head, "text/event-stream") == null) return error.QuestionNotStreamed;
+        const id = try self.card();
+        try self.answer(id);
+        try self.expectStreamed(stream, 20, id);
+    }
+};
 
 const resume_store = @import("terminal/program_resume_session.zig");
 
