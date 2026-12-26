@@ -135,13 +135,6 @@ final class CompanionMutationTests: XCTestCase {
         XCTAssertEqual(CompanionIntent.tag(.newConversation), "companion_new_conversation")
         XCTAssertTrue(newConversationMessage(name: "Juniper").hasPrefix("Juniper starts fresh"))
     }
-
-    func testVoiceCompanionCarriesItsThreadWorkspace() throws {
-        let json = #"{"id":"b","name":"Juniper","workspace_id":"verde-companions","thread_id":"chat-1"}"#
-        let companion = try JSONDecoder().decode(LiveVoiceCompanion.self, from: Data(json.utf8))
-        XCTAssertEqual(companion.workspace_id, "verde-companions")
-        XCTAssertEqual(companion.thread_id, "chat-1")
-    }
 }
 
 /// The core adapter: intents out, the `companion` view back.

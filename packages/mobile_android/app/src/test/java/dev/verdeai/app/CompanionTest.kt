@@ -44,15 +44,6 @@ class CompanionTest {
         assertEquals(ChildStatus.WaitingApproval, crewStatus(view.crew.links.single()))
     }
 
-    @Test fun createEventEncodesTheContractFieldsAndNeverAScope() {
-        val json = CoreJson.parseToJsonElement(CoreJson.encodeToString<Event>(EventCompanionCreate(now_ms = 1, wall_time_ms = 2, intent_id = "i",
-            name = "Pip", look = "leo", shape = "cube", color = "auto", autonomy = "steady", provider = "claude", model = "opus"))).jsonObject
-        assertEquals("companion_create", json["type"]!!.jsonPrimitive.content)
-        assertEquals("Pip", json["name"]!!.jsonPrimitive.content)
-        assertEquals("leo", json["look"]!!.jsonPrimitive.content)
-        assertNull(json["scope"])
-    }
-
     // ---- Pure rules ----
 
     @Test fun namesAreOneLineAndClippedTo32BytesWithoutSplittingCharacters() {

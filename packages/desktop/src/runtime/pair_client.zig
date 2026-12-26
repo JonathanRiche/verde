@@ -91,7 +91,3 @@ fn validateDirectDiscovery(allocator: std.mem.Allocator, https_url: []const u8) 
 }
 
 const mapPostError = remote.mapPostError;
-
-test {
-    _ = remote;
-}

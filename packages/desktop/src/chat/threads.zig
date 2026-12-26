@@ -18,7 +18,3 @@ pub const MAX_THREAD_DESCRIPTION_BYTES = remote.MAX_THREAD_DESCRIPTION_BYTES;
 pub const sanitizeEnum = remote.sanitizeEnum;
 pub const discardHydratedTimelineEvents = remote.discardHydratedTimelineEvents;
 pub const transcriptSyncGeneration = remote.transcriptSyncGeneration;
-
-test {
-    _ = remote;
-}

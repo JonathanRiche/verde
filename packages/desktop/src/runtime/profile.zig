@@ -39,7 +39,3 @@ pub const validateLabel = remote.validateLabel;
 pub const validateSshHost = remote.validateSshHost;
 pub const validateSshUser = remote.validateSshUser;
 pub const validatePort = remote.validatePort;
-
-test {
-    _ = remote;
-}

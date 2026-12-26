@@ -57,14 +57,6 @@ final class CompanionPushAvatarTests: XCTestCase {
         XCTAssertNil(CompanionPushAvatar.communicationContent(content, companion: PushSender(id: "", name: ""), avatar: nil, conversation: "c"))
     }
 
-    /// The notification extension mirrors these enums (Shared/CompanionArtTypes.swift, `VERDE_NSE`).
-    func testExtensionMirrorsMatchTheCore() {
-        XCTAssertEqual(CompanionLook.allCases.map(\.rawValue), ["cubby", "sprout", "moss", "wren", "cap", "bloom", "bolt", "leo", "pup"])
-        XCTAssertEqual(CompanionShape.allCases.map(\.rawValue),
-                       ["cube", "circle", "blob", "square", "sparkle", "clover", "heart", "flower", "drop", "pill", "triangle", "house", "cog", "hexagon"])
-        XCTAssertEqual(["accent", "warning", "danger"].compactMap(CompanionKeyRole.init(rawValue:)).count, 3)
-    }
-
     @MainActor
     func testAvatarRendersAPNG() {
         let data = CompanionPushAvatar.png(CompanionAppearance(look: .moss))

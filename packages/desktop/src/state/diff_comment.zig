@@ -16,7 +16,3 @@ pub const mentionPath = remote.mentionPath;
 pub const snippetCounts = remote.snippetCounts;
 pub const formatDraft = remote.formatDraft;
 pub const lineSummary = remote.lineSummary;
-
-test {
-    _ = remote;
-}

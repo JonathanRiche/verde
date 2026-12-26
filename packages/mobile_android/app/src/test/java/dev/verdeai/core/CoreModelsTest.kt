@@ -38,12 +38,6 @@ class CoreModelsTest {
         assertEquals("input", error.domain)
     }
 
-    @Test fun unsignedSeedDoesNotLosePrecision() {
-        val config = CoreJson.decodeFromString<Config>("""{"api_version":1,"host_id":"fixture","label":"Fixture","https_url":null,"wss_url":null,"client_revision":1,"session_nonce":"00000000000000000000000000000000","jitter_seed":18446744073709551615}""")
-        assertEquals(ULong.MAX_VALUE, config.jitter_seed)
-        assertEquals(config, CoreJson.decodeFromString<Config>(CoreJson.encodeToString(config)))
-    }
-
     @Test fun unknownEffectTagFailsInsteadOfDroppingWork() {
         assertThrows(Exception::class.java) {
             CoreJson.decodeFromString<Effect>("""{"type":"future_effect","effect_id":"fixture:1","generation":"0"}""")

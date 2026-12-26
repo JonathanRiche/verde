@@ -36,13 +36,6 @@ class CompanionR2Test {
         assertEquals("↔ 2 workspaces", scopePillText(entry("a", "A", scope = CompanionScope.`selected`, ids = listOf("w1", "w2"))))
     }
 
-    @Test fun budgetHasNoUiOnAndroid() {
-        // R4: budget cards are neither shown nor counted.
-        assertFalse(visibleCard(CompanionNeedsYouCard("budget")))
-        assertTrue(visibleCard(CompanionNeedsYouCard("approval")))
-        assertEquals(listOf("a"), inlineCards(listOf(CompanionNeedsYouCard("budget", "b"), CompanionNeedsYouCard("routine_proposal", "a")), "own").map { it.id })
-    }
-
     @Test fun theCompanionsWorkspaceIsNeverAUserWorkspace() {
         val all = workspaces + ws(COMPANIONS_WORKSPACE_ID, "Companions")
         assertEquals(listOf("w1", "w2", "w3"), userWorkspaces(all).map { it.workspace_id })

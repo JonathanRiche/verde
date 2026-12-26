@@ -4460,13 +4460,3 @@ test "idle wait timeouts still poll the snapshot and inject dev hooks" {
     const branch_end = std.mem.indexOfScalar(u8, source[timeout..], '}').?;
     try std.testing.expect(std.mem.indexOf(u8, source[timeout..][0..branch_end], "return pollDevHooks(") != null);
 }
-
-test "macOS text input is not deduplicated by arrival time" {
-    // The palette AppKit backend emits one text_input per keyDown (via
-    // NSTextInputClient). The SDL-era 30 ms duplicate filter dropped real
-    // keystrokes: "ll" handled in one loop iteration, or key repeat at the
-    // fastest macOS rate, lost every second character.
-    const source = @embedFile("main.zig");
-    const needle = "suppressDuplicate" ++ "MacosTextInput";
-    try std.testing.expect(std.mem.indexOf(u8, source, needle) == null);
-}

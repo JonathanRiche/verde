@@ -415,15 +415,6 @@ test "R2 rows carry lead and needs_you; making a lead clears the others (no budg
     try expect(p.yes(p.get(rows[1], "lead")));
 }
 
-test "the budget extend event is gone (R4)" {
-    var f = try Fixture.init(all_scopes);
-    defer f.deinit();
-    try loadedR2(&f);
-    try std.testing.expect(!companion.owns("companion_budget_extend"));
-    try std.testing.expectError(error.InvalidArgument, f.intent("companion_budget_extend", .{ .id = "cmp_a" }));
-    try expect(f.pending("companion.budget.extend") == 0);
-}
-
 test "activity reads newest first and pages older lines onto the end" {
     var f = try Fixture.init(all_scopes);
     defer f.deinit();

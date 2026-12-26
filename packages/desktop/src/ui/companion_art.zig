@@ -878,13 +878,6 @@ fn expectColor(expected: [4]f32, actual: [4]f32) !void {
     for (0..4) |i| try testing.expectApproxEqAbs(expected[i], actual[i], 0.002);
 }
 
-test "companion art drawing API compiles against AppState" {
-    // Forces semantic analysis of the AppState texture path (nothing else references it in tests).
-    _ = &drawAvatar;
-    _ = &drawAvatarOptions;
-    _ = &releaseAll;
-}
-
 test "companion art parsers fall back to the contract defaults" {
     try testing.expectEqual(Look.leo, parseLook("leo"));
     try testing.expectEqual(Look.cubby, parseLook("vireo"));

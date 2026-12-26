@@ -10,7 +10,3 @@ pub const parse = remote.parse;
 pub const isSlashInput = remote.isSlashInput;
 pub const findLocalCommand = remote.findLocalCommand;
 pub const findProviderCommand = remote.findProviderCommand;
-
-test {
-    _ = remote;
-}
