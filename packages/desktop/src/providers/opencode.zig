@@ -1893,14 +1893,14 @@ fn eventStreamUrlAlloc(context: *EventStreamContext) ![]u8 {
 }
 
 fn streamSessionEvents(context: *EventStreamContext) !void {
+    var opened = false;
+    defer if (!opened) signalEventStreamOpenState(context, .failed);
+
     var env_map = try process_env.buildAugmentedEnvMap(context.allocator);
     defer env_map.deinit();
 
     const curl_executable = try process_env.resolveExecutableInEnvMapAlloc(context.allocator, &env_map, "curl");
     defer context.allocator.free(curl_executable);
-
-    var opened = false;
-    errdefer if (!opened) signalEventStreamOpenState(context, .failed);
 
     const url = try eventStreamUrlAlloc(context);
     defer context.allocator.free(url);
@@ -3499,4 +3499,21 @@ test "OpenCode's public built-in provider alone is not a sign-in" {
         defer parsed.deinit();
         try std.testing.expectEqual(case.expected, authStateFromProviders(parsed.value));
     }
+}
+
+test "OpenCode event stream signals failure when worker fails before spawn" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    var context: EventStreamContext = .{
+        .allocator = failing.allocator(),
+        .base_url = "http://127.0.0.1:1",
+        .username = null,
+        .password = null,
+        .working_directory = null,
+        .session_id = try std.testing.allocator.dupe(u8, "ses_fail"),
+        .request = .{ .prompt = "hi" },
+    };
+    defer std.testing.allocator.free(context.session_id);
+
+    runEventStream(&context);
+    try std.testing.expectEqual(EventStreamOpenState.failed, context.open_state);
 }

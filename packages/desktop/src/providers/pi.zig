@@ -102,6 +102,7 @@ const QueryDeadline = struct {
     deadline_ms: u64 = RPC_QUERY_DEADLINE_MS,
     finished: std.atomic.Value(bool) = .init(false),
     expired: std.atomic.Value(bool) = .init(false),
+    waited_ms: std.atomic.Value(u64) = .init(0),
     thread: ?std.Thread = null,
 
     fn start(self: *QueryDeadline) !void {
@@ -117,18 +118,70 @@ const QueryDeadline = struct {
     }
 
     fn watch(self: *QueryDeadline) void {
-        var waited_ms: u64 = 0;
         while (!self.finished.load(.acquire)) {
-            if (waited_ms >= self.deadline_ms) {
+            if (self.waited_ms.load(.acquire) >= self.deadline_ms) {
                 self.expired.store(true, .release);
                 self.child.terminateTree();
                 return;
             }
             platform_runtime.sleepMillis(RPC_STOP_POLL_MS);
-            waited_ms += RPC_STOP_POLL_MS;
+            _ = self.waited_ms.fetchAdd(RPC_STOP_POLL_MS, .acq_rel);
         }
     }
 };
+
+fn waitChildForStop(
+    child: *platform_process.OwnedChild,
+    io: std.Io,
+    stop_monitor: *StopMonitor,
+) !std.process.Child.Term {
+    // Join the background monitor before reaping so no concurrent thread can
+    // touch child handles while wait/poll closes them.
+    stop_monitor.finish();
+    const should_stop = if (stop_monitor.request) |req| req.on_should_stop else null;
+    if (should_stop == null or stop_monitor.cancelled.load(.acquire)) {
+        return try child.wait(io);
+    }
+    const stream_context = stop_monitor.request.?.stream_context;
+    var terminated = false;
+    while (true) {
+        if (!terminated and should_stop.?(stream_context)) {
+            stop_monitor.cancelled.store(true, .release);
+            child.terminateTree();
+            terminated = true;
+        }
+        if (try child.poll(io)) |term| return term;
+        platform_runtime.sleepMillis(RPC_STOP_POLL_MS);
+    }
+}
+
+fn reapQueryChild(
+    child: *platform_process.OwnedChild,
+    io: std.Io,
+    deadline: *QueryDeadline,
+) void {
+    // Join the deadline watcher before reaping so it cannot touch child handles
+    // during or after wait/poll.
+    deadline.finish();
+    if (deadline.expired.load(.acquire)) {
+        child.kill(io);
+        return;
+    }
+    while (true) {
+        const exited = child.poll(io) catch {
+            child.kill(io);
+            return;
+        };
+        if (exited != null) return;
+        if (deadline.waited_ms.load(.acquire) >= deadline.deadline_ms) {
+            deadline.expired.store(true, .release);
+            child.kill(io);
+            return;
+        }
+        platform_runtime.sleepMillis(RPC_STOP_POLL_MS);
+        _ = deadline.waited_ms.fetchAdd(RPC_STOP_POLL_MS, .acq_rel);
+    }
+}
 
 fn terminateTurnChild(context: *anyopaque) void {
     const child: *platform_process.OwnedChild = @ptrCast(@alignCast(context));
@@ -342,7 +395,8 @@ pub const Client = struct {
             .environ_map = &env_map,
             .scope = .agent,
         });
-        errdefer child.kill(threaded.io());
+        var child_reaped = false;
+        errdefer if (!child_reaped) child.kill(threaded.io());
         try registerActiveChild(&child, request.thread_id);
         defer unregisterActiveChild(&child);
         var stop_monitor: StopMonitor = .{
@@ -382,18 +436,18 @@ pub const Client = struct {
             if (turn.settled) break;
         }
 
-        // Stop exposing the pointer before wait closes its platform handles.
+        // Stop exposing the pointer and join the monitor before reaping.
         unregisterActiveChild(&child);
         if (child.child.stdin) |stdin| {
             stdin.close(threaded.io());
             child.child.stdin = null;
         }
-        const term = child.wait(threaded.io()) catch |err| {
-            stop_monitor.finish();
+        const term = waitChildForStop(&child, threaded.io(), &stop_monitor) catch |err| {
+            if (child.child.id == null) child_reaped = true;
             if (stop_monitor.cancelled.load(.acquire)) return error.PiTurnInterrupted;
             return err;
         };
-        stop_monitor.finish();
+        child_reaped = true;
         child.child.stdout = null;
         if (stop_monitor.cancelled.load(.acquire)) return error.PiTurnInterrupted;
         if (turn.error_message) |message| {
@@ -689,7 +743,8 @@ pub const Client = struct {
             .cwd = if (self.config.cwd) |path| .{ .path = path } else .inherit,
             .environ_map = &env_map,
         });
-        errdefer child.kill(threaded.io());
+        var child_reaped = false;
+        errdefer if (!child_reaped) child.kill(threaded.io());
         var deadline: QueryDeadline = .{ .child = &child };
         try deadline.start();
         defer deadline.finish();
@@ -723,7 +778,8 @@ pub const Client = struct {
                 parsed.deinit();
             }
         }
-        _ = child.wait(threaded.io()) catch {};
+        reapQueryChild(&child, threaded.io(), &deadline);
+        child_reaped = true;
         // errdefer above releases the parsed response on the timeout path.
         if (deadline.expired.load(.acquire)) return error.PiRequestTimedOut;
         return response orelse error.PiRequestFailed;
@@ -747,7 +803,8 @@ pub const Client = struct {
             .cwd = if (self.config.cwd) |path| .{ .path = path } else .inherit,
             .environ_map = &env_map,
         });
-        errdefer child.kill(threaded.io());
+        var child_reaped = false;
+        errdefer if (!child_reaped) child.kill(threaded.io());
         var deadline: QueryDeadline = .{ .child = &child };
         try deadline.start();
         defer deadline.finish();
@@ -768,7 +825,8 @@ pub const Client = struct {
                 status = try self.allocator.dupe(u8, value);
             }
         }
-        _ = child.wait(threaded.io()) catch {};
+        reapQueryChild(&child, threaded.io(), &deadline);
+        child_reaped = true;
         // errdefer above releases the captured status on the timeout path.
         if (deadline.expired.load(.acquire)) return error.PiRequestTimedOut;
         return status orelse error.PiRequestFailed;
@@ -1530,4 +1588,69 @@ test "pi mid-task replies skip the session and disable tools" {
     argv.clearRetainingCapacity();
     try appendSessionArgs(std.testing.allocator, &argv, .{ .prompt = "", .thread_id = "t" });
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "--session-id", "t" }), argv.items);
+}
+
+test "pi reap helpers join watchers before reaping and leave child reaped" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    // StopMonitor must be joined before waitChildForStop reaps the child.
+    {
+        var child = try platform_process.spawn(std.testing.allocator, io, .{
+            .argv = &.{ "/bin/sh", "-c", "exit 0" },
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+        var reaped = false;
+        errdefer if (!reaped) child.kill(io);
+        const Ctx = struct {
+            stop: std.atomic.Value(bool) = .init(false),
+            fn shouldStop(ptr: ?*anyopaque) bool {
+                const self: *@This() = @ptrCast(@alignCast(ptr.?));
+                return self.stop.load(.acquire);
+            }
+        };
+        var ctx: Ctx = .{};
+        var monitor: StopMonitor = .{
+            .request = .{
+                .prompt = "hi",
+                .stream_context = &ctx,
+                .on_should_stop = Ctx.shouldStop,
+            },
+            .target = &child,
+            .terminate = terminateTurnChild,
+        };
+        try monitor.start();
+        defer monitor.finish();
+
+        const term = try waitChildForStop(&child, io, &monitor);
+        reaped = true;
+        try std.testing.expect(monitor.thread == null);
+        try std.testing.expect(child.child.id == null);
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
+    }
+
+    // QueryDeadline must be joined before reapQueryChild reaps the child.
+    {
+        var child = try platform_process.spawn(std.testing.allocator, io, .{
+            .argv = &.{ "/bin/sh", "-c", "exit 0" },
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+        var reaped = false;
+        errdefer if (!reaped) child.kill(io);
+        var deadline: QueryDeadline = .{ .child = &child, .deadline_ms = 2_000 };
+        try deadline.start();
+        defer deadline.finish();
+
+        reapQueryChild(&child, io, &deadline);
+        reaped = true;
+        try std.testing.expect(deadline.thread == null);
+        try std.testing.expect(child.child.id == null);
+        try std.testing.expect(!deadline.expired.load(.acquire));
+    }
 }
