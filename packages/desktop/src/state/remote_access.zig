@@ -13,6 +13,8 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 const process_env = @import("../platform/env.zig");
 
+const log = std.log.scoped(.remote_access);
+
 const allocator = std.heap.page_allocator;
 
 pub const PREF_FILE = "remote-access.json";
@@ -310,8 +312,24 @@ pub fn parseRelease(a: std.mem.Allocator, bytes: []const u8) ?Release {
     return .{ .version = parsed.value.active_version, .root = parsed.value.active_root };
 }
 
-/// Captured child result; `exited_ok` is a zero exit status.
-pub const RunOutput = struct { stdout: []const u8, stderr: []const u8, exited_ok: bool };
+/// Captured child result.
+pub const RunOutput = struct { stdout: []const u8, stderr: []const u8, term: std.process.Child.Term };
+
+/// How `verde-server` ended when that contradicts its result: a signal, or a
+/// failing exit code after a success. A blocker comes with an exit code of its
+/// own, which says nothing new.
+fn abnormalEnd(outcome: *const Outcome, term: std.process.Child.Term) ?struct { []const u8, u32 } {
+    return switch (term) {
+        .exited => |code| if (code != 0 and outcome.kind != .blocked) .{ "exit code", code } else null,
+        .signal => |signal| .{ "signal", @backingInt(signal) },
+        .stopped => |signal| .{ "stop signal", @backingInt(signal) },
+        .unknown => |status| .{ "unknown status", status },
+    };
+}
+
+fn logAbnormalEnd(command: []const u8, how: []const u8, number: u32) void {
+    log.warn("verde-server {s} ended with {s} {d}", .{ command, how, number });
+}
 
 /// Test seam: production spawns the real `verde-server`; tests never touch
 /// this machine's Tailscale or services.
@@ -338,11 +356,7 @@ fn spawnCaptured(_: ?*anyopaque, a: std.mem.Allocator, argv: []const []const u8)
         .stdout_limit = .limited(MAX_OUTPUT_BYTES),
         .stderr_limit = .limited(MAX_OUTPUT_BYTES),
     });
-    const exited_ok = switch (result.term) {
-        .exited => |code| code == 0,
-        else => false,
-    };
-    return .{ .stdout = result.stdout, .stderr = result.stderr, .exited_ok = exited_ok };
+    return .{ .stdout = result.stdout, .stderr = result.stderr, .term = result.term };
 }
 
 fn processEnviron() std.process.Environ {
@@ -529,6 +543,8 @@ pub const Job = struct {
     resynced: bool = false,
     /// Injectable so tests never depend on what listens on this machine.
     gateway_probe: *const fn (std.Io, u16) bool = gatewayListening,
+    /// Injectable so a test can read what is logged.
+    log_abnormal_end: *const fn (command: []const u8, how: []const u8, number: u32) void = logAbnormalEnd,
 
     fn create(pref_path: []const u8, kind: Kind, https_port: u16, saved: Saved, runner: Runner) !*Job {
         const job = try allocator.create(Job);
@@ -601,7 +617,7 @@ pub const Job = struct {
                     return;
                 }
                 const output = try self.runner.run(a, &.{ app.server_path, "service", "uninstall", "--desktop", "--data-dir", self.pref_path, "--json" });
-                self.outcome = parseOutput(a, output.stdout, output.stderr, output.exited_ok);
+                self.outcome = self.readResult(a, "service uninstall", output);
                 if (self.outcome.?.kind == .uninstalled) {
                     self.result_saved.enabled = false;
                     self.result_saved.origin.len = 0;
@@ -613,12 +629,21 @@ pub const Job = struct {
         }
     }
 
+    /// The result counts even when `verde-server` ends badly after it, so the
+    /// log is the only place that shows such an end. `command` holds no
+    /// arguments: they name the user's folders.
+    fn readResult(self: *Job, a: std.mem.Allocator, command: []const u8, output: RunOutput) Outcome {
+        const outcome = parseOutput(a, output.stdout, output.stderr, output.term.success());
+        if (abnormalEnd(&outcome, output.term)) |end| self.log_abnormal_end(command, end[0], end[1]);
+        return outcome;
+    }
+
     /// `serve --tailscale --desktop` is idempotent: it installs, adopts, or
     /// refreshes the one gateway service for this app's data dir and keeps an
     /// exactly matching Verde Serve mapping.
     fn serve(self: *Job, io: std.Io, a: std.mem.Allocator, server_path: []const u8, https_port: u16) !void {
         const output = try self.runner.run(a, try serveArgv(a, server_path, self.pref_path, https_port));
-        const outcome = parseOutput(a, output.stdout, output.stderr, output.exited_ok);
+        const outcome = self.readResult(a, "serve", output);
         self.outcome = outcome;
         if (outcome.kind != .ready) return;
         self.result_saved.enabled = true;
@@ -771,6 +796,7 @@ test "saved choice round-trips and rejects unsafe origins" {
 
 const FakeServer = struct {
     stdout: []const u8,
+    term: std.process.Child.Term = .{ .exited = 0 },
     calls: usize = 0,
     last_argv: [12][]const u8 = undefined,
     last_len: usize = 0,
@@ -780,7 +806,7 @@ const FakeServer = struct {
         self.calls += 1;
         self.last_len = @min(argv.len, self.last_argv.len);
         @memcpy(self.last_argv[0..self.last_len], argv[0..self.last_len]);
-        return .{ .stdout = self.stdout, .stderr = "", .exited_ok = true };
+        return .{ .stdout = self.stdout, .stderr = "", .term = self.term };
     }
 
     fn appWith(comptime version: []const u8) Job.AppReleaseFn {
@@ -885,6 +911,42 @@ test "Off uninstalls through the server and a failed Off keeps the switch on" {
     try std.testing.expectEqual(Phase.on, failed.phase);
     try std.testing.expect(failed.switchOn());
     try std.testing.expectEqualStrings("systemctl failed", failed.message.slice());
+}
+
+test "a result stands when verde-server ends badly after it, and the end is logged" {
+    if (!supported) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+
+    const Log = struct {
+        var buffer: [128]u8 = undefined;
+        var text: []const u8 = "";
+        fn record(command: []const u8, how: []const u8, number: u32) void {
+            text = std.fmt.bufPrint(&buffer, "{s}: {s} {d}", .{ command, how, number }) catch "too long";
+        }
+    };
+    const ready = "{\"schema_version\":1,\"ok\":true,\"code\":\"remote_access_ready\",\"origin\":\"https://box.ts.net\"}";
+    const removed = "{\"schema_version\":1,\"ok\":true,\"code\":\"service_uninstalled\"}";
+    const blocked = "{\"schema_version\":1,\"ok\":false,\"code\":\"tailscale_not_running\",\"message\":\"m\"}";
+    const cases = [_]struct { kind: Kind, stdout: []const u8, term: std.process.Child.Term, outcome: OutcomeKind, logged: []const u8 }{
+        .{ .kind = .enable, .stdout = ready, .term = .{ .exited = 0 }, .outcome = .ready, .logged = "" },
+        .{ .kind = .enable, .stdout = ready, .term = .{ .signal = .ABRT }, .outcome = .ready, .logged = "serve: signal 6" },
+        .{ .kind = .disable, .stdout = removed, .term = .{ .exited = 4 }, .outcome = .uninstalled, .logged = "service uninstall: exit code 4" },
+        // The usual exit code of a blocker is no news; a signal always is.
+        .{ .kind = .enable, .stdout = blocked, .term = .{ .exited = 4 }, .outcome = .blocked, .logged = "" },
+        .{ .kind = .enable, .stdout = blocked, .term = .{ .signal = .ABRT }, .outcome = .blocked, .logged = "serve: signal 6" },
+    };
+    for (cases) |case| {
+        Log.text = "";
+        var fake: FakeServer = .{ .stdout = case.stdout, .term = case.term };
+        var job: Job = .{ .arena = .init(std.testing.allocator), .kind = case.kind, .pref_path = root, .https_port = DEFAULT_HTTPS_PORT, .runner = .{ .context = &fake, .run_fn = FakeServer.run }, .result_saved = .{}, .log_abnormal_end = Log.record };
+        defer job.arena.deinit();
+        try job.run(std.testing.io, FakeServer.appWith("1.0.0"));
+        try std.testing.expectEqual(case.outcome, job.outcome.?.kind);
+        try std.testing.expectEqualStrings(case.logged, Log.text);
+    }
 }
 
 test "Remote access serves the desktop's own data dir and reports gateway adoption" {
