@@ -97,6 +97,7 @@ const rewind_controller = @import("state/rewind_controller.zig");
 const bug_report_controller = @import("state/bug_report_controller.zig");
 const daemon_upgrade_controller = @import("state/daemon_upgrade_controller.zig");
 const daemon_features = @import("daemon/features.zig");
+const access_level = @import("daemon/access_level.zig");
 const settings_controller = @import("state/settings_controller.zig");
 const muse_tui = @import("state/muse_tui.zig");
 const runtime_connections_controller = @import("state/runtime_connections_controller.zig");
@@ -9603,6 +9604,7 @@ pub const AppState = struct {
     pub const flushDirtyBlocking = lifecycle_controller.flushDirtyBlocking;
     pub const persistThreadBlocking = lifecycle_controller.persistThreadBlocking;
     pub const flushDirtyNow = lifecycle_controller.flushDirtyNow;
+    pub const saveHeldBack = lifecycle_controller.saveHeldBack;
     pub const currentThreadMutable = transcript_controller.currentThreadMutable;
     pub const rememberCurrentTranscriptScroll = transcript_controller.rememberCurrentTranscriptScroll;
     pub const clearCurrentTranscriptScroll = transcript_controller.clearCurrentTranscriptScroll;
@@ -14418,6 +14420,12 @@ pub const AppState = struct {
                 return self.markDirty();
             }
         }
+        // The new chat takes over what is saved with the old one, so a level or
+        // model picked just now has to be saved first.
+        if (!self.saveHeldBack()) {
+            self.companion_controller.ui_error = "Could not save this chat's settings, so no new conversation was started. Try again.";
+            return self.markDirty();
+        }
         if (!self.companion_sync.enqueue(.new_conversation, .{ .id = companion.id.slice() })) {
             self.companion_controller.ui_error = "Too many companion changes at once. Try again in a moment.";
         }
@@ -16453,6 +16461,10 @@ pub const AppState = struct {
                 self.companion_controller.ui_error = "Wait for the current turn to finish before switching brains.";
                 return;
             }
+            if (companionBrainRefusal(thread, provider)) |refusal| {
+                self.companion_controller.ui_error = refusal;
+                return;
+            }
         }
         if (self.activeCompanionThread()) |thread| {
             if (thread.provider != provider and !threadAllowsInPlaceProviderChoice(thread)) {
@@ -16482,6 +16494,12 @@ pub const AppState = struct {
         self.afterCompanionRosterChange();
     }
 
+    /// Why a companion's chat doesn't go on with this provider, if it doesn't.
+    fn companionBrainRefusal(thread: *const ChatThread, provider: Provider) ?[]const u8 {
+        if (thread.provider == provider or thread.access_mode != .supervised) return null;
+        return if (access_level.asksWhenSupervised(@tagName(provider))) null else access_level.BRAIN_REFUSAL;
+    }
+
     fn requestCompanionBrainSwitch(self: *AppState, provider: Provider, model: ?[:0]const u8) void {
         const companion = self.companion_roster.activeConst() orelse return;
         const response = daemon_client.requestAllocWithTimeout(self.allocator, self.storage.pref_path, "companion.brain.switch", .{
@@ -16502,6 +16520,8 @@ pub const AppState = struct {
                 const code = if (err_value == .object) (if (err_value.object.get("code")) |c| (if (c == .string) c.string else "") else "") else "";
                 self.companion_controller.ui_error = if (std.mem.eql(u8, code, "companion_busy"))
                     "Wait for the current turn to finish before switching brains."
+                else if (std.mem.eql(u8, code, access_level.REFUSAL_CODE))
+                    access_level.BRAIN_REFUSAL
                 else
                     "Could not switch the companion's brain.";
                 return;
@@ -23037,6 +23057,75 @@ test "M5-P4 stale status covers saved bootstrap and clears after applied refresh
     // remote refresh until restart. An in-flight flush still defers.
     try std.testing.expect(projectionRefreshApplyGate(true, true, false, false, false, false));
     try std.testing.expect(!projectionRefreshApplyGate(true, true, true, false, false, false));
+}
+
+test "a companion's new conversation waits until the level picked just before is saved, and a supervised one keeps to agents that ask" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try AppState.init(allocator, &storage, app_config.AppConfig{ .companion_enabled = true }, .{
+        .gl_texture_uploads_enabled = false,
+        .browser_textures_enabled = false,
+    });
+    defer {
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+    const home = companion_roster_mod.HOME_WORKSPACE_ID;
+    const threads = [_]PersistedThread{.{ .title = "Juniper", .local_thread_id = "hers", .provider = .codex, .access_mode = .full_access }};
+    try state.applyPersisted(.{ .projects = &.{.{ .id = home, .label = "Companions", .path = "/tmp/companions", .threads = &threads }} });
+    const roster = &state.companion_roster;
+    roster.loaded = true;
+    roster.count = 1;
+    roster.entries[0].id.set("cmp_j");
+    roster.entries[0].name.set("Juniper");
+    roster.entries[0].home_workspace_id.set(home);
+    roster.entries[0].thread_id.set("hers");
+    const thread = state.activeCompanionThread().?;
+
+    // An agent that never asks is no brain for a supervised companion.
+    for (std.enums.values(Provider)) |provider| {
+        const never_asks = provider == .pi or provider == .custom_acp;
+        thread.access_mode = .supervised;
+        try std.testing.expectEqual(never_asks, AppState.companionBrainRefusal(thread, provider) != null);
+        thread.access_mode = .full_access;
+        try std.testing.expect(AppState.companionBrainRefusal(thread, provider) == null);
+    }
+    // The menu says so, and changes nothing.
+    var providers: [companion_controller.MAX_BRAIN_PROVIDERS]Provider = undefined;
+    const count = state.companionBrainProviders(&providers);
+    for (providers[0..count], 0..) |provider, index| {
+        if (access_level.asksWhenSupervised(@tagName(provider))) continue;
+        thread.access_mode = .supervised;
+        state.companion_controller.brain_provider_index = index;
+        state.companion_controller.ui_error = null;
+        state.setCompanionBrain(0);
+        if (composerModelOptions(&state, provider).len > 0) try std.testing.expectEqualStrings(access_level.BRAIN_REFUSAL, state.companion_controller.ui_error.?);
+        try std.testing.expectEqual(Provider.codex, thread.provider);
+    }
+    state.companion_controller.ui_error = null;
+
+    // The save fails: nothing is asked of the daemon.
+    thread.access_mode = .supervised;
+    state.markDirty();
+    chat_controller.markAdoptionTerminalRepairForTest(&state, home, "hers", "not-saved");
+    {
+        defer chat_controller.clearAdoptionRepairForTest(home, "hers", "not-saved");
+        state.startNewCompanionConversation();
+        try std.testing.expect(state.companion_controller.ui_error != null);
+        try std.testing.expect(state.companion_sync.job == null and state.companion_sync.queue_len == 0);
+    }
+    state.companion_controller.ui_error = null;
+
+    // Nothing held back any more: the daemon is asked.
+    state.lifecycle.clearDirty();
+    state.startNewCompanionConversation();
+    try std.testing.expect(state.companion_controller.ui_error == null);
+    try std.testing.expect(state.companion_sync.job != null or state.companion_sync.queue_len == 1);
 }
 
 /// Rewrites RGBA pixels in place into white with alpha = coverage (see

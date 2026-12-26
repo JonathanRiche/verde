@@ -1171,6 +1171,13 @@ pub fn persistThreadBlocking(self: anytype, project_index: usize, thread_index: 
     if (self.lifecycle.dirty) return error.StoreMutationFailed;
 }
 
+/// Saves what this window still holds back, for a request that the daemon
+/// answers from what is saved. False when it couldn't.
+pub fn saveHeldBack(self: anytype) bool {
+    if (self.lifecycle.dirty) flushDirtyBlocking(self);
+    return !self.lifecycle.dirty;
+}
+
 /// Interactive "flush now": schedule off-thread (same as flushIfDirty body).
 /// Callers that need ack use flushDirtyBlocking.
 pub fn flushDirtyNow(self: anytype) void {
@@ -1325,7 +1332,8 @@ test "shutdown blocking flush repairs conflict or terminal adoption before savin
     state.lifecycle.rebase_baseline = LoadedPersistedState.init(std.testing.allocator);
     state.lifecycle.rebase_baseline_revision = 9;
     state.lifecycle.rebase_capture_revision = 9;
-    flushDirtyBlocking(&state);
+    // With nothing left to save, asking again saves nothing.
+    try std.testing.expect(saveHeldBack(&state) and saveHeldBack(&state));
     defer state.lifecycle.deinit();
     try std.testing.expectEqual(@as(usize, 1), state.repairs);
     try std.testing.expectEqual(@as(usize, 1), storage.saves);
@@ -1387,7 +1395,7 @@ test "shutdown repair failure and repeated conflicts transfer dirty ownership to
     repair_state.lifecycle.dirty = true;
     repair_state.lifecycle.rebase_snapshot = LoadedPersistedState.init(std.testing.allocator);
     defer repair_state.lifecycle.deinit();
-    flushDirtyBlocking(&repair_state);
+    try std.testing.expect(!saveHeldBack(&repair_state));
     try std.testing.expect(repair_state.lifecycle.dirty);
     try std.testing.expect(repair_state.lifecycle.dirty_spooled);
     try std.testing.expectEqual(@as(usize, 1), repair_state.spools);

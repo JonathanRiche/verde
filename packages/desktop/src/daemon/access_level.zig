@@ -39,6 +39,9 @@ pub const INVALID = "access_mode must be supervised or full_access";
 /// An agent can lower a chat's level, never raise it.
 pub const RAISE_REFUSAL = "This chat is supervised, and only the user can give it full access. Nothing changed.";
 
+/// A supervised companion doesn't move to an agent that acts without asking.
+pub const BRAIN_REFUSAL = "This companion is supervised, and that agent never asks before it acts. Give the companion full access first, or pick another agent.";
+
 pub fn lower(a: Level, b: Level) Level {
     return if (a == .supervised or b == .supervised) .supervised else .full_access;
 }

@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const zqlite = @import("zqlite");
+const access_level = @import("access_level.zig");
 const daemon_store = @import("store.zig");
 const schedules = @import("schedules.zig");
 const message_senders = @import("message_senders.zig");
@@ -1210,6 +1211,13 @@ fn carriedAccess(conn: zqlite.Conn, thread_id: []const u8) ?[]const u8 {
     defer row.deinit();
     const code = row.nullableInt(0) orelse return null;
     return if (code == 0) "full_access" else "supervised";
+}
+
+/// Whether a companion's chat may go on with this provider: a supervised one
+/// only with an agent that asks before it acts.
+pub fn mayGoOnWith(conn: zqlite.Conn, thread_id: []const u8, provider: []const u8) bool {
+    const level = carriedAccess(conn, thread_id) orelse return true;
+    return std.mem.eql(u8, level, "full_access") or access_level.asksWhenSupervised(provider);
 }
 
 /// Starts a fresh thread for a companion (same settings, access and memory folder).

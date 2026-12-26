@@ -249,7 +249,9 @@ workspace: your companion orchestrates all of Verde from any workspace.
   any connected provider and model, and under **Reasoning** how hard it
   thinks (the same levels the chat composer offers for that model). Changing
   provider keeps the conversation: the outgoing brain writes a handoff brief
-  for the new one.
+  for the new one. A companion set to **Supervised** can't move to Pi or a
+  custom agent, because Verde can't make those ask first. Give it full access
+  before you switch, or pick another agent.
 
 - **Standing orders.** Open the companion menu → **Standing orders…** and write
   rules it follows on every turn ("Run tests before calling work done. Never

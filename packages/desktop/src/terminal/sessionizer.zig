@@ -26606,6 +26606,8 @@ const BrainSwitchJob = struct {
     model: ?[]u8,
     from_brain: []u8,
     to_brain: []u8,
+    /// Another agent than before, not only another model.
+    other_agent: bool,
     brief: bool,
     /// Companion effort/speed to save with the switch; null keeps them.
     effort: ?[]u8 = null,
@@ -26722,11 +26724,15 @@ fn performBrainSwitch(daemon: *Daemon, svc: *StoreService, arena: std.mem.Alloca
     {
         lockStoreService(svc);
         defer svc.mutex.unlock();
-        revision = try svc.store.setThreadBrain(job.workspace_id, job.thread_id, job.provider, job.model);
-        try companions.recordHandoff(svc.store.conn, job.companion_id, job.from_brain, job.to_brain, brief, now);
-        const body = try std.fmt.allocPrint(arena, "🧠 Brain switched: {s} → {s}. {s} keeps this conversation; recent history{s} carries over.", .{
+        // The handoff brief takes a while, and the chat may be supervised by now.
+        const allowed = !job.other_agent or companions.mayGoOnWith(svc.store.conn, job.thread_id, job.provider);
+        if (allowed) {
+            revision = try svc.store.setThreadBrain(job.workspace_id, job.thread_id, job.provider, job.model);
+            try companions.recordHandoff(svc.store.conn, job.companion_id, job.from_brain, job.to_brain, brief, now);
+        }
+        const body = if (allowed) try std.fmt.allocPrint(arena, "🧠 Brain switched: {s} → {s}. {s} keeps this conversation; recent history{s} carries over.", .{
             job.from_brain, job.to_brain, job.name, if (brief.len > 0) " and the handoff brief" else "",
-        });
+        }) else try std.fmt.allocPrint(arena, "🧠 Brain not switched to {s}. {s}", .{ job.to_brain, access_level.BRAIN_REFUSAL });
         const message_id = try std.fmt.allocPrint(arena, "brain-switch:{s}:{d}", .{ job.thread_id, now });
         const write = try svc.store.appendMessage(.{
             .mutation = .{ .request_key = message_id, .client_id = "daemon" },
@@ -26737,8 +26743,10 @@ fn performBrainSwitch(daemon: *Daemon, svc: *StoreService, arena: std.mem.Alloca
         revision = @max(revision, write.store_revision);
         // Keep the companion's saved brain in step with its thread, then put
         // its effort and speed back on the thread (the switch reset them).
-        companions_revision = companions.setBrain(svc.store.conn, job.companion_id, job.provider, job.model orelse "", job.effort, job.speed, now) catch null;
-        if (syncCompanionThreadPrefsLocked(svc, job.workspace_id, job.thread_id)) |synced| revision = @max(revision, synced);
+        if (allowed) {
+            companions_revision = companions.setBrain(svc.store.conn, job.companion_id, job.provider, job.model orelse "", job.effort, job.speed, now) catch null;
+            if (syncCompanionThreadPrefsLocked(svc, job.workspace_id, job.thread_id)) |synced| revision = @max(revision, synced);
+        }
     }
     daemon.appendJournalEntry(.chat_thread, job.thread_id, job.workspace_id, .{ .store = revision });
     if (companions_revision != null) daemon.appendJournalEntry(.companions, job.companion_id, null, .{ .store = revision });
@@ -26821,8 +26829,11 @@ fn companionBrainSwitchResponse(daemon: *Daemon, id_value: std.json.Value, param
             .provider = try arena.dupe(u8, if (code < names.len) names[code] else "unknown"),
             .model = if (row.nullableText(1)) |value| try arena.dupe(u8, value) else null,
             .messages = row.int(2),
+            .may_switch = companions.mayGoOnWith(svc.store.conn, thread_id, provider),
         };
     };
+    const other_agent = !std.mem.eql(u8, current.provider, provider);
+    if (other_agent and !current.may_switch) return try errorResponseAlloc(allocator, id_value, access_level.REFUSAL_CODE, access_level.BRAIN_REFUSAL);
     const from_brain = try brainLabelAlloc(arena, current.provider, current.model);
     const to_brain = try brainLabelAlloc(arena, provider, model);
 
@@ -26838,6 +26849,7 @@ fn companionBrainSwitchResponse(daemon: *Daemon, id_value: std.json.Value, param
         .model = try page.dupe(u8, model),
         .from_brain = try page.dupe(u8, from_brain),
         .to_brain = try page.dupe(u8, to_brain),
+        .other_agent = other_agent,
         .effort = if (effort) |value| try page.dupe(u8, value) else null,
         .speed = if (speed) |value| try page.dupe(u8, value) else null,
         // A brief from an empty conversation has nothing to say.
@@ -47691,6 +47703,86 @@ test "a companion's new conversation keeps the access of the one before" {
             try std.testing.expectEqual(runs, (try AccessTest.settled(&daemon, turn_id)).request.access_mode);
         }
         try std.testing.expectEqual(runs, (try S.saved(&daemon, arena, next)) orelse .full_access);
+    }
+}
+
+test "a supervised companion moves only to an agent that asks before it acts" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    daemon.test_force_chat_stub = true;
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const service = daemon.store_service.?;
+    const her = blk: {
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        break :blk (try companions.create(&service.store, std.testing.io, arena, root, .{ .name = "Juniper", .provider = "codex", .model = "gpt-5" }, 1)).companion;
+    };
+    const S = struct {
+        fn exec(d: *Daemon, sql: []const u8, args: anytype) !void {
+            const svc = d.store_service.?;
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            try svc.store.conn.exec(sql, args);
+        }
+        /// The agent saved with her, and the code of the one saved with her chat.
+        fn brain(d: *Daemon, a: std.mem.Allocator, id: []const u8) ![]const u8 {
+            const svc = d.store_service.?;
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            const companion = (try companions.find(svc.store.conn, a, id)).?;
+            const row = (try svc.store.conn.row("select provider from threads where local_thread_id=?", .{companion.thread_id})).?;
+            defer row.deinit();
+            return std.fmt.allocPrint(a, "{s}/{d}", .{ companion.provider, row.int(0) });
+        }
+    };
+    const to = "companion.brain.switch";
+    for ([_][]const u8{ "pi", "custom_acp" }) |provider| {
+        errdefer std.debug.print("to {s}\n", .{provider});
+        try S.exec(&daemon, "update threads set access_mode=1,provider=1 where local_thread_id=?", .{her.thread_id});
+        try S.exec(&daemon, "update companions set provider='codex',model='gpt-5' where id=?", .{her.id});
+        const refused = try testPrRpc(&daemon, arena, to, .{ .companion_id = her.id, .provider = provider, .model = "m", .brief = false });
+        try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(refused));
+        try std.testing.expectEqualStrings("codex/1", try S.brain(&daemon, arena, her.id));
+
+        // Made supervised while the old agent still wrote its brief.
+        const job: BrainSwitchJob = .{
+            .daemon = &daemon,
+            .workspace_id = try arena.dupe(u8, companions.HOME_WORKSPACE_ID),
+            .thread_id = try arena.dupe(u8, her.thread_id),
+            .companion_id = try arena.dupe(u8, her.id),
+            .name = try arena.dupe(u8, "Juniper"),
+            .provider = try arena.dupe(u8, provider),
+            .model = null,
+            .from_brain = try arena.dupe(u8, "Codex"),
+            .to_brain = try arena.dupe(u8, "Pi"),
+            .other_agent = true,
+            .brief = false,
+        };
+        try performBrainSwitch(&daemon, service, arena, &job, "");
+        try std.testing.expectEqualStrings("codex/1", try S.brain(&daemon, arena, her.id));
+
+        // With full access she may, and there another model is no other agent.
+        try S.exec(&daemon, "update threads set access_mode=0 where local_thread_id=?", .{her.thread_id});
+        _ = try testIssueResult(try testPrRpc(&daemon, arena, to, .{ .companion_id = her.id, .provider = provider, .model = "m", .brief = false }));
+        try std.testing.expect(std.mem.startsWith(u8, try S.brain(&daemon, arena, her.id), provider));
+        try S.exec(&daemon, "update threads set access_mode=1 where local_thread_id=?", .{her.thread_id});
+        _ = try testIssueResult(try testPrRpc(&daemon, arena, to, .{ .companion_id = her.id, .provider = provider, .model = "m2", .brief = false }));
+        // Back to agents that ask.
+        for ([_][]const u8{ "opencode", "claude" }) |asks| {
+            _ = try testIssueResult(try testPrRpc(&daemon, arena, to, .{ .companion_id = her.id, .provider = asks, .model = "m", .brief = false }));
+            try std.testing.expect(std.mem.startsWith(u8, try S.brain(&daemon, arena, her.id), asks));
+        }
     }
 }
 
