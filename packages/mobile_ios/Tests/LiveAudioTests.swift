@@ -427,7 +427,8 @@ final class LiveAudioTeardownTests: XCTestCase {
             return nil
         }
 
-        try await waitUntil("transcript attached") { pill.transcriptFrame?.isEmpty == false }
+        // Showing this window has blocked a CI simulator's main thread for up to 13 seconds.
+        try await waitUntil("transcript attached", timeout: 20) { pill.transcriptFrame?.isEmpty == false }
         let pane = try XCTUnwrap(pill.transcriptFrame)
         XCTAssertEqual(pane.minY, window.safeAreaInsets.top + 104, accuracy: 1)
         for start in 0..<4 {
@@ -439,7 +440,7 @@ final class LiveAudioTeardownTests: XCTestCase {
             for step in 0..<3 {
                 if step > 0 { pill.captionsShown.toggle() }
                 let captions = pill.captionsShown
-                try await waitUntil("start \(start), captions \(captions)") {
+                try await waitUntil("start \(start), captions \(captions)", timeout: 20) {
                     !overlay.touchRect.isEmpty && (overlay.touchRect.height > 80) == captions
                 }
                 overlay.layoutIfNeeded()
