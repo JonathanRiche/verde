@@ -8,7 +8,8 @@
 //! - changed = dirty paths whose hash changed, dirty-at-start paths that are
 //!   clean now, and paths changed by commits the turn made (HEAD moved);
 //! - before = the start copy, or for a path clean at start its HEAD content
-//!   with checkout filters applied (`git cat-file --filters`), or absent;
+//!   with checkout filters applied (`git cat-file --filters`), or absent when
+//!   git confirms HEAD doesn't have it (a failed lookup is unrestorable);
 //! - after = the end copy, or the current bytes for a path clean now;
 //! - attribution = the ledger's decision (mine / shared / unclear / theirs).
 //!
@@ -78,6 +79,8 @@ pub fn changedPaths(
             if (!end_repo.files.contains(entry.key_ptr.*)) try set.put(arena, entry.key_ptr.*, {});
         }
         for (committed) |item| {
+            // Without a known start commit the list is every file in HEAD.
+            if (start_repo.head_unknown) break;
             if (!std.mem.eql(u8, item.root, end_repo.root)) continue;
             for (item.paths) |path| try set.put(arena, path, {});
         }
@@ -129,10 +132,10 @@ pub fn build(
             if (index >= MAX_FILES_PER_REPO) break;
             if (!start_repo.images.contains(path)) try clean_paths.append(arena, path);
         }
-        var head_entries: std.StringHashMapUnmanaged(TreeEntry) = .empty;
+        var in_head: TreeLookup = .{};
         var filtered: std.StringHashMapUnmanaged(void) = .empty;
         if (base_head) |head| if (clean_paths.items.len != 0) {
-            head_entries = try treeEntries(arena, &git, root, head, clean_paths.items);
+            in_head = try treeEntries(arena, &git, root, head, clean_paths.items);
             filtered = try filteredPaths(arena, &git, root, clean_paths.items);
         };
 
@@ -151,8 +154,10 @@ pub fn build(
             }
             const after: Image = end_repo.images.get(path) orelse currentImage(gpa, io, store, root, path);
             const before: Image = start_repo.images.get(path) orelse blk: {
+                if (start_repo.head_unknown) break :blk Image.unrestorable("git could not read the last commit");
                 if (base_head == null) break :blk Image.absent;
-                const entry = head_entries.get(path) orelse break :blk Image.absent;
+                if (in_head.failed.contains(path)) break :blk Image.unrestorable("git could not look it up");
+                const entry = in_head.entries.get(path) orelse break :blk Image.absent;
                 switch (entry.kind) {
                     .symlink => break :blk Image.unrestorable("symbolic link"),
                     .submodule => break :blk Image.unrestorable("submodule"),
@@ -184,17 +189,37 @@ const TreeEntry = struct {
     executable: bool,
 };
 
+pub const TreeLookup = struct {
+    entries: std.StringHashMapUnmanaged(TreeEntry) = .empty,
+    /// Paths git did not answer for. A path in neither map is not in the tree.
+    failed: std.StringHashMapUnmanaged(void) = .empty,
+    /// Git timed out or could not run; asking again would wait as long.
+    gave_up: bool = false,
+
+    fn fail(self: *TreeLookup, arena: std.mem.Allocator, paths: []const []const u8) !void {
+        for (paths) |path| try self.failed.put(arena, path, {});
+    }
+};
+
 /// `ls-tree` entries for `paths` at `head` (literal pathspecs).
-fn treeEntries(arena: std.mem.Allocator, git: *git_changes.Git, root: []const u8, head: []const u8, paths: []const []const u8) !std.StringHashMapUnmanaged(TreeEntry) {
-    var out: std.StringHashMapUnmanaged(TreeEntry) = .empty;
+pub fn treeEntries(arena: std.mem.Allocator, git: *git_changes.Git, root: []const u8, head: []const u8, paths: []const []const u8) !TreeLookup {
+    var out: TreeLookup = .{};
     var start: usize = 0;
     while (start < paths.len) : (start += PATHSPEC_CHUNK) {
         const chunk = paths[start..@min(paths.len, start + PATHSPEC_CHUNK)];
         var args: std.ArrayList([]const u8) = .empty;
         try args.appendSlice(arena, &.{ "ls-tree", "-r", "-z", "--full-tree", head, "--" });
         try args.appendSlice(arena, chunk);
-        const result = git.run(root, args.items, .{}) catch continue;
-        if (!result.ok()) continue;
+        const result = git.run(root, args.items, .{}) catch {
+            try out.fail(arena, paths[start..]);
+            out.gave_up = true;
+            break;
+        };
+        // Every record ends in NUL; anything else is a cut-off answer.
+        if (!result.ok() or (result.stdout.len != 0 and result.stdout[result.stdout.len - 1] != 0)) {
+            try out.fail(arena, chunk);
+            continue;
+        }
         var it = std.mem.splitScalar(u8, result.stdout, 0);
         while (it.next()) |record| {
             // "<mode> SP <type> SP <oid> TAB <path>"
@@ -209,7 +234,7 @@ fn treeEntries(arena: std.mem.Allocator, git: *git_changes.Git, root: []const u8
                 .submodule
             else
                 .blob;
-            try out.put(arena, record[tab + 1 ..], .{ .kind = kind, .oid = oid, .executable = std.mem.eql(u8, mode, "100755") });
+            try out.entries.put(arena, record[tab + 1 ..], .{ .kind = kind, .oid = oid, .executable = std.mem.eql(u8, mode, "100755") });
         }
     }
     return out;

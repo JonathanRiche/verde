@@ -17,6 +17,7 @@
 //! access behind its own mutex and runs git with no daemon lock held.
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 const process_env = @import("../platform/env.zig");
 const checkpoint_store = @import("checkpoint_store.zig");
@@ -64,6 +65,15 @@ pub const Error = error{
 // ---------------------------------------------------------------------------
 // Git process helper
 
+/// Tests: a program to run instead of git, and a short timeout for one git
+/// command. Ignored outside test builds.
+pub const TestGit = struct {
+    executable: ?[]const u8 = null,
+    slow_command: []const u8 = "",
+    slow_timeout_ms: i64 = 0,
+};
+pub var test_git: TestGit = .{};
+
 pub const Git = struct {
     arena: std.mem.Allocator,
     env: std.process.Environ.Map,
@@ -76,7 +86,8 @@ pub const Git = struct {
         env.put("GIT_LITERAL_PATHSPECS", "1") catch return error.OutOfMemory;
         env.put("LC_ALL", "C") catch return error.OutOfMemory;
         env.put("GIT_PAGER", "cat") catch return error.OutOfMemory;
-        const executable = process_env.resolveExecutableInEnvMapAlloc(arena, &env, "git") catch return error.GitUnavailable;
+        const override: ?[]const u8 = if (builtin.is_test) test_git.executable else null;
+        const executable = override orelse process_env.resolveExecutableInEnvMapAlloc(arena, &env, "git") catch return error.GitUnavailable;
         return .{ .arena = arena, .env = env, .executable = executable };
     }
 
@@ -126,6 +137,7 @@ pub const Git = struct {
             log.warn("git {s} failed to run err={s}", .{ args[0], @errorName(err) });
             return error.GitUnavailable;
         };
+        const timeout_ms = if (builtin.is_test and std.mem.eql(u8, test_git.slow_command, args[0])) test_git.slow_timeout_ms else options.timeout_ms;
         var threaded: std.Io.Threaded = .init(self.arena, .{});
         defer threaded.deinit();
         const result = std.process.run(self.arena, threaded.io(), .{
@@ -134,7 +146,7 @@ pub const Git = struct {
             .environ_map = &self.env,
             .stdout_limit = .limited(GIT_STDOUT_LIMIT),
             .stderr_limit = .limited(64 * 1024),
-            .timeout = .{ .duration = .{ .raw = .fromMilliseconds(options.timeout_ms), .clock = .awake } },
+            .timeout = .{ .duration = .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake } },
         }) catch |err| {
             log.warn("git {s} failed to run err={s}", .{ args[0], @errorName(err) });
             return error.GitUnavailable;
@@ -225,6 +237,17 @@ pub fn headOid(git: *Git, repo: []const u8) Error!?[]const u8 {
     if (!result.ok()) return null;
     const oid = std.mem.trim(u8, result.stdout, " \t\r\n");
     return if (oid.len == 0) null else oid;
+}
+
+/// `headOid` for callers that act on "no commit yet": null only when git
+/// confirms an unborn branch, an error whenever HEAD could not be read.
+fn headOidOrUnborn(git: *Git, repo: []const u8) Error!?[]const u8 {
+    if (try headOid(git, repo)) |oid| return oid;
+    const ref = try git.output(repo, &.{ "symbolic-ref", "-q", "HEAD" }, .{});
+    const listed = try git.run(repo, &.{ "for-each-ref", "--format=%(refname)", ref }, .{});
+    // A damaged branch is not listed either, but git warns about it.
+    if (!listed.ok() or listed.stdout.len != 0 or listed.stderr.len != 0) return error.GitUnavailable;
+    return null;
 }
 
 /// Paths whose content differs between commits `from` and `to` (renames as
@@ -449,9 +472,12 @@ pub const RepoSnapshot = struct {
     files: std.StringArrayHashMapUnmanaged(u64) = .empty,
     /// False when the repository was too dirty to track.
     complete: bool = true,
-    /// HEAD commit when captured with a checkpoint store (null: unborn or
-    /// not captured).
+    /// HEAD commit when captured with a checkpoint store (null: unborn, not
+    /// captured, or `head_unknown`).
     head: ?[]const u8 = null,
+    /// HEAD could not be read, so nothing is known about files that were
+    /// clean when captured.
+    head_unknown: bool = false,
     /// Dirty path -> exact copy; filled only when captured with a store.
     images: std.StringArrayHashMapUnmanaged(checkpoint_store.Image) = .empty,
 };
@@ -503,9 +529,12 @@ pub fn captureSnapshotWith(gpa: std.mem.Allocator, paths: []const []const u8, op
             error.OutOfMemory => return error.OutOfMemory,
             else => continue,
         };
-        if (capture != null) repo.head = headOid(&git, top) catch |err| switch (err) {
+        if (capture != null) repo.head = headOidOrUnborn(&git, top) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => null,
+            else => blk: {
+                repo.head_unknown = true;
+                break :blk null;
+            },
         };
         if (entries) |list| {
             for (list) |entry| {

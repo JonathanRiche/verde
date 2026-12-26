@@ -512,18 +512,33 @@ pub fn preview(env: *const Env, request: protocol.PreviewRequest) Error!PreviewO
     var committed: std.StringHashMapUnmanaged(void) = .empty;
     committedSince(arena, range, &committed) catch {};
 
-    var files: std.ArrayList(PlanFile) = .empty;
-    var listed: std.ArrayList(protocol.PreviewFile) = .empty;
-    var already: u32 = 0;
-    var omitted: u32 = 0;
-    for (groups.values()) |history| {
+    const candidates = arena.alloc(Candidate, groups.count()) catch return error.OutOfMemory;
+    for (groups.values(), candidates) |history, *candidate| {
         const records = history.items;
         const root = records[0].root;
         const path = records[0].path;
         var current = turn_checkpoints.readCurrent(env.gpa, env.io, root, path);
         defer current.deinit(env.gpa);
         const busy_by: ?[]const u8 = if (env.busy) |busy| busy(env.ctx, arena, request.workspace_id, request.local_thread_id, root, path) else null;
-        const planned = turn_checkpoints.planFile(env.io, env.store, .{ .root = root, .path = path, .records = records }, current.image, busy_by);
+        candidate.* = .{
+            .root = root,
+            .path = path,
+            .base_head = records[0].base_head,
+            .busy_by = busy_by,
+            .planned = turn_checkpoints.planFile(env.io, env.store, .{ .root = root, .path = path, .records = records }, current.image, busy_by),
+        };
+    }
+    try checkDeletions(arena, candidates);
+
+    var files: std.ArrayList(PlanFile) = .empty;
+    var listed: std.ArrayList(protocol.PreviewFile) = .empty;
+    var already: u32 = 0;
+    var omitted: u32 = 0;
+    for (candidates) |candidate| {
+        const root = candidate.root;
+        const path = candidate.path;
+        const busy_by = candidate.busy_by;
+        const planned = candidate.planned;
         const earlier_touch = blk: {
             const conn = env.lock(env.ctx);
             defer env.unlock(env.ctx);
@@ -622,6 +637,66 @@ pub fn preview(env: *const Env, request: protocol.PreviewRequest) Error!PreviewO
         .turns_without_checkpoint = turns_without_checkpoint,
         .notes = notes.items,
     } };
+}
+
+/// One file of a preview before it is listed.
+const Candidate = struct {
+    root: []const u8,
+    path: []const u8,
+    /// HEAD when the oldest rewound turn that touched the file started.
+    base_head: ?[]const u8,
+    busy_by: ?[]const u8,
+    planned: turn_checkpoints.Planned,
+};
+
+/// Check every planned deletion against the commit its oldest turn started
+/// from: a saved "did not exist" may come from a git lookup that failed. A
+/// file that is in that commit is not offered; if git can't tell, the file is
+/// offered but not ticked. Runs git; call with no locks held.
+fn checkDeletions(arena: std.mem.Allocator, candidates: []Candidate) Error!void {
+    var batches: std.StringArrayHashMapUnmanaged(std.ArrayList(*Candidate)) = .empty;
+    for (candidates) |*candidate| {
+        if (candidate.planned.status != .restore or candidate.planned.target.kind != .absent) continue;
+        const base = candidate.base_head orelse {
+            doubtDeletion(&candidate.planned);
+            continue;
+        };
+        const key = std.fmt.allocPrint(arena, "{s}\x00{s}", .{ candidate.root, base }) catch return error.OutOfMemory;
+        const entry = batches.getOrPut(arena, key) catch return error.OutOfMemory;
+        if (!entry.found_existing) entry.value_ptr.* = .empty;
+        entry.value_ptr.append(arena, candidate) catch return error.OutOfMemory;
+    }
+    if (batches.count() == 0) return;
+
+    var git: ?git_changes.Git = git_changes.Git.init(arena) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => null,
+    };
+    defer if (git) |*value| value.deinit();
+    var gave_up = git == null;
+    for (batches.values()) |batch| {
+        const paths = arena.alloc([]const u8, batch.items.len) catch return error.OutOfMemory;
+        for (batch.items, paths) |candidate, *path| path.* = candidate.path;
+        var lookup: turn_checkpoints.TreeLookup = .{};
+        if (!gave_up) {
+            lookup = turn_checkpoints.treeEntries(arena, &git.?, batch.items[0].root, batch.items[0].base_head.?, paths) catch return error.OutOfMemory;
+        }
+        for (batch.items) |candidate| {
+            if (gave_up or lookup.failed.contains(candidate.path)) {
+                doubtDeletion(&candidate.planned);
+            } else if (lookup.entries.contains(candidate.path)) {
+                candidate.planned.status = .unrestorable;
+                candidate.planned.default_selected = false;
+                candidate.planned.reason = "already in git before this chat's change, so it is kept";
+            }
+        }
+        if (lookup.gave_up) gave_up = true;
+    }
+}
+
+fn doubtDeletion(planned: *turn_checkpoints.Planned) void {
+    planned.default_selected = false;
+    if (planned.reason.len == 0) planned.reason = "not sure this chat created it";
 }
 
 fn earlierTouch(conn: zqlite.Conn, request: protocol.PreviewRequest, target_started: i64, root: []const u8, path: []const u8) !bool {
@@ -2255,4 +2330,219 @@ test "turn_rewind a files-only rewind that restores nothing records nothing, and
     count.deinit();
 
     try testing.expectError(error.UnknownRewind, undo(&env, .{ .workspace_id = "ws", .local_thread_id = "chat-a", .rewind_id = "rewind-0-none" }));
+}
+
+/// Make git run through a shell script that first tries `rule` (a `case`
+/// branch over the whole command line) and passes everything else on.
+fn fakeGit(f: *Fixture, arena: std.mem.Allocator, rule: []const u8) !void {
+    git_changes.test_git = .{};
+    var real = try git_changes.Git.init(arena);
+    defer real.deinit();
+    const path = try std.fs.path.join(arena, &.{ f.repo.store_root, "fake-git" });
+    std.Io.Dir.cwd().deleteFile(testing.io, path) catch {};
+    const script = try std.fmt.allocPrint(arena, "#!/bin/sh\ncase \" $* \" in {s} ;; esac\nexec '{s}' \"$@\"\n", .{ rule, real.executable });
+    try checkpoint_store.writeSynced(testing.io, path, script, 0o755);
+    git_changes.test_git = .{ .executable = path, .slow_command = "ls-tree", .slow_timeout_ms = 200 };
+}
+
+/// One turn in a repository with `a.txt`, `b.txt` and `keep.txt`: edits
+/// `a.txt`, commits an edit of `b.txt`, creates `new.txt`. The fake git, if
+/// any, is gone once the turn's own work is done when `only_at_start`.
+const OneTurn = struct {
+    only_at_start: bool = false,
+
+    pub fn apply(self: @This(), r: *turn_checkpoints.TestRepo) !void {
+        const fake = git_changes.test_git;
+        git_changes.test_git = .{};
+        try r.write("a.txt", "a1\n");
+        try r.write("b.txt", "b1\n");
+        _ = try r.git(&.{ "add", "b.txt" });
+        _ = try r.git(&.{ "commit", "-q", "-m", "turn" });
+        try r.write("new.txt", "made by the chat\n");
+        if (!self.only_at_start) git_changes.test_git = fake;
+    }
+
+    fn seed(f: *Fixture) !void {
+        try f.repo.write("a.txt", "a0\n");
+        try f.repo.write("b.txt", "b0\n");
+        try f.repo.write("keep.txt", "never touched\n");
+        try f.repo.commitAll("base");
+        try f.addMessage(0, 0, "m1", "prompt");
+        try f.addTurn("t1", "chat-a", "m1", 100, "uuid-1");
+    }
+};
+
+/// Preview going back to the first message, then apply every listed file.
+fn rewindAll(f: *Fixture, arena: std.mem.Allocator, plans: *Plans) !protocol.PreviewResult {
+    var env = f.env();
+    const outcome = try preview(&env, .{ .workspace_id = "ws", .local_thread_id = "chat-a", .message_id = "m1" });
+    try plans.put(outcome.plan, env.now_ms);
+    var applied = try apply(&env, outcome.plan, .{
+        .workspace_id = "ws",
+        .local_thread_id = "chat-a",
+        .plan_id = outcome.result.plan_id,
+        .conversation = false,
+        .files = try allFiles(f, arena, outcome.result),
+    });
+    applied.deinit();
+    return outcome.result;
+}
+
+fn expectNotOffered(result: protocol.PreviewResult, path: []const u8) !void {
+    const file = previewFile(result, path) orelse return error.TestFileNotListed;
+    try testing.expectEqual(protocol.FileStatus.unrestorable, file.status);
+    try testing.expect(!file.selectable and !file.default_selected);
+    try testing.expect(file.reason.len != 0);
+}
+
+/// Save a turn's checkpoint while git's file lookup breaks as `rule` says,
+/// then go back: no file may be lost.
+fn expectFilesKept(rule: []const u8) !void {
+    defer git_changes.test_git = .{};
+    const f = (try Fixture.init()) orelse return error.SkipZigTest;
+    defer f.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try OneTurn.seed(f);
+    try fakeGit(f, arena, rule);
+    try f.turn("t1", "chat-a", OneTurn{});
+    git_changes.test_git = .{};
+
+    var plans = Plans.init(testing.allocator);
+    defer plans.deinit();
+    const result = try rewindAll(f, arena, &plans);
+    try testing.expectEqualStrings("a1\n", try f.repo.read("a.txt"));
+    try testing.expectEqualStrings("b1\n", try f.repo.read("b.txt"));
+    try testing.expectEqualStrings("made by the chat\n", try f.repo.read("new.txt"));
+    try expectNotOffered(result, "a.txt");
+    try expectNotOffered(result, "b.txt");
+    try expectNotOffered(result, "new.txt");
+}
+
+test "turn_rewind keeps files whose lookup in git failed while the checkpoint was saved" {
+    try expectFilesKept("*' ls-tree '*) exit 128");
+}
+
+test "turn_rewind keeps files whose lookup in git timed out while the checkpoint was saved" {
+    try expectFilesKept("*' ls-tree '*) exec sleep 20");
+}
+
+test "turn_rewind keeps every file when the last commit could not be read at the start of the turn" {
+    defer git_changes.test_git = .{};
+    for ([_][]const u8{ "*'HEAD^{commit}'*) exit 1", "*'HEAD^{commit}'*) kill -9 $$" }) |rule| {
+        const f = (try Fixture.init()) orelse return error.SkipZigTest;
+        defer f.deinit();
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        try OneTurn.seed(f);
+        try fakeGit(f, arena, rule);
+        try f.turn("t1", "chat-a", OneTurn{ .only_at_start = true });
+
+        var plans = Plans.init(testing.allocator);
+        defer plans.deinit();
+        const result = try rewindAll(f, arena, &plans);
+        try testing.expectEqualStrings("a1\n", try f.repo.read("a.txt"));
+        try testing.expectEqualStrings("b1\n", try f.repo.read("b.txt"));
+        try testing.expectEqualStrings("never touched\n", try f.repo.read("keep.txt"));
+        try testing.expectEqualStrings("made by the chat\n", try f.repo.read("new.txt"));
+        try expectNotOffered(result, "a.txt");
+        try expectNotOffered(result, "new.txt");
+        // Not every file of the repository counts as changed by the turn.
+        try testing.expect(previewFile(result, "keep.txt") == null);
+    }
+}
+
+/// A saved turn whose records claim `a.txt` and `b.txt` did not exist before,
+/// as versions wrote that read a failed lookup that way.
+fn seedWrongRecords(f: *Fixture) !void {
+    try OneTurn.seed(f);
+    try f.turn("t1", "chat-a", OneTurn{});
+    try f.store.conn.exec("update chat_turn_checkpoints set before_kind = 0, before_oid = null, before_mode = 0 where path in ('a.txt', 'b.txt')", .{});
+}
+
+fn expectOfferedUnticked(result: protocol.PreviewResult, path: []const u8) !void {
+    const file = previewFile(result, path) orelse return error.TestFileNotListed;
+    try testing.expectEqual(protocol.FileStatus.restore, file.status);
+    try testing.expect(file.selectable and !file.default_selected);
+    try testing.expect(file.reason.len != 0);
+}
+
+test "turn_rewind does not delete a file an old record wrongly calls new" {
+    const f = (try Fixture.init()) orelse return error.SkipZigTest;
+    defer f.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try seedWrongRecords(f);
+
+    var plans = Plans.init(testing.allocator);
+    defer plans.deinit();
+    const result = try rewindAll(f, arena, &plans);
+    try testing.expectEqualStrings("a1\n", try f.repo.read("a.txt"));
+    try testing.expectEqualStrings("b1\n", try f.repo.read("b.txt"));
+    try expectNotOffered(result, "a.txt");
+    try expectNotOffered(result, "b.txt");
+    // The file the turn really created is still ticked and removed.
+    const created = previewFile(result, "new.txt").?;
+    try testing.expectEqual(protocol.FileAction.delete, created.action);
+    try testing.expect(created.selectable and created.default_selected);
+    try testing.expect(!f.repo.exists("new.txt"));
+}
+
+test "turn_rewind offers deletions unticked when the commit the turn started from is missing" {
+    const f = (try Fixture.init()) orelse return error.SkipZigTest;
+    defer f.deinit();
+    try seedWrongRecords(f);
+    try f.store.conn.exec("update chat_turn_checkpoints set base_head = '1111111111111111111111111111111111111111'", .{});
+    var env = f.env();
+    var plans = Plans.init(testing.allocator);
+    defer plans.deinit();
+    const outcome = try preview(&env, .{ .workspace_id = "ws", .local_thread_id = "chat-a", .message_id = "m1" });
+    try plans.put(outcome.plan, env.now_ms);
+    for ([_][]const u8{ "a.txt", "b.txt", "new.txt" }) |path| try expectOfferedUnticked(outcome.result, path);
+}
+
+test "turn_rewind offers deletions unticked when git hangs during the preview" {
+    const f = (try Fixture.init()) orelse return error.SkipZigTest;
+    defer f.deinit();
+    defer git_changes.test_git = .{};
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    try seedWrongRecords(f);
+    try fakeGit(f, arena_state.allocator(), "*' ls-tree '*) exec sleep 20");
+    var env = f.env();
+    var plans = Plans.init(testing.allocator);
+    defer plans.deinit();
+    const outcome = try preview(&env, .{ .workspace_id = "ws", .local_thread_id = "chat-a", .message_id = "m1" });
+    try plans.put(outcome.plan, env.now_ms);
+    for ([_][]const u8{ "a.txt", "b.txt", "new.txt" }) |path| try expectOfferedUnticked(outcome.result, path);
+}
+
+test "turn_rewind offers a created file unticked in a repository without commits" {
+    const f = (try Fixture.init()) orelse return error.SkipZigTest;
+    defer f.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try f.repo.write("mine.txt", "the user's file\n");
+    try f.addMessage(0, 0, "m1", "prompt");
+    try f.addTurn("t1", "chat-a", "m1", 100, "uuid-1");
+    const Edit = struct {
+        pub fn apply(_: @This(), r: *turn_checkpoints.TestRepo) !void {
+            try r.write("mine.txt", "edited by the chat\n");
+            try r.write("new.txt", "made by the chat\n");
+        }
+    };
+    try f.turn("t1", "chat-a", Edit{});
+
+    var plans = Plans.init(testing.allocator);
+    defer plans.deinit();
+    const result = try rewindAll(f, arena, &plans);
+    try testing.expect(previewFile(result, "mine.txt").?.default_selected);
+    try testing.expectEqualStrings("the user's file\n", try f.repo.read("mine.txt"));
+    const created = previewFile(result, "new.txt").?;
+    try testing.expect(created.selectable and !created.default_selected);
+    try testing.expect(!f.repo.exists("new.txt"));
 }
