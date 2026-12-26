@@ -2912,6 +2912,7 @@ pub fn steerDaemonChatTurn(
     steer_id: []const u8,
     prompt: []const u8,
     images: []const ChatImageAttachment,
+    access_mode: []const u8,
 ) !void {
     var image_paths: std.ArrayList([]const u8) = .empty;
     defer image_paths.deinit(self.allocator);
@@ -2923,6 +2924,8 @@ pub fn steerDaemonChatTurn(
         .steer_id = steer_id,
         .prompt = prompt,
         .image_paths = image_paths.items,
+        // A switch just now may not have been saved in the daemon yet.
+        .access_mode = access_mode,
     }, 6);
     defer self.allocator.free(response);
     try classifyDaemonSteerResponse(self.allocator, response);
@@ -9615,7 +9618,7 @@ pub fn issuePendingProviderSteer(
     defer if (steer_id) |value| self.allocator.free(value);
     var steer_failure: ?anyerror = null;
     if (daemon_steer and steer_id != null) {
-        self.steerDaemonChatTurn(daemon_turn_id.?, steer_id.?, owned_prompt, images.items) catch |err| {
+        self.steerDaemonChatTurn(daemon_turn_id.?, steer_id.?, owned_prompt, images.items, @tagName(thread.access_mode)) catch |err| {
             steer_failure = err;
         };
     } else if (daemon_steer) {

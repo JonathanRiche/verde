@@ -355,6 +355,12 @@ pub const RunSlashCommandRequest = struct {
     command: ProviderSlashCommandId,
     raw_text: []const u8,
     args: []const u8,
+    /// The chat's access level. True as well when it isn't known.
+    supervised: bool = true,
+    /// Set for a supervised chat only: gets what the person has to know before
+    /// the command runs.
+    on_stream_event: ?*const fn (?*anyopaque, StreamEvent) void = null,
+    stream_context: ?*anyopaque = null,
 };
 
 pub const RunSlashCommandResult = struct {

@@ -3500,6 +3500,7 @@ export function createAppStore() {
     activeTurn: activeFollowupTurn,
     kind: (pane) => followupKind(routeThread(pane).provider ?? pane.provider, routeThread(pane).harness),
     remote: (pane) => connectionFor(pane) !== 'local',
+    access: (pane) => routeThread(pane).access_mode ?? pane.access_mode,
     rpc: paneRpc,
     busy: sending,
     notice: setNotice,

@@ -42,6 +42,8 @@ interface FollowupDependencies {
   activeTurn: (pane: LivePane) => string | null
   kind: (pane: LivePane) => FollowupKind
   remote: (pane: LivePane) => boolean
+  /// The level the chat shows; a switch just now may not be saved yet.
+  access?: (pane: LivePane) => string | null | undefined
   rpc: (pane: LivePane, method: string, params: unknown) => Promise<RpcEnvelope>
   start: (pane: LivePane, followup: PendingFollowup) => Promise<void>
   busy: () => boolean
@@ -138,6 +140,7 @@ export function createFollowupApi(deps: FollowupDependencies) {
       const response = await deps.rpc(pane, 'chat.turn.steer', {
         turn_id: value.turn_id, steer_id: value.steer_id, prompt: value.text,
         image_paths: value.images.map((image) => image.path),
+        access_mode: deps.access?.(pane) ?? undefined,
       })
       if (value.delivery !== 'uncertain' && steerCanFallback(response)) {
         update(pane, value, { state: 'fallback_next_turn', delivery: 'unsent' })

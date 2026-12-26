@@ -106,6 +106,13 @@ describe('follow-up contract', () => {
     expect(f.starts).toHaveLength(1)
     expect(steerCanFallback({ error: { code: 'invalid_state', message: 'steer request is still in progress' } })).toBe(false)
   })
+  test('a steer names the level the chat shows', async () => {
+    for (const [shown, named] of [['supervised', 'supervised'], ['full_access', 'full_access'], [null, undefined]]) {
+      const f = fixture({ access: () => shown })
+      await f.submit(pane, 'more', [])
+      expect(f.calls.map(([, method, value]) => [method, JSON.parse(JSON.stringify(value)).access_mode])).toEqual([['chat.turn.steer', named]])
+    }
+  })
   test('ambiguous steer reconciles recorded delivery without resending to the provider', async () => {
     const calls = []
     const f = fixture({ rpc: async (_pane, method, params) => {

@@ -4,6 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const provider_diagnostics = @import("diagnostics.zig");
 const codex_chat_keys = @import("codex_chat_keys.zig");
+const codex_full_access = @import("codex_full_access.zig");
 const codex_launch = @import("codex_launch.zig");
 const codex_orphans = @import("codex_orphans.zig");
 const codex_peer = @import("codex_peer.zig");
@@ -614,6 +615,10 @@ pub const Client = struct {
             self.left_out_line = null;
         }
 
+        // Last before the message goes out, so that no refusal loses it.
+        if (!request.mid_task_reply) {
+            if (supervised) try self.sayFullAccessBefore(thread_id, request) else try codex_full_access.note(self.owned_server_generation orelse 0, thread_id, false);
+        }
         runtime_log.trace("codex.sendPrompt starting turn thread_id_len={d}", .{thread_id.len});
         const reply = try self.startTurnAndCollectReply(allocator, thread_id, request);
         errdefer allocator.free(reply);
@@ -702,6 +707,7 @@ pub const Client = struct {
         const thread_id = request.thread_id orelse return error.MissingThreadId;
         try self.ensureConnected();
         try self.ensureThreadLoaded(thread_id, RPC_WAIT);
+        if (request.supervised) try self.sayFullAccessBefore(thread_id, request) else try codex_full_access.note(self.owned_server_generation orelse 0, thread_id, false);
 
         const args = std.mem.trim(u8, request.args, " \t\r\n");
         if (args.len == 0 or std.mem.eql(u8, args, "status")) {
@@ -769,6 +775,7 @@ pub const Client = struct {
         const thread_id = request.thread_id orelse return error.MissingThreadId;
         try self.ensureConnected();
         try self.ensureThreadLoaded(thread_id, RPC_WAIT);
+        if (request.supervised) try self.sayFullAccessBefore(thread_id, request) else try codex_full_access.note(self.owned_server_generation orelse 0, thread_id, false);
 
         const review_text = try self.callReviewStartAndWait(allocator, thread_id, request.args);
         defer allocator.free(review_text);
@@ -1767,6 +1774,16 @@ pub const Client = struct {
             if (id == .string and std.mem.eql(u8, id.string, thread_id)) return true;
         }
         return false;
+    }
+
+    /// Tells the person of a supervised chat, before `request` goes out, that
+    /// something may still run with full access.
+    fn sayFullAccessBefore(self: *Client, thread_id: []const u8, request: anytype) !void {
+        const on_event = request.on_stream_event orelse return;
+        const server = self.owned_server_generation orelse 0;
+        if (!codex_full_access.isDue(server, thread_id)) return;
+        try codex_full_access.note(server, thread_id, true);
+        on_event(request.stream_context, .{ .message = .{ .title = "Supervised chat", .body = codex_full_access.LINE } });
     }
 
     /// Whether Codex may load this idle thread anew without ending anything
@@ -8221,6 +8238,9 @@ const FakeCodexChats = struct {
         } else if (is(method, "thread/unsubscribe")) {
             self.named(params).open = false;
             try out.append(arena, try ok(arena, id, "{\"status\":\"unsubscribed\"}"));
+        } else if (is(method, "review/start")) {
+            try out.append(arena, try ok(arena, id, "{\"turn\":{\"id\":\"t\"}}"));
+            try out.append(arena, try arena.print("{{\"method\":\"thread/status/changed\",\"params\":{{\"threadId\":\"c-{d}\",\"status\":{{\"type\":\"idle\"}}}}}}", .{self.indexOf(params)}));
         } else if (is(method, "turn/start")) {
             const index = self.indexOf(params);
             self.chats[index].enter(params);
@@ -8349,6 +8369,170 @@ const ChatKeyTest = struct {
         try std.testing.expect(found == null);
     }
 };
+
+test "a Codex chat says once that it had full access before" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var tmp = try codex_project.TestFolder.init(allocator);
+    defer tmp.deinit(allocator);
+    try tmp.dir.createDirPath(std.testing.io, ".codex/rules");
+
+    const Chat = struct {
+        codex: *FakeCodexChats,
+        lines: usize = 0,
+        project_lines: usize = 0,
+        /// What Codex had to do before this.
+        earlier: usize = 0,
+        cwd: []const u8 = "/repo",
+        /// Another message goes out supervised while this one runs.
+        switches: bool = false,
+
+        fn event(context: ?*anyopaque, update: provider_types.StreamEvent) void {
+            const chat: *@This() = @ptrCast(@alignCast(context.?));
+            if (update != .message) return;
+            if (std.mem.eql(u8, update.message.body, codex_full_access.LINE)) {
+                chat.lines += 1;
+                // The person reads it before Codex has the message or command.
+                std.testing.expectEqual(chat.earlier, chat.begun()) catch unreachable;
+            }
+            if (std.mem.startsWith(u8, update.message.body, "This project has its own Codex settings")) chat.project_lines += 1;
+        }
+
+        fn turnStarted(context: ?*anyopaque, _: []const u8) void {
+            const chat: *@This() = @ptrCast(@alignCast(context.?));
+            if (!chat.switches) return;
+            chat.switches = false;
+            chat.send("c-0", .on_request) catch unreachable;
+        }
+
+        fn send(chat: *@This(), thread_id: ?[]const u8, policy: provider_types.ApprovalPolicy) !void {
+            return chat.sendAs(thread_id, policy, false);
+        }
+
+        fn sendAs(chat: *@This(), thread_id: ?[]const u8, policy: provider_types.ApprovalPolicy, side_reply: bool) !void {
+            chat.earlier = chat.begun();
+            const result = try ChatKeyTest.prompt(.{
+                .prompt = "hi",
+                .thread_id = thread_id,
+                .cwd = chat.cwd,
+                .approval_policy = policy,
+                .sandbox_mode = if (policy == .never) .danger_full_access else .workspace_write,
+                .mid_task_reply = side_reply,
+                .stream_context = chat,
+                .on_stream_event = event,
+                .on_turn_id = turnStarted,
+            });
+            allocator.free(result.thread_id);
+            allocator.free(result.reply_text);
+        }
+
+        fn command(chat: *@This(), id: provider_types.ProviderSlashCommandId, supervised: bool) !void {
+            chat.earlier = chat.begun();
+            var client = try Client.init(allocator, .{ .launch_on_connect = false });
+            defer client.deinit();
+            const result = try client.runSlashCommand(allocator, .{
+                .command = id,
+                .thread_id = "c-0",
+                .raw_text = "",
+                .args = if (id == .goal) "x" else "",
+                .supervised = supervised,
+                .on_stream_event = if (supervised) event else null,
+                .stream_context = chat,
+            });
+            result.deinit(allocator);
+            try std.testing.expectEqual(chat.earlier + 1, chat.begun());
+        }
+
+        fn begun(chat: *@This()) usize {
+            return chat.codex.asked("\"turn/start\"") + chat.codex.asked("\"review/start\"") + chat.codex.asked("\"thread/goal/set\"");
+        }
+
+        fn said(chat: *@This(), count: usize) !void {
+            try std.testing.expectEqual(count, chat.lines);
+            chat.lines = 0;
+        }
+    };
+    var t: ChatKeyTest = .{};
+    try t.start(true);
+    defer t.stop();
+    var seen: Chat = .{ .codex = &t.codex };
+
+    // Never full access: not after a command that loads the chat either, nor
+    // for a side reply.
+    try seen.send(null, .on_request);
+    for ([_]provider_types.ProviderSlashCommandId{ .goal, .review }) |id| {
+        t.codex.chats[0].loaded = false;
+        try seen.command(id, true);
+    }
+    try seen.send("c-0", .on_request);
+    try seen.sendAs("c-0", .never, true);
+    try seen.send("c-0", .on_request);
+    try seen.said(0);
+
+    // Once per switch, there and back twice, and for that chat only.
+    try seen.send(null, .on_request);
+    for (0..2) |_| {
+        for (0..2) |_| try seen.send("c-0", .never);
+        try seen.said(0);
+        try seen.send("c-1", .on_request);
+        try seen.said(0);
+        try seen.send("c-0", .on_request);
+        try seen.said(1);
+        try seen.send("c-0", .on_request);
+        try seen.said(0);
+    }
+
+    // A refused message in between doesn't lose it. Refused by Codex itself, it
+    // has said so already.
+    for ([_]bool{ false, true }) |by_codex| {
+        try seen.send("c-0", .never);
+        t.codex.says_reviewer = by_codex;
+        t.codex.refuses_turn = if (by_codex) "no" else null;
+        try std.testing.expect(if (seen.send("c-0", .on_request)) |_| false else |_| true);
+        t.codex.says_reviewer = true;
+        t.codex.refuses_turn = null;
+        try seen.said(@intFromBool(by_codex));
+        try seen.send("c-0", .on_request);
+        try seen.said(@intFromBool(!by_codex));
+    }
+
+    // Switched while a turn with full access runs.
+    seen.switches = true;
+    try seen.send("c-0", .never);
+    try seen.said(1);
+
+    // Beside the line about the project's settings.
+    try seen.send("c-0", .never);
+    seen.cwd = tmp.path;
+    try seen.send("c-0", .on_request);
+    try std.testing.expectEqual(@as(usize, 1), seen.project_lines);
+    try seen.said(1);
+
+    // A command that comes first says it, and then no message does. One of a
+    // chat that has full access doesn't.
+    for ([_]provider_types.ProviderSlashCommandId{ .goal, .review }) |id| {
+        try seen.send("c-0", .never);
+        try seen.command(id, false);
+        try seen.said(0);
+        try seen.command(id, true);
+        try seen.said(1);
+        try seen.command(id, true);
+        try seen.send("c-0", .on_request);
+        try seen.said(0);
+    }
+
+    // A command with full access counts like a message, also the first one on a
+    // new app-server, where nothing from before is left.
+    for ([_]provider_types.ProviderSlashCommandId{ .goal, .review }) |id| {
+        try seen.send("c-0", .never);
+        try adoptOwnedServerForTest(t.server.url, &t.token);
+        try seen.send("c-0", .on_request);
+        try seen.said(0);
+        try seen.command(id, false);
+        try seen.send("c-0", .on_request);
+        try seen.said(1);
+    }
+}
 
 test "a supervised Codex chat leaves the project's own Codex settings out, a chat with full access doesn't" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;

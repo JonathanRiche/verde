@@ -13659,6 +13659,7 @@ pub const AppState = struct {
             .command = command.id,
             .raw_text = try page_alloc.dupe(u8, raw_text),
             .args = try page_alloc.dupe(u8, args),
+            .access_mode = @tagName(thread.access_mode),
         };
         errdefer {
             if (request.thread_id) |thread_id| page_alloc.free(thread_id);

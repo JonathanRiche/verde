@@ -51,6 +51,8 @@ pub const SlashCommandWorkerRequest = struct {
     command: provider_types.ProviderSlashCommandId,
     raw_text: []u8,
     args: []u8,
+    /// A switch just now may not have been saved in the daemon yet.
+    access_mode: []const u8,
 };
 
 const ProviderSlashCatalogStatus = enum {
@@ -172,6 +174,7 @@ fn runSlashCommandWorker(
         .command = request.command,
         .raw_text = request.raw_text,
         .args = request.args,
+        .access_mode = request.access_mode,
     });
     defer parsed.deinit();
     const response = try client.decodeProviderSlashRun(&parsed);
