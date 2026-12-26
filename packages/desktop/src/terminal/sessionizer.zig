@@ -43844,14 +43844,20 @@ test "companion decisions remote crew continuation end-to-end: offline retry, dr
                 try mock_b.accepted_turns.put(allocator, try allocator.dupe(u8, turn_id), try allocator.dupe(u8, "hello"));
             }
             const refused: u32 = if (case.answer.len == 0) 0 else 1;
+            var refused_ids = daemon.refused_remote_sends.keyIterator();
+            const refused_id: ?[]const u8 = if (refused_ids.next()) |id| try arena.dupe(u8, id.*) else null;
+            try std.testing.expectEqual(refused == 1, refused_id != null);
             for (0..2) |_| {
                 _ = try runRemoteWatcherTick(&daemon, true);
                 try std.testing.expectEqual(starts + 1, mock_b.turn_start_calls.load(.acquire));
                 try std.testing.expectEqual(refused, daemon.refused_remote_sends.count());
             }
-            // The database works again: the refused message's row goes away.
+            // The database works again: the very next check removes the refused
+            // message's row, also when it is too early to ask that machine again.
+            if (refused_id) |id| try std.testing.expect(try remote_hosts_store.findRemoteTask(conn, arena, id) != null);
             try conn.execNoArgs("drop trigger fail_delete");
-            _ = try runRemoteWatcherTick(&daemon, true);
+            _ = try runRemoteWatcherTick(&daemon, false);
+            if (refused_id) |id| try std.testing.expect(try remote_hosts_store.findRemoteTask(conn, arena, id) == null);
             try std.testing.expectEqual(starts + 1, mock_b.turn_start_calls.load(.acquire));
             try std.testing.expectEqual(@as(u32, 0), daemon.refused_remote_sends.count());
             for (try remote_hosts_store.listActiveRemoteTasks(conn, arena)) |task| try std.testing.expect(!std.mem.eql(u8, task.state, "sending"));
