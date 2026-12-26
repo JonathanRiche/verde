@@ -1,6 +1,5 @@
 package dev.verdeai.app
 
-import android.graphics.Bitmap
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -11,7 +10,6 @@ import androidx.activity.ComponentActivity
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.unit.dp
 import dev.verdeai.core.*
-import java.io.File
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Rule
@@ -56,13 +54,6 @@ class AgentCapsuleRenderTest {
         // Compact and centred: well inside both edges, not a full-width strip.
         assertTrue(dismiss.right < root.right - 60.dp)
         assertTrue(title.left > root.left + 60.dp)
-
-        // Kept in the build tree so a reviewer can look at the rendered capsule.
-        val view = compose.activity.window.decorView
-        val shot = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
-        compose.runOnUiThread { view.draw(android.graphics.Canvas(shot)) }
-        File("build/reports/agents-capsule").apply { mkdirs() }.resolve("android-capsule.png")
-            .outputStream().use { shot.compress(Bitmap.CompressFormat.PNG, 100, it) }
 
         compose.onNodeWithContentDescription("4 agents working. Show agents").performClick()
         assertEquals(1, opened)

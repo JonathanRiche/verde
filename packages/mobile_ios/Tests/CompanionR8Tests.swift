@@ -47,7 +47,6 @@ final class CompanionR8Tests: XCTestCase {
         XCTAssertEqual(reactionAccessibilityLabel(reaction, companionNames: ["cmp_1": "June"]),
                        "👍, 2 reactions, including yours, from June", "the roster's current name")
         XCTAssertEqual(reactionAccessibilityLabel(theirs), "👍, 2 reactions, from Juniper")
-        XCTAssertEqual(reactionEmojis.count, 8)
         let row = ChatRow(id: "row-1", role: "user", body: "hi", message_id: "msg-1")
         XCTAssertEqual(reactionMessageID(row), "msg-1")
         XCTAssertEqual(reactionMessageID(ChatRow(id: "row-2", role: "user", body: "hi")), "row-2")

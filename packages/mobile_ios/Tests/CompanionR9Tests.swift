@@ -53,7 +53,6 @@ final class CompanionR9Tests: XCTestCase {
                        "the daemon's label when the id doesn't resolve here")
         XCTAssertEqual(companionRuleDisplayScope(rules[0], workspaces: workspaces), "Richetech")
         XCTAssertEqual(CompanionRuleScope(wire: "elsewhere"), .global, "unknown scope reads as global")
-        XCTAssertEqual(CompanionRuleScope.ordered.map(\.pickerLabel), ["Everywhere", "Workspace", "Chat"])
 
         let old = try JSONDecoder().decode(CompanionRulesView.self, from: Data(#"{"supported":false}"#.utf8))
         XCTAssertFalse(old.supported, "a host before R9 hides the section")

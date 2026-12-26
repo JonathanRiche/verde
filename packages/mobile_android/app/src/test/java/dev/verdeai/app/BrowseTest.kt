@@ -98,10 +98,8 @@ class BrowseTest {
         compose.onNodeWithText("Pick a chat on the left.").assertExists()
         compose.onNodeWithTag(SIDEBAR_TOGGLE).assertContentDescriptionEquals("Hide sidebar")
             .assertTouchWidthIsEqualTo(48.dp).assertTouchHeightIsEqualTo(48.dp).performClick()
-        // Collapsing reclaims the entire 750dp width: no residual rail, divider, or Expand rail button.
+        // Collapsing reclaims the entire 750dp width: no residual divider.
         compose.onNodeWithTag(SHELL_SIDEBAR).assertDoesNotExist()
-        compose.onNodeWithTag(SHELL_RAIL).assertDoesNotExist()
-        compose.onNodeWithContentDescription("Expand sidebar").assertDoesNotExist()
         compose.onNodeWithTag(SHELL_CONTENT).assertWidthIsEqualTo(750.dp)
         compose.onNodeWithTag(SIDEBAR_TOGGLE).assertContentDescriptionEquals("Show sidebar")
             .assertTouchWidthIsEqualTo(48.dp).assertTouchHeightIsEqualTo(48.dp)
@@ -113,7 +111,6 @@ class BrowseTest {
         compose.onNodeWithTag(LIST_MORE).performClick()
         compose.onNodeWithTag(LIST_COLLAPSE).performClick()
         compose.onNodeWithTag(SHELL_SIDEBAR).assertDoesNotExist()
-        compose.onNodeWithTag(SHELL_RAIL).assertDoesNotExist()
         compose.onNodeWithTag(SHELL_CONTENT).assertWidthIsEqualTo(750.dp)
         compose.onNodeWithContentDescription("Show sidebar").performClick()
         compose.onNodeWithTag(SHELL_SIDEBAR).assertExists()

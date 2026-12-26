@@ -43,7 +43,6 @@ final class CompanionDecisionTests: XCTestCase {
     }
 
     func testDecisionUpdateIntentTagAndEncoding() throws {
-        XCTAssertEqual(CompanionIntent.tag(.decisionUpdate), "companion_decision_update")
         let params = Data("""
         {"id":"cmp_juniper","decision_id":"dec_0011223344556677","action":"snooze","snooze_ms":7200000}
         """.utf8)

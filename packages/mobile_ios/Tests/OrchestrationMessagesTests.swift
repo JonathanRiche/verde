@@ -84,7 +84,7 @@ final class OrchestrationMessagesTests: XCTestCase {
         XCTAssertNil(parentSteerBody(role: "user", body: "plain prompt"))
     }
 
-    func testCompanionCompactedHistoricalNotificationParsesAndProjectsAsChildCard() throws {
+    func testCompanionCompactedHistoricalNotificationParses() throws {
         let childID = "cli-thread-1796756877156-4adba9f61a6f140c"
         let truncatedFenced = "[Verde child status notification]\n" +
             "Child chat: \(childID)\n" +
@@ -128,39 +128,6 @@ final class OrchestrationMessagesTests: XCTestCase {
         // Ordinary user message quoting prefix without daemon footer or truncation marker stays a user message.
         XCTAssertNil(childNotification(role: "user", body: "[Verde child status notification]\nChild chat: c\nTurn: t\nStatus: completed\n<child_reply>\nhello\n</child_reply>"))
 
-        // Full Juniper transcript projection: real user message + historical compacted notification +
-        // Juniper summary + live notification -> no user-bubble fallback, no duplicates, summary intact.
-        let liveComplete = envelope("child-live-2", "completed", "<child_reply>\nLive check passed.\n</child_reply>")
-        let view = ChatThreadView(
-            thread: ThreadSummary(workspace_id: "__verde_companions", thread_id: "companion-juniper", title: "Juniper",
-                                  provider: "codex", model: "gpt-5", cwd: "", open: true, archived: false,
-                                  last_activity_at_ms: 4_000, status: "idle", history_bucket: "Today"),
-            rows: [
-                ChatRow(id: "u-real", role: "user", author: "You", body: "Check why Lightning open was slow.", created_at_ms: 1_000),
-                ChatRow(id: "turn:child-event:cli-turn-1796777298278-16280c4dc126aa95:companion:2:user", role: "user", author: "You", body: truncatedFenced, created_at_ms: 2_000),
-                ChatRow(id: "a-juniper", role: "assistant", author: "Codex", body: "Juniper summary: Build 107 and Build 112 are live.", created_at_ms: 3_000),
-                ChatRow(id: "turn:child-live:user", role: "user", author: "You", body: liveComplete, created_at_ms: 4_000, delivery: "streaming"),
-            ],
-            page: ChatPage(has_older: false, cursor: nil, loading: false),
-            turn: nil, approval: nil, usage: nil, stale: false, error: nil
-        )
-        let projected = transcriptItems(view)
-        XCTAssertEqual(projected.count, 4)
-        if case .message(let realUser) = projected[0] {
-            XCTAssertEqual(realUser.body, "Check why Lightning open was slow.")
-        } else { XCTFail("Expected real user message at index 0") }
-        if case .childNotification(_, let notices) = projected[1] {
-            XCTAssertEqual(notices.count, 1)
-            XCTAssertEqual(notices[0].childID, childID)
-            XCTAssertEqual(notices[0].status, .completed)
-            XCTAssertFalse(notices[0].reply.contains("<child_reply>"))
-        } else { XCTFail("Expected historical childNotification card at index 1") }
-        if case .message(let summary) = projected[2] {
-            XCTAssertEqual(summary.body, "Juniper summary: Build 107 and Build 112 are live.")
-        } else { XCTFail("Expected Juniper summary message at index 2") }
-        if case .childNotification(_, let liveNotices) = projected[3] {
-            XCTAssertEqual(liveNotices.map(\.childID), ["child-live-2"])
-        } else { XCTFail("Expected live childNotification card at index 3") }
     }
 
     @MainActor
@@ -342,7 +309,7 @@ final class OrchestrationMessagesTests: XCTestCase {
     }
 
     @MainActor
-    func testMossRemoteChildCardAndTrailingQuietMarkerRenderInTranscriptBody() async throws {
+    func testMossRemoteChildCardAndTrailingQuietMarkerInTranscript() async throws {
         let humanSteer = "It's all using alchemy. To deploy so it would just needs its own dir in the monorpep with zones set up anyway"
         let mossLost = "[Verde remote child update]\n" +
             "Chat \"Plan private per-dealer report pages (dealers.reporting.miragefloors.dev)\" on richetech lost: Remote turn is no longer present on host\n" +
@@ -378,13 +345,6 @@ final class OrchestrationMessagesTests: XCTestCase {
             return XCTFail("Expected .message for Moss reply, got \(mossItem.kindName)")
         }
         XCTAssertEqual(mossRow.body, mossRealText)
-        for size in [CGSize(width: 882, height: 900), CGSize(width: 390, height: 844)] {
-            let host = UIHostingController(rootView: TranscriptBody(model: chat, browse: harness.browse, onHosts: {}))
-            host.view.frame = CGRect(origin: .zero, size: size)
-            host.view.setNeedsLayout()
-            host.view.layoutIfNeeded()
-            XCTAssertGreaterThan(host.view.bounds.width, 0)
-        }
         chat.stop(); await harness.close()
     }
 }

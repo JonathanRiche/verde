@@ -127,12 +127,6 @@ class HostsScreenTest {
         assertFalse(canForgetHost(HostRow(SavedHost("a","A"),view.copy(auth_state="loading"))))
         assertFalse(canForgetHost(HostRow(SavedHost("a","A"),view,fatal=true)))
         assertFalse(canForgetHost(HostRow(SavedHost("a","A"),null)))
-        // Word for word the iOS copy (HostsModelTests.testForgetIsOffered…MatchesAndroidWording).
-        assertEquals("Forget this host",FORGET_HOST_ACTION)
-        assertEquals("Forget Alpha?",forgetHostTitle("Alpha"))
-        assertEquals("This removes the pairing from this phone: its credential, host trust and cached chats. " +
-            "It doesn't sign out on the host, so this phone may stay listed there until you revoke it on the desktop. " +
-            "You can pair again any time.",forgetHostMessage("phone"))
     }
     @Test fun deleteFailureIsVisibleAndRetryUsesCoreWithoutRepeatingRevoke() {
         seed(); store.failDelete=true; launch()

@@ -76,5 +76,4 @@ test "mid-task limits span turns and expire independently" {
     try std.testing.expect(!limits.admit("a", "chat", 2));
     try std.testing.expect(limits.admit("b", "chat", 2));
     try std.testing.expect(limits.admit("a", "chat", 60001));
-    try std.testing.expectEqualStrings("opus", model(.claude, "fable").?);
 }

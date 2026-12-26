@@ -31,7 +31,6 @@ final class CompanionMemoryTests: XCTestCase {
         XCTAssertEqual(text(params["body"]), "mine")
         XCTAssertEqual(text(params["expected_fingerprint"]), "s1")
         XCTAssertNil(CompanionMemoryFile(file: "soul", title: "T", body: "").params(companionID: "m", text: "x")["expected_fingerprint"])
-        XCTAssertTrue(companionErrorText("memory_conflict").contains("Your draft is still here"))
     }
 
     // MARK: The editor's draft

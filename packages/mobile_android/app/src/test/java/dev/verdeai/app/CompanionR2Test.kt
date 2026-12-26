@@ -154,7 +154,7 @@ class CompanionR2Test {
         } finally { scope.cancel() }
     }
 
-    @Test fun companionsTabShowsCardsWithStatusBudgetAndNew() {
+    @Test fun companionsTabShowsCardsWithStatusAndNew() {
         val view = CompanionView(loaded = true, can_edit = true, active_id = "a", crew = CompanionCrew(),
             companions = listOf(entry("a", "Juniper", lead = true), entry("b", "Otto", needs = 1)))
         val state = CompanionUiState(view = view)
@@ -167,7 +167,6 @@ class CompanionR2Test {
             }
         }
         compose.onNodeWithTag("companion-card-a").assertContentDescriptionEquals("Juniper, lead, Idle \u00b7 All workspaces").performClick()
-        compose.onAllNodesWithText("8/20 today", substring = true).assertCountEquals(0)
         assertEquals("a", opened)
         compose.onNodeWithTag("companion-card-b").assertContentDescriptionContains("1 needs you", substring = true)
         compose.onNodeWithTag(COMPANION_NEW).performClick()

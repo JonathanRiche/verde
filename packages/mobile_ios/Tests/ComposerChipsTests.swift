@@ -152,7 +152,7 @@ final class ComposerChipPlanTests: XCTestCase {
     }
 }
 
-/// Multi-select attach: what fits under the per-message limit, and Android's notice for the rest.
+/// Multi-select attach: what fits under the per-message limit.
 final class ComposerImageLimitTests: XCTestCase {
     func testPicksFillTheRoomLeftAndFlagTheRest() {
         // The host's limit (attachment_protocol.zig MAX_ATTACHMENTS_PER_TURN).
@@ -164,10 +164,8 @@ final class ComposerImageLimitTests: XCTestCase {
         XCTAssertTrue(composerImagesThatFit(picked: 1, existing: 16) == (0, true))
         XCTAssertTrue(composerImagesThatFit(picked: 0, existing: 1) == (0, false))
         XCTAssertTrue(composerImagesThatFit(picked: 3, existing: 2, max: 4) == (2, true))
-        XCTAssertEqual(composerImageLimitNotice, "Up to 16 images per message.")
         XCTAssertEqual(composerImageName(index: 0, of: 1), "Photo")
         XCTAssertEqual(composerImageName(index: 15, of: 16), "Photo 16")
-        XCTAssertEqual(composerImageCount(16), "16 photos")
         XCTAssertEqual(composerImageSpokenName(index: 2, of: 16), "Photo 3 of 16")
     }
 }

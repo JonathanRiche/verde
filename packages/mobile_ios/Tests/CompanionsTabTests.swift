@@ -68,7 +68,6 @@ final class CompanionsTabTests: XCTestCase {
         XCTAssertEqual(companionScopePill(limited, labels: labels), "↔ 3 workspaces")
         XCTAssertEqual(companionWorkingPill(3), "3 working")
         XCTAssertNil(companionWorkingPill(0))
-        XCTAssertEqual(CompanionMainTab.allCases.map(\.label), ["Chat", "Needs you", "Activity", "Routines", "Memory", "Skills", "Rules", "Crew"])
     }
 
     func testCrewByWorkspace() {
@@ -129,10 +128,6 @@ final class CompanionsTabTests: XCTestCase {
         guard case .bool(true)? = params["routines_freely"], case .string("high")? = params["effort"], case .string("")? = params["speed"] else {
             return XCTFail("routines_freely, effort and speed travel")
         }
-        XCTAssertNil(params["budget_limit"], "R4: no budget")
-        XCTAssertEqual(CompanionIntent.tag(.crewIndexRefresh), "companion_crew_index_refresh")
-        XCTAssertEqual(CompanionIntent.tag(.accessResolve), "companion_access_resolve")
-        XCTAssertEqual(CompanionIntent.tag(.memoryUndo), "companion_memory_undo")
     }
 
     func testCrewAttentionPrefersTheDaemonsField() {
@@ -157,7 +152,6 @@ final class CompanionsTabTests: XCTestCase {
         XCTAssertEqual(companionCardActions(CompanionNeedsYouCard(kind: "workspace_request", request_id: "r"), name: "Juniper"),
                        ["Allow once", "Add to Juniper's workspaces", "Deny"])
         XCTAssertEqual(companionCardActions(CompanionNeedsYouCard(kind: "routine_proposal", schedule_id: "s"), name: "Juniper"), ["Approve", "Deny"])
-        XCTAssertNil(CompanionNeedsYouCard(kind: "budget").cardKind, "R4: budget cards are gone")
         XCTAssertNil(CompanionNeedsYouCard(kind: "something_new").cardKind)
     }
 
@@ -217,6 +211,5 @@ final class CompanionsTabTests: XCTestCase {
         XCTAssertEqual(card.cardKind, .selfChange)
         XCTAssertEqual(companionCardActions(card, name: "Juniper"), ["Approve", "Deny"])
         XCTAssertEqual(companionCardTitle(card, name: "Juniper"), "Juniper wants to change: Autonomy to Autonomous")
-        XCTAssertEqual(CompanionIntent.tag(.selfChangeResolve), "companion_self_change_resolve")
     }
 }

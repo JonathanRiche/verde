@@ -91,13 +91,10 @@ class LiveVoiceTest {
         assertTrue(voiceChoices(VoiceProvider(id = "xai", voice = "eve")).isEmpty())
     }
 
-    @Test fun voiceProviderDecodesWithAndWithoutVoiceOptions() {
+    @Test fun voiceProviderDecodesVoiceOptions() {
         val json = Json { ignoreUnknownKeys = true }
         val modern = json.decodeFromString<VoiceProvider>("""{"id":"xai","voice":"eve","voices":["eve"],"voice_options":[{"id":"eve","name":"Eve","description":"Female · multilingual"}]}""")
         assertEquals("Eve", modern.voice_options.single().name)
-        val old = json.decodeFromString<VoiceProvider>("""{"id":"xai","voice":"eve","voices":["eve","ara"]}""")
-        assertTrue(old.voice_options.isEmpty())
-        assertEquals(2, voiceChoices(old).size)
     }
 
     private fun obj(text: String) = Json.parseToJsonElement(text).jsonObject

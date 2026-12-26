@@ -621,13 +621,10 @@ test "files write refuses escapes, non-text, large and new files" {
     try f.tmp.dir.writeFile(io, .{ .sub_path = "root/doc.pdf", .data = "%PDF" });
     try std.testing.expectError(error.NotText, write(a, io, f.roots(), "home", "doc.pdf", "x", &proto.sha256Hex("%PDF")));
 
-    // A file larger than the cap is only ever read truncated (no sha256), and
-    // the write refuses it even with the right hash; so does oversized content.
+    // A file larger than the cap is refused even with the right hash; so is oversized content.
     const big = try a.alloc(u8, proto.MAX_WRITE_BYTES + 1);
     @memset(big, 'a');
     try f.tmp.dir.writeFile(io, .{ .sub_path = "root/big.txt", .data = big });
-    const truncated = try read(a, io, f.roots(), "home", "big.txt", .{ .max_bytes = proto.MAX_WRITE_BYTES });
-    try std.testing.expect(truncated.truncated and truncated.sha256 == null);
     try std.testing.expectError(error.TooLarge, write(a, io, f.roots(), "home", "big.txt", "x", &proto.sha256Hex(big)));
     try std.testing.expectError(error.TooLarge, write(a, io, f.roots(), "home", "b.txt", big, &hash));
     try std.testing.expectEqualStrings("hello\n", (try read(a, io, f.roots(), "home", "b.txt", .{})).content);

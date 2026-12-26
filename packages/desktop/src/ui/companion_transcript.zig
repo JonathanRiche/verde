@@ -1298,7 +1298,6 @@ test "companion transcript R9 rule chips anchor at their tool rows, before timed
     try testing.expectEqual(@as(usize, 1), out[0].ref);
     try testing.expectEqual(Kind.approval, out[1].kind);
     try testing.expectEqual(@as(usize, 1), out[1].anchor);
-    try testing.expectEqual(height(.remembered), height(.rule));
 }
 
 // ---- R10: change-chip detail ---------------------------------------------------

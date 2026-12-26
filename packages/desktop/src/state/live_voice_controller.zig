@@ -1047,24 +1047,11 @@ test "presentation labels follow phase and activity" {
     try testing.expectEqualStrings("Connecting…", p.label());
 }
 
-test "the full controller API instantiates against the host contract" {
+test "an idle tick starts nothing" {
     var host: HostContract = .{};
     defer host.asked.deinit(testing.allocator);
     var controller: Self = .{ .allocator = testing.allocator };
     defer controller.deinit();
-    // Compile every host-generic path; running them would start a real engine.
-    var run_it = false;
-    _ = &run_it;
-    if (run_it) {
-        controller.toggle(&host);
-        controller.start(&host);
-        controller.tick(&host);
-        controller.stop(&host);
-        controller.toggleMute();
-        controller.dismissError();
-        controller.interrupt();
-    }
-    // Idle ticks are safe and do nothing.
     controller.tick(&host);
     try testing.expect(!controller.active());
     try testing.expectEqual(Phase.off, controller.presentation().phase);

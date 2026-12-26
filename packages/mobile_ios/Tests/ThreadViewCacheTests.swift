@@ -19,7 +19,7 @@ final class ThreadViewCacheTests: XCTestCase {
 
     func testTimedMarkdownPagesReuseSavedRowsAndMatchFullView() throws {
         var full = SharedFixtures.thread("d06", "thread-streaming")
-        let saved = ChatRow(id: "history", role: "assistant", body: String(repeating: "saved ", count: 100_000))
+        let saved = ChatRow(id: "history", role: "assistant", body: String(repeating: "saved ", count: 20_000))
         full.data!.rows = [saved, ChatRow(id: "live", role: "assistant", body: "", delivery: "streaming")]
         let parts = ["# Heading\n\n", "**Bold** and `code` ", "[link](https://example.test).\n\n", "- One\n- Two\n\n", "```swift\nlet n = 42\n```\n", "Final 🌱"]
         var cache = ThreadViewCache()

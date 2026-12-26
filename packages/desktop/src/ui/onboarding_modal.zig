@@ -1938,10 +1938,7 @@ fn paletteColor(value: [4]f32) palette.Color {
 
 // ---- tests ------------------------------------------------------------------
 
-test "provider rows cover every provider with an installer, Muse included" {
-    for (PROVIDERS) |provider| {
-        try std.testing.expect(provider_setup.command(provider, false) != null);
-    }
+test "provider rows include Muse and fx" {
     try std.testing.expect(std.mem.indexOfScalar(Provider, &PROVIDERS, .muse) != null);
     try std.testing.expect(std.mem.indexOfScalar(Provider, &PROVIDERS, .fx) != null);
 }

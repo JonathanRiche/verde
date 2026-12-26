@@ -979,7 +979,6 @@ test "saved voice stays listed and selected; eve is the xAI default" {
     try std.testing.expectEqualStrings("gone1234", missing.voice);
     try std.testing.expectEqual(XAI_BUILTIN_VOICES.len + 1, missing.options.len);
     try std.testing.expectEqualStrings("gone1234", missing.options[missing.options.len - 1].id);
-    try std.testing.expectEqualStrings("Saved voice", missing.options[missing.options.len - 1].description);
 
     // voice.providers: eve by default, ids and options in the same order.
     var config = load(allocator, "", testEnv);

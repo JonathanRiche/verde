@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { composerAskKeyLabel, composerAskShortcut, composerEnterShouldSubmit } from './composer_input'
+import { composerAskShortcut, composerEnterShouldSubmit } from './composer_input'
 
 const key = (overrides = {}) => ({
   key: 'Enter', shiftKey: false, ctrlKey: false, metaKey: false, altKey: false,

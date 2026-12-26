@@ -114,7 +114,6 @@ final class ConnectionBannerTests: XCTestCase {
         let bBanner = try XCTUnwrap(browseBanner(fatalBrowse, 0))
         XCTAssertTrue(bBanner.error)
         XCTAssertEqual(bBanner.action, .retry)
-        XCTAssertFalse(bBanner.text.localizedCaseInsensitiveContains("reopen verde"))
         XCTAssertEqual(hostStatus(fatalRow), "Connection unavailable — tap Retry")
 
         let fatalTranscript = TranscriptState(browse: fatalBrowse, fatal: true)

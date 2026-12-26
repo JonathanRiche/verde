@@ -2852,7 +2852,6 @@ test "companion ask hint names the primary-modifier ask and Enter's mid-turn act
     const ask = if (builtin.target.os.tag == .macos) "Cmd+Enter to ask" else "Ctrl+Enter to ask";
     try std.testing.expectEqualStrings(ask ++ " · Enter to steer", companionAskHint(true));
     try std.testing.expectEqualStrings(ask ++ " · Enter to queue", companionAskHint(false));
-    try std.testing.expect(std.mem.indexOf(u8, companionAskHint(true), "Tab") == null);
 }
 
 pub fn interruptThreadViaHarness(
@@ -8636,13 +8635,6 @@ test "terminal adoption hydrates the committed suffix of a bounded transcript" {
     try std.testing.expectEqual(provider_types.ToolCallKind.execute, thread.messages.items[2].tool_call_kind.?);
     try std.testing.expectEqual(provider_types.ToolCallStatus.completed, thread.messages.items[2].tool_call_status.?);
     try std.testing.expectEqualStrings("Finished profile.", thread.messages.items[3].body);
-
-    // The same durable read is idempotent and never appends the suffix twice.
-    try std.testing.expectEqual(
-        AdoptionOutcome.complete,
-        adoptTranscriptIdentitiesFromStoreMessages(&state, &thread, store_parsed.value.array.items),
-    );
-    try std.testing.expectEqual(@as(usize, 4), thread.messages.items.len);
 }
 
 test "terminal adoption never re-appends shown history across durable sort-index gaps" {

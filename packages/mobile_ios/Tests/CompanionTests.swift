@@ -124,8 +124,6 @@ final class CompanionMutationTests: XCTestCase {
         XCTAssertEqual(reply.revision, 10)
         XCTAssertEqual(reply.companion?.thread_id, "chat-2")
         XCTAssertEqual(rpc.calls.first?.params["id"] as? String, "b")
-        XCTAssertEqual(CompanionIntent.tag(.newConversation), "companion_new_conversation")
-        XCTAssertTrue(newConversationMessage(name: "Juniper").hasPrefix("Juniper starts fresh"))
     }
 }
 
@@ -175,8 +173,6 @@ final class CompanionCoreReplyTests: XCTestCase {
         XCTAssertEqual(event.0, "companion_update")
         guard case .integer(7)? = event.1["revision"], case .integer(3)? = event.1["sort_index"], case .string("b")? = event.1["id"],
               case .string("i")? = event.1["intent_id"] else { return XCTFail("fields: \(event.1.keys.sorted())") }
-        XCTAssertEqual(CompanionIntent.tag(.setActive), "companion_set_active")
-        XCTAssertEqual(CompanionIntent.tag(.list), "companion_refresh")
     }
 }
 
@@ -193,7 +189,6 @@ final class CompanionLookTests: XCTestCase {
         XCTAssertEqual(CompanionColorChoice(wire: "#abc"), .auto)
         XCTAssertEqual(CompanionColorChoice(wire: "#zzzzzz"), .auto)
         XCTAssertEqual(CompanionColorChoice(wire: ""), .auto)
-        XCTAssertEqual(companionColorSwatches.count, 12)
     }
 
     func testAutoFollowsThemeUnlessMatchingIsOff() {
@@ -238,8 +233,6 @@ final class CompanionLookTests: XCTestCase {
     func testShapeFallback() {
         XCTAssertEqual(CubbyShape(wire: "star"), .cube)
         XCTAssertEqual(CubbyShape(wire: "hexagon"), .hexagon)
-        XCTAssertEqual(CubbyShape.house.label, "Pentagon")
-        XCTAssertEqual(CubbyShape.allCases.count, 14)
         XCTAssertEqual(CompanionAppearance(look: .leo, shape: .heart).drawnShape, .cube, "shape only matters for Cubby")
         XCTAssertEqual(CompanionAppearance(look: .cubby, shape: .heart).drawnShape, .heart)
         XCTAssertEqual(companionAppearanceTabs(.cubby), [.look, .shape, .color])

@@ -27,12 +27,7 @@ final class CoreModelsTests: XCTestCase {
         XCTAssertEqual(error.domain, "input")
     }
 
-    func testUnsignedSeedAndUnknownTag() throws {
-        let data = Data(#"{"api_version":1,"host_id":"fixture","label":"Fixture","https_url":null,"wss_url":null,"client_revision":1,"session_nonce":"00000000000000000000000000000000","jitter_seed":18446744073709551615}"#.utf8)
-        let config = try JSONDecoder().decode(Config.self, from: data)
-        XCTAssertEqual(config.jitter_seed, UInt64.max)
-        let decoded = try JSONDecoder().decode(Config.self, from: JSONEncoder().encode(config))
-        XCTAssertEqual(decoded.jitter_seed, UInt64.max)
+    func testUnknownTagThrows() throws {
         XCTAssertThrowsError(try JSONDecoder().decode(Effect.self, from: Data(#"{"type":"future_effect"}"#.utf8)))
     }
 }

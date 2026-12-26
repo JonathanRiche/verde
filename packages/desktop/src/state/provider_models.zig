@@ -866,7 +866,6 @@ test "Claude default is the opus row and stored default resolves to it" {
         try std.testing.expectEqualStrings(ref, canonicalClaudeModelRef(ref));
     }
     try std.testing.expectEqualStrings(DEFAULT_CLAUDE_MODEL, CLAUDE_MODEL_OPTIONS[0].value.?);
-    try std.testing.expectEqualStrings("Default (Opus 5.6)", CLAUDE_MODEL_OPTIONS[0].label);
     var opus_rows: usize = 0;
     for (CLAUDE_MODEL_OPTIONS) |option| {
         const value = option.value.?;

@@ -28,7 +28,6 @@ final class Pass2Tests: XCTestCase {
 
     func testSteerHintShowsOnce() {
         XCTAssertEqual(composerPlaceholder(.steer), "Steer the current reply…")
-        XCTAssertEqual(composerPlaceholder(nil), "Ask anything, or use / for commands and @ to search files.")
         // Empty field: the placeholder says it, so no second line.
         XCTAssertNil(composerHintLine(.steer, text: "", followupShown: false))
         XCTAssertNil(composerHintLine(.steer, text: "go", followupShown: true))

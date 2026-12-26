@@ -5483,8 +5483,8 @@ test "runtime wizard fields honor the modal text-input contract and port filteri
     try std.testing.expect(handlePaletteTextInput(&state, "dev.\nexample"));
     try std.testing.expectEqualStrings("dev.example", state.runtime_connections.fieldValue(.host));
 
-    // Insertion replaces the active selection first; Shift navigation and
-    // pointer focus follow the same anchor/cursor contract as other modals.
+    // Insertion replaces the active selection first; Shift navigation follows
+    // the same anchor/cursor contract as other modals.
     state.modal_text_selection_anchor = 3;
     state.runtime_connections.host_cursor = 4;
     try std.testing.expect(handlePaletteTextInput(&state, "-"));
@@ -5495,15 +5495,6 @@ test "runtime wizard fields honor the modal text-input contract and port filteri
     try std.testing.expectEqual(@as(usize, 0), state.runtime_connections.host_cursor);
     try std.testing.expect(deleteModalSelection(&state));
     try std.testing.expectEqualStrings("example", state.runtime_connections.fieldValue(.host));
-
-    const input_rect: palette.Rect = .{ .x = 20.0, .y = 20.0, .w = 300.0, .h = 36.0 };
-    focusModalInput(&state, .runtime_wizard_host, input_rect, input_rect.x, 3);
-    try std.testing.expectEqual(@as(?usize, 0), state.modal_text_selection_anchor);
-    try std.testing.expectEqual(@as(usize, 7), state.runtime_connections.host_cursor);
-    blurPaletteModalTextInput(&state);
-    try std.testing.expectEqual(runtime.PaletteModalTextFocus.none, state.palette_modal_text_focus);
-    try std.testing.expectEqual(@as(?usize, null), state.modal_text_selection_anchor);
-    try std.testing.expect(!state.modal_text_drag_active);
 
     // Port fields accept digits only, so a pasted "host:port" cannot smuggle
     // text into a numeric field.

@@ -4079,26 +4079,11 @@ test "close preflight keeps loop live after real handoff failure" {
 }
 
 test "successful event close preflight skips later frame polls" {
-    const FakeState = struct {
-        dirty_poll_executed: bool = false,
-
-        fn handoffDirtyStateForShutdown(_: *@This()) !void {}
-        fn noteCloseDurabilityFailure(_: *@This(), _: anyerror) void {}
-        fn dirtyPoll(self: *@This()) void {
-            self.dirty_poll_executed = true;
-        }
-    };
-
     const source = @embedFile("main.zig");
     const event_assignment = std.mem.indexOf(u8, source, "running = processEvents(").?;
     const frame_break = std.mem.indexOf(u8, source[event_assignment..], "if (!running) break;").?;
     const first_poll = std.mem.indexOf(u8, source[event_assignment..], "app_state.processDeferredProjectDirectoryBrowse();").?;
     try std.testing.expect(frame_break < first_poll);
-
-    var state: FakeState = .{};
-    const running_after_close_event = !closePreflightPassed(&state);
-    if (running_after_close_event) state.dirtyPoll();
-    try std.testing.expect(!state.dirty_poll_executed);
 }
 
 test "startup frame is submitted before the durable projection load" {

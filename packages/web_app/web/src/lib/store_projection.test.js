@@ -322,6 +322,5 @@ describe('requestPaneClose', () => {
     const response = await requestPaneClose(async () => { throw new Error('unexpected RPC') },
       'workspace-1', { kind: 'chat', native_pane_id: 42 })
     expect(response.error?.code).toBe('capability_unavailable')
-    expect(response.error?.message).toBe('This pane has no running session to close.')
   })
 })

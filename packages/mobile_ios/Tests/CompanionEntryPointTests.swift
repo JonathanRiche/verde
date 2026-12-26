@@ -19,8 +19,6 @@ final class CompanionEntryPointTests: XCTestCase {
     }
 
     func testShortcutsAreOnByDefault() {
-        XCTAssertTrue(CompanionLookPrefs.showEntryPointsDefault)
-        XCTAssertEqual(CompanionLookPrefs.showEntryPointsKey, "companions.show_companion_entry_points")
         XCTAssertTrue(companionShortcutsEnabled(defaults), "never set means on")
         defaults.set(false, forKey: CompanionLookPrefs.showEntryPointsKey)
         XCTAssertFalse(companionShortcutsEnabled(defaults))

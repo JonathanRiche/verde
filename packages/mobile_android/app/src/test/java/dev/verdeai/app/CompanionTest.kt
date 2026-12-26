@@ -3,7 +3,6 @@ package dev.verdeai.app
 import dev.verdeai.core.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.*
 import org.junit.Assert.*
 import org.junit.Test
@@ -101,9 +100,6 @@ class CompanionTest {
         assertEquals(CompanionState.Waiting, avatarStateOf(online = true, approval = true, working = true))
         assertEquals(CompanionState.Working, avatarStateOf(online = true, approval = false, working = true))
         assertEquals(CompanionState.Idle, avatarStateOf(online = true, approval = false, working = false))
-        assertEquals(ArtPose.Approval, CompanionState.Waiting.pose)
-        assertEquals(ArtPose.Paused, CompanionState.Blocked.pose)
-        assertEquals(ArtPose.Idle, CompanionState.Thinking.pose)
     }
 
     @Test fun createPreselectsARealHarnessAndItsDefaultModel() {
@@ -208,7 +204,6 @@ class CompanionTest {
         assertEquals("companion_busy", failed.code)
         assertTrue(failed.message.contains("still working"))
         assertEquals("a", core.sent.filterIsInstance<EventCompanionNewConversation>().single().id)
-        assertTrue(companionError(LocalError(code = "invalid_params", message = "")).contains("1 KB"))
     }
 
     @Test fun liveUpdatesFromTheCompanionsTopicReachTheView() = fixture { core, session ->

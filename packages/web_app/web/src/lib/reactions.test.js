@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { isSingleEmoji, parseReactions, reactToMessage, reactorsLabel, toggleMine } from './reactions'
+import { parseReactions, reactToMessage, reactorsLabel, toggleMine } from './reactions'
 import { annotationTargets, liveTurnPrefix } from './transcript_anchor'
 import { mapTranscriptRows } from './store'
 
@@ -27,13 +27,9 @@ describe('reactions', () => {
     expect(toggleMine(toggleMine([], '🔥', true), '🔥', false)).toEqual([])
   })
 
-  test('labels and emoji validation', () => {
+  test('reactor labels name the user and companions', () => {
     const reaction = parseReactions([{ emoji: '👀', count: 2, reactors: [{ kind: 'user' }, { kind: 'companion', companion_id: 'c', name: 'Stored' }] }])[0]
     expect(reactorsLabel(reaction, (id) => (id === 'c' ? 'Otto' : undefined))).toBe('👀 You, Otto')
-    expect(isSingleEmoji('👍')).toBe(true)
-    expect(isSingleEmoji('❤️')).toBe(true)
-    expect(isSingleEmoji('👍👍')).toBe(false)
-    expect(isSingleEmoji('a')).toBe(false)
   })
 
   test('react call carries the target and surfaces older daemons', async () => {

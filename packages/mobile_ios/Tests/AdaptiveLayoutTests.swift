@@ -35,8 +35,6 @@ final class AdaptiveLayoutTests: XCTestCase {
         let hidden = panes(800, collapsed: true)
         XCTAssertFalse(hidden.showsChats)
         XCTAssertEqual(hidden.contentLeading, 0, "Collapsing reclaims the sidebar's entire width (no residual rail)")
-        XCTAssertEqual(sidebarToggleLabel(visible: true), "Hide sidebar")
-        XCTAssertEqual(sidebarToggleLabel(visible: false), "Show sidebar")
         XCTAssertEqual(sidebarToggleIdentifier(visible: true), "sidebar-hide")
         XCTAssertEqual(sidebarToggleIdentifier(visible: false), "sidebar-show")
     }

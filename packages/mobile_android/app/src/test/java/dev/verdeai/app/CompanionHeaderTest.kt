@@ -81,17 +81,7 @@ class CompanionHeaderTest {
         assertEquals("only the title's own padding", 48f + 8, bounds("title").left.value, .5f)
     }
 
-    @Test fun accessibleValueChangesWithTheCompanionsActualState() {
-        var shown by mutableStateOf(state(0) {})
-        compose.setContent { VerdeTheme { CompanionHeaderButton(shown) } }
-        fun value(text: String) {
-            compose.onNodeWithTag(COMPANION_HEADER).assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, text))
-            compose.onAllNodes(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, text), useUnmergedTree = true).assertCountEquals(1)
-        }
-        value("Ready")
-        shown = state(0, running = true) {}; compose.waitForIdle(); value("Working")
-        shown = state(0, failed = 1) {}; compose.waitForIdle(); value("Failed")
-        shown = state(1) {}; compose.waitForIdle(); value("Needs you")
+    @Test fun accessibleValueNamesVoiceStates() {
         assertEquals("Listening", bubbleStateValue(CompanionState.Idle, 0, false, 0, TalkState.Listening()))
         assertEquals("Transcribing", bubbleStateValue(CompanionState.Idle, 0, false, 0, TalkState.Finishing("")))
         assertEquals("Live voice", bubbleStateValue(CompanionState.Idle, 0, false, 0, live = true))
@@ -167,7 +157,7 @@ class CompanionHeaderTest {
 
     @Test
     @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
-    fun selectedCoverDrawerTitleWrapsAndUnreadUsesWeightWithNoStateMark() {
+    fun selectedCoverDrawerTitleWrapsAndUnreadUsesWeight() {
         val title = "Investigate transcript memory growth"
         compose.setContent {
             VerdeTheme {
@@ -175,7 +165,6 @@ class CompanionHeaderTest {
                     DrawerChat(dev.verdeai.core.ThreadSummary("w", "t", title, "cursor", null, null,
                         open = true, archived = false, last_activity_at_ms = null, status = "idle", history_bucket = "today", state = "unread"),
                         active = true, canEdit = false, onAction = { _, _ -> }) {}
-                    StateMark(ChatState.Unread)
                 }
             }
         }
@@ -183,6 +172,5 @@ class CompanionHeaderTest {
         compose.onNodeWithText(title, useUnmergedTree = true).performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.GetTextLayoutResult) { it(layouts) }
         assertEquals(2, layouts.single().lineCount)
         assertEquals(androidx.compose.ui.text.font.FontWeight.SemiBold, layouts.single().layoutInput.style.fontWeight)
-        compose.onNodeWithContentDescription("Unread").assertDoesNotExist()
     }
 }

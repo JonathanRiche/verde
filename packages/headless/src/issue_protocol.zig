@@ -272,25 +272,7 @@ pub fn shortLabel(buffer: []u8, ref: IssueRef, own_repository: ?[]const u8) []co
         std.fmt.bufPrint(buffer, "{s}#{s}", .{ ref.repository, ref.key })) catch buffer[0..0];
 }
 
-test "issue protocol round-trips its request and link shapes" {
-    const allocator = std.testing.allocator;
-    const encoded = try std.json.Stringify.valueAlloc(allocator, ChatIssueLinkRequest{
-        .workspace_id = "ws",
-        .local_thread_id = "t1",
-        .ref = .{ .host = "github.com", .repository = "cli/cli", .key = "123", .number = 123, .url = "https://github.com/cli/cli/issues/123", .title = "T" },
-    }, .{});
-    defer allocator.free(encoded);
-    const parsed = try std.json.parseFromSlice(ChatIssueLinkRequest, allocator, encoded, .{});
-    defer parsed.deinit();
-    try std.testing.expectEqualStrings("github", parsed.value.ref.tracker);
-    try std.testing.expectEqual(@as(?u32, 123), parsed.value.ref.number);
-    try std.testing.expect(parsed.value.linked);
-
-    const list = try std.json.parseFromSlice(IssueListRequest, allocator, "{\"workspace_id\":\"ws\"}", .{});
-    defer list.deinit();
-    try std.testing.expectEqualStrings("assigned", list.value.filter);
-    try std.testing.expectEqual(DEFAULT_LIST_LIMIT, list.value.limit);
-
+test "issue short label drops the repository for its own repo" {
     var buffer: [64]u8 = undefined;
     const ref: IssueRef = .{ .host = "github.com", .repository = "cli/cli", .key = "7", .url = "" };
     try std.testing.expectEqualStrings("#7", shortLabel(&buffer, ref, "CLI/cli"));

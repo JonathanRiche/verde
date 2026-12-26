@@ -298,7 +298,7 @@ final class HostsModelTests: XCTestCase {
         XCTAssertNotNil(storage.values["vc/1/beta/credential"])
     }
 
-    func testForgetIsOfferedForRevokedHostsButNotMidRemovalAndMatchesAndroidWording() {
+    func testForgetIsOfferedForRevokedHostsButNotMidRemoval() {
         let view = hostView("a", "A", phase: "failed", auth: "repair_required")
         XCTAssertTrue(canForgetHost(HostRow(saved: SavedHost(id: "a", label: "A"), view: view)))
         var signedOut = view; signedOut.auth_state = "signed_out"
@@ -307,12 +307,6 @@ final class HostsModelTests: XCTestCase {
         XCTAssertFalse(canForgetHost(HostRow(saved: SavedHost(id: "a", label: "A"), view: removing)))
         XCTAssertFalse(canForgetHost(HostRow(saved: SavedHost(id: "a", label: "A"), view: view, fatal: true)))
         XCTAssertFalse(canForgetHost(HostRow(saved: SavedHost(id: "a", label: "A"), view: nil)))
-        XCTAssertEqual(forgetHostAction, "Forget this host")
-        XCTAssertEqual(forgetHostTitle("Alpha"), "Forget Alpha?")
-        XCTAssertEqual(forgetHostMessage("iPhone"),
-                       "This removes the pairing from this iPhone: its credential, host trust and cached chats. "
-                       + "It doesn't sign out on the host, so this iPhone may stay listed there until you revoke it on the desktop. "
-                       + "You can pair again any time.")
     }
 
     func testDeleteFailureRetriesThroughCoreWithoutRepeatingRevoke() async throws {

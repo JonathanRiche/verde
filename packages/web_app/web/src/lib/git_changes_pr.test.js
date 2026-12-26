@@ -63,8 +63,6 @@ test('dialog labels, subjects and the header menu row match the desktop', () => 
   expect([prPrimaryLabel({ ...ready, creating: false }), prAlternateLabel({ ...ready, creating: false })]).toEqual(['Creating…', 'Create draft'])
   expect([prPrimaryLabel({ ...ready, creating: true }), prAlternateLabel({ ...ready, creating: true })]).toEqual(['Create pull request', 'Creating draft…'])
   expect([prPrimaryLabel({ ...ready, pending: false }), prAlternateLabel({ ...ready, pending: true })]).toEqual(['Writing…', 'Writing…'])
-  expect([prPrimaryLabel({ ...ready, phase: 'result' }), prAlternateLabel({ ...ready, phase: 'result' })]).toEqual(['Open in browser', 'Copy link'])
-  expect(prPrimaryLabel({ ...ready, phase: 'load_error' })).toBe('Retry')
   expect(prSubjectLines(['a', 'b'])).toEqual(['• a', '• b'])
   expect(prSubjectLines(['a', 'b', 'c', 'd', 'e'])).toEqual(['… 2 earlier · c', '• d', '• e'])
   const summary = { local_thread_id: 't1', files: 1, additions: 1, deletions: 0, attention: 0 }

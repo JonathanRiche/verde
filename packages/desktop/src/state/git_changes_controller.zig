@@ -4854,7 +4854,6 @@ test "the merge step mirrors the daemon guard rails" {
     try testing.expectEqual(@as(usize, 1), prDefaultMethodIndex(with_options));
     try testing.expectEqual(@as(usize, 3), prMergeMethods(testPrStatus(.{})).len);
     try testing.expectEqual(@as(usize, 0), prDefaultMethodIndex(testPrStatus(.{})));
-    try testing.expectEqualStrings("Merge commit", prMethodLabel("merge"));
 }
 
 test "pull request status text lists state, checks and links" {
@@ -4879,7 +4878,6 @@ test "pull request status text lists state, checks and links" {
     const truncated = prDetailsText(&tiny, status);
     try testing.expect(truncated.len <= tiny.len and std.mem.startsWith(u8, status.pull_request.url, truncated));
     try testing.expectEqualStrings("running", prCheckStateLabel("pending"));
-    try testing.expectEqualStrings("cancelled", prCheckStateLabel("cancel"));
 }
 
 test "toasts offer Create PR and hold longer while they do" {

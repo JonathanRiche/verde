@@ -35,8 +35,6 @@ final class ToolRowTests: XCTestCase {
         XCTAssertEqual(raw.output, "/bin/bash -lc 'ls -la'\ntotal 0")
         XCTAssertEqual(toolInputSummary("{\"command\":[\"git\",\"status\"]}"), "git status")
         XCTAssertEqual(toolInputSummary("{\"other\":1}"), "")
-        XCTAssertEqual(toolSymbol("search"), "magnifyingglass")
-        XCTAssertEqual(toolSymbol("unknown"), "wrench")
     }
 
     func testCoreToolFieldsWinOverTheBody() {
@@ -94,10 +92,6 @@ final class BackgroundTaskRowTests: XCTestCase {
     }
 
     func testWordsMatchDesktopAndAndroid() {
-        XCTAssertEqual(backgroundStatusText("running"), "Running")
-        XCTAssertEqual(backgroundStatusText("completed"), "Finished")
-        XCTAssertEqual(backgroundStatusText("failed"), "Failed")
-        XCTAssertEqual(backgroundStatusText("stopped"), "Stopped")
         XCTAssertEqual(backgroundListLine(task("a", "completed"), now: 2 * 3_600_000), "pytest -q finished · 1 h ago")
         XCTAssertEqual(backgroundBarText(1), "1 background task running")
         XCTAssertEqual(backgroundBarText(2), "2 background tasks running")

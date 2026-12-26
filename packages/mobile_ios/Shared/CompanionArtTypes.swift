@@ -4,8 +4,8 @@ import Foundation
  * The companion art's value types, shared by the app and the notification service extension (which
  * draws sender avatars). In the app `CompanionLook`, `CompanionShape` and `CompanionKeyRole` are the
  * core's generated enums (App/CoreModels.swift); the extension has no core models, so it gets
- * mirrors of them here under `VERDE_NSE`. Keep the mirrors in step with CoreModels.swift
- * (`CompanionPushAvatarTests.testExtensionMirrorsMatchTheCore` checks the cases).
+ * mirrors of them here under `VERDE_NSE`. Keep the mirrors in step with CoreModels.swift;
+ * the look and shape switches in CompanionLooks.swift stop the build when they differ.
  */
 
 #if VERDE_NSE

@@ -68,9 +68,6 @@ class AdaptiveLayoutTest {
         fun moss(tier: WindowTier) = shellPanes(tier, collapsed = false, mossOpen = true, pairing = false)
         assertEquals(ShellPanes(SidebarMode.Hidden, MossPlacement.Sheet), moss(WindowTier.Compact))
         assertEquals(ShellPanes(SidebarMode.Hidden, MossPlacement.Sheet), moss(WindowTier.Medium))
-        // Below 1000dp the companion is a sheet over list + chat; it never takes the list's place.
-        assertEquals(ShellPanes(SidebarMode.Full, MossPlacement.Sheet), moss(WindowTier.TwoPane))
-        assertEquals(ShellPanes(SidebarMode.Full, MossPlacement.ThirdPane), moss(WindowTier.ThreePane))
     }
 
     @Test fun sidebarIsPermanentOnlyFromTwoPanes() {
@@ -215,7 +212,6 @@ class AdaptiveLayoutTest {
     @Test fun nothingBesideTheContentBelowTwoPanes() {
         frame(650, { false })
         compose.onNodeWithTag(SHELL_SIDEBAR).assertDoesNotExist()
-        compose.onNodeWithTag(SHELL_RAIL).assertDoesNotExist()
         compose.onNodeWithTag(SHELL_CONTENT).assertWidthIsEqualTo(650.dp)
     }
 

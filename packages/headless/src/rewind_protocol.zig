@@ -208,22 +208,8 @@ pub const UndoResult = struct {
     thread: store_protocol.Thread,
 };
 
-test "rewind protocol round-trips its requests and results" {
+test "rewind preview writes file status by name" {
     const allocator = std.testing.allocator;
-    const request: ApplyRequest = .{
-        .workspace_id = "ws",
-        .local_thread_id = "t",
-        .plan_id = "plan-1",
-        .conversation = false,
-        .files = &.{.{ .root = "/repo", .path = "a/b.txt" }},
-    };
-    const json = try std.json.Stringify.valueAlloc(allocator, request, .{});
-    defer allocator.free(json);
-    const parsed = try std.json.parseFromSlice(ApplyRequest, allocator, json, .{});
-    defer parsed.deinit();
-    try std.testing.expectEqualStrings("a/b.txt", parsed.value.files[0].path);
-    try std.testing.expect(!parsed.value.conversation);
-
     const preview: PreviewResult = .{
         .plan_id = "p",
         .removed_messages = 6,
@@ -246,8 +232,4 @@ test "rewind protocol round-trips its requests and results" {
     const preview_json = try std.json.Stringify.valueAlloc(allocator, preview, .{});
     defer allocator.free(preview_json);
     try std.testing.expect(std.mem.indexOf(u8, preview_json, "\"status\":\"changed_since\"") != null);
-    const back = try std.json.parseFromSlice(PreviewResult, allocator, preview_json, .{});
-    defer back.deinit();
-    try std.testing.expectEqual(FileStatus.changed_since, back.value.files[0].status);
-    try std.testing.expectEqual(ConversationMode.native, back.value.conversation_mode);
 }

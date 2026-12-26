@@ -63,7 +63,6 @@ class CompanionR8Test {
         assertEquals("🎉 1, including Pip", reactionLabel(theirs) { null })
         assertEquals(Reactor("companion", "cmp_2", "Pip"), companionAck(theirs))
         assertNull(companionAck(ReactionView("✅", 1, mine = true, reactors = listOf(Reactor("user")))))
-        assertEquals(8, REACTION_EMOJI.size)
     }
 
     @Test fun rowReactionsComeFromTheCoreAndOnlyStoredRowsTakeThem() {

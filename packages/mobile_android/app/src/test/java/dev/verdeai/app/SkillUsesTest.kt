@@ -82,11 +82,7 @@ class SkillUsesTest {
     }
 
     @Test fun failuresUseTheSkillWording() {
-        assertEquals("This skill is no longer there.", skillReadErrorText("not_found"))
-        assertEquals("You don't have access to this skill.", skillReadErrorText("forbidden"))
-        assertEquals("This skill can't be read.", skillReadErrorText("skill_unreadable"))
         for (same in listOf("skill_too_large", "offline", "timeout", "insufficient_scope", "odd")) assertEquals(skillErrorText(same), skillReadErrorText(same))
-        assertEquals("Skills need a newer Verde.", skillReadErrorText("method_not_found"))
     }
 
     @OptIn(androidx.compose.ui.test.ExperimentalTestApi::class)

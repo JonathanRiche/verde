@@ -3,7 +3,7 @@ import createDOMPurify from 'dompurify'
 import { JSDOM } from 'jsdom'
 
 import { filePathFromHref } from './citations.ts'
-import { loadFilePreview, mediaKind } from './file_preview.ts'
+import { loadFilePreview } from './file_preview.ts'
 import { renderMarkdownWith } from './markdown.ts'
 import { attachedVideo, durationLabel, loadThumbnail, mediaPathsFromHtml, ThumbnailCache, tileWidth } from './media_preview.ts'
 

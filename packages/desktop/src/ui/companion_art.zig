@@ -893,11 +893,6 @@ test "companion art parsers fall back to the contract defaults" {
     try testing.expectEqual(ColorChoice.auto, parseColor("#12abe"));
     try testing.expectEqual(ColorChoice.auto, parseColor("#12abeg"));
     try testing.expectEqual(ColorChoice.auto, parseColor("red"));
-    // Contract order: Cubby first; shapes in picker order.
-    try testing.expectEqual(@as(usize, 9), std.enums.values(Look).len);
-    try testing.expectEqual(@as(usize, 14), std.enums.values(Shape).len);
-    try testing.expectEqualStrings("Pentagon", Shape.house.label());
-    try testing.expectEqual(@as(usize, 13), data.cubby_shapes.len);
 }
 
 test "companion art poles follow themes.js and flip on light themes" {

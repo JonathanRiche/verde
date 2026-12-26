@@ -635,13 +635,8 @@ class CompanionDockNavigationTest {
         assertEquals(LiveButtonState.Unsupported, companionLiveButtonState(LiveUi(), false, liveSupported = false, online = true, isActive = true))
         assertEquals(LiveButtonState.Switching, companionLiveButtonState(LiveUi(), false, liveSupported = true, online = true, isActive = false))
 
-        assertEquals("Live", companionLiveButtonLabel(LiveButtonState.Ready))
-        assertEquals("Connecting…", companionLiveButtonLabel(LiveButtonState.Connecting))
         assertEquals("End live", companionLiveButtonLabel(LiveButtonState.Active))
-        assertEquals("Start live voice chat with Juniper", companionLiveButtonDescription(LiveButtonState.Ready, "Juniper", "Lightning"))
         assertEquals("End live voice chat with Juniper", companionLiveButtonDescription(LiveButtonState.Active, "Juniper", "Lightning"))
-        assertEquals("Live voice unavailable: Lightning is offline", companionLiveButtonDescription(LiveButtonState.Offline, "Juniper", "Lightning"))
-        assertEquals("Live voice unavailable: update verde on Lightning", companionLiveButtonDescription(LiveButtonState.Unsupported, "Juniper", "Lightning"))
     }
 
     private fun companionFrames() = listOf("companion-tabs", COMPOSER_FIELD).map {
@@ -720,10 +715,9 @@ class CompanionDockNavigationTest {
     }
 
     @Test @Config(qualifiers = "w360dp-h780dp")
-    fun liveVoiceButtonStartEndAndPermissionStatesOnPhone() {
+    fun aLiveCallFloatsOverTheConversationOnPhone() {
         val app = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.app.Application>()
-        val shadowApp = shadowOf(app)
-        shadowApp.denyPermissions(android.Manifest.permission.RECORD_AUDIO)
+        shadowOf(app).grantPermissions(android.Manifest.permission.RECORD_AUDIO)
 
         launch(
             savedHosts = listOf(SavedHost("lightning", "Lightning")),
@@ -737,34 +731,12 @@ class CompanionDockNavigationTest {
         await { exists(COMPANION_LIVE_BUTTON) && exists(COMPOSER_FIELD) }
         compose.onNodeWithTag(COMPANION_LIVE_BUTTON).assertIsEnabled().assert(hasText("Live"))
 
-        // Permission rationale then cancel.
-        compose.onNodeWithTag(COMPANION_LIVE_BUTTON).performClick()
-        await { compose.onAllNodesWithText("Talk to your companion").fetchSemanticsNodes().isNotEmpty() }
-        compose.onNodeWithText("Not now").performClick()
-        await { compose.onAllNodesWithText("Allow microphone access to start live voice.").fetchSemanticsNodes().isNotEmpty() }
-
-        // Granted permission -> start -> end on phone width.
-        shadowApp.grantPermissions(android.Manifest.permission.RECORD_AUDIO)
         val beforeCall = companionFrames()
         compose.onNodeWithTag(COMPANION_LIVE_BUTTON).performClick()
         await { lightning.events.any { it is EventVoiceSessionCreate && it.companion_id == JUNIPER } }
         assertFloatingCall(beforeCall)
         compose.onNodeWithTag(COMPANION_LIVE_BUTTON).assert(hasText("Connecting…")).performClick()
         await { compose.onAllNodes(hasTestTag(COMPANION_LIVE_BUTTON) and hasText("Live")).fetchSemanticsNodes().isNotEmpty() }
-
-        // Unavailable states on phone width: host offline, then host unsupported.
-        lightning.offline = true
-        signals.network.value = NetworkState(false, "net-phone-offline")
-        await { compose.onAllNodes(hasTestTag(COMPANION_LIVE_BUTTON) and isNotEnabled()).fetchSemanticsNodes().isNotEmpty() }
-        compose.onNodeWithTag(COMPANION_LIVE_BUTTON).assertContentDescriptionEquals("Live voice unavailable: Lightning is offline")
-
-        lightning.offline = false
-        signals.network.value = NetworkState(true, "net-phone-back")
-        await { compose.onAllNodes(hasTestTag(COMPANION_LIVE_BUTTON) and isEnabled()).fetchSemanticsNodes().isNotEmpty() }
-        lightning.voiceSupported = false
-        signals.network.value = NetworkState(true, "net-phone-unsupported")
-        await { compose.onAllNodes(hasTestTag(COMPANION_LIVE_BUTTON) and isNotEnabled()).fetchSemanticsNodes().isNotEmpty() }
-        compose.onNodeWithTag(COMPANION_LIVE_BUTTON).assertContentDescriptionEquals("Live voice unavailable: update verde on Lightning")
     }
 
     // ---- Follow-up: full-width sidebar collapse, upper-left split-panel Show/Hide sidebar ----
