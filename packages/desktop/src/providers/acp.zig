@@ -447,6 +447,32 @@ pub const SendPromptState = struct {
     /// Call ids marked `_meta.fx.toolCall.internal: true` so their follow-up
     /// `tool_call_update` frames stay hidden alongside the initial call.
     internal_tool_call_ids: std.ArrayList([]u8) = .empty,
+    /// Edits announced before they happened, by owned call id. They show as changed files once the
+    /// call completes, for the person may still refuse it; null marks a call that did complete.
+    announced_diffs: std.StringHashMapUnmanaged(?AnnouncedDiff) = .empty,
+
+    const AnnouncedDiff = struct { path: []u8, patch: []u8, additions: i64, deletions: i64 };
+
+    fn setAnnouncedDiff(self: *SendPromptState, allocator: std.mem.Allocator, call_id: []const u8, diff: ?AnnouncedDiff) void {
+        self.dropAnnouncedDiff(allocator, call_id);
+        const owned = allocator.dupe(u8, call_id) catch return freeAnnouncedDiff(allocator, diff);
+        self.announced_diffs.put(allocator, owned, diff) catch {
+            allocator.free(owned);
+            freeAnnouncedDiff(allocator, diff);
+        };
+    }
+
+    fn dropAnnouncedDiff(self: *SendPromptState, allocator: std.mem.Allocator, call_id: []const u8) void {
+        const entry = self.announced_diffs.fetchRemove(call_id) orelse return;
+        allocator.free(entry.key);
+        freeAnnouncedDiff(allocator, entry.value);
+    }
+
+    fn freeAnnouncedDiff(allocator: std.mem.Allocator, diff: ?AnnouncedDiff) void {
+        const value = diff orelse return;
+        allocator.free(value.path);
+        allocator.free(value.patch);
+    }
 
     pub fn deinit(self: *SendPromptState, allocator: std.mem.Allocator) void {
         if (self.session_id) |session_id| allocator.free(session_id);
@@ -454,6 +480,12 @@ pub const SendPromptState = struct {
         self.thought_text.deinit(allocator);
         for (self.internal_tool_call_ids.items) |call_id| allocator.free(call_id);
         self.internal_tool_call_ids.deinit(allocator);
+        var announced = self.announced_diffs.iterator();
+        while (announced.next()) |entry| {
+            allocator.free(entry.key_ptr.*);
+            freeAnnouncedDiff(allocator, entry.value_ptr.*);
+        }
+        self.announced_diffs.deinit(allocator);
         self.cursor.deinit(allocator);
     }
 };
@@ -1327,7 +1359,7 @@ fn handleLiveSessionUpdate(
                 .locations = event.locations,
                 .raw = event.raw,
             } });
-            emitDiffUpdate(allocator, update, event.output, request.stream_context, on_stream_event);
+            emitSettledDiff(allocator, state, event, update, request.stream_context, on_stream_event);
         }
     }
 }
@@ -1630,29 +1662,75 @@ fn reportJsonRpcFailure(request: provider_types.SendPromptRequest, value: std.js
     on_failure(request.stream_context, message);
 }
 
+/// Agents announce an edit, with its patch, before they ask or make it. Only a call that completed
+/// changed files.
+fn emitSettledDiff(
+    allocator: std.mem.Allocator,
+    state: *SendPromptState,
+    event: ToolEvent,
+    update: std.json.Value,
+    context: ?*anyopaque,
+    on_stream_event: *const fn (?*anyopaque, provider_types.StreamEvent) void,
+) void {
+    if (event.call_id.len == 0) {
+        _ = emitDiffUpdate(allocator, update, event.output, context, on_stream_event);
+        return;
+    }
+    const completed_before = if (state.announced_diffs.get(event.call_id)) |announced| announced == null else false;
+    if (event.status == .failed or event.status == .cancelled) {
+        state.dropAnnouncedDiff(allocator, event.call_id);
+    } else if (event.status == .completed or (completed_before and event.status == null)) {
+        if (!emitDiffUpdate(allocator, update, event.output, context, on_stream_event)) {
+            if (state.announced_diffs.get(event.call_id)) |announced| if (announced) |diff| {
+                const files = [_]provider_types.StreamDiffFile{.{ .path = diff.path, .additions = diff.additions, .deletions = diff.deletions, .patch = diff.patch }};
+                on_stream_event(context, .{ .diff = .{ .files = &files } });
+            };
+        }
+        state.setAnnouncedDiff(allocator, event.call_id, null);
+    } else {
+        var keep: DiffKeeper = .{ .allocator = allocator, .state = state, .call_id = event.call_id };
+        _ = emitDiffUpdate(allocator, update, event.output, &keep, DiffKeeper.handle);
+    }
+}
+
+const DiffKeeper = struct {
+    allocator: std.mem.Allocator,
+    state: *SendPromptState,
+    call_id: []const u8,
+
+    fn handle(context: ?*anyopaque, event: provider_types.StreamEvent) void {
+        const self: *DiffKeeper = @ptrCast(@alignCast(context.?));
+        const file = event.diff.files[0];
+        const path = self.allocator.dupe(u8, file.path) catch return;
+        const patch = self.allocator.dupe(u8, file.patch orelse "") catch return self.allocator.free(path);
+        self.state.setAnnouncedDiff(self.allocator, self.call_id, .{ .path = path, .patch = patch, .additions = file.additions, .deletions = file.deletions });
+    }
+};
+
+/// Reports whether the update carried a diff.
 fn emitDiffUpdate(
     allocator: std.mem.Allocator,
     update: std.json.Value,
     serialized_output: ?[]const u8,
     context: ?*anyopaque,
     on_stream_event: *const fn (?*anyopaque, provider_types.StreamEvent) void,
-) void {
+) bool {
     if (findTextDiff(update)) |diff| {
-        if (emitTextDiffUpdate(allocator, diff, context, on_stream_event)) return;
+        if (emitTextDiffUpdate(allocator, diff, context, on_stream_event)) return true;
     }
     if (serialized_output) |output| {
         var parsed = std.json.parseFromSlice(std.json.Value, allocator, output, .{}) catch null;
         if (parsed) |*owned| {
             defer owned.deinit();
             if (findTextDiff(owned.value)) |diff| {
-                if (emitTextDiffUpdate(allocator, diff, context, on_stream_event)) return;
+                if (emitTextDiffUpdate(allocator, diff, context, on_stream_event)) return true;
             }
         }
     }
 
-    const path = findFirstStringForKeys(update, &.{ "path", "filePath", "relativePath", "file" }) orelse return;
-    const patch = findFirstStringForKeys(update, &.{ "diff", "patch" }) orelse return;
-    if (patch.len == 0) return;
+    const path = findFirstStringForKeys(update, &.{ "path", "filePath", "relativePath", "file" }) orelse return false;
+    const patch = findFirstStringForKeys(update, &.{ "diff", "patch" }) orelse return false;
+    if (patch.len == 0) return false;
     const files = [_]provider_types.StreamDiffFile{.{
         .path = path,
         .additions = countUnifiedPatchLines(patch, '+'),
@@ -1660,6 +1738,7 @@ fn emitDiffUpdate(
         .patch = patch,
     }};
     on_stream_event(context, .{ .diff = .{ .files = &files } });
+    return true;
 }
 
 fn emitTextDiffUpdate(
@@ -1840,7 +1919,11 @@ fn handlePermissionRequest(
     const tool_call = getObjectField(params, "toolCall") orelse params;
     const title = getOptionalObjectString(tool_call, "title") orelse getOptionalObjectString(params, "title") orelse harness.permission_default_title;
     const body = permissionBody(params);
-    const call_id = getOptionalObjectString(tool_call, "toolCallId") orelse getOptionalObjectString(params, "permissionId") orelse "acp-tool";
+    const row_id = getOptionalObjectString(tool_call, "toolCallId");
+    const call_id = row_id orelse getOptionalObjectString(params, "permissionId") orelse "acp-tool";
+    // Everything a row needs, for agents that ask before they announce the call.
+    const row: ?ToolEvent = if (row_id != null) try toolEventAlloc(allocator, tool_call) else null;
+    defer if (row) |event| event.deinit(allocator);
     const decision: provider_types.ApprovalDecision = if (shouldAutoApprovePermission(request))
         .approve
     else if (request.on_approval_request) |on_approval_request|
@@ -1848,6 +1931,7 @@ fn handlePermissionRequest(
             .call_id = call_id,
             .title = title,
             .body = body,
+            .tool = if (row) |event| .{ .call_id = event.call_id, .title = event.title, .kind = event.tool_kind, .input = event.input, .locations = event.locations } else null,
         })
     else
         .deny;
@@ -2722,7 +2806,7 @@ test "ACP text diff content emits a compact structured patch" {
     defer parsed.deinit();
 
     var capture: TestDiffCapture = .{};
-    emitDiffUpdate(std.testing.allocator, parsed.value, null, &capture, TestDiffCapture.handle);
+    _ = emitDiffUpdate(std.testing.allocator, parsed.value, null, &capture, TestDiffCapture.handle);
     try std.testing.expectEqual(@as(usize, 1), capture.count);
     try std.testing.expectEqualStrings("src/main.zig", capture.path.?);
     try std.testing.expectEqual(@as(i64, 1), capture.additions);
@@ -3591,4 +3675,55 @@ test "the running turn's key is one more header, only where the provider set it"
         defer allocator.free(without);
         try std.testing.expectEqualStrings(before, without);
     }
+}
+
+test "an announced edit counts as a change only once its call completed" {
+    const Case = struct { updates: []const []const u8, diffs: usize };
+    const announced = "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"e\",\"title\":\"Edit a.txt\",\"kind\":\"edit\",\"status\":\"pending\",\"content\":[{\"type\":\"diff\",\"path\":\"a.txt\",\"oldText\":\"a\\n\",\"newText\":\"b\\n\"}]}";
+    const completed = "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"e\",\"status\":\"completed\"}";
+    const failed = "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"e\",\"status\":\"failed\"}";
+    const late = "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"e\",\"content\":[{\"type\":\"diff\",\"path\":\"a.txt\",\"oldText\":\"a\\n\",\"newText\":\"b\\n\"}]}";
+    for ([_]Case{
+        .{ .updates = &.{announced}, .diffs = 0 },
+        .{ .updates = &.{ announced, failed }, .diffs = 0 },
+        .{ .updates = &.{ announced, failed, completed }, .diffs = 0 },
+        .{ .updates = &.{ announced, completed }, .diffs = 1 },
+        .{ .updates = &.{ late, completed }, .diffs = 1 },
+        .{ .updates = &.{ completed, late }, .diffs = 1 },
+    }) |case| {
+        var capture: TestDiffCapture = .{};
+        var state: SendPromptState = .{ .prompt_submitted = true };
+        defer state.deinit(std.testing.allocator);
+        const request: provider_types.SendPromptRequest = .{ .prompt = "hi", .stream_context = &capture, .on_stream_event = TestDiffCapture.handle };
+        for (case.updates) |update| {
+            const line = try std.fmt.allocPrint(std.testing.allocator, "{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"s\",\"update\":{s}}}}}", .{update});
+            defer std.testing.allocator.free(line);
+            _ = try handleSendPromptLine(std.testing.allocator, TEST_HARNESS, line, request, &state, null);
+        }
+        try std.testing.expectEqual(case.diffs, capture.count);
+    }
+}
+
+test "an ACP approval names the call it decides about" {
+    const Person = struct {
+        id: [16]u8 = undefined,
+        len: usize = 0,
+        kind: ?provider_types.ToolCallKind = null,
+        fn decide(context: ?*anyopaque, asked: provider_types.ApprovalRequest) provider_types.ApprovalDecision {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            const tool = asked.tool orelse return .deny;
+            self.len = tool.call_id.len;
+            @memcpy(self.id[0..self.len], tool.call_id);
+            self.kind = tool.kind;
+            return .deny;
+        }
+    };
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator,
+        \\{"id":7,"method":"session/request_permission","params":{"toolCall":{"toolCallId":"call-9","title":"rm a","kind":"execute","rawInput":{"command":"rm a"}},"options":[]}}
+    , .{});
+    defer parsed.deinit();
+    var person: Person = .{};
+    try handlePermissionRequest(std.testing.allocator, TEST_HARNESS, parsed.value, .{ .prompt = "hi", .approval_policy = .on_request, .stream_context = &person, .on_approval_request = Person.decide }, null);
+    try std.testing.expectEqualStrings("call-9", person.id[0..person.len]);
+    try std.testing.expectEqual(provider_types.ToolCallKind.execute, person.kind.?);
 }

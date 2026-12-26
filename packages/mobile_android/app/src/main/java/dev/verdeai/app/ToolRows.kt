@@ -134,6 +134,8 @@ internal fun toolCopyText(display: ToolDisplay, row: ChatRow): String =
 internal fun toolStatusLabel(row: ChatRow) = when {
     commandFailed(row) -> "Failed"
     commandRunning(row) -> "Running"
+    commandDenied(row) -> "Denied"
+    row.tool?.status == "cancelled" -> "Stopped"
     else -> "Completed"
 }
 
@@ -291,6 +293,8 @@ private fun ToolStatusIcon(row: ChatRow) {
         when {
             commandRunning(row) -> RunningDot(colors.primary)
             commandFailed(row) -> Icon(Icons.Filled.Close, contentDescription = null, tint = colors.error, modifier = Modifier.size(18.dp))
+            // It didn't run, or not to its end: no check mark, and nothing went wrong either.
+            commandDenied(row) || row.tool?.status == "cancelled" -> Icon(Icons.Filled.Close, contentDescription = null, tint = colors.onSurfaceVariant, modifier = Modifier.size(18.dp))
             else -> Icon(Icons.Filled.Check, contentDescription = null, tint = colors.primary, modifier = Modifier.size(18.dp))
         }
     }
@@ -453,6 +457,7 @@ internal fun SubagentRowCard(row: ChatRow, child: Boolean, onClick: () -> Unit) 
     val statusText = when {
         running -> "Running"
         failed -> "Failed"
+        commandDenied(row) -> "Denied"
         row.tool?.status == "cancelled" -> "Stopped"
         else -> "Done"
     }

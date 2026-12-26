@@ -194,7 +194,14 @@ pub const ApprovalRequest = struct {
     call_id: []const u8,
     title: []const u8,
     body: []const u8,
+    /// The tool call this decides about, by the id its transcript row uses. A "no" marks that row
+    /// as denied, or adds it when the provider shows no row of its own.
+    tool: ?ToolCallUpdate = null,
 };
+
+/// `error_text` of a `cancelled` tool call that somebody refused; other cancelled calls were
+/// stopped. Transcripts and apps recognise a denied call by exactly this text.
+pub const TOOL_DENIED_TEXT = "This was denied.";
 
 pub const StreamDiffFile = struct {
     path: []const u8,
@@ -284,6 +291,10 @@ pub const ToolCallUpdate = struct {
     /// Consumers accumulate it for live display only and drop it once the
     /// block arrives as a `text` entry in `transcript`; it is never persisted.
     transcript_delta: ?[]const u8 = null,
+
+    pub fn denied(self: ToolCallUpdate) bool {
+        return self.status == .cancelled and std.mem.eql(u8, self.error_text orelse "", TOOL_DENIED_TEXT);
+    }
 };
 
 pub const StreamEvent = union(enum) {

@@ -287,6 +287,7 @@ async function requestToolApproval(toolName, input, options) {
     call_id: options?.toolUseID ?? String(requestId),
     title: options?.title ?? options?.displayName ?? `Claude wants to use ${toolName}`,
     body: approvalRequestBody(toolName, input, options, longRunning),
+    tool: options?.toolUseID ? claudeToolRow({ type: "tool_use", id: options.toolUseID, name: toolName, input }) : undefined,
   });
 
   const allowed = await new Promise((resolve) => {
@@ -306,6 +307,22 @@ async function requestToolApproval(toolName, input, options) {
       decisionClassification: "user_temporary",
     }
     : { behavior: "deny", message: "Denied by user", toolUseID: options?.toolUseID, decisionClassification: "user_reject" };
+}
+
+// The transcript row of a call, for calls that show none until they are refused.
+function claudeToolRow(item) {
+  const row = (kind, title, input) => ({ call_id: item.id, kind, title, input });
+  const skill = skillCallFromClaudeToolUse(item);
+  if (skill) return row(skill.kind, skill.title, skill.input);
+  const command = commandFromClaudeToolUse(item);
+  if (typeof command === "string") return row("execute", "", command);
+  const mcpName = mcpNameFromClaudeToolUse(item);
+  if (mcpName) return row("mcp", mcpName, jsonText(item.input));
+  const subagent = subagentFromClaudeToolUse(item);
+  if (subagent) return row("subagent", subagent.title, subagent.input);
+  const diff = diffFromClaudeToolUse(item);
+  if (diff) return row("edit", "", diff.path);
+  return row("other", item.name, jsonText(item.input));
 }
 
 function claudeRoleFromSdkMessage(message) {
@@ -914,8 +931,8 @@ function claudeSubagentLaunchedAsync(message, resultText) {
 
 // Calls that may open a skill become tool rows with a real outcome, so the
 // daemon can show "Using skill": Claude's `Skill` tool, a `Read` of a SKILL.md
-// and a shell command that names one. Other Reads stay hidden and other
-// commands stay "Ran command" messages.
+// and a shell command that names one. Other Reads stay hidden, and other
+// commands stay "Ran command" messages in chats that never ask.
 function skillCallFromClaudeToolUse(item) {
   if (item?.type !== "tool_use" || typeof item.id !== "string") return null;
   const input = item.input && typeof item.input === "object" ? item.input : {};
@@ -973,12 +990,17 @@ function settleClaudeSkills(message, skillState) {
   finishClaudeSkillCall(call.id, call, false, call.result, `${dir}/SKILL.md`);
 }
 
-function emitClaudeToolEvents(message, commandByToolUseId, mcpByToolUseId, subagentByToolUseId, query, backgroundState, skillState) {
+function emitClaudeToolEvents(message, commandByToolUseId, mcpByToolUseId, subagentByToolUseId, query, backgroundState, skillState, callState) {
   const content = message?.message?.content ?? message?.content;
   if (!Array.isArray(content)) return;
   for (const item of content) {
+    // Files count as changed once Claude says so: the edit may still be refused or fail.
     const diff = diffFromClaudeToolUse(item);
-    if (diff) write({ type: "diff_event", files: [diff] });
+    if (diff && typeof item.id === "string") callState.diffs.set(item.id, diff);
+    if (item?.type === "tool_result" && callState.diffs.has(item.tool_use_id)) {
+      if (item.is_error !== true) write({ type: "diff_event", files: [callState.diffs.get(item.tool_use_id)] });
+      callState.diffs.delete(item.tool_use_id);
+    }
 
     const skillCall = skillCallFromClaudeToolUse(item);
     if (skillCall) {
@@ -1000,7 +1022,9 @@ function emitClaudeToolEvents(message, commandByToolUseId, mcpByToolUseId, subag
       : rawCommand;
     if (typeof command === "string" && command.length > 0) {
       if (typeof item.id === "string") commandByToolUseId.set(item.id, command);
-      write({ type: "stream_event", title: "Ran command", body: command });
+      // A command that may wait for an answer gets a row that says how it went.
+      if (callState.asks && typeof item.id === "string") write({ type: "tool_call_event", ...claudeToolRow({ ...item, input: { command } }), status: "in_progress" });
+      else write({ type: "stream_event", title: "Ran command", body: command });
       if (commandShouldTrackUntilNotification(command, item)) {
         scheduleBackgroundTask(query, item.id, command, backgroundState, item?.input?.run_in_background === true);
       }
@@ -1086,7 +1110,18 @@ function emitClaudeToolEvents(message, commandByToolUseId, mcpByToolUseId, subag
       }
     }
 
-    if (item?.type === "tool_result" && item.is_error === true) {
+    if (callState.asks && item?.type === "tool_result" && commandByToolUseId.has(item.tool_use_id)) {
+      const failed = item.is_error === true;
+      if (failed) backgroundState.trackedToolUseIds.delete(item.tool_use_id);
+      write({
+        type: "tool_call_event",
+        call_id: item.tool_use_id,
+        title: "",
+        kind: "execute",
+        status: failed ? "failed" : "completed",
+        error_text: failed ? truncateChildText(claudeToolResultText(item)) || "Failed" : undefined,
+      });
+    } else if (item?.type === "tool_result" && item.is_error === true) {
       const failedCommand = commandByToolUseId.get(item.tool_use_id);
       if (failedCommand) {
         backgroundState.trackedToolUseIds.delete(item.tool_use_id);
@@ -2144,6 +2179,7 @@ async function handleClaudeSendPrompt(sdk, request) {
   const nestedAncestorByToolUseId = new Map();
   const skillState = { calls: new Map(), launched: [] };
   const options = buildClaudeOptions(request);
+  const callState = { asks: options.canUseTool !== undefined, diffs: new Map() };
   options.stderr = (data) => {
     if (typeof data === "string" && data.length > 0) stderrChunks.push(data);
   };
@@ -2261,7 +2297,7 @@ async function handleClaudeSendPrompt(sdk, request) {
       nameResumedClaudeSubagent(message, subagentByToolUseId, backgroundState);
       emitClaudeTaskNotification(message, commandByToolUseId, backgroundState, subagentByToolUseId);
       emitClaudeSdkMessage(message);
-      emitClaudeToolEvents(message, commandByToolUseId, mcpByToolUseId, subagentByToolUseId, query, backgroundState, skillState);
+      emitClaudeToolEvents(message, commandByToolUseId, mcpByToolUseId, subagentByToolUseId, query, backgroundState, skillState, callState);
       const delta = textFromContent(message?.message?.content ?? message?.content);
       if (message?.type === "assistant" && delta) {
         const unstreamed = claudeUnstreamedText(delta, streamedText);

@@ -714,10 +714,13 @@ pub const Client = struct {
         const body = try buildPermissionBody(self.allocator, value);
         defer self.allocator.free(body);
 
+        const source = getObjectField(value, "source") orelse .null;
         return on_approval_request(context, .{
             .call_id = request_id,
             .title = title,
             .body = body,
+            // Its row already names the tool and what it asked for.
+            .tool = if (getOptionalObjectString(source, "callID")) |id| .{ .call_id = id, .title = "" } else null,
         });
     }
 

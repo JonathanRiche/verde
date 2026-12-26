@@ -13930,7 +13930,8 @@ pub const AppState = struct {
 
     fn companionToolTitle(author: []const u8, kind: ?provider_types.ToolCallKind, status: ?provider_types.ToolCallStatus) []const u8 {
         if ((kind orelse .other) != .execute) return author;
-        return if ((status orelse .unknown) == .failed) "Command failed" else "Ran command";
+        if (std.mem.eql(u8, author, "Command denied")) return author;
+        return utils.commandTitle(status orelse .unknown);
     }
 
     fn appendCompanionTool(

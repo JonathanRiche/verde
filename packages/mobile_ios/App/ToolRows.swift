@@ -14,6 +14,8 @@ private let toolPreviewLines = 40
 struct ToolStatusIcon: View {
     let failed: Bool
     let running: Bool
+    /// Denied or stopped: no check mark, and nothing went wrong either.
+    var stopped = false
     /// I11-11: the glyphs grow with Dynamic Type like the text beside them.
     @ScaledMetric(relativeTo: .footnote) private var glyph: CGFloat = 11
     @ScaledMetric(relativeTo: .footnote) private var box: CGFloat = 16
@@ -23,9 +25,9 @@ struct ToolStatusIcon: View {
             if running {
                 ProgressView().controlSize(.mini)
             } else {
-                Image(systemName: failed ? "xmark" : "checkmark")
+                Image(systemName: failed || stopped ? "xmark" : "checkmark")
                     .font(.system(size: glyph, weight: .bold))
-                    .foregroundStyle(failed ? VerdeTheme.danger : VerdeTheme.accent)
+                    .foregroundStyle(failed ? VerdeTheme.danger : stopped ? VerdeTheme.muted : VerdeTheme.accent)
                     // I14-8: a status glyph, never "Selected" (the symbol's default trait).
                     .accessibilityLabel(failed ? "Failed" : "Completed")
                     .accessibilityRemoveTraits(.isSelected).accessibilityHidden(true)
@@ -88,7 +90,7 @@ struct SubagentRowCard: View {
         let title = subagentDisplayTitle(row)
         let failed = commandFailed(row)
         let running = commandRunning(row)
-        let statusText = running ? "Running" : failed ? "Failed" : row.tool?.status == "cancelled" ? "Stopped" : "Done"
+        let statusText = running ? "Running" : failed ? "Failed" : commandDenied(row) ? "Denied" : row.tool?.status == "cancelled" ? "Stopped" : "Done"
         Button(action: onOpen) {
             HStack(spacing: 10) {
                 Image(systemName: "person.2")
@@ -158,7 +160,7 @@ struct ToolCard: View {
         let expanded = disclosure.flag(key)
         let parts = toolParts(row)
         VStack(alignment: .leading, spacing: 0) {
-            ToolHeader(parts: parts, failed: failed, running: commandRunning(row), expanded: expanded, compact: compact,
+            ToolHeader(parts: parts, failed: failed, running: commandRunning(row), status: toolStatusLabel(row), expanded: expanded, compact: compact,
                        toggle: { disclosure.toggle(key) }, copy: { toolCopyText(row) })
             if expanded {
                 ToolDetails(parts: parts, rowID: row.id, disclosure: disclosure, source: source)
@@ -184,14 +186,13 @@ private struct ToolHeader: View {
     let parts: ToolParts
     let failed: Bool
     let running: Bool
+    let status: String
     let expanded: Bool
     let compact: Bool
     let toggle: () -> Void
     let copy: () -> String
     @ScaledMetric(relativeTo: .footnote) private var kindGlyph: CGFloat = 14
     @ScaledMetric(relativeTo: .footnote) private var kindBox: CGFloat = 20
-
-    private var status: String { failed ? "Failed" : running ? "Running" : "Completed" }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -224,7 +225,7 @@ private struct ToolHeader: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            ToolStatusIcon(failed: failed, running: running)
+            ToolStatusIcon(failed: failed, running: running, stopped: status == "Denied" || status == "Stopped")
             DisclosureChevron(expanded: expanded)
         }
         .padding(.leading, compact ? 2 : 12).padding(.trailing, expanded ? 0 : (compact ? 2 : 12))

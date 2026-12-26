@@ -53,6 +53,14 @@ class ToolRowsTest {
         assertEquals("Running", toolStatusLabel(running))
     }
 
+    @Test fun aRefusedCallSaysDeniedAndAStoppedOneStopped() {
+        val denied = row("Command denied", "rm a", "execute", status = "denied")
+        val stopped = row("Command stopped", "sleep 9", "execute", status = "cancelled")
+        assertEquals("Denied, Command denied, rm a", toolRowLabel(toolDisplay(denied), denied))
+        assertEquals("Stopped", toolStatusLabel(stopped))
+        assertEquals("2 tool calls · 1 denied", toolGroupSummary(listOf(denied, stopped), subagent = false, elapsed = null))
+    }
+
     @Test fun editOutputIsRecognisedAsADiff() {
         assertTrue(looksLikeDiff("@@ -1,2 +1,2 @@\n-a\n+b"))
         assertTrue(looksLikeDiff("--- a/x\n+++ b/x\n-a\n+b"))

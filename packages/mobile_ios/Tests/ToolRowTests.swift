@@ -54,6 +54,15 @@ final class ToolRowTests: XCTestCase {
         XCTAssertEqual(toolParts(edit).summary, "a.ts")
     }
 
+    func testARefusedCallSaysDeniedAndAStoppedOneStopped() {
+        let denied = row("Command denied", "rm a", kind: "execute", status: "denied")
+        let stopped = row("Command stopped", "sleep 9", kind: "execute", status: "cancelled")
+        XCTAssertEqual(toolStatusLabel(denied), "Denied")
+        XCTAssertEqual(toolStatusLabel(stopped), "Stopped")
+        XCTAssertEqual(toolStatusLabel(row("Ran command", "ls", kind: "execute")), "Completed")
+        XCTAssertEqual(toolGroupSummary([denied, stopped], subagent: false, elapsed: nil), "2 tool calls · 1 denied")
+    }
+
     func testGroupSummaryNamesOnlyWhatDidntFinish() {
         let rows = [row("Read", "x", kind: "read"), row("Edit", "x", kind: "edit", status: "failed"),
                     row("Search", "x", kind: "search"), row("Ran command", "x", kind: "execute")]

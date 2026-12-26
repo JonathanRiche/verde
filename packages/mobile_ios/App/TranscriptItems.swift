@@ -93,7 +93,7 @@ func isCommandRow(_ row: ChatRow) -> Bool {
     guard row.role == "system" else { return false }
     if row.tool?.kind == "subagent" || row.author == "Subagent" { return true }
     if let tool = row.tool, tool.kind != "think" { return true }
-    return row.author == "Ran command" || row.author == "Command failed" || shellLike(row.body)
+    return row.author == "Ran command" || row.author == "Command failed" || row.author == "Command denied" || shellLike(row.body)
 }
 
 private let subagentToolNames: Set<String> = [
@@ -162,6 +162,9 @@ func commandFailed(_ row: ChatRow) -> Bool {
     row.tool?.status == "failed" || row.author == "Command failed" || row.body.hasPrefix("Command failed")
 }
 
+/// Somebody said no when asked, so it didn't run.
+func commandDenied(_ row: ChatRow) -> Bool { row.tool?.status == "denied" }
+
 func commandRunning(_ row: ChatRow) -> Bool { row.tool?.status == "in_progress" || row.tool?.status == "pending" }
 
 /// Whitespace-collapsed one-line preview of the leading slice of a (possibly huge) tool body.
@@ -202,14 +205,15 @@ struct ToolCounts: Equatable {
     var completed: Int
     var failed: Int
     var running: Int
+    var denied = 0
 }
 
 func toolCounts(_ rows: [ChatRow]) -> ToolCounts {
-    var failed = 0, running = 0
+    var failed = 0, running = 0, denied = 0
     for row in rows {
-        if commandFailed(row) { failed += 1 } else if commandRunning(row) { running += 1 }
+        if commandFailed(row) { failed += 1 } else if commandRunning(row) { running += 1 } else if commandDenied(row) { denied += 1 }
     }
-    return ToolCounts(count: rows.count, completed: rows.count - failed - running, failed: failed, running: running)
+    return ToolCounts(count: rows.count, completed: rows.count - failed - running - denied, failed: failed, running: running, denied: denied)
 }
 
 /// "4 tool calls · 1 failed": the count, then only what didn't simply finish.
@@ -218,13 +222,17 @@ func toolGroupSummary(_ rows: [ChatRow], subagent: Bool, elapsed: String?) -> St
     let noun = subagent ? (c.count == 1 ? "subagent" : "subagents") : (c.count == 1 ? "tool call" : "tool calls")
     var parts = ["\(c.count) \(noun)"]
     if c.failed > 0 { parts.append("\(c.failed) failed") }
+    if c.denied > 0 { parts.append("\(c.denied) denied") }
     if c.running > 0 { parts.append("\(c.running) running") }
     if c.running > 0, let elapsed { parts.append(elapsed) }
     return parts.joined(separator: " · ")
 }
 
 func toolStatusLabel(_ row: ChatRow) -> String {
-    commandFailed(row) ? "Failed" : commandRunning(row) ? "Running" : "Completed"
+    if commandFailed(row) { return "Failed" }
+    if commandRunning(row) { return "Running" }
+    if commandDenied(row) { return "Denied" }
+    return row.tool?.status == "cancelled" ? "Stopped" : "Completed"
 }
 
 /// What a tool row shows (desktop ToolRow parity): the core's parsed fields when it sends them,

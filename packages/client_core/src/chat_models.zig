@@ -10,6 +10,8 @@ pub const Attachment = struct { local_id: []const u8, name: []const u8, mime: []
 /// acts on (execute: command; read/edit/delete/move: path; search: pattern; fetch: url; mcp: tool
 /// name; else a telling input field or the first input line); never raw JSON, never equal to the
 /// title. `input`/`output`/`error`: the trimmed "Input:"/"Output:"/"Error:" sections. Null when absent.
+/// `status`: pending, in_progress, completed, failed, cancelled (stopped), denied (somebody said no
+/// when asked, so it didn't run; the title then ends in "denied") or unknown.
 pub const Tool = struct { id: []const u8, kind: []const u8, status: []const u8, title: ?[]const u8 = null, summary: ?[]const u8 = null, input: ?[]const u8 = null, output: ?[]const u8 = null, @"error": ?[]const u8 = null };
 /// A provider background task (desktop's background-command rows), one per task. `label`: the
 /// command's first line. `status`: running, completed, failed or stopped (the latest event; a

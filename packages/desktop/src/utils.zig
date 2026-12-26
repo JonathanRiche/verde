@@ -1443,14 +1443,34 @@ fn shellSingleQuoteEscape(allocator: std.mem.Allocator, value: []const u8) ![]u8
     return escaped.toOwnedSlice(allocator);
 }
 
+/// A command that may still wait for an answer hasn't run yet, so only a finished one says "Ran".
+pub fn commandTitle(status: provider_types.ToolCallStatus) []const u8 {
+    return switch (status) {
+        .pending, .in_progress => "Command",
+        .failed => "Command failed",
+        .cancelled => "Command stopped",
+        .completed, .unknown => "Ran command",
+    };
+}
+
 fn toolCallDefaultTitle(tool_call: provider_types.ToolCallUpdate) []const u8 {
+    if (tool_call.denied()) return switch (tool_call.kind orelse .other) {
+        .read => "Read denied",
+        .edit => "Edit denied",
+        .delete => "Delete denied",
+        .move => "Move denied",
+        .search => "Search denied",
+        .execute => "Command denied",
+        .fetch => "Fetch denied",
+        else => "Tool denied",
+    };
     return switch (tool_call.kind orelse .other) {
         .read => "Read",
         .edit => "Edit",
         .delete => "Delete",
         .move => "Move",
         .search => "Search",
-        .execute => if ((tool_call.status orelse .unknown) == .failed) "Command failed" else "Ran command",
+        .execute => commandTitle(tool_call.status orelse .unknown),
         .think => switch (tool_call.status orelse .unknown) {
             // Live reasoning reads as an activity ("Thinking"), not a noun.
             .pending, .in_progress => "Thinking",
@@ -2035,7 +2055,15 @@ pub fn cancelLingeringToolCallEvents(
             continue;
         }
         event.tool_call_status = .cancelled;
+        if (event.tool_call_kind == .execute) replaceOwned(allocator, &event.author, commandTitle(.cancelled));
     }
+}
+
+/// Keeps the old text when memory is short.
+fn replaceOwned(allocator: std.mem.Allocator, target: anytype, value: []const u8) void {
+    const owned = allocator.dupe(u8, value) catch return;
+    allocator.free(target.*);
+    target.* = owned;
 }
 
 pub fn isMidTaskMessage(id: ?[]const u8) bool {
@@ -2114,6 +2142,28 @@ test "structured tool-call updates upsert and merge lifecycle content" {
     try std.testing.expect(std.mem.indexOf(u8, event.body, "Edit `/tmp/a.txt`") != null);
     try std.testing.expect(std.mem.indexOf(u8, event.body, "{\"path\":\"/tmp/a.txt\"}") != null);
     try std.testing.expect(std.mem.indexOf(u8, event.body, "Updated 3 lines") != null);
+}
+
+test "a command says Ran only once it ran, and a refused call says denied" {
+    var events: std.ArrayListUnmanaged(chat_types.PendingTimelineEvent) = .empty;
+    defer freePendingTimelineEvents(std.testing.allocator, &events);
+    const Case = struct { update: provider_types.ToolCallUpdate, author: []const u8 };
+    for ([_]Case{
+        .{ .update = .{ .call_id = "c", .title = "", .kind = .execute, .status = .in_progress, .input = "rm a" }, .author = "Command" },
+        .{ .update = .{ .call_id = "c", .title = "", .status = .completed }, .author = "Ran command" },
+        .{ .update = .{ .call_id = "c", .title = "", .status = .cancelled, .error_text = provider_types.TOOL_DENIED_TEXT }, .author = "Command denied" },
+        .{ .update = .{ .call_id = "e", .title = "Edit a", .kind = .edit, .status = .cancelled, .error_text = provider_types.TOOL_DENIED_TEXT }, .author = "Edit denied" },
+        .{ .update = .{ .call_id = "s", .title = "", .kind = .execute, .status = .in_progress }, .author = "Command" },
+    }) |case| {
+        try upsertPendingToolCallEvent(std.testing.allocator, &events, case.update);
+        const row = for (events.items) |event| {
+            if (std.mem.eql(u8, event.tool_call_id.?, case.update.call_id)) break event;
+        } else unreachable;
+        try std.testing.expectEqualStrings(case.author, row.author);
+    }
+    cancelLingeringToolCallEvents(std.testing.allocator, &events);
+    try std.testing.expectEqualStrings("Command denied", events.items[0].author);
+    try std.testing.expectEqualStrings("Command stopped", events.items[2].author);
 }
 
 test "lingering running tool calls are cancelled at turn end" {

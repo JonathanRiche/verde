@@ -782,6 +782,35 @@ test "streamed and stored tool rows expose parsed tool fields in the thread view
     try expect(found);
 }
 
+test "a refused call reads denied whatever its provider named it" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    try f.seedTurn();
+    const no = ",\"status\":\"cancelled\",\"error_text\":\"This was denied.\"}";
+    try f.tail(.{ .status = "running", .events = .{
+        .{ .seq = 1, .kind = "tool_call", .payload_json = "{\"call_id\":\"c\",\"title\":\"bash\",\"kind\":\"execute\",\"input\":\"rm a\"" ++ no },
+        .{ .seq = 2, .kind = "tool_call", .payload_json = "{\"call_id\":\"m\",\"title\":\"verde.send\",\"kind\":\"mcp\",\"input\":\"{}\"" ++ no },
+        .{ .seq = 3, .kind = "tool_call", .payload_json = "{\"call_id\":\"s\",\"title\":\"\",\"kind\":\"execute\",\"input\":\"sleep 9\",\"status\":\"cancelled\"}" },
+    } });
+    const view = try std.json.parseFromValueLeaky(wire.Query(m.ThreadView), f.a(), try f.query("thread"), .{ .ignore_unknown_fields = true });
+    var titles: [3][]const u8 = undefined;
+    var states: [3][]const u8 = undefined;
+    var count: usize = 0;
+    for (view.data.?.rows) |row| if (row.tool) |tool| {
+        titles[count] = tool.title.?;
+        states[count] = tool.status;
+        count += 1;
+    };
+    try expect(count == 3);
+    try eql("Command denied", titles[0]);
+    try eql("MCP tool denied", titles[1]);
+    try eql("Command stopped", titles[2]);
+    try eql("denied", states[0]);
+    try eql("denied", states[1]);
+    try eql("cancelled", states[2]);
+}
+
 test "slash choices list each command once and keep a runnable copy" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();

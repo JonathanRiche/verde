@@ -775,6 +775,7 @@ pub const Client = struct {
                         .call_id = call_id,
                         .title = title,
                         .body = body,
+                        .tool = if (getObjectField(parsed.value, "tool")) |tool| bridgeToolCall(tool) else null,
                     });
                     if (stdin) |input| {
                         try writeJsonLine(self.allocator, input, .{
@@ -1147,6 +1148,7 @@ fn bridgeToolCallKind(value: []const u8) provider_types.ToolCallKind {
     if (std.mem.eql(u8, value, "subagent")) return .subagent;
     if (std.mem.eql(u8, value, "read")) return .read;
     if (std.mem.eql(u8, value, "execute")) return .execute;
+    if (std.mem.eql(u8, value, "edit")) return .edit;
     return .other;
 }
 
@@ -1161,10 +1163,15 @@ fn bridgeToolCallStatus(value: []const u8) provider_types.ToolCallStatus {
 
 fn emitBridgeToolCallEvent(root: std.json.Value, request: provider_types.SendPromptRequest) bool {
     const on_stream_event = request.on_stream_event orelse return false;
-    const call_id = getOptionalObjectString(root, "call_id") orelse return false;
+    on_stream_event(request.stream_context, .{ .tool_call = bridgeToolCall(root) orelse return false });
+    return true;
+}
+
+fn bridgeToolCall(root: std.json.Value) ?provider_types.ToolCallUpdate {
+    const call_id = getOptionalObjectString(root, "call_id") orelse return null;
     const kind = getOptionalObjectString(root, "kind");
     const status = getOptionalObjectString(root, "status");
-    on_stream_event(request.stream_context, .{ .tool_call = .{
+    return .{
         .call_id = call_id,
         .title = getOptionalObjectString(root, "title") orelse "",
         .kind = if (kind) |value| bridgeToolCallKind(value) else null,
@@ -1175,8 +1182,7 @@ fn emitBridgeToolCallEvent(root: std.json.Value, request: provider_types.SendPro
         .locations = getOptionalObjectString(root, "locations"),
         .transcript = getOptionalObjectString(root, "transcript"),
         .transcript_delta = getOptionalObjectString(root, "transcript_delta"),
-    } });
-    return true;
+    };
 }
 
 const ClaudeTestToolCapture = struct {

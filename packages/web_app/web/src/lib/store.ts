@@ -69,6 +69,7 @@ import {
   resolveWorkspaceId,
 } from './selection'
 import { linuxWorkspaceId } from './wyhash'
+import { toolLabel } from './tool_labels'
 import { closedWorkspacesFrom } from './workspace_order'
 import { activityMs, orderSwitcherRows, sidebarSections, workspaceRecency, type SidebarScope } from './workspace_switcher'
 import {
@@ -2855,10 +2856,7 @@ export function createAppStore() {
       const title = typeof payload.title === 'string' && payload.title.length > 0 ? payload.title : null
       // Canonical command authoring drives the web's compact command rows and
       // failure styling, same contract as committed transcript rows.
-      const author =
-        tool_kind === 'subagent'
-          ? 'Subagent'
-          : title ?? (tool_kind === 'execute' ? (status === 'failed' ? 'Command failed' : 'Ran command') : tool_kind)
+      const author = toolLabel(tool_kind, status, title, error_text)
       const body =
         [
           title && tool_kind === 'subagent' ? `Tool:\n${title}` : null,

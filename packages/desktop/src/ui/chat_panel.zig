@@ -7467,6 +7467,9 @@ fn formatPendingCommandLabel(buf: []u8, started_at_ms: i64) []const u8 {
 fn isCommandSystemEvent(author: []const u8) bool {
     return std.mem.eql(u8, author, "Ran command") or
         std.mem.eql(u8, author, "Command failed") or
+        std.mem.eql(u8, author, "Command") or
+        std.mem.eql(u8, author, "Command stopped") or
+        std.mem.eql(u8, author, "Command denied") or
         chat_types.ChatThread.isBackgroundCommandEvent(author) or
         std.mem.eql(u8, author, "Background task completed") or
         std.mem.eql(u8, author, "Background task failed") or
@@ -7581,6 +7584,19 @@ fn toolCallGroupFailureCount(entries: anytype, start: usize, end: usize) usize {
     return count;
 }
 
+/// Calls somebody refused; the row's author or its error text says so.
+fn toolCallGroupDeniedCount(entries: anytype, start: usize, end: usize) usize {
+    var count: usize = 0;
+    for (entries[start..end]) |entry| {
+        if (toolCallEntryStatus(entry) == .cancelled and toolRowDenied(entry.author, entry.body)) count += 1;
+    }
+    return count;
+}
+
+fn toolRowDenied(author: []const u8, body: []const u8) bool {
+    return std.mem.endsWith(u8, author, " denied") or std.mem.endsWith(u8, body, "Error:\n" ++ provider_types.TOOL_DENIED_TEXT);
+}
+
 fn toolCallGroupRunningCount(entries: anytype, start: usize, end: usize, fallback_running: bool) usize {
     var count: usize = 0;
     for (entries[start..end], start..) |entry, index| {
@@ -7612,6 +7628,18 @@ test "tool call groups stop before user-required system events" {
     try std.testing.expect(toolCallGroupFailed(entries[0..], 3, 4));
     try std.testing.expectEqual(@as(usize, 1), toolCallGroupFailureCount(entries[0..], 0, entries.len));
     try std.testing.expectEqual(@as(usize, 1), toolCallGroupRunningCount(entries[0..], 0, 2, true));
+}
+
+test "refused calls count as denied, not as completed or failed" {
+    const Event = struct { author: []const u8, body: []const u8, tool_call_status: ?provider_types.ToolCallStatus };
+    const entries = [_]Event{
+        .{ .author = "Command denied", .body = "Input:\nls", .tool_call_status = .cancelled },
+        .{ .author = "MCP tool", .body = "Tool:\nx\n\nError:\n" ++ provider_types.TOOL_DENIED_TEXT, .tool_call_status = .cancelled },
+        .{ .author = "Command stopped", .body = "Input:\nls", .tool_call_status = .cancelled },
+        .{ .author = "Ran command", .body = "ls", .tool_call_status = .completed },
+    };
+    try std.testing.expectEqual(@as(usize, 2), toolCallGroupDeniedCount(entries[0..], 0, entries.len));
+    try std.testing.expectEqual(@as(usize, 0), toolCallGroupFailureCount(entries[0..], 0, entries.len));
 }
 
 test "tool rows pick a glyph per kind" {
@@ -11776,7 +11804,8 @@ fn renderToolCallGroup(
     const running_count = toolCallGroupRunningCount(entries, start, end, fallback_running);
     const running = running_count > 0;
     const count = end - start;
-    const completed_count = count -| failed_count -| running_count;
+    const denied_count = toolCallGroupDeniedCount(entries, start, end);
+    const completed_count = count -| failed_count -| running_count -| denied_count;
     const default_expanded = toolCallGroupDefaultExpanded(state, failed);
     const key = toolCallGroupStateKey(state, base_message_index + start, base_message_index + end);
     const expanded = state.isCardExpandedDefault(key, default_expanded);
@@ -11836,6 +11865,7 @@ fn renderToolCallGroup(
     if (lead_text.len > 0) appendSummaryPart(&summary_buf, &summary_len, "{s}  \u{00B7}  ", .{lead_text});
     appendSummaryPart(&summary_buf, &summary_len, "{d} {s}  \u{00B7}  {d} completed", .{ count, noun, completed_count });
     if (failed_count > 0) appendSummaryPart(&summary_buf, &summary_len, "  \u{00B7}  {d} failed", .{failed_count});
+    if (denied_count > 0) appendSummaryPart(&summary_buf, &summary_len, "  \u{00B7}  {d} denied", .{denied_count});
     if (running) appendSummaryPart(&summary_buf, &summary_len, "  \u{00B7}  {d} running", .{running_count});
     if (running) {
         if (started_at_ms) |started| {
@@ -11979,7 +12009,7 @@ fn renderCommandEventRow(
     // label for its verb + timer, so this row is the turn's only running
     // surface.
     const row_lead: ?ToolGroupLead = if (is_running) lead else null;
-    const label = if (row_lead) |value| value.text else paletteCommandRowDisplayAuthor(original_author, body_raw);
+    const label = if (row_lead) |value| value.text else if (stopped and std.mem.eql(u8, original_author, "MCP tool") and toolRowDenied(original_author, body_raw)) "MCP tool denied" else paletteCommandRowDisplayAuthor(original_author, body_raw);
 
     const status_dia = theme.scaledUi(8.0);
     const status_cx = bubble.x + pad_x + status_dia * 0.5;

@@ -2272,6 +2272,8 @@ const ChatTurn = struct {
     /// tool call's own transcript's (by owned call id).
     answer_stream: secret_text.Stream = .{},
     transcript_streams: std.StringHashMapUnmanaged(secret_text.Stream) = .empty,
+    /// Tool calls (owned ids) somebody said no to; whatever the provider reports next, they stay denied.
+    denied_calls: std.StringHashMapUnmanaged(void) = .empty,
     /// Working-tree state when the provider started; worker thread only.
     git_start_snapshot: ?git_changes.TurnSnapshot = null,
     /// Turn checkpoint waiting to be written after the turn commits; worker
@@ -2325,6 +2327,9 @@ const ChatTurn = struct {
         var transcripts = self.transcript_streams.keyIterator();
         while (transcripts.next()) |call_id| allocator.free(call_id.*);
         self.transcript_streams.deinit(allocator);
+        var denied = self.denied_calls.keyIterator();
+        while (denied.next()) |call_id| allocator.free(call_id.*);
+        self.denied_calls.deinit(allocator);
         for (self.opened_skills.items) |item| skill_uses.freeRecorded(allocator, item);
         self.opened_skills.deinit(allocator);
         for (self.steers.items) |*steer| steer.deinit(allocator);
@@ -34949,8 +34954,39 @@ fn streamEventStartsInFlightTitle(event: harness.StreamEvent) bool {
     };
 }
 
-fn chatSinkEvent(context: ?*anyopaque, event: harness.StreamEvent) void {
+/// Providers report a refused call as failed, cancelled or not at all; its row says denied.
+fn eventAfterDecision(turn: *ChatTurn, event: harness.StreamEvent) harness.StreamEvent {
+    if (event != .tool_call or event.tool_call.call_id.len == 0) return event;
+    lockTurn(turn);
+    const denied = turn.denied_calls.contains(event.tool_call.call_id);
+    turn.mutex.unlock();
+    if (!denied) return event;
+    var tool = event.tool_call;
+    tool.status = .cancelled;
+    tool.error_text = harness.TOOL_DENIED_TEXT;
+    tool.output = null;
+    return .{ .tool_call = tool };
+}
+
+/// Records what was decided about a tool call. A refused one shows as denied at once.
+fn noteToolDecision(turn: *ChatTurn, tool: harness.ToolCallUpdate, decision: ApprovalDecision) void {
+    if (tool.call_id.len == 0) return;
+    const allocator = turn.allocator;
+    lockTurn(turn);
+    // Asked again and allowed this time.
+    if (turn.denied_calls.fetchRemove(tool.call_id)) |entry| allocator.free(entry.key);
+    if (decision == .deny) {
+        if (allocator.dupe(u8, tool.call_id)) |id| {
+            turn.denied_calls.put(allocator, id, {}) catch allocator.free(id);
+        } else |_| {}
+    }
+    turn.mutex.unlock();
+    if (decision == .deny) chatSinkEvent(turn, .{ .tool_call = tool });
+}
+
+fn chatSinkEvent(context: ?*anyopaque, reported: harness.StreamEvent) void {
     const turn = chatTurnFromContext(context) orelse return;
+    const event = eventAfterDecision(turn, reported);
     if (streamEventStartsInFlightTitle(event)) startArmedInFlightAutomaticChatTurnTitle(turn);
     if (turn.daemon) |daemon| switch (event) {
         .tool_call => |tool| if (tool.kind == .mcp and tool.status == .completed) {
@@ -35126,6 +35162,7 @@ fn chatSinkApproval(context: ?*anyopaque, request: harness.ApprovalRequest) harn
             turn.mutex.unlock();
             if (turn.daemon) |daemon| publishTaskApproval(daemon, turn, false) catch |err| log.warn("task approval resolution failed: {s}", .{@errorName(err)});
             if (turn.daemon) |daemon| logCompanionApproval(daemon, turn, .approval_resolved, request.call_id, request.title, if (decision == .approve) "approved" else "denied");
+            if (request.tool) |tool| noteToolDecision(turn, tool, decision);
             return if (decision == .approve) .approve else .deny;
         }
         turn.mutex.unlock();
@@ -48513,6 +48550,50 @@ test "only a remote turn known not to wait may be stopped" {
         try std.testing.expectEqual(.stoppable, remoteTurnStoppable(try std.fmt.allocPrint(arena, "{{\"result\":{{\"status\":\"{s}\"}}}}", .{status}), arena));
     for ([_][]const u8{ "", "[]", "{}", "{\"result\":1}", "{\"result\":{}}", "{\"result\":{\"status\":\"paused_for_review\"}}" }) |reply|
         try std.testing.expectEqual(.unclear, remoteTurnStoppable(reply, arena));
+}
+
+test "a refused tool call stays denied in the chat, whatever its agent reports" {
+    const allocator = std.testing.allocator;
+    var daemon = Daemon.init(allocator);
+    defer daemon.deinit();
+    const turn = try appendTestChatTurn(&daemon, allocator, "asks", "ws", "/tmp", "Chat", "work", .running, 1);
+    const Ask = struct {
+        fn run(asking: *ChatTurn, call_id: []const u8) void {
+            _ = chatSinkApproval(asking, .{ .call_id = "card", .title = "Run a command", .body = "rm a", .tool = .{ .call_id = call_id, .title = "", .kind = .execute, .input = "rm a" } });
+        }
+        fn answer(asked: *ChatTurn, call_id: []const u8, decision: ApprovalDecision) !void {
+            const asking = try std.Thread.spawn(.{}, run, .{ asked, call_id });
+            while (true) {
+                lockTurn(asked);
+                const waits = asked.pending_approval != null;
+                if (waits) asked.approval_decision = decision;
+                asked.mutex.unlock();
+                if (waits) break;
+                sleepMs(1);
+            }
+            asking.join();
+        }
+    };
+    chatSinkEvent(turn, .{ .tool_call = .{ .call_id = "no", .title = "", .kind = .execute, .status = .in_progress, .input = "rm a" } });
+    try Ask.answer(turn, "no", .deny);
+    chatSinkEvent(turn, .{ .tool_call = .{ .call_id = "no", .title = "", .status = .failed, .error_text = "exit 1", .output = "x" } });
+    try Ask.answer(turn, "yes", .approve);
+    chatSinkEvent(turn, .{ .tool_call = .{ .call_id = "yes", .title = "", .kind = .execute, .status = .completed, .input = "rm a" } });
+    // Refused, asked again and allowed.
+    try Ask.answer(turn, "again", .deny);
+    try Ask.answer(turn, "again", .approve);
+    chatSinkEvent(turn, .{ .tool_call = .{ .call_id = "again", .title = "", .kind = .execute, .status = .completed, .error_text = "" } });
+
+    var events: std.ArrayList(transcript_apply.ChatEvent) = .empty;
+    defer events.deinit(allocator);
+    for (turn.events.items) |event| try events.append(allocator, .{ .kind = event.kind, .payload_json = event.payload_json });
+    const messages = try transcript_apply.apply(allocator, events.items, .{ .status = .completed, .provider = "codex" });
+    defer transcript_apply.freeMessages(allocator, messages);
+    try std.testing.expectEqual(@as(usize, 3), messages.len);
+    try std.testing.expectEqualStrings("Command denied", messages[0].author);
+    try std.testing.expectEqualStrings("cancelled", messages[0].tool_call_status.?);
+    try std.testing.expectEqualStrings("Ran command", messages[1].author);
+    try std.testing.expectEqualStrings("Ran command", messages[2].author);
 }
 
 test "a turn that starts to wait just as an agent stops it follows the rule" {

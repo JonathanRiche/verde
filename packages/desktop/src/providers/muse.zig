@@ -1549,7 +1549,7 @@ fn emitToolEvent(request: provider_types.SendPromptRequest, item: std.json.Value
     const kind = if (std.mem.eql(u8, item_kind, "subagent")) .subagent else toolKind(tool);
     const is_shell = kind == .execute;
     const title = if (is_shell)
-        if (status == .failed) "Command failed" else "Ran command"
+        ""
     else if (std.mem.eql(u8, item_kind, "subagent"))
         "Subagent"
     else
@@ -1639,6 +1639,10 @@ fn workflowChildFinished(child: std.json.Value) bool {
     return std.mem.eql(u8, acp.getOptionalObjectString(child, "status") orelse "", "terminal");
 }
 
+fn approvalCallId(params: std.json.Value) ?[]const u8 {
+    return acp.getOptionalObjectString(params, "toolCallId") orelse acp.getOptionalObjectString(params, "itemId");
+}
+
 fn emitApprovalProgress(request: provider_types.SendPromptRequest, params: std.json.Value) void {
     const callback = request.on_stream_event orelse return;
     const tool = acp.getOptionalObjectString(params, "toolName") orelse "tool";
@@ -1646,10 +1650,9 @@ fn emitApprovalProgress(request: provider_types.SendPromptRequest, params: std.j
     // would never receive a terminal update.
     if (std.mem.eql(u8, tool, "workflow")) return;
     const kind = toolKind(tool);
-    const title = if (kind == .execute) "Ran command" else tool;
+    const title = if (kind == .execute) "" else tool;
     callback(request.stream_context, .{ .tool_call = .{
-        .call_id = acp.getOptionalObjectString(params, "toolCallId") orelse
-            acp.getOptionalObjectString(params, "itemId") orelse
+        .call_id = approvalCallId(params) orelse
             acp.getOptionalObjectString(params, "approvalId") orelse "muse-approval",
         .title = title,
         .kind = kind,
@@ -1743,7 +1746,12 @@ fn decideApproval(
     const decision = if ((request.approval_policy orelse .on_request) == .never)
         provider_types.ApprovalDecision.approve
     else if (request.on_approval_request) |callback|
-        callback(request.stream_context, .{ .call_id = approval_id, .title = tool_name, .body = raw_args })
+        callback(request.stream_context, .{
+            .call_id = approval_id,
+            .title = tool_name,
+            .body = raw_args,
+            .tool = if (approvalCallId(params)) |id| .{ .call_id = id, .title = "", .kind = toolKind(tool_name) } else null,
+        })
     else
         provider_types.ApprovalDecision.deny;
     const choice_id = chooseApprovalChoice(choices.array.items, decision) orelse return error.MuseProtocolFailed;

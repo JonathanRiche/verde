@@ -39,6 +39,7 @@ pub const StreamDiffUpdate = types.StreamDiffUpdate;
 pub const ToolCallKind = types.ToolCallKind;
 pub const ToolCallStatus = types.ToolCallStatus;
 pub const ToolCallUpdate = types.ToolCallUpdate;
+pub const TOOL_DENIED_TEXT = types.TOOL_DENIED_TEXT;
 pub const StreamEvent = types.StreamEvent;
 pub const SendPromptRequest = types.SendPromptRequest;
 pub const SendPromptResult = types.SendPromptResult;

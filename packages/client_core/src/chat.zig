@@ -1634,7 +1634,11 @@ fn baseName(path: []const u8) []const u8 {
 fn toolView(a: A, id: []const u8, message: store.Message) E!m.Tool {
     const kind = message.tool_call_kind orelse "unknown";
     const fields = try tool_body.parse(a, kind, message.author, message.body);
-    return .{ .id = id, .kind = kind, .status = message.tool_call_status orelse "unknown", .title = fields.title, .summary = fields.summary, .input = fields.input, .output = fields.output, .@"error" = fields.@"error" };
+    const status = message.tool_call_status orelse "unknown";
+    const denied = apply.toolDenied(status, fields.@"error");
+    // The row says so in its title, whatever name the provider gave the call.
+    const title = if (!denied) fields.title else if (std.mem.endsWith(u8, message.author, " denied")) message.author else try std.fmt.allocPrint(a, "{s} denied", .{fields.title orelse "Tool"});
+    return .{ .id = id, .kind = kind, .status = if (denied) "denied" else status, .title = title, .summary = fields.summary, .input = fields.input, .output = fields.output, .@"error" = fields.@"error" };
 }
 fn receivePage(tx: *h.Transaction, request: Request, result: V) E!void {
     const t = &tx.state.chat.threads[request.thread];

@@ -412,8 +412,9 @@ fn upsertTool(
 
     const kind = update.kind orelse "other";
     const status = update.status orelse "unknown";
-    const title = if (visibleText(update.title)) update.title else toolDefaultTitle(kind, status);
-    const author = toolDisplayAuthor(kind, status);
+    const denied = toolDenied(status, update.error_text);
+    const title = if (visibleText(update.title)) update.title else toolDefaultTitle(kind, status, denied);
+    const author = toolDisplayAuthor(kind, status, denied);
     const body = try toolBodyAlloc(allocator, update, title, author);
     defer allocator.free(body);
     const index = try appendOwnedRow(allocator, rows, "system", author, body, null);
@@ -451,7 +452,7 @@ fn mergeTool(allocator: std.mem.Allocator, row: *Row, update: ToolUpdate) !void 
     const kind = row.message.tool_call_kind orelse "other";
     const status = row.message.tool_call_status orelse "unknown";
     const title = row.tool_title orelse "";
-    const author = toolDisplayAuthor(kind, status);
+    const author = toolDisplayAuthor(kind, status, toolDenied(status, row.tool_error));
     const body = try toolBodyAlloc(allocator, .{
         .call_id = row.message.tool_call_id orelse "",
         .title = title,
@@ -548,13 +549,38 @@ fn isTerminalThinkRow(row: *const Row) bool {
         !hasToolContent(row.tool_input, row.tool_output, row.tool_error);
 }
 
-fn toolDefaultTitle(kind: []const u8, status: []const u8) []const u8 {
+/// A cancelled call that somebody refused; other cancelled calls were stopped.
+pub fn toolDenied(status: []const u8, error_text: ?[]const u8) bool {
+    return std.mem.eql(u8, status, "cancelled") and std.mem.eql(u8, error_text orelse "", headless.provider_types.TOOL_DENIED_TEXT);
+}
+
+/// A command that may still wait for an answer hasn't run yet, so only a finished one says "Ran".
+fn commandTitle(status: []const u8) []const u8 {
+    if (std.mem.eql(u8, status, "pending") or std.mem.eql(u8, status, "in_progress")) return "Command";
+    if (std.mem.eql(u8, status, "failed")) return "Command failed";
+    if (std.mem.eql(u8, status, "cancelled")) return "Command stopped";
+    return "Ran command";
+}
+
+fn deniedTitle(kind: []const u8) []const u8 {
+    if (std.mem.eql(u8, kind, "read")) return "Read denied";
+    if (std.mem.eql(u8, kind, "edit")) return "Edit denied";
+    if (std.mem.eql(u8, kind, "delete")) return "Delete denied";
+    if (std.mem.eql(u8, kind, "move")) return "Move denied";
+    if (std.mem.eql(u8, kind, "search")) return "Search denied";
+    if (std.mem.eql(u8, kind, "execute")) return "Command denied";
+    if (std.mem.eql(u8, kind, "fetch")) return "Fetch denied";
+    return "Tool denied";
+}
+
+fn toolDefaultTitle(kind: []const u8, status: []const u8, denied: bool) []const u8 {
+    if (denied) return deniedTitle(kind);
     if (std.mem.eql(u8, kind, "read")) return "Read";
     if (std.mem.eql(u8, kind, "edit")) return "Edit";
     if (std.mem.eql(u8, kind, "delete")) return "Delete";
     if (std.mem.eql(u8, kind, "move")) return "Move";
     if (std.mem.eql(u8, kind, "search")) return "Search";
-    if (std.mem.eql(u8, kind, "execute")) return if (std.mem.eql(u8, status, "failed")) "Command failed" else "Ran command";
+    if (std.mem.eql(u8, kind, "execute")) return commandTitle(status);
     if (std.mem.eql(u8, kind, "think")) return if (std.mem.eql(u8, status, "pending") or std.mem.eql(u8, status, "in_progress")) "Thinking" else "Think";
     if (std.mem.eql(u8, kind, "fetch")) return "Fetch";
     if (std.mem.eql(u8, kind, "mcp")) return "MCP tool";
@@ -564,10 +590,10 @@ fn toolDefaultTitle(kind: []const u8, status: []const u8) []const u8 {
     return "Tool";
 }
 
-fn toolDisplayAuthor(kind: []const u8, status: []const u8) []const u8 {
+fn toolDisplayAuthor(kind: []const u8, status: []const u8, denied: bool) []const u8 {
     if (std.mem.eql(u8, kind, "mcp")) return "MCP tool";
     if (std.mem.eql(u8, kind, "subagent")) return "Subagent";
-    return toolDefaultTitle(kind, status);
+    return toolDefaultTitle(kind, status, denied);
 }
 
 fn toolBodyAlloc(
@@ -723,6 +749,10 @@ fn cancelLingeringTools(allocator: std.mem.Allocator, rows: *std.ArrayListUnmana
             _ = rows.orderedRemove(index);
         } else {
             replaceMessageOptionalNoFail(allocator, &row.message.tool_call_status, "cancelled");
+            if (std.mem.eql(u8, kind, "execute")) if (allocator.dupe(u8, commandTitle("cancelled"))) |author| {
+                allocator.free(row.message.author);
+                row.message.author = author;
+            } else |_| {};
         }
     }
 }
@@ -880,4 +910,23 @@ test "skill uses land on the tool row and survive later updates" {
     }
     try std.testing.expect(std.mem.indexOf(u8, messages[0].body, "late") != null);
     try std.testing.expectEqual(@as(usize, 0), messages[2].skill_uses.len);
+}
+
+test "a command says Ran only once it ran, and a refused call says denied" {
+    const allocator = std.testing.allocator;
+    const denied = "\"status\":\"cancelled\",\"error_text\":\"" ++ headless.provider_types.TOOL_DENIED_TEXT ++ "\"}";
+    const started = "{\"call_id\":\"c1\",\"kind\":\"execute\",\"status\":\"in_progress\",\"input\":\"ls\"}";
+    const cases = [_]struct { events: []const ChatEvent, live: bool = true, author: []const u8 }{
+        .{ .author = "Command", .events = &.{.{ .kind = "tool_call", .payload_json = started }} },
+        .{ .author = "Ran command", .events = &.{ .{ .kind = "tool_call", .payload_json = started }, .{ .kind = "tool_call", .payload_json = "{\"call_id\":\"c1\",\"status\":\"completed\"}" } } },
+        .{ .author = "Command denied", .events = &.{ .{ .kind = "tool_call", .payload_json = started }, .{ .kind = "tool_call", .payload_json = "{\"call_id\":\"c1\"," ++ denied } } },
+        .{ .author = "Edit denied", .events = &.{.{ .kind = "tool_call", .payload_json = "{\"call_id\":\"e1\",\"kind\":\"edit\",\"input\":\"a.txt\"," ++ denied }} },
+        // The turn ended while the command ran or waited.
+        .{ .live = false, .author = "Command stopped", .events = &.{.{ .kind = "tool_call", .payload_json = started }} },
+    };
+    for (cases) |case| {
+        const messages = try apply(allocator, case.events, .{ .status = .aborted, .streaming = case.live, .provider = "codex" });
+        defer freeMessages(allocator, messages);
+        try std.testing.expectEqualStrings(case.author, messages[0].author);
+    }
 }

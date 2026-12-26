@@ -272,7 +272,7 @@ internal fun isCommandRow(row: ChatRow): Boolean {
     if (row.role != "system" || isGitCommitRow(row)) return false
     if (row.tool?.kind == "subagent" || row.author == "Subagent") return true
     if (row.tool != null && row.tool.kind != "think") return true
-    return row.author == "Ran command" || row.author == "Command failed" || shellLike(row.body)
+    return row.author == "Ran command" || row.author == "Command failed" || row.author == "Command denied" || shellLike(row.body)
 }
 
 internal fun isSubagentRow(row: ChatRow): Boolean {
@@ -311,6 +311,8 @@ internal fun toolField(body: String, label: String): String? {
 }
 
 internal fun commandFailed(row: ChatRow) = row.tool?.status == "failed" || row.author == "Command failed" || row.body.startsWith("Command failed")
+/** Somebody said no when asked, so it didn't run. */
+internal fun commandDenied(row: ChatRow) = row.tool?.status == "denied"
 internal fun commandRunning(row: ChatRow) = row.tool?.status == "in_progress" || row.tool?.status == "pending"
 
 /** Whitespace-collapsed one-line preview of the leading slice of a (possibly huge) tool body. */
@@ -338,12 +340,12 @@ internal fun countLines(body: String): Int {
 /** Host paths stay abstract on the phone; only the file name is shown. */
 internal fun basename(path: String) = path.trimEnd('/').substringAfterLast('/').ifEmpty { path }
 
-internal data class ToolCounts(val count: Int, val completed: Int, val failed: Int, val running: Int)
+internal data class ToolCounts(val count: Int, val completed: Int, val failed: Int, val running: Int, val denied: Int = 0)
 
 internal fun toolCounts(rows: List<ChatRow>): ToolCounts {
-    var failed = 0; var running = 0
-    for (row in rows) if (commandFailed(row)) failed++ else if (commandRunning(row)) running++
-    return ToolCounts(rows.size, rows.size - failed - running, failed, running)
+    var failed = 0; var running = 0; var denied = 0
+    for (row in rows) if (commandFailed(row)) failed++ else if (commandRunning(row)) running++ else if (commandDenied(row)) denied++
+    return ToolCounts(rows.size, rows.size - failed - running - denied, failed, running, denied)
 }
 
 internal fun toolGroupSummary(rows: List<ChatRow>, subagent: Boolean, elapsed: String?): String {
@@ -352,6 +354,7 @@ internal fun toolGroupSummary(rows: List<ChatRow>, subagent: Boolean, elapsed: S
     return buildList {
         add("${c.count} $noun")
         if (c.failed > 0) add("${c.failed} failed")
+        if (c.denied > 0) add("${c.denied} denied")
         if (c.running > 0) add("${c.running} running")
         if (c.running > 0 && elapsed != null) add(elapsed)
     }.joinToString(" · ")

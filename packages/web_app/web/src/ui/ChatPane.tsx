@@ -34,6 +34,7 @@ import { companion } from '../lib/companion_state'
 import { AskedChips, StartedBy } from './CompanionChatBits'
 import { RoutineEventRow } from './RoutineEventRow'
 import { SkillUseChips } from './SkillUseChips'
+import { toolDenied } from '../lib/tool_labels'
 import { copyText, decorateCodeBlocks } from '../lib/highlight'
 import { DiffLayoutToggle, DiffPatch } from './DiffView'
 import { SidePanelToggle } from './SidePanel'
@@ -572,6 +573,7 @@ function isCommandCardRow(message: Message): boolean {
   return (
     message.author === 'Ran command' ||
     message.author === 'Command failed' ||
+    message.author === 'Command denied' ||
     isShellLikeBody(message.body)
   )
 }
@@ -615,6 +617,10 @@ function commandFailed(message: Message): boolean {
 
 function commandRunning(message: Message): boolean {
   return message.tool_call_status === 'in_progress' || message.tool_call_status === 'pending'
+}
+
+function commandDenied(message: Message): boolean {
+  return toolDenied(message.tool_call_status, message.author, message.body)
 }
 
 /// Whitespace-collapsed single-line preview, exactly like the desktop's
@@ -718,7 +724,7 @@ function CommandCard(props: { message: Message; child?: boolean; pane: LivePane 
   const subagent = createMemo(() => isSubagentCardRow(props.message))
   const [expanded, toggleExpanded] = useCardOpen(() => cardKey(props.pane, 'cmd', cardRowId(props.message)))
   const [showAll, toggleShowAll] = useCardOpen(() => cardKey(props.pane, 'cmd-more', cardRowId(props.message)))
-  const label = () => props.message.author || 'Ran command'
+  const label = () => (props.message.author === 'MCP tool' && commandDenied(props.message) ? 'MCP tool denied' : props.message.author || 'Ran command')
   const preview = createMemo(() => commandPreview(props.message.body))
   const leading = createMemo(() => takeLeadingLines(props.message.body, TOOL_OUTPUT_COLLAPSED_LINES))
   const truncated = () => !showAll() && leading().truncated
@@ -752,7 +758,7 @@ function CommandCard(props: { message: Message; child?: boolean; pane: LivePane 
       >
         <span
           class={`h-2 w-2 shrink-0 rounded-full ${running() ? 'cmd-dot-pulse' : ''}`}
-          style={{ background: failed() ? 'var(--danger)' : 'var(--accent)' }}
+          style={{ background: failed() ? 'var(--danger)' : commandDenied(props.message) ? 'var(--text-muted)' : 'var(--accent)' }}
         />
         <span class={`mono shrink-0 text-[13px] ${textColor()}`}>{props.child ? '$' : '>_'}</span>
         <span class={`mono shrink-0 text-[13px] ${textColor()}`}>{label()}</span>
@@ -798,15 +804,17 @@ function ToolCallGroup(props: { items: Message[]; workingSince: number | null; g
   const counts = createMemo(() => {
     let failed = 0
     let running = 0
+    let denied = 0
     for (const message of props.items) {
       if (commandFailed(message)) failed += 1
       else if (commandRunning(message)) running += 1
+      else if (commandDenied(message)) denied += 1
     }
-    return { count: props.items.length, failed, running, completed: props.items.length - failed - running }
+    return { count: props.items.length, failed, running, denied, completed: props.items.length - failed - running - denied }
   })
   const [expanded, toggleExpanded] = useCardOpen(() => groupCardKey(props.pane, props.groupKind, props.items))
   const summary = () => {
-    const { count, failed, running, completed } = counts()
+    const { count, failed, running, denied, completed } = counts()
     const noun =
       props.groupKind === 'subagent'
         ? count === 1
@@ -817,6 +825,7 @@ function ToolCallGroup(props: { items: Message[]; workingSince: number | null; g
           : 'tool calls'
     const parts = [`${count} ${noun}`, `${completed} completed`]
     if (failed > 0) parts.push(`${failed} failed`)
+    if (denied > 0) parts.push(`${denied} denied`)
     if (running > 0) parts.push(`${running} running`)
     if (running > 0 && props.workingSince != null) parts.push(formatElapsed(props.workingSince, nowMs()))
     // Non-breaking spaces: HTML would collapse the desktop's "  ·  " gaps.

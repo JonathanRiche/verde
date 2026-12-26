@@ -1360,3 +1360,47 @@ test('a slash command gives no such advice for other results', async () => {
     assert.equal(shown.transcript_body, 'reply');
   }
 });
+
+const EDIT = { file_path: 'a.txt', old_string: 'old', new_string: 'new' };
+// A supervised turn with one command and one edit; `answers` are the person's, in order.
+async function supervisedTurn(answers) {
+  const { context, events } = bridge();
+  const seen = [];
+  await context.handleClaudeSendPrompt({ async *query({ prompt, options }) {
+    await prompt[Symbol.asyncIterator]().next();
+    for (const [name, input, id] of [['Bash', { command: 'touch b' }, 'b1'], ['Edit', EDIT, 'e1']]) {
+      yield tool(name, input, id);
+      const decision = options.canUseTool(name, input, { toolUseID: id, signal: new AbortController().signal });
+      seen.push(events.map(e => e.type));
+      context.handleInputLine(JSON.stringify({ type: 'approval_response', request_id: events.findLast(e => e.type === 'approval_request').request_id, decision: answers.shift() }));
+      const allowed = (await decision).behavior === 'allow';
+      yield toolResult(id, allowed ? 'ok' : 'Denied by user', !allowed);
+    }
+    yield turn;
+  } }, { prompt: 'test', approval_policy: 'on_request', sandbox_mode: 'workspace_write' });
+  return { events, seen };
+}
+
+test('a supervised chat reports no command and no change before the answer', { timeout: 2000 }, async () => {
+  const { events, seen } = await supervisedTurn(['approve', 'approve']);
+  assert.deepEqual(seen[0], ['tool_call_event', 'approval_request']);
+  assert.ok(!seen[1].includes('diff_event'));
+  assert.deepEqual(events.filter(e => e.type === 'tool_call_event').map(e => [e.call_id, e.kind, e.status]), [['b1', 'execute', 'in_progress'], ['b1', 'execute', 'completed']]);
+  assert.deepEqual(events.filter(e => e.type === 'diff_event').map(e => e.files[0].path), ['a.txt']);
+  assert.equal(events.filter(e => e.type === 'stream_event').length, 0);
+});
+
+test('a refused command or edit never counts as run or changed', { timeout: 2000 }, async () => {
+  const { events } = await supervisedTurn(['deny', 'deny']);
+  assert.equal(events.filter(e => e.type === 'diff_event' || e.type === 'stream_event').length, 0);
+  // What Verde shows as denied, even for calls without a row of their own.
+  assert.deepEqual(events.filter(e => e.type === 'approval_request').map(e => ({ ...e.tool })), [
+    { call_id: 'b1', kind: 'execute', title: '', input: 'touch b' },
+    { call_id: 'e1', kind: 'edit', title: '', input: 'a.txt' },
+  ]);
+});
+
+test('an edit that failed changed no file', { timeout: 2000 }, async () => {
+  const { events } = await rowsFor([tool('Edit', EDIT, 'e1'), toolResult('e1', 'String to replace not found', true), tool('Edit', EDIT, 'e2'), toolResult('e2', 'ok')]);
+  assert.equal(events.filter(e => e.type === 'diff_event').length, 1);
+});

@@ -4895,7 +4895,7 @@ fn appendImportedMessagesForItem(
     if (std.mem.eql(u8, item_type, "commandExecution")) {
         const command = getOptionalObjectString(item, "command") orelse return;
         const status = getOptionalObjectString(item, "status") orelse "completed";
-        const author: []const u8 = if (std.mem.eql(u8, status, "failed")) "Command failed" else "Ran command";
+        const author: []const u8 = if (std.mem.eql(u8, status, "failed")) "Command failed" else if (std.mem.eql(u8, status, "declined")) "Command denied" else "Ran command";
         try appendImportedMessage(allocator, messages, .system, author, command);
         return;
     }
@@ -4915,7 +4915,9 @@ fn appendImportedMessagesForItem(
         const body = try buildImportedFileChangeSummaryAlloc(allocator, changes);
         defer allocator.free(body);
         if (std.mem.trim(u8, body, &std.ascii.whitespace).len == 0) return;
-        try appendImportedMessage(allocator, messages, .system, "Changed files", body);
+        const status = getOptionalObjectString(item, "status") orelse "completed";
+        const author: []const u8 = if (std.mem.eql(u8, status, "completed")) "Changed files" else if (std.mem.eql(u8, status, "declined")) "Edit denied" else "Edit";
+        try appendImportedMessage(allocator, messages, .system, author, body);
         return;
     }
 
@@ -5463,7 +5465,8 @@ fn emitItemEvent(
             .status = if (started) .in_progress else toolCallStatusFromCodex(status),
             .input = if (input) |text| if (text.len > 0) text else null else null,
         } });
-        if (started) return true;
+        // A denied or failed patch changed nothing.
+        if (started or toolCallStatusFromCodex(status) != .completed) return true;
         if (buildFileChangeItemSummary(item, context, on_stream_event)) {
             return true;
         }
@@ -6303,6 +6306,12 @@ fn truncateChildOutputAlloc(allocator: std.mem.Allocator, text: []const u8) !?[]
     return try std.fmt.allocPrint(allocator, "{s}\n… ({d} more characters)", .{ text[0..end], text.len - end });
 }
 
+/// The item an approval is about, which is the call id of its transcript row.
+fn approvalItemId(root: std.json.Value) []const u8 {
+    const params = getObjectField(root, "params") orelse return "";
+    return getOptionalObjectString(params, "itemId") orelse getOptionalObjectString(params, "callId") orelse "";
+}
+
 fn handleCommandApprovalRequest(self: *Client, root: std.json.Value, request_id: std.json.Value, request: provider_types.SendPromptRequest) !void {
     const decision = if (shouldAutoApproveRequest(request))
         .approve
@@ -6315,6 +6324,7 @@ fn handleCommandApprovalRequest(self: *Client, root: std.json.Value, request_id:
             .call_id = call_id,
             .title = "Command approval",
             .body = body,
+            .tool = .{ .call_id = approvalItemId(root), .title = "", .kind = .execute, .input = extractCommandApprovalSummary(root) },
         });
     };
 
@@ -6335,6 +6345,7 @@ fn handleFileChangeApprovalRequest(self: *Client, root: std.json.Value, request_
             .call_id = call_id,
             .title = "File change approval",
             .body = body,
+            .tool = .{ .call_id = approvalItemId(root), .title = "", .kind = .edit, .input = null },
         });
     };
 
@@ -7357,6 +7368,37 @@ test "command execution emits lifecycle tool call updates" {
     try std.testing.expectEqual(provider_types.ToolCallStatus.completed, capture.tool_status.?);
     try std.testing.expectEqualStrings("git status", capture.tool_input.?);
     try std.testing.expect(std.mem.indexOf(u8, capture.tool_output.?, "clean tree") != null);
+}
+
+test "a file change that was declined or failed changed nothing" {
+    for ([_][]const u8{ "declined", "failed" }) |status| {
+        const payload = try std.fmt.allocPrint(std.testing.allocator, "{{\"method\":\"item/completed\",\"params\":{{\"item\":{{\"id\":\"p\",\"type\":\"fileChange\",\"status\":\"{s}\",\"changes\":[{{\"path\":\"/w/a\",\"kind\":{{\"type\":\"update\"}},\"diff\":\"@@ -1 +1 @@\\n-old\\n+new\\n\"}}]}}}}}}", .{status});
+        defer std.testing.allocator.free(payload);
+        var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, payload, .{});
+        defer parsed.deinit();
+        var capture: TestStreamEventCapture = .{};
+        try std.testing.expect(try emitItemEvent(std.testing.allocator, parsed.value, &capture, TestStreamEventCapture.handle));
+        try std.testing.expectEqual(@as(usize, 1), capture.tool_call_count);
+        try std.testing.expectEqual(@as(usize, 0), capture.diff_count);
+
+        // Read back from Codex's own history.
+        var messages: std.ArrayList(provider_types.ChatMessage) = .empty;
+        defer {
+            for (messages.items) |message| {
+                std.testing.allocator.free(message.author);
+                std.testing.allocator.free(message.body);
+            }
+            messages.deinit(std.testing.allocator);
+        }
+        try appendImportedMessagesForItem(std.testing.allocator, getObjectField(getObjectField(parsed.value, "params").?, "item").?, &messages);
+        try std.testing.expectEqualStrings(if (std.mem.eql(u8, status, "declined")) "Edit denied" else "Edit", messages.items[0].author);
+    }
+}
+
+test "a Codex approval names the item it decides about" {
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"id\":1,\"params\":{\"itemId\":\"item-3\",\"command\":\"rm a\"}}", .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("item-3", approvalItemId(parsed.value));
 }
 
 test "file change items emit edit lifecycle and diff events" {
