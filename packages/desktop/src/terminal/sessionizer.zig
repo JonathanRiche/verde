@@ -39022,7 +39022,8 @@ test "a line before a Codex command goes into its supervised chat only" {
         // Two chats with the same thread.
         .{ "shared", "full_access", true, "b shared" },
     }) |case| {
-        try store.conn.execNoArgs("delete from messages");
+        // The line's key is the time, and two cases can share a millisecond.
+        for ([_][:0]const u8{ "delete from messages", "delete from client_message_keys", "delete from store_receipts" }) |clear| try store.conn.execNoArgs(clear);
         var chat = CodexCommandChat.find(&daemon, arena.allocator(), .{ .provider = .codex, .project_path = "/a", .thread_id = case[0], .command = .review, .raw_text = "", .args = "", .access_mode = case[1] });
         try std.testing.expectEqual(case[2], chat.supervised);
         if (chat.supervised and chat.thread_id.len > 0) CodexCommandChat.say(&chat, .{ .message = .{ .title = "Supervised chat", .body = "line" } });
