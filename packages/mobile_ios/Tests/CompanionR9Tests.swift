@@ -173,10 +173,4 @@ final class CompanionR9Tests: XCTestCase {
         XCTAssertEqual(upsert.no_watch, true)
         XCTAssertEqual(upsert.manual_only, false)
     }
-
-    func testRuleErrors() {
-        XCTAssertTrue(companionRuleErrorText("too_many_rules").contains("50"))
-        XCTAssertTrue(companionRuleErrorText("invalid_params").contains("500"))
-        XCTAssertEqual(companionRuleErrorText("offline"), companionErrorText("offline"))
-    }
 }

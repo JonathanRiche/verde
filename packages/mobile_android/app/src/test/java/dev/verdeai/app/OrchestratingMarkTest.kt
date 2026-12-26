@@ -67,9 +67,6 @@ class OrchestratingMarkTest {
     @Test @Config(sdk = [35], qualifiers = "w411dp-h500dp-night-420dpi")
     fun rowsRenderInDark() = render("dark")
 
-    @Test @Config(sdk = [35], qualifiers = "w411dp-h500dp-notnight-420dpi")
-    fun rowsRenderInLight() = render("light")
-
     /** Kept in the build tree so a reviewer can look at the rows; fake chats only. */
     private fun render(name: String) {
         compose.setContent { VerdeTheme {

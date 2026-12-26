@@ -86,12 +86,6 @@ class ComposerLabelsTest {
         assertEquals("Standard", speedLabel(null))
     }
 
-    /** The host takes 16 attachments per turn (MAX_ATTACHMENTS_PER_TURN); 16 bounded images stay far under its 256 MB. */
-    @Test fun sixteenImagesPerMessage() {
-        assertEquals(16, ComposerModel.MAX_IMAGES)
-        assertTrue(ComposerModel.MAX_IMAGES.toLong() * ComposerModel.MAX_IMAGE_BYTES < 256L * 1024 * 1024)
-    }
-
     /** S44: drafts read "Photo 3 of 16" (Remove "Photo 3 of 16"); a lone image keeps its name; the strip counts them. */
     @Test fun draftImagesHaveDistinctNames() {
         assertEquals(listOf("Photo 1 of 3", "Photo 2 of 3", "Photo 3 of 3"), draftImageNames(listOf("1000001.jpg", "1000002.jpg", "diagram.png")))

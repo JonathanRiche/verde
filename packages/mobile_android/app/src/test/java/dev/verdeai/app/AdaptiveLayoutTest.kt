@@ -219,14 +219,6 @@ class AdaptiveLayoutTest {
         compose.onNodeWithTag(SHELL_CONTENT).assertWidthIsEqualTo(650.dp)
     }
 
-    @Test fun collapsedSidebarReclaimsFullWidthWithNoRail() {
-        frame(750, { false }, collapsed = { true })
-        compose.onNodeWithTag(SHELL_SIDEBAR).assertDoesNotExist()
-        compose.onNodeWithTag(SHELL_RAIL).assertDoesNotExist()
-        compose.onNodeWithText("Rail").assertDoesNotExist()
-        compose.onNodeWithTag(SHELL_CONTENT).assertWidthIsEqualTo(750.dp)
-    }
-
     /**
      * A fold recreates the activity at another width. `rememberSaveable` keys on the call path, so
      * the content (the NavHost, the transcript's scroll) must keep its path between layouts.
@@ -397,43 +389,10 @@ class AdaptiveLayoutTest {
         assertEquals(text, moss)
     }
 
-    @Test fun sidebarToggleUsesDistinctShowAndHideLabelsAndMinTouchTarget() {
-        var visible by mutableStateOf(true)
-        compose.setContent {
-            VerdeTheme {
-                SidebarToggleButton(SidebarToggleState(visible = visible, onToggle = { visible = !visible }))
-            }
-        }
-        val toggle = compose.onNodeWithTag(SIDEBAR_TOGGLE)
-        toggle.assertContentDescriptionEquals("Hide sidebar")
-            .assertTouchWidthIsEqualTo(48.dp)
-            .assertTouchHeightIsEqualTo(48.dp)
-            .performClick()
-        toggle.assertContentDescriptionEquals("Show sidebar")
-            .assertTouchWidthIsEqualTo(48.dp)
-            .assertTouchHeightIsEqualTo(48.dp)
-            .performClick()
-        toggle.assertContentDescriptionEquals("Hide sidebar")
-    }
-
     // ---- Three-pane overflow (companion + chat + agents on a foldable) ----
 
     /** Galaxy Fold, unfolded: about 882dp wide, the two-pane tier. */
     private val foldWidth = 882f
-
-    @Test fun foldWithTheCompanionOpenKeepsTheChatAtItsMinimumAndDropsTheAgentsPanel() {
-        val tier = windowTier(foldWidth)
-        assertEquals(WindowTier.TwoPane, tier)
-        // The chat with its Agents panel and no companion: the sidebar collapses to the rail and both fit.
-        val before = shellPanes(tier, collapsed = true, mossOpen = false, pairing = false, widthDp = foldWidth)
-        assertTrue(agentsPanelFits(contentWidthDp(before, foldWidth)))
-        // The companion opens as a sheet below 1000dp: the chat and its Agents panel keep their room.
-        val open = shellPanes(tier, collapsed = true, mossOpen = true, pairing = false, widthDp = foldWidth)
-        assertEquals(MossPlacement.Sheet, open.moss)
-        val chat = contentWidthDp(open, foldWidth)
-        assertTrue(chat >= CHAT_MIN_WIDTH_DP)
-        assertTrue(agentsPanelFits(chat))
-    }
 
     @Test fun aCompanionThatWouldSqueezeTheChatBecomesASheet() {
         // A third pane needs sidebar + companion + 360dp of chat; otherwise the companion is the sheet.

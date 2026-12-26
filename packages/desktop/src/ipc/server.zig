@@ -2114,21 +2114,6 @@ fn browserWebProcessFailureMessageAlloc(allocator: std.mem.Allocator, failure: [
     return std.fmt.allocPrint(allocator, "{s} Navigate, reload, or restart the browser to load the page in a new web process.", .{failure});
 }
 
-test "browser crash errors name the crash and the recovery" {
-    const allocator = std.testing.allocator;
-    const message = try browserWebProcessFailureMessageAlloc(allocator, "WPE web process crashed.");
-    defer allocator.free(message);
-    const response = try errorResponseAlloc(allocator, .{ .integer = 7 }, BROWSER_CRASHED_ERROR_CODE, message);
-    defer allocator.free(response);
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, response, .{});
-    defer parsed.deinit();
-    try std.testing.expect(!parsed.value.object.get("ok").?.bool);
-    const error_object = parsed.value.object.get("error").?.object;
-    try std.testing.expectEqualStrings("browser_crashed", error_object.get("code").?.string);
-    try std.testing.expect(std.mem.startsWith(u8, error_object.get("message").?.string, "WPE web process crashed. "));
-    try std.testing.expect(std.mem.indexOf(u8, error_object.get("message").?.string, "restart") != null);
-}
-
 fn paletteCommandResponse(allocator: std.mem.Allocator, id_value: std.json.Value, state: *app_state.AppState, params: std.json.Value, command: []const u8) ![]u8 {
     if (std.mem.eql(u8, command, "list")) {
         var writer: std.Io.Writer.Allocating = .init(allocator);

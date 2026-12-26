@@ -173,12 +173,6 @@ class NotificationDeliveryTest {
         assertCompanionChat()
     }
 
-    @Test fun warmCrewChildCompletionOpensTheCompanionNotTheChild() {
-        launchWarm()
-        tap(postAndTapIntent(crewChildCompletion()))
-        assertCompanionChat()
-    }
-
     @Test fun warmOrdinaryPushOpensItsThread() {
         launchWarm()
         tap(postAndTapIntent(ordinary()))

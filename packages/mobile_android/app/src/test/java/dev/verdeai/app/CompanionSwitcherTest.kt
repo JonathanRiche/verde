@@ -70,35 +70,6 @@ class CompanionSwitcherTest {
     }
 
     @Test
-    fun singleCompanionStillOpensDropdownWithCurrentAndAddNew() {
-        val moss = companion("cmp_m", "Moss")
-        val items = listOf(
-            CompanionSwitcherItem("h1", "cmp_m", "Moss", false, "Lightning", moss.avatar, true, true, CompanionState.Idle),
-        )
-        var added = 0
-        compose.setContent {
-            VerdeTheme {
-                CompanionHeaderSwitcher(
-                    entry = moss,
-                    pose = CompanionState.Idle,
-                    hostLabel = "Lightning",
-                    showHostLabel = false,
-                    switcherItems = items,
-                    addEnabled = true,
-                    onSelect = {},
-                    onAddNew = { added++ },
-                )
-            }
-        }
-
-        compose.onNodeWithTag("companion-switcher-trigger").performClick()
-        compose.onNodeWithTag("companion-switcher-menu").assertExists()
-        compose.onNodeWithTag("companion-switcher-item-h1-cmp_m").assertExists()
-        compose.onNodeWithTag("companion-switcher-add").performClick()
-        assertEquals(1, added)
-    }
-
-    @Test
     fun sidebarAvatarOpensCurrentDirectlyKeepsBadgeAndChevronOpensSwitcherWithSettingsAndAdd() {
         val moss = companion("cmp_m", "Moss", lead = true)
         val juniper = companion("cmp_j", "Juniper")

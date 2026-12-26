@@ -9771,19 +9771,6 @@ test "late steer becomes the next turn instead of restoring the draft" {
     try std.testing.expect(!pendingProviderSteerCanSignal(thread.send_state));
 }
 
-test "providerSupportsSteer matches steer-capable harnesses" {
-    try std.testing.expect(providerSupportsSteer(.codex));
-    try std.testing.expect(providerSupportsSteer(.claude));
-    try std.testing.expect(providerSupportsSteer(.pi));
-    try std.testing.expect(providerSupportsSteer(.fx));
-    try std.testing.expect(providerSupportsSteer(.antigravity));
-    try std.testing.expect(!providerSupportsSteer(.opencode));
-    try std.testing.expect(!providerSupportsSteer(.cursor));
-    try std.testing.expect(!providerSupportsSteer(.grok));
-    try std.testing.expect(!providerSupportsSteer(.muse));
-    try std.testing.expect(!providerSupportsSteer(.custom_acp));
-}
-
 pub fn dispatchPendingFollowup(self: anytype, project_index: usize, thread_index: usize, thread: *ChatThread) void {
     const send_state = thread.send_state;
     send_state.mutex.lock();

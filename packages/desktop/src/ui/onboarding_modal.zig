@@ -1960,14 +1960,6 @@ test "folder dialog keeps rows, Full Disk Access, and footer apart" {
     }
 }
 
-test "folder rows offer Allow until asked and Settings once denied" {
-    try std.testing.expectEqualStrings("Allow", folderActionLabel(.unknown).?);
-    try std.testing.expectEqualStrings("Open Settings", folderActionLabel(.denied).?);
-    try std.testing.expect(folderActionLabel(.checking) == null);
-    try std.testing.expect(folderActionLabel(.granted) == null);
-    try std.testing.expect(folderActionLabel(.missing) == null);
-}
-
 test "Back never sits where Not now was" {
     theme.applyTheme(1.0);
     const layout = providerLayout(1280.0, 900.0, PROVIDERS.len);

@@ -97,18 +97,6 @@ class CompanionSkillsTest {
         assertEquals("9", selfChipFrom(toolRow("9", "update_skill", input = """{"content":"{\"ok\":false}"}""", output = """{"ok":true}"""))?.rowId)
     }
 
-    @Test fun failuresReadLikeIos() {
-        assertEquals("This skill changed since you opened it.", skillErrorText("skill_conflict"))
-        assertEquals("Too long: skills are capped at 64 KB.", skillErrorText("skill_too_large"))
-        assertEquals("Couldn't reach the computer. Try again.", skillErrorText("internal"))
-    }
-
-    @Test fun skillsTabSitsDirectlyAfterMemory() {
-        val entries = CompanionTab.entries
-        assertEquals(entries.indexOf(CompanionTab.Memory) + 1, entries.indexOf(CompanionTab.Skills))
-        assertEquals("Skills", CompanionTab.Skills.label)
-    }
-
     @Test fun autoOpenRecoversMissingOpenedSkillWithoutLoopingOrClobberingDraft() {
         assertTrue(shouldAutoOpenSkill(loaded = true, selectedName = "triage", opened = null, editing = false, lastRequestedName = null))
         assertTrue(

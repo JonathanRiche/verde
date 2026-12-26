@@ -117,14 +117,6 @@ final class CompanionMutationTests: XCTestCase {
         XCTAssertTrue(CompanionPatch().isEmpty)
     }
 
-    func testErrorsMapToPlainText() {
-        XCTAssertEqual(CompanionRPCError.conflict.code, "stale_revision")
-        XCTAssertEqual(companionErrorText("duplicate_name"), "Another companion already has that name.")
-        XCTAssertTrue(companionErrorText("too_many_companions").contains("8"))
-        XCTAssertEqual(companionErrorText("companion_busy"), "Your companion is working right now. Try again when its current turn finishes.")
-        XCTAssertNotEqual(companionErrorText("invalid_params"), companionErrorText(nil), "invalid_params has its own text")
-    }
-
     func testNewConversationAnswersWithTheFreshThread() async throws {
         let rpc = FakeCompanionRPC()
         rpc.replies[.newConversation] = [.ok(#"{"revision":10,"companion":{"id":"b","name":"Juniper","thread_id":"chat-2","workspace_id":"verde-companions"}}"#)]

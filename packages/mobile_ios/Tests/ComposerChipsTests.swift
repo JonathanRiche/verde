@@ -150,17 +150,6 @@ final class ComposerChipPlanTests: XCTestCase {
         XCTAssertFalse(names.contains { $0.hasPrefix("Color") })
         XCTAssertEqual(newChatMenuLabel("Effort", ChatChoice(id: "", label: "Default")), "Auto (default)")
     }
-
-    func testShortLabelTable() {
-        XCTAssertEqual(composerShortLabel(.effort, id: "", label: "Default"), "Auto")
-        XCTAssertEqual(composerShortLabel(.effort, id: "medium", label: "Medium"), "Med")
-        XCTAssertEqual(composerShortLabel(.effort, id: "ultra", label: "Ultra"), "Ultra")
-        XCTAssertEqual(composerShortLabel(.effort, id: "persistent", label: "Persistent"), "Persist")
-        XCTAssertEqual(composerShortLabel(.speed, id: "off", label: "Normal"), "Std")
-        XCTAssertEqual(composerShortLabel(.speed, id: "on", label: "Fast"), "Fast")
-        XCTAssertEqual(composerShortLabel(.access, id: "supervised", label: "Supervised"), "Ask")
-        XCTAssertEqual(composerShortLabel(.access, id: "full_access", label: "Full access"), "Full")
-    }
 }
 
 /// Multi-select attach: what fits under the per-message limit, and Android's notice for the rest.

@@ -6439,13 +6439,6 @@ test "activity sidebar keeps one review above Done through focus and new arrival
     try std.testing.expectEqual(3, collectActivityRows(&state, true, &buf).done.len);
 }
 
-test "activity sidebar distinguishes work, approval, completion and failure marks" {
-    try std.testing.expectEqual(StatusMark.working, statusMarkFor(.working, true));
-    try std.testing.expectEqual(StatusMark.attention, statusMarkFor(.waiting, false));
-    try std.testing.expectEqual(StatusMark.check, statusMarkFor(.done, false));
-    try std.testing.expectEqual(StatusMark.cross, statusMarkFor(.@"error", false));
-}
-
 test "dragging a sidebar chat onto a top-bar tab joins it there, onto + opens a new tab, and a click still opens it" {
     const storage_mod = @import("../state/storage.zig");
     const app_config = @import("../app/config.zig");

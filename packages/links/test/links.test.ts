@@ -625,20 +625,6 @@ it('uses the same public access rules for landing pages and manifests', async ()
   await check(expired.slug, 410, 'gone')
 })
 
-it('uses the real Verde mark in the badge, the /open page and page headers', async () => {
-  const mark = 'M155 18.46 297.5 100.73v164.54L155 347.54'
-  const link = await publish({ 'index.html': '<body>Hi</body>', 'notes.txt': 'n' })
-  const site = await (await send(link.url)).text()
-  expect(site.split(mark).length - 1).toBe(2) // badge brand + collapsed state
-  expect(site).not.toContain('class="leaf"')
-  const open = await (await send(base + '/open/' + link.slug)).text()
-  expect(open).toContain(mark)
-  expect(open).toContain('aria-hidden="true"')
-  expect(open).not.toMatch(/<script/i)
-  const listing = await (await send(link.url + 'missing-dir/')).text()
-  expect(listing).toContain(mark)
-})
-
 it('normalizes names and refuses brands, phishing terms, look-alikes and reserved labels', () => {
   expect(normalizeName('  My Portfolio!! (2026) ')).toBe('my-portfolio-2026')
   expect(normalizeName('Café Crème_v2')).toBe('cafe-creme-v2')

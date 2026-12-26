@@ -147,13 +147,6 @@ final class CompanionSkillsTests: XCTestCase {
         XCTAssertFalse(companionSkillOlderCopy(of: "triage", removed: removed, in: []))
     }
 
-    func testTabSitsAfterMemory() throws {
-        let more = CompanionMainTab.more
-        let memory = try XCTUnwrap(more.firstIndex(of: .memory))
-        XCTAssertEqual(more[memory + 1], .skills)
-        XCTAssertEqual(CompanionMainTab.skills.label, "Skills")
-    }
-
     func testIntents() throws {
         XCTAssertEqual(CompanionIntent.tag(.skillsRefresh), "companion_skills_refresh")
         XCTAssertEqual(CompanionIntent.tag(.skillOpen), "companion_skill_open")

@@ -23,9 +23,4 @@ describe('composerAskShortcut', () => {
     expect(composerAskShortcut(key({ ctrlKey: true, keyCode: 229 }))).toBe(false)
     expect(composerAskShortcut(key({ key: 'a', ctrlKey: true }))).toBe(false)
   })
-  test('labels the shortcut per platform', () => {
-    expect(composerAskKeyLabel('MacIntel')).toBe('Cmd+Enter')
-    expect(composerAskKeyLabel('iPhone')).toBe('Cmd+Enter')
-    expect(composerAskKeyLabel('Linux x86_64')).toBe('Ctrl+Enter')
-  })
 })

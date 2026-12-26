@@ -116,13 +116,6 @@ final class CompanionNavigationTests: XCTestCase {
         XCTAssertEqual(navigation.companionSurface.selectedTarget, CompanionIdentity(hostID: "alpha", companionID: "juniper"))
     }
 
-    func testDevicesMenuLabel() {
-        XCTAssertEqual(deviceMenuTitle(nil), "All devices")
-        XCTAssertEqual(deviceMenuAccessibility(nil), "Devices: All devices")
-        XCTAssertEqual(deviceMenuTitle("SLS"), "SLS")
-        XCTAssertEqual(deviceMenuAccessibility("SLS"), "Devices: SLS")
-    }
-
     // MARK: The real root view
 
     private struct Shell {

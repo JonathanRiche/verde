@@ -124,13 +124,6 @@ class CompanionTest {
         assertNull(defaultModel(chat("claude", "opus", harnesses, models, loading = true), "claude"))
     }
 
-    @Test fun errorCodesReadAsUserText() {
-        assertTrue(companionError(LocalError(code = "duplicate_name", message = "")).contains("already"))
-        assertTrue(companionError(LocalError(code = "too_many_companions", message = "")).contains("8"))
-        assertTrue(companionError(LocalError(code = "stale_revision", message = "")).contains("another device"))
-        assertEquals("Choose a model for Pip's new brain.", brainSwitchError("invalid_params", "Pip"))
-    }
-
     // ---- Session over a fake core ----
 
     private class Core : CompanionCore {

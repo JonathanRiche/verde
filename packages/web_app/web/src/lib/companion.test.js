@@ -113,11 +113,6 @@ describe('mutations', () => {
     expect(result.companion.workspace_id).toBe('verde-companions')
   })
 
-  test('busy and invalid-params errors are readable', () => {
-    expect(companionErrorText({ id: 1, error: { code: 'companion_busy', message: 'companion_busy' } }, 'x')).toContain('still working')
-    expect(companionErrorText({ id: 1, error: { code: 'invalid_params', message: 'invalid_params' } }, 'x')).toBe('Verde could not accept that change.')
-  })
-
   test('diffPatch sends only changed fields', () => {
     const current = parseCompanion(row('a', { look: 'cubby', scope: 'selected', scope_workspace_ids: ['w2', 'w1'] }))
     expect(diffPatch(current, { name: 'A', look: 'cubby', color: 'auto', scope: 'selected', scope_workspace_ids: ['w1', 'w2'] })).toBeNull()

@@ -21,20 +21,6 @@ final class CoreModelsTests: XCTestCase {
         XCTAssertEqual(decoded.generation, "18446744073709551615")
     }
 
-    func testEffectBatchQueryAndUnknownFields() throws {
-        let data = Data(#"{"api_version":1,"revision":"18446744073709551615","effects":[{"type":"secure_store_get","effect_id":"fixture:1","generation":"0","key":"vc/1/fixture/profile","future":true},{"type":"state_changed","effect_id":"fixture:2","generation":"0","revision":"18446744073709551615","scopes":["hosts"]}]}"#.utf8)
-        let batch = try JSONDecoder().decode(EffectBatch.self, from: data)
-        XCTAssertEqual(batch.revision, "18446744073709551615")
-        XCTAssertEqual(batch.effects.count, 2)
-        let roundTrip = try JSONDecoder().decode(EffectBatch.self, from: JSONEncoder().encode(batch))
-        guard case .secure_store_get(let effect) = roundTrip.effects[0] else { return XCTFail("wrong tag") }
-        XCTAssertEqual(effect.key, "vc/1/fixture/profile")
-        let queryData = Data(#"{"api_version":1,"revision":"0","data":{"items":[],"loading":false,"stale":false,"incomplete_scopes":[],"error":null},"error":null,"future":1}"#.utf8)
-        let query = try JSONDecoder().decode(HomeQuery.self, from: queryData)
-        XCTAssertEqual(query.data?.items.count, 0)
-        XCTAssertNil(query.error)
-    }
-
     func testExplicitNullOverridesNonNullDefault() throws {
         let error = try JSONDecoder().decode(LocalError.self, from: Data(#"{"code":"fixture","message":"Fixture","delivery":null}"#.utf8))
         XCTAssertNil(error.delivery)

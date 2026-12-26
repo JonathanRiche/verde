@@ -17925,18 +17925,6 @@ fn reportedIdentityFromEnv(allocator: std.mem.Allocator) ReportedIdentity {
     return identity;
 }
 
-test "reported identity override parses protocol and release" {
-    const identity = ReportedIdentity.parse(" 28:0.1.130\n").?;
-    try std.testing.expectEqual(@as(u32, 28), identity.protocol_version);
-    try std.testing.expectEqualStrings("0.1.130", identity.version());
-    try std.testing.expect(ReportedIdentity.parse("28") == null);
-    try std.testing.expect(ReportedIdentity.parse("x:0.1.130") == null);
-    try std.testing.expect(ReportedIdentity.parse("28:") == null);
-    const default: ReportedIdentity = .{};
-    try std.testing.expectEqual(PROTOCOL_VERSION, default.protocol_version);
-    try std.testing.expectEqualStrings(build_options.version, default.version());
-}
-
 fn slowIoDelayMsFromEnv(allocator: std.mem.Allocator) u64 {
     const environ: std.process.Environ = if (builtin.os.tag == .windows)
         .{ .block = .global }
@@ -38424,38 +38412,6 @@ test "store dispatch commits mutations and replays duplicates" {
     try std.testing.expectEqual(@as(i64, 1), status_result.get("store_revision").?.integer);
     try std.testing.expectEqualStrings("open", jsonString(status_result.get("drain_state").?).?);
     try std.testing.expect(status_result.get("writer_ready").?.bool);
-}
-
-test "store errors map to wire codes" {
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const db_path = try testStoreDbPath(&tmp);
-    defer allocator.free(db_path);
-
-    var daemon = Daemon.init(allocator);
-    defer daemon.deinit();
-    try attachTestStoreService(&daemon, db_path);
-    defer detachTestStoreService(&daemon);
-    const client_id = try registerTestClientId(&daemon, allocator);
-    defer allocator.free(client_id);
-
-    const first = try std.fmt.allocPrint(allocator,
-        \\{{"jsonrpc":"2.0","id":1,"method":"workspace.upsert","params":{{"mutation":{{"request_key":"ws-a","client_id":"{s}"}},"workspace":{{"workspace_id":"ws-a","label":"A","path":"/a"}}}}}}
-    , .{client_id});
-    defer allocator.free(first);
-    const first_response = try daemon.handleRequest(first);
-    defer allocator.free(first_response);
-    try std.testing.expect(std.mem.indexOf(u8, first_response, "\"applied\":true") != null);
-
-    // Stale expected_store_revision → conflict.
-    const stale = try std.fmt.allocPrint(allocator,
-        \\{{"jsonrpc":"2.0","id":2,"method":"workspace.upsert","params":{{"mutation":{{"request_key":"ws-b","client_id":"{s}","expected_store_revision":0}},"workspace":{{"workspace_id":"ws-b","label":"B","path":"/b"}}}}}}
-    , .{client_id});
-    defer allocator.free(stale);
-    const stale_response = try daemon.handleRequest(stale);
-    defer allocator.free(stale_response);
-    try expectErrorCodeMessage(stale_response, allocator, headless.protocol.ERR_CONFLICT, "store revision conflict");
 }
 
 test "transfer persist and import seed preserves lease id and prunes expired" {

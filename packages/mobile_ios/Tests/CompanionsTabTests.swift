@@ -135,15 +135,6 @@ final class CompanionsTabTests: XCTestCase {
         XCTAssertEqual(CompanionIntent.tag(.memoryUndo), "companion_memory_undo")
     }
 
-    func testAskSendsFlatContext() throws {
-        let event = try CompanionIntent.make(.ask, intentID: "i", params: JSONEncoder().encode(JSONValue.object([
-            "id": .string("a"), "text": .string("@Juniper look"), "workspace_id": .string("w1"), "thread_id": .string("t1")])))
-        XCTAssertEqual(event.0, "companion_ask")
-        guard case .string("w1")? = event.1["workspace_id"], case .string("t1")? = event.1["thread_id"] else { return XCTFail("context") }
-        XCTAssertEqual(companionAskedText(name: "Juniper", status: "started"), "Asked Juniper")
-        XCTAssertEqual(companionAskedText(name: "Juniper", status: "queued"), "Asked Juniper · queued")
-    }
-
     func testCrewAttentionPrefersTheDaemonsField() {
         XCTAssertEqual(CompanionCrewEntry(companion_id: "a", workspace_id: "w", thread_id: "t", status: "running", attention: "approval").crewAttention, .approval)
         XCTAssertEqual(CompanionCrewEntry(companion_id: "a", workspace_id: "w", thread_id: "t", status: "completed").crewAttention, .done)

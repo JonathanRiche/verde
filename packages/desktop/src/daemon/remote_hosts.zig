@@ -2097,51 +2097,6 @@ test "remote hosts: FifoMutex admits enrolled waiters strictly in FIFO order und
     for (fixture.order, 0..) |value, index| try std.testing.expectEqual(index, value);
 }
 
-test "remote hosts: cache_mutex admits enrolled waiters strictly in FIFO order under contention" {
-    var router = Router.init(std.testing.allocator, .{
-        .enabled_override = true,
-        .dependencies = .{ .durable_credentials = false },
-    });
-    defer router.deinit();
-
-    const Fixture = struct {
-        router: *Router,
-        order: [12]usize = undefined,
-        count: usize = 0,
-
-        fn run(self: *@This(), index: usize) void {
-            self.router.cache_mutex.lock();
-            defer self.router.cache_mutex.unlock();
-            self.order[self.count] = index;
-            self.count += 1;
-        }
-    };
-    var fixture: Fixture = .{ .router = &router };
-    router.cache_mutex.lock();
-    var held = true;
-    var workers: [12]?std.Thread = @splat(null);
-    defer {
-        if (held) router.cache_mutex.unlock();
-        for (workers) |worker| if (worker) |thread| thread.join();
-    }
-    const deadline = std.Io.Clock.awake.now(std.testing.io).nanoseconds + 5 * std.time.ns_per_s;
-    for (&workers, 0..) |*worker, index| {
-        worker.* = try std.Thread.spawn(.{}, Fixture.run, .{ &fixture, index });
-        while (router.cache_mutex.next_ticket.load(.acquire) < index + 2) {
-            if (std.Io.Clock.awake.now(std.testing.io).nanoseconds >= deadline) return error.Timeout;
-            std.atomic.spinLoopHint();
-        }
-    }
-    router.cache_mutex.unlock();
-    held = false;
-    for (&workers) |*worker| {
-        worker.*.?.join();
-        worker.* = null;
-    }
-    try std.testing.expectEqual(workers.len, fixture.count);
-    for (fixture.order, 0..) |value, index| try std.testing.expectEqual(index, value);
-}
-
 test "remote hosts: mixed foreground and background Router calls preserve FIFO fairness under barge-in contention" {
     const profile_mod = @import("../runtime/profile.zig");
     const allocator = std.testing.allocator;

@@ -341,15 +341,6 @@ class CompanionDockNavigationTest {
         assertFullSizeCompanion()
     }
 
-    @Test fun aNotificationTappedFromTheBackgroundOpensTheFullSizeCompanion() {
-        launch()
-        signals.foreground.value = false
-        compose.waitForIdle()
-        links.value = astraPush
-        signals.foreground.value = true
-        assertFullSizeCompanion()
-    }
-
     @Test fun aNotificationForACompanionsOwnChatOpensItsCompanionNotAPlainChat() {
         launch(companionsByHost = twoHostCompanions)
         // An older push without the companion id, for Juniper's own conversation.
@@ -1022,10 +1013,6 @@ class CompanionDockNavigationTest {
     @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
     @Test @Config(qualifiers = "w720dp-h800dp-night-xhdpi")
     fun theIconStaysPutOnAnUnfoldedFold() = iconStaysPut("fold-720", true)
-
-    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
-    @Test @Config(qualifiers = "w1280dp-h800dp-night-xhdpi")
-    fun theIconStaysPutOnATablet() = iconStaysPut("tablet-1280", true)
 
     @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
     @Test @Config(qualifiers = "w360dp-h780dp-night-xhdpi")

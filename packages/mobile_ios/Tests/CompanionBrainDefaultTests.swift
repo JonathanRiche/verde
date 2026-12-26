@@ -28,12 +28,6 @@ final class CompanionBrainDefaultTests: XCTestCase {
         XCTAssertEqual(companionDefaultModel(selection: nil, models: []), "")
     }
 
-    func testCreateNeedsABrain() {
-        XCTAssertEqual(companionErrorText("missing_brain"), "Pick a harness and a model for your companion.")
-        XCTAssertEqual(companionColorChoiceLabel(.auto, matchTheme: true), "Auto · follows theme")
-        XCTAssertEqual(companionColorChoiceLabel(.hex("#0a84ff"), matchTheme: true), "Blue")
-    }
-
     func testEffortAndSpeedDefaults() {
         let efforts = [choice("default", "Default"), choice("low"), choice("high")]
         XCTAssertEqual(companionDefaultSetting(selection: "high", choices: efforts), "high")

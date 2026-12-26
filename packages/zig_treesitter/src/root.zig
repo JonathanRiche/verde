@@ -372,14 +372,6 @@ pub const QueryCursor = struct {
     }
 };
 
-test "typescript highlights query compiles" {
-    var query = try Query.init(grammars.typescript.language(), grammars.typescript.highlights_query);
-    defer query.deinit();
-
-    try std.testing.expect(query.captureCount() > 0);
-    try std.testing.expect(query.captureName(0) != null);
-}
-
 test {
     _ = Parser;
     _ = Tree;

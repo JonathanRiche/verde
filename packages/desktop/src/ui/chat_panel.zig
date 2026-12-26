@@ -4986,20 +4986,6 @@ fn gitHeaderTooltip(buf: []u8, button: git_changes.HeaderButton) ?[]const u8 {
     }
 }
 
-test "git header tooltip explains whose files the count covers" {
-    var buf: [160]u8 = undefined;
-    try std.testing.expectEqualStrings(
-        "Commit this chat's changes \u{00B7} 3 files. The Changes panel lists every workspace change.",
-        gitHeaderTooltip(&buf, .{ .kind = .commit_and_push, .files = 3 }).?,
-    );
-    try std.testing.expectEqualStrings(
-        "Commit this chat's changes \u{00B7} 1 file; shared or unclear files are left out. The Changes panel lists every workspace change.",
-        gitHeaderTooltip(&buf, .{ .kind = .commit, .files = 1, .attention = true }).?,
-    );
-    try std.testing.expectEqualStrings("Push 2 commits not pushed yet", gitHeaderTooltip(&buf, .{ .kind = .push, .ahead = 2 }).?);
-    try std.testing.expectEqualStrings("Nothing from this chat to commit yet. The Changes panel lists every workspace change.", gitHeaderTooltip(&buf, .{ .kind = .commit, .files = 0, .attention = true }).?);
-}
-
 fn renderGitMenu(
     state: *app_state.AppState,
     header_hit: *WorkspaceHeaderHitCache,

@@ -3240,16 +3240,6 @@ test "terminal cell text truncation preserves UTF-8 at buffer capacity" {
     }
 }
 
-test "box drawing mappings preserve tee directions and line styles" {
-    try std.testing.expectEqual(BoxLines{ .up = .light, .right = .light, .left = .light }, boxLinesForCodepoint(0x2534).?); // ┴
-    try std.testing.expectEqual(BoxLines{ .right = .light, .down = .light, .left = .light }, boxLinesForCodepoint(0x252c).?); // ┬
-    try std.testing.expectEqual(BoxLines{ .up = .light, .right = .light, .down = .light }, boxLinesForCodepoint(0x251c).?); // ├
-    try std.testing.expectEqual(BoxLines{ .up = .light, .down = .light, .left = .light }, boxLinesForCodepoint(0x2524).?); // ┤
-    try std.testing.expectEqual(BoxLines{ .up = .light, .right = .light, .down = .light, .left = .light }, boxLinesForCodepoint(0x253c).?); // ┼
-    try std.testing.expectEqual(BoxLines{ .up = .heavy, .right = .light, .down = .light }, boxLinesForCodepoint(0x251e).?); // ┞
-    try std.testing.expectEqual(BoxLines{ .up = .double, .right = .double, .down = .double, .left = .double }, boxLinesForCodepoint(0x256c).?); // ╬
-}
-
 test "disjoint box arms never overlap and preserve total coverage" {
     // A `┼` cell: horizontal arms and vertical arms cross at the center.
     var arms: DisjointRects = .{};

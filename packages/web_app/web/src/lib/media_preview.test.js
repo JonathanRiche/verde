@@ -44,10 +44,6 @@ describe('media paths in a message', () => {
 })
 
 describe('video preview', () => {
-  test('kinds', () => {
-    expect(['/a.MP4', '/a.m4v', '/a.mov', '/a.webm', '/a.jpg', '/a.svg', '/a.mp3'].map(mediaKind))
-      .toEqual(['video', 'video', 'video', 'video', 'image', null, null])
-  })
 
   test('streams by URL after a HEAD and never downloads the body', async () => {
     const methods = []

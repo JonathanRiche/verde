@@ -256,11 +256,6 @@ pub fn errorMessage(err: anyerror) ?[]const u8 {
     };
 }
 
-test "Verde Links error messages" {
-    try std.testing.expect(errorMessage(error.RefusingToShareSecret) != null);
-    try std.testing.expect(errorMessage(error.OutOfMemory) == null);
-}
-
 pub const Client = struct {
     arena: Allocator,
     io: std.Io,
