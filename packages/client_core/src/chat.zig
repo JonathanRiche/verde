@@ -1046,6 +1046,7 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
             // Keep focus and schedule reconciliation so the transcript and composer recover
             // automatically once the host reconnects, and load the local draft immediately.
             t.focused = true;
+            @import("orchestration.zig").again(tx, t.workspace_id, t.id, false);
             if (active(t)) t.page_refresh = true else t.reconcile = true;
             t.retry_at = 0;
             if (!t.loaded and t.storage_id == null) {
@@ -1060,6 +1061,7 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
     }
     if (eq(tag, "thread_open") or eq(tag, "focus")) {
         t.focused = true;
+        @import("orchestration.zig").again(tx, t.workspace_id, t.id, true);
         t.retry_at = 0;
         t.retry_count = 0;
         if (!t.loaded and t.storage_id == null) {

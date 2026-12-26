@@ -7,12 +7,19 @@ const m = @import("chat_models.zig");
 const add = @import("chat_catalogs.zig").append;
 const OrchestratingChat = @import("headless").store_protocol.OrchestratingChat;
 const eq = h.eq;
+const MAX_PARENTS = 256;
+/// The host's list of orchestrating chats leaves companions out.
+const COMPANIONS = "verde-companions";
+/// Why a chat is asked, least urgent first; a kept one only keeps its last answer.
+const Rank = enum { kept, search, working, screen };
 pub const Parent = struct {
     workspace_id: []const u8,
     thread_id: []const u8,
     view: m.Orchestration = .{},
     request_id: ?u64 = null,
     refresh_at: i64 = 0,
+    answered_ms: i64 = 0,
+    rank: Rank = .kept,
 };
 
 pub fn view(state: *const h.State, ws: []const u8, id: []const u8) m.Orchestration {
@@ -59,9 +66,15 @@ pub fn pump(tx: *h.Transaction) h.ApiError!void {
         for (@constCast(tx.state.chat.orchestration)) |*parent| {
             if (parent.request_id == null or parent.request_id.? != result.id) continue;
             parent.request_id = null;
+            if (result.@"error") |failure| if (rpc.cancelled(failure)) {
+                // The connection went away, not the list: asked again once it is back.
+                parent.refresh_at = (tx.state.now_ms orelse 0) + 1000;
+                continue;
+            };
             parent.view.loading = false;
             parent.view.@"error" = result.@"error";
             if (result.@"error" == null) {
+                parent.answered_ms = tx.state.wall_time_ms;
                 if (p.get(result.value orelse .null, "links") == .array) {
                     parent.view = try project(a, result.value orelse .null, parent.workspace_id, tx.state.sync.catalog);
                 } else parent.view.@"error" = .{ .domain = "orchestration", .code = "invalid_links", .message = "The host returned an unreadable agents list." };
@@ -75,30 +88,24 @@ pub fn pump(tx: *h.Transaction) h.ApiError!void {
     var allowed = false;
     for (tx.state.auth.credential.?.scopes) |s| allowed = allowed or eq(s, "chat:read");
     if (!allowed) return;
-    // Focused threads are registered first, even before their catalog page arrives.
-    for (tx.state.chat.threads) |t| if (t.focused) {
-        try ensure(tx, t.workspace_id, t.id);
-    };
-    for (tx.state.sync.catalog) |row| {
-        if (p.get(row, "open") == .bool and !p.yes(p.get(row, "open"))) continue;
-        try ensure(tx, p.s(row, "workspace_id"), p.s(row, "local_thread_id"));
-    }
+    try select(tx);
     var in_flight: usize = 0;
-    for (tx.state.chat.orchestration) |parent| if (parent.request_id != null) {
+    for (tx.state.rpc.calls) |call| if (eq(call.intent_id orelse "", "@agents")) {
         in_flight += 1;
     };
     var next: ?i64 = null;
     const now = tx.state.now_ms orelse 0;
-    for (@constCast(tx.state.chat.orchestration)) |*parent| {
-        if (parent.request_id != null or !wanted(&tx.state, parent.workspace_id, parent.thread_id)) continue;
-        if (parent.refresh_at <= now and in_flight < 4) {
+    // The chat on screen goes first and never waits for the others.
+    for ([_]Rank{ .screen, .working, .search }) |rank| for (@constCast(tx.state.chat.orchestration)) |*parent| {
+        if (parent.rank != rank or parent.request_id != null) continue;
+        if (parent.refresh_at <= now and (rank == .screen or in_flight < 4)) {
             parent.request_id = try rpc.request(tx, "chat.links.list", .{ .workspace_id = parent.workspace_id, .parent_thread_id = parent.thread_id }, .{ .mutation = false, .intent_id = "@agents" });
             parent.view.loading = !parent.view.loaded;
             in_flight += 1;
         } else if (parent.refresh_at > now) {
             next = if (next) |old| @min(old, parent.refresh_at) else parent.refresh_at;
         }
-    }
+    };
     if (next) |deadline| {
         var armed = false;
         for (tx.state.pending) |pending| if (pending.kind == .timer and eq(pending.purpose, "agents_refresh") and pending.deadline <= deadline) {
@@ -108,21 +115,88 @@ pub fn pump(tx: *h.Transaction) h.ApiError!void {
     }
 }
 
-fn wanted(state: *const h.State, ws: []const u8, id: []const u8) bool {
-    for (state.chat.threads) |t| if (t.focused and eq(t.workspace_id, ws) and eq(t.id, id)) return true;
-    for (state.sync.catalog) |row| {
-        if (p.get(row, "open") == .bool and !p.yes(p.get(row, "open"))) continue;
-        if (eq(p.s(row, "workspace_id"), ws) and eq(p.s(row, "local_thread_id"), id)) return true;
-    }
-    return false;
+/// Opening or retrying the chat asks at once; `clear` also drops the last failure.
+pub fn again(tx: *h.Transaction, ws: []const u8, id: []const u8, clear: bool) void {
+    for (@constCast(tx.state.chat.orchestration)) |*parent| if (eq(parent.workspace_id, ws) and eq(parent.thread_id, id)) {
+        parent.refresh_at = 0;
+        if (clear) parent.view.@"error" = null;
+    };
 }
 
-fn ensure(tx: *h.Transaction, ws: []const u8, id: []const u8) h.ApiError!void {
-    if (ws.len == 0 or id.len == 0) return;
-    for (tx.state.chat.orchestration) |parent| if (eq(parent.workspace_id, ws) and eq(parent.thread_id, id)) return;
+fn focused(state: *const h.State, ws: []const u8, id: []const u8) bool {
+    for (state.chat.threads) |t| if (t.focused and eq(t.workspace_id, ws) and eq(t.id, id)) return true;
+    return false;
+}
+fn open(row: std.json.Value) bool {
+    return !(p.get(row, "open") == .bool and !p.yes(p.get(row, "open"))) and !p.yes(p.get(row, "archived"));
+}
+/// Whether a chat that isn't on screen needs asking: its row says when agents work or wait for an
+/// approval. The host names the chats with working agents; older hosts don't, so all are asked.
+fn worthAsking(state: *const h.State, ws: []const u8, id: []const u8) bool {
+    if (state.sync.snapshot != .object) return false; // Not known yet.
+    const listed = p.get(state.sync.snapshot, "orchestrating_chats");
+    if (listed != .array or eq(ws, COMPANIONS)) return true;
+    for (listed.array.items) |row| if (eq(p.s(row, "workspace_id"), ws) and eq(p.s(row, "local_thread_id"), id)) return true;
+    return false;
+}
+/// Which chats are kept and asked about: the one on screen always, others while they are open.
+fn select(tx: *h.Transaction) h.ApiError!void {
+    const a = tx.allocator();
+    const state = &tx.state;
+    // A failed chat may be another chat's agent, which only that chat's links tell. Each open chat
+    // is asked once after the failure.
+    const failure = @import("attention.zig").lastFailure(state);
+    var kept: std.ArrayList(Parent) = .empty;
+    for (state.chat.orchestration) |old| {
+        var parent = old;
+        parent.rank = .screen;
+        if (!focused(state, old.workspace_id, old.thread_id)) {
+            const listed = for (state.sync.catalog) |row| {
+                if (eq(p.s(row, "local_thread_id"), old.thread_id) and eq(p.s(row, "workspace_id"), old.workspace_id)) break open(row);
+            } else false;
+            if (!listed) continue;
+            // Agents that worked at the last answer are followed to their end, also when the host's
+            // list is already without them: a failed one is known by its parent's links.
+            const working = worthAsking(state, old.workspace_id, old.thread_id) or parent.view.waiting_count > 0;
+            parent.rank = if (working) .working else if (failure != null and parent.answered_ms <= failure.?) .search else .kept;
+            if (old.rank == .kept and parent.rank != .kept) parent.refresh_at = 0;
+        }
+        try kept.append(a, parent);
+    }
+    for (state.chat.threads) |t| if (t.focused and t.id.len > 0 and !has(kept.items, t.workspace_id, t.id)) {
+        // The chat on screen always gets a place.
+        _ = makeRoom(&kept, .screen);
+        try kept.append(a, .{ .workspace_id = t.workspace_id, .thread_id = t.id, .rank = .screen });
+    };
     // Bound work on hosts with very large histories; closed history is not polled.
-    if (tx.state.chat.orchestration.len >= 256) return;
-    try add(Parent, tx.allocator(), &tx.state.chat.orchestration, .{ .workspace_id = ws, .thread_id = id });
+    for ([_]Rank{ .working, .search }) |rank| {
+        if (rank == .search and failure == null) break;
+        for (state.sync.catalog) |row| {
+            const ws = p.s(row, "workspace_id");
+            const id = p.s(row, "local_thread_id");
+            if (ws.len == 0 or id.len == 0 or !open(row) or worthAsking(state, ws, id) != (rank == .working) or has(kept.items, ws, id)) continue;
+            if (!makeRoom(&kept, rank)) break;
+            try kept.append(a, .{ .workspace_id = ws, .thread_id = id, .rank = rank });
+        }
+    }
+    state.chat.orchestration = kept.items;
+}
+/// Room for one more by dropping the least urgent, never one as urgent. A search takes free places
+/// only: what it drops it would have to ask again.
+fn makeRoom(kept: *std.ArrayList(Parent), rank: Rank) bool {
+    if (kept.items.len < MAX_PARENTS) return true;
+    if (rank == .search) return false;
+    var least: usize = 0;
+    for (kept.items, 0..) |parent, i| if (@backingInt(parent.rank) <= @backingInt(kept.items[least].rank)) {
+        least = i;
+    };
+    if (@backingInt(kept.items[least].rank) >= @backingInt(rank)) return false;
+    _ = kept.orderedRemove(least);
+    return true;
+}
+fn has(list: []const Parent, ws: []const u8, id: []const u8) bool {
+    for (list) |parent| if (eq(parent.thread_id, id) and eq(parent.workspace_id, ws)) return true;
+    return false;
 }
 
 /// A child waiting on its owner is still active. Its private reason and

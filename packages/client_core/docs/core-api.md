@@ -1030,9 +1030,14 @@ must wait for the owner's daemon relaunch and use a scratch workspace only.
 Thread views also expose `orchestration`: linked child chats (workspace-qualified IDs, title,
 provider/model, status and label, needs-you flag and last activity), loading/error state, active
 counts, and the shared waiting title/summary. Hidden links are excluded; children sort by newest
-activity then link ID. While foreground and connected, open chats refresh through `chat.links.list`
-at desktop's cadence (2.5 seconds active, 6 seconds settled, 20 seconds empty), with at most four
-reads in flight. Home and workspace thread/pane rows expose `orchestration_subtitle`; a linked
+activity then link ID. While foreground and connected, the focused chat refreshes through
+`chat.links.list` at desktop's cadence (2.5 seconds active, 6 seconds settled, 20 seconds empty);
+it is asked first and `focus`/`thread_open` ask at once, which is also how a failure is retried.
+Other open chats are only read while the host's `orchestrating_chats` names them (companion chats,
+which it leaves out, and hosts without the list: always) or their last answer still had working
+agents, at most four reads at a time. When a chat is shown as failed, the kept chats are read once
+more, since it may be the agent of one of them. At most 256
+chats are kept; closed and archived ones leave, and the focused chat always gets a place. Home and workspace thread/pane rows expose `orchestration_subtitle`; a linked
 child awaiting provider approval makes its parent `needs_you` in the C11 classifier.
 The same rows carry `orchestrating_label` ("Orchestrating: 2 chats working", else empty) from the
 host's `core.snapshot` `orchestrating_chats` list: every chat with working linked children, without

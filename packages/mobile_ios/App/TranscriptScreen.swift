@@ -180,7 +180,7 @@ extension TranscriptScreen {
         }, workspaces: browse.state.workspaces?.items ?? [], provider: model?.thread?.thread.provider, openSubagent: { agent in
             agentsOpen = false
             openRoute(.subagent(workspace: workspaceID, thread: threadID, refs: [subagentRef(agent)]))
-        })
+        }, retry: { model?.retry() })
     }
 
     /// "Ask agent" selections (file/diff viewers) and notification replies arrive as prompts;

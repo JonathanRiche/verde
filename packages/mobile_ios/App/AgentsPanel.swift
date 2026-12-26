@@ -155,6 +155,7 @@ struct AgentsPanel: View {
     var workspaces: [Workspace] = []
     var provider: String? = nil
     var openSubagent: ((ChatSubagent) -> Void)? = nil
+    var retry: () -> Void = {}
     var body: some View {
         let links = agents?.links ?? []
         let subagents = agents?.subagents ?? []
@@ -168,10 +169,14 @@ struct AgentsPanel: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     if agents?.error != nil {
-                        Text("Couldn't refresh agents. Reconnect to try again.").textSelection(.enabled)
+                        HStack {
+                            Text("Couldn't refresh agents.").textSelection(.enabled)
+                            Spacer()
+                            Button("Retry", action: retry).buttonStyle(.borderless).frame(minHeight: 44)
+                        }.padding(.horizontal, 12)
                     }
-                    if links.isEmpty && subagents.isEmpty {
-                        Text(agents?.loaded != true ? "Loading agents…" : "No agents yet. Linked chats and subagents will appear here.")
+                    if links.isEmpty && subagents.isEmpty, let placeholder = agentsPlaceholder(agents) {
+                        Text(placeholder)
                             .textSelection(.enabled).padding(12)
                     }
                     ForEach(links, id: \.link_id) { agent in
@@ -230,6 +235,12 @@ struct AgentsPanel: View {
             }
         }.background(VerdeTheme.panel)
     }
+}
+
+/// What an empty panel says; nothing when the first request failed, since the error says it.
+func agentsPlaceholder(_ agents: ChatOrchestration?) -> String? {
+    guard let agents, agents.loaded else { return agents?.error == nil ? "Loading agents…" : nil }
+    return "No agents yet. Linked chats and subagents will appear here."
 }
 
 func subagentsHeading(_ provider: String?) -> String {

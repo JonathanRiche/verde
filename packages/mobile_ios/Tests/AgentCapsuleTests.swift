@@ -21,6 +21,16 @@ final class AgentCapsuleTests: XCTestCase {
         XCTAssertFalse(signature.covers(.init(ids: ["link:new"], approvals: 0)))
     }
 
+    func testAFailedRequestDoesNotSayLoading() {
+        var agents = ChatOrchestration()
+        XCTAssertEqual(agentsPlaceholder(nil), "Loading agents…")
+        XCTAssertEqual(agentsPlaceholder(agents), "Loading agents…")
+        agents.error = LocalError(code: "timeout", message: "")
+        XCTAssertNil(agentsPlaceholder(agents))
+        agents.loaded = true
+        XCTAssertEqual(agentsPlaceholder(agents), "No agents yet. Linked chats and subagents will appear here.")
+    }
+
     func testElapsed() {
         XCTAssertEqual(agentTime(-1), "0:00")
         XCTAssertEqual(agentTime(3599999), "59:59")

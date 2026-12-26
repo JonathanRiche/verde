@@ -225,6 +225,15 @@ fn visibleKind(state: *const h.State, entry: Entry) ?Kind {
     return kind;
 }
 
+/// When the newest chat shown as failed did: on its own, or an agent whose parent isn't known yet.
+pub fn lastFailure(state: *const h.State) ?i64 {
+    var last: ?i64 = null;
+    for (state.attention.entries) |entry| if (visibleKind(state, entry) == .failed) {
+        last = @max(last orelse entry.since_ms, entry.since_ms);
+    };
+    return last;
+}
+
 fn step(tx: *h.Transaction) E!void {
     const a = tx.allocator();
     const s = &tx.state.attention;

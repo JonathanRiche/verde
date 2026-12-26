@@ -10,6 +10,7 @@ import dev.verdeai.core.ChatRow
 import dev.verdeai.core.ChatSubagent
 import dev.verdeai.core.ChatThreadView
 import dev.verdeai.core.ChatTool
+import dev.verdeai.core.LocalError
 import dev.verdeai.core.ThreadSummary
 import org.junit.Assert.*
 import org.junit.Rule
@@ -64,6 +65,15 @@ class AgentsPanelTest {
         compose.runOnIdle { assertEquals(listOf("saved-1"), shown) }
         compose.onRoot().performKeyInput { pressKey(Key.Escape) }
         compose.runOnIdle { assertEquals(1, closed) }
+    }
+
+    @Test fun aFailedRequestOffersRetryInsteadOfLoadingForever() {
+        var retried = 0
+        compose.setContent { VerdeTheme { AgentsPanel(ChatOrchestration(error = LocalError(code = "timeout", message = "")), close = {}, open = {}, onRetry = { retried++ }) } }
+        compose.onNodeWithText("Couldn't refresh agents.").assertIsDisplayed()
+        compose.onNodeWithText("Loading agents…").assertDoesNotExist()
+        compose.onNodeWithText("Retry").performClick()
+        compose.runOnIdle { assertEquals(1, retried) }
     }
 
     @Test fun emptyStateOnlyWhenNeitherLinksNorSubagents() {

@@ -1180,6 +1180,224 @@ test "orchestration refresh updates thread and parent C11 classification then se
     try expect(@import("orchestration.zig").view(&f.host.state, ws, thread).waiting_count == 0);
 }
 
+/// Lists `count` more open chats before the fixture's own; `working` becomes the host's list of
+/// orchestrating chats, null for a host without one.
+fn openChats(f: *Fixture, count: usize, working: ?[]const []const u8) !void {
+    var tx = try h.Transaction.init(&f.host);
+    defer tx.deinit();
+    const a = tx.allocator();
+    tx.state.now_ms = f.now;
+    tx.state.wall_time_ms = 1790363191000 + f.now;
+    const list = try a.alloc(V, count + 1);
+    for (list[0..count], 0..) |*row, i| row.* = try h.parse(a, try std.fmt.allocPrint(a, "{{\"workspace_id\":\"{s}\",\"local_thread_id\":\"chat-{d}\",\"title\":\"Chat\",\"provider\":\"codex\",\"harness\":\"local_cli\",\"open\":true}}", .{ ws, i }));
+    list[count] = p.get(try h.parse(a, @embedFile("fixtures/chat/thread.json")), "thread");
+    try list[count].object.put(a, "workspace_id", .{ .string = ws });
+    tx.state.sync.catalog = list;
+    var chats: []const struct { workspace_id: []const u8, local_thread_id: []const u8, working_children: u32 } = &.{};
+    for (working orelse &.{}) |id| try @import("chat_catalogs.zig").append(@TypeOf(chats[0]), a, &chats, .{ .workspace_id = ws, .local_thread_id = id, .working_children = 1 });
+    tx.state.sync.snapshot = try h.parse(a, if (working == null) "{}" else try h.encode(a, .{ .orchestrating_chats = chats }));
+    try chat.pump(&tx);
+    _ = try tx.commit(&f.host, f.a());
+}
+fn focusOn(f: *Fixture, id: []const u8) !void {
+    _ = try f.event("focus", .{ .intent_id = try std.fmt.allocPrint(f.a(), "focus-{d}", .{f.serial}), .workspace_id = ws, .thread_id = id, .terminal_id = @as(?[]const u8, null) });
+    f.serial += 1;
+}
+fn agentsAsked(f: *Fixture) ![]const []const u8 {
+    var out: []const []const u8 = &.{};
+    for (f.host.state.rpc.calls) |call| if (h.eq(call.method, "chat.links.list")) {
+        const body = try h.parse(f.a(), try @import("auth.zig").decode64(f.a(), call.body_base64));
+        try @import("chat_catalogs.zig").append([]const u8, f.a(), &out, try f.a().dupe(u8, p.s(p.get(body, "params"), "parent_thread_id")));
+    };
+    return out;
+}
+/// Answers the agents request of one chat: `links` as JSON, null fails it.
+fn answerAgents(f: *Fixture, id: []const u8, links: ?[]const u8) !void {
+    for (f.host.state.rpc.calls) |call| if (h.eq(call.method, "chat.links.list")) {
+        const body = try h.parse(f.a(), try @import("auth.zig").decode64(f.a(), call.body_base64));
+        if (!h.eq(p.s(p.get(body, "params"), "parent_thread_id"), id)) continue;
+        const answer = if (links) |v| try std.fmt.allocPrint(f.a(), "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"links\":{s}}}}}", .{ call.id, v }) else try std.fmt.allocPrint(f.a(), "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":\"internal\",\"message\":\"no\"}}}}", .{call.id});
+        _ = try f.event("http_response", .{ .effect_id = try f.a().dupe(u8, call.effect_id), .generation = try std.fmt.allocPrint(f.a(), "{d}", .{f.host.state.generation}), .status = 200, .headers = .{}, .body_base64 = try rpc.encodeBase64(f.a(), answer), .@"error" = @as(?u8, null) });
+        return;
+    };
+    return error.MissingRequest;
+}
+const two_working = "[{\"link_id\":\"a\",\"local_thread_id\":\"a\",\"status\":\"running\"},{\"link_id\":\"b\",\"local_thread_id\":\"b\",\"status\":\"running\"}]";
+fn agentsOf(f: *Fixture, id: []const u8) m.Orchestration {
+    return @import("orchestration.zig").view(&f.host.state, ws, id);
+}
+fn agentsKept(f: *Fixture, id: []const u8) bool {
+    for (f.host.state.chat.orchestration) |parent| if (h.eq(parent.thread_id, id)) return true;
+    return false;
+}
+
+test "a chat opened after 256 others shows its working agents" {
+    // A host with the list of orchestrating chats, and one without it.
+    for ([_]?[]const []const u8{ &.{thread}, null }) |working| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        try openChats(&f, 300, working);
+        try expect((try agentsAsked(&f)).len <= 4);
+        if (working == null) try expect(f.host.state.chat.orchestration.len == 256 and !agentsKept(&f, thread));
+        try focusOn(&f, thread);
+        // Without waiting for the four that are on their way.
+        try answerAgents(&f, thread, two_working);
+        const view = try std.json.parseFromValueLeaky(wire.Query(m.ThreadView), f.a(), try f.query("thread"), .{ .ignore_unknown_fields = true });
+        const agents = view.data.?.orchestration.?;
+        try expect(agents.loaded and agents.links.len == 2 and agents.waiting_count == 2);
+        try eql("Waiting on 2 agents", agents.title);
+        try expect(f.host.state.chat.orchestration.len <= 256);
+    }
+}
+
+test "switching between chats with a full agents list keeps a place for the one on screen" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try openChats(&f, 300, null);
+    for ([_][]const u8{ "chat-299", "chat-280", "chat-3", "chat-299" }) |id| {
+        try focusOn(&f, id);
+        try answerAgents(&f, id, two_working);
+        try expect(agentsOf(&f, id).waiting_count == 2 and f.host.state.chat.orchestration.len == 256);
+    }
+    // Coming back asks again at once instead of showing the old answer for a while.
+    try focusOn(&f, "chat-3");
+    try answerAgents(&f, "chat-3", "[]");
+    try expect(agentsOf(&f, "chat-3").loaded and agentsOf(&f, "chat-3").waiting_count == 0);
+}
+
+test "closed and archived chats leave the agents list and make room" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try openChats(&f, 300, null);
+    try expect(agentsKept(&f, "chat-0") and agentsKept(&f, "chat-1") and agentsKept(&f, "chat-2") and !agentsKept(&f, "chat-256") and !agentsKept(&f, "chat-259"));
+    var tx = try h.Transaction.init(&f.host);
+    defer tx.deinit();
+    const list = try tx.allocator().dupe(V, tx.state.sync.catalog[1..]);
+    try list[0].object.put(tx.allocator(), "open", .{ .bool = false });
+    try list[1].object.put(tx.allocator(), "archived", .{ .bool = true });
+    tx.state.sync.catalog = list;
+    try chat.pump(&tx);
+    _ = try tx.commit(&f.host, f.a());
+    try expect(!agentsKept(&f, "chat-0") and !agentsKept(&f, "chat-1") and !agentsKept(&f, "chat-2"));
+    try expect(agentsKept(&f, "chat-256") and agentsKept(&f, "chat-258") and !agentsKept(&f, "chat-259"));
+}
+
+test "only chats the host names as orchestrating are asked about besides the one on screen" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try openChats(&f, 300, &.{ "chat-7", "chat-290" });
+    var asked = try agentsAsked(&f);
+    try expect(asked.len == 2);
+    try eql("chat-7", asked[0]);
+    try eql("chat-290", asked[1]);
+    try answerAgents(&f, "chat-290", "[{\"link_id\":\"a\",\"local_thread_id\":\"a\",\"status\":\"waiting_approval\"}]");
+    try expect(@import("attention.zig").classify(&f.host.state, ws, "chat-290").state == .needs_you);
+    // Its agent failed. The host's list is without the parent at once, but the parent is asked until
+    // it says so itself, and then no more. The failure stays with the parent all the time.
+    f.now += 2500;
+    var entries = [_]@import("attention.zig").Entry{.{ .workspace_id = ws, .thread_id = "a", .turn_id = "t", .status = .@"error", .attention = .failed, .since_ms = 1 }};
+    f.host.state.attention.entries = &entries;
+    try openChats(&f, 300, &.{"chat-7"});
+    const attention = @import("attention.zig");
+    try expect(attention.lastFailure(&f.host.state) == null);
+    try answerAgents(&f, "chat-290", "[{\"link_id\":\"a\",\"local_thread_id\":\"a\",\"status\":\"failed\"}]");
+    try expect(attention.classify(&f.host.state, ws, "chat-290").state == .idle and attention.lastFailure(&f.host.state) == null);
+    f.now += 60000;
+    try focusOn(&f, "chat-5");
+    asked = try agentsAsked(&f);
+    try expect(asked.len == 2);
+    try eql("chat-5", asked[1]);
+}
+
+test "a failed chat of unknown origin has every open chat asked once for its agents" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const attention = @import("attention.zig");
+    var entries = [_]attention.Entry{.{ .workspace_id = ws, .thread_id = "a", .turn_id = "t", .status = .@"error", .attention = .failed, .since_ms = 1 }};
+    f.host.state.attention.entries = &entries;
+    try openChats(&f, 2, &.{});
+    try expect((try agentsAsked(&f)).len == 3);
+    try answerAgents(&f, "chat-0", "[]");
+    try expect(attention.lastFailure(&f.host.state) != null);
+    try answerAgents(&f, "chat-1", "[{\"link_id\":\"a\",\"local_thread_id\":\"a\",\"status\":\"failed\"}]");
+    try expect(attention.lastFailure(&f.host.state) == null);
+    try answerAgents(&f, thread, "[]");
+    // Its own failure: nothing explains it, and nobody is asked twice.
+    entries[0].thread_id = "chat-0";
+    f.host.state.attention.entries = &entries;
+    f.now += 60000;
+    try openChats(&f, 2, &.{});
+    try expect(attention.lastFailure(&f.host.state) != null and (try agentsAsked(&f)).len == 0);
+    // A later failure is looked up again: the agent may be newer than the answers.
+    entries[0].since_ms = 1790363191000 + f.now;
+    f.host.state.attention.entries = &entries;
+    try openChats(&f, 2, &.{});
+    try expect((try agentsAsked(&f)).len == 3);
+}
+
+test "chats with working agents push idle ones out of a full agents list" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    // The first snapshot came without the host's list, so 256 chats were taken on.
+    try openChats(&f, 300, null);
+    try expect(!agentsKept(&f, "chat-290"));
+    try openChats(&f, 300, &.{"chat-290"});
+    try expect(agentsKept(&f, "chat-290") and f.host.state.chat.orchestration.len == 256);
+    // So does the chat on screen, and not the one with working agents.
+    try focusOn(&f, "chat-280");
+    try expect(agentsKept(&f, "chat-280") and agentsKept(&f, "chat-290") and f.host.state.chat.orchestration.len == 256);
+}
+
+test "companion chats, which the host's list leaves out, are still asked about" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try openChats(&f, 3, &.{});
+    try expect((try agentsAsked(&f)).len == 0);
+    var tx = try h.Transaction.init(&f.host);
+    defer tx.deinit();
+    try @constCast(tx.state.sync.catalog)[1].object.put(tx.allocator(), "workspace_id", .{ .string = "verde-companions" });
+    const snapshot = tx.state.sync.snapshot;
+    // Before the host's snapshot nobody knows whether it has the list.
+    tx.state.sync.snapshot = .null;
+    try chat.pump(&tx);
+    try expect(tx.state.rpc.calls.len == 0);
+    tx.state.sync.snapshot = snapshot;
+    try chat.pump(&tx);
+    _ = try tx.commit(&f.host, f.a());
+    const asked = try agentsAsked(&f);
+    try expect(asked.len == 1);
+    try eql("chat-1", asked[0]);
+}
+
+test "a failed agents request says so, and opening the chat again retries it" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try openChats(&f, 0, &.{});
+    try focusOn(&f, thread);
+    try answerAgents(&f, thread, null);
+    var agents = agentsOf(&f, thread);
+    try expect(agents.@"error" != null and !agents.loaded and !agents.loading);
+    try expect((try agentsAsked(&f)).len == 0);
+    try focusOn(&f, thread);
+    try expect(agentsOf(&f, thread).@"error" == null and agentsOf(&f, thread).loading);
+    try answerAgents(&f, thread, two_working);
+    agents = agentsOf(&f, thread);
+    try expect(agents.@"error" == null and agents.waiting_count == 2);
+}
+
+test "an agents request that ended with the connection is asked again" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try openChats(&f, 0, &.{});
+    try focusOn(&f, thread);
+    const call = try f.find("chat.links.list");
+    _ = try f.event("http_response", .{ .effect_id = try f.a().dupe(u8, call.effect_id), .generation = try std.fmt.allocPrint(f.a(), "{d}", .{f.host.state.generation}), .status = @as(?u16, null), .headers = .{}, .body_base64 = @as(?[]const u8, null), .@"error" = .{ .kind = "cancelled", .code = "cancelled" } });
+    try expect(agentsOf(&f, thread).@"error" == null);
+    f.now += 1000;
+    _ = try f.event("draft_set", .{ .intent_id = "later", .workspace_id = ws, .thread_id = thread, .text = "x", .attachments = .{} });
+    try expect((try agentsAsked(&f)).len == 1);
+}
+
 test "Fable 5.2 fallback selection preserves Opus default and full effort range" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();

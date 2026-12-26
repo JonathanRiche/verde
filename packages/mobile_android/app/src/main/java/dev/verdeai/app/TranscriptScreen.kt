@@ -480,9 +480,9 @@ internal fun TranscriptScreen(
             androidx.activity.compose.BackHandler { agentsOpen = false }
             Surface(Modifier.align(Alignment.CenterEnd).width(AGENTS_PANEL_WIDTH_DP.dp).fillMaxHeight(), color = VerdeColors.Panel) {
                 AgentsPanel(state.thread?.orchestration, { agentsOpen = false }, openAgent, workspaceLabels, entryFocus = agentsFocus,
-                    provider = provider, showSubagent = showSubagent)
+                    provider = provider, showSubagent = showSubagent, onRetry = model::retry)
             }
-        } else AgentsSheet(state.thread?.orchestration, { agentsOpen = false }, openAgent, workspaceLabels, provider, showSubagent)
+        } else AgentsSheet(state.thread?.orchestration, { agentsOpen = false }, openAgent, workspaceLabels, provider, showSubagent, model::retry)
     }
     gitChanges?.let { GitChangesLayer(it) }
     }

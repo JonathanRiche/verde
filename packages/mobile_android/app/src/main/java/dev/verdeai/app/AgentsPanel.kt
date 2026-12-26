@@ -472,7 +472,7 @@ internal fun CompanionCrewStrip(
 
 @Composable
 internal fun AgentsPanel(agents: ChatOrchestration?, close: () -> Unit, open: (ChatLinkedAgent) -> Unit, workspaceLabels: Map<String, String> = emptyMap(), entryFocus: FocusRequester? = null,
-    provider: String? = null, showSubagent: (ChatSubagent) -> Unit = {}) {
+    provider: String? = null, showSubagent: (ChatSubagent) -> Unit = {}, onRetry: () -> Unit = {}) {
     val focus = LocalFocusManager.current
     Column(Modifier.fillMaxSize().padding(12.dp).onPreviewKeyEvent { event ->
         if (event.type != KeyEventType.KeyDown) false else when (event.key) {
@@ -486,9 +486,13 @@ internal fun AgentsPanel(agents: ChatOrchestration?, close: () -> Unit, open: (C
             Text("Agents", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f).padding(vertical = 12.dp))
             TextButton(onClick = close, modifier = Modifier.heightIn(min = 48.dp).then(entryFocus?.let { Modifier.focusRequester(it) } ?: Modifier)) { Text("Close agents") }
         }
-        if (agents?.error != null) SelectionContainer { Text("Couldn't refresh agents. Reconnect to try again.") }
+        if (agents?.error != null) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            SelectionContainer(Modifier.weight(1f)) { Text("Couldn't refresh agents.") }
+            TextButton(onClick = onRetry, modifier = Modifier.heightIn(min = 48.dp)) { Text("Retry") }
+        }
         val subagents = agents?.subagents.orEmpty()
-        if (agents?.links.isNullOrEmpty() && subagents.isEmpty()) SelectionContainer {
+        val failed = agents?.error != null && !agents.loaded
+        if (agents?.links.isNullOrEmpty() && subagents.isEmpty() && !failed) SelectionContainer {
             Text(if (agents == null || !agents.loaded) "Loading agents…" else "No agents yet. Linked chats and subagents will appear here.")
         }
         LazyColumn(Modifier.weight(1f)) {
@@ -543,8 +547,8 @@ internal fun subagentsHeading(provider: String?): String {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun AgentsSheet(agents: ChatOrchestration?, close: () -> Unit, open: (ChatLinkedAgent) -> Unit, workspaceLabels: Map<String, String> = emptyMap(),
-    provider: String? = null, showSubagent: (ChatSubagent) -> Unit = {}) {
-    ModalBottomSheet(onDismissRequest = close) { Box(Modifier.fillMaxWidth().fillMaxHeight(0.85f)) { AgentsPanel(agents, close, open, workspaceLabels, provider = provider, showSubagent = showSubagent) } }
+    provider: String? = null, showSubagent: (ChatSubagent) -> Unit = {}, onRetry: () -> Unit = {}) {
+    ModalBottomSheet(onDismissRequest = close) { Box(Modifier.fillMaxWidth().fillMaxHeight(0.85f)) { AgentsPanel(agents, close, open, workspaceLabels, provider = provider, showSubagent = showSubagent, onRetry = onRetry) } }
 }
 
 internal val LocalAgentsPanelVisible = androidx.compose.runtime.staticCompositionLocalOf<(Boolean) -> Unit> { {} }
