@@ -2260,7 +2260,11 @@ pub fn commitRepo(arena: std.mem.Allocator, input: CommitInput) Error!RepoCommit
     var committed_paths: std.ArrayList([]const u8) = .empty;
     const patch = try selectionPatch(arena, repo, input.selection, &add_paths, &committed_paths);
 
-    const head = try headOid(&git, root);
+    // Null means a first commit, which has no parent.
+    const head = headOidOrUnborn(&git, root) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.CommitFailed,
+    };
     // The frozen patches are against the review's HEAD; a moved HEAD is fine
     // only while the patch still applies, which `git apply` verifies below.
 
@@ -2333,7 +2337,8 @@ pub fn commitRepo(arena: std.mem.Allocator, input: CommitInput) Error!RepoCommit
     const update = if (head) |oid|
         try git.run(root, &.{ "update-ref", "-m", reflog, "HEAD", commit, oid }, .{ .read_only = false })
     else
-        try git.run(root, &.{ "update-ref", "-m", reflog, "HEAD", commit }, .{ .read_only = false });
+        // Empty old value: only while the branch still has no commit.
+        try git.run(root, &.{ "update-ref", "-m", reflog, "HEAD", commit, "" }, .{ .read_only = false });
     if (!update.ok()) {
         if (created_branch) |name| try restoreBranch(&git, arena, root, name, original_branch, head);
         return error.HeadMoved;
@@ -2433,7 +2438,10 @@ fn createAndSwitchBranch(git: *Git, arena: std.mem.Allocator, root: []const u8, 
     if (!checked.ok()) return error.BranchCreateFailed;
     const ref = std.fmt.allocPrint(arena, "refs/heads/{s}", .{name}) catch return error.OutOfMemory;
     // The frozen patch was applied against `head`; refuse if HEAD moved since.
-    const current = try headOid(git, root);
+    const current = headOidOrUnborn(git, root) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.BranchCreateFailed,
+    };
     if (!optionalEql(current, head)) return error.HeadMoved;
     if (head) |oid| {
         // Empty old value: create only if the ref does not exist yet.
@@ -3221,6 +3229,86 @@ test "review and partial commit keep other hunks and the real index" {
     // The second hunk remains as an unstaged change.
     const unstaged = try repo.runGit(&.{ "diff", "--name-only" });
     try testing.expectEqualStrings("big.txt", unstaged);
+}
+
+/// Run git through a script that does `rule` (a `case` branch over the command
+/// line) first. The script lives in `.git`, out of the working tree.
+fn fakeGit(repo: *TestRepo, comptime rule: []const u8) !void {
+    const arena = repo.arena_state.allocator();
+    var real = try Git.init(arena);
+    defer real.deinit();
+    const path = try std.fs.path.join(arena, &.{ repo.root, ".git", "fake-git" });
+    const script = try std.fmt.allocPrint(arena, "#!/bin/sh\ngit='{s}'\ncase \" $* \" in {s} ;; esac\nexec \"$git\" \"$@\"\n", .{ real.executable, rule });
+    try checkpoint_store.writeSynced(testing.io, path, script, 0o755);
+    test_git = .{ .executable = path };
+}
+
+/// Commit the new file `new.txt` the way the review sheet does.
+fn commitNewFile(repo: *TestRepo, review: *const Review, new_branch: ?[]const u8) Error!RepoCommitResult {
+    return commitRepo(repo.arena_state.allocator(), .{
+        .review = review,
+        .selection = .{ .root = repo.root, .files = &.{.{ .path = "new.txt" }} },
+        .message = "from verde",
+        .push = false,
+        .nonce = 8,
+        .new_branch = new_branch,
+    });
+}
+
+fn reviewAll(repo: *TestRepo) !Review {
+    return buildReview(testing.allocator, .{
+        .id = "r1",
+        .workspace_id = "ws",
+        .thread_id = "chat-1",
+        .repos = &.{.{ .root = repo.root, .claims = &.{} }},
+        .now_ms = 1,
+    });
+}
+
+test "a commit never replaces a branch whose last commit could not be read" {
+    defer test_git = .{};
+    var repo = (try TestRepo.init()) orelse return error.SkipZigTest;
+    defer repo.deinit();
+    try repo.write("a.txt", "a\n");
+    try repo.commitAll("init");
+    try repo.write("new.txt", "new\n");
+    var review = try reviewAll(&repo);
+    defer review.deinit();
+    const tip = try repo.runGit(&.{ "rev-parse", "main" });
+
+    try fakeGit(&repo, "*'HEAD^{commit}'*) exit 1");
+    const fake = test_git;
+    for ([_]?[]const u8{ null, "side" }) |new_branch| {
+        test_git = fake;
+        const result = commitNewFile(&repo, &review, new_branch);
+        test_git = .{};
+        try testing.expectEqualStrings(tip, try repo.runGit(&.{ "rev-parse", "main" }));
+        try testing.expectEqualStrings("main", try repo.runGit(&.{ "symbolic-ref", "--short", "HEAD" }));
+        try testing.expectError(error.CommitFailed, result);
+    }
+    const committed = try commitNewFile(&repo, &review, null);
+    try testing.expectEqualStrings(tip, try repo.runGit(&.{ "rev-parse", "main^" }));
+    try testing.expectEqualStrings(committed.commit, try repo.runGit(&.{ "rev-parse", "main" }));
+}
+
+test "a first commit works, but not over one made at the same moment" {
+    defer test_git = .{};
+    var repo = (try TestRepo.init()) orelse return error.SkipZigTest;
+    defer repo.deinit();
+    try repo.write("new.txt", "new\n");
+    var review = try reviewAll(&repo);
+    defer review.deinit();
+
+    // Someone commits after HEAD was read and before the branch is set.
+    try fakeGit(&repo, "*' commit-tree '*) \"$git\" -c user.name=o -c user.email=o@example.com commit -q --allow-empty -m other >/dev/null 2>&1");
+    const raced = commitNewFile(&repo, &review, null);
+    test_git = .{};
+    try testing.expectEqualStrings("other", try repo.runGit(&.{ "log", "--format=%s", "main" }));
+    try testing.expectError(error.HeadMoved, raced);
+
+    _ = try repo.runGit(&.{ "update-ref", "-d", "HEAD" });
+    _ = try commitNewFile(&repo, &review, null);
+    try testing.expectEqualStrings("from verde", try repo.runGit(&.{ "log", "--format=%s", "main" }));
 }
 
 test "branch names sanitize like feature slugs and avoid collisions" {
