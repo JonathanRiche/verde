@@ -3118,6 +3118,10 @@ pub const Daemon = struct {
     remote_task_gen: std.atomic.Value(u64) = .init(0),
     /// Set whenever a remote task starts or changes so the remote watcher wakes immediately.
     remote_watcher_wake: std.atomic.Value(bool) = .init(false),
+    /// Turn ids of messages another machine refused whose `sending` row could
+    /// not be deleted yet. The remote watcher deletes those rows and never
+    /// sends them. Guarded by the store lock; an id stays until its row is gone.
+    refused_remote_sends: std.StringHashMapUnmanaged(void) = .empty,
     /// Lock-free idle gate for `pushSenderThread`: starts true so any durable
     /// outbox rows from before restart are checked once, then stays false with
     /// zero lock/SQLite traffic until a push is enqueued.
@@ -3214,6 +3218,9 @@ pub const Daemon = struct {
         self.journal.deinit(self.allocator);
         self.pairing_requests.deinit();
         self.remote_hosts.deinit();
+        var refused_sends = self.refused_remote_sends.keyIterator();
+        while (refused_sends.next()) |turn_id| self.allocator.free(turn_id.*);
+        self.refused_remote_sends.deinit(self.allocator);
     }
 
     /// Cancel and join every turn worker, without holding a lock it may need.
@@ -21013,6 +21020,12 @@ fn remoteSendChatMessageResponse(
             });
             _ = lid;
         }
+        // A new attempt with a refused turn id replaces the refused one. If its
+        // row cannot be deleted, nothing is sent and the id stays remembered.
+        if (daemon.refused_remote_sends.contains(turn_id)) {
+            try remote_hosts_store.deleteSendingTask(svc.store.conn, turn_id);
+            forgetRefusedRemoteSend(daemon, turn_id);
+        }
         _ = try remote_hosts_store.insertSendingTask(svc.store.conn, .{
             .turn_id = turn_id,
             .runtime_id = host_runtime_id,
@@ -21033,14 +21046,14 @@ fn remoteSendChatMessageResponse(
     var start_outcome = daemon.remote_hosts.call(.foreground, resolved.profile_id, host_runtime_id, resolved.instance_id, "chat.turn.start", .{ .object = start_params }) catch |err| {
         if (err == error.HostAccessRevoked) {
             lockStoreService(svc);
-            try remote_hosts_store.deleteSendingTask(svc.store.conn, turn_id);
+            dropRefusedRemoteSend(daemon, svc, turn_id);
             _ = remote_hosts_store.failOpenTasksForHost(svc.store.conn, arena, host_runtime_id, resolved.profile_id, .access_revoked, "Host access was revoked", nowMs()) catch 0;
             publishCompanionsChange(daemon, svc, companion.id);
             svc.mutex.unlock();
             dispatchParentDeliveries(daemon);
         } else if (err == error.HostIdentityChanged or err == error.HostInstanceChanged or err == error.HostPermissionDenied) {
             lockStoreService(svc);
-            try remote_hosts_store.deleteSendingTask(svc.store.conn, turn_id);
+            dropRefusedRemoteSend(daemon, svc, turn_id);
             svc.mutex.unlock();
         }
         // Note: on HostOffline (unknown outcome mid-flight), we KEEP the `sending` row
@@ -21055,7 +21068,7 @@ fn remoteSendChatMessageResponse(
     if (start_outcome.rpc_error_code) |code| {
         if (std.mem.eql(u8, code, "insufficient_scope") or std.mem.eql(u8, code, "forbidden")) {
             lockStoreService(svc);
-            try remote_hosts_store.deleteSendingTask(svc.store.conn, turn_id);
+            dropRefusedRemoteSend(daemon, svc, turn_id);
             svc.mutex.unlock();
             const err_info = try remote_hosts.permissionDeniedError(arena, resolved.label, .chat_write);
             auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, "send_chat_message", workspace_id, local_thread_id, "host_permission_denied", code);
@@ -21067,12 +21080,12 @@ fn remoteSendChatMessageResponse(
             std.mem.indexOf(u8, start_outcome.rpc_error_message orelse "", "already consumed") != null)
         {
             lockStoreService(svc);
-            _ = try remote_hosts_store.transitionTask(svc.store.conn, .{
+            _ = remote_hosts_store.transitionTask(svc.store.conn, .{
                 .turn_id = turn_id,
                 .state = .running,
                 .summary = "",
                 .now_ms = nowMs(),
-            });
+            }) catch |db_err| log.warn("remote send clean-up failed: {s}", .{@errorName(db_err)});
             svc.mutex.unlock();
             markRemoteTasksActive(daemon);
             auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, "send_chat_message", workspace_id, local_thread_id, "ok", "idempotent_reconciled");
@@ -21087,7 +21100,7 @@ fn remoteSendChatMessageResponse(
             });
         }
         lockStoreService(svc);
-        try remote_hosts_store.deleteSendingTask(svc.store.conn, turn_id);
+        dropRefusedRemoteSend(daemon, svc, turn_id);
         svc.mutex.unlock();
         auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, "send_chat_message", workspace_id, local_thread_id, code, start_outcome.rpc_error_message orelse "");
         return try errorResponseAlloc(allocator, id_value, code, start_outcome.rpc_error_message orelse "failed to start turn on remote host");
@@ -21517,6 +21530,45 @@ fn markRemoteTasksActive(daemon: *Daemon) void {
     daemon.signalBackgroundThreads();
 }
 
+/// Deletes the row of a message the other machine refused. If the database
+/// fails, the turn id is remembered so the watcher deletes the row later
+/// instead of sending the message. Caller holds the store lock.
+fn dropRefusedRemoteSend(daemon: *Daemon, svc: *StoreService, turn_id: []const u8) void {
+    remote_hosts_store.deleteSendingTask(svc.store.conn, turn_id) catch |db_err| {
+        log.warn("remote send clean-up failed: {s}", .{@errorName(db_err)});
+        rememberRefusedRemoteSend(daemon, turn_id) catch |err|
+            log.err("a refused remote send could not be remembered and may still be sent: {s}", .{@errorName(err)});
+        markRemoteTasksActive(daemon);
+    };
+}
+
+fn rememberRefusedRemoteSend(daemon: *Daemon, turn_id: []const u8) !void {
+    if (daemon.refused_remote_sends.contains(turn_id)) return;
+    const owned = try daemon.allocator.dupe(u8, turn_id);
+    errdefer daemon.allocator.free(owned);
+    try daemon.refused_remote_sends.put(daemon.allocator, owned, {});
+}
+
+fn forgetRefusedRemoteSend(daemon: *Daemon, turn_id: []const u8) void {
+    if (daemon.refused_remote_sends.fetchRemove(turn_id)) |entry| daemon.allocator.free(entry.key);
+}
+
+/// Tries again to delete the rows of refused messages. Ids whose row cannot be
+/// deleted yet stay for the next tick. Caller holds the store lock.
+fn deleteRefusedRemoteSends(daemon: *Daemon, svc: *StoreService, arena: std.mem.Allocator) !void {
+    if (daemon.refused_remote_sends.count() == 0) return;
+    const turn_ids = try arena.alloc([]const u8, daemon.refused_remote_sends.count());
+    var it = daemon.refused_remote_sends.keyIterator();
+    for (turn_ids) |*turn_id| turn_id.* = it.next().?.*;
+    for (turn_ids) |turn_id| {
+        remote_hosts_store.deleteSendingTask(svc.store.conn, turn_id) catch |db_err| {
+            log.warn("refused remote send still not removed: {s}", .{@errorName(db_err)});
+            continue;
+        };
+        forgetRefusedRemoteSend(daemon, turn_id);
+    }
+}
+
 fn joinRemoteWatcherThread(context: *SessionizerServerContext) void {
     if (context.remote_watcher_thread) |thread| thread.join();
     context.remote_watcher_thread = null;
@@ -21577,6 +21629,7 @@ pub fn runRemoteWatcherTick(daemon: *Daemon, force_poll: bool) !usize {
     const active_tasks = blk: {
         lockStoreService(svc);
         defer svc.mutex.unlock();
+        try deleteRefusedRemoteSends(daemon, svc, arena);
         break :blk try remote_hosts_store.listActiveRemoteTasks(svc.store.conn, arena);
     };
     if (active_tasks.len == 0) {
@@ -21813,6 +21866,8 @@ fn reconcileSendingRemoteTask(
                 const can_retry = blk: {
                     lockStoreService(svc);
                     defer svc.mutex.unlock();
+                    // Refused since: only its row is left to delete.
+                    if (daemon.refused_remote_sends.contains(task.turn_id)) return .unchanged;
                     break :blk remote_hosts_store.bumpSendAttempt(svc.store.conn, task.turn_id, now_ms, "Reconciling unknown send outcome") catch false;
                 };
                 if (!can_retry or task.prompt_json == null) {
@@ -43321,6 +43376,7 @@ test "companion decisions remote crew continuation end-to-end: offline retry, dr
         turn_start_calls: std.atomic.Value(u32) = .init(0),
         turn_tail_calls: std.atomic.Value(u32) = .init(0),
         accepted_turns: std.StringHashMapUnmanaged([]u8) = .empty,
+        refuse_start: ?struct { code: []const u8, message: []const u8 } = null,
 
         fn deinit(self: *SelfMock) void {
             var it = self.accepted_turns.iterator();
@@ -43447,6 +43503,11 @@ test "companion decisions remote crew continuation end-to-end: offline retry, dr
             }
             if (std.mem.eql(u8, method, "chat.turn.start")) {
                 _ = self.turn_start_calls.fetchAdd(1, .acq_rel);
+                if (self.refuse_start) |refusal| return std.json.Stringify.valueAlloc(alloc, .{
+                    .jsonrpc = "2.0",
+                    .id = id_val,
+                    .@"error" = refusal,
+                }, .{}) catch return error.OutOfMemory;
                 const turn_id = if (params == .object) (jsonString(params.object.get("turn_id") orelse .null) orelse "") else "";
                 const prompt = if (params == .object) (jsonString(params.object.get("prompt") orelse .null) orelse "") else "";
                 self.mutex.lock();
@@ -43733,6 +43794,86 @@ test "companion decisions remote crew continuation end-to-end: offline retry, dr
         try std.testing.expectEqual(@as(u32, 2), mock_b.turn_start_calls.load(.acquire));
         try std.testing.expect(!decisionContinuationsDue(&daemon));
 
+        // The database fails right after the other machine refused a message
+        // or said it has it already: the caller still gets that answer, the
+        // store stays usable, and the message goes out once.
+        const conn = svc.store.conn;
+        for ([_]struct { code: []const u8, message: []const u8, answer: []const u8 }{
+            .{ .code = "invalid_state", .message = "chat is busy", .answer = "invalid_state" },
+            .{ .code = "insufficient_scope", .message = "not allowed", .answer = "host_permission_denied" },
+            .{ .code = headless.protocol.ERR_INVALID_STATE, .message = "turn_id already consumed", .answer = "" },
+        }) |case| {
+            const starts = mock_b.turn_start_calls.load(.acquire);
+            mock_b.refuse_start = .{ .code = case.code, .message = case.message };
+            try conn.execNoArgs("create temp trigger fail_delete before delete on remote_tasks begin select raise(fail,'test'); end");
+            try conn.execNoArgs("create temp trigger fail_update before update on remote_tasks begin select raise(fail,'test'); end");
+            const sent = try H.rpcInTime(&daemon, arena, "remote.hosts.call", .{
+                .host = REMOTE_RUNTIME_ID,
+                .tool = "send_chat_message",
+                .caller_token = token,
+                .arguments = .{ .workspace_id = "ws-remote", .local_thread_id = "remote-crew-1", .prompt = "hello" },
+            });
+            try std.testing.expectEqualStrings(case.answer, testPrErrorCode(sent));
+            if (case.answer.len == 0) try std.testing.expectEqualStrings("running", (try H.ok(sent)).get("status").?.string);
+            _ = try H.ok(try H.rpcInTime(&daemon, arena, companion_decisions.METHOD_LIST, .{ .companion_id = juniper_id }));
+            // The other machine would take it now, and only the delete still fails.
+            try conn.execNoArgs("drop trigger fail_update");
+            mock_b.refuse_start = null;
+            if (case.answer.len == 0) {
+                const turn_id = (try H.ok(sent)).get("turn_id").?.string;
+                try mock_b.accepted_turns.put(allocator, try allocator.dupe(u8, turn_id), try allocator.dupe(u8, "hello"));
+            }
+            const refused: u32 = if (case.answer.len == 0) 0 else 1;
+            for (0..2) |_| {
+                _ = try runRemoteWatcherTick(&daemon, true);
+                try std.testing.expectEqual(starts + 1, mock_b.turn_start_calls.load(.acquire));
+                try std.testing.expectEqual(refused, daemon.refused_remote_sends.count());
+            }
+            // The database works again: the refused message's row goes away.
+            try conn.execNoArgs("drop trigger fail_delete");
+            _ = try runRemoteWatcherTick(&daemon, true);
+            try std.testing.expectEqual(starts + 1, mock_b.turn_start_calls.load(.acquire));
+            try std.testing.expectEqual(@as(u32, 0), daemon.refused_remote_sends.count());
+            for (try remote_hosts_store.listActiveRemoteTasks(conn, arena)) |task| try std.testing.expect(!std.mem.eql(u8, task.state, "sending"));
+        }
+
+        // A refused message is sent again under the same turn id. It arrives
+        // once, also when the answer to the new attempt is lost.
+        for ([_][]const u8{ "again-answered", "again-lost" }, [_]bool{ false, true }) |own_turn_id, answer_lost| {
+            const starts = mock_b.turn_start_calls.load(.acquire);
+            const params = .{
+                .host = REMOTE_RUNTIME_ID,
+                .tool = "send_chat_message",
+                .caller_token = token,
+                .arguments = .{ .workspace_id = "ws-remote", .local_thread_id = "remote-crew-1", .prompt = "hello again", .turn_id = own_turn_id },
+            };
+            const turn_id = try remote_hosts_store.derivedTurnId(arena, juniper_id, own_turn_id);
+            mock_b.refuse_start = .{ .code = "invalid_state", .message = "chat is busy" };
+            try conn.execNoArgs("create temp trigger fail_delete before delete on remote_tasks begin select raise(fail,'test'); end");
+            try std.testing.expectEqualStrings("invalid_state", testPrErrorCode(try H.rpcInTime(&daemon, arena, "remote.hosts.call", params)));
+            mock_b.refuse_start = null;
+            // While the database still fails, nothing goes out and the refusal stays.
+            try std.testing.expectError(error.ConstraintTrigger, H.rpcInTime(&daemon, arena, "remote.hosts.call", params));
+            try std.testing.expectEqual(starts + 1, mock_b.turn_start_calls.load(.acquire));
+            try std.testing.expect(daemon.refused_remote_sends.contains(turn_id));
+            try conn.execNoArgs("drop trigger fail_delete");
+            mock_b.drop_next_turn_start_response.store(answer_lost, .release);
+            const again = try H.rpcInTime(&daemon, arena, "remote.hosts.call", params);
+            try std.testing.expectEqual(answer_lost, testPrErrorCode(again).len > 0);
+            try std.testing.expect(!daemon.refused_remote_sends.contains(turn_id));
+            try std.testing.expectEqualStrings(if (answer_lost) "sending" else "running", (try remote_hosts_store.findRemoteTask(conn, arena, turn_id)).?.state);
+            const settle_deadline = nowMs() + 5_000;
+            while (nowMs() < settle_deadline) {
+                clock.advance(60_000);
+                _ = try runRemoteWatcherTick(&daemon, true);
+                if (std.mem.eql(u8, (try remote_hosts_store.findRemoteTask(conn, arena, turn_id)).?.state, "running")) break;
+                sleepMs(10);
+            }
+            try std.testing.expectEqualStrings("running", (try remote_hosts_store.findRemoteTask(conn, arena, turn_id)).?.state);
+            try std.testing.expect(mock_b.accepted_turns.contains(turn_id));
+            try std.testing.expectEqual(starts + 2, mock_b.turn_start_calls.load(.acquire));
+        }
+
         // The database refuses to queue a decision's answer: it is put off, not
         // stuck, and goes out once the database works again.
         const c3 = try H.ok(try testPrRpc(&daemon, arena, companion_decisions.METHOD_CREATE, .{
@@ -43746,7 +43887,6 @@ test "companion decisions remote crew continuation end-to-end: offline retry, dr
             .blocking = true,
         }));
         const starts = mock_b.turn_start_calls.load(.acquire);
-        const conn = svc.store.conn;
         try conn.execNoArgs("create temp trigger fail_insert before insert on remote_tasks begin select raise(fail,'test'); end");
         const res3 = try H.ok(try H.rpcInTime(&daemon, arena, companion_decisions.METHOD_RESOLVE, .{
             .caller_token = token,
