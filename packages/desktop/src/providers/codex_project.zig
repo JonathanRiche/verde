@@ -202,8 +202,10 @@ const Refusal = error{ CodexProjectUnanswered, CodexProjectBusy, CodexProjectSta
 /// `loaded` is whether Codex says that it has the chat loaded, null without a
 /// clear answer; `how` is the note about it. `brings` is whether the folder it
 /// is used in has settings now: they count when Codex loads the chat there. In
-/// a loaded chat they don't, wherever it goes.
-pub fn decide(access: Access, loaded: ?bool, how: Loaded, brings: bool, runs: ?Runs) Refusal!Act {
+/// a loaded chat they don't, wherever it goes. `temp_fits` is whether the chat's
+/// commands have the temp folder they should have (`chat_temp`): that is worth
+/// loading an idle chat anew, but never a refusal.
+pub fn decide(access: Access, loaded: ?bool, how: Loaded, brings: bool, temp_fits: bool, runs: ?Runs) Refusal!Act {
     if (loaded == false) return .load;
     const fits = switch (access) {
         .full => how != .left_out,
@@ -213,10 +215,10 @@ pub fn decide(access: Access, loaded: ?bool, how: Loaded, brings: bool, runs: ?R
     };
     // Codex may have the chat, or load it now.
     if (loaded == null) return if (access == .full or (fits and !brings)) .as_loaded else error.CodexProjectUnanswered;
-    if (fits) return .as_loaded;
+    if (fits and (temp_fits or access == .command)) return .as_loaded;
     const what = runs orelse return .ask_what_runs;
     if (what == .nothing) return .load_anew;
-    if (access == .full) return .as_loaded;
+    if (access == .full or fits) return .as_loaded;
     if (what == .no_answer) return error.CodexProjectUnanswered;
     if (how != .with) return error.CodexProjectUnknown;
     return if (what == .something) error.CodexProjectBusy else error.CodexProjectStays;
@@ -227,6 +229,8 @@ const Note = struct {
     /// Where Codex loaded the chat, and where it was used last.
     loaded_in: []const u8,
     used_in: []const u8,
+    /// Whether its commands have a temp folder of their own (`chat_temp`).
+    temp: bool = false,
 
     fn free(self: Note) void {
         for ([_][]const u8{ self.loaded_in, self.used_in }) |folder| gpa.free(folder);
@@ -295,7 +299,23 @@ fn put(thread_id: []const u8, how: Loaded, loaded_in: []const u8, used_in: []con
         return notes.put(gpa, name, .{ .how = how, .loaded_in = first, .used_in = second });
     };
     known.free();
-    known.* = .{ .how = how, .loaded_in = first, .used_in = second };
+    known.* = .{ .how = how, .loaded_in = first, .used_in = second, .temp = known.temp };
+}
+
+pub fn hasTemp(server: u64, thread_id: []const u8) bool {
+    mutex.lock();
+    defer mutex.unlock();
+    if (!switchTo(server)) return false;
+    return if (notes.get(thread_id)) |known| known.temp else false;
+}
+
+/// To be called after `note`.
+pub fn noteTemp(server: u64, thread_id: []const u8, has: bool) void {
+    mutex.lock();
+    defer mutex.unlock();
+    if (switchTo(server)) if (notes.getPtr(thread_id)) |known| {
+        known.temp = has;
+    };
 }
 
 /// To be called before a request that may load a chat in `folder`, `how` it
@@ -546,9 +566,18 @@ test "what becomes of a chat before it is used, by all that Verde knows" {
         if (row.brings) |only| if (only != brings) continue;
         seen += 1;
         errdefer std.debug.print("{s} {?} {s} {}\n", .{ @tagName(row.access), row.loaded, @tagName(how), brings });
-        try std.testing.expectEqual(if (row.acts.len == 1) row.acts[0] else @as(Refusal!Act, .ask_what_runs), decide(row.access, row.loaded, how, brings, null));
-        for (RUNS, 0..) |runs, index| try std.testing.expectEqual(row.acts[if (row.acts.len == 1) 0 else index], decide(row.access, row.loaded, how, brings, runs));
+        try std.testing.expectEqual(if (row.acts.len == 1) row.acts[0] else @as(Refusal!Act, .ask_what_runs), decide(row.access, row.loaded, how, brings, true, null));
+        for (RUNS, 0..) |runs, index| try std.testing.expectEqual(row.acts[if (row.acts.len == 1) 0 else index], decide(row.access, row.loaded, how, brings, true, runs));
     };
     // Every combination, once.
     try std.testing.expectEqual(@as(usize, 3 * 3 * 4 * 2), seen);
+
+    // Without the temp folder it should have, only an idle chat that would go
+    // on as it is loaded is loaded anew instead.
+    for (std.enums.values(Access)) |access| for ([_]?bool{ false, true, null }) |loaded| for (ALL) |how| for ([_]bool{ false, true }) |brings| for (RUNS) |runs| {
+        const fitting = decide(access, loaded, how, brings, true, runs);
+        const goes_on = if (fitting) |act| act == .as_loaded else |_| false;
+        const anew = goes_on and loaded == true and access != .command and runs == .nothing;
+        try std.testing.expectEqual(if (anew) @as(Refusal!Act, .load_anew) else fitting, decide(access, loaded, how, brings, false, runs));
+    };
 }

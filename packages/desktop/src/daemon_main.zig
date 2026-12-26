@@ -2310,6 +2310,7 @@ test {
     _ = @import("daemon/provider_usage.zig");
     _ = @import("providers/acp.zig");
     _ = @import("providers/claude.zig");
+    _ = @import("providers/chat_temp.zig");
     _ = @import("providers/codex.zig");
     _ = @import("providers/codex_chat_keys.zig");
     _ = @import("providers/codex_launch.zig");
