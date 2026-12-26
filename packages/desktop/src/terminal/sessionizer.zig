@@ -2148,6 +2148,9 @@ const ChatTurn = struct {
     /// Anything but the user's own new message: it gets no more than its chat
     /// has when it is accepted (`stageAcceptedChatTurn`).
     capped_by_chat: bool = false,
+    /// `Store.supervisedSaves` when the user's own message came in. Where the
+    /// chat was saved as supervised after that, the user changed their mind.
+    supervised_saves: ?i64 = null,
     /// Its level is a limit of its own and not one for the chat, which keeps
     /// what the person set.
     limited_by_device: bool = false,
@@ -9816,8 +9819,16 @@ pub const Daemon = struct {
         // commits and startup-interrupted acceptances both require a new turn
         // id; neither may invoke provider work again. Never SQLite under
         // lockDaemon.
+        var supervised_saves: ?i64 = null;
         if (service) |svc| {
             defer _ = svc.in_flight.fetchSub(1, .monotonic);
+            // Before anything slow, so that what the user saves from here on
+            // is known to be later than this message.
+            {
+                lockStoreService(svc);
+                defer svc.mutex.unlock();
+                supervised_saves = svc.store.supervisedSaves() catch return try storeErrorResponse(self.allocator, id_value, error.StoreUnavailable);
+            }
             if (try ledgerHasConsumedTurnId(svc, turn_id)) {
                 return try errorResponseAlloc(
                     self.allocator,
@@ -9987,6 +9998,7 @@ pub const Daemon = struct {
             else => return err,
         };
         errdefer turn.deinit(self.allocator);
+        turn.supervised_saves = supervised_saves;
         if (turn_access) |decision| turn.request.access_mode = decision.granted.level;
         turn.capped_by_chat = turn_access != null or turn.agent_sent or turn.verde_delivery;
         if (turn.from_limited_device) turn.limitToDevice();
@@ -14855,6 +14867,14 @@ fn stageAcceptedChatTurn(daemon: *Daemon, turn: *ChatTurn) !AcceptanceOwnership 
         turn.request.access_mode = chat_access;
         turn.mutex.unlock();
         if (turn.limited_by_device) chat_access = saved;
+    };
+    // The user's own message names the level of its chat, unless the user made
+    // the chat supervised after sending it: the later choice counts.
+    if (!turn.capped_by_chat) if (turn.supervised_saves) |number| if (try svc.store.supervisedSince(workspace_id, local_thread_id, number)) {
+        chat_access = .supervised;
+        lockTurn(turn);
+        turn.request.access_mode = .supervised;
+        turn.mutex.unlock();
     };
 
     const acceptance_key = try std.fmt.allocPrint(arena, "turn:{s}:accept", .{turn_id});
@@ -34291,10 +34311,14 @@ fn keepQueuedAccess(svc: *StoreService, arena: std.mem.Allocator, turn: *ChatTur
         const named = (access_level.parse(jsonString(params.object.get(access_level.FIELD) orelse .null)) catch null) != null;
         if (named and turn.request.access_mode != own)
             revision = try svc.store.setThreadAccess(turn.workspace_id, turn.local_thread_id, @tagName(turn.request.access_mode));
+        // Also where the chat has it already: a turn that is only starting
+        // would write full access to the chat.
+        if (named and turn.request.access_mode == .supervised) try svc.store.nameSupervised(turn.workspace_id, turn.local_thread_id);
         turn.follows_chat_access = true;
     }
-    // A turn that is only starting still writes its own level to the chat.
-    // Until then the lower of the two counts.
+    // A turn that is only starting still writes its own level to the chat,
+    // unless the user made the chat supervised since. Until then the lower of
+    // the two counts.
     for (running_turns) |turn_id| {
         const row = (try svc.store.conn.row("select 1 from chat_turns where turn_id=?", .{turn_id})) orelse {
             turn.follows_chat_access = false;
@@ -48738,6 +48762,59 @@ test "a chat lowered just as a message starts stays lowered, unless it is the us
         try std.testing.expectEqualStrings(case.chat, try A.saved(&daemon, arena, chat));
     }
 
+    // The user's own message, sent with full access, and what the user saved
+    // around it. The later choice counts, also for a message waiting behind.
+    const Saved = enum { before, after };
+    for ([_]Saved{ .before, .after }) |when| for ([_][]const u8{ "full_access", "supervised" }) |had| for ([_]enum { none, sent_first, sent_last }{ .none, .sent_first, .sent_last }) |waiting| {
+        const chat = try std.fmt.allocPrint(arena, "own-{t}-{s}-{t}", .{ when, had, waiting });
+        errdefer std.debug.print("{s}\n", .{chat});
+        const Wait = struct {
+            fn send(d: *Daemon, a: std.mem.Allocator, folder: []const u8, thread_id: []const u8, level: ?[]const u8) !void {
+                const raw = try std.json.Stringify.valueAlloc(a, .{
+                    .turn_id = try std.fmt.allocPrint(a, "{s}-waits", .{thread_id}),
+                    .workspace_id = "ws",
+                    .local_thread_id = thread_id,
+                    .project_path = folder,
+                    .prompt = "and this",
+                    .thread_title = "Work",
+                    .provider = "codex",
+                    .harness = "local_cli",
+                    .access_mode = level,
+                }, .{ .emit_null_optional_fields = false });
+                const sent = try testIssueResult(try testPrRpc(d, a, "chat.turn.start", try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{})));
+                try std.testing.expect(sent.get("queued").?.bool);
+            }
+        };
+        _ = try testIssueResult(try A.open(&daemon, arena, chat, "codex", had, .{}));
+        if (when == .before) _ = try testIssueResult(try A.open(&daemon, arena, chat, "codex", "supervised", .{}));
+        const turn = try A.running(&daemon, "ws", chat, .codex, .full_access);
+        {
+            const svc = daemon.store_service.?;
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            turn.supervised_saves = try svc.store.supervisedSaves();
+        }
+        // The one behind says nothing about the level when it is the last.
+        if (waiting == .sent_first) try Wait.send(&daemon, arena, root, chat, if (when == .after) "full_access" else null);
+        if (when == .after) _ = try testIssueResult(try A.open(&daemon, arena, chat, "codex", "supervised", .{}));
+        if (waiting == .sent_last) try Wait.send(&daemon, arena, root, chat, null);
+
+        const expected: access_level.Level = if (when == .after) .supervised else .full_access;
+        try std.testing.expectEqual(AcceptanceOwnership.owned, try stageAcceptedChatTurn(&daemon, turn));
+        try std.testing.expectEqual(expected, turn.request.access_mode);
+        try std.testing.expectEqualStrings(@tagName(expected), try A.saved(&daemon, arena, chat));
+        if (waiting == .none) continue;
+        lockTurn(turn);
+        turn.status = .completed;
+        turn.durability_pending = false;
+        turn.worker_done = true;
+        turn.mutex.unlock();
+        try dispatchParentDeliveriesOnce(&daemon);
+        const behind = try A.settled(&daemon, try std.fmt.allocPrint(arena, "{s}-waits", .{chat}));
+        if (when == .after) try std.testing.expectEqual(access_level.Level.supervised, behind.request.access_mode);
+        if (when == .after) try std.testing.expectEqualStrings("supervised", try A.saved(&daemon, arena, chat));
+    };
+
     // Which messages that goes for.
     const boss_key = try A.key(&daemon, arena, try A.running(&daemon, "ws", "boss", .claude, .full_access));
     _ = try testIssueResult(try A.open(&daemon, arena, "chat", "codex", "full_access", .{}));
@@ -48755,6 +48832,7 @@ test "a chat lowered just as a message starts stays lowered, unless it is the us
             .chat_key = key,
         }));
         try std.testing.expectEqual(key != null, (try A.settled(&daemon, turn_id)).capped_by_chat);
+        try std.testing.expect((try A.settled(&daemon, turn_id)).supervised_saves != null);
     }
     // What Verde itself sends to a chat, such as a schedule's prompt.
     try std.testing.expectEqual(ThreadPromptDelivery.started, try deliverThreadPrompt(&daemon, arena, daemon.store_service.?, "ws", "chat", "by-verde", "work", null));

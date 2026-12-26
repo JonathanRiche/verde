@@ -518,6 +518,7 @@ pub const Store = struct {
         chat_private.initialize(conn);
         limited_device.initialize(conn) catch |err| return mapOpenError(err);
         watchLoweredCodexChats(conn) catch |err| return mapOpenError(err);
+        watchSupervisedSaves(conn) catch |err| return mapOpenError(err);
         @import("remote_hosts_store.zig").initialize(conn) catch |err| return mapOpenError(err);
         @import("peer_intro_store.zig").initialize(conn) catch |err| return mapOpenError(err);
         @import("agent_prompt_queue.zig").initialize(conn) catch |err| return mapOpenError(err);
@@ -4599,6 +4600,8 @@ pub const Store = struct {
                     found.id,
                 },
             );
+            // Said again counts as well: a message on its way may have full access.
+            if (access_code == comptime (accessModeCode("supervised") catch unreachable)) try self.noteSupervisedSave(found.id);
             try self.conn.exec("update threads set open = ?1 where id = ?2 and open != ?1", .{ boolToInt(!thread.archived), found.id });
             if (reopening) try self.restoreReopenedThreadPane(workspace_id, thread.local_thread_id, before.items);
             return;
@@ -5088,6 +5091,42 @@ pub const Store = struct {
         self.conn.commit() catch |err| return mapStoreError(err);
         transaction_open = false;
         return next_revision;
+    }
+
+    /// How many times chats were saved as supervised so far, to compare with
+    /// later (`supervisedSince`).
+    pub fn supervisedSaves(self: *Self) !i64 {
+        const row = (try self.conn.row("select coalesce(max(number), 0) from supervised_saves", .{})) orelse return 0;
+        defer row.deinit();
+        return row.int(0);
+    }
+
+    /// Whether the chat is supervised because of a save after `supervisedSaves`
+    /// gave this number.
+    pub fn supervisedSince(self: *Self, workspace_id: []const u8, local_thread_id: []const u8, number: i64) !bool {
+        const row = (try self.conn.row(
+            "select 1 from supervised_saves s join threads t on t.id = s.thread join workspaces w on w.id = t.workspace_id " ++
+                "where w.workspace_id = ?1 and t.local_thread_id = ?2 and t.access_mode = 1 and s.number > ?3",
+            .{ workspace_id, local_thread_id, number },
+        )) orelse return false;
+        row.deinit();
+        return true;
+    }
+
+    /// The person named Supervised for a chat that may have it already.
+    pub fn nameSupervised(self: *Self, workspace_id: []const u8, local_thread_id: []const u8) !void {
+        const row = (try self.conn.row(
+            "select t.id from threads t join workspaces w on w.id = t.workspace_id where w.workspace_id = ?1 and t.local_thread_id = ?2",
+            .{ workspace_id, local_thread_id },
+        )) orelse return;
+        const id = row.int(0);
+        row.deinit();
+        try self.noteSupervisedSave(id);
+    }
+
+    fn noteSupervisedSave(self: *Self, thread_row_id: i64) !void {
+        try self.conn.exec("delete from supervised_saves where thread = ?1", .{thread_row_id});
+        try self.conn.exec("insert into supervised_saves(thread) values (?1)", .{thread_row_id});
     }
 
     pub const LoweredChat = struct { workspace_id: []const u8, local_thread_id: []const u8, provider_thread_id: []const u8 };
@@ -6909,6 +6948,19 @@ fn watchLoweredCodexChats(conn: zqlite.Conn) !void {
         \\create temp trigger if not exists codex_chat_lowered after update of access_mode on threads
         \\when new.access_mode = 1 and old.access_mode is not 1 and new.provider = 1 and new.provider_thread_id is not null
         \\begin insert into lowered_codex_chats values (new.id); end;
+    );
+}
+
+/// Notes when each chat was last saved as supervised, for `supervisedSince`.
+/// Access 1 is supervised. The numbers only go up.
+fn watchSupervisedSaves(conn: zqlite.Conn) !void {
+    try conn.execNoArgs(
+        \\create temp table if not exists supervised_saves (number integer primary key autoincrement, thread integer not null unique);
+        \\create temp trigger if not exists chat_made_supervised after update of access_mode on threads
+        \\when new.access_mode = 1 and old.access_mode is not 1
+        \\begin delete from supervised_saves where thread = new.id; insert into supervised_saves(thread) values (new.id); end;
+        \\create temp trigger if not exists chat_new_supervised after insert on threads when new.access_mode = 1
+        \\begin delete from supervised_saves where thread = new.id; insert into supervised_saves(thread) values (new.id); end;
     );
 }
 
@@ -8783,6 +8835,35 @@ test "Codex chats that are lowered to supervised are noted once" {
         try std.testing.expect(std.mem.eql(u8, chat.provider_thread_id, "c-full") or std.mem.eql(u8, chat.provider_thread_id, "c-unset"));
     }
     try std.testing.expectEqual(@as(usize, 0), (try store.takeLoweredCodexChats(arena)).len);
+}
+
+test "a chat saved as supervised after a point in time is told from one saved before" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try testDbPath(&tmp);
+    defer std.testing.allocator.free(db_path);
+    var store = try Store.init(std.testing.allocator, db_path);
+    defer store.deinit();
+    try store.conn.exec("insert into workspaces(workspace_id,label,path,sort_index) values('ws','ws','/w',0)", .{});
+    const add = "insert into threads(workspace_id,sort_index,title,local_thread_id,provider,harness,access_mode,committed) select id,(select count(*) from threads),?1,?1,1,0,?2,1 from workspaces";
+    for ([_]struct { []const u8, ?i64 }{ .{ "full", 0 }, .{ "unset", null }, .{ "supervised", 1 } }) |chat| try store.conn.exec(add, .{ chat[0], chat[1] });
+    const before = try store.supervisedSaves();
+    for ([_][]const u8{ "full", "unset", "supervised", "new" }) |chat| try std.testing.expect(!try store.supervisedSince("ws", chat, before));
+
+    // A new title is no word about the level.
+    try store.conn.exec("update threads set title = 'x', access_mode = access_mode", .{});
+    try std.testing.expect(!try store.supervisedSince("ws", "supervised", before));
+    _ = try store.setThreadAccess("ws", "full", "supervised");
+    try store.conn.exec("update threads set access_mode = 1 where local_thread_id = 'unset'", .{});
+    try store.nameSupervised("ws", "supervised");
+    try store.conn.exec(add, .{ "new", 1 });
+    for ([_][]const u8{ "full", "unset", "supervised", "new" }) |chat| {
+        try std.testing.expect(try store.supervisedSince("ws", chat, before));
+        try std.testing.expect(!try store.supervisedSince("ws", chat, try store.supervisedSaves()));
+    }
+    // Raised again.
+    _ = try store.setThreadAccess("ws", "full", "full_access");
+    try std.testing.expect(!try store.supervisedSince("ws", "full", before));
 }
 
 test "a turn's commit that takes back a new provider doesn't raise a lowered access" {
