@@ -3849,7 +3849,7 @@ pub const Daemon = struct {
                 self.allocator,
                 id_value,
                 "invalid_state",
-                "daemon is preparing shutdown and is not accepting mutations",
+                headless.protocol.SHUTTING_DOWN_MESSAGE,
             );
         }
         if (std.mem.eql(u8, method, "session.list")) return try self.listResponse(id_value);
@@ -3866,7 +3866,9 @@ pub const Daemon = struct {
         if (std.mem.eql(u8, method, "session.cleanup")) return try self.cleanupResponse(id_value);
         if (std.mem.startsWith(u8, method, "chat.question.")) return questionResponse(self, id_value, method, params) catch |err| switch (err) {
             error.InvalidParams => errorResponseAlloc(self.allocator, id_value, "invalid_params", "invalid question or answer"),
-            error.InvalidState => errorResponseAlloc(self.allocator, id_value, "invalid_state", "question closed or daemon shutting down"),
+            error.InvalidState => errorResponseAlloc(self.allocator, id_value, "invalid_state", "question closed"),
+            // The words the caller already knows from every other method.
+            error.ShuttingDown => errorResponseAlloc(self.allocator, id_value, "invalid_state", headless.protocol.SHUTTING_DOWN_MESSAGE),
             error.DelegatedTaskWithoutOwner => errorResponseAlloc(self.allocator, id_value, "invalid_state", DELEGATED_TASK_QUESTION_REFUSAL),
             error.ResourceNotFound => errorResponseAlloc(self.allocator, id_value, "resource_not_found", "question or requesting turn not found"),
             error.AccessDenied => errorResponseAlloc(self.allocator, id_value, "access_denied", "not the assigned respondent"),
@@ -22962,7 +22964,9 @@ fn questionResponse(daemon: *Daemon, id: std.json.Value, method: []const u8, par
     daemon.mutex.unlock();
     const svc = service orelse return error.StoreUnavailable;
     defer _ = svc.in_flight.fetchSub(1, .monotonic);
-    if (!listing and !polling and !accepting) return error.InvalidState;
+    // Handing an answer back is part of closing down: it must survive it.
+    const releasing = std.mem.eql(u8, method, "chat.question.release");
+    if (!listing and !polling and !releasing and !accepting) return error.ShuttingDown;
 
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
@@ -22977,6 +22981,15 @@ fn questionResponse(daemon: *Daemon, id: std.json.Value, method: []const u8, par
             break :blk try decision_cards.withDecisions(conn, arena, thread, forms, nowMs());
         };
         return okValueResponseOmitNull(allocator, id, .{ .items = items });
+    }
+    if (releasing) {
+        const released = blk: {
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            break :blk try chat_questions.release(conn, arena, params, nowMs());
+        };
+        if (released.deliver) noteDecisionContinuationPending(daemon);
+        return okValueResponseOmitNull(allocator, id, released.entry.card);
     }
     const answering = std.mem.eql(u8, method, "chat.question.answer");
     if (!answering and !polling and !std.mem.eql(u8, method, "chat.question.create")) return error.MethodNotFound;
@@ -42195,6 +42208,11 @@ test "chat questions: persistence, turn scope, validated answer, companion owner
     _ = try H.result(try testPrRpc(&daemon, arena, "chat.question.answer", .{ .id = crew_id, .caller_token = token, .answers = no }));
     // A private response must not appear even in resolved human history.
     try std.testing.expectEqual(1, try H.count(try testPrRpc(&daemon, arena, "chat.question.list", .{ .thread_id = "chat" })));
+    // Nobody has read the answer yet: asking the same again finds it.
+    const found = try chat_questions.create(reopened.conn, arena, params, 25);
+    try std.testing.expect(!found.inserted);
+    try std.testing.expectEqualStrings(crew_id, found.entry.card.id);
+    _ = try H.result(try testPrRpc(&daemon, arena, "chat.question.get", .{ .id = crew_id, .thread_id = "chat", .turn_id = "turn" }));
     const pending = (try chat_questions.create(reopened.conn, arena, params, 30)).entry;
     const other = pending.card.id;
     try std.testing.expect(try chat_questions.claimDelivery(reopened.conn, pending, 31));
@@ -42216,6 +42234,8 @@ test "chat questions: persistence, turn scope, validated answer, companion owner
     try std.testing.expectEqualStrings("Ship today?", escalated.get("questions").?.array.items[0].object.get("question").?.string);
     try std.testing.expectEqualStrings("The team needs a release date.", escalated.get("why").?.string);
     try std.testing.expectEqualStrings(owner.name, escalated.get("companion_name").?.string);
+    // The companion's words are not the agent's: it still finds its own card.
+    try std.testing.expectEqualStrings(other, (try chat_questions.create(reopened.conn, arena, params, 34)).entry.card.id);
     try std.testing.expectEqualStrings(owner.thread_id, escalated.get("thread_id").?.string);
     try std.testing.expectEqualStrings(companions.HOME_WORKSPACE_ID, escalated.get("workspace_id").?.string);
     // finishDelivery records the review turn's deterministic anchor even before
@@ -42256,6 +42276,9 @@ test "chat questions: persistence, turn scope, validated answer, companion owner
     const dismissed = try H.result(try testPrRpc(&daemon, arena, "chat.question.answer", .{ .id = dismissed_id, .answers = .{}, .action = "dismiss" }));
     try std.testing.expectEqualStrings("dismissed", dismissed.get("status").?.string);
     try std.testing.expectEqualStrings("invalid_state", testPrErrorCode(try testPrRpc(&daemon, arena, "chat.question.answer", .{ .id = dismissed_id, .answers = no })));
+    // The same goes for a dismissal: found until it is read, then asked anew.
+    try std.testing.expectEqualStrings(dismissed_id, (try chat_questions.create(reopened.conn, arena, params, 45)).entry.card.id);
+    try std.testing.expectEqualStrings("dismissed", (try H.result(try testPrRpc(&daemon, arena, "chat.question.get", .{ .id = dismissed_id, .thread_id = "chat", .turn_id = "turn" }))).get("status").?.string);
 
     // Claim delegation directly to avoid starting a live provider.
     const delegate_id = (try chat_questions.create(reopened.conn, arena, params, 50)).entry.card.id;
@@ -42269,6 +42292,7 @@ test "chat questions: persistence, turn scope, validated answer, companion owner
     try std.testing.expect(!try chat_questions.claimDelivery(reopened.conn, delegated, 100000));
     try std.testing.expectEqual(0, try H.count(try testPrRpc(&daemon, arena, "chat.question.list", .{})));
     _ = try H.result(try testPrRpc(&daemon, arena, "chat.question.answer", .{ .id = delegate_id, .caller_token = token, .answers = no }));
+    _ = try H.result(try testPrRpc(&daemon, arena, "chat.question.get", .{ .id = delegate_id, .thread_id = "chat", .turn_id = "turn" }));
 
     const stale = (try chat_questions.create(reopened.conn, arena, params, 60)).entry.card.id;
     _ = try H.result(try testPrRpc(&daemon, arena, "chat.question.answer", .{ .id = stale, .caller_token = token, .escalate = true }));
@@ -42620,6 +42644,64 @@ test "structured ask_user questions survive MCP timeout, resurface in pending_de
     _ = try H.result(try testPrRpc(&daemon, arena, "chat.question.answer", .{ .id = q6_id, .answers = .{.{ .id = "ok", .selected = .{"yes"} }} }));
     _ = try H.result(try testPrRpc(&daemon, arena, "chat.question.get", .{ .id = q6_id, .thread_id = owner.thread_id, .turn_id = "t6" }));
     try std.testing.expect(!try chat_questions.promoteUnclaimedResolvedForTurn(store.conn, "t6", 850));
+
+    // The tool that read it had lost its agent: handed back, it is found again
+    // in the turn, and goes out as a message once that is over.
+    const handed = .{ .id = q6_id, .thread_id = owner.thread_id, .turn_id = "t6" };
+    try std.testing.expectEqualStrings("resource_not_found", testPrErrorCode(try testPrRpc(&daemon, arena, "chat.question.release", .{ .id = q6_id, .thread_id = "other", .turn_id = "t6" })));
+    _ = try H.result(try testPrRpc(&daemon, arena, "chat.question.release", handed));
+    const again = .{ .thread_id = owner.thread_id, .turn_id = "t6", .title = "In-turn claimed", .questions = .{.{ .id = "ok", .kind = "yes_no", .question = "Proceed?" }} };
+    const refound = try H.result(try testPrRpc(&daemon, arena, "chat.question.create", again));
+    try std.testing.expectEqualStrings(q6_id, refound.get("id").?.string);
+    try std.testing.expectEqualStrings("resolved", refound.get("status").?.string);
+    // The same words about something else are another question, beside this
+    // answer that nobody has read and beside cards that are still open.
+    const Reworded = struct { thread_id: []const u8, turn_id: []const u8 = "t6", title: []const u8 = "In-turn claimed", ask: ?[]const u8 = null, why: ?[]const u8 = null, questions: @TypeOf(again.questions) };
+    const reworded = [_]Reworded{
+        .{ .thread_id = owner.thread_id, .questions = again.questions, .title = "Step 2" },
+        .{ .thread_id = owner.thread_id, .questions = again.questions, .title = "Step 3" },
+        .{ .thread_id = owner.thread_id, .questions = again.questions, .ask = "Go on with step 2?" },
+        .{ .thread_id = owner.thread_id, .questions = again.questions, .why = "Step 2 deletes the old table." },
+    };
+    var step_ids: [reworded.len][]const u8 = undefined;
+    for (reworded, 0..) |words, n| {
+        const step = try H.result(try testPrRpc(&daemon, arena, "chat.question.create", words));
+        try std.testing.expectEqualStrings("open", step.get("status").?.string);
+        step_ids[n] = step.get("id").?.string;
+        for (step_ids[0..n]) |earlier| try std.testing.expect(!std.mem.eql(u8, earlier, step_ids[n]));
+        try std.testing.expect(!std.mem.eql(u8, q6_id, step_ids[n]));
+        // This one is the same again.
+        try std.testing.expectEqualStrings(step_ids[n], (try H.result(try testPrRpc(&daemon, arena, "chat.question.create", words))).get("id").?.string);
+    }
+    // Finding it does not take it. Reading it does, and then the very same words
+    // are a new question.
+    try std.testing.expectEqualStrings(q6_id, (try H.result(try testPrRpc(&daemon, arena, "chat.question.create", again))).get("id").?.string);
+    _ = try H.result(try testPrRpc(&daemon, arena, "chat.question.get", handed));
+    const fresh = try H.result(try testPrRpc(&daemon, arena, "chat.question.create", again));
+    try std.testing.expect(!std.mem.eql(u8, q6_id, fresh.get("id").?.string));
+    try std.testing.expectEqualStrings("open", fresh.get("status").?.string);
+    // Not in a turn the person stopped.
+    try store.conn.execNoArgs("update chat_turns set status='aborted' where turn_id='t6'");
+    _ = try H.result(try testPrRpc(&daemon, arena, "chat.question.release", handed));
+    try std.testing.expectEqualStrings("none", (try companion_decisions.findDecisionRow(store.conn, arena, owner.id, null, q6_id)).?.continuation_state);
+    try store.conn.execNoArgs("update chat_turns set status='running' where turn_id='t6'");
+    _ = try H.result(try testPrRpc(&daemon, arena, "chat.question.get", handed));
+    try store.conn.execNoArgs("update chat_turns set status='completed' where turn_id='t6'");
+    _ = try H.result(try testPrRpc(&daemon, arena, "chat.question.release", handed));
+    try std.testing.expectEqualStrings("pending", (try companion_decisions.findDecisionRow(store.conn, arena, owner.id, null, q6_id)).?.continuation_state);
+    // A closing daemon still takes it back, but no new question.
+    lockDaemon(&daemon);
+    daemon.accepting_mutations = false;
+    daemon.mutex.unlock();
+    _ = try H.result(try testPrRpc(&daemon, arena, "chat.question.release", handed));
+    const refused = try testPrRpc(&daemon, arena, "chat.question.create", again);
+    try std.testing.expectEqualStrings("invalid_state", testPrErrorCode(refused));
+    try std.testing.expectEqualStrings(headless.protocol.SHUTTING_DOWN_MESSAGE, refused.object.get("error").?.object.get("message").?.string);
+    lockDaemon(&daemon);
+    daemon.accepting_mutations = true;
+    daemon.mutex.unlock();
+    // Out of the way of what follows.
+    try store.conn.exec("delete from companion_decisions where turn_id='t6'", .{});
 
     // 6) Delegating a timed-out direct companion question queues a companion handoff turn;
     // when the companion answers with caller_token, it resolves cleanly without self-dispatching.

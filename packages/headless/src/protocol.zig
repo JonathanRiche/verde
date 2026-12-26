@@ -107,6 +107,9 @@ pub const ERR_RESOURCE_NOT_FOUND: []const u8 = "resource_not_found";
 pub const ERR_INTERNAL: []const u8 = "internal";
 pub const ERR_CONFLICT: []const u8 = "conflict";
 pub const ERR_INVALID_STATE: []const u8 = "invalid_state";
+/// `invalid_state` while the daemon drains: the one refusal of that code that
+/// passes, so callers that ask again compare it.
+pub const SHUTTING_DOWN_MESSAGE: []const u8 = "daemon is preparing shutdown and is not accepting mutations";
 pub const ERR_STORE_BUSY: []const u8 = "store_busy";
 pub const ERR_SCHEMA_TOO_NEW: []const u8 = "schema_too_new";
 pub const ERR_STORE_CORRUPT: []const u8 = "store_corrupt";

@@ -41,6 +41,7 @@ pub const Entry = struct {
     snoozed_until_ms: i64,
     delivery_due_ms: ?i64,
     turn_running: bool = false,
+    turn_stopped: bool = false,
     notify: bool = false,
     dispatch_continuation: bool = false,
 
@@ -141,6 +142,7 @@ fn read(conn: zqlite.Conn, arena: Allocator, row: anytype) !?Entry {
         .snoozed_until_ms = row.int(13),
         .delivery_due_ms = row.nullableInt(16),
         .turn_running = turn_running,
+        .turn_stopped = std.mem.eql(u8, turn_status, "aborted"),
     };
 }
 
@@ -203,10 +205,32 @@ pub fn get(conn: zqlite.Conn, arena: Allocator, params: Value, now: i64) !Entry 
             \\where id=? and status='resolved' and continuation_state='none' and continuation_dispatched_at_ms is null
         , .{ now, entry.card.turn_id, entry.card.id });
     }
+    // A dismissal is read once too, or the same question asked again later in
+    // the turn would be answered by the old card instead of the person.
+    if (std.mem.eql(u8, entry.card.status, "dismissed"))
+        try conn.exec("update companion_decisions set continuation_dispatched_at_ms=? where id=? and status='dismissed' and continuation_dispatched_at_ms is null", .{ now, entry.card.id });
     // A directly asking companion is already waiting in this call. Returning
     // delegation to that same turn avoids waiting for a second idle turn.
     if (entry.route == .delegated and entry.card.answers == null and std.mem.eql(u8, entry.source_thread, entry.card.thread_id)) entry.card.status = "delegated";
     return entry;
+}
+
+/// Hands back an answer that `get` gave to a tool whose agent had already hung
+/// up. `deliver` when it must now go out as a message, because the turn is over;
+/// before that, the end of the turn sees to it (promoteUnclaimedResolvedForTurn).
+/// Neither happens in a turn the person stopped.
+pub fn release(conn: zqlite.Conn, arena: Allocator, params: Value, now: i64) !struct { entry: Entry, deliver: bool } {
+    const entry = try find(conn, arena, try required(params, "id"));
+    const turn = try required(params, "turn_id");
+    if (!std.mem.eql(u8, entry.source_thread, try required(params, "thread_id")) or !std.mem.eql(u8, entry.card.turn_id, turn)) return error.ResourceNotFound;
+    try conn.exec(
+        \\update companion_decisions set continuation_state='none',continuation_dispatched_at_ms=null,continuation_turn_id=null
+        \\where id=? and ((status='resolved' and continuation_state='dispatched' and continuation_turn_id=turn_id)
+        \\ or (status='dismissed' and continuation_dispatched_at_ms is not null))
+    , .{entry.card.id});
+    const freed = conn.changes() == 1;
+    const over = !entry.turn_running and !entry.turn_stopped;
+    return .{ .entry = entry, .deliver = freed and over and try promoteUnclaimedResolvedForTurn(conn, turn, now) };
 }
 
 fn hasLink(conn: zqlite.Conn, workspace: String, thread: String) !bool {
@@ -262,7 +286,18 @@ pub fn create(conn: zqlite.Conn, arena: Allocator, params: Value, now: i64) !Cre
     };
     const questions = try form.normalize(arena, params);
     const encoded = try std.json.Stringify.valueAlloc(arena, questions, .{});
-    if (try conn.row(select ++ " and d.thread_id=? and d.turn_id=? and d.status='open' and d.question=?", .{ thread, turn, encoded })) |row| {
+    // The same question is the same card: the tool asks again when it never got
+    // an answer to its first request, and an agent when its call was cut off.
+    // An answer that arrived in between still waits to be read (see `get`).
+    // Title, ask and why belong to it: "Go on?" about another step must not get
+    // the yes that was meant for this one. Only a companion that passes a
+    // question on puts these into words of its own.
+    if (try conn.row(select ++
+        \\ and d.thread_id=? and d.turn_id=? and d.question=?
+        \\ and (d.topic_key='escalated' or (d.title=? and d.waiting_on=? and d.relevance=?))
+        \\ and (d.status='open' or (d.continuation_dispatched_at_ms is null
+        \\ and (d.status='dismissed' or d.continuation_state='none'))) order by d.rowid desc limit 1
+    , .{ thread, turn, encoded, title, ask, why })) |row| {
         defer row.deinit();
         return .{ .entry = (try read(conn, arena, row)) orelse return error.ResourceNotFound, .inserted = false };
     }
