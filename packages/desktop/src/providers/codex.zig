@@ -9623,7 +9623,8 @@ test "a supervised Codex chat's messages and commands go by neither the project'
             defer result.deinit(allocator);
             try std.testing.expectEqual(supervised, std.mem.eql(u8, codex_reviewer.refusalText(error.CodexProjectUnanswered).?, result.transcript_body.?));
         } else |err| return err;
-        try std.testing.expectEqual(@as(usize, if (supervised) 0 else 1), t.codex.asked("\"thread/resume\""));
+        // A review asks once more, for the access the chat has now.
+        try std.testing.expectEqual(@as(usize, if (supervised) 0 else if (command == .review) 2 else 1), t.codex.asked("\"thread/resume\""));
     };
     // The same in a project without settings, whether or not Verde knows how
     // the chat was loaded.
@@ -9645,7 +9646,8 @@ test "a supervised Codex chat's messages and commands go by neither the project'
             defer ran.deinit(allocator);
             try std.testing.expectEqual(supervised, std.mem.eql(u8, codex_reviewer.refusalText(error.CodexProjectUnanswered).?, ran.transcript_body.?));
         } else |err| return err;
-        try std.testing.expectEqual(@as(usize, if (supervised) 0 else 1), t.codex.asked("\"thread/resume\""));
+        // A review asks once more, for the access the chat has now.
+        try std.testing.expectEqual(@as(usize, if (supervised) 0 else if (command == .review) 2 else 1), t.codex.asked("\"thread/resume\""));
     };
 }
 
@@ -9930,13 +9932,15 @@ test "a Codex review has the chat's access and gets an answer to everything" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const COMMAND = "item/commandExecution/requestApproval";
     const MCP = "mcpServer/elicitation/request";
-    const Case = struct { version: []const u8 = "0.180.0", supervised: bool, asks: ?[]const u8 = null, thread: ?[]const u8 = "c-0", answers: bool = true, keeps_access: bool = false, loaded: bool = false, runs: bool = true };
+    const Case = struct { version: []const u8 = "0.180.0", supervised: bool, asks: ?[]const u8 = null, thread: ?[]const u8 = "c-0", answers: bool = true, keeps_access: bool = false, loaded: bool = false, background: bool = false, runs: bool = true };
     for ([_]Case{
         .{ .supervised = true },
         .{ .supervised = true, .asks = COMMAND },
-        // An older one goes by what the chat was loaded with.
+        // An older one goes by what the chat was loaded with, and one with a
+        // command still running isn't loaded anew.
         .{ .supervised = true, .version = "0.146.0" },
-        .{ .supervised = true, .version = "0.146.0", .loaded = true, .runs = false },
+        .{ .supervised = true, .version = "0.146.0", .loaded = true },
+        .{ .supervised = true, .version = "0.146.0", .loaded = true, .background = true, .runs = false },
         .{ .supervised = true, .keeps_access = true, .runs = false },
         .{ .supervised = false },
         .{ .supervised = false, .asks = COMMAND },
@@ -9959,6 +9963,7 @@ test "a Codex review has the chat's access and gets an answer to everything" {
         if (case.asks) |method| t.codex.asks = .{ .method = method, .thread = case.thread };
         t.codex.chats[0].full_access = case.supervised;
         t.codex.chats[0].loaded = case.loaded;
+        t.codex.chats[0].background = case.background;
         t.codex.chats[1].parent = 0;
         t.codex.chats[3].parent = 2;
         try t.start(true);

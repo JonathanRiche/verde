@@ -8767,7 +8767,7 @@ test "Codex chats that are lowered to supervised are noted once" {
         .{ "other", "claude", "full_access", "c-other" },
         .{ "back", "codex", "full_access", "c-back" },
     }) |chat| try store.conn.exec(
-        "insert into threads(workspace_id,sort_index,title,local_thread_id,provider,harness,access_mode,provider_thread_id,committed) select id,0,?1,?1,?2,0,?3,?4,1 from workspaces",
+        "insert into threads(workspace_id,sort_index,title,local_thread_id,provider,harness,access_mode,provider_thread_id,committed) select id,(select count(*) from threads),?1,?1,?2,0,?3,?4,1 from workspaces",
         .{ chat[0], try providerCode(chat[1]), if (chat[2]) |level| try accessModeCode(level) else null, chat[3] },
     );
     try std.testing.expectEqual(@as(usize, 0), (try store.takeLoweredCodexChats(arena)).len);

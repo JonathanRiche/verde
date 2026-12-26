@@ -46043,7 +46043,7 @@ test "a slash command has full access only where the chat has it saved and the a
             .{ "one", "shared", 0 },
             .{ "other", "shared", 1 },
         }) |chat| try svc.store.conn.exec(
-            "insert into threads(workspace_id,sort_index,title,local_thread_id,provider_thread_id,access_mode,provider,harness,committed) select id,0,?1,?1,?2,?3,3,0,1 from workspaces where workspace_id='ws'",
+            "insert into threads(workspace_id,sort_index,title,local_thread_id,provider_thread_id,access_mode,provider,harness,committed) select id,(select count(*) from threads),?1,?1,?2,?3,3,0,1 from workspaces where workspace_id='ws'",
             .{ chat[0], chat[1], chat[2] },
         );
     }

@@ -3289,7 +3289,7 @@ test "a slash command has the chat's access and says what it couldn't do" {
         }
 
         fn run(self: *@This(), supervised: bool) !provider_types.RunSlashCommandResult {
-            return runSlashPrompt(self, std.testing.allocator, .{ .thread_id = "s-1", .command = .compact, .raw_text = "/tidy now", .supervised = supervised }, "Fake", "/tidy now", "Done.");
+            return runSlashPrompt(self, std.testing.allocator, .{ .thread_id = "s-1", .command = .compact, .raw_text = "/tidy now", .args = "now", .supervised = supervised }, "Fake", "/tidy now", "Done.");
         }
     };
     const asked = " It needs your approval, and a slash command can't ask you. Ask for it in a normal message in this chat.";
