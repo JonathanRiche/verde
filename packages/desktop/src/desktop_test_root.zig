@@ -93,6 +93,7 @@ test {
     _ = @import("ui/orchestrating_icon.zig");
     _ = @import("state/companion_roster.zig");
     _ = @import("state/companion_sync.zig");
+    _ = @import("state/sync.zig");
     _ = @import("state/companion_memory.zig");
     _ = @import("state/companion_skills.zig");
     _ = @import("ui/companion_text_editor.zig");
