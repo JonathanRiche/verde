@@ -17,7 +17,9 @@
 //! A rewind never writes a file whose current content is not exactly what
 //! this chat left (`planFile` → `restore`), never follows a symbolic link,
 //! writes each file atomically (temp file in the same directory, fsync,
-//! rename) and records an undo copy of every file before touching it.
+//! rename) and records an undo copy of every file before touching it. It never
+//! deletes a path that is, or may be, the same file as another name that has
+//! to stay (`otherSpelling`): `foo.txt` and `Foo.txt` on many disks.
 //!
 //! Runs git with no locks held; owns no locks.
 
@@ -164,7 +166,10 @@ pub fn build(
                 const entry = in_head.entries.get(path) orelse {
                     // Ignored files are not in the snapshot, but they were there.
                     if (start_repo.hidden.paths.contains(path)) break :blk Image.unrestorable("ignored by git before, so no copy was saved");
-                    new_file = !maybeUnlisted(start_repo, &in_head, path);
+                    // Not tracked then, so only this snapshot knows the old name.
+                    const spelled = if (spellingMatters(io, root, path)) renamedByCase(io, start_repo, path) else StartNames{};
+                    if (spelled.file != .none) break :blk Image.unrestorable(SAME_FILE_REASON);
+                    new_file = spelled.folder == .none and !maybeUnlisted(start_repo, &in_head, path);
                     break :blk Image.absent;
                 };
                 switch (entry.kind) {
@@ -206,6 +211,26 @@ fn maybeUnlisted(start_repo: *const git_changes.RepoSnapshot, in_head: *const Tr
         if (in_head.entries.get(folder)) |entry| if (entry.kind == .submodule) return true;
     }
     return false;
+}
+
+const StartNames = struct { file: Spelling = .none, folder: Spelling = .none };
+
+/// Whether the snapshot has `path`, or an ignored folder around it, under a
+/// name that differs only by letter case and is the same on disk.
+fn renamedByCase(io: std.Io, start_repo: *const git_changes.RepoSnapshot, path: []const u8) StartNames {
+    const root = start_repo.root;
+    var file = sameAsAny(io, root, path, start_repo.images.keys());
+    var folder: Spelling = .none;
+    var hidden = start_repo.hidden.paths.keyIterator();
+    while (hidden.next()) |name| {
+        if (file == .none) file = sameAsAny(io, root, path, name[0..1]);
+        var end = path.len;
+        while (folder == .none) {
+            end = std.mem.lastIndexOfScalar(u8, path[0..end], '/') orelse break;
+            folder = sameAsAny(io, root, path[0..end], name[0..1]);
+        }
+    }
+    return .{ .file = file, .folder = folder };
 }
 
 const TreeEntry = struct {
@@ -485,6 +510,8 @@ pub const WriteOutcome = enum {
     unsafe_path,
     /// The saved copy is missing or damaged; left untouched.
     missing_copy,
+    /// Deleting it could take away a file that must stay; left untouched.
+    same_file,
     failed,
 };
 
@@ -499,11 +526,13 @@ pub fn restoreFile(
     expected: Image,
     target: Image,
 ) WriteOutcome {
-    return restoreFileHashed(gpa, io, store, root, path, expected, target, null);
+    return restoreFileHashed(gpa, io, store, root, path, expected, target, &.{}, null);
 }
 
 /// `restoreFile`, also reporting the attribution hash of what was written
-/// (`git_changes.contentHash`; unchanged for a delete).
+/// (`git_changes.contentHash`; unchanged for a delete). `others` are paths in
+/// `root` that must stay; a delete is refused when `path` is one of them under
+/// another spelling.
 pub fn restoreFileHashed(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -512,6 +541,7 @@ pub fn restoreFileHashed(
     path: []const u8,
     expected: Image,
     target: Image,
+    others: []const []const u8,
     written_hash: ?*u64,
 ) WriteOutcome {
     if (!git_changes.validRelativePath(path)) return .unsafe_path;
@@ -535,6 +565,7 @@ pub fn restoreFileHashed(
     const absolute = joinPath(&buf, root, path) orelse return .failed;
     const cwd = std.Io.Dir.cwd();
     if (target.kind == .absent) {
+        if (otherSpelling(io, root, path, others) != .none) return .same_file;
         cwd.deleteFile(io, absolute) catch |err| switch (err) {
             error.FileNotFound => {},
             else => return .failed,
@@ -590,12 +621,138 @@ pub fn revertFile(
     path: []const u8,
     written: Image,
     undo: Image,
+    others: []const []const u8,
 ) WriteOutcome {
     var current = readCurrent(gpa, io, root, path);
     const holds_undo = Image.sameContent(current.image, undo);
     current.deinit(gpa);
     if (holds_undo) return .written;
-    return restoreFile(gpa, io, store, root, path, written, undo);
+    return restoreFileHashed(gpa, io, store, root, path, written, undo, others, null);
+}
+
+// ---------------------------------------------------------------------------
+// Other spellings
+//
+// Decided from the files, not the operating system: disks that ignore letter
+// case and disks that don't exist on every system, even folder by folder.
+
+pub const SAME_FILE_REASON = "the same file under another spelling was there before, so it is kept";
+
+pub const Spelling = enum {
+    /// No other name for it that matters.
+    none,
+    /// Another name is the same file on disk.
+    same,
+    /// The disk gave no clear answer.
+    unknown,
+};
+
+const FileId = union(enum) { missing, unknown, id: std.Io.File.INode };
+
+fn fileId(io: std.Io, root: []const u8, path: []const u8) FileId {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const absolute = joinPath(&buf, root, path) orelse return .unknown;
+    const stat = std.Io.Dir.cwd().statFile(io, absolute, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return .missing,
+        else => return .unknown,
+    };
+    // Some network and virtual disks have no file ids.
+    return if (stat.inode == 0) .unknown else .{ .id = stat.inode };
+}
+
+/// Whether `path` is the same file as another name for it: one of `others`,
+/// or one its folders list. A second hard link that differs only by letter
+/// case counts too; hard links with other names don't.
+pub fn otherSpelling(io: std.Io, root: []const u8, path: []const u8, others: []const []const u8) Spelling {
+    if (!spellingMatters(io, root, path)) return .none;
+    const known = sameAsAny(io, root, path, others);
+    if (known != .none) return known;
+    var start: usize = 0;
+    while (true) {
+        const end = std.mem.indexOfScalarPos(u8, path, start, '/') orelse path.len;
+        const listed = listedOtherwise(io, root, path[0..end], start);
+        if (listed != .none or end == path.len) return listed;
+        start = end + 1;
+    }
+}
+
+/// Cheap first look: false when no other spelling can be the same file,
+/// because each part of the path in swapped letter case is not there and the
+/// file has one name.
+pub fn spellingMatters(io: std.Io, root: []const u8, path: []const u8) bool {
+    if (!isAscii(path)) return true;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (path.len > buf.len) return true;
+    var start: usize = 0;
+    while (start < path.len) {
+        const end = std.mem.indexOfScalarPos(u8, path, start, '/') orelse path.len;
+        @memcpy(buf[0..end], path[0..end]);
+        for (buf[start..end]) |*c| c.* = if (std.ascii.isUpper(c.*)) std.ascii.toLower(c.*) else std.ascii.toUpper(c.*);
+        if (!std.mem.eql(u8, buf[start..end], path[start..end]) and fileId(io, root, buf[0..end]) != .missing) return true;
+        start = end + 1;
+    }
+    const absolute = joinPath(&buf, root, path) orelse return true;
+    const stat = std.Io.Dir.cwd().statFile(io, absolute, .{ .follow_symlinks = false }) catch return true;
+    return stat.nlink != 1;
+}
+
+fn isAscii(text: []const u8) bool {
+    for (text) |c| if (!std.ascii.isAscii(c)) return false;
+    return true;
+}
+
+/// Whether a disk could take two paths for the same name. Parts with other
+/// than ASCII letters always could; the file ids decide.
+pub fn maybeSameName(a: []const u8, b: []const u8) bool {
+    var left = std.mem.splitScalar(u8, a, '/');
+    var right = std.mem.splitScalar(u8, b, '/');
+    while (left.next()) |x| {
+        const y = right.next() orelse return false;
+        if (isAscii(x) and isAscii(y) and !std.ascii.eqlIgnoreCase(x, y)) return false;
+    }
+    return right.next() == null;
+}
+
+fn sameAsAny(io: std.Io, root: []const u8, path: []const u8, others: []const []const u8) Spelling {
+    var own: ?FileId = null;
+    for (others) |other| {
+        if (std.mem.eql(u8, other, path) or !maybeSameName(other, path)) continue;
+        if (own == null) own = fileId(io, root, path);
+        const result = compareIds(own.?, fileId(io, root, other));
+        if (result != .none) return result;
+    }
+    return .none;
+}
+
+fn compareIds(a: FileId, b: FileId) Spelling {
+    if (a == .missing or b == .missing) return .none;
+    if (a == .unknown or b == .unknown) return .unknown;
+    return if (a.id == b.id) .same else .none;
+}
+
+/// Whether the folder of `path` (its last part begins at `start`) lists that
+/// file under another spelling, or doesn't list the one asked for.
+fn listedOtherwise(io: std.Io, root: []const u8, path: []const u8, start: usize) Spelling {
+    const name = path[start..];
+    const own = fileId(io, root, path);
+    var folder_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const folder = joinPath(&folder_buf, root, path[0..start]) orelse return .unknown;
+    var dir = std.Io.Dir.cwd().openDir(io, folder, .{ .iterate = true }) catch return .unknown;
+    defer dir.close(io);
+    var it = dir.iterate();
+    var found = false;
+    while (it.next(io) catch return .unknown) |entry| {
+        if (std.mem.eql(u8, entry.name, name)) {
+            found = true;
+            continue;
+        }
+        if (!maybeSameName(entry.name, name)) continue;
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const other = std.fmt.bufPrint(&buf, "{s}{s}", .{ path[0..start], entry.name }) catch return .unknown;
+        const result = compareIds(own, fileId(io, root, other));
+        if (result != .none) return result;
+    }
+    return if (found) .none else .unknown;
 }
 
 // ---------------------------------------------------------------------------
@@ -1114,12 +1271,25 @@ test "turn_checkpoints revert puts back exactly what a restore replaced" {
     try testing.expectEqual(WriteOutcome.written, restoreFile(testing.allocator, testing.io, repo.store, repo.root, "a.txt", current.image, target));
     try testing.expectEqualStrings("v0\n", try repo.read("a.txt"));
     // Revert twice: the second is a no-op.
-    try testing.expectEqual(WriteOutcome.written, revertFile(testing.allocator, testing.io, repo.store, repo.root, "a.txt", target, current.image));
-    try testing.expectEqual(WriteOutcome.written, revertFile(testing.allocator, testing.io, repo.store, repo.root, "a.txt", target, current.image));
+    try testing.expectEqual(WriteOutcome.written, revertFile(testing.allocator, testing.io, repo.store, repo.root, "a.txt", target, current.image, &.{}));
+    try testing.expectEqual(WriteOutcome.written, revertFile(testing.allocator, testing.io, repo.store, repo.root, "a.txt", target, current.image, &.{}));
     try testing.expectEqualStrings("v1\n", try repo.read("a.txt"));
     // A later edit is never clobbered by revert.
     try testing.expectEqual(WriteOutcome.written, restoreFile(testing.allocator, testing.io, repo.store, repo.root, "a.txt", current.image, target));
     try repo.write("a.txt", "user edit after rewind\n");
-    try testing.expectEqual(WriteOutcome.changed, revertFile(testing.allocator, testing.io, repo.store, repo.root, "a.txt", target, current.image));
+    try testing.expectEqual(WriteOutcome.changed, revertFile(testing.allocator, testing.io, repo.store, repo.root, "a.txt", target, current.image, &.{}));
     try testing.expectEqualStrings("user edit after rewind\n", try repo.read("a.txt"));
+}
+
+test "turn_checkpoints other spellings compare part by part and leave doubt to the file id" {
+    try testing.expect(maybeSameName("Dir/foo.TXT", "dir/Foo.txt"));
+    try testing.expect(!maybeSameName("Dir/foo.txt", "dir/foo2.txt"));
+    try testing.expect(!maybeSameName("dir/foo.txt", "foo.txt") and !maybeSameName("foo.txt", "foo.txt/a"));
+    try testing.expect(maybeSameName("d/\u{00C4}.txt", "D/\u{00E4}.txt"));
+    // The Kelvin sign is a "k" to a disk that ignores letter case.
+    try testing.expect(maybeSameName("\u{212A}.txt", "k.txt"));
+    try testing.expectEqual(Spelling.none, compareIds(.{ .id = 7 }, .{ .id = 8 }));
+    try testing.expectEqual(Spelling.none, compareIds(.{ .id = 7 }, .missing));
+    try testing.expectEqual(Spelling.same, compareIds(.{ .id = 7 }, .{ .id = 7 }));
+    try testing.expectEqual(Spelling.unknown, compareIds(.{ .id = 7 }, .unknown));
 }

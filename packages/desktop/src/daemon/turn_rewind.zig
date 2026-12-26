@@ -9,6 +9,8 @@
 //! first file is touched. On daemon start an `applying` row is rolled back
 //! file by file (only files still holding what the rewind wrote), so an
 //! interrupted rewind always ends in the pre-rewind state.
+//! Every deletion, also in undo and recovery, checks right before it that the
+//! path is not another spelling of a file that must stay.
 //!
 //! The SQLite store is reached through `Env.lock` / `Env.unlock` (the
 //! daemon's store-service mutex); file IO and provider calls run with no
@@ -267,6 +269,8 @@ pub const PlanFile = struct {
     /// A kept (earlier) turn of this chat also changed the file, so its claim
     /// stays (at the restored content) instead of being dropped.
     earlier_touch: bool,
+    /// For a deletion: paths that must stay and could be the same file.
+    others: []const []const u8 = &.{},
 };
 
 pub const Plan = struct {
@@ -529,11 +533,13 @@ pub fn preview(env: *const Env, request: protocol.PreviewRequest) Error!PreviewO
             .root = root,
             .path = path,
             .base_head = records[0].base_head,
+            .new_file = records[0].new_file,
             .busy_by = busy_by,
             .planned = turn_checkpoints.planFile(env.io, env.store, .{ .root = root, .path = path, .records = records }, current.image, busy_by),
         };
     }
     try checkDeletions(arena, candidates);
+    try checkSpellings(env.io, arena, candidates);
 
     var files: std.ArrayList(PlanFile) = .empty;
     var listed: std.ArrayList(protocol.PreviewFile) = .empty;
@@ -556,6 +562,7 @@ pub fn preview(env: *const Env, request: protocol.PreviewRequest) Error!PreviewO
             .expected = planned.current,
             .target = planned.target,
             .earlier_touch = earlier_touch,
+            .others = candidate.others,
         }) catch return error.OutOfMemory;
         if (planned.status == .already) {
             already += 1;
@@ -650,8 +657,12 @@ const Candidate = struct {
     path: []const u8,
     /// HEAD when the oldest rewound turn that touched the file started.
     base_head: ?[]const u8,
+    /// See `FileRecord.new_file`.
+    new_file: bool,
     busy_by: ?[]const u8,
     planned: turn_checkpoints.Planned,
+    /// See `PlanFile.others`.
+    others: []const []const u8 = &.{},
 };
 
 /// Check every planned deletion against the commit its oldest turn started
@@ -697,6 +708,75 @@ fn checkDeletions(arena: std.mem.Allocator, candidates: []Candidate) Error!void 
         }
         if (lookup.gave_up) gave_up = true;
     }
+}
+
+/// Don't offer a deletion that is, or may be, the same file on disk as another
+/// path that must stay: one in the commit the oldest turn started from, one
+/// these turns recorded, or one the folder lists. Asks git only where another
+/// spelling can be the same file. Runs git; call with no locks held.
+fn checkSpellings(io: std.Io, arena: std.mem.Allocator, candidates: []Candidate) Error!void {
+    // Every path of a commit by root and commit; null when git didn't say.
+    var commits: std.StringHashMapUnmanaged(?[]const []const u8) = .empty;
+    // Git timed out or could not run; asking again would wait as long.
+    var gave_up = false;
+    for (candidates) |*candidate| {
+        const planned = &candidate.planned;
+        if (planned.status != .restore or planned.target.kind != .absent) continue;
+        if (!turn_checkpoints.spellingMatters(io, candidate.root, candidate.path)) continue;
+
+        var others: std.ArrayList([]const u8) = .empty;
+        for (candidates) |other| {
+            if (std.mem.eql(u8, other.root, candidate.root)) try appendOther(arena, &others, candidate.path, other.path);
+        }
+        var known = candidate.base_head != null or candidate.new_file;
+        if (candidate.base_head) |base| {
+            const key = std.fmt.allocPrint(arena, "{s}\x00{s}", .{ candidate.root, base }) catch return error.OutOfMemory;
+            const entry = commits.getOrPut(arena, key) catch return error.OutOfMemory;
+            if (!entry.found_existing) entry.value_ptr.* = if (gave_up) null else commitPaths(arena, candidate.root, base) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => blk: {
+                    gave_up = true;
+                    break :blk null;
+                },
+            };
+            if (entry.value_ptr.*) |paths| {
+                for (paths) |path| try appendOther(arena, &others, candidate.path, path);
+            } else known = false;
+        }
+        candidate.others = others.items;
+        const spelling = if (known) turn_checkpoints.otherSpelling(io, candidate.root, candidate.path, others.items) else .unknown;
+        if (spelling == .none) continue;
+        planned.status = .unrestorable;
+        planned.default_selected = false;
+        planned.reason = if (spelling == .same) turn_checkpoints.SAME_FILE_REASON else "could be a file from before under another spelling, so it is kept";
+    }
+}
+
+fn appendOther(arena: std.mem.Allocator, others: *std.ArrayList([]const u8), path: []const u8, other: []const u8) Error!void {
+    if (std.mem.eql(u8, other, path) or !turn_checkpoints.maybeSameName(other, path)) return;
+    others.append(arena, other) catch return error.OutOfMemory;
+}
+
+/// Every path in `commit`, or null when git can't read it.
+fn commitPaths(arena: std.mem.Allocator, root: []const u8, commit: []const u8) git_changes.Error!?[]const []const u8 {
+    var git = try git_changes.Git.init(arena);
+    defer git.deinit();
+    const listed = try git.run(root, &.{ "ls-tree", "-r", "-z", "--name-only", "--full-tree", commit }, .{});
+    if (!listed.ok()) return null;
+    var paths: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.tokenizeScalar(u8, listed.stdout, 0);
+    while (it.next()) |path| paths.append(arena, path) catch return error.OutOfMemory;
+    return paths.items;
+}
+
+/// For an entry whose undo is a deletion: the rewind's other paths that could
+/// be the same file.
+fn entryOthers(arena: std.mem.Allocator, entries: []const UndoEntry, entry: UndoEntry) Error![]const []const u8 {
+    var others: std.ArrayList([]const u8) = .empty;
+    if (entry.undo().kind == .absent) for (entries) |other| {
+        if (std.mem.eql(u8, other.root, entry.root)) try appendOther(arena, &others, entry.path, other.path);
+    };
+    return others.items;
 }
 
 fn earlierTouch(conn: zqlite.Conn, request: protocol.PreviewRequest, target_started: i64, root: []const u8, path: []const u8) !bool {
@@ -935,7 +1015,7 @@ pub fn apply(env: *const Env, plan: *const Plan, request: protocol.ApplyRequest)
     for (entries.items, targets.items, 0..) |entry, planned, index| {
         if (env.crash_after_files) |limit| if (index >= limit) return error.SimulatedCrash;
         var written_hash: u64 = 0;
-        const outcome = turn_checkpoints.restoreFileHashed(env.gpa, env.io, env.store, entry.root, entry.path, entry.undo(), entry.written(), &written_hash);
+        const outcome = turn_checkpoints.restoreFileHashed(env.gpa, env.io, env.store, entry.root, entry.path, entry.undo(), entry.written(), planned.others, &written_hash);
         switch (outcome) {
             .written => {
                 restored.append(arena, .{ .root = entry.root, .path = entry.path }) catch return error.OutOfMemory;
@@ -949,6 +1029,7 @@ pub fn apply(env: *const Env, plan: *const Plan, request: protocol.ApplyRequest)
             },
             .changed => skipped.append(arena, .{ .root = entry.root, .path = entry.path, .reason = "changed_since_preview" }) catch return error.OutOfMemory,
             .unsafe_path => skipped.append(arena, .{ .root = entry.root, .path = entry.path, .reason = "unsafe_path" }) catch return error.OutOfMemory,
+            .same_file => skipped.append(arena, .{ .root = entry.root, .path = entry.path, .reason = "not_restorable" }) catch return error.OutOfMemory,
             .missing_copy => skipped.append(arena, .{ .root = entry.root, .path = entry.path, .reason = "missing_copy" }) catch return error.OutOfMemory,
             .failed => skipped.append(arena, .{ .root = entry.root, .path = entry.path, .reason = "write_failed" }) catch return error.OutOfMemory,
         }
@@ -1222,7 +1303,8 @@ pub fn undo(env: *const Env, request: protocol.UndoRequest) Error!UndoOutcome {
     var kept: std.ArrayList(protocol.ApplyFile) = .empty;
     var ledger_paths: std.ArrayList(LedgerPath) = .empty;
     for (rewind.entries) |entry| {
-        const outcome = turn_checkpoints.revertFile(env.gpa, env.io, env.store, entry.root, entry.path, entry.written(), entry.undo());
+        const others = try entryOthers(arena, rewind.entries, entry);
+        const outcome = turn_checkpoints.revertFile(env.gpa, env.io, env.store, entry.root, entry.path, entry.written(), entry.undo(), others);
         const file: protocol.ApplyFile = .{ .root = entry.root, .path = entry.path };
         if (outcome == .written) {
             restored.append(arena, file) catch return error.OutOfMemory;
@@ -1319,7 +1401,8 @@ pub fn recover(env: *const Env) Recovery {
     }
     for (pending.items) |item| {
         for (item.entries) |entry| {
-            const outcome = turn_checkpoints.revertFile(env.gpa, env.io, env.store, entry.root, entry.path, entry.written(), entry.undo());
+            const others = entryOthers(arena, item.entries, entry) catch return result;
+            const outcome = turn_checkpoints.revertFile(env.gpa, env.io, env.store, entry.root, entry.path, entry.written(), entry.undo(), others);
             if (outcome != .written) {
                 result.kept_files += 1;
                 log.warn("interrupted rewind left a file alone rewind_id={s} path={s} outcome={s}", .{ item.rewind_id, entry.path, @tagName(outcome) });
@@ -2477,6 +2560,14 @@ fn expectOfferedUnticked(result: protocol.PreviewResult, path: []const u8) !void
     try testing.expect(file.reason.len != 0);
 }
 
+/// Git can't say what was there before. Where letter case matters the file is
+/// offered unticked; elsewhere it could be a renamed one and is not offered.
+fn expectNotSure(f: *Fixture, result: protocol.PreviewResult, path: []const u8) !void {
+    try f.repo.write(".git/CaseProbe", "");
+    if (f.repo.exists(".git/caseprobe")) return expectNotOffered(result, path);
+    try expectOfferedUnticked(result, path);
+}
+
 test "turn_rewind does not delete a file an old record wrongly calls new" {
     const f = (try Fixture.init()) orelse return error.SkipZigTest;
     defer f.deinit();
@@ -2509,7 +2600,7 @@ test "turn_rewind offers deletions unticked when the commit the turn started fro
     defer plans.deinit();
     const outcome = try preview(&env, .{ .workspace_id = "ws", .local_thread_id = "chat-a", .message_id = "m1" });
     try plans.put(outcome.plan, env.now_ms);
-    for ([_][]const u8{ "a.txt", "b.txt", "new.txt" }) |path| try expectOfferedUnticked(outcome.result, path);
+    for ([_][]const u8{ "a.txt", "b.txt", "new.txt" }) |path| try expectNotSure(f, outcome.result, path);
 }
 
 test "turn_rewind offers deletions unticked when git hangs during the preview" {
@@ -2525,7 +2616,7 @@ test "turn_rewind offers deletions unticked when git hangs during the preview" {
     defer plans.deinit();
     const outcome = try preview(&env, .{ .workspace_id = "ws", .local_thread_id = "chat-a", .message_id = "m1" });
     try plans.put(outcome.plan, env.now_ms);
-    for ([_][]const u8{ "a.txt", "b.txt", "new.txt" }) |path| try expectOfferedUnticked(outcome.result, path);
+    for ([_][]const u8{ "a.txt", "b.txt", "new.txt" }) |path| try expectNotSure(f, outcome.result, path);
 }
 
 test "turn_rewind offers a created file unticked in a repository without commits" {
@@ -2700,4 +2791,260 @@ test "turn_rewind does not tick created files of checkpoints saved before ignore
     const result = try rewindFiles(f, arena_state.allocator(), &plans, true);
     try expectOfferedUnticked(result, "new.txt");
     try testing.expect(f.repo.exists("new.txt"));
+}
+
+/// Give a file another spelling the way a disk that ignores letter case does
+/// it: afterwards both names are the same file. Where case matters, a hard
+/// link stands in for that.
+fn respell(r: *turn_checkpoints.TestRepo, from: []const u8, to: []const u8) !void {
+    const arena = r.arena_state.allocator();
+    const cwd = std.Io.Dir.cwd();
+    const old = try std.fs.path.join(arena, &.{ r.root, from });
+    const new = try std.fs.path.join(arena, &.{ r.root, to });
+    const middle = try std.fmt.allocPrint(arena, "{s}.respell", .{old});
+    try std.Io.Dir.rename(cwd, old, cwd, middle, testing.io);
+    if (std.fs.path.dirname(new)) |folder| try cwd.createDirPath(testing.io, folder);
+    try std.Io.Dir.rename(cwd, middle, cwd, new, testing.io);
+    if (!r.exists(from)) try std.Io.Dir.hardLink(cwd, new, cwd, old, testing.io, .{});
+}
+
+/// `respell` for a tracked file, staged like `git mv`.
+fn respellTracked(r: *turn_checkpoints.TestRepo, from: []const u8, to: []const u8) !void {
+    _ = try r.git(&.{ "rm", "-q", "--cached", from });
+    try respell(r, from, to);
+    _ = try r.git(&.{ "add", to });
+}
+
+fn seedRespelling(f: *Fixture) !void {
+    try f.addMessage(0, 0, "m1", "prompt");
+    try f.addTurn("t1", "chat-a", "m1", 100, "uuid-1");
+}
+
+test "turn_rewind keeps a tracked file a turn renamed only by letter case" {
+    const f = (try Fixture.init()) orelse return error.SkipZigTest;
+    defer f.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try f.repo.write("Foo.txt", "content\n");
+    try f.repo.write("Dir/a.txt", "in a folder\n");
+    try f.repo.write("\u{00C4}.txt", "not ascii\n");
+    try f.repo.commitAll("base");
+    try seedRespelling(f);
+    const Edit = struct {
+        pub fn apply(_: @This(), r: *turn_checkpoints.TestRepo) !void {
+            try respellTracked(r, "Foo.txt", "foo.txt");
+            try respellTracked(r, "\u{00C4}.txt", "\u{00E4}.txt");
+            try respellTracked(r, "Dir/a.txt", "dir/a.txt");
+            try r.write("new.txt", "made by the chat\n");
+        }
+    };
+    try f.turn("t1", "chat-a", Edit{});
+
+    // A record saved before ignored files were known goes the same way.
+    for ([_]bool{ false, true }) |old_record| {
+        if (old_record) try f.store.conn.exec("update chat_turn_checkpoints set before_mode = 0 where before_kind = 0", .{});
+        var plans = Plans.init(testing.allocator);
+        defer plans.deinit();
+        const result = try rewindAll(f, arena, &plans);
+        for ([_][]const u8{ "foo.txt", "\u{00E4}.txt", "dir/a.txt" }, [_][]const u8{ "content\n", "not ascii\n", "in a folder\n" }) |path, content| {
+            try testing.expectEqualStrings(content, try f.repo.read(path));
+            try expectNotOffered(result, path);
+        }
+        // What the turn made goes, on a disk of either kind.
+        try testing.expect(!f.repo.exists("new.txt"));
+        try f.repo.write("new.txt", "made by the chat\n");
+    }
+}
+
+test "turn_rewind keeps an untracked file a turn renamed only by letter case" {
+    const f = (try Fixture.init()) orelse return error.SkipZigTest;
+    defer f.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try f.repo.write(".gitignore", "Secret.*\n");
+    try f.repo.commitAll("base");
+    try f.repo.write("Notes.txt", "the user's\n");
+    try f.repo.write("Secret.env", "KEY=1\n");
+    try seedRespelling(f);
+    const Edit = struct {
+        pub fn apply(_: @This(), r: *turn_checkpoints.TestRepo) !void {
+            try respell(r, "Notes.txt", "notes.txt");
+            try respell(r, "Secret.env", "secret.env");
+            try r.write(".gitignore", "\n");
+        }
+    };
+    try f.turn("t1", "chat-a", Edit{});
+
+    var plans = Plans.init(testing.allocator);
+    defer plans.deinit();
+    const result = try rewindAll(f, arena, &plans);
+    try testing.expectEqualStrings("the user's\n", try f.repo.read("notes.txt"));
+    try testing.expectEqualStrings("KEY=1\n", try f.repo.read("secret.env"));
+    try expectNotOffered(result, "notes.txt");
+    try expectNotOffered(result, "secret.env");
+}
+
+test "turn_rewind restores the content of a file a turn edited and renamed by letter case" {
+    const f = (try Fixture.init()) orelse return error.SkipZigTest;
+    defer f.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // The new name sorts first, so its deletion would come before the restore.
+    try f.repo.write("foo.txt", "v0\n");
+    try f.repo.commitAll("base");
+    try seedRespelling(f);
+    const Edit = struct {
+        pub fn apply(_: @This(), r: *turn_checkpoints.TestRepo) !void {
+            try r.write("foo.txt", "v1\n");
+            try respellTracked(r, "foo.txt", "Foo.txt");
+        }
+    };
+    try f.turn("t1", "chat-a", Edit{});
+
+    var plans = Plans.init(testing.allocator);
+    defer plans.deinit();
+    _ = try rewindAll(f, arena, &plans);
+    try testing.expectEqualStrings("v0\n", try f.repo.read("foo.txt"));
+}
+
+test "turn_rewind checks for another spelling again when it deletes" {
+    const f = (try Fixture.init()) orelse return error.SkipZigTest;
+    defer f.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try f.repo.write("gone.txt", "deleted by the chat\n");
+    try f.repo.commitAll("base");
+    try seedRespelling(f);
+    const Edit = struct {
+        pub fn apply(_: @This(), r: *turn_checkpoints.TestRepo) !void {
+            try r.remove("gone.txt");
+            try r.write("new.txt", "made by the chat\n");
+        }
+    };
+    try f.turn("t1", "chat-a", Edit{});
+
+    var env = f.env();
+    var plans = Plans.init(testing.allocator);
+    defer plans.deinit();
+    const outcome = try preview(&env, .{ .workspace_id = "ws", .local_thread_id = "chat-a", .message_id = "m1" });
+    try plans.put(outcome.plan, env.now_ms);
+    try testing.expect(previewFile(outcome.result, "new.txt").?.default_selected);
+    // The user renames the file while the preview is open.
+    try respell(&f.repo, "new.txt", "New.txt");
+    var applied = try apply(&env, outcome.plan, .{
+        .workspace_id = "ws",
+        .local_thread_id = "chat-a",
+        .plan_id = outcome.result.plan_id,
+        .conversation = false,
+        .files = try allFiles(f, arena, outcome.result),
+    });
+    defer applied.deinit();
+    try testing.expectEqualStrings("made by the chat\n", try f.repo.read("new.txt"));
+    try testing.expectEqual(@as(usize, 1), applied.skipped.len);
+
+    // Undo would delete the file the rewind put back, now renamed.
+    try testing.expectEqualStrings("deleted by the chat\n", try f.repo.read("gone.txt"));
+    try respell(&f.repo, "gone.txt", "Gone.txt");
+    var undone = try undo(&env, .{ .workspace_id = "ws", .local_thread_id = "chat-a", .rewind_id = applied.rewind_id });
+    defer undone.deinit();
+    try testing.expectEqualStrings("deleted by the chat\n", try f.repo.read("gone.txt"));
+    try testing.expectEqual(@as(usize, 1), undone.kept.len);
+}
+
+test "turn_rewind treats names that differ by letter case as two files where they are" {
+    const f = (try Fixture.init()) orelse return error.SkipZigTest;
+    defer f.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try f.repo.write("Foo.txt", "content\n");
+    try f.repo.write("Both.txt", "the user's\n");
+    if (f.repo.exists("foo.txt")) return error.SkipZigTest;
+    try f.repo.commitAll("base");
+    try seedRespelling(f);
+    const Edit = struct {
+        pub fn apply(_: @This(), r: *turn_checkpoints.TestRepo) !void {
+            _ = try r.git(&.{ "mv", "Foo.txt", "foo.txt" });
+            try r.write("both.txt", "made by the chat\n");
+        }
+    };
+    try f.turn("t1", "chat-a", Edit{});
+
+    var plans = Plans.init(testing.allocator);
+    defer plans.deinit();
+    const result = try rewindFiles(f, arena, &plans, true);
+    try testing.expect(previewFile(result, "foo.txt").?.default_selected);
+    try testing.expect(!f.repo.exists("foo.txt") and !f.repo.exists("both.txt"));
+    try testing.expectEqualStrings("content\n", try f.repo.read("Foo.txt"));
+    try testing.expectEqualStrings("the user's\n", try f.repo.read("Both.txt"));
+}
+
+test "turn_rewind does not delete when git can't list the names a file could share" {
+    const f = (try Fixture.init()) orelse return error.SkipZigTest;
+    defer f.deinit();
+    defer git_changes.test_git = .{};
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try f.repo.write("a.txt", "a\n");
+    try f.repo.commitAll("base");
+    try seedRespelling(f);
+    const Edit = struct {
+        pub fn apply(_: @This(), r: *turn_checkpoints.TestRepo) !void {
+            try r.write("new.txt", "made by the chat\n");
+            // A second name somewhere: the file could be one that must stay.
+            const cwd = std.Io.Dir.cwd();
+            const new = try std.fs.path.join(r.arena_state.allocator(), &.{ r.root, "new.txt" });
+            const outside = try std.fs.path.join(r.arena_state.allocator(), &.{ r.store_root, "other-name" });
+            try std.Io.Dir.hardLink(cwd, new, cwd, outside, testing.io, .{});
+        }
+    };
+    try f.turn("t1", "chat-a", Edit{});
+    try fakeGit(f, arena, "*' --name-only '*) exit 128");
+
+    var plans = Plans.init(testing.allocator);
+    defer plans.deinit();
+    const unsure = try rewindAll(f, arena, &plans);
+    try expectNotOffered(unsure, "new.txt");
+    try testing.expect(f.repo.exists("new.txt"));
+    // Once git answers, a second name elsewhere is no reason to keep it.
+    git_changes.test_git = .{};
+    const sure = try rewindAll(f, arena, &plans);
+    try testing.expect(previewFile(sure, "new.txt").?.default_selected);
+    try testing.expect(!f.repo.exists("new.txt"));
+}
+
+test "turn_rewind keeps a file after a real git mv on a disk that ignores letter case" {
+    const f = (try Fixture.init()) orelse return error.SkipZigTest;
+    defer f.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try f.repo.write("Foo.txt", "content\n");
+    if (!f.repo.exists("foo.txt")) return error.SkipZigTest;
+    try f.repo.write("Dir/a.txt", "in a folder\n");
+    try f.repo.commitAll("base");
+    try seedRespelling(f);
+    const Edit = struct {
+        pub fn apply(_: @This(), r: *turn_checkpoints.TestRepo) !void {
+            _ = try r.git(&.{ "mv", "Foo.txt", "foo.txt" });
+            _ = try r.git(&.{ "mv", "Dir/a.txt", "dir/A.txt" });
+            _ = try r.git(&.{ "commit", "-q", "-m", "turn" });
+            try r.write("new.txt", "made by the chat\n");
+        }
+    };
+    try f.turn("t1", "chat-a", Edit{});
+
+    var plans = Plans.init(testing.allocator);
+    defer plans.deinit();
+    const result = try rewindAll(f, arena, &plans);
+    try testing.expectEqualStrings("content\n", try f.repo.read("foo.txt"));
+    try testing.expectEqualStrings("in a folder\n", try f.repo.read("Dir/a.txt"));
+    try expectNotOffered(result, "foo.txt");
+    try testing.expect(previewFile(result, "new.txt").?.default_selected);
+    try testing.expect(!f.repo.exists("new.txt"));
 }
