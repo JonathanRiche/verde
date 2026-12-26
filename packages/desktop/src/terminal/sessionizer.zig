@@ -68,6 +68,7 @@ const codex_reviewer = @import("../providers/codex_reviewer.zig");
 const secret_text = @import("../daemon/secret_text.zig");
 const approval_policy = @import("../daemon/approval_policy.zig");
 const access_level = @import("../daemon/access_level.zig");
+const limited_device = @import("../daemon/limited_device.zig");
 const mid_task = @import("../daemon/mid_task.zig");
 const agent_prompt_queue = @import("../daemon/agent_prompt_queue.zig");
 const message_reactions = @import("../daemon/message_reactions.zig");
@@ -3706,6 +3707,7 @@ pub const Daemon = struct {
         if (std.mem.eql(u8, method, request_caller.METHOD_FILTER)) return try privateFilterResponse(self, parsed.arena.allocator(), id_value, agent, params);
         const guarded: ?request_caller.Marks = if (request_caller.answersNoChat(method) or request_caller.isDaemonStatus(method)) null else agent;
         if (guarded) |marks| if (try privateChatRefusal(self, parsed.arena.allocator(), id_value, marks, method, &params)) |refusal| return refusal;
+        if (try limitedDeviceRefusal(self, parsed.arena.allocator(), id_value, method, &params)) |refusal| return refusal;
 
         // Remote transports require a target. Only untargeted local socket
         // creates can opt in. Config I/O precedes the normal mutation lock.
@@ -22715,6 +22717,52 @@ fn privateChatsHidden(daemon: *Daemon, arena: std.mem.Allocator, marks: request_
         .unchecked => chat_private.UNCHECKED,
     };
     return try chat_private.withoutTextAlloc(daemon.allocator, arena, response, note);
+}
+
+/// Whether the call comes from a paired device that is limited to supervised
+/// work. The gateway names the device; its limit is read here, where it is
+/// kept, on every call. A device that can't be read counts as limited.
+fn fromLimitedDevice(daemon: *Daemon, params: std.json.Value) !bool {
+    if (params != .object) return false;
+    const actor = params.object.get("_gateway_actor") orelse return false;
+    const device_id = jsonString(if (actor == .object) actor.object.get("device_id") orelse .null else .null) orelse return true;
+    const service = pinStoreService(daemon) orelse return true;
+    defer _ = service.lifetime_pins.fetchSub(1, .monotonic);
+    lockStoreService(service);
+    defer service.mutex.unlock();
+    var device = access_store.getDevice(daemon.allocator, service.store.conn, device_id) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return true,
+    };
+    defer device.deinit(daemon.allocator);
+    return device.max_access_mode == .supervised;
+}
+
+/// What a limited device doesn't get done (daemon/limited_device.zig).
+fn limitedDeviceRefusal(daemon: *Daemon, arena: std.mem.Allocator, id_value: std.json.Value, method: []const u8, params: *std.json.Value) !?[]u8 {
+    if (!try fromLimitedDevice(daemon, params.*)) return null;
+    const saved = saved: {
+        const service = pinStoreService(daemon) orelse return try storeErrorResponse(daemon.allocator, id_value, error.StoreUnavailable);
+        defer _ = service.lifetime_pins.fetchSub(1, .monotonic);
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        break :saved limited_device.load(arena, service.store.conn, daemon.runtime_id, params.*) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return try storeErrorResponse(daemon.allocator, id_value, error.StoreUnavailable),
+        };
+    };
+    // Outside the store's lock: a folder may sit on a slow drive.
+    var threaded = std.Io.Threaded.init_single_threaded;
+    const refusal = (try limited_device.folderRefusal(arena, threaded.io(), method, params, saved)) orelse return null;
+    return try errorResponseAlloc(daemon.allocator, id_value, access_level.REFUSAL_CODE, refusal);
+}
+
+fn pinStoreService(daemon: *Daemon) ?*StoreService {
+    lockDaemon(daemon);
+    defer daemon.mutex.unlock();
+    const service = daemon.store_service orelse return null;
+    _ = service.lifetime_pins.fetchAdd(1, .monotonic);
+    return service;
 }
 
 /// Starting and stopping processes does not go through `handleRequest`.
@@ -45988,6 +46036,34 @@ const AccessTest = struct {
             .workspace = .{ .workspace_id = "ws", .label = "Project", .path = root },
         });
     }
+    /// A paired device, limited to `most` when that is named.
+    fn device(d: *Daemon, a: std.mem.Allocator, most: ?access_protocol.AccessMode) ![]const u8 {
+        const svc = d.store_service.?;
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        var grant = try access_store.createPairingGrant(std.testing.io, svc.store.conn, .{
+            .access_protocol_version = access_protocol.ACCESS_PROTOCOL_VERSION,
+            .preset = if (most == .supervised) .chat else .full,
+        }, nowMs());
+        defer grant.clear();
+        var issued = try access_store.exchangePairingGrant(std.testing.io, svc.store.conn, .{
+            .access_protocol_version = access_protocol.ACCESS_PROTOCOL_VERSION,
+            .grant_id = &grant.grant_id,
+            .pairing_token = .{ .bytes = &grant.pairing_token },
+            .device_label = "Phone",
+        }, nowMs());
+        defer issued.clear();
+        return try a.dupe(u8, &issued.device_id);
+    }
+    /// A call as the gateway passes it on from that device.
+    fn from(d: *Daemon, a: std.mem.Allocator, device_id: []const u8, method: []const u8, params: anytype) !Reply {
+        const raw = try std.json.Stringify.valueAlloc(a, params, .{ .emit_null_optional_fields = false });
+        var object = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
+        var actor: std.json.Value = .{ .object = .empty };
+        try actor.object.put(a, "device_id", .{ .string = device_id });
+        try object.object.put(a, "_gateway_actor", actor);
+        return try testPrRpc(d, a, method, object);
+    }
     /// Waits for the stub turn a test started.
     fn settled(d: *Daemon, turn_id: []const u8) !*ChatTurn {
         const turn = d.findChatTurn(turn_id) orelse return error.TestTurnMissing;
@@ -46001,6 +46077,124 @@ const AccessTest = struct {
         return error.TestTurnStuck;
     }
 };
+
+test "a device limited to supervised works only in folders of a workspace that is open here" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    for ([_][]const u8{ "project/sub", "outside" }) |path| try tmp.dir.createDirPath(io, path);
+    try tmp.dir.symLink(io, "../outside", "project/link", .{ .is_directory = true });
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    daemon.test_force_chat_stub = true;
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const A = AccessTest;
+    const project = try std.fs.path.join(arena, &.{ root, "project" });
+    const outside = try std.fs.path.join(arena, &.{ root, "outside" });
+    try A.addWorkspace(&daemon, project);
+    const limited = try A.device(&daemon, arena, .supervised);
+    const full = try A.device(&daemon, arena, null);
+
+    const Case = struct {
+        device: []const u8 = "",
+        workspace: []const u8 = "ws",
+        folder: []const u8,
+        cwd: ?[]const u8 = null,
+        refusal: ?[]const u8 = null,
+    };
+    const gone = "0123456789abcdef0123456789abcdef";
+    for ([_]Case{
+        .{ .folder = project },
+        .{ .folder = "" },
+        .{ .folder = project, .cwd = try std.fs.path.join(arena, &.{ project, "sub" }) },
+        .{ .folder = outside, .refusal = limited_device.OUTSIDE_FOLDER },
+        .{ .folder = "/", .refusal = limited_device.OUTSIDE_FOLDER },
+        .{ .folder = project, .cwd = outside, .refusal = limited_device.OUTSIDE_FOLDER },
+        .{ .folder = try std.fs.path.join(arena, &.{ project, "link" }), .refusal = limited_device.OUTSIDE_FOLDER },
+        .{ .folder = outside, .workspace = "new", .refusal = limited_device.UNKNOWN_WORKSPACE },
+        // One that isn't known here counts as limited.
+        .{ .device = gone, .folder = outside, .refusal = limited_device.OUTSIDE_FOLDER },
+        .{ .device = full, .folder = outside },
+    }, 0..) |case, index| {
+        errdefer std.debug.print("case {d}\n", .{index});
+        const turn_id = try std.fmt.allocPrint(arena, "turn-{d}", .{index});
+        const reply = try A.from(&daemon, arena, if (case.device.len > 0) case.device else limited, "chat.turn.start", .{
+            .turn_id = turn_id,
+            .workspace_id = case.workspace,
+            .local_thread_id = try std.fmt.allocPrint(arena, "chat-{d}", .{index}),
+            .project_path = case.folder,
+            .cwd = case.cwd,
+            .prompt = "work",
+            .thread_title = "Work",
+            .provider = "codex",
+            .harness = "local_cli",
+            .access_mode = "supervised",
+        });
+        if (case.refusal) |refusal| {
+            try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(reply));
+            try std.testing.expectEqualStrings(refusal, reply.object.get("error").?.object.get("message").?.string);
+            try std.testing.expect(daemon.findChatTurn(turn_id) == null);
+        } else {
+            _ = try testIssueResult(reply);
+            _ = try A.settled(&daemon, turn_id);
+        }
+    }
+    {
+        const svc = daemon.store_service.?;
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        var row = (try svc.store.conn.row("select count(*) from workspaces where workspace_id = 'new'", .{})).?;
+        defer row.deinit();
+        try std.testing.expectEqual(@as(i64, 0), row.int(0));
+    }
+
+    // Saving a chat can't give it another folder either.
+    const S = struct {
+        fn save(d: *Daemon, a: std.mem.Allocator, device_id: []const u8, chat: []const u8, cwd: []const u8) !std.json.Value {
+            A.requests += 1;
+            return try A.from(d, a, device_id, store_protocol.METHOD_CHAT_THREAD_UPSERT, .{
+                .mutation = .{ .request_key = try std.fmt.allocPrint(a, "save:{d}", .{A.requests}), .client_id = A.client[0..A.client_len] },
+                .workspace_id = "ws",
+                .thread = .{ .local_thread_id = chat, .title = "Saved", .provider = "codex", .harness = "local_cli", .cwd = cwd },
+            });
+        }
+        fn folder(d: *Daemon, a: std.mem.Allocator, chat: []const u8) !?[]const u8 {
+            const svc = d.store_service.?;
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            var row = (try svc.store.conn.row("select cwd from threads where local_thread_id = ?1", .{chat})) orelse return error.TestChatMissing;
+            defer row.deinit();
+            return if (row.nullableText(0)) |text| try a.dupe(u8, text) else null;
+        }
+    };
+    try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(try S.save(&daemon, arena, limited, "saved", outside)));
+    try std.testing.expectError(error.TestChatMissing, S.folder(&daemon, arena, "saved"));
+    _ = try testIssueResult(try S.save(&daemon, arena, limited, "saved", project));
+    _ = try testIssueResult(try S.save(&daemon, arena, limited, "saved", outside));
+    try std.testing.expectEqualStrings(project, (try S.folder(&daemon, arena, "saved")).?);
+    // The person moved it out. Then such a device doesn't send work there.
+    _ = try testIssueResult(try S.save(&daemon, arena, full, "saved", outside));
+    try std.testing.expectEqualStrings(outside, (try S.folder(&daemon, arena, "saved")).?);
+    const strayed = try A.from(&daemon, arena, limited, "chat.turn.start", .{
+        .turn_id = "strayed",
+        .workspace_id = "ws",
+        .local_thread_id = "saved",
+        .project_path = "",
+        .prompt = "work",
+        .thread_title = "Work",
+        .provider = "codex",
+    });
+    try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(strayed));
+}
 
 test "a slash command has full access only where the chat has it saved and the app shows nothing less" {
     const allocator = std.testing.allocator;
@@ -47146,6 +47340,7 @@ test "a message that waits runs at the level its chat has by then" {
     try A.addWorkspace(&daemon, root);
     const boss_key = try A.key(&daemon, arena, try A.running(&daemon, "ws", "boss", .claude, .full_access));
 
+    const phones = [_][]const u8{ try A.device(&daemon, arena, .supervised), try A.device(&daemon, arena, null) };
     const Sender = enum { person, phone, agent };
     const Case = struct {
         chat: []const u8,
@@ -47199,7 +47394,7 @@ test "a message that waits runs at the level its chat has by then" {
             .turn_id = waits,
             .workspace_id = "ws",
             .local_thread_id = chat,
-            .project_path = "/tmp",
+            .project_path = root,
             .prompt = "work",
             .thread_title = "Work",
             .provider = "codex",
@@ -47207,7 +47402,7 @@ test "a message that waits runs at the level its chat has by then" {
             .access_mode = case.named,
             .task_owner = if (case.from == .agent) @as(?[]const u8, "mcp:stdio") else null,
             .chat_key = if (case.from == .agent) @as(?[]const u8, boss_key) else null,
-            ._gateway_actor = if (case.from == .phone) @as(?struct { device_id: []const u8 }, .{ .device_id = "phone" }) else null,
+            ._gateway_actor = if (case.from == .phone) @as(?struct { device_id: []const u8 }, .{ .device_id = phones[@intFromBool(!std.mem.eql(u8, case.named orelse "", "supervised"))] }) else null,
         }, .{ .emit_null_optional_fields = false });
         const sent = try testIssueResult(try testPrRpc(&daemon, arena, "chat.turn.start", try std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{})));
         try std.testing.expect(sent.get("queued").?.bool);
