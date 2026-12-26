@@ -29,6 +29,7 @@ import { latestPaneUsage } from './usage'
 import { createTranscriptHistory, mergeTranscriptPage, type TranscriptContext, type TranscriptPage } from './transcript_history'
 import { dispatchWebCommand, openChatCommandPicker, sidebarActionUnavailableReason, requestSidebarThreadSync, type ChatPickerCommand } from './commands'
 import { requestNewThread, requestWorkspaceCommand, type WorkspaceCommandPatch } from './command_requests'
+import { createThreadSaver, mergeThreadMetadata } from './thread_save'
 import { createHistoryApi, groupHistory, reconcileHistoryArchives, registerHistoryClient } from './history'
 import {
   HANDOFF_PROVIDERS, TITLE_PROVIDERS, agentResumeCommand, agentTerminalArgv, agentTuiCommand, buildHandoffPackage,
@@ -271,36 +272,6 @@ function isOpeningThread(thread: Thread | null, title: string): boolean {
 function methodUnavailable(response: { error?: { code: string } }): boolean {
   const code = response.error?.code
   return code === 'unknown_method' || code === 'method_not_found' || code === 'capability_unavailable'
-}
-
-/// GUI threads from `chat.open` are absent from the daemon store until the
-/// first turn commits. A not-found get is that opening case, not a failed send.
-export function isAbsentDaemonThread(response: { error?: { code?: string }; ok?: boolean }): boolean {
-  if (!(response.error || response.ok === false)) return false
-  const code = response.error?.code
-  return code === 'resource_not_found' || code === 'not_found'
-}
-
-export function threadFromDaemonGet(response: RpcEnvelope): Thread | null {
-  if (response.error || response.ok === false) return null
-  const thread_root = unwrapResult<{ thread?: Thread } & Thread>(response)
-  const thread = thread_root?.thread ?? (thread_root as Thread | null)
-  return thread?.local_thread_id ? thread : null
-}
-
-/// `chat.thread.upsert` overwrites metadata. Never copy transcript bodies into
-/// that write: a 1 MiB command card makes `chat.thread.get` exceed the
-/// transport limit, which is what blocked send on this Workspace 8 thread.
-export function mergeThreadMetadata(existing: Thread, patch: Partial<Thread> = {}): Thread {
-  const base = { ...existing }
-  delete base.messages
-  const rest = { ...patch }
-  delete rest.messages
-  return {
-    ...base,
-    committed: existing.committed ?? false,
-    ...rest,
-  }
 }
 
 function openingThreadFromPane(pane: LivePane): Thread {
@@ -4026,8 +3997,7 @@ export function createAppStore() {
   }
 
   /// Persist model/effort/variant changes onto the daemon thread record.
-  /// The daemon's chat.thread.upsert is a full metadata overwrite, so this
-  /// merges the patch over the catalog row (never a full transcript get).
+  /// `saveThread` merges the patch over the daemon's own row.
   /// The next chat.turn.start re-reads the thread, so the change applies to
   /// the next send — same contract as the desktop composer pickers.
   const settingsUpdateQueues = new Map<string, Promise<void>>()
@@ -4046,63 +4016,26 @@ export function createAppStore() {
     if (pane.kind !== 'chat' || !pane.thread_id) return
     setNotice(null)
     try {
-      const loaded = routeThread(pane)
-      const thread = loaded.local_thread_id ? loaded : openingThreadFromPane(pane)
-      if (!thread.local_thread_id) {
-        setNotice('thread is not on the daemon')
-        return
-      }
-      const provider = patch.provider ?? thread.provider ?? pane.provider ?? 'codex'
-      const provider_changed = provider !== (thread.provider ?? pane.provider ?? 'codex')
-      const merged = {
-        provider,
-        model_ref: patch.model_ref !== undefined ? patch.model_ref : thread.model_ref ?? null,
-        reasoning_effort:
-          patch.reasoning_effort !== undefined ? patch.reasoning_effort : thread.reasoning_effort ?? null,
-        reasoning_variant:
-          patch.reasoning_variant !== undefined ? patch.reasoning_variant : thread.reasoning_variant ?? null,
-        fast_mode:
-          patch.fast_mode !== undefined ? patch.fast_mode : provider_changed ? 'off' : thread.fast_mode ?? 'off',
-        access_mode: patch.access_mode !== undefined ? patch.access_mode : thread.access_mode ?? 'full_access',
-      }
-      const client_id = await ensureClientId()
-      const saved = await interactiveCall('chat.thread.upsert', {
-        mutation: {
-          request_key: `web:chat.settings:${pane.thread_id}:${mintId('')}`,
-          client_id,
-        },
-        workspace_id: pane.workspace_id,
-        thread: {
-          local_thread_id: pane.thread_id,
-          title: thread.title ?? pane.thread_title ?? 'Chat',
-          archived: thread.archived ?? false,
-          last_activity_at: thread.last_activity_at ?? Date.now(),
-          provider_thread_id: provider_changed ? null : thread.provider_thread_id ?? null,
-          harness: thread.harness ?? 'local_cli',
-          draft: thread.draft ?? '',
-          profile_id: thread.profile_id,
-          runtime_id: thread.runtime_id,
-          repository_id: thread.repository_id,
-          repository_cwd: thread.repository_cwd,
-          committed: thread.committed,
-          ...merged,
-        },
+      const { response: saved, thread } = await saveThread(pane.workspace_id, pane, (row) => {
+        // Another provider can't continue the session, and may have no fast mode.
+        const switched = patch.provider && patch.provider !== row.provider
+        return switched ? { fast_mode: 'off', ...patch, provider_thread_id: null } : patch
       })
-      if (saved.error || saved.ok === false) {
+      if (!thread || saved.error || saved.ok === false) {
         setNotice(saved.error?.message ?? 'model change did not apply')
         void refreshProjection()
         return
       }
       rememberThreadSettings(pane.workspace_id, pane.thread_id, {
-        reasoning_effort: merged.reasoning_effort,
-        reasoning_variant: merged.reasoning_variant,
-        fast_mode: merged.fast_mode,
-        access_mode: merged.access_mode,
+        reasoning_effort: thread.reasoning_effort ?? null,
+        reasoning_variant: thread.reasoning_variant ?? null,
+        fast_mode: thread.fast_mode ?? 'off',
+        access_mode: thread.access_mode ?? 'full_access',
       })
       setThreadsByWorkspace((prev) => ({
         ...prev,
         [pane.workspace_id]: (prev[pane.workspace_id] ?? []).map((row) =>
-          row.local_thread_id === pane.thread_id ? { ...row, ...merged } : row,
+          row.local_thread_id === pane.thread_id ? { ...row, ...patch } : row,
         ),
       }))
       void refreshProjection()
@@ -4472,25 +4405,17 @@ export function createAppStore() {
     }
   }
 
+  const saveThreadRow = createThreadSaver(interactiveCall, async () => ({
+    request_key: mintId('web:thread.save:'), client_id: await ensureClientId(),
+  }))
+  const saveThread = (workspace_id: string, pane: LivePane, patch: (row: Thread) => Partial<Thread>) =>
+    saveThreadRow({ workspace_id, local_thread_id: pane.thread_id ?? '', opening: () => routeThread(pane), patch })
+
   const upsertThreadMetadata = async (
     current_workspace: Workspace,
     pane: LivePane,
     patch: Partial<Thread>,
-  ) => {
-    if (!pane.thread_id) return null
-    const existing = routeThread(pane)
-    if (!existing.local_thread_id) return null
-    const thread = mergeThreadMetadata(existing, patch)
-    const client_id = await ensureClientId()
-    return interactiveCall('chat.thread.upsert', {
-      mutation: {
-        request_key: `web:thread.context:${pane.thread_id}:${mintId('')}`,
-        client_id,
-      },
-      workspace_id: current_workspace.workspace_id,
-      thread,
-    })
-  }
+  ) => pane.thread_id ? (await saveThread(current_workspace.workspace_id, pane, () => patch)).response : null
 
   // ---- Agent TUI, handoff, titles, imports, Herdr, stacks ---------------
   // Everything below runs through the shared daemon (session.create,

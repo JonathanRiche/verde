@@ -23,6 +23,7 @@ function rpc(method, params) {
   ] } } }
   if (method === 'chat.thread.list') return { result: { threads: [{ local_thread_id: `chat-${params.workspace_id}`, title: 'Chat', committed: true, provider: 'claude' }] } }
   if (method === 'chat.message.list') return { result: { messages: [] } }
+  if (method === 'chat.thread.get') return { error: { code: 'resource_not_found', message: 'chat thread not found' } }
   if (method === 'chat.turn.tail') return new Promise(() => {})
   if (method === 'chat.turn.steer' || method === 'chat.turn.mid_task_reply') {
     if (!steers.some((row) => row.steer_id === params.steer_id)) steers.push(params)
