@@ -1672,9 +1672,6 @@ pub const Router = struct {
 
         if (isRevocationErrorCode(err_code)) {
             self.markHostRevoked(profile_id);
-            self.allocator.free(duped);
-            if (err_code) |v| self.allocator.free(v);
-            if (err_msg) |v| self.allocator.free(v);
             return error.HostAccessRevoked;
         }
         if (err_code) |code| {
@@ -1892,6 +1889,22 @@ test "remote hosts: router is lazy until first call and respects kill switch" {
     );
     try std.testing.expectEqual(@as(u32, 0), router.service_init_count.load(.acquire));
     try std.testing.expectEqual(@as(u64, 0), router.dispatched_rpc_count.load(.acquire));
+}
+
+test "remote hosts: an answer that says this device is revoked ends the call and frees the answer once" {
+    var router = Router.init(std.testing.allocator, .{ .dependencies = .{ .durable_credentials = false } });
+    defer router.deinit();
+    for ([_][]const u8{
+        \\{"jsonrpc":"2.0","id":1,"error":{"code":"device_revoked","message":"This device was removed."}}
+        ,
+        \\{"jsonrpc":"2.0","id":1,"error":{"code":"unauthorized"}}
+        ,
+        \\{"jsonrpc":"2.0","id":1,"error":"invalid_credentials"}
+    }, [_][]const u8{ "prof-1", "prof-2", "prof-3" }) |answer, profile_id| {
+        try std.testing.expect(!router.isHostRevoked(profile_id));
+        try std.testing.expectError(error.HostAccessRevoked, router.parseCallOutcome(profile_id, answer));
+        try std.testing.expect(router.isHostRevoked(profile_id));
+    }
 }
 
 test "remote hosts: validateHostReady reports actionable structured errors and never falls back" {
