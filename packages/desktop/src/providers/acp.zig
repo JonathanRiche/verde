@@ -1577,7 +1577,7 @@ fn handleRecoveryUpdate(
     state.recovery_active = true;
     const on_stream_event = request.on_stream_event orelse return;
     on_stream_event(request.stream_context, .{ .tool_call = .{
-        .call_id = "acp-recovery",
+        .call_id = provider_types.ToolCallUpdate.RETRYING_CALL_ID,
         .title = "Retrying",
         .kind = .other,
         .status = .in_progress,
@@ -1590,7 +1590,7 @@ fn finishRecovery(request: provider_types.SendPromptRequest, state: *SendPromptS
     state.recovery_active = false;
     const on_stream_event = request.on_stream_event orelse return;
     on_stream_event(request.stream_context, .{ .tool_call = .{
-        .call_id = "acp-recovery",
+        .call_id = provider_types.ToolCallUpdate.RETRYING_CALL_ID,
         .title = "Retried",
         .kind = .other,
         .status = .completed,

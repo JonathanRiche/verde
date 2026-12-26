@@ -12055,7 +12055,7 @@ fn runCrewEventsCase(allocator: std.mem.Allocator, io: std.Io, restart: CrewRest
         // The stub normally reports a session only at completion. Start each
         // worker in a distinct existing native session so it can resume mid-turn.
         const session = try std.fmt.allocPrint(arena, "native-{s}", .{worker});
-        var started = try client.call("chat.turn.start", .{ .turn_id = try std.fmt.allocPrint(arena, "{s}-task", .{worker}), .workspace_id = "crew", .local_thread_id = worker, .provider_thread_id = session, .parent_thread_id = "orch", .task_owner = "crew-it", .project_path = pref, .thread_title = worker, .provider = "codex", .harness = "local_cli", .prompt = "slow steer target worker echo resume" });
+        var started = try client.call("chat.turn.start", .{ .turn_id = try std.fmt.allocPrint(arena, "{s}-task", .{worker}), .workspace_id = "crew", .local_thread_id = worker, .provider_thread_id = session, .parent_thread_id = "orch", .task_owner = "crew-it", .project_path = pref, .thread_title = worker, .provider = "codex", .harness = "local_cli", .prompt = try std.fmt.allocPrint(arena, "slow steer target {s} echo resume", .{if (std.mem.eql(u8, worker, "w1")) "speaks first" else "is silent"}) });
         if (!started.response.isOk()) return error.CrewWorkerStart;
     }
     // An explicit milestone from the orchestrator's running turn.
@@ -12169,10 +12169,13 @@ fn runCrewEventsCase(allocator: std.mem.Allocator, io: std.Io, restart: CrewRest
                 !std.mem.eql(u8, row.text(1), "completed") or row.int(3) != 1 or row.int(4) >= row.int(5))
                 return error.CrewWorkerDeliveryWrong;
             if (restart != .none) {
-                const prefix = try std.fmt.allocPrint(arena, "native-{s} Verde restarted", .{worker});
+                // w1 has answered something, so it has its request. w2 is asked again.
+                const asked_again = std.mem.indexOf(u8, row.text(2), "Interrupted request:\nslow steer target is silent echo resume") != null;
+                const prefix = try std.fmt.allocPrint(arena, "native-{s} Verde restarted {s}", .{ worker, if (asked_again) "before you had answered" else "while you were working" });
                 if (!std.mem.startsWith(u8, row.text(2), prefix) or
-                    std.mem.indexOf(u8, row.text(2), "continue where you left off") == null or
-                    std.mem.indexOf(u8, row.text(2), "slow steer target") != null)
+                    asked_again == (std.mem.indexOf(u8, row.text(2), "continue where you left off") != null) or
+                    asked_again != std.mem.eql(u8, worker, "w2") or
+                    std.mem.indexOf(u8, row.text(2), "speaks first") != null)
                     return error.CrewNativeResumeMissing;
             }
         }

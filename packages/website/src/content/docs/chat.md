@@ -125,7 +125,8 @@ Runs are owned by Verde's session daemon rather than the window: once a send
 is accepted, the turn keeps running and its transcript lands durably even if
 the desktop app is closed or restarted mid-turn. If the daemon itself stops,
 for example after a crash or a reboot, interrupted turns continue when it starts
-again, up to two tries each. Turn that off with **Settings → Chat → Auto-resume
+again, up to two tries each. If the agent hadn't begun to answer, it gets your
+message again. Turn that off with **Settings → Chat → Auto-resume
 interrupted chats**. If only the agent stops, for example because it crashed or
 ran out of memory, the turn shows as failed and you can send again.
 

@@ -375,6 +375,15 @@ pub const ToolCallUpdate = struct {
     /// block arrives as a `text` entry in `transcript`; it is never persisted.
     transcript_delta: ?[]const u8 = null,
 
+    /// `call_id`s of rows Verde writes itself while it waits for an agent.
+    pub const WORKING_CALL_ID = "muse-turn";
+    pub const RETRYING_CALL_ID = "acp-recovery";
+
+    /// False for Verde's own waiting rows: the agent hasn't done anything yet.
+    pub fn fromAgent(self: ToolCallUpdate) bool {
+        return !std.mem.eql(u8, self.call_id, WORKING_CALL_ID) and !std.mem.eql(u8, self.call_id, RETRYING_CALL_ID);
+    }
+
     pub fn denied(self: ToolCallUpdate) bool {
         return self.status == .cancelled and std.mem.eql(u8, self.error_text orelse "", TOOL_DENIED_TEXT);
     }

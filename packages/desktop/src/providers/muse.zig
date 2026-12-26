@@ -1321,7 +1321,7 @@ fn parseReadThreadAlloc(
 fn emitWorkingEvent(request: provider_types.SendPromptRequest) void {
     const callback = request.on_stream_event orelse return;
     callback(request.stream_context, .{ .tool_call = .{
-        .call_id = "muse-turn",
+        .call_id = provider_types.ToolCallUpdate.WORKING_CALL_ID,
         .title = "",
         .kind = .think,
         .status = .in_progress,
@@ -1331,7 +1331,7 @@ fn emitWorkingEvent(request: provider_types.SendPromptRequest) void {
 fn emitTurnFinished(request: provider_types.SendPromptRequest) void {
     const callback = request.on_stream_event orelse return;
     callback(request.stream_context, .{ .tool_call = .{
-        .call_id = "muse-turn",
+        .call_id = provider_types.ToolCallUpdate.WORKING_CALL_ID,
         .title = "",
         .kind = .think,
         .status = .completed,

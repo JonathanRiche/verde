@@ -123,8 +123,9 @@ event IDs to reconcile retries. Pending events survive a daemon restart.
 
 On startup the daemon continues active chats under their original turn and
 task IDs. It passes the saved session ID and a continuation prompt to the
-provider. If the session ID had not arrived, Verde includes the original
-request. A **Resumed after restart** transcript entry marks each continuation.
+provider. If the session ID had not arrived, or the agent had not begun to
+answer, Verde includes the original request. A **Resumed after restart**
+transcript entry marks each continuation.
 Queued prompts keep their order, and a delegated chat waiting for workers
 stays open until its wrap-up.
 

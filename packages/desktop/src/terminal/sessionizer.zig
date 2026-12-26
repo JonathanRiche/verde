@@ -2203,6 +2203,8 @@ const ChatTurn = struct {
     resume_prompt: ?[]u8 = null,
     /// Not to be continued after a restart; `error_message` says why.
     resume_refused: bool = false,
+    /// The agent has shown that it has this turn's message (`notePromptTaken`).
+    prompt_taken: bool = false,
     /// Companion that provably sent this turn's prompt (contract R6); owned.
     user_sender: ?message_senders.Sender = null,
     /// The passage the user message replies to (`chat.reply_to.v1`); owned.
@@ -14596,7 +14598,30 @@ fn recoveryParams(arena: std.mem.Allocator, turn: *const ChatTurn, message_id: [
         .agent_sent = turn.agent_sent,
         ._verde_delivery = turn.verde_delivery,
         .orchestration_note = turn.orchestration_note,
+        ._prompt_taken = false,
     }, .{});
+}
+
+/// The agent's first text or tool call proves that it has the message, so a
+/// restart needn't hand it over again. Its "accepted" doesn't: Codex may sum up
+/// a long chat first, and saves the message only after that. A mark that comes
+/// too late or not at all only repeats the message to the agent.
+fn notePromptTaken(turn: *ChatTurn) void {
+    const daemon = turn.daemon orelse return;
+    {
+        lockTurn(turn);
+        defer turn.mutex.unlock();
+        if (turn.prompt_taken) return;
+        turn.prompt_taken = true;
+    }
+    const svc = gitChangesPinStore(daemon) orelse return;
+    defer _ = svc.in_flight.fetchSub(1, .monotonic);
+    lockStoreService(svc);
+    defer svc.mutex.unlock();
+    svc.store.conn.exec(
+        "update chat_turn_recovery set params_json=json_set(params_json,'$._prompt_taken',json('true')) where turn_id=?",
+        .{turn.turn_id},
+    ) catch |err| log.warn("restart input not marked as taken turn_id={s} err={s}", .{ turn.turn_id, @errorName(err) });
 }
 
 fn rememberAcceptedSteer(daemon: *Daemon, turn: *ChatTurn, steer_id: []const u8, human: bool) !void {
@@ -14640,9 +14665,12 @@ fn restoreTurnInput(daemon: *Daemon, conn: zqlite.Conn, arena: std.mem.Allocator
     turn.next_seq = (@as(u64, @intCast(attempt)) << 40) + 1;
     const native = if (turn.request.provider_thread_id) |id| id.len != 0 else false;
     const automatic = std.mem.startsWith(u8, turn.turn_id, "child-event:") or std.mem.startsWith(u8, turn.turn_id, "remote-child-event:");
+    // A Verde before this field left no word about it.
+    turn.prompt_taken = jsonBool(params.object.get("_prompt_taken") orelse .null) orelse true;
     var prompt: std.Io.Writer.Allocating = .init(arena);
-    try prompt.writer.writeAll(AUTO_RESUME_CONTINUATION_PROMPT);
-    if (!native or automatic) {
+    // Whoever never got the message must not take the one before for it.
+    try prompt.writer.writeAll(if (native and turn.prompt_taken) AUTO_RESUME_CONTINUATION_PROMPT else AUTO_RESUME_AGAIN_PROMPT);
+    if (!native or automatic or !turn.prompt_taken) {
         const quoted = if (turn.user_reply_to) |reply| try message_replies.promptWithQuoteAlloc(arena, reply, turn.request.prompt) else turn.request.prompt;
         const original = if (turn.file_lines.len > 0) try promptWithAttachedFilesAlloc(arena, quoted, turn.file_lines) else quoted;
         try prompt.writer.print("\n\nInterrupted request:\n{s}", .{original});
@@ -14819,6 +14847,8 @@ fn resolveReportTurnId(daemon: *Daemon, svc: *StoreService, arena: std.mem.Alloc
 
 const MAX_AUTO_RESUME_ATTEMPTS: i64 = 2;
 const AUTO_RESUME_TURN_PREFIX = "auto-resume:";
+const AUTO_RESUME_AGAIN_PROMPT =
+    "Verde restarted before you had answered the message below. If you already did part of it, check that first. Otherwise do it now.";
 const AUTO_RESUME_CONTINUATION_PROMPT =
     "Verde restarted while you were working on the previous request. Review your current progress and continue where you left off to finish the task. If the task is already complete, briefly summarize what was done.";
 
@@ -35187,6 +35217,7 @@ fn daemonStoreIsOpen(daemon: *Daemon) bool {
 /// Hermetic offline provider. Prompt tokens:
 /// - contains "fail" → failed
 /// - contains "slow" → sleep then complete (cancel may abort)
+/// - contains "speaks first" → says something before it sleeps
 /// - otherwise complete with a canned assistant delta.
 fn runStubChatTurn(allocator: std.mem.Allocator, turn: *ChatTurn) void {
     const prompt = turn.resume_prompt orelse turn.request.prompt;
@@ -35198,6 +35229,7 @@ fn runStubChatTurn(allocator: std.mem.Allocator, turn: *ChatTurn) void {
     const want_fail = std.mem.indexOf(u8, prompt, "fail") != null;
     const want_slow = std.mem.indexOf(u8, prompt, "slow") != null;
     if (want_slow) {
+        if (std.mem.indexOf(u8, prompt, "speaks first") != null) chatSinkDelta(turn, "On it. ");
         // Keep the stall short enough for IT budgets but long enough to race a kill.
         platform_runtime.sleepMillis(if (std.mem.indexOf(u8, prompt, "steer target") != null) 1_500 else 400);
     }
@@ -35373,6 +35405,7 @@ fn chatSinkDelta(context: ?*anyopaque, delta: []const u8) void {
     const turn = chatTurnFromContext(context) orelse return;
     // Streamed text proves the provider accepted the turn.
     startArmedInFlightAutomaticChatTurnTitle(turn);
+    notePromptTaken(turn);
     const allocator = turn.allocator;
     lockTurn(turn);
     defer turn.mutex.unlock();
@@ -35779,7 +35812,10 @@ fn chatSinkEvent(context: ?*anyopaque, reported: harness.StreamEvent) void {
     const turn = chatTurnFromContext(context) orelse return;
     const event = eventAfterDecision(turn, reported);
     if (event == .supervised_notice) return noteSupervisedChat(turn, event.supervised_notice);
-    if (streamEventStartsInFlightTitle(event)) startArmedInFlightAutomaticChatTurnTitle(turn);
+    if (streamEventStartsInFlightTitle(event)) {
+        startArmedInFlightAutomaticChatTurnTitle(turn);
+        if (event != .tool_call or event.tool_call.fromAgent()) notePromptTaken(turn);
+    }
     if (turn.daemon) |daemon| switch (event) {
         .tool_call => |tool| if (tool.kind == .mcp and tool.status == .completed) {
             if (tool.output) |raw| captureChildToolResult(daemon, turn, raw, 0) catch |err| log.warn("child link capture failed: {s}", .{@errorName(err)});
@@ -53289,7 +53325,7 @@ test "chat.turn.start resolves empty project_path for stored workspace and rejec
 
 test "restart restores original identity, native sessions, pending input and bounded retries" {
     const allocator = std.testing.allocator;
-    for ([_]harness.Provider{ .codex, .claude, .antigravity, .opencode }) |provider| {
+    for ([_]harness.Provider{ .codex, .claude, .antigravity, .opencode }) |provider| for ([_]bool{ false, true }) |answered| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         const path = try testStoreDbPath(&tmp);
@@ -53308,6 +53344,7 @@ test "restart restores original identity, native sessions, pending input and bou
             try chat_links.createTask(daemon.store_service.?.store.conn, "job", "test", "local-thread", "crew", 1);
             _ = try stageAcceptedChatTurn(&daemon, turn);
             if (native) chatSinkThreadId(turn, "native-id");
+            if (answered) chatSinkDelta(turn, "On it.");
             var audit = try initSteerAudit(allocator, "steer-1", "follow-up text", &.{});
             audit.state = .provider_accepted;
             try turn.steers.append(allocator, audit);
@@ -53343,13 +53380,74 @@ test "restart restores original identity, native sessions, pending input and bou
             if (native) try std.testing.expectEqualStrings("native-id", turn.request.provider_thread_id.?);
             const prompt = providerTurnPromptAlloc(&daemon, allocator, turn).?;
             defer allocator.free(prompt);
-            try std.testing.expectEqual(!native, std.mem.indexOf(u8, prompt, "original request") != null);
+            try std.testing.expectEqual(!native or !answered, std.mem.indexOf(u8, prompt, "original request") != null);
             try std.testing.expect(std.mem.indexOf(u8, prompt, "follow-up text") != null);
-            try std.testing.expect(std.mem.indexOf(u8, prompt, "continue where you left off") != null);
+            try std.testing.expectEqual(native and answered, std.mem.indexOf(u8, prompt, "continue where you left off") != null);
             try std.testing.expect(findSteerAudit(turn, "steer-1").?.state == .published);
             try std.testing.expect(chatTailEventsAfter(turn, 100).len == 2);
             // Simulate death immediately after launch.
             try svc.store.conn.execNoArgs("update chat_turn_recovery set attempts=attempts+1");
+        }
+    };
+}
+
+test "a message its agent never showed is handed over again after a restart" {
+    const allocator = std.testing.allocator;
+    const Told = enum { nothing, session, accepted, waits, working, retrying, old_verde, text, tool };
+    for (std.enums.values(Told)) |told| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const path = try testStoreDbPath(&tmp);
+        defer allocator.free(path);
+        var arena_state = std.heap.ArenaAllocator.init(allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        {
+            var daemon = Daemon.init(allocator);
+            defer daemon.deinit();
+            try attachTestStoreService(&daemon, path);
+            defer detachTestStoreService(&daemon);
+            const params = try std.json.parseFromSliceLeaky(std.json.Value, arena,
+                \\{"turn_id":"job","workspace_id":"test","local_thread_id":"local-thread","project_path":"/tmp","prompt":"What is in \"it\"? \u00e9\ud83d\ude80",
+                \\ "thread_title":"Test","provider":"codex","harness":"local_cli","provider_thread_id":"native-id",
+                \\ "image_paths":["/tmp/a.png","/tmp/b.png"],"_queued_file_lines":["- notes.pdf: /tmp/notes.pdf"]}
+            , .{});
+            const turn = try createChatTurnFromParams(allocator, params, null, null);
+            try daemon.chat_turns.append(allocator, turn);
+            turn.daemon = &daemon;
+            _ = try stageAcceptedChatTurn(&daemon, turn);
+            switch (told) {
+                .nothing => {},
+                .session => chatSinkThreadId(turn, "native-id"),
+                // Not yet proof: Codex may only sum up the chat so far.
+                .accepted => chatSinkTurnId(turn, "provider-turn"),
+                .waits => chatSinkEvent(turn, .{ .message = .{ .title = "Waiting for Codex", .body = "It starts soon." } }),
+                .working => chatSinkEvent(turn, .{ .tool_call = .{ .call_id = "muse-turn", .title = "", .kind = .think, .status = .in_progress } }),
+                .retrying => chatSinkEvent(turn, .{ .tool_call = .{ .call_id = "acp-recovery", .title = "Retrying", .status = .in_progress } }),
+                .old_verde => try daemon.store_service.?.store.conn.execNoArgs("update chat_turn_recovery set params_json=json_remove(params_json,'$._prompt_taken')"),
+                .text => chatSinkDelta(turn, "I see"),
+                .tool => chatSinkEvent(turn, .{ .tool_call = .{ .call_id = "1", .title = "", .kind = .execute, .status = .in_progress } }),
+            }
+        }
+        const taken = told == .old_verde or told == .text or told == .tool;
+        // A second restart before the agent answers changes nothing.
+        for (0..2) |_| {
+            var daemon = Daemon.init(allocator);
+            defer daemon.deinit();
+            try attachTestStoreService(&daemon, path);
+            defer detachTestStoreService(&daemon);
+            try prepareRecoveredTurns(&daemon, &daemon.store_service.?.store, true);
+            const turn = daemon.findChatTurn("job").?;
+            const prompt = providerTurnPromptAlloc(&daemon, allocator, turn).?;
+            defer allocator.free(prompt);
+            errdefer std.debug.print("told={s} prompt={s}\n", .{ @tagName(told), prompt });
+            try std.testing.expect(std.mem.startsWith(u8, prompt, if (taken) AUTO_RESUME_CONTINUATION_PROMPT else AUTO_RESUME_AGAIN_PROMPT));
+            try std.testing.expectEqual(taken, std.mem.indexOf(u8, prompt, "previous request") != null);
+            const asked = "\n\nInterrupted request:\nWhat is in \"it\"? \u{e9}\u{1f680}\n\nAttached file(s):\n- notes.pdf: /tmp/notes.pdf";
+            try std.testing.expectEqual(!taken, std.mem.indexOf(u8, prompt, asked) != null);
+            try std.testing.expectEqual(!taken, std.mem.indexOf(u8, prompt, "What is in") != null);
+            try std.testing.expectEqual(@as(usize, 2), turn.request.image_paths.len);
+            try std.testing.expectEqualStrings("/tmp/b.png", turn.request.image_paths[1]);
         }
     }
 }
