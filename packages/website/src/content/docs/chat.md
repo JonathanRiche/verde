@@ -96,10 +96,12 @@ connected host. Turn it off with **Settings → Chat → Allow mid-task replies*
 
 ### Stop, drafts, and restarts
 
-**Stop** aborts the active run. In Claude Code and Codex chats it also ends the
-command the agent was waiting for, such as a build. A server or other command
-the agent left running in the background keeps running, except on Windows, where
-Claude Code's background commands end too. Verde keeps the draft with its thread,
+**Stop** aborts the active run. In Claude Code chats it also ends the command the
+agent was waiting for, such as a build. In Codex chats that depends on the Codex
+version: with 0.146.0 the command ended too, but with 0.115.0, 0.125.0, 0.179.0
+and 0.180.0 it kept running. A server or other command the agent left running in
+the background keeps running, except on Windows, where Claude Code's background
+commands end too. Verde keeps the draft with its thread,
 so changing panes does not discard unfinished text. Drafts — including staged
 image attachments — persist with the thread across pane switches and app
 restarts.
