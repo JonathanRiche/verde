@@ -3731,6 +3731,7 @@ pub const Daemon = struct {
         if (std.mem.eql(u8, method, request_caller.METHOD_FILTER)) return try privateFilterResponse(self, parsed.arena.allocator(), id_value, agent, params);
         const guarded: ?request_caller.Marks = if (request_caller.answersNoChat(method) or request_caller.isDaemonStatus(method)) null else agent;
         if (guarded) |marks| if (try privateChatRefusal(self, parsed.arena.allocator(), id_value, marks, method, &params)) |refusal| return refusal;
+        if (agent) |marks| if (try deviceWorkRefusal(self, parsed.arena.allocator(), id_value, marks, method, &params)) |refusal| return refusal;
         if (try limitedDeviceRefusal(self, parsed.arena.allocator(), id_value, method, &params)) |refusal| return refusal;
 
         // Remote transports require a target. Only untargeted local socket
@@ -9191,7 +9192,7 @@ pub const Daemon = struct {
                 const limited = limited: {
                     lockStoreService(svc);
                     defer svc.mutex.unlock();
-                    break :limited limited_device.lastWorkedFor(svc.store.conn, workspace, thread);
+                    break :limited limited_device.isFrom(params) or limited_device.lastWorkedFor(svc.store.conn, workspace, thread);
                 };
                 const outcome = try deliverThreadPromptWithOptions(self, arena, svc, workspace, thread, identity, prompt, null, .{ .limited = limited });
                 if (outcome != .deferred) {
@@ -9680,6 +9681,7 @@ pub const Daemon = struct {
                 .task_owner = optionalObjectString(object, "task_owner") catch null orelse "subagent",
                 .caller_token = optionalObjectString(object, "caller_token") catch null,
                 .link = if (rule_applied != null) @as(?bool, false) else null,
+                ._limited_device = limited_device.isFrom(params),
             }, .{ .emit_null_optional_fields = false });
             const turn_params = try std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{});
             const turn_response = try self.chatTurnStartResponse(.{ .integer = 1 }, turn_params);
@@ -12800,6 +12802,27 @@ pub const Daemon = struct {
     }
 
     const Opener = union(enum) { chat: chat_keys.Chat, any_without_key, any };
+
+    /// Whether a turn an agent's call may come from works for a limited device.
+    /// `ended` counts those too that are over, whose agent may still be there.
+    fn mayWorkForDevice(self: *Daemon, from: Opener, ended: bool) bool {
+        lockDaemon(self);
+        defer self.mutex.unlock();
+        for (self.chat_turns.items) |turn| {
+            {
+                lockTurn(turn);
+                defer turn.mutex.unlock();
+                if (!turn.from_limited_device) continue;
+            }
+            if (!switch (from) {
+                .chat => |chat| chat.eql(.{ .workspace_id = turn.workspace_id, .thread_id = turn.local_thread_id }) and turn.isAtWork(),
+                .any_without_key => turn.mayCallWithoutKey(),
+                .any => true,
+            }) continue;
+            if (ended or turn.agentMayRun()) return true;
+        }
+        return false;
+    }
 
     /// The lowest access level among the running turns an agent's call may
     /// come from; null without one. A proven chat must be at work, but a call
@@ -21419,6 +21442,7 @@ fn remoteTurnControlResponse(
             return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "approve_chat_turn requires call_id");
         try rpc_params.put(arena, "call_id", .{ .string = call_id });
         try rpc_params.put(arena, "decision", .{ .string = jsonString(args_obj.get("decision") orelse .null) orelse "approve" });
+        try rpc_params.put(arena, limited_device.ANSWERED_BY, .{ .string = "agent" });
     } else {
         try rpc_params.put(arena, "followup_pending", .{ .bool = jsonBool(args_obj.get("followup_pending") orelse .null) orelse false });
         if (!(own and proven)) try rpc_params.put(arena, "via_agent", .{ .bool = true });
@@ -21585,6 +21609,8 @@ fn forwardRemoteTurnRpc(
         } else if (std.mem.eql(u8, rpc_method, "chat.turn.approve")) {
             if (params.object.get("call_id")) |v| try forward_params.put(arena, "call_id", v);
             if (params.object.get("decision")) |v| try forward_params.put(arena, "decision", v);
+            // The other computer takes only a person's from some devices.
+            try forward_params.put(arena, limited_device.ANSWERED_BY, .{ .string = if (via_mcp) "agent" else "person" });
         } else if (std.mem.eql(u8, rpc_method, "chat.turn.cancel")) {
             if (params.object.get("followup_pending")) |v| try forward_params.put(arena, "followup_pending", v);
         }
@@ -22817,6 +22843,53 @@ fn fromLimitedDevice(daemon: *Daemon, params: std.json.Value) !bool {
     return device.max_access_mode == .supervised;
 }
 
+/// Why the agent behind a call gets no more than a limited device does, or
+/// null: the chat it proves to be works for one, or it proves nothing while
+/// such a chat may be the one that calls. Take no lock before calling.
+fn deviceWorkText(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.Marks) error{OutOfMemory}!?[]const u8 {
+    if (!daemon.mayWorkForDevice(.any, true)) return null;
+    if (try provenAgent(daemon, arena, marks)) |chat|
+        return if (daemon.mayWorkForDevice(.{ .chat = chat }, false)) limited_device.AGENT_REFUSED else null;
+    const says = struct {
+        fn says(from: request_caller.Marks, name: []const u8) bool {
+            if ((from.first.get(name) orelse .null) != .null) return true;
+            return if (from.second) |second| (second.get(name) orelse .null) != .null else false;
+        }
+    }.says;
+    // The turn this key was for is over.
+    if (says(marks, chat_keys.FIELD)) return limited_device.AGENT_UNCLEAR;
+    // Only tools carry keys, so a command could come from any running chat.
+    return if (daemon.mayWorkForDevice(if (says(marks, "via_mcp")) .any_without_key else .any, false)) limited_device.AGENT_UNCLEAR else null;
+}
+
+/// What an agent doesn't get done while it works for a limited device. The
+/// work it may hand on is marked as the device's own.
+fn deviceWorkRefusal(daemon: *Daemon, arena: std.mem.Allocator, id_value: std.json.Value, marks: request_caller.Marks, method: []const u8, params: *std.json.Value) !?[]u8 {
+    const use = limited_device.agentUse(method, params.*);
+    if (use == .as_today) return null;
+    const text = (try deviceWorkText(daemon, arena, marks)) orelse return null;
+    if (use == .refused or params.* != .object) return try errorResponseAlloc(daemon.allocator, id_value, access_level.REFUSAL_CODE, text);
+    // In which folder a supervised agent works decides what it may change
+    // without asking.
+    if (std.mem.eql(u8, method, "chat.turn.start") or std.mem.eql(u8, method, store_protocol.METHOD_CHAT_THREAD_UPSERT)) {
+        const saved = (try savedForDevice(daemon, arena, method, params.*)) orelse return try storeErrorResponse(daemon.allocator, id_value, error.StoreUnavailable);
+        var threaded = std.Io.Threaded.init_single_threaded;
+        if (try limited_device.folderRefusal(arena, threaded.io(), method, params, saved)) |refusal|
+            return try errorResponseAlloc(daemon.allocator, id_value, access_level.REFUSAL_CODE, refusal);
+    }
+    try params.object.put(arena, limited_device.MARK, .{ .bool = true });
+    return null;
+}
+
+/// Null when the store can't say.
+fn savedForDevice(daemon: *Daemon, arena: std.mem.Allocator, method: []const u8, params: std.json.Value) error{OutOfMemory}!?limited_device.Saved {
+    const service = pinStoreService(daemon) orelse return null;
+    defer _ = service.lifetime_pins.fetchSub(1, .monotonic);
+    lockStoreService(service);
+    defer service.mutex.unlock();
+    return limited_device.load(arena, service.store.conn, daemon.runtime_id, method, params) catch |err| if (err == error.OutOfMemory) error.OutOfMemory else null;
+}
+
 /// What a limited device doesn't get done (daemon/limited_device.zig).
 fn limitedDeviceRefusal(daemon: *Daemon, arena: std.mem.Allocator, id_value: std.json.Value, method: []const u8, params: *std.json.Value) !?[]u8 {
     const limited = try fromLimitedDevice(daemon, params.*);
@@ -22824,16 +22897,7 @@ fn limitedDeviceRefusal(daemon: *Daemon, arena: std.mem.Allocator, id_value: std
         _ = params.object.orderedRemove("_gateway_actor");
     };
     if (!limited or !limited_device.checks(method, params.*)) return null;
-    const saved = saved: {
-        const service = pinStoreService(daemon) orelse return try storeErrorResponse(daemon.allocator, id_value, error.StoreUnavailable);
-        defer _ = service.lifetime_pins.fetchSub(1, .monotonic);
-        lockStoreService(service);
-        defer service.mutex.unlock();
-        break :saved limited_device.load(arena, service.store.conn, daemon.runtime_id, method, params.*) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return try storeErrorResponse(daemon.allocator, id_value, error.StoreUnavailable),
-        };
-    };
+    const saved = (try savedForDevice(daemon, arena, method, params.*)) orelse return try storeErrorResponse(daemon.allocator, id_value, error.StoreUnavailable);
     // Outside the store's lock: a folder may sit on a slow drive.
     var threaded = std.Io.Threaded.init_single_threaded;
     const refusal = (try limited_device.prepare(arena, threaded.io(), daemon.pref_path, method, params, saved)) orelse return null;
@@ -22850,14 +22914,16 @@ fn pinStoreService(daemon: *Daemon) ?*StoreService {
 
 /// Starting and stopping processes does not go through `handleRequest`.
 fn slowRegistryResponse(daemon: *Daemon, request: []const u8) ![]u8 {
+    var parsed = try std.json.parseFromSlice(std.json.Value, daemon.allocator, request, .{});
+    defer parsed.deinit();
+    const method = jsonString(parsed.value.object.get("method") orelse .null) orelse "";
+    var params = parsed.value.object.get("params") orelse .null;
+    const agent = request_caller.marks(parsed.value);
+    if (agent) |marks| if (try deviceWorkRefusal(daemon, parsed.arena.allocator(), parsed.value.object.get("id") orelse .null, marks, method, &params)) |refusal| return refusal;
     const response = try daemon.handleSlowRegistryRequest(daemon.allocator, request);
     if (!chat_private.inUse()) return response;
     errdefer daemon.allocator.free(response);
-    var parsed = try std.json.parseFromSlice(std.json.Value, daemon.allocator, request, .{});
-    defer parsed.deinit();
-    const marks = request_caller.marks(parsed.value) orelse return response;
-    const method = jsonString(parsed.value.object.get("method") orelse .null) orelse "";
-    const params = parsed.value.object.get("params") orelse .null;
+    const marks = agent orelse return response;
     const hidden = (try privateChatsHidden(daemon, parsed.arena.allocator(), marks, method, params, response)) orelse return response;
     daemon.allocator.free(response);
     return hidden;
@@ -22875,8 +22941,9 @@ fn privateFilterResponse(daemon: *Daemon, arena: std.mem.Allocator, id_value: st
         },
         .unchecked => try chat_private.withoutTextAlloc(arena, arena, text, chat_private.UNCHECKED),
     } else null;
+    const refusal = if (agent) |marks| try deviceWorkText(daemon, arena, marks) else null;
     const caller: ?chat_starters.Chat = if (agent) |marks| try provenAgent(daemon, arena, marks) else null;
-    return try okValueResponse(daemon.allocator, id_value, .{ .active = hidden != .none, .response = blanked, .caller = caller });
+    return try okValueResponse(daemon.allocator, id_value, .{ .active = hidden != .none, .response = blanked, .refusal = refusal, .caller = caller });
 }
 
 /// Best effort, after an agent's call linked a chat: the link stands either
@@ -46462,6 +46529,7 @@ test "every param of a method that a limited device may use is either in the tab
         .{ "chat.turn.steer", .{ .functions = &.{"chatTurnSteerResponseUnruled"} }, &.{ "automatic", "error", "message" } },
         .{ "chat.turn.mid_task_reply", .{ .functions = &.{"midTaskReplyResponse"} }, &.{} },
         .{ "chat.followup", .{ .functions = &.{"chatFollowupResponse"} }, &.{} },
+        // `answered_by` is read where the device's limit is.
         .{ "chat.turn.approve", .{ .functions = &.{"chatTurnApproveResponse"} }, &.{} },
         .{ "chat.turn.cancel", .{ .functions = &.{"chatTurnCancelResponse"} }, &.{} },
         .{ "chat.turn.consume", .{ .functions = &.{"chatTurnConsumeResponse"} }, &.{} },
@@ -46744,6 +46812,156 @@ test "what a device limited to supervised sends runs supervised, and the chat ke
         try std.testing.expect(!working.from_limited_device);
         S.end(daemon, working);
     }
+}
+
+test "a chat that works for a limited device gets no more done than the device" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: SwitchTest = undefined;
+    try t.start();
+    defer t.stop();
+    const daemon = &t.daemon;
+    const A = AccessTest;
+    const root = daemon.pref_path;
+    const S = struct {
+        /// Through the socket's own entry, as the bridge calls.
+        fn asks(d: *Daemon, a: std.mem.Allocator, method: []const u8, params: anytype, caller: ?[]const u8) !std.json.Value {
+            const request = try std.fmt.allocPrint(a, "{{\"id\":1,\"method\":\"{s}\",\"params\":{s}{s}{s}}}", .{
+                method, try std.json.Stringify.valueAlloc(a, params, .{ .emit_null_optional_fields = false }), if (caller != null) ",\"caller\":" else "", caller orelse "",
+            });
+            const response = try handleSessionizerRequestBytes(d, request);
+            defer d.allocator.free(response);
+            return std.json.parseFromSliceLeaky(std.json.Value, a, response, .{ .allocate = .alloc_always });
+        }
+        fn says(reply: std.json.Value) []const u8 {
+            const err = reply.object.get("error") orelse return "";
+            return err.object.get("message").?.string;
+        }
+        fn ends(turn: *ChatTurn) void {
+            lockTurn(turn);
+            turn.status = .completed;
+            turn.worker_done = true;
+            turn.durability_pending = false;
+            turn.mutex.unlock();
+        }
+    };
+    const own = try t.works(arena, "own", .claude, .full_access, "full_access");
+    const own_key = try arena.print("{{\"via_agent\":true,\"via_mcp\":true,\"chat_key\":\"{s}\"}}", .{try A.key(daemon, arena, own)});
+    const no_key = "{\"via_agent\":true,\"via_mcp\":true}";
+    const command = "{\"via_agent\":true}";
+    const refused = [_][]const u8{
+        "session.create",            "session.write",              "session.kill",              "process.start",                "process.stop",     "process.restart",            "chat.shell.run",
+        "chat.turn.approve",         "chat.question.answer",       "schedule.create",           "schedule.update",              "schedule.run",     "schedule.delete",            "workspace.files.write",
+        "git.changes.commit",        "git.changes.push",           "workspace.create",          "links.open",                   "companion.update", "companion.self.update_soul", "companion.skill.write",
+        "companion.decision.create", "companion.decision.resolve", "companion.routine.resolve", "daemon.access.pairing.create", "device.revoke",    "config.ui.set",              "provider.mcp.set",
+        "daemon.stop",               "a.method.of.tomorrow",
+    };
+    // Nobody works for such a device: as ever.
+    for ([_][]const u8{ own_key, no_key, command }) |caller| {
+        const answer = try testIssueResult(try S.asks(daemon, arena, request_caller.METHOD_FILTER, .{}, caller));
+        try std.testing.expect(answer.get("refusal").? == .null);
+    }
+
+    const work = try t.works(arena, "work", .claude, .supervised, "full_access");
+    work.limitToDevice();
+    const work_key = try arena.print("{{\"via_agent\":true,\"via_mcp\":true,\"chat_key\":\"{s}\"}}", .{try A.key(daemon, arena, work)});
+    for ([_]struct { ?[]const u8, []const u8 }{
+        .{ work_key, limited_device.AGENT_REFUSED },
+        // A chat of the person's own that proves it, and a person.
+        .{ own_key, "" },
+        .{ null, "" },
+        // Claude carries a key, so this tool call isn't its; a command may be.
+        .{ no_key, "" },
+        .{ command, limited_device.AGENT_UNCLEAR },
+        // A key that is good for nothing (any more).
+        .{ "{\"via_agent\":true,\"chat_key\":\"vck1_nope\"}", limited_device.AGENT_UNCLEAR },
+    }) |case| {
+        errdefer std.debug.print("caller {s}\n", .{case[0] orelse "person"});
+        if (case[0]) |caller| {
+            const told = (try testIssueResult(try S.asks(daemon, arena, request_caller.METHOD_FILTER, .{}, caller))).get("refusal").?;
+            try std.testing.expectEqualStrings(case[1], if (told == .string) told.string else "");
+        }
+        if (case[1].len == 0) {
+            // What is asked for doesn't exist, so nothing else happens.
+            const answer = S.says(try S.asks(daemon, arena, "chat.turn.approve", .{ .turn_id = "none", .call_id = "none", .decision = "approve" }, case[0]));
+            try std.testing.expect(!std.mem.eql(u8, answer, limited_device.AGENT_REFUSED) and !std.mem.eql(u8, answer, limited_device.AGENT_UNCLEAR));
+        } else for (refused) |method| {
+            errdefer std.debug.print("{s}\n", .{method});
+            const reply = try S.asks(daemon, arena, method, .{ .workspace_id = "ws", .session_id = "s", .process_id = "p", .turn_id = "none" }, case[0]);
+            try std.testing.expectEqualStrings(case[1], S.says(reply));
+            try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(reply));
+        }
+        // Reading stays.
+        _ = try testIssueResult(try S.asks(daemon, arena, "chat.thread.get", .{ .workspace_id = "ws", .local_thread_id = "work" }, case[0]));
+    }
+
+    // Work it hands on is the device's too, also in a chat with full access.
+    _ = try testIssueResult(try A.open(daemon, arena, "crew", "codex", "full_access", .{}));
+    const message = .{ .turn_id = "crew-1", .workspace_id = "ws", .local_thread_id = "crew", .project_path = root, .prompt = "work", .thread_title = "Work", .provider = "codex", .harness = "local_cli", .task_owner = "mcp" };
+    _ = try testIssueResult(try S.asks(daemon, arena, "chat.turn.start", message, work_key));
+    const crew = try A.settled(daemon, "crew-1");
+    try std.testing.expect(crew.from_limited_device and crew.request.access_mode == .supervised);
+    try std.testing.expectEqualStrings("full_access", try A.saved(daemon, arena, "crew"));
+    // Not in a folder of its choice, and not by an agent that never asks.
+    const elsewhere = .{ .turn_id = "crew-2", .workspace_id = "ws", .local_thread_id = "crew", .project_path = "/", .prompt = "work", .thread_title = "Work", .provider = "codex", .harness = "local_cli", .task_owner = "mcp" };
+    try std.testing.expectEqualStrings(limited_device.OUTSIDE_FOLDER, S.says(try S.asks(daemon, arena, "chat.turn.start", elsewhere, work_key)));
+    _ = try testIssueResult(try A.open(daemon, arena, "pi", "pi", "full_access", .{}));
+    try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(try S.asks(daemon, arena, "chat.turn.start", .{
+        .turn_id = "pi-1",
+        .workspace_id = "ws",
+        .local_thread_id = "pi",
+        .project_path = root,
+        .prompt = "work",
+        .thread_title = "Work",
+        .provider = "pi",
+        .harness = "local_cli",
+    }, work_key)));
+    // Nor into a turn that has more.
+    const into = try S.asks(daemon, arena, "chat.turn.steer", .{ .turn_id = own.turn_id, .steer_id = "s1", .prompt = "more" }, work_key);
+    try std.testing.expectEqualStrings("turn cannot accept steering now", S.says(into));
+    // A crew chat opened with its first message.
+    const opened = try testIssueResult(try S.asks(daemon, arena, "chat.subagent.open", .{ .workspace_id = "ws", .parent_thread_id = "work", .provider = "codex", .prompt = "look", .turn_id = "sub-1" }, work_key));
+    try std.testing.expect(opened.get("turn_error").? == .null);
+    try std.testing.expect((try A.settled(daemon, "sub-1")).from_limited_device);
+
+    // What is left of it once its turn is over can't be told apart.
+    S.ends(work);
+    try std.testing.expectEqualStrings(limited_device.AGENT_UNCLEAR, S.says(try S.asks(daemon, arena, "process.stop", .{ .process_id = "p" }, work_key)));
+    S.ends(own);
+}
+
+test "a paired computer's device limited to supervised passes on a person's answer only" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: SwitchTest = undefined;
+    try t.start();
+    defer t.stop();
+    const daemon = &t.daemon;
+    const limited = try AccessTest.device(daemon, arena, .supervised);
+    const full = try AccessTest.device(daemon, arena, null);
+    for ([_]struct { []const u8, std.json.Value, bool }{
+        .{ limited, .{ .string = "agent" }, false },
+        .{ limited, .{ .string = "a_word_of_tomorrow" }, false },
+        .{ limited, .{ .bool = true }, false },
+        .{ limited, .{ .string = "person" }, true },
+        // An older computer doesn't say.
+        .{ limited, .null, true },
+        .{ full, .{ .string = "agent" }, true },
+    }, 0..) |case, index| for ([_][]const u8{ "approve", "deny" }) |decision| {
+        const id = try arena.print("asking-{d}-{s}", .{ index, decision });
+        errdefer std.debug.print("{s}\n", .{id});
+        const turn = try ApprovalTest.paused(daemon, id, "ws", id);
+        const call_id = try arena.dupe(u8, turn.pending_approval.?.call_id);
+        const reply = try AccessTest.from(daemon, arena, case[0], "chat.turn.approve", .{ .turn_id = id, .call_id = call_id, .decision = decision, .answered_by = case[1] });
+        try std.testing.expectEqual(case[2], turn.approval_decision != null);
+        if (!case[2]) try std.testing.expectEqualStrings(limited_device.AGENT_ANSWER, reply.object.get("error").?.object.get("message").?.string);
+        lockTurn(turn);
+        turn.status = .completed;
+        turn.worker_done = true;
+        turn.mutex.unlock();
+    };
 }
 
 test "what goes on with a limited device's work after a restart stays supervised" {

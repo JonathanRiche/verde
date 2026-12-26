@@ -38,6 +38,14 @@ pub const COMPANION_FILES = "A companion's own files can't be changed from this 
 /// Only pictures a client uploaded itself lie here, below Verde's data folder.
 pub const PICTURE_FOLDERS = [_][]const u8{ "web-chat-images", "web-chat-files", headless.attachment_protocol.ATTACHMENT_STORE_DIR_NAME, "chat-attachments" };
 
+/// What an agent hears that works for such a device. It can't do more than the
+/// device, whose request to it is all the reason it has.
+pub const AGENT_REFUSED = "This chat is working for a device that is limited to supervised work, so this isn't available to it. The user can do it on the computer.";
+pub const AGENT_UNCLEAR = "A chat is working for a device that is limited to supervised work, and Verde can't tell whether this comes from that chat. Try again when it's done, or ask the user to do it.";
+pub const AGENT_ANSWER = "This device can only pass on a person's answer to a request, not an agent's. The user can answer it.";
+/// Says on a passed on answer who gave it: "person" or "agent".
+pub const ANSWERED_BY = "answered_by";
+
 /// What Verde names its own messages by. `decision:` is left to a device,
 /// because another computer sends its answers so; see `Saved.takes_decision`.
 const OWN_IDS = [_][]const u8{ "child-event:", "remote-child-event:", "auto-resume:", "resume:", "schedule:" };
@@ -205,6 +213,81 @@ pub fn checks(method: []const u8, params: std.json.Value) bool {
     };
 }
 
+pub const AgentUse = enum { as_today, marked, refused };
+
+/// What a chat's agent may do over Verde's tools and commands while the chat
+/// works for a limited device: read, answer for itself, and have more work done
+/// for the same device. All else is refused, also what isn't known here yet.
+pub fn agentUse(method: []const u8, params: std.json.Value) AgentUse {
+    for ([_][]const u8{
+        // Notes and dates of a companion, which the user reads and can undo.
+        "companion.memory.remember", "companion.journal.append", "companion.commitment.create",   "companion.commitment.update", "companion.snapshot.set",
+        // Its own chat, and the ones that work for it.
+        "chat.question.create",      "chat.question.get",        "chat.tasks.blocked",            "chat.tasks.milestone",        "chat.tasks.retitle",
+        "chat.links.create",         "chat.links.clear",         "chat.thread.agent_review",      "chat.message.react",          "chat.turn.cancel",
+        "chat.draft.set",            "chat.issue.link",          "chat.attachment.create",        "chat.attachment.append",      "chat.attachment.commit",
+        // Reading that no paired device does this way.
+        "chat.attachment.video",     "chat.rewind.preview",      "chat.reasoning.check",          "chat.private.filter",         "device.client_info.get",
+        "remote.hosts.list",         "workspace.processes",      "workspace.checkCommand",        "process.inspect",             "process.wait",
+        "process.logs",              "provider.auth.status",     "provider.integrations.inspect", "provider.thread.read",        "browser.history.query",
+        // Whose turn it is at a shared thing, and what a connection needs.
+        "lease.check",               "lease.acquire",            "lease.renew",                   "lease.release",               "workspace.acquireLease",
+        "workspace.releaseLease",    "daemon.client.heartbeat",  "daemon.client.close",           "daemon.notifications",        "core.subscribe",
+        "core.unsubscribe",          "surface.upsert",           "surface.clear",                 "surface.completion.observe",  "surface.commitProof.classify",
+    }) |name| if (std.mem.eql(u8, method, name)) return .as_today;
+    for ([_][]const u8{
+        "chat.turn.start", "chat.turn.steer",    "chat.turn.mid_task_reply", "chat.followup", "chat.thread.upsert",
+        "companion.ask",   "chat.subagent.open", "chat.tasks.resume",
+    }) |name| if (std.mem.eql(u8, method, name)) return .marked;
+    // Work that is started on another computer would lose the mark.
+    if (std.mem.eql(u8, method, "remote.hosts.call")) {
+        const tool = (if (params == .object) stringOf(params.object.get("tool")) else null) orelse return .refused;
+        const reads = std.mem.startsWith(u8, tool, "list_") or std.mem.startsWith(u8, tool, "read_") or std.mem.eql(u8, tool, "tail_chat_turn");
+        return if (reads or std.mem.eql(u8, tool, "stop_chat_turn")) .as_today else .refused;
+    }
+    // How a device looks after itself is no agent's to change.
+    if (std.mem.startsWith(u8, method, "device.") or std.mem.startsWith(u8, method, "peer.")) return .refused;
+    return if (access_protocol.limitedUse(method) == .read) .as_today else .refused;
+}
+
+/// The tools of Verde's MCP server. Many are done by the desktop app, which
+/// can't tell for whom, so the bridge asks before it runs one that isn't
+/// allowed here. `null` for a tool nobody decided about, which is refused.
+pub fn agentMayUseTool(tool: []const u8) ?bool {
+    for ([_][]const u8{
+        // Reading.
+        "list_hosts",        "get_client_info",         "list_models",                "list_workspaces",     "list_chat_threads",   "read_chat_thread",
+        "list_panes",        "get_chat_draft",          "list_linked_chats",          "tail_chat_turn",      "list_issues",         "read_issue",
+        "list_schedules",    "list_surfaces",           "inspect_surface",            "read_surface_screen", "tail_surface_output", "list_processes",
+        "inspect_process",   "wait_for_process",        "tail_process_logs",          "runtime_pair_status", "list_links",          "check_command",
+        "browser_status",    "inspect_browser_page",    "capture_browser_screenshot", "list_decisions",
+        // Its own chat, and work it hands on.
+             "open_chat",           "present_chat",
+        "send_chat_message", "queue_chat_followup",     "stop_chat_turn",             "set_chat_draft",      "clear_linked_chats",  "mark_reviewed",
+        "ask_user",          "report_chat_blocked",     "report_chat_milestone",      "react",               "acquire_lease",       "release_lease",
+        "notify_surface",    "clear_surface_attention",
+        // A companion's notes.
+        "remember",                   "journal",             "commit",              "resolve_commitment",
+        "checkpoint",
+    }) |name| if (std.mem.eql(u8, tool, name)) return true;
+    for ([_][]const u8{
+        // Terminals, processes and the browser act with the user's own rights.
+        "write_surface_text",  "send_terminal_key",     "start_process",         "stop_process",      "restart_process",   "add_workspace_tab",
+        "close_pane",          "open_browser",          "open_browser_tab",      "navigate_browser",  "restart_browser",   "reset_browser",
+        "evaluate_browser_js", "browser_pointer_input", "click_browser_element", "type_browser_text",
+        // Decisions of the user.
+        "approve_chat_turn", "answer_question",
+        "record_decision",     "update_decision",       "resolve_decision",      "pair_runtime",      "publish_link",      "update_link",
+        "unpublish_link",      "request_workspace",
+        // What runs later, and what a companion is told to be.
+            "create_schedule",       "update_schedule",   "delete_schedule",   "run_schedule",
+        "propose_routine",     "forget",                "update_soul",           "update_user",       "update_profile",    "set_autonomy",
+        "set_scope",           "finish_setup",          "add_rule",              "update_rule",       "remove_rule",       "create_skill",
+        "update_skill",        "remove_skill",
+    }) |name| if (std.mem.eql(u8, tool, name)) return false;
+    return null;
+}
+
 const FOLDER_FIELDS = [_][]const u8{ "project_path", "workspace_path", "cwd" };
 
 /// Leaves in `params` what a limited device may do with `method`, puts back
@@ -225,6 +308,8 @@ pub fn prepare(arena: std.mem.Allocator, io: std.Io, data_folder: []const u8, me
         for (OWN_IDS) |prefix| if (std.mem.startsWith(u8, id, prefix)) return RESERVED_ID;
         if (saved.takes_decision) return RESERVED_ID;
     }
+    // A computer that doesn't say who answered is an older one.
+    if (params.object.get(ANSWERED_BY)) |by| if (by != .null and !std.mem.eql(u8, stringOf(by) orelse "", "person")) return AGENT_ANSWER;
     if (try companionRefusal(method, params.*, saved)) |refusal| return refusal;
     if (try folderRefusal(arena, io, method, params, saved)) |refusal| return refusal;
     if (try agentRefusal(arena, method, params, saved)) |refusal| return refusal;
@@ -446,6 +531,33 @@ fn realFolder(io: std.Io, path: []const u8, buffer: []u8) ?[]const u8 {
     return if (len == 0) null else buffer[0..len];
 }
 
+test "an agent that works for a limited device reads, answers for itself and hands on marked work" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for (access_protocol.PAIRED_RPC_METHODS) |entry| {
+        errdefer std.debug.print("method: {s}\n", .{entry.method});
+        const use = agentUse(entry.method, .null);
+        // Work a device may start only marked doesn't get past the mark here.
+        if (entry.limited == .supervised) try std.testing.expect(use != .as_today);
+        // Rights a device was given aren't given to agents.
+        if (entry.limited == .as_granted) try std.testing.expectEqual(AgentUse.refused, use);
+    }
+    for ([_][]const u8{ "chat.shell.run", "chat.turn.approve", "chat.question.answer", "schedule.update", "device.self.revoke", "device.push.register", "a.method.of.tomorrow" }) |method|
+        try std.testing.expectEqual(AgentUse.refused, agentUse(method, .null));
+    for ([_]struct { []const u8, AgentUse }{
+        .{ "{\"tool\":\"list_workspaces\"}", .as_today },
+        .{ "{\"tool\":\"read_chat_thread\"}", .as_today },
+        .{ "{\"tool\":\"stop_chat_turn\"}", .as_today },
+        .{ "{\"tool\":\"send_chat_message\"}", .refused },
+        .{ "{\"tool\":\"open_chat\"}", .refused },
+        .{ "{\"tool\":\"approve_chat_turn\"}", .refused },
+        .{ "{}", .refused },
+        .{ "null", .refused },
+    }) |case| try std.testing.expectEqual(case[1], agentUse("remote.hosts.call", try (TestCase{ .arena = arena }).parse(case[0])));
+    try std.testing.expect(agentMayUseTool("a_tool_of_tomorrow") == null);
+}
+
 const TestCase = struct {
     arena: std.mem.Allocator,
     /// Verde's own folder, and a workspace beside it.
@@ -491,6 +603,7 @@ test "every method a limited device may use passes on only the fields the table 
             for (FOLDER_FIELDS ++ [_][]const u8{ "root", "image_paths", "images", "draft_image", "draft_images" }) |name|
                 if (std.mem.eql(u8, field.name, name)) return .null;
             if (std.mem.eql(u8, field.name, "provider")) return .{ .string = "codex" };
+            if (std.mem.eql(u8, field.name, ANSWERED_BY)) return .{ .string = "person" };
             return .{ .string = try std.fmt.allocPrint(a, "sent-{s}", .{field.name}) };
         }
         fn put(a: std.mem.Allocator, params: *std.json.ObjectMap, field: Field, sent: std.json.Value) !void {

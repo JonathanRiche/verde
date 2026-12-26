@@ -19,6 +19,7 @@ const daemon_client = @import("daemon/client.zig");
 const caller_token = @import("daemon/caller_token.zig");
 const chat_private = @import("daemon/chat_private.zig");
 const request_caller = @import("daemon/request_caller.zig");
+const limited_device = @import("daemon/limited_device.zig");
 const db_schema = @import("db/schema.zig");
 const mcp_endpoint = @import("mcp/endpoint.zig");
 const mcp_http = @import("mcp/http_server.zig");
@@ -12656,6 +12657,8 @@ const ChatKeyIt = struct {
     task_owner: ?[]const u8 = null,
     /// The access level of the turns `start` starts.
     access: []const u8 = "supervised",
+    /// Whether they work for a paired device that is limited to supervised.
+    limited: bool = false,
     /// Everything an agent or the test was answered.
     replies: std.ArrayList(u8) = .empty,
     keys: std.ArrayList([]const u8) = .empty,
@@ -12693,6 +12696,8 @@ const ChatKeyIt = struct {
             .provider_thread_id = session,
             .task_owner = self.task_owner,
             .prompt = mark,
+            // Anybody may say so of their own message: it only limits.
+            ._limited_device = self.limited,
         });
         if (!started.response.isOk()) {
             std.debug.print("headless-daemon-it: chat key turn refused: {any}\n", .{started.response.err});
@@ -13188,6 +13193,35 @@ fn runChatKeyScenario(allocator: std.mem.Allocator, io: std.Io) !void {
     if (jsonObjectField(free, "error") != null) return error.ChatKeyRunningStopRefused;
     try waitChatTurnTerminal(io, &client, "boss-child-7", false);
 
+    // A chat that works for a device limited to supervised gets no tool that
+    // acts with the person's own rights, on a pane or a terminal; the other
+    // chats still do, as far as there is an app to do it.
+    it.limited = true;
+    const helper = try it.start("helper", "helper-1", "IT-HOLD", null);
+    it.limited = false;
+    const listed = try it.post(peer, "tools/list", null, try arena.dupe(u8, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\"}"));
+    var refused_tools: usize = 0;
+    for (jsonObjectField(jsonObjectField(listed, "result").?, "tools").?.array.items) |entry| {
+        const name = entry.object.get("name").?.string;
+        for ([_]ChatKeyIt.Agent{ helper, peer }, [_]bool{ true, false }) |agent, limited| {
+            // Only the shapes a call can have; nothing here exists.
+            for ([_][]const u8{ "{\"pane_id\":4294967295,\"text\":\"x\",\"key\":\"enter\"}", "{\"session_id\":\"none\",\"text\":\"x\",\"key\":\"enter\"}" }) |arguments| {
+                if (!limited and limited_device.agentMayUseTool(name).?) continue;
+                const reply = try it.post(agent, "tools/call", null, try mcpToolCallRequestAlloc(arena, 7, name, try std.json.parseFromSliceLeaky(std.json.Value, arena, arguments, .{})));
+                const answer = try std.json.Stringify.valueAlloc(arena, reply, .{});
+                const stopped_here = std.mem.indexOf(u8, answer, "working for a device") != null;
+                if (stopped_here != (limited and !limited_device.agentMayUseTool(name).?)) {
+                    std.debug.print("headless-daemon-it: {s} by {s} answered {s}\n", .{ name, agent.turn_id, answer });
+                    return error.LimitedDeviceTool;
+                }
+                refused_tools += @intFromBool(stopped_here);
+            }
+        }
+    }
+    if (refused_tools < 60) return error.LimitedDeviceToolCount;
+    std.debug.print("headless-daemon-it: a limited device's chat is refused {d} tool calls\n", .{refused_tools});
+    try it.end(helper, "ok");
+
     // Another daemon process knows nothing of the keys before it.
     daemon.kill(io);
     daemon = try spawnIsolatedDaemonWithEnv(allocator, io, exe, pref, options);
@@ -13196,7 +13230,7 @@ fn runChatKeyScenario(allocator: std.mem.Allocator, io: std.Io) !void {
     daemon.kill(io);
 
     // The agents' own connection settings are the only place a key ever was.
-    if (it.keys.items.len != 16) return error.ChatKeyCount; // one per turn
+    if (it.keys.items.len != 17) return error.ChatKeyCount; // one per turn
     for (it.keys.items) |key| if (std.mem.indexOf(u8, it.replies.items, key["vck1_".len..]) != null) return error.ChatKeyInReply;
     var root = try std.Io.Dir.cwd().openDir(io, pref, .{ .iterate = true });
     defer root.close(io);

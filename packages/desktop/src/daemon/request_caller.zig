@@ -15,8 +15,10 @@ pub const FIELD = "caller";
 /// Asks the daemon to hide private chats in what the desktop app answered: to
 /// the daemon the app is the person, so the app itself hides nothing.
 /// `{response}` in, `{active, response}` out; without `response` only `active`.
-/// Never an error for what the app has already done. `caller` is the chat this
-/// agent is proven to be, `{workspace_id, thread_id}`, or null.
+/// Never an error for what the app has already done. `refusal` says why this
+/// agent may not use the tools that only the person's own work may
+/// (limited_device.zig); null when it may. `caller` is the chat this agent is
+/// proven to be, `{workspace_id, thread_id}`, or null.
 pub const METHOD_FILTER = "chat.private.filter";
 pub const PRIVATE_TITLE = "Private chat";
 
@@ -37,6 +39,8 @@ pub fn isDaemonStatus(method: []const u8) bool {
 pub const Agent = struct {
     caller_token: ?[]const u8 = null,
     chat_key: ?[]const u8 = null,
+    /// Whether it calls a tool and doesn't run a command. Only tools carry keys.
+    over_mcp: bool = false,
 };
 
 /// The agent this thread is working for: the MCP bridge, and the CLI when an
@@ -66,7 +70,7 @@ pub fn markAlloc(allocator: std.mem.Allocator, request_json: []const u8, agent: 
     }
     try out.writer.writeAll(request_json[0..end]);
     try out.writer.writeAll(",\"" ++ FIELD ++ "\":");
-    try std.json.Stringify.value(.{ .via_agent = true, .caller_token = agent.caller_token, .chat_key = agent.chat_key }, .{ .emit_null_optional_fields = false }, &out.writer);
+    try std.json.Stringify.value(.{ .via_agent = true, .via_mcp = if (agent.over_mcp) true else null, .caller_token = agent.caller_token, .chat_key = agent.chat_key }, .{ .emit_null_optional_fields = false }, &out.writer);
     try out.writer.writeAll(request_json[end..]);
     return out.toOwnedSlice();
 }

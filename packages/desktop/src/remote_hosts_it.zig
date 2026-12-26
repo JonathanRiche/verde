@@ -182,6 +182,8 @@ const GatewayBridge = struct {
     rpc_to_b_count: std.atomic.Value(u64) = .init(0),
     /// The approvals among them. A watched task polls B all the time.
     approvals_to_b_count: std.atomic.Value(u64) = .init(0),
+    /// The last of them says an agent gave it.
+    last_approval_by_agent: std.atomic.Value(bool) = .init(false),
     last_turn_start_access_mode: [64]u8 = @splat(0),
     last_turn_start_access_mode_len: usize = 0,
     last_turn_start_had_on_behalf_of: std.atomic.Value(bool) = .init(false),
@@ -599,7 +601,12 @@ const GatewayBridge = struct {
 
         // Count every RPC that reached B past authorization.
         _ = self.rpc_to_b_count.fetchAdd(1, .acq_rel);
-        if (std.mem.eql(u8, method, "chat.turn.approve")) _ = self.approvals_to_b_count.fetchAdd(1, .acq_rel);
+        if (std.mem.eql(u8, method, "chat.turn.approve")) {
+            _ = self.approvals_to_b_count.fetchAdd(1, .acq_rel);
+            const params = root.get("params") orelse .null;
+            const by = if (params == .object) jsonStr(params.object.get("answered_by")) else null;
+            self.last_approval_by_agent.store(std.mem.eql(u8, by orelse return error.ProtocolRejected, "agent"), .release);
+        }
 
         // 5. Route through the REAL production `paired_clients.Manager.forward`!
         var adapter: DaemonBAdapter = .{ .bridge = self, .allocator = allocator };
@@ -1444,6 +1451,7 @@ pub fn run(
         }, cmp_token);
         if (bridge.approvals_to_b_count.load(.acquire) == 0) return error.T4aApprovalCounterBroken;
         if (appr_mcp.is_error) return error.T4aApproveMcpFailed;
+        if (!bridge.last_approval_by_agent.load(.acquire)) return error.T4aApprovalNotNamedAnAgents;
         try releaseCompanion(io, &client_a, "juniper-works-1");
         try waitTurnTerminalOnClient(io, &client_b, t4a);
         try waitRemoteTaskState(io, runner_a.daemon(), conn_a, t4a, "completed");
@@ -1464,6 +1472,7 @@ pub fn run(
         try waitRemoteTaskState(io, runner_a.daemon(), conn_a, t4b, "waiting_approval");
         var appr_rpc = try client_a.call("chat.turn.approve", .{ .turn_id = t4b, .call_id = "orch-approval", .decision = "approve" });
         if (!appr_rpc.response.isOk()) return error.T4bApproveRpcFailed;
+        if (bridge.last_approval_by_agent.load(.acquire)) return error.T4bApprovalNotNamedAPersons;
         try waitTurnTerminalOnClient(io, &client_b, t4b);
         try waitRemoteTaskState(io, runner_a.daemon(), conn_a, t4b, "completed");
         try waitDeliveryCount(io, conn_a, t4b, "completed", 1);

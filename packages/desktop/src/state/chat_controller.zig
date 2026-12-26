@@ -9445,6 +9445,8 @@ fn serviceRemoteControls(self: anytype) bool {
                 .turn_id = dispatch.target.turn_id,
                 .call_id = approval.call_id,
                 .decision = @tagName(approval.decision),
+                // Agents answer through the daemon, never here (ipc/server.zig).
+                .answered_by = "person",
             }),
             .copy => |copy| service.beginRpc(dispatch.target.profile_id, "chat.turn.tail", .{
                 .turn_id = dispatch.target.turn_id,

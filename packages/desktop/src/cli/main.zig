@@ -30,6 +30,7 @@ const schedules = @import("../daemon/schedules.zig");
 const access_level = @import("../daemon/access_level.zig");
 const connection_approval_text = @import("../daemon/connection_approval_text.zig");
 const approval_policy = @import("../daemon/approval_policy.zig");
+const limited_device = @import("../daemon/limited_device.zig");
 const db_client = @import("../db/client.zig");
 const db_types = @import("../db/types.zig");
 const daemon_client = @import("../daemon/client.zig");
@@ -4821,6 +4822,36 @@ pub fn withoutPrivateChatsAlloc(allocator: std.mem.Allocator, pref_path: []const
     return try chat_private.withoutTextAlloc(allocator, arena, response, chat_private.UNCHECKED);
 }
 
+const LIMIT_UNCHECKED = "Verde can't check right now whether this chat may use this tool. Try again in a moment.";
+
+/// Why the calling agent may not use `tool`, because of the device its chat
+/// works for (daemon/limited_device.zig), or null. The daemon knows for whom,
+/// and the desktop app, which runs many of the tools, doesn't. Caller frees.
+fn limitedToolRefusalAlloc(allocator: std.mem.Allocator, tool: []const u8) !?[]u8 {
+    if (limited_device.agentMayUseTool(tool) orelse false) return null;
+    // The daemon of the person who runs the tests is not theirs to ask.
+    if (builtin.is_test) return null;
+    const pref_path = try prefPath(allocator);
+    defer allocator.free(pref_path);
+    const answer = daemon_client.requestAllocWithTimeout(allocator, pref_path, request_caller.METHOD_FILTER, .{}, 1, PRIVATE_FILTER_ASK_MS) catch |err|
+        // Without a daemon no chat works for anybody.
+        return if (isLiveSocketUnavailable(err)) null else try allocator.dupe(u8, LIMIT_UNCHECKED);
+    defer allocator.free(answer);
+    return limitedToolAnswerAlloc(allocator, answer);
+}
+
+fn limitedToolAnswerAlloc(allocator: std.mem.Allocator, answer: []const u8) !?[]u8 {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, answer, .{}) catch return try allocator.dupe(u8, LIMIT_UNCHECKED);
+    defer parsed.deinit();
+    // An older daemon knows no such devices, or not the question.
+    const result = jsonObjectField(parsed.value, "result") orelse return null;
+    return switch (result.get("refusal") orelse .null) {
+        .null => null,
+        .string => |text| try allocator.dupe(u8, text),
+        else => try allocator.dupe(u8, LIMIT_UNCHECKED),
+    };
+}
+
 /// A daemon that hangs holds an answer of the app up no longer than this.
 const PRIVATE_FILTER_ASK_MS: u32 = 1_000;
 
@@ -5850,7 +5881,7 @@ const McpStdio = struct {
     fn answer(self: *McpStdio, line: []const u8) !void {
         const allocator = self.allocator;
         mcp_transport_caller_token = getenvSlice("VERDE_CALLER_TOKEN");
-        request_caller.current = .{ .caller_token = mcp_transport_caller_token };
+        request_caller.current = .{ .caller_token = mcp_transport_caller_token, .over_mcp = true };
         defer request_caller.current = null;
         var parsed = std.json.parseFromSlice(std.json.Value, allocator, line, .{}) catch null;
         defer if (parsed) |*value| value.deinit();
@@ -5982,7 +6013,7 @@ pub fn handleMcpHttpRequest(
     defer mcp_transport_caller_token = null;
     mcp_transport_chat_key = context.chat_key;
     defer mcp_transport_chat_key = null;
-    request_caller.current = .{ .caller_token = context.caller_token, .chat_key = context.chat_key };
+    request_caller.current = .{ .caller_token = context.caller_token, .chat_key = context.chat_key, .over_mcp = true };
     defer request_caller.current = null;
     mcp_wait = context.wait;
     defer mcp_wait = null;
@@ -8522,6 +8553,10 @@ fn mcpToolsCall(
     if (params != .object) return try mcpError(allocator, out, id_value, -32602, "tools/call params must be an object");
     const tool_name = jsonString(params.object.get("name") orelse .null) orelse
         return try mcpError(allocator, out, id_value, -32602, "tools/call requires name");
+    if (try limitedToolRefusalAlloc(allocator, tool_name)) |refusal| {
+        defer allocator.free(refusal);
+        return try mcpError(allocator, out, id_value, -32000, refusal);
+    }
     const arguments = params.object.get("arguments") orelse .null;
     if (std.mem.eql(u8, tool_name, "publish_link") or std.mem.eql(u8, tool_name, "update_link") or std.mem.eql(u8, tool_name, "unpublish_link") or std.mem.eql(u8, tool_name, "list_links"))
         return mcpLinks(allocator, out, id_value, tool_name, arguments, default_workspace);
@@ -13858,6 +13893,37 @@ test "MCP exposes durable chat search and explicitly addressed pane closure" {
         }
     }
     try std.testing.expect(search and close);
+}
+
+test "every MCP tool says whether a chat that works for a limited device may use it" {
+    const a = std.testing.allocator;
+    var writer: std.Io.Writer.Allocating = .init(a);
+    defer writer.deinit();
+    try mcpToolsList(a, .{ .io = std.testing.io, .stdout_writer = &writer.writer }, .{ .integer = 1 });
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, writer.written(), .{});
+    defer parsed.deinit();
+    var missing = false;
+    for (parsed.value.object.get("result").?.object.get("tools").?.array.items) |tool| {
+        const name = tool.object.get("name").?.string;
+        if (limited_device.agentMayUseTool(name) == null) {
+            std.debug.print("{s} is in neither list of `agentMayUseTool` (daemon/limited_device.zig)\n", .{name});
+            missing = true;
+        }
+    }
+    try std.testing.expect(!missing);
+    for ([_]struct { []const u8, ?[]const u8 }{
+        .{ "{\"result\":{\"active\":false,\"refusal\":\"not here\"}}", "not here" },
+        .{ "{\"result\":{\"active\":true,\"refusal\":null}}", null },
+        // Older daemons.
+        .{ "{\"result\":{\"active\":false}}", null },
+        .{ "{\"error\":{\"code\":\"method_not_found\",\"message\":\"unknown\"}}", null },
+        .{ "{\"result\":{\"refusal\":7}}", LIMIT_UNCHECKED },
+        .{ "not json", LIMIT_UNCHECKED },
+    }) |case| {
+        const told = try limitedToolAnswerAlloc(a, case[0]);
+        defer if (told) |text| a.free(text);
+        try std.testing.expectEqualDeep(case[1], @as(?[]const u8, told));
+    }
 }
 
 test "an agent's pane stop finds the turn running in that chat" {

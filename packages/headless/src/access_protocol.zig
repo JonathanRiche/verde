@@ -549,7 +549,7 @@ pub const PAIRED_RPC_METHODS = [_]PairedRpcMethod{
     .{ .method = attachment_protocol.METHOD_CHAT_ATTACHMENT_APPEND, .scope_mask = CHAT_WRITE, .limited = .{ .fields = &.{ "attachment_id", "offset", "data" } } },
     .{ .method = attachment_protocol.METHOD_CHAT_ATTACHMENT_COMMIT, .scope_mask = CHAT_WRITE, .limited = .{ .fields = &.{"attachment_id"} } },
     .{ .method = "chat.question.answer", .scope_mask = CHAT_WRITE, .limited = .{ .supervised = &.{ "id", "answers", "action" } } },
-    .{ .method = "chat.turn.approve", .scope_mask = CHAT_WRITE, .limited = .{ .fields = &.{ "turn_id", "call_id", "decision" } } },
+    .{ .method = "chat.turn.approve", .scope_mask = CHAT_WRITE, .limited = .{ .fields = &.{ "turn_id", "call_id", "decision", "answered_by" } } },
     .{ .method = "chat.turn.steer", .scope_mask = CHAT_WRITE, .limited = .{ .supervised = &.{
         "turn_id", "steer_id", "prompt", "image_paths", "reply_to", "followup_if_queued", "access_mode",
     } } },
