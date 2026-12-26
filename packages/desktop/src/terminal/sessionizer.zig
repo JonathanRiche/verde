@@ -2040,7 +2040,9 @@ fn deliverSideChange(daemon: *Daemon, turn: *ChatTurn, arena: std.mem.Allocator,
         .opencode_reasoning_variant = req.opencode_reasoning_variant,
         .cursor_model_params_json = req.cursor_model_params_json,
         .fast_mode = req.fast_mode == .on,
-        .access_mode = @tagName(req.access_mode),
+        // Never more than its chat has by then.
+        .access_mode = if (req.access_mode == .supervised) "supervised" else null,
+        ._verde_delivery = true,
         .prompt = try std.fmt.allocPrint(arena, "Pending change: {s}", .{prompt}),
         .orchestration_note = mid_task.GUIDANCE,
     }, .{ .emit_null_optional_fields = false });
@@ -46328,6 +46330,50 @@ test "a message that joins a turn in a supervised chat says that it still has fu
     try daemon.store_service.?.store.conn.execNoArgs("alter table threads rename column access_mode to gone");
     try H.join(daemon, arena, unread, false, "one", null, false);
     try std.testing.expectEqual(@as(usize, 0), H.lines(unread));
+}
+
+test "a change a side reply leaves for later never raises its chat" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: SwitchTest = undefined;
+    try t.start();
+    defer t.stop();
+    const daemon = &t.daemon;
+    const end = struct {
+        fn end(d: *Daemon, turn: *ChatTurn) void {
+            lockTurn(turn);
+            turn.status = .completed;
+            turn.worker_done = true;
+            turn.mutex.unlock();
+            dispatchParentDeliveries(d);
+        }
+    }.end;
+
+    for ([_]struct { access_level.Level, []const u8 }{
+        .{ .full_access, "supervised" },
+        .{ .full_access, "full_access" },
+        .{ .supervised, "supervised" },
+    }, 0..) |case, index| for ([_]bool{ false, true }) |ended| {
+        errdefer std.debug.print("case {d}, ended {}\n", .{ index, ended });
+        const name = try arena.print("side-{d}-{}", .{ index, ended });
+        const turn = try t.works(arena, name, .cursor, case[0], case[1]);
+        const saved = try AccessTest.saved(daemon, arena, name);
+        // Ended just now, so that the change starts at once.
+        if (ended) end(daemon, turn);
+        try std.testing.expectEqual(SideDelivery.queued, try deliverSideChange(daemon, turn, arena, name, "Also lint", .add_on));
+        const next_id = try arena.print("pending-change:{x}", .{std.hash.Wyhash.hash(0, name)});
+        {
+            lockDaemon(daemon);
+            defer daemon.mutex.unlock();
+            try std.testing.expectEqual(!ended, queuedAgentPromptForThreadLocked(daemon, "ws", name));
+        }
+        try std.testing.expectEqualStrings(saved, try AccessTest.saved(daemon, arena, name));
+        if (!ended) end(daemon, turn);
+        const next = try AccessTest.settled(daemon, next_id);
+        try std.testing.expectEqualStrings(case[1], @tagName(next.request.access_mode));
+        try std.testing.expectEqualStrings(saved, try AccessTest.saved(daemon, arena, name));
+    };
 }
 
 /// Shared by the tests of proven links and private chats: chats at work whose
