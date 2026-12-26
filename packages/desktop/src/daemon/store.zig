@@ -2520,6 +2520,7 @@ pub const Store = struct {
         try self.conn.exec(
             \\update threads
             \\set open = 0,
+            \\    tui_dock_id = null,
             \\    sort_index = (select coalesce(max(sort_index), -1) + 1 from threads other where other.workspace_id = ?1 and other.id <> threads.id)
             \\where workspace_id = ?1
             \\  and local_thread_id = ?2
@@ -2923,7 +2924,7 @@ pub const Store = struct {
             access_code,
             provider_code,
             harness_code,
-            if (thread.tui_dock_id) |value| @as(i64, @intCast(value)) else null,
+            if (thread.archived) null else if (thread.tui_dock_id) |value| @as(i64, @intCast(value)) else null,
             thread.draft,
             if (primary_draft_image) |value| value.path else null,
             if (primary_draft_image) |value| value.mime else null,
@@ -4132,7 +4133,8 @@ pub const Store = struct {
 
     /// Close one thread: `open = 0` and the row moves after every open row so
     /// the open set stays contiguous from sort_index 0 (pane refs are
-    /// ordinals into that set). Returns false when nothing changed.
+    /// ordinals into that set). Its terminal's number goes: the workspace may
+    /// give it to another terminal. Returns false when nothing changed.
     fn applyThreadClose(self: *Self, request: store_protocol.ThreadCloseRequest) !bool {
         const workspace_row = (try self.conn.row(
             "select id from workspaces where workspace_id = ?1",
@@ -4151,6 +4153,7 @@ pub const Store = struct {
         try self.conn.exec(
             \\update threads
             \\set open = 0,
+            \\    tui_dock_id = null,
             \\    sort_index = (select coalesce(max(sort_index), -1) + 1 from threads other where other.workspace_id = ?1)
             \\where id = ?2
         , .{ workspace_row_id, thread_row.int(0) });
@@ -4469,7 +4472,8 @@ pub const Store = struct {
         const reopening = row.int(2) == 0 and open != 0;
         var before: std.ArrayList([]u8) = if (closing or reopening) try self.visibleThreadIds(try self.threadWorkspaceRowId(row.int(0))) else .empty;
         defer freeThreadIds(self.allocator, &before);
-        try self.conn.exec("update threads set archived = ?1, open = ?2 where id = ?3", .{ archived, open, row.int(0) });
+        // Either way the chat has no terminal (`applyThreadClose`).
+        try self.conn.exec("update threads set archived = ?1, open = ?2, tui_dock_id = null where id = ?3", .{ archived, open, row.int(0) });
         if (closing) try self.dropClosedThreadPanes(try self.threadWorkspaceRowId(row.int(0)), request.local_thread_id, before.items);
         if (reopening) try self.restoreReopenedThreadPane(try self.threadWorkspaceRowId(row.int(0)), request.local_thread_id, before.items);
         return true;
@@ -4536,6 +4540,9 @@ pub const Store = struct {
             const runtime_id: ?[]const u8 = if (found.preserve_legacy_route) null else thread.runtime_id;
             const repository_id: ?[]const u8 = if (found.preserve_legacy_route) null else thread.repository_id;
             const repository_cwd: ?[]const u8 = if (found.preserve_legacy_route) null else thread.repository_cwd;
+            // A closed chat has no terminal (`applyThreadClose`), whatever
+            // number the client read before.
+            const tui_dock_id: ?u32 = if (found.open and !thread.archived) thread.tui_dock_id else null;
             const next_pinned = if (thread.pinned) |value| value else found.pinned;
             const next_pinned_at_ms: ?i64 = if (!next_pinned)
                 null
@@ -4570,7 +4577,7 @@ pub const Store = struct {
                     access_code,
                     provider_code,
                     harness_code,
-                    if (thread.tui_dock_id) |value| @as(i64, @intCast(value)) else null,
+                    if (tui_dock_id) |value| @as(i64, @intCast(value)) else null,
                     thread.draft,
                     if (primary_draft_image) |value| value.path else null,
                     if (primary_draft_image) |value| value.mime else null,
@@ -7364,6 +7371,78 @@ test "unarchive-set reopens a closed thread by identity and restores its pane" {
         .archived = false,
     } });
     try std.testing.expect(!again.applied);
+}
+
+fn expectThreadTerminal(store: *Store, local_thread_id: []const u8, expected: ?u32) !void {
+    const row = (try store.conn.row("select tui_dock_id from threads where local_thread_id = ?1", .{local_thread_id})).?;
+    defer row.deinit();
+    try std.testing.expectEqual(@as(?i64, if (expected) |number| number else null), row.nullableInt(0));
+}
+
+test "a closed or archived chat gives up its terminal's number, an open one keeps it" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try testDbPath(&tmp);
+    defer allocator.free(db_path);
+    var store = try Store.init(allocator, db_path);
+    defer store.deinit();
+
+    var threads: [6]store_protocol.Thread = undefined;
+    for (&threads, [_][]const u8{ "kept", "closed", "archived", "saved-archived", "flushed", "sent-archived" }, 1..) |*thread, id, number| {
+        thread.* = testThread(id, id);
+        thread.tui_dock_id = @intCast(number);
+    }
+    var workspace = testWorkspace("ws", "WS");
+    workspace.threads = &threads;
+    _ = try store.replaceSnapshot(testSnapshotRequest("boot", null, true, testSnapshot(&.{workspace})));
+    for (threads) |thread| try expectThreadTerminal(&store, thread.local_thread_id, thread.tui_dock_id);
+
+    _ = try store.closeThread(.{ .mutation = testHeader("close", null), .workspace_id = "ws", .local_thread_id = "closed" });
+    try expectThreadTerminal(&store, "closed", null);
+    const archive: store_protocol.ThreadArchiveSetRequest = .{ .mutation = testHeader("archive", null), .workspace_id = "ws", .local_thread_id = "archived", .archived = true };
+    _ = try store.applyMutation(.{ .thread_archive_set = archive });
+    try expectThreadTerminal(&store, "archived", null);
+    threads[3].archived = true;
+    const saved = try store.upsertThread(.{ .mutation = testHeader("save-archived", null), .workspace_id = "ws", .thread = threads[3] });
+    try expectThreadTerminal(&store, "saved-archived", null);
+
+    // The desktop app's flush: "flushed" closed, "sent-archived" archived,
+    // "kept" merely left out.
+    threads[5].archived = true;
+    workspace.threads = threads[5..];
+    var snapshot = testSnapshot(&.{workspace});
+    snapshot.closed_threads = &.{.{ .workspace_id = "ws", .local_thread_id = "flushed" }};
+    _ = try store.replaceSnapshot(testSnapshotRequest("flush", saved.store_revision, false, snapshot));
+    try expectThreadTerminal(&store, "flushed", null);
+    try expectThreadTerminal(&store, "sent-archived", null);
+    try expectThreadTerminal(&store, "kept", 1);
+
+    // Rows closed before the number was cleared, and a client that read the
+    // row while the chat was still open: opening it again brings none back.
+    try store.conn.execNoArgs("update threads set tui_dock_id = 9 where open = 0");
+    var pinned = threads[1];
+    pinned.pinned = true;
+    pinned.tui_dock_id = 9;
+    _ = try store.upsertThread(.{ .mutation = testHeader("pin", null), .workspace_id = "ws", .thread = pinned });
+    var reopen = archive;
+    reopen.mutation = testHeader("unarchive", null);
+    reopen.archived = false;
+    _ = try store.applyMutation(.{ .thread_archive_set = reopen });
+    for ([_][]const u8{ "closed", "archived" }) |id| {
+        const row = (try store.conn.row("select open from threads where local_thread_id = ?1", .{id})).?;
+        defer row.deinit();
+        try std.testing.expectEqual(@as(i64, 1), row.int(0));
+        try expectThreadTerminal(&store, id, null);
+    }
+
+    // Saving an open chat keeps the number, and so does a restart.
+    var renamed = threads[0];
+    renamed.title = "Renamed";
+    _ = try store.upsertThread(.{ .mutation = testHeader("rename", null), .workspace_id = "ws", .thread = renamed });
+    store.deinit();
+    store = try Store.init(allocator, db_path);
+    try expectThreadTerminal(&store, "kept", 1);
 }
 
 test "thread move reassigns the row, rekeys turn records, and detaches links" {
