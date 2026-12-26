@@ -1688,6 +1688,22 @@ fn keepLiveTranscriptRows(allocator: std.mem.Allocator, current: *const ChatThre
     replacement.rebuildBackgroundTasksFromMessages(allocator);
 }
 
+test "waiting messages: a refresh leaves a streaming answer's laid-out body alone" {
+    const allocator = std.testing.allocator;
+    var current = try ChatThread.init(allocator, "live");
+    defer current.deinit(allocator);
+    current.send_state.status = .pending;
+    var body: chat_types.TranscriptMarkdownBody = undefined;
+    current.pending_transcript_body = &body;
+    var replacement = try ChatThread.init(allocator, "refresh");
+    defer replacement.deinit(allocator);
+    transferProjectionThreadRuntime(&current, &replacement);
+    defer replacement.pending_transcript_body = null;
+    defer current.pending_transcript_body = null;
+    try std.testing.expect(replacement.isSendPending());
+    try std.testing.expectEqual(@as(?*chat_types.TranscriptMarkdownBody, &body), replacement.pending_transcript_body);
+}
+
 test "lazy-tail refresh during a pending daemon turn keeps the live rows" {
     const allocator = std.testing.allocator;
     var current = try ChatThread.init(allocator, "live");
@@ -1829,6 +1845,9 @@ fn transferProjectionThreadRuntime(current: *ChatThread, replacement: *ChatThrea
     if (transfer_send_state) {
         std.mem.swap(@TypeOf(current.send_state), &current.send_state, &replacement.send_state);
         std.mem.swap(@TypeOf(current.pending_transcript_body), &current.pending_transcript_body, &replacement.pending_transcript_body);
+    } else {
+        // A turn this refresh attached: what waits here waits for that one.
+        std.mem.swap(@TypeOf(current.send_state.pending_followups), &current.send_state.pending_followups, &replacement.send_state.pending_followups);
     }
     replacement.draft_mutation_generation = current.draft_mutation_generation;
     replacement.draft_mutation_ack_revision = current.draft_mutation_ack_revision;
@@ -5178,6 +5197,7 @@ pub const SendStatus = chat_types.SendStatus;
 pub const FollowupKind = chat_types.FollowupKind;
 pub const FollowupState = chat_types.FollowupState;
 pub const PendingFollowup = chat_types.PendingFollowup;
+pub const FollowupCard = chat_types.FollowupCard;
 pub const SendState = chat_types.SendState;
 pub const TitleGenerationStatus = chat_types.TitleGenerationStatus;
 pub const TitleGenerationState = chat_types.TitleGenerationState;
@@ -5191,8 +5211,6 @@ pub const SendResultPayload = chat_types.SendResultPayload;
 const BangCommandRequest = chat_controller.BangCommandRequest;
 const bangCommandWorker = chat_controller.bangCommandWorker;
 const InitialSendSnapshot = chat_controller.InitialSendSnapshot;
-
-const freePendingFollowup = chat_types.freePendingFollowup;
 
 pub const SidebarThreadHover = struct {
     project_index: usize,
@@ -8300,6 +8318,12 @@ pub const AppState = struct {
             self.setSidebarNotice("Finish this workspace's running provider requests before closing it.");
             return false;
         }
+        for (self.project_controller.projects.items[index].threads.items) |*thread| if (thread.hasWaitingMessages()) {
+            var notice_buf: [240]u8 = undefined;
+            self.setSidebarNotice(std.fmt.bufPrint(&notice_buf, "A message still waits in \u{201C}{s}\u{201D}. Send it or take it back before closing.", .{thread.title}) catch
+                "A message still waits in one of this workspace's chats. Send it or take it back before closing.");
+            return false;
+        };
         if (projectHasRunningBackgroundTasks(&self.project_controller.projects.items[index])) {
             self.setSidebarNotice("Stop this workspace's background tasks before closing it.");
             return false;
@@ -8376,8 +8400,9 @@ pub const AppState = struct {
     /// Item 5b: closing the last pane of a thread closes the thread. It leaves
     /// the open array (pane ordinals are renumbered) and the daemon is told to
     /// flip it cold, so the next flush and every later snapshot omit it. Busy
-    /// threads, the Companion thread, and threads still shown in another pane
-    /// stay open. Returns true when the thread was removed.
+    /// threads, those a message still waits in, the Companion thread, and
+    /// threads still shown in another pane stay open. Returns true when the
+    /// thread was removed.
     pub fn closeThreadAfterPaneClose(self: *AppState, project_index: usize, thread_index: usize) bool {
         if (project_index >= self.project_controller.projects.items.len) return false;
         const project = &self.project_controller.projects.items[project_index];
@@ -8386,7 +8411,7 @@ pub const AppState = struct {
         const thread = &project.threads.items[thread_index];
         if (project.isCompanionThread(thread)) return false;
         if (self.isSidebarThreadPinned(project.id, thread.local_thread_id)) return false;
-        if (thread.isSendPending() or threadHasRunningBackgroundTasks(thread)) return false;
+        if (thread.isSendPending() or thread.hasWaitingMessages() or threadHasRunningBackgroundTasks(thread)) return false;
 
         var removed = project.removeThreadAtIndex(thread_index);
         const committed = removed.committed;
@@ -9293,8 +9318,8 @@ pub const AppState = struct {
     pub const storeThreadFollowupPrompt = chat_controller.storeThreadFollowupPrompt;
     pub const queueDraftDuringSend = chat_controller.queueDraftDuringSend;
     pub const storeDraftDuringSend = chat_controller.storeDraftDuringSend;
-    pub const pendingFollowupSnapshot = chat_controller.pendingFollowupSnapshot;
-    pub const pendingFollowupSnapshotCached = chat_controller.pendingFollowupSnapshotCached;
+    pub const pendingFollowupCards = chat_controller.pendingFollowupCards;
+    pub const returnAllFollowupsForClose = chat_controller.returnAllFollowupsForClose;
     pub const pendingFollowupHint = chat_controller.pendingFollowupHint;
     pub const companionFollowupHint = chat_controller.companionFollowupHint;
     pub const interruptThreadViaHarness = chat_controller.interruptThreadViaHarness;
@@ -12673,7 +12698,6 @@ pub const AppState = struct {
     pub const isBrowserClipboardMessage = browser_controller.isBrowserClipboardMessage;
     pub const handleBrowserClipboardMessage = browser_controller.handleBrowserClipboardMessage;
     pub const handleInspectorPromptSubmitted = browser_controller.handleInspectorPromptSubmitted;
-    pub const threadHasPendingFollowup = browser_controller.threadHasPendingFollowup;
     pub const queueInspectorPromptAsFollowup = browser_controller.queueInspectorPromptAsFollowup;
     pub const fillInspectorPromptIntoTui = browser_controller.fillInspectorPromptIntoTui;
     pub const fallbackInspectorPromptToDraft = browser_controller.fallbackInspectorPromptToDraft;
@@ -18921,42 +18945,25 @@ pub const AppState = struct {
         }
     }
 
-    /// Pulls the queued/steered follow-up back into the composer so a long-waiting
-    /// queued message can be revised. Removes the pin (it is no longer queued); the
-    /// user re-queues with Tab or sends normally. Refuses to clobber an in-progress
-    /// draft, and ignores provider steering already accepted inline (`.sent_inline`).
-    pub fn editPendingFollowup(self: *AppState) void {
+    /// Pulls one waiting message back into the composer so it can be revised;
+    /// the others keep their places. The user re-queues with Tab or sends
+    /// normally. Refuses to clobber an in-progress draft.
+    pub fn editPendingFollowup(self: *AppState, id: u64) void {
         if (self.project_controller.projects.items.len == 0) return;
         const thread = self.currentThreadMutable();
-        const send_state = thread.send_state;
-
-        send_state.mutex.lock();
-        const pending = send_state.pending_followup orelse {
-            send_state.mutex.unlock();
-            return;
-        };
-        if (pending.state == .sent_inline) {
-            send_state.mutex.unlock();
-            return;
-        }
-
         const current = thread.currentDraft();
         if (std.mem.trim(u8, current, &std.ascii.whitespace).len != 0 or thread.draftImageCount() != 0) {
-            send_state.mutex.unlock();
             self.setSidebarNotice("Clear the composer to edit the queued message.");
             return;
         }
 
-        var owned_pending = pending;
-        send_state.pending_followup = null;
-        send_state.pending_followup_signal_sent = false;
-        send_state.mutex.unlock();
-        defer owned_pending.deinit(self.allocator);
+        var followup = chat_controller.takeFollowup(thread, id) orelse return;
+        defer followup.deinit(self.allocator);
 
-        self.setDraft(owned_pending.prompt);
-        if (owned_pending.images.items.len > 0) {
-            thread.draft_image = owned_pending.images.orderedRemove(0);
-            std.mem.swap(std.ArrayList(ChatImageAttachment), &thread.draft_extra_images, &owned_pending.images);
+        self.setDraft(followup.prompt);
+        if (followup.images.items.len > 0) {
+            thread.draft_image = followup.images.orderedRemove(0);
+            std.mem.swap(std.ArrayList(ChatImageAttachment), &thread.draft_extra_images, &followup.images);
         }
         self.resetComposerInputWidget();
         self.composer_controller.composer.focused = true;
@@ -18966,6 +18973,11 @@ pub const AppState = struct {
             "Editing follow-up. Press Enter to steer, or Tab to queue."
         else
             "Editing queued message. Press Enter to queue it again.");
+    }
+
+    /// Shows a draft Verde changed in the sidecar, if that companion is open.
+    pub fn showCompanionDraft(self: *AppState, workspace_id: []const u8, local_thread_id: []const u8) void {
+        projectCompanionDraftForOwner(self, workspace_id, local_thread_id);
     }
 
     pub fn handleComposerDraftImageClearMouseButton(self: *AppState, x: f32, y: f32, down: bool) bool {
@@ -20457,8 +20469,6 @@ pub const AppState = struct {
     pub const capturePendingProviderThreadId = chat_controller.capturePendingProviderThreadId;
     pub const issuePendingThreadStop = chat_controller.issuePendingThreadStop;
     pub const issuePendingProviderSteer = chat_controller.issuePendingProviderSteer;
-    pub const dispatchPendingFollowup = chat_controller.dispatchPendingFollowup;
-    pub const clearPendingFollowupAfterFailure = chat_controller.clearPendingFollowupAfterFailure;
     pub const finishPickerThread = chat_controller.finishPickerThread;
     pub const finishSlashCommandThread = chat_controller.finishSlashCommandThread;
     pub const finishOpencodeModelCacheThread = chat_controller.finishOpencodeModelCacheThread;

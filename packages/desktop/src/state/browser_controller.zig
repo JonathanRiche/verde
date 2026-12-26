@@ -2817,13 +2817,12 @@ pub fn handleInspectorPromptSubmitted(self: anytype, message: []const u8) void {
     // Mid-send with a clean composer: queue as a follow-up so the prompt
     // dispatches right after the current reply, matching what queuing a
     // message from the composer would do.
-    if (send_busy and !composer_dirty and !threadHasPendingFollowup(thread)) {
+    if (send_busy and !composer_dirty) {
         self.queueInspectorPromptAsFollowup(thread, context_block, prompt, capture);
         return;
     }
-    // A dirty composer (or an already-queued follow-up) means auto-sending
-    // would clobber or bundle the user's in-progress input; park the
-    // prompt in the draft instead.
+    // Auto-sending past a dirty composer would clobber or bundle the user's
+    // in-progress input; park the prompt in the draft instead.
     if (send_busy or composer_dirty) {
         self.fallbackInspectorPromptToDraft(thread, context_block, prompt, capture, send_busy);
         return;
@@ -2867,15 +2866,6 @@ pub fn handleInspectorPromptSubmitted(self: anytype, message: []const u8) void {
         self.setSidebarNotice("Browser inspector prompt was added to the composer draft.");
         self.notifyInspectorPromptResult(.drafted, null);
     }
-}
-
-// Reports whether a follow-up is already queued on the thread's in-flight
-// send; queuing another would silently clobber it.
-pub fn threadHasPendingFollowup(thread: *ChatThread) bool {
-    const send_state = thread.send_state;
-    send_state.mutex.lock();
-    defer send_state.mutex.unlock();
-    return send_state.pending_followup != null;
 }
 
 // Queues the design-mode prompt as a follow-up on the in-flight send

@@ -621,7 +621,7 @@ pub const Project = struct {
             send_state.control_error_message == null and send_state.provider == null and send_state.partial_text.items.len == 0 and
             !send_state.thinking and send_state.pending_events.items.len == 0 and send_state.pending_diff_files.items.len == 0 and
             !send_state.pending_diff_has_turn_snapshot and send_state.pending_approval == null and send_state.approval_decision == null and
-            send_state.pending_followup == null and !send_state.pending_followup_signal_sent and !send_state.stop_requested and
+            send_state.pending_followups.items.len == 0 and !send_state.stop_requested and
             !send_state.stop_signal_sent and send_state.worker == null and !send_state.local_command and send_state.local_command_text == null and
             send_state.local_command_cwd == null and send_state.local_command_shell == null and send_state.active_local_child == null;
         send_state.mutex.unlock();

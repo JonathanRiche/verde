@@ -692,6 +692,13 @@ pub const ChatThread = struct {
         return self.send_state.status == .pending;
     }
 
+    /// Messages the person sent that no turn has taken yet, running or not.
+    pub fn hasWaitingMessages(self: *const ChatThread) bool {
+        self.send_state.mutex.lock();
+        defer self.send_state.mutex.unlock();
+        return self.send_state.pending_followups.items.len > 0;
+    }
+
     /// True while the async chat.turn.start acceptance receipt is still in
     /// flight for this thread's pending send (7.5). Composer editing,
     /// follow-up queueing, and steer/stop issuance defer on this so rejection
@@ -889,7 +896,8 @@ pub const ChatThread = struct {
         // allocator (see storeDraftDuringSend), unlike the worker-owned
         // page_allocator fields around them; freeing them through
         // page_allocator panics on alignment.
-        freePendingFollowup(allocator, &self.send_state.pending_followup);
+        for (self.send_state.pending_followups.items) |*followup| followup.deinit(allocator);
+        self.send_state.pending_followups.deinit(allocator);
         self.send_state.partial_text.deinit(std.heap.page_allocator);
         freePendingTimelineEvents(std.heap.page_allocator, &self.send_state.pending_events);
         freePendingDiffFiles(std.heap.page_allocator, &self.send_state.pending_diff_files);
@@ -959,10 +967,17 @@ pub const FollowupKind = enum {
 };
 pub const FollowupState = enum {
     pending,
-    sent_inline,
+    /// The running turn does not take it; it starts as a turn of its own.
     fallback_next_turn,
+    /// A steer nobody confirmed. It may have arrived, so it never starts by
+    /// itself; the person decides.
+    unconfirmed,
 };
+/// A message the person sent while a turn ran. It keeps its own text and
+/// images; level, model and effort are the chat's when it starts.
 pub const PendingFollowup = struct {
+    /// Names the entry across frames and list changes.
+    id: u64,
     kind: FollowupKind,
     state: FollowupState = .pending,
     prompt: []u8,
@@ -974,6 +989,22 @@ pub const PendingFollowup = struct {
         self.images.deinit(allocator);
         self.* = undefined;
     }
+
+    var last_id: u64 = 0;
+
+    /// Only the render thread adds entries.
+    pub fn nextId() u64 {
+        last_id += 1;
+        return last_id;
+    }
+};
+/// What a waiting message's card shows.
+pub const FollowupCard = struct {
+    id: u64,
+    kind: FollowupKind,
+    state: FollowupState,
+    /// First line of the text, cut to a card's worth.
+    line: []u8,
 };
 pub const SendState = struct {
     mutex: Mutex = .{},
@@ -1051,8 +1082,11 @@ pub const SendState = struct {
     /// while the provider has not streamed any tokens. -1 means "no value
     /// reported yet" (so the very first pending poll always renders).
     polled_working_seconds: i64 = -1,
-    pending_followup: ?PendingFollowup = null,
-    pending_followup_signal_sent: bool = false,
+    /// Messages waiting behind the turn, oldest first.
+    pending_followups: std.ArrayList(PendingFollowup) = .empty,
+    /// Counts changes to `pending_followups`; `ui_revision` restarts with
+    /// every turn, so it cannot tell two lists apart.
+    pending_followups_revision: u64 = 0,
     approval_decision: ?provider_types.ApprovalDecision = null,
     stop_requested: bool = false,
     /// The stop came from an agent, so the daemon must judge it as one's.
@@ -1133,20 +1167,26 @@ pub const PendingUiSnapshotCache = struct {
     followup_send_state: usize = 0,
     followup_revision: u64 = 0,
     followup_valid: bool = false,
-    followup: ?PendingFollowup = null,
+    followups: std.ArrayList(FollowupCard) = .empty,
     approval_send_state: usize = 0,
     approval_revision: u64 = 0,
     approval_valid: bool = false,
     approval: ?PendingApproval = null,
 
     pub fn deinit(self: *PendingUiSnapshotCache, allocator: std.mem.Allocator) void {
-        if (self.followup) |*followup| followup.deinit(allocator);
+        self.clearFollowups(allocator);
+        self.followups.deinit(allocator);
         if (self.approval) |*approval| {
             allocator.free(approval.call_id);
             allocator.free(approval.title);
             allocator.free(approval.body);
         }
         self.* = .{};
+    }
+
+    pub fn clearFollowups(self: *PendingUiSnapshotCache, allocator: std.mem.Allocator) void {
+        for (self.followups.items) |card| allocator.free(card.line);
+        self.followups.clearRetainingCapacity();
     }
 };
 pub const PendingDiffFile = struct {
@@ -1218,13 +1258,6 @@ pub const SendResultPayload = struct {
     provider_thread_id: []const u8,
     reply_text: []const u8,
 };
-
-pub fn freePendingFollowup(allocator: std.mem.Allocator, followup: *?PendingFollowup) void {
-    if (followup.*) |*pending| {
-        pending.deinit(allocator);
-        followup.* = null;
-    }
-}
 
 pub fn freePendingApproval(allocator: std.mem.Allocator, approval: *?PendingApproval) void {
     if (approval.*) |pending| {

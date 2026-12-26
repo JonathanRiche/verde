@@ -1028,6 +1028,7 @@ pub fn flushDirtyBlocking(self: anytype) void {
 /// only after this returns successfully; failure leaves every live owner and
 /// controller untouched so an interactive close request can be retried.
 pub fn handoffDirtyStateForShutdown(self: anytype) !void {
+    if (@hasDecl(std.meta.Child(@TypeOf(self)), "returnAllFollowupsForClose")) self.returnAllFollowupsForClose();
     if (!self.lifecycle.dirty or self.lifecycle.dirty_spooled) {
         clearCloseDurabilityNoticeAfterSuccess(self);
         return;

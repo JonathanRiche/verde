@@ -673,7 +673,7 @@ fn deliver(state: *AppState, text: []const u8) bool {
     const busy = thread.isSendPending();
     const dirty = draft.len != 0 or thread.draftImageCount() != 0;
 
-    if (busy and !dirty and !AppState.threadHasPendingFollowup(thread)) {
+    if (busy and !dirty) {
         // Mid-turn with a clean composer: queue like the composer would.
         state.setDraft(text);
         state.queueOrSteerDraftDuringSend();
