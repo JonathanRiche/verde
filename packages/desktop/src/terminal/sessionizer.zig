@@ -2175,6 +2175,8 @@ const ChatTurn = struct {
     human_steered: bool = false,
     /// Provider-only continuation. Keep the original prompt for attach and commit.
     resume_prompt: ?[]u8 = null,
+    /// Not to be continued after a restart; `error_message` says why.
+    resume_refused: bool = false,
     /// Companion that provably sent this turn's prompt (contract R6); owned.
     user_sender: ?message_senders.Sender = null,
     /// The passage the user message replies to (`chat.reply_to.v1`); owned.
@@ -11291,6 +11293,8 @@ pub const Daemon = struct {
                     provider_thread_id: ?[]const u8,
                     project_path: []const u8,
                     original_prompt: ?[]const u8,
+                    /// Why it isn't continued, for the chat.
+                    refusal: ?[]const u8,
                 };
                 const meta_or_null: ?ThreadMeta = blk: {
                     lockStoreService(service);
@@ -11321,6 +11325,14 @@ pub const Daemon = struct {
                     else
                         null;
                     const project_path = try arena.dupe(u8, thread_row.text(4));
+                    // It runs at the chat's level. What it was accepted with
+                    // isn't known here, so it may have been full access.
+                    const chat = (savedAccess(service.store.conn, arena, candidate.workspace_id, candidate.local_thread_id) catch null) orelse
+                        SavedAccess{ .level = .supervised, .provider = provider_name };
+                    const refusal = if (chat.level == .supervised and !access_level.asksWhenSupervised(provider_name))
+                        try access_level.notResumedAlloc(arena, provider_name)
+                    else
+                        null;
                     var original_prompt: ?[]const u8 = null;
                     if (provider_thread_id == null) {
                         if (candidate.user_message_id) |msg_id| {
@@ -11339,12 +11351,31 @@ pub const Daemon = struct {
                         .provider_thread_id = provider_thread_id,
                         .project_path = project_path,
                         .original_prompt = original_prompt,
+                        .refusal = refusal,
                     };
                 };
                 const meta = meta_or_null orelse {
                     dismissed += 1;
                     continue;
                 };
+                if (meta.refusal) |line| {
+                    dismissed += 1;
+                    const now = nowMs();
+                    const message_id = try std.fmt.allocPrint(arena, "not-resumed:{s}", .{candidate.turn_id});
+                    lockStoreService(service);
+                    const write = service.store.appendMessage(.{
+                        .mutation = .{ .request_key = message_id, .client_id = "daemon" },
+                        .workspace_id = candidate.workspace_id,
+                        .thread_id = candidate.local_thread_id,
+                        .message = .{ .message_id = message_id, .role = "system", .author = "Verde", .body = line, .created_at_ms = now, .updated_at_ms = now },
+                    });
+                    service.mutex.unlock();
+                    if (write) |saved|
+                        self.appendJournalEntry(.chat_thread, candidate.local_thread_id, candidate.workspace_id, .{ .store = saved.store_revision })
+                    else |err|
+                        log.warn("line about a turn that isn't continued not saved: {s}", .{@errorName(err)});
+                    continue;
+                }
 
                 if (sync_before_resume and !is_stub) {
                     if (meta.provider_thread_id) |provider_thread_id| {
@@ -14594,8 +14625,23 @@ fn restoreTurnInput(daemon: *Daemon, conn: zqlite.Conn, arena: std.mem.Allocator
     }
     if (steers.err) |err| return err;
     turn.resume_prompt = try allocator.dupe(u8, prompt.written());
-    _ = try turn.appendEventFallible(allocator, "message", try std.json.Stringify.valueAlloc(arena, .{ .title = "Resumed after restart", .body = AUTO_RESUME_CONTINUATION_PROMPT }, .{}));
+    try keepResumedTurnToChat(conn, arena, turn);
+    if (!turn.resume_refused) _ = try turn.appendEventFallible(allocator, "message", try std.json.Stringify.valueAlloc(arena, .{ .title = "Resumed after restart", .body = AUTO_RESUME_CONTINUATION_PROMPT }, .{}));
     return turn;
+}
+
+/// The chat may have been made supervised since the turn was accepted, so it goes
+/// on with the lower of the two levels. Where its agent can't be made to ask, it
+/// doesn't go on at all.
+fn keepResumedTurnToChat(conn: zqlite.Conn, arena: std.mem.Allocator, turn: *ChatTurn) !void {
+    if (turn.request.access_mode == .supervised) return;
+    const provider = @tagName(turn.request.provider);
+    const unknown: SavedAccess = .{ .level = .supervised, .provider = provider };
+    const chat = (savedAccess(conn, arena, turn.workspace_id, turn.local_thread_id) catch unknown) orelse unknown;
+    turn.request.access_mode = access_level.lower(turn.request.access_mode, chat.level orelse .full_access);
+    if (turn.request.access_mode == .full_access or access_level.asksWhenSupervised(provider)) return;
+    turn.error_message = try access_level.notResumedAlloc(turn.allocator, provider);
+    turn.resume_refused = true;
 }
 
 /// The endpoint is exclusively owned. Populate all busy slots before any
@@ -22609,7 +22655,7 @@ const SlashCommandChat = struct {
         // it counts, and so does the one the app names. One without full access
         // comes first, and one with another conversation last.
         const row = (service.store.conn.row(
-            "select t.access_mode,w.workspace_id,t.local_thread_id,?1 is null or t.provider_thread_id is ?1 as same from threads t join workspaces w on w.id=t.workspace_id where t.provider=?2 and (t.provider_thread_id=?1 or (w.workspace_id=?3 and t.local_thread_id=?4)) order by t.access_mode is 0,same desc,w.path=?5 desc limit 1",
+            "select case when t.access_mode is not null then t.access_mode is not 0 end,w.workspace_id,t.local_thread_id,?1 is null or t.provider_thread_id is ?1 as same from threads t join workspaces w on w.id=t.workspace_id where t.provider=?2 and (t.provider_thread_id=?1 or (w.workspace_id=?3 and t.local_thread_id=?4)) order by t.access_mode is 0,same desc,w.path=?5 desc limit 1",
             .{ request.thread_id, daemon_store.providerCode(@tagName(request.provider)) catch return unknown, request.workspace_id, request.local_thread_id, request.project_path },
         ) catch return unknown) orelse return unknown;
         defer row.deinit();
@@ -22643,10 +22689,11 @@ const SlashCommandChat = struct {
 
 const SavedAccess = struct { level: ?access_level.Level, provider: []const u8 };
 
-/// Null when the chat is not saved yet. Store mutex held.
+/// Null when the chat is not saved yet. A chat without a level has full access,
+/// and one whose level can't be read is supervised. Store mutex held.
 fn savedAccess(conn: zqlite.Conn, arena: std.mem.Allocator, workspace_id: []const u8, thread_id: []const u8) !?SavedAccess {
     const row = (try conn.row(
-        "select t.access_mode,t.provider from threads t join workspaces w on w.id=t.workspace_id where w.workspace_id=? and t.local_thread_id=?",
+        "select case when t.access_mode is not null then t.access_mode is not 0 end,t.provider from threads t join workspaces w on w.id=t.workspace_id where w.workspace_id=? and t.local_thread_id=?",
         .{ workspace_id, thread_id },
     )) orelse return null;
     defer row.deinit();
@@ -32925,6 +32972,18 @@ fn chatTurnThread(daemon: *Daemon, turn: *ChatTurn) void {
     const suspended = turn.suspend_requested;
     turn.mutex.unlock();
     if (suspended) return;
+    if (turn.resume_refused) {
+        lockTurn(turn);
+        // Stopped by the user in the meantime, it stays stopped.
+        if (turn.status == .running) {
+            turn.status = .failed;
+            turn.appendStringEvent(allocator, "failed", "message", turn.error_message.?);
+            turn.finished_at_ms = nowMs();
+        }
+        turn.mutex.unlock();
+        finalizeChatTurnWorker(daemon, turn);
+        return;
+    }
     if (turn.provider_invocation_count) |count| count.* += 1;
     // The opening prompt is durable now, so its title can be generated while
     // the provider streams instead of after the turn completes. It waits for
@@ -47219,6 +47278,123 @@ test "what goes on with a limited device's work after a restart stays supervised
     // Woken when a build is free, a chat goes on for whom it worked last.
     try std.testing.expect(limited_device.lastWorkedFor(svc.store.conn, "ws", "older"));
     try std.testing.expect(!limited_device.lastWorkedFor(svc.store.conn, "ws", "person"));
+}
+
+test "a turn goes on after a restart with its chat's level or less" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testStoreDbPath(&tmp);
+    defer allocator.free(path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Case = struct {
+        id: []const u8,
+        provider: harness.Provider = .codex,
+        /// Null for a turn that kept nothing to go on with, as before Verde did.
+        accepted: ?access_level.Level,
+        /// As the chat has it by the restart.
+        chat: []const u8,
+        /// Null when it doesn't go on.
+        runs: ?access_level.Level,
+    };
+    const cases = [_]Case{
+        .{ .id = "both-full", .accepted = .full_access, .chat = "0", .runs = .full_access },
+        .{ .id = "chat-lowered", .accepted = .full_access, .chat = "1", .runs = .supervised },
+        .{ .id = "chat-raised", .accepted = .supervised, .chat = "0", .runs = .supervised },
+        .{ .id = "both-supervised", .accepted = .supervised, .chat = "1", .runs = .supervised },
+        .{ .id = "no-level", .accepted = .full_access, .chat = "null", .runs = .full_access },
+        .{ .id = "no-level-supervised", .accepted = .supervised, .chat = "null", .runs = .supervised },
+        .{ .id = "unknown-level", .accepted = .full_access, .chat = "7", .runs = .supervised },
+        .{ .id = "unreadable-level", .accepted = .full_access, .chat = "'x'", .runs = .supervised },
+        .{ .id = "opencode-lowered", .provider = .opencode, .accepted = .full_access, .chat = "1", .runs = .supervised },
+        .{ .id = "pi-full", .provider = .pi, .accepted = .full_access, .chat = "0", .runs = .full_access },
+        .{ .id = "pi-lowered", .provider = .pi, .accepted = .full_access, .chat = "1", .runs = null },
+        .{ .id = "pi-unknown", .provider = .pi, .accepted = .full_access, .chat = "7", .runs = null },
+        // It was sent like that, so nothing changed.
+        .{ .id = "pi-supervised", .provider = .pi, .accepted = .supervised, .chat = "1", .runs = .supervised },
+        .{ .id = "old-full", .accepted = null, .chat = "0", .runs = .full_access },
+        .{ .id = "old-no-level", .accepted = null, .chat = "null", .runs = .full_access },
+        .{ .id = "old-supervised", .accepted = null, .chat = "1", .runs = .supervised },
+        .{ .id = "old-unknown", .accepted = null, .chat = "7", .runs = .supervised },
+        .{ .id = "old-pi-full", .provider = .pi, .accepted = null, .chat = "0", .runs = .full_access },
+        .{ .id = "old-pi-supervised", .provider = .pi, .accepted = null, .chat = "1", .runs = null },
+    };
+    {
+        var daemon = Daemon.init(allocator);
+        defer daemon.deinit();
+        try attachTestStoreService(&daemon, path);
+        defer detachTestStoreService(&daemon);
+        const store = &daemon.store_service.?.store;
+        _ = try store.upsertWorkspace(.{ .mutation = .{ .request_key = "ws", .client_id = "test" }, .workspace = .{ .workspace_id = "ws", .label = "Project", .path = "/tmp" } });
+        for (cases) |case| {
+            errdefer std.debug.print("{s}\n", .{case.id});
+            _ = try store.upsertThread(.{ .mutation = .{ .request_key = case.id, .client_id = "test" }, .workspace_id = "ws", .thread = .{ .local_thread_id = case.id, .title = case.id, .provider = @tagName(case.provider), .harness = "local_cli" } });
+            const turn_id = try std.fmt.allocPrint(arena, "works-{s}", .{case.id});
+            if (case.accepted) |level| {
+                const turn = try AccessTest.running(&daemon, "ws", case.id, case.provider, level);
+                turn.daemon = &daemon;
+                if (std.mem.eql(u8, case.id, "pi-lowered")) {
+                    turn.parent_thread_id = try allocator.dupe(u8, "orch");
+                    try chat_links.createTask(store.conn, turn_id, "ws", case.id, "crew", 1);
+                }
+                _ = try stageAcceptedChatTurn(&daemon, turn);
+            } else try store.conn.exec(
+                "insert into chat_turns(turn_id,workspace_id,local_thread_id,status,started_at_ms,provider) values(?,'ws',?,'running',5,?)",
+                .{ turn_id, case.id, @tagName(case.provider) },
+            );
+            try store.conn.exec(try std.fmt.allocPrint(arena, "update threads set access_mode={s} where local_thread_id=?", .{case.chat}), .{case.id});
+        }
+    }
+    var daemon = Daemon.init(allocator);
+    daemon.test_force_chat_stub = true;
+    defer daemon.deinit();
+    try attachTestStoreService(&daemon, path);
+    defer detachTestStoreService(&daemon);
+    const svc = daemon.store_service.?;
+    try prepareRecoveredTurns(&daemon, &svc.store, true);
+    try sweepInterruptedChatTurns(&svc.store);
+    var started: [cases.len]usize = @splat(0);
+    for (cases, &started) |case, *count| if (case.accepted != null) {
+        const turn = daemon.findChatTurn(try std.fmt.allocPrint(arena, "works-{s}", .{case.id})) orelse return error.TestTurnMissing;
+        turn.provider_invocation_count = count;
+    };
+    try startRecoveredTurns(&daemon, svc);
+    const old = try testIssueResult(try testPrRpc(&daemon, arena, "chat.turns.resumeInterrupted", .{ .auto_resume = true, .sync_before_resume = false }));
+    try std.testing.expectEqual(@as(i64, 5), old.get("resumed").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), old.get("dismissed").?.integer);
+
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case.id});
+        const prefix = if (case.accepted == null) AUTO_RESUME_TURN_PREFIX else "";
+        const turn_id = try std.fmt.allocPrint(arena, "{s}works-{s}", .{ prefix, case.id });
+        if (case.accepted == null and case.runs == null) {
+            try std.testing.expect(daemon.findChatTurn(turn_id) == null);
+        } else {
+            const turn = try AccessTest.settled(&daemon, turn_id);
+            try std.testing.expectEqual(case.runs orelse .supervised, turn.request.access_mode);
+            try std.testing.expectEqual(if (case.runs == null) ChatTurnStatus.failed else .completed, turn.status);
+        }
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        const row = (try svc.store.conn.row(
+            \\select count(*) filter (where m.body like 'This wasn''t continued after the restart.%can''t make Pi ask%'),
+            \\ count(*) filter (where m.author='Resumed after restart')
+            \\from messages m join threads t on t.id=m.thread_id where t.local_thread_id=?
+        , .{case.id})).?;
+        defer row.deinit();
+        try std.testing.expectEqual(@as(i64, @intFromBool(case.runs == null)), row.int(0));
+        if (case.accepted != null) try std.testing.expectEqual(@as(i64, @intFromBool(case.runs != null)), row.int(1));
+    }
+    for (cases, &started) |case, *count| if (case.accepted != null) try std.testing.expectEqual(@as(usize, @intFromBool(case.runs != null)), count.*);
+    // The chat that asked for the work hears that it wasn't done.
+    lockStoreService(svc);
+    defer svc.mutex.unlock();
+    const task = (try svc.store.conn.row("select status,summary from chat_tasks where task_id='works-pi-lowered'", .{})).?;
+    defer task.deinit();
+    try std.testing.expectEqualStrings("failed", task.text(0));
+    try std.testing.expect(std.mem.startsWith(u8, task.text(1), "This wasn't continued after the restart."));
 }
 
 test "a report on a limited device's work gets a supervised turn of its own" {

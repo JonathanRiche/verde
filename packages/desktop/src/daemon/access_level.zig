@@ -25,6 +25,7 @@
 
 const std = @import("std");
 const provider_types = @import("../providers/types.zig");
+const usage = @import("../providers/usage.zig");
 
 pub const Level = @import("../chat/send_runner.zig").AccessMode;
 
@@ -41,6 +42,13 @@ pub const RAISE_REFUSAL = "This chat is supervised, and only the user can give i
 
 /// A supervised companion doesn't move to an agent that acts without asking.
 pub const BRAIN_REFUSAL = "This companion is supervised, and that agent never asks before it acts. Give the companion full access first, or pick another agent.";
+
+/// Instead of going on after a restart, in a chat that is supervised by now.
+pub fn notResumedAlloc(allocator: std.mem.Allocator, provider: []const u8) ![]u8 {
+    const known = std.meta.stringToEnum(provider_types.Provider, provider);
+    const name = if (known == null or known == .custom_acp) "this agent" else usage.providerLabel(known.?);
+    return std.fmt.allocPrint(allocator, "This wasn't continued after the restart. The chat is supervised, and Verde can't make {s} ask before it acts. To go on, give the chat full access and send a message, or use another agent.", .{name});
+}
 
 pub fn lower(a: Level, b: Level) Level {
     return if (a == .supervised or b == .supervised) .supervised else .full_access;
