@@ -9,7 +9,8 @@
 //!   clean now, and paths changed by commits the turn made (HEAD moved);
 //! - before = the start copy, or for a path clean at start its HEAD content
 //!   with checkout filters applied (`git cat-file --filters`), or absent when
-//!   git confirms HEAD doesn't have it (a failed lookup is unrestorable);
+//!   git confirms HEAD doesn't have it (a failed lookup is unrestorable) and
+//!   it wasn't ignored; `new_file` says whether that is certain;
 //! - after = the end copy, or the current bytes for a path clean now;
 //! - attribution = the ledger's decision (mine / shared / unclear / theirs).
 //!
@@ -46,6 +47,9 @@ pub const FileRecord = struct {
     before: Image,
     after: Image,
     attribution: Attribution,
+    /// `before` is absent and the start snapshot proves it: git listed neither
+    /// the file nor a folder around it that it had not looked into.
+    new_file: bool = false,
 };
 
 pub const BuildOptions = struct {
@@ -153,11 +157,16 @@ pub fn build(
                 continue;
             }
             const after: Image = end_repo.images.get(path) orelse currentImage(gpa, io, store, root, path);
+            var new_file = false;
             const before: Image = start_repo.images.get(path) orelse blk: {
                 if (start_repo.head_unknown) break :blk Image.unrestorable("git could not read the last commit");
-                if (base_head == null) break :blk Image.absent;
                 if (in_head.failed.contains(path)) break :blk Image.unrestorable("git could not look it up");
-                const entry = in_head.entries.get(path) orelse break :blk Image.absent;
+                const entry = in_head.entries.get(path) orelse {
+                    // Ignored files are not in the snapshot, but they were there.
+                    if (start_repo.hidden.paths.contains(path)) break :blk Image.unrestorable("ignored by git before, so no copy was saved");
+                    new_file = !maybeUnlisted(start_repo, &in_head, path);
+                    break :blk Image.absent;
+                };
                 switch (entry.kind) {
                     .symlink => break :blk Image.unrestorable("symbolic link"),
                     .submodule => break :blk Image.unrestorable("submodule"),
@@ -177,10 +186,26 @@ pub fn build(
                 .before = before,
                 .after = after,
                 .attribution = attribution,
+                .new_file = new_file,
             });
         }
     }
     return records.items;
+}
+
+/// Whether `path` could have been there at the start without git listing it:
+/// inside an ignored folder, another repository or a submodule. A submodule
+/// whose files git lists now was itself changed, so `in_head` has it.
+fn maybeUnlisted(start_repo: *const git_changes.RepoSnapshot, in_head: *const TreeLookup, path: []const u8) bool {
+    if (start_repo.hidden.unknown) return true;
+    var folder = path;
+    while (std.mem.lastIndexOfScalar(u8, folder, '/')) |slash| {
+        folder = path[0..slash];
+        if (start_repo.hidden.paths.contains(folder)) return true;
+        if (start_repo.images.get(folder)) |image| if (image.kind == .unrestorable) return true;
+        if (in_head.entries.get(folder)) |entry| if (entry.kind == .submodule) return true;
+    }
+    return false;
 }
 
 const TreeEntry = struct {
@@ -439,7 +464,14 @@ pub fn planFile(io: std.Io, store: checkpoint_store.Store, history: PathHistory,
     planned.default_selected = attribution == .mine;
     if (attribution == .shared) planned.reason = "another chat also edited this file at the same time";
     if (attribution == .unclear) planned.reason = "changed while another chat was also working; not sure it was this chat";
+    if (planned.target.kind == .absent and !first.new_file) doubtDeletion(&planned);
     return planned;
+}
+
+/// Offer a deletion without ticking it.
+pub fn doubtDeletion(planned: *Planned) void {
+    planned.default_selected = false;
+    if (planned.reason.len == 0) planned.reason = "not sure this chat created it";
 }
 
 // ---------------------------------------------------------------------------

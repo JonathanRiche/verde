@@ -342,13 +342,41 @@ pub const StatusEntry = struct {
 /// Dirty paths relative to HEAD (staged, unstaged and untracked). Returns null
 /// when the repository has more dirty paths than attribution can track.
 pub fn dirtyPaths(git: *Git, repo: []const u8) Error!?[]StatusEntry {
-    const result = try git.run(repo, &.{ "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", "--ignore-submodules=dirty" }, .{});
+    return statusPaths(git, repo, null);
+}
+
+/// What `git status` leaves out of the dirty paths although it is there.
+pub const HiddenPaths = struct {
+    /// Ignored files, and folders git does not look into: ignored ones and
+    /// other repositories (no trailing slash; their contents are not known).
+    paths: std.StringHashMapUnmanaged(void) = .empty,
+    /// The list is missing or incomplete.
+    unknown: bool = false,
+};
+
+/// Longest wait for a status that also lists ignored files; past it the
+/// snapshot does without them.
+const IGNORED_STATUS_TIMEOUT_MS: i64 = 5_000;
+
+/// `dirtyPaths`, also filling `hidden` (when set) from the same git run. An
+/// ignored folder is one entry and is not read, however much is in it.
+fn statusPaths(git: *Git, repo: []const u8, hidden: ?*HiddenPaths) Error!?[]StatusEntry {
+    const args = [_][]const u8{ "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", "--ignore-submodules=dirty", "--ignored=matching" };
+    const result = if (hidden == null)
+        try git.run(repo, args[0 .. args.len - 1], .{})
+    else
+        try git.run(repo, &args, .{ .timeout_ms = IGNORED_STATUS_TIMEOUT_MS });
     if (!result.ok()) return error.GitUnavailable;
+    if (hidden) |out| out.unknown = std.mem.indexOf(u8, result.stderr, "could not open directory") != null;
     var entries: std.ArrayList(StatusEntry) = .empty;
     var it = std.mem.splitScalar(u8, result.stdout, 0);
     while (it.next()) |record| {
         if (record.len < 4 or record[2] != ' ') continue;
         const path = record[3..];
+        if (hidden) |out| if (record[0] == '!' or path[path.len - 1] == '/') {
+            out.paths.put(git.arena, std.mem.trimEnd(u8, path, "/"), {}) catch return error.OutOfMemory;
+            continue;
+        };
         if (path.len == 0 or path[path.len - 1] == '/') continue;
         if (entries.items.len >= MAX_TRACKED_PATHS) return null;
         entries.append(git.arena, .{ .path = path, .x = record[0], .y = record[1] }) catch return error.OutOfMemory;
@@ -478,6 +506,8 @@ pub const RepoSnapshot = struct {
     /// HEAD could not be read, so nothing is known about files that were
     /// clean when captured.
     head_unknown: bool = false,
+    /// Filled only when captured with a store.
+    hidden: HiddenPaths = .{},
     /// Dirty path -> exact copy; filled only when captured with a store.
     images: std.StringArrayHashMapUnmanaged(checkpoint_store.Image) = .empty,
 };
@@ -525,9 +555,18 @@ pub fn captureSnapshotWith(gpa: std.mem.Allocator, paths: []const []const u8, op
     var repos: std.ArrayList(RepoSnapshot) = .empty;
     for (try reachableRepos(&git, paths)) |top| {
         var repo: RepoSnapshot = .{ .root = arena.dupe(u8, top) catch return error.OutOfMemory };
-        const entries = dirtyPaths(&git, top) catch |err| switch (err) {
+        const with_hidden = if (capture != null) statusPaths(&git, top, &repo.hidden) else dirtyPaths(&git, top);
+        const entries = with_hidden catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => continue,
+            else => blk: {
+                if (capture == null) continue;
+                // Ignored files must not cost the turn its attribution.
+                repo.hidden = .{ .unknown = true };
+                break :blk dirtyPaths(&git, top) catch |again| switch (again) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => continue,
+                };
+            },
         };
         if (capture != null) repo.head = headOidOrUnborn(&git, top) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
