@@ -59,6 +59,7 @@ extern fn verde_browser_linux_test_wheel_delta_scale(delta_x: f64, delta_y: f64,
 extern fn verde_browser_linux_test_wheel_axis(delta_x: f64, delta_y: f64) c_uint;
 extern fn verde_browser_linux_test_wheel_value(delta_x: f64, delta_y: f64, wheel_multiplier: f64) i32;
 extern fn verde_browser_linux_test_web_process_failure_message(crashed: c_int, audio_sink_missing: c_int) ?[*:0]u8;
+extern fn verde_browser_linux_test_text_input_roundtrip() ?[*:0]u8;
 
 const Mutex = struct {
     inner: std.atomic.Mutex = .unlocked,
@@ -566,4 +567,28 @@ test "WPE wheel input keeps discrete steps separate from smooth deltas" {
     try std.testing.expectEqual(@as(f64, 144.0), verde_browser_linux_test_wheel_delta_scale(0.0, -0.25, 1.5));
     try std.testing.expectEqual(@as(c_uint, 1), verde_browser_linux_test_wheel_axis(1.0, 0.0));
     try std.testing.expectEqual(@as(i32, 60), verde_browser_linux_test_wheel_value(1.0, 0.0, 1.5));
+}
+
+test "WPE text input delivers special characters, Unicode, and invalid UTF-8 as data in order" {
+    const raw = verde_browser_linux_test_text_input_roundtrip().?;
+    defer verde_browser_linux_free_string(raw);
+    const json_text = std.mem.span(raw);
+
+    const Snapshot = struct {
+        ta: []const u8,
+        ce: []const u8,
+        pwned: i64,
+    };
+    const parsed = try std.json.parseFromSlice(Snapshot, std.testing.allocator, json_text, .{});
+    defer parsed.deinit();
+
+    try std.testing.expectEqual(@as(i64, 0), parsed.value.pwned);
+    try std.testing.expectEqualStrings(
+        "it's \"quoted\" `tick` \\slash\nline2\ttab\u{1F600}\u{2028}\u{2029}</script>';window.__pwned=1;const _='\u{FFFD}\u{FFFD}ok",
+        parsed.value.ta,
+    );
+    try std.testing.expectEqualStrings(
+        "a'b\"c`d\\e\t\u{1F600}\u{2028}\u{2029}</script>';window.__pwned=2;const _='\u{FFFD}tail",
+        parsed.value.ce,
+    );
 }

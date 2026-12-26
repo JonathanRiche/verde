@@ -2025,6 +2025,17 @@ static void verde_browser_linux_on_internal_script_finished(GObject *object, GAs
     (void)user_data;
 }
 
+static void verde_browser_linux_on_internal_async_js_finished(GObject *object, GAsyncResult *result, gpointer user_data) {
+    GError *error = NULL;
+    JSCValue *value = webkit_web_view_call_async_javascript_function_finish(WEBKIT_WEB_VIEW(object), result, &error);
+    if (error != NULL) {
+        g_error_free(error);
+        return;
+    }
+    if (value != NULL) g_object_unref(value);
+    (void)user_data;
+}
+
 static void verde_browser_linux_run_internal_script(struct verde_browser_linux *browser, const char *script) {
     if (browser == NULL || script == NULL) return;
     webkit_web_view_evaluate_javascript(browser->web_view, script, -1, NULL, "app://verde-browser-input.js", NULL, verde_browser_linux_on_internal_script_finished, browser);
@@ -3082,16 +3093,47 @@ int verde_browser_linux_key_input(struct verde_browser_linux *browser, unsigned 
 }
 
 int verde_browser_linux_text_input(struct verde_browser_linux *browser, const char *text, unsigned int modifiers) {
-    if (browser == NULL || text == NULL || text[0] == '\0') return 0;
+    static const char script[] =
+        "const el=document.activeElement;"
+        "if(!el)return false;"
+        "if(el.isContentEditable){document.execCommand('insertText',false,text);return true;}"
+        "if(el instanceof HTMLInputElement||el instanceof HTMLTextAreaElement){"
+        "const start=el.selectionStart??el.value.length;"
+        "const end=el.selectionEnd??el.value.length;"
+        "const before=el.value.slice(0,start);"
+        "const after=el.value.slice(end);"
+        "el.value=before+text+after;"
+        "const next=start+text.length;"
+        "if(el.setSelectionRange)el.setSelectionRange(next,next);"
+        "el.dispatchEvent(new InputEvent('input',{bubbles:true,data:text,inputType:'insertText'}));"
+        "return true;"
+        "}"
+        "return true;";
+    if (browser == NULL || browser->web_view == NULL || text == NULL || text[0] == '\0') return 0;
     verde_browser_linux_mark_active(browser);
-    char *escaped = g_strescape(text, NULL);
-    char *script = g_strdup_printf(
-        "(function(){const text='%s';const el=document.activeElement;if(!el)return false;if(el.isContentEditable){document.execCommand('insertText',false,text);return true;}if(el instanceof HTMLInputElement||el instanceof HTMLTextAreaElement){const start=el.selectionStart??el.value.length;const end=el.selectionEnd??el.value.length;const before=el.value.slice(0,start);const after=el.value.slice(end);el.value=before+text+after;const next=start+text.length;if(el.setSelectionRange)el.setSelectionRange(next,next);el.dispatchEvent(new InputEvent('input',{bubbles:true,data:text,inputType:'insertText'}));return true;}return true;})()",
-        escaped
+    char *sanitized = NULL;
+    const char *valid_text = text;
+    if (!g_utf8_validate(text, -1, NULL)) {
+        sanitized = g_utf8_make_valid(text, -1);
+        valid_text = sanitized;
+    }
+    GVariantBuilder builder;
+    g_variant_builder_init(&builder, G_VARIANT_TYPE_VARDICT);
+    g_variant_builder_add(&builder, "{sv}", "text", g_variant_new_string(valid_text));
+    GVariant *arguments = g_variant_ref_sink(g_variant_builder_end(&builder));
+    webkit_web_view_call_async_javascript_function(
+        browser->web_view,
+        script,
+        -1,
+        arguments,
+        NULL,
+        "app://verde-browser-input.js",
+        NULL,
+        verde_browser_linux_on_internal_async_js_finished,
+        browser
     );
-    verde_browser_linux_run_internal_script(browser, script);
-    g_free(script);
-    g_free(escaped);
+    g_variant_unref(arguments);
+    g_free(sanitized);
     (void)modifiers;
     return 1;
 }
@@ -3243,3 +3285,156 @@ int verde_browser_linux_context_menu_dismiss(struct verde_browser_linux *browser
 void verde_browser_linux_free_string(char *payload) {
     g_free(payload);
 }
+
+#ifdef VERDE_BROWSER_LINUX_TESTING
+struct verde_browser_linux_test_eval_state {
+    gboolean done;
+    char *result;
+};
+
+static gboolean verde_browser_linux_test_noop_render_buffer(void *user, WPEView *view, WPEBuffer *buffer, const WPERectangle *damage, guint n_damage) {
+    (void)user;
+    (void)damage;
+    (void)n_damage;
+    wpe_view_buffer_rendered(view, buffer);
+    wpe_view_buffer_released(view, buffer);
+    return TRUE;
+}
+
+static void verde_browser_linux_test_on_load_changed(WebKitWebView *web_view, WebKitLoadEvent load_event, gpointer user_data) {
+    (void)web_view;
+    gboolean *finished = user_data;
+    if (load_event == WEBKIT_LOAD_FINISHED) *finished = TRUE;
+}
+
+static void verde_browser_linux_test_on_eval_done(GObject *object, GAsyncResult *result, gpointer user_data) {
+    struct verde_browser_linux_test_eval_state *state = user_data;
+    GError *error = NULL;
+    JSCValue *value = webkit_web_view_evaluate_javascript_finish(WEBKIT_WEB_VIEW(object), result, &error);
+    if (error != NULL) {
+        state->result = g_strdup_printf("EVAL_ERROR:%s", error->message);
+        g_error_free(error);
+    } else if (value != NULL) {
+        state->result = verde_browser_linux_value_to_json_or_string(value);
+        g_object_unref(value);
+    } else {
+        state->result = g_strdup("null");
+    }
+    state->done = TRUE;
+}
+
+static gboolean verde_browser_linux_test_wait_until(const gboolean *flag, gint64 timeout_us) {
+    const gint64 deadline = g_get_monotonic_time() + timeout_us;
+    while (!(*flag)) {
+        if (g_get_monotonic_time() >= deadline) return FALSE;
+        g_main_context_iteration(NULL, FALSE);
+        if (!(*flag)) g_usleep(1000);
+    }
+    return TRUE;
+}
+
+static char *verde_browser_linux_test_eval_sync(WebKitWebView *web_view, const char *script) {
+    struct verde_browser_linux_test_eval_state *state = g_new0(struct verde_browser_linux_test_eval_state, 1);
+    webkit_web_view_evaluate_javascript(web_view, script, -1, NULL, "app://verde-test.js", NULL, verde_browser_linux_test_on_eval_done, state);
+    /* After a timeout the callback may still run, so the state is left to it. */
+    if (!verde_browser_linux_test_wait_until(&state->done, 10 * G_USEC_PER_SEC)) return g_strdup("EVAL_TIMEOUT");
+    char *result = state->result;
+    g_free(state);
+    return result;
+}
+
+char *verde_browser_linux_test_text_input_roundtrip(void) {
+    struct verde_browser_linux *browser = g_new0(struct verde_browser_linux, 1);
+    browser->events = g_queue_new();
+    browser->target_width = 640;
+    browser->target_height = 480;
+    browser->device_scale = 1.0;
+
+    const struct verde_wpe_sink sink = {
+        .render_buffer = verde_browser_linux_test_noop_render_buffer,
+        .buffers_changed = NULL,
+        .user = NULL,
+    };
+    GError *error = NULL;
+    browser->wpe_display = verde_wpe_display_new(NULL, 0, FALSE, &sink, &error);
+    if (browser->wpe_display == NULL) {
+        char *msg = g_strdup_printf("DISPLAY_ERROR:%s", error != NULL ? error->message : "unknown");
+        g_clear_error(&error);
+        g_queue_free(browser->events);
+        g_free(browser);
+        return msg;
+    }
+
+    WebKitNetworkSession *session = webkit_network_session_new_ephemeral();
+    WebKitSettings *settings = webkit_settings_new();
+    browser->web_view = WEBKIT_WEB_VIEW(g_object_new(
+        WEBKIT_TYPE_WEB_VIEW,
+        "display", browser->wpe_display,
+        "web-context", verde_browser_linux_web_context(),
+        "network-session", session,
+        "settings", settings,
+        NULL
+    ));
+    g_object_unref(settings);
+    browser->wpe_view = webkit_web_view_get_wpe_view(browser->web_view);
+    verde_browser_linux_platform_apply_geometry(browser);
+    wpe_view_map(browser->wpe_view);
+
+    gboolean loaded = FALSE;
+    gulong load_sig = g_signal_connect(browser->web_view, "load-changed", G_CALLBACK(verde_browser_linux_test_on_load_changed), &loaded);
+    webkit_web_view_load_html(
+        browser->web_view,
+        "<!doctype html><html><body>"
+        "<textarea id=\"ta\"></textarea>"
+        /* pre-wrap: with normal white space the editor itself turns a tab into a space. */
+        "<div id=\"ce\" contenteditable=\"true\" style=\"white-space:pre-wrap\"></div>"
+        "<script>window.__pwned=0;</script>"
+        "</body></html>",
+        "http://localhost/"
+    );
+    if (!verde_browser_linux_test_wait_until(&loaded, 10 * G_USEC_PER_SEC)) {
+        g_signal_handler_disconnect(browser->web_view, load_sig);
+        g_object_unref(browser->web_view);
+        g_object_unref(session);
+        g_object_unref(browser->wpe_display);
+        g_queue_free(browser->events);
+        g_free(browser);
+        return g_strdup("LOAD_TIMEOUT");
+    }
+    g_signal_handler_disconnect(browser->web_view, load_sig);
+
+    char *focus_ta = verde_browser_linux_test_eval_sync(browser->web_view, "document.getElementById('ta').focus(); true");
+    g_free(focus_ta);
+    verde_browser_linux_text_input(browser, "it's \"quoted\" `tick` \\slash\nline2\ttab", 0);
+    verde_browser_linux_text_input(browser, "\xF0\x9F\x98\x80\xE2\x80\xA8\xE2\x80\xA9</script>';window.__pwned=1;const _='", 0);
+    verde_browser_linux_text_input(browser, "\xFF\xFEok", 0);
+
+    char *focus_ce = verde_browser_linux_test_eval_sync(
+        browser->web_view,
+        "(() => { const ce = document.getElementById('ce'); ce.focus(); const r = document.createRange(); r.selectNodeContents(ce); r.collapse(true); const s = window.getSelection(); s.removeAllRanges(); s.addRange(r); return true; })()"
+    );
+    g_free(focus_ce);
+    verde_browser_linux_text_input(browser, "a'b\"c`d\\e\t", 0);
+    verde_browser_linux_text_input(browser, "\xF0\x9F\x98\x80\xE2\x80\xA8\xE2\x80\xA9</script>';window.__pwned=2;const _='", 0);
+    verde_browser_linux_text_input(browser, "\x80tail", 0);
+
+    char *snapshot = verde_browser_linux_test_eval_sync(
+        browser->web_view,
+        "JSON.stringify({ ta: document.getElementById('ta').value, ce: document.getElementById('ce').textContent, pwned: window.__pwned })"
+    );
+
+    g_object_unref(browser->web_view);
+    g_object_unref(session);
+    g_object_unref(browser->wpe_display);
+    while (!g_queue_is_empty(browser->events)) {
+        struct verde_browser_linux_event *ev = g_queue_pop_head(browser->events);
+        if (ev != NULL) {
+            g_free(ev->payload);
+            g_free(ev);
+        }
+    }
+    g_queue_free(browser->events);
+    g_free(browser);
+    return snapshot;
+}
+#endif
