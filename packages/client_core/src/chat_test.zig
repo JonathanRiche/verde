@@ -4730,3 +4730,52 @@ test "a closed chat is switched to Supervised too" {
     try f.reply("chat.thread.get", .{ .thread = f.host.state.sync.catalog[0], .store_revision = 41 });
     try eql("supervised", p.s(p.get(try f.params("chat.thread.upsert"), "thread"), "access_mode"));
 }
+
+test "a phone paired with Chat access offers only Supervised and no /shell" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try hostWrites(&f, .{ .access_mode = "full_access", .provider = "codex" });
+    _ = try f.intent("thread_open", .{});
+    _ = try f.storage(null, false);
+    f.host.state.chat.threads[0].slash = try h.parse(f.a(), "{\"commands\":[{\"id\":\"shell\",\"name\":\"/shell\"},{\"id\":\"review\",\"name\":\"/review\"}]}");
+    for ([_]bool{ false, true }) |limited| {
+        f.host.state.device = .{ .device_id = "fixture", .supervised_only = limited, .was_ready = true };
+        const data = try composerData(&f);
+        const catalogs = p.get(data, "catalogs");
+        const left: usize = if (limited) 1 else 2;
+        try expect(p.rows(p.get(catalogs, "access")).len == left and p.rows(p.get(catalogs, "slash")).len == left);
+        try expect(p.rows(p.get(catalogs, "unusable")).len == @intFromBool(limited));
+        // The chat keeps the level it has.
+        try eql("full_access", p.s(p.get(data, "selection"), "access"));
+        try expect(p.yes(p.get(data, "can_send")) and p.get(data, "error") == .null);
+    }
+    try eql("supervised", p.s(p.rows(p.get(p.get(try composerData(&f), "catalogs"), "access"))[0], "id"));
+
+    // A chat whose agent never asks can be read, not written to.
+    try hostWrites(&f, .{ .provider = "pi" });
+    const data = try composerData(&f);
+    try expect(!p.yes(p.get(data, "can_send")));
+    try eql("This phone is paired with Chat access, so it can't use an agent that never asks before it acts.", p.s(p.get(data, "error"), "message"));
+    // Not past the button either: a follow-up and a command go around it.
+    for ([_][]const u8{ "send", "followup_submit", "slash_run" }) |tag| {
+        const id = try std.fmt.allocPrint(f.a(), "intent-{d}", .{f.serial});
+        _ = try f.intent(tag, .{ .draft_revision = try draftRevision(&f), .kind = "queue", .command = "/review", .args = "" });
+        for (f.host.state.receipts) |receipt| {
+            if (h.eq(receipt.operation.intent_id, id)) try eql("agent_not_usable", receipt.operation.@"error".?.code);
+        }
+        try eql("failed", receiptState(&f, id).?);
+    }
+}
+
+test "an open chat hears when the phone's limit becomes known" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    _ = try f.intent("thread_open", .{});
+    _ = try f.storage(null, false);
+    var tx = try h.Transaction.init(&f.host);
+    defer tx.deinit();
+    tx.state.device = .{ .device_id = "fixture", .supervised_only = true, .was_ready = true };
+    var announced = false;
+    for (try chat.scopes(&tx, &f.host.state, false)) |selector| announced = announced or std.mem.startsWith(u8, selector, "composer:");
+    try expect(announced);
+}

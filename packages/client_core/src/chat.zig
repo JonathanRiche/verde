@@ -553,6 +553,11 @@ pub const SUPERVISED_UNSAVED = "Supervised (not saved yet)";
 fn supervised(access: ?[]const u8) bool {
     return eq(access orelse FULL_ACCESS, SUPERVISED);
 }
+pub const NEVER_ASKS: h.LocalError = .{ .domain = "lifecycle", .code = "agent_not_usable", .message = "This phone is paired with Chat access, so it can't use an agent that never asks before it acts." };
+/// Whether the host lets this phone write to the chat's agent.
+fn usable(state: *const h.State, t: *const Thread) bool {
+    return !h.device.limited(state) or c.asksFirst(t.saved.selection.provider orelse t.metadata.provider);
+}
 /// Whether a switch to Supervised on this phone hasn't reached the host. Until the chat's
 /// record has been read after a restart, the index says so (`chat_index.State.unsaved`), and
 /// before that is read, any chat may have one.
@@ -1357,6 +1362,10 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
     }
     if (!scope(tx, "chat:write")) {
         reject(tx, id, "insufficient_scope");
+        return true;
+    }
+    if ((eq(tag, "send") or eq(tag, "followup_submit") or eq(tag, "slash_run")) and !usable(&tx.state, t)) {
+        operation(tx, id, "failed", NEVER_ASKS);
         return true;
     }
     if (eq(tag, "send") or eq(tag, "followup_submit")) {
@@ -2789,6 +2798,8 @@ pub fn queryJson(a: A, state: *const h.State, selector: []const u8) E!?[]u8 {
             can_write = true;
         };
         var catalogs = try c.favorites(a, try c.catalogs(a, t.saved.selection, t.dynamic_models, t.slash), t.saved.selection.provider orelse t.metadata.provider, p.get(state.sync.snapshot, "config"));
+        const can_use = usable(state, t);
+        if (h.device.limited(state)) catalogs = try c.limit(a, catalogs, t.saved.selection.provider orelse t.metadata.provider);
         if (t.saved.supervise) {
             const levels = try a.dupe(m.Choice, catalogs.access);
             for (levels) |*level| if (eq(level.id, SUPERVISED)) {
@@ -2796,7 +2807,7 @@ pub fn queryJson(a: A, state: *const h.State, selector: []const u8) E!?[]u8 {
             };
             catalogs.access = levels;
         }
-        return try h.encode(a, m.ComposerView{ .draft = .{ .revision = try decimal(a, t.saved.revision), .text = t.saved.text, .attachments = if (t.send != null and t.send.?.revision == t.saved.revision) try sendAttachments(a, t.send.?) else try attachments(a, t.saved.inputs), .persisted = t.loaded and !t.dirty and t.storage_id == null }, .selection = t.saved.selection, .catalogs = catalogs, .mentions = t.mentions, .provider_ready = state.rpc.phase == .ready, .can_send = can_write and state.rpc.bearer != null and state.rpc.phase == .ready and state.lifecycle == .foreground and t.loaded and t.send == null and !active(t), .can_stop = can_write and active(t) and !t.turn.?.stop_pending, .send_operation = op, .followup = followup, .shell_confirmation = t.confirmation, .@"error" = t.@"error" orelse t.access_error, .reply = t.saved.reply, .can_reply = replySupported(state), .can_ask = can_write and canAsk(state, t) });
+        return try h.encode(a, m.ComposerView{ .draft = .{ .revision = try decimal(a, t.saved.revision), .text = t.saved.text, .attachments = if (t.send != null and t.send.?.revision == t.saved.revision) try sendAttachments(a, t.send.?) else try attachments(a, t.saved.inputs), .persisted = t.loaded and !t.dirty and t.storage_id == null }, .selection = t.saved.selection, .catalogs = catalogs, .mentions = t.mentions, .provider_ready = state.rpc.phase == .ready, .can_send = can_write and can_use and state.rpc.bearer != null and state.rpc.phase == .ready and state.lifecycle == .foreground and t.loaded and t.send == null and !active(t), .can_stop = can_write and active(t) and !t.turn.?.stop_pending, .send_operation = op, .followup = followup, .shell_confirmation = t.confirmation, .@"error" = t.@"error" orelse t.access_error orelse if (can_use) null else NEVER_ASKS, .reply = t.saved.reply, .can_reply = replySupported(state), .can_ask = can_write and canAsk(state, t) });
     }
     var rows_list: std.ArrayList(m.Row) = .empty;
     try rows_list.ensureTotalCapacity(a, t.rows.len + t.overlay.len);
@@ -3053,7 +3064,7 @@ pub fn scopes(tx: *h.Transaction, before: *const h.State, host_changed: bool) E!
     const after = &tx.state;
     const thread_context_changed = @import("orchestration.zig").changed(before, after) or host_changed or before.stale != after.stale or
         before.lifecycle != after.lifecycle or before.network_available != after.network_available or before.rpc.phase != after.rpc.phase;
-    const composer_context_changed = host_changed or before.lifecycle != after.lifecycle or before.rpc.phase != after.rpc.phase or
+    const composer_context_changed = host_changed or h.device.limited(before) != h.device.limited(after) or before.lifecycle != after.lifecycle or before.rpc.phase != after.rpc.phase or
         (before.rpc.bearer == null) != (after.rpc.bearer == null) or
         !equal(V, p.get(before.sync.snapshot, "config"), p.get(after.sync.snapshot, "config")) or
         !equal([]const []const u8, before.rpc.runtime_capabilities, after.rpc.runtime_capabilities);

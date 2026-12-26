@@ -623,3 +623,80 @@ test "No workspace reuses the listed workspace, reopens a closed one, and is fla
     try g.reply("chat.thread.upsert", .{ .store_revision = 7, .applied = true });
     try eql("succeeded", p.s(try g.job(reopen), "state"));
 }
+
+test "a phone paired with Chat access isn't offered what the host refuses it" {
+    const chat_scopes: []const []const u8 = &.{ "chat:read", "chat:write", "runtime:read", "repository:read", "device:read" };
+    var f = try Fixture.init(chat_scopes, &.{});
+    defer f.deinit();
+    const pi: struct { workspace_id: []const u8 = "ws-1", provider: []const u8 = "pi" } = .{};
+    _ = try f.intent("new_chat_select", pi);
+    // Not known yet: everything as before.
+    var chat_view = p.get(try f.view(), "new_chat");
+    for (p.rows(p.get(chat_view, "providers"))) |row| try expect(p.yes(p.get(row, "enabled")));
+    try expect(p.rows(p.get(p.get(chat_view, "catalogs"), "access")).len == 2 and p.yes(p.get(chat_view, "can_create")));
+
+    try f.reply("device.self.get", .{ .device_id = "fixture", .preset = "chat", .max_access_mode = "supervised" });
+    chat_view = p.get(try f.view(), "new_chat");
+    for (p.rows(p.get(chat_view, "providers"))) |row| {
+        const blocked = h.eq(p.s(row, "id"), "pi");
+        try expect(p.yes(p.get(row, "enabled")) != blocked);
+        if (blocked) try eql("Never asks before it acts", p.s(row, "reason"));
+    }
+    try expect(!p.yes(p.get(chat_view, "can_create")));
+    try eql("agent_not_usable", p.s(p.get(chat_view, "error"), "code"));
+    try eql("supervised", p.s(p.get(chat_view, "selection"), "access"));
+    const levels = p.rows(p.get(p.get(chat_view, "catalogs"), "access"));
+    try expect(levels.len == 1);
+    try eql("supervised", p.s(levels[0], "id"));
+
+    // A new chat starts supervised, whatever an older view still had.
+    _ = try f.intent("new_chat_select", .{ .workspace_id = "ws-1", .provider = "claude" });
+    try expect(p.yes(p.get(p.get(try f.view(), "new_chat"), "can_create")));
+    _ = try f.intent("thread_create", .{ .workspace_id = "ws-1", .provider = "claude", .access = "full_access" });
+    try f.reply("daemon.client.register", .{ .client_id = "client" });
+    try eql("supervised", p.s(p.get(try f.params("chat.thread.upsert"), "thread"), "access_mode"));
+}
+
+test "a new chat of a phone paired with Chat access doesn't start on an agent that never asks" {
+    var f = try Fixture.initWith(all_scopes, &.{},
+        \\{"store_revision":5,"config":{"chat":{"new_chat_provider":"pi"}},"snapshot":{"workspaces":[{"workspace_id":"ws-1","label":"One","path":"/one","provider":"pi","archived":false,"threads":[]}]}}
+    );
+    defer f.deinit();
+    _ = try f.intent("new_chat_select", .{ .workspace_id = "ws-1" });
+    try eql("pi", f.host.state.manage.selection.provider.?);
+    f.host.state.manage.chat_workspace = null;
+    f.host.state.device = .{ .device_id = "fixture", .supervised_only = true, .was_ready = true };
+    _ = try f.intent("new_chat_select", .{ .workspace_id = "ws-1" });
+    try eql("codex", f.host.state.manage.selection.provider.?);
+}
+
+test "what the phone may do is asked at every connection, and is unknown after pairing again" {
+    var f = try Fixture.init(&.{ "chat:read", "chat:write", "device:read" }, &.{});
+    defer f.deinit();
+    const device = h.device;
+    _ = try f.event("client_info", .{ .platform = "android", .app_version = "1", .build = "1" });
+    // Too busy to answer: asked again later, not at once.
+    try f.reject("device.self.get", "store_busy", null);
+    try expect(f.pending("device.self.get") == 0);
+    f.now += 30_000;
+    _ = try f.event("client_info", .{ .platform = "android", .app_version = "1", .build = "1" });
+    // Open screens hear of it.
+    const call = try f.find("device.self.get");
+    const batch = try f.event("http_response", .{ .effect_id = call.effect_id, .generation = try std.fmt.allocPrint(f.a(), "{d}", .{f.host.state.generation}), .status = 200, .headers = .{}, .body_base64 = try rpc.encodeBase64(f.a(), try h.encode(f.a(), .{ .jsonrpc = "2.0", .id = call.id, .result = .{ .device_id = "fixture", .max_access_mode = "supervised" } })), .@"error" = @as(?u8, null) });
+    try expect(std.mem.indexOf(u8, try h.encode(f.a(), batch), "\"manage\"") != null);
+    try expect(device.limited(&f.host.state) and f.pending("device.self.get") == 0);
+    // A failed answer changes nothing, the next one counts.
+    for ([_]bool{ true, false }) |fails| {
+        f.host.state.rpc.phase = .handshaking;
+        _ = try f.event("client_info", .{ .platform = "android", .app_version = "1", .build = "1" });
+        f.host.state.rpc.phase = .ready;
+        _ = try f.event("client_info", .{ .platform = "android", .app_version = "1", .build = "1" });
+        try expect(f.pending("device.self.get") == 1);
+        if (fails) try f.reject("device.self.get", "store_busy", null) else try f.reply("device.self.get", .{ .device_id = "fixture", .max_access_mode = "full_access" });
+        try expect(device.limited(&f.host.state) == fails);
+    }
+    f.host.state.device.supervised_only = true;
+    try expect(device.limited(&f.host.state));
+    f.host.state.auth.credential.?.device_id = "paired again";
+    try expect(!device.limited(&f.host.state));
+}

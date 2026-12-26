@@ -1123,6 +1123,7 @@ struct ChatCatalogs: Codable {
     var `access`: [ChatChoice] = []
     var `speeds`: [ChatChoice] = []
     var `slash`: [ChatChoice] = []
+    var `unusable`: [ChatChoice] = []
     var `default_model_label`: String? = nil
     var `default_effort_label`: String? = nil
 }
@@ -1134,6 +1135,7 @@ extension ChatCatalogs {
         case `access`
         case `speeds`
         case `slash`
+        case `unusable`
         case `default_model_label`
         case `default_effort_label`
     }
@@ -1154,6 +1156,9 @@ extension ChatCatalogs {
         if !c.contains(.`slash`) { self.`slash` = [] } else {
         self.`slash` = try c.decode([ChatChoice].self, forKey: .`slash`)
         }
+        if !c.contains(.`unusable`) { self.`unusable` = [] } else {
+        self.`unusable` = try c.decode([ChatChoice].self, forKey: .`unusable`)
+        }
         if !c.contains(.`default_model_label`) { self.`default_model_label` = nil } else {
         self.`default_model_label` = try c.decodeIfPresent(String.self, forKey: .`default_model_label`)
         }
@@ -1168,6 +1173,7 @@ extension ChatCatalogs {
         try c.encode(self.`access`, forKey: .`access`)
         try c.encode(self.`speeds`, forKey: .`speeds`)
         try c.encode(self.`slash`, forKey: .`slash`)
+        try c.encode(self.`unusable`, forKey: .`unusable`)
         try c.encode(self.`default_model_label`, forKey: .`default_model_label`)
         try c.encode(self.`default_effort_label`, forKey: .`default_effort_label`)
     }

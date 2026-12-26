@@ -262,8 +262,8 @@ internal fun Picker(label: String, value: String, choices: List<ChatChoice>, ena
             DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
                 LiveOverMenu()
                 choices.forEach { choice ->
-                    // An optional second line (e.g. a voice's "Female · multilingual").
-                    val description = descriptions[choice.id].orEmpty()
+                    // An optional second line (e.g. a voice's "Female · multilingual"), or why it can't be picked.
+                    val description = descriptions[choice.id] ?: choice.reason?.takeIf { !choice.enabled }.orEmpty()
                     DropdownMenuItem(text = {
                             if (description.isEmpty()) Text(choice.label) else Column {
                                 Text(choice.label)

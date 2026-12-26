@@ -41,6 +41,7 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.BorderStroke
@@ -1024,7 +1025,9 @@ internal fun draftAttachmentCount(mimes: List<String>, noun: String = "photo"): 
 /** S44: the strip's count, "16 photos". */
 internal fun draftImageCount(count: Int): String = if (count == 1) "1 photo" else "$count photos"
 
-internal fun composerChoiceLabel(choices: List<ChatChoice>, id: String?) = choices.find { it.id == (id ?: "") }?.label ?: id?.takeIf { it.isNotEmpty() }
+/** A phone paired with Chat access isn't offered Full access, but a chat can have it. */
+internal fun composerChoiceLabel(choices: List<ChatChoice>, id: String?) =
+    choices.find { it.id == (id ?: "") }?.label ?: if (id == DEFAULT_ACCESS) "Full access" else id?.takeIf { it.isNotEmpty() }
 
 /**
  * S5: what the Access chip says — the chosen mode ("Supervised", "Full access"), or the mode a
@@ -1328,13 +1331,17 @@ private fun SettingGlyph(resource: Int, fill: Float = 1f) {
         }
 }
 
+/** Every agent; one this phone can't use is greyed out with the reason. */
+internal fun providerChoices(c: ChatCatalogs): List<ChatChoice> =
+    PROVIDERS.map { (id, label) -> c.unusable.find { it.id == id } ?: ChatChoice(id, label) }
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun PickerSheet(kind: ComposerPicker, view: ChatComposerView, provider: String?, anchor: Rect?, onDismiss: () -> Unit, onPick: (String) -> Unit) {
     val c = view.catalogs
     val s = view.selection
     val (title, choices, current) = when (kind) {
-        ComposerPicker.Provider -> Triple("Provider", PROVIDERS.map { ChatChoice(it.first, it.second) }, provider)
+        ComposerPicker.Provider -> Triple("Provider", providerChoices(c), provider)
         // Desktop favourites first, otherwise in catalog order.
         ComposerPicker.Model -> Triple("Model", modelChoices(c).sortedByDescending { it.favorite }, modelCurrent(c, s.model))
         ComposerPicker.Effort -> Triple("Reasoning effort", c.efforts, s.effort ?: "")
@@ -1404,7 +1411,7 @@ private fun PickerRows(kind: ComposerPicker, choices: List<ChatChoice>, current:
                     else -> null
                 }
                 VerdeListRow(
-                    headlineContent = { Text(pickerRowLabel(kind, choice, c)) },
+                    headlineContent = { Text(pickerRowLabel(kind, choice, c), Modifier.alpha(if (choice.enabled) 1f else .38f)) },
                     supportingContent = subtitle?.let { { Text(it) } },
                     leadingContent = {
                         when (kind) {

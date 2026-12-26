@@ -56,6 +56,14 @@ with the thread record and in `chat_index` (`unsaved`), so after a restart it is
 once connected, without opening the chat. If the host refuses it, the composer shows
 the access that counts and says why; a waiting follow-up pauses.
 
+When a connection becomes ready, the core asks what this phone may do
+(`device.self.get`, `max_access_mode`). For a phone limited to supervised work (paired
+with Chat access) the views leave out what the host refuses it: `catalogs.access` has
+only Supervised, Codex' `/shell` is missing, `catalogs.unusable` and
+`new_chat.providers` name the agents that never ask before they act, with the reason,
+and a chat with such an agent can't be sent to. A new chat starts supervised. Until
+the host has answered, everything is offered and the host's refusal decides.
+
 Hosts up to v0.1.137 can write back the full access of a message they had just
 accepted. If a turn was running at the save and the lists read in the 30 s after it say
 full access, Supervised is saved once more. A list older than the save is ignored.

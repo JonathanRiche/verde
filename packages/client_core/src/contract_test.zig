@@ -1762,6 +1762,9 @@ test "K-14 contract: real core pairs, syncs, runs an approval turn, and signs ou
         try std.testing.expectEqualStrings("K-14 renamed", str(get(read, "thread"), "title"));
     }
 
+    // The host said what this phone may do: here everything.
+    try std.testing.expect(core.host.state.device.device_id.len > 0 and !h.device.limited(&core.host.state));
+
     // A switch to Supervised reaches the daemon without a message; full access goes with the next one.
     // A draft with an image, as the computer leaves one, stays.
     {

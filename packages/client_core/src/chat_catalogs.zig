@@ -115,6 +115,30 @@ fn addSlash(a: A, dest: *[]const m.Choice, item: m.Choice) h.ApiError!void {
 fn slashName(label: []const u8) []const u8 {
     return std.mem.trimStart(u8, std.mem.trim(u8, label, " \t"), "/");
 }
+/// Whether the host can make this provider's agent ask before it acts, as it judges itself
+/// (`access_level.asksWhenSupervised`). A custom or unknown agent can't be made to.
+pub fn asksFirst(provider: []const u8) bool {
+    for ([_][]const u8{ "claude", "codex", "cursor", "grok", "antigravity", "fx", "muse", "opencode" }) |known| if (eq(provider, known)) return true;
+    return false;
+}
+/// The agents a phone limited to supervised work can't use (`device.limited`).
+pub fn unusable(a: A) h.ApiError![]const m.Choice {
+    var out: []const m.Choice = &.{};
+    for (@import("manage.zig").providers) |item| if (!asksFirst(item[0])) try append(m.Choice, a, &out, .{ .id = item[0], .label = item[1], .enabled = false, .reason = "Never asks before it acts" });
+    return out;
+}
+/// Leaves out what the host refuses a phone limited to supervised work.
+pub fn limit(a: A, catalog: m.Catalogs, provider: []const u8) h.ApiError!m.Catalogs {
+    var out = catalog;
+    out.access = try choices(a, &.{"supervised"});
+    out.unusable = try unusable(a);
+    // Codex runs it outside its sandbox.
+    if (eq(provider, "codex")) {
+        out.slash = &.{};
+        for (catalog.slash) |item| if (!eq(slashName(item.label), "shell")) try append(m.Choice, a, &out.slash, item);
+    }
+    return out;
+}
 /// Marks models starred in the desktop config (`config.chat.favorite_models`) for this provider.
 pub fn favorites(a: A, catalog: m.Catalogs, provider: []const u8, config: V) h.ApiError!m.Catalogs {
     const starred = p.rows(p.get(p.get(config, "chat"), "favorite_models"));

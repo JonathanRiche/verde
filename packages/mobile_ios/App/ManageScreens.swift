@@ -202,6 +202,8 @@ struct NewChatScreen: View {
                     let title = newChatMenuLabel(label, item, defaultModel: catalogs?.default_model_label) + (item.favorite ? " ★" : "")
                     Button { Task { await manage.select(workspace, update(item.id)) } } label: {
                         if current { Label(title, systemImage: "checkmark") } else { Text(title) }
+                        // A second text is the menu row's second line.
+                        if !item.enabled, let reason = item.reason { Text(reason) }
                     }.disabled(!item.enabled)
                 }
             } label: {

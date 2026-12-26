@@ -6,8 +6,10 @@ import AVFoundation
 import UIKit
 #endif
 
+/// A phone paired with Chat access isn't offered Full access, but a chat can have it.
 func composerChoiceLabel(_ choices: [ChatChoice], value: String?) -> String {
     choices.first { $0.id == (value ?? "") }?.label
+        ?? (value == defaultAccessID ? "Full access" : nil)
         ?? value.flatMap { $0.isEmpty ? nil : $0 } ?? "Auto"
 }
 
@@ -188,6 +190,13 @@ func composerEffortLabel(_ efforts: [ChatChoice], value: String?, defaultLabel: 
         return "Auto · " + defaultLabel
     }
     return composerChoiceLabel(efforts, value: value)
+}
+
+/// Every agent; one this phone can't use is greyed out with the reason.
+func composerProviderChoices(unusable: [ChatChoice]) -> [ChatChoice] {
+    ["codex", "claude", "cursor", "opencode", "pi", "fx", "grok", "antigravity", "muse"].map { id in
+        unusable.first { $0.id == id } ?? ChatChoice(id: id, label: id.capitalized)
+    }
 }
 
 /// The short chip labels, the same table as Android (S25): effort Low/Med/High/Auto, speed
@@ -1210,7 +1219,7 @@ struct ChatComposer: View {
     }
     private func choices(_ picker: ComposerPicker) -> [ChatChoice] {
         switch picker {
-        case .provider: return ["codex", "claude", "cursor", "opencode", "pi", "fx", "grok", "antigravity", "muse"].map { ChatChoice(id: $0, label: $0.capitalized) }
+        case .provider: return composerProviderChoices(unusable: model.view?.catalogs.unusable ?? [])
         case .model: return model.view?.catalogs.models ?? []
         case .effort: return model.view?.catalogs.efforts ?? []
         case .access: return model.view?.catalogs.access ?? []
