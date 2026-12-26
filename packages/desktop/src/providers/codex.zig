@@ -356,6 +356,9 @@ pub const Client = struct {
     reviewer: codex_reviewer.Support = .answers,
     /// The 180 in 0.180.0, if that can be told.
     codex_minor: ?u64 = null,
+    /// Whether Codex is to wait for the person's answer to `ask_user`. Not when
+    /// the user's own config says how long Verde's tools may take.
+    verde_waits: bool = true,
     /// While set, `watched_unload` turns true when Codex says it unloaded this
     /// thread. Borrowed.
     watched_thread: ?[]const u8 = null,
@@ -1739,7 +1742,7 @@ pub const Client = struct {
         const cwd = request.cwd orelse return error.NoFolder;
         const url = try self.verdeUrlTakingKeyAlloc(cwd, null, request);
         errdefer self.allocator.free(url);
-        return .{ .url = url, .key = try codex_chat_keys.keyFor(turn, server, null, .{ .url = url, .cwd = cwd }) };
+        return .{ .url = url, .key = try codex_chat_keys.keyFor(turn, server, null, .{ .url = url, .cwd = cwd }), .waits = self.verde_waits };
     }
 
     /// Whether the turn's chat works in a temp folder of its own
@@ -1778,6 +1781,7 @@ pub const Client = struct {
         var parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, payload, .{});
         defer parsed.deinit();
         if (!verdeTakesChatKey(parsed.value, url)) return error.OtherVerdeServer;
+        self.verde_waits = !verdeHasOwnTimeout(parsed.value);
         return url;
     }
 
@@ -2051,6 +2055,7 @@ pub const Client = struct {
         var sent: SentKey = .{
             .url = place.url,
             .key = if (plan.turn) |turn| try codex_chat_keys.keyFor(turn, plan.server, thread_id, place) else plan.held_key.?,
+            .waits = self.verde_waits,
         };
         defer std.crypto.secureZero(u8, &sent.key);
         return self.resumeThreadOnceAlloc(thread_id, plan, &sent, wait);
@@ -3352,6 +3357,8 @@ pub const Client = struct {
 const SentKey = struct {
     key: codex_chat_keys.Key,
     url: []const u8,
+    /// See `Client.verde_waits`.
+    waits: bool = true,
 
     fn deinit(self: *SentKey, allocator: std.mem.Allocator) void {
         std.crypto.secureZero(u8, &self.key);
@@ -3511,6 +3518,11 @@ fn writeChatKeyConfig(stringify: *std.json.Stringify, sent: *const SentKey) !voi
     try stringify.write(provider_mcp.CODEX_OWN_ENVIRONMENT);
     try stringify.objectField(verde ++ "http_headers." ++ provider_mcp.CHAT_KEY_HEADER);
     try stringify.write(@as([]const u8, &sent.key));
+    // Also for a `verde` that was registered before this belonged to it.
+    if (sent.waits) {
+        try stringify.objectField(verde ++ provider_mcp.CODEX_TIMEOUT_KEY);
+        try stringify.write(provider_mcp.PERSON_WAIT_SECONDS);
+    }
 }
 
 /// Verde's MCP address, as it is registered with the providers.
@@ -3537,6 +3549,13 @@ fn initializedChatKeySupport(allocator: std.mem.Allocator, payload: []const u8, 
     if (release.order(.{ .major = 0, .minor = 0, .patch = 0 }) == .eq) return .unknown;
     if (release.order(chatKeyMinVersion(os)) == .lt) return .too_old;
     return if (version.pre == null) .known else .unknown;
+}
+
+/// Whether the user has said how long Codex waits for Verde's tools.
+fn verdeHasOwnTimeout(result: std.json.Value) bool {
+    const servers = getObjectField(getObjectField(result, "config") orelse return false, "mcp_servers") orelse return false;
+    const verde = getObjectField(servers, "verde") orelse return false;
+    return (getObjectField(verde, provider_mcp.CODEX_TIMEOUT_KEY) orelse .null) != .null;
 }
 
 /// Judges what `config/read` answered for a chat's folder.

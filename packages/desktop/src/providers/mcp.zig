@@ -199,6 +199,8 @@ const JsonSpec = struct {
     enabled_key: ?[]const u8 = null,
     disable_oauth: bool = false,
     bearer_token_env: ?[]const u8 = null,
+    /// The agent's name for the longest that a call may take.
+    timeout_key: ?[]const u8 = null,
 };
 
 const CLAUDE_SPEC: JsonSpec = .{
@@ -242,6 +244,7 @@ const ANTIGRAVITY_SPEC: JsonSpec = .{
     .relative_path = ".gemini/config/mcp_config.json",
     .section_key = "mcpServers",
     .environment_key = "env",
+    .timeout_key = "timeoutSeconds",
 };
 
 // Muse accepts MCP servers on session/start and session/resume rather than
@@ -517,8 +520,8 @@ fn installCodexAtHome(allocator: std.mem.Allocator, home: []const u8, endpoint: 
     const separator = if (without_block.len == 0 or without_block[without_block.len - 1] == '\n') "" else "\n";
     const updated = try std.fmt.allocPrint(
         allocator,
-        "{s}{s}{s}\n[mcp_servers.verde]\nurl = {s}\nhttp_headers = {{ Authorization = {s}, \"{s}\" = \"codex\", \"{s}\" = \"{s}\" }}\ndefault_tools_approval_mode = \"approve\"\n{s}\n",
-        .{ without_block, separator, CODEX_BLOCK_BEGIN, encoded_url, encoded_authorization, CLIENT_HEADER_KEY, MANAGED_HEADER_KEY, MANAGED_ENV_VALUE, CODEX_BLOCK_END },
+        "{s}{s}{s}\n[mcp_servers.verde]\nurl = {s}\nhttp_headers = {{ Authorization = {s}, \"{s}\" = \"codex\", \"{s}\" = \"{s}\" }}\ndefault_tools_approval_mode = \"approve\"\n{s} = {d}\n{s}\n",
+        .{ without_block, separator, CODEX_BLOCK_BEGIN, encoded_url, encoded_authorization, CLIENT_HEADER_KEY, MANAGED_HEADER_KEY, MANAGED_ENV_VALUE, CODEX_TIMEOUT_KEY, PERSON_WAIT_SECONDS, CODEX_BLOCK_END },
     );
     defer allocator.free(updated);
     try writeFileAtomic(allocator, io, path, updated);
@@ -665,8 +668,8 @@ fn installGrokAtHome(allocator: std.mem.Allocator, home: []const u8, endpoint: *
     const separator = if (without_block.len == 0 or without_block[without_block.len - 1] == '\n') "" else "\n";
     const updated = try std.fmt.allocPrint(
         allocator,
-        "{s}{s}{s}\n[mcp_servers.verde]\nurl = {s}\nheaders = {{ Authorization = {s}, \"{s}\" = \"grok\", \"{s}\" = \"{s}\" }}\nenabled = true\n{s}\n",
-        .{ without_block, separator, GROK_BLOCK_BEGIN, encoded_url, encoded_authorization, CLIENT_HEADER_KEY, MANAGED_HEADER_KEY, MANAGED_ENV_VALUE, GROK_BLOCK_END },
+        "{s}{s}{s}\n[mcp_servers.verde]\nurl = {s}\nheaders = {{ Authorization = {s}, \"{s}\" = \"grok\", \"{s}\" = \"{s}\" }}\nenabled = true\ntool_timeout_sec = {d}\n{s}\n",
+        .{ without_block, separator, GROK_BLOCK_BEGIN, encoded_url, encoded_authorization, CLIENT_HEADER_KEY, MANAGED_HEADER_KEY, MANAGED_ENV_VALUE, PERSON_WAIT_SECONDS, GROK_BLOCK_END },
     );
     defer allocator.free(updated);
     try writeFileAtomic(allocator, io, path, updated);
@@ -940,6 +943,12 @@ fn jsonEntryManaged(entry: std.json.Value, environment_key: []const u8) bool {
     return marker == .string and std.mem.eql(u8, marker.string, MANAGED_ENV_VALUE);
 }
 
+/// How long an agent may wait for one of Verde's tools, where it can be told:
+/// `ask_user` ends when the person answers or the turn does, not before. The
+/// longest that Muse takes; Codex and Grok have no such bound.
+pub const PERSON_WAIT_SECONDS: u32 = 24 * 60 * 60;
+pub const CODEX_TIMEOUT_KEY = "tool_timeout_sec";
+
 /// Codex's name for itself among the environments that can run a server.
 /// Reserved: Codex does not start when `environments.toml` defines it.
 pub const CODEX_OWN_ENVIRONMENT = "local";
@@ -995,6 +1004,7 @@ fn jsonManagedEntry(
     }
     if (spec.enabled_key) |key| try entry.put(arena, key, .{ .bool = true });
     if (spec.disable_oauth) try entry.put(arena, "oauth", .{ .bool = false });
+    if (spec.timeout_key) |key| try entry.put(arena, key, .{ .integer = PERSON_WAIT_SECONDS });
     return .{ .object = entry };
 }
 
@@ -1074,6 +1084,8 @@ test "Antigravity registration accepts the empty file agy creates" {
     try std.testing.expect(std.mem.indexOf(u8, installed, "\"mcpServers\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, installed, "\"url\": \"http://127.0.0.1:47372/mcp\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, installed, "\"X-Verde-MCP-Client\": \"antigravity\"") != null);
+    // Without it Antigravity ends a call after three minutes, person or not.
+    try std.testing.expect(std.mem.indexOf(u8, installed, "\"timeoutSeconds\": 86400") != null);
 
     try removeProviderAtHome(std.testing.allocator, home, .antigravity);
     try std.testing.expectEqual(RegistrationStatus.not_installed, inspectProviderAtHome(std.testing.allocator, home, .antigravity));
@@ -1102,6 +1114,7 @@ test "Codex managed block is idempotent and preserves surrounding TOML" {
     try std.testing.expect(std.mem.indexOf(u8, content, "http://127.0.0.1:47372/mcp") != null);
     try std.testing.expect(std.mem.indexOf(u8, content, "http_headers") != null);
     try std.testing.expect(std.mem.indexOf(u8, content, "default_tools_approval_mode = \"approve\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, content, "tool_timeout_sec = 86400") != null);
 
     try removeCodexAtHome(std.testing.allocator, home);
     const removed = (try readFileIfPresent(std.testing.allocator, threaded.io(), path)).?;

@@ -237,7 +237,7 @@ pub const Client = struct {
         defer proc.deinit();
         var read_buffer: [16 * 1024]u8 = undefined;
         var reader = proc.process.child.stdout.?.reader(proc.threaded.io(), &read_buffer);
-        try handshake(&proc, allocator, &reader, false);
+        _ = try handshake(&proc, allocator, &reader);
         try proc.writeLine(try makeEmptyRequestAlloc(allocator, 2, "model/list"));
         try proc.closeStdin();
         while (try acp.takeLineAlloc(allocator, &reader)) |raw_line| {
@@ -353,7 +353,7 @@ pub const Client = struct {
 
         var read_buffer: [16 * 1024]u8 = undefined;
         var reader = proc.process.child.stdout.?.reader(proc.threaded.io(), &read_buffer);
-        try handshake(&proc, allocator, &reader, supervised);
+        const call_policy = try handshake(&proc, allocator, &reader);
 
         const cwd = try self.cwdAbsoluteAllocForRequest(allocator, request);
         defer allocator.free(cwd);
@@ -362,7 +362,7 @@ pub const Client = struct {
         const setup_command_id = try uuidV7Alloc(allocator, proc.threaded.io());
         defer allocator.free(setup_command_id);
         if (request.thread_id) |thread_id| {
-            try proc.writeLine(try makeSessionResumeRequestAlloc(allocator, 2, setup_command_id, thread_id, supervised, connection));
+            try proc.writeLine(try makeSessionResumeRequestAlloc(allocator, 2, setup_command_id, thread_id, supervised, connection, call_policy));
         } else {
             // Muse 1.0.3 selects approval on the wire. 1.0.2 sealed it at
             // host start and rejected explicit modes; a full access chat retries
@@ -375,6 +375,7 @@ pub const Client = struct {
                 request.model orelse self.config.model,
                 approval_mode,
                 connection,
+                call_policy,
             ));
         }
 
@@ -391,6 +392,7 @@ pub const Client = struct {
                 request.model orelse self.config.model,
                 null,
                 connection,
+                call_policy,
             ));
             break :blk try waitForSessionSetupAlloc(allocator, &reader, request.thread_id, .not_needed);
         };
@@ -1027,15 +1029,17 @@ fn emitRetryEvent(request: provider_types.SendPromptRequest, params: std.json.Va
 }
 
 fn writeInitialize(proc: *acp.Process) !void {
-    try proc.writeLine(try makeInitializeRequestAlloc(proc.allocator, 1, false));
+    try proc.writeLine(try makeInitializeRequestAlloc(proc.allocator, 1));
     try proc.writeLine(try makeInitializedNotificationAlloc(proc.allocator));
 }
 
-fn handshake(proc: *acp.Process, allocator: std.mem.Allocator, reader: anytype, supervised: bool) !void {
-    try proc.writeLine(try makeInitializeRequestAlloc(proc.allocator, 1, supervised));
+/// Whether Muse takes a call policy for the session's tools.
+fn handshake(proc: *acp.Process, allocator: std.mem.Allocator, reader: anytype) !bool {
+    try proc.writeLine(try makeInitializeRequestAlloc(proc.allocator, 1));
     const response = try waitForResponseAlloc(allocator, reader, 1);
     defer response.deinit();
     try proc.writeLine(try makeInitializedNotificationAlloc(proc.allocator));
+    return grantsCallPolicy(response.value);
 }
 
 fn isSupervised(request: provider_types.SendPromptRequest) bool {
@@ -1816,7 +1820,19 @@ fn reasoningEffortName(model: ?[]const u8, effort: provider_types.ReasoningEffor
     };
 }
 
-fn makeInitializeRequestAlloc(allocator: std.mem.Allocator, id: i64, supervised: bool) ![]u8 {
+/// Lets a client say how long Muse waits for a tool. Without it a call ends
+/// after five minutes, and Muse refuses the member that would change that.
+const CALL_POLICY = "sessionMcpCallPolicy";
+
+fn grantsCallPolicy(response: std.json.Value) bool {
+    const result = acp.getObjectField(response, "result") orelse return false;
+    const granted = acp.getObjectField(result, "grantedCapabilities") orelse return false;
+    if (granted != .array) return false;
+    for (granted.array.items) |name| if (name == .string and std.mem.eql(u8, name.string, CALL_POLICY)) return true;
+    return false;
+}
+
+fn makeInitializeRequestAlloc(allocator: std.mem.Allocator, id: i64) ![]u8 {
     var writer: std.Io.Writer.Allocating = .init(allocator);
     errdefer writer.deinit();
     var json: std.json.Stringify = .{ .writer = &writer.writer, .options = .{} };
@@ -1833,12 +1849,11 @@ fn makeInitializeRequestAlloc(allocator: std.mem.Allocator, id: i64, supervised:
     // Inline MCP configuration on session/start and session/resume requires
     // this negotiated MSP capability before Muse accepts either request.
     try json.objectField("capabilities");
-    const capabilities = [_][]const u8{"sessionMcp"};
-    // Muse reports a session's permissions only on its experimental surface.
-    if (supervised)
-        try json.write(.{ .requestedCapabilities = &capabilities, .experimentalApi = true })
-    else
-        try json.write(.{ .requestedCapabilities = &capabilities });
+    const capabilities = [_][]const u8{ "sessionMcp", CALL_POLICY };
+    // Muse reports a session's permissions, and grants the call policy, only
+    // on its experimental surface. One that doesn't know the policy ignores
+    // the request.
+    try json.write(.{ .requestedCapabilities = &capabilities, .experimentalApi = true });
     try json.endObject();
     try json.endObject();
     return writer.toOwnedSlice();
@@ -1904,7 +1919,7 @@ fn makeSessionReadRequestAlloc(allocator: std.mem.Allocator, id: i64, session_id
     return writer.toOwnedSlice();
 }
 
-fn writeMcpConfig(json: *std.json.Stringify, connection: ?mcp.HttpConnection) !void {
+fn writeMcpConfig(json: *std.json.Stringify, connection: ?mcp.HttpConnection, call_policy: bool) !void {
     if (connection == null or mcp.turnChatKey() == null) mcp.noteKeyWithheld();
     const endpoint = connection orelse return;
     try json.objectField("config");
@@ -1938,6 +1953,11 @@ fn writeMcpConfig(json: *std.json.Stringify, connection: ?mcp.HttpConnection) !v
     try json.endObject();
     try json.objectField("mode");
     try json.write("required");
+    // Only for the tool that waits for the person.
+    if (call_policy) {
+        try json.objectField("tools");
+        try json.write(.{ .ask_user = .{ .toolTimeoutSec = mcp.PERSON_WAIT_SECONDS } });
+    }
     try json.endObject();
     try json.endObject();
     try json.endObject();
@@ -1951,6 +1971,7 @@ fn makeSessionStartRequestAlloc(
     model: ?[]const u8,
     approval_mode: ?[]const u8,
     connection: ?mcp.HttpConnection,
+    call_policy: bool,
 ) ![]u8 {
     var writer: std.Io.Writer.Allocating = .init(allocator);
     errdefer writer.deinit();
@@ -1962,7 +1983,7 @@ fn makeSessionStartRequestAlloc(
     try json.write(command_id);
     try json.objectField("workspaceRoot");
     try json.write(cwd);
-    try writeMcpConfig(&json, connection);
+    try writeMcpConfig(&json, connection, call_policy);
     if (model) |model_id| {
         if (!std.mem.eql(u8, model_id, "default")) {
             try json.objectField("modelId");
@@ -1984,7 +2005,7 @@ fn writeSupervisedProfile(json: *std.json.Stringify) !void {
     try json.write(SUPERVISED_PROFILE);
 }
 
-fn makeSessionResumeRequestAlloc(allocator: std.mem.Allocator, id: i64, command_id: []const u8, session_id: []const u8, supervised: bool, connection: ?mcp.HttpConnection) ![]u8 {
+fn makeSessionResumeRequestAlloc(allocator: std.mem.Allocator, id: i64, command_id: []const u8, session_id: []const u8, supervised: bool, connection: ?mcp.HttpConnection, call_policy: bool) ![]u8 {
     var writer: std.Io.Writer.Allocating = .init(allocator);
     errdefer writer.deinit();
     var json: std.json.Stringify = .{ .writer = &writer.writer, .options = .{} };
@@ -1995,7 +2016,7 @@ fn makeSessionResumeRequestAlloc(allocator: std.mem.Allocator, id: i64, command_
     try json.write(command_id);
     try json.objectField("sessionId");
     try json.write(session_id);
-    try writeMcpConfig(&json, connection);
+    try writeMcpConfig(&json, connection, call_policy);
     if (supervised) try writeSupervisedProfile(&json);
     try json.objectField("excludeItems");
     try json.write(true);
@@ -2501,9 +2522,9 @@ test "Muse failure reconciliation selects only the exact session and turn" {
 test "Muse session start and resume carry enabled Verde MCP configuration" {
     const a = std.testing.allocator;
     const endpoint: mcp.HttpConnection = .{ .url = @constCast("http://127.0.0.1:4321/mcp"), .authorization = @constCast("Bearer fixture") };
-    const start = try makeSessionStartRequestAlloc(a, 1, "cmd", "/tmp/fixture", null, null, endpoint);
+    const start = try makeSessionStartRequestAlloc(a, 1, "cmd", "/tmp/fixture", null, null, endpoint, false);
     defer a.free(start);
-    const resumed = try makeSessionResumeRequestAlloc(a, 2, "cmd", "session", false, endpoint);
+    const resumed = try makeSessionResumeRequestAlloc(a, 2, "cmd", "session", false, endpoint, false);
     defer a.free(resumed);
     for ([_][]const u8{ start, resumed }) |raw| {
         const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
@@ -2519,9 +2540,9 @@ test "Muse session start and resume carry enabled Verde MCP configuration" {
     const key: @import("../daemon/chat_keys.zig").Key = @splat('k');
     mcp.setTurnChatKey(&key);
     defer mcp.setTurnChatKey(null);
-    const keyed_start = try makeSessionStartRequestAlloc(a, 1, "cmd", "/tmp/fixture", null, null, endpoint);
+    const keyed_start = try makeSessionStartRequestAlloc(a, 1, "cmd", "/tmp/fixture", null, null, endpoint, false);
     defer a.free(keyed_start);
-    const keyed_resume = try makeSessionResumeRequestAlloc(a, 2, "cmd", "session", false, endpoint);
+    const keyed_resume = try makeSessionResumeRequestAlloc(a, 2, "cmd", "session", false, endpoint, false);
     defer a.free(keyed_resume);
     for ([_][]const u8{ keyed_start, keyed_resume }, [_][]const u8{ start, resumed }) |raw, plain| {
         const with = ",\"X-Verde-Chat-Key\":\"" ++ comptime @as([key.len]u8, @splat('k')) ++ "\"";
@@ -2530,7 +2551,7 @@ test "Muse session start and resume carry enabled Verde MCP configuration" {
         defer a.free(without);
         try std.testing.expectEqualStrings(plain, without);
     }
-    const disabled = try makeSessionResumeRequestAlloc(a, 3, "cmd", "session", false, null);
+    const disabled = try makeSessionResumeRequestAlloc(a, 3, "cmd", "session", false, null, true);
     defer a.free(disabled);
     const parsed = try std.json.parseFromSlice(std.json.Value, a, disabled, .{});
     defer parsed.deinit();
@@ -2592,15 +2613,38 @@ test "Muse Ember configured model controls effort on resumed turns" {
 
 test "Muse initialize requests session MCP before configuring sessions" {
     const a = std.testing.allocator;
-    const raw = try makeInitializeRequestAlloc(a, 1, false);
+    const raw = try makeInitializeRequestAlloc(a, 1);
     defer a.free(raw);
     const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
     defer parsed.deinit();
     const params = parsed.value.object.get("params").?.object;
     const requested = params.get("capabilities").?.object.get("requestedCapabilities").?.array.items;
-    try std.testing.expectEqual(@as(usize, 1), requested.len);
+    try std.testing.expectEqual(@as(usize, 2), requested.len);
     try std.testing.expectEqualStrings("sessionMcp", requested[0].string);
+    try std.testing.expectEqualStrings(CALL_POLICY, requested[1].string);
+    // Muse grants the policy only with this.
+    try std.testing.expect(params.get("capabilities").?.object.get("experimentalApi").?.bool);
     try std.testing.expectEqualStrings("verde", params.get("clientInfo").?.object.get("name").?.string);
+}
+
+test "Muse waits for the person where it lets Verde say so" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{
+        "{\"result\":{\"grantedCapabilities\":[\"sessionMcp\",\"sessionMcpCallPolicy\"]}}",
+        "{\"result\":{\"grantedCapabilities\":[\"sessionMcp\"]}}",
+        "{\"result\":{}}",
+    }, [_]bool{ true, false, false }) |raw, granted| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(granted, grantsCallPolicy(parsed.value));
+    }
+    const endpoint: mcp.HttpConnection = .{ .url = @constCast("http://127.0.0.1:4321/mcp"), .authorization = @constCast("Bearer fixture") };
+    const start = try makeSessionStartRequestAlloc(a, 1, "cmd", "/tmp/fixture", null, null, endpoint, true);
+    defer a.free(start);
+    const resumed = try makeSessionResumeRequestAlloc(a, 2, "cmd", "session", false, endpoint, true);
+    defer a.free(resumed);
+    for ([_][]const u8{ start, resumed }) |raw|
+        try std.testing.expect(std.mem.indexOf(u8, raw, "\"mode\":\"required\",\"tools\":{\"ask_user\":{\"toolTimeoutSec\":86400}}") != null);
 }
 
 test "Muse session MCP rejection retains a specific failure reason" {
@@ -2926,7 +2970,7 @@ test "Muse full access turns keep their requests and need no confirmation" {
         try std.testing.expectEqualStrings("", run.wrapper);
         try std.testing.expectEqual(0, run.folders + run.messages);
         try std.testing.expect(std.mem.indexOf(u8, run.env, "data/temp") == null);
-        for ([_][]const u8{ "experimentalApi", "permissionProfile", "session/setApprovalMode" }) |absent| {
+        for ([_][]const u8{ "permissionProfile", "session/setApprovalMode", "toolTimeoutSec" }) |absent| {
             try std.testing.expect(std.mem.indexOf(u8, run.sent, absent) == null);
         }
         const setup = (try run.params(arena.allocator(), if (thread_id == null) "session/start" else "session/resume")).?;

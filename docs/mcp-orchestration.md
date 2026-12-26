@@ -316,9 +316,21 @@ Only continue on a successful result with `status: "resolved"`. For example,
 
 Match answers by question ID. A free-text question uses `text`. An Other
 answer replaces the selection for single choice and can accompany a multi
-selection. Retry an interrupted wait with the same form while it is open.
-Stopping the turn closes the wait. MCP clients need a tool timeout long
-enough for a human response.
+selection. After an error or a cut connection, ask again with the same form:
+the wait goes on with the same card, also when the person answered in between. The
+same form means the same title, `ask`, `why` and questions; anything else is a new
+question, and so is the same form once its answer was read. Stopping the turn
+closes the wait.
+
+The call may take as long as the person does. Over HTTP it answers at once with
+an event stream and says every ten seconds that it is still waiting, as
+`notifications/progress` if the client sent a progress token. A client that
+does not accept `text/event-stream` gets plain JSON at the end. Verde also
+raises the tool timeout of its own server entry where an agent has such a
+setting. Antigravity uses it only for the server from its own file, so in Verde's
+chats its three minutes stay. An agent that stops waiting first gets the answer
+as a new message after its turn, unless you stopped that turn. The daemon keeps
+up to 128 questions waiting at a time.
 
 Crew forms go first to the owning companion. Call `answer_question` with
 the companion's `caller_token`, card `id` and `answers` only within previously
