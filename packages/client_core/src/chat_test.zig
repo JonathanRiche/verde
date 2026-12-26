@@ -73,7 +73,7 @@ const Fixture = struct {
         return f.event(tag, v);
     }
     fn find(f: *Fixture, method: []const u8) !rpc.Call {
-        for (f.host.state.rpc.calls) |call| if (h.eq(call.method, method)) return call;
+        for (f.host.state.rpc.calls) |call| if (chatCall(call, method)) return call;
         return error.MissingRequest;
     }
     fn params(f: *Fixture, method: []const u8) !V {
@@ -2240,9 +2240,13 @@ fn makeUncertainSteer(f: *Fixture, text: []const u8) !m.Followup {
     return try std.json.parseFromSliceLeaky(m.Followup, f.a(), try h.encode(f.a(), f.host.state.chat.threads[0].saved.followup.?), .{});
 }
 
+/// Sync reads snapshots too.
+fn chatCall(call: rpc.Call, method: []const u8) bool {
+    return h.eq(call.method, method) and (!h.eq(method, "core.snapshot") or h.eq(call.intent_id orelse "", "@chat"));
+}
 fn countRpc(f: *Fixture, method: []const u8) usize {
     var n: usize = 0;
-    for (f.host.state.rpc.calls) |call| if (h.eq(call.method, method)) {
+    for (f.host.state.rpc.calls) |call| if (chatCall(call, method)) {
         n += 1;
     };
     return n;
@@ -4014,14 +4018,15 @@ fn shownSelection(f: *Fixture) !m.Selection {
 /// Answers what comes before a save of the access; the host's row has these fields changed.
 fn readsAccess(f: *Fixture, fields: anytype) !void {
     if (countRpc(f, "daemon.client.register") > 0) try f.reply("daemon.client.register", .{ .client_id = "client" });
-    const get = try f.params("chat.thread.get");
-    try eql(thread, p.s(get, "local_thread_id"));
+    const get = try f.params("core.snapshot");
+    try eql(ws, p.s(get, "workspace_id"));
+    try eql("store", p.rows(p.get(get, "scopes"))[0].string);
     try expect(countRpc(f, "chat.thread.upsert") == 0);
     var row = try h.parse(f.a(), try h.encode(f.a(), f.host.state.sync.catalog[0]));
     const patch = try h.parse(f.a(), try h.encode(f.a(), fields));
     var it = patch.object.iterator();
     while (it.next()) |entry| try row.object.put(f.a(), entry.key_ptr.*, entry.value_ptr.*);
-    try f.reply("chat.thread.get", .{ .thread = row, .store_revision = 41 });
+    try f.reply("core.snapshot", .{ .store_revision = 41, .snapshot = .{ .workspaces = .{.{ .workspace_id = ws, .threads = .{row} }} } });
 }
 /// Lets the host save the access that was picked, and returns the row it got.
 fn savesAccess(f: *Fixture, fields: anytype) !V {
@@ -4362,14 +4367,14 @@ test "a switch to Supervised is saved at once and changes nothing else in the ch
     try eql("Supervised", try accessLabel(&f));
     // Once: nothing more is asked, also when the host lists it.
     try hostWrites(&f, .{ .access_mode = "supervised" });
-    try expect(countRpc(&f, "chat.thread.get") == 0 and countRpc(&f, "chat.thread.upsert") == 0 and countRpc(&f, "chat.turn.start") == 0);
+    try expect(countRpc(&f, "core.snapshot") == 0 and countRpc(&f, "chat.thread.upsert") == 0 and countRpc(&f, "chat.turn.start") == 0);
     try eql("supervised", (try shownSelection(&f)).access.?);
     try eql("high", (try shownSelection(&f)).effort.?);
     try eql("typing", f.host.state.chat.threads[0].saved.text);
 
     // A higher level still goes with the next message, and stays picked.
     try pick(&f, .{ .access = @as(?[]const u8, "full_access") });
-    try expect(countRpc(&f, "chat.thread.get") == 0 and countRpc(&f, "chat.thread.upsert") == 0);
+    try expect(countRpc(&f, "core.snapshot") == 0 and countRpc(&f, "chat.thread.upsert") == 0);
     try focusAway(&f);
     _ = try f.intent("thread_open", .{});
     try eql("full_access", (try shownSelection(&f)).access.?);
@@ -4386,7 +4391,7 @@ test "a switch to Supervised without a connection survives a restart and goes be
     try drainStorage(&f);
     try setNetwork(&f, false);
     try pick(&f, .{ .access = @as(?[]const u8, "supervised") });
-    try expect(countRpc(&f, "chat.thread.get") == 0);
+    try expect(countRpc(&f, "core.snapshot") == 0);
     try eql(chat.SUPERVISED_UNSAVED, try accessLabel(&f));
     const record = try h.encode(f.a(), f.host.state.chat.threads[0].saved);
     const unsaved = f.host.state.chat_index.unsaved;
@@ -4442,7 +4447,7 @@ test "Supervised picked and taken back before it was sent sends nothing" {
     try pick(&f, .{ .access = @as(?[]const u8, "supervised") });
     try pick(&f, .{ .access = @as(?[]const u8, "full_access") });
     try setNetwork(&f, true);
-    try expect(countRpc(&f, "daemon.client.register") == 0 and countRpc(&f, "chat.thread.get") == 0 and countRpc(&f, "chat.thread.upsert") == 0);
+    try expect(countRpc(&f, "daemon.client.register") == 0 and countRpc(&f, "core.snapshot") == 0 and countRpc(&f, "chat.thread.upsert") == 0);
     try expect(f.host.state.chat_index.unsaved.len == 0);
     // Taken back while the host's row was being read.
     try pick(&f, .{ .access = @as(?[]const u8, "supervised") });
@@ -4471,7 +4476,7 @@ test "a refused switch to Supervised is shown with the level that counts, and no
     try eql("Couldn't switch to Supervised, so this chat still has Full access.", p.s(p.get(view, "error"), "message"));
     try eql("Supervised", try accessLabel(&f));
     try expect(f.host.state.chat.threads[0].saved.followup.?.paused);
-    try expect(countRpc(&f, "chat.thread.get") == 0);
+    try expect(countRpc(&f, "core.snapshot") == 0);
     // It goes away with the next pick.
     try pick(&f, .{ .access = @as(?[]const u8, "supervised") });
     try expect(p.get(try composerData(&f), "error") == .null);
@@ -4489,7 +4494,7 @@ test "a busy or changed host gets the switch to Supervised again" {
     try readsAccess(&f, .{ .access_mode = "full_access", .title = "Renamed" });
     try eql("Renamed", p.s(p.get(try f.params("chat.thread.upsert"), "thread"), "title"));
     _ = try f.response("chat.thread.upsert", .null, .{ .code = "store_busy", .message = "busy" });
-    try expect(countRpc(&f, "chat.thread.get") == 0);
+    try expect(countRpc(&f, "core.snapshot") == 0);
     try eql(chat.SUPERVISED_UNSAVED, try accessLabel(&f));
     try f.tick(1_000);
     _ = try savesAccess(&f, .{ .access_mode = "full_access" });
@@ -4559,7 +4564,7 @@ test "a host that restarts gets the switch to Supervised afterwards" {
         try openClaude(&f, "opus");
         try pick(&f, .{ .access = @as(?[]const u8, "supervised") });
         try f.reply("daemon.client.register", .{ .client_id = "client" });
-        _ = try f.response("chat.thread.get", .null, .{ .code = code, .message = "restarting" });
+        _ = try f.response("core.snapshot", .null, .{ .code = code, .message = "restarting" });
         try expect(f.host.state.chat.threads[0].saved.supervise);
         try eql(chat.SUPERVISED_UNSAVED, try accessLabel(&f));
         try expect(p.get(try composerData(&f), "error") == .null);
@@ -4584,7 +4589,7 @@ test "Supervised that an older host overwrote with a message it had just accepte
         _ = try savesAccess(&f, .{ .access_mode = "full_access" });
         // A list from before the save changes nothing.
         try hostLists(&f, 41, .{ .title = "Listed late" });
-        try expect(countRpc(&f, "chat.thread.get") == 0);
+        try expect(countRpc(&f, "core.snapshot") == 0);
         try eql("Supervised", try accessLabel(&f));
         // The app was away for a while.
         f.now += 60_000;
@@ -4596,7 +4601,7 @@ test "Supervised that an older host overwrote with a message it had just accepte
             try hostLists(&f, 45, .{ .access_mode = "full_access" });
         }
         // Without a turn, or a second time, it is somebody's choice, and shown.
-        try expect(countRpc(&f, "chat.thread.get") == 0);
+        try expect(countRpc(&f, "core.snapshot") == 0);
         try eql("full_access", (try shownSelection(&f)).access.?);
     }
 }
@@ -4616,7 +4621,7 @@ test "a raise on the computer after the phone's was refused is shown and stays" 
         f.now += later;
         try hostLists(&f, 9, .{ .access_mode = "full_access" });
         try eql("full_access", (try shownSelection(&f)).access.?);
-        try expect(countRpc(&f, "chat.thread.get") == 0);
+        try expect(countRpc(&f, "core.snapshot") == 0);
     }
 }
 
@@ -4654,7 +4659,7 @@ test "a level picked while the chat's record loads counts more than the record" 
     , false);
     try drainStorage(&f);
     try eql("full_access", (try shownSelection(&f)).access.?);
-    try expect(countRpc(&f, "chat.thread.get") == 0 and countRpc(&f, "daemon.client.register") == 0);
+    try expect(countRpc(&f, "core.snapshot") == 0 and countRpc(&f, "daemon.client.register") == 0);
 }
 
 test "a chat lowered on the computer after a refused switch isn't raised by the phone" {
@@ -4693,7 +4698,7 @@ test "a switch to Supervised is sent although the chat's record is unreadable or
         try f.reply("chat.thread.upsert", .{ .store_revision = 42 });
         _ = try f.event("timer_fired", .{ .timer_id = "unrelated", .generation = "0" });
         try expect(f.host.state.chat_index.unsaved.len == 0);
-        try expect(countRpc(&f, "chat.thread.get") == 0);
+        try expect(countRpc(&f, "core.snapshot") == 0);
         // An index read only now still lists it.
         var tx = try h.Transaction.init(&f.host);
         defer tx.deinit();
@@ -4707,15 +4712,21 @@ test "a switch to Supervised keeps an image attached to the draft on the compute
     defer f.deinit();
     try hostWrites(&f, .{ .access_mode = "full_access" });
     try openClaude(&f, "opus");
-    {
-        var tx = try h.Transaction.init(&f.host);
-        defer tx.deinit();
-        var row = try h.parse(tx.allocator(), try h.encode(f.a(), tx.state.sync.catalog[0]));
-        try row.object.put(tx.allocator(), "draft_images", try h.parse(tx.allocator(), "[{\"path\":\"/tmp/shot.png\",\"mime\":\"image/png\",\"byte_size\":7}]"));
-        tx.state.sync.snapshot = try h.parse(tx.allocator(), try h.encode(f.a(), .{ .snapshot = .{ .workspaces = .{.{ .workspace_id = ws, .path = "/repo", .threads = .{row} }} } }));
-        f.a().free(try tx.commit(&f.host, f.a()));
-    }
     try pick(&f, .{ .access = @as(?[]const u8, "supervised") });
-    const row = try savesAccess(&f, .{ .access_mode = "full_access" });
+    const row = try savesAccess(&f, .{ .access_mode = "full_access", .tui_dock_id = 3, .draft_images = .{.{ .path = "/tmp/shot.png", .mime = "image/png", .byte_size = 7 }} });
     try eql("/tmp/shot.png", p.s(p.rows(p.get(row, "draft_images"))[0], "path"));
+    try expect(p.get(row, "tui_dock_id").integer == 3);
+}
+
+test "a closed chat is switched to Supervised too" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try hostWrites(&f, .{ .access_mode = "full_access" });
+    try openClaude(&f, "opus");
+    try pick(&f, .{ .access = @as(?[]const u8, "supervised") });
+    try f.reply("daemon.client.register", .{ .client_id = "client" });
+    try f.reply("core.snapshot", .{ .store_revision = 41, .snapshot = .{ .workspaces = .{.{ .workspace_id = ws, .threads = .{} }} } });
+    try eql(thread, p.s(try f.params("chat.thread.get"), "local_thread_id"));
+    try f.reply("chat.thread.get", .{ .thread = f.host.state.sync.catalog[0], .store_revision = 41 });
+    try eql("supervised", p.s(p.get(try f.params("chat.thread.upsert"), "thread"), "access_mode"));
 }

@@ -1493,7 +1493,7 @@ test "New conversation waits for a switch to Supervised, and says so when the ho
         try eql("busy", (try f.receipt(try f.intent("companion_new_conversation", .{ .id = "cmp_b" }))).@"error".?.code);
         try eql("busy", (try f.receipt(try f.intent("companion_ask", .{ .id = "cmp_b", .text = "status?" }))).@"error".?.code);
         _ = try f.reply("daemon.client.register", "{\"client_id\":\"client\"}");
-        _ = try f.reply("chat.thread.get", "{\"store_revision\":4,\"thread\":{\"local_thread_id\":\"tb\",\"title\":\"Companion\",\"access_mode\":\"full_access\"}}");
+        _ = try f.reply("core.snapshot", "{\"store_revision\":4,\"snapshot\":{\"workspaces\":[{\"workspace_id\":\"verde-companions\",\"threads\":[{\"local_thread_id\":\"tb\",\"title\":\"Companion\",\"access_mode\":\"full_access\"}]}]}}");
         try eql("supervised", p.s(p.get(try f.params("chat.thread.upsert"), "thread"), "access_mode"));
         try expect(f.pending("companion.new_conversation") == 0 and f.pending("companion.ask") == 0);
         if (saved) {

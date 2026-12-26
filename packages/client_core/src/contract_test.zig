@@ -1563,6 +1563,13 @@ fn companionEfforts(core: *Core) !void {
     }
 }
 
+/// The test chat with everything the host has saved of it.
+fn storedRow(core: *Core) !V {
+    const read = try core.rpcCall("core.snapshot", .{ .workspace_id = workspace_id, .scopes = [_][]const u8{"store"} }, false);
+    for (items(get(get(read, "snapshot"), "workspaces"))) |w| for (items(get(w, "threads"))) |row| if (h.eq(str(row, "local_thread_id"), thread_id)) return row;
+    return error.MissingThread;
+}
+
 /// A companion's speed as the phone apps pick it (`off`/`on`), through every core intent that
 /// carries one, and as apps up to 0.1.136 sent it straight to the daemon.
 fn companionSpeeds(core: *Core) !void {
@@ -1756,6 +1763,15 @@ test "K-14 contract: real core pairs, syncs, runs an approval turn, and signs ou
     }
 
     // A switch to Supervised reaches the daemon without a message; full access goes with the next one.
+    // A draft with an image, as the computer leaves one, stays.
+    {
+        const draft_row = try storedRow(&core);
+        var row = try h.parse(core.scratch.allocator(), try h.encode(core.scratch.allocator(), draft_row));
+        try row.object.put(core.scratch.allocator(), "draft", .{ .string = "from the computer" });
+        try row.object.put(core.scratch.allocator(), "draft_images", try h.parse(core.scratch.allocator(), "[{\"path\":\"/tmp/shot.png\",\"mime\":\"image/png\",\"byte_size\":7}]"));
+        try row.object.put(core.scratch.allocator(), "message_offset", .{ .integer = 0 });
+        _ = try core.rpcCall("chat.thread.upsert", .{ .workspace_id = workspace_id, .thread = row, .mutation = .{ .client_id = core.host.state.chat.client_id.?, .request_key = "k14-computer-draft" } }, true);
+    }
     for ([_][]const u8{ "supervised", "full_access" }) |access| {
         var selection = try h.parse(core.scratch.allocator(), try h.encode(core.scratch.allocator(), get(try core.query(try composerSelector(&core)), "selection")));
         try std.testing.expect(!h.eq(str(selection, "access"), access));
@@ -1775,6 +1791,9 @@ test "K-14 contract: real core pairs, syncs, runs an approval turn, and signs ou
         const row = get(try core.rpcCall("chat.thread.get", .{ .workspace_id = workspace_id, .local_thread_id = thread_id }, false), "thread");
         try std.testing.expectEqualStrings("supervised", str(row, "access_mode"));
         try std.testing.expectEqualStrings("K-14 renamed", str(row, "title"));
+        const kept = try storedRow(&core);
+        try std.testing.expectEqualStrings("from the computer", str(kept, "draft"));
+        try std.testing.expectEqualStrings("/tmp/shot.png", str(items(get(kept, "draft_images"))[0], "path"));
     }
 
     try companionSpeeds(&core);

@@ -45,11 +45,12 @@ command goes out. If the host answers `access_denied` to a raise (a phone paired
 Chat), the command runs supervised.
 
 A switch to Supervised is saved at once; any other access goes with the next
-message. The core reads the row (`chat.thread.get` without messages) and writes it
-back with only `access_mode` changed (`chat.thread.upsert`, guarded by the store
-revision), because the lists leave out the draft typed on another device. Draft
-images aren't in that answer and come from the snapshot. Until the host has it, the
-choice reads "Supervised (not saved yet)", a follow-up and New conversation wait, and
+message. The core reads the chat's whole row (`core.snapshot`, scope `store`, of its
+workspace) and writes it back with only `access_mode` changed (`chat.thread.upsert`,
+guarded by the store revision), because the lists leave out the draft and its images
+from another device. A closed chat isn't in that answer: it is read with
+`chat.thread.get`, which leaves out the draft's images, so they are lost. Until the
+host has it, the choice reads "Supervised (not saved yet)", a follow-up and New conversation wait, and
 messages, slash commands and voice requests carry or save it themselves. It is stored
 with the thread record and in `chat_index` (`unsaved`), so after a restart it is sent
 once connected, without opening the chat. If the host refuses it, the composer shows

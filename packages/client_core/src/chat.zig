@@ -161,7 +161,7 @@ fn exists(tx: *h.Transaction, i: usize, kind: Kind) bool {
 }
 fn call(tx: *h.Transaction, i: usize, kind: Kind, method: []const u8, params: anytype, mutation: bool, intent_id: []const u8) E!void {
     const wait: u32 = if (kind == .tail) @min(@as(u32, 25000), tx.state.rpc.limits.max_parked_wait_ms) else 0;
-    const id = try rpc.request(tx, method, params, .{ .mutation = mutation, .intent_id = "@chat", .parked_wait_ms = wait });
+    const id = try rpc.request(tx, method, params, .{ .mutation = mutation, .intent_id = "@chat", .parked_wait_ms = wait, .legacy_snapshot = eq(method, "core.snapshot") });
     const epoch = switch (kind) {
         .question_list, .question_answer => 0,
         .history => tx.state.chat.history_epoch,
@@ -580,7 +580,8 @@ fn saveAccess(tx: *h.Transaction, i: usize, access: []const u8, intent_id: []con
     const t = &tx.state.chat.threads[i];
     t.access_saving = access;
     if (tx.state.chat.client_id == null) return call(tx, i, .access_register, "daemon.client.register", .{ .persistent = false }, true, intent_id);
-    try call(tx, i, .access_read, "chat.thread.get", .{ .workspace_id = t.workspace_id, .local_thread_id = t.id, .message_limit = @as(u32, 0) }, false, intent_id);
+    // The chat's whole row, which is written back. `chat.thread.get` leaves the draft's images out.
+    try call(tx, i, .access_read, "core.snapshot", .{ .workspace_id = t.workspace_id, .scopes = [_][]const u8{"store"} }, false, intent_id);
 }
 fn writeAccess(tx: *h.Transaction, request: Request, result: V) E!void {
     const i = request.thread;
@@ -591,21 +592,16 @@ fn writeAccess(tx: *h.Transaction, request: Request, result: V) E!void {
         t.access_saving = null;
         return if (t.slash_waiting) |run| runSlash(tx, i, run);
     }
-    if (p.get(result, "thread") != .object) return accessFailed(tx, request, err("invalid_thread"));
-    var row = std.json.parseFromValueLeaky(store.Thread, tx.allocator(), p.get(result, "thread"), .{ .ignore_unknown_fields = true }) catch |e| {
+    const found = if (p.get(result, "snapshot") == .object) @import("sync.zig").sourceThread(result, t.workspace_id, t.id) else p.get(result, "thread");
+    // Only open chats are listed. Of a closed one the draft's images are lost.
+    if (found == .null and p.get(result, "snapshot") == .object) return call(tx, i, .access_read, "chat.thread.get", .{ .workspace_id = t.workspace_id, .local_thread_id = t.id, .message_limit = @as(u32, 0) }, false, request.intent);
+    if (found != .object) return accessFailed(tx, request, err("invalid_thread"));
+    var row = std.json.parseFromValueLeaky(store.Thread, tx.allocator(), found, .{ .ignore_unknown_fields = true }) catch |e| {
         if (e == error.OutOfMemory) return error.OutOfMemory;
         return accessFailed(tx, request, err("invalid_thread"));
     };
     const revision = p.uint(p.get(result, "store_revision"));
     if (supervised(access) == supervised(row.access_mode)) return accessSaved(tx, i, revision);
-    // The answer leaves these out, and the write would clear them.
-    const listed = @import("sync.zig").sourceThread(tx.state.sync.snapshot, t.workspace_id, t.id);
-    if (listed != .null) {
-        const full = std.json.parseFromValueLeaky(store.Thread, tx.allocator(), listed, .{ .ignore_unknown_fields = true }) catch |e| return h.mapError(e);
-        row.draft_image = full.draft_image;
-        row.draft_images = full.draft_images;
-        row.tui_dock_id = full.tui_dock_id;
-    }
     row.messages = &.{};
     row.message_offset = 0;
     row.access_mode = access;
