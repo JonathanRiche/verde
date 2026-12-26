@@ -262,9 +262,18 @@ pub const Client = struct {
         return self.connection.stream_reader.stream.socket.handle;
     }
 
+    /// True when `inbox` already holds a complete frame (or a framing error),
+    /// so `receive` can make progress without blocking on the socket.
+    fn hasCompleteInboxFrame(self: *const Client) bool {
+        const parsed = parseFrame(self.inbox.items) catch return true;
+        return parsed != null;
+    }
+
     /// Decrypted or raw bytes are already buffered, so `receive` won't block on the socket.
     pub fn hasBuffered(self: *Client) bool {
-        return self.connection.reader().bufferedLen() > 0 or self.connection.stream_reader.interface.bufferedLen() > 0;
+        return self.hasCompleteInboxFrame() or
+            self.connection.reader().bufferedLen() > 0 or
+            self.connection.stream_reader.interface.bufferedLen() > 0;
     }
 
     pub fn sendText(self: *Client, payload: []const u8) !void {
@@ -285,10 +294,18 @@ pub const Client = struct {
     /// message to `handler.onMessage(payload)`. Answers pings; a close frame
     /// (or EOF) returns `error.Closed`.
     pub fn receive(self: *Client, handler: anytype) !void {
-        const reader = self.connection.reader();
-        if (reader.bufferedLen() == 0) reader.fillMore() catch return error.Closed;
-        try self.inbox.appendSlice(self.allocator, reader.buffered());
-        reader.tossBuffered();
+        return self.receiveFrom(self.connection.reader(), handler);
+    }
+
+    fn receiveFrom(self: *Client, reader: *std.Io.Reader, handler: anytype) !void {
+        if (reader.bufferedLen() > 0) {
+            try self.inbox.appendSlice(self.allocator, reader.buffered());
+            reader.tossBuffered();
+        } else if (!self.hasCompleteInboxFrame()) {
+            reader.fillMore() catch return error.Closed;
+            try self.inbox.appendSlice(self.allocator, reader.buffered());
+            reader.tossBuffered();
+        }
         var consumed: usize = 0;
         defer {
             const rest = self.inbox.items.len - consumed;
@@ -398,4 +415,44 @@ test "server frames parse incrementally and fragments assemble" {
     const message = (try assembler.push(allocator, .{ .fin = true, .opcode = .continuation, .payload = "lo" })).?;
     try testing.expectEqualStrings("hello", message.payload);
     try testing.expectError(error.ProtocolError, assembler.push(allocator, .{ .fin = true, .opcode = .continuation, .payload = "x" }));
+}
+
+test "websocket inbox delivers frames buffered with the upgrade reply without blocking" {
+    const allocator = testing.allocator;
+    const Handler = struct {
+        received: std.ArrayList(u8) = .empty,
+        allocator: std.mem.Allocator,
+        pub fn onMessage(h: *@This(), payload: []const u8) !void {
+            try h.received.appendSlice(h.allocator, payload);
+        }
+    };
+
+    var client: Client = .{
+        .allocator = allocator,
+        .threaded = undefined,
+        .http = undefined,
+        .connection = undefined,
+    };
+    defer client.inbox.deinit(allocator);
+    defer client.assembler.deinit(allocator);
+
+    // Complete frame already in inbox (as left over from the HTTP 101 upgrade read).
+    try client.inbox.appendSlice(allocator, &.{ 0x81, 0x02, 'h', 'i' });
+    try testing.expect(client.hasCompleteInboxFrame());
+    var empty = std.Io.Reader.fixed(&.{});
+    var handler: Handler = .{ .allocator = allocator };
+    defer handler.received.deinit(allocator);
+
+    try client.receiveFrom(&empty, &handler);
+    try testing.expectEqualStrings("hi", handler.received.items);
+    try testing.expectEqual(@as(usize, 0), client.inbox.items.len);
+    try testing.expect(!client.hasCompleteInboxFrame());
+
+    // Partial frame in inbox does not claim readiness until the rest arrives.
+    try client.inbox.appendSlice(allocator, &.{ 0x81, 0x02, 'o' });
+    try testing.expect(!client.hasCompleteInboxFrame());
+    var tail = std.Io.Reader.fixed("k");
+    try client.receiveFrom(&tail, &handler);
+    try testing.expectEqualStrings("hiok", handler.received.items);
+    try testing.expectEqual(@as(usize, 0), client.inbox.items.len);
 }

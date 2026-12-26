@@ -563,7 +563,7 @@ fn converse(self: *Self, json: []const u8) Ending {
     var watchdog_armed = self.machine.echo_cancel;
     var commands: std.ArrayList(Command) = .empty;
     defer {
-        for (commands.items) |command| if (command == .send) self.allocator.free(command.send);
+        clearCommands(self.allocator, &commands);
         commands.deinit(self.allocator);
     }
 
@@ -596,20 +596,7 @@ fn converse(self: *Self, json: []const u8) Ending {
             std.mem.swap(std.ArrayList(Command), &commands, &self.commands);
             self.mutex.unlock();
         }
-        for (commands.items) |command| switch (command) {
-            .send => |message| {
-                defer self.allocator.free(message);
-                socket.sendText(message) catch return self.dropped(false);
-            },
-            .stop => return .stopped,
-            .interrupt => {
-                conversation.playback.requestFlush();
-                self.machine.observe(.interrupted, nowMs());
-                self.publish();
-                self.note(.interrupted);
-            },
-        };
-        commands.clearRetainingCapacity();
+        if (self.drainCommands(&commands, &conversation, socket)) |outcome| return outcome;
 
         // Microphone: whole chunks only, gated by mute and half duplex.
         const now = nowMs();
@@ -671,6 +658,26 @@ test "notes free their strings" {
     partial.deinit(allocator);
 }
 
+fn clearCommands(allocator: std.mem.Allocator, commands: *std.ArrayList(Command)) void {
+    for (commands.items) |command| if (command == .send) allocator.free(command.send);
+    commands.clearRetainingCapacity();
+}
+
+fn drainCommands(self: *Self, commands: *std.ArrayList(Command), conversation: *Conversation, socket: anytype) ?Ending {
+    defer clearCommands(self.allocator, commands);
+    for (commands.items) |command| switch (command) {
+        .send => |message| socket.sendText(message) catch return self.dropped(false),
+        .stop => return .stopped,
+        .interrupt => {
+            conversation.playback.requestFlush();
+            self.machine.observe(.interrupted, nowMs());
+            self.publish();
+            self.note(.interrupted);
+        },
+    };
+    return null;
+}
+
 fn testConversation(engine: *Self, resuming: bool) !Conversation {
     return .{
         .engine = engine,
@@ -730,5 +737,52 @@ test "a conversation that can't resume reconnects fresh within the budget" {
         if (attempt < Machine.MAX_RECONNECTS) {
             try std.testing.expect(conversation.outcome.? == .reconnect);
         } else try std.testing.expect(conversation.outcome.? == .failed);
+    }
+}
+
+test "voice command drain frees each queued send once on error or stop" {
+    const FakeSocket = struct {
+        fail: bool,
+        fn sendText(s: @This(), _: []const u8) !void {
+            if (s.fail) return error.Closed;
+        }
+    };
+
+    // Case 1: sendText fails on the first queued send; outer defer must not double-free it.
+    {
+        var engine = testEngine();
+        defer engine.notes.deinit(std.testing.allocator);
+        var conversation = try testConversation(&engine, false);
+        defer conversation.deinit();
+
+        var commands: std.ArrayList(Command) = .empty;
+        defer {
+            clearCommands(std.testing.allocator, &commands);
+            commands.deinit(std.testing.allocator);
+        }
+        try commands.append(std.testing.allocator, .{ .send = try std.testing.allocator.dupe(u8, "one") });
+        try commands.append(std.testing.allocator, .{ .send = try std.testing.allocator.dupe(u8, "two") });
+
+        const outcome = engine.drainCommands(&commands, &conversation, FakeSocket{ .fail = true });
+        try std.testing.expect(outcome != null);
+    }
+
+    // Case 2: a queued send followed by .stop; outer defer must not double-free the sent message.
+    {
+        var engine = testEngine();
+        defer engine.notes.deinit(std.testing.allocator);
+        var conversation = try testConversation(&engine, false);
+        defer conversation.deinit();
+
+        var commands: std.ArrayList(Command) = .empty;
+        defer {
+            clearCommands(std.testing.allocator, &commands);
+            commands.deinit(std.testing.allocator);
+        }
+        try commands.append(std.testing.allocator, .{ .send = try std.testing.allocator.dupe(u8, "before-stop") });
+        try commands.append(std.testing.allocator, .stop);
+
+        const outcome = engine.drainCommands(&commands, &conversation, FakeSocket{ .fail = false });
+        try std.testing.expectEqual(@as(?Ending, .stopped), outcome);
     }
 }
