@@ -266,7 +266,7 @@ test "links.open loopback verifies files, allocates fresh folders and cleans up 
     var select = std.Io.Select(Result).init(io, &buffer);
     defer select.cancelDiscard();
     try select.concurrent(.served, serve, .{ &listener, io, manifest });
-    select.async(.timeout, std.Io.sleep, .{ io, std.Io.Duration.fromSeconds(8), .awake });
+    try select.concurrent(.timeout, std.Io.sleep, .{ io, std.Io.Duration.fromSeconds(8), .awake });
     const name = "pricing-calculator-" ++ slug;
     try tmp.dir.createDir(io, name, .default_dir);
     const link = try download(a, io, root, base, slug);

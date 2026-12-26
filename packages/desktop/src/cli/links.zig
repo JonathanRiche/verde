@@ -584,7 +584,7 @@ test "Verde Links loopback create upload finalize list delete" {
     var select = std.Io.Select(Result).init(io, &buffer);
     defer select.cancelDiscard();
     try select.concurrent(.served, serveFixture, .{ &listener, io, &auth });
-    select.async(.timeout, std.Io.sleep, .{ io, std.Io.Duration.fromSeconds(8), .awake });
+    try select.concurrent(.timeout, std.Io.sleep, .{ io, std.Io.Duration.fromSeconds(8), .awake });
     const result = try client.run(.{ .publish = .{ .path = try a.print("{s}/e\u{301} #.htm", .{root}) } });
     try t.expectEqualStrings("active", result.object.get("status").?.string);
     try t.expectEqual(0, result.object.get("skipped").?.array.items.len);
@@ -666,7 +666,7 @@ test "Verde Links updates a live link in place and falls back once it is gone" {
     var select = std.Io.Select(Result).init(io, &buffer);
     defer select.cancelDiscard();
     try select.concurrent(.served, serveSteps, .{ &listener, io, &steps });
-    select.async(.timeout, std.Io.sleep, .{ io, std.Io.Duration.fromSeconds(8), .awake });
+    try select.concurrent(.timeout, std.Io.sleep, .{ io, std.Io.Duration.fromSeconds(8), .awake });
     const updated = try client.run(.{ .publish = .{ .path = site, .title = "New title", .update_last = true } });
     try t.expect(updated.object.get("updated").?.bool);
     try t.expectEqual(2, updated.object.get("version").?.integer);

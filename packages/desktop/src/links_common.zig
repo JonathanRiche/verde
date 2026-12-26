@@ -69,7 +69,8 @@ pub fn fetch(http: *std.http.Client, options: std.http.Client.FetchOptions, time
     var select = std.Io.Select(Result).init(io, &buffer);
     defer select.cancelDiscard();
     try select.concurrent(.fetch, std.http.Client.fetch, .{ http, options });
-    select.async(.timeout, std.Io.sleep, .{ io, std.Io.Duration.fromMilliseconds(timeout_ms), .awake });
+    // `async` runs its task inline once cores minus one are busy: the request then takes the whole timeout.
+    try select.concurrent(.timeout, std.Io.sleep, .{ io, std.Io.Duration.fromMilliseconds(timeout_ms), .awake });
     const response = switch (try select.await()) {
         .fetch => |r| try r,
         .timeout => |t| {
