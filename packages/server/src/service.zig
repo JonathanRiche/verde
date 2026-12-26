@@ -12,7 +12,9 @@ pub const PLIST_WEB = LAUNCHD_WEB ++ ".plist";
 pub const STATE_FILE = "service-state.json";
 
 pub const ArtifactPaths = struct {
-    server: []const u8,
+    /// Keeps the terminator in the type: it is part of the allocation, and a
+    /// free through plain `[]const u8` would be one byte short.
+    server: [:0]const u8,
     daemon: []const u8,
     web: []const u8,
     static_dir: []const u8,

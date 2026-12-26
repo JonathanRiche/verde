@@ -1658,6 +1658,22 @@ test "App Link escapes the HTTPS origin and keeps the code only in the fragment"
     ));
 }
 
+test "resolved paths are freed at the length they were reserved with" {
+    const Check = struct {
+        fn run(allocator: std.mem.Allocator, env: *const std.process.Environ.Map, options: config.Options) !void {
+            var resolved = try resolve(allocator, std.testing.io, env, options);
+            resolved.deinit();
+        }
+    };
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    try std.testing.expectError(error.HomeUnavailable, Check.run(std.testing.allocator, &env, .{ .command = .status }));
+    try env.put("HOME", "/home/verde");
+    // Every allocation fails once, so each early return of `resolve` is freed too.
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{ &env, config.Options{ .command = .status } });
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{ &env, config.Options{ .command = .serve, .desktop = true } });
+}
+
 test "JSON failures map setup blockers to stable codes" {
     try std.testing.expectEqualStrings("tailscale_missing", failureCode(error.TailscaleCliMissing));
     try std.testing.expectEqualStrings("tailscale_not_logged_in", failureCode(error.TailscaleNotLoggedIn));
