@@ -101,6 +101,7 @@ class VoiceTranscriptTest {
         core.accept()
         await("second send") { core.sent.size == 2 }
         core.accept()
+        await("the sent text to leave the field") { chat.composer.field.text.isEmpty() }
         settle()
         assertEquals(listOf("first", "second"), core.sent.toList())
         assertEquals("", chat.composer.field.text)
