@@ -875,6 +875,58 @@ fn principalFromIdTokenAlloc(allocator: std.mem.Allocator, token: []const u8) !P
     return .{ .issuer = issuer, .subject = try allocator.dupe(u8, parsed.value.sub) };
 }
 
+/// The worker's own copy of the account token: the UI thread wipes and frees
+/// the shared one whenever the user signs out. `fail` takes the lock itself,
+/// so it must not be called from in here.
+fn copyToken(shared: *Shared) error{ OutOfMemory, SignedOut }![]u8 {
+    shared.lock();
+    defer shared.unlock();
+    return shared.allocator.dupe(u8, shared.access_token orelse return error.SignedOut);
+}
+
+fn freeToken(allocator: std.mem.Allocator, token: []u8) void {
+    std.crypto.secureZero(u8, token);
+    allocator.free(token);
+}
+
+/// What signing out frees, copied for one bootstrap.
+const BootstrapInputs = struct {
+    row: RuntimeRow,
+    token: []u8,
+    principal_issuer: []u8,
+    principal_subject: []u8,
+
+    fn copy(shared: *Shared, index: usize) error{ OutOfMemory, SignedOut, NoPrincipal, NoRuntime }!BootstrapInputs {
+        const allocator = shared.allocator;
+        shared.lock();
+        defer shared.unlock();
+        const shared_token = shared.access_token orelse return error.SignedOut;
+        const shared_issuer = shared.principal_issuer orelse return error.NoPrincipal;
+        const shared_subject = shared.principal_subject orelse return error.NoPrincipal;
+        if (index >= shared.runtimes.items.len) return error.NoRuntime;
+        var row = try cloneRow(allocator, shared.runtimes.items[index]);
+        errdefer row.deinit(allocator);
+        const token = try allocator.dupe(u8, shared_token);
+        errdefer freeToken(allocator, token);
+        const principal_issuer = try allocator.dupe(u8, shared_issuer);
+        errdefer allocator.free(principal_issuer);
+        return .{
+            .row = row,
+            .token = token,
+            .principal_issuer = principal_issuer,
+            .principal_subject = try allocator.dupe(u8, shared_subject),
+        };
+    }
+
+    fn deinit(self: *BootstrapInputs, allocator: std.mem.Allocator) void {
+        self.row.deinit(allocator);
+        freeToken(allocator, self.token);
+        allocator.free(self.principal_issuer);
+        allocator.free(self.principal_subject);
+        self.* = undefined;
+    }
+};
+
 fn runInventory(shared: *Shared, io: std.Io, transport: control_plane.Transport) void {
     const allocator = shared.allocator;
     const client = control_plane.Client.init(allocator, transport, shared.control_plane_url) catch
@@ -884,11 +936,11 @@ fn runInventory(shared: *Shared, io: std.Io, transport: control_plane.Transport)
     var body_buffer: [128]u8 = undefined;
     const request_hex = std.fmt.bytesToHex(request_bytes, .lower);
     const body = std.fmt.bufPrint(&body_buffer, "{{\"contract_version\":\"1\",\"request_id\":\"req_{s}\"}}", .{&request_hex}) catch unreachable;
-    const token = blk: {
-        shared.lock();
-        defer shared.unlock();
-        break :blk shared.access_token orelse return fail(shared, .unauthorized, .discovered);
+    const token = copyToken(shared) catch |err| return switch (err) {
+        error.OutOfMemory => fail(shared, .resource, .signed_in),
+        error.SignedOut => fail(shared, .unauthorized, .discovered),
     };
+    defer freeToken(allocator, token);
     var response = client.authenticatedJson(.POST, "/v1/runtime-inventory/query", token, body, &.{.ok}) catch |err| {
         log.warn("connect inventory query failed: {s}", .{@errorName(err)});
         return fail(shared, switch (err) {
@@ -937,16 +989,14 @@ fn runBootstrap(shared: *Shared, io: std.Io, transport: control_plane.Transport)
     const allocator = shared.allocator;
     const discovery = (shared.discovery orelse return fail(shared, .invalid_discovery, .failed)).value();
     const index = shared.bootstrap_index orelse return fail(shared, .bootstrap_rejected, .inventory_loaded);
-    if (index >= shared.runtimes.items.len) return fail(shared, .bootstrap_rejected, .inventory_loaded);
-    const row = cloneRow(allocator, shared.runtimes.items[index]) catch
-        return fail(shared, .resource, .inventory_loaded);
-    defer {
-        var owned = row;
-        owned.deinit(allocator);
-    }
-    const token = shared.access_token orelse return fail(shared, .unauthorized, .discovered);
-    const principal_issuer = shared.principal_issuer orelse return fail(shared, .token_exchange, .discovered);
-    const principal_subject = shared.principal_subject orelse return fail(shared, .token_exchange, .discovered);
+    var inputs = BootstrapInputs.copy(shared, index) catch |err| return switch (err) {
+        error.OutOfMemory => fail(shared, .resource, .inventory_loaded),
+        error.SignedOut => fail(shared, .unauthorized, .discovered),
+        error.NoPrincipal => fail(shared, .token_exchange, .discovered),
+        error.NoRuntime => fail(shared, .bootstrap_rejected, .inventory_loaded),
+    };
+    defer inputs.deinit(allocator);
+    const row = inputs.row;
     const label = shared.bootstrap_label orelse return fail(shared, .bootstrap_rejected, .inventory_loaded);
 
     var key_pair = std.crypto.sign.Ed25519.KeyPair.generate(io);
@@ -998,8 +1048,8 @@ fn runBootstrap(shared: *Shared, io: std.Io, transport: control_plane.Transport)
         request_digest,
         connect_device_id,
         &thumbprint,
-        principal_issuer,
-        principal_subject,
+        inputs.principal_issuer,
+        inputs.principal_subject,
         discovery.issuer,
         now_seconds,
     ) catch return fail(shared, .resource, .inventory_loaded);
@@ -1024,7 +1074,7 @@ fn runBootstrap(shared: *Shared, io: std.Io, transport: control_plane.Transport)
     }
     const client = control_plane.Client.init(allocator, transport, shared.control_plane_url) catch
         return fail(shared, .invalid_url, .failed);
-    var grant_response = client.authenticatedJson(.POST, "/v1/connection-bootstraps", token, bootstrap_body, &.{ .ok, .created }) catch
+    var grant_response = client.authenticatedJson(.POST, "/v1/connection-bootstraps", inputs.token, bootstrap_body, &.{ .ok, .created }) catch
         return fail(shared, .bootstrap_rejected, .inventory_loaded);
     defer {
         std.crypto.secureZero(u8, grant_response.body);
@@ -1455,6 +1505,91 @@ test "OAuth callback rejects malformed escapes and duplicate params and ignores 
         error.NotCallback,
         parseCallbackTarget("/favicon.ico", "/callback", "expected", &code_buffer),
     );
+}
+
+/// Signs out while a control-plane request is on its way, like the UI thread
+/// may at any moment, and records the token the request still carries.
+const SignOutTransport = struct {
+    session: *Session,
+    token_buffer: [64]u8 = undefined,
+    token: []const u8 = "",
+    calls: usize = 0,
+
+    fn transport(self: *SignOutTransport) control_plane.Transport {
+        return .{ .context = self, .send_fn = send };
+    }
+
+    fn send(raw: *anyopaque, allocator: std.mem.Allocator, request: control_plane.Request) anyerror!control_plane.Response {
+        const self: *SignOutTransport = @ptrCast(@alignCast(raw));
+        self.calls += 1;
+        self.session.signOut();
+        self.token = try std.fmt.bufPrint(&self.token_buffer, "{s}", .{request.bearer_token.?});
+        return .{ .status = .unauthorized, .body = try allocator.dupe(u8, "{}") };
+    }
+};
+
+test "signing out does not take the token away from a request on its way" {
+    const allocator = std.testing.allocator;
+    var shared: Shared = .{ .allocator = allocator, .control_plane_url = @constCast("https://c.test") };
+    defer {
+        shared.clearToken();
+        shared.clearRuntimes();
+        shared.runtimes.deinit(allocator);
+        if (shared.bootstrap_label) |value| allocator.free(value);
+        if (shared.discovery) |*discovery| discovery.deinit();
+    }
+    var session: Session = .{ .allocator = allocator, .shared = &shared };
+
+    shared.access_token = try allocator.dupe(u8, "test-token");
+    var inventory: SignOutTransport = .{ .session = &session };
+    runInventory(&shared, std.testing.io, inventory.transport());
+    try std.testing.expectEqual(@as(usize, 1), inventory.calls);
+    try std.testing.expectEqualStrings("test-token", inventory.token);
+
+    shared.discovery = .{ .parsed = .{ .arena = try allocator.create(std.heap.ArenaAllocator), .value = undefined } };
+    shared.discovery.?.parsed.arena.* = .init(allocator);
+    shared.discovery.?.parsed.value.issuer = "https://c.test";
+    shared.access_token = try allocator.dupe(u8, "test-token");
+    shared.principal_issuer = try allocator.dupe(u8, "https://issuer.test");
+    shared.principal_subject = try allocator.dupe(u8, "someone");
+    try shared.runtimes.append(allocator, try cloneRow(allocator, .{
+        .link_id = @constCast("lnk"),
+        .runtime_id = @constCast("runtime"),
+        .instance_id = @constCast("instance"),
+        .https_url = @constCast("https://rt.test"),
+        .wss_url = @constCast("wss://rt.test/ws"),
+        .spki_sha256 = @constCast("pin"),
+    }));
+    shared.phase = .inventory_loaded;
+    try std.testing.expect(session.bootstrap(0, "Laptop"));
+    var bootstrap: SignOutTransport = .{ .session = &session };
+    runBootstrap(&shared, std.testing.io, bootstrap.transport());
+    try std.testing.expectEqual(@as(usize, 1), bootstrap.calls);
+    try std.testing.expectEqualStrings("test-token", bootstrap.token);
+}
+
+test "asking for machines after signing out reports it and leaves the session usable" {
+    var shared: Shared = .{ .allocator = std.testing.allocator, .control_plane_url = @constCast("https://c.test") };
+    var session: Session = .{ .allocator = std.testing.allocator, .shared = &shared };
+    var transport: SignOutTransport = .{ .session = &session };
+    const Worker = struct {
+        fn run(state: *Shared, backend: control_plane.Transport, done: *std.atomic.Value(bool)) void {
+            runInventory(state, std.testing.io, backend);
+            done.store(true, .release);
+        }
+    };
+    var done: std.atomic.Value(bool) = .init(false);
+    const worker = try std.Thread.spawn(.{}, Worker.run, .{ &shared, transport.transport(), &done });
+    const deadline = std.Io.Clock.awake.now(std.testing.io).nanoseconds + 5 * std.time.ns_per_s;
+    while (!done.load(.acquire)) {
+        // It spins on a lock it holds itself, so it cannot be joined.
+        if (std.Io.Clock.awake.now(std.testing.io).nanoseconds >= deadline) @panic("the inventory worker never returned");
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    }
+    worker.join();
+    try std.testing.expectEqual(@as(usize, 0), transport.calls);
+    try std.testing.expectEqual(Failure.unauthorized, shared.failure.?);
+    try std.testing.expectEqual(Phase.discovered, shared.phase);
 }
 
 test "inventory parsing rejects unpinnable endpoints and keeps valid rows" {
