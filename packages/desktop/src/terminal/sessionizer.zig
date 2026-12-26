@@ -45482,6 +45482,91 @@ test "a chat opened without a model gets its opener's level and the usual model"
     }
 }
 
+test "a companion's new conversation keeps the access of the one before" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    daemon.test_force_chat_stub = true;
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const home = companions.HOME_WORKSPACE_ID;
+    const S = struct {
+        fn saved(d: *Daemon, a: std.mem.Allocator, thread_id: []const u8) !?access_level.Level {
+            const svc = d.store_service.?;
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            return (try savedAccess(svc.store.conn, a, companions.HOME_WORKSPACE_ID, thread_id)).?.level;
+        }
+        fn exec(d: *Daemon, sql: []const u8, args: anytype) !void {
+            const svc = d.store_service.?;
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            try svc.store.conn.exec(sql, args);
+        }
+    };
+
+    // The stored code, no code, one this Verde doesn't know, and no chat at all.
+    for ([_][]const u8{ "1", "0", "null", "7", "gone" }, [_]?access_level.Level{ .supervised, .full_access, null, .supervised, .supervised }) |stored, expected| {
+        errdefer std.debug.print("stored {s}\n", .{stored});
+        const runs = expected orelse .full_access;
+        const her = blk: {
+            const svc = daemon.store_service.?;
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            break :blk (try companions.create(&svc.store, std.testing.io, arena, root, .{ .name = stored, .provider = "codex", .model = "gpt-5" }, 1)).companion;
+        };
+        const old = her.thread_id;
+        const made = try testIssueResult(try testPrRpc(&daemon, arena, schedules.METHOD_CREATE, .{
+            .prompt = "Check CI",
+            .target = .{ .kind = "thread", .workspace_id = home, .thread_id = old },
+            .repeat = .{ .kind = "interval", .every_minutes = 60 },
+        }));
+        const routine = made.get("schedule").?.object.get("id").?.string;
+        if (std.mem.eql(u8, stored, "gone"))
+            try S.exec(&daemon, "delete from threads where local_thread_id=?", .{old})
+        else
+            try S.exec(&daemon, "update threads set access_mode=cast(nullif(?,'null') as integer) where local_thread_id=?", .{ stored, old });
+
+        const renewed = try testIssueResult(try testPrRpc(&daemon, arena, companions.METHOD_NEW_CONVERSATION, .{ .id = her.id }));
+        const next = renewed.get("companion").?.object.get("thread_id").?.string;
+        try std.testing.expect(!std.mem.eql(u8, old, next));
+        try std.testing.expectEqual(expected, try S.saved(&daemon, arena, next));
+
+        // Before the person's first message, and after it.
+        for ([_][]const u8{ "before", "after" }) |when| {
+            const ran = try testIssueResult(try testPrRpc(&daemon, arena, schedules.METHOD_RUN, .{ .id = routine }));
+            try std.testing.expectEqualStrings(next, ran.get("thread_id").?.string);
+            const turn = try AccessTest.settled(&daemon, ran.get("turn_id").?.string);
+            try std.testing.expectEqual(runs, turn.request.access_mode);
+            if (std.mem.eql(u8, when, "after")) break;
+            // The apps send the level the chat has, and full access where it has none.
+            const turn_id = try std.fmt.allocPrint(arena, "message-{s}", .{stored});
+            _ = try testIssueResult(try testPrRpc(&daemon, arena, "chat.turn.start", .{
+                .turn_id = turn_id,
+                .workspace_id = home,
+                .local_thread_id = next,
+                .project_path = root,
+                .prompt = "work",
+                .thread_title = "Work",
+                .provider = "codex",
+                .harness = "local_cli",
+                .access_mode = @tagName((try S.saved(&daemon, arena, next)) orelse .full_access),
+            }));
+            try std.testing.expectEqual(runs, (try AccessTest.settled(&daemon, turn_id)).request.access_mode);
+        }
+        try std.testing.expectEqual(runs, (try S.saved(&daemon, arena, next)) orelse .full_access);
+    }
+}
+
 test "a companion's crew gets her level, also when the user is asked about the workspace first" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

@@ -1199,7 +1199,20 @@ pub fn delete(store: *Store, io: std.Io, arena: std.mem.Allocator, pref_path: []
     return .{ .revision = next, .companion = companion, .store_revision = store_revision };
 }
 
-/// Starts a fresh thread for a companion (same settings and memory folder).
+/// The access of a companion's next conversation: what her last one had. None
+/// means full access, as for any chat. A level that can't be read counts as
+/// supervised.
+fn carriedAccess(conn: zqlite.Conn, thread_id: []const u8) ?[]const u8 {
+    const row = (conn.row(
+        "select t.access_mode from threads t join workspaces w on w.id=t.workspace_id where w.workspace_id=? and t.local_thread_id=?",
+        .{ HOME_WORKSPACE_ID, thread_id },
+    ) catch null) orelse return "supervised";
+    defer row.deinit();
+    const code = row.nullableInt(0) orelse return null;
+    return if (code == 0) "full_access" else "supervised";
+}
+
+/// Starts a fresh thread for a companion (same settings, access and memory folder).
 /// The previous thread is archived in the Companions workspace, so it stays
 /// readable in history; a pending brain handoff is dropped with it. The
 /// caller refuses while a turn runs on the current thread.
@@ -1217,6 +1230,7 @@ pub fn newConversation(
     io.random(&random_bytes);
     const thread_id = try std.fmt.allocPrint(arena, "companion-thread-{d}-{s}", .{ now_ms, std.fmt.bytesToHex(random_bytes, .lower) });
     const memory_dir = try memoryDirAlloc(arena, pref_path, id);
+    const access = carriedAccess(conn, companion.thread_id);
     // A folder removed by hand is recreated so the thread has its cwd.
     std.Io.Dir.cwd().access(io, memory_dir, .{}) catch try createMemoryFolder(io, arena, pref_path, id, companion.name);
 
@@ -1248,6 +1262,7 @@ pub fn newConversation(
             .reasoning_effort = threadReasoning(companion.provider, companion.effort).effort,
             .reasoning_variant = threadReasoning(companion.provider, companion.effort).variant,
             .fast_mode = threadFastMode(companion),
+            .access_mode = access,
             .cwd = memory_dir,
             .last_activity_at = @divTrunc(now_ms, std.time.ms_per_s),
         },
