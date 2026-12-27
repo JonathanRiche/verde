@@ -46,6 +46,8 @@ pub const Turn = struct {
     /// The registry's, and safe to use from any thread.
     allocator: std.mem.Allocator,
     chat: Chat,
+    /// `chat_keys.Registry.noteAccess`, for a key that is yet to be made.
+    supervised: bool = false,
     outcome: *std.atomic.Value(Outcome),
 };
 
@@ -162,6 +164,7 @@ pub fn keyFor(turn: Turn, server: u64, codex_thread: ?[]const u8, place: Place) 
         .place = own_place,
         .key = try turn.registry.issueForChat(allocator, turn.chat),
     };
+    turn.registry.noteAccess(turn.chat, turn.supervised);
     entries = entry;
     return entry.key;
 }
@@ -430,6 +433,12 @@ test "a key ends with its chat and its daemon" {
     const chats = try chatsAlloc(arena_state.allocator(), &one.registry);
     try testing.expectEqual(@as(usize, 1), chats.len);
     try testing.expectEqualStrings("a", chats[0].thread_id);
+    // It knows how the turn ran that it was made for.
+    var low = one.turn("low");
+    low.supervised = true;
+    const low_key = try keyFor(low, 1, "c-low", here);
+    try testing.expect((try one.registry.named(arena_state.allocator(), &low_key)).?.supervised);
+    try testing.expect(!(try one.registry.named(arena_state.allocator(), &kept)).?.supervised);
     two.deinit();
     try testing.expect(try one.good(&kept));
     forgetConversation("c-a");

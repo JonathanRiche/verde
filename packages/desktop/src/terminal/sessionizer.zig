@@ -1950,8 +1950,17 @@ const SideRequest = struct {
     prompt: []const u8,
     /// From a device limited to supervised work.
     limited: bool = false,
-    /// `action_gate.HELD`.
+    /// `action_gate.HELD`, and the folder in it.
     held: bool = false,
+    held_folder: []const u8 = "",
+
+    fn heldValue(self: SideRequest) std.json.Value {
+        return if (self.held_folder.len > 0) .{ .string = self.held_folder } else .{ .bool = self.held };
+    }
+
+    fn deinit(self: SideRequest, allocator: std.mem.Allocator) void {
+        for ([_][]const u8{ self.key, self.prompt, self.held_folder }) |text| allocator.free(text);
+    }
 };
 
 fn joinSideWorker(turn: *ChatTurn) void {
@@ -1972,6 +1981,8 @@ const SideRun = struct {
     /// For a device limited to supervised work: what it calls counts as from a
     /// turn of that device.
     limited: bool = false,
+    /// Null when it is chosen later: then it could be any.
+    provider: ?harness.Provider = null,
 
     /// Take no lock before calling.
     fn begin(self: *SideRun, daemon: *Daemon) void {
@@ -2024,7 +2035,7 @@ fn sideAnswer(daemon: *Daemon, turn: *ChatTurn, arena: std.mem.Allocator, reques
         .pending = pending.items,
         .new_message = request.prompt,
     }, .{});
-    var run: SideRun = .{ .chat = .{ .workspace_id = turn.workspace_id, .thread_id = turn.local_thread_id }, .limited = request.limited };
+    var run: SideRun = .{ .chat = .{ .workspace_id = turn.workspace_id, .thread_id = turn.local_thread_id }, .limited = request.limited, .provider = req.provider };
     const supervised = request.limited or req.access_mode == .supervised;
     if (supervised) run.begin(daemon);
     defer if (supervised) run.end(daemon);
@@ -2059,7 +2070,7 @@ fn sideFailureReply(arena: std.mem.Allocator, err: anyerror) []const u8 {
 
 const SideDelivery = enum { answered, steering, pending, queued, uncertain, failed };
 
-fn deliverSideChange(daemon: *Daemon, turn: *ChatTurn, arena: std.mem.Allocator, identity: []const u8, prompt: []const u8, label: mid_task.Label, limited: bool, held: bool) !SideDelivery {
+fn deliverSideChange(daemon: *Daemon, turn: *ChatTurn, arena: std.mem.Allocator, identity: []const u8, prompt: []const u8, label: mid_task.Label, limited: bool, held: std.json.Value) !SideDelivery {
     if (label == .status) return .answered;
     const req = turn.request;
     const note = try std.fmt.allocPrint(arena, "{s}\n\n{s}", .{ mid_task.GUIDANCE, prompt });
@@ -2118,7 +2129,7 @@ fn sideWorker(daemon: *Daemon, turn: *ChatTurn, request: SideRequest) void {
     const answer = sideAnswer(daemon, turn, arena, request) catch |err| mid_task.Answer{ .label = .status, .reply = sideFailureReply(arena, err) };
     if (chatSinkShouldStop(turn)) return;
     const identity = std.fmt.allocPrint(arena, "turn:{s}:mid-task:{s}", .{ turn.turn_id, request.key }) catch return;
-    const delivery = deliverSideChange(daemon, turn, arena, identity, request.prompt, answer.label, request.limited, request.held) catch .uncertain;
+    const delivery = deliverSideChange(daemon, turn, arena, identity, request.prompt, answer.label, request.limited, request.heldValue()) catch .uncertain;
     publishSideReply(daemon, turn, arena, identity, request, answer, delivery) catch |err|
         log.warn("mid-task reply publication failed: {s}", .{@errorName(err)});
 }
@@ -2360,10 +2371,7 @@ const ChatTurn = struct {
             worker_thread.join();
         }
         joinSideWorker(self);
-        for (self.side_requests.items) |request| {
-            allocator.free(request.key);
-            allocator.free(request.prompt);
-        }
+        for (self.side_requests.items) |request| request.deinit(allocator);
         self.side_requests.deinit(allocator);
         stopInFlightTitleWorker(self);
         if (self.resume_prompt) |v| allocator.free(v);
@@ -10610,10 +10618,10 @@ pub const Daemon = struct {
             defer config.deinit(allocator);
             if (!config.mid_task_replies) return errorResponseAlloc(allocator, id, "invalid_state", "Mid-task replies are turned off in Chat settings.");
         }
-        if (limited_device.isFrom(params)) {
+        {
             var folder_arena = std.heap.ArenaAllocator.init(allocator);
             defer folder_arena.deinit();
-            if (try turnFolderRefusal(self, folder_arena.allocator(), tid)) |refusal| return errorResponseAlloc(allocator, id, access_level.REFUSAL_CODE, refusal);
+            if (try joinFolderRefusal(self, folder_arena.allocator(), tid, params)) |refusal| return errorResponseAlloc(allocator, id, access_level.REFUSAL_CODE, refusal);
         }
         lockDaemon(self);
         defer self.mutex.unlock();
@@ -10639,7 +10647,9 @@ pub const Daemon = struct {
         errdefer allocator.free(owned_key);
         const owned = try allocator.dupe(u8, prompt);
         errdefer allocator.free(owned);
-        const side: SideRequest = .{ .key = owned_key, .prompt = owned, .limited = limited_device.isFrom(params), .held = action_gate.isHeld(params) };
+        const held_folder = try allocator.dupe(u8, action_gate.heldFolder(params) orelse "");
+        errdefer allocator.free(held_folder);
+        const side: SideRequest = .{ .key = owned_key, .prompt = owned, .limited = limited_device.isFrom(params), .held = action_gate.isHeld(params), .held_folder = held_folder };
         const response = try okValueResponse(allocator, id, .{ .accepted = true, .steer_id = key });
         errdefer allocator.free(response);
         try turn.side_requests.ensureUnusedCapacity(allocator, 1);
@@ -10749,7 +10759,7 @@ pub const Daemon = struct {
             steer_caller.thread_id == null and steer_sender_owned == null;
 
         const limited = limited_device.isFrom(params);
-        if (limited) if (try turnFolderRefusal(self, steer_caller_arena.allocator(), turn_id)) |refusal|
+        if (try joinFolderRefusal(self, steer_caller_arena.allocator(), turn_id, params)) |refusal|
             return try errorResponseAlloc(self.allocator, id_value, access_level.REFUSAL_CODE, refusal);
         // The refusal every app knows: it sends the text as the next message.
         if (limited and !try joinTurnForDevice(self, turn_id))
@@ -12485,7 +12495,7 @@ pub const Daemon = struct {
         defer arena.deinit();
         var chat = SlashCommandChat.find(self, arena.allocator(), request);
         const limited = limited_device.isFrom(params);
-        var run: SideRun = .{ .chat = .{ .workspace_id = chat.workspace_id, .thread_id = chat.thread_id }, .limited = limited };
+        var run: SideRun = .{ .chat = .{ .workspace_id = chat.workspace_id, .thread_id = chat.thread_id }, .limited = limited, .provider = request.provider };
         const supervised = limited or chat.supervised;
         if (supervised) run.begin(self);
         defer if (supervised) run.end(self);
@@ -12959,6 +12969,17 @@ pub const Daemon = struct {
         return false;
     }
 
+    /// Whether an agent of `provider` may be at work beside the turns.
+    /// lockDaemon held.
+    fn sideRunOfLocked(self: *Daemon, provider: harness.Provider) bool {
+        var next = self.side_runs.first;
+        while (next) |node| : (next = node.next) {
+            const run: *SideRun = @fieldParentPtr("node", node);
+            if (run.provider == null or run.provider == provider) return true;
+        }
+        return false;
+    }
+
     /// The agent a tool call comes from, as limited as any it may come from;
     /// null when none is at work. `by_key` rules out those beside the turns.
     fn callingAgent(self: *Daemon, arena: std.mem.Allocator, from: union(enum) {
@@ -12974,7 +12995,8 @@ pub const Daemon = struct {
         var caller: ?action_gate.Caller = null;
         if (switch (from) {
             .chat => |chat| chat[1] == .by_token and self.sideRunMayCallLocked(.{ .chat = chat[0] }, .any),
-            .opencode => false,
+            // One with a turn of its own is no other.
+            .opencode => |session| session == null and self.sideRunOfLocked(.opencode),
             else => self.sideRunMayCallLocked(.any, .any),
         }) {
             caller = .{ .supervised = true, .unasked = true };
@@ -13002,10 +13024,12 @@ pub const Daemon = struct {
                 .unasked = unasked,
                 .chat = .{ .workspace_id = try arena.dupe(u8, chat.workspace_id), .thread_id = try arena.dupe(u8, chat.thread_id) },
                 .provider = provider,
+                .folder = try arena.dupe(u8, turn.request.cwd orelse turn.request.project_path),
             };
         }
         if (caller) |*known| if (several) {
             known.chat = if (from == .chat) from.chat[0] else null;
+            known.folder = null;
         };
         return caller;
     }
@@ -23166,16 +23190,22 @@ fn toolCaller(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.M
     if (try provenAgent(daemon, arena, marks)) |chat|
         return (try daemon.callingAgent(arena, .{ .chat = .{ chat, if (has_key) .by_key else .by_token } })) orelse over;
     if (has_key) {
-        // Codex works towards a goal between the turns too.
-        const chat = (try daemon.chat_keys.named(arena, codex_chat_keys.Shown.parse(marks.text(chat_keys.FIELD) orelse "").key)) orelse return over;
-        if (savedLevel(daemon, arena, chat) == .full_access) return .{};
+        // Codex works towards a goal between the turns too, with what its last
+        // turn had: that may be less than the chat has.
+        const named = (try daemon.chat_keys.named(arena, codex_chat_keys.Shown.parse(marks.text(chat_keys.FIELD) orelse "").key)) orelse return over;
+        if (!named.supervised and savedLevel(daemon, arena, named.chat) == .full_access) return .{};
         var caller = over;
-        caller.chat = chat;
+        caller.chat = named.chat;
         return caller;
     }
-    if (marks.text(request_caller.OPENCODE_SESSION)) |session|
-        // A sub-agent of OpenCode's has a conversation of its own.
-        return (try daemon.callingAgent(arena, .{ .opencode = session })) orelse (try daemon.callingAgent(arena, .{ .opencode = null })) orelse .{};
+    if (marks.text(request_caller.OPENCODE_SESSION)) |session| {
+        if (try daemon.callingAgent(arena, .{ .opencode = session })) |caller| return caller;
+        // A sub-agent of OpenCode's has a conversation of its own, and so may
+        // a command that runs beside the turns.
+        var caller = (try daemon.callingAgent(arena, .{ .opencode = null })) orelse return .{};
+        if (caller.chat == null) caller.who = .unplaced;
+        return caller;
+    }
     // Only tools carry keys, so a command could come from any running chat.
     const over_mcp = marks.says("via_mcp");
     var caller = (try daemon.callingAgent(arena, if (over_mcp) .any_without_key else .any)) orelse return .{};
@@ -23300,11 +23330,13 @@ fn supervisedWorkRefusal(daemon: *Daemon, arena: std.mem.Allocator, id_value: st
     if (!action_gate.writesIntoChat(method) or params.* != .object) return null;
     const caller = try toolCaller(daemon, arena, marks);
     if (!caller.supervised) return null;
+    const own_folder = if (caller.who == .chat) caller.folder else null;
     // Another computer looks after its own folders.
     if (!std.mem.eql(u8, method, action_gate.REMOTE)) {
         // In which folder a supervised agent works decides what it may change
         // without asking.
-        const saved = (try savedForDevice(daemon, arena, method, params.*)) orelse return try storeErrorResponse(daemon.allocator, id_value, error.StoreUnavailable);
+        var saved = (try savedForDevice(daemon, arena, method, params.*)) orelse return try storeErrorResponse(daemon.allocator, id_value, error.StoreUnavailable);
+        saved.roots = try withOwnFolder(arena, saved.roots, own_folder);
         var threaded = std.Io.Threaded.init_single_threaded;
         if (try limited_device.folderRefusal(arena, threaded.io(), method, params, saved) != null) return try refuse(daemon, id_value, action_gate.FOLDER);
     }
@@ -23312,8 +23344,17 @@ fn supervisedWorkRefusal(daemon: *Daemon, arena: std.mem.Allocator, id_value: st
     if (try writtenChat(daemon, arena, params.object)) |chat|
         if (savedLevel(daemon, arena, chat) == .full_access or daemon.hasFullAccessTurn(chat)) return try refuse(daemon, id_value, try action_gate.writeRefusal(arena, caller));
     // Where it starts or joins is where it counts.
-    if (!std.mem.eql(u8, method, action_gate.DRAFT)) try params.object.put(arena, action_gate.HELD, .{ .bool = true });
+    if (!std.mem.eql(u8, method, action_gate.DRAFT)) try params.object.put(arena, action_gate.HELD, if (own_folder) |folder| .{ .string = folder } else .{ .bool = true });
     return null;
+}
+
+/// A chat works in its own folder already, also when that is a hidden one that
+/// `limited_device.mayWorkIn` leaves out, like a worktree in `.worktrees`. A
+/// workspace nobody knows has no folders, and gets none here.
+fn withOwnFolder(arena: std.mem.Allocator, roots: []const []const u8, own: ?[]const u8) error{OutOfMemory}![]const []const u8 {
+    const folder = own orelse return roots;
+    if (roots.len == 0 or folder.len == 0) return roots;
+    return std.mem.concat(arena, []const u8, &.{ roots, &.{folder} });
 }
 
 /// The chat a request writes into, by its name or its turn's.
@@ -23340,10 +23381,11 @@ fn savedForDevice(daemon: *Daemon, arena: std.mem.Allocator, method: []const u8,
     return limited_device.load(arena, service.store.conn, daemon.runtime_id, method, params) catch |err| if (err == error.OutOfMemory) error.OutOfMemory else null;
 }
 
-/// Why such a device can't write into a running turn, by the folder it works
-/// in: the same ones where the device may start one. Null as well without such
-/// a turn, which has its own answer. Take no lock before calling.
-fn turnFolderRefusal(daemon: *Daemon, arena: std.mem.Allocator, turn_id: []const u8) error{OutOfMemory}!?[]const u8 {
+/// Why such a device, or a supervised agent that works in `own`, can't write
+/// into a running turn, by the folder it works in: the same ones where they may
+/// start one. Null as well without such a turn, which has its own answer. Take
+/// no lock before calling.
+fn turnFolderRefusal(daemon: *Daemon, arena: std.mem.Allocator, turn_id: []const u8, own: ?[]const u8) error{OutOfMemory}!?[]const u8 {
     const workspace_id, const folders = blk: {
         lockDaemon(daemon);
         defer daemon.mutex.unlock();
@@ -23355,12 +23397,21 @@ fn turnFolderRefusal(daemon: *Daemon, arena: std.mem.Allocator, turn_id: []const
         defer _ = service.lifetime_pins.fetchSub(1, .monotonic);
         lockStoreService(service);
         defer service.mutex.unlock();
-        break :blk limited_device.rootsAlloc(arena, service.store.conn, daemon.runtime_id, workspace_id) catch |err|
+        const found = limited_device.rootsAlloc(arena, service.store.conn, daemon.runtime_id, workspace_id) catch |err|
             return if (err == error.OutOfMemory) error.OutOfMemory else limited_device.UNKNOWN_WORKSPACE;
+        break :blk try withOwnFolder(arena, found, own);
     };
     var threaded = std.Io.Threaded.init_single_threaded;
     for (folders) |folder| if (folder.len > 0 and !limited_device.mayWorkIn(threaded.io(), roots, folder)) return limited_device.OUTSIDE_FOLDER;
     return null;
+}
+
+/// The same for a message that joins the turn, when a limited device or a
+/// supervised agent sent it. Take no lock before calling.
+fn joinFolderRefusal(daemon: *Daemon, arena: std.mem.Allocator, turn_id: []const u8, params: std.json.Value) error{OutOfMemory}!?[]const u8 {
+    if (limited_device.isFrom(params)) return turnFolderRefusal(daemon, arena, turn_id, null);
+    if (!action_gate.isHeld(params)) return null;
+    return if (try turnFolderRefusal(daemon, arena, turn_id, action_gate.heldFolder(params)) != null) action_gate.FOLDER else null;
 }
 
 /// What a limited device doesn't get done (daemon/limited_device.zig).
@@ -23967,7 +24018,7 @@ fn limitedAnswerRefusal(daemon: *Daemon, svc: *StoreService, arena: std.mem.Allo
     };
     if (asker.running) {
         if (!limited_device.hasOwnText(params)) return null;
-        if (try turnFolderRefusal(daemon, arena, asker.turn_id)) |refusal| return refusal;
+        if (try turnFolderRefusal(daemon, arena, asker.turn_id, null)) |refusal| return refusal;
         return if (try joinTurnForDevice(daemon, asker.turn_id)) null else limited_device.OWN_TEXT;
     }
     // The computer it runs on says so itself.
@@ -33314,22 +33365,29 @@ test "a daemon that is told to stop is noticed after its agent is gone" {
 fn beginTurnChatKey(daemon: *Daemon, turn: *ChatTurn) void {
     // One Codex process serves all chats and outlives their turns, so each
     // chat has a stable key there, given out where Codex loads the chat.
-    if (turn.request.provider == .codex) return codex_chat_keys.setTurn(.{
-        .registry = &daemon.chat_keys,
-        .allocator = daemon.allocator,
-        .chat = .{ .workspace_id = turn.workspace_id, .thread_id = turn.local_thread_id },
-        .outcome = &turn.codex_key,
-    });
+    const chat: chat_keys.Chat = .{ .workspace_id = turn.workspace_id, .thread_id = turn.local_thread_id };
+    const supervised = turn.request.access_mode == .supervised;
+    if (turn.request.provider == .codex) {
+        daemon.chat_keys.noteAccess(chat, supervised);
+        return codex_chat_keys.setTurn(.{
+            .registry = &daemon.chat_keys,
+            .allocator = daemon.allocator,
+            .chat = chat,
+            .supervised = supervised,
+            .outcome = &turn.codex_key,
+        });
+    }
     // A chat that left Codex: what still runs there is not its agent.
-    codex_chat_keys.forgetChat(&daemon.chat_keys, .{ .workspace_id = turn.workspace_id, .thread_id = turn.local_thread_id });
+    codex_chat_keys.forgetChat(&daemon.chat_keys, chat);
     if (!provider_mcp.carriesChatKey(turn.request.provider)) return;
     provider_mcp.setTurnKeyWithheld(&turn.key_withheld);
-    var key = daemon.chat_keys.issueForTurn(daemon.allocator, .{ .workspace_id = turn.workspace_id, .thread_id = turn.local_thread_id }, turn.turn_id) catch |err| {
+    var key = daemon.chat_keys.issueForTurn(daemon.allocator, chat, turn.turn_id) catch |err| {
         log.warn("chat key not issued turn_id={s}: {s}", .{ turn.turn_id, @errorName(err) });
         provider_mcp.noteKeyWithheld();
         return;
     };
     defer std.crypto.secureZero(u8, &key);
+    daemon.chat_keys.noteAccess(chat, supervised);
     provider_mcp.setTurnChatKey(&key);
 }
 
@@ -47810,7 +47868,7 @@ test "a supervised chat whose agent doesn't ask gets no tool that needs a yes, a
     const codex = try t.works(arena, "codex", .codex, .supervised, "supervised");
     const codex_key = try G.codexKey(daemon, arena, codex);
     const refused = try G.check(daemon, arena, start, codex_key);
-    try G.starts(refused.refusal.?, "This chat is supervised, so starting or stopping a process needs the user's yes, and Verde can't ask for that in a chat with Codex yet.");
+    try G.starts(refused.refusal.?, "This turn is supervised, so starting or stopping a process needs the user's yes, and Verde can't ask for that in a chat with Codex yet.");
     try std.testing.expect(refused.supervised);
     try std.testing.expectEqualStrings("codex", refused.chat.?);
     const status = try G.check(daemon, arena, .{ .tool = "browser_status" }, codex_key);
@@ -47824,7 +47882,7 @@ test "a supervised chat whose agent doesn't ask gets no tool that needs a yes, a
 
     // Pi has nothing to show, so what shows nothing may be the supervised one.
     const low_pi = try t.works(arena, "low-pi", .pi, .supervised, "supervised");
-    try G.starts((try G.check(daemon, arena, start, G.no_key)).refusal.?, "Verde can't tell which program asks.");
+    try G.starts((try G.check(daemon, arena, start, G.no_key)).refusal.?, "Verde can't tell which program asks, and something supervised is running");
     G.ends(low_pi);
     try std.testing.expect((try G.check(daemon, arena, start, G.no_key)).refusal == null);
 
@@ -47865,6 +47923,19 @@ test "a supervised chat whose agent doesn't ask gets no tool that needs a yes, a
         try std.testing.expectEqual(case[1], answer.supervised);
         try std.testing.expectEqualDeep(case[2], answer.chat);
     }
+    // One that no turn knows may be a command beside them, if there is one.
+    G.ends(open);
+    const unknown = "{\"via_agent\":true,\"via_mcp\":true,\"opencode_session\":\"ses_of_a_command\"}";
+    try std.testing.expectEqualDeep(action_gate.Answer{}, try G.check(daemon, arena, start, unknown));
+    for ([_]?harness.Provider{ .opencode, null, .claude }) |provider| {
+        var side: SideRun = .{ .provider = provider };
+        side.begin(daemon);
+        defer side.end(daemon);
+        const answer = try G.check(daemon, arena, start, unknown);
+        try std.testing.expectEqual(provider != .claude, answer.supervised);
+        if (answer.supervised) try G.starts(answer.refusal.?, "Verde can't tell which program asks");
+        try std.testing.expectEqualDeep(action_gate.Answer{}, try G.check(daemon, arena, start, "{\"via_agent\":true,\"via_mcp\":true,\"opencode_session\":\"ses_full\"}"));
+    }
 
     // What is left over from a turn has nobody it could ask.
     G.ends(codex);
@@ -47873,6 +47944,13 @@ test "a supervised chat whose agent doesn't ask gets no tool that needs a yes, a
     // Codex works towards a goal by itself, with what the chat has.
     try G.raises(daemon, "codex", .full_access);
     try std.testing.expectEqualDeep(action_gate.Answer{}, try G.check(daemon, arena, start, codex_key));
+    // But no more than its last turn had.
+    for ([_]access_level.Level{ .supervised, .full_access }) |level| {
+        codex.request.access_mode = level;
+        beginTurnChatKey(daemon, codex);
+        leaveTurnChatKey();
+        try std.testing.expectEqual(level == .supervised, (try G.check(daemon, arena, start, codex_key)).refusal != null);
+    }
 }
 
 test "a supervised agent's words go into no chat with full access unless the person was asked" {
@@ -47886,7 +47964,7 @@ test "a supervised agent's words go into no chat with full access unless the per
     const A = AccessTest;
     const G = GateTest;
     const root = daemon.pref_path;
-    const wrote = "This chat is supervised, so writing into a chat that has full access needs the user's yes";
+    const wrote = "This turn is supervised, so writing into a chat that has full access needs the user's yes";
     const Message = struct {
         turn_id: []const u8,
         local_thread_id: []const u8,
@@ -47912,6 +47990,48 @@ test "a supervised agent's words go into no chat with full access unless the per
     try std.testing.expectEqual(access_level.Level.supervised, (try A.settled(daemon, "m-2")).request.access_mode);
     // The folder decides what it may change without asking.
     try std.testing.expectEqualStrings(action_gate.FOLDER, G.says(try G.asks(daemon, arena, "chat.turn.start", Message{ .turn_id = "m-3", .local_thread_id = "low", .project_path = "/" }, key)));
+
+    // Its own folder is one of them, also a hidden one. What is hidden in it,
+    // and one beside it, isn't.
+    for ([_][]const u8{ ".trees/own/sub", ".trees/own/.git", ".trees/other" }) |path| try t.tmp.dir.createDirPath(std.testing.io, path);
+    const own_folder = try arena.print("{s}/.trees/own", .{root});
+    const Folder = struct {
+        fn works(d: *Daemon, turn: *ChatTurn, folder: []const u8) !void {
+            if (turn.request.cwd) |old| d.allocator.free(old);
+            turn.request.cwd = try d.allocator.dupe(u8, folder);
+        }
+    };
+    const apart = try t.works(arena, "apart", .pi, .supervised, "supervised");
+    defer G.ends(apart);
+    const boss = try t.works(arena, "boss", .codex, .supervised, "supervised");
+    defer G.ends(boss);
+    const boss_key = try G.codexKey(daemon, arena, boss);
+    try Folder.works(daemon, boss, own_folder);
+    for ([_]struct { []const u8, []const u8, ?[]const u8 }{
+        .{ boss_key, "", null },
+        .{ boss_key, "/sub", null },
+        .{ boss_key, "/.git", action_gate.FOLDER },
+        .{ boss_key, "/../other", action_gate.FOLDER },
+        .{ key, "", action_gate.FOLDER },
+    }, 0..) |case, index| {
+        errdefer std.debug.print("folder case {d}\n", .{index});
+        const turn_id = try arena.print("f-{d}", .{index});
+        const reply = try G.asks(daemon, arena, "chat.turn.start", Message{ .turn_id = turn_id, .local_thread_id = "low", .project_path = try arena.print("{s}{s}", .{ own_folder, case[1] }) }, case[0]);
+        try std.testing.expectEqualStrings(case[2] orelse "", G.says(reply));
+        if (case[2] == null) _ = try A.settled(daemon, turn_id);
+    }
+    // A turn may work somewhere else than its chat.
+    for ([_]struct { []const u8, []const u8, []const u8 }{ .{ "/", boss_key, action_gate.FOLDER }, .{ own_folder, key, action_gate.FOLDER }, .{ own_folder, boss_key, "" } }, 0..) |case, index| {
+        errdefer std.debug.print("turn case {d}\n", .{index});
+        try Folder.works(daemon, apart, case[0]);
+        const steer_id = try arena.print("j-{d}", .{index});
+        try std.testing.expectEqualStrings(case[2], G.says(try G.asks(daemon, arena, "chat.turn.steer", .{ .turn_id = apart.turn_id, .steer_id = steer_id, .prompt = "more" }, case[1])));
+        try std.testing.expectEqualStrings(case[2], G.says(try G.asks(daemon, arena, "chat.followup", .{ .workspace_id = "ws", .local_thread_id = "apart", .steer_id = try arena.print("{s}-f", .{steer_id}), .prompt = "more" }, case[1])));
+        try std.testing.expectEqualStrings(case[2], G.says(try G.asks(daemon, arena, "chat.turn.mid_task_reply", .{ .turn_id = apart.turn_id, .steer_id = try arena.print("{s}-m", .{steer_id}), .prompt = "how far" }, case[1])));
+    }
+    joinSideWorker(apart);
+    // What a quick reply found to be a change is checked again.
+    try std.testing.expectEqual(SideDelivery.steering, try deliverSideChange(daemon, apart, arena, "side-change", "Also lint", .scope_change, false, (SideRequest{ .key = "", .prompt = "", .held = true, .held_folder = own_folder }).heldValue()));
 
     // Into a turn: the higher of what runs and what is saved counts.
     const wide = try t.works(arena, "wide", .claude, .full_access, "supervised");
@@ -50598,7 +50718,7 @@ test "a change a side reply leaves for later never raises its chat" {
         const saved = try AccessTest.saved(daemon, arena, name);
         // Ended just now, so that the change starts at once.
         if (ended) end(daemon, turn);
-        try std.testing.expectEqual(SideDelivery.queued, try deliverSideChange(daemon, turn, arena, name, "Also lint", .add_on, false));
+        try std.testing.expectEqual(SideDelivery.queued, try deliverSideChange(daemon, turn, arena, name, "Also lint", .add_on, false, .{ .bool = false }));
         const next_id = try arena.print("pending-change:{x}", .{std.hash.Wyhash.hash(0, name)});
         {
             lockDaemon(daemon);

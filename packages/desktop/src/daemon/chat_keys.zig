@@ -46,6 +46,8 @@ const Owner = struct {
     chat: Chat,
     /// Null for a chat key.
     turn_id: ?[]const u8,
+    /// `noteAccess`.
+    supervised: bool = false,
     /// Finds the key in text where its beginning was cut off.
     probes: secret_pieces.Probes(SECRET_BYTES * 2) = @splat(0),
 
@@ -63,6 +65,7 @@ const Owner = struct {
         return .{
             .chat = .{ .workspace_id = workspace_id, .thread_id = thread_id },
             .turn_id = if (self.turn_id) |id| try allocator.dupe(u8, id) else null,
+            .supervised = self.supervised,
         };
     }
 };
@@ -133,13 +136,25 @@ pub const Registry = struct {
     }
 
     /// The chat a key was made for, also when it isn't at work: this proves
-    /// nothing about a turn. Null for a key that is not one of ours any more.
-    pub fn named(self: *Registry, arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?Chat {
+    /// nothing about a turn. `supervised` is how the chat's last turn with the
+    /// key ran. Null for a key that is not one of ours any more.
+    pub fn named(self: *Registry, arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?struct { chat: Chat, supervised: bool } {
         if (!isKey(text)) return null;
         self.mutex.lock();
         defer self.mutex.unlock();
         const found = self.owners.get(hashOf(text)) orelse return null;
-        return (try found.dupe(arena)).chat;
+        return .{ .chat = (try found.dupe(arena)).chat, .supervised = found.supervised };
+    }
+
+    /// Remembers with the chat's keys how the turn runs that has them now: what
+    /// the agent still does after the turn, it does with no more than that.
+    pub fn noteAccess(self: *Registry, chat: Chat, supervised: bool) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        var owners = self.owners.valueIterator();
+        while (owners.next()) |owner| if (owner.chat.eql(chat)) {
+            owner.supervised = supervised;
+        };
     }
 
     fn issue(self: *Registry, allocator: std.mem.Allocator, owner: Owner) !Key {
@@ -261,7 +276,7 @@ test "a chat key works in every turn of its chat and never between them" {
     }
     const idle: TestTurns = .{ .turns = &.{ .{ .chat = beta, .turn_id = "b1" }, .{ .chat = alpha, .turn_id = "a2", .live = false } } };
     try testing.expect((try registry.resolve(arena, &key, idle, TestTurns.liveTurn)) == null);
-    try testing.expect((try registry.named(arena, &key)).?.eql(alpha));
+    try testing.expect((try registry.named(arena, &key)).?.chat.eql(alpha));
     try testing.expect((try registry.named(arena, PREFIX)) == null);
 
     const running: TestTurns = .{ .turns = &.{.{ .chat = alpha, .turn_id = "a1" }} };

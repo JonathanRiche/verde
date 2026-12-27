@@ -4841,13 +4841,13 @@ threadlocal var test_tool_caller: ?*const fn (tool: []const u8, caller: ?request
 /// Why the calling agent may not use `tool`, because of the device its chat
 /// works for (daemon/limited_device.zig), or null. The daemon knows for whom,
 /// and the desktop app, which runs many of the tools, doesn't. Caller frees.
-fn limitedToolRefusalAlloc(allocator: std.mem.Allocator, tool: []const u8) !?[]u8 {
+fn limitedToolRefusalAlloc(allocator: std.mem.Allocator, tool: []const u8, deadline_ms: i64) !?[]u8 {
     if (limited_device.agentMayUseTool(tool) orelse false) return null;
     // The daemon of the person who runs the tests is not theirs to ask.
     if (builtin.is_test) return if (test_tool_caller) |seen| seen(tool, request_caller.current) else null;
     const pref_path = try prefPath(allocator);
     defer allocator.free(pref_path);
-    const answer = daemon_client.requestAllocWithTimeout(allocator, pref_path, request_caller.METHOD_FILTER, .{}, 1, PRIVATE_FILTER_ASK_MS) catch |err|
+    const answer = daemon_client.requestAllocWithTimeout(allocator, pref_path, request_caller.METHOD_FILTER, .{}, 1, checkTimeLeft(deadline_ms)) catch |err|
         // Without a daemon no chat works for anybody.
         return if (isLiveSocketUnavailable(err)) null else try allocator.dupe(u8, LIMIT_UNCHECKED);
     defer allocator.free(answer);
@@ -4871,18 +4871,18 @@ threadlocal var test_tool_check: ?*const fn (arena: std.mem.Allocator, tool: []c
 
 /// Whether the calling agent may make this call, and what the bridge has to
 /// leave out for it (daemon/action_gate.zig). Without a clear answer it may not.
-fn mcpToolCheck(arena: std.mem.Allocator, io: std.Io, tool: []const u8, arguments: std.json.Value) !action_gate.Answer {
+fn mcpToolCheck(arena: std.mem.Allocator, io: std.Io, tool: []const u8, arguments: std.json.Value, deadline_ms: i64) !action_gate.Answer {
     if (!action_gate.needsCheck(tool)) return .{};
-    const first = try askToolCheck(arena, tool, arguments, null);
+    const first = try askToolCheck(arena, tool, arguments, null, deadline_ms);
     if (first.refusal == null or !std.mem.eql(u8, tool, "close_pane")) return first;
     // A chat may close what shows a chat it started.
     const shown = (paneChat(arena, io, arguments) catch return first) orelse return first;
-    return askToolCheck(arena, tool, arguments, shown);
+    return askToolCheck(arena, tool, arguments, shown, deadline_ms);
 }
 
-fn askToolCheck(arena: std.mem.Allocator, tool: []const u8, arguments: std.json.Value, pane_chat: ?action_gate.Chat) !action_gate.Answer {
+fn askToolCheck(arena: std.mem.Allocator, tool: []const u8, arguments: std.json.Value, pane_chat: ?action_gate.Chat, deadline_ms: i64) !action_gate.Answer {
     if (builtin.is_test) return if (test_tool_check) |check| action_gate.readAnswer(arena, try check(arena, tool, arguments)) else .{};
-    const answer = daemon_client.requestAllocWithTimeout(arena, try prefPath(arena), action_gate.METHOD, .{ .tool = tool, .arguments = arguments, .pane_chat = pane_chat }, 1, PRIVATE_FILTER_ASK_MS) catch
+    const answer = daemon_client.requestAllocWithTimeout(arena, try prefPath(arena), action_gate.METHOD, .{ .tool = tool, .arguments = arguments, .pane_chat = pane_chat }, 1, checkTimeLeft(deadline_ms)) catch
         return .{ .refusal = action_gate.UNCHECKED, .supervised = true };
     return action_gate.readAnswer(arena, answer);
 }
@@ -4909,7 +4909,7 @@ fn paneChat(arena: std.mem.Allocator, io: std.Io, arguments: std.json.Value) !?a
 }
 
 /// Why an agent may not do this with the `verde` command, or null. The command
-/// can't say which chat runs it, so any supervised one at work could.
+/// can't say which chat runs it, so anything supervised that runs could.
 fn agentCommandRefusal(arena: std.mem.Allocator, method: []const u8, to: enum { app, daemon }) !?[]const u8 {
     const agent = request_caller.current orelse return null;
     // The bridge has asked about the tool.
@@ -4919,9 +4919,17 @@ fn agentCommandRefusal(arena: std.mem.Allocator, method: []const u8, to: enum { 
         .daemon => action_gate.daemonCommand(method) != null,
     };
     if (!asks) return null;
-    const answer = daemon_client.requestAllocWithTimeout(arena, try prefPath(arena), action_gate.METHOD, .{ .command = method }, 1, PRIVATE_FILTER_ASK_MS) catch
+    const answer = daemon_client.requestAllocWithTimeout(arena, try prefPath(arena), action_gate.METHOD, .{ .command = method }, 1, CHECK_MS) catch
         return action_gate.UNCHECKED;
     return (try action_gate.readAnswer(arena, answer)).refusal;
+}
+
+/// How long the checks before a call may take together. Without an answer it is
+/// refused, also in a chat with full access, so a busy computer gets some time.
+const CHECK_MS: u32 = 5_000;
+
+fn checkTimeLeft(deadline_ms: i64) u32 {
+    return @intCast(std.math.clamp(deadline_ms - daemon_client.monotonicNowMs(), 1, CHECK_MS));
 }
 
 /// A daemon that hangs holds an answer of the app up no longer than this.
@@ -8631,14 +8639,15 @@ fn mcpToolsCall(
     if (params != .object) return try mcpError(allocator, out, id_value, -32602, "tools/call params must be an object");
     const tool_name = jsonString(params.object.get("name") orelse .null) orelse
         return try mcpError(allocator, out, id_value, -32602, "tools/call requires name");
-    if (try limitedToolRefusalAlloc(allocator, tool_name)) |refusal| {
+    const check_deadline_ms = daemon_client.monotonicNowMs() + CHECK_MS;
+    if (try limitedToolRefusalAlloc(allocator, tool_name, check_deadline_ms)) |refusal| {
         defer allocator.free(refusal);
         return try mcpError(allocator, out, id_value, -32000, refusal);
     }
     const arguments = params.object.get("arguments") orelse .null;
     var gate_arena = std.heap.ArenaAllocator.init(allocator);
     defer gate_arena.deinit();
-    const gate = try mcpToolCheck(gate_arena.allocator(), io, tool_name, arguments);
+    const gate = try mcpToolCheck(gate_arena.allocator(), io, tool_name, arguments, check_deadline_ms);
     if (gate.refusal) |refusal| return try mcpError(allocator, out, id_value, -32000, refusal);
     if (gate.supervised and gate.page_guard == null and action_gate.runsInPage(tool_name)) return try mcpError(allocator, out, id_value, -32000, action_gate.UNCHECKED);
     mcp_supervised = gate.supervised;

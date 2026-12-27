@@ -31,7 +31,8 @@ pub const Chat = @import("caller_token.zig").Caller;
 pub const METHOD = "chat.tool.check";
 
 /// The daemon puts this into the params: a supervised agent wrote this, and
-/// nobody was asked. It may not end up with full access, also later.
+/// nobody was asked. It may not end up with full access, also later. The value
+/// is the folder that agent works in, or true when that isn't known.
 pub const HELD = "_held_to_supervised";
 
 /// Whether this provider's agent asks the person before it calls one of Verde's
@@ -62,6 +63,8 @@ pub const Caller = struct {
     /// The chat, when it is known or there is only one it could be.
     chat: ?Chat = null,
     provider: ?provider_types.Provider = null,
+    /// Where that chat works.
+    folder: ?[]const u8 = null,
 };
 
 pub const Answer = struct {
@@ -296,7 +299,16 @@ pub fn writesIntoChat(method: []const u8) bool {
 pub fn isHeld(params: std.json.Value) bool {
     if (params != .object) return false;
     const value = params.object.get(HELD) orelse return false;
-    return value == .bool and value.bool;
+    return value == .string or (value == .bool and value.bool);
+}
+
+/// The folder in `HELD`.
+pub fn heldFolder(params: std.json.Value) ?[]const u8 {
+    if (params != .object) return null;
+    return switch (params.object.get(HELD) orelse .null) {
+        .string => |folder| folder,
+        else => null,
+    };
 }
 
 pub const POINTER = "Clicking at a position isn't available in a supervised chat, because nobody could tell what it would hit. Name the element instead: find it with inspect_browser_page, then use click_browser_element.";
@@ -305,11 +317,11 @@ pub const NOT_WEB = "A supervised chat can only read and use pages on the web. T
 pub const OWN_PAGE = "This is one of Verde's own pages, where the browser counts as the user. A supervised chat can't open, read or use it, so nothing was done. Use Verde's other tools, or ask the user.";
 pub const FORCE = "A supervised chat can't take a lease away from somebody else. Nothing was changed. Wait until it is released, or ask the user.";
 pub const LEASE_OWNER = "A supervised chat can only take and release leases of its own. Leave owner out, or use this chat's thread ID. Nothing was changed.";
-pub const LEASE_UNPLACED = "Verde can't tell which chat asks, and a supervised one is running, so no lease was released. It ends by itself when its time is up.";
+pub const LEASE_UNPLACED = "Verde can't tell which chat asks, and something supervised is running, so no lease was released. It ends by itself when its time is up.";
 pub const SURFACE = "A supervised chat can't put a notice on a terminal or chat that isn't its own, or clear one there. Nothing was changed.";
-pub const APPROVE = "This chat is supervised, so only the user can approve a tool request. It is still waiting for them. You can deny it or stop that chat.";
+pub const APPROVE = "This turn is supervised, so only the user can approve a tool request. It is still waiting for them. You can deny it or stop that chat.";
 pub const DRAFT_PANE = "In a supervised chat, name the chat with workspace_id and local_thread_id instead of pane_id. Verde has to know which chat this text is for. Nothing was changed.";
-pub const FOLDER = "A supervised chat can only have work done in the folders of a workspace that's open on this computer, and not in hidden ones. Nothing was sent. The user can open that folder as a workspace, or send the message themselves.";
+pub const FOLDER = "A supervised chat can only have work done in its own folder and in the folders of a workspace that's open on this computer, and not in hidden ones. This folder isn't one of them, or Verde doesn't know this workspace. Nothing was sent. The user can open that folder as a workspace, or send the message themselves.";
 /// When it changed after the call was checked.
 pub const RAISED = "This chat works with full access by now, so nothing was sent.";
 /// From the bridge, when the daemon can't say.
@@ -357,13 +369,13 @@ pub fn opensAddress(tool: []const u8) bool {
 fn askRefusal(arena: std.mem.Allocator, caller: Caller, act: Act, tool: ?[]const u8) error{OutOfMemory}![]const u8 {
     const what, const instead = act.text();
     return switch (caller.who) {
-        .chat => std.fmt.allocPrint(arena, "This chat is supervised, so {s} needs the user's yes, and Verde can't ask for that in a chat with {s} yet. Nothing was done. The user can {s}, or give this chat full access.", .{ what, agentName(caller.provider), instead }),
-        .unplaced => std.fmt.allocPrint(arena, "Verde can't tell which program asks. A supervised chat is running that it could be, so {s} needs the user's yes, and Verde can't ask for that here yet. Nothing was done. The user can {s}. If this is that chat, they can also give it full access. If not, try again when it is done.", .{ what, instead }),
+        .chat => std.fmt.allocPrint(arena, "This turn is supervised, so {s} needs the user's yes, and Verde can't ask for that in a chat with {s} yet. Nothing was done. The user can {s}, or give this chat full access and send a new message.", .{ what, agentName(caller.provider), instead }),
+        .unplaced => std.fmt.allocPrint(arena, "Verde can't tell which program asks, and something supervised is running, so {s} needs the user's yes, and Verde can't ask for that here yet. Nothing was done. The user can {s}. If this chat is supervised, they can also give it full access and send a new message. If not, try again when that is done.", .{ what, instead }),
         .over => std.fmt.allocPrint(arena, "The turn that this call belongs to is over, so nobody could be asked about {s}. Nothing was done. The user can {s}, or send this chat a new message.", .{ what, instead }),
         .command => if (tool) |name|
-            std.fmt.allocPrint(arena, "Verde can't tell which chat runs this command, and a supervised one is working, so nothing was done. Use Verde's tool {s} instead: a tool call can say which chat it comes from. Or let the user {s}.", .{ name, instead })
+            std.fmt.allocPrint(arena, "Verde can't tell which chat runs this command, and something supervised is running, so nothing was done. Use Verde's tool {s} instead: a tool call can say which chat it comes from. Or let the user {s}.", .{ name, instead })
         else
-            std.fmt.allocPrint(arena, "Verde can't tell which chat runs this command, and a supervised one is working, so nothing was done. Try again when that chat is done, or let the user {s}.", .{instead}),
+            std.fmt.allocPrint(arena, "Verde can't tell which chat runs this command, and something supervised is running, so nothing was done. Try again when that is done, or let the user {s}.", .{instead}),
     };
 }
 
@@ -585,7 +597,7 @@ test "a tool that needs a yes is refused where nobody was asked, with what the p
     var asked = codex;
     asked.unasked = false;
     try testing.expectEqualStrings(
-        "This chat is supervised, so typing into a terminal needs the user's yes, and Verde can't ask for that in a chat with Codex yet. Nothing was done. The user can type it there themselves, or give this chat full access.",
+        "This turn is supervised, so typing into a terminal needs the user's yes, and Verde can't ask for that in a chat with Codex yet. Nothing was done. The user can type it there themselves, or give this chat full access and send a new message.",
         (try toolRefusal(arena, codex, "write_surface_text", none, .{})).?,
     );
     // One that asked the person itself, and a chat with full access.
@@ -733,7 +745,7 @@ test "the verde command says what it can't do for a supervised chat, and which t
     try testing.expect(appCommand("a.method.of.tomorrow") != null and daemonCommand("a.method.of.tomorrow") == null);
     const caller: Caller = .{ .supervised = true, .who = .command };
     try testing.expectEqualStrings(
-        "Verde can't tell which chat runs this command, and a supervised one is working, so nothing was done. Use Verde's tool start_process instead: a tool call can say which chat it comes from. Or let the user do that in Verde themselves.",
+        "Verde can't tell which chat runs this command, and something supervised is running, so nothing was done. Use Verde's tool start_process instead: a tool call can say which chat it comes from. Or let the user do that in Verde themselves.",
         (try commandRefusal(arena, caller, appCommand("process.start").?)).?,
     );
     try testing.expect(try commandRefusal(arena, .{ .who = .command }, appCommand("process.start").?) == null);
