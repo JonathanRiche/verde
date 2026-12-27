@@ -518,9 +518,11 @@ fn nonBlankEnv(env_map: *const std.process.Environ.Map, name: []const u8) ?[]con
     return if (std.mem.trim(u8, value, &std.ascii.whitespace).len > 0) value else null;
 }
 
-/// The project's own CLI config is left out (`buildArgv`), which also drops what
-/// it forbids. With "Run Everything" the turn doesn't start (`settingsRunEverything`).
-fn supervisedNotice(look: *supervised_notice.Look, _: *const std.process.Environ.Map, cwd: []const u8) error{OutOfMemory}!?[]const u8 {
+/// Says what the person's own rules let Cursor do, and that the project's CLI
+/// config is left out (`buildArgv`), which also drops what it forbids. With
+/// "Run Everything" the turn doesn't start (`settingsRunEverything`).
+fn supervisedNotice(look: *supervised_notice.Look, env: *const std.process.Environ.Map, cwd: []const u8) !?[]const u8 {
+    const wide = try wideRulesText(look, env, cwd);
     var unread = false;
     var approves = false;
     var forbids = false;
@@ -536,7 +538,7 @@ fn supervisedNotice(look: *supervised_notice.Look, _: *const std.process.Environ
             },
         }
     }
-    return if (approves and (forbids or unread))
+    const left_out: ?[]const u8 = if (approves and (forbids or unread))
         "This project's `.cursor/cli.json` can approve commands, so Verde leaves it out of this chat. Its rules that forbid something don't count here either."
     else if (approves)
         "This project's `.cursor/cli.json` can approve commands, so Verde leaves it out of this chat."
@@ -546,6 +548,51 @@ fn supervisedNotice(look: *supervised_notice.Look, _: *const std.process.Environ
         "Verde leaves this project's `.cursor/cli.json` out of this chat, so its rules that forbid something don't count here."
     else
         null;
+    return supervised_notice.joinAlloc(look.arena, &.{ wide, left_out });
+}
+
+/// Names the person's own rules that allow all commands or all file changes.
+fn wideRulesText(look: *supervised_notice.Look, env: *const std.process.Environ.Map, cwd: []const u8) !?[]const u8 {
+    const file = try look.path(&.{ try settingsDirAlloc(look.arena, env, cwd) orelse return null, "cli-config.json" });
+    const settings = switch (try look.readJson(file)) {
+        .absent, .unreadable => return null,
+        .found => |settings| settings,
+    };
+    // With a value it doesn't know, Cursor leaves out the whole file.
+    if (supervised_notice.field(settings, "approvalMode")) |mode| {
+        if (mode != .string) return null;
+        if (!std.mem.eql(u8, mode.string, "allowlist") and !std.mem.eql(u8, mode.string, "auto-review")) return null;
+    }
+    const permissions = supervised_notice.field(settings, "permissions") orelse return null;
+    const home = nonBlankEnv(env, if (builtin.os.tag == .windows) "USERPROFILE" else "HOME") orelse "";
+    var rules: supervised_notice.WideRules = .{ .look = look, .agent = "Cursor", .home = home };
+    for ([_][]const u8{ "allow", "deny" }) |list| {
+        const items = supervised_notice.field(permissions, list) orelse continue;
+        if (items != .array) return null;
+        for (items.array.items) |rule| {
+            if (rule != .string) return null;
+            if (std.mem.eql(u8, list, "deny")) rules.hold(ruleKind(rule.string)) else try rules.allow(ruleKind(rule.string), rule.string, "Cursor", file);
+        }
+    }
+    return rules.text();
+}
+
+/// What a rule such as `Write(**)` allows without a limit. Each spelling was
+/// tried with 2026.12.10 and 2026.12.15; `Write` and `Shell` alone do nothing.
+fn ruleKind(rule: []const u8) supervised_notice.WideRules.Kind {
+    const text = std.mem.trim(u8, rule, &std.ascii.whitespace);
+    const open = std.mem.indexOfScalar(u8, text, '(') orelse return .{};
+    const inner = std.mem.cutSuffix(u8, text[open + 1 ..], ")") orelse return .{};
+    const tool = std.mem.trimEnd(u8, text[0..open], &std.ascii.whitespace);
+    const pattern = std.mem.trim(u8, inner, &std.ascii.whitespace);
+    const all: []const []const u8 = if (std.mem.eql(u8, tool, "Write"))
+        &.{ "*", "**", "***", "/*", "/**", "**/*", "/**/*", "**/**" }
+    else if (std.mem.eql(u8, tool, "Shell") or std.mem.eql(u8, tool, "Bash"))
+        &.{ "*", "**", "***", "*:*", "* *", "*:**", "**:*" }
+    else
+        return .{};
+    for (all) |one| if (std.mem.eql(u8, one, pattern)) return .{ .commands = tool[0] != 'W', .files = tool[0] == 'W' };
+    return .{};
 }
 
 fn tooOldForSupervised(allocator: std.mem.Allocator, executable: []const u8) bool {
@@ -1326,4 +1373,26 @@ test "cursor supervised chats say what is left out" {
     try folders.expectNotice("Verde leaves this project's `.cursor/cli.json` out of this chat, so its rules that forbid something don't count here.", "project/app", supervisedNotice, .{});
     try folders.put("project/.cursor/cli.json", "{");
     try folders.expectNotice("`.cursor/cli.json` can't be read, so Verde treats it as one that can approve, and leaves it out of this chat.", "project", supervisedNotice, .{});
+}
+
+test "cursor supervised chats name the person's own rules that allow everything" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var folders: supervised_notice.TestFolders = try .init();
+    defer folders.deinit();
+    const file = "home/.cursor/cli-config.json";
+    const FILES = "Your Cursor settings allow every file change (`Write(**)` in `~/.cursor/cli-config.json`), so Cursor doesn't ask before it changes files here. It can use that to run commands without asking, too. Remove that entry to be asked again.";
+    const cases = [_]struct { []const u8, ?[]const u8 }{
+        .{ "{\"approvalMode\":\"allowlist\",\"permissions\":{\"allow\":[\"Shell(ls)\",\"Write(**)\"],\"deny\":[\"Write(~/.ssh/**)\"]}}", FILES },
+        .{ "{\"permissions\":{\"allow\":[\"Shell(*)\"]}}", "Your Cursor settings allow every command (`Shell(*)` in `~/.cursor/cli-config.json`), so Cursor doesn't ask before it runs most commands here. Remove that entry to be asked again." },
+        .{ "{\"permissions\":{\"allow\":[\"Shell(ls)\",\"Shell(*)\",\"Write( ** )\"]}}", "Your Cursor settings allow every command and every file change (`Shell(*)` in `~/.cursor/cli-config.json`, `Write( ** )` in `~/.cursor/cli-config.json`), so Cursor doesn't ask before it runs most commands or changes files here. Remove those entries to be asked again." },
+        // Spellings that do nothing in Cursor, and limited ones.
+        .{ "{\"permissions\":{\"allow\":[\"*\",\"Write\",\"Write()\",\"Write(//**)\",\"Edit(**)\",\"write(**)\",\"Shell\",\"Shell(:*)\",\"shell(*)\",\"Write(src/**)\",\"Shell(git *)\"]}}", null },
+        .{ "{\"permissions\":{\"allow\":[\"Write(**)\"],\"deny\":[\"Write(*)\"]}}", null },
+        .{ "{\"permissions\":{\"allow\":[\"Write(**)\",5]}}", null },
+        .{ "{\"approvalMode\":\"odd\",\"permissions\":{\"allow\":[\"Write(**)\"]}}", null },
+    };
+    for (cases) |case| {
+        try folders.put(file, case[0]);
+        try folders.expectNotice(case[1], "project", supervisedNotice, .{});
+    }
 }

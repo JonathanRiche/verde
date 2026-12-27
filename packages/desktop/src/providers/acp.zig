@@ -2045,6 +2045,7 @@ fn handlePermissionRequest(
     const id = serverRequestId(value) orelse return;
     const params = getObjectField(value, "params") orelse value;
     const tool_call = getObjectField(params, "toolCall") orelse params;
+    cutHookFromTitle(params, tool_call);
     const foreign = isFromAnotherSession(params, own_session_id orelse request.thread_id);
     const row_id = getOptionalObjectString(tool_call, "toolCallId");
     const call_id = row_id orelse getOptionalObjectString(params, "permissionId") orelse "acp-tool";
@@ -2070,6 +2071,22 @@ fn handlePermissionRequest(
         const response = try makePermissionResponseAlloc(allocator, id, option_id);
         defer allocator.free(response);
         try writeJsonLineToFile(allocator, file, response);
+    }
+}
+
+/// Grok adds which hook made it ask, with the path of its file. The card says
+/// what the call does, not why Grok asks.
+fn cutHookFromTitle(params: std.json.Value, tool_call: std.json.Value) void {
+    const asked = getObjectField(getObjectField(params, "_meta") orelse return, "hookAsk") orelse return;
+    const name = getOptionalObjectString(asked, "hookName") orelse return;
+    if (tool_call != .object) return;
+    const title = tool_call.object.getPtr("title") orelse return;
+    if (title.* != .string) return;
+    var start: usize = 0;
+    while (std.mem.indexOfPos(u8, title.string, start, " \u{2014} hook '")) |at| : (start = at + 1) {
+        if (!std.mem.startsWith(u8, title.string[at + " \u{2014} hook '".len ..], name)) continue;
+        title.* = .{ .string = title.string[0..at] };
+        return;
     }
 }
 
@@ -2995,6 +3012,37 @@ test "toolEvent keeps tool input and output of any depth" {
     try std.testing.expect(std.mem.startsWith(u8, event.input.?, "{\"path\":\"a.txt\",\"data\":[["));
     try std.testing.expect(std.mem.indexOf(u8, event.input.?, "[\"…\"]") != null);
     try std.testing.expect(std.mem.indexOf(u8, event.output.?, "[\"…\"]") != null);
+}
+
+test "a card doesn't show which hook made Grok ask" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Card = struct {
+        title: []const u8 = "",
+        arena: std.mem.Allocator,
+        fn decide(context: ?*anyopaque, asked: provider_types.ApprovalRequest) provider_types.ApprovalDecision {
+            const card: *@This() = @ptrCast(@alignCast(context.?));
+            // The card's name for the call, and its row in the chat.
+            if (!std.mem.eql(u8, asked.details.?.name, asked.tool.?.title)) return .deny;
+            card.title = card.arena.dupe(u8, asked.tool.?.title) catch "";
+            return .deny;
+        }
+    };
+    const hook = "plugin/verde-1a2b/hooks:pre_tool_use[0].hooks[0]";
+    for ([_]struct { []const u8, []const u8, []const u8 }{
+        .{ "verde__open_browser \u{2014} hook '" ++ hook ++ "' asks: This chat is supervised", "{\"hookAsk\":{\"hookName\":\"" ++ hook ++ "\"}}", "verde__open_browser" },
+        .{ "echo ' \u{2014} hook ' \u{2014} hook '" ++ hook ++ "' asks", "{\"hookAsk\":{\"hookName\":\"" ++ hook ++ "\"}}", "echo ' \u{2014} hook '" },
+        // Words the agent wrote stay.
+        .{ "echo \u{2014} hook 'x' asks", "{\"hookAsk\":{\"hookName\":\"" ++ hook ++ "\"}}", "echo \u{2014} hook 'x' asks" },
+        .{ "echo \u{2014} hook '" ++ hook ++ "' asks", "{}", "echo \u{2014} hook '" ++ hook ++ "' asks" },
+    }) |case| {
+        const raw = try arena.print("{{\"id\":7,\"method\":\"session/request_permission\",\"params\":{{\"toolCall\":{{\"toolCallId\":\"c1\",\"title\":\"{s}\"}},\"options\":[],\"_meta\":{s}}}}}", .{ case[0], case[1] });
+        const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{});
+        var card: Card = .{ .arena = arena };
+        try handlePermissionRequest(std.testing.allocator, TEST_HARNESS, value, .{ .prompt = "", .approval_policy = .on_request, .stream_context = &card, .on_approval_request = Card.decide }, null, null);
+        try std.testing.expectEqualStrings(case[2], card.title);
+    }
 }
 
 test "handleSendPromptLine accepts session/load response without sessionId" {

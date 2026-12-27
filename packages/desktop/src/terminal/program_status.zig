@@ -599,6 +599,7 @@ fn displayName(app: []const u8) []const u8 {
         .{ .app = "claude", .name = "Claude Code" },
         .{ .app = "codex", .name = "Codex" },
         .{ .app = "opencode", .name = "OpenCode" },
+        .{ .app = "grok", .name = "Grok" },
     };
     for (names) |entry| {
         if (std.ascii.eqlIgnoreCase(app, entry.app)) return entry.name;
@@ -1009,6 +1010,7 @@ test "program status names providers and notification titles" {
     }
     var buffer: [96]u8 = undefined;
     try testing.expectEqualStrings("Claude Code needs permission", eventTitle(&buffer, "claude-code", .{ .status = .waiting, .kind = .permission }));
+    try testing.expectEqualStrings("Grok finished", eventTitle(&buffer, "grok", .{ .status = .done }));
     try testing.expectEqualStrings("terraform finished", eventTitle(&buffer, "terraform", .{ .status = .done }));
     try testing.expectEqualStrings("Program needs you", eventTitle(&buffer, "", .{ .status = .waiting }));
 }

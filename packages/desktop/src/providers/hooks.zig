@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const platform_paths = @import("platform_paths");
+const cli_version = @import("cli_version.zig");
 
 const CODEX_HOOK_MARKER = "verde-codex-notify-hook";
 const CODEX_PROJECT_HOOK_NEEDLE = "codex-notify-hook.";
@@ -1106,13 +1107,36 @@ const CURSOR_GLOBAL_HOOKS_JSON_REL = ".cursor/hooks.json";
 const CURSOR_GLOBAL_HOOK_NEEDLE = "verde-cursor-notify-hook";
 
 // Grok loads every JSON file in ~/.grok/hooks, so Verde owns a standalone file
-// instead of merging into the user's config. Personal hooks do not require the
-// project trust prompt that repository-local Grok hooks do.
+// instead of merging into the user's config. Any personal hook makes Grok ask
+// about trust in every folder, so newer versions, which report their status
+// through the terminal, get it only when the user turns it on.
 const GROK_GLOBAL_HOOK_REL = "verde-grok-notify-hook.sh";
 const GROK_WINDOWS_GLOBAL_HOOK_REL = "verde-grok-notify-hook.ps1";
 const GROK_GLOBAL_HOOKS_JSON_REL = "hooks/verde-notify.json";
 const GROK_GLOBAL_HOOK_NEEDLE = "verde-grok-notify-hook";
 const GROK_HOOK_EVENTS = [_][]const u8{ "SessionStart", "UserPromptSubmit", "PreToolUse", "Notification", "SubagentStart", "SubagentStop", "Stop", "StopFailure" };
+/// What Verde installed before it followed sub-agents.
+const GROK_OLD_HOOK_EVENTS = [_][]const u8{ "SessionStart", "UserPromptSubmit", "PreToolUse", "Notification", "Stop", "StopFailure" };
+/// First Grok seen to report working, waiting, done and failed through the
+/// terminal by itself (OSC 7501, see `terminal/program_status.zig`).
+const GROK_TERMINAL_STATUS_VERSION = "1.0.106";
+/// A line in Verde's script for a hook the user asked for.
+const GROK_USER_HOOK_MARK = "# Turned on by the user, so Verde never removes it by itself.\n";
+/// SHA-256 of every script Verde has installed without that line. A changed
+/// script needs its own entry here, or Verde takes it for an edited one.
+const GROK_HOOK_SCRIPTS = [_]*const [64]u8{
+    "85c3ef67170ec49d223fc6334e7aacedac8385fda3aeae5821cab0faa207d082",
+    "c47fab7f3ad5ff81a849d8a0023a29a7849fcaff99e879876796ac7242f5adf0",
+    "7453e657d7aedb3682e07aaadb1e3b40cc9392932e3c50d7502a6cbcdd91545c",
+    "18e53aa45b553aaaea2e1118402f71167e96c1faf8b2d77a84b2673c61fe7b4d",
+    "e995b5ea0a89671dbab8297364e6603a3f1e631f69e0f5bab7fd7ec7b46f40a5",
+    // On Windows.
+    "905999b27206b9d654d7f22c51dd921d840c30a9a0cb7a181b373a04bc9caf50",
+    "1bb3fcc6ad77d54e701f432592fb97694d3426314b883afdf8f1bc29a1038148",
+    "1edce764c1a8d4e9e919bb4116889439c042644e6c7667dc31da466bdfade46e",
+    "7aff9306252a77468241d750f4ebed104b33f7004ae878da130bfd0bbe4f65cd",
+    "c98136b79bd2ca49838ad06bdb9751fabe7339d6859825b117a0ce5914241b2d",
+};
 
 const AMP_GLOBAL_PLUGIN_REL = ".config/amp/plugins/verde-notify.ts";
 const AMP_GLOBAL_PLUGIN_NEEDLE = "verde-amp-notify-plugin";
@@ -1388,14 +1412,144 @@ fn grokGlobalHooksInstalledAt(allocator: std.mem.Allocator, grok_home: []const u
     return std.mem.indexOf(u8, content, GROK_GLOBAL_HOOK_NEEDLE) != null;
 }
 
-/// Installs Grok's personal status hook as an isolated, Verde-owned JSON file.
-pub fn ensureGrokGlobalHooks(allocator: std.mem.Allocator) !void {
+pub const GrokHook = enum {
+    none,
+    /// Installed by Verde without being asked, and unchanged since.
+    automatic,
+    /// Turned on in the settings or with `verde integrations install`.
+    by_user,
+    /// Verde's, but somebody changed it.
+    edited,
+};
+
+/// What there is of Verde's hook in Grok's folder.
+pub fn grokGlobalHook(allocator: std.mem.Allocator) !GrokHook {
     const grok_home = try grokHomeDirAlloc(allocator);
     defer allocator.free(grok_home);
-    try ensureGrokGlobalHooksAt(allocator, grok_home);
+    return grokGlobalHookAt(allocator, grok_home);
 }
 
-fn ensureGrokGlobalHooksAt(allocator: std.mem.Allocator, grok_home: []const u8) !void {
+fn grokGlobalHookAt(parent: std.mem.Allocator, grok_home: []const u8) !GrokHook {
+    var arena_state: std.heap.ArenaAllocator = .init(parent);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var threaded: std.Io.Threaded = .init(arena, .{});
+    defer threaded.deinit();
+    const dir = std.Io.Dir.cwd();
+
+    const hooks_path = try std.fs.path.join(arena, &.{ grok_home, GROK_GLOBAL_HOOKS_JSON_REL });
+    const json = dir.readFileAlloc(threaded.io(), hooks_path, arena, .limited(1024 * 1024)) catch |err| return switch (err) {
+        error.FileNotFound, error.NotDir => .none,
+        else => err,
+    };
+    const hook_path = try std.fs.path.join(arena, &.{ grok_home, grokGlobalHookRelPathForOs(builtin.os.tag) });
+    const script = dir.readFileAlloc(threaded.io(), hook_path, arena, .limited(1024 * 1024)) catch |err| switch (err) {
+        error.FileNotFound => return .edited,
+        else => return err,
+    };
+    if (std.mem.indexOf(u8, script, GROK_USER_HOOK_MARK) != null) return .by_user;
+
+    const command = try hookCommandAllocForOs(arena, builtin.os.tag, hook_path);
+    for ([_][]const []const u8{ &GROK_HOOK_EVENTS, &GROK_OLD_HOOK_EVENTS }) |events| {
+        if (std.mem.eql(u8, json, try grokHooksJsonAlloc(arena, events, command))) break;
+    } else return .edited;
+    return if (isInstalledGrokScript(script)) .automatic else .edited;
+}
+
+fn isInstalledGrokScript(script: []const u8) bool {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(script, &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    for (GROK_HOOK_SCRIPTS) |known| if (std.mem.eql(u8, known, &hex)) return true;
+    return false;
+}
+
+/// Whether the installed Grok can do without the hook. One Verde can't ask for
+/// its version keeps it, and so does Windows, where this wasn't tried.
+pub fn grokReportsThroughTerminal(allocator: std.mem.Allocator) bool {
+    if (builtin.os.tag == .windows) return false;
+    var version_buf: [256]u8 = undefined;
+    return grokVersionReportsThroughTerminal(cli_version.probe(allocator, "grok", &version_buf) orelse return false);
+}
+
+/// Grok 2 names the version it is built from: `grok 2.0.25 (…, public 1.0.116)`.
+fn grokVersionReportsThroughTerminal(line: []const u8) bool {
+    const from = if (std.mem.indexOf(u8, line, "public ")) |at| at + "public ".len else 0;
+    const order = cli_version.compareInstalled(line[from..], GROK_TERMINAL_STATUS_VERSION) orelse return false;
+    return order != .lt;
+}
+
+const Asked = enum { by_user, automatically };
+
+/// Installs or refreshes Grok's personal status hook as an isolated,
+/// Verde-owned JSON file. Once the user has asked for it, it stays theirs. By
+/// itself Verde never writes over what somebody changed.
+pub fn ensureGrokGlobalHooks(allocator: std.mem.Allocator, asked: Asked) !void {
+    const grok_home = try grokHomeDirAlloc(allocator);
+    defer allocator.free(grok_home);
+    return ensureNeededGrokHookAt(allocator, grok_home, asked, grokReportsThroughTerminal);
+}
+
+fn ensureNeededGrokHookAt(allocator: std.mem.Allocator, grok_home: []const u8, asked: Asked, canDoWithout: *const fn (std.mem.Allocator) bool) !void {
+    const by_user = asked == .by_user or switch (try grokGlobalHookAt(allocator, grok_home)) {
+        .edited => return,
+        .by_user => true,
+        .automatic => false,
+        // The script can still be there.
+        .none => if (try hasEditedGrokScript(allocator, grok_home)) return else false,
+    };
+    if (!by_user and canDoWithout(allocator)) return;
+    try ensureGrokGlobalHooksAt(allocator, grok_home, by_user);
+}
+
+fn hasEditedGrokScript(allocator: std.mem.Allocator, grok_home: []const u8) !bool {
+    var threaded: std.Io.Threaded = .init(allocator, .{});
+    defer threaded.deinit();
+    const path = try std.fs.path.join(allocator, &.{ grok_home, grokGlobalHookRelPathForOs(builtin.os.tag) });
+    defer allocator.free(path);
+    const script = std.Io.Dir.cwd().readFileAlloc(threaded.io(), path, allocator, .limited(1024 * 1024)) catch |err| return switch (err) {
+        error.FileNotFound, error.NotDir => false,
+        else => err,
+    };
+    defer allocator.free(script);
+    return !isInstalledGrokScript(script);
+}
+
+/// Removes the hook Verde once installed by itself, if this Grok can do
+/// without it. A running Grok has loaded its hooks, so Verde calls this before
+/// it can have a terminal. The script stays until the next time, for a Grok
+/// that runs outside Verde.
+pub fn removeUnneededGrokHook(allocator: std.mem.Allocator) !GrokHook {
+    const grok_home = try grokHomeDirAlloc(allocator);
+    defer allocator.free(grok_home);
+    return removeUnneededGrokHookAt(allocator, grok_home, grokReportsThroughTerminal);
+}
+
+fn removeUnneededGrokHookAt(allocator: std.mem.Allocator, grok_home: []const u8, canDoWithout: *const fn (std.mem.Allocator) bool) !GrokHook {
+    var threaded: std.Io.Threaded = .init(allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const found = try grokGlobalHookAt(allocator, grok_home);
+    const rel = switch (found) {
+        .by_user, .edited => return found,
+        .automatic => GROK_GLOBAL_HOOKS_JSON_REL,
+        .none => grokGlobalHookRelPathForOs(builtin.os.tag),
+    };
+    const path = try std.fs.path.join(allocator, &.{ grok_home, rel });
+    defer allocator.free(path);
+    if (found == .none) {
+        const script = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1024 * 1024)) catch return found;
+        defer allocator.free(script);
+        if (!isInstalledGrokScript(script)) return found;
+    } else if (!canDoWithout(allocator)) return found;
+    std.Io.Dir.cwd().deleteFile(io, path) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    };
+    return found;
+}
+
+fn ensureGrokGlobalHooksAt(allocator: std.mem.Allocator, grok_home: []const u8, by_user: bool) !void {
     var threaded: std.Io.Threaded = .init(allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
@@ -1406,10 +1560,15 @@ fn ensureGrokGlobalHooksAt(allocator: std.mem.Allocator, grok_home: []const u8) 
     defer allocator.free(hooks_path);
 
     try ensureParentDir(io, hook_path);
-    try writeGrokHookScript(allocator, io, hook_path);
+    const script = grokHookScript();
+    // The first line of the script comes before the mark.
+    const mark_at = std.mem.indexOfScalar(u8, script, '\n').? + 1;
+    const written = try std.mem.concat(allocator, u8, &.{ script[0..mark_at], if (by_user) GROK_USER_HOOK_MARK else "", script[mark_at..] });
+    defer allocator.free(written);
+    try writeFileAtomic(allocator, io, hook_path, written, hookPermissionsForOs(builtin.os.tag));
     const hook_command = try hookCommandAllocForOs(allocator, builtin.os.tag, hook_path);
     defer allocator.free(hook_command);
-    const hooks_json = try grokHooksJsonAlloc(allocator, hook_command);
+    const hooks_json = try grokHooksJsonAlloc(allocator, &GROK_HOOK_EVENTS, hook_command);
     defer allocator.free(hooks_json);
     try ensureParentDir(io, hooks_path);
     try writeFileAtomic(allocator, io, hooks_path, hooks_json, .default_file);
@@ -1441,8 +1600,8 @@ fn removeGrokGlobalHooksAt(allocator: std.mem.Allocator, grok_home: []const u8) 
     };
 }
 
-fn writeGrokHookScript(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !void {
-    const script = if (builtin.os.tag == .windows) grokPowerShellHookScript() else
+fn grokHookScript() []const u8 {
+    return if (builtin.os.tag == .windows) grokPowerShellHookScript() else
         \\#!/bin/sh
         \\# verde-grok-notify-hook
         \\[ "${VERDE:-}" = "1" ] || exit 0
@@ -1547,17 +1706,16 @@ fn writeGrokHookScript(allocator: std.mem.Allocator, io: std.Io, path: []const u
         \\exit 0
         \\
     ;
-    try writeFileAtomic(allocator, io, path, script, hookPermissionsForOs(builtin.os.tag));
 }
 
-fn grokHooksJsonAlloc(allocator: std.mem.Allocator, hook_path: []const u8) ![]u8 {
+fn grokHooksJsonAlloc(allocator: std.mem.Allocator, events: []const []const u8, hook_path: []const u8) ![]u8 {
     var writer: std.Io.Writer.Allocating = .init(allocator);
     errdefer writer.deinit();
     var s: std.json.Stringify = .{ .writer = &writer.writer, .options = .{ .whitespace = .indent_2 } };
     try s.beginObject();
     try s.objectField("hooks");
     try s.beginObject();
-    for (GROK_HOOK_EVENTS) |event| try writeGrokHookEvent(&s, event, hook_path);
+    for (events) |event| try writeGrokHookEvent(&s, event, hook_path);
     try s.endObject();
     try s.endObject();
     return try writer.toOwnedSlice();
@@ -2929,6 +3087,124 @@ test "Cursor hook removal preserves unrelated configuration" {
     try std.testing.expect(std.mem.indexOf(u8, removed, "user-stop-hook") != null);
     try std.testing.expect(std.mem.indexOf(u8, removed, "userSetting") != null);
     try std.testing.expect(std.mem.indexOf(u8, removed, CURSOR_GLOBAL_HOOK_NEEDLE) == null);
+}
+
+test "Verde takes back only the Grok hook it installed by itself" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    const Grok = struct {
+        fn new(_: std.mem.Allocator) bool {
+            return true;
+        }
+        fn old(_: std.mem.Allocator) bool {
+            return false;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const json = GROK_GLOBAL_HOOKS_JSON_REL;
+    const script = GROK_GLOBAL_HOOK_REL;
+    // Changing the script without adding it to GROK_HOOK_SCRIPTS ends here.
+    try std.testing.expect(isInstalledGrokScript(grokHookScript()));
+    try std.testing.expect(isInstalledGrokScript(grokPowerShellHookScript()));
+    try std.testing.expectEqual(.none, try removeUnneededGrokHookAt(arena, home, Grok.new));
+
+    // An older Grok keeps it. A newer one loses the hook at once and the
+    // script the next time.
+    try ensureGrokGlobalHooksAt(arena, home, false);
+    try std.testing.expectEqual(.automatic, try removeUnneededGrokHookAt(arena, home, Grok.old));
+    try std.testing.expect(grokGlobalHooksInstalledAt(arena, home));
+    try std.testing.expectEqual(.automatic, try removeUnneededGrokHookAt(arena, home, Grok.new));
+    try std.testing.expect(!grokGlobalHooksInstalledAt(arena, home));
+    try tmp.dir.access(io, script, .{});
+    try std.testing.expectEqual(.none, try removeUnneededGrokHookAt(arena, home, Grok.new));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, script, .{}));
+
+    // One the user turned on stays.
+    try ensureGrokGlobalHooksAt(arena, home, true);
+    try std.testing.expectEqual(.by_user, try removeUnneededGrokHookAt(arena, home, Grok.new));
+    try std.testing.expect(grokGlobalHooksInstalledAt(arena, home));
+    try removeGrokGlobalHooksAt(arena, home);
+
+    // So does one that was changed: the script, the events, or another entry.
+    try ensureGrokGlobalHooksAt(arena, home, false);
+    const installed = try tmp.dir.readFileAlloc(io, json, arena, .unlimited);
+    const command = try std.fs.path.join(arena, &.{ home, script });
+    for ([_]struct { []const u8, []const u8 }{
+        .{ json, try std.mem.replaceOwned(u8, arena, installed, "\"timeout\": 5", "\"timeout\": 9") },
+        .{ json, try grokHooksJsonAlloc(arena, GROK_HOOK_EVENTS[1..], command) },
+        .{ script, try std.mem.concat(arena, u8, &.{ grokHookScript(), "echo mine\n" }) },
+    }) |change| {
+        try ensureGrokGlobalHooksAt(arena, home, false);
+        try tmp.dir.writeFile(io, .{ .sub_path = change[0], .data = change[1] });
+        try std.testing.expectEqual(.edited, try removeUnneededGrokHookAt(arena, home, Grok.new));
+        try std.testing.expect(grokGlobalHooksInstalledAt(arena, home));
+    }
+
+    // The hook file Verde wrote before it followed sub-agents is its own, too.
+    try ensureGrokGlobalHooksAt(arena, home, false);
+    try tmp.dir.writeFile(io, .{ .sub_path = json, .data = try grokHooksJsonAlloc(arena, &GROK_OLD_HOOK_EVENTS, command) });
+    try std.testing.expectEqual(.automatic, try grokGlobalHookAt(arena, home));
+}
+
+test "Verde by itself never writes over a Grok hook somebody changed" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    const Grok = struct {
+        fn old(_: std.mem.Allocator) bool {
+            return false;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const json = GROK_GLOBAL_HOOKS_JSON_REL;
+    const script = GROK_GLOBAL_HOOK_REL;
+    const command = try std.fs.path.join(arena, &.{ home, script });
+    const files = [_][]const u8{ json, script };
+
+    // An older Grok gets the hook, and Verde refreshes its own earlier one.
+    try ensureNeededGrokHookAt(arena, home, .automatically, Grok.old);
+    try std.testing.expectEqual(.automatic, try grokGlobalHookAt(arena, home));
+    const installed = try tmp.dir.readFileAlloc(io, json, arena, .unlimited);
+    try tmp.dir.writeFile(io, .{ .sub_path = json, .data = try grokHooksJsonAlloc(arena, &GROK_OLD_HOOK_EVENTS, command) });
+    try ensureNeededGrokHookAt(arena, home, .automatically, Grok.old);
+    try std.testing.expectEqualStrings(installed, try tmp.dir.readFileAlloc(io, json, arena, .unlimited));
+
+    // The events, another entry, the script, and the script without its entry.
+    const own_script = try std.mem.concat(arena, u8, &.{ grokHookScript(), "echo mine\n" });
+    for ([_][2]?[]const u8{
+        .{ try grokHooksJsonAlloc(arena, GROK_HOOK_EVENTS[1..], command), grokHookScript() },
+        .{ try std.mem.replaceOwned(u8, arena, installed, "\"timeout\": 5", "\"timeout\": 9"), grokHookScript() },
+        .{ installed, own_script },
+        .{ null, own_script },
+    }) |changed| {
+        for (files, changed) |file, content| if (content) |data| try tmp.dir.writeFile(io, .{ .sub_path = file, .data = data }) else try tmp.dir.deleteFile(io, file);
+        try ensureNeededGrokHookAt(arena, home, .automatically, Grok.old);
+        for (files, changed) |file, content| if (content) |data|
+            try std.testing.expectEqualStrings(data, try tmp.dir.readFileAlloc(io, file, arena, .unlimited))
+        else
+            try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, file, .{}));
+        // The user turns it on: Verde writes its own, and refreshes it later.
+        try ensureNeededGrokHookAt(arena, home, .by_user, Grok.old);
+        try ensureNeededGrokHookAt(arena, home, .automatically, Grok.old);
+        try std.testing.expectEqual(.by_user, try grokGlobalHookAt(arena, home));
+        try std.testing.expectEqualStrings(installed, try tmp.dir.readFileAlloc(io, json, arena, .unlimited));
+    }
+}
+
+test "Grok versions that report their status through the terminal" {
+    for ([_][]const u8{ "grok 1.0.106 (0a1b2c)", "grok 1.0.116 (d45bc0d81417)", "grok 2.0.25 (d45bc0d81417, public 1.0.116) [unified]" }) |line|
+        try std.testing.expect(grokVersionReportsThroughTerminal(line));
+    for ([_][]const u8{ "grok 1.0.105", "grok 0.2.121 (3cd0d0cbce)", "grok 2.0.1 (0a1b2c, public 1.0.90)", "grok", "" }) |line|
+        try std.testing.expect(!grokVersionReportsThroughTerminal(line));
 }
 
 test "Antigravity global hooks merge one named entry and remove cleanly" {

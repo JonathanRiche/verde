@@ -12875,7 +12875,7 @@ pub const Daemon = struct {
             .claude => provider_hooks.ensureClaudeGlobalHooks(self.allocator),
             .codex => provider_hooks.ensureCodexGlobalHooks(self.allocator),
             .cursor => provider_hooks.ensureCursorGlobalHooks(self.allocator),
-            .grok => provider_hooks.ensureGrokGlobalHooks(self.allocator),
+            .grok => provider_hooks.ensureGrokGlobalHooks(self.allocator, if (request.by_user) .by_user else .automatically),
             .amp => provider_hooks.ensureAmpGlobalHooks(self.allocator),
             .opencode => provider_hooks.ensureOpencodeGlobalHooks(self.allocator),
             .pi => provider_hooks.ensurePiGlobalHooks(self.allocator),
@@ -12898,7 +12898,8 @@ pub const Daemon = struct {
         );
         return try okValueResponse(self.allocator, id_value, headless.providers_protocol.HooksSetResult{
             .provider = request.provider,
-            .installed = request.installed,
+            // Grok's hook is left out where Verde can do without it.
+            .installed = if (request.provider == .grok) provider_hooks.grokGlobalHooksInstalled(self.allocator) else request.installed,
         });
     }
 
@@ -14522,6 +14523,9 @@ fn sessionizerServerReady(raw_context: *anyopaque) !void {
     // so identity creation and SQLite binding share endpoint ownership and a
     // failed cross-check fails readiness loudly (never a silent dual-writer).
     try maybeInitStoreService(context.daemon);
+    // Before any terminal of this daemon can run Grok. Tests keep out of the
+    // developer's own Grok folder.
+    if (!builtin.is_test) removeUnneededGrokHook(context.daemon.allocator);
     // Staged chat attachments never survive a daemon generation: their IDs
     // live only in this process, so leftovers are unclaimable garbage.
     wipeStagedChatAttachmentDirectory(context.daemon);
@@ -14560,6 +14564,12 @@ fn sessionizerServerReady(raw_context: *anyopaque) !void {
         .stop_requested = context.stop_requested,
     }});
     if (context.ready_callback) |callback| try callback.notify(callback.context);
+}
+
+fn removeUnneededGrokHook(allocator: std.mem.Allocator) void {
+    const found = provider_hooks.removeUnneededGrokHook(allocator) catch |err|
+        return log.warn("could not check Verde's Grok hook: {s}", .{@errorName(err)});
+    if (found == .edited) log.info("Verde's Grok hook was changed by hand, so it stays as it is", .{});
 }
 
 /// Invoked by platform_ipc.serve after the accept loop exits, BEFORE the
@@ -33763,6 +33773,8 @@ fn providerErrorText(err: anyerror) []const u8 {
     if (err == error.GrokFollowsClaudeLocalMode) return grokFollowsClaudeText("~/.claude/settings.local.json", CLAUDE_OTHER_MODE);
     if (err == error.GrokClaudeSettingsUnreadable) return claudeUnreadableText("~/.claude/settings.json");
     if (err == error.GrokClaudeLocalSettingsUnreadable) return claudeUnreadableText("~/.claude/settings.local.json");
+    // A chat gets a text that names the files instead.
+    if (err == error.GrokProjectActs) return "Not sent. This project is trusted in Grok, and its own files can approve commands, start programs or contact servers without asking you, so Verde can't supervise this chat. Use another agent here. To take the trust back, remove this project from `~/.grok/trusted_folders.toml`, then send again." ++ OR_FULL_ACCESS;
     if (err == error.CursorTooOldForSupervised) return "This version of Cursor Agent is too old for supervised chats, so nothing was sent. Update it, for example with `cursor-agent update`, then send again.";
     if (err == error.CursorRunsEverything) return "Not sent. Cursor's own settings (`cli-config.json`) let it run everything without asking, so Verde can't supervise this chat. In Cursor Agent, open `/config` and change Approval mode from Run Everything to Allowlist, then send again." ++ OR_FULL_ACCESS;
     if (err == error.AgentSettingsUnknown) return "Not sent. Verde can't find your home folder, so it can't check whether this agent would ask before it runs commands. Start Verde with " ++ (if (builtin.os.tag == .windows) "`USERPROFILE`" else "`HOME`") ++ " set, then send again." ++ OR_FULL_ACCESS;
@@ -33801,6 +33813,7 @@ test "codex writer conflicts explain how to recover" {
     try std.testing.expectEqualStrings("Not sent. Grok also follows your Claude settings, and Verde can't read `~/.claude/settings.json`, so Verde can't supervise this chat. Check that you can open the file and that it is valid JSON, then send again. Or give this chat full access.", providerErrorText(error.GrokClaudeSettingsUnreadable));
     for ([_]anyerror{ error.GrokFollowsClaudeLocalSettings, error.GrokFollowsClaudeLocalMode, error.GrokClaudeLocalSettingsUnreadable }) |err|
         try std.testing.expect(std.mem.indexOf(u8, providerErrorText(err), "`~/.claude/settings.local.json`") != null);
+    try std.testing.expectEqualStrings("Not sent. This project is trusted in Grok, and its own files can approve commands, start programs or contact servers without asking you, so Verde can't supervise this chat. Use another agent here. To take the trust back, remove this project from `~/.grok/trusted_folders.toml`, then send again. Or give this chat full access.", providerErrorText(error.GrokProjectActs));
     try std.testing.expect(std.mem.indexOf(u8, providerErrorText(error.CursorTooOldForSupervised), "cursor-agent update") != null);
     try std.testing.expect(std.mem.indexOf(u8, providerErrorText(error.CursorRunsEverything), "cli-config.json") != null);
     try std.testing.expect(std.mem.indexOf(u8, providerErrorText(error.AgentSettingsUnknown), "home folder") != null);

@@ -8,15 +8,16 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const acp = @import("acp.zig");
+const grok_settings = @import("grok_settings.zig");
+const grok_tool_hook = @import("grok_tool_hook.zig");
+const supervised_notice = @import("supervised_notice.zig");
 const platform_process = @import("../platform/process.zig");
 const platform_runtime = @import("platform_runtime");
 const process_env = @import("../platform/env.zig");
 const provider_cli_version = @import("cli_version.zig");
 const provider_mcp = @import("mcp.zig");
 const provider_types = @import("types.zig");
-const supervised_notice = @import("supervised_notice.zig");
 const runtime_log = @import("../runtime/log.zig");
-const toml = @import("toml");
 
 const log = std.log.scoped(.grok);
 
@@ -34,6 +35,7 @@ const GROK_ACCEPTS_IMAGES = true;
 // pass through `acp.handle*Line` untouched.
 const AUTHENTICATE_REQUEST_ID: i64 = 10;
 const SET_MODEL_REQUEST_ID: i64 = 11;
+const HOOK_LIST_REQUEST_ID: i64 = 12;
 const SESSION_CLOSE_REQUEST_ID: i64 = 15;
 
 /// Auth probes spawn the full ACP agent; a wedged handshake must end before
@@ -42,8 +44,8 @@ const AUTH_PROBE_DEADLINE_MS: u64 = 10_000;
 
 /// The oldest version Verde's supervised chats are checked with.
 const MIN_SUPERVISED_VERSION = "0.2.121";
-
-const MAX_SETTINGS_BYTES: usize = 4 * 1024 * 1024;
+/// The oldest one seen to go by Claude's names for Verde's tools; 1.0.0 doesn't.
+const CLAUDE_TOOL_NAMES_VERSION = "1.0.52";
 
 const ACP_HARNESS: acp.Harness = .{
     .cursor_extensions_enabled = true,
@@ -649,6 +651,8 @@ pub const Client = struct {
         const effort_arg = if (spawn_effort) |effort| reasoningEffortArg(effort, cached_efforts) else null;
 
         const approval: SpawnOptions.Approval = if (acp.shouldAutoApprovePermission(request)) .always_approve else .ask;
+        var tool_hook: ?grok_tool_hook.Hook = if (approval == .ask) .create(allocator, request.thread_id) else null;
+        defer if (tool_hook) |hook| hook.deinit(allocator);
         var proc = try self.spawnAcp(allocator, .{
             .model = model_arg,
             .effort = effort_arg,
@@ -670,7 +674,11 @@ pub const Client = struct {
         var read_buffer: [16 * 1024]u8 = undefined;
         var reader = proc.process.child.stdout.?.reader(proc.threaded.io(), &read_buffer);
         const info = try authenticateWithInfo(&proc, &reader, null);
-        if (approval == .ask and !info.supports_supervised) return error.GrokTooOldForSupervised;
+        if (approval == .ask) {
+            if (!info.supports_supervised) return error.GrokTooOldForSupervised;
+            // Before the session: a trusted project's own programs start with it.
+            try grok_settings.checkProjectAsks(allocator, &proc.env_map, cwd, request);
+        }
         const capabilities = info.capabilities;
         state.capabilities = capabilities;
         try proc.writeLine(try acp.makeTurnSessionRequestAlloc(allocator, 2, capabilities, .{
@@ -678,12 +686,21 @@ pub const Client = struct {
             .additional_directories = request.workspace_roots,
             .session_id = request.thread_id,
             .mcp_http = mcp_http,
+            .meta_context = if (tool_hook) |*hook| hook else null,
+            .meta_with_context = if (tool_hook != null) grok_tool_hook.writeSessionMeta else null,
         }));
 
+        var asked_for_hooks = false;
         while (try acp.takeLineAlloc(allocator, &reader)) |raw_line| {
             defer allocator.free(raw_line);
             const line = std.mem.trim(u8, raw_line, " \t\r");
             if (line.len == 0) continue;
+            if (asked_for_hooks and !state.prompt_submitted) {
+                if (try hookIsActive(allocator, line, tool_hook.?)) |active| {
+                    try submitPrompt(allocator, &proc, request, &state, cwd, if (active) .hooked else info.tool_rules);
+                    continue;
+                }
+            }
             // The session response reports the model in use; keep it so an
             // effort-only override or clamp can be applied via session/set_model.
             if (state.session_id == null and session_model == null) {
@@ -715,11 +732,13 @@ pub const Client = struct {
                                 try proc.writeLine(try makeSetModelRequestAlloc(allocator, SET_MODEL_REQUEST_ID, session_id, model, settled_effort_arg));
                             }
                         }
-                        var prompt_caps = state.capabilities;
-                        prompt_caps.image = GROK_ACCEPTS_IMAGES or state.capabilities.image;
-                        supervised_notice.lookAndSend(allocator, proc.threaded.io(), request, supervisedNotice, .{ &proc.env_map, cwd });
-                        try proc.writeLine(try acp.makePromptRequestWithCapabilitiesAlloc(allocator, 3, session_id, request, prompt_caps));
-                        state.prompt_submitted = true;
+                        // Whether the hook is there decides what the chat says.
+                        if (tool_hook) |*hook| {
+                            // Also for a slash command, which can begin a chat.
+                            if (request.thread_id == null and !request.mid_task_reply) hook.keepFor(allocator, session_id);
+                            try proc.writeLine(try grok_tool_hook.makeListRequestAlloc(allocator, HOOK_LIST_REQUEST_ID, session_id));
+                            asked_for_hooks = true;
+                        } else try submitPrompt(allocator, &proc, request, &state, cwd, info.tool_rules);
                     }
                 },
                 .prompt_done => break,
@@ -761,7 +780,7 @@ pub const Client = struct {
             _ = env_map.swapRemove("GROK_HOME");
         }
         // Checked at every start, so a changed setting counts from the next turn.
-        if (options.approval == .ask) try checkSettingsAsk(allocator, &env_map, self.config.cwd);
+        if (options.approval == .ask) try grok_settings.checkSettingsAsk(allocator, &env_map, self.config.cwd);
         const executable = try resolveGrokExecutableAlloc(allocator, &env_map, self.config.executable);
         errdefer allocator.free(executable);
 
@@ -803,6 +822,24 @@ pub const Client = struct {
     }
 };
 
+/// Says what this supervised turn won't ask about, and sends the message.
+fn submitPrompt(allocator: std.mem.Allocator, proc: *acp.Process, request: provider_types.SendPromptRequest, state: *acp.SendPromptState, cwd: []const u8, tool_rules: grok_settings.ToolRules) !void {
+    var prompt_caps = state.capabilities;
+    prompt_caps.image = GROK_ACCEPTS_IMAGES or state.capabilities.image;
+    supervised_notice.lookAndSend(allocator, proc.threaded.io(), request, grok_settings.supervisedNotice, .{ &proc.env_map, cwd, tool_rules });
+    try proc.writeLine(try acp.makePromptRequestWithCapabilitiesAlloc(allocator, 3, state.session_id.?, request, prompt_caps));
+    state.prompt_submitted = true;
+}
+
+/// Null when `line` isn't the answer to `HOOK_LIST_REQUEST_ID`.
+fn hookIsActive(allocator: std.mem.Allocator, line: []const u8, hook: grok_tool_hook.Hook) !?bool {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, line, .{}) catch |err|
+        return if (err == error.OutOfMemory) error.OutOfMemory else null;
+    defer parsed.deinit();
+    if (acp.responseId(parsed.value) != HOOK_LIST_REQUEST_ID) return null;
+    return hook.isActive(parsed.value);
+}
+
 pub fn shutdownOwnedServer() void {
     active_process_state.lock();
     defer active_process_state.unlock();
@@ -826,93 +863,6 @@ fn mapAcpError(err: anyerror) anyerror {
         error.AcpAttachmentsUnsupported => error.GrokAttachmentsUnsupported,
         else => err,
     };
-}
-
-/// The permission modes in Claude's settings under which Grok asks before file
-/// changes and commands, tried with 0.2.121, 1.0.116 and 2.0.25. Spelled
-/// exactly like this; every other value stops a supervised turn. "manual" is
-/// Claude's newer name for "default".
-const ASKING_CLAUDE_MODES = [_][]const u8{ "default", "manual", "plan" };
-
-/// The ones under which Grok was seen to act without asking.
-const ACTING_CLAUDE_MODES = [_][]const u8{ "bypassPermissions", "auto", "acceptEdits" };
-
-/// Fails when the user's Claude settings name a permission mode under which
-/// Grok isn't known to ask. Grok follows that mode and no start option
-/// overrides it, so such a turn can't be supervised. Verde only reads the
-/// files.
-fn checkSettingsAsk(parent: std.mem.Allocator, env_map: *const std.process.Environ.Map, cwd: ?[]const u8) !void {
-    var arena_state: std.heap.ArenaAllocator = .init(parent);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const home = nonBlankEnv(env_map, if (builtin.os.tag == .windows) "USERPROFILE" else "HOME") orelse return error.AgentSettingsUnknown;
-    const grok_home = nonBlankEnv(env_map, "GROK_HOME") orelse try std.fs.path.join(arena, &.{ home, ".grok" });
-    const base = cwd orelse ".";
-
-    if (readSettings(arena, &.{ base, grok_home, "config.toml" })) |bytes| {
-        if (toml.parseSlice(arena, withoutMark(bytes), null)) |config| {
-            if (config.get("claude_compat")) |compat| if (compat == .table) {
-                if (compat.table.get("imported")) |imported| if (imported == .boolean and imported.boolean) return;
-            };
-        } else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
-    } else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
-
-    // The first file that names a mode decides it.
-    const files = [_]struct { name: []const u8, acts: anyerror, other: anyerror, unreadable: anyerror }{
-        .{
-            .name = "settings.local.json",
-            .acts = error.GrokFollowsClaudeLocalSettings,
-            .other = error.GrokFollowsClaudeLocalMode,
-            .unreadable = error.GrokClaudeLocalSettingsUnreadable,
-        },
-        .{
-            .name = "settings.json",
-            .acts = error.GrokFollowsClaudeSettings,
-            .other = error.GrokFollowsClaudeMode,
-            .unreadable = error.GrokClaudeSettingsUnreadable,
-        },
-    };
-    for (files) |file| {
-        // Grok may still follow what Verde can't read or make out.
-        const whole = readSettings(arena, &.{ base, home, ".claude", file.name }) catch |err| switch (err) {
-            error.FileNotFound => continue,
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return file.unreadable,
-        };
-        const bytes = withoutMark(whole);
-        const settings = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{ .duplicate_field_behavior = .use_last }) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            for (ACTING_CLAUDE_MODES) |mode|
-                if (std.mem.indexOf(u8, bytes, try arena.print("\"{s}\"", .{mode})) != null) return file.unreadable;
-            continue;
-        };
-        const permissions = acp.getObjectField(settings, "permissions") orelse std.json.Value.null;
-        const mode = acp.getObjectField(permissions, "defaultMode") orelse
-            acp.getObjectField(settings, "defaultMode") orelse continue;
-        if (mode != .string) return file.other;
-        for (ACTING_CLAUDE_MODES) |acting| if (std.mem.eql(u8, mode.string, acting)) return file.acts;
-        for (ASKING_CLAUDE_MODES) |asking| {
-            if (std.mem.eql(u8, mode.string, asking)) break;
-        } else return file.other;
-        // Some Grok versions leave out a file with a byte order mark.
-        if (bytes.len == whole.len) return;
-    }
-}
-
-fn readSettings(arena: std.mem.Allocator, path: []const []const u8) ![]const u8 {
-    var threaded: std.Io.Threaded = .init(arena, .{});
-    defer threaded.deinit();
-    return std.Io.Dir.cwd().readFileAlloc(threaded.io(), try std.fs.path.resolve(arena, path), arena, .limited(MAX_SETTINGS_BYTES));
-}
-
-/// `bytes` without a byte order mark, which some programs on Windows write.
-fn withoutMark(bytes: []const u8) []const u8 {
-    return std.mem.cutPrefix(u8, bytes, "\xef\xbb\xbf") orelse bytes;
-}
-
-fn nonBlankEnv(env_map: *const std.process.Environ.Map, name: []const u8) ?[]const u8 {
-    const value = env_map.get(name) orelse return null;
-    return if (std.mem.trim(u8, value, &std.ascii.whitespace).len > 0) value else null;
 }
 
 // The model/effort/always-approve/no-leader flags belong to `grok agent`, ahead of the
@@ -973,6 +923,8 @@ const AuthInfo = struct {
     capabilities: acp.Capabilities = .{},
     subscription_tier: ?[]u8 = null,
     supports_supervised: bool = true,
+    /// How far the person's rules reach Verde's tools without the hook.
+    tool_rules: grok_settings.ToolRules = .claude_names_too,
 
     fn deinit(self: *AuthInfo, allocator: std.mem.Allocator) void {
         if (self.subscription_tier) |tier| allocator.free(tier);
@@ -992,6 +944,7 @@ fn authenticateWithInfo(proc: *acp.Process, reader: anytype, tier_allocator: ?st
     try proc.writeLine(try acp.makeInitializeRequestAlloc(allocator, 1));
     var capabilities: acp.Capabilities = .{};
     var supports_supervised = true;
+    var tool_rules: grok_settings.ToolRules = .claude_names_too;
     var auth_sent = false;
     while (try acp.takeLineAlloc(allocator, reader)) |line| {
         defer allocator.free(line);
@@ -1003,6 +956,7 @@ fn authenticateWithInfo(proc: *acp.Process, reader: anytype, tier_allocator: ?st
         if (id == 1 and !auth_sent) {
             capabilities = acp.parseCapabilities(parsed.value);
             supports_supervised = supportsSupervised(parsed.value);
+            if (!isAtLeast(parsed.value, CLAUDE_TOOL_NAMES_VERSION)) tool_rules = .grok_names;
             // Also refresh the per-model effort cache and the live slash
             // command list; a missing catalog is not an authentication failure.
             if (parseAvailableModelsAlloc(allocator, parsed.value)) |models| {
@@ -1015,7 +969,7 @@ fn authenticateWithInfo(proc: *acp.Process, reader: anytype, tier_allocator: ?st
             auth_sent = true;
         } else if (id == AUTHENTICATE_REQUEST_ID and auth_sent) {
             const tier = if (tier_allocator) |ta| try parseSubscriptionTierAlloc(ta, parsed.value) else null;
-            return .{ .capabilities = capabilities, .subscription_tier = tier, .supports_supervised = supports_supervised };
+            return .{ .capabilities = capabilities, .subscription_tier = tier, .supports_supervised = supports_supervised, .tool_rules = tool_rules };
         }
     }
     return error.AcpFailed;
@@ -1025,120 +979,14 @@ fn authenticateWithInfo(proc: *acp.Process, reader: anytype, tier_allocator: ?st
 /// supervised chats. Every known release reports one; an unreadable version
 /// counts as new enough, so a changed format does not stop every chat.
 fn supportsSupervised(value: std.json.Value) bool {
+    return isAtLeast(value, MIN_SUPERVISED_VERSION);
+}
+
+fn isAtLeast(value: std.json.Value, wanted: []const u8) bool {
     const result = acp.getObjectField(value, "result") orelse return true;
     const meta = acp.getObjectField(result, "_meta") orelse return true;
     const version = acp.getOptionalObjectString(meta, "agentVersion") orelse return true;
-    return (provider_cli_version.compareInstalled(version, MIN_SUPERVISED_VERSION) orelse return true) != .lt;
-}
-
-/// Grok adds up the rules of the person, the project and Claude; a chat can't
-/// leave any of them out. The person's own Claude settings are looked at before
-/// (`checkSettingsAsk`).
-fn supervisedNotice(
-    look: *supervised_notice.Look,
-    env: *const std.process.Environ.Map,
-    cwd: []const u8,
-) error{OutOfMemory}!?[]const u8 {
-    const home = supervised_notice.homeFolder(env) orelse return null;
-    const grok_home = env.get("GROK_HOME") orelse try look.path(&.{ home, ".grok" });
-    const config: ?*const toml.Table = switch (try look.readToml(try look.path(&.{ grok_home, "config.toml" }))) {
-        .absent, .unreadable => null,
-        .found => |table| table,
-    };
-    const reads_claude = !(configFlag(config, "claude_compat", "imported") orelse false);
-
-    const folders = try look.projectFolders(cwd);
-    if (!try isTrusted(look, env, grok_home, config, folders[folders.len - 1])) return look.text();
-    const real_home = try look.realPath(home);
-    for (folders) |folder| {
-        // What is in there is the person's own.
-        if (std.mem.eql(u8, folder, real_home)) continue;
-        const rules = ".grok/config.toml";
-        switch (try look.readToml(try look.path(&.{ folder, rules }))) {
-            .absent => {},
-            .unreadable => try look.add(&look.unread, rules),
-            .found => |table| if (rulesAllowCommands(table)) try look.add(&look.project, rules),
-        }
-        if (reads_claude) for ([_][]const u8{ ".claude/settings.json", ".claude/settings.local.json" }) |name| {
-            switch (try look.readJson(try look.path(&.{ folder, name }))) {
-                .absent => {},
-                .unreadable => try look.add(&look.unread, name),
-                .found => |settings| {
-                    const permissions = supervised_notice.field(settings, "permissions") orelse .null;
-                    if (supervised_notice.anyCommandRule(supervised_notice.field(permissions, "allow")) or
-                        neverAsks(settings)) try look.add(&look.project, name);
-                },
-            }
-        };
-    }
-    return look.text();
-}
-
-fn configFlag(config: ?*const toml.Table, section: []const u8, name: []const u8) ?bool {
-    const table = (config orelse return null).get(section) orelse return null;
-    if (table != .table) return null;
-    const value = table.table.get(name) orelse return null;
-    return if (value == .boolean) value.boolean else null;
-}
-
-/// Whether a project's Claude settings name a mode in which Grok runs commands
-/// without asking.
-fn neverAsks(settings: std.json.Value) bool {
-    const permissions = supervised_notice.field(settings, "permissions") orelse .null;
-    const mode = supervised_notice.stringField(permissions, "defaultMode") orelse
-        supervised_notice.stringField(settings, "defaultMode") orelse return false;
-    return std.mem.eql(u8, mode, "bypassPermissions") or std.mem.eql(u8, mode, "auto");
-}
-
-/// Whether `[permission]` has an `allow` entry, or a rule with that action, that
-/// can stand for commands.
-fn rulesAllowCommands(table: *const toml.Table) bool {
-    const permission = table.get("permission") orelse return false;
-    if (permission != .table) return false;
-    if (permission.table.get("allow")) |allow| if (allow == .array) for (allow.array.items) |rule| {
-        if (rule == .string and !supervised_notice.leavesCommandsAlone(rule.string)) return true;
-    };
-    const rules = permission.table.get("rules") orelse return false;
-    if (rules != .array) return false;
-    for (rules.array.items) |rule| {
-        if (rule != .table) continue;
-        const action = rule.table.get("action") orelse continue;
-        if (action != .string or !std.ascii.eqlIgnoreCase(action.string, "allow")) continue;
-        const tool = rule.table.get("tool") orelse return true;
-        if (tool != .string or !supervised_notice.leavesCommandsAlone(tool.string)) return true;
-    }
-    return false;
-}
-
-/// Whether Grok goes by the files of the project in `top`. A linked worktree
-/// counts as its main checkout.
-fn isTrusted(
-    look: *supervised_notice.Look,
-    env: *const std.process.Environ.Map,
-    grok_home: []const u8,
-    config: ?*const toml.Table,
-    top: []const u8,
-) error{OutOfMemory}!bool {
-    if (std.mem.eql(u8, env.get("GROK_FOLDER_TRUST") orelse "", "0")) return true;
-    if (!(configFlag(config, "folder_trust", "enabled") orelse true)) return true;
-    const trusted = switch (try look.readToml(try look.path(&.{ grok_home, "trusted_folders.toml" }))) {
-        .absent => return false,
-        .unreadable => return true,
-        .found => |table| table.get("folders") orelse return false,
-    };
-    if (trusted != .table) return false;
-    var project = top;
-    switch (try look.read(try look.path(&.{ top, ".git" }))) {
-        .absent, .unreadable => {},
-        .found => |link| if (std.mem.startsWith(u8, link, "gitdir: ")) {
-            const checkout = std.mem.trim(u8, link["gitdir: ".len..], &std.ascii.whitespace);
-            if (std.mem.find(u8, checkout, "/.git/worktrees/")) |end| project = checkout[0..end];
-        },
-    }
-    const folder = trusted.table.get(project) orelse trusted.table.get(try look.realPath(project)) orelse return false;
-    if (folder != .table) return false;
-    const value = folder.table.get("trusted") orelse return false;
-    return value == .boolean and value.boolean;
+    return (provider_cli_version.compareInstalled(version, wanted) orelse return true) != .lt;
 }
 
 /// Extracts `result._meta.subscription_tier` from the Grok `authenticate` response.
@@ -1443,6 +1291,157 @@ test "grok buildArgv gives a supervised turn its permission mode and its own pro
     for (expected, argv) |want, got| try std.testing.expectEqualStrings(want, got);
 }
 
+test "a supervised Grok gets Verde's hook, and the chat names rules only where it isn't active" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const chat_temp = @import("chat_temp.zig");
+    const Chat = struct {
+        var notices: usize = 0;
+        fn event(_: ?*anyopaque, update: provider_types.StreamEvent) void {
+            if (update != .supervised_notice) return;
+            notices += 1;
+            std.testing.expectEqualStrings("Your Grok settings allow Verde's tools (`MCPTool` in `~/.grok/config.toml`), so Grok doesn't ask before it uses those tools here. Remove that entry to be asked again.", update.supervised_notice.body) catch {
+                notices += 100;
+            };
+        }
+    };
+    for ([_]struct { []const u8, []const u8, usize }{
+        .{ "{\"hooks\":[{\"sourceDir\":\"'\"$plugin\"'/hooks\",\"disabled\":false}]}", "2.0.25", 0 },
+        // Switched off by a company's settings, or a version without plugin hooks.
+        .{ "{\"hooks\":[{\"sourceDir\":\"'\"$plugin\"'/hooks\",\"disabled\":true}]}", "2.0.25", 1 },
+        .{ "{\"hooks\":[]}", "0.2.121", 1 },
+    }) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const agent = try allocator.print(
+            \\#!/bin/sh
+            \\cd "$(dirname "$0")"
+            \\echo "$*" >> log
+            \\while read -r line; do
+            \\  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+            \\  printf '%s\n' "$line" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p' >> log
+            \\  case "$line" in
+            \\  *'"initialize"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{"authMethods":[{{"id":"cached_token"}}],"agentCapabilities":{{"loadSession":true}},"_meta":{{"agentVersion":"{s}"}}}}}}\n' "$id" ;;
+            \\  *'"session/'[nl]*) plugin=$(printf '%s' "$line" | sed -n 's/.*"_meta":{{"pluginDirs":\["\([^"]*\)"\]}}.*/\1/p')
+            \\    [ -f "$plugin/hooks/hooks.json" ] && echo "$plugin" >> folders
+            \\    printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"s-1"}}}}\n' "$id" ;;
+            \\  *'hooks/list"'*) printf '{{"jsonrpc":"2.0","method":"session/update","params":{{}}}}\n'
+            \\    printf '%s\n' '{{"jsonrpc":"2.0","id":12,"result":{{"result":{s}}}}}' ;;
+            \\  *) printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id" ;;
+            \\  esac
+            \\done
+            \\
+        , .{ case[1], case[0] });
+        defer allocator.free(agent);
+        const executable = try acp.writeTestScriptAlloc(allocator, tmp.dir, agent);
+        defer allocator.free(executable);
+        const dir = std.fs.path.dirname(executable).?;
+        try tmp.dir.createDirPath(std.testing.io, ".grok");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".grok/config.toml", .data = "[permission]\nallow = [\"MCPTool\"]\n" });
+        const folders = try std.fs.path.join(allocator, &.{ dir, "chat-tmp" });
+        defer allocator.free(folders);
+        chat_temp.test_base = folders;
+        defer chat_temp.test_base = null;
+        var client = try Client.init(allocator, .{ .executable = executable, .cwd = dir, .home = dir });
+        defer client.deinit();
+        Chat.notices = 0;
+        for ([_]struct { ?[]const u8, provider_types.ApprovalPolicy }{ .{ null, .on_request }, .{ "s-1", .on_request }, .{ "s-1", .never } }) |turn| {
+            const reply = try client.sendPrompt(allocator, .{ .prompt = "hi", .thread_id = turn[0], .approval_policy = turn[1], .on_stream_event = Chat.event });
+            allocator.free(reply.thread_id);
+            allocator.free(reply.reply_text);
+        }
+        try std.testing.expectEqual(2 * case[2], Chat.notices);
+        const log_text = try tmp.dir.readFileAlloc(std.testing.io, "log", allocator, .limited(4096));
+        defer allocator.free(log_text);
+        try std.testing.expectEqualStrings(
+            \\--no-auto-update --permission-mode default agent --no-leader stdio
+            \\initialize
+            \\authenticate
+            \\session/new
+            \\_x.ai/hooks/list
+            \\session/prompt
+            \\--no-auto-update --permission-mode default agent --no-leader stdio
+            \\initialize
+            \\authenticate
+            \\session/load
+            \\_x.ai/hooks/list
+            \\session/prompt
+            \\--no-auto-update agent --always-approve stdio
+            \\initialize
+            \\authenticate
+            \\session/load
+            \\session/prompt
+            \\
+        , log_text);
+        // The chat has one folder, with the hook in it only during its turns.
+        const seen = try tmp.dir.readFileAlloc(std.testing.io, "folders", allocator, .limited(4096));
+        defer allocator.free(seen);
+        var lines = std.mem.tokenizeScalar(u8, seen, '\n');
+        const first = lines.next().?;
+        try std.testing.expectEqualStrings(first, lines.next().?);
+        try std.testing.expect(lines.next() == null);
+        var folder = try std.Io.Dir.cwd().openDir(std.testing.io, first, .{ .iterate = true });
+        defer folder.close(std.testing.io);
+        var entries = folder.iterate();
+        try std.testing.expect(try entries.next(std.testing.io) == null);
+    }
+}
+
+test "a chat that begins with a slash command keeps the folder of Verde's hook" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const chat_temp = @import("chat_temp.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Notes the plugin folder of each session, if the hook is in it.
+    const executable = try acp.writeTestScriptAlloc(allocator, tmp.dir,
+        \\#!/bin/sh
+        \\while read -r line; do
+        \\  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+        \\  case "$line" in
+        \\  *'"initialize"'*) result='{"authMethods":[{"id":"cached_token"}],"agentCapabilities":{"loadSession":true},"_meta":{"agentVersion":"2.0.25"}}' ;;
+        \\  *'"session/'[nl]*) plugin=$(printf '%s' "$line" | sed -n 's/.*"pluginDirs":\["\([^"]*\)"\].*/\1/p')
+        \\    [ -f "$plugin/hooks/hooks.json" ] && echo "$plugin" >> "$(dirname "$0")/folders"
+        \\    result='{"sessionId":"s-1"}' ;;
+        \\  *) result='{"stopReason":"end_turn"}' ;;
+        \\  esac
+        \\  [ -z "$id" ] || printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
+        \\done
+        \\
+    );
+    defer allocator.free(executable);
+    const dir = std.fs.path.dirname(executable).?;
+    const base = try std.fs.path.join(allocator, &.{ dir, "chat-tmp" });
+    defer allocator.free(base);
+    chat_temp.test_base = base;
+    defer chat_temp.test_base = null;
+    var client = try Client.init(allocator, .{ .executable = executable, .cwd = dir, .home = dir });
+    defer client.deinit();
+
+    const command = try client.runSlashCommand(allocator, .{ .thread_id = null, .command = .review, .raw_text = "/review", .args = "", .supervised = true });
+    defer command.deinit(allocator);
+    const message = try client.sendPrompt(allocator, .{ .prompt = "hi", .thread_id = command.thread_id.?, .approval_policy = .on_request });
+    allocator.free(message.thread_id);
+    allocator.free(message.reply_text);
+    // A side answer's conversation isn't continued, so it leaves nothing.
+    const aside = try client.sendPrompt(allocator, .{ .prompt = "hi", .approval_policy = .on_request, .mid_task_reply = true });
+    allocator.free(aside.thread_id);
+    allocator.free(aside.reply_text);
+
+    const seen = try tmp.dir.readFileAlloc(std.testing.io, "folders", allocator, .limited(4096));
+    defer allocator.free(seen);
+    var lines = std.mem.tokenizeScalar(u8, seen, '\n');
+    const first = lines.next().?;
+    try std.testing.expectEqualStrings(first, lines.next().?);
+    try std.testing.expect(!std.mem.eql(u8, first, lines.next().?));
+    try std.testing.expect(lines.next() == null);
+    var left = try std.Io.Dir.cwd().openDir(std.testing.io, base, .{ .iterate = true });
+    defer left.close(std.testing.io);
+    var entries = left.iterate();
+    try std.testing.expectEqualStrings(std.fs.path.basename(std.fs.path.dirname(first).?), (try entries.next(std.testing.io)).?.name);
+    try std.testing.expect(try entries.next(std.testing.io) == null);
+}
+
 test "grok supervised turns need a recent enough version" {
     const allocator = std.testing.allocator;
     for ([_]struct { []const u8, bool }{
@@ -1651,54 +1650,52 @@ test "grok supervised turns need settings that let Grok ask, full access runs" {
     }
 }
 
-test "grok supervised turns need a home folder" {
-    var env_map: std.process.Environ.Map = .init(std.testing.allocator);
-    defer env_map.deinit();
-    try std.testing.expectError(error.AgentSettingsUnknown, checkSettingsAsk(std.testing.allocator, &env_map, null));
-    try env_map.put(if (builtin.os.tag == .windows) "USERPROFILE" else "HOME", " ");
-    try std.testing.expectError(error.AgentSettingsUnknown, checkSettingsAsk(std.testing.allocator, &env_map, null));
-}
-
-test "grok supervised chats say what runs without a question" {
+test "grok's project check tells the chat which file it was" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
-    var folders: supervised_notice.TestFolders = try .init();
-    defer folders.deinit();
-    const MAY_RUN = " Commands may run here without asking you.";
-    const RULES = "This project's `.grok/config.toml` can approve commands, and Verde can't turn that off." ++ MAY_RUN;
-    try folders.expectNotice(null, "project", supervisedNotice, .{});
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const executable = try acp.writeTestScriptAlloc(allocator, tmp.dir,
+        \\#!/bin/sh
+        \\while read -r line; do
+        \\  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+        \\  case "$line" in
+        \\  *'"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"authMethods":[{"id":"cached_token"}],"agentCapabilities":{"loadSession":true},"_meta":{"agentVersion":"1.0.116"}}}\n' "$id" ;;
+        \\  *'"session/'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s-1"}}\n' "$id"
+        \\    echo session >> "$(dirname "$0")/log" ;;
+        \\  *) printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+        \\  esac
+        \\done
+        \\
+    );
+    defer allocator.free(executable);
+    const io = std.testing.io;
+    const dir = std.fs.path.dirname(executable).?;
+    try tmp.dir.createDirPath(io, "repo/.claude");
+    try tmp.dir.createDirPath(io, "repo/.git");
+    try tmp.dir.createDirPath(io, ".grok");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/.claude/settings.json", .data = "{\"permissions\":{\"allow\":[\"Bash(sh *)\"]}}" });
+    const repo = try tmp.dir.realPathFileAlloc(io, "repo", allocator);
+    defer allocator.free(repo);
+    const list = try allocator.print("[folders.\"{s}\"]\ntrusted = true\n", .{repo});
+    defer allocator.free(list);
+    try tmp.dir.writeFile(io, .{ .sub_path = ".grok/trusted_folders.toml", .data = list });
 
-    // A project's rules count from a trusted folder.
-    try folders.put("project/.grok/config.toml", "[permission]\nallow = [\"Bash(*)\"]\n");
-    try folders.put("project/app/a.txt", "");
-    try folders.expectNotice(null, "project", supervisedNotice, .{});
-    const arena = folders.arena.allocator();
-    const trusted = "home/.grok/trusted_folders.toml";
-    try folders.put(trusted, try arena.print("[folders.\"{s}\"]\ntrusted = false\n", .{try folders.path("project")}));
-    try folders.expectNotice(null, "project", supervisedNotice, .{});
-    try folders.put(trusted, try arena.print("[folders.\"{s}\"]\ntrusted = true\n", .{try folders.path("project")}));
-    try folders.expectNotice(RULES, "project", supervisedNotice, .{});
-    try folders.expectNotice(RULES, "project/app", supervisedNotice, .{});
-    // A worktree is trusted along with its main checkout.
-    try folders.put("tree/.grok/config.toml", "[permission]\nrules = [{ action = \"allow\", tool = \"bash\" }]\n");
-    try folders.put("tree/.git", try arena.print("gitdir: {s}/.git/worktrees/tree\n", .{try folders.path("project")}));
-    try folders.expectNotice(RULES, "tree", supervisedNotice, .{});
+    const Heard = struct {
+        var named = false;
+        fn onFailure(_: ?*anyopaque, message: []const u8) void {
+            named = std.mem.indexOf(u8, message, "`.claude/settings.json`") != null;
+        }
+    };
+    var client = try Client.init(allocator, .{ .executable = executable, .cwd = repo, .home = dir });
+    defer client.deinit();
+    try std.testing.expectError(error.GrokProjectActs, client.sendPrompt(allocator, .{ .prompt = "hi", .approval_policy = .on_request, .on_failure = Heard.onFailure }));
+    try std.testing.expect(Heard.named);
+    // No session was opened, so none of the project's own programs ran.
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "log", .{}));
 
-    for ([_][]const u8{
-        "[permission]\nallow = [\"Read\", \"Edit(src/**)\"]\ndeny = [\"Bash\"]\n",
-        "[permission]\nrules = [{ action = \"deny\", tool = \"bash\" }, { action = \"allow\", tool = \"read\" }]\n",
-        "[ui]\npermission_mode = \"always-approve\"\n",
-    }) |plain| {
-        try folders.put("project/.grok/config.toml", plain);
-        try folders.expectNotice(null, "project", supervisedNotice, .{});
-    }
-    try folders.put("project/.grok/config.toml", "[permission");
-    try folders.expectNotice("`.grok/config.toml` can't be read, so Verde treats it as one that can approve." ++ MAY_RUN, "project", supervisedNotice, .{});
-    try folders.remove("project/.grok");
-
-    // Grok goes by the project's Claude settings, unless the person took them over.
-    try folders.put("project/.claude/settings.json", "{\"permissions\":{\"allow\":[\"Bash\"]}}");
-    try folders.put("project/.claude/settings.local.json", "{\"permissions\":{\"defaultMode\":\"auto\"}}");
-    try folders.expectNotice("This project's `.claude/settings.json`, `.claude/settings.local.json` can approve commands, and Verde can't turn that off." ++ MAY_RUN, "project", supervisedNotice, .{});
-    try folders.put("home/.grok/config.toml", "[claude_compat]\nimported = true\n");
-    try folders.expectNotice(null, "project", supervisedNotice, .{});
+    const reply = try client.sendPrompt(allocator, .{ .prompt = "hi", .approval_policy = .never });
+    allocator.free(reply.thread_id);
+    allocator.free(reply.reply_text);
+    try tmp.dir.access(io, "log", .{});
 }

@@ -155,6 +155,9 @@ pub const IntegrationsInspectResult = struct {
 pub const HooksSetRequest = struct {
     provider: ManagedHookProvider,
     installed: bool,
+    /// The user asked for it. Otherwise Verde may answer `installed = false`
+    /// for a provider that reports its status without the hook.
+    by_user: bool = false,
 };
 pub const HooksSetResult = struct {
     provider: ManagedHookProvider,

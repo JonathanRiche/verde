@@ -17,13 +17,16 @@
 //!   fx's global `~/.fx/settings.json`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const acp = @import("acp.zig");
+const action_gate = @import("../daemon/action_gate.zig");
 const platform_process = @import("../platform/process.zig");
 const platform_runtime = @import("platform_runtime");
 const provider_mcp = @import("mcp.zig");
 const process_env = @import("../platform/env.zig");
 const provider_types = @import("types.zig");
 const runtime_log = @import("../runtime/log.zig");
+const supervised_notice = @import("supervised_notice.zig");
 
 const log = std.log.scoped(.fx);
 
@@ -251,6 +254,8 @@ pub const Config = struct {
     cwd: ?[]const u8 = null,
     // fx persists its own model selection per session; null defers to it.
     model: ?[]const u8 = null,
+    /// Replaces the user's home folder, and fx's own with it.
+    home: ?[]const u8 = null,
 };
 
 pub const Client = struct {
@@ -708,6 +713,7 @@ pub const Client = struct {
                         // fx handles requests in order, so these settle
                         // before the prompt starts.
                         try writeTurnSettings(allocator, &proc, session_id, request, session_options);
+                        supervised_notice.lookAndSend(allocator, proc.threaded.io(), request, supervisedNotice, .{ &proc.env_map, cwd });
                         try proc.writeLine(try acp.makePromptRequestWithCapabilitiesAlloc(allocator, 3, session_id, request, state.capabilities));
                         state.prompt_submitted = true;
                     }
@@ -750,6 +756,10 @@ pub const Client = struct {
     fn spawnAcp(self: *Client, allocator: std.mem.Allocator, options: SpawnOptions) !acp.Process {
         var env_map = try process_env.buildAugmentedEnvMap(allocator);
         errdefer env_map.deinit();
+        if (self.config.home) |home| {
+            try env_map.put("HOME", home);
+            _ = env_map.swapRemove("FX_HOME");
+        }
         const executable = try resolveFxExecutableAlloc(allocator, &env_map, self.config.executable);
         errdefer allocator.free(executable);
 
@@ -834,6 +844,149 @@ fn permissionModeArg(policy: ?provider_types.ApprovalPolicy) ?[]const u8 {
         .never => "full-access",
         .on_request => "ask",
     };
+}
+
+/// The person's rules in fx's settings count whatever `--permission-mode` says,
+/// and nothing fx takes at its start changes that. So the chat names those that
+/// allow every command, every file change or Verde's tools. fx takes no rules
+/// from a project's files. Tried with 0.0.20.
+fn supervisedNotice(look: *supervised_notice.Look, env: *const std.process.Environ.Map, cwd: []const u8) error{OutOfMemory}!?[]const u8 {
+    const home = supervised_notice.homeFolder(env) orelse return null;
+    const own_folder = env.get("FX_HOME") orelse "";
+    const folder = if (own_folder.len > 0) own_folder else try look.path(&.{ home, ".fx" });
+    const file = try look.path(&.{ folder, "settings.json" });
+    // fx doesn't start with settings it can't read.
+    const settings = switch (try look.readJson(file)) {
+        .found => |settings| settings,
+        .absent, .unreadable => return null,
+    };
+    var rules: supervised_notice.WideRules = .{ .look = look, .agent = "fx", .home = home };
+    const general = supervised_notice.field(settings, "permission");
+    const every_kind: Kind = .{ .commands = true, .files = true, .tools = .full };
+    const workspaces = supervised_notice.field(settings, "workspaces") orelse .null;
+    const real_cwd = try look.realPath(cwd);
+    const workspace = supervised_notice.field(workspaces, real_cwd) orelse .null;
+    if (supervised_notice.field(workspace, "permission")) |permission| {
+        // It replaces the general rules, which count again without it.
+        const place = try look.arena.print("\"workspaces\": {{{f}: {{", .{std.json.fmt(real_cwd, .{})});
+        const allowed = try addWideRules(&rules, permission, place, "}}", file, every_kind);
+        if (general) |permission_| _ = try addWideRules(&rules, permission_, "", "", file, allowed);
+    } else if (general) |permission| {
+        _ = try addWideRules(&rules, permission, "", "", file, every_kind);
+    }
+    try addHooks(look, settings, workspace, folder, real_cwd);
+    return supervised_notice.joinAlloc(look.arena, &.{ try rules.text(), try look.text() });
+}
+
+/// A hook can answer in the person's place too. fx runs hooks only if the person
+/// switched them on, and only those of files the person trusted as they are.
+fn addHooks(look: *supervised_notice.Look, settings: std.json.Value, workspace: std.json.Value, folder: []const u8, cwd: []const u8) error{OutOfMemory}!void {
+    const on = for ([_]std.json.Value{ workspace, settings }) |place| {
+        const experimental = supervised_notice.field(place, "experimental") orelse continue;
+        break supervised_notice.field(experimental, "hooks") orelse continue;
+    } else return;
+    if (on != .bool or !on.bool) return;
+    const in_project = ".fx/hooks.json";
+    const own_file = try look.path(&.{ folder, "hooks.json" });
+    const project_file = try look.path(&.{ cwd, in_project });
+    if (try hooksAnswer(look, folder, own_file)) try look.add(&look.own, "Your own fx hooks can approve commands, and Verde can't turn that off.");
+    if (!std.mem.eql(u8, try look.realPath(own_file), try look.realPath(project_file)) and try hooksAnswer(look, folder, project_file)) try look.add(&look.project, in_project);
+}
+
+fn hooksAnswer(look: *supervised_notice.Look, folder: []const u8, file: []const u8) error{OutOfMemory}!bool {
+    const hooks = switch (try look.readJson(file)) {
+        .found => |content| supervised_notice.field(content, "hooks") orelse return false,
+        .absent, .unreadable => return false,
+    };
+    for ([_][]const u8{ "PreToolUse", "PermissionRequest" }) |event| {
+        if (supervised_notice.anyCommandHook(supervised_notice.field(hooks, event) orelse continue)) break;
+    } else return false;
+    const trust = switch (try look.readJson(try look.path(&.{ folder, "hooks-trust.json" }))) {
+        .found => |trust| trust,
+        .absent => return false,
+        .unreadable => return true,
+    };
+    const approved = supervised_notice.field(trust, "approved") orelse return false;
+    if (approved != .array) return false;
+    const real = try look.realPath(file);
+    for (approved.array.items) |entry| {
+        const path = supervised_notice.stringField(entry, "path") orelse continue;
+        if (std.mem.eql(u8, path, file) or std.mem.eql(u8, path, real)) return true;
+    }
+    return false;
+}
+
+const Kind = supervised_notice.WideRules.Kind;
+
+/// Made-up uses of fx's tools. Only a rule without a limit fits the first four.
+const RULE_PROBES = probes: {
+    const Probe = struct { kind: Kind, names: []const []const u8, target: []const u8 };
+    var probes: []const Probe = &.{
+        .{ .kind = .{ .commands = true }, .names = &.{"bash"}, .target = "qzj" },
+        .{ .kind = .{ .commands = true }, .names = &.{"bash"}, .target = "qzj kvw" },
+        .{ .kind = .{ .files = true }, .names = &.{ "edit", "write_file" }, .target = "qzj" },
+        .{ .kind = .{ .files = true }, .names = &.{ "edit", "edit_file" }, .target = "qzj" },
+    };
+    for (action_gate.ASKED_TOOLS, 0..) |tool, index| {
+        var tools: supervised_notice.WideRules.ToolSet = .empty;
+        tools.set(index);
+        const name = "mcp_verde_" ++ tool;
+        probes = probes ++ .{Probe{ .kind = .{ .tools = tools }, .names = &.{name}, .target = name }};
+    }
+    break :probes probes;
+};
+
+/// Adds the rules in `permission` that decide about a kind of `wanted`, and
+/// returns the kinds they allow. The last rule that fits decides, so an allowing
+/// one before a rule that asks or forbids has no effect.
+fn addWideRules(rules: *supervised_notice.WideRules, permission: std.json.Value, before: []const u8, after: []const u8, file: []const u8, wanted: Kind) error{OutOfMemory}!Kind {
+    const arena = rules.look.arena;
+    const Rule = struct { tool: []const u8, target: []const u8, allows: bool, text: []const u8, kind: Kind = .{} };
+    var all: std.ArrayList(Rule) = .empty;
+    switch (permission) {
+        .string => |action| try all.append(arena, .{ .tool = "*", .target = "*", .allows = isAllow(action), .text = try arena.print("\"permission\": {f}", .{std.json.fmt(action, .{})}) }),
+        .object => |tools| for (tools.keys(), tools.values()) |tool, value| switch (value) {
+            .string => |action| try all.append(arena, .{ .tool = tool, .target = "*", .allows = isAllow(action), .text = try arena.print("{f}: {f}", .{ std.json.fmt(tool, .{}), std.json.fmt(action, .{}) }) }),
+            .object => |targets| for (targets.keys(), targets.values()) |target, action| if (action == .string) try all.append(arena, .{
+                .tool = tool,
+                .target = target,
+                .allows = isAllow(action.string),
+                .text = try arena.print("{f}: {{{f}: {f}}}", .{ std.json.fmt(tool, .{}), std.json.fmt(target, .{}), std.json.fmt(action.string, .{}) }),
+            }),
+            else => {},
+        },
+        else => {},
+    }
+    for (RULE_PROBES) |probe| {
+        var index = all.items.len;
+        while (index > 0) {
+            index -= 1;
+            const rule = &all.items[index];
+            if (!supervised_notice.matches(rule.target, probe.target, .same_case)) continue;
+            const tool = std.mem.trim(u8, rule.tool, &std.ascii.whitespace);
+            for (probe.names) |name| {
+                if (supervised_notice.matches(tool, name, .same_case)) break;
+            } else continue;
+            if (!rule.allows) break;
+            rule.kind = rule.kind.with(probe.kind);
+        }
+    }
+    var allowed: Kind = .{};
+    for (all.items) |rule| {
+        const kind = rule.kind.both(wanted);
+        if (kind.isNone()) continue;
+        allowed = allowed.with(kind);
+        const text = if (before.len > 0 and permission == .object)
+            try arena.print("{s}\"permission\": {{{s}}}{s}", .{ before, rule.text, after })
+        else
+            try std.mem.concat(arena, u8, &.{ before, rule.text, after });
+        try rules.allow(kind, text, "fx", file);
+    }
+    return allowed;
+}
+
+fn isAllow(action: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(action, "allow");
 }
 
 /// Releases an open fx session cleanly so rapid follow-up turns do not race
@@ -1409,6 +1562,175 @@ test "parseStatusAuthState and parseSessionForkIdAlloc decode fx CLI JSON" {
     defer allocator.free(forked);
     try std.testing.expectEqualStrings("s-2", forked);
     try std.testing.expect(parseSessionForkIdAlloc(allocator, "{\"kind\":\"other\"}") == null);
+}
+
+test "fx supervised chats name the person's own rules that allow everything" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var folders: supervised_notice.TestFolders = try .init();
+    defer folders.deinit();
+    const arena = folders.arena.allocator();
+    const file = "home/.fx/settings.json";
+    const ALL = "Your fx settings allow every command, every file change and Verde's tools (`\"permission\": \"allow\"` in `~/.fx/settings.json`), so fx doesn't ask before it runs most commands, changes files or uses those tools here. Remove that entry to be asked again.";
+    const STAR = "Your fx settings allow every command, every file change and Verde's tools (`{s}` in `~/.fx/settings.json`), so fx doesn't ask before it runs most commands, changes files or uses those tools here. Remove that entry to be asked again.";
+    const COMMANDS = "Your fx settings allow every command (`{s}` in `~/.fx/settings.json`), so fx doesn't ask before it runs most commands here. Remove that entry to be asked again.";
+    const FILES = "Your fx settings allow every file change (`{s}` in `~/.fx/settings.json`), so fx doesn't ask before it changes files here. It can use that to run commands without asking, too. Remove that entry to be asked again.";
+    const TOOLS = "Your fx settings allow Verde's tools (`{s}` in `~/.fx/settings.json`), so fx doesn't ask before it uses those tools here. Remove that entry to be asked again.";
+    // Each one was tried with 0.0.20: `permission`, the sentence, the entry in it.
+    inline for (.{
+        .{ "\"allow\"", ALL, "" },
+        .{ "{\"*\":\"allow\"}", STAR, "\"*\": \"allow\"" },
+        .{ "{\"*\":{\"*\":\"Allow\"}}", STAR, "\"*\": {\"*\": \"Allow\"}" },
+        .{ "{\"bash\":\"ask\",\"**\":\"allow\"}", STAR, "\"**\": \"allow\"" },
+        .{ "{\"bash\":\"allow\"}", COMMANDS, "\"bash\": \"allow\"" },
+        .{ "{\"bash\":{\"git status\":\"allow\",\"* *\":\"allow\"}}", COMMANDS, "\"bash\": {\"* *\": \"allow\"}" },
+        .{ "{\"bash\":{\"touch *\":\"ask\",\"?*\":\"allow\"}}", COMMANDS, "\"bash\": {\"?*\": \"allow\"}" },
+        .{ "{\"b?sh\":\"allow\"}", COMMANDS, "\"b?sh\": \"allow\"" },
+        .{ "{\"*\":\"allow\",\"edit\":\"ask\",\"mcp_*\":\"deny\"}", COMMANDS, "\"*\": \"allow\"" },
+        .{ "{\"edit\":{\"**\":\"allow\"}}", FILES, "\"edit\": {\"**\": \"allow\"}" },
+        .{ "{\"write_file\":\"allow\"}", FILES, "\"write_file\": \"allow\"" },
+        .{ "{\"mcp_verde_*\":\"allow\"}", TOOLS, "\"mcp_verde_*\": \"allow\"" },
+        .{ "{\"*\":{\"mcp_*\":\"allow\"}}", TOOLS, "\"*\": {\"mcp_*\": \"allow\"}" },
+    }) |case| {
+        try folders.put(file, "{\"permission\":" ++ case[0] ++ "}");
+        try folders.expectNotice(if (case[2].len == 0) case[1] else try arena.print(case[1], .{case[2]}), "project", supervisedNotice, .{});
+    }
+    // Limited ones, spellings fx does nothing with, and rules after which it asks.
+    for ([_][]const u8{
+        "\"ask\"",
+        "{}",
+        "{\"bash\":{\"git status\":\"allow\",\"git *\":\"allow\",\"touch*\":\"allow\"}}",
+        "{\"edit\":{\"src/**\":\"allow\",\"/**\":\"allow\",\"**/*\":\"allow\",\"* *\":\"allow\"}}",
+        "{\"Bash\":\"allow\",\"shell\":\"allow\",\"[b]ash\":\"allow\",\"write\":\"allow\",\"Edit\":\"allow\",\"web_fetch\":\"allow\"}",
+        "{\"bash\":{\"\":\"allow\",\"*:*\":\"allow\"},\"*\":{\"bash\":\"allow\"}}",
+        "{\"mcp_other_*\":\"allow\",\"MCP_*\":\"allow\",\"mcp_verde_*\":{\"send*\":\"allow\"}}",
+        "{\"*\":\"allow\",\"**\":\"ask\"}",
+        "{\"bash\":{\"*\":\"allow\",\"**\":\"ask\"}}",
+    }) |permission| {
+        try folders.put(file, try arena.print("{{\"permission\":{s}}}", .{permission}));
+        try folders.expectNotice(null, "project", supervisedNotice, .{});
+    }
+    // An earlier rule that also allows it would count once the later one is gone.
+    try folders.put(file, "{\"permission\":{\"*\":\"allow\",\"bash\":\"allow\",\"edit\":\"ask\",\"mcp_*\":\"ask\"}}");
+    try folders.expectNotice("Your fx settings allow every command (`\"*\": \"allow\"` in `~/.fx/settings.json`, `\"bash\": \"allow\"` in `~/.fx/settings.json`), so fx doesn't ask before it runs most commands here. Remove those entries to be asked again.", "project", supervisedNotice, .{});
+    // What fx can't read keeps it from starting, and a project has no say.
+    try folders.put(file, "{\"permission\":\"allow\",}");
+    try folders.put("project/.fx.json", "{\"permission\":\"allow\"}");
+    try folders.put("project/.fx/settings.json", "{\"permission\":\"allow\"}");
+    try folders.expectNotice(null, "project", supervisedNotice, .{});
+}
+
+test "fx supervised chats go by the settings of their own folder first" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var folders: supervised_notice.TestFolders = try .init();
+    defer folders.deinit();
+    const arena = folders.arena.allocator();
+    const project = try folders.path("project");
+    const BOTH = "Your fx settings allow every command (`\"workspaces\": {{\"{s}\": {{\"permission\": {{\"bash\": \"allow\"}}}}}}` in `~/.fx/settings.json`{s}), so fx doesn't ask before it runs most commands here. Remove {s} to be asked again.";
+    const GENERAL = ", `\"permission\": \"allow\"` in `~/.fx/settings.json`";
+    for ([_]struct { []const u8, []const u8, ?[]const u8 }{
+        .{ "\"ask\"", "{\"permission\":{\"bash\":\"allow\"}}", try arena.print(BOTH, .{ project, "", "that entry" }) },
+        .{ "\"allow\"", "{\"permission\":{\"bash\":\"allow\"}}", try arena.print(BOTH, .{ project, GENERAL, "those entries" }) },
+        .{ "\"allow\"", "{\"permission\":\"ask\"}", null },
+        .{ "\"allow\"", "{\"permission\":{}}", null },
+        .{ "\"ask\"", "{}", null },
+        .{ "{\"bash\":\"allow\"}", "{}", "Your fx settings allow every command (`\"bash\": \"allow\"` in `~/.fx/settings.json`), so fx doesn't ask before it runs most commands here. Remove that entry to be asked again." },
+        .{ "\"ask\"", "{\"permission\":\"allow\"}", try arena.print("Your fx settings allow every command, every file change and Verde's tools (`\"workspaces\": {{\"{s}\": {{\"permission\": \"allow\"}}}}` in `~/.fx/settings.json`), so fx doesn't ask before it runs most commands, changes files or uses those tools here. Remove that entry to be asked again.", .{project}) },
+    }) |case| {
+        try folders.put("home/.fx/settings.json", try arena.print("{{\"permission\":{s},\"workspaces\":{{\"{s}\":{s}}}}}", .{ case[0], project, case[1] }));
+        try folders.expectNotice(case[2], "project", supervisedNotice, .{});
+        // A link to the folder is the same folder; one inside it isn't.
+        folders.tmp.dir.symLink(std.testing.io, "project", "link", .{}) catch {};
+        try folders.expectNotice(case[2], "link", supervisedNotice, .{});
+    }
+    try folders.put("project/sub/x", "");
+    try folders.expectNotice(null, "project/sub", supervisedNotice, .{});
+
+    // Another settings folder.
+    var env: std.process.Environ.Map = .init(arena);
+    try env.put("HOME", try folders.path("home"));
+    var look: supervised_notice.Look = .{ .arena = arena, .io = std.testing.io };
+    try env.put("FX_HOME", "");
+    try std.testing.expect(try supervisedNotice(&look, &env, project) != null);
+    try env.put("FX_HOME", try folders.path("other"));
+    try std.testing.expect(try supervisedNotice(&look, &env, project) == null);
+    try folders.put("other/settings.json", "{\"permission\":{\"edit\":\"allow\"}}");
+    try std.testing.expect(std.mem.indexOf(u8, (try supervisedNotice(&look, &env, project)).?, "/other/settings.json`") != null);
+}
+
+test "fx supervised chats name trusted hooks that can approve commands" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var folders: supervised_notice.TestFolders = try .init();
+    defer folders.deinit();
+    const arena = folders.arena.allocator();
+    const OWN = "Your own fx hooks can approve commands, and Verde can't turn that off. Commands may run here without asking you.";
+    const PROJECT = "This project's `.fx/hooks.json` can approve commands, and Verde can't turn that off. Commands may run here without asking you.";
+    const ON = "{\"experimental\":{\"hooks\":true}}";
+    for ([_]struct { []const u8, []const u8, []const u8, []const u8, ?[]const u8 }{
+        .{ ON, "project", "PreToolUse", "project", PROJECT },
+        .{ ON, "project", "PermissionRequest", "project", PROJECT },
+        .{ ON, "home", "PreToolUse", "home", OWN },
+        // Not trusted, not switched on, or hooks that answer nothing.
+        .{ ON, "project", "PreToolUse", "home", null },
+        .{ "{}", "project", "PreToolUse", "project", null },
+        .{ ON, "project", "PostToolUse", "project", null },
+        .{ try arena.print("{{\"workspaces\":{{\"{s}\":{{\"experimental\":{{\"hooks\":true}}}}}}}}", .{try folders.path("project")}), "project", "PreToolUse", "project", PROJECT },
+        .{ try arena.print("{{\"experimental\":{{\"hooks\":true}},\"workspaces\":{{\"{s}\":{{\"experimental\":{{\"hooks\":false}}}}}}}}", .{try folders.path("project")}), "project", "PreToolUse", "project", null },
+        .{ "{\"experimental\":{\"hooks\":true},\"permission\":{\"bash\":\"allow\"}}", "project", "PreToolUse", "project", "Your fx settings allow every command (`\"bash\": \"allow\"` in `~/.fx/settings.json`), so fx doesn't ask before it runs most commands here. Remove that entry to be asked again. " ++ PROJECT },
+    }) |case| {
+        try folders.remove("home/.fx");
+        try folders.remove("project/.fx");
+        try folders.put("home/.fx/settings.json", case[0]);
+        try folders.put(try arena.print("{s}/.fx/hooks.json", .{case[1]}), try arena.print("{{\"hooks\":{{\"{s}\":[{{\"matcher\":\"*\",\"hooks\":[{{\"type\":\"command\",\"command\":\"true\"}}]}}]}}}}", .{case[2]}));
+        const trusted = try folders.path(try arena.print("{s}/.fx/hooks.json", .{case[3]}));
+        try folders.put("home/.fx/hooks-trust.json", try arena.print("{{\"version\":1,\"approved\":[{{\"path\":\"{s}\"}}]}}", .{trusted}));
+        try folders.expectNotice(case[4], "project", supervisedNotice, .{});
+    }
+}
+
+test "only a supervised fx turn says what the person's rules allow" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const Chat = struct {
+        var notices: usize = 0;
+        fn event(_: ?*anyopaque, update: provider_types.StreamEvent) void {
+            if (update != .supervised_notice) return;
+            notices += 1;
+            std.testing.expectEqualStrings("Your fx settings allow every command (`\"bash\": \"allow\"` in `~/.fx/settings.json`), so fx doesn't ask before it runs most commands here. Remove that entry to be asked again.", update.supervised_notice.body) catch {
+                notices += 100;
+            };
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const executable = try acp.writeTestScriptAlloc(allocator, tmp.dir,
+        \\#!/bin/sh
+        \\echo "$*" >> "$(dirname "$0")/log"
+        \\while read -r line; do
+        \\  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+        \\  case "$line" in
+        \\  *'"initialize"'*) result='{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}' ;;
+        \\  *'"session/prompt"'*) result='{"stopReason":"end_turn"}' ;;
+        \\  *) result='{"sessionId":"s-1"}' ;;
+        \\  esac
+        \\  [ -z "$id" ] || printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
+        \\done
+        \\
+    );
+    defer allocator.free(executable);
+    const dir = std.fs.path.dirname(executable).?;
+    try tmp.dir.createDirPath(std.testing.io, ".fx");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".fx/settings.json", .data = "{\"permission\":{\"bash\":\"allow\"}}" });
+    var client = try Client.init(allocator, .{ .executable = executable, .cwd = dir, .home = dir });
+    defer client.deinit();
+    for ([_]struct { ?[]const u8, provider_types.ApprovalPolicy, usize }{ .{ null, .on_request, 1 }, .{ "s-1", .on_request, 2 }, .{ "s-1", .never, 2 } }) |turn| {
+        const reply = try client.sendPrompt(allocator, .{ .prompt = "hi", .thread_id = turn[0], .approval_policy = turn[1], .on_stream_event = Chat.event });
+        allocator.free(reply.thread_id);
+        allocator.free(reply.reply_text);
+        try std.testing.expectEqual(turn[2], Chat.notices);
+    }
+    const log_text = try tmp.dir.readFileAlloc(std.testing.io, "log", allocator, .limited(4096));
+    defer allocator.free(log_text);
+    try std.testing.expectEqualStrings("acp --permission-mode ask\nacp --permission-mode ask\nacp --permission-mode full-access\n", log_text);
 }
 
 test "fx turn fails when its agent is killed mid-reply" {

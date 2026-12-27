@@ -410,6 +410,7 @@ pub fn toggleProviderGlobalHooks(self: anytype, provider: HookKind, installed: *
     const result = setProviderHooks(self.allocator, self.storage.pref_path, .{
         .provider = provider,
         .installed = changing_to_installed,
+        .by_user = true,
     }) catch |err| {
         log.warn("failed to {s} global {s} hooks: {s}", .{
             if (changing_to_installed) "install" else "remove",

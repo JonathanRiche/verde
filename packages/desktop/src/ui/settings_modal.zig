@@ -362,6 +362,7 @@ const SettingsLayout = struct {
     hooks_cursor: palette.Rect,
     hooks_opencode: palette.Rect,
     hooks_grok: palette.Rect,
+    hooks_grok_note_y: f32,
     hooks_antigravity: palette.Rect,
     hooks_amp: palette.Rect,
     hooks_pi: palette.Rect,
@@ -595,7 +596,7 @@ fn computeLayout(state: *runtime.AppState, width: f32, height: f32) SettingsLayo
     const phone_h = if (category == .connections) phoneCard(state, .{ .x = 0, .y = 0, .w = content_w, .h = 0 }, .{ .x = 0, .y = 0, .w = 0, .h = 0 }, false, null) else 0.0;
     const runtimes_w = content_w;
     const runtimes_h = planRuntimeCard(state, 0.0, 0.0, runtimes_w, m).height;
-    const integrations_h = m.card_pad * 2.0 + m.title_h + m.row_gap * 2.0 + m.label_h * 4.0 + m.row_h * 9.0 + m.inner_gap * 11.0;
+    const integrations_h = m.card_pad * 2.0 + m.title_h + m.row_gap * 2.0 + m.label_h * 5.0 + m.row_h * 9.0 + m.inner_gap * 12.0;
     // A single switch: the card hugs it (no reserved label/hint rows).
     const notifications_h = m.card_pad * 2.0 + m.title_h + m.row_gap + m.row_h;
     const updates_notes_w = @max(content_w - m.card_pad * 2.0, theme.scaledUi(80.0));
@@ -985,7 +986,8 @@ fn computeLayout(state: *runtime.AppState, width: f32, height: f32) SettingsLayo
     const hooks_opencode: palette.Rect = .{ .x = integrations_card.x + m.card_pad, .y = hooks_opencode_y, .w = content_w - m.card_pad * 2.0, .h = m.row_h };
     const hooks_grok_y = hooks_opencode_y + m.row_h + m.inner_gap;
     const hooks_grok: palette.Rect = .{ .x = integrations_card.x + m.card_pad, .y = hooks_grok_y, .w = content_w - m.card_pad * 2.0, .h = m.row_h };
-    const hooks_antigravity_y = hooks_grok_y + m.row_h + m.inner_gap;
+    const hooks_grok_note_y = hooks_grok_y + m.row_h + m.inner_gap;
+    const hooks_antigravity_y = hooks_grok_note_y + m.label_h + m.inner_gap;
     const hooks_antigravity: palette.Rect = .{ .x = integrations_card.x + m.card_pad, .y = hooks_antigravity_y, .w = content_w - m.card_pad * 2.0, .h = m.row_h };
     const hooks_amp_y = hooks_antigravity_y + m.row_h + m.inner_gap;
     const hooks_amp: palette.Rect = .{ .x = integrations_card.x + m.card_pad, .y = hooks_amp_y, .w = content_w - m.card_pad * 2.0, .h = m.row_h };
@@ -1160,6 +1162,7 @@ fn computeLayout(state: *runtime.AppState, width: f32, height: f32) SettingsLayo
         .hooks_cursor = hooks_cursor,
         .hooks_opencode = hooks_opencode,
         .hooks_grok = hooks_grok,
+        .hooks_grok_note_y = hooks_grok_note_y,
         .hooks_antigravity = hooks_antigravity,
         .hooks_amp = hooks_amp,
         .hooks_pi = hooks_pi,
@@ -2077,6 +2080,13 @@ pub fn render(state: *runtime.AppState, width: f32, height: f32) void {
         drawSwitchRow(state, layout.hooks_cursor, "Cursor", state.settings_controller.hook_cursor_installed, isControlHovered(state, .hooks_cursor), layout.body_clip);
         drawSwitchRow(state, layout.hooks_opencode, "OpenCode", state.settings_controller.hook_opencode_installed, isControlHovered(state, .hooks_opencode), layout.body_clip);
         drawSwitchRow(state, layout.hooks_grok, "Grok", state.settings_controller.hook_grok_installed, isControlHovered(state, .hooks_grok), layout.body_clip);
+        var grok_note_buf: [160]u8 = undefined;
+        queueText(state, .{
+            .x = layout.integrations_card.x + m.card_pad,
+            .y = layout.hooks_grok_note_y,
+            .w = mcp_text_w,
+            .h = m.label_h,
+        }, ellipsizedText(&grok_note_buf, GROK_HOOK_NOTE, theme.scaledUi(12.0), mcp_text_w), paletteColor(textHint()), theme.scaledUi(12.0), layout.body_clip);
         drawSwitchRow(state, layout.hooks_antigravity, "Antigravity", state.settings_controller.hook_antigravity_installed, isControlHovered(state, .hooks_antigravity), layout.body_clip);
         drawSwitchRow(state, layout.hooks_amp, "Amp", state.settings_controller.hook_amp_installed, isControlHovered(state, .hooks_amp), layout.body_clip);
         drawSwitchRow(state, layout.hooks_pi, "Pi", state.settings_controller.hook_pi_installed, isControlHovered(state, .hooks_pi), layout.body_clip);
@@ -3505,6 +3515,10 @@ fn providerDisplayName(provider: runtime.Provider) []const u8 {
 /// Codex's Verde MCP entry is written with `default_tools_approval_mode =
 /// "approve"` (providers/mcp.zig), so say so where the user turns it on.
 const MCP_AUTO_APPROVE_NOTE = "In Codex, Verde's tools are set to auto-approve (no prompt per call).";
+
+/// Newer Grok versions report their status through the terminal, but not from
+/// inside tmux and not for `grok -p`.
+const GROK_HOOK_NOTE = "For tmux and grok -p. Grok then asks in every folder whether you trust it.";
 
 /// Comma-separated names of the MCP providers in `status`, e.g. the ones whose
 /// existing `verde` entry was kept instead of overwritten.

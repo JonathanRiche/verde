@@ -816,7 +816,8 @@ fn setProviderHooks(allocator: std.mem.Allocator, pref_path: []const u8, provide
     var parsed = try client.callProviderHooksSet(headless.Capabilities.phase1(), .{ .provider = provider, .installed = true });
     defer parsed.deinit();
     const result = try client.decodeProviderHooksSet(&parsed);
-    if (result.provider != provider or !result.installed) return error.InvalidDaemonResponse;
+    // Newer Grok versions report their status without the hook.
+    if (result.provider != provider or (!result.installed and provider != .grok)) return error.InvalidDaemonResponse;
 }
 
 fn refreshProviderMcpRegistrations(allocator: std.mem.Allocator, pref_path: []const u8) !providers_protocol.McpSummary {
