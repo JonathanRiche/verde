@@ -1379,7 +1379,7 @@ pub fn complete(tx: *h.Transaction, pending: h.Pending, event: V) E!bool {
                     if (eq(f.delivery, "sending") and t.followup_dispatch and online(tx)) {
                         t.followup_dispatch = false;
                         if (eq(f.kind, "steer") and eq(f.state, "pending")) {
-                            var params = try value(tx.allocator(), .{ .turn_id = f.turn_id, .steer_id = f.steer_id, .prompt = f.text, .image_paths = [_][]const u8{} });
+                            var params = try value(tx.allocator(), .{ .turn_id = f.turn_id, .steer_id = f.steer_id, .prompt = f.text, .image_paths = [_][]const u8{}, .access_mode = t.saved.selection.access });
                             if (t.saved.followup_reply) |reply| try params.object.put(tx.allocator(), "reply_to", try replyParams(tx.allocator(), t, reply));
                             try call(tx, i, .steer, "chat.turn.steer", params, true, t.followup_intent);
                         } else try beginSend(tx, i, t.followup_intent, true, t.saved.followup.?.voice);
