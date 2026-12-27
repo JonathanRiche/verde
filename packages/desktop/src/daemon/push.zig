@@ -118,6 +118,9 @@ pub const Payload = struct {
     workspace_id: []const u8 = "",
     thread_id: []const u8 = "",
     turn_id: []const u8 = "",
+    /// The request an approval is about: each one of a turn alerts on its own.
+    /// Not sent to phones.
+    approval_id: ?[]const u8 = null,
     kind: []const u8,
     title: []const u8,
     snippet: []const u8 = "",
@@ -150,6 +153,10 @@ pub const CompanionRef = struct {
 pub fn encodePayload(allocator: std.mem.Allocator, payload: Payload) ![]u8 {
     var bounded = payload;
     bounded.snippet = snippetPrefix(bounded.snippet);
+    bounded.approval_id = null;
+    // A request is answered on its card: without a turn the phone shows no
+    // Approve and Deny, and a tap opens the chat.
+    if (std.mem.eql(u8, bounded.kind, "approval_pending")) bounded.turn_id = "";
     while (true) {
         const bytes = try std.json.Stringify.valueAlloc(allocator, bounded, .{ .emit_null_optional_fields = false });
         if (bytes.len <= MAX_PLAINTEXT_BYTES) return bytes;
@@ -210,6 +217,8 @@ pub fn enqueueQuestion(conn: zqlite.Conn, arena: std.mem.Allocator, io: std.Io, 
 pub fn enqueueAttention(conn: zqlite.Conn, allocator: std.mem.Allocator, io: std.Io, payload: Payload, now_ms: i64) !void {
     const dedupe = if (payload.question_id) |id|
         try std.fmt.allocPrint(allocator, "question:{s}", .{id})
+    else if (payload.approval_id) |id|
+        try std.fmt.allocPrint(allocator, "{s}:{s}:{s}", .{ payload.turn_id, payload.kind, id })
     else
         try std.fmt.allocPrint(allocator, "{s}:{s}", .{ payload.turn_id, payload.kind });
     defer allocator.free(dedupe);
@@ -417,11 +426,24 @@ pub fn next(conn: zqlite.Conn, arena: std.mem.Allocator, now_ms: i64) !?Delivery
     return nextScheduled(conn, arena, now_ms, &stateless);
 }
 
+/// Ends the part of an approval's key that is the same for the whole turn.
+const APPROVAL_SUFFIX = ":approval_pending";
+
+/// The part of a key that notifications replacing each other share: a turn's
+/// new request takes the place of its earlier one.
+fn collapseKey(kind: []const u8, key: []const u8) []const u8 {
+    if (!std.mem.eql(u8, kind, "approval_pending")) return key;
+    const at = std.mem.indexOf(u8, key, APPROVAL_SUFFIX) orelse return key;
+    return key[0 .. at + APPROVAL_SUFFIX.len];
+}
+
 // Older daemons queued raw local and remote blockers. A sealed payload
 // cannot be rewritten, but its durable task key identifies the private item.
-// Approval requests have separate kinds and must always pass through.
+// Approval requests have separate kinds. One whose key names no request is from
+// an older daemon: a request that still waits is asked, and queued, again.
 fn stillActionable(conn: zqlite.Conn, arena: std.mem.Allocator, kind: []const u8, key: []const u8, now_ms: i64) !bool {
     if (std.mem.eql(u8, kind, "blocked")) return false;
+    if (std.mem.eql(u8, kind, "approval_pending")) return !std.mem.endsWith(u8, key, APPROVAL_SUFFIX);
     if (!std.mem.eql(u8, kind, "input_needed")) return true;
     const prefix = "question:";
     if (std.mem.startsWith(u8, key, prefix) and @import("companion_decisions.zig").validDecisionId(key[prefix.len..]))
@@ -485,7 +507,7 @@ pub fn nextScheduled(conn: zqlite.Conn, arena: std.mem.Allocator, now_ms: i64, s
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
         hash.update(row.text(3));
         hash.update(&.{0});
-        hash.update(row.text(4));
+        hash.update(collapseKey(row.text(3), row.text(4)));
         const digest = hash.finalResult();
         return .{
             .id = row.int(0),
@@ -1024,6 +1046,7 @@ test "push outbox separately seals each structured question in one turn" {
         try enqueueAttention(store.conn, a, std.testing.io, .{
             .runtime_id = "runtime",
             .turn_id = if (i == 4) "ordinary" else "crew",
+            .approval_id = if (i == 2) "1" else null,
             .kind = kind,
             .title = "Attention",
         }, 100001);
@@ -1036,6 +1059,27 @@ test "push outbox separately seals each structured question in one turn" {
         try complete(store.conn, event.id, 200, 100001);
     }
     try std.testing.expect(try next(store.conn, a, 100001) == null);
+
+    // Each request of a turn alerts once, only opens the chat, and replaces the
+    // earlier one. One that an older daemon queued without a request is dropped.
+    for ([_]?[]const u8{ null, "1", "2", "2" }) |id| try enqueueAttention(store.conn, a, std.testing.io, .{
+        .runtime_id = "runtime",
+        .turn_id = "asks",
+        .approval_id = id,
+        .kind = "approval_pending",
+        .title = "Attention",
+    }, 100002);
+    var earlier: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("approval_pending\x00asks:approval_pending", &earlier, .{});
+    for (0..2) |_| {
+        const event = (try next(store.conn, a, 100002)).?;
+        try std.testing.expectEqualStrings(&std.fmt.bytesToHex(earlier, .lower), &event.collapse_id);
+        const notice = try std.json.parseFromSliceLeaky(Payload, a, try seal.open(a, key.secret_key, event.ciphertext), .{});
+        try std.testing.expectEqualStrings("", notice.turn_id);
+        try std.testing.expect(notice.approval_id == null);
+        try complete(store.conn, event.id, 200, 100002);
+    }
+    try std.testing.expect(try next(store.conn, a, 100002) == null);
 }
 
 test "push question actions require a complete single-choice form and fit the relay budget" {

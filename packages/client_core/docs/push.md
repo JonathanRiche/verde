@@ -103,8 +103,10 @@ All work uses a fixed 512 KiB scratch buffer that is zeroed afterwards, along
 with the decoded secrets and plaintext. Nothing is logged.
 
 The approve and deny actions carry no `call_id` (the payload does not include
-one). The platform resolves them by opening the thread and reading its pending
-approval, or it just opens the app. Only `approval_decide` sends a decision.
+one). Daemons from v0.1.139 also leave out the `turn_id` of an approval: then
+`actions` is only `open`, there is no `dedupe_key`, and the request is answered
+on its card in the chat. With a `turn_id`, the platform resolves them by opening
+the thread and reading its pending approval, or it just opens the app. Only `approval_decide` sends a decision.
 
 ## Attention
 
