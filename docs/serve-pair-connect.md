@@ -756,8 +756,8 @@ own. The same goes for every supervised chat of a workspace whose `verde.toml`
 names a folder that git keeps its data in. Take that folder out, or open the
 worktree as a workspace of its own.
 
-Commits made in Verde aren't signed, also when `commit.gpgsign` is set. Commit in
-a terminal where a signature is needed.
+Commits made with Verde's buttons aren't signed; see
+[Signed commits](../packages/website/src/content/docs/chat.md#signed-commits).
 
 ## Pairing by approval
 
