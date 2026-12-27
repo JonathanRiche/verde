@@ -503,6 +503,8 @@ final class GitChangesModel {
             await receipts()
         } catch {
             if let id { pending[id] = nil }
+            // No receipt will come for a message that was never asked for.
+            if generatingSelection?.id == id { generatingSelection = nil }
             notice = "The host is unavailable. Check the operation before trying again."
             failAction(notice!, uncertain: true)
         }

@@ -11,6 +11,7 @@ final class GitChangesTests: XCTestCase {
         var summary = GitSummary(workspace_id: "w")
         var receiptError: LocalError?
         var pullRequest: GitPrView?
+        var unavailable = false
         func query(_ selector: String) throws -> Data {
             if selector == "git_pull_request" { return try JSONEncoder().encode(GitPrQuery(api_version: 1, revision: "1", data: pullRequest, error: nil)) }
             if selector == "operations" {
@@ -25,7 +26,10 @@ final class GitChangesTests: XCTestCase {
             return try JSONEncoder().encode(GitSummaryQuery(api_version: 1, revision: "1", data: summary, error: nil))
         }
         func model() -> GitChangesModel {
-            GitChangesModel(workspace: "w", thread: "t", send: { self.events.append($0) }, query: { try self.query($0) })
+            GitChangesModel(workspace: "w", thread: "t", send: {
+                if self.unavailable { throw CoreBridgeError.closed }
+                self.events.append($0)
+            }, query: { try self.query($0) })
         }
     }
     private func review(ownership: String = "mine", branch: String = "main") -> GitReviewView {
@@ -59,6 +63,20 @@ final class GitChangesTests: XCTestCase {
         await model.generate()
         await model.commit()
         XCTAssertFalse(fake.events.contains { if case .git_commit = $0 { return true }; return false })
+    }
+
+    func testAMessageThatCouldNotBeAskedForCanBeAskedForAgain() async {
+        let fake = Fake(); let model = fake.model()
+        fake.view = review(); fake.view.message_state = "idle"; fake.view.message = nil
+        fake.unavailable = true
+        await model.receive(fake.view)
+        await model.commit()
+        XCTAssertFalse(model.busy, "Writing message… must end")
+        XCTAssertTrue(model.canSubmit)
+        fake.unavailable = false
+        fake.view = review()
+        await model.commit()
+        XCTAssertEqual(fake.events.filter { if case .git_message_generate = $0 { return true }; return false }.count, 1)
     }
 
     func testHeaderCommitSelectsOnlyMineWholeAndReportsOmissions() async throws {
