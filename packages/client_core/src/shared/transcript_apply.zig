@@ -335,7 +335,7 @@ fn appendOwnedRow(
             .message_id = "",
             .role = role,
             .author = try allocator.dupe(u8, author),
-            .body = undefined,
+            .body = "",
         },
     };
     errdefer freeRow(allocator, &row);
@@ -929,4 +929,13 @@ test "a command says Ran only once it ran, and a refused call says denied" {
         defer freeMessages(allocator, messages);
         try std.testing.expectEqualStrings(case.author, messages[0].author);
     }
+}
+
+test "a message row survives running out of memory at any point" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            const messages = try apply(allocator, &.{.{ .kind = "message", .payload_json = "{\"title\":\"Notice\",\"body\":\"ready\",\"message_id\":\"m1\"}" }}, .{ .status = .completed });
+            freeMessages(allocator, messages);
+        }
+    }.run, .{});
 }
