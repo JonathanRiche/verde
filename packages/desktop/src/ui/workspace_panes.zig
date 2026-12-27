@@ -474,6 +474,7 @@ pub fn handleEmptyWorkspaceKeyDown(state: *runtime.AppState, event: *const palet
     }
     const modifiers = event.mod;
     if (modifiers.ctrl or modifiers.super or modifiers.alt or modifiers.shift) return false;
+    if (keyWasForReplacedChat(state, event)) return true;
     switch (event.key) {
         .up, .left => {
             empty_workspace_selected_action = emptyWorkspaceSelectionAfterMove(empty_workspace_selected_action, -1);
@@ -497,6 +498,15 @@ pub fn handleEmptyWorkspaceKeyDown(state: *runtime.AppState, event: *const palet
     }
 }
 
+/// The last tab was closed elsewhere while someone typed in it: their Enter
+/// must not choose something on the screen that took its place.
+fn keyWasForReplacedChat(state: *runtime.AppState, event: *const palette.event.KeyEvent) bool {
+    return switch (event.key) {
+        .up, .left, .down, .right, .@"return", .kp_enter => state.typingWasForReplacedChat(),
+        else => false,
+    };
+}
+
 // Arrow/Enter navigation for the first-run screen shown before any workspace exists.
 fn handleNoWorkspacesKeyDown(state: *runtime.AppState, event: *const palette.event.KeyEvent) bool {
     if (state.project_controller.show_creator or
@@ -506,6 +516,7 @@ fn handleNoWorkspacesKeyDown(state: *runtime.AppState, event: *const palette.eve
         state.settings_controller.folder_access_onboarding_visible) return false;
     const modifiers = event.mod;
     if (modifiers.ctrl or modifiers.super or modifiers.alt or modifiers.shift) return false;
+    if (keyWasForReplacedChat(state, event)) return true;
     switch (event.key) {
         .up, .left => {
             no_workspaces_keyboard_active = true;

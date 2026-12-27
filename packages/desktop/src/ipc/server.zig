@@ -203,8 +203,14 @@ fn transportHandleRequest(context: *anyopaque, request_json: []u8) ![]u8 {
         errorResponseAlloc(server.allocator, null, "server_unavailable", @errorName(err));
 }
 
-fn handleRequest(allocator: std.mem.Allocator, state: *app_state.AppState, request_json: []const u8) ![]u8 {
+pub fn handleRequest(allocator: std.mem.Allocator, state: *app_state.AppState, request_json: []const u8) ![]u8 {
     if (headless.protocol.tooDeep(request_json)) return try errorResponseAlloc(allocator, null, "invalid_request", headless.protocol.JSON_TOO_DEEP);
+    const typed_in = state.chatBeingTypedIn();
+    defer state.keepTypingFromOthers(typed_in);
+    return dispatchRequest(allocator, state, request_json);
+}
+
+fn dispatchRequest(allocator: std.mem.Allocator, state: *app_state.AppState, request_json: []const u8) ![]u8 {
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, request_json, .{});
     defer parsed.deinit();
     const root = parsed.value;

@@ -8044,9 +8044,7 @@ pub const AppState = struct {
         }
 
         if (self.findThreadIndexByProviderThreadId(project_index, provider, trimmed_id)) |thread_index| {
-            self.project_controller.selected_index = project_index;
-            self.project_controller.projects.items[project_index].selected_thread_index = thread_index;
-            self.requestComposerFocus();
+            self.selectThreadForProject(project_index, thread_index);
             self.requestTranscriptScrollToBottom();
             self.setSidebarNotice(duplicateThreadNotice(provider));
             self.cancelThreadImport();
@@ -10648,6 +10646,37 @@ pub const AppState = struct {
         if (self.composer_controller.focused or self.terminal_controller.focused or self.browser_controller.address_focused) return false;
         self.setSidebarNotice(CHAT_REPLACED_NOTICE);
         return true;
+    }
+
+    /// For `keepTypingFromOthers`: names the chat that has the keyboard and
+    /// unsent text or pictures. Null when nobody is in the middle of something.
+    pub fn chatBeingTypedIn(self: *const AppState) ?u64 {
+        if (self.typingIsHeldBack()) return 0;
+        if (!self.composer_controller.focused) return null;
+        const thread = self.currentThreadOrNull() orelse return null;
+        if (self.composer_controller.composer.text().len == 0 and thread.draftImageCount() == 0) return null;
+        return std.hash.Wyhash.hash(1, thread.local_thread_id);
+    }
+
+    fn typingIsHeldBack(self: *const AppState) bool {
+        return self.composer_controller.chat_replaced == .typing and !self.composer_controller.focused and
+            !self.terminal_controller.focused and !self.browser_controller.address_focused;
+    }
+
+    /// An agent used this window through its socket. If that put another chat,
+    /// a terminal or a page in front of someone who is typing, the rest of their
+    /// sentence goes nowhere until they click, as after a refresh.
+    pub fn keepTypingFromOthers(self: *AppState, typed_in: ?u64) void {
+        const before = typed_in orelse return;
+        if (self.typingIsHeldBack()) return;
+        if (self.composer_controller.focused) if (self.currentThreadOrNull()) |thread| {
+            if (std.hash.Wyhash.hash(1, thread.local_thread_id) == before) return;
+        };
+        self.terminal_controller.focused = false;
+        self.unfocusBrowserPane();
+        self.browser_controller.address_focused = false;
+        self.letGoOfComposer(true);
+        self.markDirty();
     }
 
     /// The person has clicked or changed the tab. Pasting still needs a click
@@ -20630,15 +20659,17 @@ pub const AppState = struct {
     /// or pasted text until the person has chosen it: the rest of a sentence
     /// and its Enter were meant for the other one.
     fn followReplacedChat(self: *AppState, old: *const project_controller.State) void {
-        if (old.projects.items.len == 0 or self.project_controller.projects.items.len == 0) return;
+        if (old.projects.items.len == 0) return;
         const old_project = &old.projects.items[@min(old.selected_index, old.projects.items.len - 1)];
         if (old_project.threads.items.len == 0) return;
         const old_id = old_project.threads.items[old_project.currentThreadIndex()].local_thread_id;
-        const thread = self.currentThreadOrNull() orelse return;
-        if (std.mem.eql(u8, thread.local_thread_id, old_id)) return;
+        if (self.currentThreadOrNull()) |thread| if (std.mem.eql(u8, thread.local_thread_id, old_id)) return;
+        self.letGoOfComposer(self.composer_controller.focused or self.composer_controller.chat_replaced == .typing);
+    }
+
+    fn letGoOfComposer(self: *AppState, typing: bool) void {
         self.noteTranscriptSelectionChanged();
         self.syncPaletteComposerFromDraft();
-        const typing = self.composer_controller.focused or self.composer_controller.chat_replaced == .typing;
         self.blurPaletteComposer();
         self.composer_controller.chat_replaced = if (typing) .typing else .pasting;
         self.composer_controller.popover_restore_focus = false;
@@ -23231,8 +23262,18 @@ test "tabs keep their chats when one is imported" {
     try expectTabsKeepTheirChats(.imported);
 }
 
+test "tabs keep their chats when an agent uses the window while someone types" {
+    try expectTabsKeepTheirChats(.agent_uses_window);
+}
+
+test "tabs keep their chats when the last one is closed elsewhere" {
+    try expectTabsKeepTheirChats(.last_closed_elsewhere);
+    try expectTabsKeepTheirChats(.last_workspace_closed_elsewhere);
+}
+
 test "tabs keep their chats when the one being typed in is still open somewhere" {
     try expectTabsKeepTheirChats(.moved_elsewhere);
+    try expectTabsKeepTheirChats(.moved_elsewhere_unsaved_focus);
     try expectTabsKeepTheirChats(.pinned_closed_elsewhere);
 }
 
@@ -23261,7 +23302,7 @@ test "tabs keep their chats when an agent sets a draft in the tab beside" {
     try expectTabsKeepTheirChats(.draft_set_beside);
 }
 
-const TabStepForTest = enum { archived_elsewhere, moved_elsewhere, pinned_closed_elsewhere, archived_elsewhere_unsaved_focus, archived_elsewhere_other_tab, reopened_elsewhere_unsaved_focus, archived_here, draft_set_beside, wrong_chat_selected, closed_elsewhere_with_a_box_open, archived_elsewhere_unfocused, renamed_beside, imported };
+const TabStepForTest = enum { archived_elsewhere, moved_elsewhere, pinned_closed_elsewhere, archived_elsewhere_unsaved_focus, archived_elsewhere_other_tab, reopened_elsewhere_unsaved_focus, archived_here, draft_set_beside, wrong_chat_selected, closed_elsewhere_with_a_box_open, archived_elsewhere_unfocused, renamed_beside, imported, moved_elsewhere_unsaved_focus, last_closed_elsewhere, last_workspace_closed_elsewhere, agent_uses_window };
 
 fn expectTabsKeepTheirChats(step: TabStepForTest) !void {
     const allocator = std.testing.allocator;
@@ -23297,7 +23338,7 @@ fn expectTabsKeepTheirChats(step: TabStepForTest) !void {
                 _ = try layout.createChatPane(allocator, chat);
                 if (previous) |anchor| try layout.splitPaneWithLeaf(allocator, anchor, id, .vertical, true) else try layout.replaceRootWithLeaf(allocator, id);
             }
-            layout.focused_pane_id = focused;
+            layout.focused_pane_id = if (pane_ids.len > 0) focused else null;
             layout.next_pane_id = 9;
             return layout.persistedWorkspaceJson(allocator);
         }
@@ -23359,11 +23400,12 @@ fn expectTabsKeepTheirChats(step: TabStepForTest) !void {
         }
     };
     switch (step) {
-        .archived_elsewhere, .archived_elsewhere_unfocused, .moved_elsewhere, .pinned_closed_elsewhere, .archived_elsewhere_unsaved_focus, .archived_elsewhere_other_tab => {
+        .archived_elsewhere, .archived_elsewhere_unfocused, .moved_elsewhere, .moved_elsewhere_unsaved_focus, .pinned_closed_elsewhere, .archived_elsewhere_unsaved_focus, .archived_elsewhere_other_tab => {
             const pinned: Thread = .{ .local_thread_id = "two", .title = "Two", .draft = "draft two", .pinned = true };
             const chats: []const Thread = if (step == .pinned_closed_elsewhere) &.{ one, pinned, three } else &.{ one, two, three };
             try Chats.refresh(&state, 1, chats, all, 0);
-            if (step != .archived_elsewhere_unsaved_focus and step != .archived_elsewhere_other_tab) {
+            const unsaved = step == .archived_elsewhere_unsaved_focus or step == .moved_elsewhere_unsaved_focus;
+            if (!unsaved and step != .archived_elsewhere_other_tab) {
                 try std.testing.expect(state.focusWorkspacePane(0, 2));
                 if (step == .archived_elsewhere_unfocused) state.blurPaletteComposer();
                 state.lifecycle.dirty = false;
@@ -23371,7 +23413,7 @@ fn expectTabsKeepTheirChats(step: TabStepForTest) !void {
             try Chats.expect(&state, if (step == .archived_elsewhere_other_tab) "1:one 2:two *3:three" else "1:one *2:two 3:three");
             // The daemon leaves its own number at the chat that moved up.
             switch (step) {
-                .moved_elsewhere => try Chats.refreshWithMoved(&state, 2, &.{ one, three }, without, 1, &.{two}),
+                .moved_elsewhere, .moved_elsewhere_unsaved_focus => try Chats.refreshWithMoved(&state, 2, &.{ one, three }, without, 1, &.{two}),
                 .pinned_closed_elsewhere => {
                     const closed = try Chats.layoutJson(&.{ 1, 3 }, &.{ 0, 2 }, 1);
                     defer allocator.free(closed);
@@ -23383,6 +23425,14 @@ fn expectTabsKeepTheirChats(step: TabStepForTest) !void {
             // The rest of a sentence meant for the closed chat goes nowhere.
             try std.testing.expectEqual(step == .archived_elsewhere_other_tab, state.composer_controller.focused);
             if (step == .archived_elsewhere_other_tab) return;
+            // What the daemon never got of it is kept.
+            const kept = state.chat_controller.waiting_messages.unplaced.items;
+            try std.testing.expectEqual(@as(usize, @intFromBool(unsaved)), kept.len);
+            if (unsaved) {
+                try std.testing.expectEqualStrings("two", kept[0].local_thread_id);
+                try std.testing.expect(std.mem.find(u8, kept[0].text, "draft two") != null);
+                try std.testing.expect(std.mem.find(u8, kept[0].text, "!") != null);
+            }
             // Nor to a file or a page that has come to the front, unless the
             // person was typing there all along.
             const was_typing = step != .archived_elsewhere_unfocused;
@@ -23456,10 +23506,12 @@ fn expectTabsKeepTheirChats(step: TabStepForTest) !void {
             defer allocator.free(id);
             const request: provider_controller.ProviderThreadOperationRequest = .{ .kind = .import_thread, .provider = .claude, .project_index = 0, .thread_index = null, .pref_path = &.{}, .project_path = &.{}, .thread_id = id };
             // The second time it is here already, behind another tab.
-            for (0..2) |_| {
+            // The third time its id is typed in.
+            for (0..3) |time| {
                 state.thread_import_provider = .claude;
                 state.thread_import_project_index = 0;
-                state.applyProviderThreadImport(&request, .{ .thread_id = id, .title = "Imported", .messages = &.{} });
+                @memcpy(state.import_thread_id_storage[0 .. id.len + 1], "provider-chat\x00");
+                if (time < 2) state.applyProviderThreadImport(&request, .{ .thread_id = id, .title = "Imported", .messages = &.{} }) else state.importSelectedThread();
                 const project = &state.project_controller.projects.items[0];
                 try std.testing.expectEqual(@as(usize, 4), project.threads.items.len);
                 try std.testing.expectEqual(@as(usize, 3), project.workspace_layout.focusedPane().?.ref.chat.thread_index);
@@ -23468,6 +23520,73 @@ fn expectTabsKeepTheirChats(step: TabStepForTest) !void {
                 try std.testing.expectEqualStrings("draft two", project.threads.items[1].currentDraft());
                 try std.testing.expect(state.focusWorkspacePane(0, 1));
             }
+        },
+        .last_closed_elsewhere, .last_workspace_closed_elsewhere => {
+            const only = try Chats.layoutJson(&.{1}, &.{0}, 1);
+            defer allocator.free(only);
+            const none = try Chats.layoutJson(&.{}, &.{}, 0);
+            defer allocator.free(none);
+            try Chats.refresh(&state, 1, &.{one}, only, 0);
+            try std.testing.expect(state.focusWorkspacePane(0, 1));
+            state.lifecycle.dirty = false;
+            const projects = &state.project_controller.projects;
+            if (step == .last_closed_elsewhere) try Chats.refresh(&state, 2, &.{}, none, 0) else try state.applyDaemonProjectionRefresh(.{
+                .snapshot = .{ .store_revision = 2, .workspaces = &.{} },
+                .store_revision = 2,
+                .envelope = .{ .instance_nonce = "tabs", .registry_revision = 2 },
+                .change_cursor = 2,
+            });
+            try std.testing.expectEqual(@as(usize, if (step == .last_closed_elsewhere) 1 else 0), projects.items.len);
+            // The Enter of the sentence chooses nothing on the empty screen,
+            // but the person can after a click.
+            const handleKey = @import("ui/workspace_panes.zig").handleEmptyWorkspaceKeyDown;
+            for ([_]palette.event.Keycode{ .down, .@"return" }) |key| {
+                const event: palette.event.KeyEvent = .{ .key = key, .down = true };
+                try std.testing.expect(handleKey(&state, &event));
+                try std.testing.expect(state.typingWasForReplacedChat());
+            }
+            try std.testing.expect(!state.project_controller.show_creator);
+            if (step == .last_workspace_closed_elsewhere) return;
+            try std.testing.expectEqual(@as(usize, 0), projects.items[0].workspace_layout.panes.items.len);
+            state.endTypingHold();
+            const enter: palette.event.KeyEvent = .{ .key = .@"return", .down = true };
+            try std.testing.expect(handleKey(&state, &enter));
+            try std.testing.expectEqual(@as(usize, 1), projects.items[0].workspace_layout.panes.items.len);
+        },
+        .agent_uses_window => {
+            const Agent = struct {
+                fn request(app: *AppState, json: []const u8) !void {
+                    const response = try @import("ipc/server.zig").handleRequest(allocator, app, json);
+                    defer allocator.free(response);
+                    try std.testing.expect(std.mem.find(u8, response, "\"ok\":true") != null);
+                }
+            };
+            const focus_three = "{\"id\":1,\"method\":\"pane.focus\",\"params\":{\"workspace\":\"ws\",\"pane\":3}}";
+            const close_two = "{\"id\":1,\"method\":\"pane.close\",\"params\":{\"workspace\":\"ws\",\"pane\":2}}";
+            for ([_][]const u8{ focus_three, close_two }) |json| {
+                try Chats.refresh(&state, state.lifecycle.projection_baseline_revision.? + 1, &.{ one, two, three }, all, 0);
+                try std.testing.expect(state.focusWorkspacePane(0, 2));
+                // Looking at the window, or using the tab itself, changes nothing.
+                try Agent.request(&state, "{\"id\":1,\"method\":\"panes\"}");
+                try Agent.request(&state, "{\"id\":1,\"method\":\"pane.focus\",\"params\":{\"workspace\":\"ws\",\"pane\":2}}");
+                try std.testing.expect(state.composer_controller.focused);
+                try Agent.request(&state, json);
+                try std.testing.expect(state.typingWasForReplacedChat());
+                // Another call doesn't end that, only the person does.
+                if (json.ptr == focus_three.ptr) try Agent.request(&state, "{\"id\":1,\"method\":\"pane.focus\",\"params\":{\"workspace\":\"ws\",\"pane\":1}}");
+                try std.testing.expect(state.typingWasForReplacedChat());
+                try std.testing.expect(!state.routePaletteComposerTextInput("rest"));
+                for ([_][]const u8{ "draft one", "draft two", "draft three" }, state.project_controller.projects.items[0].threads.items) |draft, *thread| {
+                    try std.testing.expectEqualStrings(draft, thread.currentDraft());
+                }
+                state.requestComposerFocus();
+                state.lifecycle.dirty = false;
+            }
+            // With nothing written, the agent's tab gets the keyboard as before.
+            state.setDraft("");
+            state.syncPaletteComposerFromDraft();
+            try Agent.request(&state, focus_three);
+            try std.testing.expect(state.composer_controller.focused);
         },
         .closed_elsewhere_with_a_box_open => {
             const prompt_box = @import("ui/agent_prompt_popover.zig");
