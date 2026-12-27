@@ -12503,6 +12503,8 @@ pub const Daemon = struct {
             try hook(self);
             return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_PROVIDER_UNAVAILABLE, "test");
         }
+        if (supervised and send_runner.isGitsOwn(request.project_path))
+            return try errorResponseAlloc(self.allocator, id_value, access_level.REFUSAL_CODE, providerErrorText(error.WorksInGitFolder));
         var provider_client = send_runner.connectProvider(self.allocator, request.provider, request.project_path, true) catch |err|
             return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_PROVIDER_UNAVAILABLE, @errorName(err));
         defer provider_client.deinit();
@@ -32868,6 +32870,7 @@ fn claudeUnreadableText(comptime file: []const u8) []const u8 {
 
 /// Readable text for provider errors whose name alone would not tell the
 /// user what to do; everything else keeps its error name.
+    if (err == error.WorksInGitFolder) return "Not sent. This chat's folder is one that git keeps its own data in, so Verde can't supervise work there. Choose another folder, then send again." ++ OR_FULL_ACCESS;
 fn providerErrorText(err: anyerror) []const u8 {
     if (err == error.CodexThreadActiveWriter) return "Another Codex process still has this thread open, so Verde can't resume it: a Codex session you have open, or one left over from before a restart that is still finishing. Close it or let it finish, then send again.";
     if (codex_reviewer.refusalText(err)) |text| return text;
@@ -32902,6 +32905,11 @@ test "quick replies say why they failed" {
     try std.testing.expect(std.mem.indexOf(u8, grok_reply, "full access") == null);
     try std.testing.expectEqualStrings("I couldn't get a quick reply. No changes were sent to the task.", sideFailureReply(arena.allocator(), error.InvalidReply));
 }
+test "a chat in git's own folder hears what to do" {
+    try std.testing.expect(std.mem.startsWith(u8, providerErrorText(error.WorksInGitFolder), "Not sent. This chat's folder is one that git keeps its own data in"));
+    try std.testing.expect(std.mem.endsWith(u8, supervisedErrorText(error.WorksInGitFolder), "then send again."));
+}
+
 
 test "codex writer conflicts explain how to recover" {
     try std.testing.expect(std.mem.indexOf(u8, providerErrorText(error.CodexThreadActiveWriter), "Codex") != null);
