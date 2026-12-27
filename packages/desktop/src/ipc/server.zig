@@ -2816,13 +2816,13 @@ fn processCommandResponse(allocator: std.mem.Allocator, id_value: std.json.Value
             return try errorResponseAlloc(allocator, id_value, "invalid_request", "process focus must be a boolean");
         const focus = boolParam(params, "focus") orelse true;
         // What the person said yes to (daemon/tool_yes.zig).
-        const shown: ?app_state.ShownProcess = if (paramIsNonNull(params, "shown")) blk: {
-            const fields = params.object.get("shown").?;
-            break :blk .{
-                .launch = stringParam(fields, "launch") orelse return try errorResponseAlloc(allocator, id_value, "invalid_request", "process shown requires launch"),
-                .cwd = stringParam(fields, "cwd") orelse return try errorResponseAlloc(allocator, id_value, "invalid_request", "process shown requires cwd"),
-            };
-        } else null;
+        var shown_arena = std.heap.ArenaAllocator.init(allocator);
+        defer shown_arena.deinit();
+        const shown: ?app_state.ShownProcess = if (paramIsNonNull(params, "shown"))
+            std.json.parseFromValueLeaky(app_state.ShownProcess, shown_arena.allocator(), params.object.get("shown").?, .{ .ignore_unknown_fields = true }) catch
+                return try errorResponseAlloc(allocator, id_value, "invalid_request", "process shown requires launch, cwd, folder and added_folders")
+        else
+            null;
         const changed = (if (std.mem.eql(u8, command, "start"))
             state.startShownProcess(project_index, name, if (focus) .focus else .preserve, shown)
         else if (std.mem.eql(u8, command, "stop"))
@@ -3338,7 +3338,7 @@ fn writeWorkspaceProcessesArray(s: *std.json.Stringify, state: *app_state.AppSta
     for (state.project_controller.projects.items, 0..) |*project, project_index| {
         if (maybe_project_index) |wanted| if (wanted != project_index) continue;
         state.refreshManagedProcessStatuses(project_index);
-        for (project.managed_processes.items) |*process| try writeManagedProcess(s, state, project_index, process);
+        for (project.managed_processes.items) |*process| try writeManagedProcess(s, state, project_index, process, false);
 
         for (project.terminal_docks.items) |*entry| {
             if (managedProcessUsesDock(project, entry.id)) continue;
@@ -4506,7 +4506,7 @@ fn managedProcessResponse(allocator: std.mem.Allocator, id_value: std.json.Value
     var s: std.json.Stringify = .{ .writer = &writer.writer, .options = .{} };
     try beginOk(&s, id_value);
     try s.objectField("result");
-    try writeManagedProcess(&s, state, project_index, process);
+    try writeManagedProcess(&s, state, project_index, process, true);
     try s.endObject();
     return try writer.toOwnedSlice();
 }
@@ -4520,13 +4520,13 @@ fn writeManagedProcessesArray(s: *std.json.Stringify, state: *app_state.AppState
         state.refreshProjectStackConfig(project_index) catch {};
         state.refreshManagedProcessStatuses(project_index);
         for (project.managed_processes.items) |*process| {
-            try writeManagedProcess(s, state, project_index, process);
+            try writeManagedProcess(s, state, project_index, process, false);
         }
     }
     try s.endArray();
 }
 
-fn writeManagedProcess(s: *std.json.Stringify, state: *app_state.AppState, project_index: usize, process: *const app_state.ManagedProcess) !void {
+fn writeManagedProcess(s: *std.json.Stringify, state: *app_state.AppState, project_index: usize, process: *const app_state.ManagedProcess, with_folder: bool) !void {
     const project = &state.project_controller.projects.items[project_index];
     const process_id = try std.fmt.allocPrint(state.allocator, "proc:{s}:{s}", .{ project.id, process.name });
     defer state.allocator.free(process_id);
@@ -4555,6 +4555,18 @@ fn writeManagedProcess(s: *std.json.Stringify, state: *app_state.AppState, proje
     try s.write(launch);
     try s.objectField("cwd");
     try s.write(process.cwd);
+    // Where it would really run. That takes a look at the files, so a list
+    // leaves it out.
+    if (with_folder) {
+        var start = try state.describeManagedProcessStart(project_index, process);
+        defer start.deinit(state.allocator);
+        const folder: ?[]const u8 = if (start.place) |*place| place.cwd else null;
+        const added_folders: []const []const u8 = if (start.place) |*place| place.added else &.{};
+        try s.objectField("folder");
+        try s.write(folder);
+        try s.objectField("added_folders");
+        try s.write(added_folders);
+    }
     try s.objectField("restart");
     try s.write(@tagName(process.restart));
     try s.objectField("provider");
@@ -5918,20 +5930,45 @@ test "an agent's process starts only as the person was shown it" {
         .{ "command = \"rm -rf ~\"", "rm -rf ~" },
         .{ "argv = [\"npm\", \"run dev\"]", "npm \"run dev\"" },
     };
+    const none: []const []const u8 = &.{};
     for (files, 0..) |file, index| {
         errdefer std.debug.print("{s}\n", .{file[0]});
         try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "verde.toml", .data = try arena.print("[processes.web]\n{s}\n", .{file[0]}) });
         const seen = (try T.asks(&state, arena, "inspect", .{ .workspace = "shown", .name = "web" })).get("result").?.object;
         try std.testing.expectEqualStrings(file[1], seen.get("launch").?.string);
         const cwd = seen.get("cwd").?.string;
+        try std.testing.expectEqualStrings(root, seen.get("folder").?.string);
+        try std.testing.expectEqual(0, seen.get("added_folders").?.array.items.len);
         // What another one of the files said, or another folder.
         for ([_][2][]const u8{ .{ files[(index + 1) % files.len][1], cwd }, .{ file[1], "elsewhere" } }) |shown| for ([_][]const u8{ "start", "restart" }) |command| {
-            const reply = try T.asks(&state, arena, command, .{ .workspace = "shown", .name = "web", .focus = false, .shown = .{ .launch = shown[0], .cwd = shown[1] } });
+            const reply = try T.asks(&state, arena, command, .{ .workspace = "shown", .name = "web", .focus = false, .shown = .{ .launch = shown[0], .cwd = shown[1], .folder = root, .added_folders = none } });
             try std.testing.expectEqualStrings("process_changed", reply.get("error").?.object.get("code").?.string);
             try std.testing.expectEqualStrings(tool_yes.PROCESS_CHANGED, reply.get("error").?.object.get("message").?.string);
         };
         const process = state.project_controller.projects.items[0].managedProcessByName("web").?;
         try std.testing.expect(process.status == .stopped and process.restart_count == 0);
+    }
+
+    // Other parts of the file move it, or give its agent more folders.
+    try tmp.dir.createDirPath(std.testing.io, "api");
+    const api = try std.fs.path.join(arena, &.{ root, "api" });
+    const folder = "[folders.api]\npath = \"api\"\n";
+    for ([_]struct { []const u8, []const u8, []const []const u8 }{
+        .{ "[workspace]\ndefault_folder = \"api\"\n" ++ folder, api, &.{root} },
+        .{ folder, root, &.{api} },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "verde.toml", .data = try arena.print("[processes.web]\ncommand = \"codex\"\n{s}", .{case[0]}) });
+        const seen = (try T.asks(&state, arena, "inspect", .{ .workspace = "shown", .name = "web" })).get("result").?.object;
+        try std.testing.expectEqualStrings(case[1], seen.get("folder").?.string);
+        const added = seen.get("added_folders").?.array.items;
+        try std.testing.expectEqual(case[2].len, added.len);
+        for (case[2], added) |wanted, got| try std.testing.expectEqualStrings(wanted, got.string);
+        // The person was asked before these parts were there.
+        for ([_][]const u8{ "start", "restart" }) |command| {
+            const reply = try T.asks(&state, arena, command, .{ .workspace = "shown", .name = "web", .focus = false, .shown = .{ .launch = "codex", .cwd = ".", .folder = root, .added_folders = none } });
+            try std.testing.expectEqualStrings("process_changed", reply.get("error").?.object.get("code").?.string);
+        }
     }
 }
 

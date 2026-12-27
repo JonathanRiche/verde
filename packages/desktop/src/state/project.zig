@@ -44,11 +44,15 @@ pub const ShownProcess = struct {
     /// As `ManagedProcess.launchTextAlloc` says it.
     launch: []const u8,
     cwd: []const u8,
+    /// As `StartedProcess.place` says it.
+    folder: []const u8,
+    added_folders: []const []const u8,
 
-    pub fn is(self: ShownProcess, allocator: std.mem.Allocator, process: *const ManagedProcess) !bool {
+    pub fn is(self: ShownProcess, allocator: std.mem.Allocator, process: *const ManagedProcess, now: *const StartedProcess) !bool {
         const launch = try process.launchTextAlloc(allocator);
         defer allocator.free(launch);
-        return std.mem.eql(u8, self.launch, launch) and std.mem.eql(u8, self.cwd, process.cwd);
+        const place = if (now.place) |*place| place else return false;
+        return std.mem.eql(u8, self.launch, launch) and std.mem.eql(u8, self.cwd, process.cwd) and place.is(self.folder, self.added_folders);
     }
 };
 
@@ -58,6 +62,9 @@ pub const StartedProcess = struct {
     argv: std.ArrayList([]u8),
     cwd: []u8,
     hooks: ?stack_config.AgentProvider,
+    /// Where that really runs. Other parts of the file have a say in it. Null if
+    /// a folder isn't there.
+    place: ?stack_config.folders.Place = null,
 
     pub fn init(allocator: std.mem.Allocator, process: *const ManagedProcess) !StartedProcess {
         const command = try allocator.dupe(u8, process.command);
@@ -74,8 +81,16 @@ pub const StartedProcess = struct {
         allocator.free(self.command);
         ManagedProcess.deinitOwnedArgv(allocator, &self.argv);
         allocator.free(self.cwd);
+        if (self.place) |*place| place.deinit();
     }
 
+    pub fn samePlace(self: *const StartedProcess, now: *const StartedProcess) bool {
+        const mine = if (self.place) |*place| place else return false;
+        const other = if (now.place) |*place| place else return false;
+        return mine.is(other.cwd, other.added);
+    }
+
+    /// Leaves out the place, which takes a look at the files.
     pub fn is(self: *const StartedProcess, process: *const ManagedProcess) bool {
         return std.mem.eql(u8, self.command, process.command) and
             ManagedProcess.argvEqual(self.argv.items, process.argv.items) and
@@ -215,7 +230,7 @@ pub const ManagedProcess = struct {
         self.restart_held = false;
     }
 
-    /// Whether a start would run what the last one ran.
+    /// Whether a start would run what the last one ran, wherever that is.
     pub fn isAsStarted(self: *const ManagedProcess) bool {
         return if (self.started) |*started| started.is(self) else false;
     }

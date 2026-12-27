@@ -41,6 +41,8 @@ pub const At = struct {
     kind: []const u8 = "",
     title: []const u8 = "",
     folder: []const u8 = "",
+    /// What an agent that a process starts may write to besides.
+    added_folders: []const []const u8 = &.{},
     command: ?[]const u8 = null,
     files: []const []const u8 = &.{},
     /// A saved schedule's target.
@@ -51,13 +53,17 @@ pub const At = struct {
     pub fn same(self: At, now: At) bool {
         for ([_][2][]const u8{ .{ self.workspace_id, now.workspace_id }, .{ self.id, now.id }, .{ self.kind, now.kind }, .{ self.command orelse "", now.command orelse "" } }) |pair|
             if (!std.mem.eql(u8, pair[0], pair[1])) return false;
-        return self.command == null or std.mem.eql(u8, self.folder, now.folder);
+        if (self.command == null) return true;
+        if (!std.mem.eql(u8, self.folder, now.folder) or self.added_folders.len != now.added_folders.len) return false;
+        for (self.added_folders, now.added_folders) |mine, other| if (!std.mem.eql(u8, mine, other)) return false;
+        return true;
     }
 };
 
 pub const CHANGED = "What this call is about changed while the user was asked, so nothing was done. Look again before you go on.";
 pub const NOT_THERE = "Verde doesn't find what this call names, so the user wasn't asked and nothing was done.";
-pub const PROCESS_CHANGED = "The command of this process changed after the user was asked, so it wasn't started. Look at the process again before you go on.";
+pub const PROCESS_CHANGED = "The command or the folders of this process changed after the user was asked, so it wasn't started. Look at the process again before you go on.";
+pub const PROCESS_NOWHERE = "Verde can't tell which folder this process would run in, so the user wasn't asked and nothing was done. Check its cwd and the folders in verde.toml.";
 
 /// An Enter that late isn't taken for a part of the text any more.
 pub const ENTER_MS = 60_000;
@@ -129,7 +135,14 @@ pub fn card(arena: std.mem.Allocator, ask: Ask, asker: page_yes.Asker) error{Out
         details.asks = if (is(ask.tool, "start_process")) "wants to start a process" else if (is(ask.tool, "restart_process")) "wants to restart a process" else "wants to stop a process";
         details.command = at.command orelse "";
         try notes.append(arena, try print(arena, "Process: \"{s}\"{s}{s}.", .{ at.title, place, folder }));
-        if (!is(ask.tool, "stop_process")) try notes.append(arena, "It runs with your rights, outside every sandbox.");
+        if (!is(ask.tool, "stop_process")) {
+            if (at.added_folders.len > 0) {
+                var list: std.ArrayList(u8) = .empty;
+                for (at.added_folders, 0..) |added, index| try list.print(arena, "{s}\"{s}\"", .{ if (index == 0) "" else ", ", added });
+                try notes.append(arena, try print(arena, "The agent it starts may also write in {s}.", .{list.items}));
+            }
+            try notes.append(arena, "It runs with your rights, outside every sandbox.");
+        }
     } else if (is(ask.tool, "close_pane")) {
         details.asks = "wants to close a pane";
         details.name = if (at.title.len > 0) try print(arena, "Close the {s} \"{s}\"", .{ at.kind, at.title }) else try print(arena, "Close the {s}", .{at.kind});
@@ -257,4 +270,24 @@ test "an Enter is only an Enter, and only what it is about makes two calls the s
         now.folder = case[1];
         try std.testing.expectEqual(case[2], process.same(now));
     }
+}
+
+test "the card of a process says where it really runs and what its agent may write to" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const at: At = .{ .workspace_id = "ws", .workspace_name = "Site", .id = "web", .kind = "process", .title = "web", .command = "codex", .folder = "/w/api", .added_folders = &.{ "/w", "/x y" } };
+    const place = "Process: \"web\" in workspace \"Site\", folder /w/api.";
+    const added = "The agent it starts may also write in \"/w\", \"/x y\".";
+    for ([_][]const u8{ "start_process", "restart_process", "stop_process" }) |tool| {
+        const details = (try card(arena, .{ .tool = tool, .at = at }, .{ .agent = "Codex" })).?;
+        try std.testing.expectEqualStrings(place, details.notes[0]);
+        try std.testing.expectEqual(!std.mem.eql(u8, tool, "stop_process"), std.mem.eql(u8, details.notes[1], added));
+    }
+    var now = at;
+    try std.testing.expect(at.same(now));
+    now.added_folders = &.{ "/w", "/z" };
+    try std.testing.expect(!at.same(now));
+    now.added_folders = &.{};
+    try std.testing.expect(!at.same(now));
 }

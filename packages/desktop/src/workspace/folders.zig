@@ -403,22 +403,12 @@ fn agentArgs(workspace: *Resolved, executable: []const u8) ![]const []const u8 {
 pub fn terminalCommand(workspace: *Resolved, command: []const []const u8) ![]const []const u8 {
     if (workspace.folders.len == 0 or command.len == 0) return command;
     const a = workspace.arena.allocator();
-    var shell_index: ?usize = null;
-    for (command, 0..) |arg, i| {
-        if ((std.mem.eql(u8, arg, "-c") or std.mem.eql(u8, arg, "-lc") or std.ascii.eqlIgnoreCase(arg, "-Command")) and i + 1 < command.len) {
-            const shell = std.fs.path.basename(command[0]);
-            if (std.mem.eql(u8, shell, "sh") or std.mem.eql(u8, shell, "bash") or std.mem.eql(u8, shell, "zsh") or std.ascii.eqlIgnoreCase(shell, "powershell.exe") or std.ascii.eqlIgnoreCase(shell, "pwsh.exe")) shell_index = i + 1;
-            break;
-        }
-    }
-    if (shell_index) |index| {
-        const original = std.mem.trimStart(u8, command[index], " \t");
-        const prefix: usize = if (std.mem.startsWith(u8, original, "exec ")) 5 else 0;
-        const end = prefix + (std.mem.indexOfAny(u8, original[prefix..], " \t") orelse original[prefix..].len);
-        const extra = try agentArgs(workspace, original[prefix..end]);
-        if (extra.len == 0) return command;
+    const program = programOf(command);
+    const extra = try agentArgs(workspace, program.text[program.start..program.end]);
+    if (extra.len == 0) return command;
+    if (program.shell_index) |index| {
         var out: std.Io.Writer.Allocating = .init(a);
-        try out.writer.writeAll(original[0..end]);
+        try out.writer.writeAll(program.text[0..program.end]);
         for (extra) |arg| {
             try out.writer.writeAll(" '");
             for (arg) |c| {
@@ -426,18 +416,103 @@ pub fn terminalCommand(workspace: *Resolved, command: []const []const u8) ![]con
             }
             try out.writer.writeByte('\'');
         }
-        try out.writer.writeAll(original[end..]);
+        try out.writer.writeAll(program.text[program.end..]);
         const result = try a.dupe([]const u8, command);
         result[index] = try out.toOwnedSlice();
         return result;
     }
-    const extra = try agentArgs(workspace, command[0]);
-    if (extra.len == 0) return command;
     var result: std.ArrayList([]const u8) = .empty;
     try result.append(a, command[0]);
     try result.appendSlice(a, extra);
     try result.appendSlice(a, command[1..]);
     return try result.toOwnedSlice(a);
+}
+
+/// The program a command starts, also where a shell starts it.
+const Program = struct {
+    text: []const u8,
+    start: usize = 0,
+    end: usize,
+    /// The argument with the shell's text.
+    shell_index: ?usize = null,
+};
+
+fn programOf(command: []const []const u8) Program {
+    for (command, 0..) |arg, i| {
+        if ((std.mem.eql(u8, arg, "-c") or std.mem.eql(u8, arg, "-lc") or std.ascii.eqlIgnoreCase(arg, "-Command")) and i + 1 < command.len) {
+            const shell = std.fs.path.basename(command[0]);
+            if (!(std.mem.eql(u8, shell, "sh") or std.mem.eql(u8, shell, "bash") or std.mem.eql(u8, shell, "zsh") or std.ascii.eqlIgnoreCase(shell, "powershell.exe") or std.ascii.eqlIgnoreCase(shell, "pwsh.exe"))) break;
+            const text = std.mem.trimStart(u8, command[i + 1], " \t");
+            const start: usize = if (std.mem.startsWith(u8, text, "exec ")) 5 else 0;
+            const end = start + (std.mem.indexOfAny(u8, text[start..], " \t") orelse text[start..].len);
+            return .{ .text = text, .start = start, .end = end, .shell_index = i + 1 };
+        }
+    }
+    return .{ .text = command[0], .end = command[0].len };
+}
+
+/// Where a terminal that is opened in a folder really runs its command. The
+/// daemon applies the same rules when it makes the terminal.
+pub const Place = struct {
+    workspace: Resolved,
+    cwd: []const u8,
+    /// What an agent in it may write to besides, as `terminalCommand` adds it.
+    added: []const []const u8,
+
+    pub fn init(allocator: std.mem.Allocator, folder: []const u8, command: []const []const u8) !Place {
+        var workspace = try resolve(allocator, folder);
+        errdefer workspace.deinit();
+        const a = workspace.arena.allocator();
+        var added: std.ArrayList([]const u8) = .empty;
+        if (workspace.folders.len > 0 and command.len > 0) {
+            const program = programOf(command);
+            const extra = try agentArgs(&workspace, program.text[program.start..program.end]);
+            for (extra, 0..) |arg, i| {
+                if (std.mem.eql(u8, arg, "--add-dir") and !std.mem.eql(u8, extra[i + 1], workspace.cwd)) try added.append(a, extra[i + 1]);
+            }
+        }
+        const owned = try added.toOwnedSlice(a);
+        return .{ .workspace = workspace, .cwd = workspace.cwd, .added = owned };
+    }
+
+    pub fn deinit(self: *Place) void {
+        self.workspace.deinit();
+    }
+
+    pub fn is(self: *const Place, cwd: []const u8, added: []const []const u8) bool {
+        if (!std.mem.eql(u8, self.cwd, cwd) or self.added.len != added.len) return false;
+        for (self.added, added) |mine, other| if (!std.mem.eql(u8, mine, other)) return false;
+        return true;
+    }
+};
+
+test "a terminal's place follows the default folder, and an agent's the added ones" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.createDirPath(io, "home/api");
+    const home = try tmp.dir.realPathFileAlloc(io, "home", a);
+    defer a.free(home);
+    const api = try std.fs.path.join(a, &.{ home, "api" });
+    defer a.free(api);
+    const run: []const []const u8 = &.{ "/bin/sh", "-lc", "npm run dev" };
+    const agent: []const []const u8 = &.{ "/bin/sh", "-lc", "exec codex resume" };
+    const folder = "[folders.api]\npath='api'\n";
+    for ([_]struct { []const u8, []const []const u8, []const u8, []const []const u8 }{
+        .{ "", agent, home, &.{} },
+        .{ folder, run, home, &.{} },
+        .{ folder, agent, home, &.{api} },
+        .{ folder, &.{ "claude", "-c" }, home, &.{api} },
+        .{ "[workspace]\ndefault_folder='api'\n" ++ folder, run, api, &.{} },
+        .{ "[workspace]\ndefault_folder='api'\n" ++ folder, agent, api, &.{home} },
+    }) |case| {
+        errdefer std.debug.print("{s}: {s}\n", .{ case[0], case[1][case[1].len - 1] });
+        try tmp.dir.writeFile(io, .{ .sub_path = "home/verde.toml", .data = case[0] });
+        var place = try Place.init(a, home, case[1]);
+        defer place.deinit();
+        try std.testing.expect(place.is(case[2], case[3]));
+    }
 }
 
 test "terminal launches preserve resume args and quote folder paths as data" {
