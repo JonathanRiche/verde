@@ -130,8 +130,11 @@ pub const ManagedProcess = struct {
     dock_id: ?u32 = null,
     pane_id: ?WorkspacePaneId = null,
     explicit_stop: bool = false,
-    /// What the last start ran. An automatic restart runs nothing else.
+    /// What the last start ran. An automatic restart runs nothing else. Null if
+    /// the app didn't start it since it opened, or the daemon did so later.
     started: ?StartedProcess = null,
+    /// The daemon's own last start, as far as the app knows.
+    daemon_start_ms: i64 = 0,
     /// The person knows that Verde doesn't restart it by itself any more.
     restart_held: bool = false,
     muse_tracker: muse_tui.Tracker = .{},
@@ -227,6 +230,15 @@ pub const ManagedProcess = struct {
     pub fn setStarted(self: *ManagedProcess, allocator: std.mem.Allocator, started: StartedProcess) void {
         if (self.started) |*previous| previous.deinit(allocator);
         self.started = started;
+        self.restart_held = false;
+    }
+
+    /// The daemon started it by itself, and the app can't tell what that ran.
+    pub fn noteDaemonStart(self: *ManagedProcess, allocator: std.mem.Allocator, at_ms: i64) void {
+        if (self.daemon_start_ms == at_ms) return;
+        self.daemon_start_ms = at_ms;
+        if (self.started) |*started| started.deinit(allocator);
+        self.started = null;
         self.restart_held = false;
     }
 
