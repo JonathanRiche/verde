@@ -13136,11 +13136,12 @@ pub const Daemon = struct {
         return false;
     }
 
-    /// Whether an agent that hasn't ended yet has this conversation.
+    /// Whether the agent of a supervised turn that hasn't ended yet has this
+    /// conversation.
     fn isConversing(self: *Daemon, id: []const u8) bool {
         lockDaemon(self);
         defer self.mutex.unlock();
-        for (self.chat_turns.items) |turn| if (turn.hasConversation(id) and turn.agentMayRun()) return true;
+        for (self.chat_turns.items) |turn| if (turn.request.access_mode == .supervised and turn.hasConversation(id) and turn.agentMayRun()) return true;
         return false;
     }
 
@@ -22949,7 +22950,11 @@ fn saidAccess(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.M
         if (level == .supervised) supervised = true;
     }
     if (supervised) {
-        for (ids.items) |id| if (daemon.isConversing(id)) return .supervised;
+        for (ids.items) |id| {
+            // OpenCode's sub-agent works within the turn of its chat.
+            var chat: [codex_conversations.MAX_ID_LEN]u8 = undefined;
+            if (daemon.isConversing(id) or daemon.isConversing(codex_conversations.opencodeChat(id, &chat) orelse continue)) return .supervised;
+        }
         return .over;
     }
     if (marks.says(request_caller.ACCESS_FIELD)) return .supervised;
@@ -48257,7 +48262,7 @@ test "what a supervised chat left running opens, schedules and does no more than
     for ([_][]const u8{ "c-low", "c-kid" }) |id| try codex_conversations.note(id, .supervised);
     try codex_conversations.note("c-full", .full_access);
     defer codex_conversations.forgetOpencodeForTest();
-    try codex_conversations.noteOpencode("ses_kid", .supervised);
+    try codex_conversations.noteOpencode("ses_kid", "s-low", .supervised);
     // These chats Verde only knows from its store, as after a restart.
     for ([_][]const u8{ "s-low", "s-full", "s-raised" }, [_]?[]const u8{ "supervised", null, "supervised" }) |id, level| {
         _ = try testIssueResult(try A.open(daemon, arena, id, "opencode", level, .{}));
@@ -48401,6 +48406,49 @@ test "what a supervised chat left running opens, schedules and does no more than
         leaveTurnChatKey();
         try std.testing.expect(!agent_origin.turn_is_supervised);
     };
+}
+
+test "OpenCode's sub-agent keeps what its chat may do while the turn runs" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: SwitchTest = undefined;
+    try t.start();
+    defer t.stop();
+    const daemon = &t.daemon;
+    const A = AccessTest;
+    const G = GateTest;
+    defer codex_conversations.forgetAll();
+    defer codex_conversations.forgetOpencodeForTest();
+    try codex_conversations.noteOpencode("ses_kid", "ses_chat", .supervised);
+    const start = .{ .tool = "start_process" };
+    const OVER = "The turn that this call belongs to is over";
+    const kid = "{\"via_agent\":true,\"via_mcp\":true,\"opencode_session\":\"ses_kid\"}";
+    const Marks = struct { via_agent: bool = true, via_mcp: bool = true, opencode_session: []const u8 = "ses_kid" };
+    // Another one that runs isn't its chat.
+    const other = try t.works(arena, "other", .opencode, .supervised, "supervised");
+    defer G.ends(other);
+    other.provider_thread_id = try daemon.allocator.dupe(u8, "ses_other");
+    try G.starts((try G.check(daemon, arena, start, kid)).refusal.?, OVER);
+
+    const turn = try t.works(arena, "chat", .opencode, .supervised, "supervised");
+    defer G.ends(turn);
+    turn.provider_thread_id = try daemon.allocator.dupe(u8, "ses_chat");
+    // OpenCode has asked the person about it.
+    const answer = try G.check(daemon, arena, start, kid);
+    try std.testing.expect(answer.supervised and answer.refusal == null);
+    try A.gets(daemon, arena, "opened", try A.open(daemon, arena, "opened", "codex", null, Marks{}), .supervised);
+    // Not about what a command of its does.
+    try G.starts((try G.check(daemon, arena, .{ .command = "process.start" }, "{\"via_agent\":true,\"agent_conversations\":\"ses_kid \"}")).refusal.?, "Verde can't tell which chat runs this command");
+    try G.starts((try G.check(daemon, arena, start, "{\"via_agent\":true,\"via_mcp\":true,\"agent_conversations\":\"ses_kid \"}")).refusal.?, "Verde can't tell which program asks");
+
+    G.ends(turn);
+    try G.starts((try G.check(daemon, arena, start, kid)).refusal.?, OVER);
+    // Nor does the chat's next turn give it more, when that has full access.
+    const next = try t.works(arena, "next", .opencode, .full_access, "full_access");
+    defer G.ends(next);
+    next.provider_thread_id = try daemon.allocator.dupe(u8, "ses_chat");
+    try G.starts((try G.check(daemon, arena, start, kid)).refusal.?, OVER);
 }
 
 test "a tool call from a supervised chat's shell does no more than a command there" {

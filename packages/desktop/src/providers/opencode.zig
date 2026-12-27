@@ -1048,7 +1048,7 @@ pub const Client = struct {
         };
 
         // What it does after the turn gets no more than the turn had.
-        if (descends) if (sessions.level) |level| try codex_conversations.noteOpencode(session_id, level);
+        if (descends) if (sessions.level) |level| try codex_conversations.noteOpencode(session_id, sessions.session_id, level);
         const owned_id = try sessions.allocator.dupe(u8, session_id);
         errdefer sessions.allocator.free(owned_id);
         try sessions.descends.put(sessions.allocator, owned_id, descends);
@@ -2673,7 +2673,7 @@ fn lookupToolName(context: *EventStreamContext, call_id: []const u8) ?[]const u8
 
 fn linkChildSubagent(context: *EventStreamContext, child_session_id: []const u8, call_id: []const u8) !void {
     if (context.child_subagents.contains(child_session_id)) return;
-    try codex_conversations.noteOpencode(child_session_id, turnLevel(context.request));
+    try codex_conversations.noteOpencode(child_session_id, context.session_id, turnLevel(context.request));
 
     const owned_session_id = try context.allocator.dupe(u8, child_session_id);
     errdefer context.allocator.free(owned_session_id);
@@ -3983,8 +3983,12 @@ test "OpenCode sub-agents ask in their chat and keep its turn open" {
         try std.testing.expectEqual(case.answer, service.subagent.?.answer.load(.acquire));
         try std.testing.expect(!service.subagent.?.other_session_touched.load(.acquire));
         // What the sub-agent goes on with later keeps the turn's level.
-        for ([_][]const u8{ "ses_child", "ses_grandchild" }) |id|
+        for ([_][]const u8{ "ses_child", "ses_grandchild" }) |id| {
             try std.testing.expectEqual(if (case.policy == .never) access_level.Level.full_access else .supervised, (codex_conversations.Call{ .thread = id }).level().?);
+            // And while that turn runs, Verde knows it for one of its.
+            var chat: [codex_conversations.MAX_ID_LEN]u8 = undefined;
+            try std.testing.expectEqualStrings("ses_1", codex_conversations.opencodeChat(id, &chat).?);
+        }
         try std.testing.expect((codex_conversations.Call{ .thread = "ses_other" }).level() == null);
         if (case.asked == 0) continue;
         // The whole command, read from the session that asked.

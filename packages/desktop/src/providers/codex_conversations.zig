@@ -15,14 +15,16 @@ const std = @import("std");
 const Level = @import("../daemon/access_level.zig").Level;
 const Mutex = @import("../platform/fair_mutex.zig").Mutex;
 
-const MAX_ID_LEN = 64;
+pub const MAX_ID_LEN = 64;
 
 const Entry = struct {
     id_buffer: [MAX_ID_LEN]u8,
     id_len: u8,
     /// Of the last turn. What that turn left running keeps it.
     level: Level,
-    opencode: bool = false,
+    /// For a sub-agent of OpenCode's: the conversation of its chat.
+    chat_buffer: [MAX_ID_LEN]u8 = undefined,
+    chat_len: u8 = 0,
 
     fn id(self: *const Entry) []const u8 {
         return self.id_buffer[0..self.id_len];
@@ -49,14 +51,29 @@ pub fn note(id: []const u8, level: Level) error{ OutOfMemory, InvalidId }!void {
     @memcpy(entry.id_buffer[0..id.len], id);
 }
 
-/// Call when OpenCode names a sub-agent of a turn that runs at `level`.
-pub fn noteOpencode(id: []const u8, level: Level) error{OutOfMemory}!void {
+/// Call when OpenCode names a sub-agent of a turn that runs at `level`. `chat`
+/// is the conversation of that turn.
+pub fn noteOpencode(id: []const u8, chat: []const u8, level: Level) error{OutOfMemory}!void {
     // One Verde doesn't know is none of a supervised chat's.
     if (level == .full_access and (Call{ .thread = id }).level() == null) return;
     note(id, level) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory;
     mutex.lock();
     defer mutex.unlock();
-    if (findLocked(id)) |entry| entry.opencode = true;
+    const entry = findLocked(id) orelse return;
+    // OpenCode's ids always fit. Part of one names no chat, so it gives less.
+    entry.chat_len = @intCast(@min(chat.len, MAX_ID_LEN));
+    @memcpy(entry.chat_buffer[0..entry.chat_len], chat[0..entry.chat_len]);
+}
+
+/// The conversation of the chat that OpenCode's sub-agent `id` belongs to, in
+/// `buffer`. Null for any other.
+pub fn opencodeChat(id: []const u8, buffer: *[MAX_ID_LEN]u8) ?[]const u8 {
+    mutex.lock();
+    defer mutex.unlock();
+    const entry = findLocked(id) orelse return null;
+    if (entry.chat_len == 0) return null;
+    buffer.* = entry.chat_buffer;
+    return buffer[0..entry.chat_len];
 }
 
 /// Call before a supervised chat's agent runs without a key. From then on a
@@ -74,14 +91,14 @@ pub fn forgetAll() void {
     var index = entries.items.len;
     while (index > 0) {
         index -= 1;
-        if (!entries.items[index].opencode) _ = entries.swapRemove(index);
+        if (entries.items[index].chat_len == 0) _ = entries.swapRemove(index);
     }
 }
 
 pub fn forgetOpencodeForTest() void {
     mutex.lock();
     defer mutex.unlock();
-    for (entries.items) |*entry| entry.opencode = false;
+    for (entries.items) |*entry| entry.chat_len = 0;
 }
 
 fn findLocked(id: []const u8) ?*Entry {
@@ -194,11 +211,14 @@ test "a Codex call has the level of the conversation it names" {
     try std.testing.expect((try call(arena, "claude", "{\"threadId\":\"low\"}")) == null);
 
     // OpenCode's sub-agents outlive a restart of Codex.
-    try noteOpencode("ses_other", .full_access);
-    try noteOpencode("ses_kid", .supervised);
+    try noteOpencode("ses_other", "ses_chat", .full_access);
+    try noteOpencode("ses_kid", "ses_chat", .supervised);
     forgetAll();
     try std.testing.expect((Call{ .thread = "low" }).level() == null and (Call{ .thread = "ses_other" }).level() == null);
     try std.testing.expectEqual(Level.supervised, (Call{ .thread = "ses_kid" }).level().?);
+    var buffer: [MAX_ID_LEN]u8 = undefined;
+    try std.testing.expectEqualStrings("ses_chat", opencodeChat("ses_kid", &buffer).?);
+    try std.testing.expect(opencodeChat("ses_other", &buffer) == null);
     forgetOpencodeForTest();
 
     // The last turn decides.
