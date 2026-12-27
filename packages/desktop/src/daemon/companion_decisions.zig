@@ -61,7 +61,8 @@ pub const DEFAULT_MIN_INTERVENING_TURNS: i64 = 2;
 pub const PERSONA_TOOLS_NOTE =
     \\- Pending decisions: ask_user already tracks a structured form. For decisions requested in prose, use `record_decision` (include title, ask, why, and origin_kind crew plus workspace_id/thread_id/turn_id if crew work is waiting on it).
     \\- Keep unrelated work moving: never treat silence or unrelated replies about other topics as approval or resolution. Resurface due items briefly in one grouped note when `<pending_decisions>` marks them due; leave quietly-tracked items alone unless the user asks or answers them.
-    \\- Resolving decisions: when the user gives a clear natural-language answer, call `resolve_decision` once (with the exact answer; Verde routes it back to waiting work at most once). If an answer is ambiguous or could apply to multiple open decisions, call `update_decision` with `action: "clarify"` and ask one short clarifying question without acting. Call `update_decision` with `action: "snooze"`, `"dismiss"`, or `"retire"` when the user defers/drops an item or the underlying work is obsolete.
+    \\- Resolving decisions: when the user gives a clear natural-language answer, call `resolve_decision` once (with the exact answer; Verde routes it back to waiting work at most once. In a supervised chat Verde only saves it: send it yourself as the result says). If an answer is ambiguous or could apply to multiple open decisions, call `update_decision` with `action: "clarify"` and ask one short clarifying question without acting. Call `update_decision` with `action: "snooze"`, `"dismiss"`, or `"retire"` when the user defers/drops an item or the underlying work is obsolete.
+    \\- Crew questions: a supervised chat can't answer for a chat with full access. Pass such a question to the user with `answer_question` and `escalate: true`.
 ;
 
 pub const Failure = error{
@@ -339,6 +340,8 @@ pub const ResolveInput = struct {
     route_to_target: bool = true,
     /// A supervised chat answers: `NOT_SENT` instead of routing.
     held: bool = false,
+    /// The user answers: their answer takes the place of one that is `NOT_SENT`.
+    by_user: bool = false,
     /// An inline reply outside the companion conversation still needs a recipient.
     fallback_thread: ?[]const u8 = null,
 };
@@ -1045,6 +1048,15 @@ pub fn resolveDecision(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id
     const is_question = std.mem.eql(u8, existing.origin_kind, "question");
     const direct_companion_question = is_question and std.mem.eql(u8, existing.workspace_id orelse "", HOME);
     if (std.mem.eql(u8, existing.status, "resolved")) {
+        if (input.by_user and !input.held and input.route_to_target and std.mem.eql(u8, existing.continuation_state, NOT_SENT) and !try isStaleCrew(conn, arena, existing)) {
+            try conn.exec(
+                "update companion_decisions set resolution_answer=?,resolution_message_id=?,delegated_at_ms=null," ++
+                    "continuation_state='pending',continuation_next_retry_at_ms=?,resolved_at_ms=?,updated_at_ms=? where id=?",
+                .{ answer, source_message_id, now_ms, now_ms, now_ms, existing.id },
+            );
+            const taken_over = (try findDecisionForCompanion(conn, arena, companion_id, user_scope, id)) orelse return error.NotFound;
+            return .{ .decision = taken_over, .already_resolved = false, .should_dispatch_continuation = true };
+        }
         const pending_retry = input.route_to_target and
             !input.held and
             !direct_companion_question and

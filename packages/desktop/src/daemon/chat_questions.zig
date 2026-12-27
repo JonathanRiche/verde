@@ -42,6 +42,8 @@ pub const Entry = struct {
     delivery_due_ms: ?i64,
     turn_running: bool = false,
     turn_stopped: bool = false,
+    /// A supervised companion saved an answer that Verde doesn't send.
+    not_sent: bool = false,
     /// An answer waits for word whether it was received (`HOLD_MS`).
     held: bool = false,
     notify: bool = false,
@@ -62,7 +64,8 @@ const select =
     \\ coalesce(nullif(d.source_message_id,''),(select ct.user_message_id from chat_turns ct where ct.turn_id='child-event:question:review:' || d.id)),
     \\ coalesce(d.snoozed_until_ms,0),c.name,c.thread_id,
     \\ case when d.continuation_state='pending' then coalesce(d.continuation_next_retry_at_ms,0) end,
-    \\ t.status,exists(select 1 from chat_turns a where a.turn_id='child-event:question:delegate:' || d.id)
+    \\ t.status,exists(select 1 from chat_turns a where a.turn_id='child-event:question:delegate:' || d.id),
+    \\ d.status='resolved' and d.continuation_state='not_sent'
     \\from companion_decisions d join chat_turns t on t.turn_id=d.turn_id and t.local_thread_id=d.thread_id and t.workspace_id=d.workspace_id
     \\join workspaces w on w.workspace_id=d.workspace_id join threads h on h.workspace_id=w.id and h.local_thread_id=d.thread_id
     \\left join companions c on c.id=d.companion_id
@@ -146,6 +149,7 @@ fn read(conn: zqlite.Conn, arena: Allocator, row: anytype) !?Entry {
         .delivery_due_ms = row.nullableInt(16),
         .turn_running = turn_running,
         .turn_stopped = std.mem.eql(u8, turn_status, "aborted"),
+        .not_sent = row.int(19) != 0,
     };
 }
 
@@ -489,10 +493,12 @@ pub fn answer(conn: zqlite.Conn, arena: Allocator, params: Value, caller: ?Strin
         if (!item.object.contains("selected")) try item.object.put(arena, "selected", .{ .array = .init(arena) });
     }
     const encoded = try std.json.Stringify.valueAlloc(arena, answers, .{});
-    if (card.answers) |previous| {
+    // The user's answer takes the place of one that wasn't sent.
+    const takes_over = caller == null and entry.not_sent;
+    if (card.answers) |previous| if (!takes_over) {
         if (std.mem.eql(u8, encoded, try std.json.Stringify.valueAlloc(arena, previous, .{}))) return entry;
         return error.InvalidState;
-    }
+    };
     const direct_companion_caller = caller != null and std.mem.eql(u8, entry.source_workspace, HOME);
     const need_continuation = !entry.turn_running and !direct_companion_caller;
     if (need_continuation) {
@@ -501,8 +507,8 @@ pub fn answer(conn: zqlite.Conn, arena: Allocator, params: Value, caller: ?Strin
             \\update companion_decisions set status='resolved',resolution_answer=?,resolved_at_ms=?,updated_at_ms=?,
             \\ snoozed_until_ms=null,continuation_key=?,continuation_state='pending',continuation_attempts=0,
             \\ continuation_last_error=null,continuation_next_retry_at_ms=?
-            \\where id=? and status='open'
-        , .{ encoded, now, now, continuation_key, now, card.id });
+            \\where id=? and (status='open' or ?)
+        , .{ encoded, now, now, continuation_key, now, card.id, @as(i64, @intFromBool(takes_over)) });
     } else if (direct_companion_caller) {
         try conn.exec(
             \\update companion_decisions set status='resolved',resolution_answer=?,resolved_at_ms=?,updated_at_ms=?,
@@ -513,8 +519,8 @@ pub fn answer(conn: zqlite.Conn, arena: Allocator, params: Value, caller: ?Strin
         try conn.exec(
             \\update companion_decisions set status='resolved',resolution_answer=?,resolved_at_ms=?,updated_at_ms=?,
             \\ snoozed_until_ms=null,continuation_state='none'
-            \\where id=? and status='open'
-        , .{ encoded, now, now, card.id });
+            \\where id=? and (status='open' or ?)
+        , .{ encoded, now, now, card.id, @as(i64, @intFromBool(takes_over)) });
     }
     if (conn.changes() != 1) return error.InvalidState;
     var result = try find(conn, arena, card.id);

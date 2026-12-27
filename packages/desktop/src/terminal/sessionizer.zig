@@ -26755,6 +26755,7 @@ fn companionDecisionsResponse(daemon: *Daemon, id_value: std.json.Value, method:
                 .source_message_id = str(object, "source_message_id") orelse default_source,
                 .route_to_target = route_to_target,
                 .held = action_gate.isHeld(params),
+                .by_user = !actor.by_companion,
             }, now) catch |err| return try companionDecisionsErrorResponse(allocator, id_value, err);
             if (!res.already_resolved) {
                 _ = companions.touch(conn) catch {};
@@ -54925,6 +54926,43 @@ test "an answer from a supervised chat is saved and sent by that chat, and every
     try std.testing.expectEqualStrings(try T.note(arena, "crew-card-supervised"), said.get("note").?.string);
     try std.testing.expect(!try chat_questions.promoteUnclaimedResolvedForTurn(store.conn, "asks", 560));
     try std.testing.expect(!try T.started(daemon, arena, id));
+
+    // The user answers too, on a card that was still open somewhere. That goes
+    // out once, with the user's words.
+    for ([_]enum { decision, app, question }{ .decision, .app, .question }) |on| for ([_][]const u8{ "Staging", "Nowhere" }) |answer| {
+        errdefer std.debug.print("the user answers too: {t}, {s}\n", .{ on, answer });
+        const crew = try arena.print("both-{t}-{s}", .{ on, answer });
+        _ = try testIssueResult(try AccessTest.open(daemon, arena, crew, "codex", "full_access", .{}));
+        const both = if (on == .question) asked: {
+            try chat_links.linkAcross(store.conn, std.testing.allocator, companions.HOME_WORKSPACE_ID, juniper.thread_id, "ws", crew);
+            try store.conn.exec("insert into chat_turns(turn_id,workspace_id,local_thread_id,status,started_at_ms,provider) values(?,'ws',?,'running',500,'codex')", .{ crew, crew });
+            const question = (try testIssueResult(try testPrRpc(daemon, arena, "chat.question.create", .{ .thread_id = crew, .turn_id = crew, .title = "Deploy", .questions = .{.{ .id = "answer", .kind = "text", .question = "Where to?" }} }))).get("id").?.string;
+            _ = try testIssueResult(try testPrRpc(daemon, arena, "chat.question.answer", .{ .id = question, .caller_token = token, .escalate = true }));
+            try store.conn.exec("update chat_turns set status='completed', finished_at_ms=550 where turn_id=?", .{crew});
+            break :asked question;
+        } else try T.decision(daemon, arena, token, "ws", crew);
+        _ = try testIssueResult(try GateTest.asks(daemon, arena, companion_decisions.METHOD_RESOLVE, .{ .caller_token = token, .id = both, .answer = "Staging" }, key));
+        try std.testing.expect(!try T.started(daemon, arena, both));
+        const by_card = .{ .id = both, .answers = .{.{ .id = "answer", .text = answer }} };
+        const by_app = .{ .companion_id = juniper.id, .id = both, .answer = answer };
+        for (0..2) |time| {
+            const reply = if (on == .app)
+                try testPrRpc(daemon, arena, companion_decisions.METHOD_RESOLVE, by_app)
+            else
+                try testPrRpc(daemon, arena, "chat.question.answer", by_card);
+            // The second time it may be closed: the chat goes on already.
+            if (time == 0) _ = try testIssueResult(reply);
+        }
+        try std.testing.expect(try T.started(daemon, arena, both));
+        const saved = (try companion_decisions.findDecisionRow(store.conn, arena, juniper.id, null, both)).?;
+        try std.testing.expectEqualStrings("dispatched", saved.continuation_state);
+        const turn = try AccessTest.settled(daemon, try arena.print("decision:{s}", .{both}));
+        try std.testing.expect(std.mem.indexOf(u8, turn.request.prompt, answer) != null);
+        if (!std.mem.eql(u8, answer, "Staging")) try std.testing.expect(std.mem.indexOf(u8, turn.request.prompt, "Staging") == null);
+        // Hers changes nothing any more.
+        const late = try testIssueResult(try GateTest.asks(daemon, arena, companion_decisions.METHOD_RESOLVE, .{ .caller_token = token, .id = both, .answer = "Elsewhere" }, key));
+        try std.testing.expect(late.get("note") == null and late.get("continuation_dispatched").?.bool);
+    };
 }
 
 test "a supervised companion passes a question of a chat with full access to the user" {
