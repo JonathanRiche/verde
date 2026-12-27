@@ -688,10 +688,11 @@ fn applyDiffEvent(
         var found = false;
         for (diff_files.items) |*existing| {
             if (!std.mem.eql(u8, existing.path, path)) continue;
+            const owned_patch = try dupeOptional(allocator, patch);
             existing.additions = additions;
             existing.deletions = deletions;
             if (existing.patch) |old| allocator.free(old);
-            existing.patch = try dupeOptional(allocator, patch);
+            existing.patch = owned_patch;
             found = true;
             break;
         }
@@ -979,4 +980,23 @@ test "the changed files row keeps its list when an update runs out of memory" {
         try std.testing.expectEqualStrings("VERDE_DIFF_V2\nFILE\t5\t1\t0\t0\na.zig", rows.items[0].message.body);
     }
     try std.testing.expectEqualStrings("VERDE_DIFF_V2\nFILE\t5\t2\t0\t0\na.zig", rows.items[0].message.body);
+}
+
+test "a changed file keeps its patch when an update runs out of memory" {
+    const allocator = std.testing.allocator;
+    var rows: std.ArrayListUnmanaged(Row) = .empty;
+    defer freeRows(allocator, &rows);
+    var files: std.ArrayListUnmanaged(DiffFile) = .empty;
+    defer freeDiffFiles(allocator, &files);
+    var partial: std.ArrayListUnmanaged(u8) = .empty;
+    var snapshot = false;
+    try applyDiffEvent(allocator, &rows, &files, &snapshot, "{\"files\":[{\"path\":\"a.zig\",\"patch\":\"+one\"}]}", &partial, "codex");
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index });
+        if (applyDiffEvent(failing.allocator(), &rows, &files, &snapshot, "{\"files\":[{\"path\":\"a.zig\",\"patch\":\"+two\"}]}", &partial, "codex")) |_| break else |err| try std.testing.expectEqual(error.OutOfMemory, err);
+        const patch = files.items[0].patch.?;
+        try std.testing.expect(std.mem.eql(u8, patch, "+one") or std.mem.eql(u8, patch, "+two"));
+    }
+    try std.testing.expectEqualStrings("+two", files.items[0].patch.?);
 }
