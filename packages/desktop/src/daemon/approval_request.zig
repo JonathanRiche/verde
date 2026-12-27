@@ -46,6 +46,10 @@ pub const Built = struct {
     /// Whether `push` shows all of the request, so that it can be approved
     /// from the notification.
     push_whole: bool = false,
+    /// What the card says about a part that isn't shown (`ApprovalDetails.missing`).
+    /// Nobody can say yes to a request of Verde's own then, though apps show
+    /// their button all the same.
+    missing: ?[]const u8 = null,
 };
 
 /// Everything in the result is `arena`'s.
@@ -128,6 +132,7 @@ pub fn build(arena: Allocator, request: types.ApprovalRequest) Error!Built {
         .full = real[0..utf8End(real, FULL_MAX)],
         .push = try pushAlloc(arena, details, view),
         .push_whole = details.push == null and pushIsWhole(details.kind, view),
+        .missing = if (details.missing != null) missing else null,
     };
 }
 

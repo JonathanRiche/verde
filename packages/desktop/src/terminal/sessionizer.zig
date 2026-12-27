@@ -10886,6 +10886,8 @@ pub const Daemon = struct {
                 if (given != decision) return try errorResponseAlloc(self.allocator, id_value, "not_found", headless.provider_types.APPROVAL_GONE);
                 return try okValueResponse(self.allocator, id_value, .{ .accepted = true });
             }
+            if (decision == .approve and tool_yes.isOwn(call_id)) if (approval.texts) |texts| if (texts.missing) |why|
+                return try errorResponseAlloc(self.allocator, id_value, access_level.REFUSAL_CODE, why);
             approval.decision = decision;
             return try okValueResponse(self.allocator, id_value, .{ .accepted = true });
         }
@@ -50350,6 +50352,11 @@ test "the card of a message says where the chat works and what is different, and
         for (case.has) |part| try std.testing.expect(std.mem.indexOf(u8, body, part) != null);
         for (case.lacks) |part| try std.testing.expect(std.mem.indexOf(u8, body, part) == null);
         try std.testing.expectEqual(case.whole, card.get("request").?.object.get("whole").?.bool);
+        // Not every app leaves its button out.
+        if (!case.whole) {
+            const said = G.says(try testPrRpc(daemon, arena, "chat.turn.approve", .{ .turn_id = asked.turn_id, .call_id = asked.call_id, .decision = "approve" }));
+            try std.testing.expect(std.mem.endsWith(u8, said, "so you can only say no here."));
+        }
         try Y.settles(daemon, arena, asked, key, "deny", .no);
     }
     G.ends(low);
