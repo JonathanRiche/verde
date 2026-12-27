@@ -11838,7 +11838,8 @@ pub const Daemon = struct {
     /// Unreachable providers return provider_unavailable; clients fall back
     /// to their static tables. Passing `include_static: true` (used by MCP
     /// `list_models`) falls back to Verde's built-in catalog and allows
-    /// omitting `provider` to list all providers at once.
+    /// omitting `provider` to list all providers at once. OpenCode has no
+    /// such fallback: what it offers changes too often to vouch for.
     fn providerModelsListResponse(self: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
         if (params != .object) return try errorResponseAlloc(self.allocator, id_value, "invalid_params", "params must be an object");
         const include_static = if (params.object.get("include_static")) |v| (v == .bool and v.bool) else false;
@@ -11855,8 +11856,8 @@ pub const Daemon = struct {
             return try errorResponseAlloc(self.allocator, id_value, "invalid_params", "unknown provider");
 
         const models = send_runner.listModels(self.allocator, provider, project_path) catch |err| {
-            if (include_static) return try staticProviderModelsResponse(self.allocator, id_value, provider, provider_name);
-            return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_PROVIDER_UNAVAILABLE, @errorName(err));
+            if (include_static and provider != .opencode) return try staticProviderModelsResponse(self.allocator, id_value, provider, provider_name);
+            return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_PROVIDER_UNAVAILABLE, modelsListErrorMessage(err));
         };
         defer harness.freeModelInfos(self.allocator, models);
         if (include_static and models.len == 0) {
@@ -34807,6 +34808,13 @@ fn mutableValues(arena: std.mem.Allocator, values: ?[]const [:0]const u8) !?[][:
     return if (values) |list| try arena.dupe([:0]const u8, list) else null;
 }
 
+fn modelsListErrorMessage(err: anyerror) []const u8 {
+    return switch (err) {
+        error.OpencodeModelsNotReady => "OpenCode's model list is not ready yet; ask again in a few seconds",
+        else => @errorName(err),
+    };
+}
+
 fn staticProviderModelsResponse(allocator: std.mem.Allocator, id_value: std.json.Value, provider: harness.Provider, provider_name: []const u8) ![]u8 {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
@@ -34845,11 +34853,16 @@ fn staticAllProviderModelsResponse(allocator: std.mem.Allocator, id_value: std.j
     const ProviderEntry = struct {
         provider: []const u8,
         models: []const harness.ModelInfo,
+        note: ?[]const u8 = null,
     };
     const all_providers = [_]harness.Provider{ .codex, .claude, .antigravity, .opencode, .cursor, .pi, .fx, .grok, .muse };
     var entries: std.ArrayListUnmanaged(ProviderEntry) = .empty;
     for (all_providers) |provider| {
         const pname = @tagName(provider);
+        if (provider == .opencode) {
+            try entries.append(arena, .{ .provider = pname, .models = &.{}, .note = "pass provider: opencode to list its current models" });
+            continue;
+        }
         const opts = staticModelOptionsForProvider(provider);
         var infos: std.ArrayListUnmanaged(harness.ModelInfo) = .empty;
         for (opts) |opt| {
@@ -51434,4 +51447,19 @@ test "a completed parent turn marks the agent-started children it consumed revie
     const crew = try H.review(&daemon, arena, "crew");
     try std.testing.expect(crew.at.? >= before);
     try std.testing.expectEqualStrings("Juniper", crew.by.?);
+}
+
+test "list_models never passes Verde's own OpenCode table off as current" {
+    const allocator = std.testing.allocator;
+    const response = try staticAllProviderModelsResponse(allocator, .{ .integer = 1 });
+    defer allocator.free(response);
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, response, .{});
+    defer parsed.deinit();
+    for (parsed.value.object.get("result").?.object.get("providers").?.array.items) |entry| {
+        const models = entry.object.get("models").?.array.items;
+        const live_only = std.mem.eql(u8, entry.object.get("provider").?.string, "opencode");
+        try std.testing.expectEqual(live_only, models.len == 0);
+        try std.testing.expectEqual(live_only, entry.object.get("note").? == .string);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, modelsListErrorMessage(error.OpencodeModelsNotReady), "not ready yet") != null);
 }

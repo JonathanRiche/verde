@@ -32,6 +32,9 @@ const IMPORT_PAGE_LIMIT = 200;
 const MAX_IMPORT_PAGES = 500;
 const POLL_INTERVAL_MS: u64 = 150;
 const MAX_POLL_ATTEMPTS = 24_000;
+/// Callers stop waiting for a folder's models after five seconds.
+const MODEL_LIST_ATTEMPTS: usize = 20;
+const MODEL_LIST_LIMIT_NS = 3 * std.time.ns_per_s;
 const EMPTY_IDLE_GRACE_POLLS: usize = 16;
 /// Working-tree diffs run `git diff` inside the service; sample them every
 /// ~1.5s instead of on every poll tick.
@@ -204,7 +207,21 @@ pub const Client = struct {
         return threads.toOwnedSlice(allocator);
     }
 
+    /// OpenCode loads a folder's catalog on the first request for it and answers
+    /// that request with an empty list, so an empty list is asked for again.
     pub fn listModels(self: *Client, allocator: std.mem.Allocator) ![]provider_types.ModelInfo {
+        const started_ns = platform_runtime.monotonicTimestampNs();
+        for (0..MODEL_LIST_ATTEMPTS) |attempt| {
+            if (platform_runtime.monotonicTimestampNs() - started_ns > MODEL_LIST_LIMIT_NS) break;
+            if (attempt > 0 and self.poll_interval_ms > 0) sleepMs(self.poll_interval_ms);
+            const models = try self.listModelsOnce(allocator);
+            if (models.len > 0) return models;
+            allocator.free(models);
+        }
+        return error.OpencodeModelsNotReady;
+    }
+
+    fn listModelsOnce(self: *Client, allocator: std.mem.Allocator) ![]provider_types.ModelInfo {
         const provider_path = try self.apiPathAlloc("/provider", .{}, null);
         defer self.allocator.free(provider_path);
         const provider_response = try self.requestJson(.GET, provider_path, null);
@@ -3244,11 +3261,14 @@ const FakeOpenCodeService = struct {
     thread: ?std.Thread = null,
     stopping: std.atomic.Value(bool) = .init(false),
     interrupts: std.atomic.Value(usize) = .init(0),
-    messages_body: []const u8,
+    messages_body: []const u8 = "{}",
     /// Served for the first requests instead, while `earlier_polls` lasts.
     earlier_messages_body: []const u8 = "",
     earlier_polls: usize = 0,
-    active_body: []const u8,
+    active_body: []const u8 = "{}",
+    /// `/model` answers with an empty list while `empty_model_lists` lasts.
+    models_body: []const u8 = "{\"data\":[]}",
+    empty_model_lists: usize = 0,
 
     fn start(self: *FakeOpenCodeService) !void {
         const io = self.threaded.io();
@@ -3299,8 +3319,11 @@ const FakeOpenCodeService = struct {
             break :blk self.earlier_messages_body;
         } else if (std.mem.eql(u8, path, "/api/session/active"))
             self.active_body
-        else
-            "{}";
+        else if (std.mem.eql(u8, path, "/api/model")) blk: {
+            if (self.empty_model_lists == 0) break :blk self.models_body;
+            self.empty_model_lists -= 1;
+            break :blk "{\"data\":[]}";
+        } else "{}";
         try request.respond(body, .{
             .keep_alive = false,
             .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
@@ -3394,6 +3417,27 @@ test "OpenCode classifies no-route and auth failures as sign-in required" {
         defer parsed.deinit();
         try std.testing.expectEqual(case.expected, errorRequiresSignIn(parsed.value));
     }
+}
+
+test "OpenCode asks again while the model list is still empty" {
+    var service: FakeOpenCodeService = .{
+        .threaded = .init(std.testing.allocator, .{}),
+        .models_body = "{\"data\":[{\"providerID\":\"opencode-go\",\"modelID\":\"m1\"}]}",
+        .empty_model_lists = 2,
+    };
+    try service.start();
+    defer service.stop();
+    var client = try fakeOpenCodeClient(&service);
+    defer client.deinit();
+
+    const models = try client.listModels(std.testing.allocator);
+    defer provider_types.freeModelInfos(std.testing.allocator, models);
+    try std.testing.expectEqual(@as(usize, 1), models.len);
+    try std.testing.expectEqualStrings("m1", models[0].model_id);
+
+    // A list that stays empty is an error, never a list without models.
+    service.empty_model_lists = MODEL_LIST_ATTEMPTS;
+    try std.testing.expectError(error.OpencodeModelsNotReady, client.listModels(std.testing.allocator));
 }
 
 test "OpenCode stop ends a turn the service never finishes" {

@@ -6469,7 +6469,7 @@ fn mcpToolsList(allocator: std.mem.Allocator, out: output.Output, id_value: std.
         .{ .name = "caller_token", .type_name = "string", .description = "Companions: your caller token from your instructions (needed unless all is true)." },
         .{ .name = "all", .type_name = "boolean", .description = "true: every paired device of this computer instead of the one behind this conversation." },
     });
-    try writeMcpTypedTool(&s, "list_models", "List canonical provider model IDs accepted by open_chat. Pass provider (codex, claude, antigravity, opencode, cursor, pi, fx, grok, muse) for live discovery with static fallback, or omit provider to return Verde's built-in catalog across all providers.", &.{
+    try writeMcpTypedTool(&s, "list_models", "List canonical provider model IDs accepted by open_chat. Pass provider (codex, claude, antigravity, opencode, cursor, pi, fx, grok, muse) for live discovery with static fallback (OpenCode: live only), or omit provider to return Verde's built-in catalog across all providers.", &.{
         .{ .name = "provider", .type_name = "string", .description = "Optional provider name (codex, claude, antigravity, opencode, cursor, pi, fx, grok, muse). Omit to list all providers." },
         .{ .name = "project_path", .type_name = "string", .description = "Optional workspace path for dynamic provider model discovery." },
     });
