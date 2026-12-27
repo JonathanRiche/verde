@@ -14232,7 +14232,8 @@ test "every method that Verde's own tools send is decided for a chat that works 
             return false;
         }
         fn ofDaemon(text: []const u8) bool {
-            if (std.mem.endsWith(u8, text, ".zig")) return false;
+            // Neither a file nor the beginning that several methods share.
+            if (std.mem.endsWith(u8, text, ".zig") or std.mem.endsWith(u8, text, ".")) return false;
             for (text) |byte| if (!std.ascii.isAlphabetic(byte) and byte != '.' and byte != '_') return false;
             for ([_][]const u8{ "chat.", "session.", "companion.", "schedule.", "device.", "remote.", "provider.", "lease.", "core.", "links.", "surface.", "daemon.", "peer.", "issue.", "workspace.", "process." }) |group|
                 if (std.mem.startsWith(u8, text, group) and text.len > group.len) return true;
