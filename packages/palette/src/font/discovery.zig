@@ -681,7 +681,7 @@ pub const Index = struct {
         const loaded = self.loadCmap(ei) catch CachedCmap{ .bytes = &.{}, .cmap = .{}, .num_glyphs = 0, .last_use = 0 };
         var c = loaded;
         c.last_use = self.cmap_tick;
-        while (self.cmap_bytes + c.bytes.len > self.options.fallback_cmap_budget and self.cmaps.count() > 0) self.evictOldestCmap();
+        while (self.cmap_bytes + c.bytes.len > self.options.fallback_cmap_budget and self.evictOldestCmap()) {}
         self.cmaps.put(self.gpa, ei, c) catch {
             self.gpa.free(c.bytes);
             return null;
@@ -691,7 +691,7 @@ pub const Index = struct {
         return if (ptr.bytes.len == 0) null else ptr;
     }
 
-    fn evictOldestCmap(self: *Index) void {
+    fn evictOldestCmap(self: *Index) bool {
         var oldest: ?u32 = null;
         var oldest_tick: u64 = std.math.maxInt(u64);
         var it = self.cmaps.iterator();
@@ -699,11 +699,12 @@ pub const Index = struct {
             oldest_tick = kv.value_ptr.last_use;
             oldest = kv.key_ptr.*;
         };
-        const k = oldest orelse return;
+        const k = oldest orelse return false;
         const v = self.cmaps.fetchRemove(k).?.value;
         self.cmap_bytes -= v.bytes.len;
         self.gpa.free(v.bytes);
         // Keep a tombstone-free map: the entry will simply be reloaded on demand.
+        return true;
     }
 
     fn loadCmap(self: *Index, ei: u32) !CachedCmap {
@@ -763,3 +764,32 @@ const CacheReader = struct {
         return self.take(n);
     }
 };
+
+test "cmapFor stops evicting when only cached failure sentinels remain and table exceeds budget" {
+    const fonts_dir = try Dir.cwd().realPathFileAlloc(std.testing.io, "../assets/fonts", std.testing.allocator);
+    defer std.testing.allocator.free(fonts_dir);
+    const idx = try Index.create(std.testing.allocator, std.testing.io, null, .{
+        .extra_dirs = &.{fonts_dir},
+        .use_standard_dirs = false,
+        .use_cache = false,
+        // Smaller than any real font's cmap table so the eviction loop runs.
+        .fallback_cmap_budget = 1,
+    });
+    defer idx.destroy();
+    try std.testing.expect(idx.entries.items.len > 0);
+
+    // Seed a cached failure sentinel (bytes.len == 0) that cannot be evicted.
+    try idx.cmaps.put(std.testing.allocator, std.math.maxInt(u32), .{
+        .bytes = &.{},
+        .cmap = .{},
+        .num_glyphs = 0,
+        .last_use = 0,
+    });
+
+    const loaded = idx.cmapFor(0);
+    try std.testing.expect(loaded != null);
+    try std.testing.expect(loaded.?.bytes.len > 1);
+    try std.testing.expect(idx.evictOldestCmap());
+    try std.testing.expectEqual(@as(usize, 0), idx.cmap_bytes);
+    try std.testing.expect(!idx.evictOldestCmap());
+}

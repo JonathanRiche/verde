@@ -334,6 +334,7 @@ test {
     // Subsystem unit tests run from their own roots (test-font, test-gpu, test-wayland,
     // test-image) because some need build options; here we only check the exports resolve.
     _ = font.Collection;
+    _ = font.discovery;
     _ = image_codec.loadFromMemory;
     _ = platform.App;
     _ = gpu.Renderer;
