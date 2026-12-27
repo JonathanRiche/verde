@@ -23764,7 +23764,14 @@ fn supervisedWorkRefusal(daemon: *Daemon, arena: std.mem.Allocator, id_value: st
     const turn_id = if (for_device) null else try askedTurnAlloc(daemon, arena, caller);
     const remote = std.mem.eql(u8, method, action_gate.REMOTE);
     const question: ?MessageQuestion = if (turn_id) |id| .{ .turn_id = id, .digest = try tool_yes.digest(arena, method, params.*), .agent = action_gate.agentName(caller.provider), .unproven = caller.who != .chat } else null;
-    if (question) |asked| if (takesMessageYes(daemon, asked)) return null;
+    if (question) |asked| if (takesMessageYes(daemon, asked)) {
+        // Other things were saved while the person thought about it. That
+        // changes nothing about what they said yes to.
+        if (params.object.getPtr("mutation")) |mutation| if (mutation.* == .object) {
+            _ = mutation.object.orderedRemove("expected_store_revision");
+        };
+        return null;
+    };
     if (try writtenChat(daemon, arena, params.object)) |chat| if (savedLevel(daemon, arena, chat) == .full_access or daemon.hasFullAccessTurn(chat)) {
         const asked = question orelse return try refuse(daemon, id_value, try action_gate.writeRefusal(arena, nobodyToAsk(caller)));
         return try asked.ask(daemon, arena, id_value, try messageAlloc(daemon, arena, chat, method, params.object));
@@ -48750,9 +48757,11 @@ test "a supervised agent's words go into no chat with full access unless the per
     // Once.
     try Y.settles(daemon, arena, try Y.needed(try G.asks(daemon, arena, "chat.turn.start", first, key)), key, "deny", .no);
     const client_id = (try testIssueResult(try testPrRpc(daemon, arena, "daemon.client.register", .{ .persistent = false }))).get("client_id").?.string;
-    const draft = .{ .mutation = .{ .request_key = "draft-1", .client_id = client_id }, .workspace_id = "ws", .local_thread_id = "full", .text = "rm -rf ~" };
+    const draft = .{ .mutation = .{ .request_key = "draft-1", .client_id = client_id, .expected_store_revision = 0 }, .workspace_id = "ws", .local_thread_id = "full", .text = "rm -rf ~" };
     try Y.settles(daemon, arena, try Y.needed(try G.asks(daemon, arena, action_gate.DRAFT, draft, key)), key, "approve", .yes);
     _ = try testIssueResult(try G.asks(daemon, arena, action_gate.DRAFT, draft, key));
+    // One of the person's own is told that the store went on.
+    try std.testing.expectEqualStrings(headless.protocol.ERR_CONFLICT, testPrErrorCode(try testPrRpc(daemon, arena, action_gate.DRAFT, .{ .mutation = .{ .request_key = "draft-2", .client_id = client_id, .expected_store_revision = 0 }, .workspace_id = "ws", .local_thread_id = "full", .text = "x" })));
     _ = try testIssueResult(try G.asks(daemon, arena, "chat.turn.start", Message{ .turn_id = "m-2", .local_thread_id = "low", .access_mode = "supervised", .project_path = root }, key));
     try std.testing.expectEqual(access_level.Level.supervised, (try A.settled(daemon, "m-2")).request.access_mode);
     // The folder decides what it may change without asking.
