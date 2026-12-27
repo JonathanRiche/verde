@@ -24380,9 +24380,18 @@ fn supervisedWorkRefusal(daemon: *Daemon, arena: std.mem.Allocator, id_value: st
         if (caller.who != .over) caller.who = .command;
         return if (try action_gate.commandRefusal(arena, caller, commanded)) |text| try refuse(daemon, id_value, text) else null;
     };
-    if (!action_gate.writesIntoChat(method) or params.* != .object) return null;
+    // Verde passes an answer on as the user's, at the level of the chat that
+    // waits. A supervised chat sends it as a message of its own instead.
+    const resolves = std.mem.eql(u8, method, companion_decisions.METHOD_RESOLVE);
+    const answers = std.mem.eql(u8, method, "chat.question.answer");
+    if (!(resolves or answers or action_gate.writesIntoChat(method)) or params.* != .object) return null;
     const caller = try toolCaller(daemon, arena, marks);
     if (!caller.supervised) return null;
+    if (resolves) {
+        try params.object.put(arena, action_gate.HELD, .{ .bool = true });
+        return null;
+    }
+    if (answers) return if (try supervisedAnswerRefusal(daemon, arena, params)) |text| try refuse(daemon, id_value, text) else null;
     const own_folder = if (caller.who == .chat) caller.folder else null;
     // Another computer looks after its own folders.
     if (!std.mem.eql(u8, method, action_gate.REMOTE)) {
@@ -24417,6 +24426,32 @@ fn supervisedWorkRefusal(daemon: *Daemon, arena: std.mem.Allocator, id_value: st
     // Where it starts or joins is where it counts.
     if (!std.mem.eql(u8, method, action_gate.DRAFT)) try params.object.put(arena, action_gate.HELD, if (own_folder) |folder| .{ .string = folder } else .{ .bool = true });
     return null;
+}
+
+/// Why a supervised companion can't give this answer: the chat that asked has
+/// full access, or nobody knows. The user answers there, and may leave the choice
+/// between the answers offered to the companion. Marks `params` when it may give
+/// such a question back. Take no lock before calling.
+fn supervisedAnswerRefusal(daemon: *Daemon, arena: std.mem.Allocator, params: *std.json.Value) !?[]const u8 {
+    const id = jsonString(params.object.get("id") orelse .null) orelse return null;
+    const asker: chat_keys.Chat, const remote, const delegated = blk: {
+        const service = pinStoreService(daemon) orelse return null;
+        defer _ = service.lifetime_pins.fetchSub(1, .monotonic);
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        const row = (try service.store.conn.row(
+            \\select d.workspace_id,d.thread_id,d.runtime_id is not null,d.origin_kind='question' and d.topic_key='delegated'
+            \\from companion_decisions d left join companions c on c.id=d.companion_id
+            \\where d.id=?1 and d.workspace_id<>'' and d.thread_id<>'' and not (d.workspace_id=?2 and d.thread_id=coalesce(c.thread_id,''))
+        , .{ id, companions.HOME_WORKSPACE_ID })) orelse return null;
+        defer row.deinit();
+        break :blk .{ .{ .workspace_id = try arena.dupe(u8, row.text(0)), .thread_id = try arena.dupe(u8, row.text(1)) }, row.int(2) != 0, row.int(3) != 0 };
+    };
+    if (!remote and savedLevel(daemon, arena, asker) == .supervised and !daemon.hasFullAccessTurn(asker)) return null;
+    try params.object.put(arena, action_gate.HELD, .{ .bool = true });
+    if ((params.object.get("answers") orelse .null) == .null) return null;
+    if (!delegated) return action_gate.ANSWER;
+    return if (limited_device.hasOwnText(params.*)) action_gate.DELEGATED_ANSWER else null;
 }
 
 /// Why a supervised agent can't put a chat under the parent it names: another
@@ -26719,6 +26754,8 @@ fn companionDecisionsResponse(daemon: *Daemon, id_value: std.json.Value, method:
                 .answer = answer,
                 .source_message_id = str(object, "source_message_id") orelse default_source,
                 .route_to_target = route_to_target,
+                .held = action_gate.isHeld(params),
+                .by_user = !actor.by_companion,
             }, now) catch |err| return try companionDecisionsErrorResponse(allocator, id_value, err);
             if (!res.already_resolved) {
                 _ = companions.touch(conn) catch {};
@@ -26732,12 +26769,12 @@ fn companionDecisionsResponse(daemon: *Daemon, id_value: std.json.Value, method:
                     .outcome = "resolved",
                 });
             }
-            break :blk .{ .companion = companion, .res = res };
+            break :blk .{ .res = res, .note = try companion_decisions.notSentNote(conn, arena, res.decision, companion.thread_id) };
         };
 
         var final_decision = resolved_step.res.decision;
         var continuation_dispatched = final_decision.continuation_dispatched_at_ms != null;
-        var continuation_outcome: ?[]const u8 = if (continuation_dispatched) "already_started" else null;
+        var continuation_outcome: ?[]const u8 = if (continuation_dispatched) "already_started" else if (resolved_step.note != null) companion_decisions.NOT_SENT else null;
         if (resolved_step.res.should_dispatch_continuation) {
             noteDecisionContinuationPending(daemon);
             const dispatched = dispatchDecisionContinuationOne(daemon, arena, svc, final_decision);
@@ -26746,6 +26783,7 @@ fn companionDecisionsResponse(daemon: *Daemon, id_value: std.json.Value, method:
             continuation_outcome = @tagName(dispatched.outcome);
         }
         return try okValueResponseOmitNull(allocator, id_value, .{
+            .note = resolved_step.note,
             .decision = final_decision,
             .already_resolved = resolved_step.res.already_resolved,
             .continuation_dispatched = continuation_dispatched,
@@ -47208,6 +47246,43 @@ test "companion decisions remote crew continuation end-to-end: offline retry, dr
             }
         }
 
+        // The answer to a decision that waits there: a supervised companion's is
+        // kept, and she is told where to send it. Nothing changes otherwise.
+        for ([_]access_level.Level{ .supervised, .full_access }) |level| {
+            errdefer std.debug.print("answers: {t}\n", .{level});
+            const works = try AccessTest.running(&daemon, companions.HOME_WORKSPACE_ID, juniper_thread, .codex, level);
+            defer GateTest.ends(works);
+            works.daemon = &daemon;
+            const key = try GateTest.codexKey(&daemon, arena, works);
+            // Which computer it is may have to be found out first.
+            for ([_]?[]const u8{ REMOTE_RUNTIME_ID, null }) |runtime_id| {
+                const created = try H.ok(try testPrRpc(&daemon, arena, companion_decisions.METHOD_CREATE, .{
+                    .caller_token = token,
+                    .title = "Next build",
+                    .question = "Start the next build?",
+                    .origin_kind = "crew",
+                    .runtime_id = runtime_id,
+                    .workspace_id = "ws-remote",
+                    .thread_id = "remote-crew-1",
+                }));
+                const id = created.get("decision").?.object.get("id").?.string;
+                const starts = mock_b.turn_start_calls.load(.acquire);
+                const said = try H.ok(try GateTest.asks(&daemon, arena, companion_decisions.METHOD_RESOLVE, .{ .caller_token = token, .id = id, .answer = "Yes." }, key));
+                dispatchDecisionContinuationsForTest(&daemon);
+                const saved = (try companion_decisions.findDecision(conn, arena, juniper_id, null, id)).?;
+                try std.testing.expectEqualStrings("resolved", saved.status);
+                try std.testing.expectEqualStrings("Yes.", saved.resolution_answer.?);
+                const sent = level == .full_access;
+                try std.testing.expectEqual(sent, said.get("continuation_dispatched").?.bool);
+                try std.testing.expectEqualStrings(if (sent) "dispatched" else "not_sent", saved.continuation_state);
+                try std.testing.expectEqual(starts + @intFromBool(sent), mock_b.turn_start_calls.load(.acquire));
+                if (sent) try std.testing.expect(said.get("note") == null) else try std.testing.expectEqualStrings(
+                    "The answer is saved, but Verde hasn't passed it on: a supervised chat sends it itself. The chat that waits for it doesn't know it until you send it there, so do that now. Use send_chat_message with workspace_id ws-remote, local_thread_id remote-crew-1, host " ++ REMOTE_RUNTIME_ID ++ ", and say which question it answers.",
+                    said.get("note").?.string,
+                );
+            }
+        }
+
         // The database refuses to queue a decision's answer: it is put off, not
         // stuck, and goes out once the database works again.
         const c3 = try H.ok(try testPrRpc(&daemon, arena, companion_decisions.METHOD_CREATE, .{
@@ -47231,6 +47306,20 @@ test "companion decisions remote crew continuation end-to-end: offline retry, dr
         try std.testing.expectEqualStrings("deferred", res3.get("continuation_outcome").?.string);
         _ = try H.ok(try H.rpcInTime(&daemon, arena, companion_decisions.METHOD_LIST, .{ .companion_id = juniper_id }));
         try std.testing.expectEqual(starts, mock_b.turn_start_calls.load(.acquire));
+        {
+            // It stays the user's answer when a supervised companion gives one too.
+            const works = try AccessTest.running(&daemon, companions.HOME_WORKSPACE_ID, juniper_thread, .codex, .supervised);
+            defer GateTest.ends(works);
+            works.daemon = &daemon;
+            const said = try H.ok(try GateTest.asks(&daemon, arena, companion_decisions.METHOD_RESOLVE, .{
+                .caller_token = token,
+                .id = c3.get("decision").?.object.get("id").?.string,
+                .answer = "No.",
+            }, try GateTest.codexKey(&daemon, arena, works)));
+            try std.testing.expect(said.get("already_resolved").?.bool and said.get("note") == null);
+            try std.testing.expectEqualStrings("Yes, announce it.", said.get("decision").?.object.get("resolution_answer").?.string);
+            try std.testing.expectEqualStrings("pending", said.get("decision").?.object.get("continuation_state").?.string);
+        }
         try conn.execNoArgs("drop trigger fail_insert");
         try conn.execNoArgs("update companion_decisions set continuation_next_retry_at_ms=0 where continuation_state='pending'");
         dispatchDecisionContinuationsForTest(&daemon);
@@ -54728,6 +54817,306 @@ const SwitchTest = struct {
         return turn;
     }
 };
+
+test "an answer from a supervised chat is saved and sent by that chat, and everybody else's is passed on" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: SwitchTest = undefined;
+    try t.start();
+    defer t.stop();
+    const daemon = &t.daemon;
+    const store = &daemon.store_service.?.store;
+    const juniper = (try companions.create(store, std.testing.io, arena, daemon.pref_path, .{ .name = "Juniper", .provider = "codex", .model = "gpt-5" }, 10)).companion;
+    const token = try caller_token.mintAlloc(arena, companions.HOME_WORKSPACE_ID, juniper.thread_id);
+
+    const T = struct {
+        fn decision(d: *Daemon, a: std.mem.Allocator, companion_token: []const u8, workspace_id: ?[]const u8, thread_id: ?[]const u8) ![]const u8 {
+            const created = try testIssueResult(try testPrRpc(d, a, companion_decisions.METHOD_CREATE, .{
+                .caller_token = companion_token,
+                .title = "Release",
+                .question = "Release it?",
+                .origin_kind = if (workspace_id == null) "companion" else "crew",
+                .workspace_id = workspace_id,
+                .thread_id = thread_id,
+            }));
+            return created.get("decision").?.object.get("id").?.string;
+        }
+        fn started(d: *Daemon, a: std.mem.Allocator, id: []const u8) !bool {
+            dispatchDecisionContinuationsForTest(d);
+            return d.findChatTurn(try a.print("decision:{s}", .{id})) != null;
+        }
+        fn note(a: std.mem.Allocator, thread_id: []const u8) ![]const u8 {
+            return a.print("The answer is saved, but Verde hasn't passed it on: a supervised chat sends it itself. The chat that waits for it doesn't know it until you send it there, so do that now. Use send_chat_message with workspace_id ws, local_thread_id {s}, and say which question it answers.", .{thread_id});
+        }
+    };
+
+    const phone = try AccessTest.device(daemon, arena, null);
+    const Who = enum { by_key, by_token, by_command, desktop, phone, card };
+    for ([_]access_level.Level{ .supervised, .full_access }) |level| {
+        const works = try AccessTest.running(daemon, companions.HOME_WORKSPACE_ID, juniper.thread_id, .codex, level);
+        defer GateTest.ends(works);
+        works.daemon = daemon;
+        const key = try GateTest.codexKey(daemon, arena, works);
+        for (std.enums.values(Who)) |who| {
+            errdefer std.debug.print("{t}, companion {t}\n", .{ who, level });
+            const crew = try arena.print("crew-{t}-{t}", .{ who, level });
+            _ = try testIssueResult(try AccessTest.open(daemon, arena, crew, "codex", "full_access", .{}));
+            const id = try T.decision(daemon, arena, token, "ws", crew);
+            // An agent that can't have a key has only its token to show.
+            works.codex_key.store(if (who == .by_token) .cannot else .given, .release);
+            const hers = .{ .caller_token = token, .id = id, .answer = "Yes." };
+            const persons = .{ .companion_id = juniper.id, .id = id, .answer = "Yes." };
+            const said = try testIssueResult(switch (who) {
+                .by_key => try GateTest.asks(daemon, arena, companion_decisions.METHOD_RESOLVE, hers, key),
+                .by_token => try GateTest.asks(daemon, arena, companion_decisions.METHOD_RESOLVE, hers, GateTest.no_key),
+                .by_command => try GateTest.asks(daemon, arena, companion_decisions.METHOD_RESOLVE, persons, GateTest.command),
+                .desktop => try testPrRpc(daemon, arena, companion_decisions.METHOD_RESOLVE, persons),
+                .phone => try AccessTest.from(daemon, arena, phone, companion_decisions.METHOD_RESOLVE, persons),
+                .card => try testPrRpc(daemon, arena, "chat.question.answer", .{ .id = id, .answers = .{.{ .id = "answer", .selected = .{}, .text = "Yes." }} }),
+            });
+            const held = level == .supervised and switch (who) {
+                .by_key, .by_token, .by_command => true,
+                .desktop, .phone, .card => false,
+            };
+            try std.testing.expectEqual(!held, try T.started(daemon, arena, id));
+            const saved = (try companion_decisions.findDecision(store.conn, arena, juniper.id, null, id)).?;
+            try std.testing.expectEqualStrings("resolved", saved.status);
+            try std.testing.expectEqualStrings("Yes.", saved.resolution_answer.?);
+            try std.testing.expectEqualStrings(if (held) "not_sent" else "dispatched", saved.continuation_state);
+            if (!held) {
+                _ = try AccessTest.settled(daemon, try arena.print("decision:{s}", .{id}));
+                try std.testing.expect(said.get("note") == null);
+                continue;
+            }
+            const expected = try T.note(arena, crew);
+            try std.testing.expectEqualStrings(expected, said.get("note").?.string);
+            try std.testing.expectEqualStrings("not_sent", said.get("continuation_outcome").?.string);
+            works.codex_key.store(.given, .release);
+            // Asked again, it is the same answer.
+            const again = try testIssueResult(try GateTest.asks(daemon, arena, companion_decisions.METHOD_RESOLVE, .{ .caller_token = token, .id = id, .answer = "No." }, key));
+            try std.testing.expectEqualStrings(expected, again.get("note").?.string);
+            try std.testing.expectEqualStrings("Yes.", again.get("decision").?.object.get("resolution_answer").?.string);
+            try std.testing.expect(!try T.started(daemon, arena, id));
+        }
+    }
+
+    const works = try AccessTest.running(daemon, companions.HOME_WORKSPACE_ID, juniper.thread_id, .codex, .supervised);
+    defer GateTest.ends(works);
+    works.daemon = daemon;
+    const key = try GateTest.codexKey(daemon, arena, works);
+
+    // Her own chat has the answer already, and without a chat nobody waits.
+    for ([_]bool{ true, false }) |own| {
+        const id = try T.decision(daemon, arena, token, if (own) companions.HOME_WORKSPACE_ID else null, if (own) juniper.thread_id else null);
+        const said = try testIssueResult(try GateTest.asks(daemon, arena, companion_decisions.METHOD_RESOLVE, .{ .caller_token = token, .id = id, .answer = "Yes." }, key));
+        try std.testing.expect(!try T.started(daemon, arena, id));
+        if (own) try std.testing.expectEqualStrings("The answer is saved. This decision belongs to your own chat, so nothing was sent: go on with it now.", said.get("note").?.string) else try std.testing.expect(said.get("note") == null);
+    }
+
+    // The same for a question that a chat asked before its turn ended, also when
+    // that turn goes on after a restart and ends again.
+    try chat_links.linkAcross(store.conn, std.testing.allocator, companions.HOME_WORKSPACE_ID, juniper.thread_id, "ws", "crew-card-supervised");
+    try store.conn.exec("insert into chat_turns(turn_id,workspace_id,local_thread_id,status,started_at_ms,provider) values('asks','ws','crew-card-supervised','running',500,'codex')", .{});
+    const asks = .{ .thread_id = "crew-card-supervised", .turn_id = "asks", .title = "Deploy", .questions = .{.{ .id = "where", .kind = "text", .question = "Where to?" }} };
+    const id = (try testIssueResult(try testPrRpc(daemon, arena, "chat.question.create", asks))).get("id").?.string;
+    _ = try testIssueResult(try testPrRpc(daemon, arena, "chat.question.answer", .{ .id = id, .caller_token = token, .escalate = true }));
+    try store.conn.exec("update chat_turns set status='completed', finished_at_ms=550 where turn_id='asks'", .{});
+    const said = try testIssueResult(try GateTest.asks(daemon, arena, companion_decisions.METHOD_RESOLVE, .{ .caller_token = token, .id = id, .answer = "Staging" }, key));
+    try std.testing.expectEqualStrings(try T.note(arena, "crew-card-supervised"), said.get("note").?.string);
+    try std.testing.expect(!try chat_questions.promoteUnclaimedResolvedForTurn(store.conn, "asks", 560));
+    try std.testing.expect(!try T.started(daemon, arena, id));
+
+    // The user answers too, on a card that was still open somewhere. That goes
+    // out once, with the user's words.
+    for ([_]enum { decision, app, question }{ .decision, .app, .question }) |on| for ([_][]const u8{ "Staging", "Nowhere" }) |answer| {
+        errdefer std.debug.print("the user answers too: {t}, {s}\n", .{ on, answer });
+        const crew = try arena.print("both-{t}-{s}", .{ on, answer });
+        _ = try testIssueResult(try AccessTest.open(daemon, arena, crew, "codex", "full_access", .{}));
+        const both = if (on == .question) asked: {
+            try chat_links.linkAcross(store.conn, std.testing.allocator, companions.HOME_WORKSPACE_ID, juniper.thread_id, "ws", crew);
+            try store.conn.exec("insert into chat_turns(turn_id,workspace_id,local_thread_id,status,started_at_ms,provider) values(?,'ws',?,'running',500,'codex')", .{ crew, crew });
+            const question = (try testIssueResult(try testPrRpc(daemon, arena, "chat.question.create", .{ .thread_id = crew, .turn_id = crew, .title = "Deploy", .questions = .{.{ .id = "answer", .kind = "text", .question = "Where to?" }} }))).get("id").?.string;
+            _ = try testIssueResult(try testPrRpc(daemon, arena, "chat.question.answer", .{ .id = question, .caller_token = token, .escalate = true }));
+            try store.conn.exec("update chat_turns set status='completed', finished_at_ms=550 where turn_id=?", .{crew});
+            break :asked question;
+        } else try T.decision(daemon, arena, token, "ws", crew);
+        _ = try testIssueResult(try GateTest.asks(daemon, arena, companion_decisions.METHOD_RESOLVE, .{ .caller_token = token, .id = both, .answer = "Staging" }, key));
+        try std.testing.expect(!try T.started(daemon, arena, both));
+        const by_card = .{ .id = both, .answers = .{.{ .id = "answer", .text = answer }} };
+        const by_app = .{ .companion_id = juniper.id, .id = both, .answer = answer };
+        for (0..2) |time| {
+            const reply = if (on == .app)
+                try testPrRpc(daemon, arena, companion_decisions.METHOD_RESOLVE, by_app)
+            else
+                try testPrRpc(daemon, arena, "chat.question.answer", by_card);
+            // The second time it may be closed: the chat goes on already.
+            if (time == 0) _ = try testIssueResult(reply);
+        }
+        try std.testing.expect(try T.started(daemon, arena, both));
+        const saved = (try companion_decisions.findDecisionRow(store.conn, arena, juniper.id, null, both)).?;
+        try std.testing.expectEqualStrings("dispatched", saved.continuation_state);
+        const turn = try AccessTest.settled(daemon, try arena.print("decision:{s}", .{both}));
+        try std.testing.expect(std.mem.indexOf(u8, turn.request.prompt, answer) != null);
+        if (!std.mem.eql(u8, answer, "Staging")) try std.testing.expect(std.mem.indexOf(u8, turn.request.prompt, "Staging") == null);
+        // Hers changes nothing any more.
+        const late = try testIssueResult(try GateTest.asks(daemon, arena, companion_decisions.METHOD_RESOLVE, .{ .caller_token = token, .id = both, .answer = "Elsewhere" }, key));
+        try std.testing.expect(late.get("note") == null and late.get("continuation_dispatched").?.bool);
+    };
+}
+
+test "a supervised companion passes a question of a chat with full access to the user" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: SwitchTest = undefined;
+    try t.start();
+    defer t.stop();
+    const daemon = &t.daemon;
+    const store = &daemon.store_service.?.store;
+    const juniper = (try companions.create(store, std.testing.io, arena, daemon.pref_path, .{ .name = "Juniper", .provider = "codex", .model = "gpt-5" }, 10)).companion;
+    const token = try caller_token.mintAlloc(arena, companions.HOME_WORKSPACE_ID, juniper.thread_id);
+    const ANSWER = "chat.question.answer";
+
+    const Asked = struct {
+        id: []const u8,
+        chat: []const u8,
+        turn_id: []const u8,
+
+        /// A question of a crew chat whose turn waits for the answer.
+        fn by(s: *SwitchTest, a: std.mem.Allocator, companion_thread: []const u8, chat: []const u8, level: []const u8, kind: []const u8) !@This() {
+            const d = &s.daemon;
+            const conn = d.store_service.?.store.conn;
+            _ = try testIssueResult(try AccessTest.open(d, a, chat, "codex", level, .{}));
+            try chat_links.linkAcross(conn, std.testing.allocator, companions.HOME_WORKSPACE_ID, companion_thread, "ws", chat);
+            const turn_id = try a.print("asks-{s}", .{chat});
+            try conn.exec("insert into chat_turns(turn_id,workspace_id,local_thread_id,status,started_at_ms,provider) values(?,'ws',?,'running',500,'codex')", .{ turn_id, chat });
+            const Option = struct { id: []const u8, label: []const u8 };
+            const options: ?[]const Option = if (std.mem.eql(u8, kind, "single")) &.{ .{ .id = "yes", .label = "Yes" }, .{ .id = "later", .label = "Later" } } else null;
+            const made = try testIssueResult(try testPrRpc(d, a, "chat.question.create", try std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, .{
+                .thread_id = chat,
+                .turn_id = turn_id,
+                .title = "Deploy",
+                .questions = .{.{ .id = "go", .kind = kind, .question = "Deploy now?", .options = options, .allow_other = if (options != null) true else @as(?bool, null) }},
+            }, .{ .emit_null_optional_fields = false }), .{})));
+            return .{ .id = made.get("id").?.string, .chat = chat, .turn_id = turn_id };
+        }
+        /// What the asking tool finds: null while the question is open.
+        fn reads(self: @This(), d: *Daemon, a: std.mem.Allocator) !?[]const u8 {
+            const card = try testIssueResult(try testPrRpc(d, a, "chat.question.get", .{ .id = self.id, .thread_id = self.chat, .turn_id = self.turn_id, .hold = true }));
+            if (std.mem.eql(u8, card.get("status").?.string, "open")) return if (card.get("answers") == null) null else error.TestAnswered;
+            const answer = card.get("answers").?.array.items[0].object;
+            const selected = answer.get("selected").?.array.items;
+            return if (selected.len > 0) selected[0].string else answer.get("text").?.string;
+        }
+        fn started(self: @This(), d: *Daemon, a: std.mem.Allocator) !bool {
+            dispatchDecisionContinuationsForTest(d);
+            return d.findChatTurn(try a.print("decision:{s}", .{self.id})) != null;
+        }
+        /// Refused with `text`, and nothing about the question changed.
+        fn refuses(self: @This(), d: *Daemon, a: std.mem.Allocator, companion_id: []const u8, reply: std.json.Value, before: companion_decisions.Decision, text: []const u8) !void {
+            try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(reply));
+            try std.testing.expectEqualStrings(text, GateTest.says(reply));
+            try std.testing.expectEqualDeep(before, try self.row(d, a, companion_id));
+            try std.testing.expect(!try self.started(d, a));
+        }
+        fn row(self: @This(), d: *Daemon, a: std.mem.Allocator, companion_id: []const u8) !companion_decisions.Decision {
+            return (try companion_decisions.findDecisionRow(d.store_service.?.store.conn, a, companion_id, null, self.id)).?;
+        }
+        fn ends(self: @This(), d: *Daemon) !void {
+            try d.store_service.?.store.conn.exec("update chat_turns set status='completed', finished_at_ms=550 where turn_id=?", .{self.turn_id});
+        }
+        /// What the user can do with the open card; null when there is none.
+        fn actions(self: @This(), d: *Daemon, a: std.mem.Allocator) !?usize {
+            const cards = (try testIssueResult(try testPrRpc(d, a, "chat.question.list", .{}))).get("items").?.array.items;
+            for (cards) |card| if (std.mem.eql(u8, card.object.get("id").?.string, self.id)) return card.object.get("actions").?.array.items.len;
+            return null;
+        }
+    };
+
+    const yes = .{.{ .id = "go", .selected = .{"yes"} }};
+    const refusal = "This answer wasn't given: the chat that asked has full access, and this one is supervised. The question is still open. Ask the user instead: call answer_question for it again with escalate=true and a short title, ask and why, and without answers.";
+    for ([_]access_level.Level{ .supervised, .full_access }) |level| {
+        const works = try AccessTest.running(daemon, companions.HOME_WORKSPACE_ID, juniper.thread_id, .codex, level);
+        defer GateTest.ends(works);
+        works.daemon = daemon;
+        const key = try GateTest.codexKey(daemon, arena, works);
+        // `runs_full`: supervised by now, but its turn still has full access.
+        for ([_]enum { full, supervised, runs_full }{ .full, .supervised, .runs_full }) |asker| for ([_]bool{ false, true }) |over| {
+            errdefer std.debug.print("companion {t}, asker {t}, turn over: {}\n", .{ level, asker, over });
+            const chat = try arena.print("{t}-{t}-{}", .{ level, asker, over });
+            const asks = try Asked.by(&t, arena, juniper.thread_id, chat, if (asker == .full) "full_access" else "supervised", "yes_no");
+            const turn: ?*ChatTurn = if (asker == .runs_full) try AccessTest.running(daemon, "ws", chat, .codex, .full_access) else null;
+            defer if (turn) |running| GateTest.ends(running);
+            if (turn) |running| running.daemon = daemon;
+            if (over) try asks.ends(daemon);
+            const hers = .{ .id = asks.id, .caller_token = token, .answers = yes };
+            const before = try asks.row(daemon, arena, juniper.id);
+            const reply = try GateTest.asks(daemon, arena, ANSWER, hers, key);
+            if (level == .supervised and asker != .supervised) {
+                try asks.refuses(daemon, arena, juniper.id, reply, before, refusal);
+                if (!over) try std.testing.expect(try asks.reads(daemon, arena) == null);
+                try std.testing.expect(try asks.actions(daemon, arena) == null);
+                // The user gets it instead, and the answer arrives.
+                _ = try testIssueResult(try GateTest.asks(daemon, arena, ANSWER, .{ .id = asks.id, .caller_token = token, .escalate = true, .title = "Deploy the site", .ask = "Deploy it now?", .why = "The crew is ready." }, key));
+                try std.testing.expectEqual(3, try asks.actions(daemon, arena));
+                if (turn) |running| GateTest.ends(running);
+                _ = try testIssueResult(try testPrRpc(daemon, arena, ANSWER, .{ .id = asks.id, .answers = yes }));
+            } else {
+                if (turn) |running| GateTest.ends(running);
+                _ = try testIssueResult(reply);
+            }
+            if (over) {
+                try std.testing.expectEqualStrings("resolved", (try asks.row(daemon, arena, juniper.id)).status);
+                // Beside the turn that ran, the answer may have joined it or waits.
+                if (asker != .runs_full) try std.testing.expect(try asks.started(daemon, arena));
+            } else try std.testing.expectEqualStrings("yes", (try asks.reads(daemon, arena)).?);
+        };
+    }
+
+    // "You decide": she picks from what is offered, or gives the question back.
+    const delegated = "This answer wasn't given: the chat that asked has full access, and this one is supervised, so you can only pick from the answers the question offers. It is still open. Pick one of them, or give the question back to the user: call answer_question again with escalate=true and without answers.";
+    for ([_]access_level.Level{ .supervised, .full_access }) |level| for ([_][]const u8{ "single", "text" }) |kind| {
+        errdefer std.debug.print("decides: companion {t}, {s}\n", .{ level, kind });
+        const works = try AccessTest.running(daemon, companions.HOME_WORKSPACE_ID, juniper.thread_id, .codex, level);
+        defer GateTest.ends(works);
+        works.daemon = daemon;
+        const key = try GateTest.codexKey(daemon, arena, works);
+        const asks = try Asked.by(&t, arena, juniper.thread_id, try arena.print("decide-{t}-{s}", .{ level, kind }), "full_access", kind);
+        const back = .{ .id = asks.id, .caller_token = token, .escalate = true };
+        _ = try testIssueResult(try GateTest.asks(daemon, arena, ANSWER, back, key));
+        const left = try std.json.parseFromSliceLeaky(std.json.Value, arena, try arena.print("{{\"id\":\"{s}\",\"answers\":[],\"action\":\"delegate\"}}", .{asks.id}), .{});
+        _ = try testIssueResult(try testPrRpc(daemon, arena, ANSWER, left));
+        // She is told about it.
+        try store.conn.exec("insert into chat_turns(turn_id,workspace_id,local_thread_id,status,started_at_ms,provider) values(?,?,?,'completed',600,'codex')", .{ try arena.print("child-event:question:delegate:{s}", .{asks.id}), companions.HOME_WORKSPACE_ID, juniper.thread_id });
+        try std.testing.expect(try asks.actions(daemon, arena) == null);
+        const single = std.mem.eql(u8, kind, "single");
+        const own_raw = try arena.print("{{\"id\":\"{s}\",\"caller_token\":\"{s}\",\"answers\":[{{\"id\":\"go\",\"{s}\":\"delete it\"}}]}}", .{ asks.id, token, if (single) "other" else "text" });
+        const own = try std.json.parseFromSliceLeaky(std.json.Value, arena, own_raw, .{});
+        const before = try asks.row(daemon, arena, juniper.id);
+        if (level == .full_access) {
+            // As before: her words count, and there is no way back.
+            try std.testing.expect((try GateTest.asks(daemon, arena, ANSWER, back, key)).object.get("error") != null);
+            _ = try testIssueResult(try GateTest.asks(daemon, arena, ANSWER, own, key));
+            try std.testing.expectEqualStrings("resolved", (try asks.row(daemon, arena, juniper.id)).status);
+            continue;
+        }
+        try asks.refuses(daemon, arena, juniper.id, try GateTest.asks(daemon, arena, ANSWER, own, key), before, delegated);
+        try std.testing.expect(try asks.reads(daemon, arena) == null);
+        if (single) {
+            _ = try testIssueResult(try GateTest.asks(daemon, arena, ANSWER, .{ .id = asks.id, .caller_token = token, .answers = yes }, key));
+            try std.testing.expectEqualStrings("yes", (try asks.reads(daemon, arena)).?);
+            continue;
+        }
+        _ = try testIssueResult(try GateTest.asks(daemon, arena, ANSWER, back, key));
+        // The user has it again, without "You decide", and counts as who answered.
+        try std.testing.expectEqual(2, try asks.actions(daemon, arena));
+        try std.testing.expect((try testPrRpc(daemon, arena, ANSWER, left)).object.get("error") != null);
+        try std.testing.expect((try asks.row(daemon, arena, juniper.id)).delegated_at_ms == null);
+        _ = try testIssueResult(try testPrRpc(daemon, arena, ANSWER, .{ .id = asks.id, .answers = .{.{ .id = "go", .text = "Tomorrow" }} }));
+        try std.testing.expectEqualStrings("Tomorrow", (try asks.reads(daemon, arena)).?);
+    };
+}
 
 test "a message for a chat that became supervised waits instead of joining a turn with full access" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);

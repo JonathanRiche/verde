@@ -61,7 +61,8 @@ pub const DEFAULT_MIN_INTERVENING_TURNS: i64 = 2;
 pub const PERSONA_TOOLS_NOTE =
     \\- Pending decisions: ask_user already tracks a structured form. For decisions requested in prose, use `record_decision` (include title, ask, why, and origin_kind crew plus workspace_id/thread_id/turn_id if crew work is waiting on it).
     \\- Keep unrelated work moving: never treat silence or unrelated replies about other topics as approval or resolution. Resurface due items briefly in one grouped note when `<pending_decisions>` marks them due; leave quietly-tracked items alone unless the user asks or answers them.
-    \\- Resolving decisions: when the user gives a clear natural-language answer, call `resolve_decision` once (with the exact answer; Verde routes it back to waiting work at most once). If an answer is ambiguous or could apply to multiple open decisions, call `update_decision` with `action: "clarify"` and ask one short clarifying question without acting. Call `update_decision` with `action: "snooze"`, `"dismiss"`, or `"retire"` when the user defers/drops an item or the underlying work is obsolete.
+    \\- Resolving decisions: when the user gives a clear natural-language answer, call `resolve_decision` once (with the exact answer; Verde routes it back to waiting work at most once. In a supervised chat Verde only saves it: send it yourself as the result says). If an answer is ambiguous or could apply to multiple open decisions, call `update_decision` with `action: "clarify"` and ask one short clarifying question without acting. Call `update_decision` with `action: "snooze"`, `"dismiss"`, or `"retire"` when the user defers/drops an item or the underlying work is obsolete.
+    \\- Crew questions: a supervised chat can't answer for a chat with full access. Pass such a question to the user with `answer_question` and `escalate: true`.
 ;
 
 pub const Failure = error{
@@ -224,7 +225,7 @@ pub const Decision = struct {
     continuation_key: ?[]const u8 = null,
     continuation_dispatched_at_ms: ?i64 = null,
     continuation_turn_id: ?[]const u8 = null,
-    /// "none" | "pending" | "dispatched" | "failed".
+    /// "none" | "pending" | "held" | "dispatched" | "failed" | `NOT_SENT`.
     continuation_state: []const u8 = "none",
     continuation_attempts: i64 = 0,
     continuation_last_error: ?[]const u8 = null,
@@ -326,6 +327,10 @@ pub const UpdateInput = struct {
     current_turn: ?i64 = null,
 };
 
+/// `continuation_state` of an answer that a supervised chat gave. Verde keeps it
+/// and never sends it: that chat does, as a message of its own.
+pub const NOT_SENT = "not_sent";
+
 pub const ResolveInput = struct {
     user_scope: ?[]const u8 = null,
     answer: []const u8,
@@ -333,6 +338,10 @@ pub const ResolveInput = struct {
     /// When true (default) and the decision names a target (workspace_id, thread_id),
     /// caller routes the answer back to that waiting thread exactly once.
     route_to_target: bool = true,
+    /// A supervised chat answers: `NOT_SENT` instead of routing.
+    held: bool = false,
+    /// The user answers: their answer takes the place of one that is `NOT_SENT`.
+    by_user: bool = false,
     /// An inline reply outside the companion conversation still needs a recipient.
     fallback_thread: ?[]const u8 = null,
 };
@@ -1039,7 +1048,17 @@ pub fn resolveDecision(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id
     const is_question = std.mem.eql(u8, existing.origin_kind, "question");
     const direct_companion_question = is_question and std.mem.eql(u8, existing.workspace_id orelse "", HOME);
     if (std.mem.eql(u8, existing.status, "resolved")) {
+        if (input.by_user and !input.held and input.route_to_target and std.mem.eql(u8, existing.continuation_state, NOT_SENT) and !try isStaleCrew(conn, arena, existing)) {
+            try conn.exec(
+                "update companion_decisions set resolution_answer=?,resolution_message_id=?,delegated_at_ms=null," ++
+                    "continuation_state='pending',continuation_next_retry_at_ms=?,resolved_at_ms=?,updated_at_ms=? where id=?",
+                .{ answer, source_message_id, now_ms, now_ms, now_ms, existing.id },
+            );
+            const taken_over = (try findDecisionForCompanion(conn, arena, companion_id, user_scope, id)) orelse return error.NotFound;
+            return .{ .decision = taken_over, .already_resolved = false, .should_dispatch_continuation = true };
+        }
         const pending_retry = input.route_to_target and
+            !input.held and
             !direct_companion_question and
             existing.workspace_id != null and
             existing.thread_id != null and
@@ -1052,8 +1071,9 @@ pub fn resolveDecision(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id
     const continuation_key = try std.fmt.allocPrint(arena, "decision:{s}", .{id});
     const fallback = if (existing.thread_id == null and existing.runtime_id == null) input.fallback_thread else null;
     const has_target = fallback != null or (existing.workspace_id != null and existing.thread_id != null);
-    const want_dispatch = input.route_to_target and has_target and !direct_companion_question;
-    const cont_state: []const u8 = if (want_dispatch) "pending" else "none";
+    const has_receiver = has_target and !direct_companion_question;
+    const want_dispatch = input.route_to_target and !input.held and has_receiver;
+    const cont_state: []const u8 = if (want_dispatch) "pending" else if (input.held and has_receiver) NOT_SENT else "none";
     const next_retry: ?i64 = if (want_dispatch) now_ms else null;
     try conn.exec(
         "update companion_decisions set status='resolved', resolution_answer=?, resolution_message_id=?, " ++
@@ -1066,6 +1086,7 @@ pub fn resolveDecision(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id
     const updated = (try findDecisionForCompanion(conn, arena, companion_id, user_scope, id)) orelse return error.NotFound;
     if (conn.changes() == 0) {
         const pending_retry = input.route_to_target and
+            !input.held and
             !direct_companion_question and
             updated.workspace_id != null and
             updated.thread_id != null and
@@ -1079,6 +1100,20 @@ pub fn resolveDecision(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id
         .already_resolved = false,
         .should_dispatch_continuation = should_dispatch,
     };
+}
+
+/// What the chat that resolved a decision has to do itself, or null when Verde
+/// takes care of the answer or nobody waits for it. `own_thread` is the
+/// companion's chat.
+pub fn notSentNote(conn: zqlite.Conn, arena: std.mem.Allocator, d: Decision, own_thread: []const u8) !?[]const u8 {
+    if (!std.mem.eql(u8, d.continuation_state, NOT_SENT)) return null;
+    const workspace = d.workspace_id orelse return null;
+    const thread = d.thread_id orelse return null;
+    if (std.mem.eql(u8, workspace, HOME) and std.mem.eql(u8, thread, own_thread))
+        return "The answer is saved. This decision belongs to your own chat, so nothing was sent: go on with it now.";
+    const host = d.runtime_id orelse try inferRemoteRuntimeId(conn, arena, d.companion_id, workspace, thread);
+    const there = if (host) |id| try std.fmt.allocPrint(arena, ", host {s}", .{id}) else "";
+    return try std.fmt.allocPrint(arena, "The answer is saved, but Verde hasn't passed it on: a supervised chat sends it itself. The chat that waits for it doesn't know it until you send it there, so do that now. Use send_chat_message with workspace_id {s}, local_thread_id {s}{s}, and say which question it answers.", .{ workspace, thread, there });
 }
 
 /// Records confirmed delivery of the single continuation for a resolved

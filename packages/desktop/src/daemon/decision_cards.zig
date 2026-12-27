@@ -91,8 +91,8 @@ pub fn answer(conn: zqlite.Conn, a: Allocator, params: Value, now: i64) !?Result
     }
     try form.validateAnswers(a, card.questions, submitted);
     const text = std.mem.trim(u8, try questions.required(submitted.array.items[0], "text"), " \n\t\r");
-    if (!d.isActive() and !eq(u8, d.resolution_answer orelse "", text)) return error.InvalidState;
-    const resolved = try decisions.resolveDecision(conn, a, owner_id, id, .{ .answer = text, .fallback_thread = owner.thread_id }, now);
+    if (!d.isActive() and !eq(u8, d.continuation_state, decisions.NOT_SENT) and !eq(u8, d.resolution_answer orelse "", text)) return error.InvalidState;
+    const resolved = try decisions.resolveDecision(conn, a, owner_id, id, .{ .answer = text, .by_user = true, .fallback_thread = owner.thread_id }, now);
     card.status = "resolved";
     card.answers = submitted;
     return .{ .card = card, .dispatch = if (resolved.should_dispatch_continuation) resolved.decision else null };

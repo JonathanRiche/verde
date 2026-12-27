@@ -374,6 +374,11 @@ pub fn heldFolder(params: std.json.Value) ?[]const u8 {
     };
 }
 
+/// An answer steers the chat that asked as much as a message does.
+pub const ANSWER = "This answer wasn't given: the chat that asked has full access, and this one is supervised. The question is still open. Ask the user instead: call answer_question for it again with escalate=true and a short title, ask and why, and without answers.";
+/// The user left this one to the companion.
+pub const DELEGATED_ANSWER = "This answer wasn't given: the chat that asked has full access, and this one is supervised, so you can only pick from the answers the question offers. It is still open. Pick one of them, or give the question back to the user: call answer_question again with escalate=true and without answers.";
+
 pub const POINTER = "Clicking at a position isn't available in a supervised chat, because nobody could tell what it would hit. Name the element instead: find it with inspect_browser_page, then use click_browser_element.";
 pub const ADDRESS = "A supervised chat can only open web addresses that start with http:// or https://. Nothing was opened.";
 pub const NOT_WEB = "A supervised chat can only read and use pages on the web. This one isn't, so nothing was done.";

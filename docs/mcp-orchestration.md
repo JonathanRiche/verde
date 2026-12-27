@@ -446,10 +446,12 @@ Crew forms go first to the owning companion. Call `answer_question` with
 the companion's `caller_token`, card `id` and `answers` only within previously
 granted authority. For a human decision, pass `escalate: true` in place of
 `answers` and supply a short `title`, plain-language `ask` and one or two
-sentences of `why`. Only an explicit escalation puts a crew question in
-Needs you. A timeout or idle companion keeps it private. Avoid duplicating the
-form with `record_decision`. A structured answer never grants a provider
-tool approval.
+sentences of `why`. A supervised companion can't answer for a chat with full
+access and escalates its questions. Where the user chose "You decide", it picks
+one of the offered answers or gives the question back with `escalate: true`.
+Only an explicit escalation puts a crew question in Needs you. A timeout or idle
+companion keeps it private. Avoid duplicating the form with `record_decision`. A
+structured answer never grants a provider tool approval.
 
 Clients check `chat.questions.v1` before calling `chat.question.list`.
 Omit `thread_id` for open human questions across chats, or supply it for
@@ -463,7 +465,10 @@ using `title`, `ask`, `why`, `origin_kind: "crew"`, and the waiting
 target). Never paste logs or a child report into these fields. Legacy
 `question` and `relevance` are accepted as aliases. The person can reply to
 the text prompt with ID `answer`. Verde routes it through the existing
-decision continuation once. View details uses the companion conversation
+decision continuation once. An answer that a supervised chat saves with
+`resolve_decision` isn't routed: the result has `continuation_outcome:
+"not_sent"` and a `note` with the chat to send it to, and the supervised chat
+sends it with `send_chat_message`. View details uses the companion conversation
 and `context_message_id`. Unlinking or replacing a task retires its request.
 
 For actions advertised by a card, submit `{id, answers: [], action}`.
