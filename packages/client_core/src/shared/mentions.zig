@@ -465,12 +465,14 @@ pub fn expandDraftMentions(a: A, draft: []const u8, chips: []const DraftChip) A.
     if (chips.len == 0) return a.dupe(u8, draft);
 
     const tokens = try a.alloc([]u8, chips.len);
+    var made: usize = 0;
     defer {
-        for (tokens) |t| a.free(t);
+        for (tokens[0..made]) |t| a.free(t);
         a.free(tokens);
     }
     for (chips, 0..) |chip, idx| {
         tokens[idx] = try formatToken(a, chip.ref);
+        made += 1;
     }
 
     const Replacement = struct {
@@ -1165,6 +1167,20 @@ test "a mention link that decodes to something invalid leaves no memory behind" 
         try std.testing.expect(parseHref(href) != null);
         try std.testing.expect(try parseHrefAlloc(a, href, "Title") == null);
     }
+}
+
+test "expanding mentions survives running out of memory at any point" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(a: A) !void {
+            const ref: MentionRef = .{ .kind = .chat, .title = "Fix pins", .workspace_id = "ws_1", .thread_id = "th_2" };
+            const expanded = try expandDraftMentions(a, "See @one and @two", &.{
+                .{ .placeholder = "@one", .ref = ref },
+                .{ .placeholder = "@two", .ref = ref },
+                .{ .placeholder = "@gone", .ref = ref },
+            });
+            a.free(expanded);
+        }
+    }.run, .{});
 }
 
 test "searchAndRank orders recently active companions, then recent chats, then files" {
