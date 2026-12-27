@@ -4824,13 +4824,16 @@ pub fn withoutPrivateChatsAlloc(allocator: std.mem.Allocator, pref_path: []const
 
 const LIMIT_UNCHECKED = "Verde can't check right now whether this chat may use this tool. Try again in a moment.";
 
+/// Tests only: who a tool call is said to come from, and what it is answered.
+threadlocal var test_tool_caller: ?*const fn (tool: []const u8, caller: ?request_caller.Agent) error{OutOfMemory}!?[]u8 = null;
+
 /// Why the calling agent may not use `tool`, because of the device its chat
 /// works for (daemon/limited_device.zig), or null. The daemon knows for whom,
 /// and the desktop app, which runs many of the tools, doesn't. Caller frees.
 fn limitedToolRefusalAlloc(allocator: std.mem.Allocator, tool: []const u8) !?[]u8 {
     if (limited_device.agentMayUseTool(tool) orelse false) return null;
     // The daemon of the person who runs the tests is not theirs to ask.
-    if (builtin.is_test) return null;
+    if (builtin.is_test) return if (test_tool_caller) |seen| seen(tool, request_caller.current) else null;
     const pref_path = try prefPath(allocator);
     defer allocator.free(pref_path);
     const answer = daemon_client.requestAllocWithTimeout(allocator, pref_path, request_caller.METHOD_FILTER, .{}, 1, PRIVATE_FILTER_ASK_MS) catch |err|
@@ -6389,6 +6392,8 @@ fn recordMcpOutcome(
     response: []const u8,
     duration_ms: u64,
 ) void {
+    // The log of the person who runs the tests is not theirs to write.
+    if (builtin.is_test) return;
     recordMcpOutcomeFallible(allocator, io, transport, client, request, response, duration_ms) catch |err| {
         mcp_log.warn("MCP telemetry append failed: {s}", .{@errorName(err)});
     };
@@ -13371,6 +13376,32 @@ test "MCP requests that are nested too deep are refused, and deep results pass u
     const passed = try mcpToolResponseWithNameAlloc(a, page, "evaluate_browser_js");
     defer a.free(passed);
     try std.testing.expectEqualStrings(page, passed);
+}
+
+test "a tool call says that it is one, over stdio as over HTTP" {
+    const T = struct {
+        threadlocal var caller: ?request_caller.Agent = null;
+        fn seen(_: []const u8, from: ?request_caller.Agent) error{OutOfMemory}!?[]u8 {
+            caller = from;
+            return try std.testing.allocator.dupe(u8, "not here");
+        }
+    };
+    const allocator = std.testing.allocator;
+    test_tool_caller = T.seen;
+    defer test_tool_caller = null;
+    const call = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"evaluate_browser_js\",\"arguments\":{\"script\":\"1\"}}}";
+    var writer: std.Io.Writer.Allocating = .init(allocator);
+    defer writer.deinit();
+    var server: McpStdio = .{ .allocator = allocator, .io = std.testing.io, .out = .{ .io = std.testing.io, .stdout_writer = &writer.writer }, .default_workspace = null, .default_owner = "test-owner" };
+    try server.answer(call);
+    try std.testing.expect(std.mem.indexOf(u8, writer.written(), "not here") != null);
+    // Only tools carry keys, so the daemon has to know that this is one.
+    try std.testing.expect(T.caller.?.over_mcp);
+    try std.testing.expect(request_caller.current == null);
+    T.caller = null;
+    const response = (try handleMcpHttpRequest(allocator, std.testing.io, call, .{ .protocol_version = "2025-06-18", .client_name = "test", .owner = "test-owner" })).?;
+    defer allocator.free(response);
+    try std.testing.expect(T.caller.?.over_mcp);
 }
 
 test "MCP tool argument failures answer the call instead of ending the server" {
