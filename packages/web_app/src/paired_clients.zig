@@ -116,7 +116,8 @@ pub const Manager = struct {
             return self.forwardUnchecked(allocator, io, claims, lowered, daemon, stamps_all);
         }
         const requested = params.object.get("access_mode") orelse .null;
-        // Missing, null and unrecognized values all mean full_access to the daemon.
+        // Missing, null and unrecognized values mean the chat's own level to the
+        // daemon, which can be full_access.
         const clamped = shell or requested != .string or !std.mem.eql(u8, requested.string, "supervised");
         if (!clamped) return self.forwardUnchecked(allocator, io, claims, raw, daemon, stamps_all);
         if (!shell) try params.object.put(parsed.arena.allocator(), "access_mode", .{ .string = "supervised" });

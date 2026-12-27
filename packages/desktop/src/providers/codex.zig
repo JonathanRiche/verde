@@ -6,6 +6,7 @@ const provider_diagnostics = @import("diagnostics.zig");
 const chat_temp = @import("chat_temp.zig");
 const codex_agents = @import("codex_agents.zig");
 const codex_chat_keys = @import("codex_chat_keys.zig");
+const codex_conversations = @import("codex_conversations.zig");
 const codex_full_access = @import("codex_full_access.zig");
 const codex_launch = @import("codex_launch.zig");
 const codex_orphans = @import("codex_orphans.zig");
@@ -14,6 +15,7 @@ const codex_project = @import("codex_project.zig");
 const codex_reviewer = @import("codex_reviewer.zig");
 const codex_stop = @import("codex_stop.zig");
 const chat_keys = @import("../daemon/chat_keys.zig");
+const access_level = @import("../daemon/access_level.zig");
 const secret_text = @import("../daemon/secret_text.zig");
 const provider_mcp = @import("mcp.zig");
 const platform_process = @import("../platform/process.zig");
@@ -1580,6 +1582,7 @@ pub const Client = struct {
             // to a pipe that this process reads to the end.
             .stdout = .ignore,
             .stderr = stderr,
+            .for_all_chats = true,
             // The app-server is shared across projects and outlives individual
             // workspaces. Keep its process cwd daemon-owned; request cwd is
             // carried explicitly by each thread/list/start/resume RPC.
@@ -3125,6 +3128,12 @@ pub const Client = struct {
         thread_id: []const u8,
         request: provider_types.SendPromptRequest,
     ) ![]u8 {
+        const level = conversationLevel(request);
+        try noteConversation(thread_id, level);
+        // A title has no sub-agents. Whether a chat has a key was settled when
+        // it was loaded.
+        if (level == .supervised and !(if (chatKeyTurn(request)) |turn| turn.outcome.load(.acquire) == .given else !request.mid_task_reply))
+            codex_conversations.noteSupervisedWithoutKey();
         const request_id = try self.sendTurnStartRequest(thread_id, request);
         var turn_started = false;
         var told_goal_paused = false;
@@ -3134,7 +3143,7 @@ pub const Client = struct {
         defer reply.deinit(allocator);
         // Collab children live inside the turn that spawned them, so their
         // routing table dies with it.
-        var collab_agents: CollabAgentTracker = .{ .allocator = self.allocator };
+        var collab_agents: CollabAgentTracker = .{ .allocator = self.allocator, .level = level };
         defer collab_agents.deinit();
         var unplaced: UnplacedRequests = .{ .allocator = self.allocator };
         defer unplaced.deinit();
@@ -3702,6 +3711,8 @@ pub const Client = struct {
         request: provider_types.RunSlashCommandRequest,
         use: *const codex_full_access.Use,
     ) !struct { text: []u8, refused: bool } {
+        try noteConversation(thread_id, if (request.supervised) .supervised else .full_access);
+        if (request.supervised) codex_conversations.noteSupervisedWithoutKey();
         const id = try self.sendReviewStartRequest(thread_id, request.args);
         // Codex waits for an answer to what it asks, which older versions do
         // here. A command can't show a card.
@@ -4223,6 +4234,20 @@ fn chatKeyTurn(request: provider_types.SendPromptRequest) ?codex_chat_keys.Turn 
     return if (request.mid_task_reply) null else codex_chat_keys.currentTurn();
 }
 
+/// A side reply only reads, whatever its chat may do.
+fn conversationLevel(request: provider_types.SendPromptRequest) access_level.Level {
+    return if (request.sandbox_mode == .danger_full_access and !request.mid_task_reply) .full_access else .supervised;
+}
+
+/// Codex's ids always fit. A conversation Verde could not note is one it does
+/// not know.
+fn noteConversation(id: []const u8, level: access_level.Level) error{OutOfMemory}!void {
+    codex_conversations.note(id, level) catch |err| switch (err) {
+        error.InvalidId => {},
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+}
+
 fn chatKeyWait(request: ?provider_types.SendPromptRequest) ReadWait {
     return .{ .request = request, .idle_timeout_ms = CHAT_KEY_IDLE_TIMEOUT_MS };
 }
@@ -4484,6 +4509,7 @@ fn ownedServerAccess(
 /// The owned app-server is gone or about to be, and with it what it was told.
 fn forgetSocketTokenLocked() void {
     codex_chat_keys.forgetAll();
+    codex_conversations.forgetAll();
     std.crypto.secureZero(u8, &shared_server_state.socket_token);
     shared_server_state.socket_locked = false;
     shared_server_state.server_process = null;
@@ -6802,6 +6828,8 @@ const CollabAgentTracker = struct {
     };
 
     allocator: std.mem.Allocator,
+    /// What the turn runs at, and its children with it.
+    level: ?access_level.Level = null,
     children: std.StringHashMapUnmanaged(Child) = .empty,
 
     fn deinit(self: *CollabAgentTracker) void {
@@ -6820,6 +6848,7 @@ const CollabAgentTracker = struct {
     fn track(self: *CollabAgentTracker, child_thread_id: []const u8, parent_call_id: []const u8) !void {
         if (child_thread_id.len == 0 or parent_call_id.len == 0) return;
         if (self.children.contains(child_thread_id)) return;
+        if (self.level) |level| try noteConversation(child_thread_id, level);
         const key = try self.allocator.dupe(u8, child_thread_id);
         errdefer self.allocator.free(key);
         const call_id = try self.allocator.dupe(u8, parent_call_id);
@@ -11935,6 +11964,40 @@ test "only a chat's own turn hands Codex a key" {
     std.testing.allocator.free(result.thread_id);
     std.testing.allocator.free(result.reply_text);
     try std.testing.expectEqual(.withheld, outcome.load(.acquire));
+}
+
+test "Verde remembers what level a Codex chat ran at, and whether without a key" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    for ([_]bool{ true, false }) |keyed| {
+        var t: ChatKeyTest = .{ .codex = .{ .version = if (keyed) "0.146.0" else "0.145.9" } };
+        try t.start(true);
+        defer t.stop();
+        const stranger: codex_conversations.Call = .{ .thread = "somebody" };
+        const run = struct {
+            fn run(test_: *ChatKeyTest, thread_id: ?[]const u8, mode: provider_types.SandboxMode) !void {
+                var outcome: std.atomic.Value(codex_chat_keys.Outcome) = .init(.undecided);
+                codex_chat_keys.setTurn(.{ .registry = &test_.registry, .allocator = std.testing.allocator, .chat = ChatKeyTest.chat("boss"), .outcome = &outcome });
+                defer codex_chat_keys.setTurn(null);
+                const result = try ChatKeyTest.prompt(.{ .prompt = "hi", .cwd = "/repo", .thread_id = thread_id, .sandbox_mode = mode });
+                std.testing.allocator.free(result.thread_id);
+                std.testing.allocator.free(result.reply_text);
+            }
+        }.run;
+        const boss: codex_conversations.Call = .{ .thread = "c-0", .session = "c-0" };
+        try run(&t, null, .danger_full_access);
+        try std.testing.expect(boss.level() == .full_access and !stranger.mayBeSupervised());
+        // A title is no chat, and has no sub-agents.
+        const title = try ChatKeyTest.prompt(.{ .prompt = "hi", .sandbox_mode = .workspace_write });
+        std.testing.allocator.free(title.thread_id);
+        std.testing.allocator.free(title.reply_text);
+        try std.testing.expect((codex_conversations.Call{ .thread = "c-1" }).level() == .supervised and !stranger.mayBeSupervised());
+        try run(&t, "c-0", .workspace_write);
+        try std.testing.expect(boss.level() == .supervised);
+        try std.testing.expectEqual(!keyed, stranger.mayBeSupervised());
+        // All of it is over with the app-server.
+        try adoptOwnedServerForTest(t.server.url, &t.token);
+        try std.testing.expect(boss.level() == null and !stranger.mayBeSupervised());
+    }
 }
 
 fn ownProcessForTest() codex_peer.Process {

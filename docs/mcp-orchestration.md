@@ -112,6 +112,9 @@ result's `access_mode` says what the chat got, and `access_note` why.
   chat has ended, or create it with `access_mode: "supervised"`. A companion
   passes her `caller_token` to the schedule tools and `propose_routine`, which
   tells Verde who asks also when her agent sends no key.
+- A supervised chat can't put a chat or a schedule under another chat that has
+  full access, as that one would act on what comes back. It names itself, or no
+  parent. Under itself and under supervised chats it opens them as before.
 - The user can always change a schedule, and set its level with
   `verde schedule access <id> supervised|full_access`. A schedule the user moves
   to an agent that never asks has full access.
@@ -119,6 +122,9 @@ result's `access_mode` says what the chat got, and `access_note` why.
   supervised chat to an agent that doesn't ask.
 - An open that waits for the user to allow the workspace keeps the level its
   opener had when it asked.
+- A message from the user that names no level, or one Verde doesn't know, runs at
+  the level its chat has and leaves that as it is. A chat that has none, or is
+  new, gets full access. An update of a chat that names no level leaves it alone.
 - A message that waits behind a running turn runs at the level its chat has by
   then. A level the user picks with a message is set on the chat when it is
   sent, so whatever the user does last counts. An agent that asked for less than
@@ -142,10 +148,17 @@ Nothing changes for chats the user opens in an app or at a shell prompt. The
 rule is `packages/desktop/src/daemon/access_level.zig`. It covers opening chats.
 What a supervised chat may do with Verde's tools is in
 `packages/desktop/src/daemon/action_gate.zig`. Neither can see an agent that
-poses as the user (`daemon/approval_policy.zig`) or one started in a terminal. Something that a supervised chat left running can still open chats, and
-create, change or run schedules, with full access once that chat's turn has
-ended: with the tools in a Codex chat without a key (see below), and with the
-`verde` command in any chat.
+poses as the user (`daemon/approval_policy.zig`) or one started in a terminal.
+
+What a supervised chat leaves running keeps its level when the turn has ended,
+for Verde's tools and for the `verde` command. An agent's process says what its
+turn had. So does one beside the turns, such as for a title or a slash command.
+Codex and OpenCode run all chats in one process, so there Verde goes by
+the conversation they name in a call and in each shell. A tool call that a
+command makes through `verde mcp` counts like a command. This only ever gives an
+agent less, and never touches terminals or what the user starts. An older Codex
+names a sub-agent only by itself, so once a supervised Codex chat without a key
+has run, one that Verde doesn't know counts as supervised.
 
 Completion, failure, cancellation, and approval-needed events enter a durable
 outbox. A running parent receives a steering message when its provider supports
@@ -301,6 +314,15 @@ grandparent.
 explicit milestone to the parent that asked for its work without ending its
 turn or task. The parent receives it as a `running` child notification. Use it
 for news the parent needs before the child finishes, not for routine progress.
+
+Both reports and `ask_user` speak for a running turn, and reach whoever its chat
+works for. So an agent can only name a turn of its own chat; any other returns
+`access_denied`, and the agent says it in its reply instead. A turn ID from
+earlier in the chat counts for the turn that runs now. Verde knows the chat by
+its key, or by the conversation that Codex and OpenCode name. An agent that shows
+neither, like Pi or a custom one, reports for a turn of such an agent. While a
+supervised one of them is at work, that turn has to be supervised too, as nothing
+tells the two apart.
 
 Human messages always go ahead of automatic child notifications in a parent's
 queue. A human message steered into an automatic notification turn is always

@@ -12,6 +12,8 @@ const platform_process = @import("../platform/process.zig");
 const platform_runtime = @import("platform_runtime");
 const process_env = @import("../platform/env.zig");
 const provider_types = @import("types.zig");
+const codex_conversations = @import("codex_conversations.zig");
+const access_level = @import("../daemon/access_level.zig");
 const image_type = @import("../chat/image_type.zig");
 const tool_json = @import("tool_json.zig");
 const opencode_approval = @import("opencode_approval.zig");
@@ -623,7 +625,7 @@ pub const Client = struct {
         var last_task_summary: ?[]u8 = null;
         defer if (last_task_summary) |summary| self.allocator.free(summary);
 
-        var sessions: ChatSessions = .{ .allocator = self.allocator, .session_id = session_id };
+        var sessions: ChatSessions = .{ .allocator = self.allocator, .session_id = session_id, .level = turnLevel(request) };
         defer sessions.deinit();
 
         var prompt_listed = false;
@@ -1045,6 +1047,8 @@ pub const Client = struct {
             break :descends try self.sessionDescendsFromChat(sessions, parent_id, depth + 1) orelse return null;
         };
 
+        // What it does after the turn gets no more than the turn had.
+        if (descends) if (sessions.level) |level| try codex_conversations.noteOpencode(session_id, sessions.session_id, level);
         const owned_id = try sessions.allocator.dupe(u8, session_id);
         errdefer sessions.allocator.free(owned_id);
         try sessions.descends.put(sessions.allocator, owned_id, descends);
@@ -1252,6 +1256,7 @@ fn startBackgroundService(allocator: std.mem.Allocator, config: Config) !void {
         .stdout = .ignore,
         .stderr = .inherit,
         .environ_map = &env_map,
+        .for_all_chats = true,
         .scope = .agent,
         // The service must outlive Verde; keep it out of any Verde-owned tree.
         .own_process_tree = false,
@@ -1556,11 +1561,17 @@ fn findAgent(agents: std.json.Value, agent_id: ?[]const u8) ?std.json.Value {
 
 const PermissionRequester = enum { chat, subagent };
 
+fn turnLevel(request: provider_types.SendPromptRequest) access_level.Level {
+    return if (request.approval_policy == .never) .full_access else .supervised;
+}
+
 /// Which of the service's running sessions belong to one chat. OpenCode gives
 /// every sub-agent a session of its own, linked by `parentID`.
 const ChatSessions = struct {
     allocator: std.mem.Allocator,
     session_id: []const u8,
+    /// What the chat's turn runs at.
+    level: ?access_level.Level = null,
     /// Session id → whether it descends from `session_id`. A session never
     /// changes its parent, so each one is looked up once.
     descends: std.StringHashMapUnmanaged(bool) = .empty,
@@ -2663,6 +2674,7 @@ fn lookupToolName(context: *EventStreamContext, call_id: []const u8) ?[]const u8
 
 fn linkChildSubagent(context: *EventStreamContext, child_session_id: []const u8, call_id: []const u8) !void {
     if (context.child_subagents.contains(child_session_id)) return;
+    try codex_conversations.noteOpencode(child_session_id, context.session_id, turnLevel(context.request));
 
     const owned_session_id = try context.allocator.dupe(u8, child_session_id);
     errdefer context.allocator.free(owned_session_id);
@@ -3945,6 +3957,8 @@ test "OpenCode sub-agents ask in their chat and keep its turn open" {
         // The user's own OpenCode rules can ask in a full-access chat too.
         .{ .policy = .never, .person = true, .asked = 0, .answer = .once },
     };
+    defer codex_conversations.forgetAll();
+    defer codex_conversations.forgetOpencodeForTest();
     for (cases) |case| {
         var service: FakeOpenCodeService = .{
             .threaded = .init(std.testing.allocator, .{}),
@@ -3969,6 +3983,14 @@ test "OpenCode sub-agents ask in their chat and keep its turn open" {
         try std.testing.expectEqual(case.asked, sink.approvals);
         try std.testing.expectEqual(case.answer, service.subagent.?.answer.load(.acquire));
         try std.testing.expect(!service.subagent.?.other_session_touched.load(.acquire));
+        // What the sub-agent goes on with later keeps the turn's level.
+        for ([_][]const u8{ "ses_child", "ses_grandchild" }) |id| {
+            try std.testing.expectEqual(if (case.policy == .never) access_level.Level.full_access else .supervised, (codex_conversations.Call{ .thread = id }).level().?);
+            // And while that turn runs, Verde knows it for one of its.
+            var chat: [codex_conversations.MAX_ID_LEN]u8 = undefined;
+            try std.testing.expectEqualStrings("ses_1", codex_conversations.opencodeChat(id, &chat).?);
+        }
+        try std.testing.expect((codex_conversations.Call{ .thread = "ses_other" }).level() == null);
         if (case.asked == 0) continue;
         // The whole command, read from the session that asked.
         try std.testing.expectEqual(.sub_agent, sink.approval_from);

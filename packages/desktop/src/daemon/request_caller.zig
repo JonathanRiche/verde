@@ -2,9 +2,11 @@
 //!
 //! The marks in `params` (approval_policy.zig) each change what a method does,
 //! so most reads never carried them. This one is only read by the checks on who
-//! may read a private chat (chat_private.zig) and who proved a link
-//! (chat_origins.zig). Older daemons ignore it, and it is never stored: it can
-//! hold the turn's chat key.
+//! may read a private chat (chat_private.zig), who proved a link
+//! (chat_origins.zig), and what Codex says of its call
+//! (providers/codex_conversations.zig) and a command's shell of its turn
+//! (platform/agent_origin.zig). Older daemons ignore it, and it is never
+//! stored: it can hold the turn's chat key.
 
 const std = @import("std");
 const approval_policy = @import("approval_policy.zig");
@@ -45,9 +47,20 @@ pub const Agent = struct {
     /// connection serve all its chats, so it has no key to show. It only tells
     /// its chats apart and proves nothing.
     opencode_session: ?[]const u8 = null,
+    /// `codex_conversations.Call`, when Codex makes the call.
+    codex_call: ?[]const u8 = null,
+    /// What its process or a command's shell says of the turn it comes from. It
+    /// proves nothing, so the daemon only ever gives less for it.
+    agent_access: ?[]const u8 = null,
+    /// The conversations that shell belongs to, separated by spaces.
+    agent_conversations: ?[]const u8 = null,
 };
 
 pub const OPENCODE_SESSION = "opencode_session";
+pub const ACCESS_FIELD = "agent_access";
+pub const CONVERSATIONS_FIELD = "agent_conversations";
+/// What an agent says of itself without proving it.
+pub const SAID_FIELDS = [_][]const u8{ "codex_call", OPENCODE_SESSION, ACCESS_FIELD, CONVERSATIONS_FIELD };
 
 /// The agent this thread is working for: the MCP bridge, and the CLI when an
 /// agent runs it. Null for a person.
@@ -76,7 +89,16 @@ pub fn markAlloc(allocator: std.mem.Allocator, request_json: []const u8, agent: 
     }
     try out.writer.writeAll(request_json[0..end]);
     try out.writer.writeAll(",\"" ++ FIELD ++ "\":");
-    try std.json.Stringify.value(.{ .via_agent = true, .via_mcp = if (agent.over_mcp) true else null, .caller_token = agent.caller_token, .chat_key = agent.chat_key, .opencode_session = agent.opencode_session }, .{ .emit_null_optional_fields = false }, &out.writer);
+    try std.json.Stringify.value(.{
+        .via_agent = true,
+        .via_mcp = if (agent.over_mcp) true else null,
+        .caller_token = agent.caller_token,
+        .chat_key = agent.chat_key,
+        .opencode_session = agent.opencode_session,
+        .codex_call = agent.codex_call,
+        .agent_access = agent.agent_access,
+        .agent_conversations = agent.agent_conversations,
+    }, .{ .emit_null_optional_fields = false }, &out.writer);
     try out.writer.writeAll(request_json[end..]);
     return out.toOwnedSlice();
 }

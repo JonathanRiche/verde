@@ -13,8 +13,9 @@
 //!   here before a tool starts. No answer means no.
 //! - A caller that can't be told apart counts as the most limited chat it could
 //!   be. With no supervised chat at work nothing changes for anybody.
-//! - What writes into another chat, answers for the person or picks a folder is
-//!   checked in the daemon, where it is done (`writesIntoChat`).
+//! - What writes into another chat, answers for the person, picks a folder or
+//!   names a parent is checked in the daemon, where it is done (`writesIntoChat`,
+//!   `namesParent`).
 //!
 //! This holds back an agent that uses what Verde gives it. A program the agent
 //! writes itself, talking to Verde's sockets as if it were the person, is not
@@ -310,6 +311,13 @@ pub fn writesIntoChat(method: []const u8) bool {
     return false;
 }
 
+/// Whether what comes of a call reports to the chat it names as a parent.
+pub fn namesParent(method: []const u8) bool {
+    for ([_][]const u8{ "chat.thread.upsert", "chat.links.create", "chat.subagent.open", "chat.turn.start", "chat.turn.steer", "chat.followup", "schedule.create", "schedule.update" }) |name|
+        if (std.mem.eql(u8, name, method)) return true;
+    return false;
+}
+
 pub fn isHeld(params: std.json.Value) bool {
     if (params != .object) return false;
     const value = params.object.get(HELD) orelse return false;
@@ -335,6 +343,7 @@ pub const LEASE_UNPLACED = "Verde can't tell which chat asks, and something supe
 pub const SURFACE = "A supervised chat can't put a notice on a terminal or chat that isn't its own, or clear one there. Nothing was changed.";
 pub const APPROVE = "This turn is supervised, so only the user can approve a tool request. It is still waiting for them. You can deny it or stop that chat.";
 pub const DRAFT_PANE = "In a supervised chat, name the chat with workspace_id and local_thread_id instead of pane_id. Verde has to know which chat this text is for. Nothing was changed.";
+pub const PARENT = "A supervised chat can't put a chat under another chat that has full access, because what the new one reports would go there. Nothing was done. Name your own chat as parent_thread_id, or leave it out.";
 pub const FOLDER = "A supervised chat can only have work done in its own folder and in the folders of a workspace that's open on this computer, and not in hidden ones. This folder isn't one of them, or Verde doesn't know this workspace. Nothing was sent. The user can open that folder as a workspace, or send the message themselves.";
 /// When it changed after the call was checked.
 pub const RAISED = "This chat works with full access by now, so nothing was sent.";

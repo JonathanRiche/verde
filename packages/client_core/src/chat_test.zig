@@ -4247,6 +4247,24 @@ test "host changes to one setting keep the phone's unsent pick of another" {
     try expect((try shownSelection(&f)).effort == null);
 }
 
+test "a phone that knew no access for a chat shows the real one after a message" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try hostWrites(&f, .{ .access_mode = null });
+    try openClaude(&f, "opus");
+    try expect((try shownSelection(&f)).access == null);
+    try f.draft("go");
+    _ = try f.intent("send", .{ .draft_revision = try draftRevision(&f) });
+    if (countRpc(&f, "daemon.client.register") > 0) try f.reply("daemon.client.register", .{ .client_id = "client" });
+    if (countRpc(&f, "chat.thread.upsert") > 0) try f.reply("chat.thread.upsert", .{ .store_revision = 2 });
+    // It names none, so the host runs the message at the chat's own.
+    const start = try f.params("chat.turn.start");
+    try expect(p.get(start, "access_mode") == .null);
+    try f.reply("chat.turn.start", .{ .turn_id = p.s(start, "turn_id") });
+    try hostWrites(&f, .{ .access_mode = "supervised" });
+    try eql("supervised", (try shownSelection(&f)).access.?);
+}
+
 test "the host echoing a send does not undo a setting picked right after it" {
     var f = try Fixture.init();
     defer f.deinit();
