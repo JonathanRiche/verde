@@ -53186,12 +53186,14 @@ test "a user's message that names no level runs at its chat's and leaves that as
     defer detachTestStoreService(&daemon);
     const A = AccessTest;
     try A.addWorkspace(&daemon, root);
+    const desktop = try A.device(&daemon, arena, null);
+    const limited = try A.device(&daemon, arena, .supervised);
 
     const S = struct {
         fn send(d: *Daemon, a: std.mem.Allocator, turn_id: []const u8, workspace_id: []const u8, chat: []const u8, named: ?std.json.Value, device: ?[]const u8) !std.json.Value {
             var params: std.json.ObjectMap = .empty;
             for ([_][2][]const u8{
-                .{ "turn_id", turn_id }, .{ "workspace_id", workspace_id }, .{ "local_thread_id", chat }, .{ "project_path", "/tmp" },
+                .{ "turn_id", turn_id }, .{ "workspace_id", workspace_id }, .{ "local_thread_id", chat }, .{ "project_path", d.pref_path },
                 .{ "prompt", "work" },   .{ "thread_title", "Work" },       .{ "provider", "codex" },     .{ "harness", "local_cli" },
             }) |field| try params.put(a, field[0], .{ .string = field[1] });
             if (named) |value| try params.put(a, access_level.FIELD, value);
@@ -53211,6 +53213,7 @@ test "a user's message that names no level runs at its chat's and leaves that as
         named: ?std.json.Value = null,
         device: ?[]const u8 = null,
         runs: access_level.Level,
+        /// What the chat has then, when that is something else.
         after: ?[]const u8 = null,
     };
     for ([_]Case{
@@ -53219,7 +53222,7 @@ test "a user's message that names no level runs at its chat's and leaves that as
         .{ .chat = "supervised", .named = .{ .string = "" }, .runs = .supervised },
         .{ .chat = "supervised", .named = .{ .string = "everything" }, .runs = .supervised },
         .{ .chat = "supervised", .named = .{ .integer = 1 }, .runs = .supervised },
-        .{ .chat = "supervised", .device = "phone", .runs = .supervised },
+        .{ .chat = "supervised", .device = desktop, .runs = .supervised },
         .{ .chat = "full_access", .runs = .full_access },
         .{ .chat = "full_access", .named = .{ .string = "everything" }, .runs = .full_access },
         .{ .chat = null, .runs = .full_access },
@@ -53229,8 +53232,8 @@ test "a user's message that names no level runs at its chat's and leaves that as
         .{ .chat = "supervised", .named = .{ .string = "full_access" }, .runs = .full_access },
         .{ .chat = "full_access", .named = .{ .string = "supervised" }, .runs = .supervised },
         .{ .chat = "missing", .named = .{ .string = "supervised" }, .runs = .supervised },
-        // A device limited to supervised always names it (paired_clients.zig).
-        .{ .chat = "full_access", .named = .{ .string = "supervised" }, .device = "limited", .runs = .supervised },
+        // What a limited device names is no choice for the chat.
+        .{ .chat = "full_access", .named = .{ .string = "supervised" }, .device = limited, .runs = .supervised, .after = "full_access" },
     }, 0..) |case, index| {
         errdefer std.debug.print("case {d}\n", .{index});
         const chat = try std.fmt.allocPrint(arena, "chat-{d}", .{index});
@@ -53241,7 +53244,7 @@ test "a user's message that names no level runs at its chat's and leaves that as
             const turn_id = try std.fmt.allocPrint(arena, "turn-{d}-{d}", .{ index, round });
             _ = try testIssueResult(try S.send(&daemon, arena, turn_id, "ws", chat, case.named, case.device));
             try std.testing.expectEqual(case.runs, (try A.settled(&daemon, turn_id)).request.access_mode);
-            try std.testing.expectEqualStrings(@tagName(case.runs), try A.saved(&daemon, arena, chat));
+            try std.testing.expectEqualStrings(case.after orelse @tagName(case.runs), try A.saved(&daemon, arena, chat));
         }
     }
 
@@ -53267,12 +53270,12 @@ test "a user's message that names no level runs at its chat's and leaves that as
         .workspace_id = companions.HOME_WORKSPACE_ID,
         .local_thread_id = juniper.thread_id,
         .prompt = "hello",
-        ._gateway_actor = .{ .device_id = "desktop" },
+        ._gateway_actor = .{ .device_id = desktop },
     });
     try std.testing.expectEqualStrings("invalid_params", testPrErrorCode(short));
     try std.testing.expectEqual(access_level.Level.supervised, (try HomeChat.level(&daemon, arena, juniper.thread_id)).?);
     // With the rest filled in and still no level.
-    _ = try testIssueResult(try S.send(&daemon, arena, "to-juniper", companions.HOME_WORKSPACE_ID, juniper.thread_id, null, "desktop"));
+    _ = try testIssueResult(try S.send(&daemon, arena, "to-juniper", companions.HOME_WORKSPACE_ID, juniper.thread_id, null, desktop));
     try std.testing.expectEqual(access_level.Level.supervised, (try A.settled(&daemon, "to-juniper")).request.access_mode);
     try std.testing.expectEqual(access_level.Level.supervised, (try HomeChat.level(&daemon, arena, juniper.thread_id)).?);
 }
