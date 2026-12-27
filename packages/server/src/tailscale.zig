@@ -817,6 +817,10 @@ fn buildConfiguredServeConfig(
     defer parsed.deinit();
     const root = switch (parsed.value) {
         .object => |*object| object,
+        .null => blk: {
+            parsed.value = .{ .object = .empty };
+            break :blk &parsed.value.object;
+        },
         else => return error.InvalidTailscaleStatus,
     };
     const port = requestedPort(authority) orelse return error.InvalidTailscaleStatus;
@@ -846,6 +850,10 @@ fn buildRemovedServeConfig(allocator: std.mem.Allocator, encoded: []const u8, au
     defer parsed.deinit();
     const root = switch (parsed.value) {
         .object => |*object| object,
+        .null => blk: {
+            parsed.value = .{ .object = .empty };
+            break :blk &parsed.value.object;
+        },
         else => return error.InvalidTailscaleStatus,
     };
     const port = requestedPort(authority) orelse return error.InvalidTailscaleStatus;
@@ -1479,4 +1487,25 @@ test "an unrelated 443 listener allows a dedicated Verde HTTPS port" {
     defer if (classification.current_target) |value| std.testing.allocator.free(value);
     try std.testing.expectEqual(ListenerState.matching, classification.state);
     try std.testing.expect(!fake.unsafe_called);
+}
+
+test "null serve status builds a valid configured serve config" {
+    const outputs = [_]CommandResult{
+        .{ .code = 0, .stdout = @constCast("1.92.0"), .stderr = @constCast("") },
+        .{ .code = 0, .stdout = @constCast("{\"BackendState\":\"Running\",\"Self\":{\"DNSName\":\"runtime.tail.ts.net\"}}"), .stderr = @constCast("") },
+        .{ .code = 0, .stdout = @constCast("null"), .stderr = @constCast("") },
+    };
+    var fake: FakeRunner = .{ .outputs = &outputs };
+    defer fake.deinit();
+    var prepared = try prepare(std.testing.allocator, fake.runner(), 7420, 443);
+    defer prepared.deinit();
+    try std.testing.expectEqual(ListenerState.available, prepared.state);
+    const classification = try classifyServeStatus(
+        std.testing.allocator,
+        prepared.desired_config.?,
+        "runtime.tail.ts.net:443",
+        "http://127.0.0.1:7420",
+    );
+    defer if (classification.current_target) |value| std.testing.allocator.free(value);
+    try std.testing.expectEqual(ListenerState.matching, classification.state);
 }
