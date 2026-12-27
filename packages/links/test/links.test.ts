@@ -891,3 +891,30 @@ it('refreshes the expiry on update, capped at the lifetime limit from first publ
   expect((await refused.json<{ error: { code: string } }>()).error.code).toBe('lifetime_exceeded')
   expect((await send(link.url)).status).toBe(200)
 })
+
+it('serves updated text file preview even when link metadata cache still holds the old prefix', async () => {
+  const link = await publish({ 'note.txt': 'version one' }, 'file')
+  const first = await send(link.url)
+  expect(first.status).toBe(200)
+  expect(await first.text()).toContain('version one')
+
+  // Capture the cached v1 link metadata (as another edge colo would still hold for up to 30s).
+  const cacheKey = new URL(link.url).origin + '/.verde/link'
+  const cachedV1 = await caches.default.match(cacheKey)
+  expect(cachedV1).not.toBeUndefined()
+  const staleCopy = cachedV1!.clone()
+
+  const update = await expectJson<Update>(
+    await startUpdate(link.slug, { 'note.txt': 'version two' }, { kind: 'file' }),
+    201,
+  )
+  await uploadUpdate(update, { 'note.txt': 'version two' })
+  await expectJson(await finishUpdate(update))
+
+  // Simulate another colo whose 30s link cache has not expired yet.
+  await caches.default.put(cacheKey, staleCopy)
+
+  const second = await send(link.url)
+  expect(second.status).toBe(200)
+  expect(await second.text()).toContain('version two')
+})
