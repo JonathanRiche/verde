@@ -122,6 +122,9 @@ result's `access_mode` says what the chat got, and `access_note` why.
   supervised chat to an agent that doesn't ask.
 - An open that waits for the user to allow the workspace keeps the level its
   opener had when it asked.
+- A message from the user that names no level, or one Verde doesn't know, runs at
+  the level its chat has and leaves that as it is. A chat that has none, or is
+  new, gets full access. An update of a chat that names no level leaves it alone.
 - A message that waits behind a running turn runs at the level its chat has by
   then. A level the user picks with a message is set on the chat when it is
   sent, so whatever the user does last counts. An agent that asked for less than

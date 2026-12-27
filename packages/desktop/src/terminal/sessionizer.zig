@@ -2189,10 +2189,11 @@ const ChatTurn = struct {
     daemon: ?*Daemon = null,
     turn_id: []u8,
     task_owner: ?[]u8 = null,
-    /// Set while it waits: it runs at the level its chat has by then.
+    /// It runs at the level its chat has when it is accepted. Set for a message
+    /// that names none, and while one waits.
     follows_chat_access: bool = false,
-    /// Anything but the user's own new message: it gets no more than its chat
-    /// has when it is accepted (`stageAcceptedChatTurn`).
+    /// Anything but the user's own new message that names a level: it gets no
+    /// more than its chat has when it is accepted (`stageAcceptedChatTurn`).
     capped_by_chat: bool = false,
     /// `Store.supervisedSaves` when the user's own message came in. Where the
     /// chat was saved as supervised after that, the user changed their mind.
@@ -10092,7 +10093,9 @@ pub const Daemon = struct {
         errdefer turn.deinit(self.allocator);
         turn.supervised_saves = supervised_saves;
         if (turn_access) |decision| turn.request.access_mode = decision.granted.level;
-        turn.capped_by_chat = turn_access != null or turn.agent_sent or turn.verde_delivery;
+        // A message that names no level runs at its chat's and leaves that as it is.
+        turn.follows_chat_access = turn_access == null and !namesAccess(params.object);
+        turn.capped_by_chat = turn_access != null or turn.follows_chat_access or turn.agent_sent or turn.verde_delivery;
         if (turn.from_limited_device) turn.limitToDevice();
         if (self.test_force_chat_stub) turn.use_stub = true;
         if (reply_to) |reply| turn.user_reply_to = try message_replies.dupe(self.allocator, reply);
@@ -35126,12 +35129,11 @@ fn keepQueuedAccess(svc: *StoreService, arena: std.mem.Allocator, turn: *ChatTur
     if (by_agent) {
         turn.follows_chat_access = turn.request.access_mode == own;
     } else {
-        const named = (access_level.parse(jsonString(params.object.get(access_level.FIELD) orelse .null)) catch null) != null;
-        if (named and turn.request.access_mode != own)
+        if (namesAccess(params.object) and turn.request.access_mode != own)
             revision = try svc.store.setThreadAccess(turn.workspace_id, turn.local_thread_id, @tagName(turn.request.access_mode));
         // Also where the chat has it already: a turn that is only starting
         // would write full access to the chat.
-        if (named and turn.request.access_mode == .supervised) try svc.store.nameSupervised(turn.workspace_id, turn.local_thread_id);
+        if (namesAccess(params.object) and turn.request.access_mode == .supervised) try svc.store.nameSupervised(turn.workspace_id, turn.local_thread_id);
         turn.follows_chat_access = true;
     }
     // A turn that is only starting still writes its own level to the chat,
@@ -36730,6 +36732,13 @@ fn parseEnum(comptime T: type, text: []const u8) ?T {
     return null;
 }
 
+/// Whether a request names a level. One Verde doesn't know counts as none.
+fn namesAccess(params: std.json.ObjectMap) bool {
+    return (access_level.parse(jsonString(params.get(access_level.FIELD) orelse .null)) catch null) != null;
+}
+
+/// Full access is for a chat that has no level of its own: the start puts the
+/// chat's in when the request names none (`ChatTurn.follows_chat_access`).
 fn parseAccessMode(text: ?[]const u8) send_runner.AccessMode {
     const value = text orelse return .full_access;
     if (std.mem.eql(u8, value, "supervised")) return .supervised;
@@ -51132,6 +51141,11 @@ test "a message that waits runs at the level its chat has by then" {
         .{ .chat = "full_access", .from = .phone, .named = "supervised", .then = "full_access", .runs = .supervised, .after = "full_access", .starting = true },
         .{ .chat = "full_access", .from = .phone, .named = "full_access", .then = "full_access", .set = "supervised", .runs = .supervised },
         .{ .chat = "full_access", .from = .person, .named = "supervised", .then = "supervised", .set = "full_access", .runs = .supervised, .starting = true },
+        // Names no level, or none Verde knows: the chat's, which stays.
+        .{ .chat = "supervised", .from = .person, .named = null, .then = "supervised", .runs = .supervised },
+        .{ .chat = "supervised", .from = .phone, .named = null, .then = "supervised", .runs = .supervised, .restart = true },
+        .{ .chat = "supervised", .from = .person, .named = "everything", .then = "supervised", .runs = .supervised },
+        .{ .chat = "supervised", .from = .person, .named = null, .then = "supervised", .set = "full_access", .runs = .full_access },
     }, 0..) |case, index| {
         errdefer std.debug.print("case {d}\n", .{index});
         const chat = try std.fmt.allocPrint(arena, "chat-{d}", .{index});
@@ -51304,6 +51318,115 @@ test "a chat lowered just as a message starts stays lowered, unless it is the us
     // What Verde itself sends to a chat, such as a schedule's prompt.
     try std.testing.expectEqual(ThreadPromptDelivery.started, try deliverThreadPrompt(&daemon, arena, daemon.store_service.?, "ws", "chat", "by-verde", "work", null));
     try std.testing.expect((try A.settled(&daemon, "by-verde")).capped_by_chat);
+}
+
+test "a user's message that names no level runs at its chat's and leaves that as it is" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    daemon.test_force_chat_stub = true;
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const A = AccessTest;
+    try A.addWorkspace(&daemon, root);
+
+    const S = struct {
+        fn send(d: *Daemon, a: std.mem.Allocator, turn_id: []const u8, workspace_id: []const u8, chat: []const u8, named: ?std.json.Value, device: ?[]const u8) !std.json.Value {
+            var params: std.json.ObjectMap = .empty;
+            for ([_][2][]const u8{
+                .{ "turn_id", turn_id }, .{ "workspace_id", workspace_id }, .{ "local_thread_id", chat }, .{ "project_path", "/tmp" },
+                .{ "prompt", "work" },   .{ "thread_title", "Work" },       .{ "provider", "codex" },     .{ "harness", "local_cli" },
+            }) |field| try params.put(a, field[0], .{ .string = field[1] });
+            if (named) |value| try params.put(a, access_level.FIELD, value);
+            if (device) |id| {
+                var actor: std.json.ObjectMap = .empty;
+                try actor.put(a, "device_id", .{ .string = id });
+                try params.put(a, "_gateway_actor", .{ .object = actor });
+            }
+            return try testPrRpc(d, a, "chat.turn.start", std.json.Value{ .object = params });
+        }
+    };
+
+    const Case = struct {
+        /// The chat's level: null for one without, "missing" for a new chat.
+        chat: ?[]const u8,
+        /// Left out when null.
+        named: ?std.json.Value = null,
+        device: ?[]const u8 = null,
+        runs: access_level.Level,
+        after: ?[]const u8 = null,
+    };
+    for ([_]Case{
+        .{ .chat = "supervised", .runs = .supervised },
+        .{ .chat = "supervised", .named = .null, .runs = .supervised },
+        .{ .chat = "supervised", .named = .{ .string = "" }, .runs = .supervised },
+        .{ .chat = "supervised", .named = .{ .string = "everything" }, .runs = .supervised },
+        .{ .chat = "supervised", .named = .{ .integer = 1 }, .runs = .supervised },
+        .{ .chat = "supervised", .device = "phone", .runs = .supervised },
+        .{ .chat = "full_access", .runs = .full_access },
+        .{ .chat = "full_access", .named = .{ .string = "everything" }, .runs = .full_access },
+        .{ .chat = null, .runs = .full_access },
+        .{ .chat = "missing", .runs = .full_access },
+        .{ .chat = "missing", .named = .{ .string = "everything" }, .runs = .full_access },
+        // Named: the user's choice, also for the chat.
+        .{ .chat = "supervised", .named = .{ .string = "full_access" }, .runs = .full_access },
+        .{ .chat = "full_access", .named = .{ .string = "supervised" }, .runs = .supervised },
+        .{ .chat = "missing", .named = .{ .string = "supervised" }, .runs = .supervised },
+        // A device limited to supervised always names it (paired_clients.zig).
+        .{ .chat = "full_access", .named = .{ .string = "supervised" }, .device = "limited", .runs = .supervised },
+    }, 0..) |case, index| {
+        errdefer std.debug.print("case {d}\n", .{index});
+        const chat = try std.fmt.allocPrint(arena, "chat-{d}", .{index});
+        const is_new = if (case.chat) |level| std.mem.eql(u8, level, "missing") else false;
+        if (!is_new) _ = try testIssueResult(try A.open(&daemon, arena, chat, "codex", case.chat, .{}));
+        // Twice, as the first could change what the second gets.
+        for (0..2) |round| {
+            const turn_id = try std.fmt.allocPrint(arena, "turn-{d}-{d}", .{ index, round });
+            _ = try testIssueResult(try S.send(&daemon, arena, turn_id, "ws", chat, case.named, case.device));
+            try std.testing.expectEqual(case.runs, (try A.settled(&daemon, turn_id)).request.access_mode);
+            try std.testing.expectEqualStrings(@tagName(case.runs), try A.saved(&daemon, arena, chat));
+        }
+    }
+
+    // A supervised companion, written to from the desktop of a paired machine.
+    const juniper = blk: {
+        const service = daemon.store_service.?;
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        const made = (try companions.create(&service.store, std.testing.io, arena, root, .{ .name = "Juniper", .provider = "codex", .model = "gpt-5" }, 1)).companion;
+        _ = try service.store.setThreadAccess(companions.HOME_WORKSPACE_ID, made.thread_id, "supervised");
+        break :blk made;
+    };
+    const HomeChat = struct {
+        fn level(d: *Daemon, a: std.mem.Allocator, thread_id: []const u8) !?access_level.Level {
+            const service = d.store_service.?;
+            lockStoreService(service);
+            defer service.mutex.unlock();
+            return (try savedAccess(service.store.conn, a, companions.HOME_WORKSPACE_ID, thread_id)).?.level;
+        }
+    };
+    // A request that misses the rest is refused before its level matters.
+    const short = try testPrRpc(&daemon, arena, "chat.turn.start", .{
+        .workspace_id = companions.HOME_WORKSPACE_ID,
+        .local_thread_id = juniper.thread_id,
+        .prompt = "hello",
+        ._gateway_actor = .{ .device_id = "desktop" },
+    });
+    try std.testing.expectEqualStrings("invalid_params", testPrErrorCode(short));
+    try std.testing.expectEqual(access_level.Level.supervised, (try HomeChat.level(&daemon, arena, juniper.thread_id)).?);
+    // With the rest filled in and still no level.
+    _ = try testIssueResult(try S.send(&daemon, arena, "to-juniper", companions.HOME_WORKSPACE_ID, juniper.thread_id, null, "desktop"));
+    try std.testing.expectEqual(access_level.Level.supervised, (try A.settled(&daemon, "to-juniper")).request.access_mode);
+    try std.testing.expectEqual(access_level.Level.supervised, (try HomeChat.level(&daemon, arena, juniper.thread_id)).?);
 }
 
 /// Shared by the tests of chats that are switched while a turn runs.

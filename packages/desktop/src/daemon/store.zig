@@ -2735,7 +2735,7 @@ pub const Store = struct {
             );
             defer lookup_stmt.deinit();
             const update_stmt = try self.conn.prepare(
-                "update threads set sort_index = ?1, title = ?2, archived = ?3, committed = ?4, last_activity_at = ?5, provider_thread_id = ?6, model_ref = ?7, reasoning_effort = ?8, reasoning_variant = ?9, fast_mode = ?10, access_mode = ?11, provider = ?12, harness = ?13, tui_dock_id = ?14, draft = ?15, draft_image_path = ?16, draft_image_mime = ?17, draft_image_byte_size = ?18, draft_images_json = ?19, cwd = ?20, profile_id = ?21, runtime_id = ?22, repository_id = ?23, repository_cwd = ?24, pinned = ?25, pinned_at_ms = ?26, reviewed_at_ms = ?27, reviewed_by = ?28 where id = ?29 and " ++
+                "update threads set sort_index = ?1, title = ?2, archived = ?3, committed = ?4, last_activity_at = ?5, provider_thread_id = ?6, model_ref = ?7, reasoning_effort = ?8, reasoning_variant = ?9, fast_mode = ?10, access_mode = coalesce(?11, access_mode), provider = ?12, harness = ?13, tui_dock_id = ?14, draft = ?15, draft_image_path = ?16, draft_image_mime = ?17, draft_image_byte_size = ?18, draft_images_json = ?19, cwd = ?20, profile_id = ?21, runtime_id = ?22, repository_id = ?23, repository_cwd = ?24, pinned = ?25, pinned_at_ms = ?26, reviewed_at_ms = ?27, reviewed_by = ?28 where id = ?29 and " ++
                     "(sort_index, title, archived, committed, last_activity_at, provider_thread_id, model_ref, reasoning_effort, reasoning_variant, fast_mode, access_mode, provider, harness, tui_dock_id, draft, draft_image_path, draft_image_mime, draft_image_byte_size, draft_images_json, cwd, profile_id, runtime_id, repository_id, repository_cwd, pinned, pinned_at_ms, reviewed_at_ms, reviewed_by) is not " ++
                     "(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)",
             );
@@ -4568,7 +4568,7 @@ pub const Store = struct {
             else
                 found.reviewed_by;
             try self.conn.exec(
-                "update threads set title = ?1, archived = ?2, committed = ?3, last_activity_at = ?4, provider_thread_id = ?5, model_ref = ?6, reasoning_effort = ?7, reasoning_variant = ?8, fast_mode = ?9, access_mode = ?10, provider = ?11, harness = ?12, tui_dock_id = ?13, draft = ?14, draft_image_path = ?15, draft_image_mime = ?16, draft_image_byte_size = ?17, draft_images_json = ?18, cwd = ?19, profile_id = ?20, runtime_id = ?21, repository_id = ?22, repository_cwd = ?23, pinned = ?24, pinned_at_ms = ?25, reviewed_at_ms = ?26, reviewed_by = ?27 where id = ?28",
+                "update threads set title = ?1, archived = ?2, committed = ?3, last_activity_at = ?4, provider_thread_id = ?5, model_ref = ?6, reasoning_effort = ?7, reasoning_variant = ?8, fast_mode = ?9, access_mode = coalesce(?10, access_mode), provider = ?11, harness = ?12, tui_dock_id = ?13, draft = ?14, draft_image_path = ?15, draft_image_mime = ?16, draft_image_byte_size = ?17, draft_images_json = ?18, cwd = ?19, profile_id = ?20, runtime_id = ?21, repository_id = ?22, repository_cwd = ?23, pinned = ?24, pinned_at_ms = ?25, reviewed_at_ms = ?26, reviewed_by = ?27 where id = ?28",
                 .{
                     thread.title,
                     boolToInt(thread.archived),
@@ -4802,7 +4802,7 @@ pub const Store = struct {
         };
         if (preserve_legacy_route) {
             try self.conn.exec(
-                "update threads set model_ref = ?1, reasoning_effort = ?2, reasoning_variant = ?3, fast_mode = ?4, access_mode = ?5 " ++
+                "update threads set model_ref = ?1, reasoning_effort = ?2, reasoning_variant = ?3, fast_mode = ?4, access_mode = coalesce(?5, access_mode) " ++
                     "where workspace_id = (select id from workspaces where workspace_id = ?6) and local_thread_id = ?7",
                 .{
                     thread.model_ref,
@@ -4818,7 +4818,7 @@ pub const Store = struct {
             return;
         }
         try self.conn.exec(
-            "update threads set model_ref = ?1, reasoning_effort = ?2, reasoning_variant = ?3, fast_mode = ?4, access_mode = ?5, " ++
+            "update threads set model_ref = ?1, reasoning_effort = ?2, reasoning_variant = ?3, fast_mode = ?4, access_mode = coalesce(?5, access_mode), " ++
                 "profile_id = coalesce(?6, profile_id), runtime_id = coalesce(?7, runtime_id), " ++
                 "repository_id = coalesce(?8, repository_id), repository_cwd = coalesce(?9, repository_cwd) " ++
                 "where workspace_id = (select id from workspaces where workspace_id = ?10) and local_thread_id = ?11",
@@ -8906,6 +8906,53 @@ test "a turn's commit that takes back a new provider doesn't raise a lowered acc
         try std.testing.expectEqual(try providerCode("claude"), kept.int(0));
         try std.testing.expectEqual(try accessModeCode("supervised"), kept.int(1));
     }
+}
+
+test "an update of a chat that names no access keeps the saved one" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try testDbPath(&tmp);
+    defer std.testing.allocator.free(db_path);
+    var store = try Store.init(std.testing.allocator, db_path);
+    defer store.deinit();
+    const T = struct {
+        fn expect(s: *Store, level: ?[]const u8) !void {
+            const row = (try s.conn.row("select access_mode, title from threads where local_thread_id = 'chat'", .{})).?;
+            defer row.deinit();
+            try std.testing.expectEqual(if (level) |name| @as(?i64, try accessModeCode(name)) else null, row.nullableInt(0));
+        }
+    };
+    var chat: store_protocol.Thread = .{ .local_thread_id = "chat", .title = "Chat", .provider = "claude", .access_mode = "supervised", .committed = true };
+    const boot = testWorkspace("ws", "Project");
+    _ = try store.replaceSnapshot(testSnapshotRequest("boot", null, true, testSnapshot(&.{boot})));
+    _ = try store.upsertThread(.{ .mutation = testHeader("open", null), .workspace_id = "ws", .thread = chat });
+    try T.expect(&store, "supervised");
+
+    chat.access_mode = null;
+    chat.title = "Renamed";
+    const renamed = try store.upsertThread(.{ .mutation = testHeader("rename", null), .workspace_id = "ws", .thread = chat });
+    try T.expect(&store, "supervised");
+    // The same from a client that saves all chats at once.
+    var all = boot;
+    all.threads = &.{chat};
+    _ = try store.replaceSnapshot(testSnapshotRequest("all", renamed.store_revision, false, testSnapshot(&.{all})));
+    try T.expect(&store, "supervised");
+    // And from a turn's start.
+    _ = try store.acceptTurn(.{
+        .mutation = testHeader("accept", null),
+        .turn_id = "turn",
+        .workspace = boot,
+        .thread = chat,
+        .started_at_ms = 10,
+        .provider = "claude",
+        .harness = "local_cli",
+        .user_message = .{ .message_id = "message", .role = "user", .author = "You", .body = "go" },
+    });
+    try T.expect(&store, "supervised");
+
+    chat.access_mode = "full_access";
+    _ = try store.upsertThread(.{ .mutation = testHeader("raise", null), .workspace_id = "ws", .thread = chat });
+    try T.expect(&store, "full_access");
 }
 
 test "turn acceptance failure rolls back missing owners receipt ledger and revision" {
