@@ -272,6 +272,12 @@ pub const Gh = struct {
             .{ "GIT_TERMINAL_PROMPT", "0" },
             .{ "LC_ALL", "C" },
         }) |pair| env.put(pair[0], pair[1]) catch return error.OutOfMemory;
+        // gh asks git what changed, and git a program that the repository may name.
+        if (env.get("GIT_CONFIG_COUNT") == null) for ([_][2][]const u8{
+            .{ "GIT_CONFIG_COUNT", "1" },
+            .{ "GIT_CONFIG_KEY_0", "core.fsmonitor" },
+            .{ "GIT_CONFIG_VALUE_0", "false" },
+        }) |pair| env.put(pair[0], pair[1]) catch return error.OutOfMemory;
         const executable: ?[]const u8 = process_env.resolveExecutableInEnvMapAlloc(arena, &env, "gh") catch null;
         return .{ .env = env, .executable = executable };
     }

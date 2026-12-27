@@ -549,10 +549,11 @@ fn collectHandoffGitContextAlloc(self: anytype, project_path: []const u8) ![]u8 
     defer output.deinit(self.allocator);
     var threaded: std.Io.Threaded = .init(self.allocator, .{});
     defer threaded.deinit();
+    // Reading must not start a program that the repository names.
     const commands = [_][]const []const u8{
-        &.{ "git", "status", "--short", "--branch" },
-        &.{ "git", "diff", "--stat" },
-        &.{ "git", "diff", "--no-ext-diff", "--" },
+        &.{ "git", "-c", "core.fsmonitor=false", "status", "--short", "--branch" },
+        &.{ "git", "-c", "core.fsmonitor=false", "diff", "--no-ext-diff", "--no-textconv", "--stat" },
+        &.{ "git", "-c", "core.fsmonitor=false", "diff", "--no-ext-diff", "--no-textconv", "--" },
     };
     for (commands) |argv| {
         const result = std.process.run(self.allocator, threaded.io(), .{

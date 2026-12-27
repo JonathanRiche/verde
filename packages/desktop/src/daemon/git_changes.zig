@@ -82,6 +82,13 @@ pub const Git = struct {
     /// Off for a device limited to supervised work: a hook is a program that a
     /// supervised agent may have written without asking, and runs unasked.
     runs_hooks: bool = true,
+    /// Off where git reads without the person having asked for it, or for a
+    /// device limited to supervised work. A filter is a program too, and which
+    /// one a repository names can be written by the same agent. What is
+    /// committed goes through them: it would be stored as it must not be.
+    runs_filters: bool = true,
+    /// What leaves them off, by folder.
+    without_filters: std.StringHashMapUnmanaged([]const []const u8) = .empty,
 
     pub fn init(arena: std.mem.Allocator) Error!Git {
         var env = process_env.buildAugmentedEnvMap(arena) catch return error.GitUnavailable;
@@ -117,11 +124,11 @@ pub const Git = struct {
     };
 
     pub fn run(self: *Git, cwd: []const u8, args: []const []const u8, options: RunOptions) Error!Result {
-        const settings: []const []const u8 = if (self.runs_hooks) &.{ "-c", "core.quotepath=off" } else &.{ "-c", "core.quotepath=off", "-c", "core.hooksPath=/dev/null" };
-        const argv = self.arena.alloc([]const u8, 1 + settings.len + args.len) catch return error.OutOfMemory;
-        argv[0] = self.executable;
-        @memcpy(argv[1..][0..settings.len], settings);
-        @memcpy(argv[1 + settings.len ..], args);
+        const hooks: []const []const u8 = if (self.runs_hooks) &.{} else &.{ "-c", "core.hooksPath=/dev/null" };
+        const filters: []const []const u8 = if (self.runs_filters) &.{} else for ([_][]const u8{ "status", "diff", "add", "cat-file" }) |reads| {
+            if (std.mem.eql(u8, args[0], reads)) break try self.withoutFilters(cwd);
+        } else &.{};
+        const argv = std.mem.concat(self.arena, []const u8, &.{ &.{self.executable}, &READ_SETTINGS, hooks, filters, args }) catch return error.OutOfMemory;
 
         // Per-call env deltas without disturbing the shared map.
         if (options.read_only) {
@@ -162,6 +169,32 @@ pub const Git = struct {
         return .{ .exit_code = exit_code, .stdout = result.stdout, .stderr = result.stderr };
     }
 
+    /// The settings that keep the repository's own filters from running. Those
+    /// the person has for all repositories stay, and so does Git LFS, without
+    /// which its files would all look changed. Read anew by each `Git`.
+    fn withoutFilters(self: *Git, cwd: []const u8) Error![]const []const u8 {
+        if (self.without_filters.get(cwd)) |known| return known;
+        const all = try settings(self, cwd, "^(filter\\..*\\.(clean|smudge|process)|lfs\\.extension\\..*)$");
+        // LFS runs these itself.
+        const extended = for (all) |setting| {
+            if (setting.own and std.mem.startsWith(u8, setting.name, "lfs.")) break true;
+        } else false;
+        var off: std.ArrayList([]const u8) = .empty;
+        for (all) |setting| {
+            if (!std.mem.startsWith(u8, setting.name, "filter.")) continue;
+            if (if (std.mem.startsWith(u8, setting.value, "git-lfs ")) !extended and (!setting.own or isGitLfs(setting.value)) else !setting.own) continue;
+            const driver = setting.name[0..std.mem.lastIndexOfScalar(u8, setting.name, '.').?];
+            // It couldn't be named here.
+            if (std.mem.indexOfScalar(u8, driver, '=') != null) return error.GitUnavailable;
+            for ([_][]const u8{ "clean=", "smudge=", "process=", "required=false" }) |change| {
+                off.appendSlice(self.arena, &.{ "-c", std.fmt.allocPrint(self.arena, "{s}.{s}", .{ driver, change }) catch return error.OutOfMemory }) catch return error.OutOfMemory;
+            }
+        }
+        const key = self.arena.dupe(u8, cwd) catch return error.OutOfMemory;
+        self.without_filters.put(self.arena, key, off.items) catch return error.OutOfMemory;
+        return off.items;
+    }
+
     /// Trimmed stdout of a command that must succeed.
     pub fn output(self: *Git, cwd: []const u8, args: []const []const u8, options: RunOptions) Error![]const u8 {
         const result = try self.run(cwd, args, options);
@@ -169,6 +202,47 @@ pub const Git = struct {
         return std.mem.trim(u8, result.stdout, " \t\r\n");
     }
 };
+
+/// On every call. `core.fsmonitor` names a program that git asks what changed,
+/// and a supervised agent can set it in a repository below its folder without
+/// asking. Verde reads repositories by itself, so git must not run it.
+pub const READ_SETTINGS = [_][]const u8{ "-c", "core.quotepath=off", "-c", "core.fsmonitor=false" };
+
+const Setting = struct {
+    /// Whether it is kept with the repository. The others are the person's.
+    own: bool,
+    name: []const u8,
+    value: []const u8,
+};
+
+/// The settings whose name `pattern` matches, in lower case but for the part
+/// that a repository chooses.
+fn settings(git: *Git, root: []const u8, pattern: []const u8) Error![]const Setting {
+    var found = try git.run(root, &.{ "config", "--show-scope", "-z", "--get-regexp", pattern }, .{});
+    // Git before 2.26 doesn't say where a setting is from.
+    const scoped = found.exit_code != 129;
+    if (!scoped) found = try git.run(root, &.{ "config", "--local", "--includes", "-z", "--get-regexp", pattern }, .{});
+    if (found.exit_code == 1) return &.{};
+    if (!found.ok()) return error.GitUnavailable;
+    var list: std.ArrayList(Setting) = .empty;
+    var records = std.mem.splitScalar(u8, found.stdout, 0);
+    while (records.next()) |first| {
+        if (first.len == 0) break;
+        const own = !scoped or !(std.mem.eql(u8, first, "global") or std.mem.eql(u8, first, "system"));
+        const record = if (scoped) records.next() orelse break else first;
+        const end = std.mem.indexOfScalar(u8, record, '\n') orelse record.len;
+        list.append(git.arena, .{ .own = own, .name = record[0..end], .value = record[@min(end + 1, record.len)..] }) catch return error.OutOfMemory;
+    }
+    return list.items;
+}
+
+/// What `git lfs install` writes.
+fn isGitLfs(value: []const u8) bool {
+    for ([_][]const u8{ "git-lfs clean -- %f", "git-lfs smudge -- %f", "git-lfs smudge --skip -- %f", "git-lfs filter-process", "git-lfs filter-process --skip" }) |known| {
+        if (std.mem.eql(u8, value, known)) return true;
+    }
+    return false;
+}
 
 pub fn repoToplevel(git: *Git, path: []const u8) Error!?[]const u8 {
     const result = git.run(path, &.{ "rev-parse", "--show-toplevel" }, .{}) catch |err| switch (err) {
@@ -258,7 +332,7 @@ fn headOidOrUnborn(git: *Git, repo: []const u8) Error!?[]const u8 {
 /// delete + add). A null `from` (unborn branch) lists every path in `to`.
 pub fn changedBetween(git: *Git, repo: []const u8, from: ?[]const u8, to: []const u8) Error![]const []const u8 {
     const result = if (from) |base|
-        try git.run(repo, &.{ "diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", base, to }, .{})
+        try git.run(repo, &.{ "diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", base, to }, .{})
     else
         try git.run(repo, &.{ "ls-tree", "-r", "-z", "--name-only", to }, .{});
     if (!result.ok()) return error.GitUnavailable;
@@ -547,6 +621,7 @@ pub fn captureSnapshotWith(gpa: std.mem.Allocator, paths: []const []const u8, op
     const arena = arena_state.allocator();
     var git = try Git.init(arena);
     defer git.deinit();
+    git.runs_filters = false;
     var threaded: std.Io.Threaded = .init(gpa, .{});
     defer threaded.deinit();
     var hash_ctx: HashContext = .{ .scratch = gpa, .io = threaded.io() };
@@ -1809,6 +1884,10 @@ fn freezePatches(
     const scratch_name = std.fmt.allocPrint(arena, "review-{s}.index", .{std.fmt.bytesToHex(random_bytes, .lower)}) catch return error.OutOfMemory;
     const scratch = try scratchPath(git, arena, root, scratch_name);
     defer deleteQuiet(arena, scratch);
+    // Git would tell the repository's hook about this index, too.
+    const runs_hooks = git.runs_hooks;
+    git.runs_hooks = false;
+    defer git.runs_hooks = runs_hooks;
     const read_tree = if (head) |oid|
         try git.run(root, &.{ "read-tree", oid }, .{ .index_file = scratch, .read_only = false })
     else
@@ -1834,7 +1913,7 @@ fn freezePatches(
     var preview_budget: usize = MAX_PREVIEW_BYTES_TOTAL;
     for (files, 0..) |*file, i| {
         if (i >= MAX_REVIEW_PATCH_FILES) break;
-        const result = try git.run(root, &.{ "diff", "--no-color", "--no-ext-diff", "--no-renames", "--binary", "--full-index", unified, "--", file.path }, .{ .index_file = scratch });
+        const result = try git.run(root, &.{ "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--binary", "--full-index", unified, "--", file.path }, .{ .index_file = scratch });
         if (!result.ok()) continue;
         const patch = result.stdout;
         if (patch.len == 0 or patch.len > MAX_FROZEN_PATCH_BYTES) continue;
@@ -2251,34 +2330,71 @@ pub const CommitInput = struct {
     runs_hooks: bool = true,
 };
 
-pub const HOOK_REFUSAL = "Git would run a hook here, a program that belongs to this repository. This device can't start programs. Use the computer.";
+pub const HOOK_REFUSAL = "Git would run a program here that belongs to this repository, such as a hook. This device can't start programs. Use the computer.";
 
-/// Leaves hooks off for a limited device, or says that one of `names` would have
-/// run: what the person counts on must not be skipped without a word. Null asks
-/// for any hook.
+/// Leaves hooks off for a limited device, or says that git would have run one of
+/// `names`, or another program the repository names: what the person counts on
+/// must not be skipped without a word. Null asks for any hook.
 fn withoutHooks(git: *Git, root: []const u8, names: ?[]const []const u8) Error!enum { off, would_run } {
     defer git.runs_hooks = false;
+    return if (try runsHook(git, root, names) or try namesProgram(git, root)) .would_run else .off;
+}
+
+/// Whether the repository's own settings name a program that git runs in a
+/// commit, pull or push, or another repository on this computer whose hooks
+/// would run.
+fn namesProgram(git: *Git, root: []const u8) Error!bool {
+    const all = try settings(git, root, "^(core\\.(sshcommand|gitproxy|askpass)|credential\\.(.*\\.)?helper|filter\\..*\\.(clean|smudge|process)" ++
+        "|merge\\..*\\.driver|gpg\\.(.*\\.)?(program|defaultkeycommand)|url\\..*|protocol\\..*|lfs\\.(extension|customtransfer)\\..*" ++
+        "|remote\\.pushdefault|remote\\..*\\.(url|pushurl|receivepack|uploadpack|vcs)|branch\\..*\\.(remote|pushremote))$");
+    for (all) |setting| {
+        if (!setting.own or isGitLfs(setting.value)) continue;
+        const field = setting.name[std.mem.lastIndexOfScalar(u8, setting.name, '.').? + 1 ..];
+        const holds_url = std.mem.startsWith(u8, setting.name, "remote.") and (std.mem.eql(u8, field, "url") or std.mem.eql(u8, field, "pushurl"));
+        const holds_name = std.mem.startsWith(u8, setting.name, "branch.") or std.mem.eql(u8, setting.name, "remote.pushdefault");
+        // The name of a remote, or an address itself.
+        if (holds_name and std.mem.indexOfAny(u8, setting.value, ":/\\") == null and !std.mem.eql(u8, setting.value, "..")) continue;
+        if (!holds_url and !holds_name) return true;
+        // `ext::` and the like are programs too.
+        if (std.mem.indexOf(u8, setting.value, "::") != null) return true;
+        const folder = localRepository(setting.value) orelse continue;
+        const path = std.fs.path.resolve(git.arena, &.{ root, folder }) catch return error.OutOfMemory;
+        const runs = runsHook(git, path, null) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory else true;
+        if (runs) return true;
+    }
+    return false;
+}
+
+/// The path in a remote's address, or null for one on another computer.
+fn localRepository(address: []const u8) ?[]const u8 {
+    if (std.mem.startsWith(u8, address, "file://")) return address["file://".len..];
+    const colon = std.mem.indexOfScalar(u8, address, ':') orelse return address;
+    return if (std.mem.indexOfScalar(u8, address[0..colon], '/') != null) address else null;
+}
+
+/// Whether git would run one of the hooks `names` there; null asks for any.
+fn runsHook(git: *Git, root: []const u8, names: ?[]const []const u8) Error!bool {
     const configured = try git.run(root, &.{ "config", "--get-regexp", "^hook\\." }, .{});
-    if (configured.exit_code != 1) return .would_run;
+    if (configured.exit_code != 1) return true;
     const asked = try git.run(root, &.{ "rev-parse", "--git-path", "hooks" }, .{});
-    if (!asked.ok()) return .would_run;
+    if (!asked.ok()) return true;
     const folder = std.fs.path.resolve(git.arena, &.{ root, std.mem.trimEnd(u8, asked.stdout, "\r\n") }) catch return error.OutOfMemory;
     var threaded = std.Io.Threaded.init_single_threaded;
     const io = threaded.io();
     var dir = std.Io.Dir.openDirAbsolute(io, folder, .{ .iterate = true }) catch |err| return switch (err) {
-        error.FileNotFound, error.NotDir => .off,
-        else => .would_run,
+        error.FileNotFound, error.NotDir => false,
+        else => true,
     };
     defer dir.close(io);
     if (names) |wanted| {
-        for (wanted) |name| if (isProgram(io, dir, name)) return .would_run;
-        return .off;
+        for (wanted) |name| if (isProgram(io, dir, name)) return true;
+        return false;
     }
     var entries = dir.iterate();
-    while (entries.next(io) catch return .would_run) |entry| {
-        if (!std.mem.endsWith(u8, entry.name, ".sample") and isProgram(io, dir, entry.name)) return .would_run;
+    while (entries.next(io) catch return true) |entry| {
+        if (!std.mem.endsWith(u8, entry.name, ".sample") and isProgram(io, dir, entry.name)) return true;
     }
-    return .off;
+    return false;
 }
 
 /// Git leaves out a hook that nobody may execute.
@@ -2628,7 +2744,7 @@ pub fn lineStats(git: *Git, root: []const u8, entries: []const StatusEntry) Erro
     const arena = git.arena;
     var stats: std.StringHashMapUnmanaged(LineStat) = .empty;
     if (try headOid(git, root)) |_| {
-        const result = try git.run(root, &.{ "diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", "HEAD" }, .{});
+        const result = try git.run(root, &.{ "diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", "HEAD" }, .{});
         if (result.ok()) {
             var records = std.mem.splitScalar(u8, result.stdout, 0);
             while (records.next()) |record| {
@@ -3360,6 +3476,84 @@ test "a first commit works, but not over one made at the same moment" {
     try testing.expectEqualStrings("from verde", try repo.runGit(&.{ "log", "--format=%s", "main" }));
 }
 
+test "git starts no program that a repository names while Verde reads it" {
+    if (!std.Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    var repo = (try TestRepo.init()) orelse return error.SkipZigTest;
+    defer repo.deinit();
+    const arena = repo.arena_state.allocator();
+    const io = testing.io;
+    try repo.write("a.txt", "one\n");
+    try repo.write(".gitattributes", "a.txt filter=own diff=own\n");
+    try repo.commitAll("init");
+    try repo.tmp.dir.writeFile(io, .{
+        .sub_path = ".git/program",
+        .data = try arena.print("#!/bin/sh\necho ran >> '{s}/.git/ran'\nsed s/two/2/\n", .{repo.root}),
+        .flags = .{ .permissions = .fromMode(0o755) },
+    });
+    const program = try arena.print("'{s}/.git/program'", .{repo.root});
+    for ([_][]const u8{ "core.fsmonitor", "filter.own.clean", "filter.own.smudge", "diff.own.textconv" }) |name| _ = try repo.runGit(&.{ "config", name, if (std.mem.eql(u8, name, "core.fsmonitor")) try arena.print("{s}/.git/program", .{repo.root}) else program });
+    // And a hook, which git runs for an index that is only Verde's too.
+    try repo.tmp.dir.createDirPath(io, ".git/own-hooks");
+    try repo.tmp.dir.writeFile(io, .{
+        .sub_path = ".git/own-hooks/post-index-change",
+        .data = try arena.print("#!/bin/sh\necho ran >> '{s}/.git/ran'\n", .{repo.root}),
+        .flags = .{ .permissions = .fromMode(0o755) },
+    });
+    _ = try repo.runGit(&.{ "config", "core.hooksPath", ".git/own-hooks" });
+    try repo.write("a.txt", "two\n");
+    const S = struct {
+        fn ran(r: *TestRepo) bool {
+            r.tmp.dir.deleteFile(testing.io, ".git/ran") catch return false;
+            return true;
+        }
+    };
+    _ = S.ran(&repo);
+
+    var snapshot = try captureSnapshot(testing.allocator, &.{repo.root});
+    defer snapshot.deinit();
+    try testing.expect(snapshot.find(repo.root).?.files.contains("a.txt"));
+    try testing.expect(!S.ran(&repo));
+    var git = try Git.init(arena);
+    defer git.deinit();
+    git.runs_filters = false;
+    const entries = (try dirtyPaths(&git, repo.root)).?;
+    try testing.expectEqual(1, entries.len);
+    try testing.expectEqual(1, (try lineStats(&git, repo.root, entries)).get("a.txt").?.additions);
+    try testing.expect(std.mem.indexOf(u8, (try filePatch(&git, repo.root, "a.txt", null)).patch.?, "+two") != null);
+    _ = try changedBetween(&git, repo.root, "HEAD", "HEAD");
+    var found = try @import("workspace_file_search.zig").search(testing.allocator, repo.root, "a.txt", 5);
+    defer found.deinit();
+    try testing.expectEqual(1, found.files.len);
+    try testing.expect(!S.ran(&repo));
+
+    // A commit stores what the filter makes of the file, as git does.
+    const claims = [_]ClaimView{.{ .path = "a.txt", .workspace_id = "ws", .thread_id = "c", .unclear = false }};
+    var review = try buildReview(testing.allocator, .{ .id = "r", .workspace_id = "ws", .thread_id = "c", .repos = &.{.{ .root = repo.root, .claims = &claims }}, .now_ms = 1 });
+    defer review.deinit();
+    _ = try commitRepo(arena, .{ .review = &review, .selection = .{ .root = repo.root, .files = &.{.{ .path = "a.txt" }} }, .message = "second", .push = false, .nonce = 1 });
+    try testing.expectEqualStrings("2", try repo.runGit(&.{ "show", "--no-textconv", "HEAD:a.txt" }));
+
+    // Git LFS as it is set up for one repository stays, but not with a program
+    // it is told to run, and nothing that only looks like it.
+    for ([_][2][]const u8{ .{ "clean", "git-lfs clean -- %f" }, .{ "smudge", "git-lfs smudge -- %f" }, .{ "process", "git-lfs filter-process" } }) |one|
+        _ = try repo.runGit(&.{ "config", try arena.print("filter.lfs.{s}", .{one[0]}), one[1] });
+    const T = struct {
+        fn off(r: *TestRepo, driver: []const u8) !bool {
+            const a = r.arena_state.allocator();
+            var fresh = try Git.init(a);
+            defer fresh.deinit();
+            for (try fresh.withoutFilters(r.root)) |argument| if (std.mem.eql(u8, argument, try a.print("filter.{s}.process=", .{driver}))) return true;
+            return false;
+        }
+    };
+    try testing.expect(try T.off(&repo, "own") and !try T.off(&repo, "lfs"));
+    _ = try repo.runGit(&.{ "config", "lfs.extension.own.clean", "program" });
+    try testing.expect(try T.off(&repo, "lfs"));
+    _ = try repo.runGit(&.{ "config", "--unset", "lfs.extension.own.clean" });
+    _ = try repo.runGit(&.{ "config", "filter.lfs.process", "git-lfs filter-process; program" });
+    try testing.expect(try T.off(&repo, "lfs"));
+}
+
 test "a limited device pushes and commits only where git runs no hook" {
     if (!std.Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
     var repo = (try TestRepo.init()) orelse return error.SkipZigTest;
@@ -3428,6 +3622,36 @@ test "a limited device pushes and commits only where git runs no hook" {
     _ = try repo.runGit(&.{ "config", "--remove-section", "hook.check" });
     try testing.expect(!try S.asks(&repo, null));
     try testing.expectEqual(.pushed, (try pushRepo(arena, repo.root, false)).status);
+
+    // Any other program that the repository's settings name, and one in a
+    // repository on this computer that is pushed to.
+    for ([_]struct { []const u8, []const u8, bool }{
+        .{ "core.sshCommand", "program", true },
+        .{ "credential.https://example.com.helper", "!program", true },
+        .{ "filter.own.clean", "program", true },
+        .{ "filter.lfs.clean", "git-lfs clean -- %f", false },
+        .{ "merge.own.driver", "program %A", true },
+        .{ "gpg.ssh.defaultKeyCommand", "program", true },
+        .{ "remote.origin.receivepack", "program", true },
+        .{ "url.ext::program.insteadOf", "git@github.com:", true },
+        .{ "branch.other.remote", "origin", false },
+        .{ "branch.other.pushRemote", "ext::program", true },
+        .{ "branch.other.pushRemote", "../elsewhere", true },
+        .{ "remote.other.url", "git@github.com:acme/app.git", false },
+        .{ "remote.other.url", "https://github.com/acme/app.git", false },
+        .{ "user.name", "program", false },
+    }) |case| {
+        errdefer std.debug.print("{s} = {s}\n", .{ case[0], case[1] });
+        const before = repo.runGit(&.{ "config", "--get", case[0] }) catch null;
+        _ = try repo.runGit(&.{ "config", case[0], case[1] });
+        try testing.expectEqual(case[2], try S.asks(&repo, &PUSH_HOOKS));
+        _ = try repo.runGit(if (before) |value| &.{ "config", case[0], value } else &.{ "config", "--unset", case[0] });
+    }
+    try S.hook(&remote, "post-receive", true);
+    try testing.expect(try S.asks(&repo, &PUSH_HOOKS));
+    try testing.expectEqual(.failed, (try pushRepo(arena, repo.root, false)).status);
+    try S.remove(&remote, "post-receive");
+    try testing.expect(!try S.asks(&repo, &PUSH_HOOKS));
 
     // A commit made this way runs few hooks, but `reference-transaction` is one.
     try repo.write("a.txt", "2\n");

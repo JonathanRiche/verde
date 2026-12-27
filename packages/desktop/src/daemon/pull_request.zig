@@ -482,8 +482,8 @@ pub fn commitsAhead(git: *Git, root: []const u8, base_ref: []const u8) Error![]C
 /// `--stat` and a bounded diff of the branch against its merge base.
 pub fn diffAhead(git: *Git, root: []const u8, base_ref: []const u8) Error!struct { stat: []const u8, diff: []const u8 } {
     const range = fmt(git.arena, "{s}...HEAD", .{base_ref}) catch return error.OutOfMemory;
-    const stat = try git.run(root, &.{ "diff", "--no-ext-diff", "--no-color", "--stat=120", range }, .{});
-    const diff = try git.run(root, &.{ "diff", "--no-ext-diff", "--no-color", range }, .{});
+    const stat = try git.run(root, &.{ "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--stat=120", range }, .{});
+    const diff = try git.run(root, &.{ "diff", "--no-ext-diff", "--no-textconv", "--no-color", range }, .{});
     var text: []const u8 = if (diff.ok()) diff.stdout else "";
     if (text.len > DIFF_BUDGET) {
         text = fmt(git.arena, "{s}\n[diff truncated]\n", .{utf8Prefix(text, DIFF_BUDGET)}) catch return error.OutOfMemory;

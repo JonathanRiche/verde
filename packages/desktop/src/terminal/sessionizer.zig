@@ -29040,6 +29040,7 @@ fn gitChangesSummaryResponse(daemon: *Daemon, id_value: std.json.Value, params: 
         else => return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_CAPABILITY_UNAVAILABLE, "git is not available"),
     };
     defer git.deinit();
+    git.runs_filters = false;
     for (repos.items) |*repo| {
         repo.entries = (git_changes.dirtyPaths(&git, repo.root) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -29886,6 +29887,7 @@ fn gitChangesWorkspaceResponse(daemon: *Daemon, id_value: std.json.Value, params
         else => return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_CAPABILITY_UNAVAILABLE, "git is not available"),
     };
     defer git.deinit();
+    git.runs_filters = false;
     const roots = try gitChangesWorkspaceRoots(daemon, arena, &git, workspace_id);
     var repo_claims: std.ArrayList(git_changes.RepoClaims) = .empty;
     const revision = blk: {
@@ -29976,6 +29978,7 @@ fn gitChangesFilePatchResponse(daemon: *Daemon, id_value: std.json.Value, params
         else => return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_CAPABILITY_UNAVAILABLE, "git is not available"),
     };
     defer git.deinit();
+    git.runs_filters = false;
     // Only this workspace's repositories may be read.
     const known = for (try gitChangesWorkspaceRoots(daemon, arena, &git, request.workspace_id)) |root| {
         if (std.mem.eql(u8, root, request.root)) break true;
@@ -30023,6 +30026,7 @@ fn gitChangesStatusResponse(daemon: *Daemon, id_value: std.json.Value, params: s
         else => return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_CAPABILITY_UNAVAILABLE, "git is not available"),
     };
     defer git.deinit();
+    git.runs_filters = false;
     if (gitChangesRouteRoot(daemon, arena, request)) |route_root| {
         for (try git_changes.reachableRepos(&git, try gitChangesTurnPaths(arena, route_root, null))) |top| {
             const seen = for (roots.items) |root| {

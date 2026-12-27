@@ -122,6 +122,7 @@ pub fn build(
     const io = threaded.io();
     var git = try git_changes.Git.init(arena);
     defer git.deinit();
+    git.runs_filters = false;
     const deadline = std.Io.Clock.awake.now(io).nanoseconds + @as(i96, options.time_budget_ms) * std.time.ns_per_ms;
     var head_reads: usize = 0;
 

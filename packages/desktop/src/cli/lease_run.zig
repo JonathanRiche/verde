@@ -249,7 +249,8 @@ fn readInputs(arena: std.mem.Allocator, io: std.Io, cwd: []const u8) Inputs {
 
 fn gitOutput(arena: std.mem.Allocator, io: std.Io, cwd: []const u8, git_args: []const []const u8) ?[]const u8 {
     var argv: std.ArrayList([]const u8) = .empty;
-    argv.appendSlice(arena, &.{ "git", "-C", cwd }) catch return null;
+    // Reading must not start a program that the repository names.
+    argv.appendSlice(arena, &.{ "git", "-C", cwd, "-c", "core.fsmonitor=false" }) catch return null;
     argv.appendSlice(arena, git_args) catch return null;
     const result = std.process.run(arena, io, .{
         .argv = argv.items,

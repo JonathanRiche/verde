@@ -5,6 +5,7 @@
 const std = @import("std");
 
 const process_env = @import("../platform/env.zig");
+const git_changes = @import("git_changes.zig");
 
 pub const MAX_QUERY_BYTES: usize = 256;
 pub const DEFAULT_LIMIT: usize = 20;
@@ -169,7 +170,7 @@ fn gitListFiles(
     const result = std.process.run(arena, threaded.io(), .{
         // Running inside `root` scopes output to that subtree with paths
         // relative to it, which is exactly the mention namespace.
-        .argv = &.{ git, "-c", "core.quotepath=off", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--deduplicate" },
+        .argv = &([_][]const u8{git} ++ git_changes.READ_SETTINGS ++ [_][]const u8{ "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--deduplicate" }),
         .cwd = .{ .path = root },
         .environ_map = &env_map,
         .stdout_limit = .limited(GIT_STDOUT_LIMIT),
