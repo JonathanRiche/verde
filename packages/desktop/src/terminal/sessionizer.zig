@@ -6820,6 +6820,17 @@ pub const Daemon = struct {
             return try okValueResponse(self.allocator, id_value, result);
         }
 
+        // An admitted turn is in memory before the store has it, and names the
+        // workspace it was admitted in until it is saved.
+        const move: ?store_protocol.ThreadMoveRequest = if (decoded_mutation) |value| switch (value) {
+            .thread_move => |request| request,
+            else => null,
+        } else null;
+        if (move != null) self.workspace_lifecycle_mutex.lock();
+        defer if (move != null) self.workspace_lifecycle_mutex.unlock();
+        if (move) |request| if (threadTurnBusy(self, request.workspace_id, request.local_thread_id))
+            return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_CONFLICT, "the chat is working; move it when it is done");
+
         // 4. Store writes run serially under the writer mutex with NO daemon lock.
         lockStoreService(service);
         var store_locked = true;
@@ -9786,6 +9797,18 @@ pub const Daemon = struct {
     /// Whether a durable workspace row is archived. Missing rows (unsaved GUI
     /// workspaces, storeless tests) keep their prior admission behavior.
     /// Callers must not hold lockDaemon or the store mutex.
+    fn threadMovedAwayForAdmission(self: *Daemon, workspace_id: []const u8, local_thread_id: []const u8) daemon_store.StoreError!bool {
+        lockDaemon(self);
+        const service = self.store_service;
+        if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
+        self.mutex.unlock();
+        const svc = service orelse return false;
+        defer _ = svc.in_flight.fetchSub(1, .monotonic);
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        return svc.store.threadMovedAway(workspace_id, local_thread_id);
+    }
+
     fn workspaceArchivedForAdmission(self: *Daemon, workspace_id: []const u8) daemon_store.StoreError!bool {
         lockDaemon(self);
         const service = self.store_service;
@@ -10485,6 +10508,17 @@ pub const Daemon = struct {
                 headless.protocol.ERR_WORKSPACE_ARCHIVED,
                 "workspace is archived; reopen it before starting chats",
             );
+            turn.deinit(self.allocator);
+            return response;
+        }
+        // The client has not heard of the move yet. Started, the turn would
+        // create the chat here a second time. A move takes the same gate.
+        const moved_away = self.threadMovedAwayForAdmission(turn.workspace_id, turn.local_thread_id) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return try storeErrorResponse(self.allocator, id_value, err),
+        };
+        if (moved_away) {
+            const response = try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_CONFLICT, "this chat was moved to another workspace; send the message there");
             turn.deinit(self.allocator);
             return response;
         }
@@ -56807,6 +56841,80 @@ test "a Codex chat proves itself with one key in all its turns, from its own con
     const left = try codex_chat_keys.chatsAlloc(arena, &daemon.chat_keys);
     try std.testing.expectEqual(@as(usize, 1), left.len);
     try std.testing.expectEqualStrings("peer", left[0].thread_id);
+}
+
+test "moved chats: a message to the workspace a chat left is refused, and a working chat stays" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const service = daemon.store_service.?;
+
+    const reply = try testPrRpc(&daemon, arena, headless.registry.METHOD_DAEMON_CLIENT_REGISTER, .{ .persistent = false });
+    const client_id = reply.object.get("result").?.object.get("client_id").?.string;
+    for ([_][]const u8{ "left", "right" }) |id| {
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        _ = try service.store.upsertWorkspace(.{
+            .mutation = .{ .request_key = id, .client_id = client_id },
+            .workspace = .{ .workspace_id = id, .label = id, .path = root },
+        });
+    }
+    try std.testing.expectEqualStrings("", testPrErrorCode(try testPrRpc(&daemon, arena, store_protocol.METHOD_CHAT_THREAD_UPSERT, .{
+        .mutation = .{ .request_key = "open", .client_id = client_id },
+        .workspace_id = "left",
+        .thread = .{ .local_thread_id = "chat", .title = "Chat", .provider = "claude", .harness = "local_cli" },
+    })));
+
+    // A turn the daemon took but has not saved yet names the old workspace.
+    const starting = try appendTestChatTurn(&daemon, allocator, "starting", "left", root, "Chat", "hello", .running, 10);
+    allocator.free(starting.local_thread_id);
+    starting.local_thread_id = try allocator.dupe(u8, "chat");
+    const Move = struct {
+        fn call(d: *Daemon, a: std.mem.Allocator, client: []const u8, key: []const u8) ![]const u8 {
+            return testPrErrorCode(try testPrRpc(d, a, store_protocol.METHOD_CHAT_THREAD_MOVE, .{
+                .mutation = .{ .request_key = key, .client_id = client },
+                .workspace_id = "left",
+                .local_thread_id = "chat",
+                .target_workspace_id = "right",
+            }));
+        }
+    };
+    try std.testing.expectEqualStrings(headless.protocol.ERR_CONFLICT, try Move.call(&daemon, arena, client_id, "busy"));
+    starting.status = .completed;
+    starting.worker_done = true;
+    try std.testing.expectEqualStrings("", try Move.call(&daemon, arena, client_id, "idle"));
+
+    const turns = daemon.chat_turns.items.len;
+    const refused = try testPrRpc(&daemon, arena, "chat.turn.start", .{
+        .turn_id = "late",
+        .workspace_id = "left",
+        .local_thread_id = "chat",
+        .project_path = root,
+        .thread_title = "Chat",
+        .prompt = "sent to the old place",
+        .provider = "claude",
+        .model_ref = "claude:sonnet",
+    });
+    try std.testing.expectEqualStrings(headless.protocol.ERR_CONFLICT, testPrErrorCode(refused));
+    try std.testing.expectEqual(turns, daemon.chat_turns.items.len);
+    try std.testing.expectEqual(@as(usize, 0), daemon.queued_agent_prompts.items.len);
+    lockStoreService(service);
+    defer service.mutex.unlock();
+    var row = (try service.store.conn.row("select count(*), max(w.workspace_id) from threads t join workspaces w on w.id=t.workspace_id where t.local_thread_id='chat'", .{})).?;
+    defer row.deinit();
+    try std.testing.expectEqual(@as(i64, 1), row.int(0));
+    try std.testing.expectEqualStrings("right", row.text(1));
 }
 
 test "a Codex key ends when its chat moves, leaves Codex or its companion starts anew" {

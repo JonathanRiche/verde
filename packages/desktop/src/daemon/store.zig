@@ -13,6 +13,7 @@ const chat_threads = @import("../chat/threads.zig");
 const db_types = @import("../db/types.zig");
 const schema = @import("../db/schema.zig");
 const access_store = @import("access_store.zig");
+const chat_moves = @import("chat_moves.zig");
 const chat_private = @import("chat_private.zig");
 const chat_starters = @import("chat_starters.zig");
 const limited_device = @import("limited_device.zig");
@@ -516,6 +517,7 @@ pub const Store = struct {
         @import("device_client_info.zig").initialize(conn) catch |err| return mapOpenError(err);
         @import("chat_links.zig").initialize(conn) catch |err| return mapOpenError(err);
         chat_starters.initialize(conn) catch |err| return mapOpenError(err);
+        chat_moves.initialize(conn) catch |err| return mapOpenError(err);
         const companions_v2_reset = @import("companions.zig").initialize(conn) catch |err| return mapOpenError(err);
         @import("chat_origins.zig").initialize(conn) catch |err| return mapOpenError(err);
         chat_private.initialize(conn);
@@ -675,6 +677,11 @@ pub const Store = struct {
             return mapStoreError(err)) orelse return null;
         defer row.deinit();
         return row.int(0) != 0;
+    }
+
+    /// Whether the chat was moved out of this workspace and is in another now.
+    pub fn threadMovedAway(self: *Self, workspace_id: []const u8, local_thread_id: []const u8) StoreError!bool {
+        return (chat_moves.rowElsewhere(self.conn, workspace_id, local_thread_id) catch |err| return mapStoreError(err)) != null;
     }
 
     fn closeWorkspaceInternal(self: *Self, workspace_id: []const u8, pending_turn_ids: []const []const u8) !WorkspaceCloseResult {
@@ -2513,6 +2520,7 @@ pub const Store = struct {
             );
         }
         for (snapshot.closed_threads) |closed| try self.applySnapshotThreadClose(closed);
+        try self.dropReturnedChats();
         for (snapshot.surface_states) |surface| try self.applySurfaceUpsert(surface);
         for (snapshot.chat_completions) |completion| try self.applyChatCompletionUpsert(completion);
     }
@@ -2558,6 +2566,65 @@ pub const Store = struct {
             \\      where target.workspace_id = ?3 and target.local_thread_id = ?2
             \\  )
         , .{ workspace_row_id, closed.local_thread_id, closed.workspace_id });
+    }
+
+    /// A window that has not heard of a move can still save the chat in the
+    /// workspace it left. Refused, such a save would only be tried again, so
+    /// the rest of it counts and the copy goes, with its tab. What was typed
+    /// in the copy moves on to the chat.
+    fn dropReturnedChats(self: *Self) !void {
+        var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var returned: std.ArrayList(store_protocol.ClosedThreadRef) = .empty;
+        {
+            var rows = try self.conn.rows(
+                \\select moved.workspace_id, moved.local_thread_id from chat_moves moved
+                \\join temp.snapshot_thread_targets target
+                \\  on target.workspace_id = moved.workspace_id and target.local_thread_id = moved.local_thread_id
+            , .{});
+            defer rows.deinit();
+            while (rows.next()) |row| try returned.append(arena, .{
+                .workspace_id = try arena.dupe(u8, row.text(0)),
+                .local_thread_id = try arena.dupe(u8, row.text(1)),
+            });
+            if (rows.err) |err| return err;
+        }
+        for (returned.items) |copy| {
+            const chat_row_id = try chat_moves.rowElsewhere(self.conn, copy.workspace_id, copy.local_thread_id) orelse {
+                // The only one there is: it is back for good.
+                try chat_moves.forget(self.conn, copy.workspace_id, copy.local_thread_id);
+                continue;
+            };
+            const workspace_row_id = try self.requireWorkspaceRowId(copy.workspace_id);
+            const key = .{ chat_row_id, workspace_row_id, copy.local_thread_id };
+            try self.conn.exec(
+                \\update threads
+                \\set draft = case
+                \\    when threads.draft = '' or instr(copy.draft, threads.draft) = 1 then copy.draft
+                \\    else threads.draft || char(10) || char(10) || copy.draft
+                \\end
+                \\from threads as copy
+                \\where threads.id = ?1 and copy.workspace_id = ?2 and copy.local_thread_id = ?3
+                \\  and copy.draft <> ''
+                \\  and instr(threads.draft, copy.draft) = 0
+                \\  and not exists (select 1 from messages m where m.thread_id = threads.id and m.role = 0 and m.body = copy.draft)
+            , key);
+            try self.conn.exec(
+                \\update threads
+                \\set draft_image_path = copy.draft_image_path,
+                \\    draft_image_mime = copy.draft_image_mime,
+                \\    draft_image_byte_size = copy.draft_image_byte_size,
+                \\    draft_images_json = copy.draft_images_json
+                \\from threads as copy
+                \\where threads.id = ?1 and copy.workspace_id = ?2 and copy.local_thread_id = ?3
+                \\  and threads.draft_image_path is null and copy.draft_image_path is not null
+            , key);
+            var before = try self.visibleThreadIds(workspace_row_id);
+            defer freeThreadIds(self.allocator, &before);
+            try self.conn.exec("delete from threads where workspace_id = ?1 and local_thread_id = ?2", .{ workspace_row_id, copy.local_thread_id });
+            try self.dropClosedThreadPanes(workspace_row_id, copy.local_thread_id, before.items);
+        }
     }
 
     fn prepareSnapshotTargets(self: *Self, snapshot: store_protocol.Snapshot) !void {
@@ -4238,6 +4305,17 @@ pub const Store = struct {
     /// loses its panes exactly as if the thread had been closed there.
     fn applyThreadMove(self: *Self, request: store_protocol.ThreadMoveRequest) !void {
         try self.requireIdleThread(request.workspace_id, request.local_thread_id);
+        // A message that waits for its turn names the workspace it starts in.
+        if (try self.conn.row(
+            \\select 1 from agent_prompt_queue
+            \\where json_extract(params_json, '$.workspace_id') = ?1
+            \\  and json_extract(params_json, '$.local_thread_id') = ?2
+            \\  and turn_id not in (select turn_id from chat_turns)
+            \\limit 1
+        , .{ request.workspace_id, request.local_thread_id })) |waiting| {
+            waiting.deinit();
+            return error.Conflict;
+        }
         const source_row = (try self.conn.row(
             "select id, companion_thread_local_id from workspaces where workspace_id = ?1",
             .{request.workspace_id},
@@ -4300,6 +4378,7 @@ pub const Store = struct {
             .{ request.workspace_id, request.local_thread_id },
         );
         const moved: chat_starters.Chat = .{ .workspace_id = request.workspace_id, .thread_id = request.local_thread_id };
+        try chat_moves.record(self.conn, request.workspace_id, request.local_thread_id, request.target_workspace_id);
         try chat_starters.move(self.conn, moved, request.target_workspace_id);
         try schedules.moveMaker(self.conn, moved, request.target_workspace_id);
         try chat_private.move(self.conn, moved, request.target_workspace_id);
@@ -4634,6 +4713,8 @@ pub const Store = struct {
             return;
         }
 
+        // Not here because it was moved: the caller must look again.
+        if (try chat_moves.rowElsewhere(self.conn, request.workspace_id, thread.local_thread_id) != null) return error.Conflict;
         const next_pinned = thread.pinned orelse false;
         try self.insertThread(
             workspace_id,
@@ -7658,6 +7739,80 @@ test "unsent chats: a closed workspace keeps them until the person closes them" 
     workspace.threads = &.{ sent, empty };
     _ = try store.replaceSnapshot(testSnapshotRequest("close-here", saved.store_revision, false, testSnapshot(&.{workspace})));
     try expectChatsForTest(&store, "ws", "empty: sent:");
+}
+
+test "moved chats: the workspace a chat left does not get it again" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try testDbPath(&tmp);
+    defer allocator.free(db_path);
+    var store = try Store.init(allocator, db_path);
+    defer store.deinit();
+
+    const stays = testThread("stays", "Stays");
+    var chat = testThread("chat", "Chat");
+    var left = testWorkspace("left", "Left");
+    left.threads = &.{ chat, stays };
+    var layout = try workspace_layout.WorkspaceLayout.initDefaultChat(allocator);
+    defer layout.deinit(allocator);
+    const stays_pane = try layout.createChatPane(allocator, 1);
+    try layout.splitPaneWithLeaf(allocator, 1, stays_pane, .vertical, true);
+    const layout_json = try layout.persistedWorkspaceJson(allocator);
+    defer allocator.free(layout_json);
+    left.workspace_layout_json = layout_json;
+    var right = testWorkspace("right", "Right");
+    right.threads = &.{testThread("there", "There")};
+    const boot = try store.replaceSnapshot(testSnapshotRequest("boot", null, true, testSnapshot(&.{ left, right })));
+
+    // Not while a message waits in it: that one names the workspace.
+    const waiting = "insert into agent_prompt_queue(turn_id,params_json,created_at_ms) values('waits','{\"workspace_id\":\"left\",\"local_thread_id\":\"chat\"}',1)";
+    try store.conn.exec(waiting, .{});
+    var move: store_protocol.ThreadMoveRequest = .{
+        .mutation = testHeader("too-early", boot.store_revision),
+        .workspace_id = "left",
+        .local_thread_id = "chat",
+        .target_workspace_id = "right",
+    };
+    try std.testing.expectError(error.Conflict, store.moveThread(move));
+    try store.conn.exec("delete from agent_prompt_queue", .{});
+    move.mutation = testHeader("move", boot.store_revision);
+    var written = try store.moveThread(move);
+    try expectChatsForTest(&store, "left", "stays:");
+    try expectChatsForTest(&store, "right", "chat: there:");
+    try std.testing.expect(try store.threadMovedAway("left", "chat"));
+    try std.testing.expect(!try store.threadMovedAway("left", "stays"));
+    try std.testing.expect(!try store.threadMovedAway("right", "chat"));
+
+    // A client that has not heard of it saves the chat, then a window all chats.
+    try std.testing.expectError(error.Conflict, store.upsertThread(.{ .mutation = testHeader("upsert", null), .workspace_id = "left", .thread = chat }));
+    chat.draft = "typed";
+    chat.draft_image = .{ .path = "/tmp/pasted.png", .mime = "image/png", .byte_size = 4 };
+    left.threads = &.{ chat, stays };
+    var arrived = testThread("chat", "Chat");
+    for ([_][]const u8{ "window", "window-again" }) |key| {
+        right.threads = &.{ testThread("there", "There"), arrived };
+        written = try store.replaceSnapshot(testSnapshotRequest(key, written.store_revision, false, testSnapshot(&.{ left, right })));
+        arrived.draft = "typed";
+        try expectChatsForTest(&store, "left", "stays:");
+        try expectChatsForTest(&store, "right", "chat:typed there:");
+    }
+    const row = (try store.conn.row("select workspace_layout_json from workspaces where workspace_id = 'left'", .{})).?;
+    defer row.deinit();
+    var stored: workspace_layout.WorkspaceLayout = .{};
+    defer stored.deinit(allocator);
+    try stored.applyPersistedWorkspaceJson(allocator, row.text(0));
+    try std.testing.expectEqual(@as(usize, 1), stored.panes.items.len);
+    try std.testing.expectEqual(@as(usize, 0), stored.paneById(stays_pane).?.ref.chat.thread_index);
+
+    // Moved back, it belongs there again and is gone from the other one.
+    move = .{ .mutation = testHeader("back", written.store_revision), .workspace_id = "right", .local_thread_id = "chat", .target_workspace_id = "left" };
+    written = try store.moveThread(move);
+    try std.testing.expect(!try store.threadMovedAway("left", "chat"));
+    try std.testing.expect(try store.threadMovedAway("right", "chat"));
+    _ = try store.upsertThread(.{ .mutation = testHeader("upsert-back", null), .workspace_id = "left", .thread = chat });
+    try expectChatsForTest(&store, "left", "chat:typed stays:");
+    try expectChatsForTest(&store, "right", "there:");
 }
 
 test "thread move reassigns the row, rekeys turn records, and detaches links" {

@@ -2275,6 +2275,7 @@ test {
     _ = @import("daemon/caller_token.zig");
     _ = @import("platform/agent_origin.zig");
     _ = @import("daemon/chat_starters.zig");
+    _ = @import("daemon/chat_moves.zig");
     _ = @import("daemon/kept_open.zig");
     _ = @import("daemon/chat_origins.zig");
     _ = @import("daemon/chat_private.zig");
