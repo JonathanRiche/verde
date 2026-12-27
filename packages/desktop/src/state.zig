@@ -23685,8 +23685,12 @@ fn expectTabsKeepTheirChats(step: TabStepForTest) !void {
                 if (json.ptr == focus_three.ptr) try Agent.request(&state, "{\"id\":1,\"method\":\"pane.focus\",\"params\":{\"workspace\":\"ws\",\"pane\":1}}");
                 try std.testing.expect(state.typingWasForReplacedChat());
                 try std.testing.expect(!state.routePaletteComposerTextInput("rest"));
-                for ([_][]const u8{ "draft one", "draft two", "draft three" }, state.project_controller.projects.items[0].threads.items) |draft, *thread| {
-                    try std.testing.expectEqualStrings(draft, thread.currentDraft());
+                // Closing the tab closed its chat.
+                const chats = state.project_controller.projects.items[0].threads.items;
+                try std.testing.expectEqual(@as(usize, if (json.ptr == close_two.ptr) 2 else 3), chats.len);
+                for (chats) |*thread| {
+                    try std.testing.expect(std.mem.startsWith(u8, thread.currentDraft(), "draft "));
+                    try std.testing.expectEqualStrings(thread.local_thread_id, thread.currentDraft()["draft ".len..]);
                 }
                 state.requestComposerFocus();
                 state.lifecycle.dirty = false;
