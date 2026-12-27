@@ -37,6 +37,7 @@ pub const ToolCallStatus = provider_types.ToolCallStatus;
 pub const ToolCallUpdate = provider_types.ToolCallUpdate;
 pub const TOOL_DENIED_TEXT = provider_types.TOOL_DENIED_TEXT;
 pub const StreamEvent = provider_types.StreamEvent;
+pub const ChatAccess = provider_types.ChatAccess;
 pub const SupervisedNotice = provider_types.SupervisedNotice;
 pub const SendPromptRequest = provider_types.SendPromptRequest;
 pub const SendPromptResult = provider_types.SendPromptResult;

@@ -46,6 +46,23 @@ this order:
 
 For provider-specific setup, see [Provider setup](/docs/providers).
 
+## A supervised Codex chat says that something can't be ended
+
+When a Codex chat goes from full access to supervised, Verde first ends what the
+chat still runs. In rare cases Codex can't end it and doesn't show it any more.
+Verde then sends nothing supervised in that chat, because the rest may still be
+running with full access. Other chats go on, and so does this one with full
+access.
+
+To end it, restart Verde's background service from a terminal outside Verde. This
+also ends all running chats and terminals:
+
+```bash
+verde daemon restart --force
+```
+
+Then send the message again.
+
 ## Provider readiness does not update
 
 After installing a provider CLI or completing its login flow, return to

@@ -73,8 +73,33 @@ supervised chat Verde doesn't set one, and when you switch a chat to
 command that is already running may still finish. The goal stays paused, also when
 the chat has full access again, until you send `/goal active`. A goal Codex sets
 itself in a supervised chat is paused too. `/review` runs with the chat's access
-and is refused whatever would need your approval. In a supervised chat with Codex
-before 0.179, it is refused if Codex still has the chat open with full access.
+and is refused whatever would need your approval. If you connect Verde to a Codex
+before 0.179 that you started yourself, a supervised chat that had full access
+before refuses `/review`.
+
+**From full access to supervised.** What a chat started with **Full access** keeps
+that access in Codex. So before the first supervised message or command goes out,
+Verde ends what is left of it: the chat's sub-agents, background commands and
+goal. For that it archives the chat in Codex for a moment and brings it back;
+nothing of the conversation is lost. The chat then says what was ended. Work that
+was already done stays, and a program that was started to run on its own may still
+be running.
+
+This includes what the chat started in Codex before you changed its folder or
+moved it to another agent, also when that agent isn't Codex.
+
+- If a message, `/review` or `/compact` with full access is still at work, your
+  message waits for it and says so. **Stop** ends the review or compacting too. A
+  command doesn't wait and tells you to send it again.
+- If Verde can't end everything in time, the message isn't sent and the chat says
+  why.
+- A paired device that may only work supervised ends nothing in a chat that keeps
+  full access. While something in it is still running with full access, a goal
+  included, the device's message isn't sent and says why. The same goes when
+  Codex can't tell, as with background commands before 0.140. A message that
+  waited for a running turn then stays in the chat, marked as not sent.
+- Verde does this only in the Codex it started itself. In one you started, the
+  chat tells you once that something may still be running with full access.
 
 ## Claude Code
 

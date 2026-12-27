@@ -30,6 +30,8 @@ pub const Request = struct {
     cursor_model_params_json: ?[]const u8 = null,
     fast_mode: FastMode = .off,
     access_mode: AccessMode = .full_access,
+    /// See `SendPromptRequest.spares_full_access`.
+    spares_full_access: bool = false,
 };
 
 pub const Result = struct {
@@ -50,6 +52,7 @@ pub const Sink = struct {
     on_should_stop: ?*const fn (?*anyopaque) bool = null,
     on_user_stop: ?*const fn (?*anyopaque) bool = null,
     on_approval_request: ?*const fn (?*anyopaque, harness.ApprovalRequest) harness.ApprovalDecision = null,
+    chat_access: ?*const fn (?*anyopaque) harness.types.ChatAccess = null,
 };
 
 pub fn run(allocator: std.mem.Allocator, request: Request, sink: Sink) !Result {
@@ -157,6 +160,8 @@ pub fn run(allocator: std.mem.Allocator, request: Request, sink: Sink) !Result {
         .on_should_stop = sink.on_should_stop,
         .on_user_stop = sink.on_user_stop,
         .on_approval_request = sink.on_approval_request,
+        .chat_access = sink.chat_access,
+        .spares_full_access = request.spares_full_access,
     });
 
     return .{ .provider_thread_id = send_result.thread_id, .reply_text = send_result.reply_text };

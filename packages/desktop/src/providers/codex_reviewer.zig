@@ -59,6 +59,14 @@ pub const Refusal = error{
     CodexProjectUnanswered,
     CodexGoalNotPaused,
     CodexStillUnlimited,
+    CodexChatBusy,
+    CodexChatSwitching,
+    CodexChatLowered,
+    CodexChatAccessUnknown,
+    CodexNotAllEnded,
+    CodexCannotEnd,
+    CodexFullAccessRuns,
+    CodexFullAccessUnclear,
 };
 
 pub fn refusalText(err: anyerror) ?[]const u8 {
@@ -75,8 +83,24 @@ pub fn refusalText(err: anyerror) ?[]const u8 {
         error.CodexProjectUnanswered => "Not sent. Codex didn't answer in time, so Verde couldn't check whether this project's own Codex settings are left out of this supervised chat. Wait a moment and send again. Or give this chat full access.",
         error.CodexGoalNotPaused => "Not sent. This chat is supervised, but Codex is still working towards a goal by itself, and didn't pause it. Use /goal clear, then send again.",
         error.CodexStillUnlimited => "Not sent. This chat is supervised now, but Codex is still working on something it began with full access. Send again when that is done.",
+        error.CodexChatBusy => "This chat is still working with full access. Wait until it's done, or stop it, then send the command again.",
+        error.CodexChatSwitching => "This chat is just switching to supervised. Send the command again in a moment.",
+        // For a command. A message goes out supervised instead.
+        error.CodexChatLowered => "This chat is supervised now. The command wasn't run.",
+        error.CodexChatAccessUnknown => "Verde couldn't read this chat's access. The command wasn't run.",
+        error.CodexNotAllEnded => "Not sent. Before this chat goes on supervised, Verde has to end what it started with full access, and that didn't work in time. Something may still be running with full access. Wait a moment and send again, or start a new chat.",
+        error.CodexCannotEnd => "Not sent. Something this chat started with full access may still be running, and Codex can't end it. To end it, run `verde daemon restart --force` in a terminal outside Verde, then send the message again. That restarts Verde's background service and also ends all running chats and terminals.",
+        // For a device limited to supervised work. Nothing is ended for it.
+        error.CodexFullAccessRuns => "Not sent. Something in this chat is still running with full access. Wait until it's done, or send this from a device with full access.",
+        error.CodexFullAccessUnclear => "Not sent. Verde can't tell whether something in this chat is still running with full access. Try again in a moment, or send this from a device with full access. If it stays like this, update Codex on the computer.",
         else => null,
     };
+}
+
+/// Whether `text` tells such a device that it has to wait.
+pub fn isWait(text: []const u8) bool {
+    for ([_]anyerror{ error.CodexFullAccessRuns, error.CodexFullAccessUnclear }) |err| if (std.mem.eql(u8, text, refusalText(err).?)) return true;
+    return false;
 }
 
 /// `payload` is the answer to `initialize`.

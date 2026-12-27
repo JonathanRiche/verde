@@ -4263,6 +4263,25 @@ test "the host echoing a send does not undo a setting picked right after it" {
     try eql("medium", (try shownSelection(&f)).effort.?);
 }
 
+test "a steer names the access the chat shows, and one the host can't take waits with it" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try hostWrites(&f, .{ .access_mode = "full_access" });
+    try openClaude(&f, "opus");
+    try f.seedTurn();
+    try pick(&f, .{ .access = @as(?[]const u8, "supervised") });
+    try f.draft("more");
+    _ = try f.intent("followup_submit", .{ .draft_revision = try draftRevision(&f), .kind = "steer" });
+    try drainStorage(&f);
+    try eql("supervised", p.s(try f.params("chat.turn.steer"), "access_mode"));
+    _ = try f.response("chat.turn.steer", .null, .{ .code = "invalid_state", .message = "turn cannot accept steering now" });
+    try drainStorage(&f);
+    const waiting = f.host.state.chat.threads[0].saved.followup.?;
+    try eql("fallback_next_turn", waiting.state);
+    try eql("more", waiting.text);
+    try eql("supervised", f.host.state.chat.threads[0].saved.followup_settings.?.access_mode.?);
+}
+
 test "a waiting follow-up doesn't undo that the chat was lowered, but keeps the access picked for it" {
     const Case = struct { chat: []const u8, picked: ?[]const u8 = null, lowered: enum { no, here, elsewhere }, runs: []const u8 };
     for ([_]Case{
