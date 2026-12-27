@@ -1924,7 +1924,8 @@ function formatDurationMs(value) {
   if (typeof value !== "number" || !Number.isFinite(value)) return "unavailable";
   if (value < 1000) return `${Math.round(value)}ms`;
   if (value < 60_000) return `${(value / 1000).toFixed(1)}s`;
-  return `${Math.round(value / 60_000)}m ${Math.round((value % 60_000) / 1000)}s`;
+  const totalSeconds = Math.round(value / 1000);
+  return `${Math.floor(totalSeconds / 60)}m ${totalSeconds % 60}s`;
 }
 
 function formatPercent(value) {

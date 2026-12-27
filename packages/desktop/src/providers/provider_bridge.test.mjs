@@ -1898,3 +1898,11 @@ test('a supervised chat says when the project is left out, and when it no longer
   broken.put('.mcp.json', 'x');
   assert.match((await notices(broken))[0].body, /^`\.claude\/settings\.json`, `\.mcp\.json` can't be read, so Verde treats them as ones that can approve\. /);
 });
+
+test('formatDurationMs floors minutes and carries rounded 60s into the next minute', () => {
+  const { context } = bridge();
+  assert.equal(context.formatDurationMs(90_000), '1m 30s');
+  assert.equal(context.formatDurationMs(119_400), '1m 59s');
+  assert.equal(context.formatDurationMs(119_600), '2m 0s');
+  assert.equal(context.formatDurationMs(60_000), '1m 0s');
+});
