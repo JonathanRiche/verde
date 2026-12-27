@@ -1867,6 +1867,8 @@ test "no answer to an agent that needs a yes for the browser's pages says what i
     try tab.setUrl(allocator, address);
     try tab.setTitle(allocator, word);
     try tab.history.append(allocator, try allocator.dupe(u8, address));
+    state.browser_controller.runtime_project_index = project_index;
+    state.browser_controller.runtime_pane_id = pane_id;
     const browser = state.browserState();
     browser.setAddress(address);
     browser.setScript(word);
