@@ -4327,6 +4327,9 @@ test "a steer names the access the chat shows, and one the host can't take waits
     try f.draft("more");
     _ = try f.intent("followup_submit", .{ .draft_revision = try draftRevision(&f), .kind = "steer" });
     try drainStorage(&f);
+    // The host gets the switch first.
+    try expect(countRpc(&f, "chat.turn.steer") == 0);
+    try eql("supervised", p.s(try savesRow(&f, .{ .access_mode = "full_access" }), "access_mode"));
     try eql("supervised", p.s(try f.params("chat.turn.steer"), "access_mode"));
     _ = try f.response("chat.turn.steer", .null, .{ .code = "invalid_state", .message = "turn cannot accept steering now" });
     try drainStorage(&f);
