@@ -467,9 +467,10 @@ pub fn handlePaletteMouseButton(state: *app_state.AppState, x: f32, y: f32, down
 
         switch (hit.kind) {
             .address => {
+                const was_focused = state.browser_controller.address_focused;
                 focusAddress(state);
                 const address = state.browserState().addressInput();
-                const offset = cursorForAddressPoint(state, hit.rect, x);
+                const offset = cursorForAddressPointWithFocus(state, hit.rect, x, was_focused);
                 if (clicks >= 3) {
                     // Triple-click: select the whole URL — single-line field,
                     // no need for a line scan.
@@ -1920,11 +1921,7 @@ fn renderPaletteAddressField(state: *app_state.AppState, rect: palette.Rect) voi
     // Horizontal scroll while editing keeps the caret visible in narrow panes.
     const cursor = if (focused) utf8PrefixLen(address, state.browser_controller.address_cursor) else 0;
     const prefix_w = if (focused) app_state.paletteUiTextPrefixWidth(address, font_size, cursor) else 0.0;
-    const caret_margin = theme.scaledUi(8.0);
-    const scroll_x: f32 = if (focused and text_rect.w > caret_margin and prefix_w > text_rect.w - caret_margin)
-        prefix_w - (text_rect.w - caret_margin)
-    else
-        0.0;
+    const scroll_x = addressScrollX(address, rect, font_size, focused, cursor);
 
     // Draw selection highlight underneath the text so glyphs read over it.
     if (focused) {
@@ -2168,12 +2165,29 @@ fn addressIndexForClick(address: []const u8, font_size: f32, rel: f32) usize {
     return address.len;
 }
 
+fn addressScrollX(address: []const u8, rect: palette.Rect, font_size: f32, focused: bool, raw_cursor: usize) f32 {
+    if (!focused) return 0.0;
+    const pad_x = theme.scaledUi(10.0);
+    const security_slot = theme.scaledUi(20.0);
+    const text_w = rect.w - pad_x * 2.0 - security_slot;
+    const caret_margin = theme.scaledUi(8.0);
+    if (text_w <= caret_margin) return 0.0;
+    const cursor = utf8PrefixLen(address, raw_cursor);
+    const prefix_w = app_state.paletteUiTextPrefixWidth(address, font_size, cursor);
+    return if (prefix_w > text_w - caret_margin) prefix_w - (text_w - caret_margin) else 0.0;
+}
+
 fn cursorForAddressPoint(state: *app_state.AppState, rect: palette.Rect, x: f32) usize {
-    const font_size = theme.scaledUi(14.0);
+    return cursorForAddressPointWithFocus(state, rect, x, state.browser_controller.address_focused);
+}
+
+fn cursorForAddressPointWithFocus(state: *app_state.AppState, rect: palette.Rect, x: f32, focused: bool) usize {
+    const font_size = theme.scaledUi(theme.ui.FONT_BODY);
     const pad_x = theme.scaledUi(10.0);
     const security_slot = theme.scaledUi(20.0);
     const address = state.browserState().addressInput();
-    const rel = @max(x - rect.x - pad_x - security_slot, 0.0);
+    const scroll_x = addressScrollX(address, rect, font_size, focused, state.browser_controller.address_cursor);
+    const rel = @max(x - rect.x - pad_x - security_slot + scroll_x, 0.0);
     return @min(addressIndexForClick(address, font_size, rel), address.len);
 }
 
@@ -2747,4 +2761,32 @@ test "browser stale menus cannot capture input before paint or after hiding" {
     resetPaletteHitCache();
     state.browser_controller.background_access = false;
     try std.testing.expect(!menuOpen(state));
+}
+
+test {
+    _ = @import("../state/cookie_import_controller.zig");
+}
+
+test "address bar click hit-testing matches rendered font size and horizontal scroll" {
+    var fixture: SuggestionTestFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const state = &fixture.state;
+    const long_url = "https://example.com/very/long/path/segment/one/two/three/four/five/six/seven/end";
+    state.browserState().setAddress(long_url);
+    state.browser_controller.address_focused = true;
+    state.browser_controller.address_cursor = long_url.len;
+
+    const rect: palette.Rect = .{ .x = 10.0, .y = 10.0, .w = 200.0, .h = 30.0 };
+    const font_size = theme.scaledUi(theme.ui.FONT_BODY);
+    const pad_x = theme.scaledUi(10.0);
+    const security_slot = theme.scaledUi(20.0);
+    const text_w = rect.w - pad_x * 2.0 - security_slot;
+    const total_w = app_state.paletteUiTextPrefixWidth(long_url, font_size, long_url.len);
+    try std.testing.expect(total_w > text_w);
+
+    // Clicking near the right edge of the scrolled address bar must land near the end of the URL.
+    const click_x = rect.x + pad_x + security_slot + text_w - theme.scaledUi(10.0);
+    const offset = cursorForAddressPoint(state, rect, click_x);
+    try std.testing.expect(offset >= long_url.len - 4);
 }
