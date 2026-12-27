@@ -141,20 +141,23 @@ fn parseHexColor(raw: []const u8) ?[4]f32 {
 
 fn parseArrayColor(array: std.json.Array) ?[4]f32 {
     if (array.items.len != 3 and array.items.len != 4) return null;
-    var result = [4]f32{ 0.0, 0.0, 0.0, 1.0 };
+    var raw = [4]f32{ 0.0, 0.0, 0.0, 1.0 };
+    var byte_scale = false;
     for (array.items, 0..) |item, index| {
         const number: f32 = switch (item) {
             .integer => |value| @floatFromInt(value),
             .float => |value| @floatCast(value),
             else => return null,
         };
-        if (!std.math.isFinite(number)) return null;
-        result[index] = if (number >= 0.0 and number <= 1.0)
-            number
-        else if (number >= 0.0 and number <= 255.0)
-            number / 255.0
-        else
-            return null;
+        if (!std.math.isFinite(number) or number < 0.0 or number > 255.0) return null;
+        if (number > 1.0) byte_scale = true;
+        raw[index] = number;
+    }
+    var result = [4]f32{ 0.0, 0.0, 0.0, 1.0 };
+    for (0..array.items.len) |index| {
+        // A fourth value up to 1 is an opacity even next to 0-255 colors.
+        const fraction = !byte_scale or (index == 3 and raw[index] <= 1.0);
+        result[index] = if (fraction) raw[index] else raw[index] / 255.0;
     }
     return result;
 }
@@ -389,4 +392,36 @@ test "exported theme is versioned, portable, and parseable" {
     defer package.deinit(std.testing.allocator);
     try std.testing.expectEqual(theme.ThemeSource.verde_legacy, package.theme_config.source);
     try std.testing.expectApproxEqAbs(@as(f32, 0.5), package.theme_config.colors.accent.?[3], 0.01);
+}
+
+test "parseArrayColor treats 0-255 arrays consistently when a channel equals 1" {
+    const raw =
+        \\{
+        \\  "schema_version": 1,
+        \\  "theme": {
+        \\    "source": "default",
+        \\    "colors": {
+        \\      "background": [1, 12, 20, 255],
+        \\      "accent": [0.25, 1.0, 0.5, 1.0],
+        \\      "text": [30, 30, 46, 0.5]
+        \\    }
+        \\  }
+        \\}
+    ;
+    var package = try parse(std.testing.allocator, raw);
+    defer package.deinit(std.testing.allocator);
+
+    const bg = package.theme_config.colors.background.?;
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0) / 255.0, bg[0], 0.0001);
+    try std.testing.expectApproxEqAbs(@as(f32, 12.0) / 255.0, bg[1], 0.0001);
+    try std.testing.expectApproxEqAbs(@as(f32, 20.0) / 255.0, bg[2], 0.0001);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), bg[3], 0.0001);
+
+    const accent = package.theme_config.colors.accent.?;
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), accent[0], 0.0001);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), accent[1], 0.0001);
+
+    const text = package.theme_config.colors.text.?;
+    try std.testing.expectApproxEqAbs(@as(f32, 30.0) / 255.0, text[0], 0.0001);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), text[3], 0.0001);
 }
