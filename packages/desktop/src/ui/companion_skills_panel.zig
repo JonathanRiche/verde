@@ -209,17 +209,18 @@ fn applyOutcome(state: *runtime.AppState, outcome: *const store.Outcome) void {
             focusControl(state, .full_tab, 0);
             return;
         }
-        const saved = value.saving orelse return;
-        value.saving = null;
-        value.conflict = outcome.conflict;
-        value.message.set(outcome.message.slice());
-        if (!outcome.ok) return;
-        value.base = outcome.fingerprint;
-        value.clean = saved;
-        if (!store.adoptWritten(name, sent.items, outcome.fingerprint.slice())) store.reopen();
-        // Typing went on during the save: stay in the editor with the rest.
-        if (editor.revision == saved) stopEditing(state);
-        return;
+        if (value.saving) |saved| {
+            value.saving = null;
+            value.conflict = outcome.conflict;
+            value.message.set(outcome.message.slice());
+            if (!outcome.ok) return;
+            value.base = outcome.fingerprint;
+            value.clean = saved;
+            if (!store.adoptWritten(name, sent.items, outcome.fingerprint.slice())) store.reopen();
+            // Typing went on during the save: stay in the editor with the rest.
+            if (editor.revision == saved) stopEditing(state);
+            return;
+        }
     };
     if (outcome.kind == .remove) {
         if (outcome.ok and outcome.target.eql(&target)) setNotice(state, name, outcome.legacy_remains);
@@ -230,8 +231,22 @@ fn applyOutcome(state: *runtime.AppState, outcome: *const store.Outcome) void {
     const stash = &stashes.items[index];
     if (!outcome.ok) {
         stash.saving = false;
+        if (doc) |*value| if (outcome.target.eql(&target) and value.name.eql(name) and !value.editing) {
+            value.conflict = outcome.conflict;
+            value.message.set(outcome.message.slice());
+            if (value.shown) {
+                editor.load(state.allocator, stash.text) catch return;
+                value.editing = true;
+                value.base = stash.base;
+                editor.read_only = false;
+                dropStash(state.allocator, index);
+            }
+        };
     } else if (stash.saving) {
         dropStash(state.allocator, index);
+        if (doc) |*value| if (outcome.target.eql(&target) and value.name.eql(name)) {
+            if (!store.adoptWritten(name, sent.items, outcome.fingerprint.slice())) store.reopen();
+        };
     } else stash.base = outcome.fingerprint;
 }
 
@@ -801,4 +816,79 @@ pub fn render(state: *runtime.AppState, body: palette.Rect) void {
     if (view.editor.h <= 0.0) return;
     editor.render(state, view.editor);
     editor.renderMenu(state, view.editor);
+}
+
+test "reopening a skill during a stashed save resolves its stash on save outcome" {
+    const storage_mod = @import("../state/storage.zig");
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try runtime.AppState.init(allocator, &storage, @import("../app/config.zig").AppConfig{}, .{ .gl_texture_uploads_enabled = false, .browser_textures_enabled = false });
+    defer {
+        reset(allocator);
+        store.reset();
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+    reset(allocator);
+    store.reset();
+
+    target = .{};
+    target.companion.set("cmp-1");
+    var skill_name: store.Name = .{};
+    skill_name.set("deploy");
+    var base_fp: store.Fingerprint = .{};
+    base_fp.set("fp-1");
+
+    // Simulate a stashed draft whose save was in flight when the user switched away,
+    // followed by reopening the same skill (so doc.?.saving is null) before the outcome returns.
+    try stashes.append(allocator, .{
+        .target = target,
+        .name = skill_name,
+        .base = base_fp,
+        .text = try allocator.dupe(u8, "updated skill body"),
+        .saving = true,
+    });
+    try editor.load(allocator, "old skill body");
+    doc = .{ .name = skill_name, .shown = true, .base = base_fp, .clean = editor.revision, .saving = null };
+
+    // A failed save outcome must clear the stashed save and restore the draft for editing.
+    var fail_outcome: store.Outcome = .{
+        .kind = .write,
+        .target = target,
+        .name = skill_name,
+        .ok = false,
+        .conflict = true,
+    };
+    fail_outcome.message.set("Conflict saving skill.");
+    applyOutcome(&state, &fail_outcome);
+
+    try std.testing.expectEqual(@as(usize, 0), stashes.items.len);
+    try std.testing.expect(doc.?.editing);
+    try std.testing.expect(doc.?.conflict);
+    try std.testing.expectEqualStrings("updated skill body", editor.value());
+
+    // Now test a successful stashed save outcome when the skill was reopened before completion.
+    doc.?.editing = false;
+    doc.?.saving = null;
+    try stashes.append(allocator, .{
+        .target = target,
+        .name = skill_name,
+        .base = base_fp,
+        .text = try allocator.dupe(u8, "saved body"),
+        .saving = true,
+    });
+    var ok_outcome: store.Outcome = .{
+        .kind = .write,
+        .target = target,
+        .name = skill_name,
+        .ok = true,
+    };
+    ok_outcome.fingerprint.set("fp-2");
+    applyOutcome(&state, &ok_outcome);
+    try std.testing.expectEqual(@as(usize, 0), stashes.items.len);
 }
