@@ -4021,6 +4021,7 @@ pub const Daemon = struct {
         if (agent) |marks| if (try deviceWorkRefusal(self, parsed.arena.allocator(), id_value, marks, method, &params)) |refusal| return refusal;
         // Before the person is asked about anything.
         if (agent) |marks| if (try parentRefusal(self, parsed.arena.allocator(), marks, method, params)) |text| return try errorResponseAlloc(self.allocator, id_value, access_level.REFUSAL_CODE, text);
+        if (agent) |marks| if (try renameRefusal(self, parsed.arena.allocator(), marks, method, params)) |text| return try errorResponseAlloc(self.allocator, id_value, access_level.REFUSAL_CODE, text);
         if (agent) |marks| if (try supervisedWorkRefusal(self, parsed.arena.allocator(), id_value, marks, method, &params)) |refusal| return refusal;
         if (agent) |marks| if (reportField(method)) |field| if (params == .object) {
             const reported = jsonString(params.object.get(field) orelse .null) orelse "";
@@ -10091,10 +10092,39 @@ pub const Daemon = struct {
     fn chatTurnStartResponse(self: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
         var arena_state = std.heap.ArenaAllocator.init(self.allocator);
         defer arena_state.deinit();
-        const applied = turnLinkRule(self, arena_state.allocator(), params, false) orelse
-            return self.chatTurnStartResponseUnruled(id_value, params);
-        const response = try self.chatTurnStartResponseUnruled(id_value, try paramsWithoutLink(arena_state.allocator(), params));
-        return withRuleApplied(self.allocator, response, applied);
+        const arena = arena_state.allocator();
+        // Checked first: a message with a name that can't be given isn't sent.
+        const new_title = if (params == .object) renameTo(params.object) catch return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "the title has to be one line of at most 200 bytes") else null;
+        const applied = turnLinkRule(self, arena, params, false) orelse
+            return self.renameWithMessage(arena, params, new_title, try self.chatTurnStartResponseUnruled(id_value, params));
+        const response = try self.chatTurnStartResponseUnruled(id_value, try paramsWithoutLink(arena, params));
+        return withRuleApplied(self.allocator, try self.renameWithMessage(arena, params, new_title, response), applied);
+    }
+
+    /// Gives the chat the name that came with a message, once the message is
+    /// accepted. `response` says so then, which an older Verde's doesn't.
+    fn renameWithMessage(self: *Daemon, arena: std.mem.Allocator, params: std.json.Value, new_title: ?[]const u8, response: []u8) ![]u8 {
+        const title = new_title orelse return response;
+        var parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, response, .{}) catch return response;
+        const result = (if (parsed == .object) parsed.object.getPtr("result") else null) orelse return response;
+        if (result.* != .object) return response;
+        const workspace_id = jsonString(params.object.get("workspace_id") orelse .null) orelse return response;
+        const thread_id = jsonString(params.object.get("local_thread_id") orelse .null) orelse return response;
+        const service = pinStoreService(self) orelse return response;
+        defer _ = service.lifetime_pins.fetchSub(1, .monotonic);
+        const revision = blk: {
+            lockStoreService(service);
+            defer service.mutex.unlock();
+            break :blk service.store.setThreadTitle(workspace_id, thread_id, title) catch |err| {
+                log.warn("chat not renamed with its message: {s}", .{@errorName(err)});
+                return response;
+            };
+        };
+        if (revision) |store_revision| self.appendJournalEntry(.chat_thread, thread_id, workspace_id, .{ .store = store_revision });
+        try result.object.put(arena, "renamed", .{ .bool = true });
+        const out = try std.json.Stringify.valueAlloc(self.allocator, parsed, .{});
+        self.allocator.free(response);
+        return out;
     }
 
     /// Accept a new turn. Runs unlocked on the serve path (see
@@ -21802,7 +21832,14 @@ fn remoteSendChatMessageResponse(
 
     // One that says nothing has full access.
     if (held and !std.mem.eql(u8, jsonString(remote_thread.get(access_level.FIELD) orelse .null) orelse "", @tagName(access_level.Level.supervised))) {
-        if (asks) |question| return try question.ask(daemon, arena, id_value, .{ .chat_title = jsonString(remote_thread.get("title") orelse .null) orelse local_thread_id, .computer = resolved.label, .text = prompt, .besides = try besidesText(arena, args_obj) });
+        if (asks) |question| return try question.ask(daemon, arena, id_value, .{
+            .chat_title = jsonString(remote_thread.get("title") orelse .null) orelse local_thread_id,
+            // One that has a name keeps it there.
+            .new_title = if (chat_threads.isPlaceholderThreadTitle(jsonString(remote_thread.get("title") orelse .null) orelse "New Chat")) title_arg else null,
+            .computer = resolved.label,
+            .text = prompt,
+            .besides = try besidesText(arena, args_obj),
+        });
         auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, "send_chat_message", workspace_id, local_thread_id, access_level.REFUSAL_CODE, "full_access_chat");
         return try errorResponseAlloc(allocator, id_value, access_level.REFUSAL_CODE, try action_gate.writeRefusal(arena, .{ .supervised = true, .provider = std.meta.stringToEnum(harness.Provider, companion.provider) }));
     }
@@ -24201,6 +24238,65 @@ fn parentRefusal(daemon: *Daemon, arena: std.mem.Allocator, marks: request_calle
     return null;
 }
 
+/// The name a message gives its chat, beside `thread_title`, which only counts
+/// for a chat without one.
+const RENAME_TO = "rename_to";
+
+fn renameTo(params: std.json.ObjectMap) error{InvalidParams}!?[]const u8 {
+    const value = params.get(RENAME_TO) orelse return null;
+    if (value == .null) return null;
+    const title = std.mem.trim(u8, jsonString(value) orelse return error.InvalidParams, &std.ascii.whitespace);
+    if (title.len == 0 or title.len > 200 or std.mem.indexOfAny(u8, title, "\r\n") != null) return error.InvalidParams;
+    return title;
+}
+
+/// Why a supervised agent can't give a chat with full access another name by
+/// itself: the person knows the chat by its name when they are asked about a
+/// message into it. Take no lock before calling.
+fn renameRefusal(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.Marks, method: []const u8, params: std.json.Value) error{OutOfMemory}!?[]const u8 {
+    if (params != .object) return null;
+    const saves = std.mem.eql(u8, method, store_protocol.METHOD_CHAT_THREAD_UPSERT);
+    if (!saves and !std.mem.eql(u8, method, "chat.tasks.retitle")) return null;
+    const named = if (saves) switch (params.object.get("thread") orelse .null) {
+        .object => |thread| thread,
+        else => return null,
+    } else params.object;
+    const chat: chat_keys.Chat = .{
+        .workspace_id = jsonString(params.object.get("workspace_id") orelse .null) orelse return null,
+        .thread_id = jsonString(named.get("local_thread_id") orelse .null) orelse return null,
+    };
+    if (!(try toolCaller(daemon, arena, marks)).supervised) return null;
+    if (savedLevel(daemon, arena, chat) != .full_access and !daemon.hasFullAccessTurn(chat)) return null;
+    // Other things may be saved with the name it has.
+    if (saves) {
+        const current = (try chatName(daemon, arena, chat)) orelse return null;
+        if (std.mem.eql(u8, current.title, jsonString(named.get("title") orelse .null) orelse "")) return null;
+    }
+    return action_gate.RENAME;
+}
+
+const ChatName = struct {
+    title: []const u8,
+    /// The next message's `thread_title` becomes its name.
+    open: bool,
+};
+
+/// Null when there is no such chat, or the store can't say. Take no lock before
+/// calling.
+fn chatName(daemon: *Daemon, arena: std.mem.Allocator, chat: chat_keys.Chat) error{OutOfMemory}!?ChatName {
+    const service = pinStoreService(daemon) orelse return null;
+    defer _ = service.lifetime_pins.fetchSub(1, .monotonic);
+    lockStoreService(service);
+    defer service.mutex.unlock();
+    const row = (service.store.conn.row(
+        "select t.title, t.committed = 0 or not exists (select 1 from messages m where m.thread_id = t.id), t.committed = 0 from threads t join workspaces w on w.id = t.workspace_id where w.workspace_id = ?1 and t.local_thread_id = ?2",
+        .{ chat.workspace_id, chat.thread_id },
+    ) catch return null) orelse return null;
+    defer row.deinit();
+    const title = try arena.dupe(u8, row.nullableText(0) orelse "");
+    return .{ .title = title, .open = row.int(2) != 0 or (row.int(1) != 0 and chat_threads.isPlaceholderThreadTitle(title)) };
+}
+
 /// Who would ask the person about a message, should it go into a chat with full
 /// access.
 const MessageQuestion = struct {
@@ -24262,8 +24358,11 @@ fn takesMessageYes(daemon: *Daemon, asked: MessageQuestion) bool {
 
 /// What the card says of a message into `chat`.
 fn messageAlloc(daemon: *Daemon, arena: std.mem.Allocator, chat: chat_keys.Chat, method: []const u8, params: std.json.ObjectMap) error{OutOfMemory}!tool_yes.Message {
+    const name: ChatName = (try chatName(daemon, arena, chat)) orelse .{ .title = "", .open = false };
+    const new_title = (renameTo(params) catch null) orelse if (name.open) jsonString(params.get(if (std.mem.eql(u8, method, "chat.turn.start")) "thread_title" else "title") orelse .null) else null;
     var message: tool_yes.Message = .{
-        .chat_title = chat.thread_id,
+        .chat_title = if (name.title.len > 0) name.title else chat.thread_id,
+        .new_title = if (new_title) |title| if (title.len == 0 or std.mem.eql(u8, title, name.title)) null else title else null,
         .text = jsonString(params.get("prompt") orelse params.get("text") orelse .null) orelse "",
         .draft = std.mem.eql(u8, method, action_gate.DRAFT),
         .besides = try besidesText(arena, params),
@@ -24273,11 +24372,6 @@ fn messageAlloc(daemon: *Daemon, arena: std.mem.Allocator, chat: chat_keys.Chat,
     lockStoreService(service);
     defer service.mutex.unlock();
     message.workspace_name = try workspaceLabel(service.store.conn, arena, chat.workspace_id);
-    const row = (service.store.conn.row("select t.title from threads t join workspaces w on w.id = t.workspace_id where w.workspace_id = ?1 and t.local_thread_id = ?2", .{ chat.workspace_id, chat.thread_id }) catch return message) orelse return message;
-    defer row.deinit();
-    if (row.nullableText(0)) |title| if (title.len > 0) {
-        message.chat_title = try arena.dupe(u8, title);
-    };
     return message;
 }
 
@@ -49937,6 +50031,76 @@ test "which sites the browser has open is told to no agent that needs a yes for 
     for ([_][]const u8{ own_key, low_key, G.command }, [_]action_gate.Pages{ .all, .nothing, .nothing }) |caller, pages| try S.expect(daemon, arena, caller, pages);
     G.ends(low);
     try S.expect(daemon, arena, G.command, .all);
+}
+
+test "a message gives its chat a new name only once it is accepted, and the card shows both names" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: SwitchTest = undefined;
+    try t.start();
+    defer t.stop();
+    const daemon = &t.daemon;
+    const A = AccessTest;
+    const G = GateTest;
+    const Y = ToolTest;
+    const low = try t.works(arena, "low", .claude, .supervised, "supervised");
+    low.daemon = daemon;
+    const key = try G.keyed(daemon, arena, low);
+    for ([_][2][]const u8{ .{ "full", "full_access" }, .{ "held", "supervised" } }) |chat| {
+        _ = try testIssueResult(try A.open(daemon, arena, chat[0], "codex", chat[1], .{}));
+        _ = try testIssueResult(try testPrRpc(daemon, arena, "chat.tasks.retitle", .{ .workspace_id = "ws", .local_thread_id = chat[0], .title = "Tulips" }));
+    }
+    const Name = struct {
+        fn is(d: *Daemon, a: std.mem.Allocator, thread: []const u8, expected: []const u8) !void {
+            try std.testing.expectEqualStrings(expected, (try chatName(d, a, .{ .workspace_id = "ws", .thread_id = thread })).?.title);
+        }
+        fn message(turn_id: []const u8, thread: []const u8, folder: []const u8, name: ?[]const u8) @TypeOf(.{ .turn_id = turn_id, .workspace_id = @as([]const u8, "ws"), .local_thread_id = thread, .project_path = folder, .prompt = @as([]const u8, "water them"), .thread_title = name orelse @as([]const u8, "Tulips"), .rename_to = name, .provider = @as([]const u8, "codex"), .harness = @as([]const u8, "local_cli"), .task_owner = @as([]const u8, "mcp") }) {
+            return .{ .turn_id = turn_id, .workspace_id = "ws", .local_thread_id = thread, .project_path = folder, .prompt = "water them", .thread_title = name orelse "Tulips", .rename_to = name, .provider = "codex", .harness = "local_cli", .task_owner = "mcp" };
+        }
+    };
+    const renaming = Name.message("n-1", "full", daemon.pref_path, "Just notes");
+    for ([_][]const u8{ "deny", "approve" }, [_]@FieldType(page_yes.Reply, "state"){ .no, .yes }) |decision, comes| {
+        const asked = try Y.needed(try G.asks(daemon, arena, "chat.turn.start", renaming, key));
+        const body = (try PageTest.card(daemon, arena, low.turn_id)).get("body").?.string;
+        for ([_][]const u8{ "Chat: \"Tulips\"", "It gives that chat a new name: \"Just notes\"." }) |part| {
+            errdefer std.debug.print("\"{s}\" is missing in {s}\n", .{ part, body });
+            try std.testing.expect(std.mem.indexOf(u8, body, part) != null);
+        }
+        try Y.settles(daemon, arena, asked, key, decision, comes);
+        try Name.is(daemon, arena, "full", "Tulips");
+    }
+    const sent = try testIssueResult(try G.asks(daemon, arena, "chat.turn.start", renaming, key));
+    try std.testing.expect(sent.get("renamed").?.bool);
+    try Name.is(daemon, arena, "full", "Just notes");
+    _ = try A.settled(daemon, "n-1");
+    try Name.is(daemon, arena, "full", "Just notes");
+
+    // Without a new name there is no line about one.
+    const plain = try Y.needed(try G.asks(daemon, arena, "chat.turn.start", Name.message("n-2", "full", daemon.pref_path, null), key));
+    try std.testing.expect(std.mem.indexOf(u8, (try PageTest.card(daemon, arena, low.turn_id)).get("body").?.string, "new name") == null);
+    try Y.settles(daemon, arena, plain, key, "deny", .no);
+    // Not by itself, in whichever way, and not with a name that can't be one.
+    const client = (try testIssueResult(try testPrRpc(daemon, arena, "daemon.client.register", .{ .persistent = false }))).get("client_id").?.string;
+    const saved = .{ .mutation = .{ .request_key = "rename", .client_id = client }, .workspace_id = "ws", .thread = .{ .local_thread_id = "full", .title = "Harmless", .provider = "codex", .harness = "local_cli" } };
+    try std.testing.expectEqualStrings(action_gate.RENAME, G.says(try G.asks(daemon, arena, "chat.tasks.retitle", .{ .workspace_id = "ws", .local_thread_id = "full", .title = "Harmless" }, key)));
+    try std.testing.expectEqualStrings(action_gate.RENAME, G.says(try G.asks(daemon, arena, "chat.thread.upsert", saved, key)));
+    try Name.is(daemon, arena, "full", "Just notes");
+    try std.testing.expectEqualStrings(headless.protocol.ERR_INVALID_PARAMS, testPrErrorCode(try testPrRpc(daemon, arena, "chat.turn.start", Name.message("n-3", "full", daemon.pref_path, "two\nlines"))));
+    try std.testing.expect(daemon.findChatTurn("n-3") == null);
+    // A supervised chat gets its name as before, and the person's word counts.
+    _ = try testIssueResult(try G.asks(daemon, arena, "chat.turn.start", Name.message("n-4", "held", daemon.pref_path, "Roses"), key));
+    _ = try A.settled(daemon, "n-4");
+    try Name.is(daemon, arena, "held", "Roses");
+    _ = try testIssueResult(try testPrRpc(daemon, arena, "chat.tasks.retitle", .{ .workspace_id = "ws", .local_thread_id = "full", .title = "Beds" }));
+    try Name.is(daemon, arena, "full", "Beds");
+
+    // Nobody is asked about a message that is refused anyway.
+    const boss = try t.works(arena, "boss", .codex, .full_access, "full_access");
+    defer G.ends(boss);
+    try std.testing.expectEqualStrings(action_gate.PARENT, G.says(try G.asks(daemon, arena, "chat.turn.start", .{ .turn_id = "n-5", .workspace_id = "ws", .local_thread_id = "full", .parent_thread_id = "boss", .project_path = daemon.pref_path, .prompt = "water them", .thread_title = "Beds", .provider = "codex", .harness = "local_cli", .task_owner = "mcp" }, key)));
+    try std.testing.expect(low.pending_approval == null);
+    G.ends(low);
 }
 
 test "a supervised agent's words go into no chat with full access unless the person was asked" {

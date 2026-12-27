@@ -11816,16 +11816,6 @@ fn chatDaemonSendEnvelopeAlloc(allocator: std.mem.Allocator, io: std.Io, send: C
         const trimmed = std.mem.trim(u8, title, &std.ascii.whitespace);
         break :blk if (trimmed.len == 0) null else trimmed;
     } else null;
-    if (explicit_title) |title| {
-        // Reused children otherwise keep the title of their first task.
-        var retitle = try client.call("chat.tasks.retitle", .{
-            .workspace_id = send.workspace_id,
-            .local_thread_id = send.local_thread_id,
-            .title = title,
-        });
-        defer retitle.deinit();
-        if (!retitle.response.isOk()) return try daemonResponseEnvelopeAlloc(allocator, &retitle);
-    }
     // open_chat must be durable before a prompt exists, so it starts with a
     // pinned placeholder. The accepted turn owns the same first-prompt
     // fallback used by GUI-created threads. An explicit title is a real
@@ -11847,6 +11837,8 @@ fn chatDaemonSendEnvelopeAlloc(allocator: std.mem.Allocator, io: std.Io, send: C
         .project_path = send.project_path,
         .prompt = send.prompt,
         .thread_title = thread_title,
+        // Reused children otherwise keep the title of their first task.
+        .rename_to = explicit_title,
         .provider = thread.provider,
         .harness = thread.harness,
         .model_ref = thread.model_ref,
@@ -11860,6 +11852,16 @@ fn chatDaemonSendEnvelopeAlloc(allocator: std.mem.Allocator, io: std.Io, send: C
     defer start.deinit();
     if (!start.response.isOk()) return try daemonResponseEnvelopeAlloc(allocator, &start);
     const result = start.response.result orelse return error.InvalidResponse;
+    // A daemon of an older Verde takes the message and leaves the name.
+    if (explicit_title) |title| if (result != .object or result.object.get("renamed") == null) {
+        var retitle = try client.call("chat.tasks.retitle", .{
+            .workspace_id = send.workspace_id,
+            .local_thread_id = send.local_thread_id,
+            .title = title,
+        });
+        defer retitle.deinit();
+        if (!retitle.response.isOk()) std.log.warn("the message was sent, but the chat was not renamed", .{});
+    };
     const created = if (result == .object)
         jsonBool(result.object.get("created") orelse .null) orelse false
     else

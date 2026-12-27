@@ -331,6 +331,9 @@ pub fn appCommand(method: []const u8) ?Commanded {
     return daemonCommand(method) orelse .{ .act = .app, .tool = null };
 }
 
+/// A supervised agent would rename a chat with full access.
+pub const RENAME = "That chat has full access, so a supervised chat can't give it another name. Nothing was changed or sent. Leave the title out, or let the user rename it.";
+
 pub const REMOTE = "remote.hosts.call";
 pub const DRAFT = "chat.draft.set";
 

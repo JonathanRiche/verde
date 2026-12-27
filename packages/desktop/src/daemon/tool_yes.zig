@@ -189,6 +189,8 @@ const UNPROVEN = "Verde can't tell which program asks. It may be another one tha
 pub const Message = struct {
     /// "" for one on another computer.
     chat_title: []const u8 = "",
+    /// The name the chat gets with it.
+    new_title: ?[]const u8 = null,
     workspace_name: []const u8 = "",
     computer: ?[]const u8 = null,
     text: []const u8,
@@ -204,6 +206,7 @@ pub fn messageCard(arena: std.mem.Allocator, message: Message, asker: page_yes.A
     var notes: std.ArrayList([]const u8) = .empty;
     const where = if (message.computer) |computer| try print(arena, " on {s}", .{computer}) else if (message.workspace_name.len > 0) try print(arena, " in workspace \"{s}\"", .{message.workspace_name}) else "";
     try notes.append(arena, try print(arena, "Chat: \"{s}\"{s}.", .{ message.chat_title, where }));
+    if (message.new_title) |title| try notes.append(arena, try print(arena, "It gives that chat a new name: \"{s}\".", .{title}));
     try notes.append(arena, if (message.draft)
         "It is put into that chat's text field and not sent. That chat has full access."
     else
