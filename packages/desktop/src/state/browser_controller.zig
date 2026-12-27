@@ -233,6 +233,9 @@ pub const State = struct {
     surface_suspended_for_layout: bool = false,
     surface_suspended_for_empty_state: bool = false,
     clipboard_copy_pending: bool = false,
+    /// Verde looks at the page before a person is asked about it. A notice that
+    /// a script completed would read as if the thing had happened already.
+    eval_quiet: bool = false,
     pane_focused: bool = false,
     address_focused: bool = false,
     address_cursor: usize = 0,
@@ -2205,6 +2208,7 @@ pub fn evalBrowserScript(self: anytype) void {
         return;
     }
 
+    self.browser_controller.eval_quiet = false;
     self.browser_controller.runtime.controller.eval(trimmed) catch |err| {
         log.err("failed to evaluate browser script: {s}", .{@errorName(err)});
         self.browser_controller.runtime.status = .failed;
@@ -2563,7 +2567,7 @@ fn recordBrowserEvalResult(self: anytype, result: []const u8) void {
     }
     if (self.browser_controller.runtime.consumeSuppressedEvalResult()) return;
     self.browser_controller.runtime.setLastEvalResult(result) catch {};
-    self.setSidebarNotice("Browser script evaluation completed.");
+    if (!self.browser_controller.eval_quiet) self.setSidebarNotice("Browser script evaluation completed.");
 }
 
 /// Records browser presentation after the main renderer successfully submits a frame.

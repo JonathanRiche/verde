@@ -8542,6 +8542,8 @@ const FakePage = struct {
             try std.testing.expectEqualStrings("ws-1", mcpArgString(params, "workspace").?);
         }
         if (is(method, "browser.eval")) {
+            // Nothing on the screen may say that something is done.
+            try std.testing.expect(jsonBool(params.object.get("quiet").?) == true);
             self.result = try self.runs(arena, mcpArgString(params, "script").?);
             return ok(arena, .{ .accepted = true });
         }
@@ -12424,6 +12426,7 @@ fn mcpBrowserProbeNavigationReadiness(
         .thread_id = mcp_browser_call_thread_id,
         .pane_id = mcp_browser_call_pane_id,
         .script = script,
+        .quiet = mcp_supervised,
     }, 1);
     defer allocator.free(accepted);
     if (!liveResponseOk(allocator, accepted)) return .passthrough;
@@ -12725,7 +12728,7 @@ fn mcpBrowserEvalAndWaitAlloc(
     const poll_script = try mcpBrowserPollScriptForModeAlloc(allocator, nonce, mode);
     defer if (poll_script) |script| allocator.free(script);
 
-    const accepted = try sendLiveRequestAlloc(allocator, io, "browser.eval", .{ .workspace = workspace, .thread_id = mcp_browser_call_thread_id, .pane_id = mcp_browser_call_pane_id, .script = start_script }, 1);
+    const accepted = try sendLiveRequestAlloc(allocator, io, "browser.eval", .{ .workspace = workspace, .thread_id = mcp_browser_call_thread_id, .pane_id = mcp_browser_call_pane_id, .script = start_script, .quiet = mcp_supervised }, 1);
     defer allocator.free(accepted);
     if (!liveResponseOk(allocator, accepted)) return try allocator.dupe(u8, accepted);
 
@@ -12743,7 +12746,7 @@ fn mcpBrowserEvalAndWaitAlloc(
         // The Live acknowledgement precedes JS execution. A missing state is
         // only evidence of context loss after this nonce was seen in the page.
         if (if (start_observed) poll_script else null) |script| {
-            const poll_accepted = try sendLiveRequestAlloc(allocator, io, "browser.eval", .{ .workspace = workspace, .thread_id = mcp_browser_call_thread_id, .pane_id = mcp_browser_call_pane_id, .script = script }, 1);
+            const poll_accepted = try sendLiveRequestAlloc(allocator, io, "browser.eval", .{ .workspace = workspace, .thread_id = mcp_browser_call_thread_id, .pane_id = mcp_browser_call_pane_id, .script = script, .quiet = mcp_supervised }, 1);
             defer allocator.free(poll_accepted);
             if (!liveResponseOk(allocator, poll_accepted)) return try allocator.dupe(u8, poll_accepted);
         }

@@ -2370,6 +2370,7 @@ fn browserCommandResponseInScope(allocator: std.mem.Allocator, id_value: std.jso
         const script = stringParam(params, "script") orelse return try errorResponseAlloc(allocator, id_value, "invalid_request", "browser.eval requires script");
         if (script.len == 0) return try errorResponseAlloc(allocator, id_value, "invalid_request", "browser.eval requires script");
         if (try browserWebProcessFailureResponse(allocator, id_value, state)) |response| return response;
+        state.browser_controller.eval_quiet = boolParam(params, "quiet") orelse false;
         state.browserState().controller.eval(script) catch |err| {
             return try errorResponseAlloc(allocator, id_value, "browser_eval_failed", @errorName(err));
         };
