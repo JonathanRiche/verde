@@ -23854,11 +23854,19 @@ fn toolCaller(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.M
         return caller;
     }
     if (marks.text(request_caller.OPENCODE_SESSION)) |session| {
-        if (try daemon.callingAgent(arena, .{ .opencode = session })) |caller| return try leftRunning(daemon, arena, marks, caller);
-        // A sub-agent of OpenCode's has a conversation of its own, and so may
-        // a command that runs beside the turns.
+        // A sub-agent of OpenCode's has a conversation of its own, and counts
+        // for the chat that put it to work.
+        var buffer: [codex_conversations.MAX_ID_LEN]u8 = undefined;
+        for ([_]?[]const u8{ session, codex_conversations.opencodeChat(session, &buffer) }) |id| {
+            var caller = (try daemon.callingAgent(arena, .{ .opencode = id orelse continue })) orelse continue;
+            if (caller.chat == null) caller.who = .unplaced;
+            return try leftRunning(daemon, arena, marks, caller);
+        }
+        // One of no chat that runs, or a command beside the turns. It may be
+        // any of theirs, but the person isn't asked in a chat that is a guess.
         var caller = (try daemon.callingAgent(arena, .{ .opencode = null })) orelse return try leftRunning(daemon, arena, marks, .{});
-        if (caller.chat == null) caller.who = .unplaced;
+        caller.who = .unplaced;
+        caller.chat = null;
         return try leftRunning(daemon, arena, marks, caller);
     }
     // Only tools carry keys, so a command could come from any running chat.
@@ -50303,6 +50311,7 @@ test "OpenCode's sub-agent keeps what its chat may do while the turn runs" {
     try codex_conversations.noteOpencode("ses_kid", "ses_chat", .supervised);
     const start = .{ .tool = "start_process" };
     const OVER = "The turn that this call belongs to is over";
+    const Y = ToolTest;
     const kid = "{\"via_agent\":true,\"via_mcp\":true,\"opencode_session\":\"ses_kid\"}";
     const Marks = struct { via_agent: bool = true, via_mcp: bool = true, opencode_session: []const u8 = "ses_kid" };
     // Another one that runs isn't its chat.
@@ -50314,9 +50323,20 @@ test "OpenCode's sub-agent keeps what its chat may do while the turn runs" {
     const turn = try t.works(arena, "chat", .opencode, .supervised, "supervised");
     defer G.ends(turn);
     turn.provider_thread_id = try daemon.allocator.dupe(u8, "ses_chat");
-    // OpenCode has asked the person about it.
-    const answer = try G.check(daemon, arena, start, kid);
-    try std.testing.expect(answer.supervised and answer.refusal == null);
+    // The person is asked in its chat, whatever the other one beside it has.
+    for ([_]*ChatTurn{ turn, other }) |asks| asks.daemon = daemon;
+    const process: tool_yes.Ask = .{ .tool = "start_process", .at = .{ .workspace_id = "ws", .id = "web", .kind = "process", .title = "web", .command = "npm run dev", .folder = "site" } };
+    for ([_]access_level.Level{ .full_access, .supervised }) |level| {
+        errdefer std.debug.print("beside {t}\n", .{level});
+        other.request.access_mode = level;
+        const answer = try G.check(daemon, arena, start, kid);
+        try std.testing.expect(answer.supervised and answer.refusal == null and answer.asks == true);
+        try std.testing.expectEqualStrings("chat", answer.chat.?);
+        const asked = try Y.waits(daemon, arena, process, kid);
+        try std.testing.expectEqualStrings(turn.turn_id, asked.turn_id);
+        try std.testing.expect(turn.pending_approval != null and other.pending_approval == null);
+        try Y.settles(daemon, arena, asked, kid, "approve", .yes);
+    }
     try A.gets(daemon, arena, "opened", try A.open(daemon, arena, "opened", "codex", null, Marks{}), .supervised);
     // Not about what a command of its does.
     try G.starts((try G.check(daemon, arena, .{ .command = "process.start" }, "{\"via_agent\":true,\"agent_conversations\":\"ses_kid \"}")).refusal.?, "Verde can't tell which chat runs this command");
@@ -50329,6 +50349,18 @@ test "OpenCode's sub-agent keeps what its chat may do while the turn runs" {
     defer G.ends(next);
     next.provider_thread_id = try daemon.allocator.dupe(u8, "ses_chat");
     try G.starts((try G.check(daemon, arena, start, kid)).refusal.?, OVER);
+
+    // One whose chat had full access and doesn't run, and one Verde never heard
+    // of: the person isn't asked in the only chat that is at work.
+    G.ends(next);
+    try codex_conversations.noteOpencode("ses_kid", "ses_chat", .full_access);
+    for ([_][]const u8{ kid, "{\"via_agent\":true,\"via_mcp\":true,\"opencode_session\":\"ses_stranger\"}" }) |caller| {
+        const answer = try G.check(daemon, arena, start, caller);
+        try G.starts(answer.refusal.?, "Verde can't tell which program asks");
+        try std.testing.expect(answer.chat == null);
+        try std.testing.expectEqual(.refused, (try Y.says(daemon, arena, process, caller)).state);
+        try std.testing.expect(other.pending_approval == null);
+    }
 }
 
 test "a tool call from a supervised chat's shell does no more than a command there" {
