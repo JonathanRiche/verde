@@ -5364,6 +5364,8 @@ test "pane close response matches the next durable projection" {
     state.sidebar_pinned_threads = .empty;
     @memset(&state.sidebar_notice_storage, 0);
     defer {
+        // The closed chat waits there for the next save.
+        state.lifecycle.deinitWithAllocator(allocator);
         for (state.project_controller.projects.items) |*project| project.deinit(allocator);
         state.project_controller.projects.deinit(allocator);
     }
