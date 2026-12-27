@@ -2,9 +2,10 @@
 //!
 //! The marks in `params` (approval_policy.zig) each change what a method does,
 //! so most reads never carried them. This one is only read by the checks on who
-//! may read a private chat (chat_private.zig) and who proved a link
-//! (chat_origins.zig). Older daemons ignore it, and it is never stored: it can
-//! hold the turn's chat key.
+//! may read a private chat (chat_private.zig), who proved a link
+//! (chat_origins.zig), and what Codex says of its call
+//! (providers/codex_conversations.zig). Older daemons ignore it, and it is never
+//! stored: it can hold the turn's chat key.
 
 const std = @import("std");
 const approval_policy = @import("approval_policy.zig");
@@ -45,6 +46,8 @@ pub const Agent = struct {
     /// connection serve all its chats, so it has no key to show. It only tells
     /// its chats apart and proves nothing.
     opencode_session: ?[]const u8 = null,
+    /// `codex_conversations.Call`, when Codex makes the call.
+    codex_call: ?[]const u8 = null,
 };
 
 pub const OPENCODE_SESSION = "opencode_session";
@@ -76,7 +79,7 @@ pub fn markAlloc(allocator: std.mem.Allocator, request_json: []const u8, agent: 
     }
     try out.writer.writeAll(request_json[0..end]);
     try out.writer.writeAll(",\"" ++ FIELD ++ "\":");
-    try std.json.Stringify.value(.{ .via_agent = true, .via_mcp = if (agent.over_mcp) true else null, .caller_token = agent.caller_token, .chat_key = agent.chat_key, .opencode_session = agent.opencode_session }, .{ .emit_null_optional_fields = false }, &out.writer);
+    try std.json.Stringify.value(.{ .via_agent = true, .via_mcp = if (agent.over_mcp) true else null, .caller_token = agent.caller_token, .chat_key = agent.chat_key, .opencode_session = agent.opencode_session, .codex_call = agent.codex_call }, .{ .emit_null_optional_fields = false }, &out.writer);
     try out.writer.writeAll(request_json[end..]);
     return out.toOwnedSlice();
 }

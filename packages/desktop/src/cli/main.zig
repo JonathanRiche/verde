@@ -25,6 +25,7 @@ const chat_private = @import("../daemon/chat_private.zig");
 const process_env = @import("../platform/env.zig");
 const provider_hooks = @import("../providers/hooks.zig");
 const codex_chat_keys = @import("../providers/codex_chat_keys.zig");
+const codex_conversations = @import("../providers/codex_conversations.zig");
 const spec = @import("spec.zig");
 const schedules = @import("../daemon/schedules.zig");
 const access_level = @import("../daemon/access_level.zig");
@@ -6058,6 +6059,9 @@ threadlocal var mcp_transport_caller_token: ?[]const u8 = null;
 /// request to the daemon carries it (daemon/request_caller.zig); in `params` it
 /// goes only to those that act on it (daemon/chat_keys.zig).
 threadlocal var mcp_transport_chat_key: ?[]const u8 = null;
+/// What the client on the connection calls itself: `X-Verde-MCP-Client` on HTTP,
+/// which Verde wrote into its settings, nothing on stdio.
+threadlocal var mcp_transport_client: ?[]const u8 = null;
 /// The call that runs now may come from a supervised chat (`mcpToolCheck`).
 threadlocal var mcp_supervised: bool = false;
 /// What comes before its scripts then (`action_gate.pageGuardAlloc`).
@@ -6069,20 +6073,22 @@ threadlocal var mcp_wait: ?*mcp_waiting.Wait = null;
 /// The transport's key while one message is handled. Codex shows one key for
 /// all calls on a chat's connection, and says in `_meta` which conversation made
 /// this one. The daemon needs both, in the call's params and in the mark every
-/// request carries.
+/// request carries. The mark names the conversation also without a key.
 const McpShownKey = struct {
     allocator: std.mem.Allocator,
     text: ?[]u8,
+    codex_call: ?[]u8,
     key_before: ?[]const u8,
     agent_before: ?request_caller.Agent,
 
     fn begin(allocator: std.mem.Allocator, params: std.json.Value) !McpShownKey {
+        const meta: std.json.Value = if (params == .object) params.object.get("_meta") orelse .null else .null;
+        const codex_call = try codex_conversations.Call.writeAlloc(allocator, mcp_transport_client, meta);
+        errdefer if (codex_call) |text| allocator.free(text);
         const self: McpShownKey = .{
             .allocator = allocator,
-            .text = if (mcp_transport_chat_key) |key|
-                try codex_chat_keys.Shown.writeAlloc(allocator, key, if (params == .object) params.object.get("_meta") orelse .null else .null)
-            else
-                null,
+            .text = if (mcp_transport_chat_key) |key| try codex_chat_keys.Shown.writeAlloc(allocator, key, meta) else null,
+            .codex_call = codex_call,
             .key_before = mcp_transport_chat_key,
             .agent_before = request_caller.current,
         };
@@ -6090,13 +6096,17 @@ const McpShownKey = struct {
             mcp_transport_chat_key = text;
             if (request_caller.current) |*agent| agent.chat_key = text;
         }
-        if (request_caller.current) |*agent| agent.opencode_session = mcpOpencodeSession(params);
+        if (request_caller.current) |*agent| {
+            agent.opencode_session = mcpOpencodeSession(params);
+            agent.codex_call = codex_call;
+        }
         return self;
     }
 
     fn end(self: *McpShownKey) void {
         mcp_transport_chat_key = self.key_before;
         request_caller.current = self.agent_before;
+        if (self.codex_call) |text| self.allocator.free(text);
         const text = self.text orelse return;
         std.crypto.secureZero(u8, text);
         self.allocator.free(text);
@@ -6125,6 +6135,8 @@ pub fn handleMcpHttpRequest(
     defer mcp_transport_caller_token = null;
     mcp_transport_chat_key = context.chat_key;
     defer mcp_transport_chat_key = null;
+    mcp_transport_client = context.client_name;
+    defer mcp_transport_client = null;
     request_caller.current = .{ .caller_token = context.caller_token, .chat_key = context.chat_key, .over_mcp = true };
     defer request_caller.current = null;
     mcp_wait = context.wait;
@@ -13565,6 +13577,36 @@ test "a tool call says that it is one, over stdio as over HTTP" {
     const response = (try handleMcpHttpRequest(allocator, std.testing.io, call, .{ .protocol_version = "2025-06-18", .client_name = "test", .owner = "test-owner" })).?;
     defer allocator.free(response);
     try std.testing.expect(T.caller.?.over_mcp);
+}
+
+test "a tool call says what Codex says of it, with a key or without" {
+    const T = struct {
+        threadlocal var said: [64]u8 = undefined;
+        threadlocal var said_len: ?usize = null;
+        fn seen(_: []const u8, from: ?request_caller.Agent) error{OutOfMemory}!?[]u8 {
+            said_len = null;
+            if (from.?.codex_call) |text| {
+                @memcpy(said[0..text.len], text);
+                said_len = text.len;
+            }
+            return try std.testing.allocator.dupe(u8, "not here");
+        }
+    };
+    const allocator = std.testing.allocator;
+    test_tool_caller = T.seen;
+    defer test_tool_caller = null;
+    const call = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"evaluate_browser_js\",\"arguments\":{\"script\":\"1\"},\"_meta\":{\"threadId\":\"c-kid\",\"sessionId\":\"c-boss\"}}}";
+    for ([_]struct { []const u8, ?[]const u8, ?[]const u8 }{
+        .{ "codex", null, "c-kid c-boss" },
+        .{ "codex", "vck1_0123", "c-kid c-boss" },
+        .{ "claude", null, null },
+    }) |case| {
+        const response = (try handleMcpHttpRequest(allocator, std.testing.io, call, .{ .protocol_version = "2025-06-18", .client_name = case[0], .owner = "test-owner", .chat_key = case[1] })).?;
+        defer allocator.free(response);
+        const said: ?[]const u8 = if (T.said_len) |len| T.said[0..len] else null;
+        try std.testing.expectEqualDeep(case[2], said);
+    }
+    try std.testing.expect(mcp_transport_client == null and request_caller.current == null);
 }
 
 test "a tool runs only after the daemon let it, and OpenCode says which chat calls" {
