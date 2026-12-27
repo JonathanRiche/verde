@@ -4499,7 +4499,8 @@ test "a message sent right after the switch to Supervised carries it" {
     _ = try f.intent("send", .{ .draft_revision = try draftRevision(&f) });
     while (countRpc(&f, "daemon.client.register") > 0) try f.reply("daemon.client.register", .{ .client_id = "client" });
     while (countRpc(&f, "core.snapshot") > 0) try f.reply("core.snapshot", .{ .store_revision = 41, .snapshot = .{ .workspaces = .{.{ .workspace_id = ws, .threads = .{f.host.state.sync.catalog[0]} }} } });
-    while (countRpc(&f, "chat.thread.upsert") > 0) {
+    // The switch and the message's settings.
+    for (0..2) |_| {
         try eql("supervised", p.s(p.get(try f.params("chat.thread.upsert"), "thread"), "access_mode"));
         try f.reply("chat.thread.upsert", .{ .store_revision = 42 });
     }
@@ -4885,4 +4886,60 @@ test "nothing is saved over a chat that can't be read, and the message stays on 
     _ = try f.intent("send", .{ .draft_revision = try draftRevision(&f) });
     try keepsTheComputers(try savesRow(&f, on_the_computer));
     try eql("from the phone", p.s(try f.params("chat.turn.start"), "prompt"));
+}
+
+test "a message on its way doesn't undo a switch to Supervised made on the computer" {
+    // It shows in the row that is read for the message's settings.
+    var f = try Fixture.init();
+    defer f.deinit();
+    try hostWrites(&f, .{ .access_mode = "full_access" });
+    try openCodex(&f, "high", null);
+    try pick(&f, .{ .effort = @as(?[]const u8, "low") });
+    try f.draft("Continue");
+    _ = try f.intent("send", .{ .draft_revision = try draftRevision(&f) });
+    try eql("supervised", p.s(try savesRow(&f, .{ .access_mode = "supervised" }), "access_mode"));
+    try eql("supervised", p.s(try f.params("chat.turn.start"), "access_mode"));
+
+    // Or in a list that comes while a picture is sent.
+    var g = try Fixture.init();
+    defer g.deinit();
+    try hostWrites(&g, .{ .access_mode = "full_access" });
+    try g.open();
+    _ = try g.intent("draft_set", .{ .text = "Look", .attachments = .{.{ .local_id = "image", .name = "a.png", .mime = "image/png", .byte_size = "6", .bytes_base64 = "YWJjZGVm" }} });
+    try drainStorage(&g);
+    _ = try g.intent("send", .{ .draft_revision = try draftRevision(&g) });
+    try hostWrites(&g, .{ .access_mode = "supervised" });
+    try g.reply("chat.attachment.create", .{ .attachment_id = "att", .max_chunk_bytes = 4096 });
+    try g.reply("chat.attachment.append", .{ .received_bytes = 6 });
+    try g.reply("chat.attachment.commit", .{ .attachment_id = "att" });
+    try eql("supervised", p.s(try g.params("chat.turn.start"), "access_mode"));
+
+    // A raise picked on the phone still counts.
+    var k = try Fixture.init();
+    defer k.deinit();
+    try hostWrites(&k, .{ .access_mode = "supervised" });
+    try openCodex(&k, null, null);
+    try pick(&k, .{ .access = @as(?[]const u8, "full_access") });
+    try k.draft("Continue");
+    _ = try k.intent("send", .{ .draft_revision = try draftRevision(&k) });
+    try eql("full_access", p.s(try savesRow(&k, .{ .access_mode = "supervised" }), "access_mode"));
+    try eql("full_access", p.s(try k.params("chat.turn.start"), "access_mode"));
+
+    // Raised by the message itself and lowered again while its picture is sent; an older list isn't that.
+    for ([_]struct { u64, []const u8 }{ .{ 43, "supervised" }, .{ 41, "full_access" } }) |case| {
+        var r = try Fixture.init();
+        defer r.deinit();
+        try hostLists(&r, 40, .{ .access_mode = "supervised" });
+        try openCodex(&r, null, null);
+        try pick(&r, .{ .access = @as(?[]const u8, "full_access") });
+        _ = try r.intent("draft_set", .{ .text = "Look", .attachments = .{.{ .local_id = "image", .name = "a.png", .mime = "image/png", .byte_size = "6", .bytes_base64 = "YWJjZGVm" }} });
+        try drainStorage(&r);
+        _ = try r.intent("send", .{ .draft_revision = try draftRevision(&r) });
+        try eql("full_access", p.s(try savesRow(&r, .{ .access_mode = "supervised" }), "access_mode"));
+        try hostLists(&r, case[0], .{ .access_mode = "supervised", .last_activity_at = 5 });
+        try r.reply("chat.attachment.create", .{ .attachment_id = "att", .max_chunk_bytes = 4096 });
+        try r.reply("chat.attachment.append", .{ .received_bytes = 6 });
+        try r.reply("chat.attachment.commit", .{ .attachment_id = "att" });
+        try eql(case[1], p.s(try r.params("chat.turn.start"), "access_mode"));
+    }
 }

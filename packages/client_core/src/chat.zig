@@ -337,6 +337,7 @@ fn reconcileSelection(tx: *h.Transaction, i: usize, latest: store.Thread) E!void
     const t = &tx.state.chat.threads[i];
     const selection = hostSelection(latest);
     if (t.saved.selection_base) |base| if (sameSelection(base, selection)) return;
+    lowerSend(t, latest.access_mode);
     var merged = try mergeSelection(tx.allocator(), t, selection);
     // Another device's older choice doesn't undo a switch to Supervised that is still on its way.
     if (t.saved.supervise) merged.access = SUPERVISED;
@@ -357,6 +358,13 @@ fn reconcileSelection(tx: *h.Transaction, i: usize, latest: store.Thread) E!void
     }
     tx.changed = true;
     try persist(tx, i);
+}
+/// A message still on its way doesn't undo a switch to Supervised made elsewhere since it was sent.
+fn lowerSend(t: *Thread, access: ?[]const u8) void {
+    const base = t.saved.selection_base orelse return;
+    if (t.send) |*send| if (supervised(access) and !supervised(base.access)) {
+        send.settings.access_mode = SUPERVISED;
+    };
 }
 fn mergeSelection(a: A, t: *const Thread, latest: m.Selection) E!m.Selection {
     const base = t.saved.selection_base orelse return latest;
@@ -546,6 +554,7 @@ fn writeSettings(tx: *h.Transaction, request: Request, result: V) E!void {
     const t = &tx.state.chat.threads[i];
     const found = try foundRow(tx, request, result) orelse return;
     const row = try parseRow(tx, found) orelse return failed(tx, request, err("invalid_thread"), false);
+    lowerSend(t, row.access_mode);
     return saveSettings(tx, i, row, if (t.send.?.conflicts >= 3) null else p.uint(p.get(result, "store_revision")));
 }
 fn saveSettings(tx: *h.Transaction, i: usize, stored: store.Thread, expected: ?u64) E!void {
@@ -2411,6 +2420,8 @@ fn receiveResult(tx: *h.Transaction, request: Request, result: V) E!void {
         },
         .upsert_read => return writeSettings(tx, request, result),
         .upsert => {
+            // A raise counts from here on, so that a list which says Supervised again is a new switch.
+            if (t.send) |send| if (!supervised(send.settings.access_mode) and supervised((t.saved.selection_base orelse m.Selection{}).access)) if (p.uint(p.get(result, "store_revision"))) |revision| try hostHas(tx, i, FULL_ACCESS, revision);
             try uploadNext(tx, i);
             return;
         },
