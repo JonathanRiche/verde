@@ -52196,21 +52196,24 @@ test "a caller token and a chat key are hidden wherever an agent's words come in
         }
     };
     const asking = try std.Thread.spawn(.{}, Ask.run, .{ working, input });
-    const call_id, const paused = while (true) {
-        {
-            lockTurn(working);
-            defer working.mutex.unlock();
-            if (working.pending_approval) |approval| break .{ try arena.dupe(u8, approval.call_id), try arena.dupe(u8, approval.body) };
-        }
-        sleepMs(5);
-    };
-    try T.clean(paused, &secrets);
+    {
+        defer asking.join();
+        errdefer stopAsking(working);
+        const call_id, const paused = while (true) {
+            {
+                lockTurn(working);
+                defer working.mutex.unlock();
+                if (working.pending_approval) |approval| break .{ try arena.dupe(u8, approval.call_id), try arena.dupe(u8, approval.body) };
+            }
+            sleepMs(5);
+        };
+        try T.clean(paused, &secrets);
 
-    // The reviewer's way in: read the running turn, take the token, answer
-    // with it. There is nothing to take.
-    try T.clean(try T.reply(&daemon, arena, "chat.turn.tail", .{ .turn_id = "turn-juniper" }), &secrets);
-    try std.testing.expectEqualStrings("", testPrErrorCode(try testPrRpc(&daemon, arena, "chat.turn.approve", .{ .turn_id = "turn-juniper", .call_id = call_id, .decision = "deny" })));
-    asking.join();
+        // The reviewer's way in: read the running turn, take the token, answer
+        // with it. There is nothing to take.
+        try T.clean(try T.reply(&daemon, arena, "chat.turn.tail", .{ .turn_id = "turn-juniper" }), &secrets);
+        try std.testing.expectEqualStrings("", testPrErrorCode(try testPrRpc(&daemon, arena, "chat.turn.approve", .{ .turn_id = "turn-juniper", .call_id = call_id, .decision = "deny" })));
+    }
 
     // What is kept once the turn is done, and what a chat reads back.
     chatSinkAnswerReady(working, answer.items);
@@ -53364,6 +53367,14 @@ test "a refused tool call stays denied in the chat, whatever its agent reports" 
     try std.testing.expectEqualStrings("Ran command", messages[2].author);
 }
 
+/// Lets a turn that waits for an answer go on without one, so that its thread
+/// can be joined after a failed check.
+fn stopAsking(turn: *ChatTurn) void {
+    lockTurn(turn);
+    defer turn.mutex.unlock();
+    turn.cancel_requested = true;
+}
+
 test "an answer reaches only the request it was given for, and only the first one counts" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -53407,51 +53418,57 @@ test "an answer reaches only the request it was given for, and only the first on
     for (&ids, [_][]const u8{ "deny", "approve" }, [_][]const u8{ "approve", "deny" }, 0..) |*id, first, second, round| {
         var decision: harness.ApprovalDecision = if (round == 0) .approve else .deny;
         const asking = try std.Thread.spawn(.{}, Ask.run, .{ turn, &decision });
-        const pending = try Ask.waiting(&daemon, arena);
-        id.* = pending.get("call_id").?.string;
-        try std.testing.expectEqualStrings("Codex wants to run a command", pending.get("title").?.string);
-        const request = pending.get("request").?.object;
-        try std.testing.expectEqualStrings("command", request.get("kind").?.string);
-        try std.testing.expectEqualStrings("echo ‹U+202E›one", request.get("text").?.string);
-        try std.testing.expectEqualStrings("Say one", request.get("says").?.string);
-        try std.testing.expect(!request.get("exact").?.bool);
-        const full = try testPrRpc(&daemon, arena, "chat.turn.tail", .{ .turn_id = "asking", .approval_text = id.* });
-        try std.testing.expectEqualStrings(real, full.object.get("result").?.object.get("approval_text").?.string);
-        if (round == 1) {
-            // The answer to the earlier one changes nothing here, and says so.
-            try std.testing.expect(!std.mem.eql(u8, ids[0], ids[1]));
-            try std.testing.expectEqualStrings("not_found", try Ask.answer(&daemon, arena, ids[0], "deny"));
-            const late = try testPrRpc(&daemon, arena, "chat.turn.approve", .{ .turn_id = "asking", .call_id = ids[0], .decision = "approve" });
-            try std.testing.expectEqualStrings(headless.provider_types.APPROVAL_GONE, late.object.get("error").?.object.get("message").?.string);
-            // Nor does one without an id, or with one that waits in another turn.
-            try std.testing.expectEqualStrings("invalid_params", testPrErrorCode(try testPrRpc(&daemon, arena, "chat.turn.approve", .{ .turn_id = "asking", .decision = "approve" })));
-            try std.testing.expectEqualStrings("invalid_params", testPrErrorCode(try testPrRpc(&daemon, arena, "chat.turn.approve", .{ .call_id = id.*, .decision = "approve" })));
-            for ([_][]const u8{ "", "call", "other", "asking" }) |wrong| if (!std.mem.eql(u8, wrong, id.*))
-                try std.testing.expectEqualStrings("not_found", try Ask.answer(&daemon, arena, wrong, "approve"));
-            var other_decision: harness.ApprovalDecision = .approve;
-            const other_asking = try std.Thread.spawn(.{}, Ask.other, .{ other_turn, &other_decision });
-            const other_id = while (true) {
-                const tail = try testPrRpc(&daemon, arena, "chat.turn.tail", .{ .turn_id = "elsewhere" });
-                const waits = tail.object.get("result").?.object.get("pending_approval").?;
-                if (waits == .object) break waits.object.get("call_id").?.string;
-                sleepMs(5);
-            };
-            try std.testing.expectEqualStrings("not_found", try Ask.answer(&daemon, arena, other_id, "approve"));
-            try std.testing.expectEqualStrings("not_found", testPrErrorCode(try testPrRpc(&daemon, arena, "chat.turn.approve", .{ .turn_id = "elsewhere", .call_id = id.*, .decision = "approve" })));
-            // Both still wait: none of these counted as an answer.
-            for ([_]*ChatTurn{ turn, other_turn }) |waits| {
-                lockTurn(waits);
-                defer waits.mutex.unlock();
-                try std.testing.expect(waits.pending_approval.?.decision == null);
+        {
+            defer asking.join();
+            errdefer stopAsking(turn);
+            const pending = try Ask.waiting(&daemon, arena);
+            id.* = pending.get("call_id").?.string;
+            try std.testing.expectEqualStrings("Codex wants to run a command", pending.get("title").?.string);
+            const request = pending.get("request").?.object;
+            try std.testing.expectEqualStrings("command", request.get("kind").?.string);
+            try std.testing.expectEqualStrings("echo ‹U+202E›one", request.get("text").?.string);
+            try std.testing.expectEqualStrings("Say one", request.get("says").?.string);
+            try std.testing.expect(!request.get("exact").?.bool);
+            const full = try testPrRpc(&daemon, arena, "chat.turn.tail", .{ .turn_id = "asking", .approval_text = id.* });
+            try std.testing.expectEqualStrings(real, full.object.get("result").?.object.get("approval_text").?.string);
+            if (round == 1) {
+                // The answer to the earlier one changes nothing here, and says so.
+                try std.testing.expect(!std.mem.eql(u8, ids[0], ids[1]));
+                try std.testing.expectEqualStrings("not_found", try Ask.answer(&daemon, arena, ids[0], "deny"));
+                const late = try testPrRpc(&daemon, arena, "chat.turn.approve", .{ .turn_id = "asking", .call_id = ids[0], .decision = "approve" });
+                try std.testing.expectEqualStrings(headless.provider_types.APPROVAL_GONE, late.object.get("error").?.object.get("message").?.string);
+                // Nor does one without an id, or with one that waits in another turn.
+                try std.testing.expectEqualStrings("invalid_params", testPrErrorCode(try testPrRpc(&daemon, arena, "chat.turn.approve", .{ .turn_id = "asking", .decision = "approve" })));
+                try std.testing.expectEqualStrings("invalid_params", testPrErrorCode(try testPrRpc(&daemon, arena, "chat.turn.approve", .{ .call_id = id.*, .decision = "approve" })));
+                for ([_][]const u8{ "", "call", "other", "asking" }) |wrong| if (!std.mem.eql(u8, wrong, id.*))
+                    try std.testing.expectEqualStrings("not_found", try Ask.answer(&daemon, arena, wrong, "approve"));
+                var other_decision: harness.ApprovalDecision = .approve;
+                const other_asking = try std.Thread.spawn(.{}, Ask.other, .{ other_turn, &other_decision });
+                {
+                    defer other_asking.join();
+                    errdefer stopAsking(other_turn);
+                    const other_id = while (true) {
+                        const tail = try testPrRpc(&daemon, arena, "chat.turn.tail", .{ .turn_id = "elsewhere" });
+                        const waits = tail.object.get("result").?.object.get("pending_approval").?;
+                        if (waits == .object) break waits.object.get("call_id").?.string;
+                        sleepMs(5);
+                    };
+                    try std.testing.expectEqualStrings("not_found", try Ask.answer(&daemon, arena, other_id, "approve"));
+                    try std.testing.expectEqualStrings("not_found", testPrErrorCode(try testPrRpc(&daemon, arena, "chat.turn.approve", .{ .turn_id = "elsewhere", .call_id = id.*, .decision = "approve" })));
+                    // Both still wait: none of these counted as an answer.
+                    for ([_]*ChatTurn{ turn, other_turn }) |waits| {
+                        lockTurn(waits);
+                        defer waits.mutex.unlock();
+                        try std.testing.expect(waits.pending_approval.?.decision == null);
+                    }
+                    try std.testing.expectEqualStrings("", testPrErrorCode(try testPrRpc(&daemon, arena, "chat.turn.approve", .{ .turn_id = "elsewhere", .call_id = other_id, .decision = "deny" })));
+                }
+                try std.testing.expectEqual(harness.ApprovalDecision.deny, other_decision);
+                try std.testing.expectEqualStrings("not_found", testPrErrorCode(try testPrRpc(&daemon, arena, "chat.turn.tail", .{ .turn_id = "asking", .approval_text = ids[0] })));
             }
-            try std.testing.expectEqualStrings("", testPrErrorCode(try testPrRpc(&daemon, arena, "chat.turn.approve", .{ .turn_id = "elsewhere", .call_id = other_id, .decision = "deny" })));
-            other_asking.join();
-            try std.testing.expectEqual(harness.ApprovalDecision.deny, other_decision);
-            try std.testing.expectEqualStrings("not_found", testPrErrorCode(try testPrRpc(&daemon, arena, "chat.turn.tail", .{ .turn_id = "asking", .approval_text = ids[0] })));
+            try std.testing.expectEqualStrings("", try Ask.answer(&daemon, arena, id.*, first));
+            try std.testing.expectEqualStrings("not_found", try Ask.answer(&daemon, arena, id.*, second));
         }
-        try std.testing.expectEqualStrings("", try Ask.answer(&daemon, arena, id.*, first));
-        try std.testing.expectEqualStrings("not_found", try Ask.answer(&daemon, arena, id.*, second));
-        asking.join();
         try std.testing.expectEqual(if (round == 0) harness.ApprovalDecision.deny else .approve, decision);
     }
 }
@@ -54777,11 +54794,6 @@ test "after a restart each request is a new one, also where the agent uses the s
             }
             return error.TestExpectedNotification;
         }
-        fn stops(turn: *ChatTurn) void {
-            lockTurn(turn);
-            defer turn.mutex.unlock();
-            turn.cancel_requested = true;
-        }
     };
     // Shown, and behind it.
     var before: [2][]const u8 = undefined;
@@ -54807,12 +54819,12 @@ test "after a restart each request is a new one, also where the agent uses the s
         var decision: harness.ApprovalDecision = .approve;
         const asking = try std.Thread.spawn(.{}, T.asks, .{ turn, "ls", &decision });
         defer asking.join();
-        defer T.stops(turn);
+        defer stopAsking(turn);
         before[0] = try T.waiting(&daemon, arena);
         var behind: harness.ApprovalDecision = .approve;
         const second = try std.Thread.spawn(.{}, T.asks, .{ turn, "cat a", &behind });
         defer second.join();
-        defer T.stops(turn);
+        defer stopAsking(turn);
         before[1] = while (true) {
             {
                 lockTurn(turn);
@@ -54835,7 +54847,7 @@ test "after a restart each request is a new one, also where the agent uses the s
     const asking = try std.Thread.spawn(.{}, T.asks, .{ turn, "rm a", &decision });
     {
         defer asking.join();
-        errdefer T.stops(turn);
+        errdefer stopAsking(turn);
         const now = try T.waiting(&daemon, arena);
         try T.notified(&daemon, 2);
         for (before) |old| try std.testing.expectEqualStrings("not_found", try T.answer(&daemon, arena, old));
