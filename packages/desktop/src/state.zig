@@ -16487,7 +16487,7 @@ pub const AppState = struct {
         if (self.activeCompanionThread()) |thread| {
             // The daemon goes by the saved level: one picked just now counts.
             if (thread.provider != provider and !self.saveHeldBack()) {
-                self.companion_controller.ui_error = "Could not save this chat's settings, so the brain wasn't switched. Try again.";
+                self.companion_controller.ui_error = "Couldn't save this chat's settings. Try the switch again.";
                 return;
             }
             if (thread.provider != provider and !threadAllowsInPlaceProviderChoice(thread)) {
@@ -16517,10 +16517,13 @@ pub const AppState = struct {
         self.afterCompanionRosterChange();
     }
 
+    /// `access_level.BRAIN_REFUSAL` in the one line the small panel has for it.
+    const COMPANION_BRAIN_REFUSAL = "That agent never asks. Give full access first, or pick another.";
+
     /// Why a companion's chat doesn't go on with this provider, if it doesn't.
     fn companionBrainRefusal(thread: *const ChatThread, provider: Provider) ?[]const u8 {
         if (thread.provider == provider or thread.access_mode != .supervised) return null;
-        return if (access_level.asksWhenSupervised(@tagName(provider))) null else access_level.BRAIN_REFUSAL;
+        return if (access_level.asksWhenSupervised(@tagName(provider))) null else COMPANION_BRAIN_REFUSAL;
     }
 
     fn requestCompanionBrainSwitch(self: *AppState, provider: Provider, model: ?[:0]const u8) void {
@@ -16544,7 +16547,7 @@ pub const AppState = struct {
                 self.companion_controller.ui_error = if (std.mem.eql(u8, code, "companion_busy"))
                     "Wait for the current turn to finish before switching brains."
                 else if (std.mem.eql(u8, code, access_level.REFUSAL_CODE))
-                    access_level.BRAIN_REFUSAL
+                    COMPANION_BRAIN_REFUSAL
                 else
                     "Could not switch the companion's brain.";
                 return;
@@ -23130,7 +23133,7 @@ test "a companion's new conversation waits until the level picked just before is
         state.companion_controller.brain_provider_index = index;
         state.companion_controller.ui_error = null;
         state.setCompanionBrain(0);
-        if (composerModelOptions(&state, provider).len > 0) try std.testing.expectEqualStrings(access_level.BRAIN_REFUSAL, state.companion_controller.ui_error.?);
+        if (composerModelOptions(&state, provider).len > 0) try std.testing.expectEqualStrings(AppState.COMPANION_BRAIN_REFUSAL, state.companion_controller.ui_error.?);
         try std.testing.expectEqual(Provider.codex, thread.provider);
     }
     state.companion_controller.ui_error = null;
