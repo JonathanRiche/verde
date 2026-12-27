@@ -18,6 +18,7 @@ const live_endpoint = @import("../platform/live_endpoint.zig");
 const platform_paths = @import("platform_paths");
 const platform_runtime = @import("platform_runtime");
 const own_scope = @import("../platform/own_scope.zig");
+const fair_mutex = @import("../platform/fair_mutex.zig");
 const agent_origin = @import("../platform/agent_origin.zig");
 const request_caller = @import("../daemon/request_caller.zig");
 const chat_private = @import("../daemon/chat_private.zig");
@@ -7076,7 +7077,7 @@ fn writeMcpTypedTool(s: *std.json.Stringify, name: []const u8, description: []co
         try s.objectField("type");
         try s.write("string");
         try s.objectField("description");
-        try s.write("Your Verde local thread id. Addresses the browser in your tab's side panel instead of whichever browser the workspace used last; remembered for later browser calls in this session.");
+        try s.write("Your Verde local thread id. Addresses the browser in your tab's side panel instead of whichever browser the workspace used last. Counts for this call, so pass it with every browser call.");
         try s.endObject();
         inline for (.{ "workspace_id", "project" }) |alias| {
             try s.objectField(alias);
@@ -7436,10 +7437,36 @@ fn mcpOpenChatCreationSettings(arguments: std.json.Value) error{
     };
 }
 
-/// Browser thread for the browser tool call in progress: the call's
-/// `thread_id`, else the last one this MCP session used for the same
-/// workspace. Read by every `browser.*` request the call issues.
+/// Chat whose browser the browser tool call in progress works on: the call's
+/// `thread_id`, else what `mcpBrowserSettleCall` found. Read by every
+/// `browser.*` request the call issues.
 threadlocal var mcp_browser_call_thread_id: ?[]const u8 = null;
+/// Its browser pane where no chat is named, settled before the call starts: the
+/// workspace's live browser can become another one halfway.
+threadlocal var mcp_browser_call_pane_id: ?u32 = null;
+/// Under which a browser this call opens is remembered.
+threadlocal var mcp_browser_call_owner: ?[32]u8 = null;
+/// Holds the calling chat's own id for the length of the call.
+threadlocal var mcp_browser_call_thread_buffer: [128]u8 = undefined;
+
+/// There was no browser to settle on. The desktop app then still refuses one
+/// that has become another chat's in the meantime.
+const MCP_BROWSER_NO_PANE: u32 = 0;
+
+/// The browser each chat opened itself where it has no tab of its own, the
+/// oldest entry replaced first.
+var mcp_browser_opened_mutex: fair_mutex.Mutex = .{};
+var mcp_browser_opened: [64]McpBrowserOpened = @splat(.{});
+var mcp_browser_opened_next: usize = 0;
+
+const McpBrowserOpened = struct {
+    /// Hash of the calling chat and the workspace.
+    owner: [32]u8 = @splat(0),
+    pane_id: u32 = MCP_BROWSER_NO_PANE,
+};
+
+/// The last `thread_id` that `verde mcp` was given, and the workspace. Its
+/// process belongs to one agent, but Verde does not know which chat that is.
 var mcp_browser_sticky_thread: [128]u8 = undefined;
 var mcp_browser_sticky_thread_len: usize = 0;
 var mcp_browser_sticky_workspace: [256]u8 = undefined;
@@ -7458,6 +7485,584 @@ fn mcpBrowserThreadForCall(arguments: std.json.Value, workspace: []const u8) ?[]
     if (mcp_browser_sticky_thread_len == 0) return null;
     if (!std.mem.eql(u8, mcp_browser_sticky_workspace[0..mcp_browser_sticky_workspace_len], workspace)) return null;
     return mcp_browser_sticky_thread[0..mcp_browser_sticky_thread_len];
+}
+
+const McpBrowserCaller = union(enum) {
+    /// `verde mcp`: its process belongs to one agent.
+    stdio,
+    /// The chat that the daemon says the call's key or token proves.
+    chat: struct { workspace_id: []const u8, thread_id: []const u8 },
+    unknown,
+
+    fn owner(self: McpBrowserCaller, workspace: []const u8) ?[32]u8 {
+        if (self != .chat) return null;
+        var hash: std.crypto.hash.sha2.Sha256 = .init(.{});
+        for ([_][]const u8{ self.chat.workspace_id, self.chat.thread_id, workspace }) |name| {
+            hash.update(name);
+            hash.update("\x00");
+        }
+        return hash.finalResult();
+    }
+};
+
+fn mcpBrowserCaller(arena: std.mem.Allocator) !McpBrowserCaller {
+    const caller = if (mcp_wait) |wait| wait.caller else "";
+    // By address: over HTTP anybody can send this word as a key.
+    if (caller.ptr == MCP_STDIO_CLIENT.ptr) return .stdio;
+    if (caller.len == 0) return .unknown;
+    const answer = daemon_client.requestAllocWithTimeout(arena, try prefPath(arena), request_caller.METHOD_FILTER, .{}, 1, PRIVATE_FILTER_ASK_MS);
+    const result = privateFilterResult(arena, answer) orelse return .unknown;
+    const chat = result.get("caller") orelse return .unknown;
+    return .{ .chat = .{
+        .workspace_id = mcpArgString(chat, "workspace_id") orelse return .unknown,
+        .thread_id = mcpArgString(chat, "thread_id") orelse return .unknown,
+    } };
+}
+
+fn mcpBrowserOpenedPane(owner: [32]u8) ?u32 {
+    mcp_browser_opened_mutex.lock();
+    defer mcp_browser_opened_mutex.unlock();
+    for (&mcp_browser_opened) |*entry| if (entry.pane_id != MCP_BROWSER_NO_PANE and std.mem.eql(u8, &entry.owner, &owner)) return entry.pane_id;
+    return null;
+}
+
+fn mcpBrowserRememberOpened(owner: [32]u8, pane_id: u32) void {
+    mcp_browser_opened_mutex.lock();
+    defer mcp_browser_opened_mutex.unlock();
+    const entry = for (&mcp_browser_opened) |*entry| {
+        if (entry.pane_id != MCP_BROWSER_NO_PANE and std.mem.eql(u8, &entry.owner, &owner)) break entry;
+    } else blk: {
+        const oldest = &mcp_browser_opened[mcp_browser_opened_next];
+        mcp_browser_opened_next = (mcp_browser_opened_next + 1) % mcp_browser_opened.len;
+        break :blk oldest;
+    };
+    entry.* = .{ .owner = owner, .pane_id = pane_id };
+}
+
+const McpBrowserSettled = union(enum) {
+    pane: ?u32,
+    /// The calling chat's own browser.
+    own,
+    refused,
+};
+
+fn mcpBrowserSettledFrom(allocator: std.mem.Allocator, response: []const u8) McpBrowserSettled {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, response, .{}) catch return .{ .pane = null };
+    defer parsed.deinit();
+    if (parsed.value != .object) return .{ .pane = null };
+    const failed = parsed.value.object.get("error") orelse .null;
+    if (failed == .object) {
+        const code = jsonString(failed.object.get("code") orelse .null) orelse "";
+        if (std.mem.eql(u8, code, "thread_required")) return .refused;
+        return .{ .pane = null };
+    }
+    const result = parsed.value.object.get("result") orelse .null;
+    if (result != .object) return .{ .pane = null };
+    if (jsonBool(result.object.get("own") orelse .null) == true) return .own;
+    return .{ .pane = mcpArgU32(result, "pane_id") };
+}
+
+/// Settles which browser a call works on: the one it names, for this call only,
+/// else the calling chat's own, else one it opened itself, else the workspace's.
+/// Returns the desktop app's refusal when that would be another chat's; the
+/// caller frees it. When the app does not answer, the call itself reports that.
+fn mcpBrowserSettleCall(allocator: std.mem.Allocator, io: std.Io, arguments: std.json.Value, workspace: []const u8, open: bool) !?[]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const caller = try mcpBrowserCaller(arena_state.allocator());
+    mcp_browser_call_thread_id = if (caller == .stdio) mcpBrowserThreadForCall(arguments, workspace) else browser_arguments.threadId(arguments);
+    if (mcp_browser_call_thread_id != null) return null;
+    if (caller != .stdio) mcp_browser_call_pane_id = MCP_BROWSER_NO_PANE;
+    mcp_browser_call_owner = caller.owner(workspace);
+    const response = sendLiveRequestAlloc(allocator, io, "browser.target", .{
+        .workspace = workspace,
+        .pane_id = if (mcp_browser_call_owner) |owner| mcpBrowserOpenedPane(owner) else null,
+        .open = open,
+        .own_workspace_id = if (caller == .chat) caller.chat.workspace_id else null,
+        .own_thread_id = if (caller == .chat) caller.chat.thread_id else null,
+        .refuse_others = caller != .stdio,
+    }, 1) catch return null;
+    switch (mcpBrowserSettledFrom(allocator, response)) {
+        .refused => {
+            defer allocator.free(response);
+            return try mcpBrowserRefusalAlloc(allocator, arena_state.allocator(), response);
+        },
+        .own => if (caller == .chat and caller.chat.thread_id.len <= mcp_browser_call_thread_buffer.len) {
+            const own = mcp_browser_call_thread_buffer[0..caller.chat.thread_id.len];
+            @memcpy(own, caller.chat.thread_id);
+            mcp_browser_call_thread_id = own;
+            mcp_browser_call_pane_id = null;
+        },
+        .pane => |found| if (found) |pane_id| {
+            mcp_browser_call_pane_id = pane_id;
+        },
+    }
+    allocator.free(response);
+    return null;
+}
+
+/// The desktop app's refusal, with the id of the chat whose browser it is in the
+/// text, or without it where this agent may not know it.
+fn mcpBrowserRefusalAlloc(allocator: std.mem.Allocator, arena: std.mem.Allocator, response: []const u8) ![]u8 {
+    var answer = try std.json.parseFromSliceLeaky(std.json.Value, arena, response, .{});
+    // `mcpBrowserSettledFrom` found the error in it.
+    const failure = &answer.object.getPtr("error").?.object;
+    const thread_id = jsonString(failure.get("thread_id") orelse .null);
+    _ = failure.orderedRemove("thread_id");
+    if (thread_id) |id| if (try mcpBrowserMayName(arena, id)) {
+        const message = jsonString(failure.get("message") orelse .null) orelse "";
+        try failure.put(arena, "message", .{ .string = try std.fmt.allocPrint(arena, "{s} The thread_id that leads to this browser is {s}.", .{ message, id }) });
+    };
+    return std.json.Stringify.valueAlloc(allocator, answer, .{});
+}
+
+/// Whether the calling agent may be told the id of this chat. The desktop app
+/// does not know which chats are private, so the daemon gets text about the chat
+/// to blank as it does for this agent. Only text that comes back whole counts:
+/// no answer, an older daemon or a store in trouble keep the id back.
+fn mcpBrowserMayName(arena: std.mem.Allocator, thread_id: []const u8) !bool {
+    const about = try std.json.Stringify.valueAlloc(arena, .{ .thread_id = thread_id, .note = "shown" }, .{});
+    const answer = daemon_client.requestAllocWithTimeout(arena, try prefPath(arena), request_caller.METHOD_FILTER, .{ .response = about }, 1, PRIVATE_FILTER_ASK_MS);
+    const result = privateFilterResult(arena, answer) orelse return false;
+    return std.mem.eql(u8, jsonString(result.get("response") orelse .null) orelse "", about);
+}
+
+/// `open_browser`. A browser that opened in the side panel of a chat other than
+/// the one the call worked for belongs to that chat, and the answer says so.
+fn mcpBrowserOpenAlloc(allocator: std.mem.Allocator, io: std.Io, workspace: ?[]const u8, url: ?[]const u8) ![]u8 {
+    const response = try mcpBrowserLoadAndWaitAlloc(allocator, io, workspace, .open, url);
+    const noted = mcpBrowserWithOwnerAlloc(allocator, io, workspace, response) catch null;
+    // It is open either way.
+    defer if (noted != null) allocator.free(response);
+    return noted orelse response;
+}
+
+/// Null when there is nothing to say, or nothing this agent may be told.
+fn mcpBrowserWithOwnerAlloc(allocator: std.mem.Allocator, io: std.Io, workspace: ?[]const u8, response: []const u8) !?[]u8 {
+    const pane_id = mcp_browser_call_pane_id orelse return null;
+    if (pane_id == MCP_BROWSER_NO_PANE) return null;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const asked = try sendLiveRequestAlloc(arena, io, "browser.owner", .{ .workspace = workspace, .pane_id = pane_id, .thread_id = mcp_browser_call_thread_id }, 1);
+    const owner = jsonObjectField(try std.json.parseFromSliceLeaky(std.json.Value, arena, asked, .{}), "result") orelse return null;
+    const thread_id = jsonString(owner.get("thread_id") orelse .null) orelse return null;
+    if (mcp_browser_call_thread_id) |id| if (std.mem.eql(u8, id, thread_id)) return null;
+    if (!try mcpBrowserMayName(arena, thread_id)) return null;
+
+    var answer = try std.json.parseFromSliceLeaky(std.json.Value, arena, response, .{});
+    if (answer != .object) return null;
+    const part = answer.object.getPtr("result") orelse answer.object.getPtr("error") orelse return null;
+    if (part.* != .object) return null;
+    try part.object.put(arena, "note", .{ .string = try std.fmt.allocPrint(arena, "This browser opened in the side panel of chat {s} and now belongs to that chat. To go on using it, pass thread_id {s} with every browser call.", .{ thread_id, thread_id }) });
+    return try std.json.Stringify.valueAlloc(allocator, answer, .{});
+}
+
+/// Stands in for the desktop app and the daemon. chat-a's browser is pane 7,
+/// chat-b's 8 and chat-c's 9; the others are no chat's. chat-d is shown where
+/// pane 4 opens, and chat-e, which is in no tab, gets that one too.
+const FakeBrowserApp = struct {
+    endpoint: [:0]const u8,
+    /// What a request that names neither pane nor chat gets; 0 for nothing.
+    live: std.atomic.Value(u32) = .init(8),
+    /// Becomes the live one right after a call was settled, or a restart asked for.
+    live_after_target: u32 = 0,
+    live_after_restart: u32 = 0,
+    c_has_browser: std.atomic.Value(bool) = .init(false),
+    /// The one a companion opens is chat-d's.
+    four_is_a_chats: std.atomic.Value(bool) = .init(false),
+    /// What the daemon makes of text about chat-d for the agent that asks.
+    chat_d: std.atomic.Value(ChatD) = .init(.readable),
+    /// A restart is answered once this many were asked for.
+    together: u32 = 1,
+    restarts: std.atomic.Value(u32) = .init(0),
+    alone: std.atomic.Value(bool) = .init(false),
+    asked: [10]std.atomic.Value(u32) = @splat(.init(0)),
+    up: std.atomic.Value(bool) = .init(false),
+    stop: std.atomic.Value(bool) = .init(false),
+    thread: std.Thread = undefined,
+
+    const endpoint_names = [_][:0]const u8{ live_endpoint.ENDPOINT_ENV, daemon_client.SESSIONIZER_SOCKET_ENV_NAME };
+    const refusal = "{\"ok\":false,\"error\":{\"code\":\"thread_required\",\"message\":\"another chat's\"}}";
+    const ChatD = enum(u8) { readable, private, unchecked, old_daemon };
+    const env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+
+    fn start(self: *FakeBrowserApp) !void {
+        mcp_browser_opened = @splat(.{});
+        mcp_browser_sticky_thread_len = 0;
+        self.thread = try std.Thread.spawn(.{}, run, .{self});
+        for (endpoint_names) |name| _ = env.setenv(name, self.endpoint, 1);
+        for (0..500) |_| {
+            if (self.up.load(.acquire)) return;
+            platform_runtime.sleepMillis(10);
+        }
+        self.end();
+        return error.TestServerNotUp;
+    }
+    fn end(self: *FakeBrowserApp) void {
+        for (endpoint_names) |name| _ = env.unsetenv(name);
+        self.stop.store(true, .release);
+        platform_ipc.wake(std.testing.allocator, self.endpoint, .{ .timeout_ms = 250 });
+        self.thread.join();
+    }
+    fn run(self: *FakeBrowserApp) void {
+        platform_ipc.serve(std.testing.allocator, self.endpoint, .{ .context = self, .handle_request = handle, .should_stop = shouldStop, .on_ready = ready }, .{ .timeout_ms = 1_000 }) catch {};
+    }
+    fn ready(context: *anyopaque) !void {
+        const self: *FakeBrowserApp = @ptrCast(@alignCast(context));
+        self.up.store(true, .release);
+    }
+    fn shouldStop(context: *anyopaque) bool {
+        const self: *FakeBrowserApp = @ptrCast(@alignCast(context));
+        return self.stop.load(.acquire);
+    }
+    fn handle(context: *anyopaque, request: []u8) ![]u8 {
+        const self: *FakeBrowserApp = @ptrCast(@alignCast(context));
+        const allocator = std.testing.allocator;
+        defer allocator.free(request);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, request, .{});
+        defer parsed.deinit();
+        const method = parsed.value.object.get("method").?.string;
+        const params = parsed.value.object.get("params").?;
+        if (std.mem.eql(u8, method, request_caller.METHOD_FILTER)) {
+            if (mcpArgString(params, "response")) |about| return self.filterAnswer(about);
+            return whoAnswer(parsed.value.object.get(request_caller.FIELD).?);
+        }
+        if (std.mem.eql(u8, method, "browser.owner")) return std.json.Stringify.valueAlloc(allocator, .{ .ok = true, .result = .{ .thread_id = self.chatOf(mcpArgU32(params, "pane_id").?) } }, .{});
+        const live = self.live.load(.acquire);
+        if (std.mem.eql(u8, method, "browser.target")) {
+            defer if (self.live_after_target != 0) self.live.store(self.live_after_target, .release);
+            return self.targetAnswer(params, live);
+        }
+        const pane = if (mcpArgU32(params, "pane_id")) |pane_id| blk: {
+            if (pane_id != MCP_BROWSER_NO_PANE) break :blk pane_id;
+            if (self.chatOf(live) != null) return allocator.dupe(u8, refusal);
+            break :blk live;
+        } else if (mcpArgString(params, "thread_id")) |thread_id| paneOf(thread_id).? else live;
+        _ = self.asked[pane].fetchAdd(1, .acq_rel);
+        if (std.mem.eql(u8, method, "browser.eval")) return std.fmt.allocPrint(allocator, "{{\"ok\":false,\"error\":{{\"code\":\"rejected\",\"message\":\"browser {d}\"}}}}", .{pane});
+        // Where the workspace has none, one is opened that is no chat's.
+        if (std.mem.eql(u8, method, "browser.open") and pane == 0) return allocator.dupe(u8, "{\"ok\":true,\"result\":{\"pane_id\":4,\"last_error\":\"browser 4\"}}");
+        if (std.mem.eql(u8, method, "browser.restart")) {
+            _ = self.restarts.fetchAdd(1, .acq_rel);
+            for (0..200) |_| {
+                if (self.restarts.load(.acquire) >= self.together) break;
+                platform_runtime.sleepMillis(10);
+            } else self.alone.store(true, .release);
+            if (self.live_after_restart != 0) self.live.store(self.live_after_restart, .release);
+        }
+        return std.fmt.allocPrint(allocator, "{{\"ok\":true,\"result\":{{\"pane_id\":{d},\"status\":\"Failed\",\"runtime_initialized\":false,\"last_error\":\"browser {d}\"}}}}", .{ pane, pane });
+    }
+
+    fn paneOf(thread_id: []const u8) ?u32 {
+        const names = [_][]const u8{ "chat-a", "chat-b", "chat-c" };
+        for (names, 7..) |name, pane| if (std.mem.eql(u8, name, thread_id)) return @intCast(pane);
+        for ([_][]const u8{ "chat-d", "chat-e" }) |name| if (std.mem.eql(u8, name, thread_id)) return 4;
+        return null;
+    }
+    fn chatOf(self: *FakeBrowserApp, pane: u32) ?[]const u8 {
+        return switch (pane) {
+            4 => if (self.four_is_a_chats.load(.acquire)) "chat-d" else null,
+            7 => "chat-a",
+            8 => "chat-b",
+            9 => "chat-c",
+            else => null,
+        };
+    }
+    /// As the daemon does for `chat.private.filter`, with its own blanking.
+    fn filterAnswer(self: *FakeBrowserApp, about: []const u8) ![]u8 {
+        const allocator = std.testing.allocator;
+        var arena_state = std.heap.ArenaAllocator.init(allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var hidden: chat_private.Hidden = .{ .chats = &.{} };
+        try hidden.add(arena, "chat-d");
+        const response: ?[]const u8 = switch (self.chat_d.load(.acquire)) {
+            .readable => about,
+            .private => try hidden.blankAlloc(arena, arena, about),
+            .unchecked => try chat_private.withoutTextAlloc(arena, arena, about, chat_private.UNCHECKED),
+            .old_daemon => return allocator.dupe(u8, "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":\"method_not_found\",\"message\":\"x\"}}"),
+        };
+        return std.json.Stringify.valueAlloc(allocator, .{ .jsonrpc = "2.0", .id = 1, .result = .{ .active = true, .response = response, .caller = null } }, .{});
+    }
+    /// As the daemon does for `chat.private.filter`. "a1" and "a2" are the keys
+    /// of two turns of chat-a, and the companion w is in no workspace.
+    fn whoAnswer(marks: std.json.Value) ![]u8 {
+        const key = codex_chat_keys.Shown.parse(mcpArgString(marks, "chat_key") orelse "").key;
+        const chat: []const u8 = if (std.mem.eql(u8, key, "a1") or std.mem.eql(u8, key, "a2")) "{\"workspace_id\":\"ws\",\"thread_id\":\"chat-a\"}" else if (std.mem.eql(u8, key, "b1")) "{\"workspace_id\":\"ws\",\"thread_id\":\"chat-b\"}" else if (std.mem.eql(u8, key, "c1")) "{\"workspace_id\":\"ws\",\"thread_id\":\"chat-c\"}" else if (std.mem.eql(u8, key, "w1")) "{\"workspace_id\":\"home\",\"thread_id\":\"chat-w\"}" else "null";
+        return std.fmt.allocPrint(std.testing.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"active\":false,\"response\":null,\"caller\":{s}}}}}", .{chat});
+    }
+    /// The rules of `browserTargetResponse` in ipc/server.zig.
+    fn targetAnswer(self: *FakeBrowserApp, params: std.json.Value, live: u32) ![]u8 {
+        const allocator = std.testing.allocator;
+        if (std.mem.eql(u8, mcpArgString(params, "own_workspace_id") orelse "", mcpArgString(params, "workspace").?)) {
+            const own = paneOf(mcpArgString(params, "own_thread_id").?).?;
+            if (own != 9 or self.c_has_browser.load(.acquire) or jsonBool(params.object.get("open").?).?) return std.fmt.allocPrint(allocator, "{{\"ok\":true,\"result\":{{\"pane_id\":{d},\"own\":true}}}}", .{own});
+        }
+        if (mcpArgU32(params, "pane_id")) |pane| {
+            if (self.chatOf(pane) == null) return std.fmt.allocPrint(allocator, "{{\"ok\":true,\"result\":{{\"pane_id\":{d},\"own\":false}}}}", .{pane});
+        }
+        if (jsonBool(params.object.get("refuse_others").?).?) if (self.chatOf(live)) |thread_id|
+            return std.json.Stringify.valueAlloc(allocator, .{ .ok = false, .@"error" = .{ .code = "thread_required", .message = "another chat's", .thread_id = thread_id } }, .{});
+        if (live == 0) return allocator.dupe(u8, "{\"ok\":true,\"result\":{\"pane_id\":null,\"own\":false}}");
+        return std.fmt.allocPrint(allocator, "{{\"ok\":true,\"result\":{{\"pane_id\":{d},\"own\":false}}}}", .{live});
+    }
+
+    /// One tool call as the MCP server hands it on. `key` is what the request
+    /// shows to say which chat it comes from.
+    fn expect(key: []const u8, tool: []const u8, arguments: []const u8, wanted: []const u8) !void {
+        const answer = try answerAlloc(key, tool, arguments);
+        defer std.testing.allocator.free(answer);
+        errdefer std.debug.print("{s} from \"{s}\": wanted {s}, got {s}\n", .{ tool, key, wanted, answer });
+        try std.testing.expect(std.mem.indexOf(u8, answer, wanted) != null);
+    }
+    fn answerAlloc(key: []const u8, tool: []const u8, arguments: []const u8) ![]u8 {
+        const allocator = std.testing.allocator;
+        var waits: mcp_waiting.Waits = .{};
+        const nobody = struct {
+            fn beat(_: *mcp_waiting.Wait) anyerror!void {}
+            fn hungUp(_: *mcp_waiting.Wait) bool {
+                return false;
+            }
+        };
+        var wait: mcp_waiting.Wait = .{ .io = std.testing.io, .waits = &waits, .caller = key, .client = "test", .id = .null, .token = null, .beat = nobody.beat, .hungUp = nobody.hungUp };
+        mcp_wait = &wait;
+        defer mcp_wait = null;
+        const over_http = key.ptr != MCP_STDIO_CLIENT.ptr and key.len > 0;
+        mcp_transport_chat_key = if (over_http) key else null;
+        defer mcp_transport_chat_key = null;
+        request_caller.current = .{ .chat_key = mcp_transport_chat_key };
+        defer request_caller.current = null;
+        const message = try std.fmt.allocPrint(allocator, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"{s}\",\"arguments\":{s}}}}}", .{ tool, arguments });
+        defer allocator.free(message);
+        var writer: std.Io.Writer.Allocating = .init(allocator);
+        defer writer.deinit();
+        _ = try handleMcpMessage(allocator, .{ .io = std.testing.io, .stdout_writer = &writer.writer }, std.testing.io, message, null, "test");
+        return writer.toOwnedSlice();
+    }
+    fn expectAsked(self: *FakeBrowserApp, pane: usize, times: u32) !void {
+        try std.testing.expectEqual(times, self.asked[pane].load(.acquire));
+    }
+
+    fn pathAlloc() ![:0]u8 {
+        // Short: a socket in the cache folder has too long a path.
+        var random_bytes: [8]u8 = undefined;
+        std.testing.io.random(&random_bytes);
+        const path = try std.fmt.allocPrintSentinel(std.testing.allocator, "/tmp/verde-cli-{x}/app", .{std.mem.readInt(u64, &random_bytes, .little)}, 0);
+        errdefer std.testing.allocator.free(path);
+        try std.Io.Dir.createDirAbsolute(std.testing.io, std.fs.path.dirname(path).?, .default_dir);
+        return path;
+    }
+    fn freePath(path: [:0]u8) void {
+        std.Io.Dir.cwd().deleteTree(std.testing.io, std.fs.path.dirname(path).?) catch {};
+        std.testing.allocator.free(path);
+    }
+
+    const unnamed = "{\"workspace\":\"ws\"}";
+    const names_a = "{\"workspace\":\"ws\",\"thread_id\":\"chat-a\"}";
+    const names_b = "{\"workspace\":\"ws\",\"thread_id\":\"chat-b\"}";
+    const click = "{\"workspace\":\"ws\",\"selector\":\"#pay\"}";
+};
+
+test "two chats calling at the same time stay in their own browser" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const T = FakeBrowserApp;
+    const path = try T.pathAlloc();
+    defer T.freePath(path);
+    var app: T = .{ .endpoint = path, .together = 2 };
+    try app.start();
+    defer app.end();
+
+    // Neither ever names a chat, and neither restart is answered before both
+    // were asked for.
+    const Call = struct {
+        fn run(key: []const u8, wanted: []const u8, passed: *bool) void {
+            T.expect(key, "restart_browser", T.unnamed, wanted) catch return;
+            passed.* = true;
+        }
+    };
+    var passed: [2]bool = .{ false, false };
+    {
+        const first = try std.Thread.spawn(.{}, Call.run, .{ "a1", "browser 7", &passed[0] });
+        defer first.join();
+        const second = try std.Thread.spawn(.{}, Call.run, .{ "b1", "browser 8", &passed[1] });
+        defer second.join();
+    }
+    try std.testing.expect(!app.alone.load(.acquire));
+    try std.testing.expectEqual([2]bool{ true, true }, passed);
+    // The restart and what was asked after it.
+    try app.expectAsked(7, 2);
+    try app.expectAsked(8, 2);
+}
+
+test "naming another chat's browser counts for that one call" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const T = FakeBrowserApp;
+    const path = try T.pathAlloc();
+    defer T.freePath(path);
+    // chat-b's is the one used last.
+    var app: T = .{ .endpoint = path };
+    try app.start();
+    defer app.end();
+    // It has its own, also in its next turn, which has a new key.
+    try T.expect("a1", "browser_status", T.names_b, "browser 8");
+    try T.expect("a1", "browser_status", T.unnamed, "browser 7");
+    try T.expect("a2", "browser_status", T.unnamed, "browser 7");
+    // It has none.
+    try T.expect("c1", "browser_status", T.names_b, "browser 8");
+    try T.expect("c1", "browser_status", T.unnamed, "thread_required");
+    try T.expect("c1", "browser_status", T.names_a, "browser 7");
+    try T.expect("c1", "click_browser_element", T.click, "thread_required");
+    try app.expectAsked(8, 2);
+    // What a chat opened itself it goes on using, in that workspace, whatever
+    // it names in between, until that becomes another chat's.
+    app.live.store(0, .release);
+    try T.expect("w1", "open_browser", T.unnamed, "browser 4");
+    app.live.store(5, .release);
+    try T.expect("w1", "browser_status", T.names_a, "browser 7");
+    try T.expect("w1", "browser_status", T.unnamed, "browser 4");
+    try T.expect("w1", "browser_status", "{\"workspace\":\"other\"}", "browser 5");
+    app.four_is_a_chats.store(true, .release);
+    try T.expect("w1", "browser_status", T.unnamed, "browser 5");
+    app.live.store(8, .release);
+    try T.expect("w1", "browser_status", T.unnamed, "thread_required");
+}
+
+test "verde mcp on stdio keeps the browser it named" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const T = FakeBrowserApp;
+    const path = try T.pathAlloc();
+    defer T.freePath(path);
+    var app: T = .{ .endpoint = path };
+    try app.start();
+    defer app.end();
+    // Its process belongs to one agent, and nobody is asked which chat that is.
+    try T.expect(MCP_STDIO_CLIENT, "browser_status", T.unnamed, "browser 8");
+    try T.expect(MCP_STDIO_CLIENT, "browser_status", T.names_a, "browser 7");
+    try T.expect(MCP_STDIO_CLIENT, "browser_status", T.unnamed, "browser 7");
+    try T.expect(MCP_STDIO_CLIENT, "browser_status", "{\"workspace\":\"other\"}", "browser 8");
+}
+
+test "a browser that opens in another chat's side panel says which thread_id leads to it" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const T = FakeBrowserApp;
+    const path = try T.pathAlloc();
+    defer T.freePath(path);
+    const names_d = "{\"workspace\":\"ws\",\"thread_id\":\"chat-d\"}";
+    // A companion, a caller that proves no chat, and one in no tab that names itself.
+    for ([_][2][]const u8{ .{ "w1", T.unnamed }, .{ "", T.unnamed }, .{ "", "{\"workspace\":\"ws\",\"thread_id\":\"chat-e\"}" } }) |caller| {
+        var app: T = .{ .endpoint = path, .live = .init(0), .four_is_a_chats = .init(true) };
+        try app.start();
+        defer app.end();
+        const opened = try T.answerAlloc(caller[0], "open_browser", caller[1]);
+        defer std.testing.allocator.free(opened);
+        errdefer std.debug.print("opened: {s}\n", .{opened});
+        try std.testing.expect(std.mem.indexOf(u8, opened, "browser 4") != null);
+        try std.testing.expect(std.mem.indexOf(u8, opened, "pass thread_id chat-d with every browser call") != null);
+        app.live.store(4, .release);
+        const refused = try T.answerAlloc(caller[0], "click_browser_element", T.click);
+        defer std.testing.allocator.free(refused);
+        errdefer std.debug.print("refused: {s}\n", .{refused});
+        try std.testing.expect(std.mem.indexOf(u8, refused, "thread_required") != null);
+        try std.testing.expect(std.mem.indexOf(u8, refused, "another chat's The thread_id that leads to this browser is chat-d.") != null);
+        try T.expect(caller[0], "browser_status", names_d, "browser 4");
+    }
+    // Nothing to say about its own browser, or one that is no chat's.
+    var app: T = .{ .endpoint = path, .live = .init(0) };
+    try app.start();
+    defer app.end();
+    for ([_][2][]const u8{ .{ "c1", T.unnamed }, .{ "", T.names_a }, .{ "w1", T.unnamed } }) |caller| {
+        const opened = try T.answerAlloc(caller[0], "open_browser", caller[1]);
+        defer std.testing.allocator.free(opened);
+        errdefer std.debug.print("opened: {s}\n", .{opened});
+        try std.testing.expect(std.mem.indexOf(u8, opened, "browser ") != null);
+        try std.testing.expect(std.mem.indexOf(u8, opened, "belongs to") == null);
+    }
+}
+
+test "the id of a chat that is private to others stays out of a browser tool's answer" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const T = FakeBrowserApp;
+    const path = try T.pathAlloc();
+    defer T.freePath(path);
+    for ([_]T.ChatD{ .private, .unchecked, .old_daemon }) |known| {
+        var app: T = .{ .endpoint = path, .live = .init(0), .four_is_a_chats = .init(true), .chat_d = .init(known) };
+        try app.start();
+        defer app.end();
+        const opened = try T.answerAlloc("w1", "open_browser", T.unnamed);
+        defer std.testing.allocator.free(opened);
+        app.live.store(4, .release);
+        const refused = try T.answerAlloc("w1", "click_browser_element", T.click);
+        defer std.testing.allocator.free(refused);
+        errdefer std.debug.print("{t}: opened {s}, refused {s}\n", .{ known, opened, refused });
+        // Both answer as before, without a word about the chat.
+        try std.testing.expect(std.mem.indexOf(u8, opened, "browser 4") != null);
+        try std.testing.expect(std.mem.indexOf(u8, refused, "\\\"message\\\":\\\"another chat's\\\"") != null);
+        for ([_][]const u8{ opened, refused }) |answer| for ([_][]const u8{ "chat-d", "belongs to", "leads to" }) |told|
+            try std.testing.expect(std.mem.indexOf(u8, answer, told) == null);
+    }
+}
+
+test "a caller that proves no chat does not get a chat's browser" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const T = FakeBrowserApp;
+    const path = try T.pathAlloc();
+    defer T.freePath(path);
+    var app: T = .{ .endpoint = path };
+    try app.start();
+    defer app.end();
+    const word = try std.testing.allocator.dupe(u8, MCP_STDIO_CLIENT);
+    defer std.testing.allocator.free(word);
+    try T.expect("a1", "browser_status", T.names_a, "browser 7");
+    // No key, one of a turn that is over, a made-up one.
+    const callers = [_][]const u8{ "", "a0", "nonsense", word };
+    for (callers) |key| {
+        try T.expect(key, "browser_status", T.unnamed, "thread_required");
+        // Naming one works, and is not kept: the next may be another chat.
+        try T.expect(key, "browser_status", T.names_b, "browser 8");
+        try T.expect(key, "browser_status", T.unnamed, "thread_required");
+    }
+    try app.expectAsked(7, 1);
+    try app.expectAsked(8, callers.len);
+    // No chat's browser is as good as any, and the same one to the end.
+    app.live_after_restart = 8;
+    for (callers) |key| {
+        app.live.store(5, .release);
+        try T.expect(key, "restart_browser", T.unnamed, "browser 5");
+    }
+    try app.expectAsked(8, callers.len);
+    // There was none when the call was settled, and now there is chat-b's.
+    app.live_after_target = 8;
+    app.live.store(0, .release);
+    try T.expect("", "browser_status", T.unnamed, "thread_required");
+    try app.expectAsked(8, callers.len);
+}
+
+test "a click that names no chat lands in the caller's own browser or nowhere" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const T = FakeBrowserApp;
+    const path = try T.pathAlloc();
+    defer T.freePath(path);
+    // chat-b's is open, and the one used last.
+    var app: T = .{ .endpoint = path };
+    try app.start();
+    defer app.end();
+    try T.expect("a1", "click_browser_element", T.click, "browser 7");
+    try T.expect("c1", "click_browser_element", T.click, "thread_required");
+    try T.expect("w1", "click_browser_element", T.click, "thread_required");
+    // It opens its own first.
+    try T.expect("c1", "open_browser", T.unnamed, "browser 9");
+    app.c_has_browser.store(true, .release);
+    try T.expect("c1", "click_browser_element", T.click, "browser 9");
+    // A companion is in no workspace; what it opened itself it goes on using.
+    app.live.store(0, .release);
+    try T.expect("w1", "open_browser", T.unnamed, "browser 4");
+    app.live.store(8, .release);
+    try T.expect("w1", "click_browser_element", T.click, "browser 4");
+    try app.expectAsked(8, 0);
 }
 
 /// Forward only the human-facing fields. Absent overrides must not erase
@@ -7746,11 +8351,15 @@ fn mcpToolsCall(
         }
     else
         mcpArgString(arguments, "workspace") orelse mcpArgString(arguments, "project") orelse default_workspace;
-    mcp_browser_call_thread_id = if (browser_arguments.fields(tool_name) != null)
-        mcpBrowserThreadForCall(arguments, workspace orelse "")
-    else
-        null;
     defer mcp_browser_call_thread_id = null;
+    defer mcp_browser_call_pane_id = null;
+    defer mcp_browser_call_owner = null;
+    if (browser_arguments.fields(tool_name) != null) {
+        if (try mcpBrowserSettleCall(allocator, io, arguments, workspace orelse "", std.mem.eql(u8, tool_name, "open_browser"))) |refusal| {
+            defer allocator.free(refusal);
+            return try mcpToolTextResult(allocator, out, id_value, refusal, tool_name);
+        }
+    }
     const process_name = mcpArgString(arguments, "name");
     const coordination_owner: ?[]const u8 = mcpArgString(arguments, "owner") orelse default_owner;
     const session_id = mcpArgString(arguments, "session_id") orelse mcpArgString(arguments, "session");
@@ -7801,7 +8410,7 @@ fn mcpToolsCall(
         return try mcpToolLiveTextResult(allocator, out, id_value, response, tool_name);
     }
     if (std.mem.eql(u8, tool_name, "capture_browser_screenshot")) {
-        const response = sendLiveRequestAlloc(allocator, io, "browser.screenshot", .{ .workspace = workspace, .thread_id = mcp_browser_call_thread_id }, 1) catch |err|
+        const response = sendLiveRequestAlloc(allocator, io, "browser.screenshot", .{ .workspace = workspace, .thread_id = mcp_browser_call_thread_id, .pane_id = mcp_browser_call_pane_id }, 1) catch |err|
             return try mcpLiveCallError(allocator, out, id_value, tool_name, err);
         defer allocator.free(response);
         return try mcpToolLiveScreenshotResult(allocator, out, id_value, response, tool_name);
@@ -7836,6 +8445,7 @@ fn mcpToolsCall(
         const response = sendLiveRequestAlloc(allocator, io, method, .{
             .workspace = workspace,
             .thread_id = mcp_browser_call_thread_id,
+            .pane_id = mcp_browser_call_pane_id,
             .x = x,
             .y = y,
             .button = mcpArgString(arguments, "button") orelse "left",
@@ -8567,16 +9177,17 @@ fn mcpToolsCall(
             }, 1);
         }
         if (std.mem.eql(u8, tool_name, "browser_status")) {
-            break :blk sendLiveRequestAlloc(allocator, io, "browser.status", .{ .workspace = workspace, .thread_id = mcp_browser_call_thread_id }, 1);
+            break :blk sendLiveRequestAlloc(allocator, io, "browser.status", .{ .workspace = workspace, .thread_id = mcp_browser_call_thread_id, .pane_id = mcp_browser_call_pane_id }, 1);
         }
         if (std.mem.eql(u8, tool_name, "open_browser")) {
-            break :blk mcpBrowserLoadAndWaitAlloc(allocator, io, workspace, .open, mcpArgString(arguments, "url"));
+            break :blk mcpBrowserOpenAlloc(allocator, io, workspace, mcpArgString(arguments, "url"));
         }
         if (std.mem.eql(u8, tool_name, "open_browser_tab")) {
             const url = mcpArgString(arguments, "url") orelse return try mcpError(allocator, out, id_value, -32602, "open_browser_tab requires url");
             break :blk sendLiveRequestAlloc(allocator, io, "browser.tabOpen", .{
                 .workspace = workspace,
                 .thread_id = mcp_browser_call_thread_id,
+                .pane_id = mcp_browser_call_pane_id,
                 .url = url,
             }, 1);
         }
@@ -10598,13 +11209,14 @@ fn mcpBrowserProbeNavigationReadiness(
     const accepted = try sendLiveRequestAlloc(allocator, io, "browser.eval", .{
         .workspace = workspace,
         .thread_id = mcp_browser_call_thread_id,
+        .pane_id = mcp_browser_call_pane_id,
         .script = script,
     }, 1);
     defer allocator.free(accepted);
     if (!liveResponseOk(allocator, accepted)) return .passthrough;
 
     while (confirmationRemainingMs(deadline_ms)) |remaining_ms| {
-        const status = try sendLiveRequestAlloc(allocator, io, "browser.status", .{ .workspace = workspace, .thread_id = mcp_browser_call_thread_id }, 1);
+        const status = try sendLiveRequestAlloc(allocator, io, "browser.status", .{ .workspace = workspace, .thread_id = mcp_browser_call_thread_id, .pane_id = mcp_browser_call_pane_id }, 1);
         defer allocator.free(status);
         if (!liveResponseOk(allocator, status)) return .passthrough;
         if (try mcpBrowserActionResultAlloc(allocator, status, nonce)) |response| {
@@ -10639,9 +11251,18 @@ fn mcpBrowserLoadAndWaitAlloc(
     }, .{
         .workspace = workspace,
         .thread_id = mcp_browser_call_thread_id,
+        .pane_id = mcp_browser_call_pane_id,
         .url = url,
     }, 1);
     errdefer allocator.free(browser_response);
+    // A chat in no tab may have named itself: its id does not lead to what opened.
+    if (load == .open) switch (mcpBrowserSettledFrom(allocator, browser_response)) {
+        .pane => |opened| if (opened) |pane_id| {
+            mcp_browser_call_pane_id = pane_id;
+            if (mcp_browser_call_thread_id == null) if (mcp_browser_call_owner) |owner| mcpBrowserRememberOpened(owner, pane_id);
+        },
+        else => {},
+    };
     const target = url orelse return browser_response;
     // A navigate acknowledgement names the page being replaced, which must
     // not count as the destination; open starts from no page.
@@ -10666,7 +11287,7 @@ fn mcpBrowserLifecycleAndWaitAlloc(
     workspace: ?[]const u8,
     method: []const u8,
 ) ![]u8 {
-    const browser_response = try sendLiveRequestAlloc(allocator, io, method, .{ .workspace = workspace, .thread_id = mcp_browser_call_thread_id }, 1);
+    const browser_response = try sendLiveRequestAlloc(allocator, io, method, .{ .workspace = workspace, .thread_id = mcp_browser_call_thread_id, .pane_id = mcp_browser_call_pane_id }, 1);
     errdefer allocator.free(browser_response);
     if (!liveResponseOk(allocator, browser_response)) return browser_response;
     const deadline_ms = daemon_client.monotonicNowMs() +| @as(i64, @intCast(MCP_BROWSER_ACTION_TIMEOUT_MS));
@@ -10689,7 +11310,7 @@ fn mcpBrowserWaitForNavigation(
 ) !?[]u8 {
     var stable_since_ms: ?i64 = null;
     while (true) {
-        const status = try sendLiveRequestAlloc(allocator, io, "browser.status", .{ .workspace = workspace, .thread_id = mcp_browser_call_thread_id }, 1);
+        const status = try sendLiveRequestAlloc(allocator, io, "browser.status", .{ .workspace = workspace, .thread_id = mcp_browser_call_thread_id, .pane_id = mcp_browser_call_pane_id }, 1);
         defer allocator.free(status);
         switch (mcpBrowserNavigationReadinessFromStatus(allocator, status, target_url, previous_url)) {
             .passthrough => return try mcpBrowserWebProcessFailureAlloc(allocator, status),
@@ -10719,7 +11340,7 @@ fn mcpBrowserWaitForNavigation(
                         .target, .stable_other => return null,
                         .wait => stable_since_ms = null,
                         .passthrough => {
-                            const current = try sendLiveRequestAlloc(allocator, io, "browser.status", .{ .workspace = workspace, .thread_id = mcp_browser_call_thread_id }, 1);
+                            const current = try sendLiveRequestAlloc(allocator, io, "browser.status", .{ .workspace = workspace, .thread_id = mcp_browser_call_thread_id, .pane_id = mcp_browser_call_pane_id }, 1);
                             defer allocator.free(current);
                             return try mcpBrowserWebProcessFailureAlloc(allocator, current);
                         },
@@ -10745,7 +11366,7 @@ fn mcpBrowserWaitForLifecycle(
 ) !?[]u8 {
     var stable_since_ms: ?i64 = null;
     while (confirmationRemainingMs(deadline_ms)) |remaining_ms| {
-        const status = try sendLiveRequestAlloc(allocator, io, "browser.status", .{ .workspace = workspace, .thread_id = mcp_browser_call_thread_id }, 1);
+        const status = try sendLiveRequestAlloc(allocator, io, "browser.status", .{ .workspace = workspace, .thread_id = mcp_browser_call_thread_id, .pane_id = mcp_browser_call_pane_id }, 1);
         defer allocator.free(status);
         switch (mcpBrowserReadinessFromStatus(allocator, status)) {
             .passthrough => return try mcpBrowserLifecycleFailureAlloc(allocator, status),
@@ -10760,7 +11381,7 @@ fn mcpBrowserWaitForLifecycle(
                     switch (try mcpBrowserProbeNavigationReadiness(allocator, io, workspace, url, null, deadline_ms)) {
                         .target => return null,
                         .passthrough => {
-                            const current = try sendLiveRequestAlloc(allocator, io, "browser.status", .{ .workspace = workspace, .thread_id = mcp_browser_call_thread_id }, 1);
+                            const current = try sendLiveRequestAlloc(allocator, io, "browser.status", .{ .workspace = workspace, .thread_id = mcp_browser_call_thread_id, .pane_id = mcp_browser_call_pane_id }, 1);
                             defer allocator.free(current);
                             return try mcpBrowserLifecycleFailureAlloc(allocator, current);
                         },
@@ -10851,7 +11472,7 @@ fn mcpBrowserWaitUntilReady(
     deadline_ms: i64,
 ) !void {
     while (true) {
-        const status = try sendLiveRequestAlloc(allocator, io, "browser.status", .{ .workspace = workspace, .thread_id = mcp_browser_call_thread_id }, 1);
+        const status = try sendLiveRequestAlloc(allocator, io, "browser.status", .{ .workspace = workspace, .thread_id = mcp_browser_call_thread_id, .pane_id = mcp_browser_call_pane_id }, 1);
         defer allocator.free(status);
         switch (mcpBrowserReadinessFromStatus(allocator, status)) {
             .ready, .passthrough => return,
@@ -10888,13 +11509,13 @@ fn mcpBrowserEvalAndWaitAlloc(
     const poll_script = try mcpBrowserPollScriptForModeAlloc(allocator, nonce, mode);
     defer if (poll_script) |script| allocator.free(script);
 
-    const accepted = try sendLiveRequestAlloc(allocator, io, "browser.eval", .{ .workspace = workspace, .thread_id = mcp_browser_call_thread_id, .script = start_script }, 1);
+    const accepted = try sendLiveRequestAlloc(allocator, io, "browser.eval", .{ .workspace = workspace, .thread_id = mcp_browser_call_thread_id, .pane_id = mcp_browser_call_pane_id, .script = start_script }, 1);
     defer allocator.free(accepted);
     if (!liveResponseOk(allocator, accepted)) return try allocator.dupe(u8, accepted);
 
     // Synchronous actions can finish before the first poll. Capture that
     // result before a click-triggered navigation replaces the page context.
-    const initial_status = try sendLiveRequestAlloc(allocator, io, "browser.status", .{ .workspace = workspace, .thread_id = mcp_browser_call_thread_id }, 1);
+    const initial_status = try sendLiveRequestAlloc(allocator, io, "browser.status", .{ .workspace = workspace, .thread_id = mcp_browser_call_thread_id, .pane_id = mcp_browser_call_pane_id }, 1);
     defer allocator.free(initial_status);
     if (try mcpBrowserActionResultAlloc(allocator, initial_status, nonce)) |result| return result;
     if (try mcpBrowserWebProcessFailureAlloc(allocator, initial_status)) |failure| return failure;
@@ -10906,11 +11527,11 @@ fn mcpBrowserEvalAndWaitAlloc(
         // The Live acknowledgement precedes JS execution. A missing state is
         // only evidence of context loss after this nonce was seen in the page.
         if (if (start_observed) poll_script else null) |script| {
-            const poll_accepted = try sendLiveRequestAlloc(allocator, io, "browser.eval", .{ .workspace = workspace, .thread_id = mcp_browser_call_thread_id, .script = script }, 1);
+            const poll_accepted = try sendLiveRequestAlloc(allocator, io, "browser.eval", .{ .workspace = workspace, .thread_id = mcp_browser_call_thread_id, .pane_id = mcp_browser_call_pane_id, .script = script }, 1);
             defer allocator.free(poll_accepted);
             if (!liveResponseOk(allocator, poll_accepted)) return try allocator.dupe(u8, poll_accepted);
         }
-        const status = try sendLiveRequestAlloc(allocator, io, "browser.status", .{ .workspace = workspace, .thread_id = mcp_browser_call_thread_id }, 1);
+        const status = try sendLiveRequestAlloc(allocator, io, "browser.status", .{ .workspace = workspace, .thread_id = mcp_browser_call_thread_id, .pane_id = mcp_browser_call_pane_id }, 1);
         defer allocator.free(status);
         if (try mcpBrowserActionResultAlloc(allocator, status, nonce)) |result| return result;
         if (try mcpBrowserWebProcessFailureAlloc(allocator, status)) |failure| return failure;

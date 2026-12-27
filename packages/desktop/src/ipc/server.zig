@@ -1658,6 +1658,10 @@ fn browserCommandResponse(allocator: std.mem.Allocator, id_value: std.json.Value
     else
         browserCommandProjectIndex(state, params);
     if (project_index) |index| {
+        if (std.mem.eql(u8, command, "target")) return try browserTargetResponse(allocator, id_value, state, index, params);
+        if (std.mem.eql(u8, command, "owner")) return try okValueResponse(allocator, id_value, .{
+            .thread_id = browserChatOfPane(state, index, u32Param(params, "pane_id") orelse 0, stringParam(params, "thread_id")),
+        });
         if (index != state.project_controller.selected_index and !backgroundBrowserCommandAllowed(command)) {
             return try errorResponseAlloc(allocator, id_value, "rejected", "browser presentation commands require the selected workspace");
         }
@@ -1665,6 +1669,7 @@ fn browserCommandResponse(allocator: std.mem.Allocator, id_value: std.json.Value
             error.BrowserThreadNotFound => return try errorResponseAlloc(allocator, id_value, "not_found", "thread_id is not a chat in this workspace"),
             error.BrowserThreadHasNoBrowser => return try errorResponseAlloc(allocator, id_value, "rejected", "no browser is open in this thread's tab; call open_browser with thread_id first"),
             error.BrowserPaneNotFound => return try errorResponseAlloc(allocator, id_value, "not_found", "pane_id is not a browser pane in this workspace"),
+            error.BrowserOfAnotherChat => return try errorResponseAlloc(allocator, id_value, "thread_required", BROWSER_OF_ANOTHER_CHAT),
             error.BrowserDisabled => return try errorResponseAlloc(allocator, id_value, "unsupported", "browser runtime is disabled"),
             else => return err,
         };
@@ -1687,11 +1692,16 @@ fn browserCommandResponse(allocator: std.mem.Allocator, id_value: std.json.Value
 /// `open` so agents get a browser in their own tabspace. A `thread_id` never
 /// falls back to another browser: an agent addressing its own tab must not
 /// drive the user's page. Without either, the workspace's live browser, then
-/// its most recently used hidden one.
+/// its most recently used hidden one. An agent's call that found none sends
+/// `pane_id` 0, and does not get one that has become a chat's since.
 fn browserCommandTargetPane(state: *app_state.AppState, project_index: usize, params: std.json.Value, create: bool) !?u32 {
     const project = &state.project_controller.projects.items[project_index];
     const layout = &project.workspace_layout;
     if (u32Param(params, "pane_id")) |pane_id| {
+        if (pane_id == 0) {
+            if (browserUnnamedPane(state, project_index, create)) |found| if (browserPaneIsAChats(state, project_index, found)) return error.BrowserOfAnotherChat;
+            return browserLivePane(state, project_index);
+        }
         if (layout.paneById(pane_id)) |pane| {
             if (pane.ref == .browser) return pane_id;
         }
@@ -1719,6 +1729,10 @@ fn browserCommandTargetPane(state: *app_state.AppState, project_index: usize, pa
         state.markDirty();
         return pane_id;
     }
+    return browserLivePane(state, project_index);
+}
+
+fn browserLivePane(state: *app_state.AppState, project_index: usize) ?u32 {
     const controller = &state.browser_controller;
     if (controller.runtime_project_index == project_index) {
         if (controller.runtime_pane_id) |pane_id| {
@@ -1734,6 +1748,205 @@ fn browserCommandTargetPane(state: *app_state.AppState, project_index: usize, pa
         newest_at = entry.retained_at_ms;
     }
     return newest;
+}
+
+/// For an agent whose call names no chat, whether or not Verde knows its own.
+const BROWSER_OF_ANOTHER_CHAT = "This browser belongs to another chat. Open your own first with open_browser, or pass thread_id to say which chat's browser to use.";
+
+/// The browser a command gets that names neither a pane nor a chat, null when
+/// there is none yet.
+fn browserUnnamedPane(state: *app_state.AppState, project_index: usize, open: bool) ?u32 {
+    if (browserLivePane(state, project_index)) |pane_id| return pane_id;
+    if (!open) return state.browserPaneIdInWorkspace(project_index);
+    const layout = &state.project_controller.projects.items[project_index].workspace_layout;
+    return layout.dockedBrowserPaneId(layout.focusedTabId() orelse return null);
+}
+
+/// The browser an agent's call without `thread_id` works on: (`own`) that of the
+/// calling chat `own_thread_id`, else the one it opened itself, `pane_id`, unless
+/// that is gone or a chat's by now, else the workspace's. With `refuse_others`
+/// that may not be a chat's; the refusal has that chat's `thread_id` for the MCP
+/// server, which shows it only to an agent that may know it. Changes nothing.
+fn browserTargetResponse(allocator: std.mem.Allocator, id_value: std.json.Value, state: *app_state.AppState, project_index: usize, params: std.json.Value) ![]u8 {
+    const project = &state.project_controller.projects.items[project_index];
+    const open = boolParam(params, "open") orelse false;
+    if (stringParam(params, "own_workspace_id")) |workspace_id| if (std.mem.eql(u8, workspace_id, project.id)) {
+        if (browserTabOfChat(state, project_index, stringParam(params, "own_thread_id") orelse "")) |tab_id| {
+            const pane_id = project.workspace_layout.dockedBrowserPaneId(tab_id);
+            if (pane_id != null or open) return try okValueResponse(allocator, id_value, .{ .pane_id = pane_id, .own = true });
+        }
+    };
+    if (u32Param(params, "pane_id")) |opened| {
+        if (state.browserPaneRefMutable(project_index, opened) != null and !browserPaneIsAChats(state, project_index, opened))
+            return try okValueResponse(allocator, id_value, .{ .pane_id = opened, .own = false });
+    }
+    const pane_id = browserUnnamedPane(state, project_index, open);
+    if (boolParam(params, "refuse_others") orelse false) {
+        if (pane_id) |id| if (browserChatOfPane(state, project_index, id, null)) |thread_id|
+            return try std.json.Stringify.valueAlloc(allocator, .{
+                .id = id_value,
+                .ok = false,
+                .@"error" = .{ .code = "thread_required", .message = BROWSER_OF_ANOTHER_CHAT, .thread_id = thread_id },
+            }, .{});
+    }
+    return try okValueResponse(allocator, id_value, .{ .pane_id = pane_id, .own = false });
+}
+
+fn browserTabOfChat(state: *app_state.AppState, project_index: usize, thread_id: []const u8) ?u32 {
+    for (state.project_controller.projects.items[project_index].threads.items, 0..) |*thread, index| {
+        if (std.mem.eql(u8, thread.local_thread_id, thread_id)) return browserTabOfThread(state, project_index, index);
+    }
+    return null;
+}
+
+/// The tab that shows a chat; its side panel has the chat's browser.
+fn browserTabOfThread(state: *app_state.AppState, project_index: usize, thread_index: usize) ?u32 {
+    const layout = &state.project_controller.projects.items[project_index].workspace_layout;
+    return layout.scrollGroupIdForPane(layout.visibleChatPaneIdForThread(thread_index) orelse return null);
+}
+
+/// Whether a chat's `thread_id` leads to this browser.
+fn browserPaneIsAChats(state: *app_state.AppState, project_index: usize, pane_id: u32) bool {
+    return browserChatOfPane(state, project_index, pane_id, null) != null;
+}
+
+/// The chat whose `thread_id` leads to this browser: `wanted` where a tab shows
+/// several chats and that is one of them.
+fn browserChatOfPane(state: *app_state.AppState, project_index: usize, pane_id: u32, wanted: ?[]const u8) ?[]const u8 {
+    const project = &state.project_controller.projects.items[project_index];
+    var first: ?[]const u8 = null;
+    for (project.threads.items, 0..) |*thread, thread_index| {
+        const tab_id = browserTabOfThread(state, project_index, thread_index) orelse continue;
+        if (project.workspace_layout.dockedBrowserPaneId(tab_id) != pane_id) continue;
+        if (wanted) |id| if (std.mem.eql(u8, thread.local_thread_id, id)) return id;
+        if (first == null) first = thread.local_thread_id;
+    }
+    return first;
+}
+
+test "an agent's browser call without a chat gets its own browser, or no chat's" {
+    const allocator = std.testing.allocator;
+    const storage_mod = @import("../state/storage.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try app_state.AppState.init(allocator, &storage, app_config.AppConfig{}, .{ .gl_texture_uploads_enabled = false, .browser_textures_enabled = false });
+    defer {
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+    var target = try app_state.Project.init(allocator, "ws-target", "Target", "/tmp/ws-target", 0);
+    state.project_controller.projects.append(allocator, target) catch |err| {
+        target.deinit(allocator);
+        return err;
+    };
+    const project_index = state.project_controller.projects.items.len - 1;
+    state.project_controller.selected_index = project_index;
+    const project = &state.project_controller.projects.items[project_index];
+    const layout = &project.workspace_layout;
+
+    // Chat a, which has the focus, and chat b, each in a tab; c is in none.
+    const names = [_][]const u8{ "chat-a", "chat-b", "chat-c" };
+    const a_index = project.selected_thread_index;
+    var indexes = [_]usize{ a_index, try project.addThread(allocator), try project.addThread(allocator) };
+    project.selected_thread_index = a_index;
+    for (names, &indexes) |name, index| {
+        const thread = &project.threads.items[index];
+        const id = try allocator.dupeSentinel(u8, name, 0);
+        allocator.free(thread.local_thread_id);
+        thread.local_thread_id = id;
+    }
+    const shown = try std.json.parseFromSlice(std.json.Value, allocator, "{\"workspace_id\":\"ws-target\",\"local_thread_id\":\"chat-b\",\"store_revision\":0,\"focus\":false,\"placement\":\"pane\"}", .{});
+    defer shown.deinit();
+    allocator.free(try chatPresentResponse(allocator, .{ .integer = 1 }, &state, shown.value));
+    const tab_a = browserTabOfThread(&state, project_index, indexes[0]).?;
+    const tab_b = browserTabOfThread(&state, project_index, indexes[1]).?;
+    try std.testing.expect(tab_a != tab_b and layout.focusedTabId() == tab_a);
+
+    const Ask = struct {
+        fn expect(app: *app_state.AppState, command: []const u8, extra: []const u8, wanted: []const u8) !void {
+            const text = try std.fmt.allocPrint(std.testing.allocator, "{{\"workspace\":\"ws-target\"{s}}}", .{extra});
+            defer std.testing.allocator.free(text);
+            const params = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, text, .{});
+            defer params.deinit();
+            const response = try browserCommandResponse(std.testing.allocator, .{ .integer = 1 }, app, params.value, command);
+            defer std.testing.allocator.free(response);
+            errdefer std.debug.print("{s} {s} answered {s}, wanted {s}\n", .{ command, extra, response, wanted });
+            try std.testing.expect(std.mem.indexOf(u8, response, wanted) != null);
+        }
+    };
+    const unknown = ",\"refuse_others\":true";
+    const as_a = unknown ++ ",\"own_workspace_id\":\"ws-target\",\"own_thread_id\":\"chat-a\"";
+    const as_b = unknown ++ ",\"own_workspace_id\":\"ws-target\",\"own_thread_id\":\"chat-b\"";
+    const as_c = unknown ++ ",\"own_workspace_id\":\"ws-target\",\"own_thread_id\":\"chat-c\"";
+    // The same id in another workspace is another chat.
+    const elsewhere = unknown ++ ",\"own_workspace_id\":\"ws-other\",\"own_thread_id\":\"chat-b\"";
+    const open = ",\"open\":true";
+    const none = "\"pane_id\":null,\"own\":false";
+    const refused = "\"code\":\"thread_required\",\"message\":\"" ++ BROWSER_OF_ANOTHER_CHAT;
+
+    // No browser yet: nothing to take from anyone, and b would open its own.
+    for ([_][]const u8{ "", unknown, as_a, as_b, as_c, elsewhere }) |caller| try Ask.expect(&state, "target", caller, none);
+    try Ask.expect(&state, "target", as_b ++ open, "\"pane_id\":null,\"own\":true");
+    for ([_][]const u8{ unknown ++ open, as_c ++ open, elsewhere ++ open }) |caller| try Ask.expect(&state, "target", caller, none);
+
+    const pane_a = try layout.ensureDockedBrowserPane(allocator, tab_a);
+    const is_a = try std.fmt.allocPrint(allocator, "\"pane_id\":{d}", .{pane_a});
+    defer allocator.free(is_a);
+    try Ask.expect(&state, "target", as_a, is_a);
+    try Ask.expect(&state, "target", as_a, "\"own\":true");
+    // `verde mcp` over stdio is not refused.
+    try Ask.expect(&state, "target", "", is_a);
+    for ([_][]const u8{ unknown, as_b, as_c, elsewhere, unknown ++ open, as_c ++ open, elsewhere ++ open }) |caller| try Ask.expect(&state, "target", caller, refused);
+    try Ask.expect(&state, "target", as_b ++ open, "\"pane_id\":null,\"own\":true");
+    // Whose it is, and that this id leads to it.
+    for ([_][]const u8{ unknown, as_c, elsewhere ++ open }) |caller| try Ask.expect(&state, "target", caller, "\"thread_id\":\"chat-a\"");
+    const whose = try std.fmt.allocPrint(allocator, ",\"pane_id\":{d}", .{pane_a});
+    defer allocator.free(whose);
+    try Ask.expect(&state, "owner", whose, "{\"thread_id\":\"chat-a\"}");
+    try Ask.expect(&state, "owner", ",\"pane_id\":999", "{\"thread_id\":null}");
+    const names_a = try std.json.parseFromSlice(std.json.Value, allocator, "{\"thread_id\":\"chat-a\"}", .{});
+    defer names_a.deinit();
+    try std.testing.expectEqual(pane_a, (try browserCommandTargetPane(&state, project_index, names_a.value, false)).?);
+    // It came after the call was settled.
+    for ([_][]const u8{ "navigate", "status", "eval", "open" }) |command| try Ask.expect(&state, command, ",\"pane_id\":0", refused);
+
+    const pane_b = try layout.ensureDockedBrowserPane(allocator, tab_b);
+    const is_b = try std.fmt.allocPrint(allocator, "\"pane_id\":{d},\"own\":true", .{pane_b});
+    defer allocator.free(is_b);
+    try Ask.expect(&state, "target", as_b, is_b);
+    try Ask.expect(&state, "target", as_a, is_a);
+
+    // One the caller opened itself, and which is a chat's by now, or gone.
+    const opened = try std.fmt.allocPrint(allocator, ",\"pane_id\":{d}", .{pane_a});
+    defer allocator.free(opened);
+    for ([_][]const u8{ opened, ",\"pane_id\":999" }) |used| {
+        for ([_][]const u8{ as_c, elsewhere }) |caller| {
+            const asked = try std.mem.concat(allocator, u8, &.{ caller, used });
+            defer allocator.free(asked);
+            try Ask.expect(&state, "target", asked, refused);
+        }
+        const asked = try std.mem.concat(allocator, u8, &.{ as_b, used });
+        defer allocator.free(asked);
+        try Ask.expect(&state, "target", asked, is_b);
+    }
+
+    // Moved out of a chat's side panel, it is no chat's browser any more.
+    try std.testing.expect(try layout.undockBrowserPane(allocator, pane_b));
+    try std.testing.expect(try layout.undockBrowserPane(allocator, pane_a));
+    for ([_][]const u8{ unknown, as_b, as_c, elsewhere }) |caller| try Ask.expect(&state, "target", caller, "\"own\":false");
+    try Ask.expect(&state, "owner", whose, "{\"thread_id\":null}");
+    // The one it opened itself, not the one another call would get.
+    for ([_]u32{ pane_a, pane_b }) |pane_id| {
+        const asked = try std.fmt.allocPrint(allocator, elsewhere ++ ",\"pane_id\":{d}", .{pane_id});
+        defer allocator.free(asked);
+        const wanted = try std.fmt.allocPrint(allocator, "\"pane_id\":{d},\"own\":false", .{pane_id});
+        defer allocator.free(wanted);
+        try Ask.expect(&state, "target", asked, wanted);
+    }
 }
 
 fn backgroundBrowserCommandAllowed(command: []const u8) bool {
