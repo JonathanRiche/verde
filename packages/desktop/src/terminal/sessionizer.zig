@@ -49606,8 +49606,7 @@ test "what a supervised chat left running opens, schedules and does no more than
         fn json(self: @This(), value: anytype) ![]const u8 {
             return std.json.Stringify.valueAlloc(self.a, value, .{ .emit_null_optional_fields = false });
         }
-        /// The level of the schedule, or of the run.
-        fn schedule(self: @This(), method: []const u8, id: ?[]const u8, said: ?Says) !struct { id: []const u8, level: []const u8 } {
+        fn sends(self: @This(), method: []const u8, id: ?[]const u8, said: ?Says) !std.json.Value {
             const running = std.mem.eql(u8, method, schedules.METHOD_RUN);
             var params = try std.json.parseFromSliceLeaky(std.json.Value, self.a, if (id) |known|
                 try self.json(.{ .id = known, .prompt = if (running) null else @as(?[]const u8, "Do more") })
@@ -49617,10 +49616,16 @@ test "what a supervised chat left running opens, schedules and does no more than
                 const extra = try std.json.parseFromSliceLeaky(std.json.Value, self.a, try self.json(marks), .{});
                 for (extra.object.keys(), extra.object.values()) |name, value| try params.object.put(self.a, name, value);
             }
-            const result = try testIssueResult(try testPrRpc(self.d, self.a, method, params));
-            if (running) {
-                _ = try A.settled(self.d, result.get("turn_id").?.string);
-                return .{ .id = id.?, .level = result.get(access_level.FIELD).?.string };
+            return testPrRpc(self.d, self.a, method, params);
+        }
+        /// The level of the schedule, or what the run's agent worked with.
+        fn schedule(self: @This(), method: []const u8, id: ?[]const u8, said: ?Says) !struct { id: []const u8, level: []const u8 } {
+            const result = try testIssueResult(try self.sends(method, id, said));
+            if (std.mem.eql(u8, method, schedules.METHOD_RUN)) {
+                const level = @tagName((try A.settled(self.d, result.get("turn_id").?.string)).request.access_mode);
+                // Only an agent is told.
+                if (said != null) try std.testing.expectEqualStrings(level, result.get(access_level.FIELD).?.string) else try std.testing.expect(!result.contains(access_level.FIELD));
+                return .{ .id = id.?, .level = level };
             }
             const made = result.get("schedule").?.object;
             return .{ .id = made.get("id").?.string, .level = if (made.get(access_level.FIELD)) |value| value.string else "unset" };
@@ -49677,6 +49682,13 @@ test "what a supervised chat left running opens, schedules and does no more than
             try G.starts(G.says(written), text);
         } else try std.testing.expect(answer.refusal == null);
 
+        // The bridge asks the person about its tools; nobody could be asked
+        // about a command.
+        if (refusal != null and said.via_mcp == null) {
+            for ([_][]const u8{ schedules.METHOD_RUN, schedules.METHOD_CREATE, schedules.METHOD_UPDATE }) |method|
+                try G.starts(G.says(try s.sends(method, if (std.mem.eql(u8, method, schedules.METHOD_CREATE)) null else by_hand.id, said)), refusal.?);
+            continue;
+        }
         // A schedule keeps no level that is a guess, so that one is refused.
         try std.testing.expectEqualStrings(@tagName(level), (try s.schedule(schedules.METHOD_RUN, by_hand.id, said)).level);
         if (std.mem.eql(u8, said.codex_call orelse "", "c-new ")) continue;
@@ -49690,9 +49702,9 @@ test "what a supervised chat left running opens, schedules and does no more than
     const proven = try arena.print("{s},\"agent_access\":\"supervised\"}}", .{own_key[0 .. own_key.len - 1]});
     try std.testing.expect((try G.check(daemon, arena, .{ .tool = "start_process" }, proven)).refusal == null);
 
-    // As it is sent: the mark beside the params is enough, but it makes no agent
-    // of a person's call.
-    for ([_][]const u8{ "true", "null" }, [_][]const u8{ "supervised", "unset" }) |via_agent, level| {
+    // As it is sent: the mark beside the params is enough. A person's call has
+    // none.
+    for ([_][]const u8{ "true", "null" }) |via_agent| {
         const shell = try request_caller.markAlloc(std.testing.allocator, "{}", .{ .agent_access = "supervised", .agent_conversations = "c-low" });
         defer request_caller.freeMarked(std.testing.allocator, shell);
         const thread = try arena.print("sent-{s}", .{via_agent});
@@ -49700,7 +49712,7 @@ test "what a supervised chat left running opens, schedules and does no more than
             \\{{"id":1,"method":"chat.thread.upsert","params":{{"mutation":{{"request_key":"{s}","client_id":"{s}"}},"workspace_id":"ws","thread":{{"local_thread_id":"{s}","title":"t","provider":"codex","harness":"local_cli"}},"via_agent":{s}}}{s}
         , .{ thread, A.client[0..A.client_len], thread, via_agent, shell[1..] });
         std.testing.allocator.free(try daemon.handleRequest(raw));
-        try std.testing.expectEqualStrings(level, try A.saved(daemon, arena, thread));
+        try std.testing.expectEqualStrings("supervised", try A.saved(daemon, arena, thread));
     }
 
     // While it runs it asks as before, and its own report still goes out.
