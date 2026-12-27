@@ -2608,24 +2608,20 @@ fn runCliBinaryNotifyScenario(allocator: std.mem.Allocator, io: std.Io) !void {
     defer if (cli_path) |p| allocator.free(p);
 
     if (cli_path) |verde| {
-        const cli_ok = runCliBinaryNotifyWithBinary(allocator, io, self_exe, verde) catch |err| blk: {
+        const cli_ok = try runCliBinaryNotifyWithBinary(allocator, io, self_exe, verde);
+        if (!cli_ok) {
             std.debug.print(
-                "headless-daemon-it: MAJOR-3(c) CLI binary path failed ({s}) with {s}; falling back to protocol pin\n",
-                .{ verde, @errorName(err) },
+                "headless-daemon-it: MAJOR-3(c) CLI binary {s} failed to land a surface row\n",
+                .{verde},
             );
-            break :blk false;
-        };
-        if (cli_ok) return;
-        std.debug.print(
-            "headless-daemon-it: MAJOR-3(c) residual gap — CLI binary {s} did not land a surface row (stale pre-Phase-A install or missing VERDE_IT_CLI_PATH); protocol-layer notify pin only. Full zig build install of post-Phase-A verde is blocked by unrelated ghostty comptime assert on this host.\n",
-            .{verde},
-        );
-    } else {
-        std.debug.print(
-            "headless-daemon-it: MAJOR-3(c) residual gap — verde CLI binary not found beside IT or at zig-out/bin/verde; running protocol-layer notify pin only\n",
-            .{},
-        );
+            return error.CliBinaryNotifyFailed;
+        }
+        return;
     }
+    std.debug.print(
+        "headless-daemon-it: MAJOR-3(c) residual gap — verde CLI binary not found beside IT or at zig-out/bin/verde; running protocol-layer notify pin only\n",
+        .{},
+    );
     // Closest honest variant: protocol-layer surface.upsert against hermetic daemon
     // (the store path `verde notify` uses). BLOCKER-2 argv[0] remains unit-pinned
     // in cli/main.zig; re-run full CLI legs via VERDE_IT_CLI_PATH when available.
