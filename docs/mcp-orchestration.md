@@ -54,9 +54,25 @@ result's `access_mode` says what the chat got, and `access_note` why.
 - Supervised doesn't mean that an agent asks before everything it does. Codex
   works inside its sandbox without asking, and asks you when it needs more. If
   Codex doesn't confirm that you are the one who answers, the message isn't sent
-  and the chat says why. Verde's own tools don't ask first in Codex, so a
-  supervised Codex chat can still use them, including to write to a terminal and
-  to answer for chats it opened.
+  and the chat says why.
+- Verde's own tools act outside every sandbox. Most agents ask you before they
+  use one in a supervised chat. Codex, Pi and custom agents don't, so there
+  Verde refuses the tools that would need your yes, and says what you can do
+  instead: reading and using the browser, typing into a terminal, starting and
+  stopping processes, closing a pane the chat didn't open, publishing, and
+  changing or running schedules. Writing into a chat that has full access is
+  refused as well. Reading, opening supervised chats and reporting stay.
+- No supervised chat can click at a position in the browser, open anything that
+  isn't a website or one of Verde's own pages, take a lease away from somebody
+  else, put a notice on another terminal, or have work done outside the
+  workspace's folders. `browser_status` tells it the state and how many tabs
+  there are, not their titles and addresses.
+- Only you approve tool requests for the chats that a supervised chat started. It
+  can deny one or stop that chat. A chat with full access can still approve.
+- While a supervised chat is working, an agent can't do these things with the
+  `verde` command, whichever chat runs it: a command can't say which chat it
+  comes from, and a tool call can. The same goes for a tool call that doesn't say
+  it, while such a chat runs that it could come from.
 - Verde can't make Pi and custom agents ask before they act. Where a chat would
   have to be supervised, these are refused rather than opened as supervised in
   name only. OpenCode is refused there as well.
@@ -105,10 +121,10 @@ result's `access_mode` says what the chat got, and `access_note` why.
   [Devices limited to supervised work](serve-pair-connect.md#devices-limited-to-supervised-work).
 
 Nothing changes for chats the user opens in an app or at a shell prompt. The
-rule is `packages/desktop/src/daemon/access_level.zig`. It covers opening chats,
-not sending work to a chat that already has full access, and it can't see an
-agent that poses as the user (`daemon/approval_policy.zig`) or one started in a
-terminal. Something that a supervised chat left running can still open chats, and
+rule is `packages/desktop/src/daemon/access_level.zig`. It covers opening chats.
+What a supervised chat may do with Verde's tools is in
+`packages/desktop/src/daemon/action_gate.zig`. Neither can see an agent that
+poses as the user (`daemon/approval_policy.zig`) or one started in a terminal. Something that a supervised chat left running can still open chats, and
 create, change or run schedules, with full access once that chat's turn has
 ended: with the tools in a Codex chat without a key (see below), and with the
 `verde` command in any chat.
