@@ -651,9 +651,10 @@ so it doesn't depend on what the device says about itself.
   own words; it can send them as a message.
 - Decline what a companion asks for, and pause or delete a schedule.
 - Save files in the workspace's own folder, except `verde.toml` and anything
-  whose path has a name starting with a dot. Commit, push, and pull and push,
-  unless git would run a hook of that repository. Git LFS works through such a
-  hook, so repositories that use it are pushed from the computer.
+  whose path has a name starting with a dot. Commit, push, and pull and push of
+  repositories in the workspace's folders, unless git would run a hook of that
+  repository or another program that its settings name. Git LFS works through
+  such a hook, so repositories that use it are pushed from the computer.
 
 **What it can't do**
 
@@ -661,18 +662,28 @@ so it doesn't depend on what the device says about itself.
   is done.
 - Use an agent that never asks: Pi and custom agents. It can still read and
   stop their chats.
-- Work outside the folders of the workspaces that are open on the computer. A
-  chat that the user keeps in another folder can't be continued from it.
+- Work outside the folders of the workspaces that are open on the computer, or
+  in one of their folders whose name starts with a dot, such as `.git` or
+  `.claude`. A chat that the user keeps in such a place, also in a worktree
+  below `.claude/worktrees`, can't be continued from it. A repository that is
+  added to the workspace with such a folder of its own is open.
 - Open workspaces, or create, change or run schedules.
 - Create a companion or change what one is told to be, start a new
   conversation with her, or allow her more.
 - Name a picture on the computer by its path, unless it lies in a workspace.
 
 **Agents that work for it** get no more done than the device. They read, answer
-for themselves and hand on supervised work. Terminals, processes, the browser,
-approvals, schedules, pairing and settings are refused, over MCP and with the
-`verde` command. While such a chat is at work, a call that doesn't prove which
-chat it comes from is treated the same way. Companions can still take notes.
+for themselves and hand on supervised work. Verde's MCP tools refuse them
+terminals, processes, the browser, approvals, schedules, pairing and settings,
+and the service refuses the same from the `verde` command. The exceptions are
+`verde live terminal` and `verde live browser`, which go to the desktop app and
+not through the service: there the user is asked, as for any other command that
+a supervised chat runs outside its sandbox. The same holds for an agent that
+runs beside the chats for the device, for a command such as `/review`, the text
+of a commit or pull request, a title or a quick answer. While one of them is at
+work, a call that doesn't prove which chat it comes from is treated the same
+way. When the device writes into a supervised turn that the user started, the
+rest of that turn works for the device. Companions can still take notes.
 
 **What the limit doesn't do**
 
