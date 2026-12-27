@@ -56,6 +56,8 @@ export function ChangesView(props: { workspaceId: string; narrow?: boolean }) {
   const [revealed, setRevealed] = createSignal<Record<string, ReadonlySet<number>>>({})
   const [pendingFold, setPendingFold] = createSignal<Record<string, number | null>>({})
   let generation = 0
+  let workspaceGeneration = 0
+  const patchGenerations = new Map<string, number>()
 
   const setFilter = (value: ChangesFilter) => { filters.set(props.workspaceId, value); setFilterSignal(value) }
 
@@ -94,7 +96,11 @@ export function ChangesView(props: { workspaceId: string; narrow?: boolean }) {
   }
 
   const fetchPatch = async (repo: WorkspaceRepo, file: WorkspaceFile, context_lines: number | null, fold_key?: number) => {
+    const ws_gen = workspaceGeneration
     const key = patchKey(repo.root, file.path)
+    const patch_gen = (patchGenerations.get(key) ?? 0) + 1
+    patchGenerations.set(key, patch_gen)
+    const stale = () => ws_gen !== workspaceGeneration || patchGenerations.get(key) !== patch_gen
     const signature = signatureOf(file)
     const previous = patches()[key]
     if (context_lines == null || !previous?.patch) setPatches((all) => ({ ...all, [key]: { ...previous, status: 'loading', signature } }))
@@ -102,6 +108,7 @@ export function ChangesView(props: { workspaceId: string; narrow?: boolean }) {
       const params: Record<string, unknown> = { workspace_id: props.workspaceId, root: repo.root, path: file.path }
       if (context_lines != null) params.context_lines = context_lines
       const response = await store.workspaceCall('git.changes.file_patch', params)
+      if (stale()) return
       const failure = rpcFailure(response)
       const patch = failure ? null : parseFilePatch(unwrapResult(response))
       if (!patch) {
@@ -120,9 +127,12 @@ export function ChangesView(props: { workspaceId: string; narrow?: boolean }) {
         if (fold_key != null) setRevealed((all) => ({ ...all, [key]: new Set([...(all[key] ?? []), fold_key]) }))
       })
     } catch (err) {
+      if (stale()) return
       setPatches((all) => ({ ...all, [key]: { status: 'error', signature, error: err instanceof Error ? err.message : 'Could not load the diff.' } }))
     } finally {
-      if (fold_key != null) setPendingFold((all) => ({ ...all, [key]: null }))
+      if (ws_gen === workspaceGeneration && fold_key != null) {
+        setPendingFold((all) => all[key] === fold_key ? { ...all, [key]: null } : all)
+      }
     }
   }
 
@@ -158,12 +168,15 @@ export function ChangesView(props: { workspaceId: string; narrow?: boolean }) {
   // A new workspace starts over; its last filter choice is kept.
   createEffect(on(() => props.workspaceId, (workspace_id) => {
     generation += 1
+    workspaceGeneration += 1
+    patchGenerations.clear()
     batch(() => {
       setData(null); setExpanded(new Set<string>()); setPatches({}); setRevealed({}); setPendingFold({}); setLineSelection(null)
       setFilterSignal(filters.get(workspace_id) ?? FILTER_ALL)
     })
     void load(false)
   }))
+  onCleanup(() => { workspaceGeneration += 1 })
   // Claims move when chats edit files: the summary revision follows them.
   createEffect(on(() => store.gitChanges.summaries()[props.workspaceId]?.revision, (revision, previous) => {
     if (revision !== undefined && previous !== undefined && revision !== previous) void load(true)
