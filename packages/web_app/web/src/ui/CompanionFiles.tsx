@@ -340,7 +340,7 @@ function CompanionFileRow(props: {
           type="button"
           class={`flex w-full cursor-pointer items-center gap-2.5 rounded-[10px] border border-[var(--border-muted)] bg-[var(--chat-black)] p-2 text-left text-[12.5px] hover:bg-[var(--accent-hover)] ${FOCUS}`}
           aria-label={ariaLabel()}
-          title={props.file.path || props.file.name}
+          title={props.file.kind === 'path' ? props.file.path : props.file.name}
           onClick={props.onOpen}
         >
           {content()}
