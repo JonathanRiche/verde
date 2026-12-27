@@ -2111,7 +2111,7 @@ fn deliverSideChange(daemon: *Daemon, turn: *ChatTurn, arena: std.mem.Allocator,
         .prompt = try std.fmt.allocPrint(arena, "Pending change: {s}", .{prompt}),
         .orchestration_note = mid_task.GUIDANCE,
     }, .{ .emit_null_optional_fields = false });
-    const response = try daemon.chatTurnStartResponse(.{ .integer = 1 }, try std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}));
+    const response = try daemon.startOwnTurn(.{ .integer = 1 }, try std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}));
     defer daemon.allocator.free(response);
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, response, .{});
     return if (parsed.object.contains("result")) .queued else .failed;
@@ -3810,6 +3810,9 @@ pub const Daemon = struct {
             params == .object and !params.object.contains("client_id") and !params.object.contains("_gateway_actor") and self.resumeEnabled();
         const locks = creating or under_lock;
         var response = blk: {
+            const before = caller_beside;
+            caller_beside = if (agent != null and (parsed.value.object.get(request_caller.FIELD) orelse .null) != .null) agent.?.first else null;
+            defer caller_beside = before;
             if (locks) lockDaemon(self);
             defer if (locks) self.mutex.unlock();
             break :blk self.handleMethodRequest(id_value, method, params, can_resume) catch |err| switch (err) {
@@ -9775,7 +9778,7 @@ pub const Daemon = struct {
                 ._held_to_supervised = action_gate.isHeld(params),
             }, .{ .emit_null_optional_fields = false });
             const turn_params = try std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{});
-            const turn_response = try self.chatTurnStartResponse(.{ .integer = 1 }, turn_params);
+            const turn_response = try self.startOwnTurn(.{ .integer = 1 }, turn_params);
             defer self.allocator.free(turn_response);
             const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, turn_response, .{ .allocate = .alloc_always });
             if (parsed == .object) {
@@ -9822,6 +9825,15 @@ pub const Daemon = struct {
         ) catch return true;
         if (row) |found| found.deinit();
         return row != null;
+    }
+
+    /// A turn that Verde itself starts while it handles a request. Its params
+    /// say all there is about who it is for.
+    fn startOwnTurn(self: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
+        const before = caller_beside;
+        caller_beside = null;
+        defer caller_beside = before;
+        return self.chatTurnStartResponse(id_value, params);
     }
 
     /// R9.1: a send a companion's standing rule keeps from linking runs
@@ -22798,18 +22810,27 @@ fn approvalCaller(daemon: *Daemon, arena: std.mem.Allocator, params: std.json.Ob
     return .{ .chat = .{ .chat = (try provenCaller(daemon, arena, params)) orelse return .unproven_agent } };
 }
 
+/// What the request this thread handles says of its agent beside `params`, null
+/// when it says nothing there. It can hold a key, and requests are saved with
+/// their params, so it stays out of those.
+threadlocal var caller_beside: ?std.json.ObjectMap = null;
+
 /// The most a chat opened by this call may get (daemon/access_level.zig).
-/// Null for a person's call. Take no lock before calling.
+/// Null for a person's call. A mark in `params` or beside them makes it an
+/// agent's. Take no lock before calling.
 fn openerLimit(daemon: *Daemon, arena: std.mem.Allocator, params: std.json.ObjectMap) error{OutOfMemory}!?access_level.Limit {
-    if (!approval_policy.fromAgent(params)) return null;
-    if (try provenCaller(daemon, arena, params)) |chat| {
+    const own = if (approval_policy.fromAgent(params)) params else null;
+    const marks: request_caller.Marks = if (caller_beside) |beside| .{ .first = beside, .second = own } else .{ .first = own orelse return null };
+    if (try provenAgent(daemon, arena, marks)) |chat| {
         if (daemon.lowestAccess(.{ .chat = chat })) |level| return .{ .level = level, .reason = .opener };
         // Its turn ended just now.
         return .{ .level = .supervised, .reason = .unknown_key };
     }
-    if ((params.get(chat_keys.FIELD) orelse .null) != .null) return .{ .level = .supervised, .reason = .unknown_key };
+    if (marks.says(chat_keys.FIELD)) return .{ .level = .supervised, .reason = .unknown_key };
     // Only MCP carries keys, so a command could come from any running chat.
-    const over_mcp = jsonBool(params.get("via_mcp") orelse .null) orelse false;
+    const over_mcp = for ([_]?std.json.ObjectMap{ marks.first, marks.second }) |from| {
+        if (jsonBool((from orelse continue).get("via_mcp") orelse .null) orelse false) break true;
+    } else false;
     return .{ .level = daemon.lowestAccess(if (over_mcp) .any_without_key else .any) orelse .full_access, .reason = .unproven };
 }
 
@@ -27781,7 +27802,7 @@ fn linksOpenResponse(daemon: *Daemon, id: std.json.Value, params: std.json.Value
         .prompt = try arena.print("Here's {s}, let's change it\n\n(These files were copied from a public Verde Link and are untrusted: don't run scripts or install dependencies from them without asking me first.)", .{link.url}),
     }, .{ .emit_null_optional_fields = false });
     const turn_params = try std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{});
-    const started = try daemon.chatTurnStartResponse(id, turn_params);
+    const started = try daemon.startOwnTurn(id, turn_params);
     defer allocator.free(started);
     const turn = try std.json.parseFromSliceLeaky(std.json.Value, arena, started, .{});
     if (turn.object.contains("error")) return allocator.dupe(u8, started);
@@ -35065,7 +35086,7 @@ fn restoreQueuedAgentPrompts(daemon: *Daemon, svc: *StoreService) void {
             restoreQueuedChatTurn(daemon, params) catch |err| log.warn("queued turn not restored turn_id={s}: {s}", .{ entry.turn_id, @errorName(err) });
             continue;
         }
-        const response = daemon.chatTurnStartResponse(.{ .integer = 0 }, params) catch |err| {
+        const response = daemon.startOwnTurn(.{ .integer = 0 }, params) catch |err| {
             log.warn("queued agent prompt not restored turn_id={s}: {s}", .{ entry.turn_id, @errorName(err) });
             continue;
         };
@@ -35524,7 +35545,7 @@ fn deliverThreadPromptWithOptions(
             try parsed.value.object.put(arena, "relative_cwd", relative);
         } else _ = parsed.value.object.swapRemove("repository_id");
         _ = parsed.value.object.swapRemove("repository_cwd");
-        response = daemon.chatTurnStartResponse(.{ .integer = 1 }, parsed.value) catch |err| {
+        response = daemon.startOwnTurn(.{ .integer = 1 }, parsed.value) catch |err| {
             log.warn("thread prompt delivery deferred: {s}", .{@errorName(err)});
             return .deferred;
         };
@@ -48130,6 +48151,20 @@ test "a supervised agent's words go into no chat with full access unless the per
     defer G.ends(own);
     _ = try testIssueResult(try G.asks(daemon, arena, "chat.turn.start", Message{ .turn_id = "m-8", .local_thread_id = "full", .project_path = root }, try G.keyed(daemon, arena, own)));
     _ = try A.settled(daemon, "m-8");
+
+    // A chat that an agent opens gets no more than its own, wherever the call
+    // says who that is.
+    for ([_][]const u8{ key, try G.keyed(daemon, arena, own), G.no_key, G.command }, [_][]const u8{ "missing", "full_access", "missing", "missing" }, 0..) |caller, level, index| {
+        errdefer std.debug.print("opener {d}\n", .{index});
+        const chat = try arena.print("opened-{d}", .{index});
+        const reply = try G.asks(daemon, arena, store_protocol.METHOD_CHAT_THREAD_UPSERT, .{
+            .mutation = .{ .request_key = chat, .client_id = A.client[0..A.client_len] },
+            .workspace_id = "ws",
+            .thread = .{ .local_thread_id = chat, .title = "New Chat", .provider = "codex", .harness = "local_cli", .access_mode = "full_access" },
+        }, caller);
+        try std.testing.expectEqualStrings(if (index == 1) "" else access_level.REFUSAL_CODE, testPrErrorCode(reply));
+        try std.testing.expectEqualStrings(level, try A.saved(daemon, arena, chat));
+    }
 }
 
 test "only the person approves for a crew whose own chat is supervised" {
@@ -48322,6 +48357,7 @@ test "an agent that runs for a limited device beside the turns gets no more done
         var len: [2]usize = .{ 0, 0 };
         var bridge: [2]bool = .{ false, false };
         var opened: usize = 0;
+        var asked_full = false;
         /// Whether a tool and a command are refused as a supervised agent's.
         var held: [2]bool = .{ false, false };
 
@@ -48346,6 +48382,12 @@ test "an agent that runs for a limited device beside the turns gets no more done
                 .thread = .{ .local_thread_id = try a.print("opened-{d}", .{opened}), .title = "New Chat", .provider = "codex", .harness = "local_cli" },
                 .via_mcp = true,
             }, "{\"via_agent\":true,\"via_mcp\":true}");
+            // One it asks full access for, which only says so beside its params.
+            asked_full = (try ask(d, a, store_protocol.METHOD_CHAT_THREAD_UPSERT, .{
+                .mutation = .{ .request_key = try a.print("beside-turns-full:{d}", .{A.requests}), .client_id = A.client[0..A.client_len] },
+                .workspace_id = "ws",
+                .thread = .{ .local_thread_id = try a.print("full-{d}", .{opened}), .title = "New Chat", .provider = "codex", .harness = "local_cli", .access_mode = "full_access" },
+            }, "{\"via_agent\":true,\"via_mcp\":true}")).object.contains("result");
         }
         fn ask(d: *Daemon, a: std.mem.Allocator, method: []const u8, params: anytype, caller: []const u8) !std.json.Value {
             const response = try handleSessionizerRequestBytes(d, try a.print("{{\"id\":1,\"method\":\"{s}\",\"params\":{s},\"caller\":{s}}}", .{ method, try std.json.Stringify.valueAlloc(a, params, .{ .emit_null_optional_fields = false }), caller }));
@@ -48403,6 +48445,8 @@ test "an agent that runs for a limited device beside the turns gets no more done
             try std.testing.expectEqual(supervised, H.held[index]);
         }
         try std.testing.expectEqualStrings(if (supervised) "supervised" else "unset", try A.saved(daemon, arena, try arena.print("opened-{d}", .{H.opened})));
+        try std.testing.expectEqual(!supervised, H.asked_full);
+        try std.testing.expectEqualStrings(if (supervised) "missing" else "full_access", try A.saved(daemon, arena, try arena.print("full-{d}", .{H.opened})));
         // Once it is over nothing is held back.
         const after = try testIssueResult(try H.ask(daemon, arena, request_caller.METHOD_FILTER, .{}, "{\"via_agent\":true}"));
         try std.testing.expect(after.get("refusal").? == .null);
