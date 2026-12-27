@@ -128,15 +128,8 @@ pub fn appendMemory(io: std.Io, allocator: std.mem.Allocator, pref_path: []const
     }, .{ .emit_null_optional_fields = false });
     const dir = try std.fmt.allocPrint(arena, "{s}/{s}/{s}", .{ pref_path, DIR_NAME, companion_id });
     const path = try std.fmt.allocPrint(arena, "{s}/memory-log.jsonl", .{dir});
-    if (try appendLine(io, arena, path, line)) return id;
-    // Full: keep the history in a dated file and start a fresh log.
     const rotated = try std.fmt.allocPrint(arena, "{s}/memory-log.{s}.jsonl", .{ dir, monthStamp(entry.ts_ms) });
-    {
-        write_mutex.lockUncancelable(io);
-        defer write_mutex.unlock(io);
-        try std.Io.Dir.rename(.cwd(), path, .cwd(), rotated, io);
-    }
-    if (!try appendLine(io, arena, path, line)) return error.MemoryEntryTooLarge;
+    if (!try appendLineWithRotation(io, arena, path, rotated, line)) return error.MemoryEntryTooLarge;
     return id;
 }
 
@@ -226,6 +219,38 @@ fn appendLine(io: std.Io, arena: std.mem.Allocator, path: []const u8, line: []co
     const size = try file.length(io);
     if (size + bytes.len > MAX_FILE_BYTES) return false;
     try file.writePositionalAll(io, bytes, size);
+    return true;
+}
+
+/// Appends `line` under a single `write_mutex` hold, rotating `path` to
+/// `rotated` only if the file is still over `MAX_FILE_BYTES` when locked.
+fn appendLineWithRotation(io: std.Io, arena: std.mem.Allocator, path: []const u8, rotated: []const u8, line: []const u8) !bool {
+    const cwd = std.Io.Dir.cwd();
+    if (std.fs.path.dirname(path)) |parent| try cwd.createDirPath(io, parent);
+    const bytes = try std.mem.concat(arena, u8, &.{ line, "\n" });
+    if (bytes.len > MAX_FILE_BYTES) return false;
+    write_mutex.lockUncancelable(io);
+    defer write_mutex.unlock(io);
+    {
+        var file = try cwd.createFile(io, path, .{ .truncate = false, .lock = .exclusive });
+        const size = file.length(io) catch |err| {
+            file.close(io);
+            return err;
+        };
+        if (size + bytes.len <= MAX_FILE_BYTES) {
+            defer file.close(io);
+            try file.writePositionalAll(io, bytes, size);
+            return true;
+        }
+        file.close(io);
+    }
+    // Full: keep the history in a dated file and start a fresh log.
+    try std.Io.Dir.rename(.cwd(), path, .cwd(), rotated, io);
+    var fresh = try cwd.createFile(io, path, .{ .truncate = false, .lock = .exclusive });
+    defer fresh.close(io);
+    const fresh_size = try fresh.length(io);
+    if (fresh_size + bytes.len > MAX_FILE_BYTES) return false;
+    try fresh.writePositionalAll(io, bytes, fresh_size);
     return true;
 }
 
@@ -502,4 +527,77 @@ test "companion log: remote audit entries record host and tool and scrub tokens 
     try std.testing.expect(std.mem.indexOf(u8, list[0].summary, "vct1.") == null);
     try std.testing.expect(std.mem.indexOf(u8, list[0].summary, "verde://pair") == null);
     try std.testing.expect(std.mem.indexOf(u8, list[0].summary, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") == null);
+}
+
+test "companion log: concurrent memory rotation preserves rotated history without errors" {
+    var dir = try TestDir.init();
+    defer dir.deinit();
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const ts: i64 = 1_767_225_600_000;
+
+    // Seed memory-log.jsonl just under MAX_FILE_BYTES so concurrent appends trigger rotation.
+    const log_dir = try std.fmt.allocPrint(gpa, "{s}/companions/cmp_rot", .{dir.pref});
+    defer gpa.free(log_dir);
+    try std.Io.Dir.cwd().createDirPath(io, log_dir);
+    const log_path = try std.fmt.allocPrint(gpa, "{s}/memory-log.jsonl", .{log_dir});
+    defer gpa.free(log_path);
+    const seed_len: usize = @intCast(MAX_FILE_BYTES - 16);
+    {
+        const seed = try gpa.alloc(u8, seed_len);
+        defer gpa.free(seed);
+        @memset(seed, 'x');
+        seed[seed.len - 1] = '\n';
+        var file = try std.Io.Dir.cwd().createFile(io, log_path, .{ .truncate = true });
+        defer file.close(io);
+        try file.writePositionalAll(io, seed, 0);
+    }
+
+    const Worker = struct {
+        pref: []const u8,
+        idx: usize,
+        ts: i64,
+        failed: std.atomic.Value(bool) = .init(false),
+        start_gate: *std.atomic.Value(bool),
+
+        fn run(self: *@This()) void {
+            var threaded = std.Io.Threaded.init_single_threaded;
+            while (!self.start_gate.load(.acquire)) std.atomic.spinLoopHint();
+            var buf: [48]u8 = undefined;
+            const text = std.fmt.bufPrint(&buf, "concurrent memory entry {d}", .{self.idx}) catch unreachable;
+            _ = appendMemory(threaded.io(), std.heap.page_allocator, self.pref, "cmp_rot", .{
+                .ts_ms = self.ts + @as(i64, @intCast(self.idx)),
+                .op = .remember,
+                .text = text,
+            }) catch {
+                self.failed.store(true, .release);
+            };
+        }
+    };
+
+    var start_gate = std.atomic.Value(bool).init(false);
+    var workers: [4]Worker = undefined;
+    var threads: [4]std.Thread = undefined;
+    for (0..workers.len) |i| {
+        workers[i] = .{ .pref = dir.pref, .idx = i, .ts = ts, .start_gate = &start_gate };
+        threads[i] = try std.Thread.spawn(.{}, Worker.run, .{&workers[i]});
+    }
+    start_gate.store(true, .release);
+    for (threads) |t| t.join();
+    for (workers) |w| try std.testing.expect(!w.failed.load(.acquire));
+
+    const rotated_rel = try std.fmt.allocPrint(gpa, "companions/cmp_rot/memory-log.{s}.jsonl", .{monthStamp(ts)});
+    defer gpa.free(rotated_rel);
+    const rotated = try dir.read(rotated_rel);
+    defer gpa.free(rotated);
+    try std.testing.expectEqual(seed_len, rotated.len);
+
+    const fresh = try dir.read("companions/cmp_rot/memory-log.jsonl");
+    defer gpa.free(fresh);
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, fresh, "\n"), '\n');
+    var count: usize = 0;
+    while (lines.next()) |line| {
+        if (line.len > 0) count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 4), count);
 }
