@@ -806,6 +806,7 @@ fn dupeOptionalText(allocator: std.mem.Allocator, value: ?[]const u8) !?[]const 
 
 fn decodeOptionalEnum(comptime Enum: type, raw: ?i64) ?Enum {
     const value = raw orelse return null;
+    if (value < 0 or value > std.math.maxInt(u8)) return null;
     const enum_value: u8 = @intCast(value);
     inline for (@typeInfo(Enum).@"enum".field_values) |field_value| {
         if (field_value == enum_value) return @fromBackingInt(@intCast(enum_value));
@@ -824,6 +825,7 @@ fn optionalTextEqual(actual: ?[]const u8, expected: ?[]const u8) bool {
 }
 
 fn decodeEnumOr(comptime Enum: type, raw: i64, fallback: Enum) Enum {
+    if (raw < 0 or raw > std.math.maxInt(u8)) return fallback;
     const enum_value: u8 = @intCast(raw);
     inline for (@typeInfo(Enum).@"enum".field_values) |field_value| {
         if (field_value == enum_value) return @fromBackingInt(@intCast(enum_value));
@@ -1263,4 +1265,11 @@ test "newer schema version is rejected without touching the database" {
     defer marker.deinit();
     try testing.expectEqualStrings("future data Ω", marker.text(0));
     try testing.expect(!try schema.testHasColumn(conn, "future_marker", "reasoning_variant"));
+}
+
+test "enum decoders reject negative and out-of-range database integers without panicking" {
+    try testing.expectEqual(@as(?db_types.SurfaceProvider, null), decodeOptionalEnum(db_types.SurfaceProvider, -1));
+    try testing.expectEqual(@as(?db_types.SurfaceProvider, null), decodeOptionalEnum(db_types.SurfaceProvider, 300));
+    try testing.expectEqual(db_types.Provider.opencode, decodeEnumOr(db_types.Provider, -5, .opencode));
+    try testing.expectEqual(db_types.Provider.opencode, decodeEnumOr(db_types.Provider, 1024, .opencode));
 }
