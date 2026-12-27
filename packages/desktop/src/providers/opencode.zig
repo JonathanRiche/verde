@@ -541,9 +541,16 @@ pub const Client = struct {
         const outcome = final_snapshot.idle_outcome orelse "";
         if (final_snapshot.idle_error != null or stream_error != null or std.mem.eql(u8, outcome, "failed")) {
             const detail = final_snapshot.idle_error orelse stream_error orelse "OpenCode could not run this request.";
-            const sign_in_required = final_snapshot.idle_sign_in_required or
-                if (event_stream_context) |context| eventStreamExecutionRequiresSignIn(context) else false;
-            if (sign_in_required) {
+            const stream_reason: FailureReason = if (event_stream_context) |context| eventStreamExecutionFailureReason(context) else .other;
+            const reason = if (final_snapshot.idle_reason != .other) final_snapshot.idle_reason else stream_reason;
+            // OpenCode reports a model it does not offer the same way whether or
+            // not the user is signed in; only its providers tell them apart.
+            if (reason == .model_unavailable and (self.authState() catch .unknown) == .signed_in) {
+                log.info("OpenCode does not offer the model: {s}", .{detail});
+                reportPromptFailure(self.allocator, request, "OpenCode doesn't offer {s} to your account. Choose another model, or sign in to its provider, then send your message again.", .{request.model orelse "this model"});
+                return error.OpencodeModelUnavailable;
+            }
+            if (reason != .other) {
                 // Same actionable card as a signed-out Claude; the raw detail
                 // (e.g. "Model unavailable: opencode/...") stays in the log.
                 log.info("OpenCode execution needs sign-in: {s}", .{detail});
@@ -801,7 +808,7 @@ pub const Client = struct {
         if (findIdleAfterUser(messages, user_message_id)) |idle| {
             snapshot.idle_outcome = try allocator.dupe(u8, getOptionalObjectString(idle, "outcome") orelse "succeeded");
             snapshot.idle_error = try extractAssistantErrorMessageAlloc(allocator, idle);
-            snapshot.idle_sign_in_required = errorRequiresSignIn(idle);
+            snapshot.idle_reason = failureReason(idle);
         }
         return snapshot;
     }
@@ -1191,8 +1198,7 @@ const AssistantSnapshot = struct {
     /// message, so this row is the only durable terminal signal.
     idle_outcome: ?[]u8 = null,
     idle_error: ?[]u8 = null,
-    /// The idle row's error is one signing in resolves (see `errorRequiresSignIn`).
-    idle_sign_in_required: bool = false,
+    idle_reason: FailureReason = .other,
 
     fn deinit(self: *AssistantSnapshot, allocator: std.mem.Allocator) void {
         if (self.message_id) |id| allocator.free(id);
@@ -1254,7 +1260,7 @@ const EventStreamContext = struct {
     /// Message from `session.execution.failed`, guarded by `mutex`.
     execution_error: ?[]u8 = null,
     /// That failure is one signing in resolves, guarded by `mutex`.
-    execution_sign_in_required: bool = false,
+    execution_failure_reason: FailureReason = .other,
 
     fn deinit(self: *EventStreamContext) void {
         self.allocator.free(self.session_id);
@@ -2126,50 +2132,50 @@ fn eventTypeIs(event_type: []const u8, comptime canonical: []const u8) bool {
 fn rememberExecutionFailure(context: *EventStreamContext, properties: std.json.Value) void {
     const message = (extractAssistantErrorMessageAlloc(context.allocator, properties) catch null) orelse
         (context.allocator.dupe(u8, "OpenCode could not run this request.") catch return);
-    const sign_in_required = errorRequiresSignIn(properties);
+    const reason = failureReason(properties);
     context.mutex.lock();
     defer context.mutex.unlock();
     if (context.execution_error) |old| context.allocator.free(old);
     context.execution_error = message;
-    context.execution_sign_in_required = sign_in_required;
+    context.execution_failure_reason = reason;
 }
 
-fn eventStreamExecutionRequiresSignIn(context: *EventStreamContext) bool {
+fn eventStreamExecutionFailureReason(context: *EventStreamContext) FailureReason {
     context.mutex.lock();
     defer context.mutex.unlock();
-    return context.execution_sign_in_required;
+    return context.execution_failure_reason;
 }
 
-/// True when `value.error` is a failure signing in to OpenCode resolves: no
-/// provider can serve the model (`provider.no-route`, "Model unavailable"),
-/// which is what a signed-out OpenCode reports for its hosted models, or a
-/// provider auth rejection.
-fn errorRequiresSignIn(value: std.json.Value) bool {
-    const error_value = getObjectField(value, "error") orelse return false;
+const FailureReason = enum {
+    /// A provider rejected the credentials; signing in resolves it.
+    sign_in,
+    /// No provider can serve the model (`provider.no-route`, "Model
+    /// unavailable"): the user is signed out, or OpenCode does not offer it.
+    model_unavailable,
+    other,
+};
+
+fn failureReason(value: std.json.Value) FailureReason {
+    const error_value = getObjectField(value, "error") orelse return .other;
     const message = switch (error_value) {
         .string => |text| text,
         .object => blk: {
             inline for (.{ "type", "name" }) |field| {
                 const kind = getOptionalObjectString(error_value, field) orelse "";
-                if (std.ascii.eqlIgnoreCase(kind, "provider.no-route") or
-                    std.ascii.findIgnoreCase(kind, "auth") != null) return true;
+                if (std.ascii.eqlIgnoreCase(kind, "provider.no-route")) return .model_unavailable;
+                if (std.ascii.findIgnoreCase(kind, "auth") != null) return .sign_in;
             }
-            break :blk getOptionalObjectString(error_value, "message") orelse return false;
+            break :blk getOptionalObjectString(error_value, "message") orelse return .other;
         },
-        else => return false,
+        else => return .other,
     };
-    const markers = [_][]const u8{
-        "model unavailable",
-        "no route",
-        "unauthorized",
-        "not authenticated",
-        "invalid api key",
-        "missing api key",
-    };
-    for (markers) |marker| {
-        if (std.ascii.findIgnoreCase(message, marker) != null) return true;
+    for ([_][]const u8{ "model unavailable", "no route" }) |marker| {
+        if (std.ascii.findIgnoreCase(message, marker) != null) return .model_unavailable;
     }
-    return false;
+    for ([_][]const u8{ "unauthorized", "not authenticated", "invalid api key", "missing api key" }) |marker| {
+        if (std.ascii.findIgnoreCase(message, marker) != null) return .sign_in;
+    }
+    return .other;
 }
 
 fn eventStreamExecutionErrorAlloc(allocator: std.mem.Allocator, context: *EventStreamContext) !?[]u8 {
@@ -3268,6 +3274,7 @@ const FakeOpenCodeService = struct {
     active_body: []const u8 = "{}",
     /// `/model` answers with an empty list while `empty_model_lists` lasts.
     models_body: []const u8 = "{\"data\":[]}",
+    providers_body: []const u8 = "{}",
     empty_model_lists: usize = 0,
 
     fn start(self: *FakeOpenCodeService) !void {
@@ -3319,6 +3326,8 @@ const FakeOpenCodeService = struct {
             break :blk self.earlier_messages_body;
         } else if (std.mem.eql(u8, path, "/api/session/active"))
             self.active_body
+        else if (std.mem.eql(u8, path, "/api/provider"))
+            self.providers_body
         else if (std.mem.eql(u8, path, "/api/model")) blk: {
             if (self.empty_model_lists == 0) break :blk self.models_body;
             self.empty_model_lists -= 1;
@@ -3401,21 +3410,32 @@ test "OpenCode execution failure before any model step ends the turn with its er
     );
     try std.testing.expectEqualStrings(SIGN_IN_REQUIRED_MESSAGE, sink.failure());
     try std.testing.expectEqual(@as(usize, 1), sink.polls);
+
+    // Signed in, signing in again would not help.
+    service.providers_body = "{\"data\":[{\"id\":\"opencode-go\",\"settings\":{\"apiKey\":\"test\"}}]}";
+    var signed_in_request = request;
+    signed_in_request.model = "opencode/gpt-5.5";
+    try std.testing.expectError(
+        error.OpencodeModelUnavailable,
+        client.waitForPromptResult(std.testing.allocator, "ses_1", "msg_user", "", signed_in_request, &stream_context),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, sink.failure(), "opencode/gpt-5.5") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sink.failure(), "not signed in") == null);
 }
 
-test "OpenCode classifies no-route and auth failures as sign-in required" {
-    const cases = [_]struct { json: []const u8, expected: bool }{
-        .{ .json = "{\"error\":{\"type\":\"provider.no-route\",\"message\":\"Model unavailable: opencode/gpt-5.5\"}}", .expected = true },
-        .{ .json = "{\"error\":{\"name\":\"ProviderAuthError\",\"data\":{\"message\":\"bad key\"}}}", .expected = true },
-        .{ .json = "{\"error\":\"401 Unauthorized\"}", .expected = true },
-        .{ .json = "{\"error\":{\"type\":\"provider.overloaded\",\"message\":\"Rate limited, try again\"}}", .expected = false },
-        .{ .json = "{\"error\":\"context window exceeded\"}", .expected = false },
-        .{ .json = "{\"outcome\":\"failed\"}", .expected = false },
+test "OpenCode classifies no-route and auth failures apart" {
+    const cases = [_]struct { json: []const u8, expected: FailureReason }{
+        .{ .json = "{\"error\":{\"type\":\"provider.no-route\",\"message\":\"Model unavailable: opencode/gpt-5.5\"}}", .expected = .model_unavailable },
+        .{ .json = "{\"error\":{\"name\":\"ProviderAuthError\",\"data\":{\"message\":\"bad key\"}}}", .expected = .sign_in },
+        .{ .json = "{\"error\":\"401 Unauthorized\"}", .expected = .sign_in },
+        .{ .json = "{\"error\":{\"type\":\"provider.overloaded\",\"message\":\"Rate limited, try again\"}}", .expected = .other },
+        .{ .json = "{\"error\":\"context window exceeded\"}", .expected = .other },
+        .{ .json = "{\"outcome\":\"failed\"}", .expected = .other },
     };
     for (cases) |case| {
         var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, case.json, .{});
         defer parsed.deinit();
-        try std.testing.expectEqual(case.expected, errorRequiresSignIn(parsed.value));
+        try std.testing.expectEqual(case.expected, failureReason(parsed.value));
     }
 }
 
