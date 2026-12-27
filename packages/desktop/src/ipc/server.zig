@@ -1763,19 +1763,27 @@ fn browserUnnamedPane(state: *app_state.AppState, project_index: usize, open: bo
 }
 
 /// The browser an agent's call without `thread_id` works on: (`own`) that of the
-/// calling chat `own_thread_id`, else the one it opened itself, `pane_id`, unless
-/// that is gone or a chat's by now, else the workspace's. With `refuse_others`
-/// that may not be a chat's; the refusal has that chat's `thread_id` for the MCP
-/// server, which shows it only to an agent that may know it. Changes nothing.
+/// calling chat `own_thread_id` or `own_opencode_session`, else the one it opened
+/// itself, `pane_id`, unless that is gone or a chat's by now, else the
+/// workspace's. With `refuse_others` that may not be a chat's; the refusal has
+/// that chat's `thread_id` for the MCP server, which shows it only to an agent
+/// that may know it. Changes nothing.
 fn browserTargetResponse(allocator: std.mem.Allocator, id_value: std.json.Value, state: *app_state.AppState, project_index: usize, params: std.json.Value) ![]u8 {
     const project = &state.project_controller.projects.items[project_index];
     const open = boolParam(params, "open") orelse false;
-    if (stringParam(params, "own_workspace_id")) |workspace_id| if (std.mem.eql(u8, workspace_id, project.id)) {
-        if (browserTabOfChat(state, project_index, stringParam(params, "own_thread_id") orelse "")) |tab_id| {
-            const pane_id = project.workspace_layout.dockedBrowserPaneId(tab_id);
-            if (pane_id != null or open) return try okValueResponse(allocator, id_value, .{ .pane_id = pane_id, .own = true });
-        }
-    };
+    const own_workspace_id = stringParam(params, "own_workspace_id") orelse "";
+    const own_thread_id = if (std.mem.eql(u8, own_workspace_id, project.id)) stringParam(params, "own_thread_id") else null;
+    // Only a hint for choosing a browser, never proof of who is calling.
+    const own_session = stringParam(params, "own_opencode_session");
+    for (project.threads.items, 0..) |*thread, index| {
+        const same_thread = if (own_thread_id) |id| std.mem.eql(u8, thread.local_thread_id, id) else false;
+        const session = if (thread.provider == .opencode) thread.provider_thread_id else null;
+        const same_session = if (own_session) |id| session != null and std.mem.eql(u8, session.?, id) else false;
+        if (!same_thread and !same_session) continue;
+        const tab_id = browserTabOfThread(state, project_index, index) orelse continue;
+        const pane_id = project.workspace_layout.dockedBrowserPaneId(tab_id);
+        if (pane_id != null or open) return try okValueResponse(allocator, id_value, .{ .pane_id = pane_id, .own = true, .thread_id = thread.local_thread_id });
+    }
     if (u32Param(params, "pane_id")) |opened| {
         if (state.browserPaneRefMutable(project_index, opened) != null and !browserPaneIsAChats(state, project_index, opened))
             return try okValueResponse(allocator, id_value, .{ .pane_id = opened, .own = false });
@@ -1790,13 +1798,6 @@ fn browserTargetResponse(allocator: std.mem.Allocator, id_value: std.json.Value,
             }, .{});
     }
     return try okValueResponse(allocator, id_value, .{ .pane_id = pane_id, .own = false });
-}
-
-fn browserTabOfChat(state: *app_state.AppState, project_index: usize, thread_id: []const u8) ?u32 {
-    for (state.project_controller.projects.items[project_index].threads.items, 0..) |*thread, index| {
-        if (std.mem.eql(u8, thread.local_thread_id, thread_id)) return browserTabOfThread(state, project_index, index);
-    }
-    return null;
 }
 
 /// The tab that shows a chat; its side panel has the chat's browser.
@@ -1919,6 +1920,19 @@ test "an agent's browser call without a chat gets its own browser, or no chat's"
     defer allocator.free(is_b);
     try Ask.expect(&state, "target", as_b, is_b);
     try Ask.expect(&state, "target", as_a, is_a);
+
+    // An OpenCode session, which stands for the chat it belongs to.
+    const session = unknown ++ ",\"own_opencode_session\":\"ses_x\"";
+    try Ask.expect(&state, "target", session, refused);
+    for ([_]usize{ indexes[2], indexes[1] }) |index| {
+        project.threads.items[index].provider = .opencode;
+        project.threads.items[index].provider_thread_id = try allocator.dupeSentinel(u8, "ses_x", 0);
+        // chat-c is in no tab.
+        try Ask.expect(&state, "target", session, if (index == indexes[2]) refused else is_b);
+    }
+    try Ask.expect(&state, "target", session, "\"thread_id\":\"chat-b\"");
+    project.threads.items[indexes[1]].provider = .claude;
+    try Ask.expect(&state, "target", session, refused);
 
     // One the caller opened itself, and which is a chat's by now, or gone.
     const opened = try std.fmt.allocPrint(allocator, ",\"pane_id\":{d}", .{pane_a});

@@ -7541,8 +7541,8 @@ fn mcpBrowserRememberOpened(owner: [32]u8, pane_id: u32) void {
 
 const McpBrowserSettled = union(enum) {
     pane: ?u32,
-    /// The calling chat's own browser.
-    own,
+    /// The browser of the calling chat, whose id this is.
+    own: []const u8,
     refused,
 };
 
@@ -7558,15 +7558,30 @@ fn mcpBrowserSettledFrom(allocator: std.mem.Allocator, response: []const u8) Mcp
     }
     const result = parsed.value.object.get("result") orelse .null;
     if (result != .object) return .{ .pane = null };
-    if (jsonBool(result.object.get("own") orelse .null) == true) return .own;
+    if (jsonBool(result.object.get("own") orelse .null) == true) {
+        const thread_id = mcpArgString(result, "thread_id") orelse return .{ .pane = null };
+        if (thread_id.len > mcp_browser_call_thread_buffer.len) return .{ .pane = null };
+        const own = mcp_browser_call_thread_buffer[0..thread_id.len];
+        @memcpy(own, thread_id);
+        return .{ .own = own };
+    }
     return .{ .pane = mcpArgU32(result, "pane_id") };
+}
+
+/// The session a tool call comes from, as OpenCode says beside the arguments.
+/// Only a hint for choosing a browser, where a caller may name any chat anyway
+/// with `thread_id`. It must never count as proof of who is calling, for example
+/// for access levels or approvals: any agent can send any id.
+fn mcpOpencodeSession(params: std.json.Value) ?[]const u8 {
+    if (params != .object) return null;
+    return mcpArgString(params.object.get("_meta") orelse return null, "ai.opencode/sessionID");
 }
 
 /// Settles which browser a call works on: the one it names, for this call only,
 /// else the calling chat's own, else one it opened itself, else the workspace's.
 /// Returns the desktop app's refusal when that would be another chat's; the
 /// caller frees it. When the app does not answer, the call itself reports that.
-fn mcpBrowserSettleCall(allocator: std.mem.Allocator, io: std.Io, arguments: std.json.Value, workspace: []const u8, open: bool) !?[]u8 {
+fn mcpBrowserSettleCall(allocator: std.mem.Allocator, io: std.Io, params: std.json.Value, arguments: std.json.Value, workspace: []const u8, open: bool) !?[]u8 {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const caller = try mcpBrowserCaller(arena_state.allocator());
@@ -7580,6 +7595,7 @@ fn mcpBrowserSettleCall(allocator: std.mem.Allocator, io: std.Io, arguments: std
         .open = open,
         .own_workspace_id = if (caller == .chat) caller.chat.workspace_id else null,
         .own_thread_id = if (caller == .chat) caller.chat.thread_id else null,
+        .own_opencode_session = if (caller == .unknown) mcpOpencodeSession(params) else null,
         .refuse_others = caller != .stdio,
     }, 1) catch return null;
     switch (mcpBrowserSettledFrom(allocator, response)) {
@@ -7587,10 +7603,8 @@ fn mcpBrowserSettleCall(allocator: std.mem.Allocator, io: std.Io, arguments: std
             defer allocator.free(response);
             return try mcpBrowserRefusalAlloc(allocator, arena_state.allocator(), response);
         },
-        .own => if (caller == .chat and caller.chat.thread_id.len <= mcp_browser_call_thread_buffer.len) {
-            const own = mcp_browser_call_thread_buffer[0..caller.chat.thread_id.len];
-            @memcpy(own, caller.chat.thread_id);
-            mcp_browser_call_thread_id = own;
+        .own => |thread_id| {
+            mcp_browser_call_thread_id = thread_id;
             mcp_browser_call_pane_id = null;
         },
         .pane => |found| if (found) |pane_id| {
@@ -7800,8 +7814,9 @@ const FakeBrowserApp = struct {
         const allocator = std.testing.allocator;
         if (std.mem.eql(u8, mcpArgString(params, "own_workspace_id") orelse "", mcpArgString(params, "workspace").?)) {
             const own = paneOf(mcpArgString(params, "own_thread_id").?).?;
-            if (own != 9 or self.c_has_browser.load(.acquire) or jsonBool(params.object.get("open").?).?) return std.fmt.allocPrint(allocator, "{{\"ok\":true,\"result\":{{\"pane_id\":{d},\"own\":true}}}}", .{own});
+            if (own != 9 or self.c_has_browser.load(.acquire) or jsonBool(params.object.get("open").?).?) return std.fmt.allocPrint(allocator, "{{\"ok\":true,\"result\":{{\"pane_id\":{d},\"own\":true,\"thread_id\":\"{s}\"}}}}", .{ own, mcpArgString(params, "own_thread_id").? });
         }
+        if (std.mem.eql(u8, mcpArgString(params, "own_opencode_session") orelse "", "ses_a")) return allocator.dupe(u8, "{\"ok\":true,\"result\":{\"pane_id\":7,\"own\":true,\"thread_id\":\"chat-a\"}}");
         if (mcpArgU32(params, "pane_id")) |pane| {
             if (self.chatOf(pane) == null) return std.fmt.allocPrint(allocator, "{{\"ok\":true,\"result\":{{\"pane_id\":{d},\"own\":false}}}}", .{pane});
         }
@@ -7929,6 +7944,29 @@ test "naming another chat's browser counts for that one call" {
     try T.expect("w1", "browser_status", T.unnamed, "browser 5");
     app.live.store(8, .release);
     try T.expect("w1", "browser_status", T.unnamed, "thread_required");
+}
+
+test "an OpenCode chat gets its own browser without naming itself" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const T = FakeBrowserApp;
+    const path = try T.pathAlloc();
+    defer T.freePath(path);
+    // chat-b's is the one used last.
+    var app: T = .{ .endpoint = path };
+    try app.start();
+    defer app.end();
+    // OpenCode adds its session id next to the arguments, and shows no key.
+    const from_a = ",\"_meta\":{\"ai.opencode/sessionID\":\"ses_a\"}";
+    const from_x = ",\"_meta\":{\"ai.opencode/sessionID\":\"ses_x\"}";
+    try T.expect("", "browser_status", T.unnamed ++ from_a, "browser 7");
+    try T.expect("", "click_browser_element", T.click ++ from_a, "browser 7");
+    try app.expectAsked(8, 0);
+    try T.expect("", "browser_status", T.names_b ++ from_a, "browser 8");
+    try T.expect("", "browser_status", T.unnamed ++ from_a, "browser 7");
+    try T.expect("", "browser_status", T.unnamed ++ from_x, "thread_required");
+    // A session id is no proof: a caller that Verde knows stays that chat.
+    try T.expect("b1", "browser_status", T.unnamed ++ from_a, "browser 8");
+    try T.expect("c1", "browser_status", T.unnamed ++ from_a, "thread_required");
 }
 
 test "verde mcp on stdio keeps the browser it named" {
@@ -8355,7 +8393,7 @@ fn mcpToolsCall(
     defer mcp_browser_call_pane_id = null;
     defer mcp_browser_call_owner = null;
     if (browser_arguments.fields(tool_name) != null) {
-        if (try mcpBrowserSettleCall(allocator, io, arguments, workspace orelse "", std.mem.eql(u8, tool_name, "open_browser"))) |refusal| {
+        if (try mcpBrowserSettleCall(allocator, io, params, arguments, workspace orelse "", std.mem.eql(u8, tool_name, "open_browser"))) |refusal| {
             defer allocator.free(refusal);
             return try mcpToolTextResult(allocator, out, id_value, refusal, tool_name);
         }
