@@ -118,14 +118,41 @@ pub fn surfaceBySessionIdConst(self: anytype, session_id: []const u8) ?*const Su
 
 pub fn updateSurface(self: anytype, update: SurfaceUpdate) !*SurfaceState {
     var surface = self.surfaceBySessionId(update.session_id);
-    if (surface == null) {
+    if (surface) |existing| {
+        if (update.provider) |value| {
+            const candidate: SurfaceState = .{
+                .session_id = existing.session_id,
+                .workspace_id = @constCast(update.workspace_id orelse existing.workspace_id),
+                .workspace_path = @constCast(update.workspace_path orelse existing.workspace_path),
+                .dock_id = update.dock_id orelse existing.dock_id,
+                .pane_id = update.pane_id orelse existing.pane_id,
+                .title = existing.title,
+            };
+            const dock = terminalDockForSurface(self, &candidate);
+            const pinned_provider = if (dock) |surface_dock| surface_dock.activeTabPinnedProvider() else null;
+            if (!surfaceProviderClaimMatchesPin(value, pinned_provider)) {
+                // Ignore the whole hook event: its status and title belong to the
+                // nested agent too, not only its provider logo.
+                log.debug("ignored {s} surface event for terminal pinned to {s}", .{ @tagName(value), pinned_provider.? });
+                return existing;
+            }
+        }
+    } else {
+        const owned_session_id = try self.allocator.dupe(u8, update.session_id);
+        errdefer self.allocator.free(owned_session_id);
+        const owned_workspace_id = try self.allocator.dupe(u8, update.workspace_id orelse "");
+        errdefer self.allocator.free(owned_workspace_id);
+        const owned_workspace_path = try self.allocator.dupe(u8, update.workspace_path orelse "");
+        errdefer self.allocator.free(owned_workspace_path);
+        const owned_title = try self.allocator.dupe(u8, "");
+        errdefer self.allocator.free(owned_title);
         try self.surface_controller.surfaces.append(self.allocator, .{
-            .session_id = try self.allocator.dupe(u8, update.session_id),
-            .workspace_id = try self.allocator.dupe(u8, update.workspace_id orelse ""),
-            .workspace_path = try self.allocator.dupe(u8, update.workspace_path orelse ""),
+            .session_id = owned_session_id,
+            .workspace_id = owned_workspace_id,
+            .workspace_path = owned_workspace_path,
             .dock_id = update.dock_id orelse 0,
             .pane_id = update.pane_id,
-            .title = try self.allocator.dupe(u8, update.title orelse ""),
+            .title = owned_title,
         });
         surface = &self.surface_controller.surfaces.items[self.surface_controller.surfaces.items.len - 1];
     }
@@ -704,4 +731,38 @@ fn replaceOwnedOptionalSlice(allocator: std.mem.Allocator, dest: *?[]u8, value: 
     const next = if (value) |v| try allocator.dupe(u8, v) else null;
     if (dest.*) |old| allocator.free(old);
     dest.* = next;
+}
+
+test "ignored nested provider hook does not pollute surface title on first event" {
+    const gpa = std.testing.allocator;
+    const app_state = @import("../state.zig");
+    // Only surfaces and projects are read before the event is ignored.
+    var state: app_state.AppState = undefined;
+    state.allocator = gpa;
+    state.surface_controller = .{};
+    state.project_controller.projects = .empty;
+    defer {
+        clearSurfaces(&state);
+        state.surface_controller.surfaces.deinit(gpa);
+        for (state.project_controller.projects.items) |*project| project.deinit(gpa);
+        state.project_controller.projects.deinit(gpa);
+    }
+    try state.project_controller.projects.ensureUnusedCapacity(gpa, 1);
+    state.project_controller.projects.appendAssumeCapacity(try .init(gpa, "ws-pin", "Pin", "/ws-pin", 0));
+    const dock = &state.project_controller.projects.items[0].terminal_dock;
+    _ = try dock.appendDaemonSessionPane(gpa, 1, "sess-pinned");
+    try std.testing.expect(dock.setActiveTabPinnedProvider(gpa, "codex"));
+    const surface = try updateSurface(&state, .{
+        .session_id = "sess-pinned",
+        .workspace_id = "ws-pin",
+        .workspace_path = "/ws-pin",
+        .dock_id = 0,
+        .provider = .claude,
+        .title = "Nested Claude task",
+        .status = .working,
+        .durability = .presentation_only,
+    });
+    try std.testing.expect(surface.provider == null);
+    try std.testing.expectEqualStrings("", surface.title);
+    try std.testing.expectEqual(SurfaceStatus.idle, surface.status);
 }
