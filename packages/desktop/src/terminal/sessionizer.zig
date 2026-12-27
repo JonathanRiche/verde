@@ -48965,7 +48965,6 @@ test "what a phone limited to supervised sends isn't sent while its chat still r
     const daemon = &t.daemon;
     const A = AccessTest;
     const svc = daemon.store_service.?;
-    const RUNS = codex_reviewer.refusalText(error.CodexFullAccessRuns).?;
     const S = struct {
         /// Work with full access in a Codex conversation of the chat.
         fn begin(use: *codex_full_access.Use, workspace_id: []const u8, chat: []const u8, conversation: []const u8) !void {
@@ -48993,7 +48992,7 @@ test "what a phone limited to supervised sends isn't sent while its chat still r
         }
         fn refused(reply: std.json.Value) !void {
             try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(reply));
-            try std.testing.expectEqualStrings(RUNS, reply.object.get("error").?.object.get("message").?.string);
+            try std.testing.expectEqualStrings(codex_reviewer.refusalText(error.CodexFullAccessRuns).?, reply.object.get("error").?.object.get("message").?.string);
         }
     };
     const phone = try A.device(daemon, arena, .supervised);
