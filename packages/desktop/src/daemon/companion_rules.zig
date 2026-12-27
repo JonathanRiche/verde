@@ -581,7 +581,7 @@ pub const Removed = struct {
 pub fn takeRule(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id: []const u8, id: []const u8) !?Removed {
     const rule = (try findRule(conn, arena, companion_id, id)) orelse return null;
     if (!try deleteRule(conn, companion_id, id)) return null;
-    return .{ .id = rule.id, .scope = rule.scope, .workspace_id = rule.workspace_id, .thread_id = rule.thread_id, .text = rule.text, .scope_label = rule.scope_label };
+    return .{ .id = rule.id, .scope = rule.scope, .runtime_id = rule.runtime_id, .workspace_id = rule.workspace_id, .thread_id = rule.thread_id, .text = rule.text, .scope_label = rule.scope_label };
 }
 
 // ---- enforcement ----------------------------------------------------------------
@@ -1047,6 +1047,16 @@ test "companion rules: idempotent upserts, stable ids, validation and limits" {
     try std.testing.expectEqualStrings("No crew links for Richetech", taken.text);
     try std.testing.expectEqualStrings("Richetech", taken.scope_label);
     try std.testing.expect(try takeRule(conn, arena, otto.id, doomed.rule.id) == null);
+
+    // Remote-scoped rules preserve runtime_id in takeRule's Removed result.
+    const remote = try upsertRule(conn, arena, otto.id, .{
+        .scope = "workspace",
+        .runtime_id = "rt-remote-box",
+        .workspace_id = "ws-remote",
+        .text = "Manual checks on remote box",
+    }, "user", 41);
+    const taken_remote = (try takeRule(conn, arena, otto.id, remote.rule.id)) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings("rt-remote-box", taken_remote.runtime_id orelse return error.TestExpectedEqual);
 }
 
 test "companion rules: applicable resolution, enforcement checks and the wire shape" {
