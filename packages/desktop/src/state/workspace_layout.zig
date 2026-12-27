@@ -864,6 +864,7 @@ pub const WorkspaceLayout = struct {
 
     pub fn visibleBrowserPaneId(self: *const WorkspaceLayout) ?WorkspacePaneId {
         for (self.panes.items) |pane| {
+            if (!self.rootContainsPane(pane.id)) continue;
             switch (pane.ref) {
                 .browser => return pane.id,
                 else => {},
@@ -1759,10 +1760,11 @@ pub const WorkspaceLayout = struct {
         if (panes_value != .array) return;
 
         var next_layout: WorkspaceLayout = .{};
-        errdefer next_layout.deinit(allocator);
-        next_layout.next_pane_id = @intCast(jsonInt(root_value.object.get("next") orelse .null) orelse 1);
-        next_layout.focused_pane_id = if (jsonInt(root_value.object.get("focused") orelse .null)) |id| @intCast(id) else null;
-        next_layout.maximized_pane_id = if (jsonInt(root_value.object.get("maximized") orelse .null)) |id| @intCast(id) else null;
+        var next_layout_owned = true;
+        defer if (next_layout_owned) next_layout.deinit(allocator);
+        next_layout.next_pane_id = jsonPaneId(root_value.object.get("next") orelse .null) orelse 1;
+        next_layout.focused_pane_id = jsonPaneId(root_value.object.get("focused") orelse .null);
+        next_layout.maximized_pane_id = jsonPaneId(root_value.object.get("maximized") orelse .null);
         next_layout.scroll_target_x = @max(0.0, jsonFloat(root_value.object.get("scroll_x") orelse .null) orelse 0.0);
         next_layout.scroll_offset_x = next_layout.scroll_target_x;
         next_layout.scroll_target_y = @max(0.0, jsonFloat(root_value.object.get("scroll_y") orelse .null) orelse 0.0);
@@ -1785,9 +1787,9 @@ pub const WorkspaceLayout = struct {
         }
         if (root_value.object.get("quick")) |quick_value| {
             if (quick_value == .object) {
-                if (jsonInt(quick_value.object.get("pane") orelse .null)) |pane_id| {
+                if (jsonPaneId(quick_value.object.get("pane") orelse .null)) |pane_id| {
                     next_layout.quick_pane = .{
-                        .pane_id = @intCast(pane_id),
+                        .pane_id = pane_id,
                         .geometry = .{
                             .x = jsonFloat(quick_value.object.get("x") orelse .null) orelse 0.18,
                             .y = jsonFloat(quick_value.object.get("y") orelse .null) orelse 0.14,
@@ -1798,7 +1800,7 @@ pub const WorkspaceLayout = struct {
                         .maximized = jsonBool(quick_value.object.get("maximized") orelse .null) orelse false,
                         .pinned = jsonBool(quick_value.object.get("pinned") orelse .null) orelse false,
                         .detached = jsonBool(quick_value.object.get("detached") orelse .null) orelse false,
-                        .return_focus_pane_id = if (jsonInt(quick_value.object.get("return_focus") orelse .null)) |id| @intCast(id) else null,
+                        .return_focus_pane_id = jsonPaneId(quick_value.object.get("return_focus") orelse .null),
                     };
                 }
             }
@@ -1806,17 +1808,17 @@ pub const WorkspaceLayout = struct {
 
         for (panes_value.array.items) |pane_value| {
             if (pane_value != .object) continue;
-            const pane_id: WorkspacePaneId = @intCast(jsonInt(pane_value.object.get("id") orelse .null) orelse continue);
+            const pane_id: WorkspacePaneId = jsonPaneId(pane_value.object.get("id") orelse .null) orelse continue;
             const kind = jsonString(pane_value.object.get("kind") orelse .null) orelse continue;
             const pane_count_before = next_layout.panes.items.len;
             if (std.mem.eql(u8, kind, "chat")) {
-                const thread_index: usize = @intCast(jsonInt(pane_value.object.get("thread") orelse .null) orelse 0);
+                const thread_index: usize = jsonUsize(pane_value.object.get("thread") orelse .null) orelse 0;
                 try next_layout.panes.append(allocator, .{
                     .id = pane_id,
                     .ref = .{ .chat = .{ .thread_index = thread_index } },
                 });
             } else if (std.mem.eql(u8, kind, "terminal")) {
-                const dock_id: u32 = @intCast(jsonInt(pane_value.object.get("dock") orelse .null) orelse 0);
+                const dock_id: u32 = jsonPaneId(pane_value.object.get("dock") orelse .null) orelse 0;
                 const purpose_label = jsonString(pane_value.object.get("purpose") orelse .null) orelse "normal";
                 const purpose: TerminalPanePurpose = if (std.mem.eql(u8, purpose_label, "editor")) .editor else .normal;
                 try next_layout.panes.append(allocator, .{
@@ -1901,7 +1903,7 @@ pub const WorkspaceLayout = struct {
                     }
                 }
             }
-            if (pane_id >= next_layout.next_pane_id) next_layout.next_pane_id = pane_id + 1;
+            if (pane_id >= next_layout.next_pane_id) next_layout.next_pane_id = pane_id +| 1;
         }
 
         if (root_value.object.get("side_panels")) |panels_value| {
@@ -1931,6 +1933,7 @@ pub const WorkspaceLayout = struct {
             if (next_layout.root != null or next_layout.quick_pane != null) return;
             self.deinit(allocator);
             self.* = next_layout;
+            next_layout_owned = false;
             return;
         }
         _ = try next_layout.repairVisibleRoot(allocator);
@@ -1938,6 +1941,7 @@ pub const WorkspaceLayout = struct {
 
         self.deinit(allocator);
         self.* = next_layout;
+        next_layout_owned = false;
     }
 
     pub fn applyLegacyPersistedWorkspaceJson(self: *WorkspaceLayout, allocator: std.mem.Allocator, json: []const u8) !void {
@@ -2220,7 +2224,7 @@ pub const WorkspaceLayout = struct {
     pub fn parseWorkspaceNodeJson(allocator: std.mem.Allocator, value: std.json.Value) !?*WorkspaceNode {
         if (value != .object) return null;
         if (value.object.get("leaf")) |leaf_value| {
-            const pane_id: WorkspacePaneId = @intCast(jsonInt(leaf_value) orelse return null);
+            const pane_id: WorkspacePaneId = jsonPaneId(leaf_value) orelse return null;
             return try createLeafNode(allocator, pane_id);
         }
         const split_value = value.object.get("split") orelse return null;
@@ -2229,7 +2233,10 @@ pub const WorkspaceLayout = struct {
         const second_value = split_value.object.get("second") orelse return null;
         const first_node = (try parseWorkspaceNodeJson(allocator, first_value)) orelse return null;
         errdefer destroyNode(allocator, first_node);
-        const second_node = (try parseWorkspaceNodeJson(allocator, second_value)) orelse return null;
+        const second_node = (try parseWorkspaceNodeJson(allocator, second_value)) orelse {
+            destroyNode(allocator, first_node);
+            return null;
+        };
         errdefer destroyNode(allocator, second_node);
         const axis_label = jsonString(split_value.object.get("axis") orelse .null) orelse "horizontal";
         const node = try allocator.create(WorkspaceNode);
@@ -2259,9 +2266,25 @@ pub const WorkspaceLayout = struct {
     pub fn jsonInt(value: std.json.Value) ?i64 {
         return switch (value) {
             .integer => |i| i,
-            .float => |f| @intFromFloat(f),
+            .float => |f| blk: {
+                if (!std.math.isFinite(f)) break :blk null;
+                if (f < -9223372036854775808.0 or f >= 9223372036854775808.0) break :blk null;
+                break :blk @intFromFloat(f);
+            },
             else => null,
         };
+    }
+
+    fn jsonPaneId(value: std.json.Value) ?WorkspacePaneId {
+        const raw = jsonInt(value) orelse return null;
+        if (raw < 0 or raw > std.math.maxInt(WorkspacePaneId)) return null;
+        return @intCast(raw);
+    }
+
+    fn jsonUsize(value: std.json.Value) ?usize {
+        const raw = jsonInt(value) orelse return null;
+        if (raw < 0) return null;
+        return std.math.cast(usize, raw);
     }
 
     pub fn jsonFloat(value: std.json.Value) ?f32 {
@@ -2582,4 +2605,63 @@ test "closing a tab orphans its docked browser and panel state" {
     try std.testing.expect(layout.paneById(docked) == null);
     try std.testing.expectEqual(@as(usize, 0), layout.side_panels.items.len);
     try std.testing.expect(layout.paneById(first) != null);
+}
+
+test {
+    _ = browser_pane;
+}
+
+test "visibleBrowserPaneId ignores docked browser panes outside the visible root" {
+    const allocator = std.testing.allocator;
+    var layout = try WorkspaceLayout.initDefaultChat(allocator);
+    defer layout.deinit(allocator);
+    const tab_id = layout.focusedTabId().?;
+
+    const docked = try layout.ensureDockedBrowserPane(allocator, tab_id);
+    try std.testing.expect(!layout.rootContainsPane(docked));
+    try std.testing.expectEqual(@as(?WorkspacePaneId, null), layout.visibleBrowserPaneId());
+
+    const visible = try layout.ensureBrowserPane(allocator);
+    try std.testing.expect(visible != docked);
+    try std.testing.expectEqual(@as(?WorkspacePaneId, visible), layout.visibleBrowserPaneId());
+}
+
+test "persisted workspace json rejects invalid layouts without leaking parsed state" {
+    const allocator = std.testing.allocator;
+    var layout = try WorkspaceLayout.initDefaultChat(allocator);
+    defer layout.deinit(allocator);
+
+    // Invalid empty panes with a dangling root must be ignored without leaking the parsed node.
+    try layout.applyPersistedWorkspaceJson(allocator,
+        \\{"v":2,"panes":[],"root":{"leaf":1}}
+    );
+    try std.testing.expectEqual(@as(usize, 1), layout.panes.items.len);
+
+    // A layout whose panes are all docked leaves repairVisibleRoot with root == null;
+    // rejecting it must free next_layout (panes, browser tabs, side panels).
+    try layout.applyPersistedWorkspaceJson(allocator,
+        \\{"v":2,"panes":[{"id":2,"kind":"browser","docked_tab":1,"url":"https://example.com"}],"side_panels":[{"tab":1,"open":true,"view":"browser"}],"root":{"leaf":99}}
+    );
+    try std.testing.expectEqual(@as(usize, 1), layout.panes.items.len);
+
+    // A split node with a valid first branch and malformed second branch must free first_node.
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator,
+        \\{"split":{"axis":"vertical","first":{"leaf":1},"second":"bad"}}
+    , .{});
+    defer parsed.deinit();
+    try std.testing.expect(try WorkspaceLayout.parseWorkspaceNodeJson(allocator, parsed.value) == null);
+}
+
+test "persisted workspace json ignores out-of-range floats and negative ids safely" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectEqual(@as(?i64, null), WorkspaceLayout.jsonInt(.{ .float = 1e30 }));
+    try std.testing.expectEqual(@as(?i64, null), WorkspaceLayout.jsonInt(.{ .float = std.math.nan(f64) }));
+    try std.testing.expectEqual(@as(?i64, null), WorkspaceLayout.jsonInt(.{ .float = std.math.inf(f64) }));
+
+    var layout = try WorkspaceLayout.initDefaultChat(allocator);
+    defer layout.deinit(allocator);
+    try layout.applyPersistedWorkspaceJson(allocator,
+        \\{"v":2,"next":-5,"focused":-1,"maximized":999999999999,"panes":[{"id":4294967295,"kind":"chat","thread":-3},{"id":-2,"kind":"terminal","dock":-4}],"root":{"leaf":-1}}
+    );
+    try std.testing.expect(layout.panes.items.len >= 1);
 }
