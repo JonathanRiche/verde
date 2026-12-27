@@ -1047,8 +1047,10 @@ pub const Client = struct {
             break :descends try self.sessionDescendsFromChat(sessions, parent_id, depth + 1) orelse return null;
         };
 
-        // What it does after the turn gets no more than the turn had.
-        if (descends) if (sessions.level) |level| try codex_conversations.noteOpencode(session_id, sessions.session_id, level);
+        // What it does after the turn gets no more than the turn had. One that a
+        // supervised turn left at work gets no more from being seen, only from
+        // new work (`linkChildSubagent`).
+        if (descends and sessions.level == .supervised) try codex_conversations.noteOpencode(session_id, sessions.session_id, .supervised);
         const owned_id = try sessions.allocator.dupe(u8, session_id);
         errdefer sessions.allocator.free(owned_id);
         try sessions.descends.put(sessions.allocator, owned_id, descends);
@@ -2672,6 +2674,7 @@ fn lookupToolName(context: *EventStreamContext, call_id: []const u8) ?[]const u8
     return context.tool_names.get(call_id);
 }
 
+/// The turn puts a sub-agent to work, which then has what the turn has.
 fn linkChildSubagent(context: *EventStreamContext, child_session_id: []const u8, call_id: []const u8) !void {
     if (context.child_subagents.contains(child_session_id)) return;
     try codex_conversations.noteOpencode(child_session_id, context.session_id, turnLevel(context.request));
@@ -3983,9 +3986,10 @@ test "OpenCode sub-agents ask in their chat and keep its turn open" {
         try std.testing.expectEqual(case.asked, sink.approvals);
         try std.testing.expectEqual(case.answer, service.subagent.?.answer.load(.acquire));
         try std.testing.expect(!service.subagent.?.other_session_touched.load(.acquire));
-        // What the sub-agent goes on with later keeps the turn's level.
+        // What the sub-agent goes on with later keeps the turn's level. The last
+        // turn has full access, but only finds them at work.
         for ([_][]const u8{ "ses_child", "ses_grandchild" }) |id| {
-            try std.testing.expectEqual(if (case.policy == .never) access_level.Level.full_access else .supervised, (codex_conversations.Call{ .thread = id }).level().?);
+            try std.testing.expectEqual(access_level.Level.supervised, (codex_conversations.Call{ .thread = id }).level().?);
             // And while that turn runs, Verde knows it for one of its.
             var chat: [codex_conversations.MAX_ID_LEN]u8 = undefined;
             try std.testing.expectEqualStrings("ses_1", codex_conversations.opencodeChat(id, &chat).?);
@@ -3995,6 +3999,24 @@ test "OpenCode sub-agents ask in their chat and keep its turn open" {
         // The whole command, read from the session that asked.
         try std.testing.expectEqual(.sub_agent, sink.approval_from);
         try std.testing.expectEqualStrings("make || true", sink.approval_command_buffer[0..sink.approval_command_len]);
+    }
+}
+
+test "OpenCode's sub-agent has the level of the turn that puts it to work" {
+    defer codex_conversations.forgetAll();
+    defer codex_conversations.forgetOpencodeForTest();
+    for ([_]provider_types.ApprovalPolicy{ .on_request, .never, .on_request }, [_]access_level.Level{ .supervised, .full_access, .supervised }) |policy, level| {
+        var capture: OpenCodeTestTranscriptCapture = .{};
+        var context = try openCodeTestEventContext("ses_parent", &capture);
+        defer context.deinit();
+        context.request.approval_policy = policy;
+        try feedOpenCodeTestEvents(&context, &.{
+            \\{"type":"session.tool.input.started","data":{"sessionID":"ses_parent","assistantMessageID":"msg_1","id":"call-task","name":"subagent"}}
+            ,
+            \\{"type":"session.tool.progress","data":{"sessionID":"ses_parent","assistantMessageID":"msg_1","id":"call-task","metadata":{"sessionID":"ses_kid","status":"running"}}}
+            ,
+        });
+        try std.testing.expectEqual(level, (codex_conversations.Call{ .thread = "ses_kid" }).level().?);
     }
 }
 
