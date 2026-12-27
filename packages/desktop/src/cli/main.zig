@@ -1433,6 +1433,7 @@ fn handleState(allocator: std.mem.Allocator, out: output.Output, argv: []const [
     // The file is read without the daemon, so nothing proves which chat an
     // agent is: every private chat is somebody else's.
     if (request_caller.current != null) try client.hidePrivateChats(&loaded);
+    if (try agentPages(allocator, pref_path) != .all) try hidePages(&loaded);
 
     if (std.mem.eql(u8, command, "workspaces") or std.mem.eql(u8, command, "projects")) {
         try writeStateProjects(allocator, out, loaded.value, json);
@@ -4808,11 +4809,37 @@ fn sendLiveRequestAllocWithTimeout(allocator: std.mem.Allocator, method: []const
     const response = try platform_ipc.requestAlloc(allocator, endpoint, request_json, .{
         .timeout_ms = timeout_ms,
     });
-    errdefer allocator.free(response);
-    if (request_caller.current == null or request_caller.answersNoChat(method)) return response;
-    const blanked = (try withoutPrivateChatsAlloc(allocator, pref_path, response)) orelse return response;
-    allocator.free(response);
-    return blanked;
+    return forAgentAlloc(allocator, pref_path, method, response);
+}
+
+/// What the desktop app answered, without what the agent that asks may not see.
+/// A person sees it all. Frees `response`.
+fn forAgentAlloc(allocator: std.mem.Allocator, pref_path: []const u8, method: []const u8, response: []u8) ![]u8 {
+    var answer = response;
+    errdefer allocator.free(answer);
+    if (request_caller.current == null or request_caller.answersNoChat(method)) return answer;
+    if (action_gate.tellsOfPages(method)) if (try action_gate.withoutPagesAlloc(allocator, method, answer, try agentPages(allocator, pref_path))) |cut| {
+        allocator.free(answer);
+        answer = cut;
+    };
+    if (try withoutPrivateChatsAlloc(allocator, pref_path, answer)) |blanked| {
+        allocator.free(answer);
+        answer = blanked;
+    }
+    return answer;
+}
+
+/// What the agent this process works for may be told of the user's browser. All
+/// of it to a person.
+fn agentPages(allocator: std.mem.Allocator, pref_path: []const u8) !action_gate.Pages {
+    if (request_caller.current == null) return .all;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const answer = daemon_client.requestAllocWithTimeout(arena, pref_path, action_gate.METHOD, .{ .command = "status" }, 1, CHECK_MS) catch |err|
+        // Without a daemon no chat works for anybody.
+        return if (isLiveSocketUnavailable(err)) .all else .state;
+    return (try action_gate.readAnswer(arena, answer)).pages();
 }
 
 /// What the desktop app answered an agent, with private chats blanked by the
@@ -9764,11 +9791,7 @@ fn browserStateOnlyAlloc(allocator: std.mem.Allocator, response: []const u8) ![]
     if (root != .object) return error.InvalidResponse;
     const result = root.object.getPtr("result") orelse return allocator.dupe(u8, response);
     if (result.* != .object) return error.InvalidResponse;
-    var state: std.json.ObjectMap = .empty;
-    if (result.object.get("tabs")) |tabs| if (tabs == .array) try state.put(arena, "tab_count", .{ .integer = @intCast(tabs.array.items.len) });
-    var fields = result.object.iterator();
-    while (fields.next()) |field| if (action_gate.isBrowserState(field.key_ptr.*)) try state.put(arena, field.key_ptr.*, field.value_ptr.*);
-    result.* = .{ .object = state };
+    result.* = .{ .object = try action_gate.browserStateOnly(arena, result.object) };
     return std.json.Stringify.valueAlloc(allocator, root, .{});
 }
 
@@ -13106,6 +13129,16 @@ fn writeStateProjects(allocator: std.mem.Allocator, out: output.Output, state: d
     }
 }
 
+/// Leaves out of `loaded` which sites the browsers show and have shown.
+fn hidePages(loaded: *db_types.LoadedState) !void {
+    const arena = loaded.arena.allocator();
+    const projects = try arena.dupe(db_types.PersistedProject, loaded.value.projects);
+    for (projects) |*project| if (project.workspace_layout_json) |layout| {
+        project.workspace_layout_json = try action_gate.layoutWithoutPagesAlloc(arena, layout);
+    };
+    loaded.value.projects = projects;
+}
+
 fn writeStatePanes(allocator: std.mem.Allocator, out: output.Output, state: db_types.PersistedState, project_index: usize, json: bool) !void {
     const project = state.projects[project_index];
     if (json) {
@@ -13588,6 +13621,28 @@ test "a supervised chat reads the browser's state without its pages" {
     const same = try browserStateOnlyAlloc(a, failed);
     defer a.free(same);
     try std.testing.expectEqualStrings(failed, same);
+}
+
+test "the saved panes are told without the browser's pages" {
+    const allocator = std.testing.allocator;
+    var loaded: db_types.LoadedState = .init(allocator);
+    defer loaded.deinit();
+    loaded.value.projects = &.{.{ .id = "ws", .label = "Work", .path = "/work", .workspace_layout_json =
+        \\{"v":3,"panes":[{"id":1,"kind":"chat","thread":0},{"id":2,"kind":"browser","tabs":[{"url":"https://tulip.example","title":"tulip","history":["https://tulip.example/a"]}]}]}
+    }};
+    try expectPages(loaded, true);
+    try hidePages(&loaded);
+    try expectPages(loaded, false);
+}
+
+fn expectPages(loaded: db_types.LoadedState, there: bool) !void {
+    for ([_]bool{ true, false }) |json| {
+        var writer: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer writer.deinit();
+        try writeStatePanes(std.testing.allocator, .{ .io = std.testing.io, .stdout_writer = &writer.writer }, loaded.value, 0, json);
+        try std.testing.expectEqual(there, std.mem.indexOf(u8, writer.written(), "tulip") != null);
+        try std.testing.expect(std.mem.indexOf(u8, writer.written(), "browser") != null);
+    }
 }
 
 test "MCP tool argument failures answer the call instead of ending the server" {

@@ -67,7 +67,10 @@ result's `access_mode` says what the chat got, and `access_note` why.
   else, or put a notice on another terminal. It can have work done in its own
   folder and in the open workspaces' folders, except hidden ones.
   `browser_status` tells it the state and how many tabs there are, not their
-  titles and addresses.
+  titles and addresses. The same goes for `verde live status`, `verde state
+  panes` and `verde core snapshot` when an agent runs them while something
+  supervised works. While one of the running chats works for a device that is
+  limited to chats, they don't mention the browser's state at all.
 - Verde knows its own pages by this computer's names, the paired computers, the
   address its gateway has and the one set up for remote access. At any other
   address, such as a proxy's that hides the name it was called by, only a page of

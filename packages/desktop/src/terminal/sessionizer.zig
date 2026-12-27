@@ -3830,6 +3830,13 @@ pub const Daemon = struct {
                 response = hidden;
             }
         }
+        if (agent) |marks| {
+            errdefer self.allocator.free(response);
+            if (try pagesHidden(self, parsed.arena.allocator(), marks, response)) |hidden| {
+                self.allocator.free(response);
+                response = hidden;
+            }
+        }
         // Rows from before tokens were hidden on their way in, and whatever
         // else quotes one.
         if (!returnsForeignText(method)) secret_text.hideWhole(response);
@@ -23224,13 +23231,24 @@ fn savedLevel(daemon: *Daemon, arena: std.mem.Allocator, chat: chat_keys.Chat) ?
     return saved.level orelse .full_access;
 }
 
+/// `response` without the sites in the saved layouts, for an agent that may not
+/// know them, or null when there is nothing to leave out.
+fn pagesHidden(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.Marks, response: []const u8) !?[]u8 {
+    if (std.mem.indexOf(u8, response, "\"" ++ action_gate.LAYOUT ++ "\":\"") == null) return null;
+    if (!(try toolCaller(daemon, arena, marks)).supervised and try deviceWorkText(daemon, arena, marks) == null) return null;
+    var answer = try std.json.parseFromSliceLeaky(std.json.Value, arena, response, .{ .parse_numbers = false });
+    try action_gate.cutLayouts(arena, &answer);
+    return try std.json.Stringify.valueAlloc(daemon.allocator, answer, .{});
+}
+
 /// `action_gate.METHOD`.
 fn toolCheckResponse(daemon: *Daemon, arena: std.mem.Allocator, id_value: std.json.Value, agent: ?request_caller.Marks, params: std.json.Value) ![]u8 {
     const caller = if (agent) |marks| try toolCaller(daemon, arena, marks) else action_gate.Caller{};
-    if (!caller.supervised) return try okValueResponse(daemon.allocator, id_value, action_gate.Answer{});
-    var answer: action_gate.Answer = .{ .supervised = true, .chat = if (caller.chat) |chat| chat.thread_id else null };
     const tool = if (params == .object) jsonString(params.object.get("tool") orelse .null) else null;
     const command = if (params == .object) jsonString(params.object.get("command") orelse .null) else null;
+    const for_device = command != null and agent != null and try deviceWorkText(daemon, arena, agent.?) != null;
+    if (!caller.supervised) return try okValueResponse(daemon.allocator, id_value, action_gate.Answer{ .for_device = for_device });
+    var answer: action_gate.Answer = .{ .supervised = true, .for_device = for_device, .chat = if (caller.chat) |chat| chat.thread_id else null };
     if (command) |method| {
         var by_command = caller;
         by_command.who = .command;
@@ -47951,6 +47969,49 @@ test "a supervised chat whose agent doesn't ask gets no tool that needs a yes, a
         leaveTurnChatKey();
         try std.testing.expectEqual(level == .supervised, (try G.check(daemon, arena, start, codex_key)).refusal != null);
     }
+}
+
+test "which sites the browser has open is told to no agent that needs a yes for its pages" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: SwitchTest = undefined;
+    try t.start();
+    defer t.stop();
+    const daemon = &t.daemon;
+    const G = GateTest;
+    const layout =
+        \\{"v":3,"panes":[{"id":1,"kind":"chat","thread":0},{"id":2,"kind":"browser","tabs":[{"url":"https://tulip.example","title":"tulip","history":["https://tulip.example/a"]}]}]}
+    ;
+    const S = struct {
+        fn expect(d: *Daemon, a: std.mem.Allocator, caller: []const u8, pages: action_gate.Pages) !void {
+            errdefer std.debug.print("caller {s}, wanted {t}\n", .{ caller, pages });
+            const answer = try std.json.Stringify.valueAlloc(a, try G.asks(d, a, "core.snapshot", .{ .scopes = .{"workspaces"} }, caller), .{});
+            try std.testing.expectEqual(pages == .all, std.mem.indexOf(u8, answer, "tulip") != null);
+            // The panes stay.
+            try std.testing.expect(std.mem.indexOf(u8, answer, "\\\"kind\\\":\\\"browser\\\"") != null);
+            const told = try G.check(d, a, .{ .command = "status" }, caller);
+            try std.testing.expectEqual(pages, told.pages());
+            try std.testing.expect(told.refusal == null);
+        }
+    };
+    {
+        const svc = daemon.store_service.?;
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        try svc.store.conn.exec("update workspaces set workspace_layout_json=?1 where workspace_id='ws'", .{layout});
+    }
+    const own = try t.works(arena, "own", .claude, .full_access, "full_access");
+    defer G.ends(own);
+    const own_key = try G.keyed(daemon, arena, own);
+    for ([_][]const u8{ own_key, G.no_key, G.command }) |caller| try S.expect(daemon, arena, caller, .all);
+    const low = try t.works(arena, "low", .claude, .supervised, "supervised");
+    const low_key = try G.keyed(daemon, arena, low);
+    for ([_][]const u8{ own_key, low_key, G.command }, [_]action_gate.Pages{ .all, .state, .state }) |caller, pages| try S.expect(daemon, arena, caller, pages);
+    low.limitToDevice();
+    for ([_][]const u8{ own_key, low_key, G.command }, [_]action_gate.Pages{ .all, .nothing, .nothing }) |caller, pages| try S.expect(daemon, arena, caller, pages);
+    G.ends(low);
+    try S.expect(daemon, arena, G.command, .all);
 }
 
 test "a supervised agent's words go into no chat with full access unless the person was asked" {

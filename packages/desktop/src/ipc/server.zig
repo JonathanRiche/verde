@@ -22,6 +22,7 @@ const platform_runtime = @import("platform_runtime");
 const provider_models = @import("../state/provider_models.zig");
 const provider_types = @import("../providers/types.zig");
 const terminal = @import("../terminal/terminal.zig");
+const action_gate = @import("../daemon/action_gate.zig");
 const approval_policy = @import("../daemon/approval_policy.zig");
 const daemon_client = @import("../daemon/client.zig");
 
@@ -1833,6 +1834,74 @@ fn browserChatOfPane(state: *app_state.AppState, project_index: usize, pane_id: 
         if (first == null) first = thread.local_thread_id;
     }
     return first;
+}
+
+test "no answer to an agent that needs a yes for the browser's pages says what is on them" {
+    const allocator = std.testing.allocator;
+    const storage_mod = @import("../state/storage.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try app_state.AppState.init(allocator, &storage, app_config.AppConfig{}, .{ .gl_texture_uploads_enabled = false, .browser_textures_enabled = false });
+    defer {
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+    var target = try app_state.Project.init(allocator, "ws-target", "Target", "/tmp/ws-target", 0);
+    state.project_controller.projects.append(allocator, target) catch |err| {
+        target.deinit(allocator);
+        return err;
+    };
+    const project_index = state.project_controller.projects.items.len - 1;
+    state.project_controller.selected_index = project_index;
+    const layout = &state.project_controller.projects.items[project_index].workspace_layout;
+
+    // The word is wherever the browser keeps something of a page.
+    const word = "tulip";
+    const address = "https://" ++ word ++ ".example/";
+    const pane_id = try layout.ensureDockedBrowserPane(allocator, layout.focusedTabId().?);
+    const tab = try layout.paneByIdMutable(pane_id).?.ref.browser.ensureTab(allocator);
+    try tab.setUrl(allocator, address);
+    try tab.setTitle(allocator, word);
+    try tab.history.append(allocator, try allocator.dupe(u8, address));
+    const browser = state.browserState();
+    browser.setAddress(address);
+    browser.setScript(word);
+    browser.setJson(word);
+    try browser.setCurrentUrl(address);
+    try browser.setCurrentTitle(word);
+    try browser.setLastError(word);
+    try browser.setLastJsMessage(word);
+    try browser.setLastEvalResult(word);
+
+    const of_pane = try std.fmt.allocPrint(allocator, "{{\"workspace\":\"ws-target\",\"workspace_id\":\"ws-target\",\"pane_id\":{d}}}", .{pane_id});
+    defer allocator.free(of_pane);
+    var told_all: usize = 0;
+    for ([_][]const u8{ "{}", "{\"workspace\":\"ws-target\"}", of_pane }) |params| for (action_gate.APP_READS) |method| {
+        errdefer std.debug.print("{s}\n", .{method});
+        const request = try std.fmt.allocPrint(allocator, "{{\"id\":1,\"method\":\"{s}\",\"params\":{s}}}", .{ method, params });
+        defer allocator.free(request);
+        const response = try handleRequest(allocator, &state, request);
+        defer allocator.free(response);
+        try std.testing.expect(try action_gate.withoutPagesAlloc(allocator, method, response, .all) == null);
+        if (std.mem.indexOf(u8, response, word) != null) told_all += 1;
+        for ([_]action_gate.Pages{ .state, .nothing }) |pages| {
+            const cut = try action_gate.withoutPagesAlloc(allocator, method, response, pages);
+            defer if (cut) |text| allocator.free(text);
+            const told = cut orelse response;
+            errdefer std.debug.print("{t}: {s}\n", .{ pages, told });
+            try std.testing.expect(std.mem.indexOf(u8, told, word) == null);
+            if (!std.mem.eql(u8, method, "status")) continue;
+            try std.testing.expectEqual(pages == .state, std.mem.indexOf(u8, told, "\"tab_count\":1") != null);
+            try std.testing.expectEqual(pages == .state, std.mem.indexOf(u8, told, "\"browser\":") != null);
+            try std.testing.expect(std.mem.indexOf(u8, told, "\"workspace_count\":") != null);
+        }
+    };
+    // The person still gets it.
+    try std.testing.expectEqual(3, told_all);
 }
 
 test "an agent's browser call without a chat gets its own browser, or no chat's" {

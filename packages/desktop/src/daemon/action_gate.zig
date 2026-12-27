@@ -76,6 +76,20 @@ pub const Answer = struct {
     chat: ?[]const u8 = null,
     /// Comes before every script a tool runs in a page (`pageGuardAlloc`).
     page_guard: ?[]const u8 = null,
+    /// For a command: it could come from work for a limited device.
+    for_device: bool = false,
+
+    /// What a command may tell of the user's browser.
+    pub fn pages(self: Answer) Pages {
+        return if (self.for_device) .nothing else if (self.supervised) .state else .all;
+    }
+};
+
+pub const Pages = enum {
+    all,
+    /// What `isBrowserState` names, and nothing of a page or a site.
+    state,
+    nothing,
 };
 
 /// Reads the daemon's response to `METHOD`. Whatever isn't a clear answer is a
@@ -258,7 +272,7 @@ const COMMANDS = [_]Command{
 
 /// What the desktop app only shows, or a command needs for itself. Anything it
 /// can do that is in neither list is refused while a supervised chat works.
-const APP_READS = [_][]const u8{
+pub const APP_READS = [_][]const u8{
     "status",                 "capabilities",           "workspaces",                 "projects",            "panes",
     "active",                 "inspect",                "threads",                    "terminals",           "herdr.status",
     "surfaces",               "surface.list",           "surface.inspect",            "processes",           "workspace.identity",
@@ -569,6 +583,77 @@ pub fn isBrowserState(field: []const u8) bool {
     return false;
 }
 
+/// `browser`, the browser as the desktop app describes it, without the rest.
+pub fn browserStateOnly(arena: std.mem.Allocator, browser: std.json.ObjectMap) error{OutOfMemory}!std.json.ObjectMap {
+    var state: std.json.ObjectMap = .empty;
+    if (browser.get("tabs")) |tabs| if (tabs == .array) try state.put(arena, "tab_count", .{ .integer = @intCast(tabs.array.items.len) });
+    for (browser.keys(), browser.values()) |name, value| if (isBrowserState(name)) try state.put(arena, name, value);
+    return state;
+}
+
+/// What the desktop app answered to a method in `APP_READS`, for an agent that
+/// may be told `pages`. Null when there is nothing to leave out.
+pub fn withoutPagesAlloc(allocator: std.mem.Allocator, method: []const u8, response: []const u8, pages: Pages) !?[]u8 {
+    if (pages == .all or !tellsOfPages(method)) return null;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var root = try std.json.parseFromSliceLeaky(std.json.Value, arena, response, .{ .parse_numbers = false });
+    if (root != .object) return error.InvalidResponse;
+    const result = root.object.getPtr("result") orelse return null;
+    if (result.* != .object) return error.InvalidResponse;
+    const browser = result.object.getPtr("browser") orelse return null;
+    if (pages == .nothing or browser.* != .object) {
+        _ = result.object.orderedRemove("browser");
+    } else browser.* = .{ .object = try browserStateOnly(arena, browser.object) };
+    return try std.json.Stringify.valueAlloc(allocator, root, .{});
+}
+
+/// Whether the answer of this method in `APP_READS` holds the browser's state.
+pub fn tellsOfPages(method: []const u8) bool {
+    return std.mem.eql(u8, method, "status");
+}
+
+/// A workspace's saved layout (state/workspace_layout.zig) in an answer.
+pub const LAYOUT = "workspace_layout_json";
+
+/// That layout without which sites its browsers show and have shown.
+pub fn layoutWithoutPagesAlloc(arena: std.mem.Allocator, layout: []const u8) error{OutOfMemory}![]const u8 {
+    var root = std.json.parseFromSliceLeaky(std.json.Value, arena, layout, .{ .parse_numbers = false }) catch |err|
+        return if (err == error.OutOfMemory) error.OutOfMemory else "{}";
+    if (root != .object) return "{}";
+    const panes = root.object.getPtr("panes") orelse return layout;
+    if (panes.* != .array) return "{}";
+    for (panes.array.items) |*pane| {
+        const kind = textOf(pane.*, "kind") orelse "";
+        for ([_][]const u8{ "chat", "terminal", "file" }) |other| {
+            if (std.mem.eql(u8, kind, other)) break;
+        } else if (pane.* == .object) {
+            // Where the pane is, and no text but its kind.
+            var place: std.json.ObjectMap = .empty;
+            for (pane.object.keys(), pane.object.values()) |name, value| switch (value) {
+                .string, .array, .object => if (std.mem.eql(u8, name, "kind")) try place.put(arena, name, value),
+                else => try place.put(arena, name, value),
+            };
+            pane.* = .{ .object = place };
+        } else pane.* = .null;
+    }
+    return std.json.Stringify.valueAlloc(arena, root, .{});
+}
+
+/// Does that for every layout in `value`.
+pub fn cutLayouts(arena: std.mem.Allocator, value: *std.json.Value) error{OutOfMemory}!void {
+    switch (value.*) {
+        .array => |items| for (items.items) |*item| try cutLayouts(arena, item),
+        .object => |*object| for (object.keys(), object.values()) |name, *item| {
+            if (item.* == .string and std.mem.eql(u8, name, LAYOUT)) {
+                item.* = .{ .string = try layoutWithoutPagesAlloc(arena, item.string) };
+            } else try cutLayouts(arena, item);
+        },
+        else => {},
+    }
+}
+
 fn textOf(arguments: std.json.Value, name: []const u8) ?[]const u8 {
     if (arguments != .object) return null;
     const value = arguments.object.get(name) orelse return null;
@@ -734,6 +819,24 @@ test "without a clear answer a tool isn't used" {
         try testing.expectEqualDeep(case[1], answer.refusal);
         try testing.expectEqual(case[2], answer.supervised);
     }
+}
+
+test "a saved layout keeps its panes and says nothing of the browser's sites" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const layout =
+        \\{"v":3,"scroll_x":0.5,"panes":[{"id":1,"kind":"chat","thread":0},{"id":2,"kind":"browser","active_tab":0,"tabs":[{"url":"https://tulip.example","title":"tulip","history":["https://tulip.example/a"]}],"new_field":"tulip","docked_tab":1},{"id":3,"kind":"file","path":"/a"},{"id":4,"kind":"of_tomorrow","text":"tulip"}],"root":null}
+    ;
+    const cut =
+        \\{"v":3,"scroll_x":0.5,"panes":[{"id":1,"kind":"chat","thread":0},{"id":2,"kind":"browser","active_tab":0,"docked_tab":1},{"id":3,"kind":"file","path":"/a"},{"id":4,"kind":"of_tomorrow"}],"root":null}
+    ;
+    try testing.expectEqualStrings(cut, try layoutWithoutPagesAlloc(arena, layout));
+    for ([_][]const u8{ "tulip", "[\"tulip\"]", "{\"panes\":{\"tulip\":1}}" }) |garbled| try testing.expectEqualStrings("{}", try layoutWithoutPagesAlloc(arena, garbled));
+    var answer: std.json.Value = .{ .object = .empty };
+    try answer.object.put(arena, LAYOUT, .{ .string = layout });
+    try cutLayouts(arena, &answer);
+    try testing.expectEqualStrings(cut, answer.object.get(LAYOUT).?.string);
 }
 
 test "the verde command says what it can't do for a supervised chat, and which tool can" {
