@@ -13392,7 +13392,7 @@ pub const Daemon = struct {
     /// Whether a call that proves nothing may speak for this turn: its agent
     /// makes such calls, and what the call says places it in no other chat.
     /// With full access also only while no agent makes such calls that is
-    /// supervised and asks nobody, and the call doesn't say it is one's. True
+    /// supervised, and the call doesn't say it is one's. True
     /// without such a turn, which has its own answer. Take no lock before
     /// calling.
     fn mayComeFrom(self: *Daemon, turn_id: []const u8, call: Unproven, said: Said) bool {
@@ -13406,7 +13406,7 @@ pub const Daemon = struct {
         if (turn.request.access_mode == .supervised) return true;
         if (said != .nothing) return false;
         for (self.chat_turns.items) |other| {
-            if (other == turn or other.request.access_mode != .supervised or action_gate.asksForTools(other.request.provider)) continue;
+            if (other == turn or other.request.access_mode != .supervised) continue;
             // Codex says that it calls.
             if (call == .nothing and other.request.provider == .codex) continue;
             if (call.suits(other) and other.agentMayRun()) return false;
@@ -23794,13 +23794,12 @@ fn toolCaller(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.M
 /// or that it comes from such a turn's shell. An agent asks the person before a
 /// tool call of its own, but not before one that a command of its makes.
 fn leftRunning(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.Marks, caller: action_gate.Caller) error{OutOfMemory}!action_gate.Caller {
-    if (caller.unasked) return caller;
     const said = try saidAccess(daemon, arena, marks);
     // One that runs is among those it may come from.
     if (said == .nothing) return caller;
     const from_shell = marks.says("via_mcp") and marks.says(request_caller.CONVERSATIONS_FIELD);
     if (caller.supervised and said != .over and !from_shell) return caller;
-    return .{ .supervised = true, .unasked = true, .who = if (said == .unclear or (said == .supervised and from_shell)) .unplaced else .over };
+    return .{ .supervised = true, .who = if (said == .unclear or (said == .supervised and from_shell)) .unplaced else .over };
 }
 
 /// The level saved with a chat; null when there is no such chat or the store
@@ -49706,7 +49705,7 @@ test "what a supervised chat left running opens, schedules and does no more than
     const low = try t.works(arena, "low", .claude, .supervised, "supervised");
     defer G.ends(low);
     low.key_withheld.store(true, .release);
-    try std.testing.expect((try G.check(daemon, arena, .{ .tool = "start_process" }, "{\"via_agent\":true,\"via_mcp\":true,\"agent_access\":\"supervised\"}")).refusal == null);
+    try G.starts((try G.check(daemon, arena, .{ .tool = "start_process" }, "{\"via_agent\":true,\"via_mcp\":true,\"agent_access\":\"supervised\"}")).refusal.?, "Verde can't tell which program asks");
     for ([_][]const u8{ "works-low", "works-own" }) |id| {
         if (std.mem.eql(u8, id, "works-own")) own.request.provider = .pi;
         const reply = try G.asks(daemon, arena, "chat.tasks.milestone", .{ .task_id = id, .summary = "Half done" }, "{\"via_agent\":true,\"via_mcp\":true,\"agent_access\":\"supervised\"}");
@@ -52809,7 +52808,7 @@ test "an agent reports, blocks and asks only for its own chat" {
     quiet.key_withheld.store(true, .release);
     try r.goes("works-quiet", G.no_key);
 
-    // Beside a supervised agent that asks nobody nothing tells the two apart.
+    // Beside a supervised agent without a key nothing tells the two apart.
     // It still reports for itself, and one with a key doesn't notice.
     quiet.request.provider = .pi;
     const low = try t.works(arena, "low", .pi, .supervised, "supervised");
@@ -52818,7 +52817,7 @@ test "an agent reports, blocks and asks only for its own chat" {
     try r.goes("works-worker", by_worker);
     low.request.provider = .claude;
     low.key_withheld.store(true, .release);
-    try r.goes("works-quiet", G.no_key);
+    try r.refused("works-quiet", G.no_key);
     G.ends(low);
     low.request.provider = .pi;
     try r.goes("works-quiet", G.no_key);
@@ -52834,7 +52833,7 @@ test "an agent reports, blocks and asks only for its own chat" {
         .{ "works-quiet", "ses_other", false },
         .{ "works-other", "ses_quiet", false },
         // A sub-agent of either.
-        .{ "works-quiet", "ses_sub", true },
+        .{ "works-quiet", "ses_sub", false },
     }) |case| if (case[2]) try r.goes(case[0], try r.mark(null, null, case[1])) else try r.refused(case[0], try r.mark(null, null, case[1]));
     G.ends(other);
 

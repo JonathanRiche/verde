@@ -238,6 +238,8 @@ const WRITES_INTO_CHAT = [_][]const u8{ "open_chat", "send_chat_message", "queue
 pub fn agentMustAsk(tool: []const u8) bool {
     @setEvalBranchQuota(1_000_000);
     const use = toolUse(tool) orelse return true;
+    // Verde asks itself.
+    if (needsPageYes(tool) or needsToolYes(tool)) return false;
     if (use == .ask) return true;
     for (WRITES_INTO_CHAT) |name| if (std.mem.eql(u8, name, tool)) return true;
     return false;
@@ -797,8 +799,10 @@ test "a tool that needs a yes is refused where nobody was asked, with what the p
     };
 }
 
-test "an agent asks before what acts for the person or writes into a chat, and not before what is harmless" {
-    for ([_][]const u8{ "write_surface_text", "start_process", "click_browser_element", "create_schedule", "publish_link", "send_chat_message", "open_chat", "a_tool_of_tomorrow" }) |tool| try testing.expect(agentMustAsk(tool));
+test "an agent asks before what writes into a chat, and not before what is harmless or what Verde asks about" {
+    for ([_][]const u8{ "send_chat_message", "open_chat", "a_tool_of_tomorrow" }) |tool| try testing.expect(agentMustAsk(tool));
+    // Verde asks about those.
+    for ([_][]const u8{ "write_surface_text", "start_process", "click_browser_element", "open_browser", "create_schedule", "publish_link" }) |tool| try testing.expect(!agentMustAsk(tool));
     for ([_][]const u8{ "list_panes", "browser_status", "ask_user", "report_chat_milestone", "acquire_lease", "read_chat_thread" }) |tool| try testing.expect(!agentMustAsk(tool));
     for (WRITES_INTO_CHAT) |tool| try testing.expect(toolUse(tool) != null);
     var count: usize = 0;
