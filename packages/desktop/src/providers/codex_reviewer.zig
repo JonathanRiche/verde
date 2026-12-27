@@ -59,6 +59,10 @@ pub const Refusal = error{
     CodexProjectUnanswered,
     CodexGoalNotPaused,
     CodexStillUnlimited,
+    CodexChatBusy,
+    CodexChatSwitching,
+    CodexChatLowered,
+    CodexChatAccessUnknown,
 };
 
 pub fn refusalText(err: anyerror) ?[]const u8 {
@@ -75,6 +79,11 @@ pub fn refusalText(err: anyerror) ?[]const u8 {
         error.CodexProjectUnanswered => "Not sent. Codex didn't answer in time, so Verde couldn't check whether this project's own Codex settings are left out of this supervised chat. Wait a moment and send again. Or give this chat full access.",
         error.CodexGoalNotPaused => "Not sent. This chat is supervised, but Codex is still working towards a goal by itself, and didn't pause it. Use /goal clear, then send again.",
         error.CodexStillUnlimited => "Not sent. This chat is supervised now, but Codex is still working on something it began with full access. Send again when that is done.",
+        error.CodexChatBusy => "This chat is still working with full access. Wait until it's done, or stop it, then send the command again.",
+        error.CodexChatSwitching => "This chat is just switching to supervised. Send the command again in a moment.",
+        // For a command. A message goes out supervised instead.
+        error.CodexChatLowered => "This chat is supervised now. The command wasn't run.",
+        error.CodexChatAccessUnknown => "Verde couldn't read this chat's access. The command wasn't run.",
         else => null,
     };
 }

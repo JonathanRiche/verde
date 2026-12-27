@@ -12534,6 +12534,7 @@ pub const Daemon = struct {
             .supervised = chat.supervised,
             .on_stream_event = if (chat.supervised and chat.thread_id.len > 0) SlashCommandChat.say else null,
             .stream_context = &chat,
+            .chat_access = SlashCommandChat.accessNow,
         }) catch |err| return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_PROVIDER_UNAVAILABLE, providerErrorText(err));
         defer result.deinit(self.allocator);
         return try okValueResponse(self.allocator, id_value, headless.providers_protocol.SlashRunResult{
@@ -22895,13 +22896,16 @@ fn joinTurnForDevice(daemon: *Daemon, turn_id: []const u8) !bool {
 /// name only the provider's own conversation.
 const SlashCommandChat = struct {
     daemon: *Daemon,
+    request: headless.providers_protocol.SlashRunRequest,
     /// Also when the chat isn't found.
     supervised: bool = true,
+    /// False when there is no such chat or it can't be read.
+    found: bool = false,
     workspace_id: []const u8 = "",
     thread_id: []const u8 = "",
 
     fn find(daemon: *Daemon, arena: std.mem.Allocator, request: headless.providers_protocol.SlashRunRequest) SlashCommandChat {
-        const unknown: SlashCommandChat = .{ .daemon = daemon };
+        const unknown: SlashCommandChat = .{ .daemon = daemon, .request = request };
         const service = (daemon.beginStagedAttachmentRequest() catch return unknown) orelse return unknown;
         defer _ = service.in_flight.fetchSub(1, .monotonic);
         lockStoreService(service);
@@ -22917,10 +22921,21 @@ const SlashCommandChat = struct {
         const saved = if (row.nullableInt(0)) |code| access_level.parse(accessModeNameFromCode(code)) catch null else null;
         return .{
             .daemon = daemon,
+            .request = request,
+            .found = true,
             .supervised = countsAsSupervised(request.access_mode, saved) or row.int(3) == 0,
             .workspace_id = arena.dupe(u8, row.text(1)) catch return unknown,
             .thread_id = arena.dupe(u8, row.text(2)) catch return unknown,
         };
+    }
+
+    fn accessNow(context: ?*anyopaque) harness.types.ChatAccess {
+        const self: *const SlashCommandChat = @ptrCast(@alignCast(context.?));
+        var arena = std.heap.ArenaAllocator.init(self.daemon.allocator);
+        defer arena.deinit();
+        const now = find(self.daemon, arena.allocator(), self.request);
+        if (!now.found) return .unknown;
+        return if (now.supervised) .supervised else .full_access;
     }
 
     /// Adds a line to the chat, as a turn does.
@@ -33523,8 +33538,7 @@ fn chatTurnThread(daemon: *Daemon, turn: *ChatTurn) void {
         var provider_request = turn.request;
         if (contextual_prompt) |text| provider_request.prompt = text;
         provider_request.user_message_uuid = turn.provider_turn_ref;
-        beginTurnChatKey(daemon, turn);
-        const result = send_runner.run(allocator, provider_request, .{
+        const sink: send_runner.Sink = .{
             .context = turn,
             .on_thread_id = chatSinkThreadId,
             .on_thread_title = chatSinkThreadTitle,
@@ -33537,7 +33551,18 @@ fn chatTurnThread(daemon: *Daemon, turn: *ChatTurn) void {
             .on_should_stop = chatSinkShouldStop,
             .on_user_stop = chatSinkUserStop,
             .on_approval_request = chatSinkApproval,
-        });
+            .chat_access = chatSinkAccess,
+        };
+        beginTurnChatKey(daemon, turn);
+        var result = send_runner.run(allocator, provider_request, sink);
+        // The chat was switched to supervised before the message went out.
+        if (result) |_| {} else |err| if (err == error.CodexChatLowered) {
+            lockTurn(turn);
+            turn.request.access_mode = .supervised;
+            turn.mutex.unlock();
+            provider_request.access_mode = .supervised;
+            result = send_runner.run(allocator, provider_request, sink);
+        }
         // While what is left of the key can still be told from other numbers.
         if (result) |value| secret_text.hide(@constCast(value.reply_text)) else |_| {}
         endTurnChatKey(daemon, turn);
@@ -36317,6 +36342,20 @@ fn chatSinkUserStop(context: ?*anyopaque) bool {
     lockTurn(turn);
     defer turn.mutex.unlock();
     return turn.cancel_requested;
+}
+
+/// The level the turn's chat has now, asked before it gets full access.
+fn chatSinkAccess(context: ?*anyopaque) harness.types.ChatAccess {
+    const turn = chatTurnFromContext(context) orelse return .unknown;
+    const daemon = turn.daemon orelse return .unknown;
+    const service = (daemon.beginStagedAttachmentRequest() catch return .unknown) orelse return .unknown;
+    defer _ = service.in_flight.fetchSub(1, .monotonic);
+    var arena = std.heap.ArenaAllocator.init(daemon.allocator);
+    defer arena.deinit();
+    lockStoreService(service);
+    defer service.mutex.unlock();
+    const chat = (savedAccess(service.store.conn, arena.allocator(), turn.workspace_id, turn.local_thread_id) catch return .unknown) orelse return .unknown;
+    return if ((chat.level orelse .full_access) == .full_access) .full_access else .supervised;
 }
 
 fn chatSinkApproval(context: ?*anyopaque, request: harness.ApprovalRequest) harness.ApprovalDecision {
@@ -40330,6 +40369,9 @@ test "a line before a Codex command goes into its supervised chat only" {
         for ([_][:0]const u8{ "delete from messages", "delete from client_message_keys", "delete from store_receipts" }) |clear| try store.conn.execNoArgs(clear);
         var chat = SlashCommandChat.find(&daemon, arena.allocator(), .{ .provider = .codex, .project_path = "/a", .thread_id = case[0], .command = .review, .raw_text = "", .args = "", .access_mode = case[1] });
         try std.testing.expectEqual(case[2], chat.supervised);
+        // Asked again right before it goes out. A chat that isn't there hasn't
+        // become supervised.
+        try std.testing.expectEqual(@as(harness.types.ChatAccess, if (chat.thread_id.len == 0) .unknown else if (case[2]) .supervised else .full_access), SlashCommandChat.accessNow(&chat));
         if (chat.supervised and chat.thread_id.len > 0) SlashCommandChat.say(&chat, .{ .message = .{ .title = "Supervised chat", .body = "line" } });
         const rows = (try store.conn.row("select count(*), max(w.workspace_id || ' ' || t.local_thread_id), max(m.author || m.body) from messages m join threads t on t.id=m.thread_id join workspaces w on w.id=t.workspace_id", .{})).?;
         defer rows.deinit();
@@ -40343,6 +40385,37 @@ test "a line before a Codex command goes into its supervised chat only" {
     const other = SlashCommandChat.find(&daemon, arena.allocator(), .{ .provider = .claude, .project_path = "/a", .thread_id = "full", .command = .compact, .raw_text = "", .args = "", .access_mode = "full_access" });
     try std.testing.expect(other.supervised and other.thread_id.len == 0);
     try std.testing.expectEqual(@as(usize, 0), daemon.store_service.?.in_flight.load(.monotonic));
+}
+
+test "a turn with full access is told what its chat has by now" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var daemon = Daemon.init(allocator);
+    defer daemon.deinit();
+    const turn = try appendTestChatTurn(&daemon, allocator, "t", "ws", "/a", "t", "hi", .running, 1);
+    try std.testing.expectEqual(harness.types.ChatAccess.unknown, chatSinkAccess(turn));
+    turn.daemon = &daemon;
+    try std.testing.expectEqual(harness.types.ChatAccess.unknown, chatSinkAccess(turn));
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    // Not saved yet.
+    try std.testing.expectEqual(harness.types.ChatAccess.unknown, chatSinkAccess(turn));
+    const store = &daemon.store_service.?.store;
+    _ = try store.upsertWorkspace(.{ .mutation = .{ .request_key = "w", .client_id = "daemon" }, .workspace = .{ .workspace_id = "ws", .label = "w", .path = "/a" } });
+    for ([_]struct { ?[]const u8, harness.types.ChatAccess }{ .{ null, .full_access }, .{ "full_access", .full_access }, .{ "supervised", .supervised } }) |case| {
+        _ = try store.upsertThread(.{
+            .mutation = .{ .request_key = case[0] orelse "none", .client_id = "daemon" },
+            .workspace_id = "ws",
+            .thread = .{ .local_thread_id = turn.local_thread_id, .title = "t", .provider = "codex", .harness = "local_cli", .access_mode = case[0] },
+        });
+        try std.testing.expectEqual(case[1], chatSinkAccess(turn));
+    }
+    try std.testing.expectEqual(@as(usize, 0), daemon.store_service.?.in_flight.load(.monotonic));
+    daemon.accepting_mutations = false;
+    try std.testing.expectEqual(harness.types.ChatAccess.unknown, chatSinkAccess(turn));
 }
 
 test "durable reads decode canonical and historical daemon chat role codes" {
