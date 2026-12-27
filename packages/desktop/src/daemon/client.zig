@@ -110,8 +110,36 @@ pub const HeadlessTransport = struct {
     /// `platform_ipc.Options.cancel`); set by another thread at shutdown.
     cancel: ?*const std.atomic.Value(bool) = null,
 
+    /// What to do with a response, before anybody else sees it.
+    pub const Then = union(enum) {
+        take,
+        /// Send the very same request once more.
+        again,
+        /// Allocated like the response.
+        instead: []u8,
+    };
+    /// Set while a tool of an agent runs: a request may wait for the person's
+    /// yes (daemon/tool_yes.zig).
+    pub threadlocal var on_response: ?*const fn (allocator: std.mem.Allocator, response: []const u8) anyerror!Then = null;
+
     pub fn send(ctx: *anyopaque, request_json: []const u8) anyerror![]u8 {
         const self: *HeadlessTransport = @ptrCast(@alignCast(ctx));
+        while (true) {
+            const response = try self.sendOnce(request_json);
+            const look = on_response orelse return response;
+            errdefer self.allocator.free(response);
+            switch (try look(self.allocator, response)) {
+                .take => return response,
+                .again => self.allocator.free(response),
+                .instead => |other| {
+                    self.allocator.free(response);
+                    return other;
+                },
+            }
+        }
+    }
+
+    fn sendOnce(self: *HeadlessTransport, request_json: []const u8) anyerror![]u8 {
         std.debug.assert(self.timeout_ms > 0);
         const endpoint = try socketPath(self.allocator, self.pref_path);
         defer self.allocator.free(endpoint);

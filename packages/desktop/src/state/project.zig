@@ -39,6 +39,19 @@ pub const ManagedProcessStatus = enum {
     restarting,
 };
 
+/// What the person was shown before they let an agent start a process.
+pub const ShownProcess = struct {
+    /// As `ManagedProcess.launchTextAlloc` says it.
+    launch: []const u8,
+    cwd: []const u8,
+
+    pub fn is(self: ShownProcess, allocator: std.mem.Allocator, process: *const ManagedProcess) !bool {
+        const launch = try process.launchTextAlloc(allocator);
+        defer allocator.free(launch);
+        return std.mem.eql(u8, self.launch, launch) and std.mem.eql(u8, self.cwd, process.cwd);
+    }
+};
+
 pub const ManagedProcess = struct {
     name: []u8,
     kind: stack_config.ProcessKind,
@@ -156,6 +169,22 @@ pub const ManagedProcess = struct {
         for (self.resources.items) |resource| allocator.free(resource);
         self.resources.deinit(allocator);
         self.muse_tracker.deinit(allocator);
+    }
+
+    /// What a start runs, as one text: the command, or its arguments with
+    /// quotes where they need them.
+    pub fn launchTextAlloc(self: *const ManagedProcess, allocator: std.mem.Allocator) ![]u8 {
+        if (self.argv.items.len == 0) return allocator.dupe(u8, self.command);
+        var text: std.Io.Writer.Allocating = .init(allocator);
+        errdefer text.deinit();
+        for (self.argv.items, 0..) |arg, index| {
+            if (index > 0) try text.writer.writeByte(' ');
+            const plain = for (arg) |byte| {
+                if (!std.ascii.isAlphanumeric(byte) and std.mem.indexOfScalar(u8, "-_./:=@%+,", byte) == null) break false;
+            } else arg.len > 0;
+            if (plain) try text.writer.writeAll(arg) else try std.json.Stringify.value(arg, .{}, &text.writer);
+        }
+        return text.toOwnedSlice();
     }
 
     pub fn resetWatchState(self: *ManagedProcess) void {

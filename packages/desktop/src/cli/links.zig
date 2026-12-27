@@ -268,6 +268,18 @@ pub const Client = struct {
     base: []const u8 = "https://verdeai.link",
     version: []const u8,
     detail: ?[]const u8 = null,
+    /// What `run` publishes, when it was looked at before.
+    collected: ?Snapshot = null,
+
+    /// Reads what would be published, and says which files that is.
+    pub fn collect(self: *Client, publish: @FieldType(Operation, "publish")) ![]const []const u8 {
+        var snapshot: Snapshot = .{ .arena = self.arena, .io = self.io, .include_hidden = publish.include_hidden };
+        try snapshot.collect(publish.path);
+        const names = try self.arena.alloc([]const u8, snapshot.files.items.len);
+        for (names, snapshot.files.items) |*name, file| name.* = try self.arena.print("{s} ({d} bytes)", .{ file.path, file.size });
+        self.collected = snapshot;
+        return names;
+    }
 
     /// Run one operation. The caller owns the arena and may read detail on failure.
     pub fn run(self: *Client, op: Operation) !Value {
@@ -282,8 +294,12 @@ pub const Client = struct {
                 if (p.title) |title| if (try std.unicode.utf8CountCodepoints(title) > 120) return error.TitleExceeds120Characters;
                 if (p.name) |name| if (try std.unicode.utf8CountCodepoints(name) > 120) return error.NameExceeds120Characters;
                 if (p.update) |target| _ = try common.parseSlug(target);
-                snapshot.include_hidden = p.include_hidden;
-                try snapshot.collect(p.path);
+                if (self.collected) |known| {
+                    snapshot = known;
+                } else {
+                    snapshot.include_hidden = p.include_hidden;
+                    try snapshot.collect(p.path);
+                }
             },
             .delete => |slug| if (!validSlug(slug)) return error.InvalidLinkSlug,
             .list => {},
@@ -590,7 +606,13 @@ test "Verde Links loopback create upload finalize list delete" {
     defer select.cancelDiscard();
     try select.concurrent(.served, serveFixture, .{ &listener, io, &auth });
     select.async(.timeout, std.Io.sleep, .{ io, std.Io.Duration.fromSeconds(8), .awake });
-    const result = try client.run(.{ .publish = .{ .path = try a.print("{s}/e\u{301} #.htm", .{root}) } });
+    // What was looked at first is what goes out, also when the file is another one by then.
+    const publish: @FieldType(Operation, "publish") = .{ .path = try a.print("{s}/e\u{301} #.htm", .{root}) };
+    const listed = try client.collect(publish);
+    try t.expectEqual(1, listed.len);
+    try t.expect(std.mem.endsWith(u8, listed[0], " (3 bytes)"));
+    try tmp.dir.writeFile(io, .{ .sub_path = "e\u{301} #.htm", .data = "another" });
+    const result = try client.run(.{ .publish = publish });
     try t.expectEqualStrings("active", result.object.get("status").?.string);
     try t.expectEqual(0, result.object.get("skipped").?.array.items.len);
     try t.expect((try client.run(.list)).object.contains("links"));
