@@ -566,8 +566,8 @@ pub fn setWorkspaceChatPaneDraftForProject(self: anytype, project_index: usize, 
     } else {
         thread.setDraft(value);
     }
-    project.selected_thread_index = thread_index;
-    if (self.project_controller.selected_index == project_index) {
+    // The chat in the focused tab stays the one being typed in.
+    if (self.project_controller.selected_index == project_index and project.currentThreadIndex() == thread_index) {
         self.terminal_controller.focused = false;
         self.syncPaletteComposerFromDraft();
     }

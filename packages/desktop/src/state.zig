@@ -22814,7 +22814,11 @@ test "tabs keep their chats when another one than the shown is selected" {
     try expectTabsKeepTheirChats(.wrong_chat_selected);
 }
 
-const TabStepForTest = enum { archived_elsewhere, moved_elsewhere, pinned_closed_elsewhere, archived_elsewhere_unsaved_focus, archived_elsewhere_other_tab, reopened_elsewhere_unsaved_focus, archived_here, wrong_chat_selected };
+test "tabs keep their chats when an agent sets a draft in the tab beside" {
+    try expectTabsKeepTheirChats(.draft_set_beside);
+}
+
+const TabStepForTest = enum { archived_elsewhere, moved_elsewhere, pinned_closed_elsewhere, archived_elsewhere_unsaved_focus, archived_elsewhere_other_tab, reopened_elsewhere_unsaved_focus, archived_here, draft_set_beside, wrong_chat_selected };
 
 fn expectTabsKeepTheirChats(step: TabStepForTest) !void {
     const allocator = std.testing.allocator;
@@ -22980,6 +22984,15 @@ fn expectTabsKeepTheirChats(step: TabStepForTest) !void {
             }
             try std.testing.expect(state.routePaletteComposerTextInput("x"));
             try std.testing.expect(std.mem.find(u8, state.currentDraft(), "x") != null);
+        },
+        .draft_set_beside => {
+            try Chats.refresh(&state, 1, &.{ one, two, three }, all, 0);
+            try std.testing.expect(state.focusWorkspacePane(0, 2));
+            for ([_]WorkspacePaneId{ 3, 2 }) |pane_id| {
+                try std.testing.expect(try state.setWorkspaceChatPaneDraftForProject(0, pane_id, "from an agent", false));
+                try std.testing.expectEqualStrings("from an agent", state.project_controller.projects.items[0].threads.items[pane_id - 1].currentDraft());
+                try Chats.expect(&state, "1:one *2:two 3:three");
+            }
         },
         .archived_here => {
             try Chats.refresh(&state, 1, &.{ one, two, three }, all, 0);
