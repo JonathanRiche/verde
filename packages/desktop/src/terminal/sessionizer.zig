@@ -47680,6 +47680,84 @@ test "a phone limited to supervised hears about a level what its app was built f
     }), case[2]);
 }
 
+test "a limited device writes back a chat it read, with the pictures of its unsent message" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: SwitchTest = undefined;
+    try t.start();
+    defer t.stop();
+    const daemon = &t.daemon;
+    const A = AccessTest;
+    const phone = try A.device(daemon, arena, .supervised);
+    const full = try A.device(daemon, arena, null);
+    // The person's own, from a place where the device can't name any. One of
+    // the files is gone by now.
+    var other = std.testing.tmpDir(.{});
+    defer other.cleanup();
+    try other.dir.writeFile(std.testing.io, .{ .sub_path = "one.png", .data = "x" });
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const place = buffer[0..try other.dir.realPath(std.testing.io, &buffer)];
+    const pictures = [_]store_protocol.Attachment{
+        .{ .path = try std.fs.path.join(arena, &.{ place, "one.png" }), .mime = "image/png", .byte_size = 1 },
+        .{ .path = try std.fs.path.join(arena, &.{ place, "gone.png" }), .mime = "image/png", .byte_size = 2 },
+    };
+    const S = struct {
+        fn save(d: *Daemon, a: std.mem.Allocator, device: []const u8, thread: std.json.Value) !std.json.Value {
+            A.requests += 1;
+            return A.from(d, a, device, store_protocol.METHOD_CHAT_THREAD_UPSERT, .{
+                .mutation = .{ .request_key = try a.print("back:{d}", .{A.requests}), .client_id = A.client[0..A.client_len] },
+                .workspace_id = "ws",
+                .thread = thread,
+            });
+        }
+        fn read(d: *Daemon, a: std.mem.Allocator, device: []const u8, chat: []const u8) !std.json.Value {
+            return (try testIssueResult(try A.from(d, a, device, "chat.thread.get", .{ .workspace_id = "ws", .local_thread_id = chat }))).get("thread").?;
+        }
+        fn put(a: std.mem.Allocator, thread: *std.json.Value, list: []const store_protocol.Attachment) !void {
+            for ([_][]const u8{ "draft_image", "draft_images" }, [_][]const u8{ try std.json.Stringify.valueAlloc(a, list[0], .{}), try std.json.Stringify.valueAlloc(a, list, .{}) }) |field, raw|
+                try thread.object.put(a, field, try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{}));
+        }
+        /// Title, first picture, the others.
+        fn saved(d: *Daemon, a: std.mem.Allocator, chat: []const u8) ![3][]const u8 {
+            const svc = d.store_service.?;
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            const row = (try svc.store.conn.row("select title, coalesce(draft_image_path, ''), coalesce(draft_images_json, '') from threads where local_thread_id = ?1", .{chat})).?;
+            defer row.deinit();
+            return .{ try a.dupe(u8, row.text(0)), try a.dupe(u8, row.text(1)), try a.dupe(u8, row.text(2)) };
+        }
+    };
+    for ([_][]const u8{ "supervised", "full_access" }) |level| {
+        errdefer std.debug.print("{s}\n", .{level});
+        _ = try testIssueResult(try A.open(daemon, arena, level, "codex", level, .{}));
+        var before = try S.read(daemon, arena, full, level);
+        try before.object.put(arena, "draft", .{ .string = "look at these" });
+        try S.put(arena, &before, &pictures);
+        _ = try testIssueResult(try S.save(daemon, arena, full, before));
+        const kept = try S.saved(daemon, arena, level);
+        try std.testing.expectEqualStrings(pictures[0].path, kept[1]);
+        try std.testing.expect(std.mem.indexOf(u8, kept[2], "gone.png") != null);
+
+        var thread = try S.read(daemon, arena, phone, level);
+        try thread.object.put(arena, "title", .{ .string = "Renamed" });
+        try std.testing.expectEqualStrings(pictures[0].path, jsonString(thread.object.get("draft_image").?.object.get("path").?).?);
+        try std.testing.expectEqual(pictures.len, thread.object.get("draft_images").?.array.items.len);
+        _ = try testIssueResult(try S.save(daemon, arena, phone, thread));
+        const after = try S.saved(daemon, arena, level);
+        try std.testing.expectEqualStrings("Renamed", after[0]);
+        for (kept[1..], after[1..]) |old, now| try std.testing.expectEqualStrings(old, now);
+        try std.testing.expectEqualStrings(level, try A.saved(daemon, arena, level));
+
+        // Only in the chat that has them.
+        try thread.object.put(arena, "local_thread_id", .{ .string = "another" });
+        const refused = try S.save(daemon, arena, phone, thread);
+        try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(refused));
+        try std.testing.expectEqualStrings(limited_device.PICTURE, refused.object.get("error").?.object.get("message").?.string);
+        try std.testing.expectEqualStrings("missing", try A.saved(daemon, arena, "another"));
+    }
+}
+
 test "a chat that works for a limited device gets no more done than the device" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
