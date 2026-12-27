@@ -1826,6 +1826,13 @@ test "K-14 contract: real core pairs, syncs, runs an approval turn, and signs ou
         }
     }.pred);
     try std.testing.expectEqualStrings("succeeded", core.operationState("k14-photo-send"));
+    // It went out with full access, which the host didn't have, and the computer's draft is still there.
+    {
+        const kept = try storedRow(&core);
+        try std.testing.expectEqualStrings("full_access", str(kept, "access_mode"));
+        try std.testing.expectEqualStrings("from the computer", str(kept, "draft"));
+        try std.testing.expectEqualStrings("/tmp/shot.png", str(items(get(kept, "draft_images"))[0], "path"));
+    }
     // The attached video plays and saves by chat and attachment id through the daemon and gateway.
     {
         var reference: []const u8 = "";

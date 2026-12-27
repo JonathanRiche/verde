@@ -18,13 +18,13 @@ const E = h.ApiError;
 const eq = h.eq;
 const add = c.append;
 const A = std.mem.Allocator;
-const Kind = enum { page, legacy, tail, followup_tail, followup_page, followup_legacy, register, upsert, create, append, commit, start, cancel, approve, steer, ask, shell, slash_list, slash_run, access_register, access_read, access_save, model_list, mentions, history, react, question_list, question_answer };
+const Kind = enum { page, legacy, tail, followup_tail, followup_page, followup_legacy, register, upsert_read, upsert, create, append, commit, start, cancel, approve, steer, ask, shell, slash_list, slash_run, access_register, access_read, access_save, model_list, mentions, history, react, question_list, question_answer };
 const Request = struct { id: u64, thread: usize, kind: Kind, intent: []const u8 = "", cursor: ?[]const u8 = null, reconcile: bool = false, epoch: u64 = 0 };
 /// `orchestration_note` for a `send`/queued follow-up with `voice: true` (exact text is a
 /// cross-platform contract; the daemon appends it to the provider prompt only).
 pub const VOICE_NOTE = "<voice_turn>The user spoke this message aloud from their phone and will hear your reply read aloud. Start with one short spoken acknowledgement sentence before using tools. Keep the reply brief and conversational: plain sentences, no markdown, no code blocks, no tables, no lists of file paths; say numbers and names naturally. Put anything long in a follow-up chat instead of reading it out.</voice_turn>";
 /// `route`: the manifest route `chat.turn.start` used for a thread without repository metadata.
-const Send = struct { intent: []const u8, revision: u64, text: []const u8, inputs: []const wire.AttachmentInput, settings: store.Thread, turn_id: []const u8, message_id: []const u8, attachments: []const m.Attachment = &.{}, index: usize = 0, offset: usize = 0, chunk: usize = 0, sent_bytes: usize = 0, followup: bool = false, voice: bool = false, route: ?ManifestRoute = null, reply: ?m.Reply = null };
+const Send = struct { intent: []const u8, revision: u64, text: []const u8, inputs: []const wire.AttachmentInput, settings: store.Thread, turn_id: []const u8, message_id: []const u8, attachments: []const m.Attachment = &.{}, index: usize = 0, offset: usize = 0, chunk: usize = 0, sent_bytes: usize = 0, followup: bool = false, voice: bool = false, route: ?ManifestRoute = null, reply: ?m.Reply = null, conflicts: u8 = 0 };
 const Saved = struct { version: u32 = 1, revision: u64 = 0, text: []const u8 = "", inputs: []const wire.AttachmentInput = &.{}, selection: m.Selection = .{}, selection_base: ?m.Selection = null, supervise: bool = false, access_revision: u64 = 0, followup: ?m.Followup = null, followup_inputs: []const wire.AttachmentInput = &.{}, followup_settings: ?store.Thread = null, route: []const u8 = "", reply: ?m.Reply = null, followup_reply: ?m.Reply = null };
 const ReactionOverride = struct { message_id: []const u8, reactions: []const m.Reaction };
 const ReactionPending = struct { intent: []const u8, message_id: []const u8, before: ?[]const m.Reaction };
@@ -497,9 +497,6 @@ fn metadata(t: *const Thread) store.Thread {
     var out = t.metadata;
     out.messages = &.{};
     out.message_offset = 0;
-    out.draft = "";
-    out.draft_images = &.{};
-    out.draft_image = null;
     // Sending makes a draft chat visible to other clients, as the web does.
     out.committed = true;
     const next_provider = t.saved.selection.provider orelse out.provider;
@@ -519,12 +516,11 @@ fn optEq(a_opt: ?[]const u8, b_opt: ?[]const u8) bool {
     if (a_opt == null or b_opt == null) return false;
     return eq(a_opt.?, b_opt.?);
 }
-/// Skip the extra `daemon.client.register` + `chat.thread.upsert` RTTs when the
-/// thread is already committed on the host with unchanged settings and no host draft:
+/// Skip the extra `daemon.client.register`, read and `chat.thread.upsert` RTTs when the
+/// thread is already committed on the host with unchanged settings:
 /// `chat.turn.start` already carries and persists the thread's full metadata.
 fn needsUpsert(t: *const Thread, settings: store.Thread) bool {
     if (!t.metadata.committed) return true;
-    if (t.metadata.draft.len > 0) return true;
     if (!eq(t.metadata.provider, settings.provider)) return true;
     if (!eq(t.metadata.title, settings.title)) return true;
     if (!optEq(c.canonicalModel(t.metadata.provider, t.metadata.model_ref), settings.model_ref)) return true;
@@ -541,10 +537,52 @@ fn upsert(tx: *h.Transaction, i: usize) E!void {
         try call(tx, i, .register, "daemon.client.register", .{ .persistent = false }, true, send.intent);
         return;
     }
-    var settings = send.settings;
+    try readRow(tx, i, .upsert_read, send.intent);
+}
+/// Saves the settings of a send. What the computer has typed in the chat, or attached there, stays:
+/// the draft that was sent only ever was on this phone.
+fn writeSettings(tx: *h.Transaction, request: Request, result: V) E!void {
+    const i = request.thread;
+    const t = &tx.state.chat.threads[i];
+    const found = try foundRow(tx, request, result) orelse return;
+    const row = try parseRow(tx, found) orelse return failed(tx, request, err("invalid_thread"), false);
+    return saveSettings(tx, i, row, if (t.send.?.conflicts >= 3) null else p.uint(p.get(result, "store_revision")));
+}
+fn saveSettings(tx: *h.Transaction, i: usize, stored: store.Thread, expected: ?u64) E!void {
+    const t = &tx.state.chat.threads[i];
+    const send = t.send.?;
+    var row = stored;
+    // Another provider can't continue the session.
+    if (!eq(row.provider, send.settings.provider)) row.provider_thread_id = null;
+    inline for (.{ "committed", "provider", "model_ref", "reasoning_effort", "reasoning_variant", "fast_mode" }) |name| @field(row, name) = @field(send.settings, name);
     // Left out, the host keeps the level or takes full access, depending on its version.
-    settings.access_mode = settings.access_mode orelse FULL_ACCESS;
-    try call(tx, i, .upsert, "chat.thread.upsert", .{ .workspace_id = t.workspace_id, .thread = settings, .mutation = .{ .client_id = tx.state.chat.client_id.?, .request_key = send.turn_id } }, true, send.intent);
+    row.access_mode = send.settings.access_mode orelse FULL_ACCESS;
+    // Every write has its own key: the host refuses a known key whose row changed.
+    try call(tx, i, .upsert, "chat.thread.upsert", .{ .workspace_id = t.workspace_id, .thread = row, .mutation = .{ .client_id = tx.state.chat.client_id.?, .request_key = try std.fmt.allocPrint(tx.allocator(), "{s}:{d}", .{ send.turn_id, tx.state.next_id }), .expected_store_revision = expected } }, true, send.intent);
+}
+/// The host stores whole rows and its lists leave out what another device typed there, so a row is
+/// read before it is written back. `chat.thread.get` leaves the draft's images out up to v0.1.137.
+fn readRow(tx: *h.Transaction, i: usize, kind: Kind, intent_id: []const u8) E!void {
+    try call(tx, i, kind, "core.snapshot", .{ .workspace_id = tx.state.chat.threads[i].workspace_id, .scopes = [_][]const u8{"store"} }, false, intent_id);
+}
+/// Null while a closed chat, which the snapshot doesn't list, is read by itself.
+fn foundRow(tx: *h.Transaction, request: Request, result: V) E!?V {
+    const t = &tx.state.chat.threads[request.thread];
+    if (p.get(result, "snapshot") != .object) return p.get(result, "thread");
+    const found = @import("sync.zig").sourceThread(result, t.workspace_id, t.id);
+    if (found != .null) return found;
+    try call(tx, request.thread, request.kind, "chat.thread.get", .{ .workspace_id = t.workspace_id, .local_thread_id = t.id, .message_limit = @as(u32, 0) }, false, request.intent);
+    return null;
+}
+fn parseRow(tx: *h.Transaction, found: V) E!?store.Thread {
+    if (found != .object) return null;
+    var row = std.json.parseFromValueLeaky(store.Thread, tx.allocator(), found, .{ .ignore_unknown_fields = true }) catch |e| {
+        if (e == error.OutOfMemory) return error.OutOfMemory;
+        return null;
+    };
+    row.messages = &.{};
+    row.message_offset = 0;
+    return row;
 }
 const SUPERVISED = "supervised";
 const FULL_ACCESS = "full_access";
@@ -579,14 +617,12 @@ pub fn accessError(state: *const h.State, thread_id: []const u8) ?h.LocalError {
     for (state.chat.threads) |t| if (eq(t.id, thread_id)) return t.access_error;
     return null;
 }
-/// Saves only the chat's access. The host stores whole rows and its lists leave out what another
-/// device typed there, so the row is read first and written back with nothing else changed.
+/// Saves only the chat's access: nothing else in its row changes.
 fn saveAccess(tx: *h.Transaction, i: usize, access: []const u8, intent_id: []const u8) E!void {
     const t = &tx.state.chat.threads[i];
     t.access_saving = access;
     if (tx.state.chat.client_id == null) return call(tx, i, .access_register, "daemon.client.register", .{ .persistent = false }, true, intent_id);
-    // The chat's whole row, which is written back. `chat.thread.get` leaves the draft's images out.
-    try call(tx, i, .access_read, "core.snapshot", .{ .workspace_id = t.workspace_id, .scopes = [_][]const u8{"store"} }, false, intent_id);
+    try readRow(tx, i, .access_read, intent_id);
 }
 fn writeAccess(tx: *h.Transaction, request: Request, result: V) E!void {
     const i = request.thread;
@@ -597,18 +633,10 @@ fn writeAccess(tx: *h.Transaction, request: Request, result: V) E!void {
         t.access_saving = null;
         return if (t.slash_waiting) |run| runSlash(tx, i, run);
     }
-    const found = if (p.get(result, "snapshot") == .object) @import("sync.zig").sourceThread(result, t.workspace_id, t.id) else p.get(result, "thread");
-    // Only open chats are listed. Of a closed one the draft's images are lost.
-    if (found == .null and p.get(result, "snapshot") == .object) return call(tx, i, .access_read, "chat.thread.get", .{ .workspace_id = t.workspace_id, .local_thread_id = t.id, .message_limit = @as(u32, 0) }, false, request.intent);
-    if (found != .object) return accessFailed(tx, request, err("invalid_thread"));
-    var row = std.json.parseFromValueLeaky(store.Thread, tx.allocator(), found, .{ .ignore_unknown_fields = true }) catch |e| {
-        if (e == error.OutOfMemory) return error.OutOfMemory;
-        return accessFailed(tx, request, err("invalid_thread"));
-    };
+    const found = try foundRow(tx, request, result) orelse return;
+    var row = try parseRow(tx, found) orelse return accessFailed(tx, request, err("invalid_thread"));
     const revision = p.uint(p.get(result, "store_revision"));
     if (supervised(access) == supervised(row.access_mode)) return accessSaved(tx, i, revision);
-    row.messages = &.{};
-    row.message_offset = 0;
     row.access_mode = access;
     // Another write since the read makes this one a conflict, and the row is read again. On a host
     // where that keeps happening the switch counts more than the rest of the row. Each write has its
@@ -2221,6 +2249,15 @@ fn failed(tx: *h.Transaction, request: Request, failure: h.LocalError, fallback:
     }
     const rpc_code = failure.rpc_code orelse "";
     if (request.kind == .access_register or request.kind == .access_read or request.kind == .access_save) return accessFailed(tx, request, failure);
+    if (t.send) |*send| {
+        // Another write since the read: the row is read again (see `writeAccess`).
+        if (request.kind == .upsert and eq(rpc_code, "conflict") and send.conflicts < 3) {
+            send.conflicts += 1;
+            return upsert(tx, request.thread);
+        }
+        // The host doesn't have the chat yet.
+        if (request.kind == .upsert_read and (eq(rpc_code, "resource_not_found") or eq(rpc_code, "not_found"))) return saveSettings(tx, request.thread, send.settings, null);
+    }
     if (request.kind == .ask and eq(rpc_code, "rate_limited")) {
         var limited = failure;
         limited.message = "Wait for the current reply or try again shortly. Your draft is kept.";
@@ -2328,7 +2365,7 @@ fn failed(tx: *h.Transaction, request: Request, failure: h.LocalError, fallback:
             f.can_retry = true;
             try persist(tx, request.thread);
         }
-    } else if (t.send != null and (request.kind == .register or request.kind == .upsert or request.kind == .create or request.kind == .append or request.kind == .commit or request.kind == .start)) {
+    } else if (t.send != null and (request.kind == .register or request.kind == .upsert_read or request.kind == .upsert or request.kind == .create or request.kind == .append or request.kind == .commit or request.kind == .start)) {
         if (t.send.?.followup) if (t.saved.followup) |*f| {
             f.delivery = if (eq(failure.delivery orelse "", "uncertain")) "uncertain" else "unsent";
             f.paused = true;
@@ -2372,6 +2409,7 @@ fn receiveResult(tx: *h.Transaction, request: Request, result: V) E!void {
             try upsert(tx, i);
             return;
         },
+        .upsert_read => return writeSettings(tx, request, result),
         .upsert => {
             try uploadNext(tx, i);
             return;
@@ -3131,7 +3169,7 @@ fn validFollowup(f: m.Followup) bool {
 fn hasInFlightSend(state: *const h.State, i: usize, t: *const Thread) bool {
     if (t.send != null or t.followup_dispatch) return true;
     if (t.saved.followup) |f| if (eq(f.delivery, "sending")) return true;
-    for (state.chat.requests) |r| if (r.thread == i and (r.kind == .steer or r.kind == .start or r.kind == .upsert or r.kind == .register or r.kind == .create or r.kind == .append or r.kind == .commit)) return true;
+    for (state.chat.requests) |r| if (r.thread == i and (r.kind == .steer or r.kind == .start or r.kind == .upsert_read or r.kind == .upsert or r.kind == .register or r.kind == .create or r.kind == .append or r.kind == .commit)) return true;
     return false;
 }
 

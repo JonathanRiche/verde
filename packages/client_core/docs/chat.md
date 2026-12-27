@@ -25,11 +25,15 @@ The shared `transcript_apply` reducer assembles streamed messages, tools and
 diffs. Unknown provider events have a readable system-row fallback.
 
 Sending freezes the draft and settings, creates an optimistic user row,
-registers an ephemeral store client if necessary, upserts metadata without
-transcript bodies, uploads image bytes through create/ordered append/commit,
+registers an ephemeral store client if necessary, saves changed settings (or the
+first message of a chat) in the chat's own row, uploads image bytes through create/ordered append/commit,
 then starts a stable turn/message ID and tails it. Append acknowledgements must
 match the transmitted offset. A successful start clears only the submitted
-draft revision. Ambiguous mutations are visible as uncertain and never replay
+draft revision, which only ever was on this phone: the draft and images the
+computer keeps in the row stay. As for the access below, the row is read before
+it is written back, again after a conflict, and nothing is sent if it can't be
+read. Only a chat the host doesn't have yet is written as the phone knows it.
+Ambiguous mutations are visible as uncertain and never replay
 automatically. An immediate transcript refresh after start also surfaces the
 A-09 gateway's durable access-cap notice while work is running.
 
@@ -49,7 +53,8 @@ message. The core reads the chat's whole row (`core.snapshot`, scope `store`, of
 workspace) and writes it back with only `access_mode` changed (`chat.thread.upsert`,
 guarded by the store revision), because the lists leave out the draft and its images
 from another device. A closed chat isn't in that answer: it is read with
-`chat.thread.get`, which leaves out the draft's images, so they are lost. Until the
+`chat.thread.get`, which leaves out the draft's images up to v0.1.137, so there they
+are lost. Until the
 host has it, the choice reads "Supervised (not saved yet)", a follow-up and New conversation wait, and
 messages, slash commands and voice requests carry or save it themselves. It is stored
 with the thread record and in `chat_index` (`unsaved`), so after a restart it is sent

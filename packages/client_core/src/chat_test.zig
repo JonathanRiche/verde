@@ -2934,9 +2934,7 @@ test "fast send skips register and upsert on committed unchanged thread and upse
     try g.draft("new thread reply");
     _ = try g.intent("send", .{ .draft_revision = try draftRevision(&g) });
     try g.reply("daemon.client.register", .{ .client_id = "fixture-client" });
-    const upsert = try g.params("chat.thread.upsert");
-    try expect(p.yes(p.get(p.get(upsert, "thread"), "committed")));
-    try g.reply("chat.thread.upsert", .{ .store_revision = 101 });
+    try expect(p.yes(p.get(try savesRow(&g, .{ .committed = false }), "committed")));
     const start2 = try g.params("chat.turn.start");
     try eql("new thread reply", p.s(start2, "prompt"));
 }
@@ -4015,8 +4013,9 @@ fn pick(f: *Fixture, change: anytype) !void {
 fn shownSelection(f: *Fixture) !m.Selection {
     return std.json.parseFromValueLeaky(m.Selection, f.a(), p.get(p.get(try f.query("composer"), "data"), "selection"), .{});
 }
-/// Answers what comes before a save of the access; the host's row has these fields changed.
-fn readsAccess(f: *Fixture, fields: anytype) !void {
+/// Answers what comes before a save of the access or of a message's settings; the host's row has
+/// these fields changed.
+fn readsRow(f: *Fixture, fields: anytype) !void {
     if (countRpc(f, "daemon.client.register") > 0) try f.reply("daemon.client.register", .{ .client_id = "client" });
     const get = try f.params("core.snapshot");
     try eql(ws, p.s(get, "workspace_id"));
@@ -4024,13 +4023,15 @@ fn readsAccess(f: *Fixture, fields: anytype) !void {
     try expect(countRpc(f, "chat.thread.upsert") == 0);
     var row = try h.parse(f.a(), try h.encode(f.a(), f.host.state.sync.catalog[0]));
     const patch = try h.parse(f.a(), try h.encode(f.a(), fields));
-    var it = patch.object.iterator();
-    while (it.next()) |entry| try row.object.put(f.a(), entry.key_ptr.*, entry.value_ptr.*);
+    if (patch == .object) {
+        var it = patch.object.iterator();
+        while (it.next()) |entry| try row.object.put(f.a(), entry.key_ptr.*, entry.value_ptr.*);
+    }
     try f.reply("core.snapshot", .{ .store_revision = 41, .snapshot = .{ .workspaces = .{.{ .workspace_id = ws, .threads = .{row} }} } });
 }
-/// Lets the host save the access that was picked, and returns the row it got.
-fn savesAccess(f: *Fixture, fields: anytype) !V {
-    try readsAccess(f, fields);
+/// Lets the host save the access that was picked or a message's settings, and returns the row it got.
+fn savesRow(f: *Fixture, fields: anytype) !V {
+    try readsRow(f, fields);
     const params = try f.params("chat.thread.upsert");
     try expect(p.get(p.get(params, "mutation"), "expected_store_revision").integer == 41);
     try f.reply("chat.thread.upsert", .{ .store_revision = 42 });
@@ -4073,7 +4074,7 @@ test "Stop, change effort, send, leave and return keeps the effort in a chat sto
     _ = try f.intent("turn_cancel", .{ .turn_id = "fixture-turn" });
     try pick(&f, .{ .effort = @as(?[]const u8, "medium") });
     try pick(&f, .{ .access = @as(?[]const u8, "supervised") });
-    _ = try savesAccess(&f, .{ .access_mode = "full_access" });
+    _ = try savesRow(&f, .{ .access_mode = "full_access" });
     // The stop lands and the stopped turn's commit re-lists the row with its own settings.
     try f.tail(.{ .status = "aborted", .events = .{} });
     try f.recorded("chat.message.list", @embedFile("fixtures/chat/committed.json"));
@@ -4081,11 +4082,7 @@ test "Stop, change effort, send, leave and return keeps the effort in a chat sto
     try eql("medium", (try shownSelection(&f)).effort.?);
     try f.draft("Continue");
     _ = try f.intent("send", .{ .draft_revision = try draftRevision(&f) });
-    if (countRpc(&f, "daemon.client.register") > 0) try f.reply("daemon.client.register", .{ .client_id = "client" });
-    if (countRpc(&f, "chat.thread.upsert") > 0) {
-        try eql("medium", p.s(p.get(try f.params("chat.thread.upsert"), "thread"), "reasoning_effort"));
-        try f.reply("chat.thread.upsert", .{ .store_revision = 2 });
-    }
+    try eql("medium", p.s(try savesRow(&f, .{}), "reasoning_effort"));
     const start = try f.params("chat.turn.start");
     try eql("medium", p.s(start, "reasoning_effort"));
     try eql("supervised", p.s(start, "access_mode"));
@@ -4146,16 +4143,14 @@ test "a picked Default effort is shown as picked and sent as unset" {
     try expectEffort(&f, "");
     // It stays picked while other settings change, and until the host has it.
     try pick(&f, .{ .access = @as(?[]const u8, "supervised") });
-    _ = try savesAccess(&f, .{ .access_mode = "full_access" });
+    _ = try savesRow(&f, .{ .access_mode = "full_access" });
     try expectEffort(&f, "");
     // The host never sees "": an unset effort is its default.
     try f.draft("Continue");
     _ = try f.intent("send", .{ .draft_revision = try draftRevision(&f) });
-    if (countRpc(&f, "daemon.client.register") > 0) try f.reply("daemon.client.register", .{ .client_id = "client" });
-    const sent = p.get(try f.params("chat.thread.upsert"), "thread");
+    const sent = try savesRow(&f, .{});
     try expect(p.get(sent, "reasoning_effort") == .null);
     try expect(p.get(sent, "reasoning_variant") == .null);
-    try f.reply("chat.thread.upsert", .{ .store_revision = 2 });
     try expect(p.get(try f.params("chat.turn.start"), "reasoning_effort") == .null);
 }
 
@@ -4272,7 +4267,7 @@ test "a slash command runs with the access the chat shows, saved first when it w
             const second = try std.fmt.allocPrint(f.a(), "intent-{d}", .{f.serial});
             _ = try f.intent("slash_run", command);
             try eql("failed", receiptState(&f, second).?);
-            const saved = try savesAccess(&f, .{ .access_mode = case.chat });
+            const saved = try savesRow(&f, .{ .access_mode = case.chat });
             try eql(case.runs, p.s(saved, "access_mode"));
         } else try expect(countRpc(&f, "chat.thread.upsert") == 0);
 
@@ -4294,7 +4289,7 @@ test "a slash command runs with the access the chat shows, saved first when it w
     try f.reply("provider.slash.list", .{ .provider = "claude", .commands = .{.{ .id = "compact", .name = "/compact", .summary = "Compact", .usage = "/compact", .availability = "available", .requires_thread = false }} });
     const id = try std.fmt.allocPrint(f.a(), "intent-{d}", .{f.serial});
     _ = try f.intent("slash_run", .{ .command = "compact", .args = "" });
-    try readsAccess(&f, .{ .access_mode = "supervised" });
+    try readsRow(&f, .{ .access_mode = "supervised" });
     _ = try f.response("chat.thread.upsert", .null, .{ .code = "invalid_params", .message = "no" });
     try eql("failed", receiptState(&f, id).?);
     try expect(f.host.state.chat.threads[0].slash_waiting == null);
@@ -4334,12 +4329,8 @@ test "a waiting follow-up doesn't undo that the chat was lowered, but keeps the 
         });
         try f.recorded("chat.message.list", @embedFile("fixtures/chat/committed.json"));
         try drainStorage(&f);
-        if (f.host.state.chat.threads[0].saved.supervise) _ = try savesAccess(&f, .{ .access_mode = case.chat });
-        if (countRpc(&f, "daemon.client.register") > 0) try f.reply("daemon.client.register", .{ .client_id = "client" });
-        if (countRpc(&f, "chat.thread.upsert") > 0) {
-            try eql(case.runs, p.s(p.get(try f.params("chat.thread.upsert"), "thread"), "access_mode"));
-            try f.reply("chat.thread.upsert", .{ .store_revision = 2 });
-        }
+        if (f.host.state.chat.threads[0].saved.supervise) _ = try savesRow(&f, .{ .access_mode = case.chat });
+        if (countRpc(&f, "daemon.client.register") + countRpc(&f, "core.snapshot") > 0) try eql(case.runs, p.s(try savesRow(&f, .{}), "access_mode"));
         const start = try f.params("chat.turn.start");
         try eql("next", p.s(start, "prompt"));
         try eql(case.runs, p.s(start, "access_mode"));
@@ -4358,7 +4349,7 @@ test "a switch to Supervised is saved at once and changes nothing else in the ch
     try pick(&f, .{ .access = @as(?[]const u8, "supervised"), .effort = @as(?[]const u8, "high") });
     try eql(chat.SUPERVISED_UNSAVED, try accessLabel(&f));
     // Typed on the computer meanwhile; the host's lists don't carry it.
-    const row = try savesAccess(&f, .{ .access_mode = "full_access", .draft = "from the computer", .title = "Renamed", .reasoning_effort = "low" });
+    const row = try savesRow(&f, .{ .access_mode = "full_access", .draft = "from the computer", .title = "Renamed", .reasoning_effort = "low" });
     try eql("supervised", p.s(row, "access_mode"));
     try eql("from the computer", p.s(row, "draft"));
     try eql("Renamed", p.s(row, "title"));
@@ -4426,13 +4417,10 @@ test "a switch to Supervised without a connection survives a restart and goes be
     _ = try g.intent("followup_retry", .{ .followup_id = g.host.state.chat.threads[0].saved.followup.?.id });
     try drainStorage(&g);
     try expect(countRpc(&g, "chat.turn.start") == 0);
-    try eql("supervised", p.s(try savesAccess(&g, .{ .access_mode = "full_access" }), "access_mode"));
+    try eql("supervised", p.s(try savesRow(&g, .{ .access_mode = "full_access" }), "access_mode"));
     try drainStorage(&g);
     try expect(!chat.superviseWaits(&g.host.state, thread));
-    if (countRpc(&g, "chat.thread.upsert") > 0) {
-        try eql("supervised", p.s(p.get(try g.params("chat.thread.upsert"), "thread"), "access_mode"));
-        try g.reply("chat.thread.upsert", .{ .store_revision = 43 });
-    }
+    if (countRpc(&g, "core.snapshot") > 0) try eql("supervised", p.s(try savesRow(&g, .{ .access_mode = "supervised" }), "access_mode"));
     const start = try g.params("chat.turn.start");
     try eql("next", p.s(start, "prompt"));
     try eql("supervised", p.s(start, "access_mode"));
@@ -4453,7 +4441,7 @@ test "Supervised picked and taken back before it was sent sends nothing" {
     try pick(&f, .{ .access = @as(?[]const u8, "supervised") });
     if (countRpc(&f, "daemon.client.register") > 0) try f.reply("daemon.client.register", .{ .client_id = "client" });
     try pick(&f, .{ .access = @as(?[]const u8, "full_access") });
-    try readsAccess(&f, .{ .access_mode = "full_access" });
+    try readsRow(&f, .{ .access_mode = "full_access" });
     try expect(countRpc(&f, "chat.thread.upsert") == 0);
     try eql("full_access", (try shownSelection(&f)).access.?);
 }
@@ -4468,7 +4456,7 @@ test "a refused switch to Supervised is shown with the level that counts, and no
     _ = try f.intent("followup_submit", .{ .draft_revision = try draftRevision(&f), .kind = "queue" });
     try drainStorage(&f);
     try pick(&f, .{ .access = @as(?[]const u8, "supervised") });
-    try readsAccess(&f, .{ .access_mode = "full_access" });
+    try readsRow(&f, .{ .access_mode = "full_access" });
     _ = try f.response("chat.thread.upsert", .null, .{ .code = "invalid_params", .message = "no" });
     try drainStorage(&f);
     const view = try composerData(&f);
@@ -4488,16 +4476,16 @@ test "a busy or changed host gets the switch to Supervised again" {
     try hostWrites(&f, .{ .access_mode = "full_access" });
     try openClaude(&f, "opus");
     try pick(&f, .{ .access = @as(?[]const u8, "supervised") });
-    try readsAccess(&f, .{ .access_mode = "full_access" });
+    try readsRow(&f, .{ .access_mode = "full_access" });
     // Something else was written since the read: read again at once.
     _ = try f.response("chat.thread.upsert", .null, .{ .code = "conflict", .message = "changed" });
-    try readsAccess(&f, .{ .access_mode = "full_access", .title = "Renamed" });
+    try readsRow(&f, .{ .access_mode = "full_access", .title = "Renamed" });
     try eql("Renamed", p.s(p.get(try f.params("chat.thread.upsert"), "thread"), "title"));
     _ = try f.response("chat.thread.upsert", .null, .{ .code = "store_busy", .message = "busy" });
     try expect(countRpc(&f, "core.snapshot") == 0);
     try eql(chat.SUPERVISED_UNSAVED, try accessLabel(&f));
     try f.tick(1_000);
-    _ = try savesAccess(&f, .{ .access_mode = "full_access" });
+    _ = try savesRow(&f, .{ .access_mode = "full_access" });
     try eql("Supervised", try accessLabel(&f));
 }
 
@@ -4510,8 +4498,11 @@ test "a message sent right after the switch to Supervised carries it" {
     try pick(&f, .{ .access = @as(?[]const u8, "supervised") });
     _ = try f.intent("send", .{ .draft_revision = try draftRevision(&f) });
     while (countRpc(&f, "daemon.client.register") > 0) try f.reply("daemon.client.register", .{ .client_id = "client" });
-    try eql("supervised", p.s(p.get(try f.params("chat.thread.upsert"), "thread"), "access_mode"));
-    try f.reply("chat.thread.upsert", .{ .store_revision = 2 });
+    while (countRpc(&f, "core.snapshot") > 0) try f.reply("core.snapshot", .{ .store_revision = 41, .snapshot = .{ .workspaces = .{.{ .workspace_id = ws, .threads = .{f.host.state.sync.catalog[0]} }} } });
+    while (countRpc(&f, "chat.thread.upsert") > 0) {
+        try eql("supervised", p.s(p.get(try f.params("chat.thread.upsert"), "thread"), "access_mode"));
+        try f.reply("chat.thread.upsert", .{ .store_revision = 42 });
+    }
     try eql("supervised", p.s(try f.params("chat.turn.start"), "access_mode"));
 }
 
@@ -4530,7 +4521,7 @@ test "a phone paired with Chat access that raises the level sees the one that co
     try pick(&f, .{ .access = @as(?[]const u8, "full_access") });
     try f.draft("Continue");
     _ = try f.intent("send", .{ .draft_revision = try draftRevision(&f) });
-    if (countRpc(&f, "daemon.client.register") > 0) try f.reply("daemon.client.register", .{ .client_id = "client" });
+    try readsRow(&f, .{});
     _ = try f.response("chat.thread.upsert", .null, .{ .code = "access_denied", .message = "no" });
     try drainStorage(&f);
     try eql("supervised", (try shownSelection(&f)).access.?);
@@ -4541,7 +4532,7 @@ test "a phone paired with Chat access that raises the level sees the one that co
 
     // A message that is refused for another reason doesn't say that.
     _ = try f.intent("send", .{ .draft_revision = try draftRevision(&f) });
-    if (countRpc(&f, "chat.thread.upsert") > 0) try f.reply("chat.thread.upsert", .{ .store_revision = 2 });
+    if (countRpc(&f, "core.snapshot") > 0) _ = try savesRow(&f, .{});
     _ = try f.response("chat.turn.start", .null, .{ .code = "access_denied", .message = "outside the workspace" });
     try expect(!h.eq(chat_phone, p.s(p.get(try composerData(&f), "error"), "message")));
 
@@ -4550,7 +4541,7 @@ test "a phone paired with Chat access that raises the level sees the one that co
     _ = try f.intent("slash_search", .{ .query = "" });
     try f.reply("provider.slash.list", .{ .provider = "claude", .commands = .{.{ .id = "compact", .name = "/compact", .summary = "Compact", .usage = "/compact", .availability = "available", .requires_thread = false }} });
     _ = try f.intent("slash_run", .{ .command = "compact", .args = "" });
-    try readsAccess(&f, .{ .access_mode = "supervised" });
+    try readsRow(&f, .{ .access_mode = "supervised" });
     _ = try f.response("chat.thread.upsert", .null, .{ .code = "access_denied", .message = "no" });
     try eql("supervised", p.s(try f.params("provider.slash.run"), "access_mode"));
     try eql(chat_phone, p.s(p.get(try composerData(&f), "error"), "message"));
@@ -4573,7 +4564,7 @@ test "a host that restarts gets the switch to Supervised afterwards" {
         try setNetwork(&f, true);
         f.now += 1_000;
         _ = try f.event("timer_fired", .{ .timer_id = "unrelated", .generation = "0" });
-        _ = try savesAccess(&f, .{ .access_mode = "full_access" });
+        _ = try savesRow(&f, .{ .access_mode = "full_access" });
         try eql("Supervised", try accessLabel(&f));
     }
 }
@@ -4586,7 +4577,7 @@ test "Supervised that an older host overwrote with a message it had just accepte
         try openClaude(&f, "opus");
         if (turn) try f.seedTurn();
         try pick(&f, .{ .access = @as(?[]const u8, "supervised") });
-        _ = try savesAccess(&f, .{ .access_mode = "full_access" });
+        _ = try savesRow(&f, .{ .access_mode = "full_access" });
         // A list from before the save changes nothing.
         try hostLists(&f, 41, .{ .title = "Listed late" });
         try expect(countRpc(&f, "core.snapshot") == 0);
@@ -4596,7 +4587,7 @@ test "Supervised that an older host overwrote with a message it had just accepte
         try hostLists(&f, 43, .{ .access_mode = "full_access" });
         if (turn) {
             try eql(chat.SUPERVISED_UNSAVED, try accessLabel(&f));
-            _ = try savesAccess(&f, .{ .access_mode = "full_access" });
+            _ = try savesRow(&f, .{ .access_mode = "full_access" });
             try hostLists(&f, 44, .{ .access_mode = "supervised" });
             try hostLists(&f, 45, .{ .access_mode = "full_access" });
         }
@@ -4615,7 +4606,7 @@ test "a raise on the computer after the phone's was refused is shown and stays" 
         try f.draft("Continue");
         try pick(&f, .{ .access = @as(?[]const u8, "full_access") });
         _ = try f.intent("send", .{ .draft_revision = try draftRevision(&f) });
-        try f.reply("daemon.client.register", .{ .client_id = "client" });
+        try readsRow(&f, .{});
         _ = try f.response("chat.thread.upsert", .null, .{ .code = "access_denied", .message = "no" });
         try drainStorage(&f);
         f.now += later;
@@ -4668,7 +4659,7 @@ test "a chat lowered on the computer after a refused switch isn't raised by the 
     try hostWrites(&f, .{ .access_mode = "full_access" });
     try openClaude(&f, "opus");
     try pick(&f, .{ .access = @as(?[]const u8, "supervised") });
-    try readsAccess(&f, .{ .access_mode = "full_access" });
+    try readsRow(&f, .{ .access_mode = "full_access" });
     _ = try f.response("chat.thread.upsert", .null, .{ .code = "invalid_params", .message = "no" });
     try drainStorage(&f);
     try hostWrites(&f, .{ .access_mode = "supervised" });
@@ -4693,7 +4684,7 @@ test "a switch to Supervised is sent although the chat's record is unreadable or
         _ = try f.intent("thread_open", .{});
         _ = try f.storage(record, record == null);
         try eql(chat.SUPERVISED_UNSAVED, try accessLabel(&f));
-        try readsAccess(&f, .{ .access_mode = "full_access" });
+        try readsRow(&f, .{ .access_mode = "full_access" });
         try eql("supervised", p.s(p.get(try f.params("chat.thread.upsert"), "thread"), "access_mode"));
         try f.reply("chat.thread.upsert", .{ .store_revision = 42 });
         _ = try f.event("timer_fired", .{ .timer_id = "unrelated", .generation = "0" });
@@ -4713,7 +4704,7 @@ test "a switch to Supervised keeps an image attached to the draft on the compute
     try hostWrites(&f, .{ .access_mode = "full_access" });
     try openClaude(&f, "opus");
     try pick(&f, .{ .access = @as(?[]const u8, "supervised") });
-    const row = try savesAccess(&f, .{ .access_mode = "full_access", .tui_dock_id = 3, .draft_images = .{.{ .path = "/tmp/shot.png", .mime = "image/png", .byte_size = 7 }} });
+    const row = try savesRow(&f, .{ .access_mode = "full_access", .tui_dock_id = 3, .draft_images = .{.{ .path = "/tmp/shot.png", .mime = "image/png", .byte_size = 7 }} });
     try eql("/tmp/shot.png", p.s(p.rows(p.get(row, "draft_images"))[0], "path"));
     try expect(p.get(row, "tui_dock_id").integer == 3);
 }
@@ -4778,4 +4769,120 @@ test "an open chat hears when the phone's limit becomes known" {
     var announced = false;
     for (try chat.scopes(&tx, &f.host.state, false)) |selector| announced = announced or std.mem.startsWith(u8, selector, "composer:");
     try expect(announced);
+}
+
+/// What the computer has in the chat, and the phone's lists don't say.
+const on_the_computer = .{ .draft = "typed on the computer", .draft_images = .{.{ .path = "/tmp/shot.png", .mime = "image/png", .byte_size = 7 }}, .tui_dock_id = 7, .title = "Renamed there", .pinned = true };
+fn keepsTheComputers(row: V) !void {
+    try eql("typed on the computer", p.s(row, "draft"));
+    try eql("/tmp/shot.png", p.s(p.rows(p.get(row, "draft_images"))[0], "path"));
+    try expect(p.get(row, "tui_dock_id").integer == 7);
+    try eql("Renamed there", p.s(row, "title"));
+    try expect(p.yes(p.get(row, "pinned")));
+}
+
+test "a message with other settings keeps what the computer has typed in the chat, and clears only the phone's draft" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try openCodex(&f, "high", null);
+    try pick(&f, .{ .effort = @as(?[]const u8, "low") });
+    try f.draft("from the phone");
+    _ = try f.intent("send", .{ .draft_revision = try draftRevision(&f) });
+    const row = try savesRow(&f, on_the_computer);
+    try keepsTheComputers(row);
+    try eql("low", p.s(row, "reasoning_effort"));
+    const start = try f.params("chat.turn.start");
+    try eql("from the phone", p.s(start, "prompt"));
+    try f.reply("chat.turn.start", .{ .turn_id = p.s(start, "turn_id") });
+    try drainStorage(&f);
+    try eql("", f.host.state.chat.threads[0].saved.text);
+}
+
+test "the first message of a chat the computer wrote a draft in keeps that draft" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    @constCast(&f.host.state.chat.threads[0]).metadata.committed = false;
+    try f.draft("from the phone");
+    _ = try f.intent("send", .{ .draft_revision = try draftRevision(&f) });
+    const row = try savesRow(&f, on_the_computer);
+    try keepsTheComputers(row);
+    try expect(p.yes(p.get(row, "committed")));
+    // Another agent can't continue the session.
+    var g = try Fixture.init();
+    defer g.deinit();
+    try openCodex(&g, null, null);
+    try pick(&g, .{ .provider = @as(?[]const u8, "claude"), .model = @as(?[]const u8, null), .effort = @as(?[]const u8, null), .speed = @as(?[]const u8, null) });
+    try g.draft("from the phone");
+    _ = try g.intent("send", .{ .draft_revision = try draftRevision(&g) });
+    const switched = try savesRow(&g, .{ .draft = "typed on the computer", .provider_thread_id = "session" });
+    try eql("claude", p.s(switched, "provider"));
+    try expect(p.get(switched, "provider_thread_id") == .null);
+    try eql("typed on the computer", p.s(switched, "draft"));
+}
+
+test "what the computer types while a message's settings are saved stays" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try openCodex(&f, "high", null);
+    try pick(&f, .{ .effort = @as(?[]const u8, "low") });
+    try f.draft("from the phone");
+    _ = try f.intent("send", .{ .draft_revision = try draftRevision(&f) });
+    var keys: [4][]const u8 = undefined;
+    for (&keys, 0..) |*request_key, n| {
+        try readsRow(&f, .{ .draft = try std.fmt.allocPrint(f.a(), "typed {d}", .{n}) });
+        const params = try f.params("chat.thread.upsert");
+        try eql(try std.fmt.allocPrint(f.a(), "typed {d}", .{n}), p.s(p.get(params, "thread"), "draft"));
+        const mutation = p.get(params, "mutation");
+        // A computer that never rests doesn't keep the message from going out.
+        try expect((p.get(mutation, "expected_store_revision") == .null) == (n == 3));
+        request_key.* = p.s(mutation, "request_key");
+        for (keys[0..n]) |earlier| try expect(!h.eq(earlier, request_key.*));
+        if (n < 3) _ = try f.response("chat.thread.upsert", .null, .{ .code = "conflict", .message = "changed" });
+    }
+    try f.reply("chat.thread.upsert", .{ .store_revision = 50 });
+    try eql("from the phone", p.s(try f.params("chat.turn.start"), "prompt"));
+}
+
+test "a message's settings are saved in a closed chat's row too, and in a chat the computer doesn't have yet" {
+    for ([_]bool{ true, false }) |stored| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        try openCodex(&f, "high", null);
+        try pick(&f, .{ .effort = @as(?[]const u8, "low") });
+        try f.draft("from the phone");
+        _ = try f.intent("send", .{ .draft_revision = try draftRevision(&f) });
+        try f.reply("daemon.client.register", .{ .client_id = "client" });
+        try f.reply("core.snapshot", .{ .store_revision = 41, .snapshot = .{ .workspaces = .{.{ .workspace_id = ws, .threads = .{} }} } });
+        try expect(countRpc(&f, "chat.thread.upsert") == 0);
+        if (stored) {
+            var row = try h.parse(f.a(), try h.encode(f.a(), f.host.state.sync.catalog[0]));
+            try row.object.put(f.a(), "draft", .{ .string = "typed on the computer" });
+            try f.reply("chat.thread.get", .{ .thread = row, .store_revision = 41 });
+        } else _ = try f.response("chat.thread.get", .null, .{ .code = "resource_not_found", .message = "chat thread not found" });
+        const row = p.get(try f.params("chat.thread.upsert"), "thread");
+        try eql(if (stored) "typed on the computer" else "", p.s(row, "draft"));
+        try eql("low", p.s(row, "reasoning_effort"));
+        try f.reply("chat.thread.upsert", .{ .store_revision = 42 });
+        try eql("from the phone", p.s(try f.params("chat.turn.start"), "prompt"));
+    }
+}
+
+test "nothing is saved over a chat that can't be read, and the message stays on the phone" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try openCodex(&f, "high", null);
+    try pick(&f, .{ .effort = @as(?[]const u8, "low") });
+    try f.draft("from the phone");
+    const id = try std.fmt.allocPrint(f.a(), "intent-{d}", .{f.serial});
+    _ = try f.intent("send", .{ .draft_revision = try draftRevision(&f) });
+    try f.reply("daemon.client.register", .{ .client_id = "client" });
+    _ = try f.response("core.snapshot", .null, .{ .code = "store_unavailable", .message = "The store is busy" });
+    try expect(countRpc(&f, "chat.thread.upsert") == 0 and countRpc(&f, "chat.turn.start") == 0);
+    try eql("failed", receiptState(&f, id).?);
+    try eql("from the phone", f.host.state.chat.threads[0].saved.text);
+    // Sending again works.
+    _ = try f.intent("send", .{ .draft_revision = try draftRevision(&f) });
+    try keepsTheComputers(try savesRow(&f, on_the_computer));
+    try eql("from the phone", p.s(try f.params("chat.turn.start"), "prompt"));
 }
