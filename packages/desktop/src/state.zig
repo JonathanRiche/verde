@@ -8528,16 +8528,16 @@ pub const AppState = struct {
 
         var removed = project.removeThreadAtIndex(thread_index);
         const committed = removed.committed;
-        if (committed) {
-            // The close rides inside the next snapshot flush so the daemon
-            // flips the row cold in the same transaction that persists the
-            // layout without its pane. A separate immediate mutation let a
-            // foreign refresh observe the daemon's stale layout and clamp the
-            // dead pane ordinal onto another thread (duplicate panes).
-            self.lifecycle.queueThreadClose(self.allocator, project.id, removed.local_thread_id) catch |err| {
-                log.warn("failed to queue thread close: {s}", .{@errorName(err)});
-            };
-        }
+        // The close rides inside the next snapshot flush so the daemon
+        // flips the row cold in the same transaction that persists the
+        // layout without its pane. A separate immediate mutation let a
+        // foreign refresh observe the daemon's stale layout and clamp the
+        // dead pane ordinal onto another thread (duplicate panes). A chat
+        // nothing was sent in is named too: left out of a save, it only
+        // counts as deleted while its workspace is open.
+        self.lifecycle.queueThreadClose(self.allocator, project.id, removed.local_thread_id) catch |err| {
+            log.warn("failed to queue thread close: {s}", .{@errorName(err)});
+        };
         removed.deinit(self.allocator);
 
         if (project.threads.items.len == 0) {
@@ -23302,7 +23302,11 @@ test "tabs keep their chats when an agent sets a draft in the tab beside" {
     try expectTabsKeepTheirChats(.draft_set_beside);
 }
 
-const TabStepForTest = enum { archived_elsewhere, moved_elsewhere, pinned_closed_elsewhere, archived_elsewhere_unsaved_focus, archived_elsewhere_other_tab, reopened_elsewhere_unsaved_focus, archived_here, draft_set_beside, wrong_chat_selected, closed_elsewhere_with_a_box_open, archived_elsewhere_unfocused, renamed_beside, imported, moved_elsewhere_unsaved_focus, last_closed_elsewhere, last_workspace_closed_elsewhere, agent_uses_window };
+test "unsent chats: closing the tab names the chat in the next save" {
+    try expectTabsKeepTheirChats(.unsent_closed_here);
+}
+
+const TabStepForTest = enum { unsent_closed_here, archived_elsewhere, moved_elsewhere, pinned_closed_elsewhere, archived_elsewhere_unsaved_focus, archived_elsewhere_other_tab, reopened_elsewhere_unsaved_focus, archived_here, draft_set_beside, wrong_chat_selected, closed_elsewhere_with_a_box_open, archived_elsewhere_unfocused, renamed_beside, imported, moved_elsewhere_unsaved_focus, last_closed_elsewhere, last_workspace_closed_elsewhere, agent_uses_window };
 
 fn expectTabsKeepTheirChats(step: TabStepForTest) !void {
     const allocator = std.testing.allocator;
@@ -23627,6 +23631,18 @@ fn expectTabsKeepTheirChats(step: TabStepForTest) !void {
                 try std.testing.expectEqualStrings("from an agent", state.project_controller.projects.items[0].threads.items[pane_id - 1].currentDraft());
                 try Chats.expect(&state, "1:one *2:two 3:three");
             }
+        },
+        .unsent_closed_here => {
+            var unsent = two;
+            unsent.committed = false;
+            try Chats.refresh(&state, 1, &.{ one, unsent, three }, all, 0);
+            for ([_]WorkspacePaneId{ 2, 3 }, [_][]const u8{ "two", "three" }) |pane_id, id| {
+                try std.testing.expect(state.closeWorkspacePane(0, pane_id));
+                const closes = state.lifecycle.pending_thread_closes.items;
+                try std.testing.expectEqualStrings("ws", closes[closes.len - 1].workspace_id);
+                try std.testing.expectEqualStrings(id, closes[closes.len - 1].local_thread_id);
+            }
+            try Chats.expect(&state, "*1:one");
         },
         .archived_here => {
             try Chats.refresh(&state, 1, &.{ one, two, three }, all, 0);

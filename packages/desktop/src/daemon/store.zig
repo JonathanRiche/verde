@@ -2486,6 +2486,8 @@ pub const Store = struct {
         }
 
         for (snapshot.workspaces, 0..) |workspace, workspace_index| {
+            // Read before this save closes or reopens it.
+            const was_closed = (try self.workspaceArchived(workspace.workspace_id)) orelse false;
             try self.upsertSnapshotWorkspace(workspace, workspace_index);
             const workspace_row = (try self.conn.row(
                 "select id from workspaces where workspace_id = ?1",
@@ -2493,7 +2495,7 @@ pub const Store = struct {
             )) orelse return error.StoreCorrupt;
             const workspace_row_id = workspace_row.int(0);
             workspace_row.deinit();
-            try self.reconcileSnapshotThreads(snapshot, workspace, workspace_index == 0, workspace_row_id, store_revision);
+            try self.reconcileSnapshotThreads(snapshot, workspace, workspace_index == 0, workspace_row_id, was_closed, store_revision);
             try self.reconcileWorkspaceRepositories(workspace_row_id, workspace);
         }
 
@@ -2518,7 +2520,8 @@ pub const Store = struct {
     /// Item 5b: a close carried by a replace flips the row cold in the same
     /// transaction as the layout that dropped its pane. Unknown or already
     /// cold rows are no-ops, and a thread the replace still carries wins over
-    /// a stale close (the client reopened it before the flush went out).
+    /// a stale close (the client reopened it before the flush went out). A chat
+    /// nothing was ever sent in has no history to go to and is deleted.
     fn applySnapshotThreadClose(self: *Self, closed: store_protocol.ClosedThreadRef) !void {
         const workspace_row = (try self.conn.row(
             "select id from workspaces where workspace_id = ?1",
@@ -2526,6 +2529,22 @@ pub const Store = struct {
         )) orelse return;
         defer workspace_row.deinit();
         const workspace_row_id = workspace_row.int(0);
+        try self.conn.exec(
+            \\delete from threads
+            \\where workspace_id = ?1
+            \\  and local_thread_id = ?2
+            \\  and committed = 0
+            \\  and open = 1
+            \\  and local_thread_id is not (select companion_thread_local_id from workspaces where id = ?1)
+            \\  and not exists (
+            \\      select 1 from chat_turns turn
+            \\      where turn.workspace_id = ?3 and turn.local_thread_id = ?2
+            \\  )
+            \\  and not exists (
+            \\      select 1 from temp.snapshot_thread_targets target
+            \\      where target.workspace_id = ?3 and target.local_thread_id = ?2
+            \\  )
+        , .{ workspace_row_id, closed.local_thread_id, closed.workspace_id });
         try self.conn.exec(
             \\update threads
             \\set open = 0,
@@ -2647,13 +2666,17 @@ pub const Store = struct {
         workspace: store_protocol.Workspace,
         is_first_workspace: bool,
         workspace_row_id: i64,
+        was_closed: bool,
         store_revision: i64,
     ) !void {
         // Null-id rows are legacy compatibility rows and have no durable
         // identity. Stable omitted rows survive only when committed or owned
-        // by a daemon turn; abandoned GUI drafts are deletions.
+        // by a daemon turn; abandoned GUI drafts are deletions. Closed
+        // workspaces ship without their chats, so for one that was closed
+        // already an omission says nothing: `closed_threads` names what the
+        // person closed.
         try self.conn.exec("delete from threads where workspace_id = ?1 and local_thread_id is null", .{workspace_row_id});
-        try self.conn.exec(
+        if (!was_closed) try self.conn.exec(
             \\delete from threads
             \\where workspace_id = ?1
             \\  and local_thread_id is not null
@@ -7559,6 +7582,82 @@ test "a closed or archived chat gives up its terminal's number, an open one keep
     store.deinit();
     store = try Store.init(allocator, db_path);
     try expectThreadTerminal(&store, "kept", 1);
+}
+
+/// The chats of a workspace as "id:draft", the ones without an id left out.
+fn expectChatsForTest(store: *Store, workspace_id: []const u8, expected: []const u8) !void {
+    const row = (try store.conn.row(
+        "select coalesce(group_concat(chat, ' '), '') from (select t.local_thread_id || ':' || t.draft as chat from threads t " ++
+            "join workspaces w on w.id = t.workspace_id where w.workspace_id = ?1 and t.local_thread_id is not null order by t.local_thread_id)",
+        .{workspace_id},
+    )).?;
+    defer row.deinit();
+    try std.testing.expectEqualStrings(expected, row.text(0));
+}
+
+test "unsent chats: a closed workspace keeps them until the person closes them" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try testDbPath(&tmp);
+    defer std.testing.allocator.free(db_path);
+    var store = try Store.init(std.testing.allocator, db_path);
+    defer store.deinit();
+
+    const sent = testThread("sent", "Sent");
+    var empty = testThread("empty", "New Chat");
+    empty.committed = false;
+    var written = testThread("written", "New Chat");
+    written.committed = false;
+    written.draft = "saved";
+    var thrown = testThread("thrown", "New Chat");
+    thrown.committed = false;
+    thrown.draft = "away";
+    var workspace = testWorkspace("ws", "WS");
+    workspace.threads = &.{ sent, empty, written, thrown };
+    _ = try store.replaceSnapshot(testSnapshotRequest("boot", null, true, testSnapshot(&.{workspace})));
+
+    // While it is open, leaving one out deletes it, as before.
+    workspace.threads = &.{ sent, empty, written };
+    var saved = try store.replaceSnapshot(testSnapshotRequest("open", 1, false, testSnapshot(&.{workspace})));
+    try expectChatsForTest(&store, "ws", "empty: sent: written:saved");
+
+    // Another device closes it. The window gets it without its chats and
+    // saves it like that again and again.
+    var revision = (try store.closeWorkspace("ws", &.{})).store_revision;
+    workspace.archived = true;
+    workspace.threads = &.{};
+    for ([_][]const u8{ "closed-1", "closed-2", "closed-3" }) |key| {
+        saved = try store.replaceSnapshot(testSnapshotRequest(key, revision, false, testSnapshot(&.{workspace})));
+        revision = saved.store_revision;
+        try expectChatsForTest(&store, "ws", "empty: sent: written:saved");
+        const rows = (try store.conn.row("select count(*) from threads", .{})).?;
+        defer rows.deinit();
+        try std.testing.expectEqual(@as(i64, 4), rows.int(0));
+    }
+
+    // A chat the person closed goes, also from a closed workspace. One that
+    // was sent in goes to the history instead.
+    var snapshot = testSnapshot(&.{workspace});
+    snapshot.closed_threads = &.{ .{ .workspace_id = "ws", .local_thread_id = "written" }, .{ .workspace_id = "ws", .local_thread_id = "sent" } };
+    saved = try store.replaceSnapshot(testSnapshotRequest("named", revision, false, snapshot));
+    try expectChatsForTest(&store, "ws", "empty: sent:");
+
+    // The save that opens it again may know nothing of them either. The next
+    // one does, so an empty chat no tab shows is gone after it.
+    workspace.archived = false;
+    workspace.threads = &.{sent};
+    saved = try store.replaceSnapshot(testSnapshotRequest("reopen", saved.store_revision, false, testSnapshot(&.{workspace})));
+    try expectChatsForTest(&store, "ws", "empty: sent:");
+    saved = try store.replaceSnapshot(testSnapshotRequest("next", saved.store_revision, false, testSnapshot(&.{workspace})));
+    try expectChatsForTest(&store, "ws", "sent:");
+
+    // Closed by the window itself, the save had all chats at hand.
+    workspace.threads = &.{ sent, empty, thrown };
+    saved = try store.replaceSnapshot(testSnapshotRequest("more", saved.store_revision, false, testSnapshot(&.{workspace})));
+    workspace.archived = true;
+    workspace.threads = &.{ sent, empty };
+    _ = try store.replaceSnapshot(testSnapshotRequest("close-here", saved.store_revision, false, testSnapshot(&.{workspace})));
+    try expectChatsForTest(&store, "ws", "empty: sent:");
 }
 
 test "thread move reassigns the row, rekeys turn records, and detaches links" {

@@ -197,7 +197,7 @@ fn persistedProjectSnapshot(
     for (project.threads.items, 0..) |thread, thread_index| {
         // Workspace panes and the selected thread persist raw array indexes.
         // Retaining a contiguous prefix keeps those indexes stable while still
-        // dropping abandoned trailing drafts that nothing references.
+        // dropping abandoned empty trailing chats that nothing references.
         if (!project.archived and (retained_thread_index == null or thread_index > retained_thread_index.?)) continue;
         try threads.append(allocator, try threadSnapshotWithBodies(allocator, &thread, captured_bodies, body_index));
     }
@@ -249,7 +249,9 @@ fn lastRetainedActiveThreadIndex(project: *const Project) ?usize {
 
     var retained: ?usize = null;
     for (project.threads.items, 0..) |thread, thread_index| {
-        if (thread.committed) retained = if (retained) |current| @max(current, thread_index) else thread_index;
+        // What is written in a chat nobody sent yet is kept, also without a tab.
+        const holds_text = thread.currentDraft().len > 0 or thread.draftImageCount() > 0;
+        if (thread.committed or holds_text) retained = if (retained) |current| @max(current, thread_index) else thread_index;
     }
 
     if (project.selected_thread_index < project.threads.items.len) {
@@ -306,6 +308,37 @@ test "snapshot retains pane-backed draft threads without shifting indexes" {
     try std.testing.expectEqual(@as(usize, 3), persisted_threads.len);
     try std.testing.expectEqualStrings("unfinished prompt", persisted_threads[second_draft_index].draft);
     try std.testing.expect(std.mem.indexOf(u8, persisted_project.workspace_layout_json.?, "\"thread\":2") != null);
+}
+
+test "unsent chats: one that holds text or pictures is saved without a tab" {
+    const allocator = std.testing.allocator;
+    for ([_]enum { text, picture, nothing }{ .text, .picture, .nothing }) |content| {
+        var projects: [1]Project = .{try Project.init(allocator, "workspace-id", "Workspace", "/tmp/workspace", 0)};
+        defer projects[0].deinit(allocator);
+        const project = &projects[0];
+        project.threads.items[0].committed = true;
+        // Another device moved the third chat here; no tab shows it yet.
+        for (0..3) |_| _ = try project.addThread(allocator);
+        project.selected_thread_index = 0;
+        const chat = &project.threads.items[2];
+        switch (content) {
+            .text => chat.setDraft("unfinished prompt"),
+            .picture => chat.draft_image = try ChatImageAttachment.init(allocator, "/tmp/a.png", "image/png", 7),
+            .nothing => {},
+        }
+        var snapshot = try buildSnapshot(.{
+            .projects = projects[0..],
+            .archived_projects = &.{},
+            .selected_project_index = 0,
+            .sidebar_collapsed = true,
+        }, allocator);
+        defer snapshot.deinit();
+        const saved = snapshot.value.projects[0].threads.?;
+        // Empty ones that nothing refers to are still left out.
+        try std.testing.expectEqual(@as(usize, if (content == .nothing) 1 else 3), saved.len);
+        if (content == .text) try std.testing.expectEqualStrings("unfinished prompt", saved[2].draft);
+        if (content == .picture) try std.testing.expectEqualStrings("/tmp/a.png", saved[2].draft_image.?.path);
+    }
 }
 
 test "terminal dock snapshot payload round trips through production consumer" {
