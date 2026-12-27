@@ -13056,15 +13056,25 @@ pub const AppState = struct {
             if (process.watch.items.len > 0 and process.status == .running) {
                 self.pollManagedProcessWatch(project_index, process, now);
             }
-            if (process.pending_watch_restart_ms != 0 and now >= process.pending_watch_restart_ms) {
+            const watch_due = process.pending_watch_restart_ms != 0 and now >= process.pending_watch_restart_ms;
+            const should_restart_crash = process.status == .crashed and process.restart == .on_crash;
+            const should_restart_always = process.status != .running and process.restart == .always and process.last_start_ms != 0;
+            if (!watch_due and !should_restart_crash and !should_restart_always) continue;
+            if (!process.isAsStarted()) {
+                self.holdManagedProcessRestart(process, .command);
+                continue;
+            }
+            // Otherwise the folders are looked at when it would start.
+            if (process.restart_held and !self.managedProcessFoldersAsStarted(project_index, process)) {
+                self.holdManagedProcessRestart(process, .folders);
+                continue;
+            }
+            if (watch_due) {
                 restart_names.append(self.allocator, self.allocator.dupe(u8, process.name) catch continue) catch continue;
                 process.pending_watch_restart_ms = 0;
                 process.status = .restarting;
                 continue;
             }
-            const should_restart_crash = process.status == .crashed and process.restart == .on_crash;
-            const should_restart_always = process.status != .running and process.restart == .always and process.last_start_ms != 0;
-            if (!should_restart_crash and !should_restart_always) continue;
             if (process.next_restart_ms == 0) {
                 process.next_restart_ms = now + managedProcessRestartBackoffMs(process.restart_count);
                 process.status = .restarting;
@@ -13074,17 +13084,89 @@ pub const AppState = struct {
         }
 
         for (restart_names.items) |name| {
-            if (self.project_controller.projects.items[project_index].managedProcessByName(name)) |process| {
-                process.restart_count += 1;
-                process.status = .restarting;
-            }
-            // Polling runs for every workspace. A background restart must not
-            // redirect keyboard input away from the pane the user is editing.
-            _ = self.startManagedProcessWithFocus(project_index, name, .preserve) catch |err| {
+            self.restartManagedProcessAsStarted(project_index, name) catch |err| {
                 log.warn("failed to auto-restart managed process {s}: {s}", .{ name, @errorName(err) });
                 continue;
             };
         }
+    }
+
+    /// Nobody asked for this start, so it runs only what the last one ran. The
+    /// file that names the command is read right here, and an agent may have
+    /// written it.
+    fn restartManagedProcessAsStarted(self: *AppState, project_index: usize, name: []const u8) !void {
+        try self.refreshProjectStackConfig(project_index);
+        const process = self.project_controller.projects.items[project_index].managedProcessByName(name) orelse return;
+        // The file has lost it and got it back since. Nothing ran.
+        if (process.started == null) return;
+        if (!process.isAsStarted()) return self.holdManagedProcessRestart(process, .command);
+        var now = try self.describeManagedProcessStart(project_index, process);
+        if (!process.started.?.samePlace(&now)) {
+            defer now.deinit(self.allocator);
+            // A folder that is away for a moment is tried again.
+            if (now.place == null) return error.ProcessFolderNotFound;
+            return self.holdManagedProcessRestart(process, .folders);
+        }
+        process.restart_count += 1;
+        process.status = .restarting;
+        // Polling runs for every workspace. A background restart must not
+        // redirect keyboard input away from the pane the user is editing.
+        _ = try self.startManagedProcessDirect(project_index, process, .preserve, now);
+    }
+
+    fn managedProcessFoldersAsStarted(self: *AppState, project_index: usize, process: *const ManagedProcess) bool {
+        var now = self.describeManagedProcessStart(project_index, process) catch return false;
+        defer now.deinit(self.allocator);
+        return if (process.started) |*started| started.samePlace(&now) else false;
+    }
+
+    /// What a start would run right now, and where. The caller frees it.
+    pub fn describeManagedProcessStart(self: *AppState, project_index: usize, process: *const ManagedProcess) !project_state.StartedProcess {
+        var now = try project_state.StartedProcess.init(self.allocator, process);
+        now.place = self.managedProcessPlace(project_index, process) catch |err| blk: {
+            log.debug("could not find where a managed process runs: {s}", .{@errorName(err)});
+            break :blk null;
+        };
+        return now;
+    }
+
+    fn managedProcessPlace(self: *AppState, project_index: usize, process: *const ManagedProcess) !stack_config.folders.Place {
+        const cwd = try self.resolveManagedProcessCwd(self.project_controller.projects.items[project_index].path, process.cwd);
+        defer self.allocator.free(cwd);
+        var launch = try self.managedProcessLaunchArgs(process);
+        defer launch.deinit(self.allocator);
+        return stack_config.folders.Place.init(self.allocator, cwd, launch.argv.items);
+    }
+
+    /// The process stays as it is until the person starts it, or the file says
+    /// again what the last start ran.
+    fn holdManagedProcessRestart(self: *AppState, process: *ManagedProcess, changed: enum { command, folders }) void {
+        process.next_restart_ms = 0;
+        process.pending_watch_restart_ms = 0;
+        if (process.restart_held) return;
+        process.restart_held = true;
+        var buffer: [240]u8 = undefined;
+        if (process.started == null) {
+            log.info("managed process not restarted, the app didn't start it name_len={d}", .{process.name.len});
+            return self.setSidebarNotice(std.fmt.bufPrint(
+                &buffer,
+                "Verde didn't restart “{s}” because it wasn't started in this app. Restart it yourself if you need it.",
+                .{process.name},
+            ) catch "Verde didn't restart a process because it wasn't started in this app. Restart it yourself if you need it.");
+        }
+        log.info("managed process not restarted, its {s} changed name_len={d}", .{ @tagName(changed), process.name.len });
+        self.setSidebarNotice(switch (changed) {
+            .command => std.fmt.bufPrint(
+                &buffer,
+                "Verde didn't restart “{s}” because its command or folder in verde.toml changed. To use the new one, start it yourself.",
+                .{process.name},
+            ) catch "Verde didn't restart a process because its command or folder in verde.toml changed. To use the new one, start it yourself.",
+            .folders => std.fmt.bufPrint(
+                &buffer,
+                "Verde didn't restart “{s}” because the workspace's folders in verde.toml changed. To use the new ones, start it yourself.",
+                .{process.name},
+            ) catch "Verde didn't restart a process because the workspace's folders in verde.toml changed. To use the new ones, start it yourself.",
+        });
     }
 
     fn pollMuseManagedProcess(self: *AppState, project_index: usize, process: *ManagedProcess, now_ms: i64) void {
@@ -13164,11 +13246,21 @@ pub const AppState = struct {
         if (focus_policy == .focus) self.project_controller.selected_index = project_index;
         var project = &self.project_controller.projects.items[project_index];
         const process = project.managedProcessByName(name) orelse return false;
-        if (shown) |wanted| if (!try wanted.is(self.allocator, process)) return error.ProcessChanged;
-        return try self.startManagedProcessDirect(project_index, process, focus_policy);
+        return try self.startManagedProcessDirect(project_index, process, focus_policy, try self.startAsShown(project_index, process, shown));
     }
 
-    fn startManagedProcessDirect(self: *AppState, project_index: usize, process: *ManagedProcess, focus_policy: ManagedProcessFocusPolicy) !bool {
+    /// What a start would run now, if that is what the person was shown.
+    fn startAsShown(self: *AppState, project_index: usize, process: *const ManagedProcess, shown: ?ShownProcess) !project_state.StartedProcess {
+        var now = try self.describeManagedProcessStart(project_index, process);
+        errdefer now.deinit(self.allocator);
+        if (shown) |wanted| if (!try wanted.is(self.allocator, process, &now)) return error.ProcessChanged;
+        return now;
+    }
+
+    /// Takes over `started`, which says what this start runs.
+    fn startManagedProcessDirect(self: *AppState, project_index: usize, process: *ManagedProcess, focus_policy: ManagedProcessFocusPolicy, started: project_state.StartedProcess) !bool {
+        var unused: ?project_state.StartedProcess = started;
+        defer if (unused) |*left| left.deinit(self.allocator);
         if (project_index >= self.project_controller.projects.items.len) return false;
         if (focus_policy == .focus) self.project_controller.selected_index = project_index;
         var project = &self.project_controller.projects.items[project_index];
@@ -13195,6 +13287,8 @@ pub const AppState = struct {
             .label = process.name,
             .command = launch.argv.items,
         });
+        process.setStarted(self.allocator, unused.?);
+        unused = null;
         var dock = self.projectTerminalDockMutable(project_index, dock_id) orelse return false;
         if (focus_policy == .preserve) {
             dock.focus_requested = false;
@@ -13286,11 +13380,16 @@ pub const AppState = struct {
         project = &self.project_controller.projects.items[project_index];
         var launch = try self.managedProcessLaunchArgs(process);
         defer launch.deinit(self.allocator);
-        try self.restartTerminalDockForWorkspaceProfile(project_index, dock_id, cwd, .{
-            .kind = .custom,
-            .label = process.name,
-            .command = launch.argv.items,
-        });
+        {
+            var started = try self.describeManagedProcessStart(project_index, process);
+            errdefer started.deinit(self.allocator);
+            try self.restartTerminalDockForWorkspaceProfile(project_index, dock_id, cwd, .{
+                .kind = .custom,
+                .label = process.name,
+                .command = launch.argv.items,
+            });
+            process.setStarted(self.allocator, started);
+        }
         var dock = self.projectTerminalDockMutable(project_index, dock_id) orelse return false;
 
         layout = &project.workspace_layout;
@@ -13674,7 +13773,9 @@ pub const AppState = struct {
         try self.refreshProjectStackConfig(project_index);
         if (project_index >= self.project_controller.projects.items.len) return false;
         if (self.project_controller.projects.items[project_index].managedProcessByName(name)) |process| {
-            if (shown) |wanted| if (!try wanted.is(self.allocator, process)) return error.ProcessChanged;
+            // Before anything is stopped.
+            var now = try self.startAsShown(project_index, process, shown);
+            now.deinit(self.allocator);
             process.restart_count += 1;
             process.status = .restarting;
         }
@@ -20610,6 +20711,13 @@ pub const AppState = struct {
         for (processes) |snapshot| {
             const project = self.projectForDaemonId(snapshot.workspace_id) orelse continue;
             const process = project.managedProcessByName(snapshot.name) orelse continue;
+            if (snapshot.source == .managed) {
+                const started_at_ms = snapshot.started_at_ms orelse 0;
+                // The app has started it since, so this is about an older run.
+                // Taken for the app's, a crash would start it over and over.
+                if (process.last_start_ms != 0 and process.last_start_ms >= started_at_ms) continue;
+                process.noteDaemonStart(self.allocator, started_at_ms);
+            }
             process.status = switch (snapshot.status) {
                 .starting => .starting,
                 .running => .running,
@@ -24132,4 +24240,274 @@ test "first launch without tiled-web-threads file seeds existing closed web thre
     try std.testing.expectEqual(@as(usize, 2), next.project_controller.projects.items[0].workspace_layout.panes.items.len);
     try std.testing.expect(!next.project_controller.projects.items[0].hasChatPaneForThread(1));
     try std.testing.expect(next.project_controller.projects.items[0].hasChatPaneForThread(2));
+}
+
+test "an automatic restart runs only what the last start ran" {
+    // The states come from a Unix wait status.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const Reason = enum { on_crash, always, watch };
+    const Fixture = struct {
+        tmp: *std.testing.TmpDir,
+        state: *AppState,
+
+        fn write(self: @This(), reason: Reason, launch: []const u8, folders: []const u8) !void {
+            var buffer: [512]u8 = undefined;
+            try self.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "project/verde.toml", .data = try std.fmt.bufPrint(
+                &buffer,
+                "[processes.web]\n{s}\n{s}\n{s}\n",
+                .{ launch, switch (reason) {
+                    .on_crash => "restart = \"on_crash\"",
+                    .always => "restart = \"always\"",
+                    .watch => "watch = [\"*.txt\"]",
+                }, folders },
+            ) });
+        }
+
+        fn process(self: @This()) *ManagedProcess {
+            return self.state.project_controller.projects.items[0].managedProcessByName("web").?;
+        }
+
+        fn dock(self: @This()) *terminal.Dock {
+            return self.state.projectTerminalDockMutable(0, self.process().dock_id.?).?;
+        }
+
+        /// Reads the file again, as two seconds later.
+        fn poll(self: @This()) void {
+            self.state.project_controller.projects.items[0].last_stack_config_refresh_ms = 0;
+            self.state.pollManagedProcesses(0);
+        }
+
+        /// Whatever makes Verde restart it, with the waiting time over.
+        fn trigger(self: @This(), reason: Reason, text: []const u8) !void {
+            switch (reason) {
+                .on_crash, .always => {
+                    self.dock().finishRemoteSession(if (reason == .on_crash) 1 << 8 else 0);
+                    self.poll();
+                    if (self.process().next_restart_ms != 0) self.process().next_restart_ms = 1;
+                },
+                .watch => {
+                    // The first look only remembers the files.
+                    for ([_][]const u8{ "", text }) |data| {
+                        if (data.len > 0) try self.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "project/page.txt", .data = data });
+                        self.process().last_watch_scan_ms = 0;
+                        self.poll();
+                    }
+                    try std.testing.expect(self.process().pending_watch_restart_ms != 0);
+                    self.process().pending_watch_restart_ms = 1;
+                },
+            }
+            self.poll();
+        }
+
+        fn expectRan(self: @This(), command: []const u8, cwd_end: []const u8) !void {
+            const argv = self.dock().activePaneConst().?.launch_command;
+            try std.testing.expectEqualStrings(command, argv[argv.len - 1]);
+            try std.testing.expect(std.mem.endsWith(u8, self.dock().cwd.?, cwd_end));
+            try std.testing.expect(self.dock().activeSessionSnapshot().?.running);
+            try std.testing.expect(self.process().status == .running and !self.process().restart_held);
+        }
+    };
+    const one = "command = \"run one\"";
+    const codex = "command = \"codex\"";
+    const folder = "[folders.web]\npath = \"web\"";
+    const command_notice = "Verde didn't restart “web” because its command or folder in verde.toml changed. To use the new one, start it yourself.";
+    const folders_notice = "Verde didn't restart “web” because the workspace's folders in verde.toml changed. To use the new ones, start it yourself.";
+    const changes = [_]struct {
+        first: []const u8 = one,
+        first_runs: []const u8 = "run one",
+        launch: []const u8 = one,
+        folders: []const u8 = "",
+        runs: []const u8 = "run one",
+        cwd_end: []const u8 = "/project",
+        /// Where the daemon lets it run, if that is somewhere else.
+        place_end: ?[]const u8 = null,
+        /// Null if this changes nothing for the process.
+        notice: ?[]const u8 = command_notice,
+    }{
+        .{ .launch = "command = \"run two\"", .runs = "run two" },
+        .{ .launch = "argv = [\"run\", \"three\"]", .runs = "three" },
+        .{ .launch = "command = \"run one\"\ncwd = \"web\"", .cwd_end = "/project/web" },
+        .{ .folders = "[workspace]\ndefault_folder = \"web\"\n" ++ folder, .place_end = "/project/web", .notice = folders_notice },
+        .{ .first = codex, .first_runs = "codex", .launch = codex, .folders = folder, .runs = "codex", .notice = folders_notice },
+        .{ .folders = folder, .notice = null },
+    };
+    for (std.enums.values(Reason)) |reason| for (changes) |change| {
+        errdefer std.debug.print("{s}: {s} {s}\n", .{ @tagName(reason), change.launch, change.folders });
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(std.testing.io, "project/web");
+        var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const root = path_buf[0..try tmp.dir.realPath(std.testing.io, &path_buf)];
+        const project_path = try std.fs.path.join(allocator, &.{ root, "project" });
+        defer allocator.free(project_path);
+        var storage = try Storage.initWithPrefPath(allocator, root);
+        defer storage.deinit();
+        var state = try AppState.init(allocator, &storage, app_config.AppConfig{}, .{
+            .gl_texture_uploads_enabled = false,
+            .browser_textures_enabled = false,
+        });
+        defer {
+            state.lifecycle.clearDirty();
+            state.deinit();
+        }
+        {
+            var project = try Project.init(allocator, "restarts", "Restarts", project_path, 0);
+            errdefer project.deinit(allocator);
+            try state.project_controller.projects.append(allocator, project);
+        }
+        const web: Fixture = .{ .tmp = &tmp, .state = &state };
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "project/page.txt", .data = "1" });
+        try web.write(reason, change.first, "");
+        try state.refreshProjectStackConfig(0);
+        // A remote terminal launches nothing on this computer.
+        const dock_id = try state.createProjectTerminalDock(0);
+        state.projectTerminalDockMutable(0, dock_id).?.remote_backend = true;
+        web.process().dock_id = dock_id;
+        try std.testing.expect(try state.startManagedProcessWithFocus(0, "web", .preserve));
+        try web.expectRan(change.first_runs, "/project");
+
+        // Unchanged, it restarts.
+        try web.trigger(reason, "22");
+        try std.testing.expectEqual(@as(u32, 1), web.process().restart_count);
+        try web.expectRan(change.first_runs, "/project");
+        try std.testing.expectEqualStrings("", state.projectImportNotice());
+
+        // Changed, it doesn't, and the person hears it once.
+        const tab_id = web.dock().activeTabConst().?.id;
+        try web.write(reason, change.launch, change.folders);
+        const notice = change.notice orelse {
+            try web.trigger(reason, "333");
+            try std.testing.expectEqual(@as(u32, 2), web.process().restart_count);
+            try web.expectRan(change.runs, change.cwd_end);
+            try std.testing.expectEqualStrings("", state.projectImportNotice());
+            continue;
+        };
+        for ([_][]const u8{ "333", "4444" }, 0..) |text, round| {
+            try web.trigger(reason, text);
+            try std.testing.expectEqual(tab_id, web.dock().activeTabConst().?.id);
+            try std.testing.expectEqual(@as(u32, 1), web.process().restart_count);
+            const status: ManagedProcessStatus = switch (reason) {
+                .on_crash => .crashed,
+                .always => .stopped,
+                .watch => .running,
+            };
+            try std.testing.expectEqual(status, web.process().status);
+            try std.testing.expectEqualStrings(
+                if (round == 0) notice else "",
+                state.projectImportNotice(),
+            );
+            state.setSidebarNotice("");
+        }
+
+        // Started by the person, it runs the new one, and restarts with it.
+        try std.testing.expect(try state.startManagedProcessWithFocus(0, "web", .preserve));
+        try web.expectRan(change.runs, change.cwd_end);
+        try std.testing.expect(std.mem.endsWith(u8, web.process().started.?.place.?.cwd, change.place_end orelse change.cwd_end));
+        try web.trigger(reason, "55555");
+        try std.testing.expectEqual(@as(u32, 2), web.process().restart_count);
+        try web.expectRan(change.runs, change.cwd_end);
+    };
+}
+
+test "a process the daemon started isn't restarted by the app, which says so once" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "project");
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(std.testing.io, &path_buf)];
+    const project_path = try std.fs.path.join(allocator, &.{ root, "project" });
+    defer allocator.free(project_path);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "project/page.txt", .data = "1" });
+    var storage = try Storage.initWithPrefPath(allocator, root);
+    defer storage.deinit();
+    var state = try AppState.init(allocator, &storage, app_config.AppConfig{}, .{
+        .gl_texture_uploads_enabled = false,
+        .browser_textures_enabled = false,
+    });
+    defer {
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+    {
+        var project = try Project.init(allocator, "restarts", "Restarts", project_path, 0);
+        errdefer project.deinit(allocator);
+        try state.project_controller.projects.append(allocator, project);
+    }
+    const project = &state.project_controller.projects.items[0];
+    const Look = struct {
+        /// As when the app opens: it knows only the file and the daemon's list.
+        fn open(app: *AppState, dir: std.Io.Dir, restart: []const u8) !*ManagedProcess {
+            const opened = &app.project_controller.projects.items[0];
+            opened.clearManagedProcesses(app.allocator);
+            app.setSidebarNotice("");
+            var buffer: [128]u8 = undefined;
+            try dir.writeFile(std.testing.io, .{ .sub_path = "project/verde.toml", .data = try std.fmt.bufPrint(&buffer, "[processes.web]\ncommand = \"run one\"\n{s}\n", .{restart}) });
+            try app.refreshProjectStackConfig(0);
+            return opened.managedProcessByName("web").?;
+        }
+
+        fn daemonSays(app: *AppState, status: headless.registry.ProcessStatus, started_at_ms: ?i64) !void {
+            try app.applyDaemonRegistryProjection(&.{.{ .workspace_id = "restarts", .name = "web", .command = "run one", .status = status, .started_at_ms = started_at_ms }}, &.{});
+            app.project_controller.projects.items[0].last_stack_config_refresh_ms = 0;
+            app.pollManagedProcesses(0);
+        }
+
+        fn notice(app: *AppState, wanted: []const u8) !void {
+            try std.testing.expectEqualStrings(wanted, app.projectImportNotice());
+            app.setSidebarNotice("");
+        }
+    };
+    const elsewhere = "Verde didn't restart “web” because it wasn't started in this app. Restart it yourself if you need it.";
+
+    // Nothing is running that could be restarted.
+    for ([_][]const u8{ "restart = \"always\"", "restart = \"on_crash\"" }) |restart| {
+        _ = try Look.open(&state, tmp.dir, restart);
+        try Look.daemonSays(&state, .stopped, null);
+        try Look.notice(&state, "");
+    }
+    // A changed file.
+    const watching = try Look.open(&state, tmp.dir, "watch = [\"*.txt\"]");
+    try Look.daemonSays(&state, .running, 5);
+    try std.testing.expect(watching.watch_ready);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "project/page.txt", .data = "22" });
+    watching.last_watch_scan_ms = 0;
+    try Look.daemonSays(&state, .running, 5);
+    try std.testing.expect(watching.pending_watch_restart_ms != 0);
+    watching.pending_watch_restart_ms = 1;
+    try Look.daemonSays(&state, .running, 5);
+    try Look.notice(&state, elsewhere);
+    // A crash, and one more after the daemon has started it again.
+    const web = try Look.open(&state, tmp.dir, "restart = \"on_crash\"");
+    for ([_]i64{ 5, 5, 6 }, [_][]const u8{ elsewhere, "", elsewhere }) |started_at_ms, wanted| {
+        try Look.daemonSays(&state, .crashed, started_at_ms);
+        try Look.notice(&state, wanted);
+        try std.testing.expectEqual(ManagedProcessStatus.crashed, web.status);
+    }
+    try std.testing.expectEqual(@as(usize, 0), project.terminal_docks.items.len);
+
+    // Started in the app, it is the app's, whatever the daemon knows of before.
+    const dock_id = try state.createProjectTerminalDock(0);
+    const dock = state.projectTerminalDockMutable(0, dock_id).?;
+    dock.remote_backend = true;
+    web.dock_id = dock_id;
+    try std.testing.expect(try state.startManagedProcessWithFocus(0, "web", .preserve));
+    const tab_id = dock.activeTabConst().?.id;
+    try Look.daemonSays(&state, .crashed, 6);
+    try std.testing.expect(web.dock_id == dock_id and web.status == .running);
+    try std.testing.expectEqual(tab_id, dock.activeTabConst().?.id);
+    dock.finishRemoteSession(1 << 8);
+    try Look.daemonSays(&state, .crashed, 6);
+    web.next_restart_ms = 1;
+    try Look.daemonSays(&state, .crashed, 6);
+    try std.testing.expect(web.status == .running and web.restart_count == 1);
+    try std.testing.expect(tab_id != dock.activeTabConst().?.id);
+    try std.testing.expectEqual(@as(usize, 1), project.terminal_docks.items.len);
+    try Look.notice(&state, "");
+    // Started by the daemon after that, it isn't any more.
+    try Look.daemonSays(&state, .crashed, web.last_start_ms + 1);
+    try Look.notice(&state, elsewhere);
+    try std.testing.expectEqual(@as(usize, 1), project.terminal_docks.items.len);
 }

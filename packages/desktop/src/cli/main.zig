@@ -6176,7 +6176,7 @@ threadlocal var mcp_supervised: bool = false;
 threadlocal var mcp_page_guard: ?[]const u8 = null;
 /// What the person was shown of the process that this call starts. The app starts
 /// nothing else then.
-threadlocal var mcp_process_shown: ?struct { launch: []const u8, cwd: []const u8 } = null;
+threadlocal var mcp_process_shown: ?struct { launch: []const u8, cwd: []const u8, folder: []const u8, added_folders: []const []const u8 } = null;
 
 /// The client's side of the tool call being handled, for a tool that waits.
 threadlocal var mcp_wait: ?*mcp_waiting.Wait = null;
@@ -9000,6 +9000,9 @@ test "a supervised chat opens an empty browser without a question, and an addres
 const FakeWork = struct {
     session: []const u8 = "s-1",
     launch: []const u8 = "npm run dev",
+    /// Where the process runs, and where after the first answer.
+    folder: ?[]const u8 = "/w/site",
+    moves_to: ?[]const u8 = null,
     /// What the pane shows and the process runs after each question.
     moves: []const []const u8 = &.{},
     /// The app reads another command than the person was shown.
@@ -9036,6 +9039,8 @@ const FakeWork = struct {
                 if (state != .waits) {
                     self.waits = false;
                     if (state == .yes) self.needs = "";
+                    if (self.moves_to) |folder| self.folder = folder;
+                    self.moves_to = null;
                     if (self.moves.len > 0) {
                         self.launch = self.moves[0];
                         self.session = self.moves[0];
@@ -9061,13 +9066,15 @@ const FakeWork = struct {
         } } }, .{});
         if (is(method, "process.inspect")) {
             if (!is(mcpArgString(params, "name").?, "web")) return "{\"id\":1,\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"no such process\"}}";
-            return try json(arena, .{ .id = 1, .ok = true, .result = .{ .workspace_id = "ws-1", .name = "web", .launch = self.launch, .cwd = "site" } }, .{});
+            return try json(arena, .{ .id = 1, .ok = true, .result = .{ .workspace_id = "ws-1", .name = "web", .launch = self.launch, .cwd = "site", .folder = self.folder, .added_folders = .{"/x"} } }, .{});
         }
         if (is(method, "process.start") or is(method, "process.restart")) {
             // The app gets what the person was shown.
             const shown = params.object.get("shown").?;
             try std.testing.expectEqualStrings(self.launch, mcpArgString(shown, "launch").?);
             try std.testing.expectEqualStrings("site", mcpArgString(shown, "cwd").?);
+            try std.testing.expectEqualStrings(self.folder.?, mcpArgString(shown, "folder").?);
+            try std.testing.expectEqualStrings("/x", shown.object.get("added_folders").?.array.items[0].string);
             if (self.late) return "{\"id\":1,\"ok\":false,\"error\":{\"code\":\"process_changed\",\"message\":\"" ++ tool_yes.PROCESS_CHANGED ++ "\"}}";
         }
         try page.done.append(arena, try std.fmt.allocPrint(arena, "{s} {s}", .{ method, mcpArgString(params, "text") orelse mcpArgString(params, "name") orelse "" }));
@@ -9123,6 +9130,15 @@ test "a supervised chat's tools outside the browser do nothing before the person
     work = .{ .moves = &.{ "s-2", "s-3" } };
     try page.expect("write_surface_text", write, tool_yes.CHANGED, false);
     try page.since(&.{ "write_surface_text s-1", "write_surface_text s-2" }, &.{});
+    // The same command somewhere else as well.
+    work = .{ .moves_to = "/w/api" };
+    try page.expect("start_process", web, "done", false);
+    try page.since(&.{ "start_process npm run dev", "start_process npm run dev" }, &.{"process.start web"});
+    work = .{ .folder = null };
+    try page.expect("start_process", web, tool_yes.PROCESS_NOWHERE, false);
+    try page.since(&.{}, &.{});
+    try page.expect("stop_process", web, "done", false);
+    try page.since(&.{"stop_process npm run dev"}, &.{"process.stop web"});
     work = .{ .late = true };
     try page.expect("start_process", web, tool_yes.PROCESS_CHANGED, false);
     try page.since(&.{"start_process npm run dev"}, &.{});
@@ -9598,10 +9614,12 @@ fn mcpToolPlace(arena: std.mem.Allocator, io: std.Io, tool: []const u8, argument
         const name = mcpArgString(arguments, "name") orelse return .{ .refused = try std.fmt.allocPrint(arena, "{s} requires name. Nothing was done.", .{tool}) };
         const response = try sendLiveRequestAlloc(arena, io, "process.inspect", .{ .workspace = workspace, .name = name }, 1);
         if (!liveResponseOk(arena, response)) return .{ .answer = response };
-        const Process = struct { workspace_id: []const u8, name: []const u8, launch: []const u8, cwd: []const u8 };
+        const Process = struct { workspace_id: []const u8, name: []const u8, launch: []const u8, cwd: []const u8, folder: ?[]const u8 = null, added_folders: []const []const u8 = &.{} };
         const process = (try std.json.parseFromSliceLeaky(struct { result: Process }, arena, response, .{ .ignore_unknown_fields = true })).result;
-        mcp_process_shown = .{ .launch = process.launch, .cwd = process.cwd };
-        return .{ .found = .{ .workspace_id = process.workspace_id, .id = process.name, .kind = "process", .title = process.name, .command = process.launch, .folder = process.cwd } };
+        // The folder in the file isn't always the one it runs in.
+        const folder = process.folder orelse if (std.mem.eql(u8, tool, "stop_process")) process.cwd else return .{ .refused = tool_yes.PROCESS_NOWHERE };
+        mcp_process_shown = .{ .launch = process.launch, .cwd = process.cwd, .folder = folder, .added_folders = process.added_folders };
+        return .{ .found = .{ .workspace_id = process.workspace_id, .id = process.name, .kind = "process", .title = process.name, .command = process.launch, .folder = folder, .added_folders = process.added_folders } };
     }
     // The daemon knows the schedules.
     return .{ .found = .{ .workspace_id = mcpArgString(arguments, "workspace_id") orelse "" } };

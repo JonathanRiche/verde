@@ -303,6 +303,12 @@ cwd = "."
 revive = "attach_or_create"
 ```
 
+With `restart = "on_crash"`, `restart = "always"`, or `watch`, Verde restarts a
+process by itself, but only with the command and folder of its last start. If
+`verde.toml` says something else by then, Verde tells you and leaves the process
+as it is until you start it. That includes another default folder the process
+would run in, and other folders that a Codex or Claude process would get.
+
 Open **Workspace settings → Folders** to add existing directories, remove them,
 or choose the default working folder. **Edit TOML** opens the manifest for renaming
 folder aliases and editing paths. Relative paths resolve from `verde.toml`, not the
