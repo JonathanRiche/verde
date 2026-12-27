@@ -1367,7 +1367,10 @@ export function createGitChanges<Pane>(deps: {
         if (gen !== generation) { showToast(commitFailureToast(push, failure?.code, failure?.message)); return }
         dismissToast()
         setError(commitErrorText(failure?.code, failure?.message))
-        if (commitErrorKind(failure?.code) === 'reload') await loadReview(true)
+        if (commitErrorKind(failure?.code) === 'reload') {
+          setBusy(null)
+          await loadReview(true)
+        }
         return
       }
       if (gen === generation) closeSheet()

@@ -120,6 +120,31 @@ test('changed_since_review reloads the review and keeps the message', async () =
   dispose()
 })
 
+test('changed_since_review clears busy so the user can retry committing', async () => {
+  let reviews = 0
+  let commitAttempts = 0
+  const { api, calls, dispose } = harness((method) => {
+    if (method === 'git.changes.review') return { result: rawReview(`r${++reviews}`) }
+    if (method === 'git.changes.commit_message') return { result: { message: 'Add a' } }
+    if (method === 'git.changes.commit') {
+      commitAttempts += 1
+      if (commitAttempts === 1) return { ok: false, error: { code: 'changed_since_review', message: 'changed' } }
+      return commitOk()
+    }
+    return { result: {} }
+  })
+  api.openSheet({})
+  await flush(); await flush()
+  await api.commit('commit')
+  expect(api.review().review_id).toBe('r2')
+  expect(api.busy()).toBeNull()
+  await api.commit('commit')
+  const commits = calls.filter((call) => call.method === 'git.changes.commit')
+  expect(commits).toHaveLength(2)
+  expect(commits[1].params.review_id).toBe('r2')
+  dispose()
+})
+
 const planReview = (repoExtra, files) => parseReviewResult({
   review_id: 'r1', workspace_id: 'ws', local_thread_id: 't1', turn_running: false, default_action: 'commit',
   repos: [{ root: '/repo', name: 'repo', branch: 'feature/x', has_remote: true, ...repoExtra, files }],
