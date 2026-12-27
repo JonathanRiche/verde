@@ -25,7 +25,7 @@ import { needsYouTotal, showNeedsYouRow, workspacesWorkingIn } from '../lib/comp
 import type { CompanionState } from '../lib/companionLooks'
 import { useStartedBy } from './CompanionChatBits'
 import { providerLabel } from '../lib/web_actions'
-import { ApprovalCard, TranscriptRow } from './ChatPane'
+import { AccessPicker, ApprovalCard, TranscriptRow, type AccessLevel } from './ChatPane'
 import { CompanionAvatar } from './CompanionAvatar'
 import { ComposerSuggest, type ComposerSuggestControls } from './ComposerSuggest'
 import { Icon, Spinner } from './Icons'
@@ -855,11 +855,37 @@ function Conversation(props: { fieldRef: (node: HTMLTextAreaElement) => void }) 
             </button>
           </Show>
         </div>
+        <Show when={pane()}>{(live) => <PanelAccess pane={live()} />}</Show>
         <Show when={canAsk()}>
           <p class="mt-1.5 text-[11.5px] text-[var(--text-muted)]">{askKey} to ask while work continues</p>
         </Show>
       </form>
     </>
+  )
+}
+
+/// The conversation's access level, as in the full view's composer.
+function PanelAccess(props: { pane: LivePane }) {
+  const [open, setOpen] = createSignal(false)
+  const access = () => props.pane.access_mode ?? 'full_access'
+  const pick = (value: AccessLevel) => {
+    setOpen(false)
+    if (value !== access()) void store.updateThreadSettings(props.pane, { access_mode: value })
+  }
+  return (
+    <div
+      class="mt-2 flex"
+      onKeyDown={(event) => {
+        if (event.key !== 'Escape' || !open()) return
+        event.stopPropagation()
+        setOpen(false)
+      }}
+    >
+      <Show when={open()}>
+        <button type="button" class="fixed inset-0 z-20 cursor-default" aria-label="Close menu" onClick={() => setOpen(false)} />
+      </Show>
+      <AccessPicker access={access()} open={open()} onToggle={() => setOpen(!open())} onPick={pick} />
+    </div>
   )
 }
 

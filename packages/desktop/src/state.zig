@@ -2829,6 +2829,8 @@ pub const CompanionComposerPrompt = palette.composerPrompt(.{
     .pill_chevron_gap = 6.0,
     .model_min_width = 126.0,
     .model_max_width = 220.0,
+    // Room for either level's name.
+    .access_min_width = 88.0,
     .corner_radius = theme.ui.RADIUS_LG,
     .border_width = 1.0,
     .background_color = paletteColor(theme.companionChromeFor(theme.default_colors).surface),
@@ -2862,6 +2864,7 @@ pub const CompanionComposerPrompt = palette.composerPrompt(.{
     .icon_font_size = PALETTE_COMPOSER_ICON_FONT_SIZE,
     .placeholder = "Steer the run…",
     .model_icon = "",
+    .access_icon = "",
     .model_label = "Workspace · verde",
     // Same stroked disclosure chevron as the chat composer's pills.
     .chevron_icon = "\u{EAB6}",
@@ -3276,6 +3279,15 @@ fn companionComposerPromptEvent(context: ?*anyopaque, event: palette.ComposerPro
         .model_clicked => {
             state.companion_controller.openMenu(.brain);
             state.markDirty();
+        },
+        // As in the chat composer.
+        .access_changed => |enabled| {
+            const next: AccessMode = if (enabled) .full_access else .supervised;
+            const thread = state.activeCompanionThread() orelse return;
+            if (thread.access_mode == next) return;
+            thread.access_mode = next;
+            state.markDirty();
+            if (!builtin.is_test) state.flushDirtyNow();
         },
         .focus_changed => |focused| {
             if (focused) {
@@ -15743,7 +15755,13 @@ pub const AppState = struct {
         self.companion_composer.setExternalReasoningMenu(true);
         self.companion_composer.setShowReasoningToggle(false);
         self.companion_composer.setShowFastToggle(false);
-        self.companion_composer.setShowAccessToggle(false);
+        // Her chat on another machine isn't loaded here, nor is its level.
+        self.companion_composer.setShowAccessToggle(!rename and thread != null);
+        if (thread) |value| {
+            const full_access = value.access_mode == .full_access;
+            self.companion_composer.access_enabled = full_access;
+            self.companion_composer.setAccessLabel(self.allocator, RUN_ACCESS_STEP_LABELS[@intFromBool(full_access)]) catch {};
+        }
         var model_buf: [128]u8 = undefined;
         self.companion_composer.setModelLabel(self.allocator, companion_ui.modelLabel(self, &model_buf)) catch {};
         const pending = if (thread) |value| value.isSendPendingForUi() else false;
@@ -16481,6 +16499,11 @@ pub const AppState = struct {
             }
         }
         if (self.activeCompanionThread()) |thread| {
+            // The daemon goes by the saved level: one picked just now counts.
+            if (thread.provider != provider and !self.saveHeldBack()) {
+                self.companion_controller.ui_error = "Could not save this chat's settings. Try the switch again.";
+                return;
+            }
             if (thread.provider != provider and !threadAllowsInPlaceProviderChoice(thread)) {
                 // Same conversation, new provider: the daemon has the outgoing
                 // brain write a handoff brief, switches the thread, and replays
@@ -16508,10 +16531,13 @@ pub const AppState = struct {
         self.afterCompanionRosterChange();
     }
 
+    /// `access_level.BRAIN_REFUSAL` in the one line the small panel has for it.
+    const COMPANION_BRAIN_REFUSAL = "That agent never asks. Give full access first, or pick another.";
+
     /// Why a companion's chat doesn't go on with this provider, if it doesn't.
     fn companionBrainRefusal(thread: *const ChatThread, provider: Provider) ?[]const u8 {
         if (thread.provider == provider or thread.access_mode != .supervised) return null;
-        return if (access_level.asksWhenSupervised(@tagName(provider))) null else access_level.BRAIN_REFUSAL;
+        return if (access_level.asksWhenSupervised(@tagName(provider))) null else COMPANION_BRAIN_REFUSAL;
     }
 
     fn requestCompanionBrainSwitch(self: *AppState, provider: Provider, model: ?[:0]const u8) void {
@@ -16535,7 +16561,7 @@ pub const AppState = struct {
                 self.companion_controller.ui_error = if (std.mem.eql(u8, code, "companion_busy"))
                     "Wait for the current turn to finish before switching brains."
                 else if (std.mem.eql(u8, code, access_level.REFUSAL_CODE))
-                    access_level.BRAIN_REFUSAL
+                    COMPANION_BRAIN_REFUSAL
                 else
                     "Could not switch the companion's brain.";
                 return;
@@ -18935,6 +18961,9 @@ pub const AppState = struct {
         // committed Cursor/Codex/… thread. The picker must not rewrite that
         // thread into another provider in place.
         if (!threadAllowsInPlaceProviderChoice(thread)) return;
+        if (isCompanionsWorkspace(self.currentProject())) {
+            if (companionBrainRefusal(thread, provider)) |refusal| return self.setSidebarNotice(refusal);
+        }
 
         self.applyProviderModelDefaults(thread, provider, false) catch |err| {
             log.warn("failed to restore provider model options: {s}", .{@errorName(err)});
@@ -23118,7 +23147,7 @@ test "a companion's new conversation waits until the level picked just before is
         state.companion_controller.brain_provider_index = index;
         state.companion_controller.ui_error = null;
         state.setCompanionBrain(0);
-        if (composerModelOptions(&state, provider).len > 0) try std.testing.expectEqualStrings(access_level.BRAIN_REFUSAL, state.companion_controller.ui_error.?);
+        if (composerModelOptions(&state, provider).len > 0) try std.testing.expectEqualStrings(AppState.COMPANION_BRAIN_REFUSAL, state.companion_controller.ui_error.?);
         try std.testing.expectEqual(Provider.codex, thread.provider);
     }
     state.companion_controller.ui_error = null;
@@ -23129,6 +23158,15 @@ test "a companion's new conversation waits until the level picked just before is
     chat_controller.markAdoptionTerminalRepairForTest(&state, home, "hers", "not-saved");
     {
         defer chat_controller.clearAdoptionRepairForTest(home, "hers", "not-saved");
+        for (providers[0..count], 0..) |provider, index| {
+            if (provider == thread.provider or AppState.companionBrainRefusal(thread, provider) != null or composerModelOptions(&state, provider).len == 0) continue;
+            state.companion_controller.brain_provider_index = index;
+            state.setCompanionBrain(0);
+            try std.testing.expect(std.mem.startsWith(u8, state.companion_controller.ui_error.?, "Could not save"));
+            try std.testing.expectEqual(Provider.codex, thread.provider);
+            break;
+        } else return error.TestNeedsAnotherAgent;
+        state.companion_controller.ui_error = null;
         state.startNewCompanionConversation();
         try std.testing.expect(state.companion_controller.ui_error != null);
         try std.testing.expect(state.companion_sync.job == null and state.companion_sync.queue_len == 0);
@@ -23140,6 +23178,67 @@ test "a companion's new conversation waits until the level picked just before is
     state.startNewCompanionConversation();
     try std.testing.expect(state.companion_controller.ui_error == null);
     try std.testing.expect(state.companion_sync.job != null or state.companion_sync.queue_len == 1);
+}
+
+test "closing the window right after picking a companion's level keeps the level" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try AppState.init(allocator, &storage, app_config.AppConfig{ .companion_enabled = true }, .{
+        .gl_texture_uploads_enabled = false,
+        .browser_textures_enabled = false,
+    });
+    defer {
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+    const home = companion_roster_mod.HOME_WORKSPACE_ID;
+    const threads = [_]PersistedThread{.{ .title = "Juniper", .local_thread_id = "hers", .provider = .codex, .access_mode = .full_access }};
+    try state.applyPersisted(.{ .projects = &.{.{ .id = home, .label = "Companions", .path = "/tmp/companions", .threads = &threads }} });
+    const roster = &state.companion_roster;
+    roster.loaded = true;
+    roster.count = 1;
+    roster.entries[0].id.set("cmp_j");
+    roster.entries[0].home_workspace_id.set(home);
+    roster.entries[0].thread_id.set("hers");
+    state.lifecycle.clearDirty();
+
+    // The panel shows the level her chat has, and picking the other one marks
+    // it for saving.
+    const composer = &state.companion_composer;
+    state.syncCompanionComposer(.{ .x = 0.0, .y = 0.0, .w = 396.0, .h = 110.0 });
+    try std.testing.expect(composer.showAccessToggle());
+    try std.testing.expectEqualStrings("Full access", composer.access_label_buffer.items);
+    const pill = composer.accessRect();
+    const at: palette.draw.Vec2 = .{ .x = pill.x + pill.w * 0.5, .y = pill.y + pill.h * 0.5 };
+    _ = try composer.handleInput(allocator, .{ .mouse_down = at });
+    try std.testing.expectEqual(AccessMode.supervised, state.activeCompanionThread().?.access_mode);
+    try std.testing.expect(state.lifecycle.dirty);
+    state.syncCompanionComposer(.{ .x = 0.0, .y = 0.0, .w = 396.0, .h = 110.0 });
+    try std.testing.expectEqualStrings("Supervised", composer.access_label_buffer.items);
+
+    // No quiet time has passed and the save can't go through: what closing
+    // leaves behind for the next start has the level.
+    chat_controller.markAdoptionTerminalRepairForTest(&state, home, "hers", "not-saved");
+    defer chat_controller.clearAdoptionRepairForTest(home, "hers", "not-saved");
+    try state.handoffDirtyStateForShutdown();
+    try std.testing.expect(state.lifecycle.dirty_spooled);
+    var written = (try storage.loadPendingStateSpool(allocator)).?;
+    defer written.deinit();
+    for (written.value.current.projects) |project| {
+        if (!std.mem.eql(u8, project.id.?, home)) continue;
+        try std.testing.expectEqual(AccessMode.supervised, project.threads.?[0].access_mode.?);
+        break;
+    } else return error.TestExpectedCompanionChat;
+
+    // Rename and standing orders use the box for something else.
+    state.companion_controller.rename_mode = true;
+    state.syncCompanionComposer(.{ .x = 0.0, .y = 0.0, .w = 396.0, .h = 110.0 });
+    try std.testing.expect(!composer.showAccessToggle());
 }
 
 /// Rewrites RGBA pixels in place into white with alpha = coverage (see

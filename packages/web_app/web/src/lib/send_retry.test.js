@@ -14,6 +14,7 @@ let finished = new Set()
 let starts = []
 let running = []
 let lose = 0
+let refuse = null
 
 function rpc(method, params) {
   if (method === 'core.status') return { result: { runtime_id: RUNTIME, instance_id: RUNTIME, runtime_capabilities: ['rpc.target.v1', 'chat.mid_task_reply.v1'] } }
@@ -31,6 +32,7 @@ function rpc(method, params) {
   }
   if (method === 'chat.turn.start') {
     starts.push(params)
+    if (refuse) return { error: { code: 'access_denied', message: refuse } }
     if (finished.has(params.turn_id)) return { error: { code: 'invalid_state', message: 'turn id is already consumed; retry with a new turn id' } }
     const created = !ran.some((row) => row.turn_id === params.turn_id)
     if (created) ran.push(params)
@@ -68,9 +70,27 @@ afterAll(() => {
 
 let chat = 0
 const paneIn = (workspace_id) => ({ kind: 'chat', workspace_id, pane_id: 1000 + chat, thread_id: `t-${chat}`, title: 'Chat', provider: 'claude' })
-beforeEach(() => { chat++; ran = []; steers = []; finished = new Set(); starts = []; running = []; lose = 0 })
+beforeEach(() => { chat++; ran = []; steers = []; finished = new Set(); starts = []; running = []; lose = 0; refuse = null })
 
 const send = async (pane, text) => { store.setDraftFor(pane, text); await store.sendDraft(pane) }
+
+describe('a message the daemon refuses', () => {
+  test('stays in the chat box and in the companion panel, with the reason', async () => {
+    const pane = paneIn('verde-companions')
+    refuse = 'This companion is supervised'
+    await send(pane, 'deploy it')
+    expect(store.draftFor(pane)).toBe('deploy it')
+    expect(store.messagesFor(pane)).toHaveLength(0)
+    expect(store.notice()).toBe(refuse)
+    // False keeps the panel's own text.
+    expect(await store.sendPromptTo(pane, 'and this')).toBe(false)
+    expect(store.draftFor(pane)).toBe('deploy it')
+    refuse = null
+    await store.sendDraft(pane)
+    expect(ran.map((row) => row.prompt)).toEqual(['deploy it'])
+    expect(store.draftFor(pane)).toBe('')
+  })
+})
 
 describe('a message whose answer was lost', () => {
   for (const workspace_id of ['ws', 'verde-companions']) {

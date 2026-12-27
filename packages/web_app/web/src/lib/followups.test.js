@@ -55,6 +55,18 @@ describe('follow-up contract', () => {
     expect(followupRpcError({ error: { message: 'RemoteRequestTimedOut' } })).not.toBeInstanceOf(FollowupRejectedError)
     expect(followupRpcError({ error: { code: 'insufficient_scope', message: 'Denied' } })).toBeInstanceOf(FollowupRejectedError)
   })
+  test('a queued message the daemon refuses can be pulled back into the box', async () => {
+    const f = fixture({ kind: () => 'queue', start: async () => {
+      throw followupRpcError({ error: { code: 'access_denied', message: 'This companion is supervised' } })
+    } })
+    await f.submit(pane, 'next', [image])
+    f.finish()
+    await f.flushReady()
+    expect(f.notices.at(-1)).toContain('This companion is supervised')
+    expect(f.pendingFollowup(pane)).toMatchObject({ text: 'next', delivery: 'unsent' })
+    expect(f.pullBackFollowup(pane)).toBe(true)
+    expect(f.restored).toEqual([[pane, 'next', [image]]])
+  })
   test('queues send exactly once after completion and leave the composer alone', async () => {
     const f = fixture({ kind: () => 'queue' })
     await f.submit(pane, 'next', [image])

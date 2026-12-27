@@ -1919,6 +1919,52 @@ function FavoriteStar(props: { active: boolean }) {
   )
 }
 
+const menuClass =
+  'anim-menu absolute bottom-full left-0 z-30 mb-1.5 max-h-[50vh] min-w-[12rem] overflow-y-auto rounded-[10px] border border-[var(--border-muted)] bg-[var(--panel)] py-1 shadow-lg'
+const rowClass = (selected: boolean) =>
+  `block w-full px-3 py-1.5 text-left text-[13px] ${
+    selected ? 'text-[var(--accent)]' : 'text-[var(--text-muted)] hover:text-[var(--text)]'
+  }`
+
+export type AccessLevel = 'supervised' | 'full_access'
+
+/// A chat's access level and the menu to change it.
+export function AccessPicker(props: { access: string; open: boolean; onToggle: () => void; onPick: (value: AccessLevel) => void }) {
+  return (
+    <div class="relative shrink-0">
+      <button
+        type="button"
+        class="flex max-w-full items-center gap-1 rounded-full bg-[var(--panel-alt)] px-2.5 py-1 text-[12px] text-[var(--text-muted)]"
+        onClick={() => props.onToggle()}
+        aria-label="Choose permissions"
+      >
+        <span class="max-w-[5.5rem] truncate @[28rem]:max-w-none">
+          {props.access === 'full_access' ? 'Full access' : 'Supervised'}
+        </span>
+        <span aria-hidden="true" class="text-[10px]">▾</span>
+      </button>
+      <Show when={props.open}>
+        <div class={menuClass} role="menu">
+          <button
+            type="button"
+            class={rowClass(props.access === 'supervised')}
+            onClick={() => props.onPick('supervised')}
+          >
+            Supervised
+          </button>
+          <button
+            type="button"
+            class={rowClass(props.access === 'full_access')}
+            onClick={() => props.onPick('full_access')}
+          >
+            Full access
+          </button>
+        </div>
+      </Show>
+    </div>
+  )
+}
+
 function ComposerPickers(props: { pane: LivePane }) {
   let modelTrigger: HTMLButtonElement | undefined
   const [open, setOpen] = createSignal<'model' | 'effort' | 'variant' | 'fast' | 'access' | null>(null)
@@ -2119,18 +2165,12 @@ function ComposerPickers(props: { pane: LivePane }) {
     setSelectedFast(value === 'on')
     void store.updateThreadSettings(props.pane, { fast_mode: value })
   }
-  const pickAccess = (value: 'supervised' | 'full_access') => {
+  const pickAccess = (value: AccessLevel) => {
     setOpen(null)
     if (selectedAccess() === value) return
     setSelectedAccess(value)
     void store.updateThreadSettings(props.pane, { access_mode: value })
   }
-  const menuClass =
-    'anim-menu absolute bottom-full left-0 z-30 mb-1.5 max-h-[50vh] min-w-[12rem] overflow-y-auto rounded-[10px] border border-[var(--border-muted)] bg-[var(--panel)] py-1 shadow-lg'
-  const rowClass = (selected: boolean) =>
-    `block w-full px-3 py-1.5 text-left text-[13px] ${
-      selected ? 'text-[var(--accent)]' : 'text-[var(--text-muted)] hover:text-[var(--text)]'
-    }`
   return (
     <>
       <Show when={open()}>
@@ -2344,37 +2384,12 @@ function ComposerPickers(props: { pane: LivePane }) {
       <Show when={!showsFast() && selectedFast()}>
         <span class="shrink-0 rounded-full bg-[var(--panel-alt)] px-2.5 py-1 text-[12px] text-[var(--text-muted)]">Fast</span>
       </Show>
-      <div class="relative shrink-0">
-        <button
-          type="button"
-          class="flex max-w-full items-center gap-1 rounded-full bg-[var(--panel-alt)] px-2.5 py-1 text-[12px] text-[var(--text-muted)]"
-          onClick={() => setOpen(open() === 'access' ? null : 'access')}
-          aria-label="Choose permissions"
-        >
-          <span class="max-w-[5.5rem] truncate @[28rem]:max-w-none">
-            {selectedAccess() === 'full_access' ? 'Full access' : 'Supervised'}
-          </span>
-          <span aria-hidden="true" class="text-[10px]">▾</span>
-        </button>
-        <Show when={open() === 'access'}>
-          <div class={menuClass} role="menu">
-            <button
-              type="button"
-              class={rowClass(selectedAccess() === 'supervised')}
-              onClick={() => pickAccess('supervised')}
-            >
-              Supervised
-            </button>
-            <button
-              type="button"
-              class={rowClass(selectedAccess() === 'full_access')}
-              onClick={() => pickAccess('full_access')}
-            >
-              Full access
-            </button>
-          </div>
-        </Show>
-      </div>
+      <AccessPicker
+        access={selectedAccess()}
+        open={open() === 'access'}
+        onToggle={() => setOpen(open() === 'access' ? null : 'access')}
+        onPick={pickAccess}
+      />
     </>
   )
 }
