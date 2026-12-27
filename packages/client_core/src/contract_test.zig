@@ -58,8 +58,7 @@ const watchdog_ms = 240_000;
 var stop_flag = std.atomic.Value(bool).init(false);
 var queue_lock: std.atomic.Mutex = .unlocked;
 var queue: std.ArrayList(Item) = .empty;
-var threads_lock: std.atomic.Mutex = .unlocked;
-var threads: std.ArrayList(std.Thread) = .empty;
+var running_threads = std.atomic.Value(u32).init(0);
 /// Children the watchdog must kill if the suite wedges.
 var child_pids: [2]std.atomic.Value(c.pid_t) = .{ .init(0), .init(0) };
 var suite_done = std.atomic.Value(bool).init(false);
@@ -79,26 +78,23 @@ fn push(tag: []const u8, payload: anytype) void {
     queue.append(gpa, .{ .tag = tag, .payload = bytes }) catch @panic("contract: out of memory");
 }
 
+/// Every request gets a thread. Detached, so a finished one gives its stack back
+/// at once: kept until the end, they add up until no process can be started.
 fn spawnTracked(comptime f: anytype, args: anytype) !void {
-    const thread = try std.Thread.spawn(.{}, f, args);
-    lock(&threads_lock);
-    threads.append(gpa, thread) catch {
-        threads_lock.unlock();
-        thread.join();
-        return error.OutOfMemory;
-    };
-    threads_lock.unlock();
+    _ = running_threads.fetchAdd(1, .monotonic);
+    errdefer _ = running_threads.fetchSub(1, .release);
+    const thread = try std.Thread.spawn(.{}, struct {
+        fn run(inner: @TypeOf(args)) void {
+            defer _ = running_threads.fetchSub(1, .release);
+            @call(.auto, f, inner);
+        }
+    }.run, .{args});
+    thread.detach();
 }
 
+/// Returns when the last of them is done; `stop_flag` ends those that would go on.
 fn joinAll() void {
-    while (true) {
-        lock(&threads_lock);
-        const next = threads.pop();
-        threads_lock.unlock();
-        (next orelse break).join();
-    }
-    threads.deinit(gpa);
-    threads = .empty;
+    while (running_threads.load(.acquire) != 0) sleepMs(5);
 }
 
 // ---------------------------------------------------------------------------
