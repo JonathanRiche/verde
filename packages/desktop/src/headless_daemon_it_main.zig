@@ -36,6 +36,7 @@ const persistence = @import("state/persistence.zig");
 // windows-gnu cross-compile surface unchanged.
 const cli_main = @import("cli/main.zig");
 const cli_output = @import("cli/output.zig");
+const agent_origin = @import("platform/agent_origin.zig");
 const daemon_guard = @import("platform/daemon_guard.zig");
 const inherited_files = @import("platform/inherited_files.zig");
 const own_scope = @import("platform/own_scope.zig");
@@ -9397,6 +9398,9 @@ fn spawnMcpChild(
     const live_socket = try std.fs.path.join(allocator, &.{ pref_path, "no-live.sock" });
     defer allocator.free(live_socket);
     try env_map.put(live_endpoint.ENDPOINT_ENV, live_socket);
+    // The one who runs this may be an agent, and the bridge tells the daemon
+    // what its surroundings say of one.
+    for (agent_origin.AGENT_ENV) |name| _ = env_map.swapRemove(name);
 
     return std.process.spawn(io, .{
         .argv = &.{ self_exe, "--mcp" },
@@ -13199,6 +13203,41 @@ fn expectPrivateChat(it: *ChatKeyIt, endpoint: []const u8, pref: []const u8, thr
     try chat_private.clear(conn, .{ .workspace_id = "ws-keys", .thread_id = thread });
 }
 
+/// An agent that was given a chat key asks its person with it, and is refused
+/// without it. So is another chat that names this one's turn.
+fn expectQuestionWithKey(it: *ChatKeyIt, endpoint: mcp_endpoint.Endpoint, thread: []const u8, own: ChatKeyIt.Agent, other: ChatKeyIt.Agent) !void {
+    var late: LateQuestionIt = .{ .arena = it.arena, .io = it.io, .client = it.client, .mcp = undefined, .reader = undefined };
+    const body = try mcpToolCallRequestAlloc(it.arena, 40, "ask_user", .{
+        .turn_id = own.turn_id,
+        .thread_id = thread,
+        .title = "With a key?",
+        .questions = .{.{ .id = "q", .kind = "yes_no", .question = "With a key?" }},
+    });
+    for ([_]ChatKeyIt.Agent{ other, own, own }, [_]bool{ true, false, true }, [_]bool{ false, false, true }) |agent, with_key, asks| {
+        var headers: std.ArrayList(u8) = .empty;
+        for (agent.headers) |header| {
+            // `post` sends this one itself.
+            if (std.ascii.eqlIgnoreCase(header.name, "authorization")) continue;
+            if (!with_key and std.ascii.eqlIgnoreCase(header.name, "x-verde-chat-key")) continue;
+            try headers.print(it.arena, "{s}: {s}\r\n", .{ header.name, header.value });
+        }
+        const stream = try late.post(endpoint, headers.items, body);
+        defer stream.close(it.io);
+        if (asks) {
+            const id = try late.card(stream);
+            try late.answer(id);
+            try late.expectStreamed(stream, 40, id);
+            continue;
+        }
+        const reply = try late.receive(stream, null);
+        try it.replies.appendSlice(it.arena, reply);
+        if (std.mem.indexOf(u8, reply, "access_denied") == null or std.mem.indexOf(u8, reply, "is not of your chat") == null) {
+            std.debug.print("headless-daemon-it: {s} (key: {}) asked for {s}: {s}\n", .{ agent.turn_id, with_key, own.turn_id, reply });
+            return error.ChatKeyQuestion;
+        }
+    }
+}
+
 fn runChatKeyScenario(allocator: std.mem.Allocator, io: std.Io) !void {
     // The agent is a shell script and its settings folders are Linux's.
     if (builtin.os.tag != .linux) return;
@@ -13269,6 +13308,7 @@ fn runChatKeyScenario(allocator: std.mem.Allocator, io: std.Io) !void {
     const peer = try it.start("peer", "peer-1", "IT-HOLD", null);
     if (std.mem.eql(u8, boss.key().?, peer.key().?)) return error.ChatKeyShared;
     if (boss.headers.len != 4 or boss.session_id != null) return error.ChatKeyConnectionShape;
+    try expectQuestionWithKey(&it, server.state.endpoint, "peer", peer, boss);
 
     // Each opens a chat of its own; "boss" also adopts the other's.
     const boss_child = try it.open(boss);
@@ -14004,7 +14044,9 @@ fn runQuestionScenario(allocator: std.mem.Allocator, io: std.Io) !void {
     defer mcp.kill(io);
     var reader: McpChildReader = .{};
     defer reader.deinit(arena);
-    for ([_][]const u8{ "codex", "claude" }, 1..) |provider, n| {
+    // Two agents that may call without a chat key, as this bridge does. One that
+    // always shows its key asks in `expectQuestionWithKey`.
+    for ([_][]const u8{ "codex", "pi" }, 1..) |provider, n| {
         var thread = try client.call(headless.store.METHOD_CHAT_THREAD_UPSERT, headless.store.ThreadUpsertRequest{
             .mutation = .{ .request_key = provider, .client_id = client_id },
             .workspace_id = "forms",
@@ -14031,7 +14073,7 @@ fn runQuestionScenario(allocator: std.mem.Allocator, io: std.Io) !void {
             const items = result.object.get("items").?.array.items;
             if (items.len == 1) break items[0].object.get("id").?.string;
             try std.Io.sleep(io, .fromMilliseconds(25), .awake);
-        } else return error.QuestionTimeout;
+        } else return noCard(provider, reader.readLineAlloc(arena, &mcp, 1_000));
         const answers = .{ .{ .id = "one", .selected = .{"b"} }, .{ .id = "many", .selected = .{ "a", "b" }, .other = "C" } };
         var submitted = try client.call("chat.question.answer", .{ .id = id, .answers = answers });
         if (!submitted.response.isOk()) return error.QuestionSubmit;
@@ -14072,6 +14114,14 @@ fn runQuestionScenario(allocator: std.mem.Allocator, io: std.Io) !void {
     std.debug.print("headless-daemon-it: structured MCP question scenarios ok (stub turns)\n", .{});
 }
 
+/// Gives up on a question's card. The bridge's answer, if there is one, says why
+/// it never came.
+fn noCard(asked: []const u8, answer: anytype) error{QuestionTimeout} {
+    const text: []const u8 = answer catch |err| @errorName(err);
+    std.debug.print("headless-daemon-it: no card for {s}; ask_user answered {s}\n", .{ asked, text });
+    return error.QuestionTimeout;
+}
+
 /// What may come between a question and its answer, in one turn.
 const LateQuestionIt = struct {
     arena: std.mem.Allocator,
@@ -14096,8 +14146,9 @@ const LateQuestionIt = struct {
         try mcpChildWriteLine(self.io, self.mcp, line);
     }
 
-    /// The one open card.
-    fn card(self: *LateQuestionIt) ![]const u8 {
+    /// The one open card. `asked` is the HTTP request that asks for it; null when
+    /// the stdio bridge was asked.
+    fn card(self: *LateQuestionIt, asked: ?std.Io.net.Stream) ![]const u8 {
         for (0..400) |_| {
             const list = try self.client.call("chat.question.list", struct {}{});
             const items = (list.response.result orelse return error.QuestionList).object.get("items").?.array.items;
@@ -14105,7 +14156,10 @@ const LateQuestionIt = struct {
             if (items.len == 1) return items[0].object.get("id").?.string;
             try std.Io.sleep(self.io, .fromMilliseconds(25), .awake);
         }
-        return error.QuestionTimeout;
+        return if (asked) |stream|
+            noCard("an HTTP request", self.receive(stream, null))
+        else
+            noCard("the bridge", self.reader.readLineAlloc(self.arena, self.mcp, 1_000));
     }
 
     fn answer(self: *LateQuestionIt, id: []const u8) !void {
@@ -14138,7 +14192,7 @@ const LateQuestionIt = struct {
             if (std.mem.indexOf(u8, listed, "\"id\":11,") == null) return error.QuestionBlocksOthers;
             try std.Io.sleep(self.io, hang, .awake);
         }
-        const id = try self.card();
+        const id = try self.card(null);
         {
             try std.posix.kill(daemon, .STOP);
             defer std.posix.kill(daemon, .CONT) catch {};
@@ -14151,7 +14205,7 @@ const LateQuestionIt = struct {
     /// The answer to a call that its agent gave up is there when it asks again.
     fn cancelled(self: *LateQuestionIt) !void {
         try self.send(try self.requestAlloc(12, "Again?"));
-        const id = try self.card();
+        const id = try self.card(null);
         try self.send("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":12}}");
         try std.Io.sleep(self.io, .fromMilliseconds(500), .awake);
         try self.answer(id);
@@ -14202,8 +14256,9 @@ const LateQuestionIt = struct {
         defer stream.close(self.io);
         // Here without an answer: the agent hears at once that the call goes on.
         const head = try self.receive(stream, "\r\n\r\n");
+        errdefer std.debug.print("headless-daemon-it: the reply began with {s}\n", .{head});
         if (std.mem.indexOf(u8, head, "text/event-stream") == null) return error.QuestionNotStreamed;
-        const id = try self.card();
+        const id = try self.card(stream);
         try self.answer(id);
         try self.expectStreamed(stream, 20, id);
     }
@@ -14222,7 +14277,7 @@ const LateQuestionIt = struct {
             const started = sessionizer.monotonicNowMs();
             const first = try self.post(endpoint, "", try self.requestAlloc(request, title));
             defer first.close(self.io);
-            const id = try self.card();
+            const id = try self.card(first);
             const cancel = try self.post(endpoint, "", try std.fmt.allocPrint(self.arena, "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{{\"requestId\":{d}}}}}", .{request}));
             defer cancel.close(self.io);
             _ = try self.receive(cancel, null);
@@ -14230,7 +14285,7 @@ const LateQuestionIt = struct {
             const second = try self.post(endpoint, "", try self.requestAlloc(request + 1, title));
             defer second.close(self.io);
             try self.until(started + after_ms);
-            if (!std.mem.eql(u8, id, try self.card())) return error.QuestionAskedTwice;
+            if (!std.mem.eql(u8, id, try self.card(second))) return error.QuestionAskedTwice;
             try self.answer(id);
             try self.expectStreamed(second, request + 1, id);
             try self.expectStreamed(first, request, id);
@@ -14239,7 +14294,7 @@ const LateQuestionIt = struct {
         // Nobody hears the answer to this one. It comes as a message once the
         // turn is over, and by then a second copy of the others would have, too.
         const leaving = try self.post(endpoint, "", try self.requestAlloc(29, "Still there?"));
-        self.untold = try self.card();
+        self.untold = try self.card(leaving);
         leaving.close(self.io);
         try std.Io.sleep(self.io, .fromMilliseconds(500), .awake);
         try self.answer(self.untold);
@@ -14302,7 +14357,7 @@ const LateQuestionIt = struct {
                 const items = (list.response.result orelse return error.QuestionList).object.get("items").?.array.items;
                 if (items.len == 1) break items[0].object.get("id").?.string;
                 try std.Io.sleep(self.io, .fromMilliseconds(5), .awake);
-            } else return error.QuestionTimeout;
+            } else return noCard(one.thread, self.receive(one.stream, null));
             if (one.leaves) {
                 try std.Io.sleep(self.io, .fromMilliseconds(500), .awake);
                 one.stream.close(self.io);
