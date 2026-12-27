@@ -13449,8 +13449,9 @@ fn runChatKeyScenario(allocator: std.mem.Allocator, io: std.Io) !void {
     try waitChatTurnTerminal(io, &client, "boss-child-7", false);
 
     // A chat that works for a device limited to supervised gets no tool that
-    // acts with the person's own rights, on a pane or a terminal; the other
-    // chats still do, as far as there is an app to do it.
+    // acts with the person's own rights, on a pane or a terminal; one with full
+    // access still does, as far as there is an app to do it. A supervised one
+    // would wait for the person's yes.
     it.limited = true;
     const helper = try it.start("helper", "helper-1", "IT-HOLD", null);
     it.limited = false;
@@ -13458,7 +13459,7 @@ fn runChatKeyScenario(allocator: std.mem.Allocator, io: std.Io) !void {
     var refused_tools: usize = 0;
     for (jsonObjectField(jsonObjectField(listed, "result").?, "tools").?.array.items) |entry| {
         const name = entry.object.get("name").?.string;
-        for ([_]ChatKeyIt.Agent{ helper, peer }, [_]bool{ true, false }) |agent, limited| {
+        for ([_]ChatKeyIt.Agent{ helper, last }, [_]bool{ true, false }) |agent, limited| {
             // Only the shapes a call can have; nothing here exists.
             for ([_][]const u8{ "{\"pane_id\":4294967295,\"text\":\"x\",\"key\":\"enter\"}", "{\"session_id\":\"none\",\"text\":\"x\",\"key\":\"enter\"}" }) |arguments| {
                 if (!limited and limited_device.agentMayUseTool(name).?) continue;
