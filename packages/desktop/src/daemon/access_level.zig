@@ -17,12 +17,11 @@
 //!   always change that.
 //!
 //! What a supervised chat writes into one with full access is up to
-//! action_gate.zig. An agent posing as a person is not covered
-//! (approval_policy.zig says how). Nor is what a supervised chat left running
-//! once its turn has ended, where it shows no key: tools in a Codex chat without
-//! one, and the `verde` command with any agent. By then nothing counts that
-//! chat, so it can open chats, and create, change and run schedules, with full
-//! access.
+//! action_gate.zig. What a supervised chat left running keeps its level once the
+//! turn has ended: Codex and OpenCode name the conversation of a call, and an
+//! agent's process says what its turn had (`saidAccess` in
+//! terminal/sessionizer.zig). An agent posing as a person is not covered
+//! (approval_policy.zig says how).
 
 const std = @import("std");
 const provider_types = @import("../providers/types.zig");

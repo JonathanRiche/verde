@@ -305,7 +305,10 @@ pub fn spawn(
     else
         null;
     defer if (agent_env) |*env_map| env_map.deinit();
-    if (agent_env) |*env_map| try env_map.put(agent_origin.ENV_NAME, "1");
+    if (agent_env) |*env_map| {
+        try env_map.put(agent_origin.ENV_NAME, "1");
+        if (agent_origin.turn_is_supervised) try env_map.put(agent_origin.ACCESS_ENV, "supervised");
+    }
     const env_map = if (agent_env) |*marked| marked else base_env;
 
     const executable = try process_env.resolveExecutableInEnvMapAlloc(allocator, env_map, options.argv[0]);

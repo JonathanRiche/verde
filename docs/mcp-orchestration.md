@@ -142,10 +142,15 @@ Nothing changes for chats the user opens in an app or at a shell prompt. The
 rule is `packages/desktop/src/daemon/access_level.zig`. It covers opening chats.
 What a supervised chat may do with Verde's tools is in
 `packages/desktop/src/daemon/action_gate.zig`. Neither can see an agent that
-poses as the user (`daemon/approval_policy.zig`) or one started in a terminal. Something that a supervised chat left running can still open chats, and
-create, change or run schedules, with full access once that chat's turn has
-ended: with the tools in a Codex chat without a key (see below), and with the
-`verde` command in any chat.
+poses as the user (`daemon/approval_policy.zig`) or one started in a terminal.
+
+What a supervised chat leaves running keeps its level when the turn has ended,
+for Verde's tools and for the `verde` command. An agent's process says what its
+turn had. Codex and OpenCode run all chats in one process, so there Verde goes by
+the conversation they name in a call and in each shell. This only ever gives an
+agent less, and never touches terminals or what the user starts. An older Codex
+names a sub-agent only by itself, so once a supervised Codex chat without a key
+has run, one that Verde doesn't know counts as supervised.
 
 Completion, failure, cancellation, and approval-needed events enter a durable
 outbox. A running parent receives a steering message when its provider supports

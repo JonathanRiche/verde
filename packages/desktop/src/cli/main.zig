@@ -4030,7 +4030,44 @@ fn handleLiveChat(allocator: std.mem.Allocator, out: output.Output, io: std.Io, 
 /// Tells the daemon when an agent runs this command: some chats are private.
 fn markAgentRequests(io: std.Io) void {
     const caller = cliApprovalCaller(io);
-    if (caller.via_agent) request_caller.current = .{ .caller_token = caller.token };
+    if (caller.via_agent) request_caller.current = shellAgent(caller.token);
+}
+
+var shell_conversations: [512]u8 = undefined;
+
+/// An agent's command, with what its shell says of the turn it comes from.
+fn shellAgent(token: ?[]const u8) request_caller.Agent {
+    var ids: std.Io.Writer = .fixed(&shell_conversations);
+    for (agent_origin.CONVERSATION_ENV) |name| ids.print("{s} ", .{getenvSlice(name) orelse continue}) catch break;
+    return .{
+        .caller_token = token,
+        .agent_access = getenvSlice(agent_origin.ACCESS_ENV),
+        .agent_conversations = if (ids.end > 0) ids.buffered() else null,
+    };
+}
+
+test "an agent's command says what its shell knows of the turn" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const c = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    // The one who runs the tests may be an agent too.
+    for (agent_origin.AGENT_ENV) |name| _ = c.unsetenv(name);
+    const allocator = std.testing.allocator;
+    const plain = try request_caller.markAlloc(allocator, "{}", shellAgent(null));
+    defer allocator.free(plain);
+    try std.testing.expectEqualStrings("{,\"caller\":{\"via_agent\":true}}", plain);
+
+    _ = c.setenv(agent_origin.ACCESS_ENV, "supervised", 1);
+    _ = c.setenv("CODEX_THREAD_ID", "kid", 1);
+    _ = c.setenv("CODEX_SESSION_ID", "chat", 1);
+    defer for (agent_origin.AGENT_ENV) |name| {
+        _ = c.unsetenv(name);
+    };
+    const shell = shellAgent(null);
+    try std.testing.expectEqualStrings("supervised", shell.agent_access.?);
+    try std.testing.expectEqualStrings("kid chat ", shell.agent_conversations.?);
 }
 
 const CliApprovalCaller = struct { via_agent: bool, token: ?[]const u8 };
@@ -5989,7 +6026,7 @@ const McpStdio = struct {
     fn answer(self: *McpStdio, line: []const u8) !void {
         const allocator = self.allocator;
         mcp_transport_caller_token = getenvSlice("VERDE_CALLER_TOKEN");
-        request_caller.current = .{ .caller_token = mcp_transport_caller_token, .over_mcp = true };
+        request_caller.current = .{ .caller_token = mcp_transport_caller_token, .over_mcp = true, .agent_access = getenvSlice(agent_origin.ACCESS_ENV) };
         defer request_caller.current = null;
         var parsed = std.json.parseFromSlice(std.json.Value, allocator, line, .{}) catch null;
         defer if (parsed) |*value| value.deinit();

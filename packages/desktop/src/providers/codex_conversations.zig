@@ -5,7 +5,11 @@
 //! its age. This is no proof of who calls: use it only to give a call less than it
 //! would get, or to refuse it.
 //!
-//! In memory only, and gone with the app-server: nothing it ran can call then.
+//! OpenCode names the conversation too. A chat's own Verde finds in its store, so
+//! only its sub-agents are kept here.
+//!
+//! In memory only. Codex's are gone with the app-server: nothing it ran can call
+//! then.
 
 const std = @import("std");
 const Level = @import("../daemon/access_level.zig").Level;
@@ -18,6 +22,7 @@ const Entry = struct {
     id_len: u8,
     /// Of the last turn. What that turn left running keeps it.
     level: Level,
+    opencode: bool = false,
 
     fn id(self: *const Entry) []const u8 {
         return self.id_buffer[0..self.id_len];
@@ -44,6 +49,16 @@ pub fn note(id: []const u8, level: Level) error{ OutOfMemory, InvalidId }!void {
     @memcpy(entry.id_buffer[0..id.len], id);
 }
 
+/// Call when OpenCode names a sub-agent of a turn that runs at `level`.
+pub fn noteOpencode(id: []const u8, level: Level) error{OutOfMemory}!void {
+    // One Verde doesn't know is none of a supervised chat's.
+    if (level == .full_access and (Call{ .thread = id }).level() == null) return;
+    note(id, level) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory;
+    mutex.lock();
+    defer mutex.unlock();
+    if (findLocked(id)) |entry| entry.opencode = true;
+}
+
 /// Call before a supervised chat's agent runs without a key. From then on a
 /// call may come from a sub-agent of its that Verde never heard of.
 pub fn noteSupervisedWithoutKey() void {
@@ -56,7 +71,17 @@ pub fn forgetAll() void {
     mutex.lock();
     defer mutex.unlock();
     supervised_without_key = false;
-    entries.clearAndFree(allocator);
+    var index = entries.items.len;
+    while (index > 0) {
+        index -= 1;
+        if (!entries.items[index].opencode) _ = entries.swapRemove(index);
+    }
+}
+
+pub fn forgetOpencodeForTest() void {
+    mutex.lock();
+    defer mutex.unlock();
+    for (entries.items) |*entry| entry.opencode = false;
 }
 
 fn findLocked(id: []const u8) ?*Entry {
@@ -167,6 +192,14 @@ test "a Codex call has the level of the conversation it names" {
     try std.testing.expect(stranger.mayBeSupervised() and !told.mayBeSupervised());
     // Another agent's call.
     try std.testing.expect((try call(arena, "claude", "{\"threadId\":\"low\"}")) == null);
+
+    // OpenCode's sub-agents outlive a restart of Codex.
+    try noteOpencode("ses_other", .full_access);
+    try noteOpencode("ses_kid", .supervised);
+    forgetAll();
+    try std.testing.expect((Call{ .thread = "low" }).level() == null and (Call{ .thread = "ses_other" }).level() == null);
+    try std.testing.expectEqual(Level.supervised, (Call{ .thread = "ses_kid" }).level().?);
+    forgetOpencodeForTest();
 
     // The last turn decides.
     try note("low", .full_access);
