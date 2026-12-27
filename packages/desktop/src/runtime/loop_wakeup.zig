@@ -61,7 +61,7 @@ pub fn notify() void {
 pub fn notifyResult() NotifyResult {
     if (poster == null) return .unavailable;
     _ = layout_sequence.fetchAdd(1, .acq_rel);
-    _ = wake_sequence.fetchAdd(1, .acq_rel);
+    _ = wake_sequence.fetchAdd(1, .seq_cst);
     return queueWakeEvent();
 }
 
@@ -71,7 +71,7 @@ pub fn notifyResult() NotifyResult {
 /// the UI.
 pub fn notifyTextureFrameResult() NotifyResult {
     if (poster == null) return .unavailable;
-    _ = wake_sequence.fetchAdd(1, .acq_rel);
+    _ = wake_sequence.fetchAdd(1, .seq_cst);
     return queueWakeEvent();
 }
 
@@ -82,7 +82,7 @@ pub fn layoutSequence() u64 {
 
 fn queueWakeEvent() NotifyResult {
     const active = poster orelse return .unavailable;
-    if (wake_pending.swap(true, .acq_rel)) return .coalesced;
+    if (wake_pending.swap(true, .seq_cst)) return .coalesced;
     active.post(active.ctx, wake_value);
     return .queued;
 }
@@ -102,9 +102,11 @@ pub fn consume(value: u64) ?u64 {
 
 /// Releases a consumed wake after the main loop has covered its state. If an
 /// update arrived after consume(), one follow-up wake is queued immediately.
+/// SeqCst prevents StoreLoad reordering between clearing `wake_pending` and
+/// reading `wake_sequence` against a concurrent notifier's bump + swap.
 pub fn finish(observed_sequence: u64) void {
-    wake_pending.store(false, .release);
-    if (wake_sequence.load(.acquire) != observed_sequence) _ = queueWakeEvent();
+    wake_pending.store(false, .seq_cst);
+    if (wake_sequence.load(.seq_cst) != observed_sequence) _ = queueWakeEvent();
 }
 
 const TestPoster = struct {
