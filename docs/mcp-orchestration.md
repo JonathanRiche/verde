@@ -112,6 +112,9 @@ result's `access_mode` says what the chat got, and `access_note` why.
   chat has ended, or create it with `access_mode: "supervised"`. A companion
   passes her `caller_token` to the schedule tools and `propose_routine`, which
   tells Verde who asks also when her agent sends no key.
+- A supervised chat can't put a chat or a schedule under another chat that has
+  full access, as that one would act on what comes back. It names itself, or no
+  parent. Under itself and under supervised chats it opens them as before.
 - The user can always change a schedule, and set its level with
   `verde schedule access <id> supervised|full_access`. A schedule the user moves
   to an agent that never asks has full access.

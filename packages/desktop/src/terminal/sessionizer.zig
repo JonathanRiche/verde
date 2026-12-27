@@ -3810,6 +3810,7 @@ pub const Daemon = struct {
         if (guarded) |marks| if (try privateChatRefusal(self, parsed.arena.allocator(), id_value, marks, method, &params)) |refusal| return refusal;
         if (agent) |marks| if (try deviceWorkRefusal(self, parsed.arena.allocator(), id_value, marks, method, &params)) |refusal| return refusal;
         if (agent) |marks| if (try supervisedWorkRefusal(self, parsed.arena.allocator(), id_value, marks, method, &params)) |refusal| return refusal;
+        if (agent) |marks| if (try parentRefusal(self, parsed.arena.allocator(), marks, method, params)) |text| return try errorResponseAlloc(self.allocator, id_value, access_level.REFUSAL_CODE, text);
         if (agent) |marks| if (reportField(method)) |field| if (params == .object) {
             const reported = jsonString(params.object.get(field) orelse .null) orelse "";
             if (!try reportsForOwnChat(self, parsed.arena.allocator(), marks, reported)) return try errorResponseAlloc(self.allocator, id_value, access_level.REFUSAL_CODE, REPORT_REFUSAL);
@@ -13119,6 +13120,17 @@ pub const Daemon = struct {
             if (call.suits(other) and other.agentMayRun()) return false;
         }
         return true;
+    }
+
+    /// Whether a supervised turn of `chat` is at work.
+    fn worksSupervised(self: *Daemon, chat: chat_keys.Chat) bool {
+        lockDaemon(self);
+        defer self.mutex.unlock();
+        for (self.chat_turns.items) |turn| {
+            if (!chat.eql(.{ .workspace_id = turn.workspace_id, .thread_id = turn.local_thread_id })) continue;
+            if (turn.request.access_mode == .supervised and turn.isAtWork()) return true;
+        }
+        return false;
     }
 
     /// Whether an agent that hasn't ended yet has this conversation.
@@ -23561,6 +23573,49 @@ fn supervisedWorkRefusal(daemon: *Daemon, arena: std.mem.Allocator, id_value: st
         if (savedLevel(daemon, arena, chat) == .full_access or daemon.hasFullAccessTurn(chat)) return try refuse(daemon, id_value, try action_gate.writeRefusal(arena, caller));
     // Where it starts or joins is where it counts.
     if (!std.mem.eql(u8, method, action_gate.DRAFT)) try params.object.put(arena, action_gate.HELD, if (own_folder) |folder| .{ .string = folder } else .{ .bool = true });
+    return null;
+}
+
+/// Why a supervised agent can't put a chat under the parent it names: another
+/// chat, with full access, would act on what comes back. Null when it may, and
+/// for a parent nobody knows, which has its own answer. Take no lock before
+/// calling.
+fn parentRefusal(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.Marks, method: []const u8, params: std.json.Value) error{OutOfMemory}!?[]const u8 {
+    if (params != .object or !action_gate.namesParent(method)) return null;
+    const object = params.object;
+    const text = struct {
+        fn text(from: std.json.ObjectMap, name: []const u8) ?[]const u8 {
+            const value = jsonString(from.get(name) orelse .null) orelse return null;
+            return if (value.len > 0) value else null;
+        }
+    }.text;
+    var parents: std.ArrayList(chat_keys.Chat) = .empty;
+    if (text(object, "parent_thread_id") orelse text(object, "parent_local_thread_id")) |parent| {
+        const target = object.get("target") orelse .null;
+        const service = pinStoreService(daemon) orelse return null;
+        defer _ = service.lifetime_pins.fetchSub(1, .monotonic);
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        // Methods differ in where they look first.
+        for ([_]?[]const u8{ text(object, "parent_workspace_id"), text(object, "workspace_id"), if (target == .object) text(target.object, "workspace_id") else null, "" }) |hint| {
+            const workspace = (chat_links.resolveParentWorkspace(service.store.conn, arena, hint orelse continue, parent) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory else null) orelse continue;
+            try parents.append(arena, .{ .workspace_id = workspace, .thread_id = parent });
+        }
+    }
+    // `link: true` puts it under the chat of the token.
+    if (jsonBool(object.get("link") orelse .null) orelse false) if (text(object, "caller_token")) |token|
+        if (caller_token.verifyAlloc(arena, token) catch return error.OutOfMemory) |chat| try parents.append(arena, chat);
+    if (parents.items.len == 0) return null;
+
+    const caller = try toolCaller(daemon, arena, marks);
+    if (!caller.supervised) return null;
+    for (parents.items) |parent| {
+        if (savedLevel(daemon, arena, parent) != .full_access and !daemon.hasFullAccessTurn(parent)) continue;
+        if (caller.chat) |own| if (parent.eql(own)) continue;
+        // Its own chat can have full access while this turn has not.
+        if (caller.chat == null and daemon.worksSupervised(parent)) continue;
+        return action_gate.PARENT;
+    }
     return null;
 }
 
@@ -48333,6 +48388,73 @@ test "what a supervised chat left running opens, schedules and does no more than
         leaveTurnChatKey();
         try std.testing.expect(!agent_origin.turn_is_supervised);
     };
+}
+
+test "a supervised agent puts no chat under somebody else's chat with full access" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: SwitchTest = undefined;
+    try t.start();
+    defer t.stop();
+    const daemon = &t.daemon;
+    const A = AccessTest;
+    const G = GateTest;
+    // `raised` still runs supervised, in a chat that has full access by now.
+    const low = try t.works(arena, "low", .claude, .supervised, "supervised");
+    const wide = try t.works(arena, "wide", .claude, .full_access, "full_access");
+    const raised = try t.works(arena, "raised", .claude, .supervised, "full_access");
+    const quiet = try t.works(arena, "quiet", .pi, .supervised, "supervised");
+    for ([_][]const u8{ "low", "wide", "raised", "quiet" }) |id| _ = try testIssueResult(try A.open(daemon, arena, try arena.print("{s}-idle", .{id}), "claude", if (id[0] == 'w' or id[0] == 'r') null else "supervised", .{}));
+    const P = struct {
+        var count: usize = 0;
+        /// Every way to name a parent. Null for `caller` is a person.
+        fn puts(d: *Daemon, a: std.mem.Allocator, parent: []const u8, caller: []const u8, refused: bool) !void {
+            errdefer std.debug.print("under {s} by {s}, refused {}\n", .{ parent, caller, refused });
+            count += 1;
+            const child = try a.print("child-{d}", .{count});
+            const by_agent = !std.mem.eql(u8, caller, "null");
+            const opened = try G.asks(d, a, "chat.subagent.open", .{ .workspace_id = "ws", .parent_thread_id = parent, .provider = "claude", .local_thread_id = child, .via_mcp = if (by_agent) true else null }, caller);
+            try std.testing.expectEqualStrings(if (refused) action_gate.PARENT else "", G.says(opened));
+            try std.testing.expectEqual(refused, std.mem.eql(u8, try A.saved(d, a, child), "missing"));
+            if (refused) _ = try testIssueResult(try A.open(d, a, child, "claude", "supervised", .{}));
+            try std.testing.expectEqualStrings(if (refused) action_gate.PARENT else "", G.says(try G.asks(d, a, "chat.links.create", .{ .workspace_id = "ws", .parent_thread_id = parent, .local_thread_id = child }, caller)));
+            const routine = try G.asks(d, a, "schedule.create", .{ .prompt = "Check CI", .target = .{ .kind = "thread", .workspace_id = "ws", .thread_id = child }, .repeat = .{ .kind = "daily", .time = "23:00" }, .parent_thread_id = parent }, caller);
+            try std.testing.expectEqualStrings(if (refused) action_gate.PARENT else "", G.says(routine));
+            const started = try G.asks(d, a, "chat.turn.start", .{ .turn_id = try a.print("turn-{s}", .{child}), .workspace_id = "ws", .local_thread_id = child, .parent_thread_id = parent, .task_owner = "mcp", .project_path = d.pref_path, .prompt = "work", .provider = "claude", .harness = "local_cli", .thread_title = "t" }, caller);
+            try std.testing.expectEqualStrings(if (refused) action_gate.PARENT else "", G.says(started));
+            if (!refused) _ = try A.settled(d, try a.print("turn-{s}", .{child}));
+            const svc = d.store_service.?;
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            const row = (try svc.store.conn.row("select count(*) from chat_links where local_thread_id=?", .{child})).?;
+            defer row.deinit();
+            try std.testing.expectEqual(@as(i64, if (refused) 0 else 1), row.int(0));
+        }
+    };
+    daemon.delivering.store(true, .release);
+    const by_low = try G.keyed(daemon, arena, low);
+    const by_raised = try G.keyed(daemon, arena, raised);
+    // Under itself, whatever its chat has by now, and under a supervised one.
+    try P.puts(daemon, arena, "low", by_low, false);
+    try P.puts(daemon, arena, "raised", by_raised, false);
+    try P.puts(daemon, arena, "low-idle", by_low, false);
+    for ([_][]const u8{ "wide", "wide-idle", "raised", "raised-idle" }) |parent| try P.puts(daemon, arena, parent, by_low, true);
+    // Pi shows nothing. What can't be told apart may be the supervised one.
+    try P.puts(daemon, arena, "quiet", G.no_key, false);
+    try P.puts(daemon, arena, "wide", G.no_key, true);
+    // The new chat isn't there either, when the tool opens it first.
+    const upsert = try A.open(daemon, arena, "orphan", "claude", null, .{ .via_mcp = true, .parent_thread_id = "wide" });
+    try std.testing.expectEqualStrings(action_gate.PARENT, G.says(upsert));
+    try std.testing.expectEqualStrings("missing", try A.saved(daemon, arena, "orphan"));
+    // A message with somebody else's token would link it there.
+    const token = try caller_token.mintAlloc(arena, "ws", "wide");
+    const linking = try G.asks(daemon, arena, "chat.turn.start", .{ .turn_id = "linking", .workspace_id = "ws", .local_thread_id = "low-idle", .link = true, .caller_token = token, .project_path = daemon.pref_path, .prompt = "work", .provider = "claude", .harness = "local_cli", .thread_title = "t" }, by_low);
+    try std.testing.expectEqualStrings(action_gate.PARENT, G.says(linking));
+    // An orchestrator with full access and the user notice nothing.
+    G.ends(quiet);
+    const by_wide = try G.keyed(daemon, arena, wide);
+    for ([_][]const u8{ "wide", "low-idle", "wide-idle" }) |parent| for ([_][]const u8{ by_wide, "null", G.no_key }) |caller| try P.puts(daemon, arena, parent, caller, false);
 }
 
 test "which sites the browser has open is told to no agent that needs a yes for its pages" {
