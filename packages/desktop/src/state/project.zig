@@ -127,8 +127,9 @@ pub const ManagedProcess = struct {
             self.argv = replacement_argv;
         }
         if (!std.mem.eql(u8, self.cwd, definition.cwd)) {
+            const replacement_cwd = try allocator.dupe(u8, definition.cwd);
             allocator.free(self.cwd);
-            self.cwd = try allocator.dupe(u8, definition.cwd);
+            self.cwd = replacement_cwd;
             reset_watch_state = true;
         }
         if (!watchPatternsEqual(self.watch.items, definition.watch.items)) reset_watch_state = true;
@@ -1038,6 +1039,21 @@ fn appendOwnedString(allocator: std.mem.Allocator, list: *std.ArrayList([]u8), v
     const owned = try allocator.dupe(u8, value);
     errdefer allocator.free(owned);
     try list.append(allocator, owned);
+}
+
+test "a managed process keeps its folder when changing it runs out of memory" {
+    const allocator = std.testing.allocator;
+    const before: stack_config.ProcessDefinition = .{ .name = @constCast("dev"), .kind = .process, .command = @constCast("run"), .cwd = @constCast("/old"), .restart = .manual };
+    var after = before;
+    after.cwd = @constCast("/new");
+    var process = try ManagedProcess.initFromDefinition(allocator, before);
+    defer process.deinit(allocator);
+    var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, process.updateFromDefinition(failing.allocator(), after));
+    try std.testing.expectEqualStrings("/old", process.cwd);
+    // The next refresh picks the change up.
+    try process.updateFromDefinition(allocator, after);
+    try std.testing.expectEqualStrings("/new", process.cwd);
 }
 
 test "terminal process identity transitions preserve failures and never reuse record ids" {

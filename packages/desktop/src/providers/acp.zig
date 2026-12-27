@@ -120,8 +120,18 @@ const LIVE_COMMAND_SUMMARY_BYTES = 200;
 pub fn rememberAvailableCommands(category: provider_diagnostics.ErrorCategory, commands: std.json.Value) void {
     if (commands != .array) return;
     const allocator = std.heap.page_allocator;
+    const owned = liveCommandsAlloc(allocator, commands.array.items) catch return;
+    live_commands_mutex.lock();
+    defer live_commands_mutex.unlock();
+    const slot = &live_commands[@backingInt(category)];
+    freeLiveCommands(allocator, slot.commands);
+    slot.commands = owned;
+}
+
+/// The usable commands in `entries`; the ones without memory are left out.
+fn liveCommandsAlloc(allocator: std.mem.Allocator, entries: []const std.json.Value) ![]LiveCommand {
     var list: std.ArrayList(LiveCommand) = .empty;
-    for (commands.array.items) |entry| {
+    for (entries) |entry| {
         const raw_name = std.mem.trim(u8, getOptionalObjectString(entry, "name") orelse continue, " \t\r\n/");
         if (raw_name.len == 0 or raw_name.len > 64 or std.mem.indexOfAny(u8, raw_name, " \t\r\n") != null) continue;
         const raw_description = std.mem.trim(u8, getOptionalObjectString(entry, "description") orelse "", " \t\r\n");
@@ -143,16 +153,15 @@ pub fn rememberAvailableCommands(category: provider_diagnostics.ErrorCategory, c
             continue;
         };
     }
-    const owned = list.toOwnedSlice(allocator) catch {
-        freeLiveCommands(allocator, list.items);
+    return list.toOwnedSlice(allocator) catch |err| {
+        for (list.items) |command| {
+            allocator.free(command.name);
+            allocator.free(command.description);
+            allocator.free(command.hint);
+        }
         list.deinit(allocator);
-        return;
+        return err;
     };
-    live_commands_mutex.lock();
-    defer live_commands_mutex.unlock();
-    const slot = &live_commands[@backingInt(category)];
-    freeLiveCommands(allocator, slot.commands);
-    slot.commands = owned;
 }
 
 /// grok lists its commands in the initialize response (`result._meta.availableCommands`).
@@ -3184,6 +3193,22 @@ test "available_commands_update feeds the live slash catalog merged with static 
     var cleared = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "[]", .{});
     defer cleared.deinit();
     rememberAvailableCommands(.fx_acp, cleared.value);
+}
+
+test "live commands that run out of memory are freed once" {
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator,
+        \\[{"name":"compact","description":"Shorten"},{"name":"loop","input":{"hint":"every"}}]
+    , .{});
+    defer parsed.deinit();
+    var complete = false;
+    var fail_index: usize = 0;
+    while (!complete) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index, .resize_fail_index = 0 });
+        const commands = liveCommandsAlloc(failing.allocator(), parsed.value.array.items) catch continue;
+        defer freeLiveCommands(failing.allocator(), commands);
+        complete = !failing.has_induced_failure;
+        if (complete) try std.testing.expectEqual(@as(usize, 2), commands.len);
+    }
 }
 
 test "usage_update and prompt token counts do not emit a Usage transcript row" {

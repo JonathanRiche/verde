@@ -1705,12 +1705,10 @@ pub fn upsertPendingToolCallEvent(
     // would only materialize the row we intend to drop; skip it entirely.
     if (isTransientThinkTerminal(tool_call.kind, tool_call.status, tool_call.input, tool_call.output, tool_call.error_text)) return;
 
-    const body = try toolCallBodyAlloc(allocator, tool_call);
-    errdefer if (body) |owned| allocator.free(owned);
     const title = toolCallDisplayAuthor(tool_call);
     const owned_author = try allocator.dupe(u8, title);
     errdefer allocator.free(owned_author);
-    const owned_body = body orelse try allocator.dupe(u8, toolCallFallbackBody(tool_call.kind, tool_call.status));
+    const owned_body = (try toolCallBodyAlloc(allocator, tool_call)) orelse try allocator.dupe(u8, toolCallFallbackBody(tool_call.kind, tool_call.status));
     errdefer allocator.free(owned_body);
     const owned_call_id = if (tool_call.call_id.len > 0)
         try allocator.dupe(u8, tool_call.call_id)
@@ -2109,6 +2107,28 @@ test "subagent transcript deltas accumulate separately from the card body" {
     try upsertPendingToolCallEvent(allocator, &events, .{ .call_id = "agent-1", .title = "", .kind = .subagent, .transcript_delta = "orphan" });
     try upsertPendingToolCallEvent(allocator, &events, .{ .call_id = "agent-1", .title = "", .kind = .subagent, .status = .completed, .output = "done" });
     try std.testing.expect(events.items[0].tool_call_transcript_partial == null);
+}
+
+test "a tool row that runs out of memory leaves nothing behind" {
+    const updates = [_]provider_types.ToolCallUpdate{
+        .{ .call_id = "call-1", .title = "Run ls", .kind = .execute, .status = .in_progress, .input = "ls", .output = "a.txt", .raw = "{}" },
+        .{ .call_id = "call-2", .title = "Search", .kind = .search, .status = .in_progress },
+    };
+    for (updates) |update| {
+        var fail_index: usize = 0;
+        while (true) : (fail_index += 1) {
+            var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+            const allocator = failing.allocator();
+            var events: std.ArrayListUnmanaged(chat_types.PendingTimelineEvent) = .empty;
+            defer freePendingTimelineEvents(allocator, &events);
+            // First as a new row, then as an update of it.
+            for (0..2) |_| upsertPendingToolCallEvent(allocator, &events, update) catch {};
+            if (!failing.has_induced_failure) {
+                try std.testing.expectEqual(@as(usize, 1), events.items.len);
+                break;
+            }
+        }
+    }
 }
 
 test "structured tool-call updates upsert and merge lifecycle content" {
