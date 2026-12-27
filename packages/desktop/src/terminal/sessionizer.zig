@@ -68,6 +68,7 @@ const tool_yes = @import("../daemon/tool_yes.zig");
 const chat_keys = @import("../daemon/chat_keys.zig");
 const codex_chat_keys = @import("../providers/codex_chat_keys.zig");
 const codex_conversations = @import("../providers/codex_conversations.zig");
+const codex_orphans = @import("../providers/codex_orphans.zig");
 const codex_provider = @import("../providers/codex.zig");
 const codex_reviewer = @import("../providers/codex_reviewer.zig");
 const secret_text = @import("../daemon/secret_text.zig");
@@ -34704,6 +34705,8 @@ fn endOlderCodexThreads(daemon: *Daemon, chat: codex_full_access.Owner, current:
     var arena_state: std.heap.ArenaAllocator = .init(daemon.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    // `confirmNothingRuns` has looked there.
+    if (!spares_full_access) try waitForLeftoverCodex(daemon, chat, current, request);
     const older = try olderCodexThreads(daemon, arena, chat, current);
     if (older.len == 0) return;
     var client = send_runner.connectProvider(daemon.allocator, .codex, "", false) catch |err| {
@@ -34728,6 +34731,70 @@ fn endOlderCodexThreads(daemon: *Daemon, chat: codex_full_access.Owner, current:
     if (try codex_full_access.lineAlloc(arena, ended)) |line| say(context, .{ .message = .{ .title = "Supervised chat", .body = line } });
 }
 
+/// A Verde that ended unexpectedly can leave its Codex behind, still at work,
+/// and with it goes what was known of the access. Whatever may be the chat's
+/// there has to be over first, whichever agent the chat has now. A command
+/// doesn't wait for that. Take no lock before calling.
+fn waitForLeftoverCodex(daemon: *Daemon, chat: codex_full_access.Owner, current: ?[]const u8, request: ?harness.types.SendPromptRequest) !void {
+    if (!mayHaveUsedCodex(daemon, chat)) return;
+    var waited_ms: u64 = 0;
+    while (try leftoverMayBeOurs(daemon, chat, current, true)) {
+        const message = request orelse return error.CodexNotAllEnded;
+        if (waited_ms >= codex_provider.ORPHAN_TURN_WAIT_MS) return error.CodexNotAllEnded;
+        if (waited_ms == 0) if (message.on_stream_event) |on_event|
+            on_event(message.stream_context, .{ .message = .{ .title = "Waiting for Codex", .body = codex_provider.WAITS_FOR_LEFTOVER } });
+        var slept: u64 = 0;
+        while (slept < codex_provider.ORPHAN_POLL_MS) : (slept += 250) {
+            if (message.on_should_stop) |should_stop| if (should_stop(message.stream_context)) return error.CodexTurnInterrupted;
+            sleepMs(250);
+        }
+        waited_ms += slept;
+    }
+}
+
+/// Whether a Codex that an earlier Verde left behind may still work on something
+/// of the chat's. With `ends` it ends one that has nothing open. Codex names the
+/// conversations it has open, but not whose sub-agents they are. The chat's own
+/// one can't be used anywhere else until then.
+fn leftoverMayBeOurs(daemon: *Daemon, chat: codex_full_access.Owner, current: ?[]const u8, ends: bool) error{OutOfMemory}!bool {
+    var arena_state: std.heap.ArenaAllocator = .init(daemon.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var open: std.ArrayList([]const u8) = .empty;
+    var left = try codex_orphans.lookAtOrphans(arena, ends, &open);
+    if (left.reaped != 0) {
+        open.clearRetainingCapacity();
+        left = try codex_orphans.lookAtOrphans(arena, ends, &open);
+    }
+    if (left.reaped != 0 or left.spared != 0) return true;
+    if (left.busy == 0) return false;
+    const service = (daemon.beginStagedAttachmentRequest() catch return true) orelse return true;
+    defer _ = service.in_flight.fetchSub(1, .monotonic);
+    lockStoreService(service);
+    defer service.mutex.unlock();
+    for (open.items) |id| {
+        if (current) |own| if (std.mem.eql(u8, own, id)) continue;
+        if (!(goesOnElsewhere(service.store.conn, chat, id) catch false)) return true;
+    }
+    return false;
+}
+
+/// False only for a chat that never sent anything to Codex. A companion's new
+/// conversation is another chat, so for her all of hers count.
+fn mayHaveUsedCodex(daemon: *Daemon, chat: codex_full_access.Owner) bool {
+    const service = (daemon.beginStagedAttachmentRequest() catch return true) orelse return true;
+    defer _ = service.in_flight.fetchSub(1, .monotonic);
+    lockStoreService(service);
+    defer service.mutex.unlock();
+    // The turn that asks is in there too, without a conversation if it is new.
+    const row = (service.store.conn.row(
+        "select 1 from chat_turns where workspace_id=?1 and (local_thread_id=?2 or ?3) and provider='codex' and (provider_thread_id is not null or status not in ('accepted','running','waiting_approval')) limit 1",
+        .{ chat.workspace_id, chat.thread_id, @as(i64, @intFromBool(std.mem.eql(u8, chat.workspace_id, companions.HOME_WORKSPACE_ID))) },
+    ) catch return true) orelse return false;
+    row.deinit();
+    return true;
+}
+
 /// After Codex couldn't be reached. Nothing outlasts a Codex that ended, but one
 /// that only doesn't answer may still run everything it ran.
 fn forgetIfCodexEnded(thread: codex_full_access.Older) !void {
@@ -34747,6 +34814,7 @@ fn confirmNothingRuns(daemon: *Daemon, chat: codex_full_access.Owner, current: ?
     const now: codex_full_access.Known = if (current) |id| codex_full_access.knownOf(id) else .{};
     if (now.at_work) return error.CodexFullAccessRuns;
     for (older) |thread| if (codex_full_access.knownOf(thread.thread_id).at_work) return error.CodexFullAccessRuns;
+    if (mayHaveUsedCodex(daemon, chat) and try leftoverMayBeOurs(daemon, chat, current, false)) return error.CodexFullAccessUnclear;
     if (older.len == 0 and current == null) return;
     askWhatRuns(daemon, older, current, now.sent_to) catch |err| return switch (err) {
         // What a Codex ran ends with it, but one that doesn't answer may go on.
@@ -34803,13 +34871,20 @@ fn olderCodexThreads(daemon: *Daemon, arena: std.mem.Allocator, chat: codex_full
     defer service.mutex.unlock();
     var older: std.ArrayList(codex_full_access.Older) = .empty;
     for (all) |thread| {
-        const other = service.store.conn.row(
-            "select 1 from threads t join workspaces w on w.id=t.workspace_id where t.provider=?1 and t.provider_thread_id=?2 and t.archived=0 and not (w.workspace_id=?3 and t.local_thread_id=?4) limit 1",
-            .{ daemon_store.providerCode("codex") catch unreachable, thread.thread_id, chat.workspace_id, chat.thread_id },
-        ) catch return error.CodexNotAllEnded;
-        if (other) |row| row.deinit() else try older.append(arena, thread);
+        if (!(goesOnElsewhere(service.store.conn, chat, thread.thread_id) catch return error.CodexNotAllEnded)) try older.append(arena, thread);
     }
     return older.items;
+}
+
+/// Whether another open chat goes on in this Codex conversation. Store mutex
+/// held.
+fn goesOnElsewhere(conn: zqlite.Conn, chat: codex_full_access.Owner, conversation: []const u8) !bool {
+    const row = (try conn.row(
+        "select 1 from threads t join workspaces w on w.id=t.workspace_id where t.provider=?1 and t.provider_thread_id=?2 and t.archived=0 and not (w.workspace_id=?3 and t.local_thread_id=?4) limit 1",
+        .{ daemon_store.providerCode("codex") catch unreachable, conversation, chat.workspace_id, chat.thread_id },
+    )) orelse return false;
+    row.deinit();
+    return true;
 }
 
 /// Gives the agent this worker is about to run its proof of which chat it is.
@@ -52370,6 +52445,155 @@ test "a Codex that runs but doesn't answer is not taken for one that ended" {
     for ([_]?[]const u8{ null, "silent-1" }) |current| try confirmNothingRuns(&daemon, chat, current);
     try endOlderCodexThreads(&daemon, chat, null, .{ .prompt = "" }, false, Told.say, null);
     try std.testing.expectEqual(@as(usize, 0), (try codex_full_access.olderAlloc(arena, chat, null)).len);
+}
+
+test "a chat goes on supervised only once a Codex left behind can't be working for it" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    daemon.test_force_chat_stub = true;
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    // `moved` left Codex for another agent, `new` has only just been sent its
+    // first message, and `other` still goes on in its conversation.
+    {
+        const svc = daemon.store_service.?;
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        _ = try svc.store.upsertWorkspace(.{ .mutation = .{ .request_key = "ws", .client_id = "daemon" }, .workspace = .{ .workspace_id = "ws", .label = "ws", .path = "/ws" } });
+        _ = try svc.store.upsertThread(.{
+            .mutation = .{ .request_key = "other", .client_id = "daemon" },
+            .workspace_id = "ws",
+            .thread = .{ .local_thread_id = "other", .title = "t", .provider = "codex", .harness = "local_cli", .provider_thread_id = "x-other" },
+        });
+        try svc.store.conn.execNoArgs(
+            \\insert into chat_turns(turn_id,workspace_id,local_thread_id,status,started_at_ms,provider) values
+            \\ ('m1','ws','moved','interrupted',1,'codex'),('m2','ws','moved','running',2,'claude'),('n1','ws','new','running',3,'codex');
+        );
+    }
+
+    // Codex as far as Verde looks at it: its arguments, the mark of the Verde
+    // that started it, and the lock of a conversation it has open.
+    const Leftover = struct {
+        child: @import("../platform/process.zig").OwnedChild,
+        pid: u32,
+
+        fn start(dir: std.Io.Dir, folder: []const u8, conversation: ?[]const u8) !@This() {
+            const a = std.testing.allocator;
+            dir.deleteFile(std.testing.io, "up") catch {};
+            const script = try std.fmt.allocPrint(a, "{s}\necho > up\nwhile :; do sleep 0.1; done\n", .{if (conversation) |id| try std.fmt.bufPrint(&lock_buffer, "trap '' TERM; mkdir -p thread-writer-locks; exec 9>thread-writer-locks/{s}.lock; flock 9 || exit 1", .{id}) else ""});
+            defer a.free(script);
+            try dir.writeFile(std.testing.io, .{ .sub_path = "app-server", .data = script });
+            var env = try process_env.buildAugmentedEnvMap(a);
+            defer env.deinit();
+            // No process has this number.
+            try env.put(codex_orphans.OWNER_ENV, "999999999:1");
+            var threaded: std.Io.Threaded = .init(a, .{});
+            defer threaded.deinit();
+            const child = try @import("../platform/process.zig").spawn(a, threaded.io(), .{
+                .argv = &.{ "sh", "app-server", "--listen", "ws://127.0.0.1:1" },
+                .cwd = .{ .path = folder },
+                .environ_map = &env,
+                .stdin = .ignore,
+                .stdout = .ignore,
+                .stderr = .ignore,
+            });
+            var self: @This() = .{ .child = child, .pid = child.processId().? };
+            errdefer self.stop();
+            for (0..500) |_| {
+                if (dir.access(std.testing.io, "up", .{})) |_| break else |_| sleepMs(10);
+            } else return error.NotStarted;
+            codex_orphans.only_for_test = self.pid;
+            return self;
+        }
+        var lock_buffer: [256]u8 = undefined;
+
+        fn runs(self: @This()) bool {
+            const stat = codex_orphans.readStat(self.pid) orelse return false;
+            return stat.state != 'Z';
+        }
+
+        fn stop(self: *@This()) void {
+            codex_orphans.only_for_test = null;
+            var threaded = std.Io.Threaded.init_single_threaded;
+            self.child.kill(threaded.io());
+        }
+    };
+    const Asks = struct {
+        daemon: *Daemon,
+        waits: usize = 0,
+
+        fn event(context: ?*anyopaque, update: harness.StreamEvent) void {
+            const asks: *@This() = @ptrCast(@alignCast(context.?));
+            if (std.mem.eql(u8, update.message.body, codex_provider.WAITS_FOR_LEFTOVER)) asks.waits += 1;
+        }
+
+        /// The person doesn't wait for it.
+        fn stopped(context: ?*anyopaque) bool {
+            const asks: *@This() = @ptrCast(@alignCast(context.?));
+            return asks.waits != 0;
+        }
+
+        fn message(asks: *@This(), thread_id: []const u8, current: ?[]const u8) !void {
+            asks.waits = 0;
+            return endOlderCodexThreads(asks.daemon, .{ .workspace_id = "ws", .thread_id = thread_id }, current, .{ .prompt = "", .stream_context = asks, .on_stream_event = event, .on_should_stop = stopped }, false, event, asks);
+        }
+
+        fn command(asks: *@This(), thread_id: []const u8) !void {
+            return endOlderCodexThreads(asks.daemon, .{ .workspace_id = "ws", .thread_id = thread_id }, null, null, false, event, asks);
+        }
+
+        fn device(asks: *@This(), thread_id: []const u8) !void {
+            return confirmNothingRuns(asks.daemon, .{ .workspace_id = "ws", .thread_id = thread_id }, null);
+        }
+    };
+    var asks: Asks = .{ .daemon = &daemon };
+
+    // It works in a conversation that is no open chat's: `moved` may have had it,
+    // or a sub-agent of `moved` is at work there.
+    {
+        var leftover = try Leftover.start(tmp.dir, root, "x-kid");
+        defer leftover.stop();
+        try std.testing.expectError(error.CodexTurnInterrupted, asks.message("moved", null));
+        try std.testing.expectEqual(@as(usize, 1), asks.waits);
+        // Also in a new conversation with Codex.
+        try std.testing.expectError(error.CodexTurnInterrupted, asks.message("moved", "x-new"));
+        try std.testing.expectError(error.CodexNotAllEnded, asks.command("moved"));
+        try std.testing.expectError(error.CodexFullAccessUnclear, asks.device("moved"));
+        // This one never sent anything to Codex before.
+        try asks.message("new", null);
+        try asks.device("new");
+        // Its work isn't cut short.
+        try std.testing.expect(leftover.runs());
+    }
+    try asks.message("moved", null);
+    // All it has open is another chat's, and what waits for the lock already.
+    {
+        var leftover = try Leftover.start(tmp.dir, root, "x-other");
+        defer leftover.stop();
+        try asks.message("moved", null);
+        try asks.device("moved");
+        try asks.message("other", "x-other");
+        try std.testing.expect(leftover.runs());
+    }
+    // It has nothing open, as far as Verde sees. Only who may end things does.
+    {
+        var leftover = try Leftover.start(tmp.dir, root, null);
+        defer leftover.stop();
+        try std.testing.expectError(error.CodexFullAccessUnclear, asks.device("moved"));
+        try asks.message("new", null);
+        try std.testing.expect(leftover.runs());
+        try asks.message("moved", null);
+        try std.testing.expectEqual(@as(usize, 0), asks.waits);
+        try std.testing.expect(!leftover.runs());
+    }
 }
 
 test "a companion's new conversation keeps the access of the one before" {

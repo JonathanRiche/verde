@@ -152,8 +152,8 @@ const MAX_SUB_AGENT_CHECKS = 64;
 const MAX_PROTOCOL_INIT_ATTEMPTS = 8;
 /// How long a resume waits for a leftover app-server to finish its turn and
 /// release the thread before giving up with a readable conflict.
-const ORPHAN_TURN_WAIT_MS: u64 = 20 * 60 * 1000;
-const ORPHAN_POLL_MS: u64 = 3_000;
+pub const ORPHAN_TURN_WAIT_MS: u64 = 20 * 60 * 1000;
+pub const ORPHAN_POLL_MS: u64 = 3_000;
 const JSON_RPC_METHOD_NOT_FOUND: i64 = -32601;
 
 const ServerRequestKind = enum {
@@ -3121,7 +3121,7 @@ pub const Client = struct {
                     lifecycle_log.info("thread/resume waiting for a busy orphaned app-server to release the thread", .{});
                     if (wait.request) |request| if (request.on_stream_event) |on_event| on_event(request.stream_context, .{ .message = .{
                         .title = "Waiting for Codex",
-                        .body = "Verde ended unexpectedly while Codex was working, and that Codex still has this chat open. This chat continues once it has finished. Verde waits up to 20 minutes for that. If the old Codex was waiting for an approval, nobody can give it any more. It then ends two hours after Verde did at the latest, unless an earlier version of Verde started it: that one stays open until you end it or restart this computer. Stop only ends the waiting here. The old Codex keeps working.",
+                        .body = WAITS_FOR_LEFTOVER,
                     } });
                 }
                 var slept: u64 = 0;
@@ -5539,6 +5539,7 @@ const REVIEW_REFUSED =
     "\n\nCodex wanted to do something during the review that needs your approval. A slash command can't ask you, so it was refused. " ++
     "If it is needed, ask for it in a normal message.";
 
+pub const WAITS_FOR_LEFTOVER = "Verde ended unexpectedly while Codex was working, and that Codex still has this chat open. This chat continues once it has finished. Verde waits up to 20 minutes for that. If the old Codex was waiting for an approval, nobody can give it any more. It then ends two hours after Verde did at the latest, unless an earlier version of Verde started it: that one stays open until you end it or restart this computer. Stop only ends the waiting here. The old Codex keeps working.";
 const WAITS_FOR_REVIEW = "A review this chat started with full access is still running. Your message goes out supervised once it's done. Stop ends the review too.";
 const WAITS_FOR_CHAT = "Something this chat started with full access is still running. Your message goes out supervised once it's done. Stop ends it too.";
 const STOPPED_WITH_MESSAGE = "You stopped the message that was waiting for this, so this was stopped too.";
