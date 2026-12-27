@@ -48342,7 +48342,7 @@ test "what a supervised chat left running opens, schedules and does no more than
         if (refusal != null) try A.refused(daemon, arena, never, asked) else try A.gets(daemon, arena, never, asked, level);
 
         // Its tools, its commands, and what it writes to a chat with full access.
-        const answer = try G.check(daemon, arena, if (said.via_mcp != null) .{ .tool = "start_process", .command = null } else .{ .tool = null, .command = "process.start" }, marks);
+        const answer = try G.check(daemon, arena, .{ .tool = if (said.via_mcp != null) @as(?[]const u8, "start_process") else null, .command = if (said.via_mcp != null) @as(?[]const u8, null) else "process.start" }, marks);
         try std.testing.expectEqual(refusal != null, answer.supervised);
         if (refusal) |text| {
             try G.starts(answer.refusal.?, text);
