@@ -3037,7 +3037,7 @@ export function createAppStore() {
         }
         finishedTurns.add(tail.turn_id)
         await refreshProjection({ scope: 'selected' })
-        clearOverlay(key)
+        if (turnTails.get(key) === tail) clearOverlay(key)
         await followups.flushReady()
         return
       }
@@ -3295,9 +3295,11 @@ export function createAppStore() {
       return false
     }
     const key = paneKey(pane.workspace_id, pane.pane_id)
+    const issue_key = issueChipKey(pane)
     const saved_draft = draftFor(pane)
     const saved_images = attachmentsFor(pane)
     const saved_mentions = mentionChipsFor(pane)
+    const saved_issues = issueChips.take(issue_key)
     setDraftFor(pane, text)
     setDraftAttachments((prev) => ({ ...prev, [key]: [] }))
     setDraftMentionChips((prev) => ({ ...prev, [key]: [] }))
@@ -3312,6 +3314,7 @@ export function createAppStore() {
     setDraftFor(pane, saved_draft)
     setDraftAttachments((prev) => ({ ...prev, [key]: [...saved_images, ...(prev[key] ?? []).filter((image) => !saved_images.includes(image))] }))
     setDraftMentionChips((prev) => ({ ...prev, [key]: [...saved_mentions, ...(prev[key] ?? []).filter((chip) => !saved_mentions.some((s) => mentionRefKey(s.ref) === mentionRefKey(chip.ref)))] }))
+    issueChips.restore(issue_key, saved_issues)
     scheduleComposerCacheWrite()
     // The follow-up path re-syncs a focused composer from the swapped-out
     // (empty) draft; copy the restored text back into it.
@@ -3440,7 +3443,9 @@ export function createAppStore() {
     } finally {
       setAttachmentUploads((prev) => {
         const next = { ...prev }
-        delete next[key]
+        const remaining = (next[key] ?? 0) - accepted.length
+        if (remaining > 0) next[key] = remaining
+        else delete next[key]
         return next
       })
     }
