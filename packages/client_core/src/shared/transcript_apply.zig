@@ -708,8 +708,9 @@ fn applyDiffEvent(
     defer allocator.free(body);
     for (rows.items) |*row| {
         if (std.mem.eql(u8, row.message.role, "system") and std.mem.eql(u8, row.message.author, "Changed files") and std.mem.startsWith(u8, row.message.body, "VERDE_DIFF_V2\n")) {
+            const owned = try allocator.dupe(u8, body);
             allocator.free(row.message.body);
-            row.message.body = try allocator.dupe(u8, body);
+            row.message.body = owned;
             return;
         }
     }
@@ -960,4 +961,22 @@ test "a tool row keeps its text when an update runs out of memory" {
     }
     try std.testing.expectEqualStrings("Ran command", rows.items[0].message.author);
     try std.testing.expectEqualStrings("Input:\nls\n\nOutput:\na.txt", rows.items[0].message.body);
+}
+
+test "the changed files row keeps its list when an update runs out of memory" {
+    const allocator = std.testing.allocator;
+    var rows: std.ArrayListUnmanaged(Row) = .empty;
+    defer freeRows(allocator, &rows);
+    var files: std.ArrayListUnmanaged(DiffFile) = .empty;
+    defer freeDiffFiles(allocator, &files);
+    var partial: std.ArrayListUnmanaged(u8) = .empty;
+    var snapshot = false;
+    try applyDiffEvent(allocator, &rows, &files, &snapshot, "{\"files\":[{\"path\":\"a.zig\",\"additions\":1}]}", &partial, "codex");
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index });
+        if (applyDiffEvent(failing.allocator(), &rows, &files, &snapshot, "{\"files\":[{\"path\":\"a.zig\",\"additions\":2}]}", &partial, "codex")) |_| break else |err| try std.testing.expectEqual(error.OutOfMemory, err);
+        try std.testing.expectEqualStrings("VERDE_DIFF_V2\nFILE\t5\t1\t0\t0\na.zig", rows.items[0].message.body);
+    }
+    try std.testing.expectEqualStrings("VERDE_DIFF_V2\nFILE\t5\t2\t0\t0\na.zig", rows.items[0].message.body);
 }
