@@ -675,10 +675,8 @@ so it doesn't depend on what the device says about itself.
 **Agents that work for it** get no more done than the device. They read, answer
 for themselves and hand on supervised work. Verde's MCP tools refuse them
 terminals, processes, the browser, approvals, schedules, pairing and settings,
-and the service refuses the same from the `verde` command. The exceptions are
-`verde live terminal` and `verde live browser`, which go to the desktop app and
-not through the service: there the user is asked, as for any other command that
-a supervised chat runs outside its sandbox. The same holds for an agent that
+also looking at a page in the browser, and the `verde` command refuses the
+same. The same holds for an agent that
 runs beside the chats for the device, for a command such as `/review`, the text
 of a commit or pull request, a title or a quick answer. While one of them is at
 work, a call that doesn't prove which chat it comes from is treated the same

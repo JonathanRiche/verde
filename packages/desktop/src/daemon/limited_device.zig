@@ -277,19 +277,21 @@ pub const AgentUse = enum { as_today, marked, refused };
 pub fn agentUse(method: []const u8, params: std.json.Value) AgentUse {
     for ([_][]const u8{
         // Notes and dates of a companion, which the user reads and can undo.
-        "companion.memory.remember", "companion.journal.append", "companion.commitment.create",   "companion.commitment.update", "companion.snapshot.set",
+        "companion.memory.remember",    "companion.journal.append", "companion.commitment.create", "companion.commitment.update",   "companion.snapshot.set",
         // Its own chat, and the ones that work for it.
-        "chat.question.create",      "chat.question.get",        "chat.tasks.blocked",            "chat.tasks.milestone",        "chat.tasks.retitle",
-        "chat.links.create",         "chat.links.clear",         "chat.thread.agent_review",      "chat.message.react",          "chat.turn.cancel",
-        "chat.draft.set",            "chat.issue.link",          "chat.attachment.create",        "chat.attachment.append",      "chat.attachment.commit",
+        "chat.question.create",         "chat.question.get",        "chat.tasks.blocked",          "chat.tasks.milestone",          "chat.tasks.retitle",
+        "chat.links.create",            "chat.links.clear",         "chat.thread.agent_review",    "chat.message.react",            "chat.turn.cancel",
+        "chat.draft.set",               "chat.issue.link",          "chat.attachment.create",      "chat.attachment.append",        "chat.attachment.commit",
         // Reading that no paired device does this way.
-        "chat.attachment.video",     "chat.rewind.preview",      "chat.reasoning.check",          "chat.private.filter",         "device.client_info.get",
-        "remote.hosts.list",         "workspace.processes",      "workspace.checkCommand",        "process.inspect",             "process.wait",
-        "process.logs",              "provider.auth.status",     "provider.integrations.inspect", "provider.thread.read",        "browser.history.query",
+        "chat.attachment.video",        "chat.rewind.preview",      "chat.reasoning.check",        "chat.private.filter",           "chat.tool.check",
+        "device.client_info.get",       "remote.hosts.list",        "workspace.processes",         "workspace.checkCommand",        "process.inspect",
+        "process.wait",                 "process.logs",             "provider.auth.status",        "provider.integrations.inspect", "provider.thread.read",
+        "browser.history.query",
         // Whose turn it is at a shared thing, and what a connection needs.
-        "lease.check",               "lease.acquire",            "lease.renew",                   "lease.release",               "workspace.acquireLease",
-        "workspace.releaseLease",    "daemon.client.heartbeat",  "daemon.client.close",           "daemon.notifications",        "core.subscribe",
-        "core.unsubscribe",          "surface.upsert",           "surface.clear",                 "surface.completion.observe",  "surface.commitProof.classify",
+               "lease.check",              "lease.acquire",               "lease.renew",                   "lease.release",
+        "workspace.acquireLease",       "workspace.releaseLease",   "daemon.client.heartbeat",     "daemon.client.close",           "daemon.notifications",
+        "core.subscribe",               "core.unsubscribe",         "surface.upsert",              "surface.clear",                 "surface.completion.observe",
+        "surface.commitProof.classify",
     }) |name| if (std.mem.eql(u8, method, name)) return .as_today;
     for ([_][]const u8{
         "chat.turn.start", "chat.turn.steer",    "chat.turn.mid_task_reply", "chat.followup", "chat.thread.upsert",
@@ -312,34 +314,33 @@ pub fn agentUse(method: []const u8, params: std.json.Value) AgentUse {
 pub fn agentMayUseTool(tool: []const u8) ?bool {
     for ([_][]const u8{
         // Reading.
-        "list_hosts",        "get_client_info",         "list_models",                "list_workspaces",     "list_chat_threads",   "read_chat_thread",
-        "list_panes",        "get_chat_draft",          "list_linked_chats",          "tail_chat_turn",      "list_issues",         "read_issue",
-        "list_schedules",    "list_surfaces",           "inspect_surface",            "read_surface_screen", "tail_surface_output", "list_processes",
-        "inspect_process",   "wait_for_process",        "tail_process_logs",          "runtime_pair_status", "list_links",          "check_command",
-        "browser_status",    "inspect_browser_page",    "capture_browser_screenshot", "list_decisions",
+        "list_hosts",            "get_client_info",  "list_models",        "list_workspaces",     "list_chat_threads",   "read_chat_thread",
+        "list_panes",            "get_chat_draft",   "list_linked_chats",  "tail_chat_turn",      "list_issues",         "read_issue",
+        "list_schedules",        "list_surfaces",    "inspect_surface",    "read_surface_screen", "tail_surface_output", "list_processes",
+        "inspect_process",       "wait_for_process", "tail_process_logs",  "runtime_pair_status", "list_links",          "check_command",
+        "browser_status",        "list_decisions",
         // Its own chat, and work it hands on.
-             "open_chat",           "present_chat",
-        "send_chat_message", "queue_chat_followup",     "stop_chat_turn",             "set_chat_draft",      "clear_linked_chats",  "mark_reviewed",
-        "ask_user",          "report_chat_blocked",     "report_chat_milestone",      "react",               "acquire_lease",       "release_lease",
-        "notify_surface",    "clear_surface_attention",
+          "open_chat",          "present_chat",        "send_chat_message",   "queue_chat_followup",
+        "stop_chat_turn",        "set_chat_draft",   "clear_linked_chats", "mark_reviewed",       "ask_user",            "report_chat_blocked",
+        "report_chat_milestone", "react",            "acquire_lease",      "release_lease",       "notify_surface",      "clear_surface_attention",
         // A companion's notes.
-        "remember",                   "journal",             "commit",              "resolve_commitment",
-        "checkpoint",
+        "remember",              "journal",          "commit",             "resolve_commitment",  "checkpoint",
     }) |name| if (std.mem.eql(u8, tool, name)) return true;
     for ([_][]const u8{
         // Terminals, processes and the browser act with the user's own rights.
-        "write_surface_text",  "send_terminal_key",     "start_process",         "stop_process",      "restart_process",   "add_workspace_tab",
-        "close_pane",          "open_browser",          "open_browser_tab",      "navigate_browser",  "restart_browser",   "reset_browser",
+        "write_surface_text",  "send_terminal_key",     "start_process",         "stop_process",      "restart_process",      "add_workspace_tab",
+        "close_pane",          "open_browser",          "open_browser_tab",      "navigate_browser",  "restart_browser",      "reset_browser",
         "evaluate_browser_js", "browser_pointer_input", "click_browser_element", "type_browser_text",
+        // Also looking at a page, where the user may be signed in.
+        "inspect_browser_page", "capture_browser_screenshot",
         // Decisions of the user.
-        "approve_chat_turn", "answer_question",
-        "record_decision",     "update_decision",       "resolve_decision",      "pair_runtime",      "publish_link",      "update_link",
-        "unpublish_link",      "request_workspace",
+        "approve_chat_turn",   "answer_question",       "record_decision",       "update_decision",   "resolve_decision",     "pair_runtime",
+        "publish_link",        "update_link",           "unpublish_link",        "request_workspace",
         // What runs later, and what a companion is told to be.
-            "create_schedule",       "update_schedule",   "delete_schedule",   "run_schedule",
-        "propose_routine",     "forget",                "update_soul",           "update_user",       "update_profile",    "set_autonomy",
-        "set_scope",           "finish_setup",          "add_rule",              "update_rule",       "remove_rule",       "create_skill",
-        "update_skill",        "remove_skill",
+        "create_schedule",      "update_schedule",
+        "delete_schedule",     "run_schedule",          "propose_routine",       "forget",            "update_soul",          "update_user",
+        "update_profile",      "set_autonomy",          "set_scope",             "finish_setup",      "add_rule",             "update_rule",
+        "remove_rule",         "create_skill",          "update_skill",          "remove_skill",
     }) |name| if (std.mem.eql(u8, tool, name)) return false;
     return null;
 }
