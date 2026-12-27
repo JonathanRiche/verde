@@ -21684,6 +21684,25 @@ fn hostKeepsAccess(daemon: *Daemon, arena: std.mem.Allocator, resolved: remote_h
     };
 }
 
+/// Whether the host runs a message marked `action_gate.HELD` supervised. Asks
+/// it every time: what is remembered may be from another version.
+fn hostHoldsSupervised(daemon: *Daemon, arena: std.mem.Allocator, lane: remote_hosts.LaneKind, profile_id: []const u8, host_runtime_id: []const u8, instance_id: ?[]const u8) remote_hosts.CallError!bool {
+    var outcome = try daemon.remote_hosts.call(lane, profile_id, host_runtime_id, instance_id, "core.capabilities", .{ .object = .empty });
+    defer outcome.deinit(daemon.allocator);
+    // It didn't say, so it is asked again later.
+    if (outcome.rpc_error_code != null) return error.HostOffline;
+    const reply = std.json.parseFromSliceLeaky(std.json.Value, arena, outcome.json, .{}) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.HostOffline;
+    const result = (if (reply == .object) reply.object.get("result") else null) orelse return error.HostOffline;
+    const names = (if (result == .object) result.object.get("runtime_capabilities") else null) orelse return false;
+    if (names != .array) return false;
+    for (names.array.items) |name| if (std.mem.eql(u8, jsonString(name) orelse "", headless.protocol.CHAT_HELD_SUPERVISED_CAPABILITY)) return true;
+    return false;
+}
+
+fn heldRefusalAlloc(arena: std.mem.Allocator, host_label: []const u8) error{OutOfMemory}![]const u8 {
+    return std.fmt.allocPrint(arena, "Nothing was sent: this message has to stay supervised, and the Verde on {s} is too old to keep it that way. Update Verde on {s}, or ask the user to send the message themselves.", .{ host_label, host_label });
+}
+
 /// `checkReasoningAlloc` with host B's `provider.models.list`, falling back to
 /// Verde's built-in table when B cannot answer.
 fn remoteReasoningCheck(
@@ -21877,6 +21896,22 @@ fn remoteSendChatMessageResponse(
         });
         auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, "send_chat_message", workspace_id, local_thread_id, access_level.REFUSAL_CODE, "full_access_chat");
         return try errorResponseAlloc(allocator, id_value, access_level.REFUSAL_CODE, try action_gate.writeRefusal(arena, .{ .supervised = true, .provider = std.meta.stringToEnum(harness.Provider, companion.provider) }));
+    }
+
+    if (held) {
+        const keeps = hostHoldsSupervised(daemon, arena, .foreground, resolved.profile_id, host_runtime_id, resolved.instance_id) catch |err| {
+            const err_info = try mapRemoteCallError(arena, err, resolved.label, .chat_write);
+            auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, "send_chat_message", workspace_id, local_thread_id, err_info.code.wireName(), @errorName(err));
+            return try remoteHostErrorResponse(allocator, id_value, err_info);
+        };
+        if (!keeps) {
+            auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, "send_chat_message", workspace_id, local_thread_id, "not_supported_on_host", headless.protocol.CHAT_HELD_SUPERVISED_CAPABILITY);
+            return try remoteHostErrorResponse(allocator, id_value, .{
+                .code = .not_supported_on_host,
+                .message = try heldRefusalAlloc(arena, resolved.label),
+                .retryable = false,
+            });
+        }
     }
 
     if (reasoning_effort != null or reasoning_variant != null) {
@@ -22857,6 +22892,28 @@ fn reconcileSendingRemoteTask(
                     return if (moved) .changed else .unchanged;
                 }
                 const parsed_prompt = std.json.parseFromSliceLeaky(std.json.Value, arena, task.prompt_json.?, .{}) catch return .unchanged;
+                // It may run another version than when this was first sent.
+                if (action_gate.isHeld(parsed_prompt)) {
+                    const keeps = hostHoldsSupervised(daemon, arena, .background, task.profile_id, task.runtime_id, exp_inst) catch |err| return switch (err) {
+                        error.HostAccessRevoked => .host_revoked,
+                        error.HostInstanceChanged, error.HostIdentityChanged => .host_lost,
+                        else => .host_offline,
+                    };
+                    if (!keeps) {
+                        const summary = heldRefusalAlloc(arena, task.host_label) catch return .unchanged;
+                        lockStoreService(svc);
+                        defer svc.mutex.unlock();
+                        const moved = remote_hosts_store.transitionTask(svc.store.conn, .{
+                            .turn_id = task.turn_id,
+                            .state = .failed,
+                            .summary = summary,
+                            .last_error = "not_supported_on_host",
+                            .now_ms = now_ms,
+                        }) catch false;
+                        if (moved) publishCompanionsChange(daemon, svc, task.companion_id);
+                        return if (moved) .changed else .unchanged;
+                    }
+                }
                 if (daemon.remote_hosts.call(.background, task.profile_id, task.runtime_id, exp_inst, "chat.turn.start", parsed_prompt)) |send_out_val| {
                     var send_out = send_out_val;
                     defer send_out.deinit(daemon.allocator);
@@ -46568,6 +46625,8 @@ test "companion decisions remote crew continuation end-to-end: offline retry, dr
         /// The next message gets lost on its way there.
         lose_next_turn_start: std.atomic.Value(bool) = .init(false),
         chat_access: ?[]const u8 = null,
+        /// It says nothing about `action_gate.HELD`.
+        older: std.atomic.Value(bool) = .init(false),
         /// What the last `chat.turn.start` said about access.
         named: std.atomic.Value(Named) = .init(.{}),
 
@@ -46653,11 +46712,16 @@ test "companion decisions remote crew continuation end-to-end: offline retry, dr
                 }, .{}) catch return error.OutOfMemory;
             }
             if (std.mem.eql(u8, method, "core.capabilities")) {
+                var names: std.ArrayList([]const u8) = .empty;
+                for (headless.protocol.RUNTIME_CAPABILITY_NAMES) |name| {
+                    if (self.older.load(.acquire) and std.mem.eql(u8, name, headless.protocol.CHAT_HELD_SUPERVISED_CAPABILITY)) continue;
+                    names.append(a, name) catch return error.OutOfMemory;
+                }
                 return std.json.Stringify.valueAlloc(alloc, .{
                     .jsonrpc = "2.0",
                     .id = id_val,
                     .result = .{
-                        .runtime_capabilities = &headless.protocol.RUNTIME_CAPABILITY_NAMES,
+                        .runtime_capabilities = names.items,
                     },
                 }, .{}) catch return error.OutOfMemory;
             }
@@ -47082,7 +47146,9 @@ test "companion decisions remote crew continuation end-to-end: offline retry, dr
         }
 
         // What a supervised companion sends says that it stays supervised, also
-        // when it is sent again because it didn't arrive.
+        // when it is sent again because it didn't arrive. A computer that can't
+        // keep to that gets nothing, also when it became one in between.
+        const Send = struct { first_older: bool = false, lost: bool = false, then_older: bool = false };
         for ([_]access_level.Level{ .supervised, .full_access }) |level| {
             errdefer std.debug.print("companion: {t}\n", .{level});
             const works = try AccessTest.running(&daemon, companions.HOME_WORKSPACE_ID, juniper_thread, .codex, level);
@@ -47091,34 +47157,54 @@ test "companion decisions remote crew continuation end-to-end: offline retry, dr
             const key = try GateTest.codexKey(&daemon, arena, works);
             mock_b.chat_access = "supervised";
             defer mock_b.chat_access = null;
-            const expected: MockRemoteHost.Named = .{ .supervised = true, .held = level == .supervised };
-            for ([_]bool{ false, true }) |lost| {
-                const own_turn_id = try arena.print("{t}-{}", .{ level, lost });
-                const starts = mock_b.turn_start_calls.load(.acquire);
-                mock_b.named.store(.{}, .release);
-                mock_b.lose_next_turn_start.store(lost, .release);
-                const sent = try GateTest.asks(&daemon, arena, action_gate.REMOTE, .{
+            const held = level == .supervised;
+            const expected: MockRemoteHost.Named = .{ .supervised = true, .held = held };
+            const refusal = "Nothing was sent: this message has to stay supervised, and the Verde on richetech is too old to keep it that way. Update Verde on richetech, or ask the user to send the message themselves.";
+            for ([_]Send{ .{}, .{ .first_older = true }, .{ .lost = true }, .{ .lost = true, .then_older = true } }, 0..) |case, index| {
+                errdefer std.debug.print("case {d}\n", .{index});
+                defer mock_b.older.store(false, .release);
+                const own_turn_id = try arena.print("{t}-{d}", .{ level, index });
+                const turn_id = try remote_hosts_store.derivedTurnId(arena, juniper_id, own_turn_id);
+                const params = .{
                     .host = REMOTE_RUNTIME_ID,
                     .tool = "send_chat_message",
                     .caller_token = token,
                     .arguments = .{ .workspace_id = "ws-remote", .local_thread_id = "remote-crew-1", .prompt = "hello", .turn_id = own_turn_id },
-                }, key);
-                errdefer std.debug.print("lost {}: {s}\n", .{ lost, GateTest.says(sent) });
-                try std.testing.expectEqual(lost, testPrErrorCode(sent).len > 0);
+                };
+                const starts = mock_b.turn_start_calls.load(.acquire);
+                mock_b.named.store(.{}, .release);
+                mock_b.older.store(case.first_older, .release);
+                mock_b.lose_next_turn_start.store(case.lost, .release);
+                var sent = try GateTest.asks(&daemon, arena, action_gate.REMOTE, params, key);
+                if (held and case.first_older) {
+                    try std.testing.expectEqualStrings("not_supported_on_host", testPrErrorCode(sent));
+                    try std.testing.expectEqualStrings(refusal, GateTest.says(sent));
+                    try std.testing.expectEqual(starts, mock_b.turn_start_calls.load(.acquire));
+                    try std.testing.expect(try remote_hosts_store.findRemoteTask(conn, arena, turn_id) == null);
+                    // Once Verde is updated there, the same message goes out.
+                    mock_b.older.store(false, .release);
+                    sent = try GateTest.asks(&daemon, arena, action_gate.REMOTE, params, key);
+                }
+                errdefer std.debug.print("answer: {s}\n", .{GateTest.says(sent)});
+                try std.testing.expectEqual(case.lost, testPrErrorCode(sent).len > 0);
                 try std.testing.expectEqual(starts + 1, mock_b.turn_start_calls.load(.acquire));
                 try std.testing.expectEqual(expected, mock_b.named.load(.acquire));
-                if (!lost) continue;
+                if (!case.lost) continue;
                 mock_b.named.store(.{}, .release);
-                const turn_id = try remote_hosts_store.derivedTurnId(arena, juniper_id, own_turn_id);
+                mock_b.older.store(case.then_older, .release);
                 const settle_deadline = nowMs() + 5_000;
-                while (nowMs() < settle_deadline and !mock_b.accepted_turns.contains(turn_id)) {
+                while (nowMs() < settle_deadline) {
                     clock.advance(60_000);
                     _ = try runRemoteWatcherTick(&daemon, true);
+                    if (!std.mem.eql(u8, (try remote_hosts_store.findRemoteTask(conn, arena, turn_id)).?.state, "sending")) break;
                     sleepMs(10);
                 }
-                try std.testing.expect(mock_b.accepted_turns.contains(turn_id));
-                try std.testing.expectEqual(starts + 2, mock_b.turn_start_calls.load(.acquire));
-                try std.testing.expectEqual(expected, mock_b.named.load(.acquire));
+                const task = (try remote_hosts_store.findRemoteTask(conn, arena, turn_id)).?;
+                const goes = !(held and case.then_older);
+                try std.testing.expectEqualStrings(if (goes) "running" else "failed", task.state);
+                try std.testing.expectEqual(goes, mock_b.accepted_turns.contains(turn_id));
+                try std.testing.expectEqual(starts + @as(u32, if (goes) 2 else 1), mock_b.turn_start_calls.load(.acquire));
+                if (goes) try std.testing.expectEqual(expected, mock_b.named.load(.acquire)) else try std.testing.expectEqualStrings(refusal, task.summary);
             }
         }
 
@@ -51103,6 +51189,11 @@ test "a message from a paired computer that is held to supervised stays so whate
         access_mode: []const u8 = "supervised",
         _held_to_supervised: ?bool = null,
     };
+    // It says that it keeps to the mark, by which the other one sends it.
+    const says = try testIssueResult(try testPrRpc(daemon, arena, "core.capabilities", null));
+    for (says.get("runtime_capabilities").?.array.items) |name| {
+        if (std.mem.eql(u8, name.string, "chat.held_supervised.v1")) break;
+    } else return error.TestSaysNothing;
     // Without the mark it gets what its chat has by then.
     for ([_]?bool{ true, true, false, null }, [_]bool{ false, true, false, false }, 0..) |held, restart, index| {
         errdefer std.debug.print("held: {?}, restart: {}\n", .{ held, restart });

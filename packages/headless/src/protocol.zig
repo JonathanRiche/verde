@@ -437,6 +437,7 @@ pub const RUNTIME_CAPABILITY_NAMES_BASE = [_][]const u8{
     "repositories.compat.v1",
     PROVIDERS_USAGE_CAPABILITY,
     PROVIDER_TRIAGE_CAPABILITY,
+    CHAT_HELD_SUPERVISED_CAPABILITY,
 };
 
 /// Complete current-daemon feature set when the durable store is attached.
@@ -518,6 +519,10 @@ pub const CHAT_SKILL_USES_CAPABILITY: []const u8 = "chat.skill_uses.v1";
 /// chat opened here from a paired machine stays supervised, and so do the
 /// chats it opens.
 pub const CHAT_OPENER_ACCESS_CAPABILITY: []const u8 = "chat.opener_access.v1";
+/// A message marked `_held_to_supervised` runs supervised here, whatever level
+/// its chat has by then. Another computer asks before each such message, and
+/// sends none where this is missing.
+pub const CHAT_HELD_SUPERVISED_CAPABILITY: []const u8 = "chat.held_supervised.v1";
 /// The daemon applies `access_protocol.LimitedUse` to a paired device that is
 /// limited to supervised work, and reads the gateway's `_gateway_actor` on every
 /// method. A gateway forwards nothing but reads from such a device without it.

@@ -366,7 +366,8 @@ const GatewayBridge = struct {
                                         for (rc.array.items) |item| {
                                             if (item == .string and (std.mem.eql(u8, item.string, headless.protocol.COMPANION_REMOTE_HOSTS_CAPABILITY) or
                                                 std.mem.eql(u8, item.string, headless.protocol.ACCESS_ACTOR_CAPABILITY) or
-                                                std.mem.eql(u8, item.string, headless.protocol.CHAT_OPENER_ACCESS_CAPABILITY)))
+                                                std.mem.eql(u8, item.string, headless.protocol.CHAT_OPENER_ACCESS_CAPABILITY) or
+                                                std.mem.eql(u8, item.string, headless.protocol.CHAT_HELD_SUPERVISED_CAPABILITY)))
                                             {
                                                 continue;
                                             }
