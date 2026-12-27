@@ -3394,6 +3394,10 @@ pub const Daemon = struct {
     /// so concurrent resolve RPCs and startup/tick retries never race.
     /// Taken before daemon.mutex and svc.mutex.
     decision_delivery_mutex: ParkingMutex = .{},
+    /// The names agents gave chats while the turns that work now were running.
+    /// Its mutex is taken last.
+    agent_renames: std.ArrayList(AgentRename) = .empty,
+    rename_mutex: ParkingMutex = .{},
     /// Set by schedule.create/update so the scheduler loop runs immediately.
     schedule_wake: std.atomic.Value(bool) = .init(false),
     changes_signal: std.atomic.Value(u32) = .init(0),
@@ -3526,6 +3530,8 @@ pub const Daemon = struct {
         self.chat_turns.deinit(self.allocator);
         for (self.queued_agent_prompts.items) |queued| queued.turn.deinit(self.allocator);
         self.queued_agent_prompts.deinit(self.allocator);
+        for (self.agent_renames.items) |rename| rename.deinit(self.allocator);
+        self.agent_renames.deinit(self.allocator);
         for (self.chat_attachments.items) |record| record.destroy(self.allocator);
         self.chat_attachments.deinit(self.allocator);
         self.registry_jobs.deinit(self.allocator);
@@ -4032,6 +4038,7 @@ pub const Daemon = struct {
             try params.object.put(parsed.arena.allocator(), "via_agent", .{ .bool = true });
         if (try limitedDeviceRefusal(self, parsed.arena.allocator(), id_value, method, &params)) |refusal| return refusal;
 
+        const renaming = if (agent != null) try agentRename(self, parsed.arena.allocator(), method, params) else null;
         // Remote transports require a target. Only untargeted local socket
         // creates can opt in. Config I/O precedes the normal mutation lock.
         const creating = std.mem.eql(u8, method, "session.create");
@@ -4053,6 +4060,10 @@ pub const Daemon = struct {
         if (response.len > MAX_RESPONSE_BYTES) {
             self.allocator.free(response);
             return try errorResponseAlloc(self.allocator, id_value, "response_too_large", "response exceeds transport limit");
+        }
+        if (renaming) |rename| {
+            errdefer self.allocator.free(response);
+            try noteRename(self, parsed.arena.allocator(), rename, response);
         }
         if (guarded) |marks| {
             errdefer self.allocator.free(response);
@@ -24275,7 +24286,7 @@ fn supervisedWorkRefusal(daemon: *Daemon, arena: std.mem.Allocator, id_value: st
     };
     if (try writtenChat(daemon, arena, params.object)) |chat| if (savedLevel(daemon, arena, chat) == .full_access or daemon.hasFullAccessTurn(chat)) {
         const asked = question orelse return try refuse(daemon, id_value, try action_gate.writeRefusal(arena, nobodyToAsk(caller)));
-        return try asked.ask(daemon, arena, id_value, try messageAlloc(daemon, arena, chat, method, params.object));
+        return try asked.ask(daemon, arena, id_value, try messageAlloc(daemon, arena, chat, method, params.object, turnStart(daemon, asked.turn_id)));
     };
     // Only the other computer knows the chat.
     if (remote) if (question) |asked| try params.object.put(arena, MessageQuestion.FIELD, try asked.toJson(arena));
@@ -24364,6 +24375,95 @@ fn renameRefusal(daemon: *Daemon, arena: std.mem.Allocator, marks: request_calle
     return action_gate.RENAME;
 }
 
+const AgentRename = struct {
+    chat: chat_keys.Chat,
+    before: []const u8,
+    after: []const u8,
+    at_ms: i64,
+
+    fn deinit(self: AgentRename, allocator: std.mem.Allocator) void {
+        for ([_][]const u8{ self.chat.workspace_id, self.chat.thread_id, self.before, self.after }) |text| allocator.free(text);
+    }
+};
+
+/// The name an agent's call gives a chat that has another. Take no lock before
+/// calling.
+fn agentRename(daemon: *Daemon, arena: std.mem.Allocator, method: []const u8, params: std.json.Value) error{OutOfMemory}!?AgentRename {
+    if (params != .object) return null;
+    const saves = std.mem.eql(u8, method, store_protocol.METHOD_CHAT_THREAD_UPSERT);
+    const starts = std.mem.eql(u8, method, "chat.turn.start");
+    if (!saves and !starts and !std.mem.eql(u8, method, "chat.tasks.retitle")) return null;
+    const named = if (saves) switch (params.object.get("thread") orelse .null) {
+        .object => |thread| thread,
+        else => return null,
+    } else params.object;
+    const chat: chat_keys.Chat = .{
+        .workspace_id = jsonString(params.object.get("workspace_id") orelse .null) orelse return null,
+        .thread_id = jsonString(named.get("local_thread_id") orelse .null) orelse return null,
+    };
+    const name = (try chatName(daemon, arena, chat)) orelse return null;
+    const after = (if (starts) newTitle(params.object, method, name) else jsonString(named.get("title") orelse .null)) orelse return null;
+    const title = std.mem.trim(u8, after, &std.ascii.whitespace);
+    return if (std.mem.eql(u8, title, name.title)) null else .{ .chat = chat, .before = name.title, .after = title, .at_ms = nowMs() };
+}
+
+/// The name a message gives its chat.
+fn newTitle(params: std.json.ObjectMap, method: []const u8, name: ChatName) ?[]const u8 {
+    return (renameTo(params) catch null) orelse if (name.open) jsonString(params.get(if (std.mem.eql(u8, method, "chat.turn.start")) "thread_title" else "title") orelse .null) else null;
+}
+
+fn noteRename(daemon: *Daemon, arena: std.mem.Allocator, rename: AgentRename, response: []const u8) error{OutOfMemory}!void {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, response, .{}) catch return;
+    if (parsed != .object or !parsed.object.contains("result")) return;
+    var oldest = rename.at_ms;
+    {
+        lockDaemon(daemon);
+        defer daemon.mutex.unlock();
+        for (daemon.chat_turns.items) |turn| if (turn.isAtWork()) {
+            oldest = @min(oldest, turn.started_at_ms);
+        };
+    }
+    const allocator = daemon.allocator;
+    daemon.rename_mutex.lock();
+    defer daemon.rename_mutex.unlock();
+    const known = &daemon.agent_renames;
+    while (known.items.len > 0 and known.items[0].at_ms < oldest) known.orderedRemove(0).deinit(allocator);
+    try known.ensureUnusedCapacity(allocator, 1);
+    const workspace_id = try allocator.dupe(u8, rename.chat.workspace_id);
+    errdefer allocator.free(workspace_id);
+    const thread_id = try allocator.dupe(u8, rename.chat.thread_id);
+    errdefer allocator.free(thread_id);
+    const before = try allocator.dupe(u8, rename.before);
+    errdefer allocator.free(before);
+    known.appendAssumeCapacity(.{ .chat = .{ .workspace_id = workspace_id, .thread_id = thread_id }, .before = before, .after = try allocator.dupe(u8, rename.after), .at_ms = rename.at_ms });
+}
+
+/// The name by which the person knows a chat now called `title`: the one they
+/// gave it, or the one from before the turn that began at `since`, whatever
+/// agents called it from then on. In `arena`.
+fn nameBefore(daemon: *Daemon, arena: std.mem.Allocator, chat: chat_keys.Chat, title: []const u8, since: i64) error{OutOfMemory}![]const u8 {
+    daemon.rename_mutex.lock();
+    defer daemon.rename_mutex.unlock();
+    var name = title;
+    var index = daemon.agent_renames.items.len;
+    while (index > 0) {
+        index -= 1;
+        const rename = daemon.agent_renames.items[index];
+        if (rename.at_ms < since) break;
+        if (!rename.chat.eql(chat)) continue;
+        if (!std.mem.eql(u8, rename.after, name)) break;
+        name = rename.before;
+    }
+    return arena.dupe(u8, name);
+}
+
+/// When a turn began, or now when it is over.
+fn turnStart(daemon: *Daemon, turn_id: []const u8) i64 {
+    lockDaemon(daemon);
+    defer daemon.mutex.unlock();
+    return if (daemon.findChatTurn(turn_id)) |turn| turn.started_at_ms else nowMs();
+}
+
 const ChatName = struct {
     title: []const u8,
     /// The next message's `thread_title` becomes its name.
@@ -24445,12 +24545,13 @@ fn takesMessageYes(daemon: *Daemon, asked: MessageQuestion) bool {
     return !turn.approvalsOver() and turn.takeMessageYes(asked.digest);
 }
 
-/// What the card says of a message into `chat`.
-fn messageAlloc(daemon: *Daemon, arena: std.mem.Allocator, chat: chat_keys.Chat, method: []const u8, params: std.json.ObjectMap) error{OutOfMemory}!tool_yes.Message {
+/// What the card says of a message into `chat`, from a turn that began at `since`.
+fn messageAlloc(daemon: *Daemon, arena: std.mem.Allocator, chat: chat_keys.Chat, method: []const u8, params: std.json.ObjectMap, since: i64) error{OutOfMemory}!tool_yes.Message {
     const name: ChatName = (try chatName(daemon, arena, chat)) orelse .{ .title = "", .open = false };
-    const new_title = (renameTo(params) catch null) orelse if (name.open) jsonString(params.get(if (std.mem.eql(u8, method, "chat.turn.start")) "thread_title" else "title") orelse .null) else null;
+    const new_title = newTitle(params, method, name);
+    const known_as = try nameBefore(daemon, arena, chat, name.title, since);
     var message: tool_yes.Message = .{
-        .chat_title = if (name.title.len > 0) name.title else chat.thread_id,
+        .chat_title = if (known_as.len > 0) known_as else chat.thread_id,
         .new_title = if (new_title) |title| if (title.len == 0 or std.mem.eql(u8, title, name.title)) null else title else null,
         .text = jsonString(params.get("prompt") orelse params.get("text") orelse .null) orelse "",
         .draft = std.mem.eql(u8, method, action_gate.DRAFT),
