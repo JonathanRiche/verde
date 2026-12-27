@@ -30354,12 +30354,11 @@ fn gitChangesPrPrepareResponse(daemon: *Daemon, id_value: std.json.Value, params
         .ok => |value| value,
         .failed => |failure| return try gitChangesPrFailureResponse(allocator, id_value, failure),
     };
-    var gh = pull_request.Gh.init(arena) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return try gitChangesPrFailureResponse(allocator, id_value, pull_request.gh_missing),
-    };
-    defer gh.deinit();
-    const outcome = pull_request.prepare(&git, gh.runner(), branch) catch |err| switch (err) {
+    var gh_storage: ?pull_request.Gh = null;
+    defer if (gh_storage) |*gh| gh.deinit();
+    const runner = (try gitChangesPrRunner(daemon, arena, &gh_storage)) orelse
+        return try gitChangesPrFailureResponse(allocator, id_value, pull_request.gh_missing);
+    const outcome = pull_request.prepare(&git, runner, branch) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return try gitChangesPrGitUnavailable(allocator, id_value),
     };
@@ -30558,12 +30557,11 @@ fn gitChangesPrCreateResponse(daemon: *Daemon, id_value: std.json.Value, params:
         error.OutOfMemory => return error.OutOfMemory,
         else => return try gitChangesPrGitUnavailable(allocator, id_value),
     };
-    var gh = pull_request.Gh.init(arena) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return try gitChangesPrFailureResponse(allocator, id_value, pull_request.gh_missing),
-    };
-    defer gh.deinit();
-    const outcome = pull_request.createForBranch(&git, gh.runner(), branch, .{
+    var gh_storage: ?pull_request.Gh = null;
+    defer if (gh_storage) |*gh| gh.deinit();
+    const runner = (try gitChangesPrRunner(daemon, arena, &gh_storage)) orelse
+        return try gitChangesPrFailureResponse(allocator, id_value, pull_request.gh_missing);
+    const outcome = pull_request.createForBranch(&git, runner, branch, .{
         .title = request.title,
         .body = request.body,
         .draft = request.draft,
@@ -41601,6 +41599,8 @@ const TestScriptedGh = struct {
             return self.repo;
         }
         if (std.mem.eql(u8, args[0], "api")) return self.delete;
+        // Signed in.
+        if (std.mem.eql(u8, args[0], "auth")) return .{ .exit_code = 0 };
         if (std.mem.eql(u8, args[0], "run")) return self.log;
         if (std.mem.eql(u8, args[1], "view")) return self.view;
         if (std.mem.eql(u8, args[1], "checks")) return self.checks;
@@ -47649,6 +47649,294 @@ test "an agent that runs for a limited device beside the turns gets no more done
     busy.worker_done = true;
     busy.durability_pending = false;
     busy.mutex.unlock();
+}
+
+test "what a limited device may do with git, a chat's place and its linked chats goes through the daemon" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: SwitchTest = undefined;
+    try t.start();
+    defer t.stop();
+    const daemon = &t.daemon;
+    const A = AccessTest;
+    const io = std.testing.io;
+    const root = daemon.pref_path;
+    const phone = try A.device(daemon, arena, .supervised);
+    const full = try A.device(daemon, arena, null);
+    var gh: TestScriptedGh = .{ .arena = arena };
+    daemon.gh_runner_override = gh.runner();
+    // The remote lies in a place of its own.
+    var remote_dir = std.testing.tmpDir(.{});
+    defer remote_dir.cleanup();
+    var remote_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const remote = remote_buffer[0..try remote_dir.dir.realPath(io, &remote_buffer)];
+
+    var git = git_changes.Git.init(arena) catch return error.SkipZigTest;
+    defer git.deinit();
+    if (!(try git.run(remote, &.{ "init", "-q", "--bare", "-b", "main" }, .{ .read_only = false })).ok()) return error.SkipZigTest;
+    try t.tmp.dir.writeFile(io, .{ .sub_path = "f.txt", .data = "0\n" });
+    for ([_][]const []const u8{
+        &.{ "init", "-q", "-b", "main" },           &.{ "config", "user.name", "T" },   &.{ "config", "user.email", "t@example.com" },
+        &.{ "add", "f.txt" },                       &.{ "commit", "-q", "-m", "zero" }, &.{ "remote", "add", "origin", remote },
+        &.{ "push", "-q", "-u", "origin", "main" },
+    }) |args| if (!(try git.run(root, args, .{ .read_only = false })).ok()) return error.SkipZigTest;
+    const S = struct {
+        fn commit(d: *Daemon, a: std.mem.Allocator, device: []const u8, dir: std.Io.Dir, folder: []const u8, text: []const u8, pushes: bool) !std.json.Value {
+            try dir.writeFile(std.testing.io, .{ .sub_path = "f.txt", .data = text });
+            const review = try testIssueResult(try A.from(d, a, device, "git.changes.review", .{ .workspace_id = "ws", .local_thread_id = "chat", .include_unassigned = true }));
+            return A.from(d, a, device, "git.changes.commit", .{ .review_id = review.get("review_id").?.string, .message = "change", .selections = &.{.{ .root = folder, .files = &.{.{ .path = "f.txt" }} }}, .push = pushes });
+        }
+        fn pushed(reply: std.json.Value) !std.json.ObjectMap {
+            return testIssueResult(reply);
+        }
+        fn isThere(dir: std.Io.Dir) bool {
+            _ = dir.statFile(std.testing.io, "hook-ran", .{}) catch return false;
+            return true;
+        }
+    };
+    try A.bind(daemon, arena, root);
+    _ = try testIssueResult(try A.open(daemon, arena, "chat", "codex", "full_access", .{}));
+
+    // Without a hook a commit, a push, and a pull with a push go through.
+    _ = try testIssueResult(try S.commit(daemon, arena, phone, t.tmp.dir, root, "1\n", true));
+    try std.testing.expectEqualStrings(try git.output(root, &.{ "rev-parse", "HEAD" }, .{}), try git.output(remote, &.{ "rev-parse", "main" }, .{}));
+    _ = try testIssueResult(try S.commit(daemon, arena, phone, t.tmp.dir, root, "2\n", false));
+    try std.testing.expectEqualStrings("pushed", (try S.pushed(try A.from(daemon, arena, phone, "git.changes.push", .{ .workspace_id = "ws", .root = root }))).get("push").?.string);
+    _ = try testIssueResult(try S.commit(daemon, arena, phone, t.tmp.dir, root, "3\n", false));
+    try std.testing.expectEqualStrings("pushed", (try S.pushed(try A.from(daemon, arena, phone, "git.changes.pull_push", .{ .workspace_id = "ws", .root = root }))).get("push").?.string);
+
+    // With one, none of them does, and it doesn't run. Without a limit it runs.
+    if (comptime std.Io.File.Permissions.has_executable_bit) {
+        for ([_][]const u8{ "pre-push", "post-index-change" }) |hook|
+            try t.tmp.dir.writeFile(io, .{ .sub_path = try arena.print(".git/hooks/{s}", .{hook}), .data = "#!/bin/sh\ntouch \"$(git rev-parse --show-toplevel)/hook-ran\"\n", .flags = .{ .permissions = .fromMode(0o755) } });
+        for ([_]bool{ true, false }) |pushes| {
+            const refused = try S.commit(daemon, arena, phone, t.tmp.dir, root, "4\n", pushes);
+            try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(refused));
+            try std.testing.expectEqualStrings(git_changes.HOOK_REFUSAL, refused.object.get("error").?.object.get("message").?.string);
+        }
+        // What a hook leaves behind stems from the test's own calls.
+        t.tmp.dir.deleteFile(io, "hook-ran") catch {};
+        for ([_][]const u8{ "git.changes.push", "git.changes.pull_push" }) |method| {
+            const refused = try S.pushed(try A.from(daemon, arena, phone, method, .{ .workspace_id = "ws", .root = root }));
+            try std.testing.expectEqualStrings("failed", refused.get("push").?.string);
+            try std.testing.expectEqualStrings(git_changes.HOOK_REFUSAL, refused.get("push_message").?.string);
+        }
+        try std.testing.expect(!S.isThere(t.tmp.dir));
+        _ = try testIssueResult(try S.commit(daemon, arena, full, t.tmp.dir, root, "5\n", true));
+        try std.testing.expect(S.isThere(t.tmp.dir));
+    }
+
+    // Pull requests: read, opened and marked ready, never merged.
+    for ([_][]const []const u8{ &.{ "remote", "set-url", "origin", "git@github.com:acme/app.git" }, &.{ "checkout", "-q", "-b", "feature/x" }, &.{ "commit", "-q", "--allow-empty", "-m", "more" }, &.{ "update-ref", "refs/remotes/origin/feature/x", "HEAD" }, &.{ "config", "branch.feature/x.remote", "origin" }, &.{ "config", "branch.feature/x.merge", "refs/heads/feature/x" } }) |args|
+        if (!(try git.run(root, args, .{ .read_only = false })).ok()) return error.SkipZigTest;
+    gh.list = .{ .exit_code = 0, .stdout = "[{\"number\":12,\"url\":\"https://github.com/acme/app/pull/12\",\"title\":\"x\",\"isDraft\":true}]" };
+    gh.view = .{ .exit_code = 0, .stdout = try testPrView(arena, "OPEN", true, "MERGEABLE", "CLEAN", false) };
+    _ = try testIssueResult(try A.from(daemon, arena, phone, "git.changes.pr_prepare", .{ .workspace_id = "ws", .local_thread_id = "chat", .root = root }));
+    _ = try testIssueResult(try A.from(daemon, arena, phone, "git.changes.pr_status", .{ .workspace_id = "ws", .root = root, .number = 12 }));
+    const created = try testIssueResult(try A.from(daemon, arena, phone, "git.changes.pr_create", .{ .workspace_id = "ws", .root = root, .title = "More", .local_thread_id = "chat" }));
+    try std.testing.expectEqual(12, created.get("pull_request").?.object.get("number").?.integer);
+    _ = try testIssueResult(try A.from(daemon, arena, phone, "git.changes.pr_ready", .{ .workspace_id = "ws", .root = root, .number = 12 }));
+    try std.testing.expect(gh.sawCall("pr ready"));
+    for ([_][]const u8{ "git.changes.pr_create", "git.changes.pr_ready" }) |method| {
+        const outside = try A.from(daemon, arena, phone, method, .{ .workspace_id = "ws", .root = remote, .title = "More", .number = 12 });
+        try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(outside));
+    }
+
+    // A chat moves to another workspace that is open, not to the companions',
+    // and takes no folder from elsewhere along.
+    {
+        const svc = daemon.store_service.?;
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        _ = try svc.store.upsertWorkspace(.{ .mutation = .{ .request_key = "ws-2", .client_id = "daemon" }, .workspace = .{ .workspace_id = "ws-2", .label = "Second", .path = root } });
+    }
+    for ([_]struct { []const u8, ?[]const u8, ?[]const u8 }{
+        .{ companions.HOME_WORKSPACE_ID, null, limited_device.COMPANION_FILES },
+        .{ "ws-2", "/", limited_device.OUTSIDE_FOLDER },
+        .{ "ws-2", null, null },
+    }, 0..) |case, index| {
+        const moved = try A.from(daemon, arena, phone, "chat.thread.move", .{
+            .mutation = .{ .request_key = try arena.print("move:{d}", .{index}), .client_id = A.client[0..A.client_len] },
+            .workspace_id = "ws",
+            .local_thread_id = "chat",
+            .target_workspace_id = case[0],
+            .cwd = case[1],
+        });
+        if (case[2]) |text| try std.testing.expectEqualStrings(text, moved.object.get("error").?.object.get("message").?.string) else _ = try testIssueResult(moved);
+    }
+    try std.testing.expectEqualStrings("missing", try A.saved(daemon, arena, "chat"));
+
+    // The list of linked chats can be tidied, not added to.
+    for ([_][]const u8{ "boss", "crew" }) |chat| _ = try testIssueResult(try A.open(daemon, arena, chat, "codex", "supervised", .{}));
+    const link = .{ .workspace_id = "ws", .parent_thread_id = "boss", .local_thread_id = "crew" };
+    try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(try A.from(daemon, arena, phone, "chat.links.create", link)));
+    try std.testing.expect((try testIssueResult(try testPrRpc(daemon, arena, "chat.links.create", link))).get("linked").?.bool);
+    const S2 = struct {
+        fn links(d: *Daemon, a: std.mem.Allocator) !usize {
+            return (try testIssueResult(try testPrRpc(d, a, "chat.links.list", .{ .workspace_id = "ws", .parent_thread_id = "boss" }))).get("links").?.array.items.len;
+        }
+    };
+    try std.testing.expectEqual(1, try S2.links(daemon, arena));
+    _ = try testIssueResult(try A.from(daemon, arena, phone, "chat.links.clear", .{ .workspace_id = "ws", .parent_thread_id = "boss", .completed_only = false }));
+    try std.testing.expectEqual(0, try S2.links(daemon, arena));
+}
+
+test "every call a limited device can make reaches the daemon's work" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: SwitchTest = undefined;
+    try t.start();
+    defer t.stop();
+    const daemon = &t.daemon;
+    const A = AccessTest;
+    const root = daemon.pref_path;
+    const phone = try A.device(daemon, arena, .supervised);
+    const svc = daemon.store_service.?;
+
+    for ([_][]const u8{ "chat", "spare", "closing" }) |chat| _ = try testIssueResult(try A.open(daemon, arena, chat, "codex", "supervised", .{}));
+    const M = struct {
+        fn header(a: std.mem.Allocator, key: []const u8) !struct { request_key: []const u8, client_id: []const u8 } {
+            return .{ .request_key = try a.print("every-call:{s}", .{key}), .client_id = A.client[0..A.client_len] };
+        }
+        fn schedule(d: *Daemon, a: std.mem.Allocator) ![]const u8 {
+            const made = try testIssueResult(try testPrRpc(d, a, "schedule.create", .{
+                .name = "Nightly",
+                .prompt = "work",
+                .target = .{ .kind = "thread", .workspace_id = "ws", .thread_id = "chat" },
+                .repeat = .{ .kind = "daily", .time = "23:00" },
+            }));
+            return made.get("schedule").?.object.get("id").?.string;
+        }
+    };
+    const routine = try M.schedule(daemon, arena);
+    const schedule = try M.schedule(daemon, arena);
+    const companion, const access, const decision, const commitment = made: {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        const conn = svc.store.conn;
+        _ = try svc.store.upsertWorkspace(.{ .mutation = .{ .request_key = "ws-2", .client_id = "daemon" }, .workspace = .{ .workspace_id = "ws-2", .label = "Second", .path = root } });
+        const id = (try companions.create(&svc.store, std.testing.io, arena, root, .{ .name = "Juniper", .provider = "codex", .model = "gpt-5" }, 1)).companion.id;
+        try conn.exec("insert into companion_self_changes(id,companion_id,change,value,reason,created_at_ms) values('change',?,'autonomy','autonomous','',1)", .{id});
+        try conn.exec("insert into companion_routine_proposals(schedule_id,companion_id,schedule_text,created_at_ms) values(?,?,'daily',1)", .{ routine, id });
+        break :made .{
+            id,
+            try companion_ops.requestAccess(conn, arena, std.testing.io, id, "ws-2", "to look", null, 1),
+            (try companion_decisions.createDecision(conn, arena, id, .{ .title = "Name", .question = "Which name?" }, 1)).decision.id,
+            (try companion_rules.createCommitment(conn, arena, id, .{ .text = "Tidy up" }, 1)).commitment.id,
+        };
+    };
+    _ = try testIssueResult(try testPrRpc(daemon, arena, "chat.message.append", .{
+        .mutation = try M.header(arena, "message"),
+        .workspace_id = "ws",
+        .thread_id = "chat",
+        .message = .{ .message_id = "said", .role = "assistant", .author = "Codex", .body = "done" },
+    }));
+    _ = try testIssueResult(try A.from(daemon, arena, phone, "chat.turn.start", .{
+        .turn_id = "finished",
+        .workspace_id = "ws",
+        .local_thread_id = "spare",
+        .project_path = root,
+        .prompt = "work",
+        .thread_title = "Work",
+        .provider = "codex",
+        .harness = "local_cli",
+    }));
+    _ = try A.settled(daemon, "finished");
+    const file = (try testIssueResult(try A.from(daemon, arena, phone, "chat.attachment.create", .{ .mime = "text/plain", .name = "notes.txt", .byte_size = 5 }))).get("attachment_id").?.string;
+
+    var called: std.ArrayList([]const u8) = .empty;
+    try called.append(arena, "chat.attachment.create");
+    // What each answers. "heard": the daemon's own work says no here, not the
+    // device's limit.
+    inline for (.{
+        .{ "companion.set_active", .{ .id = companion }, "" },
+        .{ "companion.access.resolve", .{ .id = companion, .request_id = access, .action = "deny" }, "" },
+        .{ "companion.self_change.resolve", .{ .id = companion, .request_id = "change", .approve = false }, "" },
+        .{ "companion.routine.resolve", .{ .id = companion, .schedule_id = routine, .approve = false }, "" },
+        .{ "companion.commitment.update", .{ .companion_id = companion, .commitment_id = commitment, .status = "done" }, "" },
+        .{ "companion.decision.update", .{ .companion_id = companion, .decision_id = decision, .action = "dismiss" }, "" },
+        .{ "schedule.update", .{ .id = schedule, .enabled = false }, "" },
+        .{ "schedule.delete", .{ .id = schedule }, "" },
+        .{ "voice.session.create", .{ .provider = "none", .companion_id = companion }, headless.protocol.ERR_INVALID_PARAMS },
+        .{ "chat.message.react", .{ .workspace_id = "ws", .thread_id = "chat", .message_id = "said", .emoji = "👍" }, "" },
+        .{ "chat.message.append", .{ .mutation = try M.header(arena, "note"), .workspace_id = "ws", .thread_id = "chat", .message = .{ .message_id = "note", .role = "system", .author = "Verde", .body = "note" } }, "" },
+        .{ "chat.tasks.retitle", .{ .workspace_id = "ws", .local_thread_id = "chat", .title = "Second task" }, "" },
+        .{ "chat.attachment.append", .{ .attachment_id = file, .offset = 0, .data = "aGVsbG8=" }, "" },
+        .{ "chat.attachment.commit", .{ .attachment_id = file }, "" },
+        .{ "chat.turn.consume", .{ .turn_id = "finished" }, "" },
+        .{ "chat.draft.set", .{ .mutation = try M.header(arena, "draft"), .workspace_id = "ws", .local_thread_id = "chat", .text = "next" }, "" },
+        .{ "chat.issue.link", .{ .workspace_id = "ws", .local_thread_id = "chat", .ref = .{ .host = "github.com", .repository = "acme/app", .key = "7", .number = 7, .kind = "issue", .url = "https://github.com/acme/app/issues/7" } }, "" },
+        .{ "chat.thread.upsert", .{ .mutation = try M.header(arena, "upsert"), .workspace_id = "ws", .thread = .{ .local_thread_id = "new", .title = "New Chat", .provider = "codex", .harness = "local_cli" } }, "" },
+        .{ "chat.thread.review", .{ .mutation = try M.header(arena, "review"), .workspace_id = "ws", .local_thread_id = "chat", .reviewed_at_ms = 5 }, "" },
+        .{ "chat.thread.archive.set", .{ .mutation = try M.header(arena, "archive"), .workspace_id = "ws", .local_thread_id = "spare", .archived = true }, "" },
+        .{ "chat.thread.close", .{ .mutation = try M.header(arena, "close"), .workspace_id = "ws", .local_thread_id = "closing" }, "" },
+        .{ "chat.rewind.preview", .{ .workspace_id = "ws", .local_thread_id = "chat", .message_id = "missing" }, "heard" },
+        // The chat has no conversation yet, and the one named isn't passed on.
+        .{ "provider.thread.sync", .{ .workspace_id = "ws", .local_thread_id = "chat", .provider_thread_id = "of-another" }, headless.protocol.ERR_INVALID_PARAMS },
+        .{ "chat.shell.run", .{ .workspace_id = "ws", .local_thread_id = "chat", .command = "true", .project_path = root }, headless.store_protocol.ERR_SHELL_CONFIRMATION_REQUIRED },
+    }) |call| {
+        errdefer std.debug.print("{s}\n", .{call[0]});
+        try called.append(arena, call[0]);
+        const code = testPrErrorCode(try A.from(daemon, arena, phone, call[0], call[1]));
+        if (std.mem.eql(u8, call[2], "heard")) {
+            for ([_][]const u8{ access_level.REFUSAL_CODE, headless.protocol.ERR_UNKNOWN_METHOD, headless.protocol.ERR_INVALID_PARAMS }) |other| try std.testing.expect(!std.mem.eql(u8, other, code));
+        } else try std.testing.expectEqualStrings(call[2], code);
+    }
+
+    // The others, each in the test that is about it.
+    const source = @embedFile("sessionizer.zig");
+    for ([_][2][]const u8{
+        .{ "companion.ask", "what a device limited to supervised sends runs supervised, and the chat keeps its level" },
+        .{ "chat.links.clear", "what a limited device may do with git, a chat's place and its linked chats goes through the daemon" },
+        .{ "chat.turn.start", "what a device limited to supervised sends runs supervised, and the chat keeps its level" },
+        .{ "provider.slash.run", "an agent that runs for a limited device beside the turns gets no more done than the device" },
+        .{ "chat.question.answer", "a limited device picks an answer, and writes its own only where it may write anyway" },
+        .{ "chat.turn.approve", "behind an older gateway a limited device writes, answers and stops as before" },
+        .{ "chat.turn.steer", "what a device limited to supervised sends runs supervised, and the chat keeps its level" },
+        .{ "chat.turn.mid_task_reply", "what a device limited to supervised sends runs supervised, and the chat keeps its level" },
+        .{ "chat.followup", "what a device limited to supervised sends runs supervised, and the chat keeps its level" },
+        .{ "chat.turn.cancel", "behind an older gateway a limited device writes, answers and stops as before" },
+        .{ "chat.thread.move", "what a limited device may do with git, a chat's place and its linked chats goes through the daemon" },
+        .{ "workspace.files.write", "a device limited to supervised gets the table's answer from the daemon, whatever gateway passes it on" },
+        .{ "git.changes.commit_message", "an agent that runs for a limited device beside the turns gets no more done than the device" },
+        .{ "git.changes.commit", "what a limited device may do with git, a chat's place and its linked chats goes through the daemon" },
+        .{ "git.changes.push", "what a limited device may do with git, a chat's place and its linked chats goes through the daemon" },
+        .{ "git.changes.pull_push", "what a limited device may do with git, a chat's place and its linked chats goes through the daemon" },
+        .{ "git.changes.pr_message", "an agent that runs for a limited device beside the turns gets no more done than the device" },
+        .{ "git.changes.pr_create", "what a limited device may do with git, a chat's place and its linked chats goes through the daemon" },
+        .{ "git.changes.pr_ready", "what a limited device may do with git, a chat's place and its linked chats goes through the daemon" },
+    }) |other| {
+        errdefer std.debug.print("{s}\n", .{other[0]});
+        const start = std.mem.indexOf(u8, source, try arena.print("\ntest \"{s}\" {{\n", .{other[1]})) orelse return error.TestNotFound;
+        const end = std.mem.indexOfPos(u8, source, start, "\n}\n").?;
+        try std.testing.expect(std.mem.indexOfPos(u8, source[0..end], start, try arena.print("\"{s}\"", .{other[0]})) != null);
+        try called.append(arena, other[0]);
+    }
+
+    var missing = false;
+    for (access_protocol.PAIRED_RPC_METHODS) |entry| {
+        switch (entry.limited) {
+            // The daemon passes these on as they came.
+            .read, .as_granted => {
+                var params: std.json.Value = .{ .object = .empty };
+                try params.object.put(arena, "_gateway_actor", try std.json.parseFromSliceLeaky(std.json.Value, arena, try arena.print("{{\"device_id\":\"{s}\"}}", .{phone}), .{}));
+                errdefer std.debug.print("{s}\n", .{entry.method});
+                try std.testing.expect(try limitedDeviceRefusal(daemon, arena, .{ .integer = 1 }, entry.method, &params) == null);
+                continue;
+            },
+            .refused => continue,
+            .fields, .supervised => {},
+        }
+        for (called.items) |method| {
+            if (std.mem.eql(u8, method, entry.method)) break;
+        } else {
+            std.debug.print("no test sends {s} from a limited device\n", .{entry.method});
+            missing = true;
+        }
+    }
+    try std.testing.expect(!missing);
 }
 
 test "an answer that names an agent beside its params is an agent's" {
