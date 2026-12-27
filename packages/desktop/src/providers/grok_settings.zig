@@ -230,15 +230,15 @@ fn projectActsText(arena: std.mem.Allocator, env_map: *const std.process.Environ
     const home = nonBlankEnv(env_map, if (builtin.os.tag == .windows) "USERPROFILE" else "HOME") orelse return error.AgentSettingsUnknown;
     const grok_home = nonBlankEnv(env_map, "GROK_HOME") orelse try std.fs.path.join(arena, &.{ home, ".grok" });
     const config = try readToml(arena, &.{ grok_home, "config.toml" });
-    const folders = try projectFolders(arena, cwd);
-    const top = folders[folders.len - 1];
-
-    var trusted_as: ?[]const u8 = null;
+    var list: ?*const toml.Table = null;
     if (!trustIsOff(env_map, config)) {
         const path = [_][]const u8{ grok_home, "trusted_folders.toml" };
         if (try readFile(arena, &path) == .absent) return null;
-        if (try readToml(arena, &path)) |list| trusted_as = try trustedAs(arena, list, top) orelse return null;
+        list = try readToml(arena, &path);
     }
+    const project = try trustedProject(arena, list, cwd) orelse return null;
+    const folders = project.folders;
+    const top = folders[folders.len - 1];
 
     const imported = tomlFlag(config, "claude_compat", "imported") orelse false;
     const cursor_entries = (tomlFlag(config, "features", "cursor_hook_entries") orelse false) or envIsOn(env_map, "GROK_CURSOR_HOOK_ENTRIES");
@@ -277,7 +277,7 @@ fn projectActsText(arena: std.mem.Allocator, env_map: *const std.process.Environ
 
     const files = try std.mem.join(arena, ", ", names.items);
     const refusal = try arena.print("Not sent. This project is trusted in Grok, and its {s} can approve commands, start programs or contact servers without asking you, so Verde can't supervise this chat. Give this chat full access, or use another agent here.", .{files});
-    const key = trusted_as orelse return refusal;
+    const key = project.trusted_as orelse return refusal;
     return try arena.print("{s} To take the trust back, remove `{s}` from `{s}`, then send again.", .{
         refusal, key, try std.fs.path.join(arena, &.{ grok_home, "trusted_folders.toml" }),
     });
@@ -292,16 +292,69 @@ fn shownName(arena: std.mem.Allocator, below: []const u8, name: []const u8) ![]c
     return arena.print("`{s}`", .{shown});
 }
 
-/// The folders whose settings can count for a chat in `cwd`: from there up to
-/// the top of its Git checkout, or only `cwd` outside Git.
-fn projectFolders(arena: std.mem.Allocator, cwd: []const u8) ![]const []const u8 {
+const TrustedProject = struct {
+    /// The folders whose settings can count, from the chat's folder up.
+    folders: []const []const u8,
+    /// The entry in Grok's list; null when every project counts as trusted.
+    trusted_as: ?[]const u8 = null,
+};
+
+/// The project a chat in `cwd` belongs to, if Grok trusts it. Without a `list`
+/// every project is trusted.
+///
+/// Grok goes by the Git checkout around the chat's folder. If it finds none, or
+/// one it can't open, it goes by the chat's folder alone. Verde can't always
+/// tell these apart, so trust in the chat's own folder always counts.
+fn trustedProject(arena: std.mem.Allocator, list: ?*const toml.Table, cwd: []const u8) !?TrustedProject {
     var folders: std.ArrayList([]const u8) = .empty;
     var folder = try realPath(arena, cwd);
+    try folders.append(arena, folder);
+    // How many of the folders count; none until a trusted one is found.
+    var count: usize = if (list == null or isTrusted(list.?, folder)) 1 else 0;
+    var trusted_as: ?[]const u8 = if (list != null and count > 0) folder else null;
+    // A `.git` file ends the project, but trust in a repository further up can
+    // count for it.
+    var most: usize = std.math.maxInt(usize);
     while (true) {
+        const entry = gitEntry(arena, try std.fs.path.join(arena, &.{ folder, ".git" }));
+        if (entry == .file) most = @min(most, folders.items.len);
+        if (entry != .none) {
+            const key = if (list) |trusted| try trustedAs(arena, trusted, folder) else null;
+            if (list == null or key != null) {
+                count = @min(folders.items.len, most);
+                trusted_as = key;
+            }
+        }
+        if (entry == .repository) break;
+        folder = std.fs.path.dirname(folder) orelse break;
         try folders.append(arena, folder);
-        if (pathExists(arena, try std.fs.path.join(arena, &.{ folder, ".git" }))) return folders.items;
-        folder = std.fs.path.dirname(folder) orelse return folders.items[0..1];
     }
+    if (count == 0) return null;
+    return .{ .folders = folders.items[0..count], .trusted_as = trusted_as };
+}
+
+const GitEntry = enum {
+    none,
+    /// Names the Git folder of a worktree or submodule.
+    file,
+    /// Not a whole Git folder; Grok looks further up.
+    incomplete,
+    repository,
+};
+
+fn gitEntry(arena: std.mem.Allocator, path: []const u8) GitEntry {
+    var threaded: std.Io.Threaded = .init(arena, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| return switch (err) {
+        error.FileNotFound, error.NotDir => .none,
+        else => .incomplete,
+    };
+    if (stat.kind == .file) return .file;
+    var dir = std.Io.Dir.cwd().openDir(io, path, .{}) catch return .incomplete;
+    defer dir.close(io);
+    for ([_][]const u8{ "HEAD", "objects", "refs" }) |name| _ = dir.statFile(io, name, .{}) catch return .incomplete;
+    return .repository;
 }
 
 /// The user can switch the question about trust off; then every project counts.
@@ -542,13 +595,6 @@ fn realPath(arena: std.mem.Allocator, path: []const u8) ![]const u8 {
     };
 }
 
-fn pathExists(arena: std.mem.Allocator, path: []const u8) bool {
-    var threaded: std.Io.Threaded = .init(arena, .{});
-    defer threaded.deinit();
-    _ = std.Io.Dir.cwd().statFile(threaded.io(), path, .{}) catch |err| return err != error.FileNotFound and err != error.NotDir;
-    return true;
-}
-
 fn parseJson(arena: std.mem.Allocator, bytes: []const u8) !?std.json.Value {
     return std.json.parseFromSliceLeaky(std.json.Value, arena, withoutMark(bytes), .{ .duplicate_field_behavior = .use_last }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -680,6 +726,17 @@ test "grok supervised turns stop in a trusted project whose files can act" {
         // Outside Git only the chat's own folder.
         .{ .files = &.{.{ "plain/.claude/settings.json", bypass }}, .trusted = "plain", .cwd = "plain", .names = "`.claude/settings.json`" },
         .{ .files = &.{ .{ "plain/.claude/settings.json", bypass }, .{ "plain/app/a", "" } }, .trusted = "plain", .cwd = "plain/app" },
+        // Grok goes by the chat's folder alone where it can't open the
+        // repository around it, and never by a folder in between.
+        .{ .files = &.{.{ "repo/app/.claude/settings.json", bypass }}, .trusted = "repo/app", .cwd = "repo/app", .names = "`.claude/settings.json`" },
+        .{ .files = &.{ .{ "repo/app/.claude/settings.json", bypass }, .{ "repo/app/x/a", "" } }, .trusted = "repo/app", .cwd = "repo/app/x" },
+        // An incomplete `.git` is no repository; the one further up counts.
+        .{ .files = &.{ .{ claude, bypass }, .{ "repo/app/.git/HEAD", "" } }, .cwd = "repo/app", .names = "`.claude/settings.json`" },
+        .{ .files = &.{ .{ claude, bypass }, .{ "repo/app/.git/HEAD", "" } }, .cwd = "repo/app", .trusted = "", .trust_env = "0", .names = "`.claude/settings.json`" },
+        // A whole one is a project of its own.
+        .{ .files = &.{ .{ "repo/app/.claude/settings.json", bypass }, .{ "repo/app/.git/HEAD", "" }, .{ "repo/app/.git/objects/a", "" }, .{ "repo/app/.git/refs/a", "" } }, .cwd = "repo/app" },
+        // Behind a `.git` file only the folders up to it count.
+        .{ .files = &.{ .{ "repo/app/.claude/settings.json", bypass }, .{ claude, bypass }, .{ "repo/app/.git", "gitdir: gone\n" } }, .cwd = "repo/app", .names = "`.claude/settings.json`" },
         // The home folder's settings are the user's own.
         .{ .files = &.{.{ "home/.claude/settings.json", narrow }}, .trusted = "home", .cwd = "home" },
         // Hooks: Claude's, Grok's own, and Cursor's.
@@ -736,7 +793,8 @@ test "grok supervised turns stop in a trusted project whose files can act" {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
-        for ([_][]const u8{ "home/.grok", "repo/.git/worktrees/tree", "repo/app", "repo/sub", "tree", "plain" }) |folder| try tmp.dir.createDirPath(io, folder);
+        for ([_][]const u8{ "home/.grok", "repo/.git/worktrees/tree", "repo/.git/objects", "repo/.git/refs", "repo/app", "repo/sub", "tree", "plain" }) |folder| try tmp.dir.createDirPath(io, folder);
+        try tmp.dir.writeFile(io, .{ .sub_path = "repo/.git/HEAD", .data = "ref: refs/heads/main\n" });
         try tmp.dir.writeFile(io, .{ .sub_path = "tree/.git", .data = "gitdir: ../repo/.git/worktrees/tree\n" });
         try tmp.dir.writeFile(io, .{ .sub_path = "repo/sub/.git", .data = "gitdir: ../.git/modules/sub\n" });
         try tmp.dir.symLink(io, "repo", "link", .{ .is_directory = true });
@@ -759,6 +817,7 @@ test "grok supervised turns stop in a trusted project whose files can act" {
             try std.testing.expectEqual(null, text);
             continue;
         };
+        try std.testing.expect(text != null);
         try std.testing.expect(std.mem.indexOf(u8, text.?, try arena.print("and its {s} can approve commands, start programs", .{names})) != null);
         // The way back names the entry in the list, if there is one.
         const entry = try arena.print("remove `{s}/{s}` from `{s}/home/.grok/trusted_folders.toml`", .{ root, case.trusted, root });
