@@ -151,7 +151,7 @@ pub const CompanionRef = struct {
 };
 
 /// An agent's own id of 100 characters, and the mark that the daemon adds to a
-/// request's (`pendingApprovalAlloc` in terminal/sessionizer.zig).
+/// request's (`approvalIdAlloc` in terminal/sessionizer.zig).
 const MAX_ID_BYTES = 100 + 13;
 
 /// `id` can go into a payload and into the phone's dedupe key.
@@ -444,11 +444,25 @@ pub fn next(conn: zqlite.Conn, arena: std.mem.Allocator, now_ms: i64) !?Delivery
     return nextScheduled(conn, arena, now_ms, &stateless);
 }
 
+/// Ends the part of an approval's key that is the same for the whole turn.
+const APPROVAL_SUFFIX = ":approval_pending";
+
+/// The part of a key that notifications replacing each other share: a turn's
+/// new request takes the place of its earlier one.
+fn collapseKey(kind: []const u8, key: []const u8) []const u8 {
+    if (!std.mem.eql(u8, kind, "approval_pending")) return key;
+    const at = std.mem.indexOf(u8, key, APPROVAL_SUFFIX) orelse return key;
+    return key[0 .. at + APPROVAL_SUFFIX.len];
+}
+
 // Older daemons queued raw local and remote blockers. A sealed payload
 // cannot be rewritten, but its durable task key identifies the private item.
-// Approval requests have separate kinds and must always pass through.
+// Approval requests have separate kinds. One whose key names no request is from
+// a daemon before v0.1.139 and can have buttons: a request that still waits is
+// asked, and queued, again. Those of v0.1.139 only open the chat, so they go out.
 fn stillActionable(conn: zqlite.Conn, arena: std.mem.Allocator, kind: []const u8, key: []const u8, now_ms: i64) !bool {
     if (std.mem.eql(u8, kind, "blocked")) return false;
+    if (std.mem.eql(u8, kind, "approval_pending")) return !std.mem.endsWith(u8, key, APPROVAL_SUFFIX);
     if (!std.mem.eql(u8, kind, "input_needed")) return true;
     const prefix = "question:";
     if (std.mem.startsWith(u8, key, prefix) and @import("companion_decisions.zig").validDecisionId(key[prefix.len..]))
@@ -512,7 +526,7 @@ pub fn nextScheduled(conn: zqlite.Conn, arena: std.mem.Allocator, now_ms: i64, s
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
         hash.update(row.text(3));
         hash.update(&.{0});
-        hash.update(row.text(4));
+        hash.update(collapseKey(row.text(3), row.text(4)));
         const digest = hash.finalResult();
         return .{
             .id = row.int(0),
@@ -1051,6 +1065,7 @@ test "push outbox separately seals each structured question in one turn" {
         try enqueueAttention(store.conn, a, std.testing.io, .{
             .runtime_id = "runtime",
             .turn_id = if (i == 4) "ordinary" else "crew",
+            .approval = if (i == 2) .{ .turn_id = "crew", .call_id = "1" } else null,
             .kind = kind,
             .title = "Attention",
         }, 100001);
@@ -1064,6 +1079,11 @@ test "push outbox separately seals each structured question in one turn" {
     }
     try std.testing.expect(try next(store.conn, a, 100001) == null);
 
+    // What an older daemon left in the queue. The first names no request and is
+    // dropped; v0.1.139 names one in the key only, and that one goes out.
+    const older: Payload = .{ .runtime_id = "runtime", .turn_id = "asks", .kind = "approval_pending", .title = "Attention" };
+    try enqueueAttention(store.conn, a, std.testing.io, older, 100002);
+    try std.testing.expect(try enqueue(store.conn, a, std.testing.io, &device.device_id, "asks:approval_pending:rpc-int:0#0123456789ab", older, 100002));
     // Each request of a turn alerts once, not only the first.
     const fits = repeatString("x", MAX_ID_BYTES);
     const long = fits ++ "x";
@@ -1075,8 +1095,12 @@ test "push outbox separately seals each structured question in one turn" {
         .title = "Attention",
     }, 100002);
     // An id that doesn't fit is left out. That notification only opens the chat.
-    for ([_]?[]const u8{ "1", "2", fits, null, null }) |id| {
+    // Each one replaces the turn's earlier one, also an older daemon's.
+    var earlier: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("approval_pending\x00asks:approval_pending", &earlier, .{});
+    for ([_]?[]const u8{ null, "1", "2", fits, null, null }) |id| {
         const event = (try next(store.conn, a, 100002)).?;
+        try std.testing.expectEqualStrings(&std.fmt.bytesToHex(earlier, .lower), &event.collapse_id);
         const notice = try std.json.parseFromSliceLeaky(Payload, a, try seal.open(a, key.secret_key, event.ciphertext), .{});
         try std.testing.expectEqualStrings("", notice.turn_id);
         if (id) |wanted| {

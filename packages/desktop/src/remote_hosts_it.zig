@@ -728,6 +728,24 @@ fn releaseCompanion(io: std.Io, client: *headless.Client, turn_id: []const u8) !
     try waitTurnTerminalOnClient(io, client, turn_id);
 }
 
+/// Waits until the companion has no turn and no news on the way that would
+/// start one: while she is at work her token alone is proof. News first, since
+/// it counts as delivered only once its turn is on record.
+fn waitCompanionIdle(io: std.Io, conn_a: zqlite.Conn, thread_id: []const u8) !void {
+    const deadline = platform_runtime.unixTimestampMs() + 10_000;
+    for ([_][]const u8{
+        "select count(*) from remote_deliveries d join remote_links l on l.link_id=d.link_id where l.parent_workspace_id='verde-companions' and l.parent_thread_id=? and l.delivery_enabled=1 and d.delivered<>1",
+        "select count(*) from chat_turns where workspace_id='verde-companions' and local_thread_id=? and status in ('accepted','running','waiting_approval')",
+    }) |query| while (true) {
+        var row = (try conn_a.row(query, .{thread_id})).?;
+        const count = row.int(0);
+        row.deinit();
+        if (count == 0) break;
+        if (platform_runtime.unixTimestampMs() >= deadline) return error.CompanionNeverIdle;
+        try io.sleep(.fromMilliseconds(15), .awake);
+    };
+}
+
 /// The JSON-RPC reply to a `tasks/cancel`, which is not a tool call.
 fn callTaskCancel(arena: std.mem.Allocator, io: std.Io, task_id: []const u8, caller_tok: ?[]const u8) !std.json.Value {
     const body = try std.json.Stringify.valueAlloc(arena, .{
@@ -1430,6 +1448,7 @@ pub fn run(
         // Her token proves nothing while she is not at work: it may be a copy.
         // It does during a turn of hers with an agent that carries no key.
         {
+            try waitCompanionIdle(io, conn_a, cmp_thread);
             const approvals_before = bridge.approvals_to_b_count.load(.acquire);
             const idle = try callMcpTool(arena, io, "approve_chat_turn", .{ .turn_id = t4a, .call_id = "orch-approval", .decision = "approve" }, cmp_token);
             const idle_by_host = try callMcpTool(arena, io, "approve_chat_turn", .{ .host = "lightning", .turn_id = t4a, .call_id = "orch-approval", .decision = "approve" }, cmp_token);
@@ -1555,6 +1574,7 @@ pub fn run(
 
         // The companion that sent it needs the proof an answer takes: without
         // a turn of her own her token is not enough, whichever way she asks.
+        try waitCompanionIdle(io, conn_a, cmp_thread);
         const by_turn = try callMcpTool(arena, io, "stop_chat_turn", .{ .turn_id = t4d }, cmp_token);
         const by_host = try callMcpTool(arena, io, "stop_chat_turn", .{ .host = "lightning", .turn_id = t4d }, cmp_token);
         for ([_]McpCallResult{ by_turn, by_host }) |stop|
@@ -1594,6 +1614,7 @@ pub fn run(
             if (next.is_error) return error.T4dSendFailed;
             const turn_id = jsonStr(jsonObjField(next.payload, "turn_id")) orelse return error.T4dSendFailed;
             try waitRemoteTaskState(io, runner_a.daemon(), conn_a, turn_id, state);
+            if (index == 0) try waitCompanionIdle(io, conn_a, cmp_thread);
             try write_a.exec("update remote_tasks set state='lost' where turn_id=?", .{turn_id});
             const by_id = try callMcpTool(arena, io, "stop_chat_turn", .{ .turn_id = turn_id }, if (index == 2) null else cmp_token);
             if (index == 1) {
@@ -1610,6 +1631,20 @@ pub fn run(
                 _ = try client_b.call("chat.turn.cancel", .{ .turn_id = turn_id });
             }
             try waitTurnTerminalOnClient(io, &client_b, turn_id);
+        }
+        // During a turn of her own she may stop the one that waits, too.
+        {
+            const next = try callMcpTool(arena, io, "send_chat_message", .{ .host = "lightning", .workspace_id = "ws-b", .local_thread_id = remote_thread_t3, .parent_thread_id = cmp_thread, .turn_id = "remote-it-t4d-lost-at-work", .prompt = "orchestration approval" }, cmp_token);
+            if (next.is_error) return error.T4dSendFailed;
+            const turn_id = jsonStr(jsonObjField(next.payload, "turn_id")) orelse return error.T4dSendFailed;
+            try waitRemoteTaskState(io, runner_a.daemon(), conn_a, turn_id, "waiting_approval");
+            try waitCompanionIdle(io, conn_a, cmp_thread);
+            try holdCompanionAtWork(io, &client_a, cmp_thread, "juniper-works-lost");
+            try write_a.exec("update remote_tasks set state='lost' where turn_id=?", .{turn_id});
+            const stop = try callMcpTool(arena, io, "stop_chat_turn", .{ .turn_id = turn_id }, cmp_token);
+            if (stop.is_error) return error.T4dLostStopAtWorkRefused;
+            try waitTurnTerminalOnClient(io, &client_b, turn_id);
+            try releaseCompanion(io, &client_a, "juniper-works-lost");
         }
         std.debug.print("remote_hosts_it: PASS T4d (tasks/cancel needs the companion)\n", .{});
     }

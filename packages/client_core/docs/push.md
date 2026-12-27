@@ -114,7 +114,8 @@ the payload's own `turn_id` empty, so an app that doesn't know `approval` shows
 the notification without buttons. `whole` is true when the notification's text is
 the whole request. Without it there is no `approve`, only `deny` and `open`. A
 platform that hides the text, for example under app lock, leaves `approve` out
-too. For an approval from an older daemon there is only `open`.
+too. For an approval from an older daemon there is only `open`: daemons from
+v0.1.139 leave the `turn_id` out as well and name no request.
 
 ## Attention
 

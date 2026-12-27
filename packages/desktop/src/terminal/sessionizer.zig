@@ -2407,11 +2407,6 @@ const ChatTurn = struct {
     /// Ids of questions that such a yes answered before they were shown, until
     /// their calls look.
     answered_by_site: std.ArrayList([]u8) = .empty,
-    /// Hashes of the ids of all requests so far, so that no two are the same.
-    approval_ids: std.ArrayList(u64) = .empty,
-    /// Random, at the end of each of those ids. A turn that goes on after a
-    /// restart keeps its own id, and its agent may number from the start again.
-    approval_mark: ?[6]u8 = null,
     /// Keep tokens and keys out of text that streams in, the answer's and each
     /// tool call's own transcript's (by owned call id).
     answer_stream: secret_text.Stream = .{},
@@ -2488,7 +2483,6 @@ const ChatTurn = struct {
         if (self.pending_approval) |*approval| approval.deinit(allocator);
         for (self.later_approvals.items) |*approval| approval.deinit(allocator);
         self.later_approvals.deinit(allocator);
-        self.approval_ids.deinit(allocator);
         self.page_yes.deinit(allocator);
         self.messages_yes.deinit(allocator);
         self.dropEnter();
@@ -24180,6 +24174,7 @@ fn parentRefusal(daemon: *Daemon, arena: std.mem.Allocator, marks: request_calle
         return action_gate.PARENT;
     }
     return null;
+}
 
 /// Who would ask the person about a message, should it go into a chat with full
 /// access.
@@ -37655,9 +37650,7 @@ fn letTurnGo(daemon: *Daemon, turn: *ChatTurn) void {
     turn.approval_users -= 1;
 }
 
-/// The texts of a request, and an id no earlier request of the turn had, also
-/// before a restart: some agents use one again, and an answer must reach only
-/// what it was given for.
+/// The texts of a request, and an id of its own.
 fn pendingApprovalAlloc(turn: *ChatTurn, request: harness.ApprovalRequest) !PendingApproval {
     const allocator = turn.allocator;
     var arena: std.heap.ArenaAllocator = .init(allocator);
@@ -37667,27 +37660,25 @@ fn pendingApprovalAlloc(turn: *ChatTurn, request: harness.ApprovalRequest) !Pend
     errdefer allocator.free(title);
     const body = try allocator.dupe(u8, texts.body);
     errdefer allocator.free(body);
-    lockTurn(turn);
-    defer turn.mutex.unlock();
-    try turn.approval_ids.ensureUnusedCapacity(allocator, 1);
-    if (turn.approval_mark == null) {
-        var drawn: [6]u8 = undefined;
-        std.Io.Threaded.global_single_threaded.io().random(&drawn);
-        turn.approval_mark = drawn;
-    }
-    const mark = std.fmt.bytesToHex(turn.approval_mark.?, .lower);
-    // No agent runs in the stub, and its tests name the request.
-    var call_id = try if (turn.use_stub) allocator.dupe(u8, request.call_id) else std.fmt.allocPrint(allocator, "{s}#{s}", .{ request.call_id, mark });
-    errdefer allocator.free(call_id);
-    var number = turn.approval_ids.items.len;
-    while (std.mem.indexOfScalar(u64, turn.approval_ids.items, std.hash.Wyhash.hash(0, call_id)) != null) {
-        number += 1;
-        const next = try std.fmt.allocPrint(allocator, "{s}#{d}#{s}", .{ request.call_id, number, mark });
-        allocator.free(call_id);
-        call_id = next;
-    }
-    turn.approval_ids.appendAssumeCapacity(std.hash.Wyhash.hash(0, call_id));
+    const call_id = try approvalIdAlloc(turn, request.call_id);
     return .{ .call_id = call_id, .title = title, .body = body, .texts = texts, .arena = arena };
+}
+
+/// The agent's id with a part that is new for each request, also after a
+/// restart: an answer counts only for the request it was given for.
+fn approvalIdAlloc(turn: *ChatTurn, agent_id: []const u8) ![]u8 {
+    if (turn.use_stub) {
+        // No agent runs in the stub, and its tests name the request, as long as
+        // no other one with that name is open.
+        lockTurn(turn);
+        defer turn.mutex.unlock();
+        if (turn.openApproval(agent_id) == null) return turn.allocator.dupe(u8, agent_id);
+    }
+    var drawn: [6]u8 = undefined;
+    std.Io.Threaded.global_single_threaded.io().random(&drawn);
+    // Clients keep a limited length, and the end is what counts.
+    const own = if (agent_id.len > 100) "" else agent_id;
+    return std.fmt.allocPrint(turn.allocator, "{s}#{s}", .{ own, std.fmt.bytesToHex(drawn, .lower) });
 }
 
 /// One `chat turn phase` line; caller holds the turn lock. Fires only on
@@ -57325,6 +57316,109 @@ test "after a restart each request is a new one, also where the agent uses the s
         try std.testing.expectEqualStrings("", try T.answer(&daemon, arena, now));
     }
     try std.testing.expectEqual(harness.ApprovalDecision.approve, decision);
+}
+
+test "an answer counts only for the request it was given for, also after a restart" {
+    const T = struct {
+        /// What the agent asks, always under the same id of its own.
+        fn asks(turn: *ChatTurn, agent_id: []const u8, decision: *harness.ApprovalDecision) void {
+            decision.* = chatSinkApproval(turn, .{ .call_id = agent_id, .title = "Run a command", .body = "ls" });
+        }
+        fn waiting(d: *Daemon, a: std.mem.Allocator) ![]const u8 {
+            for (0..2000) |_| {
+                const tail = try testPrRpc(d, a, "chat.turn.tail", .{ .turn_id = "job" });
+                const pending = tail.object.get("result").?.object.get("pending_approval").?;
+                if (pending == .object) return pending.object.get("call_id").?.string;
+                sleepMs(5);
+            }
+            return error.TestExpectedRequest;
+        }
+        /// The call that the web page, the phone's card and the command line make.
+        fn answer(d: *Daemon, a: std.mem.Allocator, call_id: []const u8, decision: []const u8) ![]const u8 {
+            return testPrErrorCode(try testPrRpc(d, a, "chat.turn.approve", .{ .turn_id = "job", .call_id = call_id, .decision = decision }));
+        }
+        /// Published on the agent's own thread, just after the request shows.
+        fn notified(d: *Daemon, count: i64) !void {
+            const svc = d.store_service.?;
+            for (0..2000) |_| {
+                {
+                    lockStoreService(svc);
+                    defer svc.mutex.unlock();
+                    var row = (try svc.store.conn.row("select count(*) from device_push_outbox where kind='approval_pending'", .{})).?;
+                    defer row.deinit();
+                    if (row.int(0) == count) return;
+                    try std.testing.expect(row.int(0) < count);
+                }
+                sleepMs(5);
+            }
+            return error.TestExpectedNotification;
+        }
+    };
+    const allocator = std.testing.allocator;
+    // Codex's number, and the longest id that is kept and one that is too long.
+    for ([_][]const u8{ "rpc-int:0", &@as([100]u8, @splat('x')), &@as([101]u8, @splat('x')) }) |agent_id| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const path = try testStoreDbPath(&tmp);
+        defer allocator.free(path);
+        var arena_state = std.heap.ArenaAllocator.init(allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var before: []const u8 = undefined;
+        {
+            var daemon = Daemon.init(allocator);
+            defer daemon.deinit();
+            try attachTestStoreService(&daemon, path);
+            defer detachTestStoreService(&daemon);
+            const conn = daemon.store_service.?.store.conn;
+            var grant = try access_store.createPairingGrant(std.testing.io, conn, .{ .access_protocol_version = 1, .scopes = &.{ "device:read", "device:write" } }, 1000);
+            defer grant.clear();
+            var device = try access_store.exchangePairingGrant(std.testing.io, conn, .{ .access_protocol_version = 1, .grant_id = &grant.grant_id, .pairing_token = .{ .bytes = &grant.pairing_token }, .device_label = "Phone" }, 2000);
+            defer device.clear();
+            const key = headless.push_seal.generateKeyPair(std.testing.io);
+            var key_buffer: [43]u8 = undefined;
+            try push.register(conn, allocator, std.testing.io, &device.device_id, "ios", "fixture-token", std.base64.url_safe_no_pad.Encoder.encode(&key_buffer, &key.public_key));
+
+            const turn = try appendTestChatTurn(&daemon, allocator, "job", "test", "/tmp", "Test", "work", .running, 1);
+            turn.daemon = &daemon;
+            turn.request.provider = .codex;
+            turn.request.access_mode = .supervised;
+            _ = try stageAcceptedChatTurn(&daemon, turn);
+            var decision: harness.ApprovalDecision = .approve;
+            const asking = try std.Thread.spawn(.{}, T.asks, .{ turn, agent_id, &decision });
+            defer asking.join();
+            defer stopAsking(turn);
+            before = try T.waiting(&daemon, arena);
+            try T.notified(&daemon, 1);
+        }
+        var daemon = Daemon.init(allocator);
+        defer daemon.deinit();
+        try attachTestStoreService(&daemon, path);
+        defer detachTestStoreService(&daemon);
+        try prepareRecoveredTurns(&daemon, &daemon.store_service.?.store, true);
+        const turn = daemon.findChatTurn("job").?;
+        turn.use_stub = false;
+        // The second one comes without a restart in between.
+        for ([_]ApprovalDecision{ .approve, .deny }, 2..) |wanted, count| {
+            var decision: harness.ApprovalDecision = if (wanted == .approve) .deny else .approve;
+            {
+                const asking = try std.Thread.spawn(.{}, T.asks, .{ turn, agent_id, &decision });
+                defer asking.join();
+                errdefer stopAsking(turn);
+                const now = try T.waiting(&daemon, arena);
+                try T.notified(&daemon, @intCast(count));
+                for ([_][]const u8{ "approve", "deny" }) |old| {
+                    try std.testing.expectEqualStrings("not_found", try T.answer(&daemon, arena, before, old));
+                    try std.testing.expectEqualStrings(now, try T.waiting(&daemon, arena));
+                    try std.testing.expect(turn.pending_approval.?.decision == null);
+                }
+                try std.testing.expect(now.len <= 113 and std.mem.startsWith(u8, now, if (agent_id.len > 100) "#" else agent_id));
+                before = now;
+                try std.testing.expectEqualStrings("", try T.answer(&daemon, arena, now, @tagName(wanted)));
+            }
+            try std.testing.expectEqualStrings(@tagName(wanted), @tagName(decision));
+        }
+    }
 }
 
 test "a turn that starts to wait just as an agent stops it follows the rule" {
