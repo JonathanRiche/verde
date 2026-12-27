@@ -67,6 +67,9 @@ result's `access_mode` says what the chat got, and `access_note` why.
     the command, the files, the message. An Enter right after an approved text
     belongs to it. If the command of a process changes while you are asked,
     Verde asks again.
+  - For a message, the request also names a new name for the chat, another folder
+    and other settings than the chat's own. If it has a field that Verde can't
+    explain, you can only say no.
   - A schedule has one yes for all its runs. The request says so, and shows the
     prompt, how often it runs, and the chat it writes into with that chat's
     access. If one of these changes while you are asked, nothing is done, and
