@@ -1,0 +1,642 @@
+//! What an agent in a supervised chat may do with Verde's own tools.
+//!
+//! Verde's tools act outside every agent's sandbox: they type into terminals,
+//! click in the signed-in browser, start processes. Seven agents ask before
+//! they call one (`asksForTools`). The others don't, so here Verde refuses each
+//! tool that would need the person's yes and says what the person can do.
+//! Limits that hold for every supervised chat are here too: no pointer input,
+//! no address that isn't a website, nothing on Verde's own pages, no lease or
+//! terminal of somebody else's.
+//!
+//! - The daemon knows who calls (`toolCaller` in terminal/sessionizer.zig), and
+//!   the desktop app, which does much of the work, doesn't. So the bridge asks
+//!   here before a tool starts. No answer means no.
+//! - A caller that can't be told apart counts as the most limited chat it could
+//!   be. With no supervised chat at work nothing changes for anybody.
+//! - What writes into another chat, answers for the person or picks a folder is
+//!   checked in the daemon, where it is done (`writesIntoChat`).
+//!
+//! This holds back an agent that uses what Verde gives it. A program the agent
+//! writes itself, talking to Verde's sockets as if it were the person, is not
+//! covered. It needs a shell, which asks or is closed off in every agent but Pi.
+
+const std = @import("std");
+const provider_types = @import("../providers/types.zig");
+const usage = @import("../providers/usage.zig");
+
+pub const Chat = @import("caller_token.zig").Caller;
+
+/// `{tool, arguments}` or, for the `verde` command, `{command}` in; `Answer` out.
+pub const METHOD = "chat.tool.check";
+
+/// The daemon puts this into the params: a supervised agent wrote this, and
+/// nobody was asked. It may not end up with full access, also later.
+pub const HELD = "_held_to_supervised";
+
+/// Whether this provider's agent asks the person before it calls one of Verde's
+/// tools in a supervised chat, with all that the call says on the card. Tried
+/// with each of them on 2026-12-26.
+pub fn asksForTools(provider: provider_types.Provider) bool {
+    return switch (provider) {
+        .claude, .cursor, .grok, .antigravity, .fx, .muse, .opencode => true,
+        .codex, .pi, .custom_acp => false,
+    };
+}
+
+pub const Caller = struct {
+    /// It is a supervised chat's agent, or could be.
+    supervised: bool = false,
+    /// And that agent didn't ask anybody before this call.
+    unasked: bool = false,
+    who: enum {
+        /// The chat proved which one it is.
+        chat,
+        /// Nothing says which program calls.
+        unplaced,
+        /// The turn that this call belongs to has ended.
+        over,
+        /// The `verde` command, which never says.
+        command,
+    } = .chat,
+    /// The chat, when it is known or there is only one it could be.
+    chat: ?Chat = null,
+    provider: ?provider_types.Provider = null,
+};
+
+pub const Answer = struct {
+    refusal: ?[]const u8 = null,
+    /// The bridge leaves out what this chat may not see, and what lets a call
+    /// skip the person.
+    supervised: bool = false,
+    /// Owner of the leases it takes.
+    chat: ?[]const u8 = null,
+};
+
+/// Reads the daemon's response to `METHOD`. Whatever isn't a clear answer is a
+/// refusal.
+pub fn readAnswer(arena: std.mem.Allocator, response: []const u8) error{OutOfMemory}!Answer {
+    const unclear: Answer = .{ .refusal = UNCHECKED, .supervised = true };
+    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, response, .{}) catch |err|
+        return if (err == error.OutOfMemory) error.OutOfMemory else unclear;
+    if (root != .object) return unclear;
+    if (root.object.get("error")) |failure|
+        return if (std.mem.eql(u8, textOf(failure, "code") orelse "", "method_not_found")) .{ .refusal = OLDER_SERVICE, .supervised = true } else unclear;
+    return std.json.parseFromValueLeaky(Answer, arena, root.object.get("result") orelse return unclear, .{ .ignore_unknown_fields = true }) catch |err|
+        return if (err == error.OutOfMemory) error.OutOfMemory else unclear;
+}
+
+/// What a yes would be about.
+const Act = enum {
+    read_page,
+    use_page,
+    type_text,
+    process,
+    close_pane,
+    publish,
+    schedule,
+    write_chat,
+    answer,
+    app,
+    unknown,
+
+    fn text(self: Act) struct { []const u8, []const u8 } {
+        return switch (self) {
+            .read_page => .{ "reading the user's browser", "paste the text here or attach a picture of the page" },
+            .use_page => .{ "acting in the user's browser", "do this in the browser themselves" },
+            .type_text => .{ "typing into a terminal", "type it there themselves" },
+            .process => .{ "starting or stopping a process", "do that in Verde themselves" },
+            .close_pane => .{ "closing a pane that this chat didn't open", "close it themselves" },
+            .publish => .{ "publishing files on the internet", "publish them themselves" },
+            .schedule => .{ "changing or running a schedule", "do that in Verde themselves" },
+            .write_chat => .{ "writing into a chat that has full access", "send the message there themselves" },
+            .answer => .{ "answering for the user", "answer themselves" },
+            .app => .{ "changing something in the Verde app", "do that themselves" },
+            .unknown => .{ "this tool", "do this themselves" },
+        };
+    }
+};
+
+const Use = union(enum) {
+    /// Harmless, its own, or checked in the daemon where it is done.
+    run,
+    ask: Act,
+};
+
+const Tool = struct { []const u8, Use };
+
+/// Every tool of Verde's MCP server; a test fails for one that is missing.
+/// What each may do was decided with the person who runs the project.
+const TOOLS = [_]Tool{
+    // Lists, and what a chat says about itself or its own work.
+    .{ "list_hosts", .run },                             .{ "list_models", .run },
+    .{ "list_workspaces", .run },                        .{ "list_chat_threads", .run },
+    .{ "list_panes", .run },                             .{ "list_linked_chats", .run },
+    .{ "list_issues", .run },                            .{ "list_schedules", .run },
+    .{ "list_surfaces", .run },                          .{ "list_processes", .run },
+    .{ "list_links", .run },                             .{ "list_decisions", .run },
+    .{ "get_client_info", .run },                        .{ "runtime_pair_status", .run },
+    .{ "check_command", .run },                          .{ "inspect_process", .run },
+    .{ "wait_for_process", .run },                       .{ "ask_user", .run },
+    .{ "report_chat_blocked", .run },                    .{ "report_chat_milestone", .run },
+    .{ "react", .run },                                  .{ "mark_reviewed", .run },
+    .{ "clear_linked_chats", .run },                     .{ "present_chat", .run },
+    // Asks the person already.
+    .{ "request_workspace", .run },
+    // Only its own (`limitRefusal`).
+                         .{ "acquire_lease", .run },
+    .{ "release_lease", .run },                          .{ "notify_surface", .run },
+    .{ "clear_surface_attention", .run },
+    // Private things, as a supervised agent reads files without asking. The
+    // browser's state without its pages (`isBrowserState`).
+                   .{ "read_chat_thread", .run },
+    .{ "tail_chat_turn", .run },                         .{ "get_chat_draft", .run },
+    .{ "read_issue", .run },                             .{ "inspect_surface", .run },
+    .{ "read_surface_screen", .run },                    .{ "tail_surface_output", .run },
+    .{ "tail_process_logs", .run },                      .{ "browser_status", .run },
+    // The signed-in browser.
+    .{ "inspect_browser_page", .{ .ask = .read_page } }, .{ "capture_browser_screenshot", .{ .ask = .read_page } },
+    .{ "click_browser_element", .{ .ask = .use_page } }, .{ "type_browser_text", .{ .ask = .use_page } },
+    .{ "open_browser", .{ .ask = .use_page } },          .{ "open_browser_tab", .{ .ask = .use_page } },
+    .{ "navigate_browser", .{ .ask = .use_page } },      .{ "restart_browser", .{ .ask = .use_page } },
+    .{ "reset_browser", .{ .ask = .use_page } },         .{ "evaluate_browser_js", .{ .ask = .use_page } },
+    .{ "browser_pointer_input", .{ .ask = .use_page } },
+    // The user's rights, outside every sandbox.
+    .{ "write_surface_text", .{ .ask = .type_text } },
+    .{ "send_terminal_key", .{ .ask = .type_text } },    .{ "start_process", .{ .ask = .process } },
+    .{ "restart_process", .{ .ask = .process } },        .{ "stop_process", .{ .ask = .process } },
+    .{ "close_pane", .{ .ask = .close_pane } },          .{ "publish_link", .{ .ask = .publish } },
+    .{ "update_link", .{ .ask = .publish } },            .{ "create_schedule", .{ .ask = .schedule } },
+    .{ "update_schedule", .{ .ask = .schedule } },       .{ "run_schedule", .{ .ask = .schedule } },
+    .{ "delete_schedule", .{ .ask = .schedule } },
+    // An empty tab, and taking back what was published.
+          .{ "add_workspace_tab", .run },
+    .{ "unpublish_link", .run },
+    // Checked where it is done: the level and folder of the other chat, and
+    // that only the person approves.
+                            .{ "open_chat", .run },
+    .{ "send_chat_message", .run },                      .{ "queue_chat_followup", .run },
+    .{ "stop_chat_turn", .run },                         .{ "set_chat_draft", .run },
+    .{ "approve_chat_turn", .run },
+    // For companions, about chats they look after.
+                         .{ "answer_question", .run },
+    // The person confirms in the app: the bridge drops the field that skips it.
+    .{ "pair_runtime", .run },
+    // A companion can only change herself, and it is listed and can be undone.
+    // `propose_routine` shows a card unless the person let her make routines
+    // freely. It is meant that way.
+                              .{ "remember", .run },
+    .{ "forget", .run },                                 .{ "journal", .run },
+    .{ "commit", .run },                                 .{ "resolve_commitment", .run },
+    .{ "checkpoint", .run },                             .{ "record_decision", .run },
+    .{ "update_decision", .run },                        .{ "resolve_decision", .run },
+    .{ "propose_routine", .run },                        .{ "finish_setup", .run },
+    .{ "set_autonomy", .run },                           .{ "set_scope", .run },
+    .{ "update_soul", .run },                            .{ "update_user", .run },
+    .{ "update_profile", .run },                         .{ "add_rule", .run },
+    .{ "update_rule", .run },                            .{ "remove_rule", .run },
+    .{ "create_skill", .run },                           .{ "update_skill", .run },
+    .{ "remove_skill", .run },
+};
+
+/// Null for a tool nobody decided about, which counts as one to ask for.
+pub fn toolUse(tool: []const u8) ?Use {
+    for (TOOLS) |known| if (std.mem.eql(u8, known[0], tool)) return known[1];
+    return null;
+}
+
+/// Whether the bridge has to ask the daemon before it runs `tool`: for a yes, or
+/// because the answer or the arguments depend on who calls.
+pub fn needsCheck(tool: []const u8) bool {
+    const use = toolUse(tool) orelse return true;
+    if (use == .ask) return true;
+    for ([_][]const u8{ "browser_status", "acquire_lease", "release_lease", "notify_surface", "clear_surface_attention", "pair_runtime", "set_chat_draft" }) |name|
+        if (std.mem.eql(u8, name, tool)) return true;
+    return false;
+}
+
+/// What the `verde` command can do through the desktop app or the daemon, by the
+/// method's name, and the tool an agent can use instead.
+const Command = struct { []const u8, Act, ?[]const u8 };
+const COMMANDS = [_]Command{
+    // The desktop app.
+    .{ "browser.open", .use_page, "open_browser" },                 .{ "browser.navigate", .use_page, "navigate_browser" },
+    .{ "browser.tabOpen", .use_page, "open_browser_tab" },          .{ "browser.restart", .use_page, "restart_browser" },
+    .{ "browser.reset", .use_page, "reset_browser" },               .{ "browser.eval", .use_page, "evaluate_browser_js" },
+    .{ "browser.pointerDown", .use_page, "click_browser_element" }, .{ "browser.pointerMove", .use_page, "click_browser_element" },
+    .{ "browser.pointerUp", .use_page, "click_browser_element" },   .{ "browser.pasteTextFocused", .use_page, "type_browser_text" },
+    .{ "browser.status", .read_page, "browser_status" },            .{ "browser.screenshot", .read_page, "capture_browser_screenshot" },
+    .{ "browser.copyFocused", .read_page, "inspect_browser_page" }, .{ "terminal.write", .type_text, "write_surface_text" },
+    .{ "terminal.key", .type_text, "send_terminal_key" },           .{ "process.start", .process, "start_process" },
+    .{ "process.stop", .process, "stop_process" },                  .{ "process.restart", .process, "restart_process" },
+    .{ "stack.start", .process, "start_process" },                  .{ "stack.stop", .process, "stop_process" },
+    .{ "stack.restart", .process, "restart_process" },              .{ "pane.close", .close_pane, "close_pane" },
+    .{ "chat.send", .write_chat, "send_chat_message" },             .{ "chat.followup", .write_chat, "queue_chat_followup" },
+    .{ "chat.draft.set", .write_chat, "set_chat_draft" },           .{ "chat.draft.append", .write_chat, "set_chat_draft" },
+    .{ "chat.approve", .answer, "approve_chat_turn" },              .{ "runtime.pair", .app, "pair_runtime" },
+    // Published by the command itself.
+    .{ "links.publish", .publish, "publish_link" },
+    // The daemon.
+                    .{ "session.create", .type_text, null },
+    .{ "session.write", .type_text, "write_surface_text" },         .{ "session.kill", .type_text, null },
+    .{ "session.cleanup", .type_text, null },                       .{ "chat.shell.run", .type_text, null },
+    .{ "schedule.create", .schedule, "create_schedule" },           .{ "schedule.update", .schedule, "update_schedule" },
+    .{ "schedule.run", .schedule, "run_schedule" },                 .{ "schedule.delete", .schedule, "delete_schedule" },
+    .{ "companion.ask", .write_chat, null },                        .{ "chat.tasks.resume", .write_chat, null },
+};
+
+/// What the desktop app only shows, or a command needs for itself. Anything it
+/// can do that is in neither list is refused while a supervised chat works.
+const APP_READS = [_][]const u8{
+    "status",                 "capabilities",           "workspaces",                 "projects",            "panes",
+    "active",                 "inspect",                "threads",                    "terminals",           "herdr.status",
+    "surfaces",               "surface.list",           "surface.inspect",            "processes",           "workspace.identity",
+    "chat.open.validate",     "chat.present",           "chat.status",                "chat.transcript",     "chat.draft.get",
+    // Its own rule: the daemon stops the turn, or says who may.
+    "chat.stop",              "palette.list",           "terminal.tail",              "terminal.screen",     "process.list",
+    "process.inspect",        "process.logs",           "stack.status",               "workspace.processes", "workspace.checkCommand",
+    "workspace.acquireLease", "workspace.releaseLease", "workspace.waitForResources", "runtime.pair.status", "tab.add",
+    // What an agent's own terminal says about itself.
+    "surface.clearAttention", "notification.create",    "notification.update",        "notification.clear",
+};
+
+pub const Commanded = struct { act: Act, tool: ?[]const u8 };
+
+/// What an agent's `verde` command would do through this method of the daemon,
+/// or null when it is free to.
+pub fn daemonCommand(method: []const u8) ?Commanded {
+    for (COMMANDS) |command| if (std.mem.eql(u8, command[0], method)) return .{ .act = command[1], .tool = command[2] };
+    return null;
+}
+
+/// The same for a method of the desktop app, where an unknown one is not free.
+pub fn appCommand(method: []const u8) ?Commanded {
+    for (APP_READS) |name| if (std.mem.eql(u8, name, method)) return null;
+    return daemonCommand(method) orelse .{ .act = .app, .tool = null };
+}
+
+pub const REMOTE = "remote.hosts.call";
+pub const DRAFT = "chat.draft.set";
+
+/// Whether this daemon method puts an agent's words into a chat.
+pub fn writesIntoChat(method: []const u8) bool {
+    for ([_][]const u8{ "chat.turn.start", "chat.turn.steer", "chat.turn.mid_task_reply", "chat.followup", "chat.subagent.open", DRAFT, REMOTE }) |name|
+        if (std.mem.eql(u8, name, method)) return true;
+    return false;
+}
+
+pub fn isHeld(params: std.json.Value) bool {
+    if (params != .object) return false;
+    const value = params.object.get(HELD) orelse return false;
+    return value == .bool and value.bool;
+}
+
+pub const POINTER = "Clicking at a position isn't available in a supervised chat, because nobody could tell what it would hit. Name the element instead: find it with inspect_browser_page, then use click_browser_element.";
+pub const ADDRESS = "A supervised chat can only open web addresses that start with http:// or https://. Nothing was opened.";
+pub const NOT_WEB = "A supervised chat can only read and use pages on the web. This one isn't, so nothing was done.";
+pub const OWN_PAGE = "This is one of Verde's own pages, where the browser counts as the user. A supervised chat can't open, read or use it, so nothing was done. Use Verde's other tools, or ask the user.";
+pub const FORCE = "A supervised chat can't take a lease away from somebody else. Nothing was changed. Wait until it is released, or ask the user.";
+pub const LEASE_OWNER = "A supervised chat can only take and release leases of its own. Leave owner out, or use this chat's thread ID. Nothing was changed.";
+pub const LEASE_UNPLACED = "Verde can't tell which chat asks, and a supervised one is running, so no lease was released. It ends by itself when its time is up.";
+pub const SURFACE = "A supervised chat can't put a notice on a terminal or chat that isn't its own, or clear one there. Nothing was changed.";
+pub const APPROVE = "This chat is supervised, so only the user can approve a tool request. It is still waiting for them. You can deny it or stop that chat.";
+pub const DRAFT_PANE = "In a supervised chat, name the chat with workspace_id and local_thread_id instead of pane_id. Verde has to know which chat this text is for. Nothing was changed.";
+pub const FOLDER = "A supervised chat can only have work done in the folders of a workspace that's open on this computer, and not in hidden ones. Nothing was sent. The user can open that folder as a workspace, or send the message themselves.";
+/// When it changed after the call was checked.
+pub const RAISED = "This chat works with full access by now, so nothing was sent.";
+/// From the bridge, when the daemon can't say.
+pub const UNCHECKED = "Verde can't check right now whether this chat may do that, so nothing was done. Try again in a moment.";
+pub const OLDER_SERVICE = "Verde was updated, but its background service is still the older version and can't check whether this chat may do that. Nothing was done. The user can update it with \"Restart background service\" in Verde's command palette. It ends work that is running.";
+
+pub const Facts = struct {
+    /// Where Verde itself answers (`isOwnPage`).
+    own_pages: []const []const u8 = &.{},
+    /// This computer's name, as in the address of its own pages.
+    hostname: []const u8 = "",
+    /// The caller started the chat that the pane shows.
+    own_pane: bool = false,
+};
+
+/// Why `caller` may not make this call, or null. In `arena` or static.
+pub fn toolRefusal(arena: std.mem.Allocator, caller: Caller, tool: []const u8, arguments: std.json.Value, facts: Facts) error{OutOfMemory}!?[]const u8 {
+    if (!caller.supervised) return null;
+    if (limitRefusal(caller, tool, arguments, facts)) |text| return text;
+    const act: Act = switch (toolUse(tool) orelse Use{ .ask = .unknown }) {
+        .run => return null,
+        .ask => |act| act,
+    };
+    if (!caller.unasked) return null;
+    if (act == .close_pane and facts.own_pane) return null;
+    return try askRefusal(arena, caller, act, null);
+}
+
+/// The same for the `verde` command, which every running chat could have run.
+pub fn commandRefusal(arena: std.mem.Allocator, caller: Caller, command: Commanded) error{OutOfMemory}!?[]const u8 {
+    if (!caller.supervised) return null;
+    return try askRefusal(arena, caller, command.act, command.tool);
+}
+
+/// Why a supervised agent's words don't go into a chat with full access.
+pub fn writeRefusal(arena: std.mem.Allocator, caller: Caller) error{OutOfMemory}![]const u8 {
+    return askRefusal(arena, caller, .write_chat, if (caller.who == .command) "send_chat_message" else null);
+}
+
+pub fn opensAddress(tool: []const u8) bool {
+    for ([_][]const u8{ "open_browser", "open_browser_tab", "navigate_browser" }) |name| if (std.mem.eql(u8, name, tool)) return true;
+    return false;
+}
+
+fn askRefusal(arena: std.mem.Allocator, caller: Caller, act: Act, tool: ?[]const u8) error{OutOfMemory}![]const u8 {
+    const what, const instead = act.text();
+    return switch (caller.who) {
+        .chat => std.fmt.allocPrint(arena, "This chat is supervised, so {s} needs the user's yes, and Verde can't ask for that in a chat with {s} yet. Nothing was done. The user can {s}, or give this chat full access.", .{ what, agentName(caller.provider), instead }),
+        .unplaced => std.fmt.allocPrint(arena, "Verde can't tell which program asks. A supervised chat is running that it could be, so {s} needs the user's yes, and Verde can't ask for that here yet. Nothing was done. The user can {s}. If this is that chat, they can also give it full access. If not, try again when it is done.", .{ what, instead }),
+        .over => std.fmt.allocPrint(arena, "The turn that this call belongs to is over, so nobody could be asked about {s}. Nothing was done. The user can {s}, or send this chat a new message.", .{ what, instead }),
+        .command => if (tool) |name|
+            std.fmt.allocPrint(arena, "Verde can't tell which chat runs this command, and a supervised one is working, so nothing was done. Use Verde's tool {s} instead: a tool call can say which chat it comes from. Or let the user {s}.", .{ name, instead })
+        else
+            std.fmt.allocPrint(arena, "Verde can't tell which chat runs this command, and a supervised one is working, so nothing was done. Try again when that chat is done, or let the user {s}.", .{instead}),
+    };
+}
+
+fn agentName(provider: ?provider_types.Provider) []const u8 {
+    const known = provider orelse return "this agent";
+    return if (known == .custom_acp) "this agent" else usage.providerLabel(known);
+}
+
+/// What no supervised chat may do, whether its agent asked or not.
+fn limitRefusal(caller: Caller, tool: []const u8, arguments: std.json.Value, facts: Facts) ?[]const u8 {
+    const is = struct {
+        fn is(a: []const u8, names: []const []const u8) bool {
+            for (names) |name| if (std.mem.eql(u8, a, name)) return true;
+            return false;
+        }
+    }.is;
+    if (is(tool, &.{"browser_pointer_input"})) return POINTER;
+    if (opensAddress(tool)) {
+        const url = textOf(arguments, "url") orelse return null;
+        if (!isWebAddress(url)) return ADDRESS;
+        if (isOwnPage(url, facts)) return OWN_PAGE;
+        return null;
+    }
+    if (is(tool, &.{ "acquire_lease", "release_lease" })) {
+        if (flag(arguments, "force")) return FORCE;
+        const owner = textOf(arguments, "owner");
+        const chat = caller.chat orelse
+            // Taking one harms nobody.
+            return if (is(tool, &.{"release_lease"})) LEASE_UNPLACED else null;
+        if (owner) |name| if (!isOwnLease(name, chat.thread_id)) return LEASE_OWNER;
+        return null;
+    }
+    if (is(tool, &.{ "notify_surface", "clear_surface_attention" })) {
+        const named = textOf(arguments, "session_id") orelse textOf(arguments, "session") orelse return null;
+        const chat = caller.chat orelse return SURFACE;
+        return if (std.mem.eql(u8, named, chat.thread_id)) null else SURFACE;
+    }
+    if (is(tool, &.{"set_chat_draft"}) and textOf(arguments, "local_thread_id") == null) return DRAFT_PANE;
+    return null;
+}
+
+/// `<thread>`, or `<thread>#<what for>` as `verde lease run` writes it.
+fn isOwnLease(owner: []const u8, thread_id: []const u8) bool {
+    if (!std.mem.startsWith(u8, owner, thread_id)) return false;
+    return owner.len == thread_id.len or owner[thread_id.len] == '#';
+}
+
+/// Whether the browser takes this for a page on the web. One without a scheme
+/// gets `https://`.
+pub fn isWebAddress(url: []const u8) bool {
+    const trimmed = std.mem.trim(u8, url, &std.ascii.whitespace);
+    for (trimmed) |byte| if (std.ascii.isControl(byte)) return false;
+    // A browser skips more slashes, so the site would be read wrongly here.
+    for ([_][]const u8{ "http://", "https://" }) |scheme| if (std.ascii.startsWithIgnoreCase(trimmed, scheme))
+        return trimmed.len > scheme.len and std.mem.indexOfScalar(u8, "/\\?#", trimmed[scheme.len]) == null;
+    if (std.mem.startsWith(u8, trimmed, "\\")) return false;
+    // `host:port` is one, `javascript:` and `file:` are not.
+    const end = std.mem.indexOfAny(u8, trimmed, "/?#") orelse trimmed.len;
+    const colon = std.mem.indexOfScalar(u8, trimmed[0..end], ':') orelse return end > 0;
+    const port = trimmed[colon + 1 .. end];
+    if (colon == 0 or port.len == 0) return false;
+    for (port) |byte| if (!std.ascii.isDigit(byte)) return false;
+    return true;
+}
+
+pub const GATEWAY_PORT = 7420;
+
+/// Whether Verde itself answers at `url`: on this computer, or at one of
+/// `facts.own_pages`, the addresses of paired ones. Pages it can't know by their
+/// address say so themselves (`MCP_BROWSER_PAGE_GUARD` in cli/main.zig).
+pub fn isOwnPage(url: []const u8, facts: Facts) bool {
+    const asked = Site.parse(url) orelse return false;
+    if (asked.port == GATEWAY_PORT and isThisComputer(asked.host, facts.hostname)) return true;
+    for (facts.own_pages) |page| {
+        const own = Site.parse(page) orelse continue;
+        if (asked.port == own.port and std.ascii.eqlIgnoreCase(asked.host, own.host)) return true;
+        // Its own gateway, however this computer is called there.
+        if (asked.port == own.port and isThisComputer(own.host, facts.hostname) and isThisComputer(asked.host, facts.hostname)) return true;
+    }
+    return false;
+}
+
+const Site = struct {
+    host: []const u8,
+    port: u16,
+
+    fn parse(url: []const u8) ?Site {
+        const trimmed = std.mem.trim(u8, url, &std.ascii.whitespace);
+        const at = std.mem.indexOf(u8, trimmed, "://");
+        const secure = at == null or !std.ascii.eqlIgnoreCase(trimmed[0..at.?], "http");
+        const rest = if (at) |index| trimmed[index + 3 ..] else trimmed;
+        // A browser reads `\` as `/`.
+        var authority = rest[0 .. std.mem.indexOfAny(u8, rest, "/\\?#") orelse rest.len];
+        if (std.mem.lastIndexOfScalar(u8, authority, '@')) |index| authority = authority[index + 1 ..];
+        if (authority.len == 0) return null;
+        const default: u16 = if (secure) 443 else 80;
+        const host_end = if (authority[0] == '[') (std.mem.indexOfScalar(u8, authority, ']') orelse return null) + 1 else std.mem.indexOfScalar(u8, authority, ':') orelse authority.len;
+        const port_text = std.mem.trimStart(u8, authority[host_end..], ":");
+        return .{
+            .host = std.mem.trimEnd(u8, authority[0..host_end], "."),
+            .port = if (port_text.len == 0) default else std.fmt.parseInt(u16, port_text, 10) catch return null,
+        };
+    }
+};
+
+fn isThisComputer(host: []const u8, hostname: []const u8) bool {
+    if (std.ascii.eqlIgnoreCase(host, "localhost") or std.ascii.endsWithIgnoreCase(host, ".localhost")) return true;
+    if (host.len > 0 and host[0] == '[') return true;
+    // Other spellings that a browser turns into a plain name.
+    for (host) |byte| if (byte == '%' or !std.ascii.isAscii(byte)) return true;
+    // Every number counts, also `127.1`, `0` or one in the local network: only
+    // Verde's own port is asked about here.
+    for (host) |byte| {
+        if (!std.ascii.isHex(byte) and byte != '.' and byte != 'x' and byte != 'X') break;
+    } else if (host.len > 0 and std.ascii.isDigit(host[0])) return true;
+    if (hostname.len == 0 or !std.ascii.startsWithIgnoreCase(host, hostname)) return false;
+    return host.len == hostname.len or host[hostname.len] == '.';
+}
+
+/// What a supervised chat may read of the answer of a browser tool: the state,
+/// the pane and how many tabs there are. The rest holds titles and addresses of
+/// all tabs, and what other chats' scripts returned.
+pub fn isBrowserState(field: []const u8) bool {
+    for ([_][]const u8{
+        "accepted",         "runtime_kind",         "presentation_kind",   "runtime_initialized", "capabilities", "status",
+        "visible",          "presentation",         "suspended",           "workspace_index",     "workspace_id", "pane_id",
+        "active_tab_index", "tab_index",            "tab_count",           "activated",           "loaded",       "load_state",
+        "recovery",         "moved_from_workspace", "web_process_failure",
+    }) |name| if (std.mem.eql(u8, name, field)) return true;
+    return false;
+}
+
+fn textOf(arguments: std.json.Value, name: []const u8) ?[]const u8 {
+    if (arguments != .object) return null;
+    const value = arguments.object.get(name) orelse return null;
+    return if (value == .string) value.string else null;
+}
+
+fn flag(arguments: std.json.Value, name: []const u8) bool {
+    if (arguments != .object) return false;
+    return switch (arguments.object.get(name) orelse .null) {
+        .null => false,
+        .bool => |set| set,
+        else => true,
+    };
+}
+
+// ---- tests ------------------------------------------------------------------
+
+const testing = std.testing;
+
+test "a tool that needs a yes is refused where nobody was asked, with what the person can do" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const none: std.json.Value = .null;
+    const codex: Caller = .{ .supervised = true, .unasked = true, .chat = .{ .workspace_id = "ws", .thread_id = "c" }, .provider = .codex };
+    var asked = codex;
+    asked.unasked = false;
+    try testing.expectEqualStrings(
+        "This chat is supervised, so typing into a terminal needs the user's yes, and Verde can't ask for that in a chat with Codex yet. Nothing was done. The user can type it there themselves, or give this chat full access.",
+        (try toolRefusal(arena, codex, "write_surface_text", none, .{})).?,
+    );
+    // One that asked the person itself, and a chat with full access.
+    try testing.expect(try toolRefusal(arena, asked, "write_surface_text", none, .{}) == null);
+    try testing.expect(try toolRefusal(arena, .{}, "write_surface_text", none, .{}) == null);
+    for ([_][]const u8{ "browser_status", "read_surface_screen", "ask_user", "open_chat" }) |tool| try testing.expect(try toolRefusal(arena, codex, tool, none, .{}) == null);
+    // Nobody decided about it yet.
+    try testing.expect(try toolRefusal(arena, codex, "a_tool_of_tomorrow", none, .{}) != null);
+    try testing.expect(needsCheck("a_tool_of_tomorrow") and needsCheck("start_process") and needsCheck("browser_status") and !needsCheck("list_panes"));
+    // What it opened it may close.
+    try testing.expect(try toolRefusal(arena, codex, "close_pane", none, .{}) != null);
+    try testing.expect(try toolRefusal(arena, codex, "close_pane", none, .{ .own_pane = true }) == null);
+
+    // Every way to say it, for every act: complete, and with nothing left open.
+    for (std.enums.values(Act)) |act| for ([_]Caller{ codex, .{ .supervised = true, .unasked = true, .who = .unplaced }, .{ .supervised = true, .unasked = true, .who = .over }, .{ .supervised = true, .unasked = true, .who = .command } }) |caller| {
+        const text = try askRefusal(arena, caller, act, if (caller.who == .command) "start_process" else null);
+        try testing.expect(std.mem.indexOf(u8, text, act.text()[1]) != null and std.mem.endsWith(u8, text, "."));
+        try testing.expect(std.mem.indexOf(u8, text, "othing was done") != null);
+    };
+}
+
+test "what no supervised chat may do, also when its agent asks" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const own: Caller = .{ .supervised = true, .chat = .{ .workspace_id = "ws", .thread_id = "c-1" }, .provider = .claude };
+    const unplaced: Caller = .{ .supervised = true, .who = .unplaced };
+    for ([_]struct { Caller, []const u8, []const u8, ?[]const u8 }{
+        .{ own, "browser_pointer_input", "{}", POINTER },
+        .{ own, "open_browser", "{}", null },
+        .{ own, "open_browser", "{\"url\":\"https://example.com/a?b\"}", null },
+        .{ own, "open_browser_tab", "{\"url\":\"file:///etc/passwd\"}", ADDRESS },
+        .{ own, "navigate_browser", "{\"url\":\"http://localhost:7420/\"}", OWN_PAGE },
+        .{ own, "acquire_lease", "{\"resource\":\"db\"}", null },
+        .{ own, "acquire_lease", "{\"owner\":\"c-1#db\"}", null },
+        .{ own, "acquire_lease", "{\"owner\":\"c-10\"}", LEASE_OWNER },
+        .{ own, "release_lease", "{\"owner\":\"other\"}", LEASE_OWNER },
+        .{ own, "acquire_lease", "{\"force\":true}", FORCE },
+        .{ own, "acquire_lease", "{\"force\":\"yes\"}", FORCE },
+        .{ own, "acquire_lease", "{\"force\":false}", null },
+        .{ unplaced, "acquire_lease", "{}", null },
+        .{ unplaced, "release_lease", "{\"lease_id\":\"l\"}", LEASE_UNPLACED },
+        .{ own, "notify_surface", "{\"session_id\":\"c-1\"}", null },
+        .{ own, "notify_surface", "{\"session_id\":\"c-2\"}", SURFACE },
+        .{ own, "clear_surface_attention", "{\"session\":\"c-2\"}", SURFACE },
+        .{ unplaced, "notify_surface", "{\"session_id\":\"c-1\"}", SURFACE },
+        .{ own, "set_chat_draft", "{\"pane_id\":3}", DRAFT_PANE },
+        .{ own, "set_chat_draft", "{\"workspace_id\":\"ws\",\"local_thread_id\":\"c-2\"}", null },
+    }) |case| {
+        errdefer std.debug.print("{s} {s}\n", .{ case[1], case[2] });
+        const arguments = try std.json.parseFromSliceLeaky(std.json.Value, arena, case[2], .{});
+        try testing.expectEqualDeep(case[3], try toolRefusal(arena, case[0], case[1], arguments, .{}));
+        try testing.expect(needsCheck(case[1]));
+        // With full access all of it stays as it is.
+        try testing.expect(try toolRefusal(arena, .{}, case[1], arguments, .{}) == null);
+    }
+}
+
+test "only addresses on the web are opened, and none where Verde itself answers" {
+    for ([_][]const u8{ "https://a.b", "HTTP://a.b/c", "example.com", "example.com/x:y", "localhost:3000/a", " https://a.b " }) |url| {
+        errdefer std.debug.print("{s}\n", .{url});
+        try testing.expect(isWebAddress(url));
+    }
+    for ([_][]const u8{ "", "https://", "file:///a", "FILE:/a", "javascript:alert(1)", "data:text/html,x", "about:blank", "view-source:https://a.b", "chrome://version", "java\nscript:x", ":80", "https:///localhost:7420", "http:/\\localhost:7420", "http://\\localhost:7420", "\\localhost:7420" }) |url| {
+        errdefer std.debug.print("{s}\n", .{url});
+        try testing.expect(!isWebAddress(url));
+    }
+    const facts: Facts = .{ .hostname = "desk", .own_pages = &.{ "https://box.ts.net", "http://192.168.1.9:7420/", "https://desk.ts.net:8443" } };
+    for ([_][]const u8{
+        "http://127.0.0.1:7420",      "localhost:7420/chat",    "http://LOCALHOST.:7420",       "http://a.localhost:7420", "http://[::1]:7420/x",
+        "http://127.1:7420",          "http://0:7420",          "http://0x7f000001:7420",       "http://2130706433:7420",  "http://10.0.0.4:7420",
+        "http://desk:7420",           "http://desk.local:7420", "https://BOX.ts.net/a",         "https://box.ts.net:443",  "http://user@127.0.0.1:7420/",
+        "https://desk.ts.net:8443/a", "https://desk:8443",      "http://127.0.0.1:7420\\@a.b/", "http://%6cocalhost:7420",
+    }) |url| {
+        errdefer std.debug.print("{s}\n", .{url});
+        try testing.expect(isOwnPage(url, facts));
+    }
+    for ([_][]const u8{ "http://localhost:3000", "https://example.com", "http://example.com:7420", "http://box.ts.net:3000", "http://desktop:7420", "http://a.b/?u=http://localhost:7420" }) |url| {
+        errdefer std.debug.print("{s}\n", .{url});
+        try testing.expect(!isOwnPage(url, facts));
+    }
+}
+
+test "without a clear answer a tool isn't used" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]struct { []const u8, ?[]const u8, bool }{
+        .{ "{\"ok\":true,\"result\":{\"refusal\":null,\"supervised\":false,\"chat\":null}}", null, false },
+        .{ "{\"ok\":true,\"result\":{\"supervised\":true,\"of_tomorrow\":1}}", null, true },
+        .{ "{\"ok\":true,\"result\":{\"refusal\":\"no\",\"supervised\":true}}", "no", true },
+        .{ "{\"ok\":false,\"error\":{\"code\":\"method_not_found\"}}", OLDER_SERVICE, true },
+        .{ "{\"ok\":false,\"error\":{\"code\":\"internal\"}}", UNCHECKED, true },
+        .{ "{\"ok\":false,\"error\":7}", UNCHECKED, true },
+        .{ "{\"ok\":true}", UNCHECKED, true },
+        .{ "{\"ok\":true,\"result\":{\"refusal\":7}}", UNCHECKED, true },
+        .{ "[]", UNCHECKED, true },
+        .{ "", UNCHECKED, true },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        const answer = try readAnswer(arena, case[0]);
+        try testing.expectEqualDeep(case[1], answer.refusal);
+        try testing.expectEqual(case[2], answer.supervised);
+    }
+}
+
+test "the verde command says what it can't do for a supervised chat, and which tool can" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expect(appCommand("panes") == null and daemonCommand("chat.thread.get") == null);
+    // The app may learn something new before anybody decides about it.
+    try testing.expect(appCommand("a.method.of.tomorrow") != null and daemonCommand("a.method.of.tomorrow") == null);
+    const caller: Caller = .{ .supervised = true, .who = .command };
+    try testing.expectEqualStrings(
+        "Verde can't tell which chat runs this command, and a supervised one is working, so nothing was done. Use Verde's tool start_process instead: a tool call can say which chat it comes from. Or let the user do that in Verde themselves.",
+        (try commandRefusal(arena, caller, appCommand("process.start").?)).?,
+    );
+    try testing.expect(try commandRefusal(arena, .{ .who = .command }, appCommand("process.start").?) == null);
+    for (COMMANDS) |command| {
+        for (APP_READS) |name| try testing.expect(!std.mem.eql(u8, name, command[0]));
+        if (command[2]) |tool| try testing.expect(toolUse(tool) != null);
+    }
+}

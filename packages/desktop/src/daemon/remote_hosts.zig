@@ -932,7 +932,7 @@ pub const Router = struct {
         try self.hydrateDeviceCredential(profile_id, credential);
     }
 
-    fn resolveProfilePathAlloc(self: *Router) ![]u8 {
+    pub fn resolveProfilePathAlloc(self: *Router) ![]u8 {
         return self.profilePathAlloc(self.allocator);
     }
 

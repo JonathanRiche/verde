@@ -132,6 +132,16 @@ pub const Registry = struct {
         return .{ .chat = owner.chat, .turn_id = owner.turn_id };
     }
 
+    /// The chat a key was made for, also when it isn't at work: this proves
+    /// nothing about a turn. Null for a key that is not one of ours any more.
+    pub fn named(self: *Registry, arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?Chat {
+        if (!isKey(text)) return null;
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const found = self.owners.get(hashOf(text)) orelse return null;
+        return (try found.dupe(arena)).chat;
+    }
+
     fn issue(self: *Registry, allocator: std.mem.Allocator, owner: Owner) !Key {
         if (owner.chat.workspace_id.len == 0 or owner.chat.thread_id.len == 0) return error.InvalidChat;
         if (owner.turn_id) |id| if (id.len == 0) return error.InvalidTurn;
@@ -251,6 +261,8 @@ test "a chat key works in every turn of its chat and never between them" {
     }
     const idle: TestTurns = .{ .turns = &.{ .{ .chat = beta, .turn_id = "b1" }, .{ .chat = alpha, .turn_id = "a2", .live = false } } };
     try testing.expect((try registry.resolve(arena, &key, idle, TestTurns.liveTurn)) == null);
+    try testing.expect((try registry.named(arena, &key)).?.eql(alpha));
+    try testing.expect((try registry.named(arena, PREFIX)) == null);
 
     const running: TestTurns = .{ .turns = &.{.{ .chat = alpha, .turn_id = "a1" }} };
     // The end of a turn is not the end of the chat's key, nor the reverse.

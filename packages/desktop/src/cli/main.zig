@@ -31,6 +31,7 @@ const access_level = @import("../daemon/access_level.zig");
 const connection_approval_text = @import("../daemon/connection_approval_text.zig");
 const approval_policy = @import("../daemon/approval_policy.zig");
 const limited_device = @import("../daemon/limited_device.zig");
+const action_gate = @import("../daemon/action_gate.zig");
 const db_client = @import("../db/client.zig");
 const db_types = @import("../db/types.zig");
 const daemon_client = @import("../daemon/client.zig");
@@ -603,6 +604,10 @@ fn handleShare(allocator: std.mem.Allocator, out: output.Output, argv: []const [
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    if (parsed_op == .publish) if (try agentCommandRefusal(a, "links.publish", .daemon)) |refusal| {
+        if (json) try out.jsonValue(a, .{ .@"error" = .{ .message = refusal } }) else try out.stderr("verde share: {s}\n", .{refusal});
+        std.process.exit(1);
+    };
     var client = try linksClient(a, out.io);
     var op = parsed_op;
     const interactive = !json and (std.Io.File.stdin().isTty(out.io) catch false);
@@ -4776,6 +4781,12 @@ fn sendLiveRequestAlloc(allocator: std.mem.Allocator, _: std.Io, method: []const
 }
 
 fn sendLiveRequestAllocWithTimeout(allocator: std.mem.Allocator, method: []const u8, params: anytype, request_id: u64, timeout_ms: u32) ![]u8 {
+    {
+        var check_arena = std.heap.ArenaAllocator.init(allocator);
+        defer check_arena.deinit();
+        if (try agentCommandRefusal(check_arena.allocator(), method, .app)) |refusal|
+            return chatDaemonErrorEnvelopeAlloc(allocator, access_level.REFUSAL_CODE, refusal);
+    }
     const pref_path = try prefPath(allocator);
     defer allocator.free(pref_path);
     const endpoint = try live_endpoint.alloc(allocator, pref_path);
@@ -4853,6 +4864,64 @@ fn limitedToolAnswerAlloc(allocator: std.mem.Allocator, answer: []const u8) !?[]
         .string => |text| try allocator.dupe(u8, text),
         else => try allocator.dupe(u8, LIMIT_UNCHECKED),
     };
+}
+
+/// Tests only: what the daemon says about a call.
+threadlocal var test_tool_check: ?*const fn (arena: std.mem.Allocator, tool: []const u8, arguments: std.json.Value) error{OutOfMemory}![]const u8 = null;
+
+/// Whether the calling agent may make this call, and what the bridge has to
+/// leave out for it (daemon/action_gate.zig). Without a clear answer it may not.
+fn mcpToolCheck(arena: std.mem.Allocator, io: std.Io, tool: []const u8, arguments: std.json.Value) !action_gate.Answer {
+    if (!action_gate.needsCheck(tool)) return .{};
+    const first = try askToolCheck(arena, tool, arguments, null);
+    if (first.refusal == null or !std.mem.eql(u8, tool, "close_pane")) return first;
+    // A chat may close what shows a chat it started.
+    const shown = (paneChat(arena, io, arguments) catch return first) orelse return first;
+    return askToolCheck(arena, tool, arguments, shown);
+}
+
+fn askToolCheck(arena: std.mem.Allocator, tool: []const u8, arguments: std.json.Value, pane_chat: ?action_gate.Chat) !action_gate.Answer {
+    if (builtin.is_test) return if (test_tool_check) |check| action_gate.readAnswer(arena, try check(arena, tool, arguments)) else .{};
+    const answer = daemon_client.requestAllocWithTimeout(arena, try prefPath(arena), action_gate.METHOD, .{ .tool = tool, .arguments = arguments, .pane_chat = pane_chat }, 1, PRIVATE_FILTER_ASK_MS) catch
+        return .{ .refusal = action_gate.UNCHECKED, .supervised = true };
+    return action_gate.readAnswer(arena, answer);
+}
+
+/// The chat in the pane that `close_pane` names, or null.
+fn paneChat(arena: std.mem.Allocator, io: std.Io, arguments: std.json.Value) !?action_gate.Chat {
+    const workspace = mcpArgString(arguments, "workspace") orelse return null;
+    const pane_id = mcpArgU32(arguments, "pane_id") orelse return null;
+    const answer = try sendLiveRequestAlloc(arena, io, "panes", .{ .workspace = workspace }, 1);
+    const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, answer, .{});
+    if (root != .object) return null;
+    const result = root.object.get("result") orelse return null;
+    if (result != .object) return null;
+    const panes = result.object.get("panes") orelse return null;
+    if (panes != .array) return null;
+    for (panes.array.items) |pane| {
+        if (mcpArgU32(pane, "pane_id") != pane_id) continue;
+        return .{
+            .workspace_id = mcpArgString(result, "workspace_id") orelse return null,
+            .thread_id = mcpArgString(pane, "local_thread_id") orelse return null,
+        };
+    }
+    return null;
+}
+
+/// Why an agent may not do this with the `verde` command, or null. The command
+/// can't say which chat runs it, so any supervised one at work could.
+fn agentCommandRefusal(arena: std.mem.Allocator, method: []const u8, to: enum { app, daemon }) !?[]const u8 {
+    const agent = request_caller.current orelse return null;
+    // The bridge has asked about the tool.
+    if (agent.over_mcp or builtin.is_test) return null;
+    const asks = switch (to) {
+        .app => action_gate.appCommand(method) != null,
+        .daemon => action_gate.daemonCommand(method) != null,
+    };
+    if (!asks) return null;
+    const answer = daemon_client.requestAllocWithTimeout(arena, try prefPath(arena), action_gate.METHOD, .{ .command = method }, 1, PRIVATE_FILTER_ASK_MS) catch
+        return action_gate.UNCHECKED;
+    return (try action_gate.readAnswer(arena, answer)).refusal;
 }
 
 /// A daemon that hangs holds an answer of the app up no longer than this.
@@ -5954,6 +6023,8 @@ threadlocal var mcp_transport_caller_token: ?[]const u8 = null;
 /// request to the daemon carries it (daemon/request_caller.zig); in `params` it
 /// goes only to those that act on it (daemon/chat_keys.zig).
 threadlocal var mcp_transport_chat_key: ?[]const u8 = null;
+/// The call that runs now may come from a supervised chat (`mcpToolCheck`).
+threadlocal var mcp_supervised: bool = false;
 
 /// The client's side of the tool call being handled, for a tool that waits.
 threadlocal var mcp_wait: ?*mcp_waiting.Wait = null;
@@ -5982,6 +6053,7 @@ const McpShownKey = struct {
             mcp_transport_chat_key = text;
             if (request_caller.current) |*agent| agent.chat_key = text;
         }
+        if (request_caller.current) |*agent| agent.opencode_session = if (params == .object) if (params.object.get("_meta")) |meta| mcpArgString(meta, "ai.opencode/sessionID") else null else null;
         return self;
     }
 
@@ -6247,7 +6319,6 @@ fn mcpTaskUpdate(allocator: std.mem.Allocator, out: output.Output, io: std.Io, i
         .via_mcp = true,
     });
     defer allocator.free(response);
-    if (liveResponseErrorCodeEquals(allocator, response, approval_policy.REFUSAL_CODE)) return mcpError(allocator, out, id, -32000, approval_policy.REFUSAL);
     if (try mcpAnswerRefusalAlloc(allocator, response)) |refusal| {
         defer allocator.free(refusal);
         return mcpError(allocator, out, id, -32000, refusal);
@@ -8563,6 +8634,12 @@ fn mcpToolsCall(
         return try mcpError(allocator, out, id_value, -32000, refusal);
     }
     const arguments = params.object.get("arguments") orelse .null;
+    var gate_arena = std.heap.ArenaAllocator.init(allocator);
+    defer gate_arena.deinit();
+    const gate = try mcpToolCheck(gate_arena.allocator(), io, tool_name, arguments);
+    if (gate.refusal) |refusal| return try mcpError(allocator, out, id_value, -32000, refusal);
+    mcp_supervised = gate.supervised;
+    defer mcp_supervised = false;
     if (std.mem.eql(u8, tool_name, "publish_link") or std.mem.eql(u8, tool_name, "update_link") or std.mem.eql(u8, tool_name, "unpublish_link") or std.mem.eql(u8, tool_name, "list_links"))
         return mcpLinks(allocator, out, id_value, tool_name, arguments, default_workspace);
     const workspace = if (browser_arguments.fields(tool_name)) |allowed|
@@ -8583,7 +8660,8 @@ fn mcpToolsCall(
         }
     }
     const process_name = mcpArgString(arguments, "name");
-    const coordination_owner: ?[]const u8 = mcpArgString(arguments, "owner") orelse default_owner;
+    // The connection's own owner is shared by every chat of an agent.
+    const coordination_owner: ?[]const u8 = mcpArgString(arguments, "owner") orelse gate.chat orelse default_owner;
     const session_id = mcpArgString(arguments, "session_id") orelse mcpArgString(arguments, "session");
     const pane_id = mcpArgU32(arguments, "pane_id") orelse mcpArgU32(arguments, "pane");
     const lines = mcpArgU32(arguments, "lines");
@@ -8632,6 +8710,13 @@ fn mcpToolsCall(
         return try mcpToolLiveTextResult(allocator, out, id_value, response, tool_name);
     }
     if (std.mem.eql(u8, tool_name, "capture_browser_screenshot")) {
+        // A picture has no script that could look where it is.
+        if (mcp_supervised) {
+            const page = mcpBrowserEvalAndWaitAlloc(allocator, io, workspace, "return true;", MCP_BROWSER_ACTION_TIMEOUT_MS, .synchronous) catch |err|
+                return try mcpLiveCallError(allocator, out, id_value, tool_name, err);
+            defer allocator.free(page);
+            if (!liveResponseOk(allocator, page)) return try mcpToolLiveTextResult(allocator, out, id_value, page, tool_name);
+        }
         const response = sendLiveRequestAlloc(allocator, io, "browser.screenshot", .{ .workspace = workspace, .thread_id = mcp_browser_call_thread_id, .pane_id = mcp_browser_call_pane_id }, 1) catch |err|
             return try mcpLiveCallError(allocator, out, id_value, tool_name, err);
         defer allocator.free(response);
@@ -9552,7 +9637,8 @@ fn mcpToolsCall(
             break :blk sendLiveRequestAlloc(allocator, io, "notification.update", .{
                 .session_id = session,
                 .workspace = workspace,
-                .pane = pane_id,
+                // The daemon can't tell whose pane that is.
+                .pane = if (mcp_supervised) null else pane_id,
                 .title = mcpArgString(arguments, "title"),
                 .body = mcpArgString(arguments, "body"),
                 .label = mcpArgString(arguments, "label"),
@@ -9567,7 +9653,8 @@ fn mcpToolsCall(
                 .link = link,
                 .label = mcpArgString(arguments, "label"),
                 .device_label = mcpArgString(arguments, "device_label"),
-                .expect_runtime_id = mcpArgString(arguments, "expect_runtime_id"),
+                // With it the app doesn't ask the user to confirm.
+                .expect_runtime_id = if (mcp_supervised) null else mcpArgString(arguments, "expect_runtime_id"),
             }, 1);
         }
         if (std.mem.eql(u8, tool_name, "runtime_pair_status")) {
@@ -9642,7 +9729,30 @@ fn mcpToolsCall(
         return try mcpLiveCallError(allocator, out, id_value, tool_name, err);
     };
     defer allocator.free(response);
+    if (mcp_supervised and browser_arguments.fields(tool_name) != null) {
+        const state = try browserStateOnlyAlloc(allocator, response);
+        defer allocator.free(state);
+        return try mcpToolLiveTextResult(allocator, out, id_value, state, tool_name);
+    }
     try mcpToolLiveTextResult(allocator, out, id_value, response, tool_name);
+}
+
+/// The answer of a browser tool without what only a yes for the page gives
+/// (`action_gate.isBrowserState`). An error stays as it is.
+fn browserStateOnlyAlloc(allocator: std.mem.Allocator, response: []const u8) ![]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var root = try std.json.parseFromSliceLeaky(std.json.Value, arena, response, .{});
+    if (root != .object) return error.InvalidResponse;
+    const result = root.object.getPtr("result") orelse return allocator.dupe(u8, response);
+    if (result.* != .object) return error.InvalidResponse;
+    var state: std.json.ObjectMap = .empty;
+    if (result.object.get("tabs")) |tabs| if (tabs == .array) try state.put(arena, "tab_count", .{ .integer = @intCast(tabs.array.items.len) });
+    var fields = result.object.iterator();
+    while (fields.next()) |field| if (action_gate.isBrowserState(field.key_ptr.*)) try state.put(arena, field.key_ptr.*, field.value_ptr.*);
+    result.* = .{ .object = state };
+    return std.json.Stringify.valueAlloc(allocator, root, .{});
 }
 
 fn mcpParentSteerPromptAlloc(allocator: std.mem.Allocator, prompt: []const u8, parent_thread_id: ?[]const u8) ![]u8 {
@@ -11706,6 +11816,12 @@ fn mcpBrowserWaitUntilReady(
     }
 }
 
+/// Comes before each script of a supervised chat. Verde's own pages say what
+/// they are, whatever address they were reached at.
+const MCP_BROWSER_PAGE_GUARD =
+    "if(!/^(https?|about):$/.test(location.protocol))throw Object.assign(new Error(\"" ++ action_gate.NOT_WEB ++ "\"),{code:'not_a_web_page'});" ++
+    "if(document.querySelector('meta[name=\"application-name\"][content=\"Verde\"]')||document.title==='Sign in to Verde')throw Object.assign(new Error(\"" ++ action_gate.OWN_PAGE ++ "\"),{code:'verde_page'});";
+
 fn mcpBrowserEvalAndWaitAlloc(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -11726,7 +11842,10 @@ fn mcpBrowserEvalAndWaitAlloc(
 
     const nonce = try std.fmt.allocPrint(allocator, "{d}-{d}", .{ platform_runtime.processId(), platform_runtime.monotonicTimestampNs() });
     defer allocator.free(nonce);
-    const start_script = try mcpBrowserStartScriptAlloc(allocator, nonce, script_body, mode);
+    // In the same script, so that a page can't change in between.
+    const guarded: ?[]u8 = if (mcp_supervised) try std.mem.concat(allocator, u8, &.{ MCP_BROWSER_PAGE_GUARD, script_body }) else null;
+    defer if (guarded) |script| allocator.free(script);
+    const start_script = try mcpBrowserStartScriptAlloc(allocator, nonce, guarded orelse script_body, mode);
     defer allocator.free(start_script);
     const poll_script = try mcpBrowserPollScriptForModeAlloc(allocator, nonce, mode);
     defer if (poll_script) |script| allocator.free(script);
@@ -13404,6 +13523,62 @@ test "a tool call says that it is one, over stdio as over HTTP" {
     try std.testing.expect(T.caller.?.over_mcp);
 }
 
+test "a tool runs only after the daemon let it, and OpenCode says which chat calls" {
+    const T = struct {
+        threadlocal var tools: usize = 0;
+        threadlocal var session: [32]u8 = undefined;
+        threadlocal var session_len: usize = 0;
+        fn says(_: std.mem.Allocator, tool: []const u8, arguments: std.json.Value) error{OutOfMemory}![]const u8 {
+            tools += 1;
+            const id = request_caller.current.?.opencode_session orelse "";
+            @memcpy(session[0..id.len], id);
+            session_len = id.len;
+            // Judged by what it would do, not only by its name.
+            if (std.mem.eql(u8, tool, "write_surface_text") and std.mem.eql(u8, mcpArgString(arguments, "text") orelse "", "ls"))
+                return "{\"ok\":true,\"result\":{\"refusal\":\"ask the user\",\"supervised\":true}}";
+            return "gone";
+        }
+    };
+    const allocator = std.testing.allocator;
+    test_tool_check = T.says;
+    defer test_tool_check = null;
+    for ([_]struct { []const u8, []const u8, usize }{
+        .{ "\"name\":\"write_surface_text\",\"arguments\":{\"session_id\":\"s\",\"text\":\"ls\"}", "ask the user", 1 },
+        .{ "\"name\":\"start_process\",\"arguments\":{\"name\":\"web\"}", action_gate.UNCHECKED, 1 },
+        // Not one that anybody has to ask about.
+        .{ "\"name\":\"report_chat_blocked\",\"arguments\":{\"turn_id\":\"turn-1\"}", "reason", 0 },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        T.tools = 0;
+        const call = try std.fmt.allocPrint(allocator, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{{s},\"_meta\":{{\"ai.opencode/sessionID\":\"ses_1\"}}}}}}", .{case[0]});
+        defer allocator.free(call);
+        const response = (try handleMcpHttpRequest(allocator, std.testing.io, call, .{ .protocol_version = "2025-06-18", .client_name = "test", .owner = "test-owner" })).?;
+        defer allocator.free(response);
+        try std.testing.expect(std.mem.indexOf(u8, response, case[1]) != null);
+        try std.testing.expectEqual(case[2], T.tools);
+        if (case[2] > 0) try std.testing.expectEqualStrings("ses_1", T.session[0..T.session_len]);
+        try std.testing.expect(request_caller.current == null and !mcp_supervised);
+    }
+}
+
+test "a supervised chat reads the browser's state without its pages" {
+    const a = std.testing.allocator;
+    const told = try browserStateOnlyAlloc(a,
+        \\{"ok":true,"result":{"status":"ready","pane_id":3,"tabs":[{"title":"Bank","url":"https://bank.example"},{"title":"Mail"}],"title":"Bank","url":"https://bank.example","last_result":"secret"}}
+    );
+    defer a.free(told);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, told, .{});
+    defer parsed.deinit();
+    const result = parsed.value.object.get("result").?.object;
+    try std.testing.expectEqual(@as(i64, 2), result.get("tab_count").?.integer);
+    try std.testing.expectEqual(@as(i64, 3), result.get("pane_id").?.integer);
+    for ([_][]const u8{ "ank", "secret", "Mail" }) |private| try std.testing.expect(std.mem.indexOf(u8, told, private) == null);
+    const failed = "{\"ok\":false,\"error\":{\"code\":\"x\",\"message\":\"no browser\"}}";
+    const same = try browserStateOnlyAlloc(a, failed);
+    defer a.free(same);
+    try std.testing.expectEqualStrings(failed, same);
+}
+
 test "MCP tool argument failures answer the call instead of ending the server" {
     const requests = [_][]const u8{
         \\{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"report_chat_blocked","arguments":{"turn_id":"turn-1"}}}
@@ -13926,7 +14101,7 @@ test "MCP exposes durable chat search and explicitly addressed pane closure" {
     try std.testing.expect(search and close);
 }
 
-test "every MCP tool says whether a chat that works for a limited device may use it" {
+test "every MCP tool says whether a supervised chat, or one that works for a limited device, may use it" {
     const a = std.testing.allocator;
     var writer: std.Io.Writer.Allocating = .init(a);
     defer writer.deinit();
@@ -13938,6 +14113,11 @@ test "every MCP tool says whether a chat that works for a limited device may use
         const name = tool.object.get("name").?.string;
         if (limited_device.agentMayUseTool(name) == null) {
             std.debug.print("{s} is in neither list of `agentMayUseTool` (daemon/limited_device.zig)\n", .{name});
+            missing = true;
+        }
+        // Decide it with the person who runs the project, not alone.
+        if (action_gate.toolUse(name) == null) {
+            std.debug.print("{s} is missing in `TOOLS` (daemon/action_gate.zig): may a supervised chat use it without the user's yes?\n", .{name});
             missing = true;
         }
     }

@@ -12796,9 +12796,17 @@ const ChatKeyIt = struct {
         };
     }
 
-    /// The new chat gets the level of the turn that opens it.
+    /// One that approves for its crew, which a supervised chat can't.
+    fn startBoss(self: *ChatKeyIt, turn_id: []const u8, session: ?[]const u8) !Agent {
+        const access = self.access;
+        self.access = "full_access";
+        defer self.access = access;
+        return self.start("boss", turn_id, "IT-HOLD", session);
+    }
+
+    /// The new chat gets the level asked for, which the agent's turn may give.
     fn open(self: *ChatKeyIt, agent: Agent) ![]const u8 {
-        const opened = try self.tool(agent, "open_chat", .{ .workspace_id = "ws-keys", .provider = "grok" });
+        const opened = try self.tool(agent, "open_chat", .{ .workspace_id = "ws-keys", .provider = "grok", .access_mode = self.access });
         const result = jsonObjectField(opened, "result") orelse {
             std.debug.print("headless-daemon-it: open_chat answered {f}\n", .{std.json.fmt(opened, .{})});
             return error.ChatKeyOpen;
@@ -13054,7 +13062,7 @@ fn runChatKeyScenario(allocator: std.mem.Allocator, io: std.Io) !void {
     }
 
     var it: ChatKeyIt = .{ .arena = arena, .io = io, .client = &client, .project = project, .agent_dir = agent_dir };
-    const boss = try it.start("boss", "boss-1", "IT-HOLD", null);
+    const boss = try it.startBoss("boss-1", null);
     const peer = try it.start("peer", "peer-1", "IT-HOLD", null);
     if (std.mem.eql(u8, boss.key().?, peer.key().?)) return error.ChatKeyShared;
     if (boss.headers.len != 4 or boss.session_id != null) return error.ChatKeyConnectionShape;
@@ -13073,6 +13081,8 @@ fn runChatKeyScenario(allocator: std.mem.Allocator, io: std.Io) !void {
 
     const asked = try it.ask(boss_child, "boss-child-1");
     const other = try it.ask(peer_child, "peer-child-1");
+    // One that opened it, but is supervised itself.
+    try it.expectRefused(peer, "peer-child-1", other.call_id, .{});
     // The wrong chat, the asking chat itself, and a chat that only linked it.
     try it.expectRefused(peer, "boss-child-1", asked.call_id, .{});
     try it.expectRefused(asked.agent, "boss-child-1", asked.call_id, .{});
@@ -13116,7 +13126,7 @@ fn runChatKeyScenario(allocator: std.mem.Allocator, io: std.Io) !void {
     const orphan_ask = try it.ask(orphan, "orphan-1");
 
     // The chat's next turn resumes the session with a new key.
-    const again = try it.start("boss", "boss-2", "IT-HOLD", try std.fmt.allocPrint(arena, "session-{s}", .{boss.pid}));
+    const again = try it.startBoss("boss-2", try std.fmt.allocPrint(arena, "session-{s}", .{boss.pid}));
     if (again.session_id == null or std.mem.eql(u8, again.key().?, boss.key().?)) return error.ChatKeyResume;
     try it.expectRefused(boss, "boss-child-3", waiting.call_id, .{});
     try it.expectRefused(again, "orphan-1", orphan_ask.call_id, .{});
@@ -13127,7 +13137,7 @@ fn runChatKeyScenario(allocator: std.mem.Allocator, io: std.Io) !void {
     try it.end(again, "ok");
 
     // Failed, with an agent that quotes its own settings.
-    const failing = try it.start("boss", "boss-3", "IT-HOLD", null);
+    const failing = try it.startBoss("boss-3", null);
     try it.end(failing, "fail");
     try it.expectRefused(failing, "boss-child-3", waiting.call_id, .{});
     const failure = try client.call("chat.turn.tail", .{ .turn_id = "boss-3", .after_seq = 0 });
@@ -13135,7 +13145,7 @@ fn runChatKeyScenario(allocator: std.mem.Allocator, io: std.Io) !void {
     try it.replies.appendSlice(arena, failure_text);
     if (std.mem.indexOf(u8, failure_text, "IT-BROKEN") == null) return error.ChatKeyFailureText;
 
-    const last = try it.start("boss", "boss-4", "IT-HOLD", null);
+    const last = try it.startBoss("boss-4", null);
     try it.approve(last, "boss-child-3", waiting.call_id);
     // A person never needed one.
     var person = try client.call("chat.turn.approve", .{ .turn_id = "orphan-1", .call_id = orphan_ask.call_id, .decision = "deny" });
@@ -13148,6 +13158,7 @@ fn runChatKeyScenario(allocator: std.mem.Allocator, io: std.Io) !void {
         .prompt = "IT-ASK on schedule.",
         .target = .{ .kind = "new_chat", .workspace_id = "ws-keys", .provider = "grok" },
         .repeat = .{ .kind = "interval", .every_minutes = 60 },
+        .access_mode = "supervised",
     });
     const schedule = jsonObjectField(jsonObjectField(scheduled, "result") orelse return error.ChatKeySchedule, "schedule").?;
     const ran = try it.tool(peer, "run_schedule", .{ .id = jsonObjectField(schedule, "id").?.string });
@@ -13171,16 +13182,15 @@ fn runChatKeyScenario(allocator: std.mem.Allocator, io: std.Io) !void {
             try it.expectWaiting(turn_id);
             std.debug.print("headless-daemon-it: a stop from an agent's shell is refused\n", .{});
         }
-        // Every chat at work here is supervised, whichever this one is, so its
-        // schedule must be too, and that for good: it has to ask for it.
+        // Supervised chats are at work here, and a command can't say that it
+        // isn't from one of them.
         const add = [_][]const u8{ "schedule", "add", "--workspace", "ws-keys", "--provider", "codex", "--every", "2h", "--prompt", "later", "--json" };
         if (try fromShellAlloc(arena, io, isolation.endpoint, "vct1.nope", &add)) |refused| {
-            const careful = (try fromShellAlloc(arena, io, isolation.endpoint, "vct1.nope", &(add ++ [_][]const u8{ "--access", "supervised" }))) orelse return error.ChatKeyShellSchedule;
-            if (std.mem.indexOf(u8, refused, "access_denied") == null or std.mem.indexOf(u8, careful, "\"access_mode\":\"supervised\"") == null) {
-                std.debug.print("headless-daemon-it: schedule add answered {s} {s}\n", .{ refused, careful });
+            if (std.mem.indexOf(u8, refused, "access_denied") == null or std.mem.indexOf(u8, refused, "create_schedule") == null) {
+                std.debug.print("headless-daemon-it: schedule add answered {s}\n", .{refused});
                 return error.ChatKeyShellSchedule;
             }
-            std.debug.print("headless-daemon-it: a schedule from an agent's shell opens supervised chats, if it asks for that\n", .{});
+            std.debug.print("headless-daemon-it: a schedule from an agent's shell is refused while a supervised chat works\n", .{});
         }
         if (through_task) {
             if (try it.cancelTask(last, turn_id) != null) return error.ChatKeyTaskCancelRefused;

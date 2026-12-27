@@ -41,7 +41,13 @@ pub const Agent = struct {
     chat_key: ?[]const u8 = null,
     /// Whether it calls a tool and doesn't run a command. Only tools carry keys.
     over_mcp: bool = false,
+    /// OpenCode's own id of the conversation that calls. One server and one
+    /// connection serve all its chats, so it has no key to show. It only tells
+    /// its chats apart and proves nothing.
+    opencode_session: ?[]const u8 = null,
 };
+
+pub const OPENCODE_SESSION = "opencode_session";
 
 /// The agent this thread is working for: the MCP bridge, and the CLI when an
 /// agent runs it. Null for a person.
@@ -70,7 +76,7 @@ pub fn markAlloc(allocator: std.mem.Allocator, request_json: []const u8, agent: 
     }
     try out.writer.writeAll(request_json[0..end]);
     try out.writer.writeAll(",\"" ++ FIELD ++ "\":");
-    try std.json.Stringify.value(.{ .via_agent = true, .via_mcp = if (agent.over_mcp) true else null, .caller_token = agent.caller_token, .chat_key = agent.chat_key }, .{ .emit_null_optional_fields = false }, &out.writer);
+    try std.json.Stringify.value(.{ .via_agent = true, .via_mcp = if (agent.over_mcp) true else null, .caller_token = agent.caller_token, .chat_key = agent.chat_key, .opencode_session = agent.opencode_session }, .{ .emit_null_optional_fields = false }, &out.writer);
     try out.writer.writeAll(request_json[end..]);
     return out.toOwnedSlice();
 }
@@ -85,7 +91,23 @@ pub fn marks(request: std.json.Value) ?Marks {
     return .{ .first = if (field == .object) field.object else .empty, .second = own };
 }
 
-pub const Marks = struct { first: std.json.ObjectMap, second: ?std.json.ObjectMap = null };
+pub const Marks = struct {
+    first: std.json.ObjectMap,
+    second: ?std.json.ObjectMap = null,
+
+    pub fn says(self: Marks, name: []const u8) bool {
+        if ((self.first.get(name) orelse .null) != .null) return true;
+        return if (self.second) |second| (second.get(name) orelse .null) != .null else false;
+    }
+
+    pub fn text(self: Marks, name: []const u8) ?[]const u8 {
+        for ([_]?std.json.ObjectMap{ self.first, self.second }) |from| {
+            const value = (from orelse continue).get(name) orelse continue;
+            if (value == .string) return value.string;
+        }
+        return null;
+    }
+};
 
 test "a request says whether an agent makes it" {
     const allocator = std.testing.allocator;

@@ -16,12 +16,13 @@
 //!   that asks for it, makes one supervised (schedules.zig). The user can
 //!   always change that.
 //!
-//! Sending work to a chat that already has full access is not covered, and nor
-//! is an agent posing as a person (approval_policy.zig says how). Nor is what a
-//! supervised chat left running once its turn has ended, where it shows no key:
-//! tools in a Codex chat without one, and the `verde` command with any agent. By
-//! then nothing counts that chat, so it can open chats, and create, change and
-//! run schedules, with full access.
+//! What a supervised chat writes into one with full access is up to
+//! action_gate.zig. An agent posing as a person is not covered
+//! (approval_policy.zig says how). Nor is what a supervised chat left running
+//! once its turn has ended, where it shows no key: tools in a Codex chat without
+//! one, and the `verde` command with any agent. By then nothing counts that
+//! chat, so it can open chats, and create, change and run schedules, with full
+//! access.
 
 const std = @import("std");
 const provider_types = @import("../providers/types.zig");
@@ -61,7 +62,7 @@ pub fn parse(text: ?[]const u8) error{InvalidParams}!?Level {
 
 /// Whether this provider's agent can be made to ask at all. When it asks is up
 /// to the agent: Codex works in its sandbox without asking, and never asks for
-/// Verde's own tools (providers/mcp.zig). OpenCode asks in a supervised chat
+/// Verde's own tools (action_gate.zig). OpenCode asks in a supervised chat
 /// (providers/opencode.zig), but isn't offered to agents for one yet. Pi has no
 /// approvals at all, and what a custom agent does is up to that agent.
 pub fn asksFirst(provider: provider_types.Provider) bool {
