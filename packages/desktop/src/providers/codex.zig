@@ -2740,8 +2740,10 @@ pub const Client = struct {
             while (next < ids.items.len) : (next += 1) {
                 const id = ids.items[next];
                 const read = self.ask("thread/read", .{ .threadId = id, .includeTurns = false }) catch |err| switch (err) {
+                    // Also one that isn't loaded: what works for it may work for
+                    // the chat.
                     error.CodexRpcFailed => {
-                        if (next < loaded) out.unclear = true;
+                        out.unclear = true;
                         continue;
                     },
                     else => return err,
@@ -9232,6 +9234,8 @@ const FakeCodexChats = struct {
         goal_active: bool = false,
         has_goal: bool = false,
         archived: bool = false,
+        /// `thread/read` fails for it.
+        unreadable: bool = false,
         /// How often it says that nothing was saved of it, as while a sub-agent
         /// is starting.
         unsaved: usize = 0,
@@ -9434,7 +9438,7 @@ const FakeCodexChats = struct {
         } else if (is(method, "thread/backgroundTerminals/list")) {
             const chat = self.named(params);
             try out.append(arena, try ok(arena, id, if (chat.background) "{\"data\":[{\"itemId\":\"i\"}],\"nextCursor\":null}" else "{\"data\":[],\"nextCursor\":null}"));
-        } else if (is(method, "thread/read") and !std.mem.startsWith(u8, getOptionalObjectString(params, "threadId").?, "c-")) {
+        } else if (is(method, "thread/read") and (!std.mem.startsWith(u8, getOptionalObjectString(params, "threadId").?, "c-") or self.named(params).unreadable)) {
             try out.append(arena, try arena.print("{{\"id\":{d},\"error\":{{\"code\":-32600,\"message\":\"thread not found\"}}}}", .{id}));
             if (self.asks != null) try out.append(arena, LAST_QUESTION);
         } else if (is(method, "thread/read")) {
@@ -10302,6 +10306,31 @@ test "what is supervised only for its device ends nothing and doesn't go out whi
         var after = try AtOnceTest.once(from_device);
         after.forget();
     };
+}
+
+test "a sub-agent of one that Codex can't read may be the chat's" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    defer test_limit_divisor = 1;
+    var t: AtOnceTest = .{};
+    const codex = t.codex();
+    codex.archives = .alone;
+    codex.count = 3;
+    codex.chats[1] = .{ .parent = 0, .unreadable = true };
+    codex.chats[2] = .{ .loaded = true, .parent = 1 };
+    try t.keys.start(true);
+    defer t.stop(&.{});
+    var full = try AtOnceTest.once(AtOnceTest.FULL);
+    full.forget();
+    codex.clearLog();
+    test_limit_divisor = 40;
+    try std.testing.expectError(error.CodexNotAllEnded, AtOnceTest.once(AtOnceTest.SUPERVISED));
+    try std.testing.expectEqual(@as(usize, 0), codex.asked("\"turn/start\""));
+    try std.testing.expect(codex.chats[2].loaded);
+    test_limit_divisor = 1;
+    codex.chats[1].unreadable = false;
+    var next = try AtOnceTest.once(AtOnceTest.SUPERVISED);
+    next.forget();
+    try std.testing.expect(!codex.chats[2].loaded);
 }
 
 test "nothing supervised goes out while a Codex chat may still have something with full access" {
