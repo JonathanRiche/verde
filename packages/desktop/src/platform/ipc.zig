@@ -1049,7 +1049,7 @@ const ServerPipeConnectResult = union(enum) {
 
 fn connectWindowsPipe(pipe: windows.HANDLE, deadline: u64) !ServerPipeConnectResult {
     if (remainingTimeoutMs(deadline) == null) return .timed_out;
-    const operation = try OverlappedOperation.init();
+    const operation = try OverlappedOperation.init(0);
     if (ConnectNamedPipe(pipe, &operation.overlapped).toBool()) {
         operation.deinit();
         return .connected;
@@ -1112,15 +1112,17 @@ fn readWindowsLineAllocWithDeadline(
 
 fn readWindows(pipe: windows.HANDLE, buffer: []u8, deadline: u64) !usize {
     if (remainingTimeoutMs(deadline) == null) return error.ConnectionTimedOut;
-    const operation = try OverlappedOperation.init();
+    const operation = try OverlappedOperation.init(buffer.len);
     defer operation.deinit();
     var read_len: windows.DWORD = 0;
-    if (ReadFile(pipe, buffer.ptr, @intCast(buffer.len), &read_len, &operation.overlapped).toBool()) return read_len;
-    switch (windows.GetLastError()) {
-        .IO_PENDING => try operation.wait(pipe, deadline, &read_len),
-        .BROKEN_PIPE, .NO_DATA => return error.ConnectionAborted,
-        else => return error.ConnectionAborted,
+    if (!ReadFile(pipe, operation.buffer.ptr, @intCast(operation.buffer.len), &read_len, &operation.overlapped).toBool()) {
+        switch (windows.GetLastError()) {
+            .IO_PENDING => try operation.wait(pipe, deadline, &read_len),
+            .BROKEN_PIPE, .NO_DATA => return error.ConnectionAborted,
+            else => return error.ConnectionAborted,
+        }
     }
+    @memcpy(buffer[0..read_len], operation.buffer[0..read_len]);
     return read_len;
 }
 
@@ -1128,11 +1130,12 @@ fn writeWindowsAll(pipe: windows.HANDLE, bytes: []const u8, deadline: u64) !void
     var offset: usize = 0;
     while (offset < bytes.len) {
         if (remainingTimeoutMs(deadline) == null) return error.ConnectionTimedOut;
-        const operation = try OverlappedOperation.init();
-        defer operation.deinit();
         const chunk = bytes[offset..@min(bytes.len, offset + 64 * 1024)];
+        const operation = try OverlappedOperation.init(chunk.len);
+        defer operation.deinit();
+        @memcpy(operation.buffer, chunk);
         var written: windows.DWORD = 0;
-        if (!WriteFile(pipe, chunk.ptr, @intCast(chunk.len), &written, &operation.overlapped).toBool()) {
+        if (!WriteFile(pipe, operation.buffer.ptr, @intCast(operation.buffer.len), &written, &operation.overlapped).toBool()) {
             switch (windows.GetLastError()) {
                 .IO_PENDING => try operation.wait(pipe, deadline, &written),
                 .BROKEN_PIPE, .NO_DATA => return error.ConnectionAborted,
@@ -1155,22 +1158,29 @@ const Overlapped = extern struct {
 const OverlappedOperation = struct {
     event: windows.HANDLE,
     overlapped: Overlapped,
+    /// What Windows reads into or writes from. It belongs to the operation,
+    /// not to the caller, who may be gone before Windows is done with it.
+    buffer: []u8,
     abandoned: bool = false,
 
-    fn init() !*OverlappedOperation {
+    fn init(buffer_len: usize) !*OverlappedOperation {
         const self = try std.heap.page_allocator.create(OverlappedOperation);
         errdefer std.heap.page_allocator.destroy(self);
+        const buffer = try std.heap.page_allocator.alloc(u8, buffer_len);
+        errdefer std.heap.page_allocator.free(buffer);
         const event = CreateEventW(null, .TRUE, .FALSE, null) orelse return error.SystemResources;
-        self.* = .{ .event = event, .overlapped = .{ .event = event } };
+        self.* = .{ .event = event, .overlapped = .{ .event = event }, .buffer = buffer };
         return self;
     }
 
     fn deinit(self: *OverlappedOperation) void {
         // A cancellation that did not signal within the bounded drain keeps
-        // its OVERLAPPED storage alive. Windows may still complete into it;
-        // freeing the storage here would be a use-after-free.
+        // its OVERLAPPED storage and its buffer alive. Windows may still
+        // complete into them; freeing them here would be a use-after-free.
         if (self.abandoned) return;
         windows.CloseHandle(self.event);
+        std.crypto.secureZero(u8, self.buffer);
+        std.heap.page_allocator.free(self.buffer);
         std.heap.page_allocator.destroy(self);
     }
 

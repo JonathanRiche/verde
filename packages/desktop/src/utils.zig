@@ -962,8 +962,10 @@ fn openConfiguredEditorWindows(
         };
     }
     const target_copy = try allocator.dupe(u8, target);
-    errdefer allocator.free(target_copy);
-    try parsed.argv.append(allocator, target_copy);
+    parsed.argv.append(allocator, target_copy) catch |err| {
+        allocator.free(target_copy);
+        return err;
+    };
 
     if (!terminal) return spawnDetached(allocator, parsed.argv.items, working_dir);
     if (!commandExists("wt")) return error.LauncherUnavailable;
@@ -2128,6 +2130,13 @@ test "a tool row that runs out of memory leaves nothing behind" {
                 break;
             }
         }
+    }
+}
+
+test "an editor that does not start leaves nothing behind" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    for ([_]?[]const u8{ null, "+3" }) |location| {
+        try std.testing.expectError(error.FileNotFound, openConfiguredEditorWindows(std.testing.allocator, "verde-no-such-editor", ".", "a.txt", false, location));
     }
 }
 

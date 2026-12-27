@@ -206,20 +206,18 @@ pub const Backend = struct {
 
     pub fn create(allocator: std.mem.Allocator, cwd: []const u8, command: []const [:0]u8, identity: anytype, cols: u16, rows: u16) !Backend {
         if (command.len == 0) return error.EmptyCommand;
-        const spawned = try spawnConpty(allocator, cwd, command, identity, cols, rows);
-        errdefer closeSpawned(spawned);
-
+        // Made first, so that it outlives the reader when a later step fails.
         const io_state = try allocator.create(IoState);
         errdefer allocator.destroy(io_state);
         io_state.* = try IoState.init(allocator);
         errdefer io_state.deinit();
 
+        const spawned = try spawnConpty(allocator, cwd, command, identity, cols, rows);
+        var started_reader: ?std.Thread = null;
+        errdefer closeSpawned(spawned, started_reader);
+
         const reader_thread = try std.Thread.spawn(.{}, readerThreadMain, .{ io_state, spawned.output_read });
-        errdefer {
-            io_state.beginShutdown();
-            _ = CancelSynchronousIo(reader_thread.getHandle());
-            reader_thread.join();
-        }
+        started_reader = reader_thread;
         const writer_thread = try std.Thread.spawn(.{}, writerThreadMain, .{ io_state, spawned.input_write });
         errdefer {
             io_state.beginShutdown();
@@ -819,15 +817,23 @@ fn createJobObject() !windows.HANDLE {
     return job;
 }
 
-fn closeSpawned(spawned: Spawned) void {
+fn closeSpawned(spawned: Spawned, reader: ?std.Thread) void {
     _ = TerminateJobObject(spawned.job_handle, 1);
     windows.CloseHandle(spawned.input_write);
     windows.CloseHandle(spawned.input_read);
     // Backend construction can fail before its reader worker exists. Break the
     // output pipe first so ClosePseudoConsole cannot wait forever for a reader.
-    windows.CloseHandle(spawned.output_read);
+    if (reader == null) windows.CloseHandle(spawned.output_read);
     windows.CloseHandle(spawned.output_write);
     ClosePseudoConsole(spawned.pseudo_console);
+    // Join only now, as in `Backend.deinit`: before, a reader between two reads
+    // is not cancelled and waits for output that never comes. With all writers
+    // gone its next read fails by itself.
+    if (reader) |thread| {
+        _ = CancelSynchronousIo(thread.getHandle());
+        thread.join();
+        windows.CloseHandle(spawned.output_read);
+    }
     windows.CloseHandle(spawned.process_handle);
     windows.CloseHandle(spawned.job_handle);
 }
