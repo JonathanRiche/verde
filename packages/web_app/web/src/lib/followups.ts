@@ -34,7 +34,7 @@ export function followupRpcError(response: RpcEnvelope): Error {
   const message = response.error?.message ?? 'Follow-up request failed'
   // Bridge timeouts have a message but no daemon rejection code: acceptance
   // may already have happened, so only known rejections permit recall.
-  const rejected = ['forbidden', 'insufficient_scope', 'invalid_params', 'not_found'].includes(response.error?.code ?? '')
+  const rejected = ['access_denied', 'forbidden', 'insufficient_scope', 'invalid_params', 'not_found'].includes(response.error?.code ?? '')
   return rejected ? new FollowupRejectedError(message) : new Error(message)
 }
 

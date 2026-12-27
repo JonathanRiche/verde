@@ -10022,6 +10022,14 @@ pub const Daemon = struct {
         };
         if (turn_access) |decision| if (decision == .refused)
             return try errorResponseAlloc(self.allocator, id_value, access_level.REFUSAL_CODE, decision.refused);
+        // An agent's message was checked for this just now.
+        if (turn_access == null) {
+            const refused = messageBrainRefused(self, access_arena.allocator(), params.object, workspace_id, local_thread_id) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return try storeErrorResponse(self.allocator, id_value, error.StoreUnavailable),
+            };
+            if (refused) return try errorResponseAlloc(self.allocator, id_value, access_level.REFUSAL_CODE, access_level.BRAIN_REFUSAL);
+        }
         const level = if (turn_access) |decision| decision.granted.level else parseAccessMode(jsonString(params.object.get(access_level.FIELD) orelse .null));
         if (action_gate.isHeld(params) and level == .full_access) return try errorResponseAlloc(self.allocator, id_value, access_level.REFUSAL_CODE, action_gate.RAISED);
         // Here for the ways that don't come from the device itself.
@@ -27325,6 +27333,23 @@ fn performBrainSwitch(daemon: *Daemon, svc: *StoreService, arena: std.mem.Alloca
 fn companionBrainRefused(conn: zqlite.Conn, arena: std.mem.Allocator, thread_id: []const u8, provider: []const u8) !bool {
     const saved = (try savedAccess(conn, arena, companions.HOME_WORKSPACE_ID, thread_id)) orelse return false;
     return !std.mem.eql(u8, saved.provider, provider) and !companions.mayGoOnWith(conn, thread_id, provider);
+}
+
+/// The same for a message, which gives the chat the agent it names. One that
+/// names full access gives her that too. Take no lock before calling.
+fn messageBrainRefused(daemon: *Daemon, arena: std.mem.Allocator, params: std.json.ObjectMap, workspace_id: []const u8, thread_id: []const u8) !bool {
+    if (!std.mem.eql(u8, workspace_id, companions.HOME_WORKSPACE_ID)) return false;
+    if (jsonString(params.get(access_level.FIELD) orelse .null)) |level| if (std.mem.eql(u8, level, "full_access")) return false;
+    const provider = jsonString(params.get("provider") orelse .null) orelse return false;
+    lockDaemon(daemon);
+    const service = daemon.store_service;
+    if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
+    daemon.mutex.unlock();
+    const svc = service orelse return false;
+    defer _ = svc.in_flight.fetchSub(1, .monotonic);
+    lockStoreService(svc);
+    defer svc.mutex.unlock();
+    return companionBrainRefused(svc.store.conn, arena, thread_id, provider);
 }
 
 /// `companion.brain.switch` {companion_id?, provider, model?, brief?}:
@@ -49830,6 +49855,88 @@ test "a supervised companion moves only to an agent that asks before it acts" {
         .thread = .{ .local_thread_id = "other", .title = "Chat", .provider = "pi", .harness = "local_cli", .access_mode = "supervised" },
     });
     try std.testing.expectEqualStrings("", testPrErrorCode(other));
+}
+
+test "a message moves a supervised companion only to an agent that asks before it acts" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    daemon.test_force_chat_stub = true;
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const her = blk: {
+        const service = daemon.store_service.?;
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        const made = (try companions.create(&service.store, std.testing.io, arena, root, .{ .name = "Juniper", .provider = "codex", .model = "gpt-5" }, 1)).companion;
+        try service.store.conn.exec("update threads set access_mode=1 where local_thread_id=?", .{made.thread_id});
+        break :blk made;
+    };
+    const S = struct {
+        fn send(d: *Daemon, a: std.mem.Allocator, thread_id: []const u8, turn_id: []const u8, provider: []const u8, level: ?[]const u8) ![]const u8 {
+            const reply = try testPrRpc(d, a, "chat.turn.start", .{
+                .turn_id = turn_id,
+                .workspace_id = companions.HOME_WORKSPACE_ID,
+                .local_thread_id = thread_id,
+                .project_path = d.pref_path,
+                .prompt = "work",
+                .thread_title = "Juniper",
+                .provider = provider,
+                .harness = "local_cli",
+                .access_mode = level,
+            });
+            if (reply.object.get("error")) |err| {
+                try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, err.object.get("code").?.string);
+                try std.testing.expect(d.findChatTurn(turn_id) == null);
+                return err.object.get("message").?.string;
+            }
+            _ = try AccessTest.settled(d, turn_id);
+            return "";
+        }
+        fn saved(d: *Daemon, a: std.mem.Allocator, thread_id: []const u8) ![]const u8 {
+            const service = d.store_service.?;
+            lockStoreService(service);
+            defer service.mutex.unlock();
+            return (try savedAccess(service.store.conn, a, companions.HOME_WORKSPACE_ID, thread_id)).?.provider;
+        }
+    };
+    // Refused before it is accepted: the same message can be sent again.
+    for ([_][]const u8{ "pi", "custom_acp" }) |provider| for ([_]?[]const u8{ "supervised", null }) |level| {
+        errdefer std.debug.print("{s}, {s}\n", .{ provider, level orelse "no level" });
+        try std.testing.expectEqualStrings(access_level.BRAIN_REFUSAL, try S.send(&daemon, arena, her.thread_id, "one", provider, level));
+        try std.testing.expectEqualStrings("codex", try S.saved(&daemon, arena, her.thread_id));
+    };
+    try std.testing.expectEqualStrings("", try S.send(&daemon, arena, her.thread_id, "one", "codex", "supervised"));
+    try std.testing.expectEqualStrings("", try S.send(&daemon, arena, her.thread_id, "two", "opencode", "supervised"));
+    try std.testing.expectEqualStrings("opencode", try S.saved(&daemon, arena, her.thread_id));
+    // The person gives her full access with it, and the agent she has can stay.
+    try std.testing.expectEqualStrings("", try S.send(&daemon, arena, her.thread_id, "three", "pi", "full_access"));
+    try std.testing.expectEqualStrings("pi", try S.saved(&daemon, arena, her.thread_id));
+    try std.testing.expectEqualStrings("", try S.send(&daemon, arena, her.thread_id, "four", "pi", "supervised"));
+    // A chat that is no companion's goes on with any agent.
+    try AccessTest.addWorkspace(&daemon, root);
+    const other = try testPrRpc(&daemon, arena, "chat.turn.start", .{
+        .turn_id = "other",
+        .workspace_id = "ws",
+        .local_thread_id = "other",
+        .project_path = root,
+        .prompt = "work",
+        .thread_title = "Chat",
+        .provider = "pi",
+        .harness = "local_cli",
+        .access_mode = "supervised",
+    });
+    try std.testing.expectEqualStrings("", testPrErrorCode(other));
+    _ = try AccessTest.settled(&daemon, "other");
 }
 
 test "a companion's new conversation waits for a turn that begins at the same time" {
