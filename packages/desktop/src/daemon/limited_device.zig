@@ -400,7 +400,7 @@ fn pictureRefusal(arena: std.mem.Allocator, io: std.Io, data_folder: []const u8,
             var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
             const len = std.Io.Dir.realPathFileAbsolute(from.io, path, &buffer) catch return false;
             // Read back by nobody through `workspace.files` either.
-            if (workspace_files.belongsToGit(from.io, buffer[0..len])) return false;
+            if (headless.git_files.belongsToGit(from.io, buffer[0..len])) return false;
             const real = std.fs.path.dirname(buffer[0..len]) orelse return false;
             if (try inside(from.io, from.saved.roots, real)) return true;
             if (from.data_folder.len == 0) return false;

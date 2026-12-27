@@ -56,6 +56,10 @@ pub const Roots = struct {
             errdefer file.close(io);
             const stat = file.stat(io) catch |err| return classifyOpenError(err);
             if (stat.kind != .file) return error.PathOutsideWorkspace;
+            // By where it really is, so no link leads there.
+            var buffer: [std.fs.max_path_bytes]u8 = undefined;
+            const len = file.realPath(io, &buffer) catch return error.PathOutsideWorkspace;
+            if (headless.git_files.belongsToGit(io, buffer[0..len])) return error.PathOutsideWorkspace;
             return file;
         }
         return error.PathOutsideWorkspace;
@@ -604,4 +608,31 @@ test "confinement rejects a permission-denied file" {
     const requested = try tree.path(allocator, "denied.txt");
     defer allocator.free(requested);
     try std.testing.expectError(error.PathOutsideWorkspace, roots.open(allocator, io, requested));
+}
+
+test "git's own files are not served, whatever leads to them" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tree = try TestTree.init(allocator, io);
+    defer tree.deinit(allocator);
+    const dir = tree.tmp.dir;
+    for ([_][]const u8{ "sub/.git/hooks", "shared/objects", "shared/refs", "shared/worktrees/w", "w" }) |path| try dir.createDirPath(io, path);
+    for ([_][]const u8{ "sub/.git/config", "sub/.git/hooks/pre-push", "shared/HEAD", "shared/config", "shared/worktrees/w/HEAD", "shared/worktrees/w/commondir", "w/.git", "sub/notes.md", "sub/.gitignore" }) |path|
+        try dir.writeFile(io, .{ .sub_path = path, .data = "x" });
+    try dir.symLink(io, ".git/config", "sub/settings.md", .{});
+    const base = try allocator.dupe(u8, tree.base);
+    defer allocator.free(base);
+    var paths = [_][]u8{base};
+    const roots: Roots = .{ .paths = &paths };
+    for ([_]struct { []const u8, bool }{
+        .{ "sub/notes.md", true },     .{ "sub/.gitignore", true },
+        .{ "sub/.git/config", false }, .{ "sub/.git/hooks/pre-push", false },
+        .{ "sub/settings.md", false }, .{ "w/.git", false },
+        .{ "shared/config", false },   .{ "shared/worktrees/w/HEAD", false },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        const path = try std.fs.path.join(allocator, &.{ base, case[0] });
+        defer allocator.free(path);
+        if (case[1]) (try roots.open(allocator, io, path)).close(io) else try std.testing.expectError(error.PathOutsideWorkspace, roots.open(allocator, io, path));
+    }
 }

@@ -14,6 +14,7 @@ const git_changes = @import("git_changes.zig");
 const workspace_folders = @import("../workspace/folders.zig");
 
 const proto = headless.workspace_files_protocol;
+const belongsToGit = headless.git_files.belongsToGit;
 
 pub const Error = std.mem.Allocator.Error || error{ InvalidPath, RootNotFound, PathOutsideRoots, FileNotFound, NotDir, NotFile, BelongsToGit, NotForDevice };
 pub const WriteError = Error || error{ Conflict, TooLarge, NotText, InvalidContent, WriteFailed };
@@ -113,31 +114,6 @@ fn openBeneath(allocator: std.mem.Allocator, io: std.Io, root: std.Io.Dir, relat
     const result = dir.handle;
     dir = root;
     return result;
-}
-
-/// Whether the real `path` is git's own: anything named `.git`, which is a file
-/// in a linked worktree, or a folder git keeps its data in, whatever its name.
-/// The path must come from what was opened, so links and other spellings of the
-/// name lead here too.
-pub fn belongsToGit(io: std.Io, path: []const u8) bool {
-    var parts = std.fs.path.componentIterator(path);
-    while (parts.next()) |part| if (std.ascii.eqlIgnoreCase(part.name, ".git")) return true;
-    var folder: ?[]const u8 = path;
-    while (folder) |name| : (folder = std.fs.path.dirname(name)) if (isGitFolder(io, name)) return true;
-    return false;
-}
-
-/// How git tells one: a repository's own folder, or that of a linked worktree.
-fn isGitFolder(io: std.Io, path: []const u8) bool {
-    var dir = std.Io.Dir.openDirAbsolute(io, path, .{}) catch return false;
-    defer dir.close(io);
-    const has = struct {
-        fn has(inner: std.Io.Dir, inner_io: std.Io, name: []const u8) bool {
-            _ = inner.statFile(inner_io, name, .{}) catch return false;
-            return true;
-        }
-    }.has;
-    return has(dir, io, "HEAD") and (has(dir, io, "commondir") or (has(dir, io, "objects") and has(dir, io, "refs")));
 }
 
 fn refuseGitFile(io: std.Io, file: std.Io.File) Error!void {
