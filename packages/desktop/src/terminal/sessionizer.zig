@@ -42320,7 +42320,7 @@ fn testPrErrorCode(reply: std.json.Value) []const u8 {
 
 fn testConnectionApprovalChat(daemon: *Daemon, workspace_id: []const u8, thread_id: []const u8) !void {
     const conn = daemon.store_service.?.store.conn;
-    try conn.exec("insert or ignore into workspaces(workspace_id,sort_index,label,path) values(?1,(select count(*) from workspaces),?1,?1)", .{workspace_id});
+    try conn.exec("insert into workspaces(workspace_id,sort_index,label,path) select ?1,(select count(*) from workspaces),?1,?1 where not exists(select 1 from workspaces where workspace_id=?1)", .{workspace_id});
     try conn.exec("insert into threads(workspace_id,sort_index,title,local_thread_id,provider,harness,committed) select id,0,?2,?2,0,0,1 from workspaces where workspace_id=?1", .{ workspace_id, thread_id });
 }
 
@@ -53433,7 +53433,7 @@ const ApprovalQueueTest = struct {
     /// What neither an agent nor a person may do while a request is open.
     fn stillWaits(self: *@This(), arena: std.mem.Allocator) !void {
         try std.testing.expectEqualStrings("invalid_state", testPrErrorCode(try testPrRpc(&self.daemon, arena, "chat.turn.steer", .{ .turn_id = TURN, .steer_id = "s1", .prompt = "drop that" })));
-        try std.testing.expect(testPrErrorCode(try testPrRpc(&self.daemon, arena, "chat.tasks.blocked", .{ .task_id = TURN, .reason = "stuck" })).len > 0);
+        try std.testing.expectError(error.InvalidState, testPrRpc(&self.daemon, arena, "chat.tasks.blocked", .{ .task_id = TURN, .reason = "stuck" }));
         try std.testing.expectEqualStrings(approval_policy.REFUSAL_CODE, testPrErrorCode(try testPrRpc(&self.daemon, arena, "chat.turn.cancel", .{ .turn_id = TURN, .via_agent = true })));
         const asked = self.turn();
         lockTurn(asked);
@@ -53896,6 +53896,7 @@ test "a turn that ends and is read to the end takes its open questions with it" 
     try t.start(arena);
     defer t.stop();
     const daemon = &t.daemon;
+    try AccessTest.addWorkspace(daemon, daemon.pref_path);
     try testConnectionApprovalChat(daemon, "ws", "ends");
     const Round = struct {
         daemon: *Daemon,
@@ -53977,6 +53978,8 @@ test "an orchestrator hears of each request with its number, also when two read 
     try t.start(arena);
     defer t.stop();
     const svc = t.daemon.store_service.?;
+    try AccessTest.addWorkspace(&t.daemon, t.daemon.pref_path);
+    try testConnectionApprovalChat(&t.daemon, "ws", "boss");
     try chat_links.linkAcross(svc.store.conn, arena, "ws", "boss", companions.HOME_WORKSPACE_ID, t.turn().local_thread_id);
     var one: ApprovalQueueTest.Asking = undefined;
     var two: ApprovalQueueTest.Asking = undefined;
