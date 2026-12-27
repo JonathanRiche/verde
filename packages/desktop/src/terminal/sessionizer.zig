@@ -3394,6 +3394,10 @@ pub const Daemon = struct {
     /// so concurrent resolve RPCs and startup/tick retries never race.
     /// Taken before daemon.mutex and svc.mutex.
     decision_delivery_mutex: ParkingMutex = .{},
+    /// The names agents gave chats while the turns that work now were running.
+    /// Its mutex is taken last.
+    agent_renames: std.ArrayList(AgentRename) = .empty,
+    rename_mutex: ParkingMutex = .{},
     /// Set by schedule.create/update so the scheduler loop runs immediately.
     schedule_wake: std.atomic.Value(bool) = .init(false),
     changes_signal: std.atomic.Value(u32) = .init(0),
@@ -3526,6 +3530,8 @@ pub const Daemon = struct {
         self.chat_turns.deinit(self.allocator);
         for (self.queued_agent_prompts.items) |queued| queued.turn.deinit(self.allocator);
         self.queued_agent_prompts.deinit(self.allocator);
+        for (self.agent_renames.items) |rename| rename.deinit(self.allocator);
+        self.agent_renames.deinit(self.allocator);
         for (self.chat_attachments.items) |record| record.destroy(self.allocator);
         self.chat_attachments.deinit(self.allocator);
         self.registry_jobs.deinit(self.allocator);
@@ -4036,6 +4042,7 @@ pub const Daemon = struct {
             try params.object.put(parsed.arena.allocator(), "via_agent", .{ .bool = true });
         if (try limitedDeviceRefusal(self, parsed.arena.allocator(), id_value, method, &params)) |refusal| return refusal;
 
+        const renaming = if (agent != null) try agentRename(self, parsed.arena.allocator(), method, params) else null;
         // Remote transports require a target. Only untargeted local socket
         // creates can opt in. Config I/O precedes the normal mutation lock.
         const creating = std.mem.eql(u8, method, "session.create");
@@ -4057,6 +4064,10 @@ pub const Daemon = struct {
         if (response.len > MAX_RESPONSE_BYTES) {
             self.allocator.free(response);
             return try errorResponseAlloc(self.allocator, id_value, "response_too_large", "response exceeds transport limit");
+        }
+        if (renaming) |rename| {
+            errdefer self.allocator.free(response);
+            try noteRename(self, parsed.arena.allocator(), rename, response);
         }
         if (guarded) |marks| {
             errdefer self.allocator.free(response);
@@ -10879,7 +10890,7 @@ pub const Daemon = struct {
             }
             if (decision == .approve and !self.mayApproveForPerson(caller)) return try errorResponseAlloc(self.allocator, id_value, approval_policy.REFUSAL_CODE, action_gate.APPROVE);
         }
-        const over_limit = decision == .approve and limited_device.isFrom(params) and tool_yes.isOwn(call_id);
+        const over_limit = decision == .approve and limited_device.isFrom(params) and tool_yes.overLimited(call_id);
         lockDaemon(self);
         if (self.findChatTurn(turn_id)) |turn| {
             lockTurn(turn);
@@ -20228,7 +20239,7 @@ fn writePendingApproval(s: *std.json.Stringify, pending: ?PendingApproval, for_l
         var view = texts.view;
         // The apps show this, but not why an answer is refused.
         var lines: [8][]const u8 = undefined;
-        if (for_limited_device and tool_yes.isOwn(approval.call_id) and view.warnings.len < lines.len) {
+        if (for_limited_device and tool_yes.overLimited(approval.call_id) and view.warnings.len < lines.len) {
             lines[0] = limited_device.OWN_REQUEST;
             @memcpy(lines[1..][0..view.warnings.len], view.warnings);
             view.warnings = lines[0 .. view.warnings.len + 1];
@@ -23994,13 +24005,14 @@ fn toolYes(daemon: *Daemon, arena: std.mem.Allocator, agent: ?request_caller.Mar
     const turn_id = (try askedTurnAlloc(daemon, arena, caller)) orelse return .{ .text = try action_gate.yesRefusal(arena, nobodyToAsk(caller), asked.tool) };
     if (tool_yes.scheduleAct(asked.tool)) |act| {
         const limit = try openerLimitOf(daemon, arena, marks);
+        const since = turnStart(daemon, turn_id);
         const service = pinStoreService(daemon) orelse return .{ .text = action_gate.UNCHECKED };
         defer _ = service.lifetime_pins.fetchSub(1, .monotonic);
         var diag: schedules.Diagnostic = .{};
         const found = blk: {
             lockStoreService(service);
             defer service.mutex.unlock();
-            break :blk shownSchedule(service.store.conn, arena, act, asked.arguments, limit, nowMs(), &diag);
+            break :blk shownSchedule(daemon, service.store.conn, arena, act, asked.arguments, limit, nowMs(), since, &diag);
         } catch |err| return .{ .text = switch (err) {
             error.InvalidParams, error.AccessDenied => diag.message,
             error.NotFound => tool_yes.NOT_THERE,
@@ -24008,7 +24020,7 @@ fn toolYes(daemon: *Daemon, arena: std.mem.Allocator, agent: ?request_caller.Mar
             else => action_gate.UNCHECKED,
         } };
         const details = try tool_yes.scheduleCard(arena, found.schedule, whoAsks(arena, caller));
-        const call_id = (try askInTurn(daemon, arena, turn_id, .{ .call_id = tool_yes.CALL_ID, .details = details }, null)) orelse return .{ .text = page_yes.GONE };
+        const call_id = (try askInTurn(daemon, arena, turn_id, .{ .call_id = if (found.schedule.stops) tool_yes.STOP_ID else tool_yes.CALL_ID, .details = details }, null)) orelse return .{ .text = page_yes.GONE };
         return .{ .state = .waits, .exact = true, .turn_id = turn_id, .call_id = call_id, .shown = found.shown };
     }
     var ask = asked;
@@ -24029,11 +24041,11 @@ fn toolYes(daemon: *Daemon, arena: std.mem.Allocator, agent: ?request_caller.Mar
 }
 
 /// The schedule that an agent's call is about, for the card, and `shown`, which
-/// stands for what it does, where, how often and with which access. Store mutex
-/// held.
-fn shownSchedule(conn: zqlite.Conn, arena: std.mem.Allocator, act: schedules.Act, params: std.json.Value, limit: ?access_level.Limit, now: i64, diag: *schedules.Diagnostic) !struct { schedule: tool_yes.Schedule, shown: []const u8 } {
+/// stands for what it does, where, how often and with which access. The chats
+/// have the names from before `asked_since`. Store mutex held.
+fn shownSchedule(daemon: *Daemon, conn: zqlite.Conn, arena: std.mem.Allocator, act: schedules.Act, params: std.json.Value, limit: ?access_level.Limit, now: i64, asked_since: i64, diag: *schedules.Diagnostic) !struct { schedule: tool_yes.Schedule, shown: []const u8 } {
     const plan = try schedules.planned(conn, arena, act, params, limit, now, diag);
-    const place = try schedulePlace(conn, arena, plan.target, plan.access_mode);
+    const place = try schedulePlace(daemon, conn, arena, plan.target, plan.access_mode, asked_since);
     const times = try repeatText(arena, plan.repeat);
     const before = plan.before;
     const old_times = if (before) |known| try repeatText(arena, known.repeat) else times;
@@ -24050,33 +24062,76 @@ fn shownSchedule(conn: zqlite.Conn, arena: std.mem.Allocator, act: schedules.Act
             .enabled = plan.enabled,
             .was_enabled = if (before) |known| known.enabled else plan.enabled,
             .place = place,
-            .old_place = if (before) |known| if (known.target.eql(plan.target)) null else try schedulePlace(conn, arena, known.target, known.access_mode) else null,
+            .stops = act == .delete or (act == .update and before.?.onlyPausedBy(plan)),
+            .old_place = if (before) |known| if (known.target.eql(plan.target)) null else try schedulePlace(daemon, conn, arena, known.target, known.access_mode, asked_since) else null,
         },
-        .shown = try plan.digest(arena, act, if (plan.target == .thread) (if (place.full_access) .full_access else .supervised) else null),
+        .shown = try plan.digest(arena, act, try placeOf(daemon, conn, arena, plan.target)),
     };
 }
 
 /// `level` is that of the chats it opens. Store mutex held.
-fn schedulePlace(conn: zqlite.Conn, arena: std.mem.Allocator, target: schedules.Target, level: ?access_level.Level) !tool_yes.Schedule.Place {
+fn schedulePlace(daemon: *Daemon, conn: zqlite.Conn, arena: std.mem.Allocator, target: schedules.Target, level: ?access_level.Level, asked_since: i64) !tool_yes.Schedule.Place {
     const workspace = try workspaceLabel(conn, arena, target.workspaceId());
+    const place = try placeOf(daemon, conn, arena, target);
     switch (target) {
         .new_chat => |chat| return .{
             .opens = action_gate.agentName(parseEnum(harness.Provider, chat.provider)),
             .model = chat.model,
             .workspace = workspace,
+            .folder = place.folder,
             .full_access = level != .supervised,
         },
         .thread => |chat| {
             const row = try conn.row("select t.title from threads t join workspaces w on w.id=t.workspace_id where w.workspace_id=? and t.local_thread_id=?", .{ chat.workspace_id, chat.thread_id });
-            const saved = try savedAccess(conn, arena, chat.workspace_id, chat.thread_id);
             defer if (row) |found| found.deinit();
             return .{
-                .chat = if (row) |found| try arena.dupe(u8, found.nullableText(0) orelse "") else null,
+                .chat = if (row) |found| try nameBefore(daemon, arena, .{ .workspace_id = chat.workspace_id, .thread_id = chat.thread_id }, found.nullableText(0) orelse "", asked_since) else null,
                 .workspace = workspace,
+                .folder = place.folder,
+                .full_access = place.full_access,
+            };
+        },
+    }
+}
+
+/// What the runs of a schedule find where they work. Store mutex held.
+fn placeOf(daemon: *Daemon, conn: zqlite.Conn, arena: std.mem.Allocator, target: schedules.Target) !schedules.Place {
+    switch (target) {
+        .new_chat => |chat| {
+            const row = (try conn.row("select path from workspaces where workspace_id=?", .{chat.workspace_id})) orelse return .{ .folder = "", .full_access = false };
+            defer row.deinit();
+            return .{ .folder = try arena.dupe(u8, row.nullableText(0) orelse ""), .full_access = false };
+        },
+        .thread => |chat| {
+            const saved = try savedAccess(conn, arena, chat.workspace_id, chat.thread_id);
+            return .{
+                .folder = (try ownSettingsLocked(daemon, conn, arena, .{ .workspace_id = chat.workspace_id, .thread_id = chat.thread_id })).folder,
                 .full_access = if (saved) |known| known.level != .supervised else false,
             };
         },
     }
+}
+
+/// Why a claimed run doesn't start: things changed after the person's yes. Take
+/// no lock but `schedule_mutex` before calling.
+fn scheduleNotAllowed(daemon: *Daemon, arena: std.mem.Allocator, svc: *StoreService, id: []const u8) !?[]const u8 {
+    const conn = svc.store.conn;
+    // As it is saved: a run may have been given less access.
+    const schedule = blk: {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        break :blk (try schedules.get(conn, arena, id)) orelse return null;
+    };
+    // The run would join a turn that still has the access from before.
+    const works_with_full = switch (schedule.target) {
+        .thread => |chat| daemon.hasFullAccessTurn(.{ .workspace_id = chat.workspace_id, .thread_id = chat.thread_id }),
+        .new_chat => false,
+    };
+    lockStoreService(svc);
+    defer svc.mutex.unlock();
+    var place = try placeOf(daemon, conn, arena, schedule.target);
+    if (works_with_full) place.full_access = true;
+    return schedules.changedSinceYes(conn, arena, schedule, place);
 }
 
 fn repeatText(arena: std.mem.Allocator, repeat: schedules.Repeat) ![]const u8 {
@@ -24278,7 +24333,7 @@ fn supervisedWorkRefusal(daemon: *Daemon, arena: std.mem.Allocator, id_value: st
     };
     if (try writtenChat(daemon, arena, params.object)) |chat| if (savedLevel(daemon, arena, chat) == .full_access or daemon.hasFullAccessTurn(chat)) {
         const asked = question orelse return try refuse(daemon, id_value, try action_gate.writeRefusal(arena, nobodyToAsk(caller)));
-        return try asked.ask(daemon, arena, id_value, try messageAlloc(daemon, arena, chat, method, params.object));
+        return try asked.ask(daemon, arena, id_value, try messageAlloc(daemon, arena, chat, method, params.object, turnStart(daemon, asked.turn_id)));
     };
     // Only the other computer knows the chat.
     if (remote) if (question) |asked| try params.object.put(arena, MessageQuestion.FIELD, try asked.toJson(arena));
@@ -24367,6 +24422,95 @@ fn renameRefusal(daemon: *Daemon, arena: std.mem.Allocator, marks: request_calle
     return action_gate.RENAME;
 }
 
+const AgentRename = struct {
+    chat: chat_keys.Chat,
+    before: []const u8,
+    after: []const u8,
+    at_ms: i64,
+
+    fn deinit(self: AgentRename, allocator: std.mem.Allocator) void {
+        for ([_][]const u8{ self.chat.workspace_id, self.chat.thread_id, self.before, self.after }) |text| allocator.free(text);
+    }
+};
+
+/// The name an agent's call gives a chat that has another. Take no lock before
+/// calling.
+fn agentRename(daemon: *Daemon, arena: std.mem.Allocator, method: []const u8, params: std.json.Value) error{OutOfMemory}!?AgentRename {
+    if (params != .object) return null;
+    const saves = std.mem.eql(u8, method, store_protocol.METHOD_CHAT_THREAD_UPSERT);
+    const starts = std.mem.eql(u8, method, "chat.turn.start");
+    if (!saves and !starts and !std.mem.eql(u8, method, "chat.tasks.retitle")) return null;
+    const named = if (saves) switch (params.object.get("thread") orelse .null) {
+        .object => |thread| thread,
+        else => return null,
+    } else params.object;
+    const chat: chat_keys.Chat = .{
+        .workspace_id = jsonString(params.object.get("workspace_id") orelse .null) orelse return null,
+        .thread_id = jsonString(named.get("local_thread_id") orelse .null) orelse return null,
+    };
+    const name = (try chatName(daemon, arena, chat)) orelse return null;
+    const after = (if (starts) newTitle(params.object, method, name) else jsonString(named.get("title") orelse .null)) orelse return null;
+    const title = std.mem.trim(u8, after, &std.ascii.whitespace);
+    return if (std.mem.eql(u8, title, name.title)) null else .{ .chat = chat, .before = name.title, .after = title, .at_ms = nowMs() };
+}
+
+/// The name a message gives its chat.
+fn newTitle(params: std.json.ObjectMap, method: []const u8, name: ChatName) ?[]const u8 {
+    return (renameTo(params) catch null) orelse if (name.open) jsonString(params.get(if (std.mem.eql(u8, method, "chat.turn.start")) "thread_title" else "title") orelse .null) else null;
+}
+
+fn noteRename(daemon: *Daemon, arena: std.mem.Allocator, rename: AgentRename, response: []const u8) error{OutOfMemory}!void {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, response, .{}) catch return;
+    if (parsed != .object or !parsed.object.contains("result")) return;
+    var oldest = rename.at_ms;
+    {
+        lockDaemon(daemon);
+        defer daemon.mutex.unlock();
+        for (daemon.chat_turns.items) |turn| if (turn.isAtWork()) {
+            oldest = @min(oldest, turn.started_at_ms);
+        };
+    }
+    const allocator = daemon.allocator;
+    daemon.rename_mutex.lock();
+    defer daemon.rename_mutex.unlock();
+    const known = &daemon.agent_renames;
+    while (known.items.len > 0 and known.items[0].at_ms < oldest) known.orderedRemove(0).deinit(allocator);
+    try known.ensureUnusedCapacity(allocator, 1);
+    const workspace_id = try allocator.dupe(u8, rename.chat.workspace_id);
+    errdefer allocator.free(workspace_id);
+    const thread_id = try allocator.dupe(u8, rename.chat.thread_id);
+    errdefer allocator.free(thread_id);
+    const before = try allocator.dupe(u8, rename.before);
+    errdefer allocator.free(before);
+    known.appendAssumeCapacity(.{ .chat = .{ .workspace_id = workspace_id, .thread_id = thread_id }, .before = before, .after = try allocator.dupe(u8, rename.after), .at_ms = rename.at_ms });
+}
+
+/// The name by which the person knows a chat now called `title`: the one they
+/// gave it, or the one from before the turn that began at `since`, whatever
+/// agents called it from then on. In `arena`.
+fn nameBefore(daemon: *Daemon, arena: std.mem.Allocator, chat: chat_keys.Chat, title: []const u8, since: i64) error{OutOfMemory}![]const u8 {
+    daemon.rename_mutex.lock();
+    defer daemon.rename_mutex.unlock();
+    var name = title;
+    var index = daemon.agent_renames.items.len;
+    while (index > 0) {
+        index -= 1;
+        const rename = daemon.agent_renames.items[index];
+        if (rename.at_ms < since) break;
+        if (!rename.chat.eql(chat)) continue;
+        if (!std.mem.eql(u8, rename.after, name)) break;
+        name = rename.before;
+    }
+    return arena.dupe(u8, name);
+}
+
+/// When a turn began, or now when it is over.
+fn turnStart(daemon: *Daemon, turn_id: []const u8) i64 {
+    lockDaemon(daemon);
+    defer daemon.mutex.unlock();
+    return if (daemon.findChatTurn(turn_id)) |turn| turn.started_at_ms else nowMs();
+}
+
 const ChatName = struct {
     title: []const u8,
     /// The next message's `thread_title` becomes its name.
@@ -24448,12 +24592,13 @@ fn takesMessageYes(daemon: *Daemon, asked: MessageQuestion) bool {
     return !turn.approvalsOver() and turn.takeMessageYes(asked.digest);
 }
 
-/// What the card says of a message into `chat`.
-fn messageAlloc(daemon: *Daemon, arena: std.mem.Allocator, chat: chat_keys.Chat, method: []const u8, params: std.json.ObjectMap) error{OutOfMemory}!tool_yes.Message {
+/// What the card says of a message into `chat`, from a turn that began at `since`.
+fn messageAlloc(daemon: *Daemon, arena: std.mem.Allocator, chat: chat_keys.Chat, method: []const u8, params: std.json.ObjectMap, since: i64) error{OutOfMemory}!tool_yes.Message {
     const name: ChatName = (try chatName(daemon, arena, chat)) orelse .{ .title = "", .open = false };
-    const new_title = (renameTo(params) catch null) orelse if (name.open) jsonString(params.get(if (std.mem.eql(u8, method, "chat.turn.start")) "thread_title" else "title") orelse .null) else null;
+    const new_title = newTitle(params, method, name);
+    const known_as = try nameBefore(daemon, arena, chat, name.title, since);
     var message: tool_yes.Message = .{
-        .chat_title = if (name.title.len > 0) name.title else chat.thread_id,
+        .chat_title = if (known_as.len > 0) known_as else chat.thread_id,
         .new_title = if (new_title) |title| if (title.len == 0 or std.mem.eql(u8, title, name.title)) null else title else null,
         .text = jsonString(params.get("prompt") orelse params.get("text") orelse .null) orelse "",
         .draft = std.mem.eql(u8, method, action_gate.DRAFT),
@@ -24506,7 +24651,12 @@ fn ownSettings(daemon: *Daemon, arena: std.mem.Allocator, chat: chat_keys.Chat) 
     defer _ = service.lifetime_pins.fetchSub(1, .monotonic);
     lockStoreService(service);
     defer service.mutex.unlock();
-    const row = (service.store.conn.row(
+    return ownSettingsLocked(daemon, service.store.conn, arena, chat);
+}
+
+/// Store mutex held.
+fn ownSettingsLocked(daemon: *Daemon, conn: zqlite.Conn, arena: std.mem.Allocator, chat: chat_keys.Chat) error{OutOfMemory}!OwnSettings {
+    const row = (conn.row(
         \\select w.path, t.cwd, t.repository_cwd, (select binding.root_path from workspace_repository_bindings binding
         \\  join workspace_repositories repository on repository.id = binding.repository_row_id
         \\  where repository.workspace_id = w.id and repository.repository_id = t.repository_id and binding.runtime_id = ?3),
@@ -26898,9 +27048,18 @@ fn scheduleResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u
                     } else if (asked != null) return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "access_mode is for schedules that open new chats; this one writes to a chat that exists, which has its own access");
                     lockStoreService(svc);
                     defer svc.mutex.unlock();
-                    if (try scheduleChanged(allocator, svc.store.conn, arena, id_value, .create, params, shown, asked_limit, now, &diag)) |refusal| return refusal;
+                    if (try scheduleChanged(daemon, svc.store.conn, arena, id_value, .create, params, shown, asked_limit, now, &diag)) |refusal| return refusal;
                     input.maker = scheduleMaker(svc.store.conn, arena, proven);
-                    break :blk schedules.create(svc.store.conn, arena, .local, input, now, &diag) catch |err| return try scheduleErrorResponse(allocator, id_value, err, &diag);
+                    const conn = svc.store.conn;
+                    try conn.transaction();
+                    errdefer conn.rollback();
+                    const made = schedules.create(conn, arena, .local, input, now, &diag) catch |err| {
+                        conn.rollback();
+                        return try scheduleErrorResponse(allocator, id_value, err, &diag);
+                    };
+                    if (needsYes(shown, limit)) try schedules.rememberYes(conn, arena, made.id, made, try placeOf(daemon, conn, arena, made.target), .yes);
+                    try conn.commit();
+                    break :blk made;
                 }
                 const id = schedules.parseId(params, &diag) catch |err| return try scheduleErrorResponse(allocator, id_value, err, &diag);
                 var patch = schedules.parsePatch(params, &diag) catch |err| return try scheduleErrorResponse(allocator, id_value, err, &diag);
@@ -26908,10 +27067,26 @@ fn scheduleResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u
                 if (patch.target) |target| if (!scheduleProviderKnown(target)) return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "target.provider is not a known provider");
                 lockStoreService(svc);
                 defer svc.mutex.unlock();
-                if (try scheduleChanged(allocator, svc.store.conn, arena, id_value, .update, params, shown, asked_limit, now, &diag)) |refusal| return refusal;
+                if (try scheduleChanged(daemon, svc.store.conn, arena, id_value, .update, params, shown, asked_limit, now, &diag)) |refusal| return refusal;
                 patch.maker = scheduleMaker(svc.store.conn, arena, proven);
                 const before = schedules.get(svc.store.conn, arena, id) catch null;
-                const after = schedules.update(svc.store.conn, arena, .local, id, patch, now, &diag) catch |err| return try scheduleErrorResponse(allocator, id_value, err, &diag);
+                const conn = svc.store.conn;
+                try conn.transaction();
+                errdefer conn.rollback();
+                const after = schedules.update(conn, arena, .local, id, patch, now, &diag) catch |err| {
+                    conn.rollback();
+                    return try scheduleErrorResponse(allocator, id_value, err, &diag);
+                };
+                // Pausing it says nothing about how it is.
+                const asked = needsYes(shown, limit);
+                const paused = if (before) |known| known.onlyPausedBy(after) else false;
+                if (!paused and (asked or after.enabled)) try schedules.rememberYes(conn, arena, id, after, try placeOf(daemon, conn, arena, after.target), if (asked)
+                    .yes
+                else if (if (before) |known| !known.target.eql(after.target) or (limit == null and !known.enabled) else false)
+                    .person
+                else
+                    .edit);
+                try conn.commit();
                 if (limit) |most| if (after.target.newChatProvider() != null) {
                     access_note = if (after.access_mode != .supervised)
                         "The chats of this schedule keep full access."
@@ -26939,7 +27114,7 @@ fn scheduleResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u
             const deleted = blk: {
                 lockStoreService(svc);
                 defer svc.mutex.unlock();
-                if (try scheduleChanged(allocator, svc.store.conn, arena, id_value, .delete, params, shown, asked_limit, now, &diag)) |refusal| return refusal;
+                if (try scheduleChanged(daemon, svc.store.conn, arena, id_value, .delete, params, shown, asked_limit, now, &diag)) |refusal| return refusal;
                 break :blk schedules.delete(svc.store.conn, id) catch |err| return try scheduleErrorResponse(allocator, id_value, err, &diag);
             };
             if (!deleted) return try scheduleErrorResponse(allocator, id_value, error.NotFound, &diag);
@@ -26951,7 +27126,7 @@ fn scheduleResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u
             var begun = blk: {
                 lockStoreService(svc);
                 defer svc.mutex.unlock();
-                if (try scheduleChanged(allocator, svc.store.conn, arena, id_value, .run, params, shown, asked_limit, now, &diag)) |refusal| return refusal;
+                if (try scheduleChanged(daemon, svc.store.conn, arena, id_value, .run, params, shown, asked_limit, now, &diag)) |refusal| return refusal;
                 // A run that can't open its chat must not use up a one-time
                 // schedule, so refuse before it begins.
                 const found = (schedules.get(svc.store.conn, arena, id) catch |err| return try scheduleErrorResponse(allocator, id_value, err, &diag)) orelse
@@ -26959,7 +27134,17 @@ fn scheduleResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u
                 if (try found.stuck(arena)) |message| return try errorResponseAlloc(allocator, id_value, access_level.REFUSAL_CODE, message);
                 if (limit) |most| if (found.target.newChatProvider()) |provider| if (try access_level.runRefusal(arena, most, provider)) |message|
                     return try errorResponseAlloc(allocator, id_value, access_level.REFUSAL_CODE, message);
-                break :blk schedules.beginManualRun(svc.store.conn, arena, id, now) catch |err| return try scheduleErrorResponse(allocator, id_value, err, &diag);
+                const conn = svc.store.conn;
+                try conn.transaction();
+                errdefer conn.rollback();
+                const claimed = schedules.beginManualRun(conn, arena, id, now) catch |err| {
+                    conn.rollback();
+                    return try scheduleErrorResponse(allocator, id_value, err, &diag);
+                };
+                // It may have to wait for its chat.
+                try schedules.rememberYes(conn, arena, claimed.pending_run_id.?, claimed, try placeOf(daemon, conn, arena, claimed.target), if (needsYes(shown, limit)) .yes else .person);
+                try conn.commit();
+                break :blk claimed;
             };
             const own_access = begun.access_mode;
             // The chat this run opens is opened by whoever runs it.
@@ -26999,13 +27184,18 @@ fn scheduleResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u
     }
 }
 
+/// Whether the person was asked, or had to be.
+fn needsYes(shown: ?[]const u8, limit: ?access_level.Limit) bool {
+    return shown != null or if (limit) |most| most.level == .supervised else false;
+}
+
 /// The answer when the schedule isn't what the person said yes to. Null when it
 /// is, and without `shown`. Store mutex held.
-fn scheduleChanged(allocator: std.mem.Allocator, conn: zqlite.Conn, arena: std.mem.Allocator, id_value: std.json.Value, act: schedules.Act, params: std.json.Value, shown: ?[]const u8, limit: ?access_level.Limit, now: i64, diag: *schedules.Diagnostic) !?[]u8 {
+fn scheduleChanged(daemon: *Daemon, conn: zqlite.Conn, arena: std.mem.Allocator, id_value: std.json.Value, act: schedules.Act, params: std.json.Value, shown: ?[]const u8, limit: ?access_level.Limit, now: i64, diag: *schedules.Diagnostic) !?[]u8 {
     const wanted = shown orelse return null;
-    const found = shownSchedule(conn, arena, act, params, limit, now, diag) catch |err| return try scheduleErrorResponse(allocator, id_value, err, diag);
+    const found = shownSchedule(daemon, conn, arena, act, params, limit, now, now, diag) catch |err| return try scheduleErrorResponse(daemon.allocator, id_value, err, diag);
     if (std.mem.eql(u8, found.shown, wanted)) return null;
-    return try errorResponseAlloc(allocator, id_value, tool_yes.SCHEDULE_CHANGED_CODE, tool_yes.SCHEDULE_CHANGED);
+    return try errorResponseAlloc(daemon.allocator, id_value, tool_yes.SCHEDULE_CHANGED_CODE, tool_yes.SCHEDULE_CHANGED);
 }
 
 /// Tells an agent which access the chats got and why, like `open_chat` does.
@@ -27109,6 +27299,8 @@ fn runScheduleTick(daemon: *Daemon, catch_up: bool) !bool {
 /// to the parent chat when one is set. Caller holds `schedule_mutex` only.
 fn fireScheduleRun(daemon: *Daemon, arena: std.mem.Allocator, svc: *StoreService, schedule: schedules.Schedule) !ScheduleFire {
     const run_id = schedule.pending_run_id orelse return .{ .status = schedule.last_status orelse "ok", .thread_id = schedule.last_thread_id };
+    if (try scheduleNotAllowed(daemon, arena, svc, schedule.id)) |reason|
+        return finishScheduleRun(daemon, svc, schedule, run_id, .{ .status = "failed", .err = reason }, null);
     // A routine aimed at a companion's thread runs on its effort and speed.
     switch (schedule.target) {
         .thread => |target| {
@@ -50378,6 +50570,70 @@ test "a message gives its chat a new name only once it is accepted, and the card
     G.ends(low);
 }
 
+test "a card names a chat as the person knows it, whatever an agent called it in the same turn" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: SwitchTest = undefined;
+    try t.start();
+    defer t.stop();
+    const daemon = &t.daemon;
+    const G = GateTest;
+    const Y = ToolTest;
+    const low = try t.works(arena, "low", .codex, .supervised, "supervised");
+    low.daemon = daemon;
+    defer G.ends(low);
+    const key = try G.codexKey(daemon, arena, low);
+    _ = try testIssueResult(try AccessTest.open(daemon, arena, "bed", "codex", "supervised", .{}));
+    const T = struct {
+        fn named(d: *Daemon, a: std.mem.Allocator, title: []const u8, caller: []const u8) !void {
+            const params = .{ .workspace_id = "ws", .local_thread_id = "bed", .title = title };
+            _ = try testIssueResult(if (caller.len > 0) try G.asks(d, a, "chat.tasks.retitle", params, caller) else try testPrRpc(d, a, "chat.tasks.retitle", params));
+        }
+        /// Both kinds of card that name a chat.
+        fn shows(d: *Daemon, a: std.mem.Allocator, turn_id: []const u8, caller: []const u8, title: []const u8) !void {
+            errdefer std.debug.print("not \"{s}\"\n", .{title});
+            const message = .{ .turn_id = "m-1", .workspace_id = "ws", .local_thread_id = "bed", .project_path = d.pref_path, .prompt = "water them", .thread_title = "t", .provider = "codex", .harness = "local_cli", .task_owner = "mcp" };
+            const plan = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"prompt\":\"water\",\"target\":{\"kind\":\"thread\",\"workspace_id\":\"ws\",\"thread_id\":\"bed\"},\"repeat\":{\"kind\":\"interval\",\"every_minutes\":60}}", .{});
+            for ([_][]const u8{ try a.print("Chat: \"{s}\" in", .{title}), try a.print("into the chat \"{s}\" in", .{title}) }, 0..) |part, kind| {
+                const asked = if (kind == 0) try Y.needed(try G.asks(d, a, "chat.turn.start", message, caller)) else try Y.waits(d, a, .{ .tool = "create_schedule", .arguments = plan }, caller);
+                const body = (try PageTest.card(d, a, turn_id)).get("body").?.string;
+                try std.testing.expect(std.mem.indexOf(u8, body, part) != null);
+                try Y.settles(d, a, asked, caller, "deny", .no);
+            }
+        }
+    };
+    // A person's name, then two of the agent's, while the chat still asks.
+    try T.named(daemon, arena, "Tulips", "");
+    try T.named(daemon, arena, "Notes", key);
+    try T.named(daemon, arena, "Harmless", key);
+    try G.raises(daemon, "bed", .full_access);
+    try T.shows(daemon, arena, low.turn_id, key, "Tulips");
+    // What the person calls it in the meantime counts.
+    try T.named(daemon, arena, "Beds", "");
+    try T.shows(daemon, arena, low.turn_id, key, "Beds");
+    try G.raises(daemon, "bed", .supervised);
+    try T.named(daemon, arena, "Harmless", key);
+    try G.raises(daemon, "bed", .full_access);
+    try T.shows(daemon, arena, low.turn_id, key, "Beds");
+    // In a later turn it is a name from before.
+    lockTurn(low);
+    low.started_at_ms = nowMs() + 1;
+    low.mutex.unlock();
+    try T.shows(daemon, arena, low.turn_id, key, "Harmless");
+    // And nothing is kept of turns that are over.
+    try G.raises(daemon, "bed", .supervised);
+    lockTurn(low);
+    low.started_at_ms = nowMs();
+    low.mutex.unlock();
+    sleepMs(5);
+    lockTurn(low);
+    low.started_at_ms = nowMs();
+    low.mutex.unlock();
+    try T.named(daemon, arena, "Last", key);
+    try std.testing.expectEqual(@as(usize, 1), daemon.agent_renames.items.len);
+}
+
 test "the card of a message says where the chat works and what is different, and nobody approves what Verde can't explain" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -51403,6 +51659,28 @@ test "a limited device says no to Verde's own requests, and yes only to an agent
         _ = try testIssueResult(try A.from(daemon, arena, last[0], "chat.turn.approve", .{ .turn_id = asked.turn_id, .call_id = asked.call_id, .decision = last[1] }));
         try std.testing.expectEqual(@as(@FieldType(page_yes.Reply, "state"), if (last[1][0] == 'a') .yes else .no), (try P.says(daemon, arena, P.next(asked, .look), key)).state);
     };
+    // It may pause or delete a schedule itself, but do nothing else to one.
+    const plan = (try testIssueResult(try testPrRpc(daemon, arena, "schedule.create", .{ .prompt = "sweep", .target = .{ .kind = "thread", .workspace_id = "ws", .thread_id = "full" }, .repeat = .{ .kind = "interval", .every_minutes = 60 } }))).get("schedule").?.object.get("id").?.string;
+    for ([_]struct { []const u8, []const u8, bool }{
+        .{ "delete_schedule", "", true },
+        .{ "update_schedule", ",\"enabled\":false", true },
+        .{ "update_schedule", ",\"enabled\":false,\"prompt\":\"dig\"", false },
+        .{ "update_schedule", ",\"name\":\"Sweep\"", false },
+        .{ "run_schedule", "", false },
+    }) |case| {
+        errdefer std.debug.print("{s}{s}\n", .{ case[0], case[1] });
+        const asked = try Y.waits(daemon, arena, .{ .tool = case[0], .arguments = try std.json.parseFromSliceLeaky(std.json.Value, arena, try arena.print("{{\"id\":\"{s}\"{s}}}", .{ plan, case[1] }), .{}) }, key);
+        const shown = (try testIssueResult(try A.from(daemon, arena, limited, "chat.turn.tail", .{ .turn_id = asked.turn_id, .max_bytes = 100_000 }))).get("pending_approval").?.object.get("request").?.object;
+        try std.testing.expectEqual(case[2], shown.get("whole").?.bool);
+        const reply = try A.from(daemon, arena, limited, "chat.turn.approve", .{ .turn_id = asked.turn_id, .call_id = asked.call_id, .decision = "approve" });
+        if (case[2]) {
+            _ = try testIssueResult(reply);
+        } else {
+            try std.testing.expectEqualStrings(limited_device.OWN_REQUEST, G.says(reply));
+            _ = try testIssueResult(try A.from(daemon, arena, limited, "chat.turn.approve", .{ .turn_id = asked.turn_id, .call_id = asked.call_id, .decision = "deny" }));
+        }
+        try std.testing.expectEqual(@as(@FieldType(page_yes.Reply, "state"), if (case[2]) .yes else .no), (try P.says(daemon, arena, P.next(asked, .look), key)).state);
+    }
     // One of the agent's own counts as before.
     const own = try ApprovalTest.paused(daemon, "asking", "ws", "asking");
     const tail = try testIssueResult(try A.from(daemon, arena, limited, "chat.turn.tail", .{ .turn_id = "asking" }));
@@ -57338,6 +57616,131 @@ test "before a tool acts with the person's rights Verde asks them, whichever age
     try G.starts(late.text, "The turn that this call belongs to is over, so nobody could be asked about starting or stopping a process.");
 }
 
+test "a schedule runs only as the person allowed it" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: SwitchTest = undefined;
+    try t.start();
+    defer t.stop();
+    const daemon = &t.daemon;
+    const G = GateTest;
+    const Y = ToolTest;
+    const low = try t.works(arena, "low", .codex, .supervised, "supervised");
+    low.daemon = daemon;
+    defer G.ends(low);
+    const key = try G.codexKey(daemon, arena, low);
+    for ([_][]const u8{ "calm", "other" }) |chat| _ = try testIssueResult(try AccessTest.open(daemon, arena, chat, "codex", "supervised", .{}));
+    const T = struct {
+        d: *Daemon,
+        a: std.mem.Allocator,
+        key: []const u8,
+
+        /// By the agent, with the person's yes.
+        fn asks(self: @This(), tool: []const u8, method: []const u8, text: []const u8) ![]const u8 {
+            const params = try std.json.parseFromSliceLeaky(std.json.Value, self.a, text, .{});
+            const asked = try Y.waits(self.d, self.a, .{ .tool = tool, .arguments = params }, self.key);
+            try Y.settles(self.d, self.a, asked, self.key, "approve", .yes);
+            var with = params.object;
+            try with.put(self.a, "shown", .{ .string = asked.shown });
+            return (try testIssueResult(try G.asks(self.d, self.a, method, std.json.Value{ .object = with }, self.key))).get("schedule").?.object.get("id").?.string;
+        }
+        fn person(self: @This(), params: anytype) !void {
+            _ = try testIssueResult(try testPrRpc(self.d, self.a, "schedule.update", params));
+        }
+        fn sql(self: @This(), text: [:0]const u8) !void {
+            const service = self.d.store_service.?;
+            lockStoreService(service);
+            defer service.mutex.unlock();
+            try service.store.conn.execNoArgs(text);
+        }
+        /// What comes of the next run: why it doesn't start, or "".
+        fn runs(self: @This(), id: []const u8) ![]const u8 {
+            try self.sql("update schedules set next_run_ms=1 where enabled=1");
+            try std.testing.expect(try runScheduleTick(self.d, false));
+            const service = self.d.store_service.?;
+            const after = blk: {
+                lockStoreService(service);
+                defer service.mutex.unlock();
+                break :blk (try schedules.get(service.store.conn, self.a, id)).?;
+            };
+            try std.testing.expect(after.pending_run_id == null and after.run_count > 0);
+            const started = !std.mem.eql(u8, after.last_status.?, "failed");
+            try std.testing.expectEqual(started, after.last_error == null);
+            if (!started) return after.last_error.?;
+            try self.done();
+            return "";
+        }
+        fn done(self: @This()) !void {
+            self.d.mutex.lock();
+            const turn_id = try self.a.dupe(u8, self.d.chat_turns.items[self.d.chat_turns.items.len - 1].turn_id);
+            self.d.mutex.unlock();
+            _ = try AccessTest.settled(self.d, turn_id);
+        }
+    };
+    const c: T = .{ .d = daemon, .a = arena, .key = key };
+    const gained = try std.mem.concat(arena, u8, &.{ schedules.CHAT_GAINED, schedules.againText(.interval) });
+    const changed = try std.mem.concat(arena, u8, &.{ schedules.NOT_AS_ALLOWED, schedules.againText(.interval) });
+    const id = try c.asks("create_schedule", "schedule.create",
+        \\{"name":"Water","prompt":"water them","target":{"kind":"thread","workspace_id":"ws","thread_id":"calm"},"repeat":{"kind":"interval","every_minutes":60}}
+    );
+    try std.testing.expectEqualStrings("", try c.runs(id));
+
+    // The chat gets full access, by whomever, and that stays so for an edit
+    // that says nothing about it.
+    try G.raises(daemon, "calm", .full_access);
+    try std.testing.expectEqualStrings(gained, try c.runs(id));
+    try c.person(.{ .id = id, .name = "Watering", .prompt = "water them all" });
+    try std.testing.expectEqualStrings(gained, try c.runs(id));
+    try G.raises(daemon, "calm", .supervised);
+    try std.testing.expectEqualStrings("", try c.runs(id));
+    // Switched on again by the person it counts, and less access always does.
+    try G.raises(daemon, "calm", .full_access);
+    for ([_]bool{ false, true }) |enabled| try c.person(.{ .id = id, .enabled = enabled });
+    for ([_]access_level.Level{ .full_access, .supervised, .full_access }) |level| {
+        try G.raises(daemon, "calm", level);
+        try std.testing.expectEqualStrings("", try c.runs(id));
+    }
+    // One run by hand is allowed for itself.
+    _ = try c.asks("update_schedule", "schedule.update", try arena.print("{{\"id\":\"{s}\",\"target\":{{\"kind\":\"thread\",\"workspace_id\":\"ws\",\"thread_id\":\"other\"}}}}", .{id}));
+    try G.raises(daemon, "other", .full_access);
+    const by_hand = try testIssueResult(try testPrRpc(daemon, arena, "schedule.run", .{ .id = id }));
+    _ = try AccessTest.settled(daemon, by_hand.get("turn_id").?.string);
+    try std.testing.expectEqualStrings(gained, try c.runs(id));
+    _ = try c.asks("run_schedule", "schedule.run", try arena.print("{{\"id\":\"{s}\"}}", .{id}));
+    try c.done();
+    try std.testing.expectEqualStrings(gained, try c.runs(id));
+    try c.person(.{ .id = id, .target = .{ .kind = "thread", .workspace_id = "ws", .thread_id = "calm" } });
+    try std.testing.expectEqualStrings("", try c.runs(id));
+
+    // Changed past the daemon, as an older Verde does, and another folder.
+    for ([_][2][:0]const u8{
+        .{ "update schedules set prompt='dig them up'", "update schedules set prompt='water them all'" },
+        .{ "update schedules set repeat_json='{\"kind\":\"interval\",\"every_minutes\":5}'", "update schedules set repeat_json='{\"kind\":\"interval\",\"every_minutes\":60}'" },
+        .{ "update threads set cwd='/' where local_thread_id='calm'", "update threads set cwd=null where local_thread_id='calm'" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try c.sql(case[0]);
+        try std.testing.expectEqualStrings(changed, try c.runs(id));
+        try c.sql(case[1]);
+        try std.testing.expectEqualStrings("", try c.runs(id));
+    }
+
+    // Nobody was asked about a person's own.
+    const own = (try testIssueResult(try testPrRpc(daemon, arena, "schedule.create", .{ .prompt = "sweep", .target = .{ .kind = "thread", .workspace_id = "ws", .thread_id = "other" }, .repeat = .{ .kind = "interval", .every_minutes = 60 } }))).get("schedule").?.object.get("id").?.string;
+    try c.person(.{ .id = id, .enabled = false });
+    try c.sql("update threads set cwd='/' where local_thread_id='other'");
+    try std.testing.expectEqualStrings("", try c.runs(own));
+    _ = try testIssueResult(try testPrRpc(daemon, arena, "schedule.delete", .{ .id = id }));
+    _ = try testIssueResult(try testPrRpc(daemon, arena, "schedule.update", .{ .id = own, .name = "Sweep" }));
+    const service = daemon.store_service.?;
+    lockStoreService(service);
+    defer service.mutex.unlock();
+    const left = (try service.store.conn.row("select count(*) from schedule_yes", .{})).?;
+    defer left.deinit();
+    try std.testing.expectEqual(@as(i64, 0), left.int(0));
+}
+
 test "a schedule's card says where, how often and with which access it works, and after the yes nothing else is done" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -57394,18 +57797,19 @@ test "a schedule's card says where, how often and with which access it works, an
     };
     const c: T = .{ .daemon = daemon, .arena = arena, .key = key, .turn_id = low.turn_id };
     const everyone = "Every run writes this into the chat, without asking again.\n";
-    const full = "It writes into the chat \"Tulips\" in workspace \"Project\".\nThat chat has full access: it does what the prompt says without asking.\n";
+    const folder = try arena.print("It works in the folder \"{s}\".\n", .{(try ownSettings(daemon, arena, .{ .workspace_id = "ws", .thread_id = "full" })).folder});
+    const full = try arena.print("It writes into the chat \"Tulips\" in workspace \"Project\".\nThat chat has full access: it does what the prompt says without asking.\n{s}", .{folder});
 
     // A new one, for a chat with full access.
     const create = try c.json("{{\"name\":\"Water\",\"prompt\":\"water them\",\"target\":{{\"kind\":\"thread\",\"workspace_id\":\"ws\",\"thread_id\":\"full\"}},\"repeat\":{{\"kind\":\"daily\",\"time\":\"09:00\"}}}}", .{});
     const first = try c.asks("create_schedule", create, "approve");
-    try std.testing.expectEqualStrings("Schedule: \"Water\".\nWhen: Daily at 09:00.\n" ++ full ++ everyone, first[0]);
+    try std.testing.expectEqualStrings(try arena.print("Schedule: \"Water\".\nWhen: Daily at 09:00.\n{s}{s}", .{ full, everyone }), first[0]);
     const id = (try testIssueResult(try c.does("schedule.create", create, first[1]))).get("schedule").?.object.get("id").?.string;
 
     // Another prompt alone: the card still says where it goes and how often.
     const sweep = try c.json("{{\"id\":\"{s}\",\"prompt\":\"sweep\"}}", .{id});
     const second = try c.asks("update_schedule", sweep, "approve");
-    try std.testing.expectEqualStrings("Schedule: \"Water\".\nThis is its new prompt.\nWhen: Daily at 09:00.\n" ++ full ++ everyone, second[0]);
+    try std.testing.expectEqualStrings(try arena.print("Schedule: \"Water\".\nThis is its new prompt.\nWhen: Daily at 09:00.\n{s}{s}", .{ full, everyone }), second[0]);
     // The person changes it before the call goes on.
     _ = try testIssueResult(try testPrRpc(daemon, arena, "schedule.update", .{ .id = id, .repeat = .{ .kind = "interval", .every_minutes = 60 } }));
     try T.isChanged(try c.does("schedule.update", sweep, second[1]));
@@ -57431,8 +57835,8 @@ test "a schedule's card says where, how often and with which access it works, an
     // So is the access of the chat it writes into.
     const more = try c.json("{{\"id\":\"{s}\",\"name\":\"Roses\",\"prompt\":\"prune\",\"enabled\":false,\"target\":{{\"kind\":\"thread\",\"workspace_id\":\"ws\",\"thread_id\":\"calm\"}},\"repeat\":{{\"kind\":\"interval\",\"every_minutes\":1440}}}}", .{id});
     const third = try c.asks("update_schedule", more, "approve");
-    try std.testing.expectEqualStrings("Schedule: \"Water\".\nIt gives that schedule a new name: \"Roses\".\nThis is its new prompt.\nWhen: Every day.\nUntil now: Every hour.\nFrom now on it is paused.\n" ++
-        "It writes into the chat \"Roses\" in workspace \"Project\".\nThat chat is supervised.\nUntil now it wrote into the chat \"Tulips\" in workspace \"Project\".\n" ++ everyone, third[0]);
+    try std.testing.expectEqualStrings(try arena.print("Schedule: \"Water\".\nIt gives that schedule a new name: \"Roses\".\nThis is its new prompt.\nWhen: Every day.\nUntil now: Every hour.\nFrom now on it is paused.\n" ++
+        "It writes into the chat \"Roses\" in workspace \"Project\".\nThat chat is supervised.\n{s}Until now it wrote into the chat \"Tulips\" in workspace \"Project\".\n{s}", .{ folder, everyone }), third[0]);
     try G.raises(daemon, "calm", .full_access);
     try T.isChanged(try c.does("schedule.update", more, third[1]));
     try G.raises(daemon, "calm", .supervised);
@@ -57445,7 +57849,7 @@ test "a schedule's card says where, how often and with which access it works, an
     // Chats that a schedule opens have the level of the one that asks.
     const opens = try c.json("{{\"id\":\"{s}\",\"target\":{{\"kind\":\"new_chat\",\"workspace_id\":\"ws\",\"provider\":\"claude\",\"model\":\"opus\"}},\"repeat\":{{\"kind\":\"once\",\"at_ms\":4102444800000}}}}", .{id});
     const fourth = (try c.asks("update_schedule", opens, "deny"))[0];
-    for ([_][]const u8{ "Its prompt stays the same.\n", "It is paused.\n", "It opens a new Claude chat in workspace \"Project\" for each run, with opus.\nThese chats are supervised.\n", "The run opens a chat with this, without asking again.\n" }) |part| {
+    for ([_][]const u8{ "Its prompt stays the same.\n", "It is paused.\n", "It opens a new Claude chat in workspace \"Project\" for each run, with opus.\nThese chats are supervised.\n", folder, "The run opens a chat with this, without asking again.\n" }) |part| {
         errdefer std.debug.print("\"{s}\" is missing in {s}\n", .{ part, fourth });
         try std.testing.expect(std.mem.indexOf(u8, fourth, part) != null);
     }

@@ -673,9 +673,10 @@ so it doesn't depend on what the device says about itself.
 - Open workspaces, or create, change or run schedules.
 - Allow what Verde itself asks about before a supervised chat uses the browser,
   a terminal, processes, panes, publishing or schedules, or writes into a chat
-  with full access. The device may do none of that itself. It can say no; a yes
-  is refused, and the request stays open for the computer or a device with full
-  access. The apps still show their button for it, but the request says so.
+  with full access. It can say no; a yes is refused, and the request stays open
+  for the computer or a device with full access. The apps still show their button
+  for it, but the request says so. A request that only pauses or deletes a
+  schedule it can allow, because it may do that itself.
 - Create a companion or change what one is told to be, start a new
   conversation with her, or allow her more.
 - Name a picture on the computer by its path, unless it lies in a workspace.

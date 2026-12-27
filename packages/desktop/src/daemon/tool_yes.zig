@@ -34,6 +34,15 @@ pub fn isOwn(call_id: []const u8) bool {
     return std.mem.startsWith(u8, call_id, CALL_ID) or std.mem.startsWith(u8, call_id, page_yes.CALL_ID);
 }
 
+/// For a request to stop something for good or for now, which every device may
+/// do itself.
+pub const STOP_ID = CALL_ID ++ "-stop";
+
+/// Whether a device that is limited to supervised work can't say yes to it.
+pub fn overLimited(call_id: []const u8) bool {
+    return isOwn(call_id) and !std.mem.startsWith(u8, call_id, STOP_ID);
+}
+
 pub const Ask = struct {
     tool: []const u8,
     arguments: std.json.Value = .null,
@@ -277,6 +286,8 @@ pub const Schedule = struct {
     was_enabled: bool,
     place: Place,
     old_place: ?Place = null,
+    /// It pauses the schedule or deletes it, and does nothing else.
+    stops: bool = false,
 
     pub const Place = struct {
         /// The agent of the chats it opens, null when it writes into one.
@@ -285,6 +296,8 @@ pub const Schedule = struct {
         /// The chat it writes into, null when that isn't there any more.
         chat: ?[]const u8 = null,
         workspace: []const u8,
+        /// "" when that isn't known.
+        folder: []const u8 = "",
         full_access: bool,
 
         fn text(self: Place, arena: std.mem.Allocator, past: bool) error{OutOfMemory}![]const u8 {
@@ -334,6 +347,7 @@ pub fn scheduleCard(arena: std.mem.Allocator, schedule: Schedule, asker: page_ye
         try notes.append(arena, "It was paused and runs again from now on.");
     try notes.append(arena, try schedule.place.text(arena, false));
     if (schedule.place.level()) |level| try notes.append(arena, level);
+    if (schedule.place.folder.len > 0) try notes.append(arena, try print(arena, "It works in the folder \"{s}\".", .{schedule.place.folder}));
     if (schedule.old_place) |place| try notes.append(arena, try place.text(arena, true));
     try notes.append(arena, schedule.covers());
     if (asker.unproven) try notes.append(arena, UNPROVEN);
