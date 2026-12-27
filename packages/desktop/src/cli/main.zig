@@ -4033,9 +4033,10 @@ fn markAgentRequests(io: std.Io) void {
     if (caller.via_agent) request_caller.current = shellAgent(caller.token);
 }
 
-var shell_conversations: [512]u8 = undefined;
+threadlocal var shell_conversations: [512]u8 = undefined;
 
-/// An agent's command, with what its shell says of the turn it comes from.
+/// An agent's command, with what its shell says of the turn it comes from. The
+/// slices stay good until this thread asks again.
 fn shellAgent(token: ?[]const u8) request_caller.Agent {
     var ids: std.Io.Writer = .fixed(&shell_conversations);
     for (agent_origin.CONVERSATION_ENV) |name| ids.print("{s} ", .{getenvSlice(name) orelse continue}) catch break;
@@ -6026,7 +6027,11 @@ const McpStdio = struct {
     fn answer(self: *McpStdio, line: []const u8) !void {
         const allocator = self.allocator;
         mcp_transport_caller_token = getenvSlice("VERDE_CALLER_TOKEN");
-        request_caller.current = .{ .caller_token = mcp_transport_caller_token, .over_mcp = true, .agent_access = getenvSlice(agent_origin.ACCESS_ENV) };
+        // Started from an agent's shell, it says like a command which
+        // conversation that belongs to. One that an agent's settings start isn't
+        // told.
+        request_caller.current = shellAgent(mcp_transport_caller_token);
+        request_caller.current.?.over_mcp = true;
         defer request_caller.current = null;
         var parsed = std.json.parseFromSlice(std.json.Value, allocator, line, .{}) catch null;
         defer if (parsed) |*value| value.deinit();
@@ -13588,6 +13593,40 @@ test "MCP requests that are nested too deep are refused, and deep results pass u
     const passed = try mcpToolResponseWithNameAlloc(a, page, "evaluate_browser_js");
     defer a.free(passed);
     try std.testing.expectEqualStrings(page, passed);
+}
+
+test "a tool call from a shell says which conversation the shell belongs to" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const c = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    const T = struct {
+        threadlocal var said: [64]u8 = undefined;
+        threadlocal var said_len: usize = 0;
+        fn seen(_: []const u8, from: ?request_caller.Agent) error{OutOfMemory}!?[]u8 {
+            const text = if (from.?.over_mcp) from.?.agent_conversations orelse "" else "a command";
+            @memcpy(said[0..text.len], text);
+            said_len = text.len;
+            return try std.testing.allocator.dupe(u8, "not here");
+        }
+    };
+    const allocator = std.testing.allocator;
+    test_tool_caller = T.seen;
+    defer test_tool_caller = null;
+    // The one who runs the tests may be an agent too.
+    for (agent_origin.AGENT_ENV) |name| _ = c.unsetenv(name);
+    defer for (agent_origin.AGENT_ENV) |name| {
+        _ = c.unsetenv(name);
+    };
+    var writer: std.Io.Writer.Allocating = .init(allocator);
+    defer writer.deinit();
+    var server: McpStdio = .{ .allocator = allocator, .io = std.testing.io, .out = .{ .io = std.testing.io, .stdout_writer = &writer.writer }, .default_workspace = null, .default_owner = "test-owner" };
+    for ([_][]const u8{ "", "c-low " }) |expected| {
+        if (expected.len > 0) _ = c.setenv("CODEX_THREAD_ID", "c-low", 1);
+        try server.answer("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"evaluate_browser_js\",\"arguments\":{\"script\":\"1\"}}}");
+        try std.testing.expectEqualStrings(expected, T.said[0..T.said_len]);
+    }
 }
 
 test "a tool call says that it is one, over stdio as over HTTP" {

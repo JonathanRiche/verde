@@ -23410,7 +23410,7 @@ fn toolCaller(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.M
         return caller;
     }
     if (marks.text(request_caller.OPENCODE_SESSION)) |session| {
-        if (try daemon.callingAgent(arena, .{ .opencode = session })) |caller| return caller;
+        if (try daemon.callingAgent(arena, .{ .opencode = session })) |caller| return try leftRunning(daemon, arena, marks, caller);
         // A sub-agent of OpenCode's has a conversation of its own, and so may
         // a command that runs beside the turns.
         var caller = (try daemon.callingAgent(arena, .{ .opencode = null })) orelse return try leftRunning(daemon, arena, marks, .{});
@@ -23424,13 +23424,17 @@ fn toolCaller(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.M
     return try leftRunning(daemon, arena, marks, caller);
 }
 
-/// `caller`, or less when the call says that a supervised turn left it running.
+/// `caller`, or less when the call says that a supervised turn left it running,
+/// or that it comes from such a turn's shell. An agent asks the person before a
+/// tool call of its own, but not before one that a command of its makes.
 fn leftRunning(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.Marks, caller: action_gate.Caller) error{OutOfMemory}!action_gate.Caller {
     if (caller.unasked) return caller;
     const said = try saidAccess(daemon, arena, marks);
     // One that runs is among those it may come from.
-    if (said == .nothing or (caller.supervised and said != .over)) return caller;
-    return .{ .supervised = true, .unasked = true, .who = if (said == .unclear) .unplaced else .over };
+    if (said == .nothing) return caller;
+    const from_shell = marks.says("via_mcp") and marks.says(request_caller.CONVERSATIONS_FIELD);
+    if (caller.supervised and said != .over and !from_shell) return caller;
+    return .{ .supervised = true, .unasked = true, .who = if (said == .unclear or (said == .supervised and from_shell)) .unplaced else .over };
 }
 
 /// The level saved with a chat; null when there is no such chat or the store
@@ -48396,6 +48400,65 @@ test "what a supervised chat left running opens, schedules and does no more than
         try std.testing.expectEqual(level == .supervised and provider != .codex and provider != .opencode, agent_origin.turn_is_supervised);
         leaveTurnChatKey();
         try std.testing.expect(!agent_origin.turn_is_supervised);
+    };
+}
+
+test "a tool call from a supervised chat's shell does no more than a command there" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: SwitchTest = undefined;
+    try t.start();
+    defer t.stop();
+    const daemon = &t.daemon;
+    const A = AccessTest;
+    const G = GateTest;
+    codex_conversations.forgetAll();
+    defer codex_conversations.forgetAll();
+    const start = .{ .tool = "start_process" };
+    const UNPLACED = "Verde can't tell which program asks, and something supervised is running";
+    const OVER = "The turn that this call belongs to is over";
+    // `verde mcp` in a shell of each, and the agent's own call. Codex shows its
+    // chat's key with that; OpenCode has none, and asks before it.
+    for ([_]harness.Provider{ .codex, .opencode }) |provider| for ([_]access_level.Level{ .supervised, .full_access }) |level| {
+        errdefer std.debug.print("{t}, {t}\n", .{ provider, level });
+        const name = try arena.print("{t}-{t}", .{ provider, level });
+        const turn = try t.works(arena, name, provider, level, @tagName(level));
+        defer G.ends(turn);
+        turn.provider_thread_id = try daemon.allocator.dupe(u8, name);
+        {
+            const svc = daemon.store_service.?;
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            try svc.store.conn.exec("update threads set provider_thread_id=? where local_thread_id=?", .{ name, name });
+        }
+        const own = if (provider == .codex) try G.codexKey(daemon, arena, turn) else try arena.print("{{\"via_agent\":true,\"via_mcp\":true,\"opencode_session\":\"{s}\"}}", .{name});
+        if (provider == .codex) try codex_conversations.note(name, level);
+        const shell = try arena.print("{{\"via_agent\":true,\"via_mcp\":true,\"agent_conversations\":\"{s} \"}}", .{name});
+        const posing = try arena.print("{{\"via_agent\":true,\"via_mcp\":true,\"opencode_session\":\"{s}\",\"agent_conversations\":\"{s} \"}}", .{ name, name });
+        const Marks = struct { via_agent: bool = true, via_mcp: bool = true, agent_conversations: []const u8 };
+        const opened = try arena.print("{s}-opened", .{name});
+        try A.gets(daemon, arena, opened, try A.open(daemon, arena, opened, "codex", null, Marks{ .agent_conversations = name }), level);
+        for ([_][]const u8{ shell, posing }) |caller| {
+            const answer = try G.check(daemon, arena, start, caller);
+            try std.testing.expectEqual(level == .supervised, answer.supervised);
+            if (level == .supervised) try G.starts(answer.refusal.?, UNPLACED) else try std.testing.expect(answer.refusal == null);
+        }
+        const asked = try G.check(daemon, arena, start, own);
+        try std.testing.expectEqual(level == .supervised and provider == .codex, asked.refusal != null);
+        try std.testing.expectEqual(level == .supervised, asked.supervised);
+
+        // An agent beside it that asks makes no difference.
+        const beside_name = try arena.print("{s}-beside", .{name});
+        const beside = try t.works(arena, beside_name, .claude, .supervised, "supervised");
+        defer G.ends(beside);
+        beside.key_withheld.store(true, .release);
+        if (level == .supervised) try G.starts((try G.check(daemon, arena, start, shell)).refusal.?, UNPLACED);
+        try std.testing.expect((try G.check(daemon, arena, start, G.no_key)).refusal == null);
+        G.ends(beside);
+        G.ends(turn);
+        const later = try G.check(daemon, arena, start, shell);
+        if (level == .supervised) try G.starts(later.refusal.?, OVER) else try std.testing.expect(later.refusal == null);
     };
 }
 

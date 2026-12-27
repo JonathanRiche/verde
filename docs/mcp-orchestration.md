@@ -153,7 +153,8 @@ poses as the user (`daemon/approval_policy.zig`) or one started in a terminal.
 What a supervised chat leaves running keeps its level when the turn has ended,
 for Verde's tools and for the `verde` command. An agent's process says what its
 turn had. Codex and OpenCode run all chats in one process, so there Verde goes by
-the conversation they name in a call and in each shell. This only ever gives an
+the conversation they name in a call and in each shell. A tool call that a
+command makes through `verde mcp` counts like a command. This only ever gives an
 agent less, and never touches terminals or what the user starts. An older Codex
 names a sub-agent only by itself, so once a supervised Codex chat without a key
 has run, one that Verde doesn't know counts as supervised.
