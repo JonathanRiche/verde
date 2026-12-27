@@ -172,6 +172,12 @@ pub const Schedule = struct {
         return !target.eql(self.target) or !std.mem.eql(u8, prompt, self.prompt);
     }
 
+    /// Whether an edit pauses it and does nothing else.
+    pub fn onlyPausedBy(self: Schedule, after: anytype) bool {
+        return self.enabled and !after.enabled and !self.changedBy(after.prompt, after.target) and std.mem.eql(u8, self.name, after.name) and
+            std.meta.eql(self.repeat, after.repeat) and self.access_mode == after.access_mode;
+    }
+
     /// Why no run can open its chat, for whoever reads it: the schedule is
     /// supervised, and its agent never asks. Only an older Verde, which doesn't
     /// know the level, leaves one like that. Null when it can run.

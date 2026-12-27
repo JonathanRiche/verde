@@ -10875,7 +10875,7 @@ pub const Daemon = struct {
             }
             if (decision == .approve and !self.mayApproveForPerson(caller)) return try errorResponseAlloc(self.allocator, id_value, approval_policy.REFUSAL_CODE, action_gate.APPROVE);
         }
-        const over_limit = decision == .approve and limited_device.isFrom(params) and tool_yes.isOwn(call_id);
+        const over_limit = decision == .approve and limited_device.isFrom(params) and tool_yes.overLimited(call_id);
         lockDaemon(self);
         if (self.findChatTurn(turn_id)) |turn| {
             lockTurn(turn);
@@ -20224,7 +20224,7 @@ fn writePendingApproval(s: *std.json.Stringify, pending: ?PendingApproval, for_l
         var view = texts.view;
         // The apps show this, but not why an answer is refused.
         var lines: [8][]const u8 = undefined;
-        if (for_limited_device and tool_yes.isOwn(approval.call_id) and view.warnings.len < lines.len) {
+        if (for_limited_device and tool_yes.overLimited(approval.call_id) and view.warnings.len < lines.len) {
             lines[0] = limited_device.OWN_REQUEST;
             @memcpy(lines[1..][0..view.warnings.len], view.warnings);
             view.warnings = lines[0 .. view.warnings.len + 1];
@@ -24004,7 +24004,7 @@ fn toolYes(daemon: *Daemon, arena: std.mem.Allocator, agent: ?request_caller.Mar
             else => action_gate.UNCHECKED,
         } };
         const details = try tool_yes.scheduleCard(arena, found.schedule, whoAsks(arena, caller));
-        const call_id = (try askInTurn(daemon, arena, turn_id, .{ .call_id = tool_yes.CALL_ID, .details = details }, null)) orelse return .{ .text = page_yes.GONE };
+        const call_id = (try askInTurn(daemon, arena, turn_id, .{ .call_id = if (found.schedule.stops) tool_yes.STOP_ID else tool_yes.CALL_ID, .details = details }, null)) orelse return .{ .text = page_yes.GONE };
         return .{ .state = .waits, .exact = true, .turn_id = turn_id, .call_id = call_id, .shown = found.shown };
     }
     var ask = asked;
@@ -24046,6 +24046,7 @@ fn shownSchedule(conn: zqlite.Conn, arena: std.mem.Allocator, act: schedules.Act
             .enabled = plan.enabled,
             .was_enabled = if (before) |known| known.enabled else plan.enabled,
             .place = place,
+            .stops = act == .delete or (act == .update and before.?.onlyPausedBy(plan)),
             .old_place = if (before) |known| if (known.target.eql(plan.target)) null else try schedulePlace(conn, arena, known.target, known.access_mode) else null,
         },
         .shown = try plan.digest(arena, act, if (plan.target == .thread) (if (place.full_access) .full_access else .supervised) else null),
@@ -51354,6 +51355,28 @@ test "a limited device says no to Verde's own requests, and yes only to an agent
         _ = try testIssueResult(try A.from(daemon, arena, last[0], "chat.turn.approve", .{ .turn_id = asked.turn_id, .call_id = asked.call_id, .decision = last[1] }));
         try std.testing.expectEqual(@as(@FieldType(page_yes.Reply, "state"), if (last[1][0] == 'a') .yes else .no), (try P.says(daemon, arena, P.next(asked, .look), key)).state);
     };
+    // It may pause or delete a schedule itself, but do nothing else to one.
+    const plan = (try testIssueResult(try testPrRpc(daemon, arena, "schedule.create", .{ .prompt = "sweep", .target = .{ .kind = "thread", .workspace_id = "ws", .thread_id = "full" }, .repeat = .{ .kind = "interval", .every_minutes = 60 } }))).get("schedule").?.object.get("id").?.string;
+    for ([_]struct { []const u8, []const u8, bool }{
+        .{ "delete_schedule", "", true },
+        .{ "update_schedule", ",\"enabled\":false", true },
+        .{ "update_schedule", ",\"enabled\":false,\"prompt\":\"dig\"", false },
+        .{ "update_schedule", ",\"name\":\"Sweep\"", false },
+        .{ "run_schedule", "", false },
+    }) |case| {
+        errdefer std.debug.print("{s}{s}\n", .{ case[0], case[1] });
+        const asked = try Y.waits(daemon, arena, .{ .tool = case[0], .arguments = try std.json.parseFromSliceLeaky(std.json.Value, arena, try arena.print("{{\"id\":\"{s}\"{s}}}", .{ plan, case[1] }), .{}) }, key);
+        const shown = (try testIssueResult(try A.from(daemon, arena, limited, "chat.turn.tail", .{ .turn_id = asked.turn_id, .max_bytes = 100_000 }))).get("pending_approval").?.object.get("request").?.object;
+        try std.testing.expectEqual(case[2], shown.get("whole").?.bool);
+        const reply = try A.from(daemon, arena, limited, "chat.turn.approve", .{ .turn_id = asked.turn_id, .call_id = asked.call_id, .decision = "approve" });
+        if (case[2]) {
+            _ = try testIssueResult(reply);
+        } else {
+            try std.testing.expectEqualStrings(limited_device.OWN_REQUEST, G.says(reply));
+            _ = try testIssueResult(try A.from(daemon, arena, limited, "chat.turn.approve", .{ .turn_id = asked.turn_id, .call_id = asked.call_id, .decision = "deny" }));
+        }
+        try std.testing.expectEqual(@as(@FieldType(page_yes.Reply, "state"), if (case[2]) .yes else .no), (try P.says(daemon, arena, P.next(asked, .look), key)).state);
+    }
     // One of the agent's own counts as before.
     const own = try ApprovalTest.paused(daemon, "asking", "ws", "asking");
     const tail = try testIssueResult(try A.from(daemon, arena, limited, "chat.turn.tail", .{ .turn_id = "asking" }));

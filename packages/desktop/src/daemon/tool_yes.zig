@@ -34,6 +34,15 @@ pub fn isOwn(call_id: []const u8) bool {
     return std.mem.startsWith(u8, call_id, CALL_ID) or std.mem.startsWith(u8, call_id, page_yes.CALL_ID);
 }
 
+/// For a request to stop something for good or for now, which every device may
+/// do itself.
+pub const STOP_ID = CALL_ID ++ "-stop";
+
+/// Whether a device that is limited to supervised work can't say yes to it.
+pub fn overLimited(call_id: []const u8) bool {
+    return isOwn(call_id) and !std.mem.startsWith(u8, call_id, STOP_ID);
+}
+
 pub const Ask = struct {
     tool: []const u8,
     arguments: std.json.Value = .null,
@@ -264,6 +273,8 @@ pub const Schedule = struct {
     was_enabled: bool,
     place: Place,
     old_place: ?Place = null,
+    /// It pauses the schedule or deletes it, and does nothing else.
+    stops: bool = false,
 
     pub const Place = struct {
         /// The agent of the chats it opens, null when it writes into one.
