@@ -16487,7 +16487,7 @@ pub const AppState = struct {
         if (self.activeCompanionThread()) |thread| {
             // The daemon goes by the saved level: one picked just now counts.
             if (thread.provider != provider and !self.saveHeldBack()) {
-                self.companion_controller.ui_error = "Couldn't save this chat's settings. Try the switch again.";
+                self.companion_controller.ui_error = "Could not save this chat's settings. Try the switch again.";
                 return;
             }
             if (thread.provider != provider and !threadAllowsInPlaceProviderChoice(thread)) {
