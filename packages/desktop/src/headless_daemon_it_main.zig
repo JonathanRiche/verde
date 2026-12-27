@@ -13404,11 +13404,10 @@ fn runChatKeyScenario(allocator: std.mem.Allocator, io: std.Io) !void {
         .access_mode = "supervised",
     });
     const schedule = jsonObjectField(jsonObjectField(scheduled, "result") orelse return error.ChatKeySchedule, "schedule").?;
-    const ran = try it.tool(peer, "run_schedule", .{ .id = jsonObjectField(schedule, "id").?.string });
-    const run_turn = jsonObjectField(jsonObjectField(ran, "result") orelse {
-        std.debug.print("headless-daemon-it: run_schedule answered {f}\n", .{std.json.fmt(ran, .{})});
-        return error.ChatKeyScheduleRun;
-    }, "turn_id").?.string;
+    // The person runs it: "peer" is supervised, so its call would wait for a yes.
+    var ran = try client.call("schedule.run", .{ .id = jsonObjectField(schedule, "id").?.string });
+    if (!ran.response.isOk()) return error.ChatKeyScheduleRun;
+    const run_turn = jsonObjectField(ran.response.result.?, "turn_id").?.string;
     const from_schedule = try it.waits(try it.agentWith("IT-ASK on schedule.", run_turn), run_turn);
     for ([_]ChatKeyIt.Agent{ peer, from_schedule.agent }) |agent| try it.expectRefused(agent, run_turn, from_schedule.call_id, .{});
     try it.approve(last, run_turn, from_schedule.call_id);
