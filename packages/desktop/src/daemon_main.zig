@@ -2326,6 +2326,7 @@ test {
     _ = @import("providers/fx.zig");
     _ = @import("providers/grok.zig");
     _ = @import("providers/grok_settings.zig");
+    _ = @import("providers/grok_tool_hook.zig");
     _ = @import("providers/antigravity.zig");
     _ = @import("providers/hooks.zig");
     _ = @import("providers/custom_acp.zig");

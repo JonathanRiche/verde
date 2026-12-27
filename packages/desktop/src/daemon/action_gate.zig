@@ -224,6 +224,32 @@ pub fn toolUse(tool: []const u8) ?Use {
     return null;
 }
 
+/// Tools that write into a chat. The daemon only lets them reach one with full
+/// access when the agent asked first (`asksForTools`).
+const WRITES_INTO_CHAT = [_][]const u8{ "open_chat", "send_chat_message", "queue_chat_followup", "set_chat_draft" };
+
+/// Whether an agent that asks for itself (`asksForTools`) has to ask before
+/// `tool`, also when the person has allowed it for good. To let Verde ask
+/// before a tool instead, return false for it here; how the agent's own
+/// question then goes away is described in `providers/grok_tool_hook.zig`.
+pub fn agentMustAsk(tool: []const u8) bool {
+    @setEvalBranchQuota(1_000_000);
+    const use = toolUse(tool) orelse return true;
+    if (use == .ask) return true;
+    for (WRITES_INTO_CHAT) |name| if (std.mem.eql(u8, name, tool)) return true;
+    return false;
+}
+
+/// The names of all tools with `agentMustAsk`.
+pub const ASKED_TOOLS = names: {
+    @setEvalBranchQuota(1_000_000);
+    var names: []const []const u8 = &.{};
+    for (TOOLS) |tool| if (agentMustAsk(tool[0])) {
+        names = names ++ .{tool[0]};
+    };
+    break :names names;
+};
+
 /// Whether `tool` may run a script in a page.
 pub fn runsInPage(tool: []const u8) bool {
     const use = toolUse(tool) orelse return true;
@@ -706,6 +732,17 @@ test "a tool that needs a yes is refused where nobody was asked, with what the p
         try testing.expect(std.mem.indexOf(u8, text, act.text()[1]) != null and std.mem.endsWith(u8, text, "."));
         try testing.expect(std.mem.indexOf(u8, text, "othing was done") != null);
     };
+}
+
+test "an agent asks before what acts for the person or writes into a chat, and not before what is harmless" {
+    for ([_][]const u8{ "write_surface_text", "start_process", "click_browser_element", "create_schedule", "publish_link", "send_chat_message", "open_chat", "a_tool_of_tomorrow" }) |tool| try testing.expect(agentMustAsk(tool));
+    for ([_][]const u8{ "list_panes", "browser_status", "ask_user", "report_chat_milestone", "acquire_lease", "read_chat_thread" }) |tool| try testing.expect(!agentMustAsk(tool));
+    for (WRITES_INTO_CHAT) |tool| try testing.expect(toolUse(tool) != null);
+    var count: usize = 0;
+    for (TOOLS) |tool| {
+        if (agentMustAsk(tool[0])) count += 1;
+    }
+    try testing.expectEqual(count, ASKED_TOOLS.len);
 }
 
 test "what no supervised chat may do, also when its agent asks" {

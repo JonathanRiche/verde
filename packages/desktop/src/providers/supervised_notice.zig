@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const toml = @import("toml");
+const action_gate = @import("../daemon/action_gate.zig");
 const provider_types = @import("types.zig");
 
 const log = std.log.scoped(.supervised_notice);
@@ -169,12 +170,23 @@ pub const Look = struct {
 /// changes an agent can also write what the next command runs. They are the
 /// person's choice and count, so the chat only names them.
 pub const WideRules = struct {
+    /// Which of `action_gate.ASKED_TOOLS`.
+    pub const ToolSet = std.bit_set.Static(action_gate.ASKED_TOOLS.len);
     pub const Kind = struct {
         commands: bool = false,
         files: bool = false,
+        tools: ToolSet = .empty,
+
+        fn with(kind: Kind, other: Kind) Kind {
+            return .{ .commands = kind.commands or other.commands, .files = kind.files or other.files, .tools = kind.tools.unionWith(other.tools) };
+        }
 
         fn without(kind: Kind, held: Kind) Kind {
-            return .{ .commands = kind.commands and !held.commands, .files = kind.files and !held.files };
+            return .{ .commands = kind.commands and !held.commands, .files = kind.files and !held.files, .tools = kind.tools.differenceWith(held.tools) };
+        }
+
+        fn isNone(kind: Kind) bool {
+            return !kind.commands and !kind.files and kind.tools.count() == 0;
         }
     };
     const Rule = struct { kind: Kind, whose: []const u8, text: []const u8 };
@@ -199,8 +211,7 @@ pub const WideRules = struct {
     }
 
     pub fn hold(rules: *WideRules, kind: Kind) void {
-        if (kind.commands) rules.held.commands = true;
-        if (kind.files) rules.held.files = true;
+        rules.held = rules.held.with(kind);
     }
 
     /// The sentences for the chat; null when no rule allows everything. They
@@ -213,8 +224,8 @@ pub const WideRules = struct {
         var entries: std.ArrayList([]const u8) = .empty;
         for (rules.allowed.items) |rule| {
             const kind = rule.kind.without(rules.held);
-            if (!kind.commands and !kind.files) continue;
-            all = .{ .commands = all.commands or kind.commands, .files = all.files or kind.files };
+            if (kind.isNone()) continue;
+            all = all.with(kind);
             try addOnce(arena, &whose, rule.whose);
             try addOnce(arena, &entries, rule.text);
         }
@@ -229,6 +240,10 @@ pub const WideRules = struct {
         if (all.files) {
             try what.append(arena, "every file change");
             try does.append(arena, "changes files");
+        }
+        if (all.tools.count() > 0) {
+            try what.append(arena, if (all.tools.count() == ToolSet.bit_length) "Verde's tools" else "some of Verde's tools");
+            try does.append(arena, "uses those tools");
         }
         return try arena.print("Your {s} settings allow {s} ({s}), so {s} doesn't ask before it {s} here.{s} Remove {s} to be asked again.", .{
             try listAlloc(arena, whose.items, "and"),

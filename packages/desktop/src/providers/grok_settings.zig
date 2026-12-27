@@ -7,6 +7,7 @@ const builtin = @import("builtin");
 const acp = @import("acp.zig");
 const provider_types = @import("types.zig");
 const supervised_notice = @import("supervised_notice.zig");
+const action_gate = @import("../daemon/action_gate.zig");
 const toml = @import("toml");
 
 const MAX_SETTINGS_BYTES: usize = 4 * 1024 * 1024;
@@ -96,9 +97,19 @@ pub fn checkSettingsAsk(parent: std.mem.Allocator, env_map: *const std.process.E
     }
 }
 
-/// Names the person's own rules that allow all commands or all file changes, in
-/// Grok's settings and in Claude's, which Grok follows.
-pub fn supervisedNotice(look: *supervised_notice.Look, env_map: *const std.process.Environ.Map, cwd: []const u8) !?[]const u8 {
+/// Which of the person's rules reach Verde's own tools.
+pub const ToolRules = enum {
+    /// None: `grok_tool_hook.zig` makes Grok ask before they count.
+    hooked,
+    /// Those with Grok's names for a tool.
+    grok_names,
+    /// Those with Claude's too, `mcp__verde`.
+    claude_names_too,
+};
+
+/// Names the person's own rules that allow every command, every file change or
+/// Verde's tools, in Grok's settings and in Claude's, which Grok follows.
+pub fn supervisedNotice(look: *supervised_notice.Look, env_map: *const std.process.Environ.Map, cwd: []const u8, tools: ToolRules) !?[]const u8 {
     const arena = look.arena;
     const home = nonBlankEnv(env_map, if (builtin.os.tag == .windows) "USERPROFILE" else "HOME") orelse return null;
     const grok_home = nonBlankEnv(env_map, "GROK_HOME") orelse try std.fs.path.join(arena, &.{ home, ".grok" });
@@ -107,15 +118,15 @@ pub fn supervisedNotice(look: *supervised_notice.Look, env_map: *const std.proce
     const config_file = try std.fs.path.resolve(arena, &.{ cwd, grok_home, "config.toml" });
     const config = try readToml(arena, &.{config_file});
     if (tomlTable(config, "permission")) |permission| {
-        for (tomlItems(permission, "allow")) |rule| if (rule == .string) try rules.allow(ruleKind(rule.string), rule.string, "Grok", config_file);
-        for ([_][]const u8{ "ask", "deny" }) |list| for (tomlItems(permission, list)) |rule| if (rule == .string) rules.hold(ruleKind(rule.string));
+        for (tomlItems(permission, "allow")) |rule| if (rule == .string) try rules.allow(ruleKind(rule.string, tools), rule.string, "Grok", config_file);
+        for ([_][]const u8{ "ask", "deny" }) |list| for (tomlItems(permission, list)) |rule| if (rule == .string) rules.hold(ruleKind(rule.string, tools));
         for (tomlItems(permission, "rules")) |rule| {
             if (rule != .table) continue;
             const action = rule.table.get("action") orelse continue;
             if (action != .string) continue;
-            const kind = tableKind(rule.table);
+            const kind = tableKind(rule.table, tools);
             if (std.mem.eql(u8, action.string, "allow"))
-                try rules.allow(kind, if (kind.commands and kind.files) "action = \"allow\"" else if (kind.files) "tool = \"edit\"" else "tool = \"bash\"", "Grok", config_file)
+                try rules.allow(kind, if (kind.commands and kind.files) "action = \"allow\"" else if (kind.files) "tool = \"edit\"" else if (kind.commands) "tool = \"bash\"" else "tool = \"mcp\"", "Grok", config_file)
             else
                 rules.hold(kind);
         }
@@ -131,7 +142,7 @@ pub fn supervisedNotice(look: *supervised_notice.Look, env_map: *const std.proce
             if (items != .array) continue;
             for (items.array.items) |rule| {
                 if (rule != .string) continue;
-                if (index > 0) rules.hold(ruleKind(rule.string)) else if (!imported) try rules.allow(ruleKind(rule.string), rule.string, "Claude", file);
+                if (index > 0) rules.hold(ruleKind(rule.string, tools)) else if (!imported) try rules.allow(ruleKind(rule.string, tools), rule.string, "Claude", file);
             }
         }
     }
@@ -141,22 +152,70 @@ pub fn supervisedNotice(look: *supervised_notice.Look, env_map: *const std.proce
 /// What a rule such as `Edit(**)` allows without a limit. Each spelling was
 /// tried with 0.2.121, 1.0.116 and 2.0.25. `Shell` and `search_replace` are left
 /// out because 0.2.121 doesn't go by them.
-fn ruleKind(rule: []const u8) supervised_notice.WideRules.Kind {
+fn ruleKind(rule: []const u8, tools: ToolRules) supervised_notice.WideRules.Kind {
     const text = std.mem.trim(u8, rule, &std.ascii.whitespace);
-    if (isOneOf(text, &.{ "*", "**" })) return .{ .commands = true, .files = true };
     const open = std.mem.indexOfScalar(u8, text, '(') orelse text.len;
+    // Without a bracket, any other word is a tool's name.
+    if (open == text.len and !isOneOf(text, &.{ "MCPTool", "Bash", "Edit", "Write" })) return .{
+        .commands = isOneOf(text, &.{ "*", "**" }),
+        .files = isOneOf(text, &.{ "*", "**" }),
+        .tools = toolsNamed(text, tools),
+    };
     const inner = if (open == text.len) "" else std.mem.cutSuffix(u8, text[open + 1 ..], ")") orelse return .{};
     const pattern = std.mem.trim(u8, inner, &std.ascii.whitespace);
     const tool = std.mem.trimEnd(u8, text[0..open], &std.ascii.whitespace);
     return .{
         .commands = std.mem.eql(u8, tool, "Bash") and isOneOf(pattern, &.{ "", "*", "**", ":*", "*:*", "* *" }),
         .files = isOneOf(tool, &.{ "Edit", "Write" }) and isOneOf(pattern, &.{ "", "*", "**", "/**", "**/*" }),
+        .tools = if (std.mem.eql(u8, tool, "MCPTool")) toolsNamed(if (pattern.len == 0) "*" else pattern, if (tools == .hooked) .hooked else .grok_names) else .empty,
     };
+}
+
+/// Which of Verde's tools Grok means by a name such as `verde__*`, or Claude's
+/// `mcp__verde`. Capitals don't matter there. Tried with 0.2.121, 1.0.0, 1.0.52
+/// and 2.0.25.
+fn toolsNamed(name: []const u8, tools: ToolRules) supervised_notice.WideRules.ToolSet {
+    var found: supervised_notice.WideRules.ToolSet = .empty;
+    if (tools == .hooked) return found;
+    const pattern, const server = if (std.ascii.startsWithIgnoreCase(name, "mcp__"))
+        .{ name["mcp__".len..], std.mem.indexOf(u8, name["mcp__".len..], "__") == null }
+    else
+        .{ name, false };
+    if (pattern.len != name.len and tools != .claude_names_too) return found;
+    inline for (action_gate.ASKED_TOOLS, 0..) |tool, index| {
+        // The whole server, if it says no more.
+        if (matches(pattern, if (server) "verde" else "verde__" ++ tool)) found.set(index);
+    }
+    return found;
+}
+
+/// Whether `name` fits `pattern`, with `*` for anything and `?` for one character.
+fn matches(pattern: []const u8, name: []const u8) bool {
+    var at: usize = 0;
+    var star: ?usize = null;
+    var after_star: usize = 0;
+    var index: usize = 0;
+    while (index < name.len) {
+        if (at < pattern.len and pattern[at] == '*') {
+            star = at;
+            after_star = index;
+            at += 1;
+        } else if (at < pattern.len and (pattern[at] == '?' or std.ascii.toLower(pattern[at]) == std.ascii.toLower(name[index]))) {
+            at += 1;
+            index += 1;
+        } else {
+            // The last `*` takes one more character.
+            at = (star orelse return false) + 1;
+            after_star += 1;
+            index = after_star;
+        }
+    }
+    return std.mem.trimStart(u8, pattern[at..], "*").len == 0;
 }
 
 /// The same for `{ action = "allow", tool = "edit", pattern = "**" }`, where
 /// fewer patterns mean everything.
-fn tableKind(rule: *const toml.Table) supervised_notice.WideRules.Kind {
+fn tableKind(rule: *const toml.Table, tools: ToolRules) supervised_notice.WideRules.Kind {
     const pattern = rule.get("pattern") orelse toml.Value{ .string = "**" };
     const tool = rule.get("tool") orelse toml.Value{ .string = "any" };
     if (pattern != .string or tool != .string) return .{};
@@ -164,6 +223,7 @@ fn tableKind(rule: *const toml.Table) supervised_notice.WideRules.Kind {
     return .{
         .commands = (any or std.mem.eql(u8, tool.string, "bash")) and isOneOf(pattern.string, &.{ "*", "**" }),
         .files = (any or std.mem.eql(u8, tool.string, "edit")) and isOneOf(pattern.string, &.{ "*", "**", "/**", "**/*" }),
+        .tools = if (any or std.mem.eql(u8, tool.string, "mcp")) toolsNamed(pattern.string, tools) else .empty,
     };
 }
 
@@ -774,6 +834,70 @@ test "grok supervised chats name the person's own rules that allow everything" {
     for (cases) |case| {
         try folders.put(GROK, case.grok);
         try folders.put(CLAUDE, case.claude);
-        try folders.expectNotice(case.expected, "project", supervisedNotice, .{});
+        try folders.expectNotice(case.expected, "project", supervisedNotice, .{ToolRules.hooked});
     }
+}
+
+test "grok supervised chats name rules for Verde's tools where the hook doesn't count" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var folders: supervised_notice.TestFolders = try .init();
+    defer folders.deinit();
+    const ALL = "Your {s} settings allow Verde's tools ({s}), so Grok doesn't ask before it uses those tools here. Remove that entry to be asked again.";
+    const SOME = "Your {s} settings allow some of Verde's tools ({s}), so Grok doesn't ask before it uses those tools here. Remove that entry to be asked again.";
+    const What = enum { none, some, all };
+    // Each was tried: 0.2.121 and 1.0.0 for the first, 1.0.52 and 2.0.25 for the second.
+    for ([_]struct { rule: []const u8, old: What, new: What }{
+        .{ .rule = "MCPTool", .old = .all, .new = .all },
+        .{ .rule = "MCPTool()", .old = .all, .new = .all },
+        .{ .rule = "MCPTool(*)", .old = .all, .new = .all },
+        .{ .rule = "MCPTool(Verde__*)", .old = .all, .new = .all },
+        .{ .rule = "verde__*", .old = .all, .new = .all },
+        .{ .rule = "MCPTool(verde__send*)", .old = .some, .new = .some },
+        .{ .rule = "MCPTool(verde__?end_chat_message)", .old = .some, .new = .some },
+        .{ .rule = "verde__send_chat_message", .old = .some, .new = .some },
+        .{ .rule = "mcp__verde", .old = .none, .new = .all },
+        .{ .rule = "mcp__verde__*", .old = .none, .new = .all },
+        .{ .rule = "mcp__*", .old = .none, .new = .all },
+        .{ .rule = "mcp__verde__send_chat_message", .old = .none, .new = .some },
+        .{ .rule = "mcp__verde(*)", .old = .none, .new = .none },
+        .{ .rule = "mcp__ver*", .old = .none, .new = .all },
+        .{ .rule = "MCPTool(mcp__verde__*)", .old = .none, .new = .none },
+        .{ .rule = "mcp__other", .old = .none, .new = .none },
+        .{ .rule = "MCPTool(verde)", .old = .none, .new = .none },
+        .{ .rule = "MCPTool(other__*)", .old = .none, .new = .none },
+        .{ .rule = "mcptool", .old = .none, .new = .none },
+        // Harmless ones aren't worth a line.
+        .{ .rule = "MCPTool(verde__list_panes)", .old = .none, .new = .none },
+    }) |case| {
+        const arena = folders.arena.allocator();
+        for ([_]bool{ true, false }) |in_grok| {
+            try folders.put("home/.grok/config.toml", if (in_grok) try arena.print("[permission]\nallow = [\"{s}\"]\n", .{case.rule}) else "");
+            try folders.put("home/.claude/settings.json", if (in_grok) "{}" else try arena.print("{{\"permissions\":{{\"allow\":[\"{s}\"]}}}}", .{case.rule}));
+            const entry = try arena.print("`{s}` in `{s}`", .{ case.rule, if (in_grok) "~/.grok/config.toml" else "~/.claude/settings.json" });
+            const whose = if (in_grok) "Grok" else "Claude";
+            for ([_]struct { ToolRules, What }{ .{ .grok_names, case.old }, .{ .claude_names_too, case.new }, .{ .hooked, .none } }) |run| {
+                const expected: ?[]const u8 = switch (run[1]) {
+                    .none => null,
+                    .some => try arena.print(SOME, .{ whose, entry }),
+                    .all => try arena.print(ALL, .{ whose, entry }),
+                };
+                try folders.expectNotice(expected, "project", supervisedNotice, .{run[0]});
+            }
+        }
+    }
+    try folders.put("home/.claude/settings.json", "{}");
+    const rules: ToolRules = .grok_names;
+    try folders.put("home/.grok/config.toml", "[permission]\nallow = [\"*\"]\n");
+    try folders.expectNotice("Your Grok settings allow every command, every file change and Verde's tools (`*` in `~/.grok/config.toml`), so Grok doesn't ask before it runs most commands, changes files or uses those tools here. Remove that entry to be asked again.", "project", supervisedNotice, .{rules});
+    try folders.put("home/.grok/config.toml", "[permission]\nallow = [\"MCPTool\"]\nask = [\"MCPTool(verde__send_chat_message)\"]\n");
+    try folders.expectNotice("Your Grok settings allow some of Verde's tools (`MCPTool` in `~/.grok/config.toml`), so Grok doesn't ask before it uses those tools here. Remove that entry to be asked again.", "project", supervisedNotice, .{rules});
+    try folders.put("home/.grok/config.toml", "[permission]\nallow = [\"MCPTool\"]\ndeny = [\"verde__*\"]\n");
+    try folders.expectNotice(null, "project", supervisedNotice, .{rules});
+    try folders.put("home/.grok/config.toml", "[[permission.rules]]\naction = \"allow\"\ntool = \"mcp\"\npattern = \"verde__*\"\n");
+    try folders.expectNotice("Your Grok settings allow Verde's tools (`tool = \"mcp\"` in `~/.grok/config.toml`), so Grok doesn't ask before it uses those tools here. Remove that entry to be asked again.", "project", supervisedNotice, .{rules});
+}
+
+test "a pattern with many stars is quickly done" {
+    try std.testing.expect(matches("*a*", "verde__navigate") and matches("**", "") and !matches("", "x") and !matches("verde__*x", "verde__"));
+    try std.testing.expect(!matches("*e*e*e*e*e*e*e*e*e*e*e*e*e*e*e*e*x", "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"));
 }
