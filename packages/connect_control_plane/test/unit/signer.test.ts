@@ -65,6 +65,24 @@ describe("public cryptographic contract", () => {
     });
   });
 
+  test("runtime link proof rejects malformed JWT and malformed JWK with invalidProof (409)", async () => {
+    const now = new Date("2030-01-01T00:00:00.000Z");
+    const challenge = await challengeRecord(now);
+    await expect(verifyRuntimeLinkProof("not-a-jwt", challenge, now)).rejects.toMatchObject({
+      status: 409,
+      code: "runtime_proof_invalid",
+    });
+    const valid = await runtimeProof(challenge, now, {});
+    const badKeyChallenge: LinkChallengeRecord = {
+      ...challenge,
+      runtimeSigningJwk: { ...challenge.runtimeSigningJwk, x: "!!!" },
+    };
+    await expect(verifyRuntimeLinkProof(valid, badKeyChallenge, now)).rejects.toMatchObject({
+      status: 409,
+      code: "runtime_proof_invalid",
+    });
+  });
+
   test("runtime link proof rejects non-integer and pre-challenge NumericDates", async () => {
     const now = new Date("2030-01-01T00:00:00.000Z");
     const challenge = await challengeRecord(now);

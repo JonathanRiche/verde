@@ -194,75 +194,78 @@ export async function verifyRuntimeLinkProof(
   challenge: LinkChallengeRecord,
   now: Date,
 ): Promise<void> {
-  const protectedHeader = decodeProtectedHeader(compactJwt);
-  if (
-    !exactKeys(protectedHeader, ["alg", "kid", "typ"]) ||
-    protectedHeader.alg !== "EdDSA" ||
-    protectedHeader.typ !== "verde-runtime-link+jwt" ||
-    protectedHeader.kid !== challenge.runtimeSigningJwk.kid
-  ) {
-    throw invalidProof();
-  }
-  const key = await importJWK(challenge.runtimeSigningJwk, "EdDSA");
-  const verified = await jwtVerify(compactJwt, key, {
-    algorithms: ["EdDSA"],
-    issuer: `urn:verde:runtime:${challenge.runtimeId}`,
-    subject: challenge.runtimeId,
-    audience: challenge.audience,
-    currentDate: now,
-    clockTolerance: 0,
-  }).catch(() => {
-    throw invalidProof();
-  });
-  const payload = verified.payload;
-  if (
-    !exactKeys(payload, [
-      "aud",
-      "challenge_id",
-      "contract_version",
-      "exp",
-      "iat",
-      "instance_id",
-      "iss",
-      "jti",
-      "nbf",
-      "nonce",
-      "principal",
-      "runtime_id",
-      "runtime_encryption_key_thumbprint",
-      "runtime_key_thumbprint",
-      "sub",
-    ]) ||
-    payload.aud !== challenge.audience ||
-    payload.iss !== `urn:verde:runtime:${challenge.runtimeId}` ||
-    payload.sub !== challenge.runtimeId
-  ) {
-    throw invalidProof();
-  }
-  const expected: Record<string, unknown> = {
-    contract_version: "1",
-    challenge_id: challenge.challengeId,
-    principal: challenge.principal,
-    runtime_id: challenge.runtimeId,
-    instance_id: challenge.instanceId,
-    runtime_key_thumbprint: challenge.runtimeKeyThumbprint,
-    runtime_encryption_key_thumbprint: challenge.runtimeEncryptionKeyThumbprint,
-    nonce: challenge.nonce,
-  };
-  for (const [keyName, expectedValue] of Object.entries(expected)) {
-    if (!deepEqual(payload[keyName], expectedValue)) throw invalidProof();
-  }
-  if (payload.jti !== challenge.challengeId) throw invalidProof();
-  if (
-    !isSafeNumericDate(payload.exp) ||
-    payload.exp * 1_000 > challenge.expiresAt.getTime() ||
-    !isSafeNumericDate(payload.iat) ||
-    !isSafeNumericDate(payload.nbf) ||
-    payload.nbf !== payload.iat ||
-    payload.exp <= payload.iat ||
-    payload.iat * 1_000 < challenge.createdAt.getTime() - 1_000 ||
-    payload.iat * 1_000 > now.getTime() + 1_000
-  ) {
+  try {
+    const protectedHeader = decodeProtectedHeader(compactJwt);
+    if (
+      !exactKeys(protectedHeader, ["alg", "kid", "typ"]) ||
+      protectedHeader.alg !== "EdDSA" ||
+      protectedHeader.typ !== "verde-runtime-link+jwt" ||
+      protectedHeader.kid !== challenge.runtimeSigningJwk.kid
+    ) {
+      throw invalidProof();
+    }
+    const key = await importJWK(challenge.runtimeSigningJwk, "EdDSA");
+    const verified = await jwtVerify(compactJwt, key, {
+      algorithms: ["EdDSA"],
+      issuer: `urn:verde:runtime:${challenge.runtimeId}`,
+      subject: challenge.runtimeId,
+      audience: challenge.audience,
+      currentDate: now,
+      clockTolerance: 0,
+    });
+    const payload = verified.payload;
+    if (
+      !exactKeys(payload, [
+        "aud",
+        "challenge_id",
+        "contract_version",
+        "exp",
+        "iat",
+        "instance_id",
+        "iss",
+        "jti",
+        "nbf",
+        "nonce",
+        "principal",
+        "runtime_id",
+        "runtime_encryption_key_thumbprint",
+        "runtime_key_thumbprint",
+        "sub",
+      ]) ||
+      payload.aud !== challenge.audience ||
+      payload.iss !== `urn:verde:runtime:${challenge.runtimeId}` ||
+      payload.sub !== challenge.runtimeId
+    ) {
+      throw invalidProof();
+    }
+    const expected: Record<string, unknown> = {
+      contract_version: "1",
+      challenge_id: challenge.challengeId,
+      principal: challenge.principal,
+      runtime_id: challenge.runtimeId,
+      instance_id: challenge.instanceId,
+      runtime_key_thumbprint: challenge.runtimeKeyThumbprint,
+      runtime_encryption_key_thumbprint: challenge.runtimeEncryptionKeyThumbprint,
+      nonce: challenge.nonce,
+    };
+    for (const [keyName, expectedValue] of Object.entries(expected)) {
+      if (!deepEqual(payload[keyName], expectedValue)) throw invalidProof();
+    }
+    if (payload.jti !== challenge.challengeId) throw invalidProof();
+    if (
+      !isSafeNumericDate(payload.exp) ||
+      payload.exp * 1_000 > challenge.expiresAt.getTime() ||
+      !isSafeNumericDate(payload.iat) ||
+      !isSafeNumericDate(payload.nbf) ||
+      payload.nbf !== payload.iat ||
+      payload.exp <= payload.iat ||
+      payload.iat * 1_000 < challenge.createdAt.getTime() - 1_000 ||
+      payload.iat * 1_000 > now.getTime() + 1_000
+    ) {
+      throw invalidProof();
+    }
+  } catch (error) {
+    if (error instanceof ApiError) throw error;
     throw invalidProof();
   }
 }
