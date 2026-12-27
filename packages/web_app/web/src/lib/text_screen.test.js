@@ -68,4 +68,17 @@ describe('text_screen', () => {
     expect(rows(screen)).toEqual(['b', 'prom'])
     expect(screen.cursor).toEqual({ x: 3, y: 1, visible: true })
   })
+
+  test('resize while on alternate screen clamps the saved main cursor', () => {
+    const screen = new TextScreen(10, 4)
+    screen.write('a\r\nb\r\nc\r\nprompt123')
+    expect(screen.cursor).toEqual({ x: 9, y: 3, visible: true })
+    screen.write('\x1b[?1049h\x1b[Hvim')
+    screen.resize(5, 2)
+    screen.write('\x1b[?1049l')
+    expect(rows(screen)).toEqual(['c', 'promp'])
+    expect(screen.cursor).toEqual({ x: 4, y: 1, visible: true })
+    screen.write('!')
+    expect(rows(screen)).toEqual(['c', 'prom!'])
+  })
 })

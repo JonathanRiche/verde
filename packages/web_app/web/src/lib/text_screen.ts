@@ -84,7 +84,11 @@ export class TextScreen {
     }
     const dropped = Math.max(0, this.rows - next_rows)
     this.grid = fit(this.grid)
-    if (this.saved_main) this.saved_main.grid = fit(this.saved_main.grid)
+    if (this.saved_main) {
+      this.saved_main.grid = fit(this.saved_main.grid)
+      this.saved_main.cursor.x = Math.min(this.saved_main.cursor.x, next_cols - 1)
+      this.saved_main.cursor.y = Math.max(0, Math.min(this.saved_main.cursor.y - dropped, next_rows - 1))
+    }
     this.cols = next_cols
     this.rows = next_rows
     this.top = 0
