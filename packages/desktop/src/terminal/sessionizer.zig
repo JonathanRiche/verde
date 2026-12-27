@@ -52775,9 +52775,11 @@ test "an agent reports, blocks and asks only for its own chat" {
     try std.testing.expect(try r.sentUp() > 0);
     try std.testing.expectEqualStrings("", try r.send("chat.tasks.blocked", .{ .task_id = "worker-before", .reason = "Which one?" }, by_worker));
     try std.testing.expectEqualStrings("Which one?", worker.blocked_reason.?);
-    // The user's own calls carry no mark, and an unknown turn is still unknown.
+    // The user's own calls carry no mark, and a turn that isn't there gets the
+    // same answer for everybody.
     try r.goes("works-worker", NOBODY);
-    try std.testing.expectEqualStrings("resource_not_found", try r.send("chat.tasks.milestone", .{ .task_id = "never", .summary = "x" }, by_peer));
+    for ([_][]const u8{ by_peer, NOBODY }) |caller|
+        try std.testing.expectEqualStrings("ResourceNotFound", G.says(try G.asks(d, arena, "chat.tasks.milestone", .{ .task_id = "never", .summary = "x" }, caller)));
 
     // A question goes the same way up.
     const form = .{ .thread_id = "solo", .turn_id = "works-solo", .title = "Which one?", .questions = .{.{ .id = "q", .question = "Pick one", .kind = "single", .options = .{ .{ .id = "a", .label = "A" }, .{ .id = "b", .label = "B" } } }} };
