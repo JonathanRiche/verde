@@ -241,30 +241,25 @@ pub fn fxUsage(arena: std.mem.Allocator, usage_payload: ?[]const u8, credits_pay
         }
 
         if (std.mem.eql(u8, u_status, "unavailable")) {
-            if (reason) |r| {
-                if (std.mem.eql(u8, r, "no_gateway_sign_in")) {
-                    if (!has_credits_data) {
+            if (!has_credits_data) {
+                if (reason) |r| {
+                    if (std.mem.eql(u8, r, "no_gateway_sign_in")) {
                         result.status = Status.not_signed_in;
                         result.message = "Sign in to FX (`fx login`) to see usage and credits.";
                         return result;
-                    }
-                } else if (std.mem.eql(u8, r, "refresh_needed")) {
-                    if (!has_credits_data) {
+                    } else if (std.mem.eql(u8, r, "refresh_needed")) {
                         result.status = Status.not_signed_in;
                         result.message = "FX sign-in expired; run `fx login` or send a message to refresh.";
                         return result;
-                    }
-                } else if (std.mem.eql(u8, r, "no_team")) {
-                    if (!has_credits_data) {
+                    } else if (std.mem.eql(u8, r, "no_team")) {
                         result.status = Status.unavailable;
                         result.message = "Select a Vercel team (`fx teams`) to see AI Gateway usage.";
                         return result;
                     }
-                } else if (!has_credits_data) {
-                    result.status = Status.unavailable;
-                    result.message = "Usage is unavailable for the active FX provider.";
-                    return result;
                 }
+                result.status = Status.unavailable;
+                result.message = "Usage is unavailable for the active FX provider.";
+                return result;
             }
         } else if (std.mem.eql(u8, u_status, "failed")) {
             if (!has_credits_data) {
@@ -936,6 +931,9 @@ test "fx usage reads AI Gateway Token Pass, Codex limits, Grok limits, and sign-
 
     const signed_out = try fxUsage(arena, "{\"kind\":\"usage\",\"status\":\"unavailable\",\"reason\":\"no_gateway_sign_in\"}", null, 500);
     try std.testing.expectEqualStrings(Status.not_signed_in, signed_out.status);
+
+    const unavailable_no_reason = try fxUsage(arena, "{\"kind\":\"usage\",\"status\":\"unavailable\"}", null, 500);
+    try std.testing.expectEqualStrings(Status.unavailable, unavailable_no_reason.status);
 
     const broken = try fxUsage(arena, null, null, 500);
     try std.testing.expectEqualStrings(Status.@"error", broken.status);
