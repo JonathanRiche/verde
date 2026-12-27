@@ -1755,9 +1755,12 @@ pub const ProcessRegistry = struct {
             &conflict_observer,
         );
         if (force) {
+            const body = if (command.len > 0) command else "forced lease";
             for (result.affected_agents.items, 0..) |affected, index| {
                 if (notificationOwnerAlreadyQueued(result.affected_agents.items[0..index], affected.owner)) continue;
-                try self.appendNotificationInternal(allocator, workspace_id, affected.owner, command, now_ms);
+                // The lease is already committed above; advisory notifications
+                // must not turn a taken lease into an error reply.
+                self.appendNotificationInternal(allocator, workspace_id, affected.owner, body, now_ms) catch {};
             }
         }
         result.lease = &workspace_record.leases.items[lease_index];
@@ -2766,4 +2769,19 @@ test "build resource scoping serializes identical commands and lets different co
     var other_dir = try registry.acquireLease(a, "ws", "agent-c", "c3", "mise run dev-build", &.{other_repo}, false, 0, 102);
     defer other_dir.deinit(a);
     try std.testing.expectError(error.LeaseConflict, registry.acquireLease(a, "ws", "agent-d", "c4", "mise   run dev-build", &.{dev_build_b}, false, 0, 103));
+}
+
+test "forced lease with empty command succeeds and reports the acquired lease" {
+    const a = std.testing.allocator;
+    var registry = try ProcessRegistry.init(a, "force-empty-cmd");
+    defer registry.deinit(a);
+
+    var initial = try registry.acquireLease(a, "ws", "agent-a", "c1", "mise run build", &.{"build"}, false, 0, 1_000);
+    defer initial.deinit(a);
+
+    var forced = try registry.acquireLease(a, "ws", "agent-b", "c2", "", &.{"build"}, true, 0, 1_001);
+    defer forced.deinit(a);
+    try std.testing.expectEqualStrings("agent-b", forced.lease.owner);
+    try std.testing.expectEqual(@as(usize, 1), forced.affected_agents.items.len);
+    try std.testing.expectEqualStrings("agent-a", forced.affected_agents.items[0].owner);
 }

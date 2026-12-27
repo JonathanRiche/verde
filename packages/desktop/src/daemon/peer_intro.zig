@@ -220,7 +220,7 @@ pub fn buildStatusAlloc(
     }
 
     const profile_path = try router.profilePathAlloc(arena);
-    var loaded = profile_store.loadAtPath(arena, io, profile_path) catch profile_mod.OwnedProfiles{ .items = &.{} };
+    var loaded = try profile_store.loadAtPath(arena, io, profile_path);
     defer loaded.deinit(arena);
 
     var present_rids: std.ArrayList([]const u8) = .empty;
@@ -590,4 +590,40 @@ test "peer intro: endpoint selection skips unknown future transports and validat
     try std.testing.expectEqualStrings("direct_https", chosen.kind);
     try std.testing.expectEqualStrings("https://runtime.example.ts.net", chosen.https_url);
     try std.testing.expectEqualStrings("wss://runtime.example.ts.net/ws", chosen.wss_url.?);
+}
+
+test "peer intro: buildStatusAlloc propagates corrupt profile store error instead of revoking peers" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(base);
+    const bad_profiles = try std.fs.path.join(std.testing.allocator, &.{ base, "profiles.json" });
+    defer std.testing.allocator.free(bad_profiles);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = bad_profiles, .data = "{not valid json" });
+
+    var conn = try zqlite.open(":memory:", zqlite.OpenFlags.Create | zqlite.OpenFlags.EXResCode);
+    defer conn.close();
+    try peer_intro_store.initialize(conn);
+
+    var router = remote_hosts.Router.init(std.testing.allocator, .{
+        .profile_path = bad_profiles,
+        .dependencies = .{ .durable_credentials = false },
+    });
+    defer router.deinit();
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const res = buildStatusAlloc(
+        arena_state.allocator(),
+        std.testing.io,
+        conn,
+        &router,
+        base,
+        "rt_local",
+        "inst_local",
+        "Local",
+        true,
+        1_000,
+    );
+    try std.testing.expect(std.meta.isError(res));
 }

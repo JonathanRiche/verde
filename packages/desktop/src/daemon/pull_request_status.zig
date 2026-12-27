@@ -887,7 +887,7 @@ fn logLineContent(line: []const u8) []const u8 {
     // `2026-11-03T21:26:16.1737290Z `
     if (rest.len > 20 and rest[4] == '-' and rest[7] == '-' and rest[10] == 'T') {
         if (std.mem.indexOfScalar(u8, rest[0..@min(rest.len, 40)], ' ')) |space| {
-            if (rest[space - 1] == 'Z') rest = rest[space + 1 ..];
+            if (space > 0 and rest[space - 1] == 'Z') rest = rest[space + 1 ..];
         }
     }
     return std.mem.trimEnd(u8, rest, " \r");
@@ -1906,4 +1906,10 @@ test "caret-notation and OSC escapes are stripped from CI text, legitimate ^[ is
         .{ "unterminated ^[]8;;no end", "unterminated ^[]8;;no end" },
         .{ "caret ^ and ^[ alone", "caret ^ and ^[ alone" },
     }) |case| try testing.expectEqualStrings(case[1], try sanitizeText(arena, case[0], true));
+}
+
+test "logLineContent handles indented lines matching timestamp delimiters without underflow" {
+    const indented = "    - 1-23T45678901234567890";
+    try testing.expectEqualStrings(indented, logLineContent(indented));
+    try testing.expectEqualStrings("hello", logLineContent("job\tstep\t2026-11-03T21:26:16.1737290Z hello"));
 }
