@@ -363,6 +363,28 @@ describe('markdown mention rendering and sanitization', () => {
       '!',
     ])
   })
+
+  test('parseMentionFragmentHref rejects lookalike origins and external URLs', () => {
+    const frag = '#verde-mention=' + encodeURIComponent('chat:ws_1/th_2')
+    const prevLocation = (globalThis as { location?: unknown }).location
+    try {
+      ;(globalThis as { location?: unknown }).location = { origin: 'https://verde.example' }
+      expect(parseMentionFragmentHref(frag)?.thread_id).toBe('th_2')
+      expect(parseMentionFragmentHref(`/${frag}`)?.thread_id).toBe('th_2')
+      expect(parseMentionFragmentHref(`https://verde.example/${frag}`)?.thread_id).toBe('th_2')
+      expect(parseMentionFragmentHref(`https://verde.example/chat${frag}`)?.thread_id).toBe('th_2')
+      expect(parseMentionFragmentHref(`https://verde.example.evil.com/${frag}`)).toBeNull()
+      expect(parseMentionFragmentHref(`https://evil.com/${frag}`)).toBeNull()
+
+      delete (globalThis as { location?: unknown }).location
+      expect(parseMentionFragmentHref(frag)?.thread_id).toBe('th_2')
+      expect(parseMentionFragmentHref(`/${frag}`)?.thread_id).toBe('th_2')
+      expect(parseMentionFragmentHref(`https://evil.com/${frag}`)).toBeNull()
+    } finally {
+      if (prevLocation === undefined) delete (globalThis as { location?: unknown }).location
+      else (globalThis as { location?: unknown }).location = prevLocation
+    }
+  })
 })
 
 describe('remoteMentionCatalog', () => {
