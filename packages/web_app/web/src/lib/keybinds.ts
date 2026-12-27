@@ -335,7 +335,9 @@ export function matchKeyAction(event: KeyboardEvent, config: WebKeybindConfig = 
     return walksControls(event) ? null : 'focus_prompt'
   }
 
-  const key = event.key.toLowerCase()
+  // Shift turns a digit's character into a symbol. Other chords go by character:
+  // Option+digit types #, [ or | on many Mac layouts.
+  const key = event.shiftKey && /^Digit[0-9]$/.test(event.code) ? event.code.slice(-1) : event.key.toLowerCase()
   const configuredFocus = event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey
     ? config.directFocusLetters[key as 'h' | 'j' | 'k' | 'l']
     : undefined
