@@ -43,8 +43,8 @@ pub const CONVERSATION_ENV = [_][:0]const u8{ "CODEX_THREAD_ID", "CODEX_SESSION_
 /// level.
 pub const AGENT_ENV = [_][:0]const u8{ ENV_NAME, "VERDE_CALLER_TOKEN", ACCESS_ENV } ++ CONVERSATION_ENV;
 
-/// Whether this thread runs the agent of a supervised turn, in a process of its
-/// own. Set by the daemon's turn worker for as long as that agent runs.
+/// Whether this thread runs the agent of a supervised turn, or one beside the
+/// turns that is supervised. Set by the daemon for as long as that agent runs.
 pub threadlocal var turn_is_supervised = false;
 
 /// Executable names of agent CLIs. Not `cursor`: that is the editor, whose
@@ -397,19 +397,21 @@ test "only the agents Verde starts carry the mark" {
     defer env.deinit();
     for (AGENT_ENV) |name| try std.testing.expect(env.get(name) == null);
     defer turn_is_supervised = false;
-    for ([_]struct { typed_by_person: bool, scope: ?@import("own_scope.zig").Kind, supervised: bool = false, marked: bool }{
+    for ([_]struct { typed_by_person: bool, scope: ?@import("own_scope.zig").Kind, supervised: bool = false, for_all_chats: bool = false, marked: bool }{
         .{ .typed_by_person = false, .scope = .agent, .marked = true },
         .{ .typed_by_person = false, .scope = .agent, .supervised = true, .marked = true },
+        .{ .typed_by_person = false, .scope = .agent, .supervised = true, .for_all_chats = true, .marked = true },
         .{ .typed_by_person = true, .scope = .agent, .supervised = true, .marked = false },
         .{ .typed_by_person = false, .scope = null, .supervised = true, .marked = false },
     }) |case| {
         turn_is_supervised = case.supervised;
         var child = try process.spawn(allocator, std.testing.io, .{
-            .argv = &.{ "/bin/sh", "-c", if (case.marked and case.supervised)
+            .argv = &.{ "/bin/sh", "-c", if (case.marked and case.supervised and !case.for_all_chats)
                 "test \"$" ++ ENV_NAME ++ "$" ++ ACCESS_ENV ++ "\" = 1supervised"
             else
                 "test -n \"$" ++ ENV_NAME ++ "\" && test -z \"${" ++ ACCESS_ENV ++ "+x}\"" },
             .environ_map = &env,
+            .for_all_chats = case.for_all_chats,
             .scope = case.scope,
             .typed_by_person = case.typed_by_person,
         });

@@ -1985,14 +1985,20 @@ const SideRun = struct {
     limited: bool = false,
     /// Null when it is chosen later: then it could be any.
     provider: ?harness.Provider = null,
+    /// What this thread's agent was before.
+    was_supervised: bool = false,
 
-    /// Take no lock before calling.
+    /// Call `begin` and `end` on the thread that runs the agent. Take no lock
+    /// before calling.
     fn begin(self: *SideRun, daemon: *Daemon) void {
+        self.was_supervised = agent_origin.turn_is_supervised;
+        agent_origin.turn_is_supervised = true;
         lockDaemon(daemon);
         defer daemon.mutex.unlock();
         daemon.side_runs.append(&self.node);
     }
     fn end(self: *SideRun, daemon: *Daemon) void {
+        agent_origin.turn_is_supervised = self.was_supervised;
         lockDaemon(daemon);
         defer daemon.mutex.unlock();
         daemon.side_runs.remove(&self.node);
@@ -48928,8 +48934,11 @@ test "an agent that runs for a limited device beside the turns gets no more done
         var opened: usize = 0;
         /// Whether a tool and a command are refused as a supervised agent's.
         var held: [2]bool = .{ false, false };
+        /// Whether what it starts is told that it is supervised.
+        var told = false;
 
         fn calls(d: *Daemon) !void {
+            told = agent_origin.turn_is_supervised;
             var state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer state.deinit();
             const a = state.allocator();
@@ -48999,6 +49008,8 @@ test "an agent that runs for a limited device beside the turns gets no more done
             },
         }
         try std.testing.expectEqual(before + 1, H.runs);
+        try std.testing.expectEqual(supervised, H.told);
+        try std.testing.expect(!agent_origin.turn_is_supervised);
         for (0..2) |index| {
             errdefer std.debug.print("caller {d}: {s}\n", .{ index, H.approve[index][0..H.len[index]] });
             try std.testing.expectEqual(limited, std.mem.eql(u8, limited_device.AGENT_UNCLEAR, H.approve[index][0..H.len[index]]));

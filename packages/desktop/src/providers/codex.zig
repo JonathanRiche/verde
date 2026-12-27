@@ -1458,6 +1458,7 @@ pub const Client = struct {
             // to a pipe that this process reads to the end.
             .stdout = .ignore,
             .stderr = stderr,
+            .for_all_chats = true,
             // The app-server is shared across projects and outlives individual
             // workspaces. Keep its process cwd daemon-owned; request cwd is
             // carried explicitly by each thread/list/start/resume RPC.

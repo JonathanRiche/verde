@@ -19,6 +19,9 @@ pub const SpawnOptions = struct {
     request_resource_usage_statistics: bool = false,
     own_process_tree: bool = true,
     hide_window: bool = true,
+    /// For a server that runs the agents of all chats: it isn't told the level
+    /// of the one it is started for.
+    for_all_chats: bool = false,
     /// Gives the child a systemd scope of its own where the daemon has one, so
     /// running out of memory ends it alone. For agents and what they run; a
     /// short query is not worth the extra start.
@@ -307,7 +310,7 @@ pub fn spawn(
     defer if (agent_env) |*env_map| env_map.deinit();
     if (agent_env) |*env_map| {
         try env_map.put(agent_origin.ENV_NAME, "1");
-        if (agent_origin.turn_is_supervised) try env_map.put(agent_origin.ACCESS_ENV, "supervised");
+        if (agent_origin.turn_is_supervised and !options.for_all_chats) try env_map.put(agent_origin.ACCESS_ENV, "supervised");
     }
     const env_map = if (agent_env) |*marked| marked else base_env;
 
