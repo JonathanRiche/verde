@@ -2330,6 +2330,9 @@ const ChatTurn = struct {
     approval_decision: ?ApprovalDecision = null,
     /// Hashes of the ids of all requests so far, so that no two are the same.
     approval_ids: std.ArrayList(u64) = .empty,
+    /// Random, at the end of each of those ids. A turn that goes on after a
+    /// restart keeps its own id, and its agent may number from the start again.
+    approval_mark: ?[6]u8 = null,
     /// Keep tokens and keys out of text that streams in, the answer's and each
     /// tool call's own transcript's (by owned call id).
     answer_stream: secret_text.Stream = .{},
@@ -36236,8 +36239,9 @@ fn chatSinkApproval(context: ?*anyopaque, request: harness.ApprovalRequest) harn
     }
 }
 
-/// The texts of a request, and an id no earlier request of the turn had: some
-/// agents use one again, and an answer must reach only what it was given for.
+/// The texts of a request, and an id no earlier request of the turn had, also
+/// before a restart: some agents use one again, and an answer must reach only
+/// what it was given for.
 fn pendingApprovalAlloc(turn: *ChatTurn, request: harness.ApprovalRequest) !PendingApproval {
     const allocator = turn.allocator;
     var arena: std.heap.ArenaAllocator = .init(allocator);
@@ -36250,12 +36254,19 @@ fn pendingApprovalAlloc(turn: *ChatTurn, request: harness.ApprovalRequest) !Pend
     lockTurn(turn);
     defer turn.mutex.unlock();
     try turn.approval_ids.ensureUnusedCapacity(allocator, 1);
-    var call_id = try allocator.dupe(u8, request.call_id);
+    if (turn.approval_mark == null) {
+        var drawn: [6]u8 = undefined;
+        std.Io.Threaded.global_single_threaded.io().random(&drawn);
+        turn.approval_mark = drawn;
+    }
+    const mark = std.fmt.bytesToHex(turn.approval_mark.?, .lower);
+    // No agent runs in the stub, and its tests name the request.
+    var call_id = try if (turn.use_stub) allocator.dupe(u8, request.call_id) else std.fmt.allocPrint(allocator, "{s}#{s}", .{ request.call_id, mark });
     errdefer allocator.free(call_id);
     var number = turn.approval_ids.items.len;
     while (std.mem.indexOfScalar(u64, turn.approval_ids.items, std.hash.Wyhash.hash(0, call_id)) != null) {
         number += 1;
-        const next = try std.fmt.allocPrint(allocator, "{s}#{d}", .{ request.call_id, number });
+        const next = try std.fmt.allocPrint(allocator, "{s}#{d}#{s}", .{ request.call_id, number, mark });
         allocator.free(call_id);
         call_id = next;
     }
@@ -52713,12 +52724,13 @@ test "an answer reaches only the request it was given for, and only the first on
                 try std.testing.expectEqualStrings("not_found", try Ask.answer(&daemon, arena, wrong, "approve"));
             var other_decision: harness.ApprovalDecision = .approve;
             const other_asking = try std.Thread.spawn(.{}, Ask.other, .{ other_turn, &other_decision });
-            while (true) {
+            const other_id = while (true) {
                 const tail = try testPrRpc(&daemon, arena, "chat.turn.tail", .{ .turn_id = "elsewhere" });
-                if (tail.object.get("result").?.object.get("pending_approval").? == .object) break;
+                const waits = tail.object.get("result").?.object.get("pending_approval").?;
+                if (waits == .object) break waits.object.get("call_id").?.string;
                 sleepMs(5);
-            }
-            try std.testing.expectEqualStrings("not_found", try Ask.answer(&daemon, arena, "other", "approve"));
+            };
+            try std.testing.expectEqualStrings("not_found", try Ask.answer(&daemon, arena, other_id, "approve"));
             try std.testing.expectEqualStrings("not_found", testPrErrorCode(try testPrRpc(&daemon, arena, "chat.turn.approve", .{ .turn_id = "elsewhere", .call_id = id.*, .decision = "approve" })));
             // Both still wait: none of these counted as an answer.
             for ([_]*ChatTurn{ turn, other_turn }) |waits| {
@@ -52726,7 +52738,7 @@ test "an answer reaches only the request it was given for, and only the first on
                 defer waits.mutex.unlock();
                 try std.testing.expect(waits.pending_approval != null and waits.approval_decision == null);
             }
-            try std.testing.expectEqualStrings("", testPrErrorCode(try testPrRpc(&daemon, arena, "chat.turn.approve", .{ .turn_id = "elsewhere", .call_id = "other", .decision = "deny" })));
+            try std.testing.expectEqualStrings("", testPrErrorCode(try testPrRpc(&daemon, arena, "chat.turn.approve", .{ .turn_id = "elsewhere", .call_id = other_id, .decision = "deny" })));
             other_asking.join();
             try std.testing.expectEqual(harness.ApprovalDecision.deny, other_decision);
             try std.testing.expectEqualStrings("not_found", testPrErrorCode(try testPrRpc(&daemon, arena, "chat.turn.tail", .{ .turn_id = "asking", .approval_text = ids[0] })));
@@ -52736,6 +52748,105 @@ test "an answer reaches only the request it was given for, and only the first on
         asking.join();
         try std.testing.expectEqual(if (round == 0) harness.ApprovalDecision.deny else .approve, decision);
     }
+}
+
+test "after a restart each request is a new one, also where the agent uses the same id" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testStoreDbPath(&tmp);
+    defer allocator.free(path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const T = struct {
+        fn asks(turn: *ChatTurn, command: []const u8, decision: *harness.ApprovalDecision) void {
+            decision.* = chatSinkApproval(turn, .{
+                .call_id = "rpc-int:0",
+                .details = .{ .agent = "Codex", .kind = .command, .command = command },
+                .tool = .{ .call_id = "item-1", .title = "", .kind = .execute, .input = command },
+            });
+        }
+        fn waiting(d: *Daemon, a: std.mem.Allocator) ![]const u8 {
+            while (true) {
+                const tail = try testPrRpc(d, a, "chat.turn.tail", .{ .turn_id = "job" });
+                const pending = tail.object.get("result").?.object.get("pending_approval").?;
+                if (pending == .object) return pending.object.get("call_id").?.string;
+                sleepMs(5);
+            }
+        }
+        fn answer(d: *Daemon, a: std.mem.Allocator, call_id: []const u8) ![]const u8 {
+            return testPrErrorCode(try testPrRpc(d, a, "chat.turn.approve", .{ .turn_id = "job", .call_id = call_id, .decision = "approve" }));
+        }
+        /// Published on the agent's own thread, just after the request shows.
+        fn notified(d: *Daemon, count: i64) !void {
+            const svc = d.store_service.?;
+            for (0..2000) |_| {
+                {
+                    lockStoreService(svc);
+                    defer svc.mutex.unlock();
+                    var row = (try svc.store.conn.row("select count(*) from device_push_outbox where kind='approval_pending'", .{})).?;
+                    defer row.deinit();
+                    if (row.int(0) == count) return;
+                    try std.testing.expect(row.int(0) < count);
+                }
+                sleepMs(5);
+            }
+            return error.TestExpectedNotification;
+        }
+        fn stops(turn: *ChatTurn) void {
+            lockTurn(turn);
+            defer turn.mutex.unlock();
+            turn.cancel_requested = true;
+        }
+    };
+    var before: []const u8 = undefined;
+    {
+        var daemon = Daemon.init(allocator);
+        defer daemon.deinit();
+        try attachTestStoreService(&daemon, path);
+        defer detachTestStoreService(&daemon);
+        const conn = daemon.store_service.?.store.conn;
+        var grant = try access_store.createPairingGrant(std.testing.io, conn, .{ .access_protocol_version = 1, .scopes = &.{ "device:read", "device:write" } }, 1000);
+        defer grant.clear();
+        var device = try access_store.exchangePairingGrant(std.testing.io, conn, .{ .access_protocol_version = 1, .grant_id = &grant.grant_id, .pairing_token = .{ .bytes = &grant.pairing_token }, .device_label = "Phone" }, 2000);
+        defer device.clear();
+        const key = headless.push_seal.generateKeyPair(std.testing.io);
+        var key_buffer: [43]u8 = undefined;
+        try push.register(conn, allocator, std.testing.io, &device.device_id, "ios", "fixture-token", std.base64.url_safe_no_pad.Encoder.encode(&key_buffer, &key.public_key));
+
+        const turn = try appendTestChatTurn(&daemon, allocator, "job", "test", "/tmp", "Test", "work", .running, 1);
+        turn.daemon = &daemon;
+        turn.request.provider = .codex;
+        turn.request.access_mode = .supervised;
+        _ = try stageAcceptedChatTurn(&daemon, turn);
+        var decision: harness.ApprovalDecision = .approve;
+        const asking = try std.Thread.spawn(.{}, T.asks, .{ turn, "ls", &decision });
+        defer asking.join();
+        defer T.stops(turn);
+        before = try T.waiting(&daemon, arena);
+        try T.notified(&daemon, 1);
+    }
+    var daemon = Daemon.init(allocator);
+    defer daemon.deinit();
+    try attachTestStoreService(&daemon, path);
+    defer detachTestStoreService(&daemon);
+    try prepareRecoveredTurns(&daemon, &daemon.store_service.?.store, true);
+    const turn = daemon.findChatTurn("job").?;
+    turn.use_stub = false;
+    var decision: harness.ApprovalDecision = .deny;
+    const asking = try std.Thread.spawn(.{}, T.asks, .{ turn, "rm a", &decision });
+    {
+        defer asking.join();
+        errdefer T.stops(turn);
+        const now = try T.waiting(&daemon, arena);
+        try T.notified(&daemon, 2);
+        try std.testing.expectEqualStrings("not_found", try T.answer(&daemon, arena, before));
+        try std.testing.expect(turn.approval_decision == null);
+        for ([_][]const u8{ before, now }) |id| try std.testing.expect(std.mem.startsWith(u8, id, "rpc-int:0#"));
+        try std.testing.expectEqualStrings("", try T.answer(&daemon, arena, now));
+    }
+    try std.testing.expectEqual(harness.ApprovalDecision.approve, decision);
 }
 
 test "a turn that starts to wait just as an agent stops it follows the rule" {
