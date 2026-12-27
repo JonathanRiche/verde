@@ -497,7 +497,8 @@ pub const TransitionUpdate = struct {
 };
 
 /// Transitions a remote task and enqueues at most one delivery per
-/// `(task_id, link_id, status, summary)` transition when the link is active.
+/// `(task_id, link_id, status, summary)` transition when the link is active;
+/// for approvals, at most one per request.
 /// Returns `true` if a delivery was enqueued or state changed.
 pub fn transitionTask(conn: zqlite.Conn, update: TransitionUpdate) !bool {
     const state_name = update.state.wireName();
@@ -566,7 +567,9 @@ pub fn transitionTask(conn: zqlite.Conn, update: TransitionUpdate) !bool {
         update.turn_id,
     });
 
-    if (update.state.shouldDeliver()) {
+    // Null when there is no request to go by; then the text decides.
+    const request_delivered = try approvalRequestDelivered(conn, update);
+    if (update.state.shouldDeliver() and !(request_delivered orelse false)) {
         try conn.exec(
             \\insert or ignore into remote_deliveries(
             \\ task_id,link_id,revision,status,summary,host_label,runtime_id,workspace_id,local_thread_id,title,approval_json
@@ -576,15 +579,30 @@ pub fn transitionTask(conn: zqlite.Conn, update: TransitionUpdate) !bool {
             \\join remote_links l on l.parent_workspace_id=t.parent_workspace_id and l.parent_thread_id=t.parent_thread_id
             \\ and l.runtime_id=t.runtime_id and l.workspace_id=t.workspace_id and l.local_thread_id=t.local_thread_id
             \\where t.turn_id=? and l.delivery_enabled=1
-            \\and not exists(
+            \\and (? or not exists(
             \\ select 1 from remote_deliveries d
             \\ where d.task_id=t.turn_id and d.link_id=l.link_id and d.status=t.state and d.summary=t.summary
-            \\)
-        , .{update.turn_id});
+            \\))
+        , .{ update.turn_id, request_delivered != null });
     }
 
     try conn.execNoArgs("release remote_task_transition");
     return true;
+}
+
+/// Whether an earlier delivery of this task told about the same approval
+/// request; null when `update` names none.
+fn approvalRequestDelivered(conn: zqlite.Conn, update: TransitionUpdate) !?bool {
+    if (update.state != .waiting_approval) return null;
+    const request = approvalRequestKey(update.approval_json) orelse return null;
+    var rows = try conn.rows("select approval_json from remote_deliveries where task_id=? and status='waiting_approval'", .{update.turn_id});
+    defer rows.deinit();
+    while (rows.next()) |row| {
+        const earlier = approvalRequestKey(row.nullableText(0)) orelse continue;
+        if (std.mem.eql(u8, &earlier, &request)) return true;
+    }
+    if (rows.err) |err| return err;
+    return false;
 }
 
 /// Records an unreachable observation for a non-terminal remote task.
@@ -889,7 +907,25 @@ pub const ApprovalDetails = struct {
     message: []const u8,
     /// As the other machine prepared it; an older Verde didn't.
     card: ?ApprovalSummary = null,
+    /// Title and body in one text, the same for both shapes.
+    full_text: []const u8,
 };
+
+/// Tells one approval request of a turn from the next, whichever shape the
+/// host reports it in. The id alone is not enough: some providers ask twice
+/// under one id. Null when the host names no request.
+pub fn approvalRequestKey(approval_json: ?[]const u8) ?[32]u8 {
+    var arena_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer arena_state.deinit();
+    const details = extractApprovalDetails(arena_state.allocator(), approval_json) orelse return null;
+    if (details.call_id.len == 0) return null;
+    var hasher: std.crypto.hash.sha2.Sha256 = .init(.{});
+    hasher.update(details.call_id);
+    hasher.update(&.{0});
+    hasher.update(details.full_text);
+    const digest = hasher.finalResult();
+    return std.fmt.bytesToHex(digest[0..16].*, .lower);
+}
 
 pub fn extractApprovalDetails(arena: std.mem.Allocator, approval_json: ?[]const u8) ?ApprovalDetails {
     const raw = approval_json orelse return null;
@@ -904,7 +940,8 @@ pub fn extractApprovalDetails(arena: std.mem.Allocator, approval_json: ?[]const 
             const body = if (parsed.object.get("body")) |b| (if (b == .string) b.string else "") else "";
             const request = parsed.object.get("request") orelse std.json.Value.null;
             const card = if (request == .object) readCard(arena, request.object.get("card")) else null;
-            return .{ .call_id = cid.string, .title = title, .message = body, .card = card };
+            const full_text = std.fmt.allocPrint(arena, "{s}\n{s}", .{ title, body }) catch return null;
+            return .{ .call_id = cid.string, .title = title, .message = body, .card = card, .full_text = full_text };
         }
     }
     var it = parsed.object.iterator();
@@ -930,6 +967,7 @@ pub fn extractApprovalDetails(arena: std.mem.Allocator, approval_json: ?[]const 
             .title = if (first_line.len > 0) first_line else "Tool approval needed",
             .message = msg,
             .card = card,
+            .full_text = msg,
         };
     }
     return null;

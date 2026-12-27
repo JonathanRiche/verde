@@ -23079,7 +23079,7 @@ fn applyRemoteTaskJson(
     if (changed) {
         publishCompanionsChange(daemon, svc, task.companion_id);
         if (mapped == .waiting_approval) {
-            enqueueRemoteCrewPush(svc.store.conn, arena, local_runtime_id, task, mapped, summary, now_ms);
+            enqueueRemoteCrewPush(svc.store.conn, arena, local_runtime_id, task, mapped, summary, approval_json, now_ms);
             notePushOutboxEnqueued(daemon);
         }
     }
@@ -23155,7 +23155,7 @@ fn applyRemoteTailJson(
     if (changed) {
         publishCompanionsChange(daemon, svc, task.companion_id);
         if (mapped == .waiting_approval) {
-            enqueueRemoteCrewPush(svc.store.conn, arena, local_runtime_id, task, mapped, summary, now_ms);
+            enqueueRemoteCrewPush(svc.store.conn, arena, local_runtime_id, task, mapped, summary, approval_json, now_ms);
             notePushOutboxEnqueued(daemon);
         }
     }
@@ -23170,13 +23170,21 @@ fn enqueueRemoteCrewPush(
     task: remote_hosts_store.RemoteTask,
     state: remote_hosts_store.TaskState,
     summary: []const u8,
+    approval_json: ?[]const u8,
     now_ms: i64,
 ) void {
+    // This computer and the phone both show one notification per turn and kind.
+    // The turn is not one of this computer's, so nothing looks it up, and
+    // naming the request in it makes each request its own notification.
+    const turn_id = if (remote_hosts_store.approvalRequestKey(approval_json)) |request|
+        std.fmt.allocPrint(arena, "{s}:{s}", .{ task.turn_id, request }) catch task.turn_id
+    else
+        task.turn_id;
     var payload: push.Payload = .{
         .runtime_id = local_runtime_id,
         .workspace_id = task.parent_workspace_id,
         .thread_id = task.parent_thread_id,
-        .turn_id = task.turn_id,
+        .turn_id = turn_id,
         .kind = state.wireName(),
         .title = if (task.title.len > 0) task.title else task.local_thread_id,
         .snippet = summary,
@@ -56843,6 +56851,124 @@ test "an agent stops a turn waiting for an approval only where it could answer i
         try std.testing.expectEqualStrings("companion_restricted", try S.failed(&daemon, arena, "turn-remote", .{ .via_mcp = true, .caller_token = otto_token }));
         try std.testing.expectEqualStrings("companion_caller_required", try S.failed(&daemon, arena, "turn-remote", .{ .via_mcp = true }));
     }
+}
+
+test "every approval request of a remote turn notifies once" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const svc = daemon.store_service.?;
+    const conn = svc.store.conn;
+
+    const RUNTIME_ID = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    const key = headless.push_seal.generateKeyPair(std.testing.io);
+    {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        var device = try push.createTestDevice(conn);
+        defer device.clear();
+        var key_buffer: [43]u8 = undefined;
+        try push.register(conn, arena, std.testing.io, &device.device_id, "android", "fixture-token", std.base64.url_safe_no_pad.Encoder.encode(&key_buffer, &key.public_key));
+        _ = try remote_hosts_store.upsertRemoteLink(conn, arena, .{
+            .parent_workspace_id = "verde-companions",
+            .parent_thread_id = "cmp-thread-1",
+            .companion_id = "cmp_1",
+            .runtime_id = RUNTIME_ID,
+            .host_label = "lightning",
+            .workspace_id = "ws-remote",
+            .local_thread_id = "rt-1",
+            .title = "Fix CI",
+            .provider = "codex",
+            .now_ms = 1000,
+        });
+        _ = try remote_hosts_store.insertSendingTask(conn, .{
+            .turn_id = "turn-1",
+            .runtime_id = RUNTIME_ID,
+            .instance_id = "",
+            .profile_id = "prof-1",
+            .host_label = "lightning",
+            .workspace_id = "ws-remote",
+            .local_thread_id = "rt-1",
+            .title = "Fix CI",
+            .parent_workspace_id = "verde-companions",
+            .parent_thread_id = "cmp-thread-1",
+            .companion_id = "cmp_1",
+            .prompt_json = "{}",
+            .now_ms = 1000,
+        });
+    }
+    const task = (try remote_hosts_store.findRemoteTask(conn, arena, "turn-1")).?;
+
+    // A host tells about a turn as a task or as the turn's tail.
+    const Answer = union(enum) { task: []const u8, tail: []const u8 };
+    const WATCH =
+        \\{{"revision":{d},"task":{{"status":"input_required","statusMessage":"Run a command\nmake","inputRequests":{{"{s}":{{"method":"elicitation/create","params":{{"message":"Run a command\nmake"}}}}}}}}}}
+    ;
+    const RUNNING = "{\"revision\":2,\"task\":{\"status\":\"working\",\"statusMessage\":\"\"}}";
+    const TAIL =
+        \\{{"result":{{"status":"waiting_approval","reply_text":"Working on it","pending_approval":{{"call_id":"{s}","title":"Run a command","body":"{s}"}}}}}}
+    ;
+    const call_1 = try std.fmt.allocPrint(arena, WATCH, .{ 1, "call-1" });
+    const Step = struct { answer: Answer, sent: i64 };
+    for ([_]Step{
+        .{ .answer = .{ .task = call_1 }, .sent = 1 },
+        .{ .answer = .{ .task = call_1 }, .sent = 1 },
+        .{ .answer = .{ .tail = try std.fmt.allocPrint(arena, TAIL, .{ "call-1", "make" }) }, .sent = 1 },
+        .{ .answer = .{ .task = RUNNING }, .sent = 1 },
+        // Asks for the same thing again, then once more without a pause.
+        .{ .answer = .{ .task = try std.fmt.allocPrint(arena, WATCH, .{ 3, "call-2" }) }, .sent = 2 },
+        .{ .answer = .{ .tail = try std.fmt.allocPrint(arena, TAIL, .{ "call-3", "make" }) }, .sent = 3 },
+        // Asks something else under the same id.
+        .{ .answer = .{ .tail = try std.fmt.allocPrint(arena, TAIL, .{ "call-3", "make test" }) }, .sent = 4 },
+        // A host that does not say which request it is about.
+        .{ .answer = .{ .task = RUNNING }, .sent = 4 },
+        .{ .answer = .{ .tail = "{\"result\":{\"status\":\"waiting_approval\",\"reply_text\":\"Hm\"}}" }, .sent = 5 },
+        .{ .answer = .{ .task = RUNNING }, .sent = 5 },
+        .{ .answer = .{ .tail = "{\"result\":{\"status\":\"waiting_approval\",\"reply_text\":\"Hm\"}}" }, .sent = 5 },
+    }, 0..) |step, i| {
+        errdefer std.debug.print("step {d}\n", .{i});
+        switch (step.answer) {
+            .task => |json| _ = applyRemoteTaskJson(&daemon, svc, arena, "local-runtime", task, try std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{}), 3000),
+            .tail => |json| _ = applyRemoteTailJson(&daemon, svc, arena, "local-runtime", task, json, null, 3000),
+        }
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        for ([_][]const u8{
+            "select count(*) from device_push_outbox where kind='waiting_approval'",
+            "select count(*) from remote_deliveries where task_id='turn-1' and status='waiting_approval'",
+        }) |sql| {
+            var count = (try conn.row(sql, .{})).?;
+            defer count.deinit();
+            try std.testing.expectEqual(step.sent, count.int(0));
+        }
+    }
+
+    // The phone drops a turn and kind it has already shown, so each request
+    // needs its own turn id there. The kind stays the one that has no answer buttons.
+    lockStoreService(svc);
+    defer svc.mutex.unlock();
+    var rows = try conn.rows("select sealed_payload from device_push_outbox order by id", .{});
+    defer rows.deinit();
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    while (rows.next()) |row| {
+        const payload = try std.json.parseFromSliceLeaky(push.Payload, arena, try headless.push_seal.open(arena, key.secret_key, row.text(0)), .{});
+        try std.testing.expectEqualStrings("waiting_approval", payload.kind);
+        try std.testing.expect(std.mem.startsWith(u8, payload.turn_id, "turn-1") and payload.turn_id.len <= 256);
+        try std.testing.expect(!(try seen.getOrPut(arena, payload.turn_id)).found_existing);
+    }
+    try std.testing.expectEqual(@as(u32, 5), seen.count());
+    try std.testing.expect(seen.contains("turn-1"));
 }
 
 test "only a remote turn known not to wait may be stopped" {
