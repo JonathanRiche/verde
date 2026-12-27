@@ -10511,6 +10511,37 @@ pub const AppState = struct {
         return false;
     }
 
+    /// Boxes that send without the composer keep the chat they were opened for.
+    /// False when that one is not open in the current workspace any more.
+    pub fn selectPromptChat(self: *AppState, local_thread_id: []const u8) bool {
+        if (self.project_controller.projects.items.len == 0) return false;
+        const project = &self.project_controller.projects.items[self.project_controller.selected_index];
+        const thread_index = project.openThreadIndexById(local_thread_id) orelse return false;
+        if (project.currentThreadIndex() == thread_index) return true;
+        project.selected_thread_index = thread_index;
+        self.syncPaletteComposerFromDraft();
+        return true;
+    }
+
+    /// Afterwards the composer belongs to the shown chat again. A prompt that
+    /// waits in the other one's composer brings that chat's tab to the front.
+    pub fn leavePromptChat(self: *AppState) void {
+        const project_index = self.project_controller.selected_index;
+        const project = &self.project_controller.projects.items[project_index];
+        const selected = project.currentThreadIndex();
+        project.selectFocusedPaneChat();
+        if (project.currentThreadIndex() == selected) return;
+        const thread = &project.threads.items[selected];
+        if (thread.currentDraft().len > 0 or thread.draftImageCount() > 0) {
+            if (project.workspace_layout.visibleChatPaneIdForThread(selected)) |pane_id| {
+                _ = self.focusWorkspacePane(project_index, pane_id);
+                return;
+            }
+        }
+        self.noteTranscriptSelectionChanged();
+        self.syncPaletteComposerFromDraft();
+    }
+
     pub fn attachClipboardImageToCurrentDraft(self: *AppState) bool {
         if (self.project_controller.projects.items.len == 0) return false;
         if (self.paletteComposerEditBlocked()) return true;
@@ -22814,11 +22845,15 @@ test "tabs keep their chats when another one than the shown is selected" {
     try expectTabsKeepTheirChats(.wrong_chat_selected);
 }
 
+test "tabs keep their chats when one is closed with a prompt box open for it" {
+    try expectTabsKeepTheirChats(.closed_elsewhere_with_a_box_open);
+}
+
 test "tabs keep their chats when an agent sets a draft in the tab beside" {
     try expectTabsKeepTheirChats(.draft_set_beside);
 }
 
-const TabStepForTest = enum { archived_elsewhere, moved_elsewhere, pinned_closed_elsewhere, archived_elsewhere_unsaved_focus, archived_elsewhere_other_tab, reopened_elsewhere_unsaved_focus, archived_here, draft_set_beside, wrong_chat_selected };
+const TabStepForTest = enum { archived_elsewhere, moved_elsewhere, pinned_closed_elsewhere, archived_elsewhere_unsaved_focus, archived_elsewhere_other_tab, reopened_elsewhere_unsaved_focus, archived_here, draft_set_beside, wrong_chat_selected, closed_elsewhere_with_a_box_open };
 
 fn expectTabsKeepTheirChats(step: TabStepForTest) !void {
     const allocator = std.testing.allocator;
@@ -22984,6 +23019,37 @@ fn expectTabsKeepTheirChats(step: TabStepForTest) !void {
             }
             try std.testing.expect(state.routePaletteComposerTextInput("x"));
             try std.testing.expect(std.mem.find(u8, state.currentDraft(), "x") != null);
+        },
+        .closed_elsewhere_with_a_box_open => {
+            const prompt_box = @import("ui/agent_prompt_popover.zig");
+            const design_prompt = "{\"payload\":{\"prompt\":\"make it blue\",\"selection\":{\"mode\":\"element\"},\"target\":\"chat:two\"}}";
+            const enter: palette.event.KeyEvent = .{ .key = .@"return", .down = true };
+            try Chats.refresh(&state, 1, &.{ one, two, three }, all, 0);
+            try std.testing.expect(state.focusWorkspacePane(0, 2));
+            state.lifecycle.dirty = false;
+            defer prompt_box.deinitForTest(&state);
+            prompt_box.open(&state, .{ .anchor = .{}, .path = "/tmp/tabs/a.zig", .first_line = 1, .last_line = 1, .selection_text = "const a = 1;" });
+            try std.testing.expect(prompt_box.handleTextInput(&state, "rename it"));
+            state.lifecycle.dirty = false;
+            try Chats.refresh(&state, 2, &.{ one, three }, without, 1);
+            // Neither prompt goes to a chat it was not meant for.
+            try std.testing.expect(prompt_box.handleKeyDown(&state, &enter));
+            try std.testing.expect(prompt_box.isOpen());
+            state.handleInspectorPromptSubmitted(design_prompt);
+            try Chats.expect(&state, "*1:one 3:three");
+            for ([_][]const u8{ "draft one", "draft three" }, state.project_controller.projects.items[0].threads.items) |draft, *thread| {
+                try std.testing.expectEqualStrings(draft, thread.currentDraft());
+            }
+            // Open again, the chat gets both below its draft, and its tab shows them.
+            for (0..2) |box| {
+                state.lifecycle.dirty = false;
+                try Chats.refresh(&state, 3 + box, &.{ one, two, three }, all, 0);
+                try std.testing.expect(state.focusWorkspacePane(0, 1));
+                if (box == 0) _ = prompt_box.handleKeyDown(&state, &enter) else state.handleInspectorPromptSubmitted(design_prompt);
+                try std.testing.expect(!prompt_box.isOpen());
+                try Chats.expect(&state, "1:one *2:two 3:three");
+                try std.testing.expect(std.mem.find(u8, state.currentDraft(), if (box == 0) "rename it" else "make it blue") != null);
+            }
         },
         .draft_set_beside => {
             try Chats.refresh(&state, 1, &.{ one, two, three }, all, 0);

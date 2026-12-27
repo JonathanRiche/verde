@@ -1,8 +1,9 @@
 //! "Ask agent" popover: an instruction field floating next to a line
 //! selection (file viewer, Changes diff). On send it formats the message
 //! every client shares (`verde_remote.selection_prompt`) and delivers it to
-//! the focused tab's chat, or the workspace's current chat when that tab has
-//! none (file tabs):
+//! the chat that was in the focused tab when it opened, or the workspace's
+//! current chat when that tab had none (file tabs). If that chat is closed
+//! meanwhile, the popover stays open with the text and says so:
 //! - idle chat with a clean composer: sent right away;
 //! - chat mid-turn with a clean composer: queued as a follow-up (steer for
 //!   Codex), the same as queuing from the composer;
@@ -91,6 +92,8 @@ var request_text: std.ArrayList(u8) = .empty;
 var request_first: u32 = 1;
 var request_last: u32 = 1;
 var request_side: ?Side = null;
+/// Local id of the chat the prompt goes to; empty when there was none.
+var request_chat: std.ArrayList(u8) = .empty;
 
 var field: text_edit.Field = .{ .multiline = true, .max_bytes = MAX_INSTRUCTION_BYTES };
 var field_drag: bool = false;
@@ -123,6 +126,11 @@ pub fn open(state: *AppState, request: Request) void {
     request_path.appendSlice(page, request.path) catch return;
     const capped = request.selection_text[0..@min(request.selection_text.len, selection_prompt.MAX_SELECTION_BYTES)];
     request_text.appendSlice(page, capped) catch return;
+    request_chat.clearRetainingCapacity();
+    if (targetThreadIndex(state)) |index| {
+        const project = &state.project_controller.projects.items[state.project_controller.selected_index];
+        request_chat.appendSlice(page, project.threads.items[index].local_thread_id) catch return;
+    }
     request_anchor = request.anchor;
     request_first = request.first_line;
     request_last = @max(request.last_line, request.first_line);
@@ -141,6 +149,11 @@ pub fn close(state: *AppState) void {
     field_drag = false;
     field.clear();
     state.markDirty();
+}
+
+pub fn deinitForTest(state: *AppState) void {
+    is_open = false;
+    field.deinit(state.allocator);
 }
 
 // ------------------------------------------------------------------
@@ -646,15 +659,15 @@ fn submit(state: *AppState) void {
 
 /// Delivers `text` to the target chat. False keeps the popover open.
 fn deliver(state: *AppState, text: []const u8) bool {
-    const thread_index = targetThreadIndex(state) orelse {
+    if (request_chat.items.len == 0) {
         state.setSidebarNotice("No chat to send to. Open a chat in this workspace first.");
         return false;
-    };
-    const project = &state.project_controller.projects.items[state.project_controller.selected_index];
-    if (project.selected_thread_index != thread_index) {
-        project.selected_thread_index = thread_index;
-        state.syncPaletteComposerFromDraft();
     }
+    if (!state.selectPromptChat(request_chat.items)) {
+        state.setSidebarNotice("Not sent: the chat this prompt is for is no longer open here. Your text is still in the box.");
+        return false;
+    }
+    defer state.leavePromptChat();
     const thread = state.currentThreadMutable();
     const draft = std.mem.trim(u8, state.currentDraft(), &std.ascii.whitespace);
     const busy = thread.isSendPending();
