@@ -23213,8 +23213,8 @@ test "closing the window right after picking a companion's level keeps the level
     var written = (try storage.loadPendingStateSpool(allocator)).?;
     defer written.deinit();
     for (written.value.current.projects) |project| {
-        if (!std.mem.eql(u8, project.id, home)) continue;
-        try std.testing.expectEqual(AccessMode.supervised, project.threads[0].access_mode);
+        if (!std.mem.eql(u8, project.id.?, home)) continue;
+        try std.testing.expectEqual(AccessMode.supervised, project.threads.?[0].access_mode.?);
         break;
     } else return error.TestExpectedCompanionChat;
 

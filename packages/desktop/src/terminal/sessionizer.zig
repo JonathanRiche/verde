@@ -49786,7 +49786,8 @@ test "a supervised companion moves only to an agent that asks before it acts" {
     }
 
     // The web app and the phones change her settings and her chat's one by one.
-    const client_id = try registerTestClientId(&daemon, arena);
+    const client_id = try registerTestClientId(&daemon, allocator);
+    defer allocator.free(client_id);
     const W = struct {
         fn save(d: *Daemon, a: std.mem.Allocator, client: []const u8, thread_id: []const u8, provider: []const u8, level: ?[]const u8) ![]const u8 {
             const reply = try testPrRpc(d, a, store_protocol.METHOD_CHAT_THREAD_UPSERT, .{
