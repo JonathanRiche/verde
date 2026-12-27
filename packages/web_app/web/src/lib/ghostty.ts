@@ -206,11 +206,13 @@ export function paintGhostty(canvas: HTMLCanvasElement, input: PaintInput): Pain
 
       let fg = default_fg
       let bg = default_bg
+      let bold = false
       let dim = false
       let invisible = false
       if (live) {
         if (live.fg) fg = live.fg
         if (live.bg) bg = live.bg
+        bold = Boolean((live.f ?? 0) & 1)
         dim = Boolean((live.f ?? 0) & 2)
         invisible = Boolean((live.f ?? 0) & 16)
       } else if (style) {
@@ -221,6 +223,7 @@ export function paintGhostty(canvas: HTMLCanvasElement, input: PaintInput): Pain
           fg = bg
           bg = swap
         }
+        bold = style.bold
         dim = style.dim
         invisible = style.invisible
       }
@@ -233,9 +236,9 @@ export function paintGhostty(canvas: HTMLCanvasElement, input: PaintInput): Pain
       }
       if (glyph && glyph !== ' ' && !invisible && !isCsiJunk(glyph)) {
         ctx.fillStyle = dim ? fade(fg, 0.65) : fg
-        if ((live?.f ?? 0) & 1) ctx.font = `bold ${font_px}px ${FONT_STACK}`
+        if (bold) ctx.font = `bold ${font_px}px ${FONT_STACK}`
         ctx.fillText(glyph, left, top + cell_h / 2)
-        if ((live?.f ?? 0) & 1) ctx.font = `${font_px}px ${FONT_STACK}`
+        if (bold) ctx.font = `${font_px}px ${FONT_STACK}`
       }
       x += width
     }
