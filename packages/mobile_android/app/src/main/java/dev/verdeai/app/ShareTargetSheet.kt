@@ -571,7 +571,8 @@ internal suspend fun sendSharedBatch(
     val updatedComposer = decodeShareComposer(core, composerSelector) ?: initialComposer
     val revision = updatedComposer.draft.revision
     val threadView = decodeShareThread(core, threadSelector)
-    val running = threadView?.turn != null
+    // A finished turn stays on the view; only a live one takes a queued follow-up.
+    val running = threadView?.turn?.let { activeTurn(it.status) } == true
 
     val sendOp = dispatchAndAwait(core) { id, n, w ->
         if (running) {

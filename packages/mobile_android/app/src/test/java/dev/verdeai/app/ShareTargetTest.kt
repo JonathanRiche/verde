@@ -2,19 +2,27 @@ package dev.verdeai.app
 
 import android.content.Intent
 import android.net.Uri
+import android.os.Looper
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
 import androidx.test.core.app.ApplicationProvider
 import dev.verdeai.core.*
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import java.io.File
+import java.util.concurrent.CopyOnWriteArrayList
 
 @RunWith(RobolectricTestRunner::class)
 class ShareTargetTest {
@@ -244,5 +252,80 @@ class ShareTargetTest {
         compose.onNodeWithText("PDF").assertIsDisplayed()
         compose.onNodeWithText("Architecture Spec.pdf").assertIsDisplayed()
         compose.onNodeWithText("PDF · 2.0 MB").assertIsDisplayed()
+    }
+
+    /**
+     * A chat keeps its last turn after the reply ended: sharing there sends a message, and only a
+     * reply still going (one waiting for approval too) gets a queued follow-up.
+     */
+    @Test
+    fun sharingQueuesAFollowupOnlyWhileTheChatIsReplying() {
+        val store = object : SecureStore {
+            override suspend fun get(key: String): String? = if (key == HostsModel.CATALOG_KEY)
+                CoreJson.encodeToString(HostCatalog(listOf(SavedHost("alpha", "Studio")), "alpha")) else null
+            override suspend fun put(key: String, value: String) {}
+            override suspend fun delete(key: String) {}
+        }
+        val core = ShareCore()
+        val models = ViewModelStore()
+        val hosts = ViewModelProvider(models, object : ViewModelProvider.Factory {
+            @Suppress("UNCHECKED_CAST")
+            override fun <T : ViewModel> create(modelClass: Class<T>): T = HostsModel(store) { saved ->
+                CoreHost.create(Config(1, saved.id, saved.label, null, null, 1, "", 0uL), EffectExecutor(store, saved.id), core)
+            } as T
+        })[HostsModel::class.java]
+        try {
+            compose.waitUntil(5000) { shadowOf(Looper.getMainLooper()).idle(); hosts.currentCoreOrNull("alpha") != null }
+            val chat = ShareDestination("alpha", "Studio", "chat-fixture-ws", "chat-fixture-thread", "Chat", "")
+            val statuses = listOf(
+                null to false, "completed" to false, "failed" to false, "aborted" to false, "interrupted" to false,
+                "working" to true, "waiting" to true, "accepted" to true, "running" to true, "waiting_approval" to true,
+            )
+            for ((status, queued) in statuses) {
+                core.turnStatus = status
+                core.submitted.clear()
+                assertNull("$status", runBlocking { sendSharedBatch(hosts, chat, "Look at this", emptyList()) })
+                val sent = core.submitted.single()
+                assertEquals("$status", queued, sent is EventFollowupSubmit && sent.kind == EventFollowupSubmitKind.queue)
+            }
+        } finally {
+            models.clear()
+        }
+    }
+
+    /** One ready host with the d06 chat, whose turn has [turnStatus]; every intent succeeds at once. */
+    private class ShareCore : CoreBridge {
+        @Volatile var turnStatus: String? = null
+        val submitted = CopyOnWriteArrayList<Event>()
+        private val operations = CopyOnWriteArrayList<Operation>()
+        private var sequence = 0
+        private val row = HostView("alpha", "Studio", null, "rt-alpha", null, "ready", Lifecycle.foreground, "paired", "ready",
+            emptyList(), emptyList(), null, null, false, null)
+
+        override fun create(config: ByteArray) = 1L
+        override fun handle(host: Long, event: ByteArray): ByteArray {
+            when (val e = CoreJson.decodeFromString<Event>(event.decodeToString())) {
+                is EventDraftSet -> operations += Operation(e.intent_id, "succeeded", null)
+                is EventSend -> { submitted += e; operations += Operation(e.intent_id, "succeeded", null) }
+                is EventFollowupSubmit -> { submitted += e; operations += Operation(e.intent_id, "succeeded", null) }
+                else -> Unit
+            }
+            return CoreJson.encodeToString(EffectBatch(1, "1", listOf(
+                EffectStateChanged("s${sequence++}", "1", "1", listOf("hosts", "operations"))))).encodeToByteArray()
+        }
+        override fun query(host: Long, selector: String): ByteArray = when {
+            selector == "operations" -> CoreJson.encodeToString(OperationsQuery(1, "1", OperationsView(operations.toList()), null))
+            selector.startsWith("composer:") -> fixture("composer-idle")
+            selector.startsWith("thread:") -> thread()
+            else -> CoreJson.encodeToString(HostsQuery(1, "1", HostsView(listOf(row), emptyList()), null))
+        }.encodeToByteArray()
+        override fun free(host: Long) {}
+
+        private fun thread(): String {
+            val query = CoreJson.decodeFromString<ThreadQuery>(fixture("thread-running"))
+            val data = query.data!!
+            return CoreJson.encodeToString(query.copy(data = data.copy(turn = turnStatus?.let { data.turn!!.copy(status = it) })))
+        }
+        private fun fixture(name: String) = ShareTargetTest::class.java.getResource("/fixtures/d06/$name.json")!!.readText()
     }
 }
