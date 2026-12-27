@@ -1497,7 +1497,8 @@ test "grok supervised turns on an old version ask for an update, full access run
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    // Answers like an old release, and notes how each process was started.
+    // Answers like an old release, and notes how each process was started and
+    // each session it opens, before the answer: after the last one it is stopped.
     const executable = try acp.writeTestScriptAlloc(allocator, tmp.dir,
         \\#!/bin/sh
         \\echo "$@" >> "$(dirname "$0")/args"
@@ -1505,8 +1506,9 @@ test "grok supervised turns on an old version ask for an update, full access run
         \\  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
         \\  case "$line" in
         \\  *'"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"authMethods":[{"id":"cached_token"}],"agentCapabilities":{"loadSession":true},"_meta":{"agentVersion":"0.2.13"}}}\n' "$id" ;;
-        \\  *'"session/'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s-1"}}\n' "$id"
-        \\    echo session >> "$(dirname "$0")/args" ;;
+        \\  *'"session/prompt"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+        \\  *'"session/'*) echo session >> "$(dirname "$0")/args"
+        \\    printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s-1"}}\n' "$id" ;;
         \\  *) printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
         \\  esac
         \\done
