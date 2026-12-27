@@ -128,9 +128,26 @@ fn refuseGitFolder(io: std.Io, dir: std.Io.Dir) Error!void {
     if (belongsToGit(io, buffer[0..len])) return error.BelongsToGit;
 }
 
-/// Whether the file is an ordinary one of the workspace. Names that begin with
-/// a dot, and `verde.toml`, are where programs keep what they run and with which
-/// rights, and folders that `verde.toml` adds may lie anywhere.
+/// Whether a device limited to supervised work gets at the folder `path` of the
+/// workspace folder `root`: to write files there, and to have an agent work
+/// there, which changes without asking what lies in its folder. Names that begin
+/// with a dot are where programs keep what they run and with which rights. Both
+/// paths must be the real ones.
+pub fn openToDevice(io: std.Io, root: []const u8, path: []const u8) bool {
+    if (!isBelow(io, root, path)) return false;
+    var parts = std.mem.tokenizeAny(u8, path[root.len..], "/\\");
+    while (parts.next()) |part| if (part[0] == '.') return false;
+    return !belongsToGit(io, path);
+}
+
+/// Whether the folder `path` is `root` or lies in it. Both must be real paths.
+pub fn isBelow(_: std.Io, root: []const u8, path: []const u8) bool {
+    if (root.len == 0 or !std.mem.startsWith(u8, path, root)) return false;
+    return path.len == root.len or std.fs.path.isSep(path[root.len]) or std.fs.path.isSep(root[root.len - 1]);
+}
+
+/// Whether the file is an ordinary one of the workspace. `verde.toml` names
+/// what Verde runs, and folders that it adds may lie anywhere.
 fn writableByDevice(io: std.Io, folder: []const u8, parent: std.Io.Dir, name: []const u8) bool {
     var home = std.Io.Dir.openDirAbsolute(io, folder, .{}) catch return false;
     defer home.close(io);
@@ -138,12 +155,7 @@ fn writableByDevice(io: std.Io, folder: []const u8, parent: std.Io.Dir, name: []
     var parent_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const home_path = home_buffer[0 .. home.realPath(io, &home_buffer) catch return false];
     const parent_path = parent_buffer[0 .. parent.realPath(io, &parent_buffer) catch return false];
-    if (!std.mem.startsWith(u8, parent_path, home_path)) return false;
-    const below = parent_path[home_path.len..];
-    if (below.len > 0 and !std.fs.path.isSep(below[0]) and !std.fs.path.isSep(home_path[home_path.len - 1])) return false;
-    var parts = std.mem.tokenizeAny(u8, below, "/\\");
-    while (parts.next()) |part| if (part[0] == '.') return false;
-    return name[0] != '.' and !std.ascii.eqlIgnoreCase(name, workspace_folders.CONFIG_FILENAME);
+    return openToDevice(io, home_path, parent_path) and name[0] != '.' and !std.ascii.eqlIgnoreCase(name, workspace_folders.CONFIG_FILENAME);
 }
 
 fn lessThan(_: void, a: proto.Entry, b: proto.Entry) bool {

@@ -6533,9 +6533,8 @@ pub const Daemon = struct {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return try storeErrorResponse(self.allocator, id_value, error.StoreUnavailable),
             };
-            if (saved) |chat| if (chat.level == .supervised) {
-                req.thread.access_mode = "supervised";
-            };
+            // One that isn't saved is new, and what such a device makes is supervised.
+            if (saved == null or saved.?.level == .supervised) req.thread.access_mode = "supervised";
         }
 
         // Enforce companion workspace scope before daemon-direct thread upsert
@@ -10549,6 +10548,11 @@ pub const Daemon = struct {
             defer config.deinit(allocator);
             if (!config.mid_task_replies) return errorResponseAlloc(allocator, id, "invalid_state", "Mid-task replies are turned off in Chat settings.");
         }
+        if (limited_device.isFrom(params)) {
+            var folder_arena = std.heap.ArenaAllocator.init(allocator);
+            defer folder_arena.deinit();
+            if (try turnFolderRefusal(self, folder_arena.allocator(), tid)) |refusal| return errorResponseAlloc(allocator, id, access_level.REFUSAL_CODE, refusal);
+        }
         lockDaemon(self);
         defer self.mutex.unlock();
         if (!self.accepting_mutations) return errorResponseAlloc(allocator, id, "invalid_state", "Daemon is preparing shutdown.");
@@ -10682,6 +10686,8 @@ pub const Daemon = struct {
             steer_caller.thread_id == null and steer_sender_owned == null;
 
         const limited = limited_device.isFrom(params);
+        if (limited) if (try turnFolderRefusal(self, steer_caller_arena.allocator(), turn_id)) |refusal|
+            return try errorResponseAlloc(self.allocator, id_value, access_level.REFUSAL_CODE, refusal);
         // The refusal every app knows: it sends the text as the next message.
         if (limited and !try joinTurnForDevice(self, turn_id))
             return try errorResponseAlloc(self.allocator, id_value, "invalid_state", "turn cannot accept steering now");
@@ -22959,12 +22965,10 @@ fn deviceWorkRefusal(daemon: *Daemon, arena: std.mem.Allocator, id_value: std.js
     if (use == .refused or params.* != .object) return try errorResponseAlloc(daemon.allocator, id_value, access_level.REFUSAL_CODE, text);
     // In which folder a supervised agent works decides what it may change
     // without asking.
-    if (std.mem.eql(u8, method, "chat.turn.start") or std.mem.eql(u8, method, store_protocol.METHOD_CHAT_THREAD_UPSERT)) {
-        const saved = (try savedForDevice(daemon, arena, method, params.*)) orelse return try storeErrorResponse(daemon.allocator, id_value, error.StoreUnavailable);
-        var threaded = std.Io.Threaded.init_single_threaded;
-        if (try limited_device.folderRefusal(arena, threaded.io(), method, params, saved)) |refusal|
-            return try errorResponseAlloc(daemon.allocator, id_value, access_level.REFUSAL_CODE, refusal);
-    }
+    const saved = (try savedForDevice(daemon, arena, method, params.*)) orelse return try storeErrorResponse(daemon.allocator, id_value, error.StoreUnavailable);
+    var threaded = std.Io.Threaded.init_single_threaded;
+    if (try limited_device.folderRefusal(arena, threaded.io(), method, params, saved)) |refusal|
+        return try errorResponseAlloc(daemon.allocator, id_value, access_level.REFUSAL_CODE, refusal);
     try params.object.put(arena, limited_device.MARK, .{ .bool = true });
     return null;
 }
@@ -22978,6 +22982,29 @@ fn savedForDevice(daemon: *Daemon, arena: std.mem.Allocator, method: []const u8,
     return limited_device.load(arena, service.store.conn, daemon.runtime_id, method, params) catch |err| if (err == error.OutOfMemory) error.OutOfMemory else null;
 }
 
+/// Why such a device can't write into a running turn, by the folder it works
+/// in: the same ones where the device may start one. Null as well without such
+/// a turn, which has its own answer. Take no lock before calling.
+fn turnFolderRefusal(daemon: *Daemon, arena: std.mem.Allocator, turn_id: []const u8) error{OutOfMemory}!?[]const u8 {
+    const workspace_id, const folders = blk: {
+        lockDaemon(daemon);
+        defer daemon.mutex.unlock();
+        const turn = daemon.findChatTurn(turn_id) orelse return null;
+        break :blk .{ try arena.dupe(u8, turn.workspace_id), [_][]const u8{ try arena.dupe(u8, turn.request.project_path), try arena.dupe(u8, turn.request.cwd orelse "") } };
+    };
+    const roots = blk: {
+        const service = pinStoreService(daemon) orelse return limited_device.UNKNOWN_WORKSPACE;
+        defer _ = service.lifetime_pins.fetchSub(1, .monotonic);
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        break :blk limited_device.rootsAlloc(arena, service.store.conn, daemon.runtime_id, workspace_id) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else limited_device.UNKNOWN_WORKSPACE;
+    };
+    var threaded = std.Io.Threaded.init_single_threaded;
+    for (folders) |folder| if (folder.len > 0 and !limited_device.mayWorkIn(threaded.io(), roots, folder)) return limited_device.OUTSIDE_FOLDER;
+    return null;
+}
+
 /// What a limited device doesn't get done (daemon/limited_device.zig).
 fn limitedDeviceRefusal(daemon: *Daemon, arena: std.mem.Allocator, id_value: std.json.Value, method: []const u8, params: *std.json.Value) !?[]u8 {
     const limited = try fromLimitedDevice(daemon, params.*);
@@ -22985,6 +23012,7 @@ fn limitedDeviceRefusal(daemon: *Daemon, arena: std.mem.Allocator, id_value: std
         _ = params.object.orderedRemove("_gateway_actor");
     };
     if (!limited or !limited_device.checks(method, params.*)) return null;
+    if (try limited_device.trim(arena, method, params)) |refusal| return try errorResponseAlloc(daemon.allocator, id_value, access_level.REFUSAL_CODE, refusal);
     const saved = (try savedForDevice(daemon, arena, method, params.*)) orelse return try storeErrorResponse(daemon.allocator, id_value, error.StoreUnavailable);
     // Outside the store's lock: a folder may sit on a slow drive.
     var threaded = std.Io.Threaded.init_single_threaded;
@@ -23580,6 +23608,7 @@ fn limitedAnswerRefusal(daemon: *Daemon, svc: *StoreService, arena: std.mem.Allo
     };
     if (asker.running) {
         if (!limited_device.hasOwnText(params)) return null;
+        if (try turnFolderRefusal(daemon, arena, asker.turn_id)) |refusal| return refusal;
         return if (try joinTurnForDevice(daemon, asker.turn_id)) null else limited_device.OWN_TEXT;
     }
     // The computer it runs on says so itself.
@@ -46362,6 +46391,12 @@ const AccessTest = struct {
         turn.request.provider = provider;
         turn.request.access_mode = level;
         turn.codex_key.store(.cannot, .release);
+        // In the workspace, where a test has a folder for it.
+        if (d.pref_path.len > 0) {
+            const folder = try d.allocator.dupe(u8, d.pref_path);
+            d.allocator.free(turn.request.project_path);
+            turn.request.project_path = folder;
+        }
         return turn;
     }
     fn key(d: *Daemon, a: std.mem.Allocator, turn: *ChatTurn) ![]const u8 {
@@ -46418,6 +46453,15 @@ const AccessTest = struct {
             .workspace = .{ .workspace_id = "ws", .label = "Project", .path = root },
         });
     }
+    /// The workspace's own repository, as this computer has it.
+    fn bind(d: *Daemon, a: std.mem.Allocator, root: []const u8) !void {
+        _ = try testIssueResult(try testPrRpc(d, a, "workspace.repository.binding.upsert", .{
+            .mutation = .{ .request_key = "bind", .client_id = client[0..client_len] },
+            .workspace_id = "ws",
+            .repository_id = "primary",
+            .binding = .{ .runtime_id = d.runtime_id, .root_path = root },
+        }));
+    }
     /// A paired device, limited to `most` when that is named.
     fn device(d: *Daemon, a: std.mem.Allocator, most: ?access_protocol.AccessMode) ![]const u8 {
         const svc = d.store_service.?;
@@ -46465,8 +46509,11 @@ test "a device limited to supervised works only in folders of a workspace that i
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const io = std.testing.io;
-    for ([_][]const u8{ "project/sub", "outside" }) |path| try tmp.dir.createDirPath(io, path);
+    for ([_][]const u8{ "project/sub", "outside", "project/.git/hooks", "project/.claude", "project/sub/.codex/x", "project/shared/objects", "project/shared/refs", "project/shared/worktrees/w" }) |path| try tmp.dir.createDirPath(io, path);
+    // Git's data under another name, with that of a worktree in it.
+    for ([_][]const u8{ "project/shared/HEAD", "project/shared/worktrees/w/HEAD", "project/shared/worktrees/w/commondir" }) |path| try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "x" });
     try tmp.dir.symLink(io, "../outside", "project/link", .{ .is_directory = true });
+    try tmp.dir.symLink(io, ".git", "project/history", .{ .is_directory = true });
     var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
     const db_path = try testStoreDbPath(&tmp);
@@ -46483,6 +46530,7 @@ test "a device limited to supervised works only in folders of a workspace that i
     const project = try std.fs.path.join(arena, &.{ root, "project" });
     const outside = try std.fs.path.join(arena, &.{ root, "outside" });
     try A.addWorkspace(&daemon, project);
+    try A.bind(&daemon, arena, project);
     const limited = try A.device(&daemon, arena, .supervised);
     const full = try A.device(&daemon, arena, null);
 
@@ -46563,6 +46611,101 @@ test "a device limited to supervised works only in folders of a workspace that i
     _ = try testIssueResult(try S.save(&daemon, arena, limited, "saved", project));
     _ = try testIssueResult(try S.save(&daemon, arena, limited, "saved", outside));
     try std.testing.expectEqualStrings(project, (try S.folder(&daemon, arena, "saved")).?);
+    // Where git and the agents keep what tells them what to do isn't one either,
+    // whichever field names it. A device without a limit works where it likes.
+    for ([_][]const u8{ ".git", ".git/hooks", "history", "shared", "shared/worktrees/w", ".claude", "sub/.codex/x" }, 0..) |hidden, index| {
+        errdefer std.debug.print("{s}\n", .{hidden});
+        const folder = try std.fs.path.join(arena, &.{ project, hidden });
+        const base = .{ .workspace_id = "ws", .prompt = "work", .thread_title = "Work", .provider = "codex", .harness = "local_cli", .access_mode = "supervised" };
+        const Named = struct { project_path: ?[]const u8 = null, cwd: ?[]const u8 = null, repository_id: ?[]const u8 = null, relative_cwd: ?[]const u8 = null };
+        for ([_]Named{
+            .{ .project_path = folder },
+            .{ .project_path = project, .cwd = folder },
+            .{ .repository_id = "primary", .relative_cwd = hidden },
+        }, 0..) |named, field| for ([_][]const u8{ limited, full }) |device| {
+            // Without a limit a link isn't followed there.
+            if (field == 2 and index == 2) continue;
+            errdefer std.debug.print("field {d}, limited {}\n", .{ field, device.ptr == limited.ptr });
+            var params = try std.json.parseFromSliceLeaky(std.json.Value, arena, try std.json.Stringify.valueAlloc(arena, base, .{}), .{});
+            const more = try std.json.parseFromSliceLeaky(std.json.Value, arena, try std.json.Stringify.valueAlloc(arena, named, .{ .emit_null_optional_fields = false }), .{});
+            for (more.object.keys(), more.object.values()) |name, value| try params.object.put(arena, name, value);
+            const id = try std.fmt.allocPrint(arena, "hidden-{d}-{d}-{}", .{ index, field, device.ptr == limited.ptr });
+            for ([_][]const u8{ "turn_id", "local_thread_id" }) |name| try params.object.put(arena, name, .{ .string = id });
+            const reply = try A.from(&daemon, arena, device, "chat.turn.start", params);
+            if (device.ptr == full.ptr) {
+                _ = try testIssueResult(reply);
+                _ = try A.settled(&daemon, id);
+                continue;
+            }
+            try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(reply));
+            try std.testing.expectEqualStrings(limited_device.OUTSIDE_FOLDER, reply.object.get("error").?.object.get("message").?.string);
+            try std.testing.expect(daemon.findChatTurn(id) == null);
+        };
+        try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(try S.save(&daemon, arena, limited, "hidden", folder)));
+        try std.testing.expectError(error.TestChatMissing, S.folder(&daemon, arena, "hidden"));
+        if (index != 2) for ([_]struct { []const u8, bool }{ .{ "hidden", false }, .{ "saved", true } }) |chat| {
+            A.requests += 1;
+            const reply = try A.from(&daemon, arena, limited, store_protocol.METHOD_CHAT_THREAD_UPSERT, .{
+                .mutation = .{ .request_key = try std.fmt.allocPrint(arena, "save:{d}", .{A.requests}), .client_id = A.client[0..A.client_len] },
+                .workspace_id = "ws",
+                .thread = .{ .local_thread_id = chat[0], .title = "Saved", .provider = "codex", .harness = "local_cli", .repository_id = "primary", .repository_cwd = hidden },
+            });
+            // One that is there keeps its place without an error.
+            if (chat[1]) _ = try testIssueResult(reply) else try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(reply));
+            const svc = daemon.store_service.?;
+            const row = (try svc.store.conn.row("select count(*) from threads where repository_cwd is not null and local_thread_id in ('hidden','saved')", .{})).?;
+            defer row.deinit();
+            try std.testing.expectEqual(0, row.int(0));
+        };
+        for ([_][]const u8{ "provider.slash.run", "git.changes.status" }) |method|
+            try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(try A.from(&daemon, arena, limited, method, .{ .workspace_id = "ws", .local_thread_id = "saved", .provider = "codex", .command = "review", .raw_text = "/review", .args = "", .project_path = folder })));
+        // A chat the person has put there.
+        _ = try testIssueResult(try S.save(&daemon, arena, full, "saved", folder));
+        for ([_]struct { []const u8, []const u8 }{ .{ "chat.turn.start", "turn_id" }, .{ "chat.followup", "steer_id" } }) |call| {
+            var params = try std.json.parseFromSliceLeaky(std.json.Value, arena, try std.json.Stringify.valueAlloc(arena, base, .{}), .{});
+            try params.object.put(arena, call[1], .{ .string = try std.fmt.allocPrint(arena, "there-{d}", .{index}) });
+            try params.object.put(arena, "local_thread_id", .{ .string = "saved" });
+            if (std.mem.eql(u8, call[0], "chat.turn.start")) try params.object.put(arena, "project_path", .{ .string = "" });
+            const reply = try A.from(&daemon, arena, limited, call[0], params);
+            try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(reply));
+            try std.testing.expectEqualStrings(limited_device.OUTSIDE_FOLDER, reply.object.get("error").?.object.get("message").?.string);
+        }
+        _ = try testIssueResult(try S.save(&daemon, arena, full, "saved", project));
+    }
+
+    // Nor does it write into a turn the person has at work there.
+    for ([_][]const u8{ "", ".claude", "link" }) |place| {
+        errdefer std.debug.print("at work in {s}\n", .{place});
+        const chat = try arena.print("at-work{s}", .{place});
+        const turn = try A.running(&daemon, "ws", chat, .codex, .supervised);
+        allocator.free(turn.pending_approval.?.call_id);
+        allocator.free(turn.pending_approval.?.title);
+        allocator.free(turn.pending_approval.?.body);
+        turn.pending_approval = null;
+        turn.use_stub = true;
+        turn.active_turn_id = try allocator.dupe(u8, "provider-turn");
+        allocator.free(turn.request.project_path);
+        turn.request.project_path = "";
+        turn.request.project_path = try allocator.dupe(u8, project);
+        turn.request.cwd = try std.fs.path.join(allocator, &.{ project, place });
+        for ([_][]const u8{ "chat.turn.steer", "chat.turn.mid_task_reply" }) |method| {
+            const reply = try A.from(&daemon, arena, limited, method, .{ .turn_id = turn.turn_id, .steer_id = method, .prompt = "more" });
+            if (place.len == 0) {
+                _ = try testIssueResult(reply);
+                continue;
+            }
+            try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(reply));
+            try std.testing.expectEqualStrings(limited_device.OUTSIDE_FOLDER, reply.object.get("error").?.object.get("message").?.string);
+            try std.testing.expect(!turn.from_limited_device);
+        }
+        joinSideWorker(turn);
+        lockTurn(turn);
+        turn.status = .completed;
+        turn.worker_done = true;
+        turn.durability_pending = false;
+        turn.mutex.unlock();
+    }
+
     // The person moved it out. Then such a device doesn't send work there.
     _ = try testIssueResult(try S.save(&daemon, arena, full, "saved", outside));
     try std.testing.expectEqualStrings(outside, (try S.folder(&daemon, arena, "saved")).?);
@@ -47183,6 +47326,141 @@ test "a chat that works for a limited device gets no more done than the device" 
     S.ends(work);
     try std.testing.expectEqualStrings(limited_device.AGENT_UNCLEAR, S.says(try S.asks(daemon, arena, "process.stop", .{ .process_id = "p" }, work_key)));
     S.ends(own);
+}
+
+test "a limited device's call is checked for the chat and the workspace it writes" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: SwitchTest = undefined;
+    try t.start();
+    defer t.stop();
+    const daemon = &t.daemon;
+    const A = AccessTest;
+    const conn = daemon.store_service.?.store.conn;
+    const phone = try A.device(daemon, arena, .supervised);
+    const root = daemon.pref_path;
+    const Thread = struct {
+        local_thread_id: []const u8,
+        title: []const u8 = "Renamed",
+        provider: []const u8 = "codex",
+        harness: []const u8 = "local_cli",
+        access_mode: ?[]const u8 = null,
+        provider_thread_id: ?[]const u8 = null,
+        cwd: ?[]const u8 = null,
+    };
+    const S = struct {
+        /// Saves a chat, with the name of another one beside it.
+        fn save(d: *Daemon, a: std.mem.Allocator, device: []const u8, workspace: []const u8, beside: []const u8, thread: Thread) !std.json.Value {
+            A.requests += 1;
+            return A.from(d, a, device, store_protocol.METHOD_CHAT_THREAD_UPSERT, .{
+                .mutation = .{ .request_key = try a.print("beside:{d}", .{A.requests}), .client_id = A.client[0..A.client_len] },
+                .workspace_id = workspace,
+                .local_thread_id = beside,
+                .thread = thread,
+            });
+        }
+        fn refused(reply: std.json.Value, text: []const u8) !void {
+            try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(reply));
+            try std.testing.expectEqualStrings(text, reply.object.get("error").?.object.get("message").?.string);
+        }
+        fn conversation(c: zqlite.Conn, a: std.mem.Allocator, chat: []const u8) !?[]const u8 {
+            const row = (try c.row("select provider_thread_id from threads where local_thread_id=?", .{chat})) orelse return error.TestChatMissing;
+            defer row.deinit();
+            return if (row.nullableText(0)) |text| try a.dupe(u8, text) else null;
+        }
+    };
+    _ = try testIssueResult(try A.open(daemon, arena, "low", "codex", "supervised", .{}));
+    _ = try testIssueResult(try A.open(daemon, arena, "full", "codex", "full_access", .{}));
+    _ = try testIssueResult(try A.open(daemon, arena, "pi", "pi", "full_access", .{}));
+    try conn.exec("update threads set provider_thread_id='talk-low' where local_thread_id='low'", .{});
+    try conn.exec("update threads set provider_thread_id='talk-full' where local_thread_id='full'", .{});
+
+    // The level: of the chat that is saved.
+    try S.refused(try S.save(daemon, arena, phone, "ws", "full", .{ .local_thread_id = "low", .access_mode = "full_access" }), limited_device.RAISE);
+    _ = try testIssueResult(try S.save(daemon, arena, phone, "ws", "full", .{ .local_thread_id = "low" }));
+    try std.testing.expectEqualStrings("supervised", try A.saved(daemon, arena, "low"));
+    // The conversation: its own, and none for a new chat.
+    try std.testing.expectEqualStrings("talk-low", (try S.conversation(conn, arena, "low")).?);
+    for ([_][]const u8{ "talk-full", "talk-low", "of-nobody" }, 0..) |talk, index| {
+        const chat = try arena.print("new-{d}", .{index});
+        _ = try testIssueResult(try S.save(daemon, arena, phone, "ws", "full", .{ .local_thread_id = chat, .provider_thread_id = talk, .access_mode = "full_access" }));
+        try std.testing.expectEqualStrings("supervised", try A.saved(daemon, arena, chat));
+        try std.testing.expect(try S.conversation(conn, arena, chat) == null);
+    }
+    // The agent, and the folder.
+    try S.refused(try S.save(daemon, arena, phone, "ws", "pi", .{ .local_thread_id = "new-pi", .provider = "pi" }), "Verde can't make Pi ask before it acts, so this device can't use it.");
+    try S.refused(try S.save(daemon, arena, phone, "ws", "full", .{ .local_thread_id = "new-root", .cwd = "/" }), limited_device.OUTSIDE_FOLDER);
+    // The companions' workspace: a new chat there, beside one she talks in.
+    const her = blk: {
+        const svc = daemon.store_service.?;
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        break :blk (try companions.create(&svc.store, std.testing.io, arena, root, .{ .name = "Ada", .provider = "codex", .model = "m" }, 1)).companion;
+    };
+    try S.refused(try S.save(daemon, arena, phone, companions.HOME_WORKSPACE_ID, her.thread_id, .{ .local_thread_id = "new-hers" }), limited_device.COMPANION_FILES);
+    for ([_][]const u8{ "new-pi", "new-root", "new-hers" }) |chat| try std.testing.expectError(error.TestChatMissing, S.conversation(conn, arena, chat));
+
+    // One that isn't there when it is written counts as supervised, whatever
+    // was read before.
+    A.requests += 1;
+    _ = try testIssueResult(try testPrRpc(daemon, arena, store_protocol.METHOD_CHAT_THREAD_UPSERT, .{
+        .mutation = .{ .request_key = try arena.print("beside:{d}", .{A.requests}), .client_id = A.client[0..A.client_len] },
+        .workspace_id = "ws",
+        .thread = Thread{ .local_thread_id = "gone", .access_mode = "full_access" },
+        ._limited_device = true,
+    }));
+    try std.testing.expectEqualStrings("supervised", try A.saved(daemon, arena, "gone"));
+
+    // A command without a chat goes on only with what a chat here has.
+    for ([_]struct { []const u8, bool }{ .{ "talk-full", true }, .{ "talk-low", true }, .{ "of-nobody", false } }) |case| {
+        const raw = try std.json.Stringify.valueAlloc(arena, .{ .provider = "codex", .project_path = root, .thread_id = case[0], .command = "review", .raw_text = "/review", .args = "", ._gateway_actor = .{ .device_id = phone } }, .{});
+        var params = try std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{});
+        try std.testing.expect(try limitedDeviceRefusal(daemon, arena, .{ .integer = 1 }, "provider.slash.run", &params) == null);
+        const named = params.object.get("thread_id").?;
+        try std.testing.expectEqual(case[1], named == .string and std.mem.eql(u8, named.string, case[0]));
+    }
+
+    // A workspace that is closed isn't one that is open here, and the
+    // companions' folder only counts where it is named.
+    var other = std.testing.tmpDir(.{});
+    defer other.cleanup();
+    var other_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const other_root = other_buffer[0..try other.dir.realPath(std.testing.io, &other_buffer)];
+    {
+        const svc = daemon.store_service.?;
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        _ = try svc.store.upsertWorkspace(.{ .mutation = .{ .request_key = "ws-closed", .client_id = "daemon" }, .workspace = .{ .workspace_id = "ws-closed", .label = "Closed", .path = other_root } });
+    }
+    const run = struct {
+        fn run(d: *Daemon, a: std.mem.Allocator, device: []const u8, folder: []const u8) !?[]const u8 {
+            const raw = try std.json.Stringify.valueAlloc(a, .{ .provider = "codex", .project_path = folder, .command = "review", .raw_text = "/review", .args = "", ._gateway_actor = .{ .device_id = device } }, .{});
+            var params = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
+            const refusal = (try limitedDeviceRefusal(d, a, .{ .integer = 1 }, "provider.slash.run", &params)) orelse return null;
+            defer d.allocator.free(refusal);
+            const reply = try std.json.parseFromSliceLeaky(std.json.Value, a, refusal, .{ .allocate = .alloc_always });
+            return reply.object.get("error").?.object.get("message").?.string;
+        }
+    }.run;
+    try std.testing.expect(try run(daemon, arena, phone, other_root) == null);
+    try conn.exec("update workspaces set archived=1 where workspace_id='ws-closed'", .{});
+    try std.testing.expectEqualStrings(limited_device.OUTSIDE_FOLDER, (try run(daemon, arena, phone, other_root)) orelse "");
+    try S.refused(try S.save(daemon, arena, phone, "ws-closed", "full", .{ .local_thread_id = "new-closed" }), limited_device.UNKNOWN_WORKSPACE);
+    try other.dir.writeFile(std.testing.io, .{ .sub_path = "notes.md", .data = "x" });
+    try S.refused(try A.from(daemon, arena, phone, "workspace.files.write", .{ .workspace_id = "ws-closed", .root = "home", .path = "notes.md", .content = "y", .base_sha256 = &headless.workspace_files_protocol.sha256Hex("x") }), limited_device.UNKNOWN_WORKSPACE);
+    const home = blk: {
+        const row = (try conn.row("select path from workspaces where workspace_id=?", .{companions.HOME_WORKSPACE_ID})).?;
+        defer row.deinit();
+        break :blk try arena.dupe(u8, row.text(0));
+    };
+    try conn.exec("update workspaces set archived=1 where workspace_id='ws'", .{});
+    try std.testing.expectEqualStrings(limited_device.OUTSIDE_FOLDER, (try run(daemon, arena, phone, home)) orelse "");
+    try conn.exec("update workspaces set archived=0 where workspace_id='ws'", .{});
+
+    // The repositories of a commit, and that of a push.
+    for ([_]struct { []const u8, []const u8 }{ .{ "git.changes.commit", "/" }, .{ "git.changes.commit", other_root }, .{ "git.changes.push", other_root } }) |case|
+        try S.refused(try A.from(daemon, arena, phone, case[0], .{ .workspace_id = "ws", .root = case[1], .review_id = "r", .message = "m", .selections = &.{.{ .root = case[1], .files = &.{.{ .path = "f" }} }}, .push = true }), limited_device.OUTSIDE_FOLDER);
 }
 
 test "an answer that names an agent beside its params is an agent's" {

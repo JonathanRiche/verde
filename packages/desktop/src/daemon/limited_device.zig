@@ -24,7 +24,7 @@ const Field = access_protocol.LimitedField;
 pub const MARK = "_limited_device";
 
 pub const UNKNOWN_WORKSPACE = "This workspace isn't open on this computer, and this device can't open new ones.";
-pub const OUTSIDE_FOLDER = "This device can only work in the folders of a workspace that's open on this computer.";
+pub const OUTSIDE_FOLDER = "This device can only work in the folders of a workspace that's open on this computer, and not in hidden ones.";
 pub const REFUSED = access_protocol.LIMITED_REFUSAL;
 pub const RAISE = access_protocol.LIMITED_RAISE;
 pub const SHELL = access_protocol.LIMITED_SHELL;
@@ -131,8 +131,16 @@ pub const Saved = struct {
     /// The folder saved with the chat itself.
     chat_folder: ?[]const u8 = null,
     provider: ?harness.Provider = null,
+    /// Its repository, and the folder in it.
+    chat_repository: ?[]const u8 = null,
+    chat_repository_folder: ?[]const u8 = null,
+    /// Where the repository that the request names lies on this computer.
+    repository_root: ?[]const u8 = null,
     /// The agent's own conversation behind the chat.
     conversation: ?[]const u8 = null,
+    /// The folders of the chats that have the conversation a command names;
+    /// null for one without a folder of its own.
+    conversation_folders: []const ?[]const u8 = &.{},
     /// Null is full access without saying so.
     access: ?access_level.Level = null,
     /// The pictures of the unsent message.
@@ -143,25 +151,36 @@ pub const Saved = struct {
     takes_decision: bool = false,
 };
 
-const Named = struct { workspace_id: ?[]const u8, chat_id: ?[]const u8 };
+const Named = struct {
+    workspace_id: ?[]const u8 = null,
+    chat_id: ?[]const u8 = null,
+    repository_id: ?[]const u8 = null,
+    /// Below the repository.
+    repository_folder: ?[]const u8 = null,
+};
 
+const SAVE = "chat.thread.upsert";
+const COMMAND = "provider.slash.run";
+
+/// `params` hold only what the table lists. Store mutex held.
 pub fn load(arena: std.mem.Allocator, conn: zqlite.Conn, runtime_id: []const u8, method: []const u8, params: std.json.Value) !Saved {
-    var named = namedIn(params);
+    var named = namedIn(method, params);
     // A chat that moves may stay in its folder or go to one of its new workspace.
     if (std.mem.eql(u8, method, "chat.thread.move")) named.workspace_id = null;
-    var saved: Saved = .{};
-    var roots: std.ArrayList([]const u8) = .empty;
-    var rows = try conn.rows(
-        \\select path from workspaces where ?1 is null or workspace_id = ?1
-        \\union select binding.root_path from workspace_repository_bindings binding
-        \\ join workspace_repositories repository on repository.id = binding.repository_row_id
-        \\ join workspaces workspace on workspace.id = repository.workspace_id
-        \\ where (?1 is null or workspace.workspace_id = ?1) and binding.runtime_id = ?2
-    , .{ named.workspace_id, runtime_id });
-    defer rows.deinit();
-    while (rows.next()) |row| try roots.append(arena, try arena.dupe(u8, row.text(0)));
-    if (rows.err) |err| return err;
-    saved.roots = roots.items;
+    var saved: Saved = .{ .roots = try rootsAlloc(arena, conn, runtime_id, named.workspace_id) };
+    if (named.workspace_id) |workspace_id| if (named.repository_id) |repository_id| {
+        const row = try conn.row(
+            \\select binding.root_path from workspace_repository_bindings binding
+            \\ join workspace_repositories repository on repository.id = binding.repository_row_id
+            \\ join workspaces workspace on workspace.id = repository.workspace_id
+            \\ where workspace.archived = 0 and workspace.workspace_id = ?1 and repository.repository_id = ?2 and binding.runtime_id = ?3
+        , .{ workspace_id, repository_id, runtime_id });
+        if (row) |found| {
+            defer found.deinit();
+            saved.repository_root = try arena.dupe(u8, found.text(0));
+        }
+    };
+    if (std.mem.eql(u8, method, COMMAND)) saved.conversation_folders = try conversationFoldersAlloc(arena, conn, params);
     if (params == .object) if (access_protocol.limitedMessageId(method, params.object)) |id| if (std.mem.startsWith(u8, id, DECISION_ID)) {
         const row = try conn.row("select 1 from companion_decisions where id = ?1", .{id[DECISION_ID.len..]});
         if (row) |found| found.deinit();
@@ -171,12 +190,14 @@ pub fn load(arena: std.mem.Allocator, conn: zqlite.Conn, runtime_id: []const u8,
     const chat_id = named.chat_id orelse return saved;
     saved.companion_chat = try companions.isCompanionThread(conn, workspace_id, chat_id);
     const row = (try conn.row(
-        \\select t.cwd, t.provider, t.provider_thread_id, t.access_mode, t.draft_image_path, t.draft_images_json
+        \\select t.cwd, t.provider, t.provider_thread_id, t.access_mode, t.draft_image_path, t.draft_images_json, t.repository_id, t.repository_cwd
         \\from threads t join workspaces w on w.id = t.workspace_id where w.workspace_id = ?1 and t.local_thread_id = ?2
     , .{ workspace_id, chat_id })) orelse return saved;
     defer row.deinit();
     saved.chat_exists = true;
     saved.chat_folder = try filledAlloc(arena, row.nullableText(0));
+    saved.chat_repository = try filledAlloc(arena, row.nullableText(6));
+    saved.chat_repository_folder = try filledAlloc(arena, row.nullableText(7));
     saved.provider = if (row.nullableInt(1)) |code| providerOf(code) else null;
     saved.conversation = try filledAlloc(arena, row.nullableText(2));
     saved.access = if (row.nullableInt(3)) |code| if (code == store.accessModeCode("full_access") catch unreachable) .full_access else .supervised else null;
@@ -189,6 +210,41 @@ pub fn load(arena: std.mem.Allocator, conn: zqlite.Conn, runtime_id: []const u8,
     }
     saved.pictures = pictures.items;
     return saved;
+}
+
+/// The folders of an open workspace and of its repositories here, or of every
+/// open one. The companions' own only counts by its name: it holds what they are
+/// told to be. Store mutex held.
+pub fn rootsAlloc(arena: std.mem.Allocator, conn: zqlite.Conn, runtime_id: []const u8, workspace_id: ?[]const u8) ![]const []const u8 {
+    var roots: std.ArrayList([]const u8) = .empty;
+    var rows = try conn.rows(
+        \\with open as (select id, path from workspaces
+        \\ where archived = 0 and case when ?1 is null then workspace_id is not ?3 else workspace_id = ?1 end)
+        \\select path from open
+        \\union select binding.root_path from workspace_repository_bindings binding
+        \\ join workspace_repositories repository on repository.id = binding.repository_row_id
+        \\ join open on open.id = repository.workspace_id
+        \\ where binding.runtime_id = ?2
+    , .{ workspace_id, runtime_id, companions.HOME_WORKSPACE_ID });
+    defer rows.deinit();
+    while (rows.next()) |row| try roots.append(arena, try arena.dupe(u8, row.text(0)));
+    if (rows.err) |err| return err;
+    return roots.items;
+}
+
+fn conversationFoldersAlloc(arena: std.mem.Allocator, conn: zqlite.Conn, params: std.json.Value) ![]const ?[]const u8 {
+    if (params != .object) return &.{};
+    const conversation = stringOf(params.object.get("thread_id")) orelse return &.{};
+    const provider = store.providerCode(stringOf(params.object.get("provider")) orelse return &.{}) catch return &.{};
+    var folders: std.ArrayList(?[]const u8) = .empty;
+    var rows = try conn.rows(
+        "select t.cwd from threads t join workspaces w on w.id = t.workspace_id where w.archived = 0 and t.provider = ?1 and t.provider_thread_id = ?2",
+        .{ provider, conversation },
+    );
+    defer rows.deinit();
+    while (rows.next()) |row| try folders.append(arena, try filledAlloc(arena, row.nullableText(0)));
+    if (rows.err) |err| return err;
+    return folders.items;
 }
 
 fn providerOf(code: i64) ?harness.Provider {
@@ -206,7 +262,7 @@ fn filledAlloc(arena: std.mem.Allocator, text: ?[]const u8) !?[]const u8 {
 pub fn checks(method: []const u8, params: std.json.Value) bool {
     return switch (access_protocol.limitedUse(method)) {
         .as_granted => false,
-        .read => for (FOLDER_FIELDS) |field| {
+        .read => for (FOLDER_FIELDS ++ [_][]const u8{"relative_cwd"}) |field| {
             if (params == .object and params.object.contains(field)) break true;
         } else false,
         .refused, .fields, .supervised => true,
@@ -290,16 +346,13 @@ pub fn agentMayUseTool(tool: []const u8) ?bool {
 
 const FOLDER_FIELDS = [_][]const u8{ "project_path", "workspace_path", "cwd" };
 
-/// Leaves in `params` what a limited device may do with `method`, puts back
-/// what stays as saved, and marks the request. Returns why the
-/// request can't go on, or null when it can. `data_folder` is Verde's own.
-pub fn prepare(arena: std.mem.Allocator, io: std.Io, data_folder: []const u8, method: []const u8, params: *std.json.Value, saved: Saved) !?[]const u8 {
-    const use = access_protocol.limitedUse(method);
-    switch (use) {
+/// Leaves in `params` only what the table lists for a limited device, and who
+/// sent it, as the gateway knows. Returns why the call can't go on, or null when
+/// it can. First of all: what is looked up later must be what is done.
+pub fn trim(arena: std.mem.Allocator, method: []const u8, params: *std.json.Value) !?[]const u8 {
+    switch (access_protocol.limitedUse(method)) {
         .refused => return REFUSED,
-        // Folders of a terminal or a process are part of the rights it has.
-        .as_granted => return null,
-        .read => return try folderRefusal(arena, io, method, params, saved),
+        .read, .as_granted => return null,
         .fields, .supervised => {},
     }
     if (params.* != .object) return null;
@@ -308,12 +361,26 @@ pub fn prepare(arena: std.mem.Allocator, io: std.Io, data_folder: []const u8, me
         .refused => |text| return text,
         .passes => |kept| kept,
     } };
-    // Who sent it, as the gateway knows.
     if (actor) |device| try params.object.put(arena, "_gateway_actor", device);
+    return null;
+}
+
+/// Checks what the fields left by `trim` name, puts back what stays as saved,
+/// and marks the request. Returns why it can't go on, or null when it can.
+/// `data_folder` is Verde's own.
+pub fn prepare(arena: std.mem.Allocator, io: std.Io, data_folder: []const u8, method: []const u8, params: *std.json.Value, saved: Saved) !?[]const u8 {
+    switch (access_protocol.limitedUse(method)) {
+        .refused => return REFUSED,
+        // Folders of a terminal or a process are part of the rights it has.
+        .as_granted => return null,
+        .read => return try folderRefusal(arena, io, method, params, saved),
+        .fields, .supervised => {},
+    }
+    if (params.* != .object) return null;
     if (saved.takes_decision) return RESERVED_ID;
     if (try companionRefusal(method, params.*, saved)) |refusal| return refusal;
     if (try folderRefusal(arena, io, method, params, saved)) |refusal| return refusal;
-    if (try agentRefusal(arena, method, params, saved)) |refusal| return refusal;
+    if (try agentRefusal(arena, io, method, params, saved)) |refusal| return refusal;
     if (try pictureRefusal(arena, io, data_folder, params, saved)) |refusal| return refusal;
     try params.object.put(arena, MARK, .{ .bool = true });
     return null;
@@ -328,7 +395,7 @@ fn companionRefusal(method: []const u8, params: std.json.Value, saved: Saved) !?
         }
     }.is;
     if (is(stringOf(params.object.get("target_workspace_id")))) return COMPANION_FILES;
-    if (!is(namedIn(params).workspace_id)) return null;
+    if (!is(namedIn(method, params).workspace_id)) return null;
     if (std.mem.eql(u8, method, "workspace.files.write") or std.mem.startsWith(u8, method, "git.changes.")) return COMPANION_FILES;
     const starts = std.mem.eql(u8, method, "chat.turn.start") or std.mem.eql(u8, method, "chat.thread.upsert");
     return if (starts and !saved.chat_exists and !saved.companion_chat) COMPANION_FILES else null;
@@ -336,9 +403,9 @@ fn companionRefusal(method: []const u8, params: std.json.Value, saved: Saved) !?
 
 /// Whose conversation is continued, by which agent, and at what level. A device
 /// names neither a conversation of its own choice nor an agent that never asks.
-fn agentRefusal(arena: std.mem.Allocator, method: []const u8, params: *std.json.Value, saved: Saved) !?[]const u8 {
-    const saves = std.mem.eql(u8, method, "chat.thread.upsert");
-    const runs = std.mem.eql(u8, method, "provider.slash.run");
+fn agentRefusal(arena: std.mem.Allocator, io: std.Io, method: []const u8, params: *std.json.Value, saved: Saved) !?[]const u8 {
+    const saves = std.mem.eql(u8, method, SAVE);
+    const runs = std.mem.eql(u8, method, COMMAND);
     const starts = std.mem.eql(u8, method, "chat.turn.start");
     const object = if (saves) object: {
         const thread = params.object.getPtr("thread") orelse return null;
@@ -348,8 +415,12 @@ fn agentRefusal(arena: std.mem.Allocator, method: []const u8, params: *std.json.
     const provider = stringOf(object.get("provider"));
     const same_agent = if (saved.provider) |before| provider == null or std.mem.eql(u8, provider.?, @tagName(before)) else false;
     const conversation: []const u8 = if (runs) "thread_id" else "provider_thread_id";
-    // An older app runs a command without naming the chat.
-    if ((saves or object.contains(conversation)) and (!runs or saved.chat_exists))
+    // An older app runs a command without naming the chat. Then it goes on only
+    // with what a chat here has, in a folder the device may work in.
+    const goes_on = if (runs and !saved.chat_exists) for (saved.conversation_folders) |folder| {
+        if (folder == null or mayWorkIn(io, saved.roots, folder.?)) break true;
+    } else false else false;
+    if ((saves or object.contains(conversation)) and !goes_on)
         try object.put(arena, conversation, if (same_agent and saved.conversation != null) .{ .string = saved.conversation.? } else .null);
     if (saves) {
         const asked = (access_level.parse(stringOf(object.get(access_level.FIELD))) catch .supervised) orelse .full_access;
@@ -402,11 +473,11 @@ fn pictureRefusal(arena: std.mem.Allocator, io: std.Io, data_folder: []const u8,
             // Read back by nobody through `workspace.files` either.
             if (headless.git_files.belongsToGit(from.io, buffer[0..len])) return false;
             const real = std.fs.path.dirname(buffer[0..len]) orelse return false;
-            if (try inside(from.io, from.saved.roots, real)) return true;
+            if (inside(from.io, from.saved.roots, real)) return true;
             if (from.data_folder.len == 0) return false;
             for (PICTURE_FOLDERS) |name| {
                 const upload = try std.fs.path.join(from.arena, &.{ from.data_folder, name });
-                if (try inside(from.io, &.{upload}, real)) return true;
+                if (inside(from.io, &.{upload}, real)) return true;
             }
             return false;
         }
@@ -428,47 +499,82 @@ fn picturePath(picture: std.json.Value) ?[]const u8 {
 pub fn folderRefusal(arena: std.mem.Allocator, io: std.Io, method: []const u8, params: *std.json.Value, saved: Saved) !?[]const u8 {
     if (params.* != .object) return null;
     const starts = std.mem.eql(u8, method, "chat.turn.start");
-    const saves = std.mem.eql(u8, method, "chat.thread.upsert");
+    const saves = std.mem.eql(u8, method, SAVE);
+    const changes_git = std.mem.startsWith(u8, method, "git.changes.") and access_protocol.limitedUse(method) == .fields;
+    const named = namedIn(method, params.*);
     // Kept apart from a folder outside, which a person may solve differently.
-    if ((starts or saves) and (namedIn(params.*).workspace_id == null or saved.roots.len == 0)) return UNKNOWN_WORKSPACE;
+    const works = starts or saves or changes_git or for ([_][]const u8{ COMMAND, "chat.followup", "chat.shell.run", "workspace.files.write" }) |name| {
+        if (std.mem.eql(u8, method, name)) break true;
+    } else false;
+    if (works and saved.roots.len == 0 and named.workspace_id != null) return UNKNOWN_WORKSPACE;
+    if ((starts or saves) and named.workspace_id == null) return UNKNOWN_WORKSPACE;
     if (saves) {
         const thread = params.object.getPtr("thread") orelse return null;
         if (thread.* != .object) return null;
         if (saved.chat_exists) {
-            if (saved.chat_folder == null and !thread.object.contains("cwd")) return null;
-            try thread.object.put(arena, "cwd", if (saved.chat_folder) |folder| .{ .string = folder } else .null);
+            for ([_]struct { []const u8, ?[]const u8 }{
+                .{ "cwd", saved.chat_folder },
+                .{ "repository_id", saved.chat_repository },
+                .{ "repository_cwd", saved.chat_repository_folder },
+            }) |kept| if (kept[1] != null or thread.object.contains(kept[0]))
+                try thread.object.put(arena, kept[0], if (kept[1]) |value| .{ .string = value } else .null);
             return null;
         }
-        return try fieldRefusal(io, thread.object, "cwd", saved);
+        // It would count once the repository is here.
+        if (named.repository_folder != null and saved.repository_root == null) return OUTSIDE_FOLDER;
+        return fieldRefusal(io, thread.object, "cwd", saved) orelse try repositoryRefusal(arena, io, named, saved);
     }
-    // A commit names its repositories in the review it was given.
-    const changes_git = std.mem.startsWith(u8, method, "git.changes.") and access_protocol.limitedUse(method) == .fields;
-    if (changes_git) if (try fieldRefusal(io, params.object, "root", saved)) |refusal| return refusal;
+    // The chat's own folder, where what it goes on with works.
+    const empty_folder = isEmpty(params.object.get("project_path"));
+    if ((starts and empty_folder) or std.mem.eql(u8, method, "chat.followup") or std.mem.eql(u8, method, COMMAND))
+        if (saved.chat_folder) |folder| if (!mayWorkIn(io, saved.roots, folder)) return OUTSIDE_FOLDER;
+    if (changes_git) {
+        if (fieldRefusal(io, params.object, "root", saved)) |refusal| return refusal;
+        // A commit names its repositories one by one.
+        if (params.object.get("selections")) |list| if (list == .array) for (list.array.items) |one|
+            if (one == .object) if (fieldRefusal(io, one.object, "root", saved)) |refusal| return refusal;
+    }
     for (FOLDER_FIELDS) |field| {
-        if (starts) if (params.object.get(field)) |value| if (value == .string and value.string.len == 0) {
-            // The daemon fills it in from what is saved.
-            if (saved.chat_folder) |folder| if (!try inside(io, saved.roots, folder)) return OUTSIDE_FOLDER;
-            continue;
-        };
-        if (try fieldRefusal(io, params.object, field, saved)) |refusal| return refusal;
+        // The daemon fills it in from what is saved.
+        if (starts and empty_folder and std.mem.eql(u8, field, "project_path")) continue;
+        if (starts and std.mem.eql(u8, field, "cwd") and isEmpty(params.object.get(field))) continue;
+        if (fieldRefusal(io, params.object, field, saved)) |refusal| return refusal;
     }
-    return null;
+    return try repositoryRefusal(arena, io, named, saved);
 }
 
-fn fieldRefusal(io: std.Io, object: std.json.ObjectMap, field: []const u8, saved: Saved) !?[]const u8 {
+fn isEmpty(value: ?std.json.Value) bool {
+    return (stringOf(value) orelse return false).len == 0;
+}
+
+fn fieldRefusal(io: std.Io, object: std.json.ObjectMap, field: []const u8, saved: Saved) ?[]const u8 {
     const value = object.get(field) orelse return null;
     if (value == .null) return null;
-    if (value != .string or !try inside(io, saved.roots, value.string)) return OUTSIDE_FOLDER;
+    if (value != .string or !mayWorkIn(io, saved.roots, value.string)) return OUTSIDE_FOLDER;
     return null;
 }
 
-fn namedIn(params: std.json.Value) Named {
-    if (params != .object) return .{ .workspace_id = null, .chat_id = null };
-    const thread = params.object.get("thread") orelse .null;
+fn repositoryRefusal(arena: std.mem.Allocator, io: std.Io, named: Named, saved: Saved) !?[]const u8 {
+    // The daemon says so itself when it isn't on this computer.
+    const root = saved.repository_root orelse return null;
+    const folder = try std.fs.path.join(arena, &.{ root, named.repository_folder orelse "" });
+    return if (mayWorkIn(io, saved.roots, folder)) null else OUTSIDE_FOLDER;
+}
+
+/// What the request does its work on. Each ID is read in one place, the one
+/// the daemon reads it from.
+fn namedIn(method: []const u8, params: std.json.Value) Named {
+    if (params != .object) return .{};
+    const saves = std.mem.eql(u8, method, SAVE);
+    const holder = if (saves) params.object.get("thread") orelse .null else params;
+    if (holder != .object) return .{ .workspace_id = stringOf(params.object.get("workspace_id")) };
+    const written = stringOf(holder.object.get(if (saves) "repository_cwd" else "relative_cwd"));
+    const folder = if (written) |text| (if (text.len == 0) null else text) else null;
     return .{
         .workspace_id = stringOf(params.object.get("workspace_id")),
-        .chat_id = stringOf(params.object.get("local_thread_id")) orelse
-            if (thread == .object) stringOf(thread.object.get("local_thread_id")) else null,
+        .chat_id = stringOf(holder.object.get("local_thread_id")),
+        .repository_id = stringOf(holder.object.get("repository_id")) orelse if (folder != null) headless.store_protocol.PRIMARY_REPOSITORY_ID else null,
+        .repository_folder = folder,
     };
 }
 
@@ -477,16 +583,24 @@ fn stringOf(value: ?std.json.Value) ?[]const u8 {
     return if (found == .string) found.string else null;
 }
 
+/// Whether an agent may work in `folder` for such a device, and the device
+/// itself change what is there: an ordinary folder of one of `roots`.
+pub fn mayWorkIn(io: std.Io, roots: []const []const u8, folder: []const u8) bool {
+    return inAny(io, roots, folder, workspace_files.openToDevice);
+}
+
 /// By where the folder really is, so a link inside a workspace can't lead out
 /// of it. A folder that isn't there is in none.
-pub fn inside(io: std.Io, roots: []const []const u8, folder: []const u8) !bool {
+pub fn inside(io: std.Io, roots: []const []const u8, folder: []const u8) bool {
+    return inAny(io, roots, folder, workspace_files.isBelow);
+}
+
+fn inAny(io: std.Io, roots: []const []const u8, folder: []const u8, allows: *const fn (std.Io, []const u8, []const u8) bool) bool {
     var folder_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const real = realFolder(io, folder, &folder_buffer) orelse return false;
     for (roots) |root| {
         var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const real_root = realFolder(io, root, &root_buffer) orelse continue;
-        if (!std.mem.startsWith(u8, real, real_root)) continue;
-        if (real.len == real_root.len or std.fs.path.isSep(real_root[real_root.len - 1]) or std.fs.path.isSep(real[real_root.len])) return true;
+        if (allows(io, realFolder(io, root, &root_buffer) orelse continue, real)) return true;
     }
     return false;
 }
@@ -526,6 +640,11 @@ test "an agent that works for a limited device reads, answers for itself and han
     try std.testing.expect(agentMayUseTool("a_tool_of_tomorrow") == null);
 }
 
+/// As the daemon asks, with `saved` for what it finds.
+fn testAsks(arena: std.mem.Allocator, io: std.Io, data_folder: []const u8, method: []const u8, params: *std.json.Value, saved: Saved) !?[]const u8 {
+    return try trim(arena, method, params) orelse try prepare(arena, io, data_folder, method, params, saved);
+}
+
 const TestCase = struct {
     arena: std.mem.Allocator,
     /// Verde's own folder, and a workspace beside it.
@@ -537,7 +656,7 @@ const TestCase = struct {
     }
     fn run(self: TestCase, method: []const u8, raw: []const u8) !struct { ?[]const u8, std.json.ObjectMap } {
         var params = try self.parse(raw);
-        const refusal = try prepare(self.arena, std.testing.io, self.data, method, &params, self.saved);
+        const refusal = try testAsks(self.arena, std.testing.io, self.data, method, &params, self.saved);
         return .{ refusal, params.object };
     }
     fn refuses(self: TestCase, expected: []const u8, method: []const u8, raw: []const u8) !void {
@@ -568,7 +687,7 @@ test "every method a limited device may use passes on only the fields the table 
                 if (std.mem.eql(u8, first, "false")) return .{ .bool = false };
                 return .{ .string = first };
             }
-            for (FOLDER_FIELDS ++ [_][]const u8{ "root", "image_paths", "images", "draft_image", "draft_images" }) |name|
+            for (FOLDER_FIELDS ++ [_][]const u8{ "root", "image_paths", "images", "draft_image", "draft_images", "repository_cwd" }) |name|
                 if (std.mem.eql(u8, field.name, name)) return .null;
             if (std.mem.eql(u8, field.name, "provider")) return .{ .string = "codex" };
             if (std.mem.eql(u8, field.name, ANSWERED_BY)) return .{ .string = "person" };
@@ -612,14 +731,14 @@ test "every method a limited device may use passes on only the fields the table 
             .refused => {
                 var params: std.json.Value = .{ .object = .empty };
                 try std.testing.expect(checks(entry.method, params));
-                try std.testing.expectEqualStrings(REFUSED, (try prepare(arena, std.testing.io, "", entry.method, &params, saved)).?);
+                try std.testing.expectEqualStrings(REFUSED, (try testAsks(arena, std.testing.io, "", entry.method, &params, saved)).?);
                 continue;
             },
             .read, .as_granted => {
                 // Passed on as sent.
                 var params = try (TestCase{ .arena = arena }).parse("{\"anything\":1,\"_gateway_actor\":{\"device_id\":\"d\"}}");
                 try std.testing.expect(!checks(entry.method, params));
-                try std.testing.expectEqual(null, try prepare(arena, std.testing.io, "", entry.method, &params, saved));
+                try std.testing.expectEqual(null, try testAsks(arena, std.testing.io, "", entry.method, &params, saved));
                 try std.testing.expect(!isFrom(params));
                 try std.testing.expectEqual(@as(usize, 2), params.object.count());
                 continue;
@@ -635,7 +754,7 @@ test "every method a limited device may use passes on only the fields the table 
         for (extra) |name| try params.object.put(arena, name, .{ .string = "sent" });
         try params.object.put(arena, "_gateway_actor", .{ .object = .empty });
         for (params.object.values()) |*one| if (one.* == .object and one.object.count() > 0) try one.object.put(arena, "a_field_of_tomorrow", .{ .bool = true });
-        const refusal = try prepare(arena, std.testing.io, "", entry.method, &params, saved);
+        const refusal = try testAsks(arena, std.testing.io, "", entry.method, &params, saved);
         if (refusal) |text| {
             std.debug.print("refused: {s}\n", .{text});
             return error.TestUnexpectedResult;
@@ -659,7 +778,7 @@ test "every method a limited device may use passes on only the fields the table 
             for ([_]std.json.Value{ .{ .string = "something else" }, .{ .bool = std.mem.eql(u8, values, "false") }, .null }) |other| {
                 var again = try T.all(arena, fields);
                 try T.put(arena, &again.object, field, other);
-                const answer = try prepare(arena, std.testing.io, "", entry.method, &again, saved);
+                const answer = try testAsks(arena, std.testing.io, "", entry.method, &again, saved);
                 if (field.must) {
                     try std.testing.expectEqualStrings(REFUSED, answer.?);
                 } else {
@@ -682,7 +801,7 @@ test "every method a limited device may use passes on only the fields the table 
         if (starts and !std.mem.eql(u8, entry.method, "chat.thread.upsert")) {
             var bare = try T.all(arena, fields);
             _ = bare.object.swapRemove(access_level.FIELD);
-            try std.testing.expectEqual(null, try prepare(arena, std.testing.io, "", entry.method, &bare, saved));
+            try std.testing.expectEqual(null, try testAsks(arena, std.testing.io, "", entry.method, &bare, saved));
             try std.testing.expectEqualStrings("supervised", bare.object.get(access_level.FIELD).?.string);
         }
     }
@@ -884,7 +1003,7 @@ test "a limited device works only in folders that are saved here" {
     const arena = arena_state.allocator();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    for ([_][]const u8{ "project/sub", "project-other", "repo", "outside" }) |path| try tmp.dir.createDirPath(io, path);
+    for ([_][]const u8{ "project/sub", "project/.tool/sub", "project/.git", "project-other", "repo", "outside" }) |path| try tmp.dir.createDirPath(io, path);
     try tmp.dir.symLink(io, "../outside", "project/link", .{ .is_directory = true });
     try tmp.dir.symLink(io, "project", "alias", .{ .is_directory = true });
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -897,13 +1016,13 @@ test "a limited device works only in folders that are saved here" {
     const saved: Saved = .{ .roots = &.{ try at(arena, base, "alias"), try at(arena, base, "repo") } };
     const Case = struct { []const u8, bool };
     for ([_]Case{
-        .{ "project", true },        .{ "alias/sub", true },            .{ "project/sub/..", true }, .{ "repo", true },
-        .{ "project-other", false }, .{ "outside", false },             .{ "project/link", false },  .{ "project/..", false },
-        .{ "missing", false },       .{ "project/sub/missing", false },
+        .{ "project", true },        .{ "alias/sub", true },            .{ "project/sub/..", true },     .{ "repo", true },
+        .{ "project-other", false }, .{ "outside", false },             .{ "project/link", false },      .{ "project/..", false },
+        .{ "missing", false },       .{ "project/sub/missing", false }, .{ "project/.tool/sub", false }, .{ "project/.git", false },
     }) |case| {
         const folder = try at(arena, base, case[0]);
         errdefer std.debug.print("folder: {s}\n", .{case[0]});
-        try std.testing.expectEqual(case[1], try inside(io, saved.roots, folder));
+        try std.testing.expectEqual(case[1], mayWorkIn(io, saved.roots, folder));
         for ([_][]const u8{ "project_path", "cwd" }) |field| for ([_][]const u8{ "chat.turn.start", "provider.models.list", "provider.slash.run" }) |method| {
             var params: std.json.Value = .{ .object = .empty };
             try params.object.put(arena, "workspace_id", .{ .string = "ws" });
@@ -912,7 +1031,10 @@ test "a limited device works only in folders that are saved here" {
             try std.testing.expectEqual(case[1], refused == null);
         };
     }
-    for ([_][]const u8{ "", ".", "project" }) |relative| try std.testing.expect(!try inside(io, saved.roots, relative));
+    for ([_][]const u8{ "", ".", "project" }) |relative| try std.testing.expect(!mayWorkIn(io, saved.roots, relative));
+
+    // One that starts with a dot is open where it is a workspace of its own.
+    try std.testing.expect(mayWorkIn(io, &.{try at(arena, base, "project/.tool")}, try at(arena, base, "project/.tool/sub")));
 
     // A folder left out is the saved one, and that has to be inside too.
     const Parsed = struct {
@@ -930,6 +1052,25 @@ test "a limited device works only in folders that are saved here" {
     // The lists have nothing saved to fall back on.
     var list = try Parsed.of(arena, "{\"provider\":\"codex\",\"project_path\":\"\"}");
     try std.testing.expectEqualStrings(OUTSIDE_FOLDER, (try folderRefusal(arena, io, "provider.models.list", &list, saved)).?);
+
+    // Below a repository of the workspace, and the repositories of a commit.
+    var routed = saved;
+    routed.repository_root = try at(arena, base, "project");
+    for ([_]struct { []const u8, ?[]const u8 }{ .{ "sub", null }, .{ "", null }, .{ ".git", OUTSIDE_FOLDER }, .{ ".tool/sub", OUTSIDE_FOLDER }, .{ "link", OUTSIDE_FOLDER } }) |case| {
+        errdefer std.debug.print("below a repository: {s}\n", .{case[0]});
+        var turn = try Parsed.of(arena, try arena.print("{{\"workspace_id\":\"ws\",\"local_thread_id\":\"c\",\"repository_id\":\"r\",\"relative_cwd\":\"{s}\"}}", .{case[0]}));
+        try std.testing.expectEqualDeep(case[1], try folderRefusal(arena, io, "chat.turn.start", &turn, routed));
+        var chat = try Parsed.of(arena, try arena.print("{{\"workspace_id\":\"ws\",\"thread\":{{\"local_thread_id\":\"c\",\"repository_cwd\":\"{s}\"}}}}", .{case[0]}));
+        try std.testing.expectEqualDeep(case[1], try folderRefusal(arena, io, "chat.thread.upsert", &chat, routed));
+        const commit = try arena.print("{{\"review_id\":\"r\",\"selections\":[{{\"root\":\"{s}\"}},{{\"root\":\"{s}\"}}]}}", .{ routed.repository_root.?, try at(arena, routed.repository_root.?, case[0]) });
+        for ([_][]const u8{ "git.changes.commit", "git.changes.commit_message" }) |method| {
+            var params = try Parsed.of(arena, commit);
+            try std.testing.expectEqualDeep(case[1], try folderRefusal(arena, io, method, &params, routed));
+        }
+    }
+    // It isn't on this computer yet, so nobody can say what the folder is.
+    var elsewhere = try Parsed.of(arena, "{\"workspace_id\":\"ws\",\"thread\":{\"local_thread_id\":\"c\",\"repository_id\":\"r\",\"repository_cwd\":\"sub\"}}");
+    try std.testing.expectEqualStrings(OUTSIDE_FOLDER, (try folderRefusal(arena, io, "chat.thread.upsert", &elsewhere, saved)).?);
 
     // Saving a chat: a new one by the same rule, one that exists keeps its folder.
     var upsert = try Parsed.of(arena, "{\"workspace_id\":\"ws\",\"thread\":{\"local_thread_id\":\"c\",\"cwd\":\"/\"}}");
