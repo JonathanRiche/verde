@@ -6063,7 +6063,7 @@ const McpShownKey = struct {
             mcp_transport_chat_key = text;
             if (request_caller.current) |*agent| agent.chat_key = text;
         }
-        if (request_caller.current) |*agent| agent.opencode_session = if (params == .object) if (params.object.get("_meta")) |meta| mcpArgString(meta, "ai.opencode/sessionID") else null else null;
+        if (request_caller.current) |*agent| agent.opencode_session = mcpOpencodeSession(params);
         return self;
     }
 
@@ -7830,9 +7830,12 @@ fn mcpBrowserSettledFrom(allocator: std.mem.Allocator, response: []const u8) Mcp
 }
 
 /// The session a tool call comes from, as OpenCode says beside the arguments.
-/// Only a hint for choosing a browser, where a caller may name any chat anyway
-/// with `thread_id`. It must never count as proof of who is calling, for example
-/// for access levels or approvals: any agent can send any id.
+/// It must never count as proof of who is calling, for example for access levels
+/// or approvals: any program that has the server's key can send any id. It
+/// chooses a browser, where a caller may name any chat anyway with `thread_id`.
+/// And the daemon goes by it for the limits of supervised chats, where nothing
+/// is proven and the alternative is that they don't hold (`toolCaller` in
+/// terminal/sessionizer.zig).
 fn mcpOpencodeSession(params: std.json.Value) ?[]const u8 {
     if (params != .object) return null;
     return mcpArgString(params.object.get("_meta") orelse return null, "ai.opencode/sessionID");
