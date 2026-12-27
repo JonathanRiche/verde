@@ -132,7 +132,7 @@ function DocPage() {
   // renderer (one per `.code-block`). Delegation survives both SSR hydration
   // and SPA navigation between docs pages without re-attaching listeners.
   let markdownRef: HTMLDivElement | undefined
-  let copyResetTimer: ReturnType<typeof setTimeout> | undefined
+  const copyResetTimers = new Map<HTMLButtonElement, ReturnType<typeof setTimeout>>()
 
   function handleCopyClick(event: MouseEvent) {
     const target = event.target as HTMLElement | null
@@ -187,11 +187,14 @@ function DocPage() {
   function showCopied(btn: HTMLButtonElement) {
     btn.classList.add('is-copied')
     btn.setAttribute('aria-label', 'Copied to clipboard')
-    if (copyResetTimer) clearTimeout(copyResetTimer)
-    copyResetTimer = setTimeout(() => {
+    const existing = copyResetTimers.get(btn)
+    if (existing) clearTimeout(existing)
+    const timer = setTimeout(() => {
+      copyResetTimers.delete(btn)
       btn.classList.remove('is-copied')
       btn.setAttribute('aria-label', 'Copy code')
     }, 2000)
+    copyResetTimers.set(btn, timer)
   }
 
   onMount(() => {
@@ -199,7 +202,8 @@ function DocPage() {
   })
   onCleanup(() => {
     if (markdownRef) markdownRef.removeEventListener('click', handleCopyClick)
-    if (copyResetTimer) clearTimeout(copyResetTimer)
+    for (const timer of copyResetTimers.values()) clearTimeout(timer)
+    copyResetTimers.clear()
   })
 
   return (
