@@ -1108,6 +1108,7 @@ fn absolute(arena: Allocator, text_raw: []const u8, cwd: []const u8, home: []con
     if (std.mem.startsWith(u8, text, "file://")) {
         const rest = text["file://".len..];
         text = std.Uri.percentDecodeInPlace(try arena.dupe(u8, if (std.mem.startsWith(u8, rest, "localhost/")) rest["localhost".len..] else rest));
+        if (text.len == 0) return null;
     } else if (std.mem.indexOf(u8, text, "://") != null) return null;
     if (home.len > 0 and (std.mem.eql(u8, text, "~") or std.mem.startsWith(u8, text, "~/"))) {
         text = try std.mem.concat(arena, u8, &.{ home, text[1..] });
@@ -1368,6 +1369,9 @@ test "read tools of each provider" {
     try expectUses(.{ .kind = "read", .status = "completed", .title = "read", .input = "{\"path\":\"~/my skills/deep work/SKILL.md\"}" }, &.{"/home/u/my skills/deep work/SKILL.md"});
     try expectUses(.{ .kind = "read", .status = "completed", .input = "{\"file_path\":\"skills/a/./SKILL.md\",\"limit\":20}" }, &.{"/work/app/skills/a/SKILL.md"});
     try expectUses(.{ .kind = "read", .status = "completed", .input = "{\"uri\":\"file:///s/deep%20work/SKILL.md\"}" }, &.{"/s/deep work/SKILL.md"});
+    // A file URI without a path names no file.
+    try expectUses(.{ .kind = "read", .status = "completed", .input = "{\"uri\":\"file://\"}", .output = "a/SKILL.md" }, &.{});
+    try expectUses(.{ .kind = "read", .status = "completed", .title = "read", .locations = "[{\"path\":\"file://  \"}]" }, &.{});
     // Other files, even next to one or mentioning one.
     try expectUses(.{ .kind = "read", .status = "completed", .title = "Read CompanionSkills.tsx", .input = "{\"Path\":\"/w/CompanionSkills.tsx\"}", .output = "opens a/SKILL.md" }, &.{});
     try expectUses(.{ .kind = "read", .status = "completed", .input = "{\"path\":\"/s/a/reference.md\"}", .locations = "[{\"path\":\"/s/a/SKILL.md\"}]" }, &.{});
