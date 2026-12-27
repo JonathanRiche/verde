@@ -734,7 +734,8 @@ pub const Client = struct {
                         }
                         // Whether the hook is there decides what the chat says.
                         if (tool_hook) |*hook| {
-                            if (request.thread_id == null and supervised_notice.wanted(request)) hook.keepFor(allocator, session_id);
+                            // Also for a slash command, which can begin a chat.
+                            if (request.thread_id == null and !request.mid_task_reply) hook.keepFor(allocator, session_id);
                             try proc.writeLine(try grok_tool_hook.makeListRequestAlloc(allocator, HOOK_LIST_REQUEST_ID, session_id));
                             asked_for_hooks = true;
                         } else try submitPrompt(allocator, &proc, request, &state, cwd, info.tool_rules);
@@ -1384,6 +1385,61 @@ test "a supervised Grok gets Verde's hook, and the chat names rules only where i
         var entries = folder.iterate();
         try std.testing.expect(try entries.next(std.testing.io) == null);
     }
+}
+
+test "a chat that begins with a slash command keeps the folder of Verde's hook" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const chat_temp = @import("chat_temp.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Notes the plugin folder of each session, if the hook is in it.
+    const executable = try acp.writeTestScriptAlloc(allocator, tmp.dir,
+        \\#!/bin/sh
+        \\while read -r line; do
+        \\  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+        \\  case "$line" in
+        \\  *'"initialize"'*) result='{"authMethods":[{"id":"cached_token"}],"agentCapabilities":{"loadSession":true},"_meta":{"agentVersion":"2.0.25"}}' ;;
+        \\  *'"session/'[nl]*) plugin=$(printf '%s' "$line" | sed -n 's/.*"pluginDirs":\["\([^"]*\)"\].*/\1/p')
+        \\    [ -f "$plugin/hooks/hooks.json" ] && echo "$plugin" >> "$(dirname "$0")/folders"
+        \\    result='{"sessionId":"s-1"}' ;;
+        \\  *) result='{"stopReason":"end_turn"}' ;;
+        \\  esac
+        \\  [ -z "$id" ] || printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
+        \\done
+        \\
+    );
+    defer allocator.free(executable);
+    const dir = std.fs.path.dirname(executable).?;
+    const base = try std.fs.path.join(allocator, &.{ dir, "chat-tmp" });
+    defer allocator.free(base);
+    chat_temp.test_base = base;
+    defer chat_temp.test_base = null;
+    var client = try Client.init(allocator, .{ .executable = executable, .cwd = dir, .home = dir });
+    defer client.deinit();
+
+    const command = try client.runSlashCommand(allocator, .{ .thread_id = null, .command = .review, .raw_text = "/review", .args = "", .supervised = true });
+    defer command.deinit(allocator);
+    const message = try client.sendPrompt(allocator, .{ .prompt = "hi", .thread_id = command.thread_id.?, .approval_policy = .on_request });
+    allocator.free(message.thread_id);
+    allocator.free(message.reply_text);
+    // A side answer's conversation isn't continued, so it leaves nothing.
+    const aside = try client.sendPrompt(allocator, .{ .prompt = "hi", .approval_policy = .on_request, .mid_task_reply = true });
+    allocator.free(aside.thread_id);
+    allocator.free(aside.reply_text);
+
+    const seen = try tmp.dir.readFileAlloc(std.testing.io, "folders", allocator, .limited(4096));
+    defer allocator.free(seen);
+    var lines = std.mem.tokenizeScalar(u8, seen, '\n');
+    const first = lines.next().?;
+    try std.testing.expectEqualStrings(first, lines.next().?);
+    try std.testing.expect(!std.mem.eql(u8, first, lines.next().?));
+    try std.testing.expect(lines.next() == null);
+    var left = try std.Io.Dir.cwd().openDir(std.testing.io, base, .{ .iterate = true });
+    defer left.close(std.testing.io);
+    var entries = left.iterate();
+    try std.testing.expectEqualStrings(std.fs.path.basename(std.fs.path.dirname(first).?), (try entries.next(std.testing.io)).?.name);
+    try std.testing.expect(try entries.next(std.testing.io) == null);
 }
 
 test "grok supervised turns need a recent enough version" {
