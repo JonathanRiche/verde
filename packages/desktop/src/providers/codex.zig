@@ -3088,7 +3088,7 @@ pub const Client = struct {
                     lifecycle_log.info("thread/resume waiting for a busy orphaned app-server to release the thread", .{});
                     if (wait.request) |request| if (request.on_stream_event) |on_event| on_event(request.stream_context, .{ .message = .{
                         .title = "Waiting for Codex",
-                        .body = "Verde ended unexpectedly while Codex was working, and that Codex still has this chat open. This chat continues once it has finished. Verde waits up to 20 minutes for that. If the old Codex was waiting for an approval, nobody can give it any more, and it ends two hours after Verde did at the latest. Stop only ends the waiting here. The old Codex keeps working.",
+                        .body = "Verde ended unexpectedly while Codex was working, and that Codex still has this chat open. This chat continues once it has finished. Verde waits up to 20 minutes for that. If the old Codex was waiting for an approval, nobody can give it any more. It then ends two hours after Verde did at the latest, unless an earlier version of Verde started it: that one stays open until you end it or restart this computer. Stop only ends the waiting here. The old Codex keeps working.",
                     } });
                 }
                 var slept: u64 = 0;
