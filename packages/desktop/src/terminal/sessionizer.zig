@@ -51668,17 +51668,17 @@ test "what a chat's earlier Codex conversations still run ends before it goes on
 
     // No Codex runs, so nothing of them does, and none is started. Without an
     // answer from the store nothing goes out.
-    const Said = struct {
+    const Told = struct {
         fn say(_: ?*anyopaque, _: harness.StreamEvent) void {
             unreachable;
         }
     };
     const chat: codex_full_access.Owner = .{ .workspace_id = home, .thread_id = next };
-    try endOlderCodexThreads(&daemon, chat, null, null, false, Said.say, null);
+    try endOlderCodexThreads(&daemon, chat, null, null, false, Told.say, null);
     try std.testing.expectEqual(@as(usize, 0), (try codex_full_access.olderAlloc(arena, chat, null)).len);
     detachTestStoreService(&daemon);
     const last: codex_full_access.Owner = .{ .workspace_id = "other", .thread_id = "a" };
-    try std.testing.expectError(error.CodexNotAllEnded, endOlderCodexThreads(&daemon, last, null, null, false, Said.say, null));
+    try std.testing.expectError(error.CodexNotAllEnded, endOlderCodexThreads(&daemon, last, null, null, false, Told.say, null));
     for (try codex_full_access.olderAlloc(arena, last, null)) |thread| codex_full_access.forget(thread);
 }
 
