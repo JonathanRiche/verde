@@ -54789,10 +54789,21 @@ test "the daemon records a link only for the chat that proved it made it" {
     const by_boss = "{\"workspace_id\":\"ws\",\"parent_thread_id\":\"boss\",\"local_thread_id\":\"third\"}";
 
     // A person, an agent that proves nothing, and one that names another chat.
-    for ([_][]const u8{ "", "{\"via_agent\":true}", "true", try t.withKey("vck1_nope"), try t.withKey(t.peer) }) |caller| {
+    for ([_][]const u8{ "", "{\"via_agent\":true}", "true", try t.withKey(t.peer) }) |caller| {
         try std.testing.expect(T.has(try t.ask("chat.links.create", by_boss, caller), "\"linked\":true"));
         try std.testing.expectEqual(@as(usize, 0), (try t.provenLinks("third")).len);
     }
+    // "boss" has full access. A key nobody knows, and the one of a supervised
+    // chat, put nothing under it.
+    _ = try t.ask("chat.links.clear", "{\"workspace_id\":\"ws\",\"parent_thread_id\":\"boss\",\"completed_only\":false}", "");
+    const peer = daemon.findChatTurn("peer-1").?;
+    peer.request.access_mode = .supervised;
+    for ([_][]const u8{ "vck1_nope", t.peer }) |chat_key| {
+        try std.testing.expect(T.has(try t.ask("chat.links.create", by_boss, try t.withKey(chat_key)), action_gate.PARENT));
+        try std.testing.expectEqual(@as(usize, 0), (try t.provenLinks("third")).len);
+        try std.testing.expect(!T.has(try t.ask("chat.links.list", "{\"workspace_id\":\"ws\",\"parent_thread_id\":\"boss\"}", ""), "\"third\""));
+    }
+    peer.request.access_mode = .full_access;
     // Its own key, in either place the marks travel.
     try std.testing.expect(T.has(try t.ask("chat.links.create", by_boss, try t.withKey(t.boss)), "\"linked\":true"));
     const link = (try t.provenLinks("third"))[0];
