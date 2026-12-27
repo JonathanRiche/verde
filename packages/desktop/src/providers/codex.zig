@@ -4,6 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const provider_diagnostics = @import("diagnostics.zig");
 const chat_temp = @import("chat_temp.zig");
+const codex_agents = @import("codex_agents.zig");
 const codex_chat_keys = @import("codex_chat_keys.zig");
 const codex_full_access = @import("codex_full_access.zig");
 const codex_launch = @import("codex_launch.zig");
@@ -2268,7 +2269,61 @@ pub const Client = struct {
 
     fn ensureThreadLoaded(self: *Client, thread_id: []const u8, wait: ReadWait) !void {
         if (self.loaded_threads.contains(thread_id)) return;
+        try self.bringBackArchived(thread_id, wait);
+        return self.loadThread(thread_id, wait);
+    }
 
+    /// Codex refuses to load an archived chat, and 0.128.0 to 0.135.0 work on in
+    /// it where nobody finds it. One can be archived because the person did that
+    /// in Codex. It comes back with its sub-agents.
+    fn bringBackArchived(self: *Client, thread_id: []const u8, wait: ReadWait) !void {
+        const loaded = self.threadIsLoaded(thread_id, chatKeyWait(wait.request)) catch |err| switch (err) {
+            error.CodexTurnInterrupted, error.ConnectionClosed => return err,
+            else => false,
+        };
+        if (loaded) return;
+        const was_archived = self.unarchive(thread_id, wait) catch |err| switch (err) {
+            // Loading it says what is wrong.
+            error.CodexRpcFailed, error.CodexThreadActiveWriter => return,
+            else => return err,
+        };
+        if (!was_archived) return;
+        var arena_state: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena_state.deinit();
+        const agents = self.archivedAgentsAlloc(arena_state.allocator(), thread_id, wait) catch |err| return self.goOnWithoutAgents(err);
+        for (agents) |agent| if (self.unarchive(agent, wait)) |_| {} else |err| try self.goOnWithoutAgents(err);
+    }
+
+    /// The chat works without its earlier sub-agents.
+    fn goOnWithoutAgents(_: *Client, err: anyerror) !void {
+        if (err == error.CodexTurnInterrupted) return error.CodexTurnInterrupted;
+        if (err == error.ConnectionClosed) return error.ConnectionClosed;
+        runtime_log.diagnostic("archived Codex sub-agents not brought back: {s}", .{@errorName(err)});
+    }
+
+    /// False if the thread wasn't archived.
+    fn unarchive(self: *Client, thread_id: []const u8, wait: ReadWait) !bool {
+        const payload = self.callRpcForResultAllocWait("thread/unarchive", .{ .threadId = thread_id }, wait) catch |err|
+            return if (err == error.CodexNotArchived) false else err;
+        self.allocator.free(payload);
+        return true;
+    }
+
+    /// The chat's archived sub-agents among the newest 100 there are.
+    fn archivedAgentsAlloc(self: *Client, arena: std.mem.Allocator, thread_id: []const u8, wait: ReadWait) ![]const []const u8 {
+        const payload = try self.callRpcForResultAllocWait("thread/list", .{
+            .archived = true,
+            .sourceKinds = [_][]const u8{"subAgentThreadSpawn"},
+            // Of every model provider.
+            .modelProviders = [_][]const u8{},
+            .limit = 100,
+        }, wait);
+        defer self.allocator.free(payload);
+        const listed = try std.json.parseFromSliceLeaky(std.json.Value, arena, payload, .{ .allocate = .alloc_always });
+        return codex_agents.belowAlloc(arena, try codex_agents.listedAlloc(arena, listed), thread_id);
+    }
+
+    fn loadThread(self: *Client, thread_id: []const u8, wait: ReadWait) !void {
         // A command may name another folder than the chat's.
         const own_folder = if (wait.request == null) try self.chatFolderAlloc(thread_id, wait) else null;
         defer if (own_folder) |folder| self.allocator.free(folder);
@@ -2325,9 +2380,12 @@ pub const Client = struct {
     /// that nobody could be asked about, or that may do more. True when a goal
     /// was paused for that.
     fn loadSupervised(self: *Client, thread_id: []const u8, wait: ReadWait) !bool {
+        const loads = !self.loaded_threads.contains(thread_id);
+        // Codex doesn't find an archived chat's goal.
+        if (loads) try self.bringBackArchived(thread_id, wait);
         // Codex takes up an active goal as soon as it loads the thread.
         const paused = try self.pauseActiveGoal(thread_id, wait);
-        try self.ensureThreadLoaded(thread_id, wait);
+        if (loads) try self.loadThread(thread_id, wait);
         const now = self.loaded_threads.get(thread_id) orelse return paused;
         if (!now.running) return paused;
         // A prompt would join the running turn, with that turn's access. The
@@ -3281,6 +3339,7 @@ pub const Client = struct {
             if (response_id != id) continue;
 
             if (getObjectField(root, "error")) |rpc_error| {
+                if (saysNotArchived(getOptionalObjectString(rpc_error, "message"))) return error.CodexNotArchived;
                 // Codex may quote the config it was sent.
                 secret_text.hide(message);
                 provider_diagnostics.logError(
@@ -3780,6 +3839,12 @@ fn saysThreadUnloaded(message: std.json.Value, thread_id: []const u8) bool {
 fn isActiveWriterConflict(message: ?[]const u8) bool {
     const text = message orelse return false;
     return std.mem.indexOf(u8, text, "already has an active writer") != null;
+}
+
+/// The usual answer to `thread/unarchive`: "no archived rollout found for
+/// thread id <id>".
+fn saysNotArchived(message: ?[]const u8) bool {
+    return std.mem.indexOf(u8, message orelse return false, "no archived rollout found") != null;
 }
 
 var orphan_reap_once = std.atomic.Value(bool).init(false);
@@ -6130,18 +6195,10 @@ const UnplacedRequests = struct {
     }
 };
 
-const ThreadParent = union(enum) { thread: []const u8, none, unknown };
-
-/// `root` is the answer to `thread/read`. Older Codex versions name the parent
-/// in the thread's source.
-fn threadParent(root: std.json.Value) ThreadParent {
-    const thread = getObjectField(getObjectField(root, "result") orelse return .unknown, "thread") orelse return .unknown;
-    if (getOptionalObjectString(thread, "parentThreadId")) |parent| return .{ .thread = parent };
-    const source = getObjectField(thread, "source") orelse return .unknown;
-    if (source == .string) return if (std.mem.eql(u8, source.string, "unknown")) .unknown else .none;
-    const sub_agent = getObjectField(source, "subAgent") orelse return .none;
-    const spawned = getObjectField(sub_agent, "thread_spawn") orelse return .unknown;
-    return .{ .thread = getOptionalObjectString(spawned, "parent_thread_id") orelse return .unknown };
+/// `root` is the answer to `thread/read`.
+fn threadParent(root: std.json.Value) codex_agents.Parent {
+    const result = getObjectField(root, "result") orelse return .unknown;
+    return codex_agents.parentOf(getObjectField(result, "thread") orelse return .unknown);
 }
 
 /// Collab children run as their own app-server threads, which this connection
@@ -8448,6 +8505,9 @@ const FakeCodexChats = struct {
     keeps_access: bool = false,
     /// 0.125.0: a sub-agent's parent stands in its source.
     parent_in_source: bool = false,
+    /// 0.128.0 to 0.135.0: an archived chat is loaded, and stays archived.
+    loads_archived: bool = false,
+    lists_archived: bool = true,
     /// Asked while a turn or a review runs, for the thread it names if any. That
     /// ends once the client answered one more request, of its own thread.
     asks: ?struct { method: []const u8, thread: ?[]const u8 } = null,
@@ -8487,6 +8547,7 @@ const FakeCodexChats = struct {
         full_access: bool = false,
         running: bool = false,
         goal_active: bool = false,
+        archived: bool = false,
 
         fn cwd(self: *const Chat) []const u8 {
             return if (self.cwd_len == 0) "/repo" else self.cwd_storage[0..self.cwd_len];
@@ -8557,6 +8618,20 @@ const FakeCodexChats = struct {
             try out.append(arena, try ok(arena, id, "{}"));
         } else if (is(method, "thread/loaded/list") and self.says_loaded == .with_an_error) {
             try out.append(arena, try arena.print("{{\"id\":{d},\"error\":{{\"code\":-32603,\"message\":\"busy\"}}}}", .{id}));
+        } else if (is(method, "thread/unarchive") and !self.named(params).archived) {
+            try out.append(arena, try arena.print("{{\"id\":{d},\"error\":{{\"code\":-32600,\"message\":\"no archived rollout found for thread id {s}\"}}}}", .{ id, getOptionalObjectString(params, "threadId").? }));
+        } else if (is(method, "thread/unarchive")) {
+            self.named(params).archived = false;
+            try out.append(arena, try ok(arena, id, "{\"thread\":{}}"));
+        } else if (is(method, "thread/list") and self.lists_archived) {
+            var found: std.ArrayList(u8) = .empty;
+            for (self.chats[0..self.count], 0..) |chat, index| if (chat.archived and chat.parent != null)
+                try found.print(arena, "{s}{s}", .{ if (found.items.len == 0) "" else ",", try self.agent(arena, index) });
+            try out.append(arena, try ok(arena, id, try arena.print("{{\"data\":[{s}],\"nextCursor\":null}}", .{found.items})));
+        } else if (is(method, "thread/resume") and self.named(params).archived and !self.loads_archived) {
+            try out.append(arena, try arena.print("{{\"id\":{d},\"error\":{{\"code\":-32600,\"message\":\"no rollout found for thread id {s}\"}}}}", .{ id, getOptionalObjectString(params, "threadId").? }));
+        } else if ((is(method, "thread/goal/get") and self.named(params).archived) or is(method, "thread/list")) {
+            try out.append(arena, try arena.print("{{\"id\":{d},\"error\":{{\"code\":-32600,\"message\":\"thread not found\"}}}}", .{id}));
         } else if (is(method, "thread/goal/get") or is(method, "thread/goal/set")) {
             const chat = self.named(params);
             if (is(method, "thread/goal/set") and !self.keeps_goal) chat.goal_active = !is(getOptionalObjectString(params, "status") orelse "active", "paused");
@@ -8588,10 +8663,8 @@ const FakeCodexChats = struct {
             const parent = self.named(params).parent;
             const name = getOptionalObjectString(params, "threadId").?;
             defer if (self.asks != null and (parent orelse 0) == 0) out.append(arena, LAST_QUESTION) catch unreachable;
-            try out.append(arena, try ok(arena, id, if (parent != null and self.parent_in_source)
-                try arena.print("{{\"thread\":{{\"id\":\"{s}\",\"source\":{{\"subAgent\":{{\"thread_spawn\":{{\"parent_thread_id\":\"c-{d}\",\"depth\":1}}}}}}}}}}", .{ name, parent.? })
-            else if (parent) |index|
-                try arena.print("{{\"thread\":{{\"id\":\"{s}\",\"source\":{{\"subAgent\":{{}}}},\"sessionId\":\"c-{d}\",\"parentThreadId\":\"c-{d}\"}}}}", .{ name, index, index })
+            try out.append(arena, try ok(arena, id, if (parent != null)
+                try arena.print("{{\"thread\":{s}}}", .{try self.agent(arena, self.indexOf(params))})
             else
                 try arena.print("{{\"thread\":{{\"id\":\"{s}\",\"source\":{s},\"sessionId\":\"{s}\",\"cwd\":\"{s}\"}}}}", .{ name, self.named(params).source, name, self.named(params).cwd() })));
         } else if (is(method, "thread/start") or is(method, "thread/resume")) {
@@ -8613,7 +8686,7 @@ const FakeCodexChats = struct {
             if (!chat.loaded or (overrides and !self.open_elsewhere)) {
                 if (chat.loaded) try out.append(arena, try notLoaded(arena, index));
                 if (chat.background) chat.killed = true;
-                chat.* = .{ .loaded = true, .killed = chat.killed, .parent = chat.parent, .source = chat.source, .tier = tier orelse chat.tier, .reviewer = if (named_reviewer == null and chat.reviewer != null) chat.reviewer else self.reviewerFor(named_reviewer), .loads = chat.loads + 1, .left_out = if (config) |value| getObjectField(value, "projects") != null else false, .cwd_storage = chat.cwd_storage, .cwd_len = chat.cwd_len, .full_access = if (starting) false else chat.full_access, .running = chat.running, .goal_active = chat.goal_active };
+                chat.* = .{ .loaded = true, .killed = chat.killed, .parent = chat.parent, .source = chat.source, .tier = tier orelse chat.tier, .reviewer = if (named_reviewer == null and chat.reviewer != null) chat.reviewer else self.reviewerFor(named_reviewer), .loads = chat.loads + 1, .left_out = if (config) |value| getObjectField(value, "projects") != null else false, .cwd_storage = chat.cwd_storage, .cwd_len = chat.cwd_len, .full_access = if (starting) false else chat.full_access, .running = chat.running, .goal_active = chat.goal_active, .archived = chat.archived };
                 chat.enter(params);
                 if (config) |value| chat.limited = value.object.contains("sandbox_workspace_write.exclude_slash_tmp") and value.object.contains("sandbox_workspace_write.exclude_tmpdir_env_var") and value.object.contains("sandbox_workspace_write.writable_roots") and
                     std.mem.eql(u8, getOptionalObjectString(value, "sandbox_mode") orelse "", "workspace-write") and std.mem.eql(u8, getOptionalObjectString(value, "approval_policy") orelse "", "on-request");
@@ -8646,6 +8719,12 @@ const FakeCodexChats = struct {
         } else if (is(method, "review/start")) {
             try out.append(arena, try ok(arena, id, "{\"turn\":{\"id\":\"t\"}}"));
             try out.append(arena, try arena.print("{{\"method\":\"thread/status/changed\",\"params\":{{\"threadId\":\"c-{d}\",\"status\":{{\"type\":\"idle\"}}}}}}", .{self.indexOf(params)}));
+        } else if (is(method, "thread/compact/start")) {
+            try out.append(arena, try ok(arena, id, "{}"));
+            try out.append(arena, try arena.print("{{\"method\":\"turn/completed\",\"params\":{{\"threadId\":\"c-{d}\",\"turn\":{{\"id\":\"t\",\"status\":\"completed\"}}}}}}", .{self.indexOf(params)}));
+        } else if (is(method, "thread/shellCommand")) {
+            try out.append(arena, try ok(arena, id, "{}"));
+            try out.append(arena, try arena.print("{{\"method\":\"item/completed\",\"params\":{{\"threadId\":\"c-{d}\",\"item\":{{\"type\":\"commandExecution\"}}}}}}", .{self.indexOf(params)}));
         } else if (is(method, "turn/start")) {
             const index = self.indexOf(params);
             self.chats[index].enter(params);
@@ -8675,6 +8754,15 @@ const FakeCodexChats = struct {
             try out.append(arena, try arena.print("{{\"method\":\"turn/completed\",\"params\":{{\"threadId\":\"c-{d}\",\"turn\":{{\"id\":\"t\",\"status\":\"completed\"}}}}}}", .{index}));
         } else try out.append(arena, try ok(arena, id, "{}"));
         return out.items;
+    }
+
+    /// A sub-agent as Codex describes it.
+    fn agent(self: *const FakeCodexChats, arena: std.mem.Allocator, index: usize) ![]const u8 {
+        const parent = self.chats[index].parent.?;
+        return if (self.parent_in_source)
+            arena.print("{{\"id\":\"c-{d}\",\"source\":{{\"subAgent\":{{\"thread_spawn\":{{\"parent_thread_id\":\"c-{d}\",\"depth\":1}}}}}}}}", .{ index, parent })
+        else
+            arena.print("{{\"id\":\"c-{d}\",\"source\":{{\"subAgent\":{{}}}},\"sessionId\":\"c-{d}\",\"parentThreadId\":\"c-{d}\"}}", .{ index, parent, parent });
     }
 
     fn notLoaded(arena: std.mem.Allocator, index: usize) ![]const u8 {
@@ -9928,6 +10016,71 @@ test "nothing goes on by itself in a supervised Codex chat" {
         try std.testing.expectEqual(@as(usize, 0), t.codex.asked("\"thread/goal/"));
         try std.testing.expectEqual(case.keeps_goal, t.codex.chats[0].goal_active);
     }
+}
+
+test "an archived Codex chat comes back with its sub-agents before it is used" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const Use = union(enum) { message, command: provider_types.ProviderSlashCommandId };
+    const Case = struct { use: Use = .message, supervised: bool = true, old: bool = false, lists: bool = true };
+    for ([_]Case{
+        .{},
+        .{ .old = true },
+        // The chat goes on without them.
+        .{ .lists = false },
+        .{ .supervised = false },
+        .{ .supervised = false, .old = true },
+        .{ .use = .{ .command = .goal } },
+        .{ .use = .{ .command = .goal }, .supervised = false },
+        .{ .use = .{ .command = .review } },
+        .{ .use = .{ .command = .compact } },
+        .{ .use = .{ .command = .shell }, .supervised = false },
+    }) |case| {
+        errdefer std.debug.print("{any}\n", .{case});
+        var t: ChatKeyTest = .{ .codex = .{ .count = 5, .loads_archived = case.old, .parent_in_source = case.old, .lists_archived = case.lists } };
+        // The second is a sub-agent, the third one's of its own, the fifth
+        // another chat's.
+        for ([_]?usize{ null, 0, 1, null, 3 }, 0..) |parent, index| t.codex.chats[index] = .{ .archived = true, .parent = parent };
+        t.codex.chats[0].goal_active = case.supervised;
+        try t.start(true);
+        defer t.stop();
+        // Once it is loaded, Codex isn't asked again.
+        for ([_]bool{ true, false }) |first| {
+            t.codex.clearLog();
+            switch (case.use) {
+                .message => {
+                    const result = try ChatKeyTest.prompt(.{ .prompt = "hi", .thread_id = "c-0", .approval_policy = if (case.supervised) .on_request else .never, .sandbox_mode = if (case.supervised) .workspace_write else .danger_full_access });
+                    allocator.free(result.thread_id);
+                    allocator.free(result.reply_text);
+                    try std.testing.expectEqual(@as(usize, 1), t.codex.asked("\"turn/start\""));
+                },
+                .command => |id| {
+                    var client = try Client.init(allocator, .{ .launch_on_connect = false });
+                    defer client.deinit();
+                    const args = switch (id) {
+                        .goal => "status",
+                        .shell => "confirm true",
+                        else => "",
+                    };
+                    const result = try client.runSlashCommand(allocator, .{ .command = id, .thread_id = "c-0", .raw_text = "", .args = args, .supervised = case.supervised });
+                    result.deinit(allocator);
+                },
+            }
+            try std.testing.expectEqual(first, t.codex.asked("\"thread/unarchive\"") != 0);
+        }
+        for ([_]bool{ false, !case.lists, !case.lists, true, true }, t.codex.chats[0..5]) |archived, chat| try std.testing.expectEqual(archived, chat.archived);
+        // Codex would take the goal up again, and doesn't find it before.
+        try std.testing.expect(!t.codex.chats[0].goal_active);
+    }
+
+    // One that isn't archived is only asked about, and an error is no reason
+    // not to load it.
+    var t: ChatKeyTest = .{ .codex = .{ .count = 1 } };
+    try t.start(true);
+    defer t.stop();
+    _ = try t.turn("boss", "c-0", null);
+    try std.testing.expectEqual(@as(usize, 1), t.codex.asked("\"thread/unarchive\""));
+    try std.testing.expectEqual(@as(usize, 0), t.codex.asked("\"thread/list\""));
 }
 
 test "a goal is paused without loading its thread, and its turn can be ended" {
