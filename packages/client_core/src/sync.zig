@@ -18,6 +18,8 @@ pub const State = struct {
     page_id: ?u64 = null,
     staged: []const V = &.{},
     page_revision: ?u64 = null,
+    /// The store revision `catalog` was read at; null in a checkpoint from an older app.
+    catalog_revision: ?u64 = null,
     page_restarts: u8 = 0,
     seen_cursors: []const []const u8 = &.{},
     cursor: ?u64 = null,
@@ -171,7 +173,7 @@ pub fn applySnapshotScopes(tx: *host.Transaction, value: V, requested: []const [
     s.@"error" = null;
     tx.changed = true;
 }
-fn sourceThread(snapshot: V, ws: []const u8, id: []const u8) V {
+pub fn sourceThread(snapshot: V, ws: []const u8, id: []const u8) V {
     for (p.rows(p.get(p.get(snapshot, "snapshot"), "workspaces"))) |w| {
         if (!eq(p.s(w, "workspace_id"), ws)) continue;
         for (p.rows(p.get(w, "threads"))) |t| {
@@ -257,6 +259,7 @@ fn receivePage(tx: *host.Transaction, value: V) host.ApiError!void {
         return;
     }
     s.catalog = s.staged;
+    s.catalog_revision = s.page_revision;
     s.has_catalog = true;
     s.staged = &.{};
     s.loading = false;

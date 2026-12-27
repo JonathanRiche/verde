@@ -225,6 +225,10 @@ fn known(provider: []const u8) bool {
     for (providers) |item| if (eq(item[0], provider)) return true;
     return false;
 }
+/// Whether a new chat can start with it from this phone.
+fn offers(state: *const h.State, provider: []const u8) bool {
+    return known(provider) and (!h.device.limited(state) or c.asksFirst(provider));
+}
 /// Absolute, no parent traversal or control bytes; trailing slashes dropped.
 fn cleanPath(raw: []const u8) ?[]const u8 {
     var path = std.mem.trim(u8, raw, " \t\r\n");
@@ -467,7 +471,7 @@ fn createThread(tx: *h.Transaction, base: Job, event: V) E!void {
         .reasoning_effort = if (variant) null else selection.effort,
         .reasoning_variant = if (variant) selection.effort else null,
         .fast_mode = selection.speed,
-        .access_mode = selection.access orelse "full_access",
+        .access_mode = if (h.device.limited(&tx.state)) "supervised" else selection.access orelse "full_access",
         .provider = provider,
         .harness = "local_cli",
         // The daemon rejects a partial route: profile and repository travel together.
@@ -505,8 +509,8 @@ fn select(tx: *h.Transaction, id: []const u8, event: V) E!void {
     // Like the desktop, a new chat starts on the last chosen (else configured)
     // provider; the workspace's own provider is the fallback for older hosts.
     const configured_provider = p.s(chatConfig(&tx.state), "new_chat_provider");
-    if (selection.provider == null and known(configured_provider)) selection.provider = configured_provider;
-    if (selection.provider == null) selection.provider = if (known(p.s(ws, "provider"))) p.s(ws, "provider") else "codex";
+    if (selection.provider == null and offers(&tx.state, configured_provider)) selection.provider = configured_provider;
+    if (selection.provider == null) selection.provider = if (offers(&tx.state, p.s(ws, "provider"))) p.s(ws, "provider") else "codex";
     const provider = selection.provider.?;
     const reload = !same_workspace or !eq(s.selection.provider orelse "", provider);
     if (!known(provider)) return receipt(tx, id, "failed", failure("invalid_selection", "Choose a supported provider."));
@@ -910,7 +914,15 @@ pub fn query(a: A, state: *const h.State) E!V {
     for (s.tasks, jobs) |t, *job| job.* = t.job;
     const ready = state.lifecycle == .foreground and state.network_available and state.rpc.phase == .ready and state.rpc.bearer != null;
     var choices: []const m.Choice = &.{};
-    for (providers) |item| try add(m.Choice, a, &choices, .{ .id = item[0], .label = item[1] });
+    const limited = h.device.limited(state);
+    const unusable = if (limited) try c.unusable(a) else &.{};
+    for (providers) |item| {
+        var choice: m.Choice = .{ .id = item[0], .label = item[1] };
+        for (unusable) |blocked| if (eq(blocked.id, choice.id)) {
+            choice = blocked;
+        };
+        try add(m.Choice, a, &choices, choice);
+    }
     var new_chat: NewChat = .{ .selection = .{}, .catalogs = .{}, .providers = choices, .loading = s.models_id != null, .@"error" = s.models_error };
     if (s.chat_workspace) |ws_id| {
         const ws = chatWorkspace(state, ws_id);
@@ -918,9 +930,14 @@ pub fn query(a: A, state: *const h.State) E!V {
         new_chat.workspace_id = ws_id;
         new_chat.selection = s.selection;
         new_chat.catalogs = try offered(a, s.selection, s.models, s.seeded);
+        if (limited) {
+            new_chat.catalogs = try c.limit(a, new_chat.catalogs, s.selection.provider orelse "");
+            new_chat.selection.access = "supervised";
+            if (!offers(state, s.selection.provider orelse "")) new_chat.@"error" = @import("chat.zig").NEVER_ASKS;
+        }
         // "No workspace" may still need creating or reopening, which takes repository:write.
         const ensurable = eq(ws_id, p.NO_WORKSPACE) and scoped(state, "repository:write");
-        new_chat.can_create = ready and scoped(state, "chat:write") and (usable or ensurable);
+        new_chat.can_create = ready and scoped(state, "chat:write") and (usable or ensurable) and offers(state, s.selection.provider orelse "");
     }
     var dir = s.directory;
     dir.suggestions = try suggestions(a, state);

@@ -166,7 +166,7 @@ test "peer intro core: refuses guest/narrowed scopes and older hosts lacking cap
     try expect(!p.get(gv, "supported").bool);
     try expect(!p.get(gv, "can_manage_devices").bool);
     try guest.event("peer_intro_status", .{ .intent_id = "i-guest" });
-    try std.testing.expectEqual(@as(usize, 0), guest.host.state.rpc.calls.len);
+    try std.testing.expectError(error.MissingRequest, guest.findCall(peer_intro.METHOD_STATUS));
 
     // Older host lacking peer.introduce.v1 -> supported=false, zero RPCs.
     var old_host = try Fixture.init(OWNER_SCOPES, &.{"core.snapshot.v1"});
@@ -175,5 +175,5 @@ test "peer intro core: refuses guest/narrowed scopes and older hosts lacking cap
     try expect(!p.get(ov, "supported").bool);
     try expect(p.get(ov, "can_manage_devices").bool);
     try old_host.event("peer_intro_status", .{ .intent_id = "i-old" });
-    try std.testing.expectEqual(@as(usize, 0), old_host.host.state.rpc.calls.len);
+    try std.testing.expectError(error.MissingRequest, old_host.findCall(peer_intro.METHOD_STATUS));
 }

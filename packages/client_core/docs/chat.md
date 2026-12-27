@@ -25,11 +25,15 @@ The shared `transcript_apply` reducer assembles streamed messages, tools and
 diffs. Unknown provider events have a readable system-row fallback.
 
 Sending freezes the draft and settings, creates an optimistic user row,
-registers an ephemeral store client if necessary, upserts metadata without
-transcript bodies, uploads image bytes through create/ordered append/commit,
+registers an ephemeral store client if necessary, saves changed settings (or the
+first message of a chat) in the chat's own row, uploads image bytes through create/ordered append/commit,
 then starts a stable turn/message ID and tails it. Append acknowledgements must
 match the transmitted offset. A successful start clears only the submitted
-draft revision. Ambiguous mutations are visible as uncertain and never replay
+draft revision, which only ever was on this phone: the draft and images the
+computer keeps in the row stay. As for the access below, the row is read before
+it is written back, again after a conflict, and nothing is sent if it can't be
+read. Only a chat the host doesn't have yet is written as the phone knows it.
+Ambiguous mutations are visible as uncertain and never replay
 automatically. An immediate transcript refresh after start also surfaces the
 A-09 gateway's durable access-cap notice while work is running.
 
@@ -37,8 +41,38 @@ Approval state comes from snapshots and tails, including explicit null
 resolution by another client. Decisions must identify the current turn and
 call. Stop remains pending until tail confirms terminal status. Shell commands
 require a confirmation bound to the command and route and both chat:write and
-terminal:write. Slash runs use the current daemon catalog; mentions and history
-use query generations so late results cannot replace a newer search.
+terminal:write. Slash runs use the current daemon catalog. They send the chat and
+its shown access, because the host runs a command with the access it has saved for
+the chat at most, and as in a supervised chat when a client sends none. Older hosts
+ignore what is sent, so an access the host doesn't have yet is saved before the
+command goes out. If the host answers `access_denied` to a raise (a phone paired with
+Chat), the command runs supervised.
+
+A switch to Supervised is saved at once; any other access goes with the next
+message. The core reads the chat's whole row (`core.snapshot`, scope `store`, of its
+workspace) and writes it back with only `access_mode` changed (`chat.thread.upsert`,
+guarded by the store revision), because the lists leave out the draft and its images
+from another device. A closed chat isn't in that answer: it is read with
+`chat.thread.get`, which leaves out the draft's images up to v0.1.137, so there they
+are lost. Until the
+host has it, the choice reads "Supervised (not saved yet)", a follow-up and New conversation wait, and
+messages, slash commands and voice requests carry or save it themselves. It is stored
+with the thread record and in `chat_index` (`unsaved`), so after a restart it is sent
+once connected, without opening the chat. If the host refuses it, the composer shows
+the access that counts and says why; a waiting follow-up pauses.
+
+When a connection becomes ready, the core asks what this phone may do
+(`device.self.get`, `max_access_mode`). For a phone limited to supervised work (paired
+with Chat access) the views leave out what the host refuses it: `catalogs.access` has
+only Supervised, Codex' `/shell` is missing, `catalogs.unusable` and
+`new_chat.providers` name the agents that never ask before they act, with the reason,
+and a chat with such an agent can't be sent to. A new chat starts supervised. Until
+the host has answered, everything is offered and the host's refusal decides.
+
+Hosts up to v0.1.137 can write back the full access of a message they had just
+accepted. If a turn was running at the save and the lists read in the 30 s after it say
+full access, Supervised is saved once more. A list older than the save is ignored.
+Mentions and history use query generations so late results cannot replace a newer search.
 
 ## Persistence and follow-ups
 

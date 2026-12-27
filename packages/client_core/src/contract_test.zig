@@ -1563,6 +1563,13 @@ fn companionEfforts(core: *Core) !void {
     }
 }
 
+/// The test chat with everything the host has saved of it.
+fn storedRow(core: *Core) !V {
+    const read = try core.rpcCall("core.snapshot", .{ .workspace_id = workspace_id, .scopes = [_][]const u8{"store"} }, false);
+    for (items(get(get(read, "snapshot"), "workspaces"))) |w| for (items(get(w, "threads"))) |row| if (h.eq(str(row, "local_thread_id"), thread_id)) return row;
+    return error.MissingThread;
+}
+
 /// A companion's speed as the phone apps pick it (`off`/`on`), through every core intent that
 /// carries one, and as apps up to 0.1.136 sent it straight to the daemon.
 fn companionSpeeds(core: *Core) !void {
@@ -1755,6 +1762,43 @@ test "K-14 contract: real core pairs, syncs, runs an approval turn, and signs ou
         try std.testing.expectEqualStrings("K-14 renamed", str(get(read, "thread"), "title"));
     }
 
+    // The host said what this phone may do: here everything.
+    try std.testing.expect(core.host.state.device.device_id.len > 0 and !h.device.limited(&core.host.state));
+
+    // A switch to Supervised reaches the daemon without a message; full access goes with the next one.
+    // A draft with an image, as the computer leaves one, stays.
+    {
+        const draft_row = try storedRow(&core);
+        var row = try h.parse(core.scratch.allocator(), try h.encode(core.scratch.allocator(), draft_row));
+        try row.object.put(core.scratch.allocator(), "draft", .{ .string = "from the computer" });
+        try row.object.put(core.scratch.allocator(), "draft_images", try h.parse(core.scratch.allocator(), "[{\"path\":\"/tmp/shot.png\",\"mime\":\"image/png\",\"byte_size\":7}]"));
+        try row.object.put(core.scratch.allocator(), "message_offset", .{ .integer = 0 });
+        _ = try core.rpcCall("chat.thread.upsert", .{ .workspace_id = workspace_id, .thread = row, .mutation = .{ .client_id = core.host.state.chat.client_id.?, .request_key = "k14-computer-draft" } }, true);
+    }
+    for ([_][]const u8{ "supervised", "full_access" }) |access| {
+        var selection = try h.parse(core.scratch.allocator(), try h.encode(core.scratch.allocator(), get(try core.query(try composerSelector(&core)), "selection")));
+        try std.testing.expect(!h.eq(str(selection, "access"), access));
+        const id = if (h.eq(access, "supervised")) "k14-supervised" else "k14-full";
+        try selection.object.put(core.scratch.allocator(), "access", .{ .string = access });
+        try selection.object.put(core.scratch.allocator(), "intent_id", .{ .string = id });
+        try selection.object.put(core.scratch.allocator(), "workspace_id", .{ .string = workspace_id });
+        try selection.object.put(core.scratch.allocator(), "thread_id", .{ .string = thread_id });
+        try core.intent("composer_select", selection);
+        try saved(&core, id);
+        try core.waitFor("Supervised saved on the host", step_timeout_ms, {}, struct {
+            fn pred(k: *Core, _: void) !bool {
+                for (items(get(get(try k.query(try composerSelector(k)), "catalogs"), "access"))) |level| if (h.eq(str(level, "id"), "supervised")) return h.eq(str(level, "label"), "Supervised");
+                return false;
+            }
+        }.pred);
+        const row = get(try core.rpcCall("chat.thread.get", .{ .workspace_id = workspace_id, .local_thread_id = thread_id }, false), "thread");
+        try std.testing.expectEqualStrings("supervised", str(row, "access_mode"));
+        try std.testing.expectEqualStrings("K-14 renamed", str(row, "title"));
+        const kept = try storedRow(&core);
+        try std.testing.expectEqualStrings("from the computer", str(kept, "draft"));
+        try std.testing.expectEqualStrings("/tmp/shot.png", str(items(get(kept, "draft_images"))[0], "path"));
+    }
+
     try companionSpeeds(&core);
     try companionEfforts(&core);
 
@@ -1782,6 +1826,13 @@ test "K-14 contract: real core pairs, syncs, runs an approval turn, and signs ou
         }
     }.pred);
     try std.testing.expectEqualStrings("succeeded", core.operationState("k14-photo-send"));
+    // It went out with full access, which the host didn't have, and the computer's draft is still there.
+    {
+        const kept = try storedRow(&core);
+        try std.testing.expectEqualStrings("full_access", str(kept, "access_mode"));
+        try std.testing.expectEqualStrings("from the computer", str(kept, "draft"));
+        try std.testing.expectEqualStrings("/tmp/shot.png", str(items(get(kept, "draft_images"))[0], "path"));
+    }
     // The attached video plays and saves by chat and attachment id through the daemon and gateway.
     {
         var reference: []const u8 = "";

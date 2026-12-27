@@ -116,7 +116,8 @@ every K-10 per-thread chat record (drafts and follow-ups), then the
 `chat_index`. Each step waits for its secure-store acknowledgement.
 
 The secure store cannot list keys, so K-17 keeps `vc/1/<host_id>/chat_index`
-(`{version:1,digests:[<64 hex>]}`). It holds the digest of every chat record the
+(`{version:1,digests:[<64 hex>],unsaved:[{workspace_id,thread_id}]}`; `unsaved` is
+explained in [chat.md](chat.md)). It holds the digest of every chat record the
 core has read, and a record is always read before its first write. Removal
 deletes the union of that index and the live loaded threads. If this process
 never loaded the index, it reads the index first. There are some residual

@@ -31,6 +31,7 @@ const Fixture = struct {
         try rpc.attachBearer(&tx, "fixture-token", "0123456789abcdef0123456789abcdef", "fixture-pin");
         tx.state.rpc.instance_id = "00112233445566778899aabbccddeeff";
         tx.state.rpc.phase = .ready;
+        tx.state.chat_index.loaded = true;
         const output = try tx.commit(&host, std.testing.allocator);
         std.testing.allocator.free(output);
         return .{ .arena = .init(std.testing.allocator), .host = host };
@@ -1497,4 +1498,61 @@ test "late skill replies never replace the companion or skill on screen" {
     opened = p.get(view, "opened");
     try eql("old", p.s(opened, "name"));
     try eql("", p.s(opened, "content"));
+}
+
+/// The open companion's chat was just switched to Supervised.
+fn switched(f: *Fixture) !void {
+    try loaded(f);
+    var tx = try h.Transaction.init(&f.host);
+    defer tx.deinit();
+    tx.state.chat.threads = try tx.allocator().dupe(@import("chat.zig").Thread, &.{.{ .workspace_id = "verde-companions", .id = "tb", .cwd = "", .loaded = true, .saved = .{ .supervise = true, .selection = .{ .access = "supervised" } }, .metadata = .{ .local_thread_id = "tb", .title = "Companion", .access_mode = "full_access" } }});
+    f.a().free(try tx.commit(&f.host, f.a()));
+}
+
+test "New conversation waits for a switch to Supervised, and says so when the host refused it" {
+    for ([_]bool{ true, false }) |saved| {
+        var f = try Fixture.init(all_scopes);
+        defer f.deinit();
+        try switched(&f);
+        const id = try f.intent("companion_new_conversation", .{ .id = "cmp_b" });
+        // Neither twice, nor past it with a question.
+        try eql("busy", (try f.receipt(try f.intent("companion_new_conversation", .{ .id = "cmp_b" }))).@"error".?.code);
+        try eql("busy", (try f.receipt(try f.intent("companion_ask", .{ .id = "cmp_b", .text = "status?" }))).@"error".?.code);
+        _ = try f.reply("daemon.client.register", "{\"client_id\":\"client\"}");
+        _ = try f.reply("core.snapshot", "{\"store_revision\":4,\"snapshot\":{\"workspaces\":[{\"workspace_id\":\"verde-companions\",\"threads\":[{\"local_thread_id\":\"tb\",\"title\":\"Companion\",\"access_mode\":\"full_access\"}]}]}}");
+        try eql("supervised", p.s(p.get(try f.params("chat.thread.upsert"), "thread"), "access_mode"));
+        try expect(f.pending("companion.new_conversation") == 0 and f.pending("companion.ask") == 0);
+        if (saved) {
+            _ = try f.reply("chat.thread.upsert", "{\"store_revision\":5}");
+            try expect(f.pending("companion.new_conversation") == 1);
+        } else {
+            _ = try f.fail("chat.thread.upsert", "invalid_params");
+            try expect(f.pending("companion.new_conversation") == 0);
+            try eql("Couldn't switch to Supervised, so this chat still has Full access.", (try f.receipt(id)).@"error".?.message);
+        }
+    }
+}
+
+test "New conversation doesn't start long after the tap, or before the phone knows of a waiting switch" {
+    {
+        var f = try Fixture.init(all_scopes);
+        defer f.deinit();
+        try switched(&f);
+        const id = try f.intent("companion_new_conversation", .{ .id = "cmp_b" });
+        f.now += 16_000;
+        _ = try f.event("timer_fired", .{ .timer_id = "unrelated", .generation = "0" });
+        try eql("busy", (try f.receipt(id)).@"error".?.code);
+    }
+    var f = try Fixture.init(all_scopes);
+    defer f.deinit();
+    try loaded(&f);
+    f.host.state.chat_index.loaded = false;
+    _ = try f.intent("companion_new_conversation", .{ .id = "cmp_b" });
+    try expect(f.pending("companion.new_conversation") == 0);
+    const read = for (f.host.state.pending) |pending| {
+        if (h.eq(pending.id, f.host.state.chat_index.load_id.?)) break pending;
+    } else return error.MissingStorage;
+    _ = try f.event("secure_store_value", .{ .effect_id = read.id, .generation = try std.fmt.allocPrint(f.a(), "{d}", .{read.generation}), .key = read.key, .value_base64 = @as(?[]const u8, null), .@"error" = @as(?u8, null) });
+    _ = try f.event("timer_fired", .{ .timer_id = "unrelated", .generation = "0" });
+    try expect(f.pending("companion.new_conversation") == 1);
 }

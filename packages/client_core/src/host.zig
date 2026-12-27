@@ -8,6 +8,7 @@ const terminal = @import("terminal_pump.zig");
 pub const chat = @import("chat.zig");
 pub const push = @import("push.zig");
 pub const client_info = @import("client_info.zig");
+pub const device = @import("device.zig");
 pub const peer_intro = @import("peer_intro.zig");
 pub const attention = @import("attention.zig");
 pub const manage = @import("manage.zig");
@@ -86,6 +87,7 @@ pub const State = struct {
     chat: chat.State = .{},
     push: push.State = .{},
     client_info: client_info.State = .{},
+    device: device.State = .{},
     peer_intro: peer_intro.State = .{},
     attention: attention.State = .{},
     manage: manage.State = .{},
@@ -171,6 +173,7 @@ pub const Host = struct {
         try opened_skill.pump(&tx);
         try push.pump(&tx);
         try client_info.pump(&tx);
+        try device.pump(&tx);
         try peer_intro.pump(&tx);
         try chat_index.pump(&tx);
         try attention.pump(&tx);
@@ -865,7 +868,7 @@ fn changedScopes(tx: *Transaction, before: *const State) ApiError![]const []cons
 // Transcript deltas and draft edits do not change the workspace catalog. Its
 // large projection must not sit ahead of every key/send on the platform queue.
 fn sharedViewsChanged(before: *const State, after: *const State, host_changed: bool) bool {
-    if (host_changed or before.network_available != after.network_available or before.stale != after.stale) return true;
+    if (host_changed or before.network_available != after.network_available or before.stale != after.stale or device.limited(before) != device.limited(after)) return true;
     inline for (.{ "config", "sync", "attention", "manage" }) |name| {
         if (!state_clone.equal(@TypeOf(@field(before.*, name)), @field(before.*, name), @field(after.*, name))) return true;
     }
@@ -893,7 +896,7 @@ fn sharedViewsChanged(before: *const State, after: *const State, host_changed: b
     return false;
 }
 fn otherViewsChanged(before: *const State, after: *const State, host_changed: bool) bool {
-    if (host_changed or before.network_available != after.network_available or before.stale != after.stale) return true;
+    if (host_changed or before.network_available != after.network_available or before.stale != after.stale or device.limited(before) != device.limited(after)) return true;
     inline for (.{ "config", "sync", "chat", "attention", "manage" }) |name| {
         if (!state_clone.equal(@TypeOf(@field(before.*, name)), @field(before.*, name), @field(after.*, name))) return true;
     }

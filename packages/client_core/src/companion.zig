@@ -12,6 +12,8 @@ const std = @import("std");
 const h = @import("host.zig");
 const rpc = @import("rpc.zig");
 const p = @import("projection.zig");
+const chat = @import("chat.zig");
+const chat_index = @import("chat_index.zig");
 const clone = @import("state_clone.zig");
 const add = @import("chat_catalogs.zig").append;
 /// R2 side panels (activity, memory, needs-you, crew index) and their actions.
@@ -263,6 +265,9 @@ pub const State = struct {
     /// The switch's companion and target provider, to notice when it has taken effect.
     brain_companion: []const u8 = "",
     brain_provider: []const u8 = "",
+    /// New conversations that wait until the old one's switch to Supervised is saved: they start
+    /// with the level the host has.
+    fresh: []const Fresh = &.{},
     panels: panels.State = .{},
     rules: rules.State = .{},
     changes: changes.State = .{},
@@ -313,6 +318,9 @@ pub const Update = struct {
     speed: ?[]const u8 = null,
 };
 const Id = struct { id: []const u8 };
+const Fresh = struct { intent_id: []const u8, id: []const u8, thread_id: []const u8, at_ms: i64 };
+/// The apps give up on an answer after 20 s or more; nothing may start after that.
+const FRESH_WAIT_MS = 15_000;
 const Crewing = struct { workspace_id: []const u8, thread_id: []const u8, fresh: bool = false };
 const BrainSwitchRequest = struct { companion_id: ?[]const u8 = null, provider: []const u8, model: []const u8, effort: ?[]const u8 = null, speed: ?[]const u8 = null, brief: ?bool = null };
 const TranscriptSave = struct { workspace_id: []const u8, thread_id: []const u8, session_id: []const u8, messages: []const TranscriptMessage };
@@ -433,6 +441,12 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!void {
     const a = tx.allocator();
     const r = try h.decode(Id, a, event);
     if (!ref(r.id)) return receipt(tx, id, "failed", failure("not_found", "This companion no longer exists."));
+    if (eq(tag, "companion_new_conversation")) for (s.view.companions) |c| if (eq(c.id, r.id) and chat.superviseWaits(&tx.state, c.thread_id)) {
+        for (s.fresh) |waiting| if (eq(waiting.id, r.id)) return receipt(tx, id, "failed", still_saving);
+        chat_index.need(tx);
+        try add(Fresh, a, &s.fresh, .{ .intent_id = id, .id = r.id, .thread_id = c.thread_id, .at_ms = tx.state.now_ms orelse 0 });
+        return receipt(tx, id, "pending", null);
+    };
     var params: std.json.ObjectMap = .empty;
     try params.put(a, "id", .{ .string = r.id });
     const rpc_id = if (eq(tag, "companion_delete"))
@@ -480,10 +494,31 @@ pub fn pump(tx: *h.Transaction) E!void {
             break;
         };
     }
+    try startFresh(tx);
     try relistIfDirty(tx);
     try panels.relistIfDirty(tx);
     try rules.relistIfDirty(tx);
     settleBrainSwitch(tx);
+}
+
+pub const still_saving = failure("busy", "Still saving earlier changes. Try again shortly.");
+fn startFresh(tx: *h.Transaction) E!void {
+    const s = &tx.state.companion;
+    const waiting = s.fresh;
+    s.fresh = &.{};
+    for (waiting) |item| {
+        if (!online(&tx.state)) {
+            receipt(tx, item.intent_id, "failed", failure("offline", "Connect to the host first."));
+        } else if ((tx.state.now_ms orelse 0) - item.at_ms > FRESH_WAIT_MS) {
+            receipt(tx, item.intent_id, "failed", still_saving);
+        } else if (chat.superviseWaits(&tx.state, item.thread_id)) {
+            try add(Fresh, tx.allocator(), &s.fresh, item);
+        } else if (chat.accessError(&tx.state, item.thread_id)) |err| {
+            receipt(tx, item.intent_id, "failed", err);
+        } else {
+            try started(tx, item.intent_id, "companion_new_conversation", item.id, try rpc.request(tx, "companion.new_conversation", .{ .id = item.id }, write));
+        }
+    }
 }
 
 /// Live sync: the daemon published the `companions` topic (any device's

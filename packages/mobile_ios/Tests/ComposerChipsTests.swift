@@ -19,6 +19,16 @@ final class ComposerChipsTests: XCTestCase {
         XCTAssertEqual(composerCurrentChoice(.effort, value: nil, choices: [ChatChoice(id: "", label: "Default"), ChatChoice(id: "low", label: "Low")]), "")
     }
 
+    /// A phone paired with Chat access: the chat may still have full access.
+    func testAgentsAChatPhoneCantUseAreGreyedOutWithTheReason() {
+        let blocked = ChatChoice(id: "pi", label: "Pi", enabled: false, reason: "Never asks before it acts")
+        let choices = composerProviderChoices(unusable: [blocked])
+        XCTAssertEqual(choices.filter { !$0.enabled }.map(\.reason), ["Never asks before it acts"])
+        XCTAssertEqual(choices.map(\.id), composerProviderChoices(unusable: []).map(\.id))
+        XCTAssertTrue(composerProviderChoices(unusable: []).allSatisfy(\.enabled))
+        XCTAssertEqual(composerAccessLabel([access[0]], value: "full_access"), "Full access")
+    }
+
     func testFileSuggestionsMatchTheQuery() {
         let all = [ChatMention(path: "README.md", label: "README.md"), ChatMention(path: "src/reconnect.ts", label: "reconnect.ts"),
                    ChatMention(path: "docs/CHANGELOG.md", label: "CHANGELOG.md"), ChatMention(path: "src/theme.ts", label: "theme.ts"),
@@ -159,6 +169,7 @@ final class ComposerChipPlanTests: XCTestCase {
         XCTAssertEqual(composerShortLabel(.speed, id: "off", label: "Normal"), "Std")
         XCTAssertEqual(composerShortLabel(.speed, id: "on", label: "Fast"), "Fast")
         XCTAssertEqual(composerShortLabel(.access, id: "supervised", label: "Supervised"), "Ask")
+        XCTAssertEqual(composerShortLabel(.access, id: "supervised", label: "Supervised (not saved yet)"), "Supervised (not saved yet)")
         XCTAssertEqual(composerShortLabel(.access, id: "full_access", label: "Full access"), "Full")
     }
 }

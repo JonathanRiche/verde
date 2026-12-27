@@ -29,6 +29,7 @@ final class CompanionBrainDefaultTests: XCTestCase {
     }
 
     func testCreateNeedsABrain() {
+        XCTAssertEqual(companionErrorText("access_not_saved"), "Couldn't switch to Supervised, so this chat still has Full access.")
         XCTAssertEqual(companionErrorText("missing_brain"), "Pick a harness and a model for your companion.")
         XCTAssertEqual(companionColorChoiceLabel(.auto, matchTheme: true), "Auto · follows theme")
         XCTAssertEqual(companionColorChoiceLabel(.hex("#0a84ff"), matchTheme: true), "Blue")

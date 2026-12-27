@@ -66,6 +66,7 @@ class ComposerLabelsTest {
         assertEquals("Fast", chipShort(ComposerPicker.Speed, "on"))
         assertEquals("Std", chipShort(ComposerPicker.Speed, "off"))
         assertEquals("Ask", chipShort(ComposerPicker.Access, "Supervised"))
+        assertEquals("Supervised (not saved yet)", chipShort(ComposerPicker.Access, "Supervised (not saved yet)"))
         assertEquals("Full", chipShort(ComposerPicker.Access, "Full access"))
         assertEquals("GPT-6.1 Sol", chipShort(ComposerPicker.Model, "GPT-6.1 Sol"))
         assertEquals("GPT-6.3 Astra", chipShort(ComposerPicker.Model, "GPT-6.3 Astra"))

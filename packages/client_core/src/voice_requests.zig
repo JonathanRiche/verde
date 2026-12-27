@@ -4,6 +4,8 @@ const std = @import("std");
 const h = @import("host.zig");
 const rpc = @import("rpc.zig");
 const p = @import("projection.zig");
+const chat = @import("chat.zig");
+const chat_index = @import("chat_index.zig");
 const add = @import("chat_catalogs.zig").append;
 const eq = h.eq;
 const E = h.ApiError;
@@ -34,6 +36,8 @@ pub const Request = struct {
     reply_cursor: ?[]const u8 = null,
     retry_at: i64 = 0,
     deadline: i64 = 0,
+    /// A switch to Supervised wasn't saved yet when this was said; the settings read may be older.
+    supervised: bool = false,
 };
 pub const Submit = struct { workspace_id: []const u8, thread_id: []const u8, prompt: []const u8 };
 pub const Cancel = struct { turn_id: []const u8 };
@@ -69,6 +73,8 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!void {
     };
     try add(Request, a, list, .{ .intent_id = id, .workspace_id = r.workspace_id, .thread_id = r.thread_id, .turn_id = turn_id, .prompt = r.prompt, .deadline = (tx.state.now_ms orelse 0) + 30 * 60 * 1000, .phase = if (stopping) .cancel else .settings });
     const item = &@constCast(list.*)[list.len - 1];
+    item.supervised = tx.state.chat_index.loaded and chat.superviseWaits(&tx.state, item.thread_id);
+    chat_index.need(tx);
     if (stopping) for (list.*) |prior| {
         if (eq(prior.turn_id, turn_id) and prior.phase == .start) {
             receipt(tx, id, "pending", null);
@@ -133,7 +139,7 @@ pub fn pump(tx: *h.Transaction) E!void {
                     const resolved_route = if (has_explicit_route)
                         null
                     else
-                        @import("chat.zig").manifestRouteFor(
+                        chat.manifestRouteFor(
                             &tx.state,
                             item.workspace_id,
                             if (p.s(t, "runtime_id").len > 0) p.s(t, "runtime_id") else null,
@@ -160,7 +166,7 @@ pub fn pump(tx: *h.Transaction) E!void {
                         .local_thread_id = item.thread_id,
                         .prompt = item.prompt,
                         .task_owner = "voice",
-                        .orchestration_note = @import("chat.zig").VOICE_NOTE,
+                        .orchestration_note = chat.VOICE_NOTE,
                         .provider = p.s(t, "provider"),
                         .harness = harness,
                         .thread_title = p.s(t, "title"),
@@ -168,7 +174,7 @@ pub fn pump(tx: *h.Transaction) E!void {
                         .provider_thread_id = p.get(t, "provider_thread_id"),
                         .reasoning_effort = p.get(t, "reasoning_effort"),
                         .opencode_reasoning_variant = p.get(t, "reasoning_variant"),
-                        .access_mode = p.get(t, "access_mode"),
+                        .access_mode = if (item.supervised or chat.superviseWaits(&tx.state, item.thread_id)) V{ .string = "supervised" } else p.get(t, "access_mode"),
                         .fast_mode = eq(p.s(t, "fast_mode"), "on"),
                         .repository_id = repository_id,
                         .relative_cwd = relative_cwd,

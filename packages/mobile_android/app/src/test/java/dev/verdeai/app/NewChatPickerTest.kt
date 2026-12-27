@@ -33,4 +33,19 @@ class NewChatPickerTest {
         compose.onNodeWithText("Sonnet 5.5").assertIsSelected()
         compose.onNodeWithText("Opus 5.5 (default)").assertIsNotSelected()
     }
+    /** A phone paired with Chat access: the same list in New chat and in the composer. */
+    @Test fun anAgentTheChatPhoneCantUseIsGreyedOutWithTheReason() {
+        val pi = ChatChoice("pi", "Pi", enabled = false, reason = "Never asks before it acts")
+        val choices = providerChoices(ChatCatalogs(unusable = listOf(pi)))
+        assertEquals(listOf(pi), choices.filter { !it.enabled })
+        assertEquals(choices.map { it.id }, providerChoices(ChatCatalogs()).map { it.id })
+        assertTrue(providerChoices(ChatCatalogs()).all { it.enabled })
+        assertEquals("Full access", accessChipLabel(listOf(ChatChoice("supervised", "Supervised")), "full_access"))
+        var picked: String? = null
+        compose.setContent { VerdeTheme { Picker("Provider", "Codex", choices, true) { picked = it } } }
+        compose.onNodeWithContentDescription("Provider: Codex. Change").performClick()
+        compose.onNodeWithText("Never asks before it acts", useUnmergedTree = true).assertExists()
+        compose.onNodeWithText("Pi", substring = true).assertIsNotEnabled()
+        assertNull(picked)
+    }
 }
