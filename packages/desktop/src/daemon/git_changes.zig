@@ -54,6 +54,7 @@ pub const Error = error{
     NothingSelected,
     NothingToCommit,
     InvalidSelection,
+    WholeFileOnly,
     ChangedSinceReview,
     HeadMoved,
     CommitFailed,
@@ -70,6 +71,8 @@ pub const Error = error{
 /// command. Ignored outside test builds.
 pub const TestGit = struct {
     executable: ?[]const u8 = null,
+    /// Instead of the `PATH` that git would get.
+    path: ?[]const u8 = null,
     slow_command: []const u8 = "",
     slow_timeout_ms: i64 = 0,
 };
@@ -81,14 +84,20 @@ pub const Git = struct {
     executable: []const u8,
     /// Off for a device limited to supervised work: a hook is a program that a
     /// supervised agent may have written without asking, and runs unasked.
+    /// Calls that only read never run any.
     runs_hooks: bool = true,
-    /// Off where git reads without the person having asked for it, or for a
-    /// device limited to supervised work. A filter is a program too, and which
-    /// one a repository names can be written by the same agent. What is
-    /// committed goes through them: it would be stored as it must not be.
-    runs_filters: bool = true,
-    /// What leaves them off, by folder.
-    without_filters: std.StringHashMapUnmanaged([]const []const u8) = .empty,
+    /// For the same reason in a pull or push: git works in submodules, too, with
+    /// settings of their own.
+    enters_submodules: bool = true,
+    /// What leaves the repository's filters off, by folder.
+    without_filters: std.StringHashMapUnmanaged(WithoutFilters) = .empty,
+    /// The person's own, for what they ask git to do.
+    path: ?[]const u8 = null,
+    protocols: ?[]const u8 = null,
+    /// `path` without the folders that depend on where git runs: a repository
+    /// could keep a program there under the name of one that is trusted. For
+    /// reading, and wherever hooks are off.
+    fixed_path: []const u8 = "",
 
     pub fn init(arena: std.mem.Allocator) Error!Git {
         var env = process_env.buildAugmentedEnvMap(arena) catch return error.GitUnavailable;
@@ -97,9 +106,24 @@ pub const Git = struct {
         env.put("GIT_LITERAL_PATHSPECS", "1") catch return error.OutOfMemory;
         env.put("LC_ALL", "C") catch return error.OutOfMemory;
         env.put("GIT_PAGER", "cat") catch return error.OutOfMemory;
+        if (builtin.is_test) if (test_git.path) |value| env.put("PATH", value) catch return error.OutOfMemory;
+        const path: ?[]const u8 = if (env.get("PATH")) |value| arena.dupe(u8, value) catch return error.OutOfMemory else null;
+        const protocols: ?[]const u8 = if (env.get("GIT_ALLOW_PROTOCOL")) |value| arena.dupe(u8, value) catch return error.OutOfMemory else null;
+        const fixed_path = try fixedPath(arena, path orelse "");
+        env.put("PATH", fixed_path) catch return error.OutOfMemory;
         const override: ?[]const u8 = if (builtin.is_test) test_git.executable else null;
         const executable = override orelse process_env.resolveExecutableInEnvMapAlloc(arena, &env, "git") catch return error.GitUnavailable;
-        return .{ .arena = arena, .env = env, .executable = executable };
+        return .{ .arena = arena, .env = env, .executable = executable, .path = path, .protocols = protocols, .fixed_path = fixed_path };
+    }
+
+    fn fixedPath(arena: std.mem.Allocator, path: []const u8) Error![]const u8 {
+        var kept: std.ArrayList(u8) = .empty;
+        var folders = std.mem.splitScalar(u8, path, std.fs.path.delimiter);
+        while (folders.next()) |folder| if (std.fs.path.isAbsolute(folder)) {
+            if (kept.items.len != 0) kept.append(arena, std.fs.path.delimiter) catch return error.OutOfMemory;
+            kept.appendSlice(arena, folder) catch return error.OutOfMemory;
+        };
+        return kept.items;
     }
 
     pub fn deinit(self: *Git) void {
@@ -108,7 +132,10 @@ pub const Git = struct {
 
     pub const RunOptions = struct {
         index_file: ?[]const u8 = null,
-        /// Read-only commands never take index.lock.
+        /// Nobody asked git to do something here: Verde looks by itself, or for a
+        /// view. Such a call takes no lock and starts no program that the
+        /// repository names. A supervised agent can write that below its folder
+        /// without asking, and it would run outside the agent's limits.
         read_only: bool = true,
         timeout_ms: i64 = GIT_TIMEOUT_MS,
     };
@@ -124,17 +151,31 @@ pub const Git = struct {
     };
 
     pub fn run(self: *Git, cwd: []const u8, args: []const []const u8, options: RunOptions) Error!Result {
-        const hooks: []const []const u8 = if (self.runs_hooks) &.{} else &.{ "-c", "core.hooksPath=/dev/null" };
-        const filters: []const []const u8 = if (self.runs_filters) &.{} else for ([_][]const u8{ "status", "diff", "add", "cat-file" }) |reads| {
-            if (std.mem.eql(u8, args[0], reads)) break try self.withoutFilters(cwd);
+        const reads = options.read_only;
+        // `rev-parse` runs none, and is asked where they are.
+        const keeps_hooks = if (reads) std.mem.eql(u8, args[0], "rev-parse") else self.runs_hooks;
+        const hooks: []const []const u8 = if (keeps_hooks) &.{} else &.{ "-c", "core.hooksPath=/dev/null" };
+        const filters: []const []const u8 = if (!reads) &.{} else for ([_][]const u8{ "status", "diff", "add", "cat-file" }) |filtering| {
+            if (std.mem.eql(u8, args[0], filtering)) break (try self.withoutFilters(cwd)).arguments;
         } else &.{};
-        const argv = std.mem.concat(self.arena, []const u8, &.{ &.{self.executable}, &READ_SETTINGS, hooks, filters, args }) catch return error.OutOfMemory;
+        // Git would ask every submodule for its changes, with its own settings.
+        const looks_into_submodules = std.mem.eql(u8, args[0], "status") or std.mem.eql(u8, args[0], "diff");
+        const submodules: []const []const u8 = if (looks_into_submodules) &.{IGNORE_SUBMODULES} else &.{};
+        const recursion: []const []const u8 = if (self.enters_submodules) &.{} else &.{ "-c", "submodule.recurse=false", "-c", "fetch.recurseSubmodules=no" };
+        const argv = std.mem.concat(self.arena, []const u8, &.{ &.{self.executable}, &READ_SETTINGS, hooks, filters, recursion, args[0..1], submodules, args[1..] }) catch return error.OutOfMemory;
 
         // Per-call env deltas without disturbing the shared map.
-        if (options.read_only) {
-            self.env.put("GIT_OPTIONAL_LOCKS", "0") catch return error.OutOfMemory;
-        } else {
-            _ = self.env.swapRemove("GIT_OPTIONAL_LOCKS");
+        for ([_]struct { []const u8, ?[]const u8, ?[]const u8 }{
+            .{ "GIT_OPTIONAL_LOCKS", "0", null },
+            // A clone that left out some contents gets them when they are read,
+            // through programs that the repository names. Git since 2.45, and
+            // the later ones of 2.39 to 2.43, can leave that. The others try, and
+            // are allowed no way to do it.
+            .{ "GIT_NO_LAZY_FETCH", "1", null },
+            .{ "GIT_ALLOW_PROTOCOL", "", self.protocols },
+            .{ "PATH", self.fixed_path, if (self.runs_hooks) self.path else self.fixed_path },
+        }) |change| {
+            if (if (reads) change[1] else change[2]) |value| self.env.put(change[0], value) catch return error.OutOfMemory else _ = self.env.swapRemove(change[0]);
         }
         if (options.index_file) |index_file| {
             self.env.put("GIT_INDEX_FILE", index_file) catch return error.OutOfMemory;
@@ -169,30 +210,46 @@ pub const Git = struct {
         return .{ .exit_code = exit_code, .stdout = result.stdout, .stderr = result.stderr };
     }
 
+    const WithoutFilters = struct {
+        /// The filters left out, by the name `.gitattributes` gives them.
+        names: []const []const u8 = &.{},
+        arguments: []const []const u8 = &.{},
+    };
+
     /// The settings that keep the repository's own filters from running. Those
     /// the person has for all repositories stay, and so does Git LFS, without
     /// which its files would all look changed. Read anew by each `Git`.
-    fn withoutFilters(self: *Git, cwd: []const u8) Error![]const []const u8 {
+    fn withoutFilters(self: *Git, cwd: []const u8) Error!WithoutFilters {
         if (self.without_filters.get(cwd)) |known| return known;
         const all = try settings(self, cwd, "^(filter\\..*\\.(clean|smudge|process)|lfs\\.extension\\..*)$");
         // LFS runs these itself.
         const extended = for (all) |setting| {
             if (setting.own and std.mem.startsWith(u8, setting.name, "lfs.")) break true;
         } else false;
+        // Only the person's own LFS, never one that lies in the repository.
+        const has_lfs = for (all) |setting| {
+            if (std.mem.startsWith(u8, setting.value, "git-lfs ")) break if (process_env.resolveExecutableInEnvMapAlloc(self.arena, &self.env, "git-lfs")) |_| true else |_| false;
+        } else false;
+        var names: std.ArrayList([]const u8) = .empty;
         var off: std.ArrayList([]const u8) = .empty;
         for (all) |setting| {
             if (!std.mem.startsWith(u8, setting.name, "filter.")) continue;
-            if (if (std.mem.startsWith(u8, setting.value, "git-lfs ")) !extended and (!setting.own or isGitLfs(setting.value)) else !setting.own) continue;
+            if (if (std.mem.startsWith(u8, setting.value, "git-lfs ")) has_lfs and !extended and (!setting.own or isGitLfs(setting.value)) else !setting.own) continue;
             const driver = setting.name[0..std.mem.lastIndexOfScalar(u8, setting.name, '.').?];
             // It couldn't be named here.
             if (std.mem.indexOfScalar(u8, driver, '=') != null) return error.GitUnavailable;
+            const name = driver["filter.".len..];
+            for (names.items) |known| {
+                if (std.mem.eql(u8, known, name)) break;
+            } else names.append(self.arena, name) catch return error.OutOfMemory;
             for ([_][]const u8{ "clean=", "smudge=", "process=", "required=false" }) |change| {
                 off.appendSlice(self.arena, &.{ "-c", std.fmt.allocPrint(self.arena, "{s}.{s}", .{ driver, change }) catch return error.OutOfMemory }) catch return error.OutOfMemory;
             }
         }
         const key = self.arena.dupe(u8, cwd) catch return error.OutOfMemory;
-        self.without_filters.put(self.arena, key, off.items) catch return error.OutOfMemory;
-        return off.items;
+        const found: WithoutFilters = .{ .names = names.items, .arguments = off.items };
+        self.without_filters.put(self.arena, key, found) catch return error.OutOfMemory;
+        return found;
     }
 
     /// Trimmed stdout of a command that must succeed.
@@ -204,12 +261,18 @@ pub const Git = struct {
 };
 
 /// On every call. `core.fsmonitor` names a program that git asks what changed,
-/// and a supervised agent can set it in a repository below its folder without
-/// asking. Verde reads repositories by itself, so git must not run it.
-pub const READ_SETTINGS = [_][]const u8{ "-c", "core.quotepath=off", "-c", "core.fsmonitor=false" };
+/// and `log.showSignature` has `gpg.program` look at every signed commit. A
+/// supervised agent can set both in a repository below its folder without
+/// asking. Verde reads repositories by itself, so git must not run them.
+const READ_SETTINGS = [_][]const u8{ "-c", "core.quotepath=off", "-c", "core.fsmonitor=false", "-c", "log.showSignature=false" };
+
+/// A submodule that moved to another commit is still a change. By argument: a
+/// setting for all of them gives way to one that names a single submodule.
+const IGNORE_SUBMODULES = "--ignore-submodules=dirty";
 
 const Setting = struct {
-    /// Whether it is kept with the repository. The others are the person's.
+    /// Whether it comes with the repository: its own settings, those of one of
+    /// its worktrees, and whatever these include. The others are the person's.
     own: bool,
     name: []const u8,
     value: []const u8,
@@ -219,17 +282,30 @@ const Setting = struct {
 /// that a repository chooses.
 fn settings(git: *Git, root: []const u8, pattern: []const u8) Error![]const Setting {
     var found = try git.run(root, &.{ "config", "--show-scope", "-z", "--get-regexp", pattern }, .{});
-    // Git before 2.26 doesn't say where a setting is from.
+    // Git before 2.26 doesn't say where a setting is from, and in none of its
+    // lists for the repository are the settings of a worktree.
     const scoped = found.exit_code != 129;
-    if (!scoped) found = try git.run(root, &.{ "config", "--local", "--includes", "-z", "--get-regexp", pattern }, .{});
+    var persons: std.ArrayList([]const u8) = .empty;
+    if (!scoped) {
+        found = try git.run(root, &.{ "config", "-z", "--get-regexp", pattern }, .{});
+        for ([_][]const u8{ "--global", "--system" }) |place| {
+            const theirs = try git.run(root, &.{ "config", place, "--includes", "-z", "--get-regexp", pattern }, .{});
+            // Without such a file git says so. Then nothing is the person's.
+            if (!theirs.ok()) continue;
+            var each = std.mem.splitScalar(u8, theirs.stdout, 0);
+            while (each.next()) |record| if (record.len != 0) persons.append(git.arena, record) catch return error.OutOfMemory;
+        }
+    }
     if (found.exit_code == 1) return &.{};
     if (!found.ok()) return error.GitUnavailable;
     var list: std.ArrayList(Setting) = .empty;
     var records = std.mem.splitScalar(u8, found.stdout, 0);
     while (records.next()) |first| {
         if (first.len == 0) break;
-        const own = !scoped or !(std.mem.eql(u8, first, "global") or std.mem.eql(u8, first, "system"));
         const record = if (scoped) records.next() orelse break else first;
+        const own = if (scoped) !(std.mem.eql(u8, first, "global") or std.mem.eql(u8, first, "system")) else for (persons.items) |theirs| {
+            if (std.mem.eql(u8, theirs, record)) break false;
+        } else true;
         const end = std.mem.indexOfScalar(u8, record, '\n') orelse record.len;
         list.append(git.arena, .{ .own = own, .name = record[0..end], .value = record[@min(end + 1, record.len)..] }) catch return error.OutOfMemory;
     }
@@ -244,15 +320,31 @@ fn isGitLfs(value: []const u8) bool {
     return false;
 }
 
+/// The checkout that `path` lies in. None if git answers with a folder that has
+/// another repository, or none: a repository's settings can name any folder as
+/// its checkout, and Verde would show that one instead.
 pub fn repoToplevel(git: *Git, path: []const u8) Error!?[]const u8 {
-    const result = git.run(path, &.{ "rev-parse", "--show-toplevel" }, .{}) catch |err| switch (err) {
+    const result = git.run(path, &.{ "rev-parse", "--is-inside-work-tree", "--show-prefix", "--absolute-git-dir", "--show-toplevel" }, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
     if (!result.ok()) return null;
-    const top = std.mem.trim(u8, result.stdout, " \t\r\n");
+    var lines = std.mem.splitScalar(u8, result.stdout, '\n');
+    if (!std.mem.eql(u8, trimLine(lines.next()), "true")) return null;
+    const prefix = trimLine(lines.next());
+    const git_dir = trimLine(lines.next());
+    const top = std.mem.trim(u8, lines.rest(), " \t\r\n");
     if (top.len == 0) return null;
-    return top;
+    if (prefix.len == 0) return top;
+    const at_top = git.output(top, &.{ "rev-parse", "--absolute-git-dir" }, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    return if (std.mem.eql(u8, at_top, git_dir)) top else null;
+}
+
+fn trimLine(line: ?[]const u8) []const u8 {
+    return std.mem.trim(u8, line orelse "", " \t\r\n");
 }
 
 /// Checkouts examined directly beneath one non-repository directory.
@@ -439,7 +531,7 @@ const IGNORED_STATUS_TIMEOUT_MS: i64 = 5_000;
 /// `dirtyPaths`, also filling `hidden` (when set) from the same git run. An
 /// ignored folder is one entry and is not read, however much is in it.
 fn statusPaths(git: *Git, repo: []const u8, hidden: ?*HiddenPaths) Error!?[]StatusEntry {
-    const args = [_][]const u8{ "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", "--ignore-submodules=dirty", "--ignored=matching" };
+    const args = [_][]const u8{ "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", "--ignored=matching" };
     const result = if (hidden == null)
         try git.run(repo, args[0 .. args.len - 1], .{})
     else
@@ -494,6 +586,79 @@ fn hashWorkingFile(ctx: *HashContext, arena: std.mem.Allocator, repo: []const u8
     defer ctx.scratch.free(bytes);
     return normalizeHash(std.hash.Wyhash.hash(0, bytes));
 }
+
+/// What a file is, to tell later whether git would still store the same: its
+/// kind, whether it can be executed, and what it holds. Links aren't followed.
+const FileMark = struct {
+    kind: enum { absent, file, executable, link, folder, other, unreadable },
+    size: u64 = 0,
+    holds: union(enum) {
+        nothing,
+        /// Hash of the content, of a link's target, or of a submodule's commit.
+        content: u64,
+        /// The allowance was used up, or the file is large. Then its times stand
+        /// for the content. Remembered as such, so that the second look at the
+        /// file is of the same sort, and reads no more than the first.
+        times: struct { modified: i96, changed: i96 },
+    } = .nothing,
+
+    /// Takes what it reads from `allowance`.
+    fn take(git: *Git, scratch: std.mem.Allocator, io: std.Io, repo: []const u8, path: []const u8, allowance: *usize) Error!FileMark {
+        return look(git, scratch, io, repo, path, .{ .first = allowance });
+    }
+
+    fn stillHolds(self: FileMark, git: *Git, scratch: std.mem.Allocator, io: std.Io, repo: []const u8, path: []const u8) Error!bool {
+        return std.meta.eql(self, try look(git, scratch, io, repo, path, .{ .again = self }));
+    }
+
+    fn look(git: *Git, scratch: std.mem.Allocator, io: std.Io, repo: []const u8, path: []const u8, how: union(enum) { first: *usize, again: FileMark }) Error!FileMark {
+        const absolute = std.fs.path.join(git.arena, &.{ repo, path }) catch return error.OutOfMemory;
+        const stat = std.Io.Dir.cwd().statFile(io, absolute, .{ .follow_symlinks = false }) catch |err| return .{ .kind = missing(err) };
+        switch (stat.kind) {
+            .file => {},
+            .sym_link => {
+                var target: [std.Io.Dir.max_path_bytes]u8 = undefined;
+                const len = std.Io.Dir.cwd().readLink(io, absolute, &target) catch |err| return .{ .kind = missing(err) };
+                return .{ .kind = .link, .holds = .{ .content = contentHash(target[0..len]) } };
+            },
+            // The prefix tells its commit from that of the repository around it.
+            .directory => {
+                const at = git.run(absolute, &.{ "rev-parse", "--show-prefix", "HEAD" }, .{}) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return .{ .kind = .unreadable },
+                };
+                return .{ .kind = .folder, .holds = .{ .content = contentHash(at.stdout) } };
+            },
+            else => return .{ .kind = .other },
+        }
+        const executable = if (comptime std.Io.File.Permissions.has_executable_bit) stat.permissions.toMode() & 0o100 != 0 else false;
+        var mark: FileMark = .{ .kind = if (executable) .executable else .file, .size = stat.size };
+        const reads = switch (how) {
+            .first => |allowance| first: {
+                if (stat.size > HASH_READ_LIMIT or stat.size > allowance.*) break :first false;
+                allowance.* -= @intCast(stat.size);
+                break :first true;
+            },
+            // With another size it is another file already.
+            .again => |before| before.holds == .content and before.size == stat.size,
+        };
+        if (!reads) {
+            mark.holds = .{ .times = .{ .modified = stat.mtime.nanoseconds, .changed = stat.ctime.nanoseconds } };
+            return mark;
+        }
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, absolute, scratch, .limited(HASH_READ_LIMIT + 1)) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => .{ .kind = missing(err) },
+        };
+        defer scratch.free(bytes);
+        mark.holds = .{ .content = contentHash(bytes) };
+        return mark;
+    }
+
+    fn missing(err: anyerror) @FieldType(FileMark, "kind") {
+        return if (err == error.FileNotFound or err == error.NotDir) .absent else .unreadable;
+    }
+};
 
 fn normalizeHash(value: u64) u64 {
     return if (value <= DELETED_HASH + 1) value + 2 else value;
@@ -621,7 +786,6 @@ pub fn captureSnapshotWith(gpa: std.mem.Allocator, paths: []const []const u8, op
     const arena = arena_state.allocator();
     var git = try Git.init(arena);
     defer git.deinit();
-    git.runs_filters = false;
     var threaded: std.Io.Threaded = .init(gpa, .{});
     defer threaded.deinit();
     var hash_ctx: HashContext = .{ .scratch = gpa, .io = threaded.io() };
@@ -1728,11 +1892,21 @@ pub const ReviewFile = struct {
     additions: u32,
     deletions: u32,
     binary: bool,
-    /// Frozen patch against HEAD; null when too large or beyond the file cap.
+    /// Frozen patch against HEAD; null when too large, beyond the file cap, or
+    /// for the reason in `unshown`. Such a file is committed whole.
     patch: ?[]const u8,
     header_end: usize,
     hunks: []const Hunk,
+    /// Why there is no patch, in words for the person.
+    unshown: ?[]const u8 = null,
+    /// What the file was when the review was made. Kept for a file without a
+    /// patch, which is otherwise added as it is at the commit.
+    was: ?FileMark = null,
 };
+
+pub const FILTERED = "No preview: this repository's own filter changes this file.";
+pub const MISSING_CONTENT = "No preview: this clone doesn't have the file's earlier version.";
+pub const UNREADABLE = "No preview: git couldn't compare this file.";
 
 pub const ReviewRepo = struct {
     root: []const u8,
@@ -1778,6 +1952,8 @@ pub const ReviewInput = struct {
     now_ms: i64,
     /// Include files no chat claimed.
     include_unassigned: bool = true,
+    /// How much of the files without a patch is read (`FileMark`).
+    read_allowance: usize = SNAPSHOT_READ_BUDGET,
 };
 
 pub const RepoClaims = struct {
@@ -1794,6 +1970,9 @@ pub fn buildReview(gpa: std.mem.Allocator, input: ReviewInput) Error!Review {
     var git = try Git.init(arena);
     defer git.deinit();
 
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    var read_allowance = input.read_allowance;
     var repos: std.ArrayList(ReviewRepo) = .empty;
     for (input.repos) |repo_claims| {
         const root = repo_claims.root;
@@ -1841,6 +2020,9 @@ pub fn buildReview(gpa: std.mem.Allocator, input: ReviewInput) Error!Review {
         }
         if (files.items.len == 0) continue;
         try freezePatches(&git, arena, root, head, entries, files.items, null);
+        for (files.items) |*file| if (file.patch == null) {
+            file.was = try FileMark.take(&git, gpa, threaded.io(), root, file.path, &read_allowance);
+        };
         repos.append(arena, .{
             .root = arena.dupe(u8, root) catch return error.OutOfMemory,
             .branch = branch,
@@ -1884,14 +2066,11 @@ fn freezePatches(
     const scratch_name = std.fmt.allocPrint(arena, "review-{s}.index", .{std.fmt.bytesToHex(random_bytes, .lower)}) catch return error.OutOfMemory;
     const scratch = try scratchPath(git, arena, root, scratch_name);
     defer deleteQuiet(arena, scratch);
-    // Git would tell the repository's hook about this index, too.
-    const runs_hooks = git.runs_hooks;
-    git.runs_hooks = false;
-    defer git.runs_hooks = runs_hooks;
+    // Reading, although git writes this index: it is nobody's but Verde's.
     const read_tree = if (head) |oid|
-        try git.run(root, &.{ "read-tree", oid }, .{ .index_file = scratch, .read_only = false })
+        try git.run(root, &.{ "read-tree", oid }, .{ .index_file = scratch })
     else
-        try git.run(root, &.{ "read-tree", "--empty" }, .{ .index_file = scratch, .read_only = false });
+        try git.run(root, &.{ "read-tree", "--empty" }, .{ .index_file = scratch });
     if (!read_tree.ok()) return error.GitUnavailable;
 
     // Intent-to-add untracked files so they diff as new files.
@@ -1906,15 +2085,21 @@ fn freezePatches(
         };
     }
     if (untracked_count > 0) {
-        _ = try git.run(root, untracked.items, .{ .index_file = scratch, .read_only = false });
+        _ = try git.run(root, untracked.items, .{ .index_file = scratch });
     }
 
     const unified = std.fmt.allocPrint(arena, "-U{d}", .{context_lines orelse 3}) catch return error.OutOfMemory;
     var preview_budget: usize = MAX_PREVIEW_BYTES_TOTAL;
+    try markFiltered(git, arena, root, files[0..@min(files.len, MAX_REVIEW_PATCH_FILES)]);
     for (files, 0..) |*file, i| {
         if (i >= MAX_REVIEW_PATCH_FILES) break;
+        // Its patch would hold what the filter keeps out of the repository.
+        if (file.unshown != null) continue;
         const result = try git.run(root, &.{ "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--binary", "--full-index", unified, "--", file.path }, .{ .index_file = scratch });
-        if (!result.ok()) continue;
+        if (!result.ok()) {
+            file.unshown = if (saysContentIsMissing(result.stderr)) MISSING_CONTENT else UNREADABLE;
+            continue;
+        }
         const patch = result.stdout;
         if (patch.len == 0 or patch.len > MAX_FROZEN_PATCH_BYTES) continue;
         file.patch = patch;
@@ -1926,6 +2111,37 @@ fn freezePatches(
             preview_budget -= patch.len;
         }
     }
+}
+
+/// Marks the files whose filter `Git.withoutFilters` leaves out.
+fn markFiltered(git: *Git, arena: std.mem.Allocator, root: []const u8, files: []ReviewFile) Error!void {
+    const left_out = (try git.withoutFilters(root)).names;
+    if (left_out.len == 0) return;
+    var start: usize = 0;
+    while (start < files.len) : (start += 64) {
+        const chunk = files[start..@min(files.len, start + 64)];
+        var args: std.ArrayList([]const u8) = .empty;
+        args.appendSlice(arena, &.{ "check-attr", "-z", "filter", "--" }) catch return error.OutOfMemory;
+        for (chunk) |file| args.append(arena, file.path) catch return error.OutOfMemory;
+        const answer = try git.run(root, args.items, .{});
+        // "<path> NUL filter NUL <name> NUL" for each, in the same order.
+        var fields = std.mem.splitScalar(u8, answer.stdout, 0);
+        for (chunk) |*file| {
+            const same = answer.ok() and std.mem.eql(u8, fields.next() orelse "", file.path) and fields.next() != null;
+            const name = if (same) fields.next() else null;
+            // If git can't say, it may be one.
+            const filtered = if (name) |wanted| for (left_out) |known| {
+                if (std.mem.eql(u8, known, wanted)) break true;
+            } else false else true;
+            if (filtered) file.unshown = FILTERED;
+        }
+    }
+}
+
+/// The words of git 2.56 for a content that a partial clone left out.
+fn saysContentIsMissing(stderr: []const u8) bool {
+    for ([_][]const u8{ "promisor remote", "unable to read", "cannot read object" }) |words| if (std.mem.indexOf(u8, stderr, words) != null) return true;
+    return false;
 }
 
 fn parsePatch(arena: std.mem.Allocator, file: *ReviewFile) !void {
@@ -2110,6 +2326,8 @@ pub const FilePatch = struct {
     binary: bool = false,
     /// The patch exceeds `MAX_FILE_PATCH_BYTES`; `patch` is null.
     truncated: bool = false,
+    /// `ReviewFile.unshown`; `truncated` is set, too.
+    unshown: ?[]const u8 = null,
     additions: u32 = 0,
     deletions: u32 = 0,
     /// Unified diff against HEAD (untracked files diff as new files).
@@ -2135,7 +2353,7 @@ pub const MAX_FILE_PATCH_CONTEXT: u32 = 1_000_000;
 pub fn filePatch(git: *Git, root: []const u8, path: []const u8, context_lines: ?u32) Error!FilePatch {
     if (!validRelativePath(path)) return error.InvalidSelection;
     const arena = git.arena;
-    const result = try git.run(root, &.{ "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", "--ignore-submodules=dirty", "--", path }, .{});
+    const result = try git.run(root, &.{ "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", "--", path }, .{});
     if (!result.ok()) return error.GitUnavailable;
     var entry: ?StatusEntry = null;
     var it = std.mem.splitScalar(u8, result.stdout, 0);
@@ -2163,7 +2381,7 @@ pub fn filePatch(git: *Git, root: []const u8, path: []const u8, context_lines: ?
     const context: ?u32 = if (context_lines) |value| @min(value, MAX_FILE_PATCH_CONTEXT) else null;
     try freezePatches(git, arena, root, head, &entries, &files, context);
     const file = files[0];
-    const patch = file.patch orelse return .{ .status = file.status, .truncated = true };
+    const patch = file.patch orelse return .{ .status = file.status, .truncated = true, .unshown = file.unshown };
     if (file.binary) return .{ .status = file.status, .binary = true };
     if (patch.len > MAX_FILE_PATCH_BYTES) return .{
         .status = file.status,
@@ -2287,7 +2505,7 @@ fn selectionPatch(
         const file = findFile(repo, chosen.path) orelse return error.InvalidSelection;
         committed_paths.append(arena, file.path) catch return error.OutOfMemory;
         const frozen = file.patch orelse {
-            if (chosen.hunks != null) return error.InvalidSelection;
+            if (chosen.hunks != null) return error.WholeFileOnly;
             add_paths.append(arena, file.path) catch return error.OutOfMemory;
             continue;
         };
@@ -2336,7 +2554,10 @@ pub const HOOK_REFUSAL = "Git would run a program here that belongs to this repo
 /// `names`, or another program the repository names: what the person counts on
 /// must not be skipped without a word. Null asks for any hook.
 fn withoutHooks(git: *Git, root: []const u8, names: ?[]const []const u8) Error!enum { off, would_run } {
-    defer git.runs_hooks = false;
+    defer {
+        git.runs_hooks = false;
+        git.enters_submodules = false;
+    }
     return if (try runsHook(git, root, names) or try namesProgram(git, root)) .would_run else .off;
 }
 
@@ -2344,7 +2565,7 @@ fn withoutHooks(git: *Git, root: []const u8, names: ?[]const []const u8) Error!e
 /// commit, pull or push, or another repository on this computer whose hooks
 /// would run.
 fn namesProgram(git: *Git, root: []const u8) Error!bool {
-    const all = try settings(git, root, "^(core\\.(sshcommand|gitproxy|askpass)|credential\\.(.*\\.)?helper|filter\\..*\\.(clean|smudge|process)" ++
+    const all = try settings(git, root, "^(core\\.(sshcommand|gitproxy|askpass|alternaterefscommand)|gc\\.recentobjectshook|alias\\.merge-.*|credential\\.(.*\\.)?helper|filter\\..*\\.(clean|smudge|process)" ++
         "|merge\\..*\\.driver|gpg\\.(.*\\.)?(program|defaultkeycommand)|url\\..*|protocol\\..*|lfs\\.(extension|customtransfer)\\..*" ++
         "|remote\\.pushdefault|remote\\..*\\.(url|pushurl|receivepack|uploadpack|vcs)|branch\\..*\\.(remote|pushremote))$");
     for (all) |setting| {
@@ -2364,6 +2585,37 @@ fn namesProgram(git: *Git, root: []const u8) Error!bool {
     }
     return false;
 }
+
+/// Whether a submodule that is checked out has a filter of its own. Git looks
+/// for changes there before a pull, and when the submodule itself is added.
+fn submoduleFilters(git: *Git, root: []const u8) Error!bool {
+    var threaded: std.Io.Threaded = .init(git.arena, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var folders: std.ArrayList([]const u8) = .empty;
+    folders.append(git.arena, root) catch return error.OutOfMemory;
+    var next: usize = 0;
+    // They can have submodules, too.
+    while (next < folders.items.len) : (next += 1) {
+        if (next > MAX_SUBMODULES) return true;
+        const folder = folders.items[next];
+        if (next != 0 and (try git.withoutFilters(folder)).names.len != 0) return true;
+        const listed = try git.run(folder, &.{ "ls-files", "-s", "-z" }, .{});
+        if (!listed.ok()) return true;
+        var records = std.mem.splitScalar(u8, listed.stdout, 0);
+        while (records.next()) |record| {
+            if (!std.mem.startsWith(u8, record, "160000 ")) continue;
+            const path = record[(std.mem.indexOfScalar(u8, record, '\t') orelse continue) + 1 ..];
+            const inner = std.fs.path.join(git.arena, &.{ folder, path }) catch return error.OutOfMemory;
+            const own = std.fs.path.join(git.arena, &.{ inner, ".git" }) catch return error.OutOfMemory;
+            std.Io.Dir.cwd().access(io, own, .{}) catch continue;
+            folders.append(git.arena, inner) catch return error.OutOfMemory;
+        }
+    }
+    return false;
+}
+
+const MAX_SUBMODULES: usize = 200;
 
 /// The path in a remote's address, or null for one on another computer.
 fn localRepository(address: []const u8) ?[]const u8 {
@@ -2454,6 +2706,13 @@ pub fn commitRepo(arena: std.mem.Allocator, input: CommitInput) Error!RepoCommit
         }
     }
     if (add_paths.items.len > 0) {
+        if (!input.runs_hooks and try submoduleFilters(&git, root)) return error.HookWouldRun;
+        // Git takes these as they are now, which has to be as they were then.
+        var threaded: std.Io.Threaded = .init(arena, .{});
+        defer threaded.deinit();
+        for (add_paths.items) |path| if (findFile(repo, path).?.was) |before| {
+            if (!try before.stillHolds(&git, std.heap.page_allocator, threaded.io(), root, path)) return error.ChangedSinceReview;
+        };
         var argv: std.ArrayList([]const u8) = .empty;
         argv.appendSlice(arena, &.{ "add", "-A", "--" }) catch return error.OutOfMemory;
         argv.appendSlice(arena, add_paths.items) catch return error.OutOfMemory;
@@ -2691,6 +2950,16 @@ pub fn push(git: *Git, root: []const u8) Error!PushOutcome {
         args[3] = "HEAD";
         argv = args;
     }
+    if (!git.enters_submodules) {
+        const args = git.arena.alloc([]const u8, argv.len + 1) catch return error.OutOfMemory;
+        args[0] = "push";
+        // Who has git push them along must hear that they stay behind.
+        args[1] = for (try settings(git, root, "^(push\\.recursesubmodules|submodule\\.recurse)$")) |setting| {
+            if (!std.mem.eql(u8, setting.value, "no") and !std.mem.eql(u8, setting.value, "false")) break "--recurse-submodules=check";
+        } else "--recurse-submodules=no";
+        @memcpy(args[2..], argv[1..]);
+        argv = args;
+    }
     const result = git.run(root, argv, .{ .read_only = false, .timeout_ms = PUSH_TIMEOUT_MS }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .status = .failed, .message = "git push could not run" },
@@ -2702,6 +2971,9 @@ pub fn push(git: *Git, root: []const u8) Error!PushOutcome {
         std.mem.indexOf(u8, stderr, "fetch first") != null)
     {
         return .{ .status = .rejected, .message = "The remote has commits you don't have yet." };
+    }
+    if (std.mem.indexOf(u8, stderr, "not be found on any remote") != null) {
+        return .{ .status = .failed, .message = "A submodule has commits that aren't on its remote yet. Push from the computer." };
     }
     if (std.mem.indexOf(u8, stderr, "has no upstream branch") != null) {
         return .{ .status = .failed, .message = "This branch has no upstream to push to." };
@@ -2723,7 +2995,7 @@ pub fn pullAndPush(arena: std.mem.Allocator, root: []const u8, runs_hooks: bool)
     var git = try Git.init(arena);
     defer git.deinit();
     // A rebase runs most of them.
-    if (!runs_hooks and try withoutHooks(&git, root, null) == .would_run) return .{ .status = .failed, .message = HOOK_REFUSAL };
+    if (!runs_hooks and (try withoutHooks(&git, root, null) == .would_run or try submoduleFilters(&git, root))) return .{ .status = .failed, .message = HOOK_REFUSAL };
     const pulled = try git.run(root, &.{ "pull", "--rebase", "--autostash" }, .{ .read_only = false, .timeout_ms = PUSH_TIMEOUT_MS });
     if (!pulled.ok()) {
         return .{ .status = .failed, .message = lastNonEmptyLine(pulled.stderr) orelse "git pull --rebase failed" };
@@ -3256,6 +3528,50 @@ const TestRepo = struct {
         return std.mem.trim(u8, result.stdout, " \t\r\n");
     }
 
+    /// A harmless program outside the checkout's files. It leaves a mark, and
+    /// writes what it reads with `two` as `2`.
+    fn program(self: *TestRepo) ![]const u8 {
+        try self.tmp.dir.writeFile(testing.io, .{
+            .sub_path = ".git/program",
+            .data = try self.arena_state.allocator().print("#!/bin/sh\necho ran >> '{s}/.git/ran'\nsed s/two/2/\n", .{self.root}),
+            .flags = .{ .permissions = .fromMode(0o755) },
+        });
+        return std.fs.path.join(self.arena_state.allocator(), &.{ self.root, ".git", "program" });
+    }
+
+    /// Whether `program` was started since this was last asked.
+    fn ran(self: *TestRepo) bool {
+        self.tmp.dir.deleteFile(testing.io, ".git/ran") catch return false;
+        return true;
+    }
+
+    fn set(self: *TestRepo, name: []const u8, value: []const u8) !void {
+        _ = try self.runGit(&.{ "config", name, value });
+    }
+
+    /// Another repository below this one, already part of its last commit.
+    fn addInner(self: *TestRepo, name: []const u8) ![]const u8 {
+        const arena = self.arena_state.allocator();
+        const inner = try std.fs.path.join(arena, &.{ self.root, name });
+        try self.tmp.dir.createDirPath(testing.io, name);
+        try self.write(try arena.print("{s}/in.txt", .{name}), "one\n");
+        for ([_][]const []const u8{ &.{ "init", "-q", "-b", "main" }, &.{ "add", "." }, &.{ "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "in" } }) |args|
+            _ = try self.runGitIn(inner, args);
+        try self.write(".gitmodules", try arena.print("[submodule \"{s}\"]\n\tpath = {s}\n\turl = ./{s}\n", .{ name, name, name }));
+        return inner;
+    }
+
+    fn runGitIn(self: *TestRepo, folder: []const u8, args: []const []const u8) ![]const u8 {
+        var runner = try Git.init(self.arena_state.allocator());
+        defer runner.deinit();
+        const result = try runner.run(folder, args, .{ .read_only = false });
+        if (!result.ok()) {
+            std.debug.print("git {s}: {s}\n", .{ args[0], result.stderr });
+            return error.TestGitFailed;
+        }
+        return std.mem.trim(u8, result.stdout, " \t\r\n");
+    }
+
     fn commitAll(self: *TestRepo, message: []const u8) !void {
         _ = try self.runGit(&.{ "add", "-A" });
         _ = try self.runGit(&.{ "commit", "-q", "-m", message });
@@ -3430,6 +3746,101 @@ fn reviewAll(repo: *TestRepo) !Review {
     });
 }
 
+test "a file without a preview is committed as it was at the review, however much there is" {
+    var repo = (try TestRepo.init()) orelse return error.SkipZigTest;
+    defer repo.deinit();
+    var other = (try TestRepo.init()) orelse return error.SkipZigTest;
+    defer other.deinit();
+    const arena = repo.arena_state.allocator();
+    const io = testing.io;
+    const names = [_][]const u8{ "a.bin", "b.bin", "c.bin", "d.bin" };
+    var claims: [names.len]ClaimView = undefined;
+    for (names, &claims) |name, *claim| claim.* = .{ .path = name, .workspace_id = "ws", .thread_id = "c", .unclear = false };
+    const W = struct {
+        // As long as before, with other content each time.
+        fn all(one: *TestRepo, text: []const u8) !void {
+            for (names) |name| try one.write(name, text);
+        }
+        fn commit(a: std.mem.Allocator, review: *Review, one: *TestRepo, files: []const []const u8, nonce: u64) !void {
+            const chosen = try a.alloc(FileSelection, files.len);
+            for (files, chosen) |path, *file| file.* = .{ .path = path };
+            _ = try commitRepo(a, .{ .review = review, .selection = .{ .root = one.root, .files = chosen }, .message = "m", .push = false, .nonce = nonce });
+        }
+    };
+    for ([_]*TestRepo{ &repo, &other }) |one| {
+        try one.write(".gitattributes", "*.bin filter=own\n");
+        try W.all(one, "0000");
+        try one.commitAll("init");
+        try one.set("filter.own.clean", "cat");
+        try W.all(one, "1111");
+    }
+    var input: ReviewInput = .{ .id = "r", .workspace_id = "ws", .thread_id = "c", .repos = &.{ .{ .root = repo.root, .claims = &claims }, .{ .root = other.root, .claims = &claims } }, .now_ms = 1 };
+
+    // Enough to read the first repository and one file of the second. Then any
+    // part of it can be committed, in any order.
+    input.read_allowance = 5 * 4 + 3;
+    {
+        var review = try buildReview(testing.allocator, input);
+        defer review.deinit();
+        for (review.repos[0].files) |file| try testing.expect(file.was.?.holds == .content);
+        for (review.repos[1].files, 0..) |file, index| try testing.expectEqual(index == 0, file.was.?.holds == .content);
+        // Left alone, both sorts count as unchanged; written to, both don't.
+        try W.commit(arena, &review, &other, &.{ "d.bin", "a.bin" }, 1);
+        try W.commit(arena, &review, &repo, &.{"d.bin"}, 2);
+        try other.write("b.bin", "2222");
+        try testing.expectError(error.ChangedSinceReview, W.commit(arena, &review, &other, &.{"b.bin"}, 3));
+        try repo.write("b.bin", "2222");
+        try testing.expectError(error.ChangedSinceReview, W.commit(arena, &review, &repo, &.{"b.bin"}, 4));
+        try repo.write("b.bin", "22");
+        try testing.expectError(error.ChangedSinceReview, W.commit(arena, &review, &repo, &.{"b.bin"}, 5));
+        try testing.expectEqualStrings("0000", try repo.runGit(&.{ "show", "HEAD:b.bin" }));
+        try W.commit(arena, &review, &other, &.{"c.bin"}, 6);
+    }
+
+    // The same content, but not the same file: executable, or a link to it.
+    if (comptime !std.Io.File.Permissions.has_executable_bit) return;
+    for ([_]usize{ 1024, 0 }) |allowance| {
+        input.read_allowance = allowance;
+        try W.all(&repo, if (allowance == 0) "4444" else "3333");
+        var review = try buildReview(testing.allocator, input);
+        defer review.deinit();
+        try repo.tmp.dir.setFilePermissions(io, "a.bin", .fromMode(0o755), .{});
+        try repo.tmp.dir.rename("b.bin", repo.tmp.dir, "aside", io);
+        try repo.tmp.dir.symLink(io, "aside", "b.bin", .{});
+        try repo.tmp.dir.deleteFile(io, "c.bin");
+        for ([_][]const u8{ "a.bin", "b.bin", "c.bin" }) |name| {
+            errdefer std.debug.print("{s}, {d}\n", .{ name, allowance });
+            try testing.expectError(error.ChangedSinceReview, W.commit(arena, &review, &repo, &.{name}, 7));
+        }
+        try W.commit(arena, &review, &repo, &.{"d.bin"}, 8 + allowance);
+        try repo.tmp.dir.deleteFile(io, "b.bin");
+        try repo.tmp.dir.setFilePermissions(io, "a.bin", .fromMode(0o644), .{});
+    }
+
+    // A link that leads elsewhere, and a submodule that moved on.
+    const inner = try repo.addInner("sub");
+    try repo.write(".gitattributes", "* filter=own\n");
+    try repo.tmp.dir.symLink(io, "one", "link", .{});
+    try repo.commitAll("more");
+    const step = [_][]const u8{ "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "next" };
+    _ = try repo.runGitIn(inner, &step);
+    try repo.tmp.dir.deleteFile(io, "link");
+    try repo.tmp.dir.symLink(io, "two", "link", .{});
+    const last = [_]ClaimView{ .{ .path = "sub", .workspace_id = "ws", .thread_id = "c", .unclear = false }, .{ .path = "link", .workspace_id = "ws", .thread_id = "c", .unclear = false } };
+    input.repos = &.{.{ .root = repo.root, .claims = &last }};
+    var review = try buildReview(testing.allocator, input);
+    defer review.deinit();
+    const reviewed = try repo.runGitIn(inner, &.{ "rev-parse", "HEAD" });
+    _ = try repo.runGitIn(inner, &step);
+    try testing.expectError(error.ChangedSinceReview, W.commit(arena, &review, &repo, &.{"sub"}, 2001));
+    _ = try repo.runGitIn(inner, &.{ "reset", "-q", "--soft", reviewed });
+    try W.commit(arena, &review, &repo, &.{"sub"}, 2002);
+    try testing.expectEqualStrings(reviewed, try repo.runGit(&.{ "rev-parse", "HEAD:sub" }));
+    try repo.tmp.dir.deleteFile(io, "link");
+    try repo.tmp.dir.symLink(io, "three", "link", .{});
+    try testing.expectError(error.ChangedSinceReview, W.commit(arena, &review, &repo, &.{"link"}, 2003));
+}
+
 test "a commit never replaces a branch whose last commit could not be read" {
     defer test_git = .{};
     var repo = (try TestRepo.init()) orelse return error.SkipZigTest;
@@ -3478,80 +3889,312 @@ test "a first commit works, but not over one made at the same moment" {
 
 test "git starts no program that a repository names while Verde reads it" {
     if (!std.Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    defer test_git = .{};
     var repo = (try TestRepo.init()) orelse return error.SkipZigTest;
     defer repo.deinit();
     const arena = repo.arena_state.allocator();
-    const io = testing.io;
     try repo.write("a.txt", "one\n");
+    try repo.write("b.txt", "one\n");
     try repo.write(".gitattributes", "a.txt filter=own diff=own\n");
     try repo.commitAll("init");
-    try repo.tmp.dir.writeFile(io, .{
-        .sub_path = ".git/program",
-        .data = try arena.print("#!/bin/sh\necho ran >> '{s}/.git/ran'\nsed s/two/2/\n", .{repo.root}),
-        .flags = .{ .permissions = .fromMode(0o755) },
-    });
-    const program = try arena.print("'{s}/.git/program'", .{repo.root});
-    for ([_][]const u8{ "core.fsmonitor", "filter.own.clean", "filter.own.smudge", "diff.own.textconv" }) |name| _ = try repo.runGit(&.{ "config", name, if (std.mem.eql(u8, name, "core.fsmonitor")) try arena.print("{s}/.git/program", .{repo.root}) else program });
+    const program = try repo.program();
+    for ([_][]const u8{ "core.fsmonitor", "filter.own.clean", "filter.own.smudge", "diff.own.textconv" }) |name| try repo.set(name, program);
     // And a hook, which git runs for an index that is only Verde's too.
-    try repo.tmp.dir.createDirPath(io, ".git/own-hooks");
-    try repo.tmp.dir.writeFile(io, .{
-        .sub_path = ".git/own-hooks/post-index-change",
-        .data = try arena.print("#!/bin/sh\necho ran >> '{s}/.git/ran'\n", .{repo.root}),
-        .flags = .{ .permissions = .fromMode(0o755) },
-    });
-    _ = try repo.runGit(&.{ "config", "core.hooksPath", ".git/own-hooks" });
+    try repo.tmp.dir.createDirPath(testing.io, ".git/own-hooks");
+    try repo.tmp.dir.symLink(testing.io, "../program", ".git/own-hooks/post-index-change", .{});
+    try repo.set("core.hooksPath", ".git/own-hooks");
     try repo.write("a.txt", "two\n");
-    const S = struct {
-        fn ran(r: *TestRepo) bool {
-            r.tmp.dir.deleteFile(testing.io, ".git/ran") catch return false;
-            return true;
-        }
-    };
-    _ = S.ran(&repo);
+    try repo.write("b.txt", "two\n");
+    _ = repo.ran();
 
     var snapshot = try captureSnapshot(testing.allocator, &.{repo.root});
     defer snapshot.deinit();
     try testing.expect(snapshot.find(repo.root).?.files.contains("a.txt"));
-    try testing.expect(!S.ran(&repo));
+    try testing.expect(!repo.ran());
     var git = try Git.init(arena);
     defer git.deinit();
-    git.runs_filters = false;
     const entries = (try dirtyPaths(&git, repo.root)).?;
-    try testing.expectEqual(1, entries.len);
+    try testing.expectEqual(2, entries.len);
     try testing.expectEqual(1, (try lineStats(&git, repo.root, entries)).get("a.txt").?.additions);
-    try testing.expect(std.mem.indexOf(u8, (try filePatch(&git, repo.root, "a.txt", null)).patch.?, "+two") != null);
+    try testing.expect(std.mem.indexOf(u8, (try filePatch(&git, repo.root, "b.txt", null)).patch.?, "+two") != null);
     _ = try changedBetween(&git, repo.root, "HEAD", "HEAD");
     var found = try @import("workspace_file_search.zig").search(testing.allocator, repo.root, "a.txt", 5);
     defer found.deinit();
     try testing.expectEqual(1, found.files.len);
-    try testing.expect(!S.ran(&repo));
+    try testing.expect(!repo.ran());
 
-    // A commit stores what the filter makes of the file, as git does.
-    const claims = [_]ClaimView{.{ .path = "a.txt", .workspace_id = "ws", .thread_id = "c", .unclear = false }};
-    var review = try buildReview(testing.allocator, .{ .id = "r", .workspace_id = "ws", .thread_id = "c", .repos = &.{.{ .root = repo.root, .claims = &claims }}, .now_ms = 1 });
+    // Nor for a review. What the filter would make of the file isn't known then,
+    // so the file has no preview, and says why.
+    const claims = [_]ClaimView{ .{ .path = "a.txt", .workspace_id = "ws", .thread_id = "c", .unclear = false }, .{ .path = "b.txt", .workspace_id = "ws", .thread_id = "c", .unclear = false } };
+    const reviewed: ReviewInput = .{ .id = "r", .workspace_id = "ws", .thread_id = "c", .repos = &.{.{ .root = repo.root, .claims = &claims }}, .now_ms = 1 };
+    var review = try buildReview(testing.allocator, reviewed);
     defer review.deinit();
-    _ = try commitRepo(arena, .{ .review = &review, .selection = .{ .root = repo.root, .files = &.{.{ .path = "a.txt" }} }, .message = "second", .push = false, .nonce = 1 });
+    const hidden = findFile(&review.repos[0], "a.txt").?;
+    try testing.expect(hidden.patch == null and hidden.hunks.len == 0);
+    try testing.expectEqualStrings(FILTERED, hidden.unshown.?);
+    const shown = findFile(&review.repos[0], "b.txt").?;
+    try testing.expect(shown.unshown == null and shown.hunks.len == 1);
+    const alone = try filePatch(&git, repo.root, "a.txt", null);
+    try testing.expect(alone.patch == null and alone.truncated);
+    try testing.expectEqualStrings(FILTERED, alone.unshown.?);
+    try testing.expect(!repo.ran());
+
+    // Such a file is committed whole or not at all, and only as it was then.
+    const whole: CommitInput = .{ .review = &review, .selection = .{ .root = repo.root, .files = &.{.{ .path = "a.txt" }} }, .message = "second", .push = false, .nonce = 1 };
+    var part = whole;
+    part.selection.files = &.{.{ .path = "a.txt", .hunks = &.{0} }};
+    try testing.expectError(error.WholeFileOnly, commitRepo(arena, part));
+    try repo.write("a.txt", "two\nmore\n");
+    try testing.expectError(error.ChangedSinceReview, commitRepo(arena, whole));
+    try repo.write("a.txt", "two\n");
+    // A commit stores what the filter makes of the file, as git does.
+    _ = try commitRepo(arena, whole);
     try testing.expectEqualStrings("2", try repo.runGit(&.{ "show", "--no-textconv", "HEAD:a.txt" }));
+    try testing.expectEqualStrings("one", try repo.runGit(&.{ "show", "HEAD:b.txt" }));
 
     // Git LFS as it is set up for one repository stays, but not with a program
     // it is told to run, and nothing that only looks like it.
     for ([_][2][]const u8{ .{ "clean", "git-lfs clean -- %f" }, .{ "smudge", "git-lfs smudge -- %f" }, .{ "process", "git-lfs filter-process" } }) |one|
-        _ = try repo.runGit(&.{ "config", try arena.print("filter.lfs.{s}", .{one[0]}), one[1] });
+        try repo.set(try arena.print("filter.lfs.{s}", .{one[0]}), one[1]);
     const T = struct {
         fn off(r: *TestRepo, driver: []const u8) !bool {
-            const a = r.arena_state.allocator();
-            var fresh = try Git.init(a);
+            var fresh = try Git.init(r.arena_state.allocator());
             defer fresh.deinit();
-            for (try fresh.withoutFilters(r.root)) |argument| if (std.mem.eql(u8, argument, try a.print("filter.{s}.process=", .{driver}))) return true;
+            for ((try fresh.withoutFilters(r.root)).names) |name| if (std.mem.eql(u8, name, driver)) return true;
             return false;
         }
     };
+    // The person's own LFS is in a fixed place.
+    try repo.tmp.dir.createDirPath(testing.io, ".git/programs");
+    try repo.tmp.dir.symLink(testing.io, "../program", ".git/programs/git-lfs", .{});
+    const with_lfs = try arena.print("{s}/.git/programs{c}{s}", .{ repo.root, std.fs.path.delimiter, git.fixed_path });
+    test_git = .{ .path = with_lfs };
     try testing.expect(try T.off(&repo, "own") and !try T.off(&repo, "lfs"));
-    _ = try repo.runGit(&.{ "config", "lfs.extension.own.clean", "program" });
+    try repo.set("lfs.extension.own.clean", "program");
     try testing.expect(try T.off(&repo, "lfs"));
     _ = try repo.runGit(&.{ "config", "--unset", "lfs.extension.own.clean" });
-    _ = try repo.runGit(&.{ "config", "filter.lfs.process", "git-lfs filter-process; program" });
+    try repo.set("filter.lfs.process", "git-lfs filter-process; program");
     try testing.expect(try T.off(&repo, "lfs"));
+    // Not one that lies in the repository, where the person's `PATH` may lead.
+    try repo.set("filter.lfs.process", "git-lfs filter-process");
+    const led = try arena.print("./.git/programs{c}.git/programs{c}", .{ std.fs.path.delimiter, std.fs.path.delimiter });
+    test_git = .{ .path = try arena.print("{s}{s}", .{ led, git.fixed_path }) };
+    if (process_env.resolveExecutableInEnvMapAlloc(arena, &git.env, "git-lfs")) |_| {} else |_| try testing.expect(try T.off(&repo, "lfs"));
+    // Here the person has one, which has to win.
+    try repo.tmp.dir.createDirPath(testing.io, ".git/persons");
+    try repo.tmp.dir.writeFile(testing.io, .{ .sub_path = ".git/persons/git-lfs", .data = "#!/bin/sh\nexec cat\n", .flags = .{ .permissions = .fromMode(0o755) } });
+    test_git = .{ .path = try arena.print("{s}{s}/.git/persons{c}{s}", .{ led, repo.root, std.fs.path.delimiter, git.fixed_path }) };
+    try testing.expect(!try T.off(&repo, "lfs"));
+    _ = try repo.runGit(&.{ "config", "--unset", "filter.lfs.process" });
+    try repo.write(".gitattributes", "b.txt filter=lfs\n");
+    try repo.write("b.txt", "three\n");
+    _ = repo.ran();
+    var within = try Git.init(arena);
+    defer within.deinit();
+    try testing.expect(std.mem.indexOf(u8, (try filePatch(&within, repo.root, "b.txt", null)).patch.?, "+three") != null);
+    try testing.expect(!repo.ran());
+}
+
+test "a submodule's own settings start nothing while Verde reads the repository around it" {
+    if (!std.Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    var repo = (try TestRepo.init()) orelse return error.SkipZigTest;
+    defer repo.deinit();
+    const arena = repo.arena_state.allocator();
+    try repo.write("a.txt", "one\n");
+    const inner = try repo.addInner("sub");
+    try repo.commitAll("init");
+    const program = try repo.program();
+    _ = try repo.runGitIn(inner, &.{ "config", "filter.own.clean", program });
+    try repo.write("sub/.gitattributes", "in.txt filter=own\n");
+    try repo.write("sub/in.txt", "two\n");
+    try repo.write("a.txt", "two\n");
+    _ = repo.ran();
+
+    var git = try Git.init(arena);
+    defer git.deinit();
+    const entries = (try dirtyPaths(&git, repo.root)).?;
+    try testing.expectEqual(1, entries.len);
+    _ = try lineStats(&git, repo.root, entries);
+    var review = try reviewAll(&repo);
+    defer review.deinit();
+    try testing.expectEqual(1, review.repos[0].files.len);
+    try testing.expect(!repo.ran());
+
+    // A submodule at another commit is still a change.
+    try repo.tmp.dir.deleteFile(testing.io, "sub/.gitattributes");
+    _ = try repo.runGitIn(inner, &.{ "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-am", "next" });
+    _ = repo.ran();
+    const moved = try filePatch(&git, repo.root, "sub", null);
+    try testing.expect(std.mem.indexOf(u8, moved.patch.?, "+Subproject commit") != null);
+    try testing.expect(!repo.ran());
+}
+
+test "a signed commit starts no program when Verde reads what was committed" {
+    if (!std.Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    var repo = (try TestRepo.init()) orelse return error.SkipZigTest;
+    defer repo.deinit();
+    const arena = repo.arena_state.allocator();
+    try repo.write("a.txt", "one\n");
+    try repo.commitAll("init");
+    const plain = try repo.runGit(&.{ "cat-file", "commit", "HEAD" });
+    const end = std.mem.indexOf(u8, plain, "\n\n").?;
+    try repo.write(".git/signed", try arena.print("{s}\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n iQ==\n -----END PGP SIGNATURE-----{s}\n", .{ plain[0..end], plain[end..] }));
+    const signed = try repo.runGit(&.{ "hash-object", "-t", "commit", "-w", ".git/signed" });
+    _ = try repo.runGit(&.{ "update-ref", "HEAD", signed });
+    try repo.set("gpg.program", try repo.program());
+    try repo.set("log.showSignature", "true");
+    _ = repo.ran();
+    try testing.expectEqualStrings("init", std.mem.trim(u8, try recentSubjects(arena, repo.root, 8), "\n"));
+    var git = try Git.init(arena);
+    defer git.deinit();
+    try testing.expectEqualStrings("init", (try pushedFacts(&git, repo.root, 0)).subject.?);
+    try testing.expect(!repo.ran());
+}
+
+test "contents that a clone left out aren't fetched to be shown" {
+    if (!std.Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    defer test_git = .{};
+    var repo = (try TestRepo.init()) orelse return error.SkipZigTest;
+    defer repo.deinit();
+    const arena = repo.arena_state.allocator();
+    try repo.write("a.txt", "one\n");
+    try repo.commitAll("init");
+    const blob = try repo.runGit(&.{ "rev-parse", "HEAD:a.txt" });
+    for ([_][2][]const u8{
+        .{ "core.repositoryformatversion", "1" },             .{ "extensions.partialClone", "origin" },        .{ "remote.origin.promisor", "true" },
+        .{ "remote.origin.partialclonefilter", "blob:none" }, .{ "remote.origin.url", "ssh://127.0.0.1:1/x" }, .{ "core.sshCommand", try repo.program() },
+    }) |one| try repo.set(one[0], one[1]);
+    try repo.tmp.dir.deleteFile(testing.io, try arena.print(".git/objects/{s}/{s}", .{ blob[0..2], blob[2..] }));
+    try repo.write("a.txt", "two\n");
+    _ = repo.ran();
+    // The second time as a git that doesn't know the word for it.
+    for (0..2) |round| {
+        if (round == 1) try fakeGit(&repo, "*) unset GIT_NO_LAZY_FETCH");
+        var git = try Git.init(arena);
+        defer git.deinit();
+        const file = try filePatch(&git, repo.root, "a.txt", null);
+        try testing.expect(file.patch == null);
+        try testing.expectEqualStrings(MISSING_CONTENT, file.unshown.?);
+        _ = try lineStats(&git, repo.root, (try dirtyPaths(&git, repo.root)).?);
+        try testing.expect(!repo.ran());
+    }
+}
+
+test "which settings come with the repository" {
+    defer test_git = .{};
+    var repo = (try TestRepo.init()) orelse return error.SkipZigTest;
+    defer repo.deinit();
+    const arena = repo.arena_state.allocator();
+    try repo.write("a.txt", "one\n");
+    try repo.commitAll("init");
+    var other = testing.tmpDir(.{});
+    defer other.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const elsewhere = buffer[0..try other.dir.realPath(testing.io, &buffer)];
+    // The person's own, and what it includes.
+    const global = try std.fs.path.join(arena, &.{ elsewhere, "global" });
+    try other.dir.writeFile(testing.io, .{ .sub_path = "global", .data = "[include]\n\tpath = more\n[filter \"person\"]\n\tclean = a\n" });
+    try other.dir.writeFile(testing.io, .{ .sub_path = "more", .data = "[filter \"persons-more\"]\n\tclean = a\n" });
+    // The repository's: its settings, what they include, one worktree's own,
+    // and all of it for a folder whose `.git` file leads there.
+    try repo.tmp.dir.writeFile(testing.io, .{ .sub_path = ".git/more", .data = "[filter \"included\"]\n\tclean = a\n" });
+    try repo.tmp.dir.writeFile(testing.io, .{ .sub_path = ".git/some", .data = "[filter \"included-if\"]\n\tclean = a\n" });
+    try repo.set("include.path", "more");
+    try repo.set("includeIf.onbranch:main.path", "some");
+    try repo.set("filter.local.clean", "a");
+    try repo.set("extensions.worktreeConfig", "true");
+    _ = try repo.runGit(&.{ "config", "--worktree", "filter.worktree.clean", "a" });
+    try other.dir.createDirPath(testing.io, "linked");
+    try other.dir.writeFile(testing.io, .{ .sub_path = "linked/.git", .data = try arena.print("gitdir: {s}/.git\n", .{repo.root}) });
+    for (0..2) |round| {
+        // The second time as git before 2.26.
+        if (round == 1) try fakeGit(&repo, "*' --show-scope '*) exit 129");
+        for ([_][]const u8{ repo.root, try std.fs.path.join(arena, &.{ elsewhere, "linked" }) }) |folder| {
+            errdefer std.debug.print("{d} {s}\n", .{ round, folder });
+            var git = try Git.init(arena);
+            defer git.deinit();
+            try git.env.put("GIT_CONFIG_GLOBAL", global);
+            var own: std.ArrayList(u8) = .empty;
+            var theirs: std.ArrayList(u8) = .empty;
+            for (try settings(&git, folder, "^filter\\..*\\.clean$")) |setting| {
+                if (std.mem.indexOf(u8, setting.name, ".person") == null and !setting.own) return error.TestUnexpectedResult;
+                try (if (setting.own) &own else &theirs).print(arena, "{s} ", .{setting.name["filter.".len .. setting.name.len - ".clean".len]});
+            }
+            try testing.expectEqualStrings("included included-if local worktree ", own.items);
+            try testing.expectEqualStrings("persons-more person ", theirs.items);
+        }
+    }
+}
+
+test "a repository can't have Verde show another folder" {
+    var repo = (try TestRepo.init()) orelse return error.SkipZigTest;
+    defer repo.deinit();
+    var other = (try TestRepo.init()) orelse return error.SkipZigTest;
+    defer other.deinit();
+    const arena = repo.arena_state.allocator();
+    try other.write("private.txt", "one\n");
+    try other.commitAll("init");
+    try repo.write("a.txt", "one\n");
+    try repo.tmp.dir.createDirPath(testing.io, "folder");
+    const folder = try std.fs.path.join(arena, &.{ repo.root, "folder" });
+    const inner = try repo.addInner("inner");
+    var git = try Git.init(arena);
+    defer git.deinit();
+    for ([_][]const u8{ repo.root, folder }) |asked| try testing.expectEqualStrings(repo.root, (try repoToplevel(&git, asked)).?);
+    try testing.expectEqualStrings(inner, (try repoToplevel(&git, inner)).?);
+    const search = @import("workspace_file_search.zig").search;
+    // One around it that is a repository, too, and one elsewhere.
+    for ([_]struct { []const u8, []const u8 }{ .{ inner, repo.root }, .{ repo.root, other.root } }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        _ = try repo.runGitIn(case[0], &.{ "config", "core.worktree", case[1] });
+        try testing.expect(try repoToplevel(&git, case[0]) == null);
+        try testing.expectEqual(0, (try reachableRepos(&git, &.{case[0]})).len);
+        var found = try search(testing.allocator, case[0], "private", 5);
+        defer found.deinit();
+        try testing.expectEqual(0, found.files.len);
+    }
+}
+
+test "every git call goes through this file" {
+    // What keeps a repository's programs from starting is in `Git.run`.
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // From the folder of a package, or from the top.
+    const packages = for ([_][]const u8{ "..", "packages" }) |path| {
+        std.Io.Dir.cwd().access(io, try std.fs.path.join(arena, &.{ path, "desktop", "src", "daemon", "git_changes.zig" }), .{}) catch continue;
+        break path;
+    } else return error.SourcesNotFound;
+    var files: usize = 0;
+    var others: usize = 0;
+    for ([_][]const u8{ "desktop", "web_app", "headless", "client_core" }) |name| {
+        var folder = try std.Io.Dir.cwd().openDir(io, try std.fs.path.join(arena, &.{ packages, name, "src" }), .{ .iterate = true });
+        defer folder.close(io);
+        var walker = try folder.walk(arena);
+        defer walker.deinit();
+        while (try walker.next(io)) |entry| {
+            if (entry.kind != .file or !std.mem.endsWith(u8, entry.basename, ".zig") or std.mem.eql(u8, entry.basename, "git_changes.zig")) continue;
+            files += 1;
+            var lines = std.mem.splitScalar(u8, try entry.dir.readFileAlloc(io, entry.basename, arena, .unlimited), '\n');
+            while (lines.next()) |line| if (startsGit(line)) {
+                others += 1;
+                std.debug.print("{s}: {s}\n", .{ entry.path, std.mem.trim(u8, line, " ") });
+            };
+        }
+    }
+    try testing.expect(files > 300);
+    try testing.expectEqual(0, others);
+    for ([_][]const u8{ ".argv = &.{ \"git\", \"status\" },", "const git = resolveExecutableInEnvMapAlloc(arena, &env, \"git\") catch null;" }) |line| try testing.expect(startsGit(line));
+    for ([_][]const u8{ "&.{ \"https\", \"git\" }", "// .{ \"git\", \"status\" }", ".domain = \"git\"," }) |line| try testing.expect(!startsGit(line));
+}
+
+/// Whether a line of source names git as a program.
+fn startsGit(line: []const u8) bool {
+    if (std.mem.startsWith(u8, std.mem.trimStart(u8, line, " "), "//")) return false;
+    for ([_][]const u8{ "{ \"git\"", "{\"git\"", "{ \"git.exe\"" }) |start| if (std.mem.indexOf(u8, line, start) != null) return true;
+    const looks_up = std.mem.indexOf(u8, line, "resolveExecutable") != null or std.mem.indexOf(u8, line, "commandExists") != null;
+    return looks_up and std.mem.indexOf(u8, line, "\"git\"") != null;
 }
 
 test "a limited device pushes and commits only where git runs no hook" {
@@ -3632,6 +4275,10 @@ test "a limited device pushes and commits only where git runs no hook" {
         .{ "filter.lfs.clean", "git-lfs clean -- %f", false },
         .{ "merge.own.driver", "program %A", true },
         .{ "gpg.ssh.defaultKeyCommand", "program", true },
+        .{ "core.alternateRefsCommand", "program", true },
+        .{ "gc.recentObjectsHook", "program", true },
+        .{ "alias.merge-own", "!program", true },
+        .{ "alias.st", "status", false },
         .{ "remote.origin.receivepack", "program", true },
         .{ "url.ext::program.insteadOf", "git@github.com:", true },
         .{ "branch.other.remote", "origin", false },
@@ -3664,6 +4311,73 @@ test "a limited device pushes and commits only where git runs no hook" {
     try testing.expect(!S.ran(&repo));
     try S.remove(&repo, "reference-transaction");
     try testing.expectEqual(@as(usize, 1), (try commitRepo(arena, input)).files);
+}
+
+test "a limited device pulls and pushes without git working in the submodules" {
+    if (!std.Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    var made = (try TestRepo.init()) orelse return error.SkipZigTest;
+    defer made.deinit();
+    const arena = made.arena_state.allocator();
+    const at = struct {
+        fn at(r: *TestRepo, name: []const u8) ![]const u8 {
+            return std.fs.path.join(r.arena_state.allocator(), &.{ r.root, name });
+        }
+    }.at;
+    const G = struct {
+        repo: *TestRepo,
+        fn git(self: @This(), folder: []const u8, args: []const []const u8) ![]const u8 {
+            const settings_first = [_][]const u8{ "-c", "protocol.file.allow=always", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "core.hooksPath=/dev/null" };
+            return self.repo.runGitIn(folder, try std.mem.concat(self.repo.arena_state.allocator(), []const u8, &.{ &settings_first, args }));
+        }
+        fn commit(self: @This(), folder: []const u8, name: []const u8, text: []const u8) !void {
+            try testing.expect(std.mem.startsWith(u8, folder, self.repo.root));
+            const path = try std.fs.path.join(self.repo.arena_state.allocator(), &.{ folder[self.repo.root.len + 1 ..], name });
+            try self.repo.write(path, text);
+            _ = try self.git(folder, &.{ "add", "-A" });
+            _ = try self.git(folder, &.{ "commit", "-q", "-m", text });
+        }
+    };
+    const g: G = .{ .repo = &made };
+    const lib, const seed, const origin, const work = .{ try at(&made, "lib"), try at(&made, "seed"), try at(&made, "origin.git"), try at(&made, "work") };
+    const sub = try std.fs.path.join(arena, &.{ work, "sub" });
+    // Somebody else has pushed a new version of the submodule.
+    for ([_][]const u8{ "lib", "seed" }) |name| _ = try g.git(made.root, &.{ "init", "-q", "-b", "main", name });
+    try g.commit(lib, "l.txt", "1");
+    try g.commit(seed, "a.txt", "1");
+    _ = try g.git(seed, &.{ "submodule", "--quiet", "add", lib, "sub" });
+    _ = try g.git(seed, &.{ "commit", "-q", "-m", "sub" });
+    _ = try g.git(made.root, &.{ "clone", "-q", "--bare", seed, origin });
+    _ = try g.git(made.root, &.{ "clone", "-q", "--recurse-submodules", origin, work });
+    try g.commit(lib, "l.txt", "2");
+    _ = try g.git(try std.fs.path.join(arena, &.{ seed, "sub" }), &.{ "pull", "-q", "origin", "main" });
+    try g.commit(seed, "a.txt", "2");
+    _ = try g.git(seed, &.{ "push", "-q", origin, "main" });
+    for ([_][2][]const u8{ .{ "user.name", "t" }, .{ "user.email", "t@example.com" }, .{ "core.hooksPath", ".git/hooks" } }) |one| _ = try g.git(work, &.{ "config", one[0], one[1] });
+    try g.commit(work, "mine.txt", "mine");
+    _ = try g.git(sub, &.{ "config", "remote.origin.uploadpack", try made.program() });
+    _ = made.ran();
+
+    const pulled = try pullAndPush(arena, work, false);
+    try testing.expectEqualStrings("", pulled.message orelse "");
+    try testing.expectEqual(.pushed, pulled.status);
+    try testing.expect(!made.ran());
+
+    // Before a pull git looks for changes in there, through the filters.
+    _ = try g.git(sub, &.{ "config", "filter.own.clean", try made.program() });
+    try testing.expectEqualStrings(HOOK_REFUSAL, (try pullAndPush(arena, work, false)).message.?);
+    _ = try g.git(sub, &.{ "config", "--remove-section", "filter.own" });
+
+    // Who has git push the submodules along hears that they stay behind.
+    _ = try g.git(sub, &.{ "switch", "-q", "-c", "own" });
+    try g.commit(sub, "l.txt", "3");
+    try g.commit(work, "mine.txt", "more");
+    _ = try g.git(work, &.{ "config", "push.recurseSubmodules", "on-demand" });
+    const refused = try pushRepo(arena, work, false);
+    try testing.expectEqual(.failed, refused.status);
+    try testing.expect(std.mem.startsWith(u8, refused.message.?, "A submodule has commits"));
+    _ = try g.git(work, &.{ "config", "--unset", "push.recurseSubmodules" });
+    try testing.expectEqual(.pushed, (try pushRepo(arena, work, false)).status);
+    try testing.expect(!made.ran());
 }
 
 test "branch names sanitize like feature slugs and avoid collisions" {

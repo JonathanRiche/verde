@@ -4,6 +4,7 @@ const std = @import("std");
 const workspace_folders = @import("../workspace/folders.zig");
 const harness = @import("../providers/harness.zig");
 const image_type = @import("image_type.zig");
+const headless = @import("headless");
 
 const log = std.log.scoped(.chat_send_runner);
 
@@ -65,6 +66,7 @@ pub fn run(allocator: std.mem.Allocator, request: Request, sink: Sink) !Result {
     else
         null;
     defer if (contextual_prompt) |value| allocator.free(value);
+    try refuseGitsOwn(request.access_mode, request_cwd, workspace.roots);
     // Muse's supervised sandbox only supports one writable root. Preserve its
     // access policy instead of silently disabling the sandbox for extra folders.
     if (request.provider == .muse and request.access_mode == .supervised and workspace.roots.len > 1) {
@@ -160,6 +162,22 @@ pub fn run(allocator: std.mem.Allocator, request: Request, sink: Sink) !Result {
     return .{ .provider_thread_id = send_result.thread_id, .reply_text = send_result.reply_text };
 }
 
+fn refuseGitsOwn(access_mode: AccessMode, cwd: []const u8, roots: []const []const u8) error{WorksInGitFolder}!void {
+    if (access_mode == .full_access) return;
+    if (isGitsOwn(cwd)) return error.WorksInGitFolder;
+    for (roots) |folder| if (isGitsOwn(folder)) return error.WorksInGitFolder;
+}
+
+/// Whether git keeps its own data in `folder`. An agent that may write there
+/// without asking could have git start any program later, outside its limits.
+pub fn isGitsOwn(folder: []const u8) bool {
+    var threaded = std.Io.Threaded.init_single_threaded;
+    const io = threaded.io();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const real = buffer[0 .. std.Io.Dir.cwd().realPathFile(io, folder, &buffer) catch return false];
+    return headless.git_files.belongsToGit(io, real);
+}
+
 /// Dynamic model catalog for daemon clients (web/CLI). Connects without
 /// launching provider servers, so it only reports models while the provider
 /// is reachable (OpenCode server running, cursor-agent/claude CLI installed);
@@ -245,6 +263,30 @@ fn cursorParamsAlloc(allocator: std.mem.Allocator, request: Request) !?[]u8 {
     }
     if (count == 0) return null;
     return try std.json.Stringify.valueAlloc(allocator, params[0..count], .{});
+}
+
+test "no supervised agent starts in a folder that git keeps its data in" {
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "repo/.git/hooks", "bare/objects", "bare/refs", "bare/main" }) |path| try tmp.dir.createDirPath(io, path);
+    for ([_][]const u8{ "bare/HEAD", "bare/main/.git" }) |path| try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "x" });
+    try tmp.dir.symLink(io, "repo/.git/hooks", "link", .{ .is_directory = true });
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buffer[0..try tmp.dir.realPath(io, &buffer)];
+    for ([_]struct { []const u8, bool }{ .{ "repo/.git", true }, .{ "repo/.git/hooks", true }, .{ "bare", true }, .{ "link", true }, .{ "repo", false }, .{ "bare/main", false } }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        const folder = try std.fs.path.join(arena, &.{ base, case[0] });
+        const refused: anyerror!void = if (case[1]) error.WorksInGitFolder else {};
+        try std.testing.expectEqual(refused, refuseGitsOwn(.supervised, folder, &.{}));
+        try std.testing.expectEqual(refused, refuseGitsOwn(.supervised, base, &.{ base, folder }));
+        try refuseGitsOwn(.full_access, folder, &.{folder});
+        // Before anything is started.
+        if (case[1]) try std.testing.expectError(error.WorksInGitFolder, run(std.testing.allocator, .{ .provider = .codex, .harness_kind = .local_cli, .project_path = folder, .prompt = "", .access_mode = .supervised }, .{}));
+    }
 }
 
 test "Cursor turns without composer params still carry the chat's effort and speed" {

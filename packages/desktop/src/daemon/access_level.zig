@@ -27,6 +27,7 @@
 const std = @import("std");
 const provider_types = @import("../providers/types.zig");
 const usage = @import("../providers/usage.zig");
+const access_protocol = @import("headless").access_protocol;
 
 pub const Level = @import("../chat/send_runner.zig").AccessMode;
 
@@ -72,11 +73,8 @@ pub fn asksFirst(provider: provider_types.Provider) bool {
     };
 }
 
-/// Whether a person's supervised chat with this agent asks before it acts:
-/// those above, and OpenCode under the rules Verde gives it.
-pub fn asksWhenSupervised(provider: []const u8) bool {
-    return asksFirstNamed(provider) or std.mem.eql(u8, provider, "opencode");
-}
+/// Those above, and OpenCode under the rules Verde gives it.
+pub const asksWhenSupervised = access_protocol.asksWhenSupervised;
 
 pub fn asksFirstNamed(provider: []const u8) bool {
     return asksFirst(std.meta.stringToEnum(provider_types.Provider, provider) orelse return false);
@@ -291,6 +289,12 @@ test "a schedule keeps a level only when it is no guess" {
             try testing.expectEqual(reason == .unproven, std.mem.indexOf(u8, text, "ry again when that chat has ended") != null);
         try testing.expect(try runRefusal(arena, supervised, "codex") == null);
     }
+}
+
+test "an agent that asks also asks when it is supervised" {
+    for (std.enums.values(provider_types.Provider)) |provider|
+        try std.testing.expectEqual(asksFirst(provider) or provider == .opencode, asksWhenSupervised(@tagName(provider)));
+    for ([_][]const u8{ "", "unheard-of" }) |name| try std.testing.expect(!asksWhenSupervised(name) and !asksFirstNamed(name));
 }
 
 test "only the two levels are read" {

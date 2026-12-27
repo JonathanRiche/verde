@@ -655,6 +655,7 @@ so it doesn't depend on what the device says about itself.
   repositories in the workspace's folders, unless git would run a hook of that
   repository or another program that its settings name. Git LFS works through
   such a hook, so repositories that use it are pushed from the computer.
+  Submodules are left as they are: they aren't fetched, pulled or pushed along.
 
 **What it can't do**
 
@@ -665,7 +666,9 @@ so it doesn't depend on what the device says about itself.
 - Work outside the folders of the workspaces that are open on the computer, or
   in one of their folders whose name starts with a dot, such as `.git` or
   `.claude`. A chat that the user keeps in such a place, also in a worktree
-  below `.claude/worktrees`, can't be continued from it. A repository that is
+  below `.claude/worktrees`, can't be continued from it. One exception: when a
+  chat reports back to the chat that gave it the work, that chat gets its turn
+  for the report, supervised, wherever its folder is. A repository that is
   added to the workspace with such a folder of its own is open.
 - Open workspaces, or create, change or run schedules.
 - Create a companion or change what one is told to be, start a new
@@ -700,12 +703,12 @@ been restarted; it can run on for days, and the gateway may be the new one
 already. Until then the device keeps working as with v0.1.137: what it starts
 is supervised. The new gateway refuses by itself what it can tell from the call:
 the methods in the list above, shell commands, giving a supervised chat full
-access, and an answer that an agent gave. What only the service can check stays
-open until the restart:
+access, starting an agent that never asks, and an answer that an agent gave.
+What only the service can check stays open until the restart:
 
 - which folder, conversation, picture or file a call names, and whether git
   would run a hook;
-- agents that never ask;
+- more messages into a running turn or a queue of an agent that never asks;
 - answers in its own words, and steering a turn that runs with full access;
 - what its work leads to later, and what the agents that work for it may do.
 
@@ -721,6 +724,40 @@ dropped. `packages/desktop/src/daemon/limited_device.zig` applies it.
 When a message was sent with more access than the device has, the chat gets a
 system line about it. Its identity is stable, so a retry doesn't add another.
 Shell execution by a device of the older kind needs `confirmed: true`.
+
+### What git starts when Verde uses it
+
+This holds for every device and for the computer itself.
+
+When you commit or push in Verde, git runs the repository's own hooks and
+filters, as in a terminal. An agent may have changed them.
+
+What Verde does without being asked, such as showing changes, taking a
+checkpoint before a turn or writing a handoff, starts none of the programs that
+the repository's own settings name, also not those of its submodules, and
+fetches nothing. The settings you made for all your repositories count as
+before, and so does Git LFS when it is found in a folder of your `PATH`. That
+has a few effects:
+
+- A file that a filter of the repository changes, for example one encrypted
+  with git-crypt, has no preview. It can only be committed whole, and then it is
+  stored as the filter leaves it. After a checkout, or when it was only saved
+  again, such a file can show as changed although it isn't. `git status` in a
+  terminal clears that.
+- In a clone made without all contents, a file whose earlier version is missing
+  has no preview either.
+- Uncommitted changes inside a submodule aren't shown. A new commit in it is.
+
+A supervised chat doesn't start in a folder that git keeps its own data in, such
+as `.git`. Worktrees are ordinary folders and work as before, with one
+exception: where the workspace's own folder is a bare repository, supervised
+chats are refused in its worktrees, too, because the workspace's folder is git's
+own. The same goes for every supervised chat of a workspace whose `verde.toml`
+names a folder that git keeps its data in. Take that folder out, or open the
+worktree as a workspace of its own.
+
+Commits made with Verde's buttons aren't signed; see
+[Signed commits](../packages/website/src/content/docs/chat.md#signed-commits).
 
 ## Pairing by approval
 

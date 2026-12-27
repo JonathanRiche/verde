@@ -218,6 +218,36 @@ rewound yet. Messages sent before Verde v0.1.131 cannot rewind the
 conversation, and turns without saved file copies keep their file changes.
 The web client and phone apps cannot rewind.
 
+## Commit changes from a chat
+
+When a chat has changed files in a git repository, its header shows a git
+button. Its menu offers **Commit…**, and **Commit & push** when the repository
+has a remote. **Commit…** lists the files and lets you write a message, or uses
+the one Verde writes for you. The **Changes** view in the right side panel has a
+**Commit…** button too.
+
+### Signed commits
+
+Commits you make with Verde's buttons aren't signed, even if you have switched
+signing on in git with `commit.gpgSign`. If you need signed commits, choose one
+of these:
+
+- **Sign it afterwards, before you push.** Commit without
+  pushing, then run this in a terminal in that repository:
+
+  ```bash
+  git commit --amend --only -S --no-edit
+  ```
+
+  It signs the latest commit with your usual key and keeps its message. Run it
+  after each commit, because it doesn't sign earlier ones. `--only` keeps
+  anything else you have staged out of the commit.
+- **Commit in a terminal instead.** A terminal pane works too. There, git
+  follows your signing settings.
+
+If the commit is already pushed, signing it replaces it with a new one, so you
+would have to force-push.
+
 ## Plan usage and limits
 
 **Settings → Usage** (or **Show usage** in the command palette) lists each

@@ -431,11 +431,10 @@ test "checkpoint store objects are readable by git itself" {
     const text = hex(oid);
     const git_dir = try std.fmt.allocPrint(testing.allocator, "--git-dir={s}", .{ts.root});
     defer testing.allocator.free(git_dir);
-    const result = std.process.run(testing.allocator, testing.io, .{
-        .argv = &.{ "git", git_dir, "cat-file", "blob", &text },
-    }) catch return error.SkipZigTest;
-    defer testing.allocator.free(result.stdout);
-    defer testing.allocator.free(result.stderr);
-    if (result.term != .exited) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var git = @import("git_changes.zig").Git.init(arena_state.allocator()) catch return error.SkipZigTest;
+    defer git.deinit();
+    const result = try git.run(ts.root, &.{ git_dir, "cat-file", "blob", &text }, .{});
     try testing.expectEqualStrings("git can read this\n", result.stdout);
 }
