@@ -220,17 +220,17 @@ pub const Buffer = struct {
     pub fn step(self: *Buffer, redo_step: bool, now_ms: i64) !bool {
         const from = if (redo_step) &self.redo else &self.undo;
         const to = if (redo_step) &self.undo else &self.redo;
-        const snapshot = from.pop() orelse return false;
-        if (!redo_step) self.undo_bytes -|= snapshot.text.len;
+        if (from.items.len == 0) return false;
+        const snapshot = from.items[from.items.len - 1];
+        try to.ensureUnusedCapacity(self.allocator, 1);
+        try self.field.text.ensureTotalCapacity(self.allocator, snapshot.text.len);
         const current = try self.allocator.dupe(u8, self.text());
-        to.append(self.allocator, .{ .text = current, .cursor = self.field.cursor }) catch {
-            self.allocator.free(current);
-            from.append(self.allocator, snapshot) catch self.allocator.free(snapshot.text);
-            return error.OutOfMemory;
-        };
+        _ = from.pop();
+        if (!redo_step) self.undo_bytes -|= snapshot.text.len;
+        to.appendAssumeCapacity(.{ .text = current, .cursor = self.field.cursor });
         if (redo_step) self.undo_bytes += current.len;
         self.field.text.clearRetainingCapacity();
-        try self.field.text.appendSlice(self.allocator, snapshot.text);
+        self.field.text.appendSliceAssumeCapacity(snapshot.text);
         self.allocator.free(snapshot.text);
         self.field.cursor = clampToBoundary(self.field.text.items, snapshot.cursor);
         self.field.anchor = null;
@@ -277,10 +277,11 @@ pub const Buffer = struct {
         defer line.deinit(self.allocator);
         try line.append(self.allocator, '\n');
         try line.appendSlice(self.allocator, value[start..indent_end]);
+        const sel_len = if (self.field.selection()) |sel| sel.end - sel.start else 0;
+        const room = MAX_BYTES -| (self.field.text.items.len - sel_len);
+        if (room < line.items.len) return false;
         try self.beginEdit(.other, now_ms);
         _ = self.field.deleteSelection();
-        const room = MAX_BYTES -| self.field.text.items.len;
-        if (room < line.items.len) return false;
         try self.field.text.insertSlice(self.allocator, self.field.cursor, line.items);
         self.field.cursor += line.items.len;
         self.field.anchor = null;
@@ -438,4 +439,63 @@ test "control characters are dropped and caret lines are found" {
     try testing.expectEqualStrings("a\nb\nzc", buffer.text());
     buffer.moveCaretToLine(99);
     try testing.expectEqual(@as(usize, 4), buffer.field.cursor);
+}
+
+test "undo step keeps text, stacks, and undo_bytes intact on allocation failure" {
+    const gpa = testing.allocator;
+    const buffer = try Buffer.init(gpa, "alpha", sha_a);
+    defer buffer.destroy();
+    buffer.field.moveTo(5, false);
+    try testing.expect(try buffer.insert(" beta", 1000));
+    const bytes_before = buffer.undo_bytes;
+    const undo_len_before = buffer.undo.items.len;
+
+    var fail_index: usize = 0;
+    while (fail_index < 4) : (fail_index += 1) {
+        var failing = testing.FailingAllocator.init(gpa, .{ .fail_index = fail_index });
+        const orig = buffer.allocator;
+        buffer.allocator = failing.allocator();
+        const res = buffer.step(false, 2000);
+        buffer.allocator = orig;
+        if (res) |_| {
+            break;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            try testing.expectEqualStrings("alpha beta", buffer.text());
+            try testing.expectEqual(undo_len_before, buffer.undo.items.len);
+            try testing.expectEqual(@as(usize, 0), buffer.redo.items.len);
+            try testing.expectEqual(bytes_before, buffer.undo_bytes);
+        }
+    }
+}
+
+test "newline at the size limit leaves selection and undo history untouched" {
+    const gpa = testing.allocator;
+    const initial = try gpa.alloc(u8, MAX_BYTES);
+    defer gpa.free(initial);
+    @memset(initial, 'a');
+    initial[0] = ' ';
+    initial[1] = ' ';
+
+    const buffer = try Buffer.init(gpa, initial, sha_a);
+    defer buffer.destroy();
+    // Create a redo entry so we verify newline refusal does not wipe redo.
+    buffer.field.anchor = 2;
+    buffer.field.cursor = 3;
+    try testing.expect(try buffer.insert("b", 10));
+    try testing.expect(try buffer.step(false, 20));
+    try testing.expectEqual(@as(usize, 1), buffer.redo.items.len);
+    const undo_before = buffer.undo.items.len;
+    const rev_before = buffer.revision;
+
+    // Caret after leading two-space indent (indent is 2 bytes, so newline needs 3 bytes);
+    // selecting 1 byte leaves room = 1 < 3.
+    buffer.field.anchor = 2;
+    buffer.field.cursor = 3;
+    try testing.expect(!(try buffer.newline(30)));
+    try testing.expectEqual(MAX_BYTES, buffer.text().len);
+    try testing.expectEqual(undo_before, buffer.undo.items.len);
+    try testing.expectEqual(@as(usize, 1), buffer.redo.items.len);
+    try testing.expectEqual(rev_before, buffer.revision);
+    try testing.expect(!buffer.dirty);
 }
