@@ -1876,6 +1876,17 @@ const PendingApproval = struct {
     /// Everything Verde shows of it, in `arena`.
     texts: ?approval_request.Built = null,
     arena: ?std.heap.ArenaAllocator = null,
+    /// The answer to this request, until the call that asked takes it.
+    decision: ?ApprovalDecision = null,
+    /// Whether its call has said that it is shown (`tellOfApproval`).
+    told: bool = false,
+    /// Only for Verde's own question: when its call last looked for the answer,
+    /// on the monotonic clock, so that a computer that slept ends none.
+    looked_at_ms: ?i64 = null,
+
+    fn unwatched(self: *const PendingApproval, now_ms: i64) bool {
+        return now_ms - (self.looked_at_ms orelse return false) >= APPROVAL_UNWATCHED_MS;
+    }
 
     fn deinit(self: *PendingApproval, allocator: std.mem.Allocator) void {
         allocator.free(self.call_id);
@@ -1884,6 +1895,10 @@ const PendingApproval = struct {
         if (self.arena) |*arena| arena.deinit();
     }
 };
+
+/// What a call finds when it looks at its request. `gone`: nobody will answer
+/// it any more, which counts as a no.
+const ApprovalAnswer = enum { waits, approve, deny, gone };
 
 const ChatEvent = struct {
     seq: u64,
@@ -2336,9 +2351,16 @@ const ChatTurn = struct {
     title_armed: bool = false,
     error_message: ?[]u8 = null,
     failure_reason: ?ProviderFailureReason = null,
+    /// The oldest open request: the only one that is shown and can be answered.
     pending_approval: ?PendingApproval = null,
-    approval_call_id: ?[]u8 = null,
-    approval_decision: ?ApprovalDecision = null,
+    /// Those that came while it waited, oldest first. Empty without it.
+    later_approvals: std.ArrayList(PendingApproval) = .empty,
+    /// Held while a request is taken out and others are told what the turn waits
+    /// for, so that they hear it in order. Taken before every other lock.
+    approval_mutex: ParkingMutex = .{},
+    /// Threads other than the turn's own that work on its requests. It stays
+    /// in memory until they are done.
+    approval_users: usize = 0,
     /// Hashes of the ids of all requests so far, so that no two are the same.
     approval_ids: std.ArrayList(u64) = .empty,
     /// Random, at the end of each of those ids. A turn that goes on after a
@@ -2418,12 +2440,70 @@ const ChatTurn = struct {
         if (self.previous_generated_title) |value| allocator.free(value);
         if (self.error_message) |value| allocator.free(value);
         if (self.pending_approval) |*approval| approval.deinit(allocator);
-        if (self.approval_call_id) |value| allocator.free(value);
+        for (self.later_approvals.items) |*approval| approval.deinit(allocator);
+        self.later_approvals.deinit(allocator);
         self.approval_ids.deinit(allocator);
         if (self.git_start_snapshot) |*snapshot| snapshot.deinit();
         if (self.pending_checkpoint) |pending| pending.destroy(allocator);
         if (self.provider_turn_ref) |value| allocator.free(value);
         allocator.destroy(self);
+    }
+
+    /// After a Stop, the turn's end or before a restart nobody is asked, and no
+    /// answer counts. This and what follows up to `dropApprovals`: the caller
+    /// holds the turn's lock.
+    fn approvalsOver(self: *const ChatTurn) bool {
+        return self.cancel_requested or self.suspend_requested or
+            (self.status != .running and self.status != .waiting_approval);
+    }
+
+    /// The request that is shown, if that is `call_id` and an answer counts.
+    fn answerableApproval(self: *ChatTurn, call_id: []const u8) ?*PendingApproval {
+        if (self.approvalsOver()) return null;
+        const shown = if (self.pending_approval) |*approval| approval else return null;
+        return if (std.mem.eql(u8, shown.call_id, call_id)) shown else null;
+    }
+
+    fn openApproval(self: *ChatTurn, call_id: []const u8) ?*PendingApproval {
+        if (self.answerableApproval(call_id)) |shown| return shown;
+        for (self.later_approvals.items) |*approval| if (std.mem.eql(u8, approval.call_id, call_id)) return approval;
+        return null;
+    }
+
+    fn addApproval(self: *ChatTurn, asked: PendingApproval) error{OutOfMemory}!void {
+        if (self.pending_approval != null) return self.later_approvals.append(self.allocator, asked);
+        self.showApproval(asked);
+    }
+
+    fn showApproval(self: *ChatTurn, asked: PendingApproval) void {
+        self.pending_approval = asked;
+        self.status = .waiting_approval;
+        self.appendStringEvent(self.allocator, "approval_requested", "call_id", asked.call_id);
+    }
+
+    /// Takes a request out, for the caller to free. In the same moment the next
+    /// one is shown, so that the turn never looks free while one waits.
+    fn removeApproval(self: *ChatTurn, call_id: []const u8) ?PendingApproval {
+        const shown = self.pending_approval orelse return null;
+        if (std.mem.eql(u8, shown.call_id, call_id)) {
+            self.pending_approval = null;
+            if (self.later_approvals.items.len != 0)
+                self.showApproval(self.later_approvals.orderedRemove(0))
+            else
+                self.status = .running;
+            return shown;
+        }
+        for (self.later_approvals.items, 0..) |approval, index|
+            if (std.mem.eql(u8, approval.call_id, call_id)) return self.later_approvals.orderedRemove(index);
+        return null;
+    }
+
+    /// All of them at once, answered or not. Their calls find nothing left.
+    fn dropApprovals(self: *ChatTurn) void {
+        if (self.pending_approval) |*approval| approval.deinit(self.allocator);
+        self.pending_approval = null;
+        for (self.later_approvals.items) |*approval| approval.deinit(self.allocator);
+        self.later_approvals.clearRetainingCapacity();
     }
 
     /// Every event a turn keeps and shows passes here, whatever the provider.
@@ -10448,8 +10528,7 @@ pub const Daemon = struct {
                 lockTurn(turn);
                 self.mutex.unlock();
                 defer turn.mutex.unlock();
-                const approval = turn.pending_approval orelse return try errorResponseAlloc(self.allocator, id_value, "not_found", "That request is no longer waiting.");
-                if (!std.mem.eql(u8, approval.call_id, call_id)) return try errorResponseAlloc(self.allocator, id_value, "not_found", "That request is no longer waiting.");
+                const approval = turn.answerableApproval(call_id) orelse return try errorResponseAlloc(self.allocator, id_value, "not_found", "That request is no longer waiting.");
                 return try okValueResponse(self.allocator, id_value, .{ .approval_text = if (approval.texts) |texts| texts.full else approval.body });
             }
             // Otherwise it may be on a paired machine, below.
@@ -10576,16 +10655,13 @@ pub const Daemon = struct {
             lockTurn(turn);
             self.mutex.unlock();
             defer turn.mutex.unlock();
-            if (turn.pending_approval == null or !std.mem.eql(u8, turn.pending_approval.?.call_id, call_id)) return try errorResponseAlloc(self.allocator, id_value, "not_found", headless.provider_types.APPROVAL_GONE);
+            const approval = turn.answerableApproval(call_id) orelse return try errorResponseAlloc(self.allocator, id_value, "not_found", headless.provider_types.APPROVAL_GONE);
             // The first answer counts; the agent may already act on it.
-            if (turn.approval_decision) |given| {
+            if (approval.decision) |given| {
                 if (given != decision) return try errorResponseAlloc(self.allocator, id_value, "not_found", headless.provider_types.APPROVAL_GONE);
                 return try okValueResponse(self.allocator, id_value, .{ .accepted = true });
             }
-            const answered = try self.allocator.dupe(u8, call_id);
-            if (turn.approval_call_id) |old| self.allocator.free(old);
-            turn.approval_call_id = answered;
-            turn.approval_decision = decision;
+            approval.decision = decision;
             return try okValueResponse(self.allocator, id_value, .{ .accepted = true });
         }
         const service = self.store_service;
@@ -11201,6 +11277,7 @@ pub const Daemon = struct {
             return try errorResponseAlloc(self.allocator, id_value, approval_policy.REFUSAL_CODE, if (hidden) approval_policy.REFUSAL else approval_policy.WAITING_REFUSAL);
         }
         turn.cancel_requested = true;
+        turn.dropApprovals();
         turn.followup_pending = followup_pending;
         if (turn.status == .running or turn.status == .waiting_approval) {
             turn.status = .aborted;
@@ -18549,6 +18626,7 @@ fn drainSessionsThread(context: DrainThreadContext) void {
         // rate-limits itself with a due timestamp instead of every 20ms tick.
         _ = daemon.maybeSweepStagedChatAttachments(now_ms);
         connectionApprovals(daemon).tick();
+        dropUnwatchedApprovals(daemon, monotonicNowMs());
         if (should_exit) {
             context.stop_requested.store(true, .release);
             daemon.signalBackgroundThreads();
@@ -33603,7 +33681,7 @@ fn markChatTurnWorkerExited(turn: *ChatTurn) void {
 // Caller holds the turn mutex. Synthetic/restored turns have no worker.
 fn chatTurnCanReclaim(turn: *const ChatTurn) bool {
     // Reclaim joins the side worker under lockDaemon, which that worker may need.
-    return turn.worker_done and !turn.durability_pending and turn.steering_requests == 0 and !turn.side_busy and
+    return turn.worker_done and !turn.durability_pending and turn.steering_requests == 0 and turn.approval_users == 0 and !turn.side_busy and
         (turn.worker_thread == null or turn.worker_exited);
 }
 
@@ -33625,8 +33703,14 @@ fn wakeDecisionContinuationsForThread(daemon: *Daemon, workspace_id: []const u8,
 // worker. Consume may hide the turn, but GC must retain it until draining ends.
 fn publishChatTurnDurable(daemon: *Daemon, turn: *ChatTurn, worker_done: bool) void {
     joinSideWorker(turn);
+    // Whoever still writes that the turn waits or goes on is done before its
+    // end is written; later ones see the end.
+    turn.approval_mutex.lock();
+    turn.approval_mutex.unlock();
     const should_commit = daemonStoreIsOpen(daemon);
     lockTurn(turn);
+    // One of Verde's own questions may still be open.
+    turn.dropApprovals();
     if (worker_done) turn.worker_done = true;
     if (turn.committed_store_revision != null) {
         turn.mutex.unlock();
@@ -33703,14 +33787,7 @@ fn attentionPayloadLocked(daemon: *Daemon, turn: *ChatTurn, arena: std.mem.Alloc
     };
 }
 
-fn publishTurnAttention(daemon: *Daemon, turn: *ChatTurn, kind: []const u8) !void {
-    var arena_state: std.heap.ArenaAllocator = .init(daemon.allocator);
-    defer arena_state.deinit();
-    const payload = blk: {
-        lockTurn(turn);
-        defer turn.mutex.unlock();
-        break :blk try attentionPayloadLocked(daemon, turn, arena_state.allocator(), kind);
-    };
+fn publishTurnAttention(daemon: *Daemon, arena: std.mem.Allocator, payload: push.Payload) !void {
     lockDaemon(daemon);
     const service = daemon.store_service;
     if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
@@ -33721,7 +33798,7 @@ fn publishTurnAttention(daemon: *Daemon, turn: *ChatTurn, kind: []const u8) !voi
     defer threaded.deinit();
     lockStoreService(svc);
     defer svc.mutex.unlock();
-    try enqueueAttentionPush(svc.store.conn, arena_state.allocator(), threaded.io(), payload, nowMs());
+    try enqueueAttentionPush(svc.store.conn, arena, threaded.io(), payload, nowMs());
     notePushOutboxEnqueued(daemon);
 }
 
@@ -33733,7 +33810,6 @@ fn enqueueAttentionPush(conn: zqlite.Conn, arena: std.mem.Allocator, io: std.Io,
     try push.enqueueAttention(conn, arena, io, decorated, now_ms);
 }
 
-/// Persist a task's non-terminal input state before waking subscribers.
 /// Approvals on a companion's own thread, or on a crew chat under one, go to
 /// that companion's activity log. Takes no turn lock: the ids are immutable.
 fn logCompanionApproval(daemon: *Daemon, turn: *ChatTurn, kind: companion_log.Kind, call_id: []const u8, title: []const u8, outcome: ?[]const u8) void {
@@ -33764,19 +33840,24 @@ fn logCompanionApproval(daemon: *Daemon, turn: *ChatTurn, kind: companion_log.Ki
     });
 }
 
-fn publishTaskApproval(daemon: *Daemon, turn: *ChatTurn, waiting: bool) !void {
-    if (waiting) publishTurnAttention(daemon, turn, "approval_pending") catch |err| log.warn("attention enqueue failed: {s}", .{@errorName(err)});
-    if (turn.task_owner == null) return;
+/// Tells phones and the task's owner which request the turn waits for now, or
+/// that it goes on. Called after every change and reads what is true then, so
+/// calls that overtake each other end with the right one. The same request
+/// twice changes nothing. Persists before waking subscribers. Caller holds
+/// `approval_mutex`.
+fn publishTaskApproval(daemon: *Daemon, turn: *ChatTurn) !void {
     var arena_state: std.heap.ArenaAllocator = .init(daemon.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    var attention: ?push.Payload = null;
     var summary: []const u8 = "";
     var approval_json: ?[]const u8 = null;
     {
         lockTurn(turn);
         defer turn.mutex.unlock();
-        if (waiting) {
-            const approval = turn.pending_approval orelse return;
+        if (turn.approvalsOver()) return;
+        if (turn.pending_approval) |approval| {
+            attention = try attentionPayloadLocked(daemon, turn, arena, "approval_pending");
             summary = try std.fmt.allocPrint(arena, "{s}\n{s}", .{ approval.title, approval.body });
             var requests: std.json.ObjectMap = .empty;
             const value = try std.json.Stringify.valueAlloc(arena, .{
@@ -33794,6 +33875,8 @@ fn publishTaskApproval(daemon: *Daemon, turn: *ChatTurn, waiting: bool) !void {
             approval_json = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = requests }, .{});
         }
     }
+    if (attention) |payload| publishTurnAttention(daemon, arena, payload) catch |err| log.warn("attention enqueue failed: {s}", .{@errorName(err)});
+    if (turn.task_owner == null) return;
     lockDaemon(daemon);
     const service = daemon.store_service;
     if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
@@ -33803,7 +33886,7 @@ fn publishTaskApproval(daemon: *Daemon, turn: *ChatTurn, waiting: bool) !void {
     {
         lockStoreService(svc);
         defer svc.mutex.unlock();
-        try chat_links.updateTask(svc.store.conn, turn.turn_id, if (waiting) "waiting_approval" else "running", summary, approval_json, null, nowMs());
+        try chat_links.updateTask(svc.store.conn, turn.turn_id, if (approval_json != null) "waiting_approval" else "running", summary, approval_json, null, nowMs());
     }
     daemon.signalTurnEventWaiters();
     dispatchParentDeliveries(daemon);
@@ -36300,54 +36383,184 @@ fn chatSinkUserStop(context: ?*anyopaque) bool {
 
 fn chatSinkApproval(context: ?*anyopaque, request: harness.ApprovalRequest) harness.ApprovalDecision {
     const turn = chatTurnFromContext(context) orelse return .deny;
-    const allocator = turn.allocator;
-    var asked = pendingApprovalAlloc(turn, request) catch return .deny;
-    // For the companion's log, which outlives the request.
-    const call_id = allocator.dupe(u8, asked.call_id) catch {
-        asked.deinit(allocator);
-        return .deny;
-    };
-    defer allocator.free(call_id);
-    const title = allocator.dupe(u8, asked.title) catch {
-        asked.deinit(allocator);
-        return .deny;
-    };
-    defer allocator.free(title);
-    lockTurn(turn);
-    if (turn.suspend_requested or turn.cancel_requested) {
-        turn.mutex.unlock();
-        asked.deinit(allocator);
-        return .deny;
-    }
-    if (turn.pending_approval) |*old| old.deinit(allocator);
-    turn.pending_approval = asked;
-    turn.status = .waiting_approval;
-    turn.approval_decision = null;
-    turn.appendStringEvent(allocator, "approval_requested", "call_id", call_id);
-    turn.mutex.unlock();
-    if (turn.daemon) |daemon| publishTaskApproval(daemon, turn, true) catch |err| log.warn("task approval publication failed: {s}", .{@errorName(err)});
-    if (turn.daemon) |daemon| logCompanionApproval(daemon, turn, .approval_requested, call_id, title, null);
-    while (true) {
+    const call_id = requestApproval(turn, turn.allocator, request, null) catch return .deny;
+    defer turn.allocator.free(call_id);
+    const decision: ApprovalDecision = while (true) {
         sleepMs(20);
+        switch (approvalAnswer(turn, call_id)) {
+            .waits => {},
+            .approve => break .approve,
+            .deny => break .deny,
+            .gone => return .deny,
+        }
+    };
+    if (request.tool) |tool| noteToolDecision(turn, tool, decision);
+    return if (decision == .approve) .approve else .deny;
+}
+
+/// Puts a request behind those that are open and returns its id. The call that
+/// asks must look at it with `approvalAnswer` until something came of it.
+fn requestApproval(turn: *ChatTurn, allocator: std.mem.Allocator, request: harness.ApprovalRequest, looked_at_ms: ?i64) ![]u8 {
+    var asked = try pendingApprovalAlloc(turn, request);
+    asked.looked_at_ms = looked_at_ms;
+    const call_id = allocator.dupe(u8, asked.call_id) catch |err| {
+        asked.deinit(turn.allocator);
+        return err;
+    };
+    errdefer allocator.free(call_id);
+    {
         lockTurn(turn);
-        if (turn.suspend_requested or turn.cancel_requested) {
-            turn.mutex.unlock();
-            return .deny;
-        }
-        if (turn.approval_decision) |decision| {
-            turn.status = .running;
-            if (turn.pending_approval) |*approval| {
-                approval.deinit(allocator);
-                turn.pending_approval = null;
-            }
-            turn.mutex.unlock();
-            if (turn.daemon) |daemon| publishTaskApproval(daemon, turn, false) catch |err| log.warn("task approval resolution failed: {s}", .{@errorName(err)});
-            if (turn.daemon) |daemon| logCompanionApproval(daemon, turn, .approval_resolved, call_id, title, if (decision == .approve) "approved" else "denied");
-            if (request.tool) |tool| noteToolDecision(turn, tool, decision);
-            return if (decision == .approve) .approve else .deny;
-        }
-        turn.mutex.unlock();
+        defer turn.mutex.unlock();
+        errdefer asked.deinit(turn.allocator);
+        if (turn.approvalsOver()) return error.TurnOver;
+        try turn.addApproval(asked);
     }
+    tellOfApproval(turn, call_id);
+    return call_id;
+}
+
+/// What became of a request. An answer is taken by this, and only once: the
+/// request is gone afterwards.
+fn approvalAnswer(turn: *ChatTurn, call_id: []const u8) ApprovalAnswer {
+    {
+        lockTurn(turn);
+        defer turn.mutex.unlock();
+        if (turn.approvalsOver()) turn.dropApprovals();
+        const approval = turn.openApproval(call_id) orelse return .gone;
+        if (approval.looked_at_ms != null) approval.looked_at_ms = monotonicNowMs();
+        // Nothing new: it isn't shown yet, or was told of and has no answer.
+        if (approval.decision == null and (approval.told or turn.answerableApproval(call_id) == null)) return .waits;
+    }
+    tellOfApproval(turn, call_id);
+    turn.approval_mutex.lock();
+    defer turn.approval_mutex.unlock();
+    var answered = blk: {
+        lockTurn(turn);
+        defer turn.mutex.unlock();
+        if (turn.approvalsOver()) turn.dropApprovals();
+        const approval = turn.openApproval(call_id) orelse return .gone;
+        if (approval.decision == null or !approval.told) return .waits;
+        break :blk turn.removeApproval(call_id).?;
+    };
+    defer answered.deinit(turn.allocator);
+    const approved = answered.decision.? == .approve;
+    tellApprovalEnded(turn, &answered, if (approved) "approved" else "denied");
+    return if (approved) .approve else .deny;
+}
+
+/// Once a request is shown, and not before: the log and the notification say
+/// what the person sees, in that order.
+fn tellOfApproval(turn: *ChatTurn, call_id: []const u8) void {
+    turn.approval_mutex.lock();
+    defer turn.approval_mutex.unlock();
+    const title = blk: {
+        lockTurn(turn);
+        defer turn.mutex.unlock();
+        const shown = turn.answerableApproval(call_id) orelse return;
+        if (shown.told) return;
+        const title = turn.allocator.dupe(u8, shown.title) catch return;
+        shown.told = true;
+        break :blk title;
+    };
+    defer turn.allocator.free(title);
+    const daemon = turn.daemon orelse return;
+    publishTaskApproval(daemon, turn) catch |err| log.warn("task approval publication failed: {s}", .{@errorName(err)});
+    logCompanionApproval(daemon, turn, .approval_requested, call_id, title, null);
+}
+
+/// Caller holds `approval_mutex` since before it took the request out.
+fn tellApprovalEnded(turn: *ChatTurn, ended: *const PendingApproval, outcome: []const u8) void {
+    const daemon = turn.daemon orelse return;
+    publishTaskApproval(daemon, turn) catch |err| log.warn("task approval resolution failed: {s}", .{@errorName(err)});
+    if (ended.told) logCompanionApproval(daemon, turn, .approval_resolved, ended.call_id, ended.title, outcome);
+}
+
+/// Verde's own question about something a running turn's agent wants to do. It
+/// waits in line with the agent's. No thread waits here: the call looks at it
+/// (`ownApprovalAnswer`) and withdraws it when its agent gives up. Null when
+/// the turn is over.
+fn askInTurn(daemon: *Daemon, allocator: std.mem.Allocator, turn_id: []const u8, request: harness.ApprovalRequest) !?[]u8 {
+    const turn = holdTurnForApproval(daemon, turn_id) orelse return null;
+    defer letTurnGo(daemon, turn);
+    return requestApproval(turn, allocator, request, monotonicNowMs()) catch |err| if (err == error.TurnOver) null else err;
+}
+
+fn ownApprovalAnswer(daemon: *Daemon, turn_id: []const u8, call_id: []const u8) ApprovalAnswer {
+    const turn = holdTurnForApproval(daemon, turn_id) orelse return .gone;
+    defer letTurnGo(daemon, turn);
+    return approvalAnswer(turn, call_id);
+}
+
+/// The agent gave up. The card disappears, and a yes that comes now, or came
+/// and wasn't taken yet, does nothing.
+fn withdrawApproval(daemon: *Daemon, turn_id: []const u8, call_id: []const u8) void {
+    const turn = holdTurnForApproval(daemon, turn_id) orelse return;
+    defer letTurnGo(daemon, turn);
+    endUnanswered(turn, call_id);
+}
+
+fn endUnanswered(turn: *ChatTurn, call_id: []const u8) void {
+    turn.approval_mutex.lock();
+    defer turn.approval_mutex.unlock();
+    var ended = blk: {
+        lockTurn(turn);
+        defer turn.mutex.unlock();
+        if (turn.approvalsOver()) return turn.dropApprovals();
+        break :blk turn.removeApproval(call_id) orelse return;
+    };
+    defer ended.deinit(turn.allocator);
+    tellApprovalEnded(turn, &ended, "withdrawn");
+}
+
+/// A call looks every second or so. One that was killed withdraws nothing.
+const APPROVAL_UNWATCHED_MS = 30_000;
+
+/// Ends Verde's own questions whose calls are gone. Take no lock before calling.
+fn dropUnwatchedApprovals(daemon: *Daemon, now_ms: i64) void {
+    while (true) {
+        const turn, const call_id = find: {
+            lockDaemon(daemon);
+            defer daemon.mutex.unlock();
+            for (daemon.chat_turns.items) |turn| {
+                lockTurn(turn);
+                defer turn.mutex.unlock();
+                const unwatched = unwatchedApproval(turn, now_ms) orelse continue;
+                const call_id = daemon.allocator.dupe(u8, unwatched) catch return;
+                turn.approval_users += 1;
+                break :find .{ turn, call_id };
+            }
+            return;
+        };
+        defer daemon.allocator.free(call_id);
+        defer letTurnGo(daemon, turn);
+        endUnanswered(turn, call_id);
+    }
+}
+
+/// Caller holds the turn's lock.
+fn unwatchedApproval(turn: *const ChatTurn, now_ms: i64) ?[]const u8 {
+    if (turn.pending_approval) |shown| if (shown.unwatched(now_ms)) return shown.call_id;
+    for (turn.later_approvals.items) |approval| if (approval.unwatched(now_ms)) return approval.call_id;
+    return null;
+}
+
+fn holdTurnForApproval(daemon: *Daemon, turn_id: []const u8) ?*ChatTurn {
+    lockDaemon(daemon);
+    defer daemon.mutex.unlock();
+    const turn = daemon.findChatTurn(turn_id) orelse return null;
+    lockTurn(turn);
+    defer turn.mutex.unlock();
+    turn.approval_users += 1;
+    return turn;
+}
+
+/// Under the daemon's lock too: right after it the turn may be freed.
+fn letTurnGo(daemon: *Daemon, turn: *ChatTurn) void {
+    lockDaemon(daemon);
+    defer daemon.mutex.unlock();
+    lockTurn(turn);
+    defer turn.mutex.unlock();
+    turn.approval_users -= 1;
 }
 
 /// The texts of a request, and an id no earlier request of the turn had, also
@@ -46599,10 +46812,13 @@ const ApprovalTest = struct {
         a.free(turn.local_thread_id);
         turn.local_thread_id = "";
         turn.local_thread_id = try a.dupe(u8, thread_id);
+        turn.pending_approval = try request(a);
+        return turn;
+    }
+    fn request(a: std.mem.Allocator) !PendingApproval {
         const call_id = try a.dupe(u8, "call");
         const title = try a.dupe(u8, "Run a command");
-        turn.pending_approval = .{ .call_id = call_id, .title = title, .body = try a.dupe(u8, "rm -rf secret") };
-        return turn;
+        return .{ .call_id = call_id, .title = title, .body = try a.dupe(u8, "rm -rf secret") };
     }
     /// Null when the answer went through.
     fn answer(d: *Daemon, a: std.mem.Allocator, turn_id: []const u8, decision: []const u8, marks: anytype) !?std.json.Value {
@@ -46621,15 +46837,15 @@ const ApprovalTest = struct {
             const err = (try answer(d, a, turn_id, decision, marks)) orelse return error.TestExpectedRefusal;
             try std.testing.expectEqualStrings(approval_policy.REFUSAL_CODE, err.object.get("code").?.string);
             try std.testing.expectEqualStrings(approval_policy.REFUSAL, err.object.get("message").?.string);
-            if (d.findChatTurn(turn_id)) |turn| try std.testing.expect(turn.approval_decision == null and turn.pending_approval != null);
+            if (d.findChatTurn(turn_id)) |turn| try std.testing.expect(turn.pending_approval.?.decision == null);
         }
     }
     fn accepted(d: *Daemon, a: std.mem.Allocator, turn_id: []const u8, marks: anytype) !void {
         for ([_][]const u8{ "approve", "deny" }, [_]ApprovalDecision{ .approve, .deny }) |decision, expected| {
             try std.testing.expect(try answer(d, a, turn_id, decision, marks) == null);
             const turn = d.findChatTurn(turn_id).?;
-            try std.testing.expectEqual(expected, turn.approval_decision.?);
-            turn.approval_decision = null;
+            try std.testing.expectEqual(expected, turn.pending_approval.?.decision.?);
+            turn.pending_approval.?.decision = null;
         }
     }
     fn open(d: *Daemon, a: std.mem.Allocator, client_id: []const u8, thread_id: []const u8, token: ?[]const u8, parent: ?[]const u8) !void {
@@ -48158,8 +48374,8 @@ test "only the person approves for a crew whose own chat is supervised" {
         const Answer = struct { turn_id: []const u8, call_id: []const u8 = "call", decision: []const u8, via_agent: bool = true, chat_key: []const u8 };
         const said = G.says(try G.asks(daemon, arena, "chat.turn.approve", Answer{ .turn_id = child.turn_id, .decision = "approve", .chat_key = chat_key }, key));
         try std.testing.expectEqualStrings(if (level == .supervised) action_gate.APPROVE else "", said);
-        try std.testing.expectEqual(level == .full_access, child.approval_decision != null);
-        child.approval_decision = null;
+        try std.testing.expectEqual(level == .full_access, child.pending_approval.?.decision != null);
+        child.pending_approval.?.decision = null;
         // It may still say no.
         try std.testing.expectEqualStrings("", G.says(try G.asks(daemon, arena, "chat.turn.approve", Answer{ .turn_id = child.turn_id, .decision = "deny", .chat_key = chat_key }, key)));
     }
@@ -48719,7 +48935,7 @@ test "an answer that names an agent beside its params is an agent's" {
     }) |case| {
         const response = try handleSessionizerRequestBytes(daemon, try arena.print("{{\"id\":1,\"method\":\"chat.turn.approve\",\"params\":{{\"turn_id\":\"asks\",\"call_id\":\"call\",\"decision\":\"approve\"}}{s}}}", .{case[0]}));
         defer daemon.allocator.free(response);
-        try std.testing.expectEqual(case[1], turn.approval_decision != null);
+        try std.testing.expectEqual(case[1], turn.pending_approval.?.decision != null);
         try std.testing.expectEqual(!case[1], std.mem.indexOf(u8, response, approval_policy.REFUSAL_CODE) != null);
     }
     lockTurn(turn);
@@ -48780,7 +48996,7 @@ test "behind an older gateway a limited device writes, answers and stops as befo
     // It answers a request, and stops a chat.
     const asking = try ApprovalTest.paused(daemon, "asking", "ws", "asking");
     _ = try testIssueResult(try A.from(daemon, arena, phone, "chat.turn.approve", .{ .turn_id = "asking", .call_id = "call", .decision = "approve" }));
-    try std.testing.expect(asking.approval_decision.? == .approve);
+    try std.testing.expect(asking.pending_approval.?.decision.? == .approve);
     _ = try testIssueResult(try A.from(daemon, arena, phone, "chat.turn.cancel", .{ .turn_id = "asking" }));
     try std.testing.expect(asking.cancel_requested);
     lockTurn(asking);
@@ -48817,7 +49033,7 @@ test "a paired computer's device limited to supervised passes on a person's answ
         const turn = try ApprovalTest.paused(daemon, id, "ws", id);
         const call_id = try arena.dupe(u8, turn.pending_approval.?.call_id);
         const reply = try AccessTest.from(daemon, arena, case[0], "chat.turn.approve", .{ .turn_id = id, .call_id = call_id, .decision = decision, .answered_by = case[1] });
-        try std.testing.expectEqual(case[2], turn.approval_decision != null);
+        try std.testing.expectEqual(case[2], turn.pending_approval.?.decision != null);
         if (!case[2]) try std.testing.expectEqualStrings(limited_device.AGENT_ANSWER, reply.object.get("error").?.object.get("message").?.string);
         lockTurn(turn);
         turn.status = .completed;
@@ -52623,16 +52839,18 @@ test "an agent stops a turn waiting for an approval only where it could answer i
             const err = (try stop(d, a, turn.turn_id, marks)) orelse return error.TestExpectedRefusal;
             try std.testing.expectEqualStrings(approval_policy.REFUSAL_CODE, err.get("code").?.string);
             try std.testing.expectEqualStrings(message, err.get("message").?.string);
-            try std.testing.expect(turn.status == .waiting_approval and turn.pending_approval != null and turn.approval_decision == null);
+            try std.testing.expect(turn.status == .waiting_approval and turn.pending_approval.?.decision == null);
             try std.testing.expect(!turn.cancel_requested and turn.followup_pending == followup and turn.events.items.len == events);
         }
-        fn again(turn: *ChatTurn, status: ChatTurnStatus) void {
+        fn again(turn: *ChatTurn, status: ChatTurnStatus) !void {
             turn.status = status;
             turn.cancel_requested = false;
             turn.followup_pending = false;
+            // A Stop ended the request too.
+            if (status == .waiting_approval and turn.pending_approval == null) turn.pending_approval = try H.request(turn.allocator);
         }
         fn stopped(d: *Daemon, a: std.mem.Allocator, turn: *ChatTurn, status: ChatTurnStatus, marks: anytype) !void {
-            again(turn, status);
+            try again(turn, status);
             try std.testing.expect(try stop(d, a, turn.turn_id, marks) == null);
             try std.testing.expect(turn.status == .aborted and turn.cancel_requested);
         }
@@ -52703,16 +52921,16 @@ test "an agent stops a turn waiting for an approval only where it could answer i
     try S.stopped(&daemon, arena, crew, .waiting_approval, .{ .via_mcp = true, .chat_key = boss_key });
     try S.stopped(&daemon, arena, child, .waiting_approval, .{ .via_mcp = true, .caller_token = juniper_token });
     // On an agent with a key her token alone is not enough, as for an answer.
-    S.again(child, .waiting_approval);
+    try S.again(child, .waiting_approval);
     her_turn.request.provider = .claude;
     try S.refused(&daemon, arena, child, .{ .via_mcp = true, .caller_token = juniper_token }, waiting);
     her_turn.request.provider = .codex;
     // Somebody answered and the turn is about to go on: still the same rule,
     // because a stop now would undo that answer.
-    child.approval_decision = .approve;
+    child.pending_approval.?.decision = .approve;
     try std.testing.expectEqualStrings(approval_policy.REFUSAL_CODE, try S.failed(&daemon, arena, "turn-child", .{ .via_mcp = true, .caller_token = otto_token }));
-    try std.testing.expect(child.approval_decision == .approve and !child.cancel_requested);
-    child.approval_decision = null;
+    try std.testing.expect(child.pending_approval.?.decision == .approve and !child.cancel_requested);
+    child.pending_approval.?.decision = null;
     // Her new conversation stops what the old one started.
     const fresh = blk: {
         const service = daemon.store_service.?;
@@ -52733,17 +52951,17 @@ test "an agent stops a turn waiting for an approval only where it could answer i
     // of a running turn.
     for ([_]ChatTurnStatus{ .running, .completed }) |status| {
         for ([_][]const u8{ peer_key, own_key, boss_key, "vck1_nope" }) |key| {
-            S.again(crew, status);
+            try S.again(crew, status);
             try std.testing.expect(try S.stop(&daemon, arena, "turn-crew", .{ .via_mcp = true, .chat_key = key }) == null);
             try std.testing.expect(crew.cancel_requested);
         }
-        S.again(child, status);
+        try S.again(child, status);
         try std.testing.expect(try S.stop(&daemon, arena, "turn-child", .{ .via_agent = true }) == null);
     }
     try std.testing.expectEqualStrings("not_found", try S.failed(&daemon, arena, "no-such-turn", .{ .via_mcp = true, .chat_key = peer_key }));
 
     // One who may not watch the chat is not told what it is doing.
-    S.again(child, .waiting_approval);
+    try S.again(child, .waiting_approval);
     const rule = try testPrRpc(&daemon, arena, companion_rules.METHOD_RULE_UPSERT, .{ .companion_id = otto.id, .scope = "workspace", .workspace_id = "ws", .text = "Leave it alone", .no_watch = true });
     try std.testing.expectEqualStrings("", testPrErrorCode(rule));
     try S.refused(&daemon, arena, child, .{ .via_mcp = true, .caller_token = otto_token }, approval_policy.REFUSAL);
@@ -52857,7 +53075,7 @@ test "a refused tool call stays denied in the chat, whatever its agent reports" 
             while (true) {
                 lockTurn(asked);
                 const waits = asked.pending_approval != null;
-                if (waits) asked.approval_decision = decision;
+                if (waits) asked.pending_approval.?.decision = decision;
                 asked.mutex.unlock();
                 if (waits) break;
                 sleepMs(1);
@@ -52965,7 +53183,7 @@ test "an answer reaches only the request it was given for, and only the first on
             for ([_]*ChatTurn{ turn, other_turn }) |waits| {
                 lockTurn(waits);
                 defer waits.mutex.unlock();
-                try std.testing.expect(waits.pending_approval != null and waits.approval_decision == null);
+                try std.testing.expect(waits.pending_approval.?.decision == null);
             }
             try std.testing.expectEqualStrings("", testPrErrorCode(try testPrRpc(&daemon, arena, "chat.turn.approve", .{ .turn_id = "elsewhere", .call_id = other_id, .decision = "deny" })));
             other_asking.join();
@@ -52976,6 +53194,483 @@ test "an answer reaches only the request it was given for, and only the first on
         try std.testing.expectEqualStrings("not_found", try Ask.answer(&daemon, arena, id.*, second));
         asking.join();
         try std.testing.expectEqual(if (round == 0) harness.ApprovalDecision.deny else .approve, decision);
+    }
+}
+
+/// Several requests of one turn, open at the same time.
+const ApprovalQueueTest = struct {
+    tmp: std.testing.TmpDir,
+    path: []const u8,
+    root_buffer: [std.Io.Dir.max_path_bytes]u8,
+    daemon: Daemon,
+    companion_id: []const u8,
+
+    const TURN = "turn-queue";
+
+    /// The turn of a companion that somebody else gave work to, with a phone
+    /// registered for notifications.
+    fn start(self: *@This(), arena: std.mem.Allocator) !void {
+        const allocator = std.testing.allocator;
+        self.tmp = std.testing.tmpDir(.{ .iterate = true });
+        const root = self.root_buffer[0..try self.tmp.dir.realPath(std.testing.io, &self.root_buffer)];
+        self.path = try testStoreDbPath(&self.tmp);
+        self.daemon = Daemon.initWithPrefPath(allocator, root);
+        try attachTestRuntimeStoreService(&self.daemon, self.path);
+        const store = &self.daemon.store_service.?.store;
+        const conn = store.conn;
+        var grant = try access_store.createPairingGrant(std.testing.io, conn, .{ .access_protocol_version = 1, .scopes = &.{ "device:read", "device:write" } }, 1000);
+        defer grant.clear();
+        var device = try access_store.exchangePairingGrant(std.testing.io, conn, .{ .access_protocol_version = 1, .grant_id = &grant.grant_id, .pairing_token = .{ .bytes = &grant.pairing_token }, .device_label = "Phone" }, 2000);
+        defer device.clear();
+        const key = headless.push_seal.generateKeyPair(std.testing.io);
+        var key_buffer: [43]u8 = undefined;
+        try push.register(conn, allocator, std.testing.io, &device.device_id, "ios", "fixture-token", std.base64.url_safe_no_pad.Encoder.encode(&key_buffer, &key.public_key));
+        const juniper = (try companions.create(store, std.testing.io, arena, root, .{ .name = "Juniper", .provider = "codex", .model = "gpt-5" }, 1)).companion;
+        self.companion_id = juniper.id;
+        const works = try ApprovalTest.atWork(&self.daemon, TURN, companions.HOME_WORKSPACE_ID, juniper.thread_id);
+        works.pending_approval.?.deinit(allocator);
+        works.pending_approval = null;
+        works.status = .running;
+        works.daemon = &self.daemon;
+        works.task_owner = try allocator.dupe(u8, "mcp");
+        _ = try stageAcceptedChatTurn(&self.daemon, works);
+        try chat_links.createTask(conn, TURN, companions.HOME_WORKSPACE_ID, juniper.thread_id, "mcp", 1);
+        // Every state its task was ever given.
+        try conn.execNoArgs("create table told(status text); create trigger tell after update on chat_tasks begin insert into told values(new.status); end");
+    }
+
+    fn stop(self: *@This()) void {
+        detachTestStoreService(&self.daemon);
+        self.daemon.deinit();
+        std.testing.allocator.free(self.path);
+        self.tmp.cleanup();
+    }
+
+    fn turn(self: *@This()) *ChatTurn {
+        return self.daemon.findChatTurn(TURN).?;
+    }
+
+    const Asking = struct {
+        thread: std.Thread,
+        decision: harness.ApprovalDecision = .approve,
+        done: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *Asking, asked: *ChatTurn, command: []const u8) void {
+            self.decision = chatSinkApproval(asked, .{
+                .call_id = "rpc-int:0",
+                .details = .{ .agent = "Codex", .kind = .command, .command = command },
+                .tool = .{ .call_id = command, .title = "", .kind = .execute, .input = command },
+            });
+            self.done.store(true, .release);
+        }
+
+        fn answered(self: *Asking) harness.ApprovalDecision {
+            self.thread.join();
+            return self.decision;
+        }
+    };
+
+    /// Asks like the turn's agent, always under the same id, and returns once
+    /// the request is number `place`.
+    fn asks(self: *@This(), asking: *Asking, command: []const u8, place: usize) !void {
+        asking.* = .{ .thread = undefined };
+        asking.thread = try std.Thread.spawn(.{}, Asking.run, .{ asking, self.turn(), command });
+        for (0..5000) |_| {
+            if (self.open() == place) return;
+            sleepMs(1);
+        }
+        return error.TestExpectedRequest;
+    }
+
+    fn open(self: *@This()) usize {
+        const asked = self.turn();
+        lockTurn(asked);
+        defer asked.mutex.unlock();
+        return @intFromBool(asked.pending_approval != null) + asked.later_approvals.items.len;
+    }
+
+    fn later(self: *@This(), arena: std.mem.Allocator, index: usize) ![]const u8 {
+        const asked = self.turn();
+        lockTurn(asked);
+        defer asked.mutex.unlock();
+        return arena.dupe(u8, asked.later_approvals.items[index].call_id);
+    }
+
+    /// The id of the request that apps show, once that is the one for `command`.
+    fn shown(self: *@This(), arena: std.mem.Allocator, command: []const u8) ![]const u8 {
+        for (0..5000) |_| {
+            const tail = (try testPrRpc(&self.daemon, arena, "chat.turn.tail", .{ .turn_id = TURN })).object.get("result").?.object;
+            // Never free while a call waits.
+            try std.testing.expectEqualStrings("waiting_approval", tail.get("status").?.string);
+            const pending = tail.get("pending_approval").?.object;
+            if (std.mem.eql(u8, pending.get("request").?.object.get("text").?.string, command)) return pending.get("call_id").?.string;
+            sleepMs(1);
+        }
+        return error.TestExpectedRequest;
+    }
+
+    fn answer(self: *@This(), arena: std.mem.Allocator, call_id: []const u8, decision: []const u8) ![]const u8 {
+        return testPrErrorCode(try testPrRpc(&self.daemon, arena, "chat.turn.approve", .{ .turn_id = TURN, .call_id = call_id, .decision = decision }));
+    }
+
+    fn number(self: *@This(), sql: [:0]const u8) !i64 {
+        const svc = self.daemon.store_service.?;
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        var row = (try svc.store.conn.row(sql, .{})).?;
+        defer row.deinit();
+        return row.int(0);
+    }
+
+    /// Written just after the request shows.
+    fn notified(self: *@This(), count: i64) !void {
+        for (0..2000) |_| {
+            const sent = try self.number("select count(*) from device_push_outbox where kind='approval_pending'");
+            if (sent == count) return;
+            try std.testing.expect(sent < count);
+            sleepMs(5);
+        }
+        return error.TestExpectedNotification;
+    }
+
+    /// The request the task's owner is told of. None, unless it waits.
+    fn taskShows(self: *@This(), arena: std.mem.Allocator, call_id: []const u8) !void {
+        for (0..2000) |_| {
+            {
+                const svc = self.daemon.store_service.?;
+                lockStoreService(svc);
+                defer svc.mutex.unlock();
+                var row = (try svc.store.conn.row("select status,approval_json from chat_tasks where task_id=?", .{TURN})).?;
+                defer row.deinit();
+                if (row.nullableText(1)) |json| {
+                    try std.testing.expectEqualStrings("waiting_approval", row.text(0));
+                    const requests = (try std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{ .allocate = .alloc_always })).object;
+                    try std.testing.expectEqual(@as(usize, 1), requests.count());
+                    if (requests.contains(call_id)) return;
+                }
+            }
+            sleepMs(5);
+        }
+        return error.TestExpectedTask;
+    }
+
+    /// What neither an agent nor a person may do while a request is open.
+    fn stillWaits(self: *@This(), arena: std.mem.Allocator) !void {
+        try std.testing.expectEqualStrings("invalid_state", testPrErrorCode(try testPrRpc(&self.daemon, arena, "chat.turn.steer", .{ .turn_id = TURN, .steer_id = "s1", .prompt = "drop that" })));
+        try std.testing.expect(testPrErrorCode(try testPrRpc(&self.daemon, arena, "chat.tasks.blocked", .{ .task_id = TURN, .reason = "stuck" })).len > 0);
+        try std.testing.expectEqualStrings(approval_policy.REFUSAL_CODE, testPrErrorCode(try testPrRpc(&self.daemon, arena, "chat.turn.cancel", .{ .turn_id = TURN, .via_agent = true })));
+        const asked = self.turn();
+        lockTurn(asked);
+        defer asked.mutex.unlock();
+        try std.testing.expect(asked.status == .waiting_approval and asked.blocked_reason == null and !asked.cancel_requested);
+    }
+
+    const Logged = struct { kind: companion_log.Kind, approval_id: []const u8, outcome: ?[]const u8 = null };
+
+    /// The companion's log, in the order it was written.
+    fn logged(self: *@This(), arena: std.mem.Allocator) ![]const Logged {
+        const place = try arena.print("companions/{s}/activity", .{self.companion_id});
+        var dir = try self.tmp.dir.openDir(std.testing.io, place, .{ .iterate = true });
+        defer dir.close(std.testing.io);
+        var found: std.ArrayList(Logged) = .empty;
+        var files = dir.iterate();
+        while (try files.next(std.testing.io)) |file| {
+            var lines = std.mem.tokenizeScalar(u8, try dir.readFileAlloc(std.testing.io, file.name, arena, .limited(1024 * 1024)), '\n');
+            while (lines.next()) |line| {
+                const event = (try std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{})).object;
+                const id = event.get("approval_id") orelse continue;
+                if (id != .string) continue;
+                try found.append(arena, .{
+                    .kind = std.meta.stringToEnum(companion_log.Kind, event.get("kind").?.string).?,
+                    .approval_id = id.string,
+                    .outcome = if (event.get("outcome")) |outcome| jsonString(outcome) else null,
+                });
+            }
+        }
+        return found.items;
+    }
+};
+
+test "each of several open requests gets its own answer, and only the oldest is shown" {
+    const allocator = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: ApprovalQueueTest = undefined;
+    try t.start(arena);
+    defer t.stop();
+    const turn = t.turn();
+    const daemon = &t.daemon;
+
+    var one: ApprovalQueueTest.Asking = undefined;
+    var two: ApprovalQueueTest.Asking = undefined;
+    var three: ApprovalQueueTest.Asking = undefined;
+    try t.asks(&one, "one", 1);
+    try t.asks(&two, "two", 2);
+    try t.asks(&three, "three", 3);
+    const first = try t.shown(arena, "one");
+    const second = try t.later(arena, 0);
+    const third = try t.later(arena, 1);
+    for ([_][]const u8{ first, second }, [_][]const u8{ second, third }) |earlier, next| try std.testing.expect(!std.mem.eql(u8, earlier, next));
+
+    // Nobody hears of the others yet, and nobody can answer them.
+    try t.notified(1);
+    try t.taskShows(arena, first);
+    for ([_][]const u8{ second, third }) |hidden| {
+        for ([_][]const u8{ "approve", "deny" }) |decision| try std.testing.expectEqualStrings("not_found", try t.answer(arena, hidden, decision));
+        try std.testing.expectEqualStrings("not_found", testPrErrorCode(try testPrRpc(daemon, arena, "chat.turn.tail", .{ .turn_id = ApprovalQueueTest.TURN, .approval_text = hidden })));
+    }
+    try t.stillWaits(arena);
+    try std.testing.expectEqual(@as(usize, 3), t.open());
+    try std.testing.expectEqual(@as(i64, 1), try t.number("select count(*) from device_push_outbox where kind='approval_pending'"));
+
+    // A no to the first is for the first alone. The second is shown at once.
+    const seq = turn.next_seq;
+    try std.testing.expectEqualStrings("", try t.answer(arena, first, "deny"));
+    try std.testing.expectEqual(harness.ApprovalDecision.deny, one.answered());
+    try std.testing.expectEqualStrings(second, try t.shown(arena, "two"));
+    try std.testing.expect(turn.next_seq > seq);
+    try t.stillWaits(arena);
+    try t.notified(2);
+    try t.taskShows(arena, second);
+    // The first one's buttons, on a phone that hasn't heard, do nothing to it.
+    for ([_][]const u8{ "approve", "deny" }) |decision| try std.testing.expectEqualStrings("not_found", try t.answer(arena, first, decision));
+    try std.testing.expect(!two.done.load(.acquire) and !three.done.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 2), t.open());
+
+    // Nor does its yes let the third one through.
+    try std.testing.expectEqualStrings("", try t.answer(arena, second, "approve"));
+    try std.testing.expectEqual(harness.ApprovalDecision.approve, two.answered());
+    try std.testing.expectEqualStrings(third, try t.shown(arena, "three"));
+    try t.stillWaits(arena);
+    try t.notified(3);
+    sleepMs(100);
+    try std.testing.expect(!three.done.load(.acquire));
+    try std.testing.expectEqual(@as(i64, 0), try t.number("select count(*) from told where status='running'"));
+    try std.testing.expectEqualStrings("", try t.answer(arena, third, "approve"));
+    try std.testing.expectEqual(harness.ApprovalDecision.approve, three.answered());
+
+    // Only now the turn goes on. Only the refused call shows as denied.
+    try std.testing.expect(turn.status == .running and turn.pending_approval == null);
+    try std.testing.expectEqual(@as(i64, 1), try t.number("select count(*) from told where status='running'"));
+    try std.testing.expectEqual(@as(i64, 1), try t.number("select count(*) from chat_tasks where status='running' and approval_json is null"));
+    try std.testing.expectEqual(@as(i64, 3), try t.number("select count(*) from device_push_outbox where kind='approval_pending'"));
+    try std.testing.expect(turn.denied_calls.count() == 1 and turn.denied_calls.contains("one"));
+
+    // The companion's log has them in the order in which they were shown.
+    const events = try t.logged(arena);
+    try std.testing.expectEqual(@as(usize, 6), events.len);
+    for ([_][]const u8{ first, second, third }, [_][]const u8{ "denied", "approved", "approved" }, 0..) |id, outcome, index| {
+        const asked, const answered = .{ events[index * 2], events[index * 2 + 1] };
+        try std.testing.expect(asked.kind == .approval_requested and answered.kind == .approval_resolved);
+        for ([_]ApprovalQueueTest.Logged{ asked, answered }) |event| try std.testing.expectEqualStrings(id, event.approval_id);
+        try std.testing.expectEqualStrings(outcome, answered.outcome.?);
+    }
+}
+
+test "a Stop, the turn's end and a restart answer every open request with no" {
+    const allocator = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]enum { stop, answered_then_stop, end, suspended }{ .stop, .answered_then_stop, .end, .suspended }) |how| {
+        errdefer std.debug.print("{t}\n", .{how});
+        var t: ApprovalQueueTest = undefined;
+        try t.start(arena);
+        defer t.stop();
+        const turn = t.turn();
+        var one: ApprovalQueueTest.Asking = undefined;
+        var two: ApprovalQueueTest.Asking = undefined;
+        try t.asks(&one, "one", 1);
+        try t.asks(&two, "two", 2);
+        const first = try t.shown(arena, "one");
+        const second = try t.later(arena, 0);
+        try t.notified(1);
+        switch (how) {
+            .stop => {
+                try std.testing.expectEqualStrings("", testPrErrorCode(try testPrRpc(&t.daemon, arena, "chat.turn.cancel", .{ .turn_id = ApprovalQueueTest.TURN })));
+                // At once, not when the calls next look.
+                try std.testing.expectEqual(@as(usize, 0), t.open());
+            },
+            // A yes that no call has taken yet is worth nothing either.
+            .answered_then_stop => {
+                lockTurn(turn);
+                turn.pending_approval.?.decision = .approve;
+                turn.cancel_requested = true;
+                turn.status = .aborted;
+                turn.mutex.unlock();
+            },
+            .end => {
+                lockTurn(turn);
+                turn.status = .completed;
+                turn.mutex.unlock();
+            },
+            .suspended => {
+                lockTurn(turn);
+                turn.suspend_requested = true;
+                turn.mutex.unlock();
+            },
+        }
+        for ([_][]const u8{ first, second }) |id| {
+            try std.testing.expectEqualStrings("not_found", try t.answer(arena, id, "approve"));
+            try std.testing.expectEqualStrings("not_found", testPrErrorCode(try testPrRpc(&t.daemon, arena, "chat.turn.tail", .{ .turn_id = ApprovalQueueTest.TURN, .approval_text = id })));
+        }
+        try std.testing.expectEqual(harness.ApprovalDecision.deny, one.answered());
+        try std.testing.expectEqual(harness.ApprovalDecision.deny, two.answered());
+        try std.testing.expectEqual(@as(usize, 0), t.open());
+        // Neither was the second ever shown, nor does the turn go on.
+        try std.testing.expectEqual(@as(i64, 1), try t.number("select count(*) from device_push_outbox where kind='approval_pending'"));
+        try std.testing.expectEqual(@as(i64, 0), try t.number("select count(*) from told where status='running'"));
+        try std.testing.expect(turn.status != .running);
+        // Asked too late: a no without a card.
+        try std.testing.expectEqual(harness.ApprovalDecision.deny, chatSinkApproval(turn, .{ .call_id = "late", .title = "Late", .body = "ls" }));
+        try std.testing.expect(try askInTurn(&t.daemon, arena, ApprovalQueueTest.TURN, .{ .call_id = "late", .title = "Late", .body = "ls" }) == null);
+        try std.testing.expectEqual(@as(usize, 0), t.open());
+    }
+}
+
+test "Verde's own question waits in line with the agent's, and ends when its call gives up" {
+    const allocator = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: ApprovalQueueTest = undefined;
+    try t.start(arena);
+    defer t.stop();
+    const turn = t.turn();
+    const daemon = &t.daemon;
+    const Own = struct {
+        const REQUEST: harness.ApprovalRequest = .{ .call_id = "rpc-int:0", .title = "Use the browser", .body = "Click Save" };
+        fn asks(d: *Daemon, a: std.mem.Allocator) ![]const u8 {
+            return (try askInTurn(d, a, ApprovalQueueTest.TURN, REQUEST)).?;
+        }
+        fn look(d: *Daemon, call_id: []const u8) ApprovalAnswer {
+            return ownApprovalAnswer(d, ApprovalQueueTest.TURN, call_id);
+        }
+    };
+
+    // The agent's own question and Verde's about the same call, one after the
+    // other: a yes to one is no yes to the other.
+    var agents: ApprovalQueueTest.Asking = undefined;
+    try t.asks(&agents, "click", 1);
+    const theirs = try t.shown(arena, "click");
+    const ours = try Own.asks(daemon, arena);
+    try std.testing.expect(!std.mem.eql(u8, theirs, ours));
+    try std.testing.expectEqual(ApprovalAnswer.waits, Own.look(daemon, ours));
+    try std.testing.expectEqualStrings("not_found", try t.answer(arena, ours, "approve"));
+    try std.testing.expectEqualStrings("", try t.answer(arena, theirs, "approve"));
+    try std.testing.expectEqual(harness.ApprovalDecision.approve, agents.answered());
+    try std.testing.expectEqual(ApprovalAnswer.waits, Own.look(daemon, ours));
+    try t.notified(2);
+    try t.taskShows(arena, ours);
+    try std.testing.expectEqualStrings("", try t.answer(arena, ours, "approve"));
+    // Taken once.
+    try std.testing.expectEqual(ApprovalAnswer.approve, Own.look(daemon, ours));
+    try std.testing.expectEqual(ApprovalAnswer.gone, Own.look(daemon, ours));
+    try std.testing.expect(turn.status == .running);
+
+    // Given up while shown, with a yes that nobody took: the card goes, the
+    // same call must ask anew, and the agent's question behind it is shown.
+    for ([_]bool{ false, true }) |answered| {
+        const left = try Own.asks(daemon, arena);
+        try std.testing.expectEqual(ApprovalAnswer.waits, Own.look(daemon, left));
+        try t.asks(&agents, "next", 2);
+        if (answered) try std.testing.expectEqualStrings("", try t.answer(arena, left, "approve"));
+        withdrawApproval(daemon, ApprovalQueueTest.TURN, left);
+        const next = try t.shown(arena, "next");
+        try std.testing.expectEqualStrings("not_found", try t.answer(arena, left, "approve"));
+        try std.testing.expectEqual(ApprovalAnswer.gone, Own.look(daemon, left));
+        const again = try Own.asks(daemon, arena);
+        try std.testing.expect(!std.mem.eql(u8, left, again));
+        try std.testing.expectEqual(ApprovalAnswer.waits, Own.look(daemon, again));
+        // Given up before it was shown.
+        withdrawApproval(daemon, ApprovalQueueTest.TURN, again);
+        try std.testing.expectEqual(@as(usize, 1), t.open());
+        try std.testing.expectEqualStrings("", try t.answer(arena, next, "deny"));
+        try std.testing.expectEqual(harness.ApprovalDecision.deny, agents.answered());
+        try std.testing.expect(turn.status == .running and t.open() == 0);
+    }
+
+    // A call that was killed withdraws nothing. One that looks keeps its
+    // question, and an agent's never ends this way.
+    const killed = try Own.asks(daemon, arena);
+    const alive = try Own.asks(daemon, arena);
+    try t.asks(&agents, "patient", 3);
+    const later = monotonicNowMs() + APPROVAL_UNWATCHED_MS;
+    {
+        lockTurn(turn);
+        defer turn.mutex.unlock();
+        turn.openApproval(alive).?.looked_at_ms = later;
+    }
+    dropUnwatchedApprovals(daemon, later);
+    try std.testing.expectEqual(ApprovalAnswer.gone, Own.look(daemon, killed));
+    try std.testing.expectEqualStrings("", try t.answer(arena, alive, "deny"));
+    try std.testing.expectEqual(ApprovalAnswer.deny, Own.look(daemon, alive));
+    dropUnwatchedApprovals(daemon, later + APPROVAL_UNWATCHED_MS);
+    try std.testing.expectEqualStrings("", try t.answer(arena, try t.shown(arena, "patient"), "approve"));
+    try std.testing.expectEqual(harness.ApprovalDecision.approve, agents.answered());
+
+    // Whoever works on a request keeps the turn, also when it is read to the end.
+    const held = holdTurnForApproval(daemon, ApprovalQueueTest.TURN).?;
+    lockTurn(turn);
+    turn.status = .completed;
+    turn.worker_done = true;
+    turn.durability_pending = false;
+    turn.mutex.unlock();
+    try std.testing.expectEqualStrings("", testPrErrorCode(try testPrRpc(daemon, arena, "chat.turn.consume", .{ .turn_id = ApprovalQueueTest.TURN })));
+    try std.testing.expect(daemon.findChatTurn(ApprovalQueueTest.TURN) == turn);
+    letTurnGo(daemon, held);
+    daemon.removeFinishedConsumedChatTurns();
+    try std.testing.expect(daemon.findChatTurn(ApprovalQueueTest.TURN) == null);
+    try std.testing.expectEqual(ApprovalAnswer.gone, Own.look(daemon, alive));
+    withdrawApproval(daemon, ApprovalQueueTest.TURN, alive);
+}
+
+test "what is told about a turn's requests ends with what is true, whoever comes last" {
+    const allocator = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: ApprovalQueueTest = undefined;
+    try t.start(arena);
+    defer t.stop();
+    const Agent = struct {
+        fn run(turn: *ChatTurn, yes: *std.atomic.Value(u32)) void {
+            for (0..15) |_| if (chatSinkApproval(turn, .{ .call_id = "call", .title = "Run", .body = "ls" }) == .approve) {
+                _ = yes.fetchAdd(1, .monotonic);
+            };
+        }
+    };
+    // Four that ask, and a person who answers whatever is shown, in turn.
+    var approved: std.atomic.Value(u32) = .init(0);
+    var agents: [4]std.Thread = undefined;
+    for (&agents) |*agent| agent.* = try std.Thread.spawn(.{}, Agent.run, .{ t.turn(), &approved });
+    var given: usize = 0;
+    var last: []const u8 = "";
+    var tries: usize = 0;
+    while (given < 60) : (tries += 1) {
+        try std.testing.expect(tries < 60_000);
+        const pending = (try testPrRpc(&t.daemon, arena, "chat.turn.tail", .{ .turn_id = ApprovalQueueTest.TURN, .after_seq = 1_000_000 })).object.get("result").?.object.get("pending_approval").?;
+        if (pending == .object) {
+            const id = pending.object.get("call_id").?.string;
+            if (!std.mem.eql(u8, id, last)) {
+                last = id;
+                try std.testing.expectEqualStrings("", try t.answer(arena, id, if (given % 2 == 0) "approve" else "deny"));
+                given += 1;
+            }
+        }
+        sleepMs(1);
+    }
+    for (agents) |agent| agent.join();
+    try std.testing.expectEqual(@as(u32, 30), approved.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 0), t.open());
+    try std.testing.expect(t.turn().status == .running);
+    try std.testing.expectEqual(@as(i64, 1), try t.number("select count(*) from chat_tasks where status='running' and approval_json is null"));
+    const events = try t.logged(arena);
+    try std.testing.expectEqual(@as(usize, 120), events.len);
+    for (events, 0..) |event, index| {
+        try std.testing.expectEqual(if (index % 2 == 0) companion_log.Kind.approval_requested else .approval_resolved, event.kind);
+        if (index % 2 == 1) try std.testing.expectEqualStrings(events[index - 1].approval_id, event.approval_id);
     }
 }
 
@@ -53029,7 +53724,8 @@ test "after a restart each request is a new one, also where the agent uses the s
             turn.cancel_requested = true;
         }
     };
-    var before: []const u8 = undefined;
+    // Shown, and behind it.
+    var before: [2][]const u8 = undefined;
     {
         var daemon = Daemon.init(allocator);
         defer daemon.deinit();
@@ -53053,7 +53749,19 @@ test "after a restart each request is a new one, also where the agent uses the s
         const asking = try std.Thread.spawn(.{}, T.asks, .{ turn, "ls", &decision });
         defer asking.join();
         defer T.stops(turn);
-        before = try T.waiting(&daemon, arena);
+        before[0] = try T.waiting(&daemon, arena);
+        var behind: harness.ApprovalDecision = .approve;
+        const second = try std.Thread.spawn(.{}, T.asks, .{ turn, "cat a", &behind });
+        defer second.join();
+        defer T.stops(turn);
+        before[1] = while (true) {
+            {
+                lockTurn(turn);
+                defer turn.mutex.unlock();
+                if (turn.later_approvals.items.len == 1) break try arena.dupe(u8, turn.later_approvals.items[0].call_id);
+            }
+            sleepMs(5);
+        };
         try T.notified(&daemon, 1);
     }
     var daemon = Daemon.init(allocator);
@@ -53063,6 +53771,7 @@ test "after a restart each request is a new one, also where the agent uses the s
     try prepareRecoveredTurns(&daemon, &daemon.store_service.?.store, true);
     const turn = daemon.findChatTurn("job").?;
     turn.use_stub = false;
+    try std.testing.expect(turn.pending_approval == null and turn.later_approvals.items.len == 0);
     var decision: harness.ApprovalDecision = .deny;
     const asking = try std.Thread.spawn(.{}, T.asks, .{ turn, "rm a", &decision });
     {
@@ -53070,9 +53779,9 @@ test "after a restart each request is a new one, also where the agent uses the s
         errdefer T.stops(turn);
         const now = try T.waiting(&daemon, arena);
         try T.notified(&daemon, 2);
-        try std.testing.expectEqualStrings("not_found", try T.answer(&daemon, arena, before));
-        try std.testing.expect(turn.approval_decision == null);
-        for ([_][]const u8{ before, now }) |id| try std.testing.expect(std.mem.startsWith(u8, id, "rpc-int:0#"));
+        for (before) |old| try std.testing.expectEqualStrings("not_found", try T.answer(&daemon, arena, old));
+        try std.testing.expect(turn.pending_approval.?.decision == null);
+        for ([_][]const u8{ before[0], before[1], now }) |id| try std.testing.expect(std.mem.startsWith(u8, id, "rpc-int:0#"));
         try std.testing.expectEqualStrings("", try T.answer(&daemon, arena, now));
     }
     try std.testing.expectEqual(harness.ApprovalDecision.approve, decision);
@@ -53135,7 +53844,6 @@ test "a turn that starts to wait just as an agent stops it follows the rule" {
         lockTurn(turn);
         turn.status = .running;
         turn.cancel_requested = false;
-        turn.approval_decision = null;
         turn.mutex.unlock();
         var ask: Ask = .{};
         const asking = try std.Thread.spawn(.{}, Ask.run, .{ &ask, turn });
@@ -53147,7 +53855,7 @@ test "a turn that starts to wait just as an agent stops it follows the rule" {
         const intact = turn.status == .waiting_approval and turn.pending_approval != null and !turn.cancel_requested;
         const ended = turn.cancel_requested;
         // Let the request go, as its answer or the shutdown would.
-        turn.approval_decision = .deny;
+        if (turn.pending_approval) |*approval| approval.decision = .deny;
         turn.mutex.unlock();
         if (refused) try std.testing.expect(intact) else try std.testing.expect(ended);
         asking.join();

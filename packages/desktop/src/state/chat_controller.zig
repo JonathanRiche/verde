@@ -882,6 +882,14 @@ test "approval transitions replace clear and resolve pending state" {
     defer chat_types.freePendingApproval(std.heap.page_allocator, &send_state.pending_approval);
     try std.testing.expect(resolveApprovalLocked(&send_state, .approve));
     try std.testing.expectEqual(provider_types.ApprovalDecision.approve, send_state.approval_decision.?);
+    // The next one, with the same words, comes at once: the yes isn't for it.
+    var next = try std.json.parseFromSlice(std.json.Value, allocator,
+        \\{"call_id":"call-2","title":"Run command","body":"Allow?"}
+    , .{});
+    defer next.deinit();
+    try std.testing.expect(try syncDaemonPendingApprovalLocked(&send_state, next.value));
+    try std.testing.expectEqualStrings("call-2", send_state.pending_approval.?.call_id);
+    try std.testing.expect(send_state.approval_decision == null);
     try std.testing.expect(try syncDaemonPendingApprovalLocked(&send_state, .null));
     try std.testing.expect(send_state.pending_approval == null);
     try std.testing.expect(send_state.approval_decision == null);
