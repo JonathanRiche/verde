@@ -140,6 +140,7 @@ test {
     _ = @import("state/protocol_projection.zig");
     _ = @import("state/daemon_upgrade_controller.zig");
     _ = @import("ui/commit_sheet.zig");
+    _ = @import("ui/layout.zig");
     _ = @import("ui/workspace_strip.zig");
     _ = @import("ui/workspace_identity.zig");
     _ = @import("ui/browser.zig");

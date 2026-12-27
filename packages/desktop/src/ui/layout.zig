@@ -2871,21 +2871,18 @@ pub fn hasPaletteModal(state: *const runtime.AppState) bool {
 }
 
 pub fn handlePaletteTextInput(state: *runtime.AppState, text: []const u8) bool {
+    // A pairing request appears by itself and leaves the focus in the field
+    // below it.
+    if (pairingApprovalOpen(state)) return true;
     if (onboarding_modal.handleTextInput(state, text)) return true;
     if (state.palette_modal_text_focus == .none) {
         // The trust modal intentionally has no editable field, and clicking
         // credential-modal chrome blurs its field. Both still own text input:
         // an SDL text_input paired with an already-consumed key-down must not
         // fall through into the obscured composer, browser, or terminal.
-        // Workspace Settings and the Settings drawer have no editable field
-        // but likewise own text input while open (the Companion composer
-        // behind the settings scrim may still hold focus).
-        return state.runtimeCredentialModalOpen() or
-            state.runtimeTrustProposal() != null or
-            state.workspaceSettingsOpen() or
-            state.settings_controller.modal_visible or
-            state.commitSheetOpen() or
-            state.bug_report.open();
+        // The same goes for every other layer that owns the keys (the
+        // Companion composer behind the settings scrim may still hold focus).
+        return paletteModalOpen(state);
     }
     if (state.palette_modal_text_focus == .runtime_credential) {
         return insertRuntimeCredentialText(state, text);
@@ -2895,7 +2892,7 @@ pub fn handlePaletteTextInput(state: *runtime.AppState, text: []const u8) bool {
         .project_rename => insertIntoZBuffer(state.renameBuffer(), &state.project_rename_cursor, text),
         .thread_import => insertIntoZBuffer(state.threadImportThreadIdBuffer(), &state.thread_import_cursor, text),
         .cookie_import_search => insertIntoZBuffer(state.cookie_import.searchBuffer(), &state.cookie_import.search_cursor, text),
-        .commit_message => if (state.commitSheet()) |sheet| (!sheet.locked() and insertIntoZBuffer(sheet.messageBuffer(), &sheet.message_cursor, text)) else false,
+        .commit_message => if (state.commitSheet()) |sheet| (sheet.locked() or insertIntoZBuffer(sheet.messageBuffer(), &sheet.message_cursor, text)) else false,
         .project_import_name => insertIntoZBuffer(state.importProjectNameBuffer(), &state.project_import_name_cursor, text),
         .project_import => insertIntoZBuffer(state.importPathBuffer(), &state.project_import_cursor, text),
         .bug_report_description => blk: {
@@ -5052,6 +5049,7 @@ test "runtime credential input filters edits and wipes removed bytes" {
     state.custom_agent_form = .{};
     state.settings_controller.provider_setup = .{};
     state.provider_controller = .{};
+    state.pairing_approvals = .{};
     // Zero the sentinel too: `[0..]` on a sentinel-terminated array stops
     // before the terminator, and the buffer accessor checks it.
     state.runtime_credential_token_storage = std.mem.zeroes(@TypeOf(state.runtime_credential_token_storage));
@@ -5101,6 +5099,7 @@ test "runtime credential input honors selection navigation pointer and blur cont
     state.custom_agent_form = .{};
     state.settings_controller.provider_setup = .{};
     state.provider_controller = .{};
+    state.pairing_approvals = .{};
     // Zero the sentinel too: `[0..]` on a sentinel-terminated array stops
     // before the terminator, and the buffer accessor checks it.
     state.runtime_credential_token_storage = std.mem.zeroes(@TypeOf(state.runtime_credential_token_storage));
@@ -5289,6 +5288,78 @@ test "workspace settings modal owns keyboard and text input while open" {
     try std.testing.expect(!handlePaletteTextInput(&state, "x"));
 }
 
+test "typed text stays in the topmost layer" {
+    const storage_mod = @import("../state/storage.zig");
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try runtime.AppState.init(allocator, &storage, app_config.AppConfig{}, .{ .gl_texture_uploads_enabled = false, .browser_textures_enabled = false });
+    defer {
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+    state.settings_controller.provider_onboarding_visible = false;
+    state.settings_controller.mcp_onboarding_visible = false;
+    state.settings_controller.folder_access_onboarding_visible = false;
+    state.palette_modal_text_focus = .none;
+    // With nothing open the text goes on to the composer, browser or terminal.
+    try std.testing.expect(!paletteModalOpen(&state));
+    try std.testing.expect(!handlePaletteTextInput(&state, "x"));
+
+    // Layers without a focused field keep the text to themselves.
+    const Layer = enum { image, rename, thread_import, cookie_import, handoff, rewind, creator, wizard, palette, folders, custom_agent };
+    var leaking: usize = 0;
+    for (std.enums.values(Layer)) |layer| {
+        for ([_]bool{ true, false }) |open| {
+            switch (layer) {
+                .image => state.modal_image_path = if (open) "image.png" else null,
+                .rename => state.rename_project_index = if (open) 0 else null,
+                .thread_import => state.thread_import_provider = if (open) .codex else null,
+                .cookie_import => state.cookie_import.open = open,
+                .handoff => state.handoff_controller.sheet_open = open,
+                .rewind => state.rewind_controller.phase = if (open) .ready else .closed,
+                .creator => state.project_controller.show_creator = open,
+                .wizard => state.runtime_connections.wizard_open = open,
+                .palette => state.command_controller.open = open,
+                .folders => state.folder_browser.open = open,
+                .custom_agent => state.custom_agent_form.open = open,
+            }
+            if (open and !handlePaletteTextInput(&state, "x")) {
+                std.debug.print("text goes past: {s}\n", .{@tagName(layer)});
+                leaking += 1;
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), leaking);
+    try std.testing.expect(!paletteModalOpen(&state));
+
+    // A commit that runs freezes its message; the text still goes nowhere else.
+    var sheet: git_changes.Sheet = .{};
+    state.git_changes.sheet = &sheet;
+    state.palette_modal_text_focus = .commit_message;
+    try std.testing.expect(handlePaletteTextInput(&state, "a"));
+    sheet.busy = .commit;
+    const kept = handlePaletteTextInput(&state, "b");
+    state.git_changes.sheet = null;
+    try std.testing.expect(kept);
+    try std.testing.expectEqualStrings("a", sheet.message());
+
+    // A pairing request appears by itself, above the field being typed in.
+    state.command_controller.open = true;
+    defer state.command_controller.open = false;
+    state.palette_modal_text_focus = .command_palette;
+    try std.testing.expect(handlePaletteTextInput(&state, "a"));
+    state.pairing_approvals.requests[0] = .{ .request_id = @splat('0'), .match_code = @splat('0'), .expires_at_ms = std.math.maxInt(i64) };
+    state.pairing_approvals.count = 1;
+    defer state.pairing_approvals.count = 0;
+    try std.testing.expect(handlePaletteTextInput(&state, "b"));
+    try std.testing.expectEqualStrings("a", std.mem.sliceTo(state.commandPaletteQueryBuffer(), 0));
+}
+
 test "bug report sheet owns input, edits its description and keeps a submission in flight open" {
     const allocator = std.testing.allocator;
     var state: runtime.AppState = undefined;
@@ -5472,6 +5543,7 @@ test "runtime wizard fields honor the modal text-input contract and port filteri
     state.custom_agent_form = .{};
     state.settings_controller.provider_setup = .{};
     state.provider_controller = .{};
+    state.pairing_approvals = .{};
     state.runtime_connections = .{};
     state.runtime_connections.wizard_open = true;
     state.palette_modal_text_focus = .runtime_wizard_host;
