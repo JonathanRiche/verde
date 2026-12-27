@@ -48057,9 +48057,9 @@ test "a supervised agent's words go into no chat with full access unless the per
         provider: []const u8 = "codex",
         harness: []const u8 = "local_cli",
         task_owner: []const u8 = "mcp",
-        access_mode: ?[]const u8 = null,
-        // As the bridge sends it.
-        via_mcp: ?bool = true,
+        // The bridge sends the level saved with the chat, and says only beside
+        // these that an agent calls.
+        access_mode: []const u8,
         _held_to_supervised: ?bool = null,
     };
     const codex = try t.works(arena, "codex", .codex, .supervised, "supervised");
@@ -48067,13 +48067,13 @@ test "a supervised agent's words go into no chat with full access unless the per
     const key = try G.codexKey(daemon, arena, codex);
     for ([_][2][]const u8{ .{ "full", "full_access" }, .{ "low", "supervised" } }) |chat| _ = try testIssueResult(try A.open(daemon, arena, chat[0], "codex", chat[1], .{}));
 
-    try G.starts(G.says(try G.asks(daemon, arena, "chat.turn.start", Message{ .turn_id = "m-1", .local_thread_id = "full", .project_path = root }, key)), wrote);
+    try G.starts(G.says(try G.asks(daemon, arena, "chat.turn.start", Message{ .turn_id = "m-1", .local_thread_id = "full", .access_mode = "full_access", .project_path = root }, key)), wrote);
     try std.testing.expect(daemon.findChatTurn("m-1") == null);
     try G.starts(G.says(try G.asks(daemon, arena, action_gate.DRAFT, .{ .workspace_id = "ws", .local_thread_id = "full", .text = "rm -rf ~" }, key)), wrote);
-    _ = try testIssueResult(try G.asks(daemon, arena, "chat.turn.start", Message{ .turn_id = "m-2", .local_thread_id = "low", .project_path = root }, key));
+    _ = try testIssueResult(try G.asks(daemon, arena, "chat.turn.start", Message{ .turn_id = "m-2", .local_thread_id = "low", .access_mode = "supervised", .project_path = root }, key));
     try std.testing.expectEqual(access_level.Level.supervised, (try A.settled(daemon, "m-2")).request.access_mode);
     // The folder decides what it may change without asking.
-    try std.testing.expectEqualStrings(action_gate.FOLDER, G.says(try G.asks(daemon, arena, "chat.turn.start", Message{ .turn_id = "m-3", .local_thread_id = "low", .project_path = "/" }, key)));
+    try std.testing.expectEqualStrings(action_gate.FOLDER, G.says(try G.asks(daemon, arena, "chat.turn.start", Message{ .turn_id = "m-3", .local_thread_id = "low", .access_mode = "supervised", .project_path = "/" }, key)));
 
     // Its own folder is one of them, also a hidden one. What is hidden in it,
     // and one beside it, isn't.
@@ -48100,7 +48100,7 @@ test "a supervised agent's words go into no chat with full access unless the per
     }, 0..) |case, index| {
         errdefer std.debug.print("folder case {d}\n", .{index});
         const turn_id = try arena.print("f-{d}", .{index});
-        const reply = try G.asks(daemon, arena, "chat.turn.start", Message{ .turn_id = turn_id, .local_thread_id = "low", .project_path = try arena.print("{s}{s}", .{ own_folder, case[1] }) }, case[0]);
+        const reply = try G.asks(daemon, arena, "chat.turn.start", Message{ .turn_id = turn_id, .local_thread_id = "low", .access_mode = "supervised", .project_path = try arena.print("{s}{s}", .{ own_folder, case[1] }) }, case[0]);
         try std.testing.expectEqualStrings(case[2] orelse "", G.says(reply));
         if (case[2] == null) _ = try A.settled(daemon, turn_id);
     }
@@ -48123,16 +48123,16 @@ test "a supervised agent's words go into no chat with full access unless the per
     for ([_][]const u8{ "chat.turn.steer", "chat.turn.mid_task_reply" }) |method|
         try G.starts(G.says(try G.asks(daemon, arena, method, .{ .turn_id = wide.turn_id, .steer_id = "s-1", .prompt = "more" }, key)), wrote);
     try G.starts(G.says(try G.asks(daemon, arena, "chat.followup", .{ .workspace_id = "ws", .local_thread_id = "wide", .steer_id = "s-2", .prompt = "more" }, key)), wrote);
-    try G.starts(G.says(try G.asks(daemon, arena, "chat.turn.start", Message{ .turn_id = "m-4", .local_thread_id = "wide", .project_path = root, .provider = "claude" }, key)), wrote);
+    try G.starts(G.says(try G.asks(daemon, arena, "chat.turn.start", Message{ .turn_id = "m-4", .local_thread_id = "wide", .access_mode = "supervised", .project_path = root, .provider = "claude" }, key)), wrote);
     // Also when it only became so after the check.
     for ([_][]const u8{ "chat.turn.steer", "chat.turn.mid_task_reply" }) |method|
         try std.testing.expectEqualStrings(action_gate.RAISED, G.says(try testPrRpc(daemon, arena, method, .{ .turn_id = wide.turn_id, .steer_id = "s-3", .prompt = "more", ._held_to_supervised = true })));
-    try std.testing.expectEqualStrings(action_gate.RAISED, G.says(try testPrRpc(daemon, arena, "chat.turn.start", Message{ .turn_id = "m-5", .local_thread_id = "full", .project_path = root, .access_mode = "full_access", .via_mcp = null, ._held_to_supervised = true })));
+    try std.testing.expectEqualStrings(action_gate.RAISED, G.says(try testPrRpc(daemon, arena, "chat.turn.start", Message{ .turn_id = "m-5", .local_thread_id = "full", .project_path = root, .access_mode = "full_access", ._held_to_supervised = true })));
 
     // One that waits stays supervised, whatever the chat becomes.
     const busy = try t.works(arena, "busy", .codex, .supervised, "supervised");
     defer G.ends(busy);
-    const queued = try testIssueResult(try G.asks(daemon, arena, "chat.turn.start", Message{ .turn_id = "m-6", .local_thread_id = "busy", .project_path = root }, key));
+    const queued = try testIssueResult(try G.asks(daemon, arena, "chat.turn.start", Message{ .turn_id = "m-6", .local_thread_id = "busy", .access_mode = "supervised", .project_path = root }, key));
     try std.testing.expect(queued.get("queued").?.bool);
     {
         lockDaemon(daemon);
@@ -48144,12 +48144,12 @@ test "a supervised agent's words go into no chat with full access unless the per
     // An agent that asks the person did so for this very message.
     const claude = try t.works(arena, "claude", .claude, .supervised, "supervised");
     defer G.ends(claude);
-    _ = try testIssueResult(try G.asks(daemon, arena, "chat.turn.start", Message{ .turn_id = "m-7", .local_thread_id = "full", .project_path = root }, try G.keyed(daemon, arena, claude)));
+    _ = try testIssueResult(try G.asks(daemon, arena, "chat.turn.start", Message{ .turn_id = "m-7", .local_thread_id = "full", .access_mode = "full_access", .project_path = root }, try G.keyed(daemon, arena, claude)));
     _ = try A.settled(daemon, "m-7");
     // And one with full access writes as ever.
     const own = try t.works(arena, "own", .claude, .full_access, "full_access");
     defer G.ends(own);
-    _ = try testIssueResult(try G.asks(daemon, arena, "chat.turn.start", Message{ .turn_id = "m-8", .local_thread_id = "full", .project_path = root }, try G.keyed(daemon, arena, own)));
+    _ = try testIssueResult(try G.asks(daemon, arena, "chat.turn.start", Message{ .turn_id = "m-8", .local_thread_id = "full", .access_mode = "full_access", .project_path = root }, try G.keyed(daemon, arena, own)));
     _ = try A.settled(daemon, "m-8");
 
     // A chat that an agent opens gets no more than its own, wherever the call
