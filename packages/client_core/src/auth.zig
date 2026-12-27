@@ -290,8 +290,9 @@ pub fn invalidated(tx: *h.Transaction) void {
         s.blocked = true;
     }
     s.proposal = null;
-    // A pending profile write retains its candidate across backgrounding.
-    if (!storagePending(tx)) s.candidate = null;
+    // A pending profile write, or a failed one that waits for a retry, retains
+    // its candidate across backgrounding.
+    if (!storagePending(tx) and s.storage_retry == null) s.candidate = null;
     s.need_ticket = true;
     s.retry = null;
     s.retry_at_ms = null;

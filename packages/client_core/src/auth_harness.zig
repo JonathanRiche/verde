@@ -731,3 +731,22 @@ test "a refused certificate stays refused: no retry from the probe or any reques
         try expect(g.host.state.auth.blocked and !g.host.state.host_error.?.retryable);
     }
 }
+
+test "an accepted host is kept while its save waits for the phone to be unlocked" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.loaded();
+    _ = try f.discovery(true, true);
+    const write = try find(try f.event("trust_decision", .{ .intent_id = "trust", .proposal_id = f.host.state.auth.proposal.?.id, .accept = true }), "secure_store_put");
+    _ = try f.event("secure_store_done", .{ .effect_id = get(write, "effect_id").string, .generation = get(write, "generation").string, .key = get(write, "key").string, .@"error" = .{ .code = "locked" } });
+    try expect(f.host.state.host_error.?.retryable and f.host.state.auth.pin == null);
+    _ = try f.event("background", .{});
+    _ = try f.event("foreground", .{});
+    const again = try find(try f.event("retry_connection", .{ .intent_id = "retry" }), "secure_store_put");
+    try expect(h.eq(get(write, "value_base64").string, get(again, "value_base64").string));
+    // The host is checked again before the pairing code leaves the phone.
+    const batch = try f.done(again);
+    _ = try find(batch, "tls_probe");
+    try no(batch, "http_request");
+    try expect(h.eq(f.host.state.auth.pin.?.spki_sha256, pin));
+}
