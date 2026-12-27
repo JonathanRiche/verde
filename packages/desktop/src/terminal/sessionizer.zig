@@ -21832,13 +21832,15 @@ fn remoteSendChatMessageResponse(
 
     // One that says nothing has full access.
     if (held and !std.mem.eql(u8, jsonString(remote_thread.get(access_level.FIELD) orelse .null) orelse "", @tagName(access_level.Level.supervised))) {
+        const beside = try besideText(arena, args_obj, null);
         if (asks) |question| return try question.ask(daemon, arena, id_value, .{
             .chat_title = jsonString(remote_thread.get("title") orelse .null) orelse local_thread_id,
             // One that has a name keeps it there.
             .new_title = if (chat_threads.isPlaceholderThreadTitle(jsonString(remote_thread.get("title") orelse .null) orelse "New Chat")) title_arg else null,
             .computer = resolved.label,
             .text = prompt,
-            .besides = try besidesText(arena, args_obj),
+            .besides = beside.shown,
+            .unknown = beside.unknown,
         });
         auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, "send_chat_message", workspace_id, local_thread_id, access_level.REFUSAL_CODE, "full_access_chat");
         return try errorResponseAlloc(allocator, id_value, access_level.REFUSAL_CODE, try action_gate.writeRefusal(arena, .{ .supervised = true, .provider = std.meta.stringToEnum(harness.Provider, companion.provider) }));
@@ -24365,8 +24367,13 @@ fn messageAlloc(daemon: *Daemon, arena: std.mem.Allocator, chat: chat_keys.Chat,
         .new_title = if (new_title) |title| if (title.len == 0 or std.mem.eql(u8, title, name.title)) null else title else null,
         .text = jsonString(params.get("prompt") orelse params.get("text") orelse .null) orelse "",
         .draft = std.mem.eql(u8, method, action_gate.DRAFT),
-        .besides = try besidesText(arena, params),
     };
+    const own = try ownSettings(daemon, arena, chat);
+    const beside = try besideText(arena, params, own);
+    message.besides = beside.shown;
+    message.unknown = beside.unknown;
+    message.own_folder = own.folder;
+    message.folders = try otherFolders(daemon, arena, method, params, own);
     const service = pinStoreService(daemon) orelse return message;
     defer _ = service.lifetime_pins.fetchSub(1, .monotonic);
     lockStoreService(service);
@@ -24375,14 +24382,128 @@ fn messageAlloc(daemon: *Daemon, arena: std.mem.Allocator, chat: chat_keys.Chat,
     return message;
 }
 
-fn besidesText(arena: std.mem.Allocator, params: std.json.ObjectMap) error{OutOfMemory}!?std.json.Value {
-    var besides: std.json.ObjectMap = .empty;
-    for ([_][]const u8{ "image_paths", "images", "attachments", "reply_to" }) |name| switch (params.get(name) orelse .null) {
-        .null => {},
-        .array => |list| if (list.items.len > 0) try besides.put(arena, name, .{ .array = list }),
-        else => |value| try besides.put(arena, name, value),
+/// What a chat works with when a message names nothing else.
+const OwnSettings = struct {
+    folder: []const u8 = "",
+    workspace_folder: []const u8 = "",
+    provider: []const u8 = "",
+    model: []const u8 = "",
+    effort: []const u8 = "",
+    variant: []const u8 = "",
+    fast: bool = false,
+    conversation: []const u8 = "",
+
+    fn has(self: OwnSettings, name: []const u8, value: std.json.Value) bool {
+        if (value == .bool) return value.bool == self.fast;
+        const text = jsonString(value) orelse return false;
+        const own = if (std.mem.eql(u8, name, "provider"))
+            self.provider
+        else if (std.mem.startsWith(u8, name, "model"))
+            self.model
+        else if (std.mem.eql(u8, name, "reasoning_effort"))
+            self.effort
+        else if (std.mem.endsWith(u8, name, "reasoning_variant"))
+            self.variant
+        else
+            return false;
+        return std.mem.eql(u8, own, text);
+    }
+};
+
+/// Take no lock before calling.
+fn ownSettings(daemon: *Daemon, arena: std.mem.Allocator, chat: chat_keys.Chat) error{OutOfMemory}!OwnSettings {
+    const service = pinStoreService(daemon) orelse return .{};
+    defer _ = service.lifetime_pins.fetchSub(1, .monotonic);
+    lockStoreService(service);
+    defer service.mutex.unlock();
+    const row = (service.store.conn.row(
+        \\select w.path, t.cwd, t.repository_cwd, (select binding.root_path from workspace_repository_bindings binding
+        \\  join workspace_repositories repository on repository.id = binding.repository_row_id
+        \\  where repository.workspace_id = w.id and repository.repository_id = t.repository_id and binding.runtime_id = ?3),
+        \\ t.provider, t.model_ref, t.reasoning_effort, t.reasoning_variant, t.fast_mode, t.provider_thread_id
+        \\from threads t join workspaces w on w.id = t.workspace_id where w.workspace_id = ?1 and t.local_thread_id = ?2
+    , .{ chat.workspace_id, chat.thread_id, daemon.runtime_id }) catch return .{}) orelse return .{};
+    defer row.deinit();
+    const workspace_folder = try arena.dupe(u8, row.nullableText(0) orelse "");
+    const cwd = row.nullableText(1) orelse "";
+    return .{
+        .folder = if (cwd.len > 0)
+            try arena.dupe(u8, cwd)
+        else if (row.nullableText(3)) |root|
+            try std.fs.path.join(arena, &.{ root, row.nullableText(2) orelse "" })
+        else
+            workspace_folder,
+        .workspace_folder = workspace_folder,
+        .provider = providerNameFromCode(row.int(4)),
+        .model = try arena.dupe(u8, row.nullableText(5) orelse ""),
+        .effort = if (row.nullableInt(6)) |code| reasoningEffortNameFromCode(code) else "",
+        .variant = try arena.dupe(u8, row.nullableText(7) orelse ""),
+        .fast = if (row.nullableInt(8)) |code| std.mem.eql(u8, fastModeNameFromCode(code), "on") else false,
+        .conversation = try arena.dupe(u8, row.nullableText(9) orelse ""),
     };
-    return if (besides.count() > 0) .{ .object = besides } else null;
+}
+
+/// What the card says of the other fields of a message, and the first one it
+/// can't explain. Without `own` every setting is shown.
+fn besideText(arena: std.mem.Allocator, params: std.json.ObjectMap, own: ?OwnSettings) error{OutOfMemory}!struct { shown: ?std.json.Value, unknown: ?[]const u8 } {
+    var shown: std.json.ObjectMap = .empty;
+    var unknown: ?[]const u8 = null;
+    for (params.keys(), params.values()) |name, value| {
+        const field = tool_yes.fieldOf(name);
+        if (field == .setting) {
+            if (value == .null or (if (own) |settings| settings.has(name, value) else false)) continue;
+            try shown.put(arena, name, value);
+            continue;
+        }
+        switch (value) {
+            .null => continue,
+            .bool => |yes| if (!yes) continue,
+            .string => |text| if (text.len == 0) continue,
+            .array => |list| if (list.items.len == 0) continue,
+            else => {},
+        }
+        switch (field orelse {
+            if (unknown == null) unknown = name;
+            continue;
+        }) {
+            .plain, .folder, .setting => {},
+            .shown => try shown.put(arena, name, value),
+            .conversation => if (unknown == null and !std.mem.eql(u8, jsonString(value) orelse "", if (own) |settings| settings.conversation else "")) {
+                unknown = name;
+            },
+        }
+    }
+    return .{ .shown = if (shown.count() > 0) .{ .object = shown } else null, .unknown = unknown };
+}
+
+/// The folders a new turn names that aren't the chat's own. Take no lock before
+/// calling.
+fn otherFolders(daemon: *Daemon, arena: std.mem.Allocator, method: []const u8, params: std.json.ObjectMap, own: OwnSettings) error{OutOfMemory}![]const []const u8 {
+    if (!std.mem.eql(u8, method, "chat.turn.start")) return &.{};
+    const named = struct {
+        fn text(object: std.json.ObjectMap, name: []const u8) ?[]const u8 {
+            const value = jsonString(object.get(name) orelse .null) orelse return null;
+            return if (value.len > 0) value else null;
+        }
+    }.text;
+    var folders: std.ArrayList([]const u8) = .empty;
+    const cwd = named(params, "cwd");
+    if (cwd) |folder| if (!try sameFolder(arena, folder, own.folder)) try folders.append(arena, folder);
+    // It works in `cwd` where both are named, as the app sends it.
+    if (named(params, "project_path")) |folder|
+        if (!try sameFolder(arena, folder, own.folder) and !(cwd != null and try sameFolder(arena, folder, own.workspace_folder))) try folders.append(arena, folder);
+    if (named(params, "repository_id")) |repository| {
+        const saved = try savedForDevice(daemon, arena, method, .{ .object = params });
+        const root = if (saved) |found| found.repository_root else null;
+        const folder = try std.fs.path.join(arena, &.{ root orelse repository, named(params, "relative_cwd") orelse "" });
+        if (root == null or !try sameFolder(arena, folder, own.folder)) try folders.append(arena, folder);
+    }
+    return folders.items;
+}
+
+fn sameFolder(arena: std.mem.Allocator, one: []const u8, other: []const u8) error{OutOfMemory}!bool {
+    if (one.len == 0 or other.len == 0) return one.len == other.len;
+    return std.mem.eql(u8, try std.fs.path.resolve(arena, &.{one}), try std.fs.path.resolve(arena, &.{other}));
 }
 
 /// A chat works in its own folder already, also when that is a hidden one that
@@ -50100,6 +50221,51 @@ test "a message gives its chat a new name only once it is accepted, and the card
     defer G.ends(boss);
     try std.testing.expectEqualStrings(action_gate.PARENT, G.says(try G.asks(daemon, arena, "chat.turn.start", .{ .turn_id = "n-5", .workspace_id = "ws", .local_thread_id = "full", .parent_thread_id = "boss", .project_path = daemon.pref_path, .prompt = "water them", .thread_title = "Beds", .provider = "codex", .harness = "local_cli", .task_owner = "mcp" }, key)));
     try std.testing.expect(low.pending_approval == null);
+    G.ends(low);
+}
+
+test "the card of a message says where the chat works and what is different, and nobody approves what Verde can't explain" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: SwitchTest = undefined;
+    try t.start();
+    defer t.stop();
+    const daemon = &t.daemon;
+    const G = GateTest;
+    const Y = ToolTest;
+    const root = daemon.pref_path;
+    try t.tmp.dir.createDirPath(std.testing.io, "beds/north");
+    const low = try t.works(arena, "low", .claude, .supervised, "supervised");
+    low.daemon = daemon;
+    const key = try G.keyed(daemon, arena, low);
+    _ = try testIssueResult(try AccessTest.open(daemon, arena, "full", "codex", "full_access", .{}));
+    const other = try arena.print("{s}/beds/north", .{root});
+    const Case = struct { more: []const u8, has: []const []const u8 = &.{}, lacks: []const []const u8 = &.{}, whole: bool = true };
+    const strange = "so you can only say no here";
+    for ([_]Case{
+        .{ .more = try arena.print("\"project_path\":\"{s}\"", .{root}), .lacks = &.{ "another folder", "\"with\"", strange } },
+        .{ .more = try arena.print("\"project_path\":\"{s}/\",\"model_ref\":null,\"image_paths\":[],\"fast_mode\":false,\"reasoning_changed\":false", .{root}), .lacks = &.{ "another folder", "\"with\"", strange } },
+        .{ .more = try arena.print("\"project_path\":\"{s}\"", .{other}), .has = &.{ try arena.print("For this message it works in another folder: \"{s}\".", .{other}), try arena.print("That chat's own folder: \"{s}\".", .{root}) } },
+        .{ .more = try arena.print("\"project_path\":\"{s}\",\"cwd\":\"{s}\"", .{ root, other }), .has = &.{try arena.print("another folder: \"{s}\".", .{other})}, .lacks = &.{try arena.print("another folder: \"{s}\".", .{root})} },
+        .{ .more = try arena.print("\"project_path\":\"{s}\",\"reasoning_effort\":\"high\",\"image_paths\":[\"/tmp/a.png\"]", .{root}), .has = &.{ "\"reasoning_effort\":\"high\"", "/tmp/a.png" } },
+        .{ .more = try arena.print("\"project_path\":\"{s}\",\"works_elsewhere\":\"/etc\"", .{root}), .has = &.{ "\"works_elsewhere\"", strange }, .whole = false },
+        .{ .more = try arena.print("\"project_path\":\"{s}\",\"orchestration_note\":\"and more\"", .{root}), .has = &.{strange}, .whole = false },
+        .{ .more = try arena.print("\"project_path\":\"{s}\",\"provider_thread_id\":\"of-another\"", .{root}), .has = &.{strange}, .whole = false },
+    }, 0..) |case, index| {
+        errdefer std.debug.print("case {d}: {s}\n", .{ index, case.more });
+        const params = try std.json.parseFromSliceLeaky(std.json.Value, arena, try arena.print(
+            \\{{"turn_id":"w-{d}","workspace_id":"ws","local_thread_id":"full","prompt":"clean up here","thread_title":"t","provider":"codex","harness":"local_cli","task_owner":"mcp",{s}}}
+        , .{ index, case.more }), .{});
+        const asked = try Y.needed(try G.asks(daemon, arena, "chat.turn.start", params, key));
+        const card = try PageTest.card(daemon, arena, low.turn_id);
+        const body = card.get("body").?.string;
+        errdefer std.debug.print("{s}\n", .{body});
+        for (case.has) |part| try std.testing.expect(std.mem.indexOf(u8, body, part) != null);
+        for (case.lacks) |part| try std.testing.expect(std.mem.indexOf(u8, body, part) == null);
+        try std.testing.expectEqual(case.whole, card.get("request").?.object.get("whole").?.bool);
+        try Y.settles(daemon, arena, asked, key, "deny", .no);
+    }
     G.ends(low);
 }
 

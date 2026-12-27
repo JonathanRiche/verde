@@ -196,9 +196,46 @@ pub const Message = struct {
     text: []const u8,
     /// It is only put into the chat's text field.
     draft: bool = false,
-    /// What comes with the text, such as pictures.
+    /// What comes with the text, such as pictures, or a setting that isn't the
+    /// chat's.
     besides: ?std.json.Value = null,
+    /// Where it works for this message, when that isn't the chat's own folder.
+    folders: []const []const u8 = &.{},
+    own_folder: []const u8 = "",
+    /// A field of the request that the card can't explain. Nobody says yes then.
+    unknown: ?[]const u8 = null,
 };
+
+/// What a field of a message is to the person who is asked about it.
+pub const Field = enum {
+    /// It changes nothing in what the chat does, or the card says it in words.
+    plain,
+    /// Always on the card.
+    shown,
+    /// On the card when the chat has another.
+    setting,
+    folder,
+    /// The agent's own conversation behind the chat. Another one can't be shown.
+    conversation,
+};
+
+/// Null for a field nobody has decided about.
+pub fn fieldOf(name: []const u8) ?Field {
+    const lists = [_]struct { Field, []const []const u8 }{
+        // Which message and chat, the text and the name.
+        .{ .plain, &.{ "turn_id", "steer_id", "message_id", "mutation", "workspace_id", "local_thread_id", "host", "prompt", "text", "append", "thread_title", "rename_to", "title" } },
+        // Who sends it and hears of it, which Verde checks itself.
+        .{ .plain, &.{ "task_owner", "parent_thread_id", "parent_local_thread_id", "parent_workspace_id", "link", "caller_token", "chat_key", "via_agent", "via_mcp", "codex_call", "opencode_session", "agent_access", "agent_conversations", "on_behalf_of" } },
+        // How it is delivered. The chat's own level counts, whatever is named.
+        .{ .plain, &.{ "access_mode", "harness", "reasoning_changed", "require_provider_ready", "followup_if_queued", "_from_agent", "_held_to_supervised" } },
+        .{ .shown, &.{ "image_paths", "images", "attachments", "files", "reply_to", "issue", "cursor_model_params_json" } },
+        .{ .setting, &.{ "provider", "model", "model_ref", "reasoning_effort", "reasoning_variant", "opencode_reasoning_variant", "fast_mode" } },
+        .{ .folder, &.{ "project_path", "cwd", "repository_id", "relative_cwd" } },
+        .{ .conversation, &.{"provider_thread_id"} },
+    };
+    for (lists) |list| for (list[1]) |known| if (std.mem.eql(u8, known, name)) return list[0];
+    return null;
+}
 
 /// For a message into a chat with full access.
 pub fn messageCard(arena: std.mem.Allocator, message: Message, asker: page_yes.Asker) error{OutOfMemory}!provider_types.ApprovalDetails {
@@ -207,6 +244,8 @@ pub fn messageCard(arena: std.mem.Allocator, message: Message, asker: page_yes.A
     const where = if (message.computer) |computer| try print(arena, " on {s}", .{computer}) else if (message.workspace_name.len > 0) try print(arena, " in workspace \"{s}\"", .{message.workspace_name}) else "";
     try notes.append(arena, try print(arena, "Chat: \"{s}\"{s}.", .{ message.chat_title, where }));
     if (message.new_title) |title| try notes.append(arena, try print(arena, "It gives that chat a new name: \"{s}\".", .{title}));
+    for (message.folders) |folder| try notes.append(arena, try print(arena, "For this message it works in another folder: \"{s}\".", .{folder}));
+    if (message.folders.len > 0) try notes.append(arena, try print(arena, "That chat's own folder: \"{s}\".", .{message.own_folder}));
     try notes.append(arena, if (message.draft)
         "It is put into that chat's text field and not sent. That chat has full access."
     else
@@ -220,6 +259,7 @@ pub fn messageCard(arena: std.mem.Allocator, message: Message, asker: page_yes.A
         .command = message.text,
         .input = message.besides,
         .notes = notes.items,
+        .missing = if (message.unknown) |field| try print(arena, "Verde can't say what \"{s}\" in this message does, so you can only say no here.", .{field}) else null,
         .push = "write into a chat with full access (open to see more)",
     };
 }

@@ -100,7 +100,7 @@ pub fn build(arena: Allocator, request: types.ApprovalRequest) Error!Built {
     if (says) |words| marks += words.marks;
     for (notes.items) |note| marks += std.mem.count(u8, note, card_text.MARK_START);
     const missing: ?[]const u8 = if (details.missing) |sentence|
-        sentence
+        try arena.dupe(u8, sentence)
     else if (std.mem.trim(u8, real, &std.ascii.whitespace).len == 0)
         try std.fmt.allocPrint(arena, "{s} didn't say what it wants to do.", .{agent})
     else
