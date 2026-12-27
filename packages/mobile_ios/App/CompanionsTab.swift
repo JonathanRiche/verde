@@ -3,7 +3,7 @@ import SwiftUI
 /*
  * R2.3 (mockup v3 §6): the Companions tab. A card per companion (avatar with its state, name, ★,
  * a status line, "8/20 today", a needs-you badge), "+ New companion", and a full companion screen
- * with "↔ All workspaces" / "N working" pills and Chat · Needs you · Activity · Routines · Memory · Skills ·
+ * with "↔ All workspaces" / "N working" pills and Chat · Needs you · Activity · Files · Routines · Memory · Skills ·
  * Crew. Built on today's companion data; lead, per-companion needs-you, the crew index,
  * activity and memory light up when the host sends them (R2.1).
  */
@@ -136,7 +136,7 @@ func companionTabCount(_ tab: CompanionMainTab, info: CompanionCardInfo) -> Stri
 
 /// The companion screen's sections, in the mockup's order.
 enum CompanionMainTab: String, CaseIterable, Identifiable {
-    case chat, needs, activity, routines, memory, skills, rules, crew
+    case chat, needs, activity, files, routines, memory, skills, rules, crew
     var id: String { rawValue }
     /// The sections this build shows (R9 Rules once client_core serves rules).
     static var shown: [CompanionMainTab] { allCases.filter { $0 != .rules || companionRulesSupported } }
@@ -148,6 +148,7 @@ enum CompanionMainTab: String, CaseIterable, Identifiable {
         case .chat: return "Chat"
         case .needs: return "Needs you"
         case .activity: return "Activity"
+        case .files: return "Files"
         case .routines: return "Routines"
         case .memory: return "Memory"
         case .skills: return "Skills"
@@ -640,6 +641,7 @@ struct CompanionMainScreen: View {
             case .chat: chat(row)
             case .needs: needs(row)
             case .activity: activity(row)
+            case .files: CompanionFilesPanel(model: model, row: row, state: model.filesState(for: row.id)).id(row.id)
             case .routines: routines(row)
             case .memory: memory(row)
             case .skills: CompanionSkillsPanel(model: model, row: row, state: model.skillsState(for: row.id)).id(row.id)
@@ -660,7 +662,7 @@ struct CompanionMainScreen: View {
         .buttonStyle(.plain)
     }
 
-    /// Chat · Needs you · More (Activity, Routines, Memory, Skills, Rules, Crew, Settings): three tabs that
+    /// Chat · Needs you · More (Activity, Files, Routines, Memory, Skills, Rules, Crew, Settings): three tabs that
     /// fit every width, so nothing clips or hides off the edge.
     private func tabStrip(_ row: CompanionRow, info: CompanionCardInfo) -> some View {
         let moreSelected = CompanionMainTab.more.contains(tab)

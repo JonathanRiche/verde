@@ -151,7 +151,7 @@ final class NavScreenshotTests: XCTestCase {
                  "workspace_id":"\(chatWS)","thread_id":"\(threadID)","sort_index":1}]}
                 """.utf8)
             case .linksList: return Data(#"{"links":[]}"#.utf8)
-            case .skillsRefresh, .skillOpen: return Data("{}".utf8)
+            case .skillsRefresh, .skillOpen, .filesRefresh, .filesMore: return Data("{}".utf8)
             // The companion wrote the file while it was being edited.
             case .skillWrite: throw CompanionRPCError.remote(code: "skill_conflict")
             default: throw CompanionRPCError.remote(code: "unscripted")
@@ -366,6 +366,174 @@ final class NavScreenshotTests: XCTestCase {
         }
         await hosts.close()
         FocusClaim.owner = nil
+    }
+
+    /// The companion's Files tab with invented files: every row kind (images, a video, documents, a missing
+    /// file), the empty states, and the sections menu with `Files`, in light and dark. Files are
+    /// `<size>-<scheme>-files-<state>.png`.
+    func testCaptureFilesScreens() async throws {
+        guard let dir = ProcessInfo.processInfo.environment["VERDE_NAV_SHOTS"], !dir.isEmpty else {
+            throw XCTSkip("Set TEST_RUNNER_VERDE_NAV_SHOTS to a folder to capture the Files screens.")
+        }
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else {
+            throw XCTSkip("No window scene in the test host.")
+        }
+        executionTimeAllowance = 300
+        let screen = scene.coordinateSpace.bounds.size
+        let sizes: [(String, CGSize)] = UIDevice.current.userInterfaceIdiom == .pad
+            ? [("ipad", screen), ("ipad-split-narrow", CGSize(width: 680, height: screen.height))]
+            : [("iphone", screen)]
+        CompanionModel.makeRPC = { _, _ in OneCompanionRPC() }
+        // The test opens the sections menu as VoiceOver would.
+        setAccessibilityAutomation(true)
+        let appearance = AppearanceSettings.shared
+        let savedMode = appearance.mode
+        defer {
+            CompanionModel.makeRPC = CompanionModel.liveRPC
+            setAccessibilityAutomation(false)
+            appearance.mode = savedMode
+            MediaPreviewStore.shared.clear(host: "alpha")
+            AttachmentImageCache.shared.clear()
+        }
+        let minute: Int64 = 60_000
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        func shared(_ name: String, kind: String = "path", mime: String = "", size: Int64? = nil, by: String = "companion", sender: String = "",
+                    ago: Int64, earlier: Bool = false, state: String = "available") -> CompanionSharedFile {
+            CompanionSharedFile(key: name, kind: kind, name: name, path: kind == "path" ? "/home/me/garden/" + name : "", mime: mime, size: size,
+                                shared_by: by, sender_name: sender, shared_at_ms: now - ago * minute, earlier: earlier,
+                                workspace_id: chatWS, local_thread_id: chatThread, message_id: "m-" + name,
+                                image_index: kind == "image" ? 0 : nil, state: state)
+        }
+        let listed = [
+            shared("raised-beds.png", mime: "image/png", size: 482_000, ago: 3),
+            shared("balcony-corner.jpg", kind: "image", mime: "image/jpeg", size: 1_240_000, by: "user", ago: 41),
+            shared("watering-timelapse.mp4", mime: "video/mp4", size: 18_600_000, ago: 130),
+            shared("planting-plan.pdf", mime: "application/pdf", size: 96_000, ago: 200),
+            shared("a-rather-long-name-for-the-spring-seed-order-and-delivery-notes.md", mime: "text/markdown", size: 4_300, ago: 1_500, earlier: true),
+            shared("frost-dates.csv", mime: "text/csv", size: 900, by: "other", sender: "Fern", ago: 2_900, earlier: true),
+            shared("old-sketch.png", mime: "image/png", ago: 4_400, state: "missing"),
+        ]
+        // Invented pictures, put where the chat's loaders keep theirs.
+        func picture(_ size: CGSize, _ sky: UIColor, _ ground: UIColor) -> UIImage {
+            UIGraphicsImageRenderer(size: size).image { context in
+                sky.setFill()
+                context.fill(CGRect(origin: .zero, size: size))
+                ground.setFill()
+                context.fill(CGRect(x: 0, y: size.height * 0.6, width: size.width, height: size.height * 0.4))
+                UIColor.systemYellow.setFill()
+                context.cgContext.fillEllipse(in: CGRect(x: size.width * 0.55, y: size.height * 0.15, width: size.height * 0.3, height: size.height * 0.3))
+            }
+        }
+        for (index, image) in [(0, picture(CGSize(width: 320, height: 240), .systemTeal, .systemGreen)),
+                               (2, picture(CGSize(width: 240, height: 320), .systemIndigo, .systemBrown))] {
+            let file = listed[index]
+            let target = MediaTarget(hostID: "alpha", workspaceID: chatWS, hostLabel: nil)
+            MediaPreviewStore.shared.keep(companionFilePreviewKey(path: file.path, target: target, messageID: file.message_id),
+                                          host: "alpha", MediaThumbnail(image: image))
+        }
+        let photo = try XCTUnwrap(picture(CGSize(width: 400, height: 300), .systemOrange, .systemMint).jpegData(compressionQuality: 0.9))
+        AttachmentImageCache.shared.store(photo, key: attachmentKey(workspaceID: chatWS, threadID: chatThread, messageID: listed[1].message_id, index: 0),
+                                          mime: "image/jpeg")
+
+        let storage = MemoryStorage()
+        storage.set(HostsModel.catalogKey, try encoded(HostCatalog(hosts: [SavedHost(id: "alpha", label: "Lightning")], active: "alpha")))
+        var core: ChatCore?
+        let hosts = HostsModel(storage: storage, cache: nil, deviceLabel: "Test phone") { saved, store in
+            let made = ChatCore(saved)
+            core = made
+            return CoreHost(core: made, store: store, transport: NullTransport(), storage: HostScopedStorage(base: storage, hostID: saved.id))
+        }
+        let browse = BrowseModel(hosts: hosts)
+        hosts.foreground(true)
+        hosts.network(NetworkState(available: true, id: "net-1"))
+        hosts.begin()
+        try await waitUntil("device ready", timeout: 60) { hosts.rows.first?.view?.phase == "ready" }
+        let store = try XCTUnwrap(hosts.session("alpha")?.store)
+        let fake = try XCTUnwrap(core)
+        func show(_ files: [CompanionSharedFile], filter: CompanionFilesFilter = .all) throws {
+            let view = CompanionFilesView(companion_id: "juniper", shared_by: filter.rawValue, loaded: true, supported: true, files: files)
+            fake.companionFiles = view
+            store.apply(["companion_files": try encoded(CompanionFilesQuery(api_version: 1, revision: "1", data: view, error: nil))],
+                        notifications: [])
+        }
+        store.apply(["companion": Data(#"{"api_version":1,"revision":"1","data":{"supported":true,"can_edit":true}}"#.utf8)],
+                    notifications: [])
+        let push = PushRegistry(config: PushConfig(relayURL: nil, environment: "sandbox"), storage: MemoryStorage(), system: QuietPush())
+        let schemes: [(String, AppearanceMode, UIUserInterfaceStyle)] = [("light", .light, .light), ("dark", .dark, .dark)]
+        for (size, frame) in sizes {
+            for (scheme, mode, style) in schemes {
+                appearance.mode = mode
+                try show(listed)
+                let companion = CompanionModel(browse: browse)
+                let voice = CompanionVoice()
+                let navigation = AppNavigation()
+                navigation.companionSurface.browserPath = ["juniper"]
+                navigation.companionSurface.tabs["juniper"] = .files
+                let window = UIWindow(windowScene: scene)
+                window.frame = CGRect(origin: .zero, size: frame)
+                window.windowLevel = .alert + 1
+                window.overrideUserInterfaceStyle = style
+                window.rootViewController = UIHostingController(rootView: RootView(
+                    hosts: hosts, browse: browse, push: push, companion: companion, companionVoice: voice,
+                    live: LiveVoice(companion: companion, speech: voice), navigation: navigation))
+                window.makeKeyAndVisible()
+                try await waitUntil("companion roster", timeout: 60) { companion.active != nil }
+                navigation.openCompanion(host: "alpha")
+                try await waitUntil("companion screen", timeout: 60) { navigation.companionOnTop }
+                try await Task.sleep(for: .seconds(1))
+                navigation.companionSurface.companionsOpen = true
+                try await waitUntil("Files tab shown", timeout: 60) { !companion.filesStates.isEmpty }
+                let state = companion.filesState(for: "juniper")
+                let prefix = "\(size)-\(scheme)-files-"
+                func capture(_ name: String) async throws {
+                    // Let the push and sheet animations finish before drawing.
+                    try await Task.sleep(for: .seconds(1.5))
+                    try snap(window, URL(fileURLWithPath: dir).appendingPathComponent(prefix + name + ".png"))
+                }
+                try await waitUntil("rows shown", timeout: 60) {
+                    element(in: window) { $0.accessibilityLabel == "File planting-plan.pdf, from Juniper, 3 hours ago" } != nil
+                }
+                try await capture("list")
+
+                try show([])
+                try await capture("empty")
+                state.pick(.user)
+                try show([], filter: .user)
+                try await capture("empty-from-you")
+                state.pick(.all)
+                try show(listed)
+
+                // The sections menu, with Files checked.
+                var more: NSObject?
+                try await waitUntil("sections menu button", timeout: 60) {
+                    more = element(in: window) { $0.accessibilityLabel == "More, Files" }
+                    return more != nil
+                }
+                if let more { openMenu(more, in: window) }
+                try await capture("more-menu")
+                XCTAssertNotNil(element(in: window) { $0.accessibilityLabel == "Routines" }, "the sections menu is open")
+
+                window.isHidden = true
+                window.rootViewController = nil
+            }
+        }
+        await hosts.close()
+        FocusClaim.owner = nil
+    }
+
+    /// Opens the menu behind `button` like a tap; iOS before 17.4 has only VoiceOver's way.
+    private func openMenu(_ button: NSObject, in window: UIWindow) {
+        let center = CGPoint(x: button.accessibilityFrame.midX, y: button.accessibilityFrame.midY)
+        var stack: [UIView] = [window]
+        while let view = stack.popLast() {
+            if #available(iOS 17.4, *), let control = view as? UIControl, control.showsMenuAsPrimaryAction,
+               UIAccessibility.convertToScreenCoordinates(control.bounds, in: control).contains(center) {
+                control.performPrimaryAction()
+                return
+            }
+            stack.append(contentsOf: view.subviews)
+        }
+        _ = button.accessibilityActivate()
     }
 
     /// "Using skill" chips with fake data, in light and dark: the chips under a chat's collapsed tool

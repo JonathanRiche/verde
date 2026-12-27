@@ -244,6 +244,9 @@ struct ViewerRequestImage: Identifiable {
     var id: String { url.path }
 }
 
+/// How long a list row stays on screen before its preview is fetched.
+let attachmentSettle: Duration = .milliseconds(150)
+
 /// One image in a transcript row: the thumbnail, a placeholder while it loads, or "Preview
 /// unavailable"; tap opens the full-screen viewer.
 struct AttachmentThumbnail: View {
@@ -254,7 +257,11 @@ struct AttachmentThumbnail: View {
     let index: Int
     let attachment: ChatAttachment
     var longest: CGFloat = 140
+    /// Draws the image's state its own way (a row of a list) in place of the chat's thumbnail. The
+    /// closure it gets opens the image full screen, loading it (again) first when it isn't there.
+    var face: ((ThumbnailPhase, UIImage?, @escaping () -> Void) -> AnyView)? = nil
     @Environment(\.displayScale) private var displayScale
+    @State private var opens = false
     @State private var image: UIImage?
     @State private var status: String?
     @State private var errorCode: String?
@@ -269,6 +276,8 @@ struct AttachmentThumbnail: View {
         let phase = thumbnailPhase(status: status, errorCode: errorCode, cached: image != nil)
         Group {
             switch phase {
+            case _ where face != nil:
+                face?(phase, image, { open() })
             case .image:
                 if let image {
                     let size = thumbnailSize(for: CGSize(width: image.size.width * image.scale, height: image.size.height * image.scale), longest: longest)
@@ -322,6 +331,7 @@ struct AttachmentThumbnail: View {
         }
         // Lazily: only rows on screen fetch.
         .task(id: key) { await load() }
+        .onChange(of: image != nil) { _, shown in if shown, opens { opens = false; open() } }
         .task(id: "\(key)#\(retryGeneration)") {
             try? await Task.sleep(for: .seconds(20))
             guard !Task.isCancelled, image == nil,
@@ -337,6 +347,13 @@ struct AttachmentThumbnail: View {
         .accessibleFullScreenCover(item: $viewer) { request in AttachmentViewer(url: request.url) }
     }
 
+    /// For `face`: shows the image now, or once it has arrived.
+    private func open() {
+        if let url = AttachmentImageCache.shared.file(for: key) { viewer = ViewerRequestImage(url: url); return }
+        opens = true
+        if thumbnailPhase(status: status, errorCode: errorCode, cached: image != nil) != .loading { Task { await load(force: true) } }
+    }
+
     /// `force` (Retry) skips the core's remembered failure and asks for the bytes again.
     private func load(force: Bool = false) async {
         // 1. Bytes attached on this phone.
@@ -347,6 +364,10 @@ struct AttachmentThumbnail: View {
         }
         // 2. The disk cache.
         if let cached = AttachmentImageCache.shared.thumbnail(for: key, maxPixel: maxPixel) { image = cached; return }
+        if face != nil, !force {
+            try? await Task.sleep(for: attachmentSettle)
+            guard !Task.isCancelled else { return }
+        }
         // 3. Ask the core to fetch it (once per key across the app).
         guard let session = browse.session else { status = "unavailable"; return }
         requested = true

@@ -9,7 +9,7 @@ import Foundation
  * The intents and the view follow the "client_core API" section of the Companions v2 contract:
  * `companion_refresh/create/update/delete/set_active`, `companion_crew_refresh` and
  * `companion_brain_switch` over `vc_host_handle`, answered from the `companion` selector. The R2 panels
- * (`companion_activity`, `companion_memory`, `companion_skills`, `companion_needs_you`, `companion_crew_index`) are read by
+ * (`companion_activity`, `companion_files`, `companion_memory`, `companion_skills`, `companion_needs_you`, `companion_crew_index`) are read by
  * `CompanionModel` from their own selectors after the matching `*_refresh` event. Intent
  * tags live in `CompanionIntent`, the view's shape in `CompanionViewState`.
  */
@@ -203,6 +203,8 @@ enum CompanionIntent {
         case .skillOpen: return "companion_skill_open"
         case .skillWrite: return "companion_skill_write"
         case .skillRemove: return "companion_skill_remove"
+        case .filesRefresh: return "companion_files_refresh"
+        case .filesMore: return "companion_files_more"
         case .routineResolve: return "companion_routine_resolve"
         case .accessResolve: return "companion_access_resolve"
         case .selfChangeResolve: return "companion_self_change_resolve"
@@ -226,7 +228,7 @@ enum CompanionIntent {
             break
         case .create, .update, .delete, .setActive, .newConversation, .ask, .activityRefresh, .memoryRefresh, .needsYouRefresh,
              .crewIndexRefresh, .memoryWrite, .memoryUndo, .routineResolve, .accessResolve, .selfChangeResolve, .decisionUpdate,
-             .skillsRefresh, .skillOpen, .skillWrite, .skillRemove,
+             .skillsRefresh, .skillOpen, .skillWrite, .skillRemove, .filesRefresh, .filesMore,
              .ruleList, .ruleUpsert, .ruleDelete, .commitmentList, .commitmentUpdate, .changeLoad:
             guard case .object(let object)? = try? JSONDecoder().decode(JSONValue.self, from: params) else { throw CompanionRPCError.invalidResponse }
             for (key, value) in object where key != "intent_id" { fields[key] = value }
@@ -285,7 +287,7 @@ func companionReply(_ method: CompanionMethod, operation: CoreOperation, view: C
         let row = list.companions.first { $0.id == context.id }
         return try encoder.encode(MutationReply(revision: list.revision, companion: row.map { CompanionWire(entry: $0) }))
     case .delete, .ask, .activityRefresh, .memoryRefresh, .needsYouRefresh, .crewIndexRefresh, .memoryWrite,
-         .memoryUndo, .skillsRefresh, .skillOpen, .skillWrite, .skillRemove,
+         .memoryUndo, .skillsRefresh, .skillOpen, .skillWrite, .skillRemove, .filesRefresh, .filesMore,
          .routineResolve, .accessResolve, .selfChangeResolve, .decisionUpdate, .ruleList, .ruleUpsert,
          .ruleDelete, .commitmentList, .commitmentUpdate, .changeLoad:
         // R2 panels and R9 rules/commitments answer through their own selectors; the receipt is the answer here.
@@ -309,7 +311,7 @@ func companionBusy(_ method: CompanionMethod, _ view: CompanionViewState) -> Boo
     case .list: return view.loading
     case .create, .update, .delete, .setActive, .newConversation: return view.saving
     case .ask, .activityRefresh, .memoryRefresh, .needsYouRefresh, .crewIndexRefresh, .memoryWrite, .memoryUndo,
-         .skillsRefresh, .skillOpen, .skillWrite, .skillRemove,
+         .skillsRefresh, .skillOpen, .skillWrite, .skillRemove, .filesRefresh, .filesMore,
          .routineResolve, .accessResolve, .selfChangeResolve, .decisionUpdate, .ruleList, .ruleUpsert, .ruleDelete,
          .commitmentList, .commitmentUpdate, .changeLoad: return false
     case .linksList: return view.crew.loading

@@ -24,6 +24,9 @@ final class CompanionModel {
     @ObservationIgnored private var boundHost: String?
     /// The Skills tab's state per host and companion. It outlives the screen, so a draft survives a rebuilt view.
     @ObservationIgnored var skillsStates: [String: CompanionSkillsState] = [:]
+    /// The Files tab's state per host and companion, and the last `companion_files` snapshot decoded.
+    @ObservationIgnored var filesStates: [String: CompanionFilesState] = [:]
+    @ObservationIgnored var filesDecoded: (data: Data, view: CompanionFilesView?)?
     @ObservationIgnored private var channel: (host: String, sessionID: ObjectIdentifier, rpc: CompanionRPC)?
 
     /// Scheduled tasks on this host (the sheet's "Scheduled" entry).

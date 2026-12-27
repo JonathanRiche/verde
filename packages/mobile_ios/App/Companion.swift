@@ -818,6 +818,9 @@ enum CompanionMethod: String {
     case skillOpen = "companion.skill.read"
     case skillWrite = "companion.skill.write"
     case skillRemove = "companion.skill.remove"
+    /// Files and media shared in the companion's chat: the first page, and the next one.
+    case filesRefresh = "companion.file.list"
+    case filesMore = "companion.file.list.more"
     case routineResolve = "companion.routine.resolve"
     case accessResolve = "companion.access.resolve"
     /// R5: Approve/Deny on a `self_change` card.

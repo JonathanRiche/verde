@@ -77,6 +77,9 @@ final class ChatCore: HostCore {
     /// The `companion_skills` view this core answers; nil answers not found.
     var companionSkills: CompanionSkillsView? { get { locked { _companionSkills } } set { locked { _companionSkills = newValue } } }
     private var _companionSkills: CompanionSkillsView?
+    /// The `companion_files` view this core answers; nil answers not found.
+    var companionFiles: CompanionFilesView? { get { locked { _companionFiles } } set { locked { _companionFiles = newValue } } }
+    private var _companionFiles: CompanionFilesView?
     /// `skill_open` (a chat's "Using skill" chip): the recorded skill's text, or the code it fails with.
     var skillText: String? { get { locked { _skillText } } set { locked { _skillText = newValue } } }
     var skillCode: String? { get { locked { _skillCode } } set { locked { _skillCode = newValue } } }
@@ -279,6 +282,9 @@ final class ChatCore: HostCore {
         case "companion_skills":
             guard let view = _companionSkills else { return Self.notFound }
             return try encoded(CompanionSkillsQuery(api_version: 1, revision: String(sequence), data: view, error: nil))
+        case "companion_files":
+            guard let view = _companionFiles else { return Self.notFound }
+            return try encoded(CompanionFilesQuery(api_version: 1, revision: String(sequence), data: view, error: nil))
         default:
             if selector.hasPrefix("thread:") {
                 guard _ensured else { return Self.notFound }
