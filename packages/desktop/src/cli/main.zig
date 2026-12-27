@@ -14907,7 +14907,7 @@ test "a tool call from a shell says which conversation the shell belongs to" {
     var server: McpStdio = .{ .allocator = allocator, .io = std.testing.io, .out = .{ .io = std.testing.io, .stdout_writer = &writer.writer }, .default_workspace = null, .default_owner = "test-owner" };
     for ([_][]const u8{ "", "c-low " }) |expected| {
         if (expected.len > 0) _ = c.setenv("CODEX_THREAD_ID", "c-low", 1);
-        try server.answer("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"evaluate_browser_js\",\"arguments\":{\"script\":\"1\"}}}");
+        try server.answer("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"evaluate_browser_js\",\"arguments\":{\"script\":\"1\"}}}", null);
         try std.testing.expectEqualStrings(expected, T.said[0..T.said_len]);
     }
 }
