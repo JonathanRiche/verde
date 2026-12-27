@@ -515,6 +515,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "headless", .module = headless_module },
+                .{ .name = "build_options", .module = daemon_build_options_module },
                 .{ .name = "verde_remote", .module = remote_module },
                 .{ .name = "toml", .module = toml_module },
                 .{ .name = "platform_paths", .module = platform_paths_module },
