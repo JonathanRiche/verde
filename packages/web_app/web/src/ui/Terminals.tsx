@@ -159,6 +159,7 @@ export function TerminalView(props: { workspaceId: string; paneId: number; sessi
 
     const ensure = async () => {
       const ghostty = await engine()
+      if (disposed) return null
       const grid = measure()
       const changed = grid.cols !== cols || grid.rows !== rows
       cols = grid.cols
@@ -169,7 +170,16 @@ export function TerminalView(props: { workspaceId: string; paneId: number; sessi
         if (changed) term.resize(cols, rows)
         return term
       }
-      term = await ghostty.openGhostty(cols, rows)
+      const opened = await ghostty.openGhostty(cols, rows)
+      if (disposed) {
+        try {
+          opened.dispose()
+        } catch {
+          // Best-effort cleanup when the pane closed during initialization.
+        }
+        return null
+      }
+      term = opened
       return term
     }
 
@@ -538,10 +548,10 @@ export function TerminalView(props: { workspaceId: string; paneId: number; sessi
           text?.write(raw)
           trackAltScreen(raw)
         }
-        // Wasm disabled mid-pump: keep tail_offset null so the next pump
-        // replays the ring into the new text grid.
-        const disabled_now = !wasm_ok && !text
-        if (typeof tailed?.next_offset === 'number' && !disabled_now) tail_offset = tailed.next_offset
+        // Wasm crashed or disabled mid-pump: keep tail_offset null so the next
+        // pump replays the ring into the fresh instance or text grid.
+        const reset_now = (vt != null && term == null) || (!wasm_ok && !text)
+        if (typeof tailed?.next_offset === 'number' && !reset_now) tail_offset = tailed.next_offset
 
         if (pinned_bottom && term && wasm_ok) {
           try {
