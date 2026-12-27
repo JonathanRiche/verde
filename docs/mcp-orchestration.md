@@ -62,17 +62,32 @@ result's `access_mode` says what the chat got, and `access_note` why.
   stopping processes, closing a pane the chat didn't open, publishing, and
   changing or running schedules. Writing into a chat that has full access is
   refused as well. Reading, opening supervised chats and reporting stay.
-- No supervised chat can click at a position in the browser, open anything that
-  isn't a website or one of Verde's own pages, take a lease away from somebody
-  else, put a notice on another terminal, or have work done outside the
-  workspace's folders. `browser_status` tells it the state and how many tabs
-  there are, not their titles and addresses.
+- No supervised chat can click at a position in the browser, open one of Verde's
+  own pages, or anything that isn't a website, take a lease away from somebody
+  else, or put a notice on another terminal. It can have work done in its own
+  folder and in the open workspaces' folders, except hidden ones.
+  `browser_status` tells it the state and how many tabs there are, not their
+  titles and addresses.
+- Verde knows its own pages by this computer's names, the paired computers, the
+  address its gateway has and the one set up for remote access. At any other
+  address, such as a proxy's that hides the name it was called by, only a page of
+  the app itself is recognized, by what is in it.
 - Only you approve tool requests for the chats that a supervised chat started. It
   can deny one or stop that chat. A chat with full access can still approve.
-- While a supervised chat is working, an agent can't do these things with the
+- While something supervised is running, an agent can't do these things with the
   `verde` command, whichever chat runs it: a command can't say which chat it
   comes from, and a tool call can. The same goes for a tool call that doesn't say
-  it, while such a chat runs that it could come from.
+  it, while something supervised runs that it could come from. Besides chats that
+  is a commit message, pull request text or title that Verde has written, and a
+  slash command.
+- This holds back agents that use what Verde gives them. It doesn't cover:
+  - `verde-daemon pair create`. It is a program of its own that doesn't tell
+    agents from you, so an agent with a shell outside its sandbox can pair a new
+    device with it.
+  - A request that a program sends straight to the daemon's socket.
+  - A lasting permission you gave an agent for one of Verde's tools. Then the
+    agent doesn't ask any more, and no card comes. The limits for every
+    supervised chat above still hold.
 - Verde can't make Pi and custom agents ask before they act. Where a chat would
   have to be supervised, these are refused rather than opened as supervised in
   name only. OpenCode is refused there as well.
