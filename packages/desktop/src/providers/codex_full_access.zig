@@ -65,9 +65,27 @@ pub const Answer = union(enum) {
     waits_for: ?Kind,
 };
 
+/// A chat of Verde's. It can go on in another Codex conversation, or with
+/// another agent, while this one still runs something.
+pub const Owner = struct {
+    workspace_id: []const u8,
+    thread_id: []const u8,
+
+    fn eql(self: Owner, other: Owner) bool {
+        return std.mem.eql(u8, self.workspace_id, other.workspace_id) and std.mem.eql(u8, self.thread_id, other.thread_id);
+    }
+
+    fn free(self: Owner) void {
+        memory.free(self.workspace_id);
+        memory.free(self.thread_id);
+    }
+};
+
 const Chat = struct {
     name: []const u8,
     server: u64,
+    /// The one that used it last.
+    owner: ?Owner = null,
     /// Something was sent with full access, and no switch ended that since.
     sent: bool = false,
     switching: ?*Use = null,
@@ -98,6 +116,7 @@ const Chat = struct {
     fn forgetIfIdle(self: *Chat) void {
         if (self.uses != null or self.shorts != 0 or (self.known and self.sent)) return;
         if (self.known) _ = chats.remove(self.name);
+        if (self.owner) |owner| owner.free();
         memory.free(self.name);
         memory.destroy(self);
     }
@@ -172,6 +191,58 @@ pub fn shortsAreOver(use: *const Use) bool {
     return use.chat.?.shorts == 0;
 }
 
+/// Notes whose Codex conversation it is, while it is being used.
+pub fn belongs(thread_id: []const u8, owner: Owner) !void {
+    mutex.lock();
+    defer mutex.unlock();
+    const chat = chats.get(thread_id) orelse return;
+    try own(chat, owner);
+}
+
+fn own(chat: *Chat, owner: Owner) !void {
+    if (chat.owner) |before| if (before.eql(owner)) return;
+    const workspace_id = try memory.dupe(u8, owner.workspace_id);
+    errdefer memory.free(workspace_id);
+    const thread_id = try memory.dupe(u8, owner.thread_id);
+    if (chat.owner) |before| before.free();
+    chat.owner = .{ .workspace_id = workspace_id, .thread_id = thread_id };
+}
+
+/// The person goes on with `to` instead of `from`.
+pub fn moved(from: Owner, to: Owner) !void {
+    mutex.lock();
+    defer mutex.unlock();
+    var each = chats.valueIterator();
+    while (each.next()) |chat| if (chat.*.owner) |owner| if (owner.eql(from)) try own(chat.*, to);
+}
+
+pub const Older = struct { thread_id: []const u8, server: u64 };
+
+/// The chat's Codex conversations besides `current` that something was sent to
+/// with full access.
+pub fn olderAlloc(arena: std.mem.Allocator, owner: Owner, current: ?[]const u8) ![]const Older {
+    mutex.lock();
+    defer mutex.unlock();
+    var older: std.ArrayList(Older) = .empty;
+    var each = chats.valueIterator();
+    while (each.next()) |entry| {
+        const chat = entry.*;
+        if (!chat.noted() or !(chat.owner orelse continue).eql(owner)) continue;
+        if (current) |name| if (std.mem.eql(u8, name, chat.name)) continue;
+        try older.append(arena, .{ .thread_id = try arena.dupe(u8, chat.name), .server = chat.server });
+    }
+    return older.items;
+}
+
+/// The app-server is gone, and what it ran with it.
+pub fn forget(older: Older) void {
+    mutex.lock();
+    defer mutex.unlock();
+    const chat = known(older.server, older.thread_id) orelse return;
+    chat.sent = false;
+    chat.forgetIfIdle();
+}
+
 /// Whether some chat is being switched over. Codex mustn't be ended then: the
 /// chat may be archived for the moment.
 pub fn anySwitch() bool {
@@ -182,9 +253,14 @@ pub fn anySwitch() bool {
     return false;
 }
 
+/// What a switch ended. `commands` is null when this Codex doesn't say what
+/// runs.
+pub const Ended = struct { agents: usize = 0, commands: ?usize = 0 };
+
 /// What the person reads after a switch. Null when nothing was left to end.
-/// `commands` is null when this Codex doesn't say what runs.
-pub fn lineAlloc(allocator: std.mem.Allocator, agents: usize, commands: ?usize) !?[]u8 {
+pub fn lineAlloc(allocator: std.mem.Allocator, ended: Ended) !?[]u8 {
+    const agents = ended.agents;
+    const commands = ended.commands;
     if (agents == 0 and commands == 0) return null;
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
@@ -349,6 +425,41 @@ test "one place decides who may use a Codex chat now" {
     try std.testing.expect(!chats.contains("servers"));
 }
 
+test "a chat's earlier Codex conversations are known until nothing of them has full access" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const chat: Owner = .{ .workspace_id = "ws", .thread_id = "older" };
+    const next: Owner = .{ .workspace_id = "ws", .thread_id = "next" };
+    var use: Use = .{};
+    for ([_]struct { []const u8, bool, Owner }{
+        .{ "o-first", true, chat },
+        .{ "o-second", true, chat },
+        .{ "o-supervised", false, chat },
+        .{ "o-other", true, .{ .workspace_id = "other", .thread_id = "older" } },
+        // Whoever used it last has it.
+        .{ "o-shared", true, .{ .workspace_id = "other", .thread_id = "older" } },
+        .{ "o-shared", true, chat },
+    }) |one| {
+        _ = try take(1, one[0], &use, .message, one[1]);
+        use.sent = true;
+        try belongs(one[0], one[2]);
+        use.release();
+    }
+    try std.testing.expectEqual(@as(usize, 3), (try olderAlloc(arena, chat, null)).len);
+    try std.testing.expectEqual(@as(usize, 2), (try olderAlloc(arena, chat, "o-second")).len);
+    try moved(chat, next);
+    try std.testing.expectEqual(@as(usize, 0), (try olderAlloc(arena, chat, null)).len);
+    // One went on supervised, the other's app-server is gone.
+    try std.testing.expect(try take(1, "o-first", &use, .message, false) == .first_supervised);
+    switched(&use, true);
+    use.release();
+    forget(.{ .thread_id = "o-second", .server = 2 });
+    try std.testing.expectEqual(@as(usize, 2), (try olderAlloc(arena, next, null)).len);
+    for ([_][]const u8{ "o-second", "o-shared", "o-other" }) |name| forget(.{ .thread_id = name, .server = 1 });
+    for ([_][]const u8{ "o-first", "o-second", "o-supervised", "o-shared", "o-other" }) |name| try std.testing.expect(!chats.contains(name));
+}
+
 test "the person reads what a switch to supervised ended" {
     for ([_]struct { usize, ?usize, ?[]const u8 }{
         .{ 0, 0, null },
@@ -358,7 +469,7 @@ test "the person reads what a switch to supervised ended" {
         .{ 2, 3, "had: 2 sub-agents and 3 commands. Unfinished" },
         .{ 2, null, "had: 2 sub-agents and its background commands. Unfinished" },
     }) |case| {
-        const line = try lineAlloc(std.testing.allocator, case[0], case[1]);
+        const line = try lineAlloc(std.testing.allocator, .{ .agents = case[0], .commands = case[1] });
         defer if (line) |text| std.testing.allocator.free(text);
         try std.testing.expectEqual(case[2] == null, line == null);
         if (line) |text| try std.testing.expect(std.mem.indexOf(u8, text, case[2].?) != null);

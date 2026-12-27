@@ -85,6 +85,9 @@ nothing of the conversation is lost. The chat then says what was ended. Work tha
 was already done stays, and a program that was started to run on its own may still
 be running.
 
+This includes what the chat started in Codex before you changed its folder or
+moved it to another agent, also when that agent isn't Codex.
+
 - If a message, `/review` or `/compact` with full access is still at work, your
   message waits for it and says so. **Stop** ends the review or compacting too. A
   command doesn't wait and tells you to send it again.

@@ -2536,13 +2536,7 @@ pub const Client = struct {
         self.switching = true;
         defer self.switching = false;
         while (true) {
-            change.end() catch |err| return switch (err) {
-                error.CodexTurnInterrupted, error.CodexThreadActiveWriter, error.CodexCannotEnd => err,
-                else => if (codex_reviewer.refusalText(err) != null) err else blk: {
-                    runtime_log.diagnostic("a Codex chat was not switched to supervised: {s}", .{@errorName(err)});
-                    break :blk error.CodexNotAllEnded;
-                },
-            };
+            try change.end();
             if (self.owned_server_generation != server) return error.CodexNotAllEnded;
             if (self.loadThread(thread_id, wait)) |_| {
                 if (!self.loaded_threads.get(thread_id).?.unlimited) break;
@@ -2554,8 +2548,28 @@ pub const Client = struct {
         if (try self.settleGoal(thread_id)) change.goal_paused = true;
         codex_full_access.switched(use, true);
         if (change.goal_paused) tellGoalPaused(request, GOAL_PAUSED);
-        if (request.on_stream_event) |on_event| if (try codex_full_access.lineAlloc(change.arena, change.agents.items.len, change.commands)) |line|
+        if (request.on_stream_event) |on_event| if (try codex_full_access.lineAlloc(change.arena, .{ .agents = change.agents.items.len, .commands = change.commands })) |line|
             on_event(request.stream_context, .{ .message = .{ .title = "Supervised chat", .body = line } });
+    }
+
+    /// Ends what a chat's earlier conversation still runs with full access, and
+    /// adds it to `ended`. `request` is the message that waits for that, null
+    /// for a command. False when Verde's Codex isn't the one it ran in any more.
+    pub fn endOlderThread(self: *Client, older: codex_full_access.Older, request: ?provider_types.SendPromptRequest, ended: *codex_full_access.Ended) !bool {
+        try self.ensureConnected();
+        if (self.owned_server_generation != older.server) return false;
+        var use: codex_full_access.Use = .{};
+        defer use.release();
+        if (!(if (request) |message| try self.takeForMessage(&use, older.thread_id, true, message) else try codex_full_access.take(older.server, older.thread_id, &use, .command, false) == .first_supervised)) return true;
+        if (self.owned_server_generation != older.server) return false;
+        var arena_state: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena_state.deinit();
+        var change: Switch = .{ .client = self, .arena = arena_state.allocator(), .use = &use, .thread_id = older.thread_id, .wait = .{ .request = request }, .until_ns = inMs(SWITCH_LIMIT_MS / test_limit_divisor) };
+        try change.end();
+        codex_full_access.switched(&use, true);
+        ended.agents += change.agents.items.len;
+        ended.commands = if (ended.commands != null and change.commands != null) ended.commands.? + change.commands.? else null;
+        return true;
     }
 
     /// Codex can end single commands and turns, but not everything a chat
@@ -2589,6 +2603,16 @@ pub const Client = struct {
         /// Returns once Codex has nothing of the chat loaded any more. The chat
         /// itself isn't archived then, whatever else is wrong.
         fn end(self: *Switch) !void {
+            self.endFallible() catch |err| return switch (err) {
+                error.CodexTurnInterrupted, error.CodexThreadActiveWriter => err,
+                else => if (codex_reviewer.refusalText(err) != null) err else {
+                    runtime_log.diagnostic("a Codex chat was not switched to supervised: {s}", .{@errorName(err)});
+                    return error.CodexNotAllEnded;
+                },
+            };
+        }
+
+        fn endFallible(self: *Switch) !void {
             while (!codex_full_access.shortsAreOver(self.use)) {
                 if (isOver(self.until_ns)) return error.CodexNotAllEnded;
                 sleepMs(5);
@@ -10143,6 +10167,67 @@ test "a Codex chat is switched to supervised again when something came in betwee
             try std.testing.expect(std.mem.indexOf(u8, codex.log.items, "\"turnId\":\"old\"").? < std.mem.indexOf(u8, codex.log.items, "\"turn/start\"").?);
         }
         try std.testing.expectEqualStrings("1 sub-agent.", first.line[std.mem.indexOf(u8, first.line, "had: ").? + 5 ..][0..12]);
+    }
+}
+
+test "what a chat's earlier Codex conversation has with full access can be ended without it" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var t: AtOnceTest = .{};
+    const codex = t.codex();
+    codex.count = 2;
+    codex.chats[1] = .{ .loaded = true, .parent = 0 };
+    try t.keys.start(true);
+    var review: AtOnceTest.Job = .{ .what = .{ .command = .review } };
+    defer t.stop(&.{&review});
+    var full = try AtOnceTest.once(AtOnceTest.FULL);
+    full.forget();
+    codex.chats[0].background = true;
+    codex.clearLog();
+
+    var client = try Client.init(allocator, .{ .launch_on_connect = false });
+    defer client.deinit();
+    var older: codex_full_access.Older = .{ .thread_id = "c-0", .server = shared_server_state.generation };
+    var ended: codex_full_access.Ended = .{};
+    // It is at work: a command says so, a message waits.
+    codex.commands_stay = true;
+    try review.begin();
+    try codex.waitAsked(.{ .request = "\"review/start\"" }, 1);
+    try std.testing.expectError(error.CodexChatBusy, client.endOlderThread(older, null, &ended));
+    try std.testing.expectEqual(@as(usize, 0), codex.asked("\"thread/archive\""));
+    codex_full_access.endCommands(older.server, "c-0");
+    try review.end();
+
+    try std.testing.expect(try client.endOlderThread(older, .{ .prompt = "" }, &ended));
+    try std.testing.expectEqual(codex_full_access.Ended{ .agents = 1, .commands = 1 }, ended);
+    for (codex.chats[0..2]) |chat| try std.testing.expect(!chat.loaded and !chat.archived);
+    try std.testing.expectEqual(@as(usize, 1), codex.asked("\"thread/archive\""));
+    // Then nothing is left to do, and the conversation can be used.
+    try std.testing.expect(try client.endOlderThread(older, .{ .prompt = "" }, &ended));
+    try std.testing.expectEqual(@as(usize, 1), codex.asked("\"thread/archive\""));
+    var next = try AtOnceTest.once(AtOnceTest.SUPERVISED);
+    next.forget();
+    // Another Codex has nothing of it.
+    older.server += 1;
+    try std.testing.expect(!try client.endOlderThread(older, .{ .prompt = "" }, &ended));
+}
+
+test "nothing stays known of a Codex conversation that got no message" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    for ([_]bool{ true, false }) |refused| {
+        var t: AtOnceTest = .{};
+        t.codex().count = 0;
+        t.codex().refuses_turn = if (refused) "no" else null;
+        try t.keys.start(true);
+        defer t.stop(&.{});
+        if (AtOnceTest.once(.{ .new = true })) |job| {
+            var done = job;
+            done.forget();
+        } else |_| try std.testing.expect(refused);
+        t.codex().refuses_turn = null;
+        var next = try AtOnceTest.once(AtOnceTest.SUPERVISED);
+        next.forget();
+        try std.testing.expectEqual(@as(usize, @intFromBool(!refused)), t.codex().asked("\"thread/archive\""));
     }
 }
 

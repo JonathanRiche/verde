@@ -6728,7 +6728,13 @@ pub const Daemon = struct {
             },
             .thread_upsert => pauseGoalsOfLoweredChats(self, service),
             // It is another chat now, and must be given its own key.
-            .thread_move => |request| codex_chat_keys.forgetChat(&self.chat_keys, .{ .workspace_id = request.workspace_id, .thread_id = request.local_thread_id }),
+            .thread_move => |request| {
+                codex_chat_keys.forgetChat(&self.chat_keys, .{ .workspace_id = request.workspace_id, .thread_id = request.local_thread_id });
+                try codex_full_access.moved(
+                    .{ .workspace_id = request.workspace_id, .thread_id = request.local_thread_id },
+                    .{ .workspace_id = request.target_workspace_id, .thread_id = request.local_thread_id },
+                );
+            },
             else => {},
         }
         if (access) |grant| return try okValueResponse(self.allocator, id_value, .{
@@ -12529,6 +12535,10 @@ pub const Daemon = struct {
         var provider_client = send_runner.connectProvider(self.allocator, request.provider, request.project_path, true) catch |err|
             return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_PROVIDER_UNAVAILABLE, @errorName(err));
         defer provider_client.deinit();
+        // The others use no chat, or aren't run in a supervised one.
+        const uses_chat = request.provider == .codex and chat.supervised and chat.found and request.command != .usage and request.command != .shell;
+        if (uses_chat) endOlderCodexThreads(self, .{ .workspace_id = chat.workspace_id, .thread_id = chat.thread_id }, request.thread_id, null, SlashCommandChat.say, &chat) catch |err|
+            return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_PROVIDER_UNAVAILABLE, providerErrorText(err));
         const result = provider_client.runSlashCommand(self.allocator, .{
             .thread_id = request.thread_id,
             .cwd = request.project_path,
@@ -20293,6 +20303,10 @@ fn companionResponse(daemon: *Daemon, id_value: std.json.Value, method: []const 
                 break :blk result;
             };
             codex_chat_keys.forgetChat(&daemon.chat_keys, .{ .workspace_id = companions.HOME_WORKSPACE_ID, .thread_id = current.thread_id });
+            try codex_full_access.moved(
+                .{ .workspace_id = companions.HOME_WORKSPACE_ID, .thread_id = current.thread_id },
+                .{ .workspace_id = companions.HOME_WORKSPACE_ID, .thread_id = created.companion.thread_id },
+            );
             daemon.appendJournalEntry(.companions, id, null, .{ .store = created.store_revision });
             return try okValueResponse(allocator, id_value, .{ .revision = created.revision, .companion = created.companion });
         },
@@ -22939,6 +22953,8 @@ const SlashCommandChat = struct {
         defer arena.deinit();
         const now = find(self.daemon, arena.allocator(), self.request);
         if (!now.found) return .unknown;
+        if (self.request.provider == .codex) if (self.request.thread_id) |id|
+            codex_full_access.belongs(id, .{ .workspace_id = now.workspace_id, .thread_id = now.thread_id }) catch return .unknown;
         return if (now.supervised) .supervised else .full_access;
     }
 
@@ -33418,6 +33434,68 @@ test "a daemon that is told to stop is noticed after its agent is gone" {
     try std.testing.expect(terminationSignalArrives());
 }
 
+fn runForChat(daemon: *Daemon, turn: *ChatTurn, request: send_runner.Request, sink: send_runner.Sink) !send_runner.Result {
+    if (request.access_mode == .supervised) try endOlderCodexThreads(
+        daemon,
+        .{ .workspace_id = turn.workspace_id, .thread_id = turn.local_thread_id },
+        if (request.provider == .codex) request.provider_thread_id else null,
+        .{ .prompt = "", .stream_context = sink.context, .on_stream_event = sink.on_stream_event, .on_should_stop = sink.on_should_stop, .on_user_stop = sink.on_user_stop },
+        sink.on_stream_event.?,
+        sink.context,
+    );
+    return send_runner.run(daemon.allocator, request, sink);
+}
+
+/// A chat begins another Codex conversation in a new folder, and leaves Codex
+/// for another agent. What it still runs with full access in an earlier one ends
+/// before it goes on supervised. `request` is null for a command. Take no lock
+/// before calling.
+fn endOlderCodexThreads(daemon: *Daemon, chat: codex_full_access.Owner, current: ?[]const u8, request: ?harness.types.SendPromptRequest, say: *const fn (?*anyopaque, harness.StreamEvent) void, context: ?*anyopaque) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(daemon.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const older = try olderCodexThreads(daemon, arena, chat, current);
+    if (older.len == 0) return;
+    var client = send_runner.connectProvider(daemon.allocator, .codex, "", false) catch |err| {
+        if (err != error.NotConnected) return error.CodexNotAllEnded;
+        // It isn't running, so nothing it ran is.
+        for (older) |thread| codex_full_access.forget(thread);
+        return;
+    };
+    defer client.deinit();
+    var ended: codex_full_access.Ended = .{};
+    for (older) |thread| {
+        const same_codex = client.codex.endOlderThread(thread, request, &ended) catch |err| switch (err) {
+            // It isn't running, so nothing it ran is.
+            error.NotConnected => false,
+            error.CodexTurnInterrupted => return err,
+            else => return if (codex_reviewer.refusalText(err) != null) err else error.CodexNotAllEnded,
+        };
+        if (!same_codex) codex_full_access.forget(thread);
+    }
+    if (try codex_full_access.lineAlloc(arena, ended)) |line| say(context, .{ .message = .{ .title = "Supervised chat", .body = line } });
+}
+
+/// Without those another open chat goes on in: that one ends what they run when
+/// it goes on supervised itself.
+fn olderCodexThreads(daemon: *Daemon, arena: std.mem.Allocator, chat: codex_full_access.Owner, current: ?[]const u8) ![]const codex_full_access.Older {
+    const all = try codex_full_access.olderAlloc(arena, chat, current);
+    if (all.len == 0) return all;
+    const service = (daemon.beginStagedAttachmentRequest() catch return error.CodexNotAllEnded) orelse return error.CodexNotAllEnded;
+    defer _ = service.in_flight.fetchSub(1, .monotonic);
+    lockStoreService(service);
+    defer service.mutex.unlock();
+    var older: std.ArrayList(codex_full_access.Older) = .empty;
+    for (all) |thread| {
+        const other = service.store.conn.row(
+            "select 1 from threads t join workspaces w on w.id=t.workspace_id where t.provider=?1 and t.provider_thread_id=?2 and t.archived=0 and not (w.workspace_id=?3 and t.local_thread_id=?4) limit 1",
+            .{ daemon_store.providerCode("codex") catch unreachable, thread.thread_id, chat.workspace_id, chat.thread_id },
+        ) catch return error.CodexNotAllEnded;
+        if (other) |row| row.deinit() else try older.append(arena, thread);
+    }
+    return older.items;
+}
+
 /// Gives the agent this worker is about to run its proof of which chat it is.
 /// Best effort: without a key the turn runs and proves nothing.
 fn beginTurnChatKey(daemon: *Daemon, turn: *ChatTurn) void {
@@ -33558,14 +33636,14 @@ fn chatTurnThread(daemon: *Daemon, turn: *ChatTurn) void {
             .chat_access = chatSinkAccess,
         };
         beginTurnChatKey(daemon, turn);
-        var result = send_runner.run(allocator, provider_request, sink);
+        var result = runForChat(daemon, turn, provider_request, sink);
         // The chat was switched to supervised before the message went out.
         if (result) |_| {} else |err| if (err == error.CodexChatLowered) {
             lockTurn(turn);
             turn.request.access_mode = .supervised;
             turn.mutex.unlock();
             provider_request.access_mode = .supervised;
-            result = send_runner.run(allocator, provider_request, sink);
+            result = runForChat(daemon, turn, provider_request, sink);
         }
         // While what is left of the key can still be told from other numbers.
         if (result) |value| secret_text.hide(@constCast(value.reply_text)) else |_| {}
@@ -35705,6 +35783,8 @@ fn chatStubEnabledFromEnv(allocator: std.mem.Allocator) bool {
 fn chatSinkThreadId(context: ?*anyopaque, thread_id: []const u8) void {
     const turn = chatTurnFromContext(context) orelse return;
     const allocator = turn.allocator;
+    if (turn.request.provider == .codex) codex_full_access.belongs(thread_id, .{ .workspace_id = turn.workspace_id, .thread_id = turn.local_thread_id }) catch |err|
+        log.warn("not noted whose Codex conversation it is: {s}", .{@errorName(err)});
     lockTurn(turn);
     if (turn.provider_thread_id) |old| {
         if (std.mem.eql(u8, old, thread_id)) {
@@ -49738,6 +49818,109 @@ test "a chat opened without a model gets its opener's level and the usual model"
             try std.testing.expectEqualStrings(@tagName(case.level), try A.saved(&daemon, arena, chat));
         }
     }
+}
+
+test "what a chat's earlier Codex conversations still run ends before it goes on supervised" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    daemon.test_force_chat_stub = true;
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    const home = companions.HOME_WORKSPACE_ID;
+    const T = struct {
+        /// What a turn with full access in this conversation leaves behind.
+        fn ran(d: *Daemon, workspace_id: []const u8, chat: []const u8, conversation: []const u8) !void {
+            const turn = try appendTestChatTurn(d, std.testing.allocator, "t", workspace_id, "/a", "t", "hi", .running, 1);
+            defer d.chat_turns.pop().?.deinit(std.testing.allocator);
+            std.testing.allocator.free(turn.local_thread_id);
+            turn.local_thread_id = try std.testing.allocator.dupe(u8, chat);
+            turn.request.provider = .codex;
+            // A chat that had the conversation before Verde started, too.
+            turn.provider_thread_id = try std.testing.allocator.dupe(u8, conversation);
+            var use: codex_full_access.Use = .{};
+            _ = try codex_full_access.take(1, conversation, &use, .message, true);
+            use.sent = true;
+            chatSinkThreadId(turn, conversation);
+            use.release();
+        }
+
+        fn older(d: *Daemon, a: std.mem.Allocator, workspace_id: []const u8, chat: []const u8, current: ?[]const u8) !usize {
+            return (try olderCodexThreads(d, a, .{ .workspace_id = workspace_id, .thread_id = chat }, current)).len;
+        }
+
+        fn save(d: *Daemon, a: std.mem.Allocator, workspace_id: []const u8, chat: []const u8, conversation: ?[]const u8) !void {
+            const svc = d.store_service.?;
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            _ = try svc.store.upsertWorkspace(.{ .mutation = .{ .request_key = try a.print("w{s}", .{workspace_id}), .client_id = "daemon" }, .workspace = .{ .workspace_id = workspace_id, .label = workspace_id, .path = try a.print("/{s}", .{workspace_id}) } });
+            _ = try svc.store.upsertThread(.{
+                .mutation = .{ .request_key = try a.print("{s}{s}{s}", .{ workspace_id, chat, conversation orelse "" }), .client_id = "daemon" },
+                .workspace_id = workspace_id,
+                .thread = .{ .local_thread_id = chat, .title = "t", .provider = "codex", .harness = "local_cli", .provider_thread_id = conversation },
+            });
+        }
+    };
+
+    // Another folder: the app begins a new conversation, and may not have saved
+    // that yet.
+    try T.save(&daemon, arena, "ws", "a", "x-1");
+    try T.save(&daemon, arena, "ws", "b", "x-2");
+    try T.ran(&daemon, "ws", "a", "x-1");
+    try std.testing.expectEqual(@as(usize, 0), try T.older(&daemon, arena, "ws", "a", "x-1"));
+    try std.testing.expectEqual(@as(usize, 1), try T.older(&daemon, arena, "ws", "a", "x-new"));
+    // Another agent.
+    try std.testing.expectEqual(@as(usize, 1), try T.older(&daemon, arena, "ws", "a", null));
+    // An open chat goes on in it, until that one is archived or has another.
+    try T.ran(&daemon, "ws", "a", "x-2");
+    try std.testing.expectEqual(@as(usize, 1), try T.older(&daemon, arena, "ws", "a", null));
+    try T.save(&daemon, arena, "ws", "b", "x-3");
+    try std.testing.expectEqual(@as(usize, 2), try T.older(&daemon, arena, "ws", "a", null));
+
+    // The chat moves to another workspace.
+    try T.save(&daemon, arena, "other", "c", null);
+    const from: codex_full_access.Owner = .{ .workspace_id = "ws", .thread_id = "a" };
+    const client_id = try registerTestClientId(&daemon, allocator);
+    defer allocator.free(client_id);
+    const moved = try testPrRpc(&daemon, arena, "chat.thread.move", .{ .mutation = .{ .request_key = "m", .client_id = client_id, .expected_revision = null }, .workspace_id = "ws", .local_thread_id = "a", .target_workspace_id = "other" });
+    _ = try testIssueResult(moved);
+    try std.testing.expectEqual(@as(usize, 0), (try codex_full_access.olderAlloc(arena, from, null)).len);
+    try std.testing.expectEqual(@as(usize, 2), try T.older(&daemon, arena, "other", "a", null));
+
+    // A companion's new conversation. The old chat stays, archived.
+    const her = blk: {
+        const svc = daemon.store_service.?;
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        break :blk (try companions.create(&svc.store, std.testing.io, arena, root, .{ .name = "Juniper", .provider = "codex", .model = "gpt-5" }, 1)).companion;
+    };
+    try T.ran(&daemon, home, her.thread_id, "x-4");
+    const renewed = try testIssueResult(try testPrRpc(&daemon, arena, companions.METHOD_NEW_CONVERSATION, .{ .id = her.id }));
+    const next = renewed.get("companion").?.object.get("thread_id").?.string;
+    try std.testing.expectEqual(@as(usize, 1), try T.older(&daemon, arena, home, next, null));
+
+    // No Codex runs, so nothing of them does, and none is started. Without an
+    // answer from the store nothing goes out.
+    const Said = struct {
+        fn say(_: ?*anyopaque, _: harness.StreamEvent) void {
+            unreachable;
+        }
+    };
+    const chat: codex_full_access.Owner = .{ .workspace_id = home, .thread_id = next };
+    try endOlderCodexThreads(&daemon, chat, null, null, Said.say, null);
+    try std.testing.expectEqual(@as(usize, 0), (try codex_full_access.olderAlloc(arena, chat, null)).len);
+    detachTestStoreService(&daemon);
+    const last: codex_full_access.Owner = .{ .workspace_id = "other", .thread_id = "a" };
+    try std.testing.expectError(error.CodexNotAllEnded, endOlderCodexThreads(&daemon, last, null, null, Said.say, null));
+    for (try codex_full_access.olderAlloc(arena, last, null)) |thread| codex_full_access.forget(thread);
 }
 
 test "a companion's new conversation keeps the access of the one before" {
