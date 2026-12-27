@@ -2326,6 +2326,7 @@ test {
     _ = @import("providers/codex.zig");
     _ = @import("providers/codex_chat_keys.zig");
     _ = @import("providers/codex_launch.zig");
+    _ = @import("providers/codex_orphans.zig");
     _ = @import("providers/codex_peer.zig");
     _ = @import("providers/codex_project.zig");
     _ = @import("providers/codex_reviewer.zig");

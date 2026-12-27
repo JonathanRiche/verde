@@ -10,6 +10,10 @@
 //!
 //! platform/daemon_guard.zig ends a server soon after its daemon. This is for
 //! one that is still finishing a turn and for those of an older Verde.
+//!
+//! Only a server that names the Verde that started it is ended, and only when
+//! that Verde has verifiably ended. All else is left alone, such as a server
+//! that a person started, one without the marker, and one in a container.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -52,43 +56,29 @@ pub const Candidate = struct {
     /// argv without argv[0].
     args: []const []const u8,
     owner: ?Identity,
-    session_id: ?u32,
+    /// Whether its process numbers and times mean the same as this process's.
+    /// Not in a container: its Verde has another number out here.
+    comparable: bool,
 };
 
 pub const Verdict = enum { keep, reap };
 
 /// Pure decision so it can be tested without real processes.
-/// `owner_alive` reports whether a marked owner still runs with the same
-/// start time; `session_leader_alive` covers servers spawned before the
-/// marker existed, which Verde launched as `app-server --listen ws://127.0.0.1:N`
-/// inside the daemon's own session.
-pub fn classify(
-    candidate: Candidate,
-    self_identity: ?Identity,
-    self_session: ?u32,
-    owner_alive: *const fn (Identity) bool,
-    session_leader_alive: *const fn (u32) bool,
-) Verdict {
-    if (!isVerdeAppServerArgs(candidate.args, candidate.owner != null)) return .keep;
-    if (candidate.owner) |owner| {
-        if (self_identity) |me| {
-            if (owner.pid == me.pid and owner.start_time == me.start_time) return .keep;
-        }
-        return if (owner_alive(owner)) .keep else .reap;
+/// `owner_alive` reports whether an owner still runs with the same start time.
+pub fn classify(candidate: Candidate, self_identity: ?Identity, owner_alive: *const fn (Identity) bool) Verdict {
+    if (!isVerdeAppServerArgs(candidate.args)) return .keep;
+    const owner = candidate.owner orelse return .keep;
+    if (!candidate.comparable) return .keep;
+    if (self_identity) |me| {
+        if (owner.pid == me.pid and owner.start_time == me.start_time) return .keep;
     }
-    // Unmarked legacy server: only Verde's exact launch shape, only once the
-    // session it was launched in has lost its leader (the old daemon).
-    const sid = candidate.session_id orelse return .keep;
-    if (self_session) |mine| if (mine == sid) return .keep;
-    return if (session_leader_alive(sid)) .keep else .reap;
+    return if (owner_alive(owner)) .keep else .reap;
 }
 
-fn isVerdeAppServerArgs(args: []const []const u8, marked: bool) bool {
+fn isVerdeAppServerArgs(args: []const []const u8) bool {
     if (args.len < 3) return false;
     if (!std.mem.eql(u8, args[0], "app-server") or !std.mem.eql(u8, args[1], "--listen")) return false;
-    if (!std.mem.startsWith(u8, args[2], "ws://127.0.0.1:")) return false;
-    // Marked servers carry the marker; unmarked ones must match exactly.
-    return marked or args.len == 3;
+    return std.mem.startsWith(u8, args[2], "ws://127.0.0.1:");
 }
 
 pub const ReapResult = struct {
@@ -105,7 +95,6 @@ pub fn reapOrphans(allocator: std.mem.Allocator) ReapResult {
     if (builtin.os.tag != .linux) return .{};
     const self_pid: u32 = @intCast(std.c.getpid());
     const self_identity: ?Identity = if (processStartTime(self_pid)) |start| .{ .pid = self_pid, .start_time = start } else null;
-    const self_session = processSessionId(self_pid);
 
     var threaded = std.Io.Threaded.init_single_threaded;
     const io = threaded.io();
@@ -113,21 +102,23 @@ pub fn reapOrphans(allocator: std.mem.Allocator) ReapResult {
     defer proc_dir.close(io);
 
     var result: ReapResult = .{};
-    var victims: std.ArrayList(u32) = .empty;
+    var victims: std.ArrayList(Identity) = .empty;
     defer victims.deinit(allocator);
     var iterator = proc_dir.iterate();
     while (iterator.next(io) catch null) |entry| {
         const pid = std.fmt.parseInt(u32, entry.name, 10) catch continue;
         if (pid == self_pid) continue;
-        if (!candidateIsOrphan(allocator, pid, self_identity, self_session)) continue;
+        // Read first: what the checks below find belongs to this one.
+        const start = processStartTime(pid) orelse continue;
+        if (!candidateIsOrphan(allocator, pid, self_identity)) continue;
         if (holdsThreadWriterLock(allocator, pid)) {
             log.debug("keeping busy orphaned codex app-server pid={d} until its turn finishes", .{pid});
             result.busy += 1;
             continue;
         }
-        victims.append(allocator, pid) catch break;
+        victims.append(allocator, .{ .pid = pid, .start_time = start }) catch break;
     }
-    for (victims.items) |pid| terminateAndWait(pid);
+    for (victims.items) |victim| terminateAndWait(victim);
     result.reaped = victims.items.len;
     return result;
 }
@@ -174,27 +165,25 @@ pub fn fdinfoHasLock(info: []const u8) bool {
     return false;
 }
 
-fn candidateIsOrphan(allocator: std.mem.Allocator, pid: u32, self_identity: ?Identity, self_session: ?u32) bool {
+fn candidateIsOrphan(allocator: std.mem.Allocator, pid: u32, self_identity: ?Identity) bool {
     var path_buf: [64]u8 = undefined;
     const cmdline = readProcFileAlloc(allocator, std.fmt.bufPrint(&path_buf, "/proc/{d}/cmdline", .{pid}) catch return false) orelse return false;
     defer allocator.free(cmdline);
     // Cheap prefilter before reading the environment.
     var args_storage: [8][]const u8 = undefined;
-    _ = parseCandidate(cmdline, "", null, &args_storage) orelse return false;
+    _ = parseCandidate(cmdline, "", false, &args_storage) orelse return false;
 
     const environ = readProcFileAlloc(allocator, std.fmt.bufPrint(&path_buf, "/proc/{d}/environ", .{pid}) catch return false) orelse return false;
     defer allocator.free(environ);
-    const candidate = parseCandidate(cmdline, environ, processSessionId(pid), &args_storage) orelse return false;
-    const verdict = classify(candidate, self_identity, self_session, ownerAlive, sessionLeaderAlive);
-    if (verdict == .reap) {
-        log.debug("orphaned codex app-server found pid={d} marked={}", .{ pid, candidate.owner != null });
-    }
+    const candidate = parseCandidate(cmdline, environ, sharesNumbers(pid), &args_storage) orelse return false;
+    const verdict = classify(candidate, self_identity, ownerAlive);
+    if (verdict == .reap) log.debug("orphaned codex app-server found pid={d}", .{pid});
     return verdict == .reap;
 }
 
 /// Builds a candidate from raw NUL-separated `/proc/<pid>/cmdline` and
 /// `environ` bytes; null when it is not an `app-server` invocation at all.
-pub fn parseCandidate(cmdline: []const u8, environ: []const u8, session_id: ?u32, args_storage: *[8][]const u8) ?Candidate {
+pub fn parseCandidate(cmdline: []const u8, environ: []const u8, comparable: bool, args_storage: *[8][]const u8) ?Candidate {
     var count: usize = 0;
     var parts = std.mem.splitScalar(u8, std.mem.trimEnd(u8, cmdline, "\x00"), 0);
     _ = parts.next() orelse return null; // argv[0]
@@ -209,7 +198,7 @@ pub fn parseCandidate(cmdline: []const u8, environ: []const u8, session_id: ?u32
     while (vars.next()) |entry| {
         if (std.mem.startsWith(u8, entry, OWNER_ENV ++ "=")) owner = parseOwner(entry[OWNER_ENV.len + 1 ..]);
     }
-    return .{ .args = args_storage[0..count], .owner = owner, .session_id = session_id };
+    return .{ .args = args_storage[0..count], .owner = owner, .comparable = comparable };
 }
 
 fn ownerAlive(owner: Identity) bool {
@@ -217,37 +206,58 @@ fn ownerAlive(owner: Identity) bool {
     return start == owner.start_time;
 }
 
-fn sessionLeaderAlive(sid: u32) bool {
-    if (sid == 0) return true;
-    // A live leader still has a /proc entry whose session is itself.
-    return processSessionId(sid) == sid;
+/// Whether `pid` counts processes and time as this process does. False when
+/// that can't be told.
+fn sharesNumbers(pid: u32) bool {
+    for ([_][]const u8{ "pid", "time" }) |kind| {
+        var own_buffer: [64]u8 = undefined;
+        var its_buffer: [64]u8 = undefined;
+        // A system without this kind has the same one for all.
+        const own = namespaceOf(null, kind, &own_buffer) orelse if (std.mem.eql(u8, kind, "time")) continue else return false;
+        const its = namespaceOf(pid, kind, &its_buffer) orelse return false;
+        if (!std.mem.eql(u8, own, its)) return false;
+    }
+    return true;
 }
 
-fn terminateAndWait(pid: u32) void {
-    const native: std.posix.pid_t = @intCast(pid);
-    log.info("reaping orphaned codex app-server pid={d}", .{pid});
+fn namespaceOf(pid: ?u32, kind: []const u8, buffer: *[64]u8) ?[]const u8 {
+    var path_buffer: [64]u8 = undefined;
+    const path = (if (pid) |number|
+        std.fmt.bufPrintSentinel(&path_buffer, "/proc/{d}/ns/{s}", .{ number, kind }, 0)
+    else
+        std.fmt.bufPrintSentinel(&path_buffer, "/proc/self/ns/{s}", .{kind}, 0)) catch return null;
+    const len = std.c.readlink(path.ptr, buffer, buffer.len);
+    return if (len > 0) buffer[0..@intCast(len)] else null;
+}
+
+fn terminateAndWait(victim: Identity) void {
+    // Its number may be another process's by now.
+    if (!ownerAlive(victim)) return;
+    const native: std.posix.pid_t = @intCast(victim.pid);
+    log.info("reaping orphaned codex app-server pid={d}", .{victim.pid});
     // Verde spawns the server as its own process-group leader; signal the
     // group so `codex-code-mode-host` and friends go with it.
     std.posix.kill(-native, .TERM) catch std.posix.kill(native, .TERM) catch return;
-    if (waitGone(pid, TERM_GRACE_MS)) return;
+    if (waitGone(victim, TERM_GRACE_MS)) return;
+    if (!ownerAlive(victim)) return;
     std.posix.kill(-native, .KILL) catch std.posix.kill(native, .KILL) catch return;
-    _ = waitGone(pid, KILL_GRACE_MS);
+    _ = waitGone(victim, KILL_GRACE_MS);
 }
 
 /// The orphan's parent is init or a subreaper, which reaps it; treat a
 /// zombie as gone because its file locks are already released.
-fn waitGone(pid: u32, budget_ms: u64) bool {
+fn waitGone(process: Identity, budget_ms: u64) bool {
     var waited: u64 = 0;
     while (waited <= budget_ms) : (waited += POLL_MS) {
-        const state = processState(pid) orelse return true;
-        if (state == 'Z' or state == 'X') return true;
+        const stat = readStat(process.pid) orelse return true;
+        if (stat.start_time != process.start_time or stat.state == 'Z' or stat.state == 'X') return true;
         var threaded = std.Io.Threaded.init_single_threaded;
         std.Io.sleep(threaded.io(), .fromMilliseconds(POLL_MS), .awake) catch {};
     }
     return false;
 }
 
-pub const StatFields = struct { state: u8, parent: u32, session: u32, start_time: u64 };
+pub const StatFields = struct { state: u8, parent: u32, start_time: u64 };
 
 pub fn readStat(pid: u32) ?StatFields {
     var path_buf: [64]u8 = undefined;
@@ -262,15 +272,13 @@ pub fn readStat(pid: u32) ?StatFields {
 pub fn parseStat(contents: []const u8) ?StatFields {
     const close = std.mem.lastIndexOfScalar(u8, contents, ')') orelse return null;
     var fields = std.mem.tokenizeScalar(u8, contents[close + 1 ..], ' ');
-    // Field 3 (state) is the first token; the parent is field 4, session 6,
-    // starttime 22.
+    // Field 3 (state) is the first token; the parent is field 4, starttime 22.
     var index: usize = 3;
-    var result: StatFields = .{ .state = 0, .parent = 0, .session = 0, .start_time = 0 };
+    var result: StatFields = .{ .state = 0, .parent = 0, .start_time = 0 };
     while (fields.next()) |field| : (index += 1) {
         switch (index) {
             3 => result.state = if (field.len > 0) field[0] else 0,
             4 => result.parent = std.fmt.parseInt(u32, field, 10) catch return null,
-            6 => result.session = std.fmt.parseInt(u32, field, 10) catch return null,
             22 => {
                 result.start_time = std.fmt.parseInt(u64, field, 10) catch return null;
                 return result;
@@ -283,14 +291,6 @@ pub fn parseStat(contents: []const u8) ?StatFields {
 
 fn processStartTime(pid: u32) ?u64 {
     return (readStat(pid) orelse return null).start_time;
-}
-
-fn processSessionId(pid: u32) ?u32 {
-    return (readStat(pid) orelse return null).session;
-}
-
-fn processState(pid: u32) ?u8 {
-    return (readStat(pid) orelse return null).state;
 }
 
 fn readProcFile(path: []const u8, buffer: []u8) ?[]const u8 {
@@ -338,45 +338,73 @@ fn testAlwaysAlive(_: Identity) bool {
 fn testNeverAlive(_: Identity) bool {
     return false;
 }
-fn testLeaderAlive(_: u32) bool {
-    return true;
-}
-fn testLeaderDead(_: u32) bool {
-    return false;
-}
 
 test "orphaned app-servers are reaped only when their Verde owner is gone" {
-    const verde_args = [_][]const u8{ "app-server", "--listen", "ws://127.0.0.1:47403" };
     const me: Identity = .{ .pid = 100, .start_time = 5 };
-
-    // Our own server is never touched.
-    try std.testing.expectEqual(Verdict.keep, classify(.{ .args = &verde_args, .owner = me, .session_id = 100 }, me, 100, testNeverAlive, testLeaderDead));
-    // A server whose owner still runs belongs to another live Verde.
-    try std.testing.expectEqual(Verdict.keep, classify(.{ .args = &verde_args, .owner = .{ .pid = 7, .start_time = 1 }, .session_id = 7 }, me, 100, testAlwaysAlive, testLeaderDead));
-    // Owner dead (or its pid recycled with another start time): reap.
-    try std.testing.expectEqual(Verdict.reap, classify(.{ .args = &verde_args, .owner = .{ .pid = 7, .start_time = 1 }, .session_id = 7 }, me, 100, testNeverAlive, testLeaderAlive));
-    // Pre-marker server from a dead daemon session: reap.
-    try std.testing.expectEqual(Verdict.reap, classify(.{ .args = &verde_args, .owner = null, .session_id = 42 }, me, 100, testAlwaysAlive, testLeaderDead));
-    // Pre-marker server whose session leader still runs: keep.
-    try std.testing.expectEqual(Verdict.keep, classify(.{ .args = &verde_args, .owner = null, .session_id = 42 }, me, 100, testAlwaysAlive, testLeaderAlive));
-    // Pre-marker server in our own session: keep.
-    try std.testing.expectEqual(Verdict.keep, classify(.{ .args = &verde_args, .owner = null, .session_id = 100 }, me, 100, testAlwaysAlive, testLeaderDead));
-
-    // A password on the socket, on a port that Codex picks, changes none of
-    // this, and is no reason to take an unmarked server for Verde's.
+    const other: Identity = .{ .pid = 7, .start_time = 1 };
+    // As older versions started it, and with a password on a port Codex picks.
+    const plain = [_][]const u8{ "app-server", "--listen", "ws://127.0.0.1:47403" };
     const locked = [_][]const u8{ "app-server", "--listen", "ws://127.0.0.1:0", "--ws-auth", "capability-token", "--ws-token-sha256", "6162" };
-    try std.testing.expectEqual(Verdict.keep, classify(.{ .args = &locked, .owner = me, .session_id = 100 }, me, 100, testNeverAlive, testLeaderDead));
-    try std.testing.expectEqual(Verdict.keep, classify(.{ .args = &locked, .owner = .{ .pid = 7, .start_time = 1 }, .session_id = 7 }, me, 100, testAlwaysAlive, testLeaderDead));
-    try std.testing.expectEqual(Verdict.reap, classify(.{ .args = &locked, .owner = .{ .pid = 7, .start_time = 1 }, .session_id = 7 }, me, 100, testNeverAlive, testLeaderAlive));
-    try std.testing.expectEqual(Verdict.keep, classify(.{ .args = &locked, .owner = null, .session_id = 9 }, me, 100, testNeverAlive, testLeaderDead));
+    for ([_][]const []const u8{ &plain, &locked }) |args| {
+        // Our own server is never touched.
+        try std.testing.expectEqual(Verdict.keep, classify(.{ .args = args, .owner = me, .comparable = true }, me, testNeverAlive));
+        // A server whose owner still runs belongs to another live Verde.
+        try std.testing.expectEqual(Verdict.keep, classify(.{ .args = args, .owner = other, .comparable = true }, me, testAlwaysAlive));
+        // Owner dead (or its pid recycled with another start time): reap.
+        try std.testing.expectEqual(Verdict.reap, classify(.{ .args = args, .owner = other, .comparable = true }, me, testNeverAlive));
+        // In a container the owner's number says nothing out here.
+        try std.testing.expectEqual(Verdict.keep, classify(.{ .args = args, .owner = other, .comparable = false }, me, testNeverAlive));
+        // Without the marker nothing says that Verde started it.
+        try std.testing.expectEqual(Verdict.keep, classify(.{ .args = args, .owner = null, .comparable = true }, me, testNeverAlive));
+    }
 
-    // Never touch the user's own Codex servers.
-    const managed = [_][]const u8{ "app-server", "--listen", "unix://", "--managed-daemon" };
-    try std.testing.expectEqual(Verdict.keep, classify(.{ .args = &managed, .owner = null, .session_id = 9 }, me, 100, testNeverAlive, testLeaderDead));
-    const extra_flags = [_][]const u8{ "app-server", "--listen", "ws://127.0.0.1:1", "--analytics-default-enabled" };
-    try std.testing.expectEqual(Verdict.keep, classify(.{ .args = &extra_flags, .owner = null, .session_id = 9 }, me, 100, testNeverAlive, testLeaderDead));
-    const tui = [_][]const u8{"resume"};
-    try std.testing.expectEqual(Verdict.keep, classify(.{ .args = &tui, .owner = null, .session_id = 9 }, me, 100, testNeverAlive, testLeaderDead));
+    // Never touch the user's own Codex, also when a marked Codex started it.
+    for ([_][]const []const u8{
+        &.{ "app-server", "--listen", "unix://", "--managed-daemon" },
+        &.{"resume"},
+        &.{ "exec", "--json", "hi" },
+    }) |args| for ([_]?Identity{ null, other }) |owner| {
+        try std.testing.expectEqual(Verdict.keep, classify(.{ .args = args, .owner = owner, .comparable = true }, me, testNeverAlive));
+    };
+}
+
+test "a process in a container is told apart from those around it" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    try std.testing.expect(sharesNumbers(@intCast(std.c.getpid())));
+    var told: [2]std.c.fd_t = undefined;
+    try std.testing.expect(std.c.pipe(&told) == 0);
+    defer _ = std.c.close(told[0]);
+    const outer = std.c.fork();
+    if (outer == 0) {
+        var inner: std.c.pid_t = 0;
+        // The next child is the first process of a container.
+        if (linux.errno(linux.unshare(linux.CLONE.NEWUSER | linux.CLONE.NEWPID)) == .SUCCESS) {
+            inner = std.c.fork();
+            if (inner == 0) {
+                _ = std.c.close(told[1]);
+                @import("platform_runtime").sleepMillis(20_000);
+                std.c._exit(0);
+            }
+        }
+        _ = std.c.write(told[1], std.mem.asBytes(&inner), @sizeOf(std.c.pid_t));
+        _ = std.c.close(told[1]);
+        if (inner > 0) _ = std.c.waitpid(inner, null, 0);
+        std.c._exit(0);
+    }
+    _ = std.c.close(told[1]);
+    try std.testing.expect(outer > 0);
+    var inner: std.c.pid_t = 0;
+    const got = std.c.read(told[0], std.mem.asBytes(&inner), @sizeOf(std.c.pid_t));
+    defer {
+        if (inner > 0) std.posix.kill(inner, .KILL) catch {};
+        _ = std.c.waitpid(outer, null, 0);
+    }
+    try std.testing.expect(got == @sizeOf(std.c.pid_t));
+    // This system lets no one make one.
+    if (inner <= 0) return error.SkipZigTest;
+    try std.testing.expect(processStartTime(@intCast(inner)) != null);
+    try std.testing.expect(!sharesNumbers(@intCast(inner)));
 }
 
 test "proc stat parsing tolerates spaces and parentheses in the command name" {
@@ -384,7 +412,6 @@ test "proc stat parsing tolerates spaces and parentheses in the command name" {
     const parsed = parseStat(stat).?;
     try std.testing.expectEqual(@as(u8, 'S'), parsed.state);
     try std.testing.expectEqual(@as(u32, 1200), parsed.parent);
-    try std.testing.expectEqual(@as(u32, 1844034), parsed.session);
     try std.testing.expectEqual(@as(u64, 987654), parsed.start_time);
     try std.testing.expectEqual(@as(?Identity, .{ .pid = 12, .start_time = 34 }), parseOwner("12:34"));
     try std.testing.expect(parseOwner("garbage") == null);
@@ -405,19 +432,19 @@ test "proc bytes parse into an app-server candidate with its owner marker" {
     var storage: [8][]const u8 = undefined;
     const cmdline = "/home/u/.local/bin/codex\x00app-server\x00--listen\x00ws://127.0.0.1:47403\x00";
     const environ = "PATH=/usr/bin\x00" ++ OWNER_ENV ++ "=6:71191760\x00HOME=/home/u\x00";
-    const marked = parseCandidate(cmdline, environ, 6, &storage).?;
+    const marked = parseCandidate(cmdline, environ, true, &storage).?;
     try std.testing.expectEqual(@as(usize, 3), marked.args.len);
     try std.testing.expectEqualStrings("ws://127.0.0.1:47403", marked.args[2]);
     try std.testing.expectEqual(@as(?Identity, .{ .pid = 6, .start_time = 71191760 }), marked.owner);
-    const unmarked = parseCandidate(cmdline, "PATH=/usr/bin\x00", 6, &storage).?;
+    const unmarked = parseCandidate(cmdline, "PATH=/usr/bin\x00", true, &storage).?;
     try std.testing.expect(unmarked.owner == null);
     // The whole command line of a server with a socket password still fits.
     const locked = "/usr/bin/codex\x00app-server\x00--listen\x00ws://127.0.0.1:0\x00--ws-auth\x00capability-token\x00--ws-token-sha256\x006162\x00";
-    const locked_candidate = parseCandidate(locked, environ, 6, &storage).?;
+    const locked_candidate = parseCandidate(locked, environ, true, &storage).?;
     try std.testing.expectEqual(@as(usize, 7), locked_candidate.args.len);
     try std.testing.expectEqual(@as(?Identity, .{ .pid = 6, .start_time = 71191760 }), locked_candidate.owner);
-    try std.testing.expect(parseCandidate("/usr/bin/codex\x00resume\x00", "", 6, &storage) == null);
-    try std.testing.expect(parseCandidate("", "", 6, &storage) == null);
+    try std.testing.expect(parseCandidate("/usr/bin/codex\x00resume\x00", "", true, &storage) == null);
+    try std.testing.expect(parseCandidate("", "", true, &storage) == null);
 }
 
 test "only an active lock on a thread writer file marks an orphan busy" {
