@@ -874,7 +874,46 @@ fn supervisedNotice(look: *supervised_notice.Look, env: *const std.process.Envir
     } else if (general) |permission| {
         _ = try addWideRules(&rules, permission, "", "", file, every_kind);
     }
-    return rules.text();
+    try addHooks(look, settings, workspace, folder, real_cwd);
+    return supervised_notice.joinAlloc(look.arena, &.{ try rules.text(), try look.text() });
+}
+
+/// A hook can answer in the person's place too. fx runs hooks only if the person
+/// switched them on, and only those of files the person trusted as they are.
+fn addHooks(look: *supervised_notice.Look, settings: std.json.Value, workspace: std.json.Value, folder: []const u8, cwd: []const u8) error{OutOfMemory}!void {
+    const on = for ([_]std.json.Value{ workspace, settings }) |place| {
+        const experimental = supervised_notice.field(place, "experimental") orelse continue;
+        break supervised_notice.field(experimental, "hooks") orelse continue;
+    } else return;
+    if (on != .bool or !on.bool) return;
+    const in_project = ".fx/hooks.json";
+    const own_file = try look.path(&.{ folder, "hooks.json" });
+    const project_file = try look.path(&.{ cwd, in_project });
+    if (try hooksAnswer(look, folder, own_file)) try look.add(&look.own, "Your own fx hooks can approve commands, and Verde can't turn that off.");
+    if (!std.mem.eql(u8, try look.realPath(own_file), try look.realPath(project_file)) and try hooksAnswer(look, folder, project_file)) try look.add(&look.project, in_project);
+}
+
+fn hooksAnswer(look: *supervised_notice.Look, folder: []const u8, file: []const u8) error{OutOfMemory}!bool {
+    const hooks = switch (try look.readJson(file)) {
+        .found => |content| supervised_notice.field(content, "hooks") orelse return false,
+        .absent, .unreadable => return false,
+    };
+    for ([_][]const u8{ "PreToolUse", "PermissionRequest" }) |event| {
+        if (supervised_notice.anyCommandHook(supervised_notice.field(hooks, event) orelse continue)) break;
+    } else return false;
+    const trust = switch (try look.readJson(try look.path(&.{ folder, "hooks-trust.json" }))) {
+        .found => |trust| trust,
+        .absent => return false,
+        .unreadable => return true,
+    };
+    const approved = supervised_notice.field(trust, "approved") orelse return false;
+    if (approved != .array) return false;
+    const real = try look.realPath(file);
+    for (approved.array.items) |entry| {
+        const path = supervised_notice.stringField(entry, "path") orelse continue;
+        if (std.mem.eql(u8, path, file) or std.mem.eql(u8, path, real)) return true;
+    }
+    return false;
 }
 
 const Kind = supervised_notice.WideRules.Kind;
@@ -1616,6 +1655,36 @@ test "fx supervised chats go by the settings of their own folder first" {
     try std.testing.expect(try supervisedNotice(&look, &env, project) == null);
     try folders.put("other/settings.json", "{\"permission\":{\"edit\":\"allow\"}}");
     try std.testing.expect(std.mem.indexOf(u8, (try supervisedNotice(&look, &env, project)).?, "/other/settings.json`") != null);
+}
+
+test "fx supervised chats name trusted hooks that can approve commands" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var folders: supervised_notice.TestFolders = try .init();
+    defer folders.deinit();
+    const arena = folders.arena.allocator();
+    const OWN = "Your own fx hooks can approve commands, and Verde can't turn that off. Commands may run here without asking you.";
+    const PROJECT = "This project's `.fx/hooks.json` can approve commands, and Verde can't turn that off. Commands may run here without asking you.";
+    const ON = "{\"experimental\":{\"hooks\":true}}";
+    for ([_]struct { []const u8, []const u8, []const u8, []const u8, ?[]const u8 }{
+        .{ ON, "project", "PreToolUse", "project", PROJECT },
+        .{ ON, "project", "PermissionRequest", "project", PROJECT },
+        .{ ON, "home", "PreToolUse", "home", OWN },
+        // Not trusted, not switched on, or hooks that answer nothing.
+        .{ ON, "project", "PreToolUse", "home", null },
+        .{ "{}", "project", "PreToolUse", "project", null },
+        .{ ON, "project", "PostToolUse", "project", null },
+        .{ try arena.print("{{\"workspaces\":{{\"{s}\":{{\"experimental\":{{\"hooks\":true}}}}}}}}", .{try folders.path("project")}), "project", "PreToolUse", "project", PROJECT },
+        .{ try arena.print("{{\"experimental\":{{\"hooks\":true}},\"workspaces\":{{\"{s}\":{{\"experimental\":{{\"hooks\":false}}}}}}}}", .{try folders.path("project")}), "project", "PreToolUse", "project", null },
+        .{ "{\"experimental\":{\"hooks\":true},\"permission\":{\"bash\":\"allow\"}}", "project", "PreToolUse", "project", "Your fx settings allow every command (`\"bash\": \"allow\"` in `~/.fx/settings.json`), so fx doesn't ask before it runs most commands here. Remove that entry to be asked again. " ++ PROJECT },
+    }) |case| {
+        try folders.remove("home/.fx");
+        try folders.remove("project/.fx");
+        try folders.put("home/.fx/settings.json", case[0]);
+        try folders.put(try arena.print("{s}/.fx/hooks.json", .{case[1]}), try arena.print("{{\"hooks\":{{\"{s}\":[{{\"matcher\":\"*\",\"hooks\":[{{\"type\":\"command\",\"command\":\"true\"}}]}}]}}}}", .{case[2]}));
+        const trusted = try folders.path(try arena.print("{s}/.fx/hooks.json", .{case[3]}));
+        try folders.put("home/.fx/hooks-trust.json", try arena.print("{{\"version\":1,\"approved\":[{{\"path\":\"{s}\"}}]}}", .{trusted}));
+        try folders.expectNotice(case[4], "project", supervisedNotice, .{});
+    }
 }
 
 test "only a supervised fx turn says what the person's rules allow" {
