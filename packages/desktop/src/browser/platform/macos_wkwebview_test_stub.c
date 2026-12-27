@@ -86,6 +86,11 @@ int verde_macos_webview_has_focus(void *handle) {
     return 0;
 }
 
+int verde_macos_webview_owns_cursor(void *handle) {
+    (void)handle;
+    return 0;
+}
+
 char *verde_macos_webview_appkit_diagnostics(void *handle) {
     (void)handle;
     return NULL;

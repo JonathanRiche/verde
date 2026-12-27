@@ -59,6 +59,11 @@ int verde_windows_webview2_has_focus(void *handle) {
     return handle != NULL;
 }
 
+int verde_windows_webview2_owns_cursor(void *handle) {
+    (void)handle;
+    return 0;
+}
+
 int verde_windows_webview2_is_ready(void *handle) {
     return handle != NULL;
 }
