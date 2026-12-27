@@ -1715,7 +1715,7 @@ fn browserPlaceResponse(allocator: std.mem.Allocator, id_value: std.json.Value, 
         else => return try browserTargetError(allocator, id_value, err),
     } orelse if (stringParam(params, "thread_id") == null) state.browserPaneIdInWorkspace(project_index) else null;
     const project = &state.project_controller.projects.items[project_index];
-    return try okValueResponse(allocator, id_value, .{ .pane_id = pane_id, .workspace_id = project.id, .workspace_name = project.name });
+    return try okValueResponse(allocator, id_value, .{ .pane_id = pane_id, .workspace_id = project.id, .workspace_name = project.label });
 }
 
 /// Browser pane a command addresses. An explicit `pane_id` wins; `thread_id`
@@ -1882,6 +1882,7 @@ test "no answer to an agent that needs a yes for the browser's pages says what i
     // The word is wherever the browser keeps something of a page.
     const word = "tulip";
     const address = "https://" ++ word ++ ".example/";
+    const chat_pane_id = layout.focused_pane_id.?;
     const pane_id = try layout.ensureDockedBrowserPane(allocator, layout.focusedTabId().?);
     const tab = try layout.paneByIdMutable(pane_id).?.ref.browser.ensureTab(allocator);
     try tab.setUrl(allocator, address);
@@ -1906,8 +1907,10 @@ test "no answer to an agent that needs a yes for the browser's pages says what i
 
     const of_pane = try std.fmt.allocPrint(allocator, "{{\"workspace\":\"ws-target\",\"workspace_id\":\"ws-target\",\"pane_id\":{d}}}", .{pane_id});
     defer allocator.free(of_pane);
+    const of_chat = try std.fmt.allocPrint(allocator, "{{\"workspace\":\"ws-target\",\"workspace_id\":\"ws-target\",\"pane_id\":{d}}}", .{chat_pane_id});
+    defer allocator.free(of_chat);
     var told_all: usize = 0;
-    for ([_][]const u8{ "{}", "{\"workspace\":\"ws-target\"}", of_pane }) |params| for (action_gate.APP_READS) |method| {
+    for ([_][]const u8{ "{}", "{\"workspace\":\"ws-target\"}", of_pane, of_chat }) |params| for (action_gate.APP_READS) |method| {
         errdefer std.debug.print("{s}\n", .{method});
         const request = try std.fmt.allocPrint(allocator, "{{\"id\":1,\"method\":\"{s}\",\"params\":{s}}}", .{ method, params });
         defer allocator.free(request);
@@ -1930,7 +1933,7 @@ test "no answer to an agent that needs a yes for the browser's pages says what i
         }
     };
     // The person still gets it.
-    try std.testing.expect(told_all == 3 and told_question);
+    try std.testing.expect(told_all == 4 and told_question);
 }
 
 test "an agent's browser call without a chat gets its own browser, or no chat's" {
