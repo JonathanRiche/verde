@@ -35,6 +35,9 @@ pub const DELEGATE = "This device can't hand a decision to a companion. Pick an 
 /// Instead of what a chat reports, where the chat it reports to has an agent
 /// that never asks.
 pub const REPORT = "This chat answered a message from a device that is limited to supervised work. Its answer isn't passed on, because this chat's agent can't be made to ask before it acts. The person can open the chat to read it.";
+/// Verde's own requests (tool_yes.zig, page_yes.zig) are about things that such a
+/// device may not do itself.
+pub const OWN_REQUEST = "This device is limited to supervised work, so it can't allow this. Say no here, or answer on the computer or on a device with full access.";
 pub const COMPANION_FILES = "A companion's own files can't be changed from this device.";
 /// Only pictures a client uploaded itself lie here, below Verde's data folder.
 pub const PICTURE_FOLDERS = [_][]const u8{ "web-chat-images", "web-chat-files", headless.attachment_protocol.ATTACHMENT_STORE_DIR_NAME, "chat-attachments" };

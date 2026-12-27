@@ -28,6 +28,12 @@ pub const CALL_ID = "verde-tool";
 pub const NEEDED = "needs_yes";
 pub const Waits = struct { turn_id: []const u8, call_id: []const u8 };
 
+/// Whether a request is one of Verde's own, about a page or about its tools. An
+/// agent's own request with such an id only counts as one too.
+pub fn isOwn(call_id: []const u8) bool {
+    return std.mem.startsWith(u8, call_id, CALL_ID) or std.mem.startsWith(u8, call_id, page_yes.CALL_ID);
+}
+
 pub const Ask = struct {
     tool: []const u8,
     arguments: std.json.Value = .null,

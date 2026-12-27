@@ -10707,7 +10707,7 @@ pub const Daemon = struct {
             {
                 lockTurn(turn);
                 defer turn.mutex.unlock();
-                try writeChatTurnSummary(&s, turn);
+                try writeChatTurnSummary(&s, turn, limited_device.isFrom(params));
             }
         }
         for (self.queued_agent_prompts.items) |queued| {
@@ -10715,7 +10715,7 @@ pub const Daemon = struct {
             if (workspace_filter) |wanted| if (!std.mem.eql(u8, wanted, turn.workspace_id)) continue;
             lockTurn(turn);
             defer turn.mutex.unlock();
-            try writeChatTurnSummary(&s, turn);
+            try writeChatTurnSummary(&s, turn, limited_device.isFrom(params));
         }
         try s.endArray();
         try s.endObject();
@@ -10807,7 +10807,7 @@ pub const Daemon = struct {
                 var s: std.json.Stringify = .{ .writer = &writer.writer, .options = .{} };
                 try beginOk(&s, id_value);
                 try s.objectField("result");
-                try writeChatTurnTail(self.allocator, &s, turn, after, through_seq, has_more_events, effective_max_bytes);
+                try writeChatTurnTail(self.allocator, &s, turn, after, through_seq, has_more_events, effective_max_bytes, limited_device.isFrom(params));
                 try s.endObject();
                 return try writer.toOwnedSlice();
             }
@@ -10879,6 +10879,7 @@ pub const Daemon = struct {
             }
             if (decision == .approve and !self.mayApproveForPerson(caller)) return try errorResponseAlloc(self.allocator, id_value, approval_policy.REFUSAL_CODE, action_gate.APPROVE);
         }
+        const over_limit = decision == .approve and limited_device.isFrom(params) and tool_yes.isOwn(call_id);
         lockDaemon(self);
         if (self.findChatTurn(turn_id)) |turn| {
             lockTurn(turn);
@@ -10890,6 +10891,10 @@ pub const Daemon = struct {
                 if (given != decision) return try errorResponseAlloc(self.allocator, id_value, "not_found", headless.provider_types.APPROVAL_GONE);
                 return try okValueResponse(self.allocator, id_value, .{ .accepted = true });
             }
+            // It stays open for somebody who may say yes.
+            if (over_limit) return try errorResponseAlloc(self.allocator, id_value, access_level.REFUSAL_CODE, limited_device.OWN_REQUEST);
+            if (decision == .approve and tool_yes.isOwn(call_id)) if (approval.texts) |texts| if (texts.missing) |why|
+                return try errorResponseAlloc(self.allocator, id_value, access_level.REFUSAL_CODE, why);
             approval.decision = decision;
             return try okValueResponse(self.allocator, id_value, .{ .accepted = true });
         }
@@ -10906,6 +10911,8 @@ pub const Daemon = struct {
             break :blk findRemoteTaskForCall(svc.store.conn, remote_arena.allocator(), params.object, turn_id) catch null;
         };
         if (remote_task) |task| {
+            // The other computer knows this one, not the device behind it.
+            if (over_limit) return try errorResponseAlloc(self.allocator, id_value, access_level.REFUSAL_CODE, limited_device.OWN_REQUEST);
             return try forwardRemoteTurnRpc(self, svc, id_value, task, "chat.turn.approve", params, true);
         }
         return try errorResponseAlloc(self.allocator, id_value, "not_found", headless.provider_types.APPROVAL_GONE);
@@ -19757,7 +19764,7 @@ fn writeSessionSummary(s: *std.json.Stringify, session: *const PtySession) !void
     try s.endObject();
 }
 
-fn writeChatTurnSummary(s: *std.json.Stringify, turn: *const ChatTurn) !void {
+fn writeChatTurnSummary(s: *std.json.Stringify, turn: *const ChatTurn, for_limited_device: bool) !void {
     try s.beginObject();
     try s.objectField("turn_id");
     try s.write(turn.turn_id);
@@ -19777,7 +19784,7 @@ fn writeChatTurnSummary(s: *std.json.Stringify, turn: *const ChatTurn) !void {
     try s.objectField("provider_thread_id");
     if (turn.provider_thread_id) |value| try s.write(value) else try s.write(null);
     try s.objectField("pending_approval");
-    try writePendingApproval(s, turn.pending_approval);
+    try writePendingApproval(s, turn.pending_approval, for_limited_device);
     try s.objectField("committed_store_revision");
     if (turn.committed_store_revision) |value| try s.write(value) else try s.write(null);
     try s.objectField("durability_pending");
@@ -19795,6 +19802,7 @@ fn writeChatTurnTail(
     through_seq: u64,
     has_more_events: bool,
     max_bytes: ?usize,
+    for_limited_device: bool,
 ) !void {
     try s.beginObject();
     try s.objectField("status");
@@ -19889,7 +19897,7 @@ fn writeChatTurnTail(
         if (turn.failure_reason) |value| try s.write(@tagName(value)) else try s.write(null);
     } else try s.write(null);
     try s.objectField("pending_approval");
-    try writePendingApproval(s, turn.pending_approval);
+    try writePendingApproval(s, turn.pending_approval, for_limited_device);
     // M4 durable-commit publication: present only after the store receipt.
     try s.objectField("committed_store_revision");
     if (turn.committed_store_revision) |value| try s.write(value) else try s.write(null);
@@ -20066,7 +20074,7 @@ fn chatTailMetadataUpperBound(turn: *const ChatTurn, include_prompt: bool, inclu
         total = saturatedAdd(total, jsonStringUpperBound(approval.title));
         total = saturatedAdd(total, jsonStringUpperBound(approval.body));
         if (approval.texts) |texts| {
-            total = saturatedAdd(total, 256);
+            total = saturatedAdd(total, 512);
             total = saturatedAdd(total, jsonStringUpperBound(texts.view.text));
             total = saturatedAdd(total, jsonStringUpperBound(texts.view.speaker));
             total = saturatedAdd(total, jsonStringUpperBound(texts.view.card.text));
@@ -20204,7 +20212,7 @@ fn saturatedAdd(left: usize, right: usize) usize {
     return std.math.add(usize, left, right) catch std.math.maxInt(usize);
 }
 
-fn writePendingApproval(s: *std.json.Stringify, pending: ?PendingApproval) !void {
+fn writePendingApproval(s: *std.json.Stringify, pending: ?PendingApproval, for_limited_device: bool) !void {
     const approval = pending orelse {
         try s.write(null);
         return;
@@ -20217,8 +20225,17 @@ fn writePendingApproval(s: *std.json.Stringify, pending: ?PendingApproval) !void
     try s.objectField("body");
     try s.write(approval.body);
     if (approval.texts) |texts| {
+        var view = texts.view;
+        // The apps show this, but not why an answer is refused.
+        var lines: [8][]const u8 = undefined;
+        if (for_limited_device and tool_yes.isOwn(approval.call_id) and view.warnings.len < lines.len) {
+            lines[0] = limited_device.OWN_REQUEST;
+            @memcpy(lines[1..][0..view.warnings.len], view.warnings);
+            view.warnings = lines[0 .. view.warnings.len + 1];
+            view.whole = false;
+        }
         try s.objectField("request");
-        try s.write(texts.view);
+        try s.write(view);
     }
     try s.endObject();
 }
@@ -24651,6 +24668,8 @@ fn limitedDeviceRefusal(daemon: *Daemon, arena: std.mem.Allocator, id_value: std
     defer if (params.* == .object and !access_protocol.readsDevice(method)) {
         _ = params.object.orderedRemove("_gateway_actor");
     };
+    // It is shown what it can't allow.
+    if (limited and params.* == .object and (std.mem.eql(u8, method, "chat.turn.tail") or std.mem.eql(u8, method, "chat.turn.list"))) try params.object.put(arena, limited_device.MARK, .{ .bool = true });
     if (!limited or !limited_device.checks(method, params.*)) return null;
     if (try limited_device.trim(arena, method, params)) |refusal| return try errorResponseAlloc(daemon.allocator, id_value, access_level.REFUSAL_CODE, refusal);
     const saved = (try savedForDevice(daemon, arena, method, params.*)) orelse return try storeErrorResponse(daemon.allocator, id_value, error.StoreUnavailable);
@@ -27484,7 +27503,7 @@ test "routine runs carry daemon-proven routine provenance on list, tail and stee
         var out: std.Io.Writer.Allocating = .init(allocator);
         defer out.deinit();
         var s: std.json.Stringify = .{ .writer = &out.writer };
-        try writeChatTurnTail(allocator, &s, turn, 0, 0, false, null);
+        try writeChatTurnTail(allocator, &s, turn, 0, 0, false, null, false);
         const expected_tail = try std.fmt.allocPrint(arena, "\"user_sender\":{{\"kind\":\"routine\",\"schedule_id\":\"{s}\",\"name\":\"Morning check\"}}", .{start_schedule.id});
         try std.testing.expect(std.mem.indexOf(u8, out.written(), expected_tail) != null);
         try std.testing.expectEqual(AcceptanceOwnership.owned, try stageAcceptedChatTurn(&daemon, turn));
@@ -50377,6 +50396,11 @@ test "the card of a message says where the chat works and what is different, and
         for (case.has) |part| try std.testing.expect(std.mem.indexOf(u8, body, part) != null);
         for (case.lacks) |part| try std.testing.expect(std.mem.indexOf(u8, body, part) == null);
         try std.testing.expectEqual(case.whole, card.get("request").?.object.get("whole").?.bool);
+        // Not every app leaves its button out.
+        if (!case.whole) {
+            const said = G.says(try testPrRpc(daemon, arena, "chat.turn.approve", .{ .turn_id = asked.turn_id, .call_id = asked.call_id, .decision = "approve" }));
+            try std.testing.expect(std.mem.endsWith(u8, said, "so you can only say no here."));
+        }
         try Y.settles(daemon, arena, asked, key, "deny", .no);
     }
     G.ends(low);
@@ -51293,6 +51317,115 @@ test "a paired computer's device limited to supervised passes on a person's answ
         turn.worker_done = true;
         turn.mutex.unlock();
     };
+}
+
+test "a limited device says no to Verde's own requests, and yes only to an agent's" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: SwitchTest = undefined;
+    try t.start();
+    defer t.stop();
+    const daemon = &t.daemon;
+    const A = AccessTest;
+    const G = GateTest;
+    const P = PageTest;
+    const Y = ToolTest;
+    const limited = try A.device(daemon, arena, .supervised);
+    const full = try A.device(daemon, arena, null);
+    const turn = try t.works(arena, "low", .codex, .supervised, "supervised");
+    turn.daemon = daemon;
+    defer G.ends(turn);
+    const key = try G.codexKey(daemon, arena, turn);
+    _ = try testIssueResult(try A.open(daemon, arena, "full", "codex", "full_access", .{}));
+    const message = .{ .turn_id = "m-1", .workspace_id = "ws", .local_thread_id = "full", .project_path = daemon.pref_path, .prompt = "work", .thread_title = "t", .provider = "codex", .harness = "local_cli", .task_owner = "mcp" };
+    const Card = enum {
+        page,
+        tool,
+        message,
+
+        fn asks(card: @This(), d: *Daemon, a: std.mem.Allocator, caller: []const u8, sent: anytype) !page_yes.Reply {
+            return switch (card) {
+                .page => P.waits(d, a, P.about(.read, P.SHOP), caller),
+                .tool => Y.waits(d, a, .{ .tool = "start_process", .at = .{ .workspace_id = "ws", .id = "web", .kind = "process", .title = "web", .command = "npm run dev" } }, caller),
+                .message => Y.needed(try G.asks(d, a, "chat.turn.start", sent, caller)),
+            };
+        }
+    };
+    // Last a yes, which would cover the site from then on.
+    for ([_]struct { []const u8, []const u8 }{ .{ limited, "deny" }, .{ full, "approve" } }) |last| for (std.enums.values(Card)) |card| {
+        errdefer std.debug.print("{t}, {s}\n", .{ card, last[1] });
+        const asked = try card.asks(daemon, arena, key, message);
+        const yes = .{ .turn_id = asked.turn_id, .call_id = asked.call_id, .decision = "approve", .answered_by = "person" };
+        // It reads so before it answers, and nobody else does.
+        for ([_][]const u8{ limited, full }) |device| {
+            const tail = try testIssueResult(try A.from(daemon, arena, device, "chat.turn.tail", .{ .turn_id = asked.turn_id, .max_bytes = 100_000 }));
+            const listed = for ((try testIssueResult(try A.from(daemon, arena, device, "chat.turn.list", .{ .workspace_id = "ws" }))).get("turns").?.array.items) |item| {
+                if (std.mem.eql(u8, item.object.get("turn_id").?.string, asked.turn_id)) break item.object;
+            } else return error.TestUnexpectedResult;
+            for ([_]std.json.ObjectMap{ tail, listed }) |shown| {
+                const request = shown.get("pending_approval").?.object.get("request").?.object;
+                const warnings = request.get("warnings").?.array.items;
+                try std.testing.expectEqual(device.ptr == limited.ptr, warnings.len == 1 and std.mem.eql(u8, warnings[0].string, limited_device.OWN_REQUEST));
+                try std.testing.expectEqual(device.ptr != limited.ptr, request.get("whole").?.bool);
+            }
+        }
+        // Its yes is refused; a turn that isn't there is gone, as before.
+        for ([_][]const u8{ asked.turn_id, "elsewhere" }) |turn_id| {
+            var answer = yes;
+            answer.turn_id = turn_id;
+            const reply = try A.from(daemon, arena, limited, "chat.turn.approve", answer);
+            try std.testing.expectEqualStrings(if (turn_id.ptr == asked.turn_id.ptr) limited_device.OWN_REQUEST else headless.provider_types.APPROVAL_GONE, G.says(reply));
+        }
+        try std.testing.expectEqual(.waits, (try P.says(daemon, arena, P.next(asked, .look), key)).state);
+        _ = try testIssueResult(try A.from(daemon, arena, last[0], "chat.turn.approve", .{ .turn_id = asked.turn_id, .call_id = asked.call_id, .decision = last[1] }));
+        try std.testing.expectEqual(@as(@FieldType(page_yes.Reply, "state"), if (last[1][0] == 'a') .yes else .no), (try P.says(daemon, arena, P.next(asked, .look), key)).state);
+    };
+    // One of the agent's own counts as before.
+    const own = try ApprovalTest.paused(daemon, "asking", "ws", "asking");
+    const tail = try testIssueResult(try A.from(daemon, arena, limited, "chat.turn.tail", .{ .turn_id = "asking" }));
+    try std.testing.expect(!tail.get("pending_approval").?.object.contains("request"));
+    _ = try testIssueResult(try A.from(daemon, arena, limited, "chat.turn.approve", .{ .turn_id = "asking", .call_id = "call", .decision = "approve" }));
+    try std.testing.expect(own.pending_approval.?.decision.? == .approve);
+    lockTurn(own);
+    own.status = .completed;
+    own.worker_done = true;
+    own.mutex.unlock();
+
+    // On a paired computer, where this one counts as a device with full access.
+    {
+        const service = daemon.store_service.?;
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        try std.testing.expect(try remote_hosts_store.insertSendingTask(service.store.conn, .{
+            .turn_id = "turn-remote",
+            .runtime_id = "runtime-b",
+            .instance_id = "instance-b",
+            .profile_id = "profile-b",
+            .host_label = "Office",
+            .workspace_id = "remote-ws",
+            .local_thread_id = "remote-chat",
+            .title = "Remote",
+            .parent_workspace_id = "ws",
+            .parent_thread_id = "low",
+            .companion_id = "juniper",
+            .now_ms = 1,
+        }));
+    }
+    for ([_]struct { []const u8, []const u8, []const u8, bool }{
+        .{ limited, tool_yes.CALL_ID ++ "#1", "approve", true },
+        .{ limited, page_yes.CALL_ID ++ "#1", "approve", true },
+        .{ limited, page_yes.CALL_ID ++ "#1", "deny", false },
+        .{ limited, "toolu_1#1", "approve", false },
+        .{ full, tool_yes.CALL_ID ++ "#1", "approve", false },
+    }) |case| {
+        errdefer std.debug.print("{s} {s}\n", .{ case[1], case[2] });
+        // What is passed on fails only on reaching the machine.
+        const reply = try A.from(daemon, arena, case[0], "chat.turn.approve", .{ .turn_id = "turn-remote", .call_id = case[1], .decision = case[2] });
+        const said = G.says(reply);
+        try std.testing.expect(said.len > 0 and !std.mem.eql(u8, said, headless.provider_types.APPROVAL_GONE));
+        try std.testing.expectEqual(case[3], std.mem.eql(u8, said, limited_device.OWN_REQUEST));
+    }
 }
 
 test "what goes on with a limited device's work after a restart stays supervised" {

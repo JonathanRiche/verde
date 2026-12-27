@@ -646,9 +646,9 @@ so it doesn't depend on what the device says about itself.
   waits, after a restart of Verde, for what a chat goes on with after an
   answer, and for the turn a parent chat gets for the report.
 - Lower the level of a chat. Raising it is refused.
-- Approve or deny requests, stop chats, and pick one of the answers a question
-  offers. In a chat that is working with full access it can't answer in its
-  own words; it can send them as a message.
+- Approve or deny an agent's own requests, stop chats, and pick one of the
+  answers a question offers. In a chat that is working with full access it can't
+  answer in its own words; it can send them as a message.
 - Decline what a companion asks for, and pause or delete a schedule.
 - Save files in the workspace's own folder, except `verde.toml` and anything
   whose path has a name starting with a dot. Commit, push, and pull and push of
@@ -671,6 +671,11 @@ so it doesn't depend on what the device says about itself.
   for the report, supervised, wherever its folder is. A repository that is
   added to the workspace with such a folder of its own is open.
 - Open workspaces, or create, change or run schedules.
+- Allow what Verde itself asks about before a supervised chat uses the browser,
+  a terminal, processes, panes, publishing or schedules, or writes into a chat
+  with full access. The device may do none of that itself. It can say no; a yes
+  is refused, and the request stays open for the computer or a device with full
+  access. The apps still show their button for it, but the request says so.
 - Create a companion or change what one is told to be, start a new
   conversation with her, or allow her more.
 - Name a picture on the computer by its path, unless it lies in a workspace.
