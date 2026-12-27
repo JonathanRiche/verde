@@ -6177,6 +6177,8 @@ threadlocal var mcp_page_guard: ?[]const u8 = null;
 /// What the person was shown of the process that this call starts. The app starts
 /// nothing else then.
 threadlocal var mcp_process_shown: ?struct { launch: []const u8, cwd: []const u8, folder: []const u8, added_folders: []const []const u8 } = null;
+/// Stands for the schedule that the person said yes to in this call.
+threadlocal var mcp_schedule_shown: ?[]const u8 = null;
 
 /// The client's side of the tool call being handled, for a tool that waits.
 threadlocal var mcp_wait: ?*mcp_waiting.Wait = null;
@@ -7795,6 +7797,7 @@ fn mcpScheduleCallAlloc(allocator: std.mem.Allocator, io: std.Io, method: []cons
             .parent_workspace_id = arg(arguments, "parent_workspace_id"),
             .created_by = if (created_by == .null) std.json.Value{ .string = "mcp" } else created_by,
             .access_mode = arg(arguments, access_level.FIELD),
+            .shown = mcp_schedule_shown,
             .caller_token = mcpCallerToken(arguments),
             .chat_key = mcp_transport_chat_key,
             .via_mcp = true,
@@ -7808,6 +7811,7 @@ fn mcpScheduleCallAlloc(allocator: std.mem.Allocator, io: std.Io, method: []cons
             .target = arg(arguments, "target"),
             .repeat = arg(arguments, "repeat"),
             .enabled = arg(arguments, "enabled"),
+            .shown = mcp_schedule_shown,
             .caller_token = mcpCallerToken(arguments),
             .chat_key = mcp_transport_chat_key,
             .via_mcp = true,
@@ -7816,12 +7820,13 @@ fn mcpScheduleCallAlloc(allocator: std.mem.Allocator, io: std.Io, method: []cons
     if (std.mem.eql(u8, method, schedules.METHOD_RUN)) {
         return chatDaemonCallEnvelopeAlloc(allocator, io, method, .{
             .id = arg(arguments, "id"),
+            .shown = mcp_schedule_shown,
             .caller_token = mcpCallerToken(arguments),
             .chat_key = mcp_transport_chat_key,
             .via_mcp = true,
         });
     }
-    return chatDaemonCallEnvelopeAlloc(allocator, io, method, .{ .id = arg(arguments, "id") });
+    return chatDaemonCallEnvelopeAlloc(allocator, io, method, .{ .id = arg(arguments, "id"), .shown = mcp_schedule_shown });
 }
 
 fn mcpOpenChatCreationSettings(arguments: std.json.Value) error{
@@ -8555,6 +8560,8 @@ const FakePage = struct {
     /// What was done in the browser, in order.
     done: std.ArrayList([]const u8) = .empty,
     result: []const u8 = "null",
+    /// Of the request that is answered now.
+    id: std.json.Value = .null,
 
     up: std.atomic.Value(bool) = .init(false),
     stop: std.atomic.Value(bool) = .init(false),
@@ -8603,6 +8610,7 @@ const FakePage = struct {
         const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, request, .{ .allocate = .alloc_always });
         const method = root.object.get("method").?.string;
         const params = root.object.get("params").?;
+        self.id = root.object.get("id") orelse .null;
         errdefer std.debug.print("the app failed at {s}\n", .{request});
         return std.testing.allocator.dupe(u8, try self.answer(arena, method, params));
     }
@@ -9025,7 +9033,7 @@ const FakeWork = struct {
             try page.asked.append(arena, try std.fmt.allocPrint(arena, "{s} {s}", .{ ask.tool, at.command orelse if (at.files.len > 0) try std.mem.join(arena, ", ", at.files) else at.id }));
             self.waits = !self.given;
             page.looks = 0;
-            return try json(arena, .{ .jsonrpc = "2.0", .id = 1, .result = page_yes.Reply{ .state = if (self.given) .yes else .waits, .given = self.given, .turn_id = "turn-1", .call_id = tool_yes.CALL_ID ++ "#1" } }, .{});
+            return try json(arena, .{ .jsonrpc = "2.0", .id = 1, .result = page_yes.Reply{ .state = if (self.given) .yes else .waits, .given = self.given, .turn_id = "turn-1", .call_id = tool_yes.CALL_ID ++ "#1", .shown = if (tool_yes.scheduleAct(ask.tool) != null) "as shown" else "" } }, .{});
         }
         if (is(method, page_yes.METHOD)) {
             const ask = try std.json.parseFromValueLeaky(page_yes.Ask, arena, params, .{ .ignore_unknown_fields = true });
@@ -9077,6 +9085,22 @@ const FakeWork = struct {
             try std.testing.expectEqualStrings("/x", shown.object.get("added_folders").?.array.items[0].string);
             if (self.late) return "{\"id\":1,\"ok\":false,\"error\":{\"code\":\"process_changed\",\"message\":\"" ++ tool_yes.PROCESS_CHANGED ++ "\"}}";
         }
+        if (is(method, "status")) return try json(arena, .{ .jsonrpc = "2.0", .id = page.id, .result = .{ .protocol_version = daemon_client.PROTOCOL_VERSION, .server_version = VERSION } }, .{});
+        if (is(method, "core.status")) return try json(arena, .{ .jsonrpc = "2.0", .id = page.id, .result = headless.protocol.StatusResult{
+            .headless_protocol_version = headless.protocol.HEADLESS_PROTOCOL_VERSION,
+            .min_supported = headless.protocol.HEADLESS_PROTOCOL_VERSION,
+            .max_supported = headless.protocol.HEADLESS_PROTOCOL_VERSION,
+            .protocol_version = daemon_client.PROTOCOL_VERSION,
+            .pid = 1,
+            .session_count = 0,
+            .chat_turn_count = 0,
+            .capabilities = .{},
+        } }, .{});
+        if (std.mem.startsWith(u8, method, "schedule.")) {
+            // The daemon compares it.
+            try page.done.append(arena, try std.fmt.allocPrint(arena, "{s} {s}", .{ method, mcpArgString(params, "shown") orelse "" }));
+            return try json(arena, .{ .jsonrpc = "2.0", .id = page.id, .result = .{ .is = "done" } }, .{});
+        }
         try page.done.append(arena, try std.fmt.allocPrint(arena, "{s} {s}", .{ method, mcpArgString(params, "text") orelse mcpArgString(params, "name") orelse "" }));
         return "{\"id\":1,\"ok\":true,\"result\":{\"is\":\"done\"}}";
     }
@@ -9103,6 +9127,10 @@ test "a supervised chat's tools outside the browser do nothing before the person
         .{ "restart_process", web, "restart_process npm run dev", "process.restart web" },
         .{ "stop_process", web, "stop_process npm run dev", "process.stop web" },
         .{ "close_pane", "{\"workspace\":\"ws-1\",\"pane_id\":4}", "close_pane full", "pane.close " },
+        .{ "create_schedule", "{\"prompt\":\"sweep\"}", "create_schedule ", "schedule.create as shown" },
+        .{ "update_schedule", "{\"id\":\"sch\"}", "update_schedule ", "schedule.update as shown" },
+        .{ "run_schedule", "{\"id\":\"sch\"}", "run_schedule ", "schedule.run as shown" },
+        .{ "delete_schedule", "{\"id\":\"sch\"}", "delete_schedule ", "schedule.delete as shown" },
     };
     for (cases) |case| {
         page.person = .no;
@@ -9630,7 +9658,10 @@ fn mcpAskedYes(arena: std.mem.Allocator, ask: tool_yes.Ask) !?[]const u8 {
     if (try mcpCannotWait()) |text| return text;
     const asked = try yesCall(arena, tool_yes.METHOD, ask) orelse return action_gate.UNCHECKED;
     return switch (try mcpWaitForYes(arena, asked)) {
-        .yes => null,
+        .yes => {
+            if (asked.shown.len > 0) mcp_schedule_shown = asked.shown;
+            return null;
+        },
         .refused => |text| text,
     };
 }
@@ -10004,6 +10035,7 @@ fn mcpToolsCall(
     }
     if (gate.supervised and gate.page_yes and action_gate.needsPageYes(tool_name)) return mcpPageTool(allocator, out, io, id_value, tool_name, arguments, workspace);
     defer mcp_process_shown = null;
+    defer mcp_schedule_shown = null;
     if (asks) switch (mcpToolYes(gate_arena.allocator(), io, tool_name, arguments, workspace) catch |err| return switch (err) {
         error.CallerGone => err,
         else => mcpLiveCallError(allocator, out, id_value, tool_name, err),
@@ -11834,16 +11866,6 @@ fn chatDaemonSendEnvelopeAlloc(allocator: std.mem.Allocator, io: std.Io, send: C
         const trimmed = std.mem.trim(u8, title, &std.ascii.whitespace);
         break :blk if (trimmed.len == 0) null else trimmed;
     } else null;
-    if (explicit_title) |title| {
-        // Reused children otherwise keep the title of their first task.
-        var retitle = try client.call("chat.tasks.retitle", .{
-            .workspace_id = send.workspace_id,
-            .local_thread_id = send.local_thread_id,
-            .title = title,
-        });
-        defer retitle.deinit();
-        if (!retitle.response.isOk()) return try daemonResponseEnvelopeAlloc(allocator, &retitle);
-    }
     // open_chat must be durable before a prompt exists, so it starts with a
     // pinned placeholder. The accepted turn owns the same first-prompt
     // fallback used by GUI-created threads. An explicit title is a real
@@ -11865,6 +11887,8 @@ fn chatDaemonSendEnvelopeAlloc(allocator: std.mem.Allocator, io: std.Io, send: C
         .project_path = send.project_path,
         .prompt = send.prompt,
         .thread_title = thread_title,
+        // Reused children otherwise keep the title of their first task.
+        .rename_to = explicit_title,
         .provider = thread.provider,
         .harness = thread.harness,
         .model_ref = thread.model_ref,
@@ -11878,6 +11902,16 @@ fn chatDaemonSendEnvelopeAlloc(allocator: std.mem.Allocator, io: std.Io, send: C
     defer start.deinit();
     if (!start.response.isOk()) return try daemonResponseEnvelopeAlloc(allocator, &start);
     const result = start.response.result orelse return error.InvalidResponse;
+    // A daemon of an older Verde takes the message and leaves the name.
+    if (explicit_title) |title| if (result != .object or result.object.get("renamed") == null) {
+        var retitle = try client.call("chat.tasks.retitle", .{
+            .workspace_id = send.workspace_id,
+            .local_thread_id = send.local_thread_id,
+            .title = title,
+        });
+        defer retitle.deinit();
+        if (!retitle.response.isOk()) std.log.warn("the message was sent, but the chat was not renamed", .{});
+    };
     const created = if (result == .object)
         jsonBool(result.object.get("created") orelse .null) orelse false
     else

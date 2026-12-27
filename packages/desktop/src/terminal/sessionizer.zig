@@ -4019,8 +4019,10 @@ pub const Daemon = struct {
         const guarded: ?request_caller.Marks = if (request_caller.answersNoChat(method) or request_caller.isDaemonStatus(method)) null else agent;
         if (guarded) |marks| if (try privateChatRefusal(self, parsed.arena.allocator(), id_value, marks, method, &params)) |refusal| return refusal;
         if (agent) |marks| if (try deviceWorkRefusal(self, parsed.arena.allocator(), id_value, marks, method, &params)) |refusal| return refusal;
-        if (agent) |marks| if (try supervisedWorkRefusal(self, parsed.arena.allocator(), id_value, marks, method, &params)) |refusal| return refusal;
+        // Before the person is asked about anything.
         if (agent) |marks| if (try parentRefusal(self, parsed.arena.allocator(), marks, method, params)) |text| return try errorResponseAlloc(self.allocator, id_value, access_level.REFUSAL_CODE, text);
+        if (agent) |marks| if (try renameRefusal(self, parsed.arena.allocator(), marks, method, params)) |text| return try errorResponseAlloc(self.allocator, id_value, access_level.REFUSAL_CODE, text);
+        if (agent) |marks| if (try supervisedWorkRefusal(self, parsed.arena.allocator(), id_value, marks, method, &params)) |refusal| return refusal;
         if (agent) |marks| if (reportField(method)) |field| if (params == .object) {
             const reported = jsonString(params.object.get(field) orelse .null) orelse "";
             if (!try reportsForOwnChat(self, parsed.arena.allocator(), marks, reported)) return try errorResponseAlloc(self.allocator, id_value, access_level.REFUSAL_CODE, REPORT_REFUSAL);
@@ -10090,10 +10092,39 @@ pub const Daemon = struct {
     fn chatTurnStartResponse(self: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
         var arena_state = std.heap.ArenaAllocator.init(self.allocator);
         defer arena_state.deinit();
-        const applied = turnLinkRule(self, arena_state.allocator(), params, false) orelse
-            return self.chatTurnStartResponseUnruled(id_value, params);
-        const response = try self.chatTurnStartResponseUnruled(id_value, try paramsWithoutLink(arena_state.allocator(), params));
-        return withRuleApplied(self.allocator, response, applied);
+        const arena = arena_state.allocator();
+        // Checked first: a message with a name that can't be given isn't sent.
+        const new_title = if (params == .object) renameTo(params.object) catch return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "the title has to be one line of at most 200 bytes") else null;
+        const applied = turnLinkRule(self, arena, params, false) orelse
+            return self.renameWithMessage(arena, params, new_title, try self.chatTurnStartResponseUnruled(id_value, params));
+        const response = try self.chatTurnStartResponseUnruled(id_value, try paramsWithoutLink(arena, params));
+        return withRuleApplied(self.allocator, try self.renameWithMessage(arena, params, new_title, response), applied);
+    }
+
+    /// Gives the chat the name that came with a message, once the message is
+    /// accepted. `response` says so then, which an older Verde's doesn't.
+    fn renameWithMessage(self: *Daemon, arena: std.mem.Allocator, params: std.json.Value, new_title: ?[]const u8, response: []u8) ![]u8 {
+        const title = new_title orelse return response;
+        var parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, response, .{}) catch return response;
+        const result = (if (parsed == .object) parsed.object.getPtr("result") else null) orelse return response;
+        if (result.* != .object) return response;
+        const workspace_id = jsonString(params.object.get("workspace_id") orelse .null) orelse return response;
+        const thread_id = jsonString(params.object.get("local_thread_id") orelse .null) orelse return response;
+        const service = pinStoreService(self) orelse return response;
+        defer _ = service.lifetime_pins.fetchSub(1, .monotonic);
+        const revision = blk: {
+            lockStoreService(service);
+            defer service.mutex.unlock();
+            break :blk service.store.setThreadTitle(workspace_id, thread_id, title) catch |err| {
+                log.warn("chat not renamed with its message: {s}", .{@errorName(err)});
+                return response;
+            };
+        };
+        if (revision) |store_revision| self.appendJournalEntry(.chat_thread, thread_id, workspace_id, .{ .store = store_revision });
+        try result.object.put(arena, "renamed", .{ .bool = true });
+        const out = try std.json.Stringify.valueAlloc(self.allocator, parsed, .{});
+        self.allocator.free(response);
+        return out;
     }
 
     /// Accept a new turn. Runs unlocked on the serve path (see
@@ -21801,7 +21832,16 @@ fn remoteSendChatMessageResponse(
 
     // One that says nothing has full access.
     if (held and !std.mem.eql(u8, jsonString(remote_thread.get(access_level.FIELD) orelse .null) orelse "", @tagName(access_level.Level.supervised))) {
-        if (asks) |question| return try question.ask(daemon, arena, id_value, .{ .chat_title = jsonString(remote_thread.get("title") orelse .null) orelse local_thread_id, .computer = resolved.label, .text = prompt, .besides = try besidesText(arena, args_obj) });
+        const beside = try besideText(arena, args_obj, null);
+        if (asks) |question| return try question.ask(daemon, arena, id_value, .{
+            .chat_title = jsonString(remote_thread.get("title") orelse .null) orelse local_thread_id,
+            // One that has a name keeps it there.
+            .new_title = if (chat_threads.isPlaceholderThreadTitle(jsonString(remote_thread.get("title") orelse .null) orelse "New Chat")) title_arg else null,
+            .computer = resolved.label,
+            .text = prompt,
+            .besides = beside.shown,
+            .unknown = beside.unknown,
+        });
         auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, "send_chat_message", workspace_id, local_thread_id, access_level.REFUSAL_CODE, "full_access_chat");
         return try errorResponseAlloc(allocator, id_value, access_level.REFUSAL_CODE, try action_gate.writeRefusal(arena, .{ .supervised = true, .provider = std.meta.stringToEnum(harness.Provider, companion.provider) }));
     }
@@ -23233,7 +23273,10 @@ threadlocal var caller_beside: ?std.json.ObjectMap = null;
 /// agent's. Take no lock before calling.
 fn openerLimit(daemon: *Daemon, arena: std.mem.Allocator, params: std.json.ObjectMap) error{OutOfMemory}!?access_level.Limit {
     const own = if (approval_policy.fromAgent(params)) params else null;
-    const marks: request_caller.Marks = if (caller_beside) |beside| .{ .first = beside, .second = own } else .{ .first = own orelse return null };
+    return try openerLimitOf(daemon, arena, if (caller_beside) |beside| .{ .first = beside, .second = own } else .{ .first = own orelse return null });
+}
+
+fn openerLimitOf(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.Marks) error{OutOfMemory}!access_level.Limit {
     if (try provenAgent(daemon, arena, marks)) |chat| {
         if (daemon.lowestAccess(.{ .chat = chat })) |level| return .{ .level = level, .reason = .opener };
         // Its turn ended just now.
@@ -23928,6 +23971,25 @@ fn toolYes(daemon: *Daemon, arena: std.mem.Allocator, agent: ?request_caller.Mar
     const caller = try toolCaller(daemon, arena, marks);
     if (!caller.supervised) return given;
     const turn_id = (try askedTurnAlloc(daemon, arena, caller)) orelse return .{ .text = try action_gate.yesRefusal(arena, nobodyToAsk(caller), asked.tool) };
+    if (tool_yes.scheduleAct(asked.tool)) |act| {
+        const limit = try openerLimitOf(daemon, arena, marks);
+        const service = pinStoreService(daemon) orelse return .{ .text = action_gate.UNCHECKED };
+        defer _ = service.lifetime_pins.fetchSub(1, .monotonic);
+        var diag: schedules.Diagnostic = .{};
+        const found = blk: {
+            lockStoreService(service);
+            defer service.mutex.unlock();
+            break :blk shownSchedule(service.store.conn, arena, act, asked.arguments, limit, nowMs(), &diag);
+        } catch |err| return .{ .text = switch (err) {
+            error.InvalidParams, error.AccessDenied => diag.message,
+            error.NotFound => tool_yes.NOT_THERE,
+            error.OutOfMemory => return error.OutOfMemory,
+            else => action_gate.UNCHECKED,
+        } };
+        const details = try tool_yes.scheduleCard(arena, found.schedule, whoAsks(arena, caller));
+        const call_id = (try askInTurn(daemon, arena, turn_id, .{ .call_id = tool_yes.CALL_ID, .details = details }, null)) orelse return .{ .text = page_yes.GONE };
+        return .{ .state = .waits, .exact = true, .turn_id = turn_id, .call_id = call_id, .shown = found.shown };
+    }
     var ask = asked;
     if (!try findPlace(daemon, arena, &ask)) return .{ .text = tool_yes.NOT_THERE };
     var gives: ?Gives = null;
@@ -23943,6 +24005,63 @@ fn toolYes(daemon: *Daemon, arena: std.mem.Allocator, agent: ?request_caller.Mar
     const details = (try tool_yes.card(arena, ask, whoAsks(arena, caller))) orelse return .{ .text = action_gate.UNCHECKED };
     const call_id = (try askInTurn(daemon, arena, turn_id, .{ .call_id = tool_yes.CALL_ID, .details = details }, gives)) orelse return .{ .text = page_yes.GONE };
     return .{ .state = .waits, .exact = true, .turn_id = turn_id, .call_id = call_id };
+}
+
+/// The schedule that an agent's call is about, for the card, and `shown`, which
+/// stands for what it does, where, how often and with which access. Store mutex
+/// held.
+fn shownSchedule(conn: zqlite.Conn, arena: std.mem.Allocator, act: schedules.Act, params: std.json.Value, limit: ?access_level.Limit, now: i64, diag: *schedules.Diagnostic) !struct { schedule: tool_yes.Schedule, shown: []const u8 } {
+    const plan = try schedules.planned(conn, arena, act, params, limit, now, diag);
+    const place = try schedulePlace(conn, arena, plan.target, plan.access_mode);
+    const times = try repeatText(arena, plan.repeat);
+    const before = plan.before;
+    const old_times = if (before) |known| try repeatText(arena, known.repeat) else times;
+    return .{
+        .schedule = .{
+            .act = act,
+            .old_name = if (before) |known| if (std.mem.eql(u8, known.name, plan.name)) null else known.name else null,
+            .name = plan.name,
+            .prompt = plan.prompt,
+            .new_prompt = if (before) |known| !std.mem.eql(u8, known.prompt, plan.prompt) else false,
+            .times = times,
+            .old_times = if (std.mem.eql(u8, old_times, times)) null else old_times,
+            .repeats = plan.repeat != .once,
+            .enabled = plan.enabled,
+            .was_enabled = if (before) |known| known.enabled else plan.enabled,
+            .place = place,
+            .old_place = if (before) |known| if (known.target.eql(plan.target)) null else try schedulePlace(conn, arena, known.target, known.access_mode) else null,
+        },
+        .shown = try plan.digest(arena, act, if (plan.target == .thread) (if (place.full_access) .full_access else .supervised) else null),
+    };
+}
+
+/// `level` is that of the chats it opens. Store mutex held.
+fn schedulePlace(conn: zqlite.Conn, arena: std.mem.Allocator, target: schedules.Target, level: ?access_level.Level) !tool_yes.Schedule.Place {
+    const workspace = try workspaceLabel(conn, arena, target.workspaceId());
+    switch (target) {
+        .new_chat => |chat| return .{
+            .opens = action_gate.agentName(parseEnum(harness.Provider, chat.provider)),
+            .model = chat.model,
+            .workspace = workspace,
+            .full_access = level != .supervised,
+        },
+        .thread => |chat| {
+            const row = try conn.row("select t.title from threads t join workspaces w on w.id=t.workspace_id where w.workspace_id=? and t.local_thread_id=?", .{ chat.workspace_id, chat.thread_id });
+            const saved = try savedAccess(conn, arena, chat.workspace_id, chat.thread_id);
+            defer if (row) |found| found.deinit();
+            return .{
+                .chat = if (row) |found| try arena.dupe(u8, found.nullableText(0) orelse "") else null,
+                .workspace = workspace,
+                .full_access = if (saved) |known| known.level != .supervised else false,
+            };
+        },
+    }
+}
+
+fn repeatText(arena: std.mem.Allocator, repeat: schedules.Repeat) ![]const u8 {
+    var text: std.Io.Writer.Allocating = .init(arena);
+    try schedules.describeRepeat(&text.writer, .local, repeat);
+    return text.written();
 }
 
 fn whoAsks(arena: std.mem.Allocator, caller: action_gate.Caller) page_yes.Asker {
@@ -23970,7 +24089,7 @@ fn takesEnterYes(daemon: *Daemon, turn_id: []const u8, terminal: []const u8) boo
     return !turn.approvalsOver() and turn.takeEnterYes(terminal);
 }
 
-/// Adds what the daemon knows of the terminal, schedule or workspace. False when
+/// Adds what the daemon knows of the terminal or workspace. False when
 /// what the call names isn't there.
 fn findPlace(daemon: *Daemon, arena: std.mem.Allocator, ask: *tool_yes.Ask) !bool {
     const at = &ask.at;
@@ -23992,16 +24111,6 @@ fn findPlace(daemon: *Daemon, arena: std.mem.Allocator, ask: *tool_yes.Ask) !boo
     lockStoreService(service);
     defer service.mutex.unlock();
     const conn = service.store.conn;
-    for ([_][]const u8{ "update_schedule", "run_schedule", "delete_schedule" }) |name| if (std.mem.eql(u8, name, ask.tool)) {
-        const id = (if (ask.arguments == .object) jsonString(ask.arguments.object.get("id") orelse .null) else null) orelse return false;
-        const schedule = (schedules.get(conn, arena, id) catch return false) orelse return false;
-        at.title = schedule.name;
-        at.command = schedule.prompt;
-        var target: std.Io.Writer.Allocating = .init(arena);
-        var s: std.json.Stringify = .{ .writer = &target.writer };
-        schedules.writeTarget(&s, schedule.target) catch return error.OutOfMemory;
-        at.target = std.json.parseFromSliceLeaky(std.json.Value, arena, target.written(), .{}) catch .null;
-    };
     if (at.workspace_id.len > 0 and at.workspace_name.len == 0) at.workspace_name = try workspaceLabel(conn, arena, at.workspace_id);
     return true;
 }
@@ -24200,6 +24309,65 @@ fn parentRefusal(daemon: *Daemon, arena: std.mem.Allocator, marks: request_calle
     return null;
 }
 
+/// The name a message gives its chat, beside `thread_title`, which only counts
+/// for a chat without one.
+const RENAME_TO = "rename_to";
+
+fn renameTo(params: std.json.ObjectMap) error{InvalidParams}!?[]const u8 {
+    const value = params.get(RENAME_TO) orelse return null;
+    if (value == .null) return null;
+    const title = std.mem.trim(u8, jsonString(value) orelse return error.InvalidParams, &std.ascii.whitespace);
+    if (title.len == 0 or title.len > 200 or std.mem.indexOfAny(u8, title, "\r\n") != null) return error.InvalidParams;
+    return title;
+}
+
+/// Why a supervised agent can't give a chat with full access another name by
+/// itself: the person knows the chat by its name when they are asked about a
+/// message into it. Take no lock before calling.
+fn renameRefusal(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.Marks, method: []const u8, params: std.json.Value) error{OutOfMemory}!?[]const u8 {
+    if (params != .object) return null;
+    const saves = std.mem.eql(u8, method, store_protocol.METHOD_CHAT_THREAD_UPSERT);
+    if (!saves and !std.mem.eql(u8, method, "chat.tasks.retitle")) return null;
+    const named = if (saves) switch (params.object.get("thread") orelse .null) {
+        .object => |thread| thread,
+        else => return null,
+    } else params.object;
+    const chat: chat_keys.Chat = .{
+        .workspace_id = jsonString(params.object.get("workspace_id") orelse .null) orelse return null,
+        .thread_id = jsonString(named.get("local_thread_id") orelse .null) orelse return null,
+    };
+    if (!(try toolCaller(daemon, arena, marks)).supervised) return null;
+    if (savedLevel(daemon, arena, chat) != .full_access and !daemon.hasFullAccessTurn(chat)) return null;
+    // Other things may be saved with the name it has.
+    if (saves) {
+        const current = (try chatName(daemon, arena, chat)) orelse return null;
+        if (std.mem.eql(u8, current.title, jsonString(named.get("title") orelse .null) orelse "")) return null;
+    }
+    return action_gate.RENAME;
+}
+
+const ChatName = struct {
+    title: []const u8,
+    /// The next message's `thread_title` becomes its name.
+    open: bool,
+};
+
+/// Null when there is no such chat, or the store can't say. Take no lock before
+/// calling.
+fn chatName(daemon: *Daemon, arena: std.mem.Allocator, chat: chat_keys.Chat) error{OutOfMemory}!?ChatName {
+    const service = pinStoreService(daemon) orelse return null;
+    defer _ = service.lifetime_pins.fetchSub(1, .monotonic);
+    lockStoreService(service);
+    defer service.mutex.unlock();
+    const row = (service.store.conn.row(
+        "select t.title, t.committed = 0 or not exists (select 1 from messages m where m.thread_id = t.id), t.committed = 0 from threads t join workspaces w on w.id = t.workspace_id where w.workspace_id = ?1 and t.local_thread_id = ?2",
+        .{ chat.workspace_id, chat.thread_id },
+    ) catch return null) orelse return null;
+    defer row.deinit();
+    const title = try arena.dupe(u8, row.nullableText(0) orelse "");
+    return .{ .title = title, .open = row.int(2) != 0 or (row.int(1) != 0 and chat_threads.isPlaceholderThreadTitle(title)) };
+}
+
 /// Who would ask the person about a message, should it go into a chat with full
 /// access.
 const MessageQuestion = struct {
@@ -24261,33 +24429,150 @@ fn takesMessageYes(daemon: *Daemon, asked: MessageQuestion) bool {
 
 /// What the card says of a message into `chat`.
 fn messageAlloc(daemon: *Daemon, arena: std.mem.Allocator, chat: chat_keys.Chat, method: []const u8, params: std.json.ObjectMap) error{OutOfMemory}!tool_yes.Message {
+    const name: ChatName = (try chatName(daemon, arena, chat)) orelse .{ .title = "", .open = false };
+    const new_title = (renameTo(params) catch null) orelse if (name.open) jsonString(params.get(if (std.mem.eql(u8, method, "chat.turn.start")) "thread_title" else "title") orelse .null) else null;
     var message: tool_yes.Message = .{
-        .chat_title = chat.thread_id,
+        .chat_title = if (name.title.len > 0) name.title else chat.thread_id,
+        .new_title = if (new_title) |title| if (title.len == 0 or std.mem.eql(u8, title, name.title)) null else title else null,
         .text = jsonString(params.get("prompt") orelse params.get("text") orelse .null) orelse "",
         .draft = std.mem.eql(u8, method, action_gate.DRAFT),
-        .besides = try besidesText(arena, params),
     };
+    const own = try ownSettings(daemon, arena, chat);
+    const beside = try besideText(arena, params, own);
+    message.besides = beside.shown;
+    message.unknown = beside.unknown;
+    message.own_folder = own.folder;
+    message.folders = try otherFolders(daemon, arena, method, params, own);
     const service = pinStoreService(daemon) orelse return message;
     defer _ = service.lifetime_pins.fetchSub(1, .monotonic);
     lockStoreService(service);
     defer service.mutex.unlock();
     message.workspace_name = try workspaceLabel(service.store.conn, arena, chat.workspace_id);
-    const row = (service.store.conn.row("select t.title from threads t join workspaces w on w.id = t.workspace_id where w.workspace_id = ?1 and t.local_thread_id = ?2", .{ chat.workspace_id, chat.thread_id }) catch return message) orelse return message;
-    defer row.deinit();
-    if (row.nullableText(0)) |title| if (title.len > 0) {
-        message.chat_title = try arena.dupe(u8, title);
-    };
     return message;
 }
 
-fn besidesText(arena: std.mem.Allocator, params: std.json.ObjectMap) error{OutOfMemory}!?std.json.Value {
-    var besides: std.json.ObjectMap = .empty;
-    for ([_][]const u8{ "image_paths", "images", "attachments", "reply_to" }) |name| switch (params.get(name) orelse .null) {
-        .null => {},
-        .array => |list| if (list.items.len > 0) try besides.put(arena, name, .{ .array = list }),
-        else => |value| try besides.put(arena, name, value),
+/// What a chat works with when a message names nothing else.
+const OwnSettings = struct {
+    folder: []const u8 = "",
+    workspace_folder: []const u8 = "",
+    provider: []const u8 = "",
+    model: []const u8 = "",
+    effort: []const u8 = "",
+    variant: []const u8 = "",
+    fast: bool = false,
+    conversation: []const u8 = "",
+
+    fn has(self: OwnSettings, name: []const u8, value: std.json.Value) bool {
+        if (value == .bool) return value.bool == self.fast;
+        const text = jsonString(value) orelse return false;
+        const own = if (std.mem.eql(u8, name, "provider"))
+            self.provider
+        else if (std.mem.startsWith(u8, name, "model"))
+            self.model
+        else if (std.mem.eql(u8, name, "reasoning_effort"))
+            self.effort
+        else if (std.mem.endsWith(u8, name, "reasoning_variant"))
+            self.variant
+        else
+            return false;
+        return std.mem.eql(u8, own, text);
+    }
+};
+
+/// Take no lock before calling.
+fn ownSettings(daemon: *Daemon, arena: std.mem.Allocator, chat: chat_keys.Chat) error{OutOfMemory}!OwnSettings {
+    const service = pinStoreService(daemon) orelse return .{};
+    defer _ = service.lifetime_pins.fetchSub(1, .monotonic);
+    lockStoreService(service);
+    defer service.mutex.unlock();
+    const row = (service.store.conn.row(
+        \\select w.path, t.cwd, t.repository_cwd, (select binding.root_path from workspace_repository_bindings binding
+        \\  join workspace_repositories repository on repository.id = binding.repository_row_id
+        \\  where repository.workspace_id = w.id and repository.repository_id = t.repository_id and binding.runtime_id = ?3),
+        \\ t.provider, t.model_ref, t.reasoning_effort, t.reasoning_variant, t.fast_mode, t.provider_thread_id
+        \\from threads t join workspaces w on w.id = t.workspace_id where w.workspace_id = ?1 and t.local_thread_id = ?2
+    , .{ chat.workspace_id, chat.thread_id, daemon.runtime_id }) catch return .{}) orelse return .{};
+    defer row.deinit();
+    const workspace_folder = try arena.dupe(u8, row.nullableText(0) orelse "");
+    const cwd = row.nullableText(1) orelse "";
+    return .{
+        .folder = if (cwd.len > 0)
+            try arena.dupe(u8, cwd)
+        else if (row.nullableText(3)) |root|
+            try std.fs.path.join(arena, &.{ root, row.nullableText(2) orelse "" })
+        else
+            workspace_folder,
+        .workspace_folder = workspace_folder,
+        .provider = providerNameFromCode(row.int(4)),
+        .model = try arena.dupe(u8, row.nullableText(5) orelse ""),
+        .effort = if (row.nullableInt(6)) |code| reasoningEffortNameFromCode(code) else "",
+        .variant = try arena.dupe(u8, row.nullableText(7) orelse ""),
+        .fast = if (row.nullableInt(8)) |code| std.mem.eql(u8, fastModeNameFromCode(code), "on") else false,
+        .conversation = try arena.dupe(u8, row.nullableText(9) orelse ""),
     };
-    return if (besides.count() > 0) .{ .object = besides } else null;
+}
+
+/// What the card says of the other fields of a message, and the first one it
+/// can't explain. Without `own` every setting is shown.
+fn besideText(arena: std.mem.Allocator, params: std.json.ObjectMap, own: ?OwnSettings) error{OutOfMemory}!struct { shown: ?std.json.Value, unknown: ?[]const u8 } {
+    var shown: std.json.ObjectMap = .empty;
+    var unknown: ?[]const u8 = null;
+    for (params.keys(), params.values()) |name, value| {
+        const field = tool_yes.fieldOf(name);
+        if (field == .setting) {
+            if (value == .null or (if (own) |settings| settings.has(name, value) else false)) continue;
+            try shown.put(arena, name, value);
+            continue;
+        }
+        switch (value) {
+            .null => continue,
+            .bool => |yes| if (!yes) continue,
+            .string => |text| if (text.len == 0) continue,
+            .array => |list| if (list.items.len == 0) continue,
+            else => {},
+        }
+        switch (field orelse {
+            if (unknown == null) unknown = name;
+            continue;
+        }) {
+            .plain, .folder, .setting => {},
+            .shown => try shown.put(arena, name, value),
+            .conversation => if (unknown == null and !std.mem.eql(u8, jsonString(value) orelse "", if (own) |settings| settings.conversation else "")) {
+                unknown = name;
+            },
+        }
+    }
+    return .{ .shown = if (shown.count() > 0) .{ .object = shown } else null, .unknown = unknown };
+}
+
+/// The folders a new turn names that aren't the chat's own. Take no lock before
+/// calling.
+fn otherFolders(daemon: *Daemon, arena: std.mem.Allocator, method: []const u8, params: std.json.ObjectMap, own: OwnSettings) error{OutOfMemory}![]const []const u8 {
+    if (!std.mem.eql(u8, method, "chat.turn.start")) return &.{};
+    const named = struct {
+        fn text(object: std.json.ObjectMap, name: []const u8) ?[]const u8 {
+            const value = jsonString(object.get(name) orelse .null) orelse return null;
+            return if (value.len > 0) value else null;
+        }
+    }.text;
+    var folders: std.ArrayList([]const u8) = .empty;
+    const cwd = named(params, "cwd");
+    if (cwd) |folder| if (!try sameFolder(arena, folder, own.folder)) try folders.append(arena, folder);
+    // It works in `cwd` where both are named, as the app sends it.
+    if (named(params, "project_path")) |folder|
+        if (!try sameFolder(arena, folder, own.folder) and !(cwd != null and try sameFolder(arena, folder, own.workspace_folder))) try folders.append(arena, folder);
+    if (named(params, "repository_id")) |repository| {
+        const saved = try savedForDevice(daemon, arena, method, .{ .object = params });
+        const root = if (saved) |found| found.repository_root else null;
+        const folder = try std.fs.path.join(arena, &.{ root orelse repository, named(params, "relative_cwd") orelse "" });
+        if (root == null or !try sameFolder(arena, folder, own.folder)) try folders.append(arena, folder);
+    }
+    return folders.items;
+}
+
+fn sameFolder(arena: std.mem.Allocator, one: []const u8, other: []const u8) error{OutOfMemory}!bool {
+    if (one.len == 0 or other.len == 0) return one.len == other.len;
+    return std.mem.eql(u8, try std.fs.path.resolve(arena, &.{one}), try std.fs.path.resolve(arena, &.{other}));
 }
 
 /// A chat works in its own folder already, also when that is a hidden one that
@@ -26552,6 +26837,10 @@ fn scheduleResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u
     if (kind == .create or kind == .update or kind == .run) {
         if (scheduleRule(daemon, arena, method, params)) |hit| return try ruleBlockedResponse(allocator, id_value, hit);
     }
+    // What the person said yes to. Compared under the lock that the call then
+    // works under.
+    const shown = if (params == .object) jsonString(params.object.get("shown") orelse .null) else null;
+    const asked_limit = if (shown != null) try openerLimit(daemon, arena, params.object) else null;
     daemon.schedule_mutex.lock();
     defer daemon.schedule_mutex.unlock();
     switch (kind) {
@@ -26586,6 +26875,7 @@ fn scheduleResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u
                     } else if (asked != null) return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "access_mode is for schedules that open new chats; this one writes to a chat that exists, which has its own access");
                     lockStoreService(svc);
                     defer svc.mutex.unlock();
+                    if (try scheduleChanged(allocator, svc.store.conn, arena, id_value, .create, params, shown, asked_limit, now, &diag)) |refusal| return refusal;
                     input.maker = scheduleMaker(svc.store.conn, arena, proven);
                     break :blk schedules.create(svc.store.conn, arena, .local, input, now, &diag) catch |err| return try scheduleErrorResponse(allocator, id_value, err, &diag);
                 }
@@ -26595,6 +26885,7 @@ fn scheduleResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u
                 if (patch.target) |target| if (!scheduleProviderKnown(target)) return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "target.provider is not a known provider");
                 lockStoreService(svc);
                 defer svc.mutex.unlock();
+                if (try scheduleChanged(allocator, svc.store.conn, arena, id_value, .update, params, shown, asked_limit, now, &diag)) |refusal| return refusal;
                 patch.maker = scheduleMaker(svc.store.conn, arena, proven);
                 const before = schedules.get(svc.store.conn, arena, id) catch null;
                 const after = schedules.update(svc.store.conn, arena, .local, id, patch, now, &diag) catch |err| return try scheduleErrorResponse(allocator, id_value, err, &diag);
@@ -26625,6 +26916,7 @@ fn scheduleResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u
             const deleted = blk: {
                 lockStoreService(svc);
                 defer svc.mutex.unlock();
+                if (try scheduleChanged(allocator, svc.store.conn, arena, id_value, .delete, params, shown, asked_limit, now, &diag)) |refusal| return refusal;
                 break :blk schedules.delete(svc.store.conn, id) catch |err| return try scheduleErrorResponse(allocator, id_value, err, &diag);
             };
             if (!deleted) return try scheduleErrorResponse(allocator, id_value, error.NotFound, &diag);
@@ -26636,6 +26928,7 @@ fn scheduleResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u
             var begun = blk: {
                 lockStoreService(svc);
                 defer svc.mutex.unlock();
+                if (try scheduleChanged(allocator, svc.store.conn, arena, id_value, .run, params, shown, asked_limit, now, &diag)) |refusal| return refusal;
                 // A run that can't open its chat must not use up a one-time
                 // schedule, so refuse before it begins.
                 const found = (schedules.get(svc.store.conn, arena, id) catch |err| return try scheduleErrorResponse(allocator, id_value, err, &diag)) orelse
@@ -26681,6 +26974,15 @@ fn scheduleResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u
             return writer.toOwnedSlice();
         },
     }
+}
+
+/// The answer when the schedule isn't what the person said yes to. Null when it
+/// is, and without `shown`. Store mutex held.
+fn scheduleChanged(allocator: std.mem.Allocator, conn: zqlite.Conn, arena: std.mem.Allocator, id_value: std.json.Value, act: schedules.Act, params: std.json.Value, shown: ?[]const u8, limit: ?access_level.Limit, now: i64, diag: *schedules.Diagnostic) !?[]u8 {
+    const wanted = shown orelse return null;
+    const found = shownSchedule(conn, arena, act, params, limit, now, diag) catch |err| return try scheduleErrorResponse(allocator, id_value, err, diag);
+    if (std.mem.eql(u8, found.shown, wanted)) return null;
+    return try errorResponseAlloc(allocator, id_value, tool_yes.SCHEDULE_CHANGED_CODE, tool_yes.SCHEDULE_CHANGED);
 }
 
 /// Tells an agent which access the chats got and why, like `open_chat` does.
@@ -49950,6 +50252,121 @@ test "which sites the browser has open is told to no agent that needs a yes for 
     try S.expect(daemon, arena, G.command, .all);
 }
 
+test "a message gives its chat a new name only once it is accepted, and the card shows both names" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: SwitchTest = undefined;
+    try t.start();
+    defer t.stop();
+    const daemon = &t.daemon;
+    const A = AccessTest;
+    const G = GateTest;
+    const Y = ToolTest;
+    const low = try t.works(arena, "low", .claude, .supervised, "supervised");
+    low.daemon = daemon;
+    const key = try G.keyed(daemon, arena, low);
+    for ([_][2][]const u8{ .{ "full", "full_access" }, .{ "held", "supervised" } }) |chat| {
+        _ = try testIssueResult(try A.open(daemon, arena, chat[0], "codex", chat[1], .{}));
+        _ = try testIssueResult(try testPrRpc(daemon, arena, "chat.tasks.retitle", .{ .workspace_id = "ws", .local_thread_id = chat[0], .title = "Tulips" }));
+    }
+    const Name = struct {
+        fn is(d: *Daemon, a: std.mem.Allocator, thread: []const u8, expected: []const u8) !void {
+            try std.testing.expectEqualStrings(expected, (try chatName(d, a, .{ .workspace_id = "ws", .thread_id = thread })).?.title);
+        }
+        fn message(turn_id: []const u8, thread: []const u8, folder: []const u8, name: ?[]const u8) @TypeOf(.{ .turn_id = turn_id, .workspace_id = @as([]const u8, "ws"), .local_thread_id = thread, .project_path = folder, .prompt = @as([]const u8, "water them"), .thread_title = name orelse @as([]const u8, "Tulips"), .rename_to = name, .provider = @as([]const u8, "codex"), .harness = @as([]const u8, "local_cli"), .task_owner = @as([]const u8, "mcp") }) {
+            return .{ .turn_id = turn_id, .workspace_id = "ws", .local_thread_id = thread, .project_path = folder, .prompt = "water them", .thread_title = name orelse "Tulips", .rename_to = name, .provider = "codex", .harness = "local_cli", .task_owner = "mcp" };
+        }
+    };
+    const renaming = Name.message("n-1", "full", daemon.pref_path, "Just notes");
+    for ([_][]const u8{ "deny", "approve" }, [_]@FieldType(page_yes.Reply, "state"){ .no, .yes }) |decision, comes| {
+        const asked = try Y.needed(try G.asks(daemon, arena, "chat.turn.start", renaming, key));
+        const body = (try PageTest.card(daemon, arena, low.turn_id)).get("body").?.string;
+        for ([_][]const u8{ "Chat: \"Tulips\"", "It gives that chat a new name: \"Just notes\"." }) |part| {
+            errdefer std.debug.print("\"{s}\" is missing in {s}\n", .{ part, body });
+            try std.testing.expect(std.mem.indexOf(u8, body, part) != null);
+        }
+        try Y.settles(daemon, arena, asked, key, decision, comes);
+        try Name.is(daemon, arena, "full", "Tulips");
+    }
+    const sent = try testIssueResult(try G.asks(daemon, arena, "chat.turn.start", renaming, key));
+    try std.testing.expect(sent.get("renamed").?.bool);
+    try Name.is(daemon, arena, "full", "Just notes");
+    _ = try A.settled(daemon, "n-1");
+    try Name.is(daemon, arena, "full", "Just notes");
+
+    // Without a new name there is no line about one.
+    const plain = try Y.needed(try G.asks(daemon, arena, "chat.turn.start", Name.message("n-2", "full", daemon.pref_path, null), key));
+    try std.testing.expect(std.mem.indexOf(u8, (try PageTest.card(daemon, arena, low.turn_id)).get("body").?.string, "new name") == null);
+    try Y.settles(daemon, arena, plain, key, "deny", .no);
+    // Not by itself, in whichever way, and not with a name that can't be one.
+    const client = (try testIssueResult(try testPrRpc(daemon, arena, "daemon.client.register", .{ .persistent = false }))).get("client_id").?.string;
+    const saved = .{ .mutation = .{ .request_key = "rename", .client_id = client }, .workspace_id = "ws", .thread = .{ .local_thread_id = "full", .title = "Harmless", .provider = "codex", .harness = "local_cli" } };
+    try std.testing.expectEqualStrings(action_gate.RENAME, G.says(try G.asks(daemon, arena, "chat.tasks.retitle", .{ .workspace_id = "ws", .local_thread_id = "full", .title = "Harmless" }, key)));
+    try std.testing.expectEqualStrings(action_gate.RENAME, G.says(try G.asks(daemon, arena, "chat.thread.upsert", saved, key)));
+    try Name.is(daemon, arena, "full", "Just notes");
+    try std.testing.expectEqualStrings(headless.protocol.ERR_INVALID_PARAMS, testPrErrorCode(try testPrRpc(daemon, arena, "chat.turn.start", Name.message("n-3", "full", daemon.pref_path, "two\nlines"))));
+    try std.testing.expect(daemon.findChatTurn("n-3") == null);
+    // A supervised chat gets its name as before, and the person's word counts.
+    _ = try testIssueResult(try G.asks(daemon, arena, "chat.turn.start", Name.message("n-4", "held", daemon.pref_path, "Roses"), key));
+    _ = try A.settled(daemon, "n-4");
+    try Name.is(daemon, arena, "held", "Roses");
+    _ = try testIssueResult(try testPrRpc(daemon, arena, "chat.tasks.retitle", .{ .workspace_id = "ws", .local_thread_id = "full", .title = "Beds" }));
+    try Name.is(daemon, arena, "full", "Beds");
+
+    // Nobody is asked about a message that is refused anyway.
+    const boss = try t.works(arena, "boss", .codex, .full_access, "full_access");
+    defer G.ends(boss);
+    try std.testing.expectEqualStrings(action_gate.PARENT, G.says(try G.asks(daemon, arena, "chat.turn.start", .{ .turn_id = "n-5", .workspace_id = "ws", .local_thread_id = "full", .parent_thread_id = "boss", .project_path = daemon.pref_path, .prompt = "water them", .thread_title = "Beds", .provider = "codex", .harness = "local_cli", .task_owner = "mcp" }, key)));
+    try std.testing.expect(low.pending_approval == null);
+    G.ends(low);
+}
+
+test "the card of a message says where the chat works and what is different, and nobody approves what Verde can't explain" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: SwitchTest = undefined;
+    try t.start();
+    defer t.stop();
+    const daemon = &t.daemon;
+    const G = GateTest;
+    const Y = ToolTest;
+    const root = daemon.pref_path;
+    try t.tmp.dir.createDirPath(std.testing.io, "beds/north");
+    const low = try t.works(arena, "low", .claude, .supervised, "supervised");
+    low.daemon = daemon;
+    const key = try G.keyed(daemon, arena, low);
+    _ = try testIssueResult(try AccessTest.open(daemon, arena, "full", "codex", "full_access", .{}));
+    const other = try arena.print("{s}/beds/north", .{root});
+    const Case = struct { more: []const u8, has: []const []const u8 = &.{}, lacks: []const []const u8 = &.{}, whole: bool = true };
+    const strange = "so you can only say no here";
+    for ([_]Case{
+        .{ .more = try arena.print("\"project_path\":\"{s}\"", .{root}), .lacks = &.{ "another folder", "\"with\"", strange } },
+        .{ .more = try arena.print("\"project_path\":\"{s}/\",\"model_ref\":null,\"image_paths\":[],\"fast_mode\":false,\"reasoning_changed\":false", .{root}), .lacks = &.{ "another folder", "\"with\"", strange } },
+        .{ .more = try arena.print("\"project_path\":\"{s}\"", .{other}), .has = &.{ try arena.print("For this message it works in another folder: \"{s}\".", .{other}), try arena.print("That chat's own folder: \"{s}\".", .{root}) } },
+        .{ .more = try arena.print("\"project_path\":\"{s}\",\"cwd\":\"{s}\"", .{ root, other }), .has = &.{try arena.print("another folder: \"{s}\".", .{other})}, .lacks = &.{try arena.print("another folder: \"{s}\".", .{root})} },
+        .{ .more = try arena.print("\"project_path\":\"{s}\",\"reasoning_effort\":\"high\",\"image_paths\":[\"/tmp/a.png\"]", .{root}), .has = &.{ "\"reasoning_effort\":\"high\"", "/tmp/a.png" } },
+        .{ .more = try arena.print("\"project_path\":\"{s}\",\"works_elsewhere\":\"/etc\"", .{root}), .has = &.{ "\"works_elsewhere\"", strange }, .whole = false },
+        .{ .more = try arena.print("\"project_path\":\"{s}\",\"orchestration_note\":\"and more\"", .{root}), .has = &.{strange}, .whole = false },
+        .{ .more = try arena.print("\"project_path\":\"{s}\",\"provider_thread_id\":\"of-another\"", .{root}), .has = &.{strange}, .whole = false },
+    }, 0..) |case, index| {
+        errdefer std.debug.print("case {d}: {s}\n", .{ index, case.more });
+        const params = try std.json.parseFromSliceLeaky(std.json.Value, arena, try arena.print(
+            \\{{"turn_id":"w-{d}","workspace_id":"ws","local_thread_id":"full","prompt":"clean up here","thread_title":"t","provider":"codex","harness":"local_cli","task_owner":"mcp",{s}}}
+        , .{ index, case.more }), .{});
+        const asked = try Y.needed(try G.asks(daemon, arena, "chat.turn.start", params, key));
+        const card = try PageTest.card(daemon, arena, low.turn_id);
+        const body = card.get("body").?.string;
+        errdefer std.debug.print("{s}\n", .{body});
+        for (case.has) |part| try std.testing.expect(std.mem.indexOf(u8, body, part) != null);
+        for (case.lacks) |part| try std.testing.expect(std.mem.indexOf(u8, body, part) == null);
+        try std.testing.expectEqual(case.whole, card.get("request").?.object.get("whole").?.bool);
+        try Y.settles(daemon, arena, asked, key, "deny", .no);
+    }
+    G.ends(low);
+}
+
 test "a supervised agent's words go into no chat with full access unless the person was asked" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -56616,6 +57033,7 @@ test "before a tool acts with the person's rights Verde asks them, whichever age
         .prompt = "water the tulips",
         .target = .{ .kind = "new_chat", .workspace_id = "ws", .provider = "claude" },
         .repeat = .{ .kind = "interval", .every_minutes = 60 },
+        .access_mode = "supervised",
     }));
     const id = made.get("schedule").?.object.get("id").?.string;
     const terminal: tool_yes.At = .{ .workspace_id = "ws", .id = "s-1", .kind = "terminal", .title = "zsh" };
@@ -56630,9 +57048,9 @@ test "before a tool acts with the person's rights Verde asks them, whichever age
         .{ "close_pane", "{\"pane_id\":3}", terminal, "wants to close a pane", &.{"Close the terminal \"zsh\""} },
         .{ "publish_link", "{\"path\":\"/a/site\",\"title\":\"Tulips\"}", .{ .folder = "/a/site", .files = &.{ "index.html (3 bytes)", "b.css (4 bytes)" } }, "wants to publish files on the internet", &.{ "Publish /a/site", "index.html", "b.css", "Tulips", "2 files" } },
         .{ "update_link", "{\"path\":\"/a/site\",\"slug\":\"abc\"}", .{ .folder = "/a/site", .files = &.{"index.html (3 bytes)"} }, "wants to replace files on the internet", &.{ "Replace what abc shows", "1 file," } },
-        .{ "create_schedule", "{\"name\":\"Tidy\",\"prompt\":\"sweep\",\"repeat\":{\"kind\":\"interval\",\"every_minutes\":60}}", .{}, "wants to create a schedule", &.{ "sweep", "Tidy", "minutes" } },
+        .{ "create_schedule", "{\"name\":\"Tidy\",\"prompt\":\"sweep\",\"target\":{\"kind\":\"new_chat\",\"workspace_id\":\"ws\",\"provider\":\"claude\"},\"access_mode\":\"supervised\",\"repeat\":{\"kind\":\"interval\",\"every_minutes\":60}}", .{}, "wants to create a schedule", &.{ "sweep", "Tidy", "Every hour" } },
         .{ "update_schedule", try arena.print("{{\"id\":\"{s}\",\"prompt\":\"sweep\"}}", .{id}), .{}, "wants to change a schedule", &.{ "sweep", "Nightly", "new prompt" } },
-        .{ "run_schedule", try arena.print("{{\"id\":\"{s}\"}}", .{id}), .{}, "wants to run a schedule now", &.{ "water the tulips", "Nightly", "new_chat" } },
+        .{ "run_schedule", try arena.print("{{\"id\":\"{s}\"}}", .{id}), .{}, "wants to run a schedule now", &.{ "water the tulips", "Nightly", "a new Claude chat" } },
         .{ "delete_schedule", try arena.print("{{\"id\":\"{s}\"}}", .{id}), .{}, "wants to delete a schedule", &.{"Nightly"} },
     };
     // Nothing that needs a yes is missing here.
@@ -56691,6 +57109,126 @@ test "before a tool acts with the person's rights Verde asks them, whichever age
     const late = try Y.says(daemon, arena, start, key);
     try std.testing.expect(late.state == .refused);
     try G.starts(late.text, "The turn that this call belongs to is over, so nobody could be asked about starting or stopping a process.");
+}
+
+test "a schedule's card says where, how often and with which access it works, and after the yes nothing else is done" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: SwitchTest = undefined;
+    try t.start();
+    defer t.stop();
+    const daemon = &t.daemon;
+    const G = GateTest;
+    const Y = ToolTest;
+    const low = try t.works(arena, "low", .codex, .supervised, "supervised");
+    low.daemon = daemon;
+    defer G.ends(low);
+    const key = try G.codexKey(daemon, arena, low);
+    for ([_][3][]const u8{ .{ "full", "full_access", "Tulips" }, .{ "calm", "supervised", "Roses" } }) |chat| {
+        _ = try testIssueResult(try AccessTest.open(daemon, arena, chat[0], "codex", chat[1], .{}));
+        _ = try testIssueResult(try testPrRpc(daemon, arena, "chat.tasks.retitle", .{ .workspace_id = "ws", .local_thread_id = chat[0], .title = chat[2] }));
+    }
+    const T = struct {
+        daemon: *Daemon,
+        arena: std.mem.Allocator,
+        key: []const u8,
+        turn_id: []const u8,
+
+        /// The notes of the card, and what the call then has to name.
+        fn asks(self: @This(), tool: []const u8, params: std.json.Value, decision: []const u8) ![2][]const u8 {
+            const asked = try Y.waits(self.daemon, self.arena, .{ .tool = tool, .arguments = params }, self.key);
+            const request = (try PageTest.card(self.daemon, self.arena, self.turn_id)).get("request").?.object;
+            var notes: std.ArrayList(u8) = .empty;
+            for (request.get("notes").?.array.items) |note| try notes.print(self.arena, "{s}\n", .{note.string});
+            try std.testing.expect(request.get("whole").?.bool);
+            try Y.settles(self.daemon, self.arena, asked, self.key, decision, if (decision[0] == 'a') .yes else .no);
+            return .{ notes.items, asked.shown };
+        }
+        fn does(self: @This(), method: []const u8, params: std.json.Value, shown: []const u8) !std.json.Value {
+            var with = try params.object.clone(self.arena);
+            try with.put(self.arena, "shown", .{ .string = shown });
+            return G.asks(self.daemon, self.arena, method, std.json.Value{ .object = with }, self.key);
+        }
+        fn saved(self: @This(), id: []const u8) !?schedules.Schedule {
+            const service = self.daemon.store_service.?;
+            lockStoreService(service);
+            defer service.mutex.unlock();
+            return schedules.get(service.store.conn, self.arena, id);
+        }
+        fn json(self: @This(), comptime text: []const u8, args: anytype) !std.json.Value {
+            return std.json.parseFromSliceLeaky(std.json.Value, self.arena, try self.arena.print(text, args), .{});
+        }
+        fn isChanged(reply: std.json.Value) !void {
+            errdefer std.debug.print("got: {f}\n", .{std.json.fmt(reply, .{})});
+            try std.testing.expectEqualStrings(tool_yes.SCHEDULE_CHANGED_CODE, testPrErrorCode(reply));
+            try std.testing.expectEqualStrings(tool_yes.SCHEDULE_CHANGED, G.says(reply));
+        }
+    };
+    const c: T = .{ .daemon = daemon, .arena = arena, .key = key, .turn_id = low.turn_id };
+    const everyone = "Every run writes this into the chat, without asking again.\n";
+    const full = "It writes into the chat \"Tulips\" in workspace \"Project\".\nThat chat has full access: it does what the prompt says without asking.\n";
+
+    // A new one, for a chat with full access.
+    const create = try c.json("{{\"name\":\"Water\",\"prompt\":\"water them\",\"target\":{{\"kind\":\"thread\",\"workspace_id\":\"ws\",\"thread_id\":\"full\"}},\"repeat\":{{\"kind\":\"daily\",\"time\":\"09:00\"}}}}", .{});
+    const first = try c.asks("create_schedule", create, "approve");
+    try std.testing.expectEqualStrings("Schedule: \"Water\".\nWhen: Daily at 09:00.\n" ++ full ++ everyone, first[0]);
+    const id = (try testIssueResult(try c.does("schedule.create", create, first[1]))).get("schedule").?.object.get("id").?.string;
+
+    // Another prompt alone: the card still says where it goes and how often.
+    const sweep = try c.json("{{\"id\":\"{s}\",\"prompt\":\"sweep\"}}", .{id});
+    const second = try c.asks("update_schedule", sweep, "approve");
+    try std.testing.expectEqualStrings("Schedule: \"Water\".\nThis is its new prompt.\nWhen: Daily at 09:00.\n" ++ full ++ everyone, second[0]);
+    // The person changes it before the call goes on.
+    _ = try testIssueResult(try testPrRpc(daemon, arena, "schedule.update", .{ .id = id, .repeat = .{ .kind = "interval", .every_minutes = 60 } }));
+    try T.isChanged(try c.does("schedule.update", sweep, second[1]));
+    try std.testing.expectEqualStrings("water them", (try c.saved(id)).?.prompt);
+    const again = try c.asks("update_schedule", sweep, "approve");
+    try std.testing.expect(std.mem.indexOf(u8, again[0], "When: Every hour.\n") != null);
+    _ = try testIssueResult(try c.does("schedule.update", sweep, again[1]));
+    try std.testing.expectEqualStrings("sweep", (try c.saved(id)).?.prompt);
+
+    // What a run or a deletion is about is compared too, and so is the target.
+    const only = try c.json("{{\"id\":\"{s}\"}}", .{id});
+    for ([_][2][]const u8{ .{ "run_schedule", "The yes counts for this one run.\n" }, .{ "delete_schedule", "After that it doesn't run any more.\n" } }, [_][]const u8{ "schedule.run", "schedule.delete" }) |tool, method| {
+        errdefer std.debug.print("{s}\n", .{method});
+        const shown = try c.asks(tool[0], only, "approve");
+        try std.testing.expectEqualStrings(try arena.print("Schedule: \"Water\".\nWhen: Every hour.\n{s}{s}", .{ full, tool[1] }), shown[0]);
+        for ([_][]const u8{ "calm", "full" }) |chat| {
+            _ = try testIssueResult(try testPrRpc(daemon, arena, "schedule.update", .{ .id = id, .target = .{ .kind = "thread", .workspace_id = "ws", .thread_id = chat } }));
+            if (chat[0] == 'c') try T.isChanged(try c.does(method, only, shown[1]));
+        }
+        const kept = (try c.saved(id)).?;
+        try std.testing.expect(kept.run_count == 0 and kept.pending_run_id == null);
+    }
+    // So is the access of the chat it writes into.
+    const more = try c.json("{{\"id\":\"{s}\",\"name\":\"Roses\",\"prompt\":\"prune\",\"enabled\":false,\"target\":{{\"kind\":\"thread\",\"workspace_id\":\"ws\",\"thread_id\":\"calm\"}},\"repeat\":{{\"kind\":\"interval\",\"every_minutes\":1440}}}}", .{id});
+    const third = try c.asks("update_schedule", more, "approve");
+    try std.testing.expectEqualStrings("Schedule: \"Water\".\nIt gives that schedule a new name: \"Roses\".\nThis is its new prompt.\nWhen: Every day.\nUntil now: Every hour.\nFrom now on it is paused.\n" ++
+        "It writes into the chat \"Roses\" in workspace \"Project\".\nThat chat is supervised.\nUntil now it wrote into the chat \"Tulips\" in workspace \"Project\".\n" ++ everyone, third[0]);
+    try G.raises(daemon, "calm", .full_access);
+    try T.isChanged(try c.does("schedule.update", more, third[1]));
+    try G.raises(daemon, "calm", .supervised);
+    _ = try testIssueResult(try c.does("schedule.update", more, third[1]));
+
+    const now = try c.asks("run_schedule", only, "approve");
+    const ran = try testIssueResult(try c.does("schedule.run", only, now[1]));
+    try std.testing.expectEqual(access_level.Level.supervised, (try AccessTest.settled(daemon, ran.get("turn_id").?.string)).request.access_mode);
+
+    // Chats that a schedule opens have the level of the one that asks.
+    const opens = try c.json("{{\"id\":\"{s}\",\"target\":{{\"kind\":\"new_chat\",\"workspace_id\":\"ws\",\"provider\":\"claude\",\"model\":\"opus\"}},\"repeat\":{{\"kind\":\"once\",\"at_ms\":4102444800000}}}}", .{id});
+    const fourth = (try c.asks("update_schedule", opens, "deny"))[0];
+    for ([_][]const u8{ "Its prompt stays the same.\n", "It is paused.\n", "It opens a new Claude chat in workspace \"Project\" for each run, with opus.\nThese chats are supervised.\n", "The run opens a chat with this, without asking again.\n" }) |part| {
+        errdefer std.debug.print("\"{s}\" is missing in {s}\n", .{ part, fourth });
+        try std.testing.expect(std.mem.indexOf(u8, fourth, part) != null);
+    }
+    // Nobody is asked about a call that can't work.
+    const wrong = try Y.says(daemon, arena, .{ .tool = "update_schedule", .arguments = try c.json("{{\"id\":\"{s}\",\"prompt\":\" \"}}", .{id}) }, key);
+    try std.testing.expectEqualStrings("prompt cannot be empty", wrong.text);
+    try std.testing.expect(low.pending_approval == null);
+    const last = try c.asks("delete_schedule", only, "approve");
+    _ = try testIssueResult(try c.does("schedule.delete", only, last[1]));
+    try std.testing.expect((try c.saved(id)) == null);
 }
 
 test "an Enter right after an approved text needs no yes of its own, and nothing else does" {

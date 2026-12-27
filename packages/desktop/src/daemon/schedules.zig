@@ -112,7 +112,7 @@ pub const Target = union(enum) {
         };
     }
 
-    fn eql(self: Target, other: Target) bool {
+    pub fn eql(self: Target, other: Target) bool {
         return switch (self) {
             .thread => |a| switch (other) {
                 .thread => |b| std.mem.eql(u8, a.workspace_id, b.workspace_id) and std.mem.eql(u8, a.thread_id, b.thread_id),
@@ -926,6 +926,113 @@ fn validateTarget(conn: zqlite.Conn, target: Target, diag: *Diagnostic) !void {
     }
 }
 
+/// The name a new schedule gets, once everything about it is found right.
+fn createdName(conn: zqlite.Conn, arena: std.mem.Allocator, input: CreateInput, now_ms: i64, diag: *Diagnostic) ![]const u8 {
+    const name = if (input.name) |text| std.mem.trim(u8, text, " \t") else try defaultNameAlloc(arena, input.prompt);
+    try validateText(input.prompt, name, diag);
+    if (input.created_by) |label| if (label.len > MAX_LABEL_BYTES) return diag.fail("created_by must be at most 32 bytes");
+    if (input.enabled) try validateRepeatTime(input.repeat, now_ms, diag);
+    try validateTarget(conn, input.target, diag);
+    return name;
+}
+
+/// What an edit comes to.
+const Edited = struct {
+    name: []const u8,
+    prompt: []const u8,
+    target: Target,
+    repeat: Repeat,
+    enabled: bool,
+    reschedule: bool,
+    access_mode: ?access_level.Level,
+};
+
+fn editOf(conn: zqlite.Conn, arena: std.mem.Allocator, current: Schedule, patch: Patch, now_ms: i64, diag: *Diagnostic) !Edited {
+    const prompt = patch.prompt orelse current.prompt;
+    const name = if (patch.name) |text| std.mem.trim(u8, text, " \t") else current.name;
+    try validateText(prompt, name, diag);
+    const target = patch.target orelse current.target;
+    if (patch.target != null) try validateTarget(conn, target, diag);
+    const repeat = patch.repeat orelse current.repeat;
+    const enabled = patch.enabled orelse current.enabled;
+    const reschedule = patch.repeat != null or (patch.enabled != null and patch.enabled.? != current.enabled);
+    if (reschedule and enabled) try validateRepeatTime(repeat, now_ms, diag);
+    return .{
+        .name = name,
+        .prompt = prompt,
+        .target = target,
+        .repeat = repeat,
+        .enabled = enabled,
+        .reschedule = reschedule,
+        .access_mode = try updatedAccess(arena, current, patch, prompt, target, diag),
+    };
+}
+
+pub const Act = enum { create, update, run, delete };
+
+/// What an agent's call is about, looked up before anything is done, so that
+/// the person can be asked about it and it can be compared after their yes.
+pub const Planned = struct {
+    /// As it is now, null for a new one.
+    before: ?Schedule,
+    name: []const u8,
+    prompt: []const u8,
+    target: Target,
+    repeat: Repeat,
+    enabled: bool,
+    /// The level of the chats it opens, or that this one run opens.
+    access_mode: ?access_level.Level,
+
+    /// Stands for what a run does, where, how often and with which access.
+    /// `chat_level` is that of the chat it writes into.
+    pub fn digest(self: Planned, arena: std.mem.Allocator, act: Act, chat_level: ?access_level.Level) ![]const u8 {
+        const text = try std.json.Stringify.valueAlloc(arena, .{
+            @tagName(act),
+            if (self.before) |known| known.id else "",
+            self.prompt,
+            try encodeAlloc(arena, self.target, writeTarget),
+            try encodeAlloc(arena, self.repeat, writeRepeat),
+            self.enabled,
+            self.access_mode orelse .full_access,
+            chat_level,
+        }, .{});
+        var hash: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(text, &hash, .{});
+        return arena.dupe(u8, &std.fmt.bytesToHex(hash, .lower));
+    }
+};
+
+/// Changes nothing. Fails as the call itself would, so nobody is asked about
+/// one that is refused anyway. `limit` is what the agent may do.
+pub fn planned(conn: zqlite.Conn, arena: std.mem.Allocator, act: Act, params: std.json.Value, limit: ?access_level.Limit, now_ms: i64, diag: *Diagnostic) !Planned {
+    if (act == .create) {
+        const input = try parseCreate(params, diag);
+        var level = access_level.parse(try stringField(params.object, access_level.FIELD, diag, access_level.INVALID)) catch return diag.fail(access_level.INVALID);
+        if (input.target.newChatProvider()) |provider| if (limit) |most| switch (try access_level.decideSchedule(arena, most, level, true, provider)) {
+            .granted => |grant| level = grant.level,
+            .refused => |message| return diag.refuse(message),
+        };
+        const name = try createdName(conn, arena, input, now_ms, diag);
+        return .{ .before = null, .name = name, .prompt = input.prompt, .target = input.target, .repeat = input.repeat, .enabled = input.enabled, .access_mode = level };
+    }
+    const current = (try get(conn, arena, try parseId(params, diag))) orelse return error.NotFound;
+    if (act == .update) {
+        var patch = try parsePatch(params, diag);
+        patch.access_limit = limit;
+        const edit = try editOf(conn, arena, current, patch, now_ms, diag);
+        return .{ .before = current, .name = edit.name, .prompt = edit.prompt, .target = edit.target, .repeat = edit.repeat, .enabled = edit.enabled, .access_mode = edit.access_mode };
+    }
+    var level = current.access_mode;
+    if (act == .run) {
+        if (try current.stuck(arena)) |message| return diag.refuse(message);
+        if (limit) |most| if (most.level == .supervised) {
+            if (current.target.newChatProvider()) |provider| if (try access_level.runRefusal(arena, most, provider)) |message| return diag.refuse(message);
+            level = .supervised;
+        };
+    }
+    return .{ .before = current, .name = current.name, .prompt = current.prompt, .target = current.target, .repeat = current.repeat, .enabled = current.enabled, .access_mode = level };
+}
+
 fn mintId(arena: std.mem.Allocator, now_ms: i64) ![]const u8 {
     var random_bytes: [2]u8 = undefined;
     std.Io.Threaded.global_single_threaded.io().random(&random_bytes);
@@ -940,11 +1047,7 @@ pub fn create(conn: zqlite.Conn, arena: std.mem.Allocator, zone: Zone, input: Cr
         defer count.deinit();
         if (count.int(0) >= MAX_SCHEDULES) return diag.fail("at most 200 scheduled tasks; delete one first");
     }
-    const name = if (input.name) |text| std.mem.trim(u8, text, " \t") else try defaultNameAlloc(arena, input.prompt);
-    try validateText(input.prompt, name, diag);
-    if (input.created_by) |label| if (label.len > MAX_LABEL_BYTES) return diag.fail("created_by must be at most 32 bytes");
-    if (input.enabled) try validateRepeatTime(input.repeat, now_ms, diag);
-    try validateTarget(conn, input.target, diag);
+    const name = try createdName(conn, arena, input, now_ms, diag);
     var parent_workspace_id = input.parent_workspace_id;
     if (input.parent_thread_id) |parent| {
         const hint = input.parent_workspace_id orelse input.target.workspaceId();
@@ -1017,35 +1120,32 @@ fn updatedAccess(arena: std.mem.Allocator, current: Schedule, patch: Patch, prom
 /// waiting for its chat.
 pub fn update(conn: zqlite.Conn, arena: std.mem.Allocator, zone: Zone, id: []const u8, patch: Patch, now_ms: i64, diag: *Diagnostic) !Schedule {
     const current = (try get(conn, arena, id)) orelse return error.NotFound;
-    const prompt = patch.prompt orelse current.prompt;
-    const name = if (patch.name) |text| std.mem.trim(u8, text, " \t") else current.name;
-    try validateText(prompt, name, diag);
-    const target = patch.target orelse current.target;
-    if (patch.target != null) try validateTarget(conn, target, diag);
-    const repeat = patch.repeat orelse current.repeat;
-    const enabled = patch.enabled orelse current.enabled;
-    const reschedule = patch.repeat != null or (patch.enabled != null and patch.enabled.? != current.enabled);
-    if (reschedule and enabled) try validateRepeatTime(repeat, now_ms, diag);
-    const next_run_ms: ?i64 = if (!enabled) null else if (reschedule) nextRunMs(zone, repeat, now_ms) else current.next_run_ms;
-    const drop_pending = !enabled or patch.target != null;
-    const access_mode = try updatedAccess(arena, current, patch, prompt, target, diag);
+    const edit = try editOf(conn, arena, current, patch, now_ms, diag);
+    const next_run_ms: ?i64 = if (!edit.enabled) null else if (edit.reschedule) nextRunMs(zone, edit.repeat, now_ms) else current.next_run_ms;
+    const drop_pending = !edit.enabled or patch.target != null;
     // An agent that changes what a run does answers for it from then on, if it
     // is proven, and nobody does otherwise. The user's edits leave the maker.
-    const maker = if (patch.access_limit != null and current.changedBy(prompt, target)) patch.maker else current.maker;
-    const target_json = try encodeAlloc(arena, target, writeTarget);
+    const maker = if (patch.access_limit != null and current.changedBy(edit.prompt, edit.target)) patch.maker else current.maker;
+    const target_json = try encodeAlloc(arena, edit.target, writeTarget);
     try conn.exec(
         "update schedules set name=?,prompt=?,workspace_id=?,target_json=?,repeat_json=?,enabled=?,next_run_ms=?,updated_at_ms=?,access_mode=?," ++
             "pending_run_id=case when ? then null else pending_run_id end,pending_thread_id=case when ? then null else pending_thread_id end where id=?",
         .{
-            name,                                               prompt,
-            target.workspaceId(),                               target_json,
-            try encodeAlloc(arena, repeat, writeRepeat),        @as(i64, @intFromBool(enabled)),
-            next_run_ms,                                        now_ms,
-            if (access_mode) |level| @tagName(level) else null, @as(i64, @intFromBool(drop_pending)),
-            @as(i64, @intFromBool(drop_pending)),               id,
+            edit.name,
+            edit.prompt,
+            edit.target.workspaceId(),
+            target_json,
+            try encodeAlloc(arena, edit.repeat, writeRepeat),
+            @as(i64, @intFromBool(edit.enabled)),
+            next_run_ms,
+            now_ms,
+            if (edit.access_mode) |level| @tagName(level) else null,
+            @as(i64, @intFromBool(drop_pending)),
+            @as(i64, @intFromBool(drop_pending)),
+            id,
         },
     );
-    try storeMaker(conn, id, maker, prompt, target_json);
+    try storeMaker(conn, id, maker, edit.prompt, target_json);
     return (try get(conn, arena, id)).?;
 }
 

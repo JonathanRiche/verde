@@ -78,6 +78,9 @@ pub const Reply = struct {
     exact: bool = false,
     turn_id: []const u8 = "",
     call_id: []const u8 = "",
+    /// Stands for the schedule the person is asked about. The call names it
+    /// after the yes, and does nothing when it is another by then.
+    shown: []const u8 = "",
     /// Why, for `refused`.
     text: []const u8 = "",
 };
