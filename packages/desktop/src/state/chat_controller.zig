@@ -10930,6 +10930,47 @@ test "waiting messages: a window without the file gives back what it kept" {
     try second.expectDraft("message A", &.{});
 }
 
+test "waiting messages: the last words before a chat is closed elsewhere are kept" {
+    inline for (.{ .gone_from_window, .put_away, .saved_before }) |step| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var harness = try WaitingMessageHarness.init(std.testing.allocator, .opencode);
+        defer harness.deinit();
+        harness.storage.pref_path = path_buf[0..try tmp.dir.realPath(std.testing.io, &path_buf)];
+        harness.thread().send_state.status = .idle;
+        harness.thread().setDraft("saved. last words");
+        harness.thread().draft_mutation_generation = 7;
+        if (step == .saved_before) harness.thread().draft_mutation_ack_revision = 3;
+        const controller = &harness.project_controller;
+        const Next = struct { projects: @TypeOf(controller.projects) = .empty, archived_projects: @TypeOf(controller.projects) = .empty };
+        const next: Next = .{ .archived_projects = if (step == .put_away) controller.projects else .empty };
+        try waiting_messages.keepFromReplacedChats(&harness, &next);
+        const unplaced = &harness.chat_controller.waiting_messages.unplaced;
+        if (step == .saved_before) {
+            try std.testing.expectEqual(@as(usize, 0), unplaced.items.len);
+            continue;
+        }
+
+        // The daemon has only the saved part, whatever this window still shows.
+        const project = harness.currentProject();
+        std.mem.swap(@TypeOf(project.threads), &project.threads, &project.archived_threads);
+        harness.lifecycle.dirty = false;
+        for (0..2) |_| {
+            harness.chat_controller.waiting_messages.next_try_ms = std.math.maxInt(i64);
+            waiting_messages.poll(&harness);
+            // A chat that is closed already is not kept again.
+            try waiting_messages.keepFromReplacedChats(&harness, &Next{});
+        }
+        try std.testing.expectEqual(@as(usize, 1), unplaced.items.len);
+        std.mem.swap(@TypeOf(project.threads), &project.threads, &project.archived_threads);
+        harness.thread().setDraft("");
+        try harness.crash("saved. ");
+        waiting_messages.place(&harness, NotAsked);
+        try harness.expectDraft("saved. last words", &.{});
+    }
+}
+
 test "waiting messages: a folder that cannot lock has them saved anyway" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

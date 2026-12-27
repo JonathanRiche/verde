@@ -43,6 +43,9 @@ pub const Record = struct {
     message_id: ?[]const u8 = null,
     /// It may have arrived, so only the person sends it again.
     unconfirmed: ?bool = null,
+    /// A composer the daemon never got, since another device closed the chat
+    /// first. Only an open chat can have it.
+    unsaved: ?bool = null,
 
     fn inChat(self: Record, other: Record) bool {
         return std.mem.eql(u8, self.workspace_id, other.workspace_id) and std.mem.eql(u8, self.local_thread_id, other.local_thread_id);
@@ -316,8 +319,8 @@ pub fn beginJoin(self: anytype, followup_id: u64, turn_id: []const u8, message_i
 
 /// Another device may close, archive or move a chat, or close its workspace.
 /// Called before `next` replaces the chats: what waits in one that is not open
-/// there, and a refilled composer that would go with it, is kept until the
-/// chat is open again. When this fails nothing has changed.
+/// there, and a composer that is not saved yet, is kept until the chat is open
+/// again. When this fails nothing has changed.
 pub fn keepFromReplacedChats(self: anytype, next: anytype) !void {
     const saved = &self.chat_controller.waiting_messages;
     const allocator = self.allocator;
@@ -326,21 +329,27 @@ pub fn keepFromReplacedChats(self: anytype, next: anytype) !void {
     var emptied: std.ArrayList(*ChatThread) = .empty;
     defer emptied.deinit(allocator);
     const controller = &self.project_controller;
-    inline for (.{ &controller.projects, &controller.archived_projects }) |projects| for (projects.items) |*project| {
+    inline for (.{ &controller.projects, &controller.archived_projects }, 0..) |projects, closed| for (projects.items) |*project| {
         if (project.projection_borrowed) continue;
-        inline for (.{ &project.threads, &project.archived_threads }) |threads| for (threads.items) |*thread| {
+        inline for (.{ &project.threads, &project.archived_threads }, 0..) |threads, archived| for (threads.items) |*thread| {
             if (thread.projection_borrowed) continue;
             const place_there = placeIn(next, project.id, thread.local_thread_id);
             if (place_there == .open) continue;
             try appendOwnedRecords(self, &kept, project, thread);
             try emptied.append(allocator, thread);
-            if (place_there == .missing and isRefilled(saved, thread.local_thread_id)) try kept.append(allocator, try ownedComposer(saved.strings(allocator), project, thread));
+            const unsaved = closed + archived == 0 and hasUnsavedComposer(thread);
+            if (unsaved or (place_there == .missing and isRefilled(saved, thread.local_thread_id))) {
+                var record = try ownedComposer(saved.strings(allocator), project, thread);
+                if (unsaved) record.unsaved = true;
+                try kept.append(allocator, record);
+            }
         };
     };
     if (kept.items.len == 0) return;
     try saved.unplaced.appendSlice(allocator, kept.items);
     // An archived chat would take its list along.
     for (emptied.items) |thread| emptyList(allocator, thread);
+    for (kept.items) |record| if (record.kind == .composer) saved.forgetRefilled(allocator, record.local_thread_id);
     changedUnplaced(saved);
 }
 
@@ -364,6 +373,13 @@ pub fn keepFromArchivedChat(self: anytype, project: *const project_state.Project
     emptyList(self.allocator, thread);
     if (refilled) saved.forgetRefilled(self.allocator, thread.local_thread_id);
     changedUnplaced(saved);
+}
+
+/// What was typed since the last save. A message on its way is kept by itself.
+fn hasUnsavedComposer(thread: *const ChatThread) bool {
+    if (thread.draft_mutation_generation == 0 or thread.draft_mutation_ack_revision != 0) return false;
+    if (thread.isSendAcceptancePending()) return false;
+    return thread.currentDraft().len > 0 or thread.draftImageCount() > 0;
 }
 
 fn ownedComposer(arena: std.mem.Allocator, project: *const project_state.Project, thread: *const ChatThread) !Record {
@@ -571,7 +587,7 @@ fn dropSavedComposers(self: anytype) bool {
     while (index > 0) {
         index -= 1;
         const record = saved.unplaced.items[index];
-        if (record.kind != .composer) continue;
+        if (record.kind != .composer or record.unsaved != null) continue;
         const found = findThread(self, record.workspace_id, record.local_thread_id, .any) orelse continue;
         if (composerHolds(found.thread, record)) _ = saved.unplaced.orderedRemove(index);
     }
