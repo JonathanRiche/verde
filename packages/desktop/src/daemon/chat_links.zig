@@ -259,6 +259,12 @@ pub fn postMilestone(conn: zqlite.Conn, task: []const u8, summary: []const u8, n
 /// The parent hears that outcome once, not once per queued message.
 const same_run_window_ms: i64 = 30_000;
 
+/// `chat_tasks` as a parent is told of them: a request comes with its number,
+/// since by the time the note is read another one may be shown.
+const NOTED_TASKS_SQL =
+    "(select task_id,workspace_id,local_thread_id,revision,status,updated_at_ms," ++
+    "summary||coalesce(case status when 'waiting_approval' then char(10)||'call_id='||(select key from json_each(approval_json) limit 1) end,'') summary from chat_tasks)";
+
 pub fn updateTask(conn: zqlite.Conn, task: []const u8, status: []const u8, summary: []const u8, approval: ?[]const u8, result: ?[]const u8, now: i64) !void {
     try conn.exec("savepoint chat_task_update", .{});
     errdefer conn.execNoArgs("rollback to chat_task_update; release chat_task_update") catch {};
@@ -266,7 +272,9 @@ pub fn updateTask(conn: zqlite.Conn, task: []const u8, status: []const u8, summa
     if (!std.mem.eql(u8, status, "running")) {
         try conn.exec(
             \\insert or ignore into chat_deliveries(task_id,link_id,revision,status,summary)
-            \\select t.task_id,l.link_id,t.revision,t.status,t.summary from chat_tasks t
+            \\select t.task_id,l.link_id,t.revision,t.status,t.summary from
+        ++ " " ++ NOTED_TASKS_SQL ++
+            \\ t
             \\join chat_links l on l.workspace_id=t.workspace_id and l.local_thread_id=t.local_thread_id
             \\where t.task_id=? and l.delivery_enabled=1 and
         ++ ORIGIN_MATCHES_SQL ++

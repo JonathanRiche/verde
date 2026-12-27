@@ -23,6 +23,8 @@ const provider_models = @import("../state/provider_models.zig");
 const provider_types = @import("../providers/types.zig");
 const terminal = @import("../terminal/terminal.zig");
 const action_gate = @import("../daemon/action_gate.zig");
+const page_yes = @import("../daemon/page_yes.zig");
+const tool_yes = @import("../daemon/tool_yes.zig");
 const approval_policy = @import("../daemon/approval_policy.zig");
 const daemon_client = @import("../daemon/client.zig");
 
@@ -1673,17 +1675,12 @@ fn browserCommandResponse(allocator: std.mem.Allocator, id_value: std.json.Value
         if (std.mem.eql(u8, command, "owner")) return try okValueResponse(allocator, id_value, .{
             .thread_id = browserChatOfPane(state, index, u32Param(params, "pane_id") orelse 0, stringParam(params, "thread_id")),
         });
+        if (std.mem.eql(u8, command, "place")) return try browserPlaceResponse(allocator, id_value, state, index, params);
         if (index != state.project_controller.selected_index and !backgroundBrowserCommandAllowed(command)) {
             return try errorResponseAlloc(allocator, id_value, "rejected", "browser presentation commands require the selected workspace");
         }
-        const target_pane_id = browserCommandTargetPane(state, index, params, std.mem.eql(u8, command, "open")) catch |err| switch (err) {
-            error.BrowserThreadNotFound => return try errorResponseAlloc(allocator, id_value, "not_found", "thread_id is not a chat in this workspace"),
-            error.BrowserThreadHasNoBrowser => return try errorResponseAlloc(allocator, id_value, "rejected", "no browser is open in this thread's tab; call open_browser with thread_id first"),
-            error.BrowserPaneNotFound => return try errorResponseAlloc(allocator, id_value, "not_found", "pane_id is not a browser pane in this workspace"),
-            error.BrowserOfAnotherChat => return try errorResponseAlloc(allocator, id_value, "thread_required", BROWSER_OF_ANOTHER_CHAT),
-            error.BrowserDisabled => return try errorResponseAlloc(allocator, id_value, "unsupported", "browser runtime is disabled"),
-            else => return err,
-        };
+        const target_pane_id = browserCommandTargetPane(state, index, params, std.mem.eql(u8, command, "open")) catch |err|
+            return try browserTargetError(allocator, id_value, err);
         var access = try browser_runtime_access.Scope(@TypeOf(state.browser_controller)).begin(state, index, target_pane_id);
         defer access.end(state);
         defer if (!std.mem.eql(u8, command, "status")) browser_state_controller.finishBackgroundBrowserAccess(state);
@@ -1696,6 +1693,30 @@ fn browserCommandResponse(allocator: std.mem.Allocator, id_value: std.json.Value
         return try browserCommandResponseInScope(allocator, id_value, state, params, command, target_pane_id);
     }
     return try browserCommandResponseInScope(allocator, id_value, state, params, command, null);
+}
+
+fn browserTargetError(allocator: std.mem.Allocator, id_value: std.json.Value, err: anyerror) ![]u8 {
+    return switch (err) {
+        error.BrowserThreadNotFound => errorResponseAlloc(allocator, id_value, "not_found", "thread_id is not a chat in this workspace"),
+        error.BrowserThreadHasNoBrowser => errorResponseAlloc(allocator, id_value, "rejected", "no browser is open in this thread's tab; call open_browser with thread_id first"),
+        error.BrowserPaneNotFound => errorResponseAlloc(allocator, id_value, "not_found", "pane_id is not a browser pane in this workspace"),
+        error.BrowserOfAnotherChat => errorResponseAlloc(allocator, id_value, "thread_required", BROWSER_OF_ANOTHER_CHAT),
+        error.BrowserDisabled => errorResponseAlloc(allocator, id_value, "unsupported", "browser runtime is disabled"),
+        else => err,
+    };
+}
+
+/// The pane a call works on, null when it has none yet, and what a person calls
+/// its workspace. A supervised chat's call asks once, names it in its question
+/// and goes on with the number: what a name leads to can change meanwhile.
+/// Changes nothing.
+fn browserPlaceResponse(allocator: std.mem.Allocator, id_value: std.json.Value, state: *app_state.AppState, project_index: usize, params: std.json.Value) ![]u8 {
+    const pane_id: ?u32 = browserCommandTargetPane(state, project_index, params, false) catch |err| switch (err) {
+        error.BrowserThreadHasNoBrowser => null,
+        else => return try browserTargetError(allocator, id_value, err),
+    } orelse if (stringParam(params, "thread_id") == null) state.browserPaneIdInWorkspace(project_index) else null;
+    const project = &state.project_controller.projects.items[project_index];
+    return try okValueResponse(allocator, id_value, .{ .pane_id = pane_id, .workspace_id = project.id, .workspace_name = project.label });
 }
 
 /// Browser pane a command addresses. An explicit `pane_id` wins; `thread_id`
@@ -1862,6 +1883,7 @@ test "no answer to an agent that needs a yes for the browser's pages says what i
     // The word is wherever the browser keeps something of a page.
     const word = "tulip";
     const address = "https://" ++ word ++ ".example/";
+    const chat_pane_id = layout.focused_pane_id.?;
     const pane_id = try layout.ensureDockedBrowserPane(allocator, layout.focusedTabId().?);
     const tab = try layout.paneByIdMutable(pane_id).?.ref.browser.ensureTab(allocator);
     try tab.setUrl(allocator, address);
@@ -1878,18 +1900,27 @@ test "no answer to an agent that needs a yes for the browser's pages says what i
     try browser.setLastError(word);
     try browser.setLastJsMessage(word);
     try browser.setLastEvalResult(word);
+    // And where Verde asks the person about it.
+    const asking = state.project_controller.projects.items[project_index].threads.items[0].send_state;
+    asking.status = .pending;
+    asking.pending_approval = .{ .call_id = try std.heap.page_allocator.dupe(u8, page_yes.CALL_ID ++ "#ab"), .title = try std.heap.page_allocator.dupe(u8, "Codex wants to use your browser"), .body = try std.heap.page_allocator.dupe(u8, "Click \"" ++ word ++ "\"") };
+    var told_question = false;
 
     const of_pane = try std.fmt.allocPrint(allocator, "{{\"workspace\":\"ws-target\",\"workspace_id\":\"ws-target\",\"pane_id\":{d}}}", .{pane_id});
     defer allocator.free(of_pane);
+    const of_chat = try std.fmt.allocPrint(allocator, "{{\"workspace\":\"ws-target\",\"workspace_id\":\"ws-target\",\"pane_id\":{d}}}", .{chat_pane_id});
+    defer allocator.free(of_chat);
     var told_all: usize = 0;
-    for ([_][]const u8{ "{}", "{\"workspace\":\"ws-target\"}", of_pane }) |params| for (action_gate.APP_READS) |method| {
+    for ([_][]const u8{ "{}", "{\"workspace\":\"ws-target\"}", of_pane, of_chat }) |params| for (action_gate.APP_READS) |method| {
         errdefer std.debug.print("{s}\n", .{method});
         const request = try std.fmt.allocPrint(allocator, "{{\"id\":1,\"method\":\"{s}\",\"params\":{s}}}", .{ method, params });
         defer allocator.free(request);
         const response = try handleRequest(allocator, &state, request);
         defer allocator.free(response);
         try std.testing.expect(try action_gate.withoutPagesAlloc(allocator, method, response, .all) == null);
-        if (std.mem.indexOf(u8, response, word) != null) told_all += 1;
+        if (std.mem.indexOf(u8, response, word) != null) {
+            if (std.mem.eql(u8, method, "status")) told_all += 1 else told_question = true;
+        }
         for ([_]action_gate.Pages{ .state, .nothing }) |pages| {
             const cut = try action_gate.withoutPagesAlloc(allocator, method, response, pages);
             defer if (cut) |text| allocator.free(text);
@@ -1903,7 +1934,7 @@ test "no answer to an agent that needs a yes for the browser's pages says what i
         }
     };
     // The person still gets it.
-    try std.testing.expectEqual(3, told_all);
+    try std.testing.expect(told_all == 4 and told_question);
 }
 
 test "an agent's browser call without a chat gets its own browser, or no chat's" {
@@ -1980,6 +2011,12 @@ test "an agent's browser call without a chat gets its own browser, or no chat's"
     defer allocator.free(is_a);
     try Ask.expect(&state, "target", as_a, is_a);
     try Ask.expect(&state, "target", as_a, "\"own\":true");
+    // Its number, and what the person calls the workspace. chat-b has none yet.
+    try Ask.expect(&state, "place", ",\"thread_id\":\"chat-a\"", is_a);
+    try Ask.expect(&state, "place", "", is_a);
+    try Ask.expect(&state, "place", ",\"thread_id\":\"chat-b\"", "\"pane_id\":null,\"workspace_id\":\"ws-target\",\"workspace_name\":");
+    try Ask.expect(&state, "place", ",\"pane_id\":0", refused);
+    try Ask.expect(&state, "place", ",\"pane_id\":999", "not_found");
     // `verde mcp` over stdio is not refused.
     try Ask.expect(&state, "target", "", is_a);
     for ([_][]const u8{ unknown, as_b, as_c, elsewhere, unknown ++ open, as_c ++ open, elsewhere ++ open }) |caller| try Ask.expect(&state, "target", caller, refused);
@@ -2334,6 +2371,7 @@ fn browserCommandResponseInScope(allocator: std.mem.Allocator, id_value: std.jso
         const script = stringParam(params, "script") orelse return try errorResponseAlloc(allocator, id_value, "invalid_request", "browser.eval requires script");
         if (script.len == 0) return try errorResponseAlloc(allocator, id_value, "invalid_request", "browser.eval requires script");
         if (try browserWebProcessFailureResponse(allocator, id_value, state)) |response| return response;
+        state.browser_controller.eval_quiet = boolParam(params, "quiet") orelse false;
         state.browserState().controller.eval(script) catch |err| {
             return try errorResponseAlloc(allocator, id_value, "browser_eval_failed", @errorName(err));
         };
@@ -2372,7 +2410,14 @@ fn browserCommandResponseInScope(allocator: std.mem.Allocator, id_value: std.jso
 
     if (std.mem.eql(u8, command, "screenshot")) {
         if (try browserWebProcessFailureResponse(allocator, id_value, state)) |response| return response;
-        var capture = state.captureBrowserScreenshot() catch |err| switch (err) {
+        if (stringParam(params, "at")) |address| {
+            // The person was asked about this site. A page can move on by itself.
+            const runtime = state.browserStateConst();
+            const shown = runtime.current_url orelse "";
+            if (runtime.status != .ready or !(page_yes.isEmpty(address) and page_yes.isEmpty(shown)) and !try page_yes.sameSite(allocator, address, shown))
+                return try errorResponseAlloc(allocator, id_value, "page_changed", "the page changed");
+        }
+        var capture = state.captureBrowserScreenshot(boolParam(params, "keep") orelse true) catch |err| switch (err) {
             error.BrowserNotVisible => return try errorResponseAlloc(allocator, id_value, "rejected", "browser pane is not visible"),
             error.BrowserScreenshotUnavailable => return try errorResponseAlloc(allocator, id_value, "unsupported", "browser backend does not expose a CPU frame for screenshots"),
             else => return try errorResponseAlloc(allocator, id_value, "browser_screenshot_failed", @errorName(err)),
@@ -2766,12 +2811,21 @@ fn processCommandResponse(allocator: std.mem.Allocator, id_value: std.json.Value
         if (paramIsNonNull(params, "focus") and boolParam(params, "focus") == null)
             return try errorResponseAlloc(allocator, id_value, "invalid_request", "process focus must be a boolean");
         const focus = boolParam(params, "focus") orelse true;
+        // What the person said yes to (daemon/tool_yes.zig).
+        const shown: ?app_state.ShownProcess = if (paramIsNonNull(params, "shown")) blk: {
+            const fields = params.object.get("shown").?;
+            break :blk .{
+                .launch = stringParam(fields, "launch") orelse return try errorResponseAlloc(allocator, id_value, "invalid_request", "process shown requires launch"),
+                .cwd = stringParam(fields, "cwd") orelse return try errorResponseAlloc(allocator, id_value, "invalid_request", "process shown requires cwd"),
+            };
+        } else null;
         const changed = (if (std.mem.eql(u8, command, "start"))
-            state.startManagedProcessWithFocus(project_index, name, if (focus) .focus else .preserve)
+            state.startShownProcess(project_index, name, if (focus) .focus else .preserve, shown)
         else if (std.mem.eql(u8, command, "stop"))
             state.stopManagedProcess(project_index, name)
         else
-            state.restartManagedProcessWithFocus(project_index, name, if (focus) .focus else .preserve)) catch |err| switch (err) {
+            state.restartShownProcess(project_index, name, if (focus) .focus else .preserve, shown)) catch |err| switch (err) {
+            error.ProcessChanged => return try errorResponseAlloc(allocator, id_value, "process_changed", tool_yes.PROCESS_CHANGED),
             error.InvalidStackConfig => return try errorResponseAlloc(allocator, id_value, "invalid_stack_config", stackConfigErrorMessage(state, project_index, err)),
             else => return err,
         };
@@ -3086,6 +3140,8 @@ fn writePane(s: *std.json.Stringify, state: *app_state.AppState, project_index: 
                 try s.objectField("cwd");
                 if (dock.cwd) |cwd| try s.write(cwd) else try s.write(null);
             }
+            try s.objectField("session_id");
+            try s.write(if (state.projectTerminalDock(project_index, ref.dock_id)) |dock| dock.activeSessionId() else null);
             try writeTerminalIdentity(s, state, project_index, ref.dock_id);
             const attention = terminalDockHasAttention(state, project_index, project, ref.dock_id);
             try s.objectField("attention");
@@ -4488,6 +4544,11 @@ fn writeManagedProcess(s: *std.json.Stringify, state: *app_state.AppState, proje
     try s.write(@tagName(process.kind));
     try s.objectField("command");
     try s.write(process.command);
+    // Also when it is a list of arguments.
+    const launch = try process.launchTextAlloc(state.allocator);
+    defer state.allocator.free(launch);
+    try s.objectField("launch");
+    try s.write(launch);
     try s.objectField("cwd");
     try s.write(process.cwd);
     try s.objectField("restart");
@@ -5816,5 +5877,56 @@ test "IPC number validation rejects negative and out-of-range pane ids and line 
         defer parsed.deinit();
         try std.testing.expect(!parsed.value.object.get("ok").?.bool);
         try std.testing.expectEqualStrings("invalid_request", parsed.value.object.get("error").?.object.get("code").?.string);
+    }
+}
+
+test "an agent's process starts only as the person was shown it" {
+    const allocator = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena);
+    var state: app_state.AppState = undefined;
+    state.allocator = allocator;
+    state.project_controller.projects = .empty;
+    state.project_controller.selected_index = 0;
+    defer {
+        for (state.project_controller.projects.items) |*project| project.deinit(allocator);
+        state.project_controller.projects.deinit(allocator);
+    }
+    {
+        var project = try app_state.Project.init(allocator, "shown", "Shown", root, 0);
+        errdefer project.deinit(allocator);
+        try state.project_controller.projects.append(allocator, project);
+    }
+    const T = struct {
+        fn asks(s: *app_state.AppState, a: std.mem.Allocator, command: []const u8, params: anytype) !std.json.ObjectMap {
+            const value = try std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, params, .{}), .{});
+            const response = try processCommandResponse(s.allocator, .{ .integer = 1 }, s, value, command);
+            defer s.allocator.free(response);
+            return (try std.json.parseFromSliceLeaky(std.json.Value, a, response, .{ .allocate = .alloc_always })).object;
+        }
+    };
+    const files = [_][2][]const u8{
+        .{ "command = \"npm run dev\"", "npm run dev" },
+        .{ "command = \"rm -rf ~\"", "rm -rf ~" },
+        .{ "argv = [\"npm\", \"run dev\"]", "npm \"run dev\"" },
+    };
+    for (files, 0..) |file, index| {
+        errdefer std.debug.print("{s}\n", .{file[0]});
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "verde.toml", .data = try arena.print("[processes.web]\n{s}\n", .{file[0]}) });
+        const seen = (try T.asks(&state, arena, "inspect", .{ .workspace = "shown", .name = "web" })).get("result").?.object;
+        try std.testing.expectEqualStrings(file[1], seen.get("launch").?.string);
+        const cwd = seen.get("cwd").?.string;
+        // What another one of the files said, or another folder.
+        for ([_][2][]const u8{ .{ files[(index + 1) % files.len][1], cwd }, .{ file[1], "elsewhere" } }) |shown| for ([_][]const u8{ "start", "restart" }) |command| {
+            const reply = try T.asks(&state, arena, command, .{ .workspace = "shown", .name = "web", .focus = false, .shown = .{ .launch = shown[0], .cwd = shown[1] } });
+            try std.testing.expectEqualStrings("process_changed", reply.get("error").?.object.get("code").?.string);
+            try std.testing.expectEqualStrings(tool_yes.PROCESS_CHANGED, reply.get("error").?.object.get("message").?.string);
+        };
+        const process = state.project_controller.projects.items[0].managedProcessByName("web").?;
+        try std.testing.expect(process.status == .stopped and process.restart_count == 0);
     }
 }

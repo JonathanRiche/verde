@@ -233,6 +233,9 @@ pub const ApprovalDetails = struct {
     notes: []const []const u8 = &.{},
     /// Set when the agent sent less than what it will do: a sentence saying so.
     missing: ?[]const u8 = null,
+    /// What a notification says instead of the request, which then can't be
+    /// approved from there.
+    push: ?[]const u8 = null,
 };
 
 pub const ApprovalFile = struct {

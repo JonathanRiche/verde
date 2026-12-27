@@ -1,9 +1,11 @@
 //! What an agent in a supervised chat may do with Verde's own tools.
 //!
 //! Verde's tools act outside every agent's sandbox: they type into terminals,
-//! click in the signed-in browser, start processes. Seven agents ask before
-//! they call one (`asksForTools`). The others don't, so here Verde refuses each
-//! tool that would need the person's yes and says what the person can do.
+//! click in the signed-in browser, start processes. So before each of them that
+//! needs the person's yes Verde asks itself: about pages in daemon/page_yes.zig,
+//! about everything else in daemon/tool_yes.zig. Where there is nobody to ask it
+//! refuses, and says what the person can do. That an agent asks by itself counts
+//! for nothing here: many skip it once the person allowed the tool for good.
 //! Limits that hold for every supervised chat are here too: no pointer input,
 //! no address that isn't a website, nothing on Verde's own pages, no lease or
 //! terminal of somebody else's.
@@ -24,6 +26,7 @@
 const std = @import("std");
 const provider_types = @import("../providers/types.zig");
 const usage = @import("../providers/usage.zig");
+const page_yes = @import("page_yes.zig");
 const access_protocol = @import("headless").access_protocol;
 
 pub const Chat = @import("caller_token.zig").Caller;
@@ -36,21 +39,9 @@ pub const METHOD = "chat.tool.check";
 /// is the folder that agent works in, or true when that isn't known.
 pub const HELD = "_held_to_supervised";
 
-/// Whether this provider's agent asks the person before it calls one of Verde's
-/// tools in a supervised chat, with all that the call says on the card. Tried
-/// with each of them on 2026-12-26.
-pub fn asksForTools(provider: provider_types.Provider) bool {
-    return switch (provider) {
-        .claude, .cursor, .grok, .antigravity, .fx, .muse, .opencode => true,
-        .codex, .pi, .custom_acp => false,
-    };
-}
-
 pub const Caller = struct {
     /// It is a supervised chat's agent, or could be.
     supervised: bool = false,
-    /// And that agent didn't ask anybody before this call.
-    unasked: bool = false,
     who: enum {
         /// The chat proved which one it is.
         chat,
@@ -77,6 +68,11 @@ pub const Answer = struct {
     chat: ?[]const u8 = null,
     /// Comes before every script a tool runs in a page (`pageGuardAlloc`).
     page_guard: ?[]const u8 = null,
+    /// The bridge asks the person before each page (daemon/page_yes.zig).
+    page_yes: bool = false,
+    /// The same for what isn't about a page (daemon/tool_yes.zig). False for
+    /// something of its own; an older daemon doesn't say.
+    asks: ?bool = null,
     /// For a command: it could come from work for a limited device.
     for_device: bool = false,
 
@@ -219,6 +215,12 @@ const TOOLS = [_]Tool{
     .{ "remove_skill", .run },
 };
 
+pub fn toolNames() [TOOLS.len][]const u8 {
+    var names: [TOOLS.len][]const u8 = undefined;
+    for (&names, TOOLS) |*name, tool| name.* = tool[0];
+    return names;
+}
+
 /// Null for a tool nobody decided about, which counts as one to ask for.
 pub fn toolUse(tool: []const u8) ?Use {
     for (TOOLS) |known| if (std.mem.eql(u8, known[0], tool)) return known[1];
@@ -311,6 +313,14 @@ pub fn writesIntoChat(method: []const u8) bool {
     return false;
 }
 
+/// The daemon puts this into the params of a message that joins a turn: an agent
+/// sent it.
+pub const FROM_AGENT = "_from_agent";
+
+pub fn isFromAgent(params: std.json.Value) bool {
+    return params == .object and (params.object.get(FROM_AGENT) orelse .null) != .null;
+}
+
 /// Whether what comes of a call reports to the chat it names as a parent.
 pub fn namesParent(method: []const u8) bool {
     for ([_][]const u8{ "chat.thread.upsert", "chat.links.create", "chat.subagent.open", "chat.turn.start", "chat.turn.steer", "chat.followup", "schedule.create", "schedule.update" }) |name|
@@ -368,9 +378,43 @@ pub fn toolRefusal(arena: std.mem.Allocator, caller: Caller, tool: []const u8, a
         .run => return null,
         .ask => |act| act,
     };
-    if (!caller.unasked) return null;
     if (act == .close_pane and facts.own_pane) return null;
-    return try askRefusal(arena, caller, act, null);
+    // Verde asks, if there is a turn to ask in. There is no card for a tool that
+    // nobody decided about.
+    return if (canBeAsked(caller) and act != .unknown) null else try askRefusal(arena, caller, act, null);
+}
+
+fn isPageAct(act: Act) bool {
+    return act == .read_page or act == .use_page;
+}
+
+/// Whether there is one chat whose person a card would reach. Which program
+/// calls may still not be proven.
+pub fn canBeAsked(caller: Caller) bool {
+    return caller.chat != null and (caller.who == .chat or caller.who == .unplaced);
+}
+
+/// Whether the person has to say yes to what this tool does with a page.
+pub fn needsPageYes(tool: []const u8) bool {
+    const use = toolUse(tool) orelse return false;
+    return use == .ask and isPageAct(use.ask);
+}
+
+/// Why there is nobody to ask about the browser.
+pub fn pageRefusal(arena: std.mem.Allocator, caller: Caller, reads: bool) error{OutOfMemory}![]const u8 {
+    return askRefusal(arena, caller, if (reads) .read_page else .use_page, null);
+}
+
+/// Whether the person has to say yes to what this tool does elsewhere.
+pub fn needsToolYes(tool: []const u8) bool {
+    const use = toolUse(tool) orelse return false;
+    return use == .ask and !isPageAct(use.ask);
+}
+
+/// Why there is nobody to ask about such a tool.
+pub fn yesRefusal(arena: std.mem.Allocator, caller: Caller, tool: []const u8) error{OutOfMemory}![]const u8 {
+    const use = toolUse(tool) orelse Use{ .ask = .unknown };
+    return askRefusal(arena, caller, if (use == .ask) use.ask else .unknown, null);
 }
 
 /// The same for the `verde` command, which every running chat could have run.
@@ -392,8 +436,8 @@ pub fn opensAddress(tool: []const u8) bool {
 fn askRefusal(arena: std.mem.Allocator, caller: Caller, act: Act, tool: ?[]const u8) error{OutOfMemory}![]const u8 {
     const what, const instead = act.text();
     return switch (caller.who) {
-        .chat => std.fmt.allocPrint(arena, "This turn is supervised, so {s} needs the user's yes, and Verde can't ask for that in a chat with {s} yet. Nothing was done. The user can {s}, or give this chat full access and send a new message.", .{ what, agentName(caller.provider), instead }),
-        .unplaced => std.fmt.allocPrint(arena, "Verde can't tell which program asks, and something supervised is running, so {s} needs the user's yes, and Verde can't ask for that here yet. Nothing was done. The user can {s}. If this chat is supervised, they can also give it full access and send a new message. If not, try again when that is done.", .{ what, instead }),
+        .chat => std.fmt.allocPrint(arena, "This turn is supervised, so {s} needs the user's yes, and Verde can't ask for that here. Nothing was done. The user can {s}, or give this chat full access and send a new message.", .{ what, instead }),
+        .unplaced => std.fmt.allocPrint(arena, "Verde can't tell which program asks, and something supervised is running, so {s} needs the user's yes, and Verde can't ask for that here. Nothing was done. The user can {s}. If this chat is supervised, they can also give it full access and send a new message. If not, try again when that is done.", .{ what, instead }),
         .over => std.fmt.allocPrint(arena, "The turn that this call belongs to is over, so nobody could be asked about {s}. Nothing was done. The user can {s}, or send this chat a new message.", .{ what, instead }),
         .command => if (tool) |name|
             std.fmt.allocPrint(arena, "Verde can't tell which chat runs this command, and something supervised is running, so nothing was done. Use Verde's tool {s} instead: a tool call can say which chat it comes from. Or let the user {s}.", .{ name, instead })
@@ -402,7 +446,7 @@ fn askRefusal(arena: std.mem.Allocator, caller: Caller, act: Act, tool: ?[]const
     };
 }
 
-fn agentName(provider: ?provider_types.Provider) []const u8 {
+pub fn agentName(provider: ?provider_types.Provider) []const u8 {
     const known = provider orelse return "this agent";
     return if (known == .custom_acp) "this agent" else usage.providerLabel(known);
 }
@@ -546,11 +590,11 @@ pub const Gateways = struct {
     }
 };
 
-const Site = struct {
+pub const Site = struct {
     host: []const u8,
     port: u16,
 
-    fn parse(url: []const u8) ?Site {
+    pub fn parse(url: []const u8) ?Site {
         const trimmed = std.mem.trim(u8, url, &std.ascii.whitespace);
         const at = std.mem.indexOf(u8, trimmed, "://");
         const secure = at == null or !std.ascii.eqlIgnoreCase(trimmed[0..at.?], "http");
@@ -607,18 +651,24 @@ pub fn browserStateOnly(arena: std.mem.Allocator, browser: std.json.ObjectMap) e
 /// What the desktop app answered to a method in `APP_READS`, for an agent that
 /// may be told `pages`. Null when there is nothing to leave out.
 pub fn withoutPagesAlloc(allocator: std.mem.Allocator, method: []const u8, response: []const u8, pages: Pages) !?[]u8 {
-    if (pages == .all or !tellsOfPages(method)) return null;
+    if (pages == .all) return null;
+    const asks = std.mem.indexOf(u8, response, "\"" ++ page_yes.CALL_ID) != null;
+    const browses = tellsOfPages(method);
+    if (!asks and !browses) return null;
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var root = try std.json.parseFromSliceLeaky(std.json.Value, arena, response, .{ .parse_numbers = false });
     if (root != .object) return error.InvalidResponse;
-    const result = root.object.getPtr("result") orelse return null;
-    if (result.* != .object) return error.InvalidResponse;
-    const browser = result.object.getPtr("browser") orelse return null;
-    if (pages == .nothing or browser.* != .object) {
-        _ = result.object.orderedRemove("browser");
-    } else browser.* = .{ .object = try browserStateOnly(arena, browser.object) };
+    if (asks) try page_yes.hideQuestions(arena, &root);
+    if (browses) if (root.object.getPtr("result")) |result| {
+        if (result.* != .object) return error.InvalidResponse;
+        if (result.object.getPtr("browser")) |browser| {
+            if (pages == .nothing or browser.* != .object) {
+                _ = result.object.orderedRemove("browser");
+            } else browser.* = .{ .object = try browserStateOnly(arena, browser.object) };
+        }
+    };
     return try std.json.Stringify.valueAlloc(allocator, root, .{});
 }
 
@@ -691,26 +741,30 @@ test "a tool that needs a yes is refused where nobody was asked, with what the p
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const none: std.json.Value = .null;
-    const codex: Caller = .{ .supervised = true, .unasked = true, .chat = .{ .workspace_id = "ws", .thread_id = "c" }, .provider = .codex };
-    var asked = codex;
-    asked.unasked = false;
+    const over: Caller = .{ .supervised = true, .who = .over, .chat = .{ .workspace_id = "ws", .thread_id = "c" }, .provider = .codex };
     try testing.expectEqualStrings(
-        "This turn is supervised, so typing into a terminal needs the user's yes, and Verde can't ask for that in a chat with Codex yet. Nothing was done. The user can type it there themselves, or give this chat full access and send a new message.",
-        (try toolRefusal(arena, codex, "write_surface_text", none, .{})).?,
+        "The turn that this call belongs to is over, so nobody could be asked about typing into a terminal. Nothing was done. The user can type it there themselves, or send this chat a new message.",
+        (try toolRefusal(arena, over, "write_surface_text", none, .{})).?,
     );
-    // One that asked the person itself, and a chat with full access.
-    try testing.expect(try toolRefusal(arena, asked, "write_surface_text", none, .{}) == null);
+    // Where there is a turn, Verde asks there, whichever agent it is.
+    for (std.enums.values(provider_types.Provider)) |provider| {
+        const asked: Caller = .{ .supervised = true, .chat = over.chat, .provider = provider };
+        for (TOOLS) |tool| if (needsToolYes(tool[0])) {
+            try testing.expect(needsCheck(tool[0]) and !needsPageYes(tool[0]));
+            try testing.expect(try toolRefusal(arena, asked, tool[0], none, .{}) == null);
+        };
+        // Nobody decided about it yet.
+        try testing.expect(try toolRefusal(arena, asked, "a_tool_of_tomorrow", none, .{}) != null);
+    }
     try testing.expect(try toolRefusal(arena, .{}, "write_surface_text", none, .{}) == null);
-    for ([_][]const u8{ "browser_status", "read_surface_screen", "ask_user", "open_chat" }) |tool| try testing.expect(try toolRefusal(arena, codex, tool, none, .{}) == null);
-    // Nobody decided about it yet.
-    try testing.expect(try toolRefusal(arena, codex, "a_tool_of_tomorrow", none, .{}) != null);
+    for ([_][]const u8{ "browser_status", "read_surface_screen", "ask_user", "open_chat" }) |tool| try testing.expect(try toolRefusal(arena, over, tool, none, .{}) == null);
     try testing.expect(needsCheck("a_tool_of_tomorrow") and needsCheck("start_process") and needsCheck("browser_status") and !needsCheck("list_panes"));
     // What it opened it may close.
-    try testing.expect(try toolRefusal(arena, codex, "close_pane", none, .{}) != null);
-    try testing.expect(try toolRefusal(arena, codex, "close_pane", none, .{ .own_pane = true }) == null);
+    try testing.expect(try toolRefusal(arena, over, "close_pane", none, .{}) != null);
+    try testing.expect(try toolRefusal(arena, over, "close_pane", none, .{ .own_pane = true }) == null);
 
     // Every way to say it, for every act: complete, and with nothing left open.
-    for (std.enums.values(Act)) |act| for ([_]Caller{ codex, .{ .supervised = true, .unasked = true, .who = .unplaced }, .{ .supervised = true, .unasked = true, .who = .over }, .{ .supervised = true, .unasked = true, .who = .command } }) |caller| {
+    for (std.enums.values(Act)) |act| for ([_]Caller{ .{ .supervised = true }, .{ .supervised = true, .who = .unplaced }, over, .{ .supervised = true, .who = .command } }) |caller| {
         const text = try askRefusal(arena, caller, act, if (caller.who == .command) "start_process" else null);
         try testing.expect(std.mem.indexOf(u8, text, act.text()[1]) != null and std.mem.endsWith(u8, text, "."));
         try testing.expect(std.mem.indexOf(u8, text, "othing was done") != null);

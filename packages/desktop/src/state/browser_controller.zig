@@ -120,13 +120,14 @@ pub const BrowserOpenResult = struct {
 };
 
 pub const BrowserScreenshotResult = struct {
-    path: []u8,
+    /// Null for a picture that isn't kept.
+    path: ?[]u8,
     png_bytes: []u8,
     width: u32,
     height: u32,
 
     pub fn deinit(self: *BrowserScreenshotResult, allocator: std.mem.Allocator) void {
-        allocator.free(self.path);
+        if (self.path) |path| allocator.free(path);
         allocator.free(self.png_bytes);
         self.* = undefined;
     }
@@ -232,6 +233,9 @@ pub const State = struct {
     surface_suspended_for_layout: bool = false,
     surface_suspended_for_empty_state: bool = false,
     clipboard_copy_pending: bool = false,
+    /// Verde looks at the page before a person is asked about it. A notice that
+    /// a script completed would read as if the thing had happened already.
+    eval_quiet: bool = false,
     pane_focused: bool = false,
     address_focused: bool = false,
     address_cursor: usize = 0,
@@ -2098,8 +2102,9 @@ pub fn navigateBrowserFromAddress(self: anytype) void {
 }
 
 /// Captures the current CPU-side browser frame and stores the PNG beside
-/// other browser captures so live-control and MCP callers can reuse it.
-pub fn captureBrowserScreenshot(self: anytype) !BrowserScreenshotResult {
+/// other browser captures so live-control and MCP callers can reuse it. With
+/// `keep` false nothing is stored: other agents read that folder too.
+pub fn captureBrowserScreenshot(self: anytype, keep: bool) !BrowserScreenshotResult {
     if (!self.isBrowserRuntimeActive()) return error.BrowserNotVisible;
     const frame = (try self.browser_controller.runtime.controller.copyFramePixels(self.allocator)) orelse
         return error.BrowserScreenshotUnavailable;
@@ -2113,8 +2118,7 @@ pub fn captureBrowserScreenshot(self: anytype) !BrowserScreenshotResult {
     };
     const png_bytes = try browser_screenshot.encodeFrameCropPng(self.allocator, frame, crop);
     errdefer self.allocator.free(png_bytes);
-    const path = try self.writeImageBytesToStorage("browser-captures", "browser", "png", png_bytes);
-    errdefer self.allocator.free(path);
+    const path = if (keep) try self.writeImageBytesToStorage("browser-captures", "browser", "png", png_bytes) else null;
     return .{
         .path = path,
         .png_bytes = png_bytes,
@@ -2204,6 +2208,7 @@ pub fn evalBrowserScript(self: anytype) void {
         return;
     }
 
+    self.browser_controller.eval_quiet = false;
     self.browser_controller.runtime.controller.eval(trimmed) catch |err| {
         log.err("failed to evaluate browser script: {s}", .{@errorName(err)});
         self.browser_controller.runtime.status = .failed;
@@ -2562,7 +2567,7 @@ fn recordBrowserEvalResult(self: anytype, result: []const u8) void {
     }
     if (self.browser_controller.runtime.consumeSuppressedEvalResult()) return;
     self.browser_controller.runtime.setLastEvalResult(result) catch {};
-    self.setSidebarNotice("Browser script evaluation completed.");
+    if (!self.browser_controller.eval_quiet) self.setSidebarNotice("Browser script evaluation completed.");
 }
 
 /// Records browser presentation after the main renderer successfully submits a frame.

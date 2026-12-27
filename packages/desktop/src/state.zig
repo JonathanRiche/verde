@@ -4997,6 +4997,7 @@ pub const WorkspaceTabId = workspace_tabs.WorkspaceTabId;
 pub const TerminalDockEntry = project_state.TerminalDockEntry;
 pub const ManagedProcessStatus = project_state.ManagedProcessStatus;
 pub const ManagedProcess = project_state.ManagedProcess;
+pub const ShownProcess = project_state.ShownProcess;
 
 const ManagedProcessFocusPolicy = enum {
     focus,
@@ -12846,11 +12847,18 @@ pub const AppState = struct {
     }
 
     pub fn startManagedProcessWithFocus(self: *AppState, project_index: usize, name: []const u8, focus_policy: ManagedProcessFocusPolicy) !bool {
+        return self.startShownProcess(project_index, name, focus_policy, null);
+    }
+
+    /// Starts nothing but what `shown` says. The file that names the command is
+    /// read right here, and an agent may have written it.
+    pub fn startShownProcess(self: *AppState, project_index: usize, name: []const u8, focus_policy: ManagedProcessFocusPolicy, shown: ?ShownProcess) !bool {
         try self.refreshProjectStackConfig(project_index);
         if (project_index >= self.project_controller.projects.items.len) return false;
         if (focus_policy == .focus) self.project_controller.selected_index = project_index;
         var project = &self.project_controller.projects.items[project_index];
         const process = project.managedProcessByName(name) orelse return false;
+        if (shown) |wanted| if (!try wanted.is(self.allocator, process)) return error.ProcessChanged;
         return try self.startManagedProcessDirect(project_index, process, focus_policy);
     }
 
@@ -13353,14 +13361,19 @@ pub const AppState = struct {
     }
 
     pub fn restartManagedProcessWithFocus(self: *AppState, project_index: usize, name: []const u8, focus_policy: ManagedProcessFocusPolicy) !bool {
+        return self.restartShownProcess(project_index, name, focus_policy, null);
+    }
+
+    pub fn restartShownProcess(self: *AppState, project_index: usize, name: []const u8, focus_policy: ManagedProcessFocusPolicy, shown: ?ShownProcess) !bool {
         try self.refreshProjectStackConfig(project_index);
         if (project_index >= self.project_controller.projects.items.len) return false;
         if (self.project_controller.projects.items[project_index].managedProcessByName(name)) |process| {
+            if (shown) |wanted| if (!try wanted.is(self.allocator, process)) return error.ProcessChanged;
             process.restart_count += 1;
             process.status = .restarting;
         }
         _ = try self.stopManagedProcess(project_index, name);
-        return try self.startManagedProcessWithFocus(project_index, name, focus_policy);
+        return try self.startShownProcess(project_index, name, focus_policy, shown);
     }
 
     pub fn startProjectStack(self: *AppState, project_index: usize) !usize {

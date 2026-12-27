@@ -55,13 +55,40 @@ result's `access_mode` says what the chat got, and `access_note` why.
   works inside its sandbox without asking, and asks you when it needs more. If
   Codex doesn't confirm that you are the one who answers, the message isn't sent
   and the chat says why.
-- Verde's own tools act outside every sandbox. Most agents ask you before they
-  use one in a supervised chat. Codex, Pi and custom agents don't, so there
-  Verde refuses the tools that would need your yes, and says what you can do
-  instead: reading and using the browser, typing into a terminal, starting and
-  stopping processes, closing a pane the chat didn't open, publishing, and
-  changing or running schedules. Writing into a chat that has full access is
-  refused as well. Reading, opening supervised chats and reporting stay.
+- Verde's own tools act outside every sandbox, so Verde itself asks you before a
+  supervised chat uses one that acts with your rights, whichever agent works
+  there: typing into a terminal, starting and stopping processes, closing a pane
+  the chat didn't open, publishing, changing or running schedules, and writing
+  into a chat that has full access. The request is an ordinary one in the chat.
+  Agents that ask before every tool keep doing so; that question comes first. If
+  you allowed an agent Verde's tools for good, it stops asking, and Verde still
+  does. Reading, opening supervised chats and reporting need no yes.
+  - Each yes counts for one call, with exactly what the request shows: the text,
+    the command, the files, the message. An Enter right after an approved text
+    belongs to it. If the command of a process changes while you are asked,
+    Verde asks again.
+  - Where there is no running turn to ask in, the tool is refused and the agent
+    is told what you can do instead.
+- The browser is yours and signed in, so Verde asks there too. The request names
+  the page and the computer the browser is on.
+  - One yes counts for one site (scheme, name and port) in one browser pane until
+    the turn ends, or until another agent sends the chat a message in between.
+    The first covers reading the page and taking pictures of it. The first click
+    or typing asks once more, and a yes there means that the agent may click and
+    send anything on that site.
+  - A script, a form that is sent, a password or file field, and opening another
+    site need a yes each time. The request shows the script, or the full address.
+  - If the browser moved to another site while the request was open, nothing is
+    read or done, and Verde asks again.
+  - A page can send something with any click by a script of its own. Verde can't
+    see that beforehand.
+  - A picture can also show parts of other sites that the page has built in.
+  - The app doesn't keep the pictures it takes for these chats.
+  - If the agent's own time for a call is up first, the request goes away, and
+    the agent is told to tell you and to call again.
+  - A chat with full access isn't asked, and can answer these requests for the
+    supervised chats it started. A supervised one can't, and reads only that a
+    request is open, not what it says.
 - No supervised chat can click at a position in the browser, open one of Verde's
   own pages, or anything that isn't a website, take a lease away from somebody
   else, or put a notice on another terminal. It can have work done in its own
@@ -88,9 +115,6 @@ result's `access_mode` says what the chat got, and `access_note` why.
     agents from you, so an agent with a shell outside its sandbox can pair a new
     device with it.
   - A request that a program sends straight to the daemon's socket.
-  - A lasting permission you gave an agent for one of Verde's tools. Then the
-    agent doesn't ask any more, and no card comes. The limits for every
-    supervised chat above still hold.
 - Verde can't make Pi and custom agents ask before they act. Where a chat would
   have to be supervised, these are refused rather than opened as supervised in
   name only. OpenCode is refused there as well.

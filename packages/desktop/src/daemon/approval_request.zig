@@ -127,7 +127,7 @@ pub fn build(arena: Allocator, request: types.ApprovalRequest) Error!Built {
         .view = view,
         .full = real[0..utf8End(real, FULL_MAX)],
         .push = try pushAlloc(arena, details, view),
-        .push_whole = pushIsWhole(details.kind, view),
+        .push_whole = details.push == null and pushIsWhole(details.kind, view),
     };
 }
 
@@ -315,6 +315,7 @@ fn cardAlloc(arena: Allocator, view: types.ApprovalView, warnings: []const []con
 // Notifications. ----------------------------------------------------------------
 
 fn pushAlloc(arena: Allocator, details: types.ApprovalDetails, view: types.ApprovalView) Error![]const u8 {
+    if (details.push) |instead| return instead;
     const text = switch (details.kind) {
         .command => try excerpt(arena, view.text, view.whole, details.missing == null),
         .question => try std.fmt.allocPrint(arena, "{s} says: {s}", .{ view.speaker, try excerpt(arena, view.text, view.whole, details.missing == null) }),
