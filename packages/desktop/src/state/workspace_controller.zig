@@ -1153,6 +1153,7 @@ fn focusWorkspacePaneWithCompletionPolicy(
     self.closePaletteDirectoryPicker();
     self.closePaletteRuntimePicker();
     self.closeRunConfigPopover();
+    self.endTypingHold();
     var persisted_focus_changed = pane_focus_changed or scroll_group_focus_changed;
     layout.focused_pane_id = pane_id;
     switch (pane.ref) {

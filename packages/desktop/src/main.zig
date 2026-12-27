@@ -2199,6 +2199,11 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
                 syncWindowTextInput(window, state);
                 return true;
             }
+            if (action == null and isTypingKey(key_event) and state.typingWasForReplacedChat()) {
+                transient_keys.capture(key_event);
+                syncWindowTextInput(window, state);
+                return true;
+            }
             if (file_viewer_ui.handleKeyDown(state, key_event)) {
                 syncWindowTextInput(window, state);
                 return true;
@@ -2501,6 +2506,10 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
                 syncWindowTextInput(window, state);
                 return true;
             }
+            if (state.typingWasForReplacedChat()) {
+                syncWindowTextInput(window, state);
+                return true;
+            }
             if (file_viewer_ui.handleTextInput(state, text_input)) {
                 syncWindowTextInput(window, state);
                 return true;
@@ -2608,7 +2617,10 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
                 sidebar_ui.clearKeyboardFocus(state);
                 side_panel_ui.clearHeaderFocus(state);
             }
-            if (button_event.down) tooltip_ui.notePress(button_event.x, button_event.y);
+            if (button_event.down) {
+                tooltip_ui.notePress(button_event.x, button_event.y);
+                state.endTypingHold();
+            }
             const popovers_before = popoverSnapshot(state);
             defer reconcilePopovers(state, popovers_before);
             if (handleNavigationMouseButton(state, keyboard, button_event)) {
@@ -3053,6 +3065,8 @@ fn syncWindowTextInput(window: *palette.platform.Window, state: *AppState) void 
         side_panel_ui.wantsTextInput(state) or
         @import("ui/needs_you_view.zig").wantsTextInput() or
         agent_prompt_popover_ui.wantsTextInput() or
+        // Held back text still has to arrive, so the person is told.
+        state.composer_controller.chat_replaced == .typing or
         file_viewer_ui.wantsTextInput(state) or
         (state.isBrowserPaneFocused() and !macosNativeBrowserShouldOwnKeyboard(state));
     if (!needs_text_input) {
@@ -3258,6 +3272,44 @@ fn shouldPasteClipboardImage(state: *const AppState, event: *const palette.event
     if (!event.down or event.repeat) return false;
     if (event.hidScancode() != .v and event.key != .v) return false;
     return isPrimaryModifierPressed(event.mod);
+}
+
+/// Keys that write, delete or move in a text, with the usual editing chords.
+fn isTypingKey(event: *const palette.event.KeyEvent) bool {
+    if (!event.down or event.mod.alt) return false;
+    if (isPrimaryModifierPressed(event.mod)) return switch (event.key) {
+        .v, .x, .z, .y, .@"return", .kp_enter, .backspace, .delete => true,
+        else => false,
+    };
+    if (event.mod.ctrl or event.mod.super) return false;
+    return switch (event.key) {
+        .@"return", .kp_enter, .backspace, .delete, .tab, .space, .home, .end, .pageup, .pagedown, .left, .right, .up, .down => true,
+        // The letters up to the last key of the number pad are in one row.
+        else => @backingInt(event.key) >= @backingInt(palette.event.Keycode.a) and
+            @backingInt(event.key) <= @backingInt(palette.event.Keycode.kp_9),
+    };
+}
+
+test "tabs keep their chats: what was meant for a closed one is typing, not a shortcut" {
+    const Key = palette.event.KeyEvent;
+    const primary: palette.event.Mods = if (builtin.os.tag == .macos) .{ .super = true } else .{ .ctrl = true };
+    for ([_]Key{
+        .{ .key = .a },                 .{ .key = .q, .mod = .{ .shift = true } }, .{ .key = .@"7" },
+        .{ .key = .period },            .{ .key = .kp_5 },                         .{ .key = .character },
+        .{ .key = .@"return" },         .{ .key = .backspace },                    .{ .key = .space },
+        .{ .key = .v, .mod = primary },
+    }) |key| {
+        var event = key;
+        event.down = true;
+        try std.testing.expect(isTypingKey(&event));
+        event.down = false;
+        try std.testing.expect(!isTypingKey(&event));
+    }
+    for ([_]Key{ .{ .key = .escape }, .{ .key = .f6 }, .{ .key = .lshift }, .{ .key = .w, .mod = primary }, .{ .key = .z, .mod = .{ .alt = true } } }) |key| {
+        var event = key;
+        event.down = true;
+        try std.testing.expect(!isTypingKey(&event));
+    }
 }
 
 fn terminalOwnedShortcut(event: *const palette.event.KeyEvent) bool {

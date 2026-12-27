@@ -7484,7 +7484,6 @@ pub const AppState = struct {
         if (thread_index >= project.threads.items.len) return;
         if (self.project_controller.show_creator) self.cancelProjectImport();
         self.project_controller.selected_index = project_index;
-        project.selected_thread_index = thread_index;
         self.rename_project_index = project_index;
         self.rename_thread_index = thread_index;
         self.syncThreadRenameBuffer(project.threads.items[thread_index].title);
@@ -8185,8 +8184,7 @@ pub const AppState = struct {
         if (request.project_index >= self.project_controller.projects.items.len) return;
         const requested_id = request.thread_id orelse return;
         if (self.findThreadIndexByProviderThreadId(request.project_index, request.provider, requested_id)) |thread_index| {
-            self.project_controller.selected_index = request.project_index;
-            self.project_controller.projects.items[request.project_index].selected_thread_index = thread_index;
+            self.selectThreadForProject(request.project_index, thread_index);
             self.setSidebarNotice(duplicateThreadNotice(request.provider));
             self.cancelThreadImport();
             return;
@@ -8224,9 +8222,7 @@ pub const AppState = struct {
         };
         imported_owned = false;
         self.project_controller.projects.items[request.project_index].invalidateSidebarThreadCache();
-        self.project_controller.selected_index = request.project_index;
-        self.project_controller.projects.items[request.project_index].selected_thread_index = self.project_controller.projects.items[request.project_index].threads.items.len - 1;
-        self.requestComposerFocus();
+        self.selectThreadForProject(request.project_index, self.project_controller.projects.items[request.project_index].threads.items.len - 1);
         self.requestTranscriptScrollToBottom();
         self.markDirty();
         self.setSidebarNotice(threadImportedNotice(request.provider));
@@ -10613,9 +10609,9 @@ pub const AppState = struct {
     /// Asked before the composer takes anything: typed, pasted or sent.
     pub fn paletteComposerEditBlocked(self: *AppState) bool {
         if (self.project_controller.projects.items.len == 0) return false;
-        if (self.composer_controller.focused) self.composer_controller.chat_replaced = false;
-        if (self.composer_controller.chat_replaced) {
-            self.setSidebarNotice("The chat you were writing in is gone. Click the composer to write in this one.");
+        if (self.composer_controller.focused) self.composer_controller.chat_replaced = .no;
+        if (self.composer_controller.chat_replaced != .no) {
+            self.setSidebarNotice(CHAT_REPLACED_NOTICE);
             return true;
         }
         if (!self.composerIsInShownChat()) return true;
@@ -10624,9 +10620,27 @@ pub const AppState = struct {
         return true;
     }
 
+    const CHAT_REPLACED_NOTICE = "The chat you were writing in is no longer here. Click where you want to write.";
+
+    /// Asked before typed input reaches whatever has come to the front in place
+    /// of the chat being typed in. True when it was meant for that chat.
+    pub fn typingWasForReplacedChat(self: *AppState) bool {
+        if (self.composer_controller.chat_replaced != .typing) return false;
+        if (self.composer_controller.focused or self.terminal_controller.focused or self.browser_controller.address_focused) return false;
+        self.setSidebarNotice(CHAT_REPLACED_NOTICE);
+        return true;
+    }
+
+    /// The person has clicked or changed the tab. Pasting still needs a click
+    /// into the composer, since it works without focus.
+    pub fn endTypingHold(self: *AppState) void {
+        if (self.composer_controller.chat_replaced == .typing) self.composer_controller.chat_replaced = .pasting;
+    }
+
     /// The composer's text belongs to the selected chat, which has to be the one
-    /// in the focused pane. If it is not, the composer goes to the shown chat and
-    /// takes nothing yet. The text stays with its chat.
+    /// in the focused pane. If it is not, the composer goes to the shown chat. It
+    /// takes the input only if it already had that chat's draft, so that nothing
+    /// else can have been meant. Otherwise the text stays with its chat.
     pub fn composerIsInShownChat(self: *AppState) bool {
         if (self.project_controller.projects.items.len == 0) return true;
         const project = &self.project_controller.projects.items[self.project_controller.selected_index];
@@ -10636,6 +10650,8 @@ pub const AppState = struct {
         if (project.currentThreadIndex() == selected) return true;
         log.warn("the composer was in another chat than the one shown", .{});
         self.noteTranscriptSelectionChanged();
+        if (project.threads.items[selected].draftImageCount() == 0 and
+            std.mem.eql(u8, self.composer_controller.composer.text(), project.currentThread().currentDraft())) return true;
         self.syncPaletteComposerFromDraft();
         self.setSidebarNotice("Nothing was typed or sent: the composer was in another chat. It is in this one now.");
         return false;
@@ -18671,7 +18687,7 @@ pub const AppState = struct {
         };
         self.composer_controller.focused = self.composer_controller.composer.focused;
         if (self.composer_controller.focused) {
-            self.composer_controller.chat_replaced = false;
+            self.composer_controller.chat_replaced = .no;
             self.terminal_controller.focused = false;
             self.unfocusBrowserPane();
         }
@@ -18989,7 +19005,7 @@ pub const AppState = struct {
         self.composer_controller.composer.cursor = range.end;
         self.composer_controller.composer.dragging_selection = false;
         self.composer_controller.focused = true;
-        self.composer_controller.chat_replaced = false;
+        self.composer_controller.chat_replaced = .no;
         self.terminal_controller.focused = false;
         self.unfocusBrowserPane();
         self.ensurePaletteComposerCursorVisible();
@@ -20366,8 +20382,9 @@ pub const AppState = struct {
         if (std.mem.eql(u8, thread.local_thread_id, old_id)) return;
         self.noteTranscriptSelectionChanged();
         self.syncPaletteComposerFromDraft();
+        const typing = self.composer_controller.focused or self.composer_controller.chat_replaced == .typing;
         self.blurPaletteComposer();
-        self.composer_controller.chat_replaced = true;
+        self.composer_controller.chat_replaced = if (typing) .typing else .pasting;
         self.composer_controller.popover_restore_focus = false;
         self.companion_restore_chat_focus = false;
     }
@@ -22939,6 +22956,18 @@ test "tabs keep their chats when the one being typed in is archived elsewhere" {
     try expectTabsKeepTheirChats(.archived_elsewhere);
 }
 
+test "tabs keep their chats when one is archived elsewhere while something else has the keyboard" {
+    try expectTabsKeepTheirChats(.archived_elsewhere_unfocused);
+}
+
+test "tabs keep their chats when one in another tab is renamed" {
+    try expectTabsKeepTheirChats(.renamed_beside);
+}
+
+test "tabs keep their chats when one is imported" {
+    try expectTabsKeepTheirChats(.imported);
+}
+
 test "tabs keep their chats when the one being typed in is still open somewhere" {
     try expectTabsKeepTheirChats(.moved_elsewhere);
     try expectTabsKeepTheirChats(.pinned_closed_elsewhere);
@@ -22969,7 +22998,7 @@ test "tabs keep their chats when an agent sets a draft in the tab beside" {
     try expectTabsKeepTheirChats(.draft_set_beside);
 }
 
-const TabStepForTest = enum { archived_elsewhere, moved_elsewhere, pinned_closed_elsewhere, archived_elsewhere_unsaved_focus, archived_elsewhere_other_tab, reopened_elsewhere_unsaved_focus, archived_here, draft_set_beside, wrong_chat_selected, closed_elsewhere_with_a_box_open };
+const TabStepForTest = enum { archived_elsewhere, moved_elsewhere, pinned_closed_elsewhere, archived_elsewhere_unsaved_focus, archived_elsewhere_other_tab, reopened_elsewhere_unsaved_focus, archived_here, draft_set_beside, wrong_chat_selected, closed_elsewhere_with_a_box_open, archived_elsewhere_unfocused, renamed_beside, imported };
 
 fn expectTabsKeepTheirChats(step: TabStepForTest) !void {
     const allocator = std.testing.allocator;
@@ -23067,12 +23096,13 @@ fn expectTabsKeepTheirChats(step: TabStepForTest) !void {
         }
     };
     switch (step) {
-        .archived_elsewhere, .moved_elsewhere, .pinned_closed_elsewhere, .archived_elsewhere_unsaved_focus, .archived_elsewhere_other_tab => {
+        .archived_elsewhere, .archived_elsewhere_unfocused, .moved_elsewhere, .pinned_closed_elsewhere, .archived_elsewhere_unsaved_focus, .archived_elsewhere_other_tab => {
             const pinned: Thread = .{ .local_thread_id = "two", .title = "Two", .draft = "draft two", .pinned = true };
             const chats: []const Thread = if (step == .pinned_closed_elsewhere) &.{ one, pinned, three } else &.{ one, two, three };
             try Chats.refresh(&state, 1, chats, all, 0);
             if (step != .archived_elsewhere_unsaved_focus and step != .archived_elsewhere_other_tab) {
                 try std.testing.expect(state.focusWorkspacePane(0, 2));
+                if (step == .archived_elsewhere_unfocused) state.blurPaletteComposer();
                 state.lifecycle.dirty = false;
             } else try Unsaved.focus(&state, if (step == .archived_elsewhere_other_tab) 3 else 2);
             try Chats.expect(&state, if (step == .archived_elsewhere_other_tab) "1:one 2:two *3:three" else "1:one *2:two 3:three");
@@ -23090,6 +23120,12 @@ fn expectTabsKeepTheirChats(step: TabStepForTest) !void {
             // The rest of a sentence meant for the closed chat goes nowhere.
             try std.testing.expectEqual(step == .archived_elsewhere_other_tab, state.composer_controller.focused);
             if (step == .archived_elsewhere_other_tab) return;
+            // Nor to a file or a page that has come to the front, unless the
+            // person was typing there all along.
+            const was_typing = step != .archived_elsewhere_unfocused;
+            try std.testing.expectEqual(was_typing, state.typingWasForReplacedChat());
+            state.endTypingHold();
+            try std.testing.expect(!state.typingWasForReplacedChat());
             // Pasted, it needs no focus. Only the person's click opens this chat.
             try std.testing.expect(!state.routePaletteComposerTextInput("rest"));
             try std.testing.expect(state.insertTextIntoPaletteComposer("rest"));
@@ -23119,6 +23155,7 @@ fn expectTabsKeepTheirChats(step: TabStepForTest) !void {
             for (0..4) |way| {
                 try std.testing.expect(state.focusWorkspacePane(0, 2));
                 state.project_controller.projects.items[0].selected_thread_index = 2;
+                state.syncPaletteComposerFromDraft();
                 switch (way) {
                     0 => try std.testing.expect(state.routePaletteComposerTextInput("x")),
                     1 => try std.testing.expect(state.insertTextIntoPaletteComposer("x")),
@@ -23133,8 +23170,41 @@ fn expectTabsKeepTheirChats(step: TabStepForTest) !void {
                     try std.testing.expect(!thread.isSendPending());
                 }
             }
+            // With the shown chat's draft in the composer there is no doubt.
+            state.project_controller.projects.items[0].selected_thread_index = 2;
             try std.testing.expect(state.routePaletteComposerTextInput("x"));
-            try std.testing.expect(std.mem.find(u8, state.currentDraft(), "x") != null);
+            try Chats.expect(&state, "1:one *2:two 3:three");
+            const threads = state.project_controller.projects.items[0].threads.items;
+            try std.testing.expect(std.mem.find(u8, threads[1].currentDraft(), "x") != null);
+            try std.testing.expectEqualStrings("draft three", threads[2].currentDraft());
+        },
+        .renamed_beside => {
+            try Chats.refresh(&state, 1, &.{ one, two, three }, all, 0);
+            try std.testing.expect(state.focusWorkspacePane(0, 2));
+            state.beginThreadRename(0, 2);
+            try std.testing.expectEqualStrings("Three", state.renameInput());
+            state.cancelProjectRename();
+            try Chats.expect(&state, "1:one *2:two 3:three");
+        },
+        .imported => {
+            try Chats.refresh(&state, 1, &.{ one, two, three }, all, 0);
+            try std.testing.expect(state.focusWorkspacePane(0, 2));
+            const id = try allocator.dupe(u8, "provider-chat");
+            defer allocator.free(id);
+            const request: provider_controller.ProviderThreadOperationRequest = .{ .kind = .import_thread, .provider = .claude, .project_index = 0, .thread_index = null, .pref_path = &.{}, .project_path = &.{}, .thread_id = id };
+            // The second time it is here already, behind another tab.
+            for (0..2) |_| {
+                state.thread_import_provider = .claude;
+                state.thread_import_project_index = 0;
+                state.applyProviderThreadImport(&request, .{ .thread_id = id, .title = "Imported", .messages = &.{} });
+                const project = &state.project_controller.projects.items[0];
+                try std.testing.expectEqual(@as(usize, 4), project.threads.items.len);
+                try std.testing.expectEqual(@as(usize, 3), project.workspace_layout.focusedPane().?.ref.chat.thread_index);
+                try std.testing.expect(state.routePaletteComposerTextInput("x"));
+                try std.testing.expect(project.threads.items[3].currentDraft().len > 0);
+                try std.testing.expectEqualStrings("draft two", project.threads.items[1].currentDraft());
+                try std.testing.expect(state.focusWorkspacePane(0, 1));
+            }
         },
         .closed_elsewhere_with_a_box_open => {
             const prompt_box = @import("ui/agent_prompt_popover.zig");

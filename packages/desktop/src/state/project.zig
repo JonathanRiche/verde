@@ -648,9 +648,6 @@ pub const Project = struct {
         return true;
     }
 
-    /// Removes one thread from the open array and keeps every ordinal that
-    /// points into it (chat pane refs, selected thread) consistent. The caller
-    /// owns the returned thread.
     pub fn openThreadIndexById(self: *const Project, local_thread_id: []const u8) ?usize {
         for (self.threads.items, 0..) |*thread, index| {
             if (std.mem.eql(u8, thread.local_thread_id, local_thread_id)) return index;
@@ -658,6 +655,9 @@ pub const Project = struct {
         return null;
     }
 
+    /// Removes one thread from the open array and keeps every ordinal that
+    /// points into it (chat pane refs, selected thread) consistent. The caller
+    /// owns the returned thread.
     pub fn removeThreadAtIndex(self: *Project, thread_index: usize) ChatThread {
         const removed = self.threads.orderedRemove(thread_index);
         for (self.workspace_layout.panes.items) |*pane| switch (pane.ref) {
