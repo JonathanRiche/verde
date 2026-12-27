@@ -2471,6 +2471,7 @@ const ChatTurn = struct {
         self.follows_chat_access = false;
         self.capped_by_chat = true;
         self.limited_by_device = true;
+        self.request.spares_full_access = true;
     }
 
     /// Whether it does without asking what its agent would ask for in a
@@ -3247,6 +3248,9 @@ pub const Daemon = struct {
     /// Lock-free idle gate for `decisionContinuationsDue` inside `schedulerThread`.
     decision_continuations_pending: std.atomic.Value(bool) = .init(true),
     decision_continuations_gen: std.atomic.Value(u64) = .init(0),
+    /// When to try again what a chat couldn't be told for a limited device,
+    /// because something in it runs with full access. 0 without such a thing.
+    device_news_due_ms: std.atomic.Value(i64) = .init(0),
     /// Shared futex wake word for idle background threads (`drainSessionsThread`,
     /// `pushSenderThread`, `remoteWatcherThread`, `schedulerThread`).
     bg_wake_signal: std.atomic.Value(u32) = .init(0),
@@ -10053,6 +10057,9 @@ pub const Daemon = struct {
             const provider = jsonString(params.object.get("provider") orelse .null);
             if (!access_level.asksWhenSupervised(provider orelse ""))
                 return try errorResponseAlloc(self.allocator, id_value, access_level.REFUSAL_CODE, try limited_device.neverAsksAlloc(access_arena.allocator(), provider));
+            const current = if (std.mem.eql(u8, provider orelse "", "codex")) jsonString(params.object.get("provider_thread_id") orelse .null) else null;
+            if (try deviceStartRefusal(self, access_arena.allocator(), .{ .workspace_id = workspace_id, .thread_id = local_thread_id }, current)) |refusal|
+                return try errorResponseAlloc(self.allocator, id_value, access_level.REFUSAL_CODE, refusal);
         }
         // `chat.reply_to.v1`: validated before attachments are claimed.
         var reply_arena = std.heap.ArenaAllocator.init(self.allocator);
@@ -12541,6 +12548,11 @@ pub const Daemon = struct {
         var chat = SlashCommandChat.find(self, arena.allocator(), request);
         const limited = limited_device.isFrom(params);
         var run: SideRun = .{ .chat = .{ .workspace_id = chat.workspace_id, .thread_id = chat.thread_id }, .limited = limited, .provider = request.provider };
+        // The others use no chat, or aren't run in a supervised one.
+        const reads_chat = request.provider == .codex and request.command != .usage and request.command != .shell;
+        const spares = limited and chat.keeps_full_access;
+        if (spares and reads_chat) if (try fullAccessRefusal(self, .{ .workspace_id = chat.workspace_id, .thread_id = chat.thread_id }, request.thread_id)) |refusal|
+            return try errorResponseAlloc(self.allocator, id_value, access_level.REFUSAL_CODE, refusal);
         const supervised = limited or chat.supervised;
         if (supervised) run.begin(self);
         defer if (supervised) run.end(self);
@@ -12551,9 +12563,8 @@ pub const Daemon = struct {
         var provider_client = send_runner.connectProvider(self.allocator, request.provider, request.project_path, true) catch |err|
             return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_PROVIDER_UNAVAILABLE, @errorName(err));
         defer provider_client.deinit();
-        // The others use no chat, or aren't run in a supervised one.
-        const uses_chat = request.provider == .codex and chat.supervised and chat.found and request.command != .usage and request.command != .shell;
-        if (uses_chat) endOlderCodexThreads(self, .{ .workspace_id = chat.workspace_id, .thread_id = chat.thread_id }, request.thread_id, null, SlashCommandChat.say, &chat) catch |err|
+        const uses_chat = reads_chat and chat.supervised and chat.found;
+        if (uses_chat) endOlderCodexThreads(self, .{ .workspace_id = chat.workspace_id, .thread_id = chat.thread_id }, request.thread_id, null, spares, SlashCommandChat.say, &chat) catch |err|
             return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_PROVIDER_UNAVAILABLE, providerErrorText(err));
         const result = provider_client.runSlashCommand(self.allocator, .{
             .thread_id = request.thread_id,
@@ -12565,6 +12576,7 @@ pub const Daemon = struct {
             .on_stream_event = if (chat.supervised and chat.thread_id.len > 0) SlashCommandChat.say else null,
             .stream_context = &chat,
             .chat_access = SlashCommandChat.accessNow,
+            .spares_full_access = spares,
         }) catch |err| return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_PROVIDER_UNAVAILABLE, providerErrorText(err));
         defer result.deinit(self.allocator);
         return try okValueResponse(self.allocator, id_value, headless.providers_protocol.SlashRunResult{
@@ -14895,10 +14907,12 @@ fn restoreTurnInput(daemon: *Daemon, conn: zqlite.Conn, arena: std.mem.Allocator
 /// on with the lower of the two levels. Where its agent can't be made to ask, it
 /// doesn't go on at all.
 fn keepResumedTurnToChat(conn: zqlite.Conn, arena: std.mem.Allocator, turn: *ChatTurn) !void {
-    if (turn.request.access_mode == .supervised) return;
     const provider = @tagName(turn.request.provider);
     const unknown: SavedAccess = .{ .level = .supervised, .provider = provider };
+    if (turn.request.access_mode == .supervised and !turn.request.spares_full_access) return;
     const chat = (savedAccess(conn, arena, turn.workspace_id, turn.local_thread_id) catch unknown) orelse unknown;
+    turn.request.spares_full_access = turn.request.spares_full_access and chat.level != .supervised;
+    if (turn.request.access_mode == .supervised) return;
     turn.request.access_mode = access_level.lower(turn.request.access_mode, chat.level orelse .full_access);
     if (turn.request.access_mode == .full_access or access_level.asksWhenSupervised(provider)) return;
     turn.error_message = try access_level.notResumedAlloc(turn.allocator, provider);
@@ -15176,6 +15190,7 @@ fn stageAcceptedChatTurn(daemon: *Daemon, turn: *ChatTurn) !AcceptanceOwnership 
         turn.request.access_mode = chat_access;
         turn.mutex.unlock();
         if (turn.limited_by_device) chat_access = saved;
+        turn.request.spares_full_access = turn.limited_by_device and saved == .full_access;
     };
     // The user's own message names the level of its chat, unless the user made
     // the chat supervised after sending it: the later choice counts.
@@ -22935,6 +22950,8 @@ const SlashCommandChat = struct {
     request: headless.providers_protocol.SlashRunRequest,
     /// Also when the chat isn't found.
     supervised: bool = true,
+    /// The person didn't choose supervised for it, as far as is known.
+    keeps_full_access: bool = true,
     /// False when there is no such chat or it can't be read.
     found: bool = false,
     workspace_id: []const u8 = "",
@@ -22960,6 +22977,7 @@ const SlashCommandChat = struct {
             .request = request,
             .found = true,
             .supervised = countsAsSupervised(request.access_mode, saved) or row.int(3) == 0,
+            .keeps_full_access = saved != .supervised,
             .workspace_id = arena.dupe(u8, row.text(1)) catch return unknown,
             .thread_id = arena.dupe(u8, row.text(2)) catch return unknown,
         };
@@ -24575,10 +24593,12 @@ fn companionOpsResponse(daemon: *Daemon, id_value: std.json.Value, method: []con
             if (!limited_device.agentAsks(conn, companions.HOME_WORKSPACE_ID, companion.thread_id))
                 return try errorResponseAlloc(allocator, id_value, access_level.REFUSAL_CODE, try std.fmt.allocPrint(arena, "Verde can't make {s}'s agent ask before it acts, so this device can't write to {s}.", .{ companion.name, companion.name }));
         }
-        const outcome = deliverThreadPromptWithOptions(daemon, arena, svc, companions.HOME_WORKSPACE_ID, companion.thread_id, turn_id, asked.prompt, null, .{ .queue = true, .limited = limited }) catch |err| {
+        var refusal: ?[]const u8 = null;
+        const outcome = deliverThreadPromptWithOptions(daemon, arena, svc, companions.HOME_WORKSPACE_ID, companion.thread_id, turn_id, asked.prompt, null, .{ .queue = true, .limited = limited, .refusal = &refusal }) catch |err| {
             log.warn("companion ask failed: {s}", .{@errorName(err)});
             return try storeErrorResponse(allocator, id_value, error.StoreUnavailable);
         };
+        if (outcome == .deferred) if (refusal) |reason| if (codex_reviewer.isWait(reason)) return try errorResponseAlloc(allocator, id_value, access_level.REFUSAL_CODE, reason);
         const status: []const u8, const started_turn: ?[]const u8 = switch (outcome) {
             .started, .already_started => .{ "started", turn_id },
             .steered => |steered| .{ "queued", steered },
@@ -25896,7 +25916,7 @@ fn schedulerThread(context: *SessionizerServerContext) void {
             next_tick_ms = nowMs() + schedules.TICK_MS;
         }
         // Queued agent prompts or resolved-decision continuations due now: newly queued or backing off.
-        if (queuedAgentPromptsDue(daemon) or decisionContinuationsDue(daemon)) dispatchParentDeliveries(daemon);
+        if (queuedAgentPromptsDue(daemon) or decisionContinuationsDue(daemon) or deviceNewsDue(daemon)) dispatchParentDeliveries(daemon);
         publishOrchestratingChange(daemon);
         const now = nowMs();
         var wait_ms = @max(@min(next_tick_ms - now, schedules.TICK_MS), 50);
@@ -33466,11 +33486,16 @@ test "a daemon that is told to stop is noticed after its agent is gone" {
 }
 
 fn runForChat(daemon: *Daemon, turn: *ChatTurn, request: send_runner.Request, sink: send_runner.Sink) !send_runner.Result {
+    const chat: codex_full_access.Owner = .{ .workspace_id = turn.workspace_id, .thread_id = turn.local_thread_id };
+    const current = if (request.provider == .codex) request.provider_thread_id else null;
+    // Before anything is ended, in whichever of them it runs.
+    if (request.spares_full_access) try confirmNothingRuns(daemon, chat, current);
     if (request.access_mode == .supervised) try endOlderCodexThreads(
         daemon,
-        .{ .workspace_id = turn.workspace_id, .thread_id = turn.local_thread_id },
-        if (request.provider == .codex) request.provider_thread_id else null,
+        chat,
+        current,
         .{ .prompt = "", .stream_context = sink.context, .on_stream_event = sink.on_stream_event, .on_should_stop = sink.on_should_stop, .on_user_stop = sink.on_user_stop },
+        request.spares_full_access,
         sink.on_stream_event.?,
         sink.context,
     );
@@ -33479,9 +33504,10 @@ fn runForChat(daemon: *Daemon, turn: *ChatTurn, request: send_runner.Request, si
 
 /// A chat begins another Codex conversation in a new folder, and leaves Codex
 /// for another agent. What it still runs with full access in an earlier one ends
-/// before it goes on supervised. `request` is null for a command. Take no lock
-/// before calling.
-fn endOlderCodexThreads(daemon: *Daemon, chat: codex_full_access.Owner, current: ?[]const u8, request: ?harness.types.SendPromptRequest, say: *const fn (?*anyopaque, harness.StreamEvent) void, context: ?*anyopaque) !void {
+/// before it goes on supervised. `request` is null for a command. With
+/// `spares_full_access` it only does so where nothing runs any more. Take no
+/// lock before calling.
+fn endOlderCodexThreads(daemon: *Daemon, chat: codex_full_access.Owner, current: ?[]const u8, request: ?harness.types.SendPromptRequest, spares_full_access: bool, say: *const fn (?*anyopaque, harness.StreamEvent) void, context: ?*anyopaque) !void {
     var arena_state: std.heap.ArenaAllocator = .init(daemon.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -33494,6 +33520,7 @@ fn endOlderCodexThreads(daemon: *Daemon, chat: codex_full_access.Owner, current:
         return;
     };
     defer client.deinit();
+    client.codex.spares_full_access = spares_full_access;
     var ended: codex_full_access.Ended = .{};
     for (older) |thread| {
         const same_codex = client.codex.endOlderThread(thread, request, &ended) catch |err| switch (err) {
@@ -33505,6 +33532,60 @@ fn endOlderCodexThreads(daemon: *Daemon, chat: codex_full_access.Owner, current:
         if (!same_codex) codex_full_access.forget(thread);
     }
     if (try codex_full_access.lineAlloc(arena, ended)) |line| say(context, .{ .message = .{ .title = "Supervised chat", .body = line } });
+}
+
+/// For what is supervised only because of the device it comes from: refuses
+/// while something of the chat may still run with full access. Loads, ends and
+/// starts nothing. `current` is the chat's own Codex conversation. Take no lock
+/// before calling.
+fn confirmNothingRuns(daemon: *Daemon, chat: codex_full_access.Owner, current: ?[]const u8) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(daemon.allocator);
+    defer arena_state.deinit();
+    const older = olderCodexThreads(daemon, arena_state.allocator(), chat, current) catch |err|
+        return if (err == error.OutOfMemory) err else error.CodexFullAccessUnclear;
+    const now: codex_full_access.Known = if (current) |id| codex_full_access.knownOf(id) else .{};
+    if (now.at_work) return error.CodexFullAccessRuns;
+    for (older) |thread| if (codex_full_access.knownOf(thread.thread_id).at_work) return error.CodexFullAccessRuns;
+    if (older.len == 0 and current == null) return;
+    askWhatRuns(daemon, older, current, now.sent_to) catch |err| return switch (err) {
+        // It isn't running, so nothing it ran is.
+        error.NotConnected => {},
+        error.OutOfMemory, error.CodexFullAccessRuns, error.CodexFullAccessUnclear => err,
+        // Without full access before, whatever is wrong shows when it is sent.
+        else => if (older.len != 0 or now.sent_to != null) error.CodexFullAccessUnclear else {},
+    };
+}
+
+fn askWhatRuns(daemon: *Daemon, older: []const codex_full_access.Older, current: ?[]const u8, sent_to: ?u64) !void {
+    var client = try send_runner.connectProvider(daemon.allocator, .codex, "", false);
+    defer client.deinit();
+    for (older) |thread| try client.codex.confirmNothingRuns(thread.thread_id, thread.server);
+    if (current) |id| try client.codex.confirmNothingRuns(id, sent_to);
+}
+
+/// The same as text for whoever sent it. Null when it may go on.
+fn fullAccessRefusal(daemon: *Daemon, chat: codex_full_access.Owner, current: ?[]const u8) !?[]const u8 {
+    confirmNothingRuns(daemon, chat, current) catch |err| return codex_reviewer.refusalText(err) orelse return err;
+    return null;
+}
+
+/// What such a device hears at once, so that its text stays with it. A message
+/// that waits for a running turn is checked when it starts.
+fn deviceStartRefusal(daemon: *Daemon, arena: std.mem.Allocator, chat: codex_full_access.Owner, named: ?[]const u8) !?[]const u8 {
+    {
+        lockDaemon(daemon);
+        defer daemon.mutex.unlock();
+        if (threadTurnBusyLocked(daemon, chat.workspace_id, chat.thread_id) or queuedAgentPromptForThreadLocked(daemon, chat.workspace_id, chat.thread_id)) return null;
+    }
+    const service = (daemon.beginStagedAttachmentRequest() catch return null) orelse return null;
+    {
+        defer _ = service.in_flight.fetchSub(1, .monotonic);
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        // The person chose supervised, so what is left may be ended.
+        if (savedAccess(service.store.conn, arena, chat.workspace_id, chat.thread_id) catch null) |saved| if (saved.level == .supervised) return null;
+    }
+    return fullAccessRefusal(daemon, chat, named);
 }
 
 /// Without those another open chat goes on in: that one ends what they run when
@@ -34809,7 +34890,9 @@ fn dispatchRemoteDecisionContinuationLocked(
         lockStoreService(svc);
         remote_hosts_store.deleteSendingTask(svc.store.conn, identity) catch {};
         svc.mutex.unlock();
-        return finish.failed(daemon, arena, svc, decision, start_outcome.rpc_error_message orelse code, now);
+        const reason = start_outcome.rpc_error_message orelse code;
+        if (codex_reviewer.isWait(reason)) return finish.retry(daemon, arena, svc, decision, reason, now);
+        return finish.failed(daemon, arena, svc, decision, reason, now);
     }
 
     lockStoreService(svc);
@@ -35555,6 +35638,14 @@ const ThreadPromptOptions = struct {
     limited: bool = false,
 };
 
+const DEVICE_NEWS_RETRY_MS = 10_000;
+
+fn deviceNewsDue(daemon: *Daemon) bool {
+    const due = daemon.device_news_due_ms.load(.acquire);
+    if (due == 0 or due > nowMs()) return false;
+    return daemon.device_news_due_ms.cmpxchgStrong(due, 0, .acq_rel, .monotonic) == null;
+}
+
 fn deliverThreadPromptWithOptions(
     daemon: *Daemon,
     arena: std.mem.Allocator,
@@ -35705,7 +35796,11 @@ fn deliverThreadPromptWithOptions(
                 if (options.refusal) |refusal| if (message.len != 0) {
                     refusal.* = try arena.dupe(u8, message);
                 };
-                if (running_id != null) {
+                if (codex_reviewer.isWait(message)) {
+                    // Nobody sends it again, so it is tried until it is done.
+                    if (options.busy) |busy_flag| busy_flag.* = true;
+                    daemon.device_news_due_ms.store(nowMs() + DEVICE_NEWS_RETRY_MS, .release);
+                } else if (running_id != null) {
                     // Steering an active turn can fail on non-steerable providers
                     // (e.g. Antigravity) or while the turn is finishing; queue
                     // and start a fresh turn once the thread is idle.
@@ -35735,6 +35830,7 @@ fn steerRefused(arena: std.mem.Allocator, response: []const u8) bool {
 /// races, and a daemon preparing shutdown pass; everything else (invalid params or
 /// route, missing provider, archived workspace, consumed id) does not.
 fn threadPromptRefusalIsPermanent(code: []const u8, message: []const u8) bool {
+    if (codex_reviewer.isWait(message)) return false;
     if (std.mem.eql(u8, code, headless.protocol.ERR_CONFLICT) and
         std.mem.eql(u8, message, "queued turn must wait for its idle thread and earlier prompts")) return false;
     if (std.mem.eql(u8, code, headless.protocol.ERR_STORE_BUSY) or
@@ -47817,6 +47913,128 @@ test "what a device limited to supervised sends runs supervised, and the chat ke
     }
 }
 
+test "what a phone limited to supervised sends isn't sent while its chat still runs something with full access" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: SwitchTest = undefined;
+    try t.start();
+    defer t.stop();
+    const daemon = &t.daemon;
+    const A = AccessTest;
+    const svc = daemon.store_service.?;
+    const RUNS = codex_reviewer.refusalText(error.CodexFullAccessRuns).?;
+    const S = struct {
+        /// Work with full access in a Codex conversation of the chat.
+        fn begin(use: *codex_full_access.Use, workspace_id: []const u8, chat: []const u8, conversation: []const u8) !void {
+            _ = try codex_full_access.take(1, conversation, use, .review, true);
+            use.sent = true;
+            try codex_full_access.belongs(conversation, .{ .workspace_id = workspace_id, .thread_id = chat });
+        }
+        fn end(use: *codex_full_access.Use, conversation: []const u8) void {
+            use.release();
+            codex_full_access.forget(.{ .thread_id = conversation, .server = 1 });
+        }
+        fn send(d: *Daemon, a: std.mem.Allocator, device: []const u8, id: []const u8, chat: []const u8, provider: []const u8, conversation: ?[]const u8) !std.json.Value {
+            return A.from(d, a, device, "chat.turn.start", .{
+                .turn_id = id,
+                .workspace_id = "ws",
+                .local_thread_id = chat,
+                .project_path = d.pref_path,
+                .prompt = "work",
+                .thread_title = "Work",
+                .provider = provider,
+                .harness = "local_cli",
+                .provider_thread_id = conversation,
+                .access_mode = "supervised",
+            });
+        }
+        fn refused(reply: std.json.Value) !void {
+            try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(reply));
+            try std.testing.expectEqualStrings(RUNS, reply.object.get("error").?.object.get("message").?.string);
+        }
+    };
+    const phone = try A.device(daemon, arena, .supervised);
+    const full = try A.device(daemon, arena, null);
+
+    for ([_]struct { name: []const u8, provider: []const u8 = "codex", current: bool = true }{
+        .{ .name = "same" },
+        // The app doesn't name the conversation, or the chat has another agent.
+        .{ .name = "unnamed", .current = false },
+        .{ .name = "moved-on", .provider = "claude", .current = false },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.name});
+        const conversation = try arena.print("spared-{s}", .{case.name});
+        _ = try testIssueResult(try A.open(daemon, arena, case.name, case.provider, "full_access", .{}));
+        var use: codex_full_access.Use = .{};
+        try S.begin(&use, "ws", case.name, conversation);
+        defer S.end(&use, conversation);
+        const named: ?[]const u8 = if (case.current) conversation else null;
+        const id = try arena.print("{s}-1", .{case.name});
+        try S.refused(try S.send(daemon, arena, phone, id, case.name, case.provider, named));
+        // Nothing of it stays, so the app can send the same again.
+        try std.testing.expect(daemon.findChatTurn(id) == null and !limited_device.remembered(svc.store.conn, id));
+        if (case.current) try S.refused(try A.from(daemon, arena, phone, headless.providers_protocol.METHOD_PROVIDER_SLASH_RUN, .{ .provider = "codex", .command = "review", .raw_text = "/review", .args = "", .thread_id = conversation, .workspace_id = "ws", .local_thread_id = case.name, .project_path = daemon.pref_path }));
+
+        // What Verde itself passes on waits, however long that takes.
+        var permanent = false;
+        var busy = false;
+        const news = try arena.print("news-{s}", .{case.name});
+        if (case.current) {
+            try std.testing.expectEqual(ThreadPromptDelivery.deferred, try deliverThreadPromptWithOptions(daemon, arena, svc, "ws", case.name, news, "news", null, .{ .limited = true, .permanent = &permanent, .busy = &busy }));
+            try std.testing.expect(busy and !permanent and !deviceNewsDue(daemon));
+            daemon.device_news_due_ms.store(1, .release);
+            try std.testing.expect(deviceNewsDue(daemon) and !deviceNewsDue(daemon));
+        }
+
+        // One that got past that is refused before anything is ended.
+        const turn = try A.running(daemon, "ws", case.name, if (case.current) .codex else .claude, .full_access);
+        turn.limitToDevice();
+        if (named) |text| turn.request.provider_thread_id = try daemon.allocator.dupe(u8, text);
+        try std.testing.expectEqual(AcceptanceOwnership.owned, try stageAcceptedChatTurn(daemon, turn));
+        try std.testing.expect(turn.request.spares_full_access);
+        const sink: send_runner.Sink = .{ .context = turn, .on_stream_event = chatSinkEvent };
+        try std.testing.expectError(error.CodexFullAccessRuns, runForChat(daemon, turn, turn.request, sink));
+        lockTurn(turn);
+        turn.status = .completed;
+        turn.worker_done = true;
+        turn.durability_pending = false;
+        turn.mutex.unlock();
+        // The person makes the chat supervised, and then it may be ended.
+        _ = try testIssueResult(try A.open(daemon, arena, case.name, case.provider, "supervised", .{}));
+        const later = try arena.print("{s}-2", .{case.name});
+        _ = try testIssueResult(try S.send(daemon, arena, phone, later, case.name, case.provider, named));
+        const last = try A.settled(daemon, later);
+        try std.testing.expect(last.from_limited_device and !last.request.spares_full_access);
+    }
+
+    // Other devices aren't held to that, and nor is this one once it is done.
+    _ = try testIssueResult(try A.open(daemon, arena, "later", "codex", "full_access", .{}));
+    var use: codex_full_access.Use = .{};
+    try S.begin(&use, "ws", "later", "spared-later");
+    _ = try testIssueResult(try S.send(daemon, arena, full, "from-full", "later", "codex", "spared-later"));
+    _ = try A.settled(daemon, "from-full");
+    _ = try testIssueResult(try A.open(daemon, arena, "later", "codex", "full_access", .{}));
+    try S.refused(try S.send(daemon, arena, phone, "later-1", "later", "codex", "spared-later"));
+    S.end(&use, "spared-later");
+    _ = try testIssueResult(try S.send(daemon, arena, phone, "later-1", "later", "codex", "spared-later"));
+    try std.testing.expect((try A.settled(daemon, "later-1")).from_limited_device);
+
+    // The same for what it asks a companion.
+    const her = blk: {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        const made = (try companions.create(&svc.store, std.testing.io, arena, daemon.pref_path, .{ .name = "Juniper", .provider = "codex", .model = "m" }, 1)).companion;
+        try svc.store.conn.exec("update threads set access_mode=0 where local_thread_id=?", .{made.thread_id});
+        break :blk made;
+    };
+    try S.begin(&use, companions.HOME_WORKSPACE_ID, her.thread_id, "spared-hers");
+    try S.refused(try A.from(daemon, arena, phone, "companion.ask", .{ .id = her.id, .text = "Look" }));
+    S.end(&use, "spared-hers");
+    const asked = try testIssueResult(try A.from(daemon, arena, phone, "companion.ask", .{ .id = her.id, .text = "Look" }));
+    _ = try A.settled(daemon, asked.get("turn_id").?.string);
+}
+
 test "a phone limited to supervised hears about a level what its app was built for" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -49966,11 +50184,11 @@ test "what a chat's earlier Codex conversations still run ends before it goes on
         }
     };
     const chat: codex_full_access.Owner = .{ .workspace_id = home, .thread_id = next };
-    try endOlderCodexThreads(&daemon, chat, null, null, Said.say, null);
+    try endOlderCodexThreads(&daemon, chat, null, null, false, Said.say, null);
     try std.testing.expectEqual(@as(usize, 0), (try codex_full_access.olderAlloc(arena, chat, null)).len);
     detachTestStoreService(&daemon);
     const last: codex_full_access.Owner = .{ .workspace_id = "other", .thread_id = "a" };
-    try std.testing.expectError(error.CodexNotAllEnded, endOlderCodexThreads(&daemon, last, null, null, Said.say, null));
+    try std.testing.expectError(error.CodexNotAllEnded, endOlderCodexThreads(&daemon, last, null, null, false, Said.say, null));
     for (try codex_full_access.olderAlloc(arena, last, null)) |thread| codex_full_access.forget(thread);
 }
 

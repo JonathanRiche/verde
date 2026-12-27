@@ -93,6 +93,11 @@ moved it to another agent, also when that agent isn't Codex.
   command doesn't wait and tells you to send it again.
 - If Verde can't end everything in time, the message isn't sent and the chat says
   why.
+- A paired device that may only work supervised ends nothing in a chat that keeps
+  full access. While something in it is still running with full access, a goal
+  included, the device's message isn't sent and says why. The same goes when
+  Codex can't tell, as with background commands before 0.140. A message that
+  waited for a running turn then stays in the chat, marked as not sent.
 - Verde does this only in the Codex it started itself. In one you started, the
   chat tells you once that something may still be running with full access.
 

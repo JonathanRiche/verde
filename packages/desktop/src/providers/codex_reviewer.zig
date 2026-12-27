@@ -65,6 +65,8 @@ pub const Refusal = error{
     CodexChatAccessUnknown,
     CodexNotAllEnded,
     CodexCannotEnd,
+    CodexFullAccessRuns,
+    CodexFullAccessUnclear,
 };
 
 pub fn refusalText(err: anyerror) ?[]const u8 {
@@ -88,8 +90,17 @@ pub fn refusalText(err: anyerror) ?[]const u8 {
         error.CodexChatAccessUnknown => "Verde couldn't read this chat's access. The command wasn't run.",
         error.CodexNotAllEnded => "Not sent. Before this chat goes on supervised, Verde has to end what it started with full access, and that didn't work in time. Something may still be running with full access. Wait a moment and send again, or start a new chat.",
         error.CodexCannotEnd => "Not sent. Something this chat started with full access may still be running, and Codex can't end it. To end it, run `verde daemon restart --force` in a terminal outside Verde, then send the message again. That restarts Verde's background service and also ends all running chats and terminals.",
+        // For a device limited to supervised work. Nothing is ended for it.
+        error.CodexFullAccessRuns => "Not sent. Something in this chat is still running with full access. Wait until it's done, or send this from a device with full access.",
+        error.CodexFullAccessUnclear => "Not sent. Verde can't tell whether something in this chat is still running with full access. Try again in a moment, or send this from a device with full access. If it stays like this, update Codex on the computer.",
         else => null,
     };
+}
+
+/// Whether `text` tells such a device that it has to wait.
+pub fn isWait(text: []const u8) bool {
+    for ([_]anyerror{ error.CodexFullAccessRuns, error.CodexFullAccessUnclear }) |err| if (std.mem.eql(u8, text, refusalText(err).?)) return true;
+    return false;
 }
 
 /// `payload` is the answer to `initialize`.

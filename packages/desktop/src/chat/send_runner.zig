@@ -29,6 +29,8 @@ pub const Request = struct {
     cursor_model_params_json: ?[]const u8 = null,
     fast_mode: FastMode = .off,
     access_mode: AccessMode = .full_access,
+    /// See `SendPromptRequest.spares_full_access`.
+    spares_full_access: bool = false,
 };
 
 pub const Result = struct {
@@ -157,6 +159,7 @@ pub fn run(allocator: std.mem.Allocator, request: Request, sink: Sink) !Result {
         .on_user_stop = sink.on_user_stop,
         .on_approval_request = sink.on_approval_request,
         .chat_access = sink.chat_access,
+        .spares_full_access = request.spares_full_access,
     });
 
     return .{ .provider_thread_id = send_result.thread_id, .reply_text = send_result.reply_text };

@@ -462,6 +462,9 @@ pub const SendPromptRequest = struct {
     /// Asked right before something goes out with full access: the chat may have
     /// been switched since the message was sent.
     chat_access: ?*const fn (?*anyopaque) ChatAccess = null,
+    /// Supervised only because of the device it comes from, while the chat keeps
+    /// full access. So it is refused instead of ending what still runs with that.
+    spares_full_access: bool = false,
 };
 
 pub const SendPromptResult = struct {
@@ -485,6 +488,8 @@ pub const RunSlashCommandRequest = struct {
     stream_context: ?*anyopaque = null,
     /// See `SendPromptRequest.chat_access`.
     chat_access: ?*const fn (?*anyopaque) ChatAccess = null,
+    /// See `SendPromptRequest.spares_full_access`.
+    spares_full_access: bool = false,
 };
 
 pub const RunSlashCommandResult = struct {

@@ -234,6 +234,22 @@ pub fn olderAlloc(arena: std.mem.Allocator, owner: Owner, current: ?[]const u8) 
     return older.items;
 }
 
+pub const Known = struct {
+    /// Something is at work in it that may have full access.
+    at_work: bool = false,
+    /// The app-server something was sent to with full access, if any was.
+    sent_to: ?u64 = null,
+};
+
+/// What is known of a conversation without asking Codex.
+pub fn knownOf(thread_id: []const u8) Known {
+    mutex.lock();
+    defer mutex.unlock();
+    const chat = chats.get(thread_id) orelse return .{};
+    if (!chat.noted()) return .{ .at_work = chat.unended };
+    return .{ .at_work = chat.uses != null or chat.unended, .sent_to = chat.server };
+}
+
 /// The app-server is gone, and what it ran with it.
 pub fn forget(older: Older) void {
     mutex.lock();
