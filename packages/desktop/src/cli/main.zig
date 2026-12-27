@@ -7685,7 +7685,7 @@ fn writeMcpCompanionR9Tools(s: *std.json.Stringify) !void {
         .{ .name = "relevance", .type_name = "string", .description = "Updated relevance (action=edit)." },
         .{ .name = "blocking", .type_name = "boolean", .description = "Updated blocking flag (action=edit)." },
     });
-    try writeMcpTypedTool(s, "resolve_decision", "Companions only: resolve an open pending decision once the user gives a clear, unambiguous answer, and route that answer back to waiting work at most once.", &.{
+    try writeMcpTypedTool(s, "resolve_decision", "Companions only: resolve an open pending decision once the user gives a clear, unambiguous answer, and route that answer back to waiting work at most once. In a supervised chat Verde only saves the answer, and the result says how to send it to the waiting chat.", &.{
         COMPANION_CALLER_INPUT,
         .{ .name = "id", .type_name = "string", .description = "Decision id (dec_...).", .required = true },
         .{ .name = "answer", .type_name = "string", .description = "The user's clear, unambiguous decision answer.", .required = true },
