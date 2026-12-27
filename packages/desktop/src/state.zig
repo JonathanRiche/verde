@@ -1098,11 +1098,59 @@ fn overlayCurrentThreadMessages(
     remote.messages = try merged.toOwnedSlice(allocator);
 }
 
+/// Where in `remote` a chat is that this window has in `project_id` and somebody
+/// else moved to another workspace. Null for one that was there before: this
+/// window moved it from there, and the daemon does not know yet.
+fn chatMovedByOthers(remote: []const PersistedProject, baseline: ?PersistedState, project_id: []const u8, id: []const u8) ?struct { project: usize, thread: usize } {
+    for (remote, 0..) |project, project_index| {
+        const other_id = project.id orelse continue;
+        if (std.mem.eql(u8, other_id, project_id)) continue;
+        const thread_index = threadIndexById(project.threads orelse &.{}, id) orelse continue;
+        if (baseline) |base| if (projectIndexById(base.projects, other_id)) |index| {
+            if (threadIndexById(base.projects[index].threads orelse &.{}, id) != null) continue;
+        };
+        return .{ .project = project_index, .thread = thread_index };
+    }
+    return null;
+}
+
+/// What was typed since the last save in a chat that somebody else moved goes
+/// along to where the chat is now. For the start of the app only: while it
+/// runs, `waiting_messages.keepFromReplacedChats` does this.
+fn carryDraftsOfMovedChats(allocator: std.mem.Allocator, remote: *PersistedState, baseline: ?PersistedState, current: PersistedState) !void {
+    for (current.projects) |project| {
+        const project_id = project.id orelse continue;
+        chats: for (project.threads orelse &.{}) |thread| {
+            const id = thread.local_thread_id orelse continue;
+            if (thread.draft.len == 0 and thread.draft_image == null) continue;
+            if (projectIndexById(remote.projects, project_id)) |index| {
+                if (threadIndexById(remote.projects[index].threads orelse &.{}, id) != null) continue;
+            }
+            const place = chatMovedByOthers(remote.projects, baseline, project_id, id) orelse continue;
+            const threads = remote.projects[place.project].threads.?;
+            const there = threads[place.thread];
+            if (there.draft.len > 0 or there.draft_image != null) continue;
+            for (there.messages) |message| {
+                if (message.role == .user and std.mem.eql(u8, message.body, thread.draft)) continue :chats;
+            }
+            const next_threads = try allocator.dupe(PersistedThread, threads);
+            next_threads[place.thread].draft = thread.draft;
+            next_threads[place.thread].draft_image = thread.draft_image;
+            next_threads[place.thread].draft_extra_images = thread.draft_extra_images;
+            const next_projects = try allocator.dupe(PersistedProject, remote.projects);
+            next_projects[place.project].threads = next_threads;
+            remote.projects = next_projects;
+        }
+    }
+}
+
 fn mergeCurrentThreads(
     allocator: std.mem.Allocator,
     remote: *PersistedProject,
     baseline: PersistedProject,
     current: PersistedProject,
+    remote_projects: []const PersistedProject,
+    baseline_state: PersistedState,
 ) !void {
     const remote_slice = remote.threads orelse &.{};
     const baseline_threads = baseline.threads orelse &.{};
@@ -1138,7 +1186,7 @@ fn mergeCurrentThreads(
                 merged.items[index].runtime_id = current_thread.runtime_id;
                 merged.items[index].repository_id = current_thread.repository_id;
                 merged.items[index].repository_cwd = current_thread.repository_cwd;
-            } else {
+            } else if (chatMovedByOthers(remote_projects, baseline_state, current.id orelse "", id) == null) {
                 try merged.append(allocator, current_thread);
             }
             continue;
@@ -1294,7 +1342,7 @@ fn mergeCurrentLocalEdits(
             const base_project = baseline.projects[baseline_index.?];
             const remote_threads = merged.items[index].threads orelse &.{};
             overlayCurrentProjectEdits(&merged.items[index], base_project, current_project);
-            try mergeCurrentThreads(allocator, &merged.items[index], base_project, current_project);
+            try mergeCurrentThreads(allocator, &merged.items[index], base_project, current_project, remote.projects, baseline);
             try overlayCurrentLayoutEdits(allocator, &merged.items[index], remote_threads, base_project, current_project);
         }
     }
@@ -1313,7 +1361,8 @@ fn mergeCurrentLocalEdits(
 /// Bootstrap/revision-repair merge used only when no revision-paired baseline
 /// exists. It never consults a stale baseline and conservatively retains every
 /// current-only workspace/thread identity while durable transcript rows remain
-/// authoritative for identities present on both sides.
+/// authoritative for identities present on both sides. A chat the daemon has in
+/// another workspace is not current-only.
 fn preserveCurrentIdentitiesWithoutBaseline(
     allocator: std.mem.Allocator,
     remote: *PersistedState,
@@ -1340,7 +1389,7 @@ fn preserveCurrentIdentitiesWithoutBaseline(
                     current_thread,
                     current_thread,
                 );
-            } else {
+            } else if (chatMovedByOthers(remote.projects, null, id, thread_id) == null) {
                 try threads.append(allocator, current_thread);
             }
         }
@@ -5964,6 +6013,7 @@ pub const AppState = struct {
             var projection_baseline = try persistence.clonePersistedBaseline(allocator, persisted.value);
             errdefer projection_baseline.deinit();
             if (pending_spool) |*spool| {
+                try carryDraftsOfMovedChats(persisted.allocator(), &persisted.value, spool.value.baseline, spool.value.current);
                 if (spool.value.baseline) |baseline| {
                     if (spool.value.baseline_revision == spool.value.capture_revision) {
                         try mergeCurrentLocalEdits(
@@ -23024,6 +23074,61 @@ test "M5-P4 three-way conflict merge keeps post-capture edits and local addition
     try std.testing.expectEqualStrings("draft B", threads[0].draft);
     try std.testing.expectEqualStrings("thread-local", threads[1].local_thread_id.?);
     try std.testing.expect(threadIndexById(threads, "thread-deleted") == null);
+}
+
+test "moved chats: one that another device moved does not come back where it was" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const moved: PersistedThread = .{ .title = "Moved", .local_thread_id = "moved" };
+    var typed = moved;
+    typed.draft = "typed meanwhile";
+    const other: PersistedThread = .{ .title = "Other", .local_thread_id = "other" };
+    const none: []const PersistedThread = &.{};
+    const H = struct {
+        fn projects(a: std.mem.Allocator, left: []const PersistedThread, right: []const PersistedThread) ![]const PersistedProject {
+            return a.dupe(PersistedProject, &.{
+                .{ .id = "left", .label = "Left", .path = "/tmp/left", .threads = left },
+                .{ .id = "right", .label = "Right", .path = "/tmp/right", .threads = right },
+            });
+        }
+        fn expect(state: PersistedState, left: usize, right: usize, draft: []const u8) !void {
+            try std.testing.expectEqual(left, state.projects[0].threads.?.len);
+            try std.testing.expectEqual(right, state.projects[1].threads.?.len);
+            const chats = if (right > left) state.projects[1].threads.? else state.projects[0].threads.?;
+            try std.testing.expectEqualStrings(draft, chats[threadIndexById(chats, "moved").?].draft);
+        }
+    };
+    const before: PersistedState = .{ .projects = try H.projects(arena, &.{other}, none) };
+    const here: PersistedState = .{ .projects = try H.projects(arena, &.{ other, typed }, none) };
+    const there: PersistedState = .{ .projects = try H.projects(arena, &.{other}, &.{ other, moved }) };
+
+    // Created here and moved before this window had heard back about it.
+    var remote = there;
+    try mergeCurrentLocalEdits(arena, &remote, before, here);
+    try H.expect(remote, 1, 2, "");
+    remote = there;
+    try preserveCurrentIdentitiesWithoutBaseline(arena, &remote, here);
+    try H.expect(remote, 1, 2, "");
+
+    // At the start of the app the text goes along, but not once it was sent.
+    for ([_]?PersistedState{ before, null }) |baseline| {
+        remote = there;
+        try carryDraftsOfMovedChats(arena, &remote, baseline, here);
+        try H.expect(remote, 1, 2, "typed meanwhile");
+    }
+    var sent = moved;
+    sent.messages = &.{.{ .role = .user, .author = "You", .body = "typed meanwhile" }};
+    remote = .{ .projects = try H.projects(arena, &.{other}, &.{ other, sent }) };
+    try carryDraftsOfMovedChats(arena, &remote, before, here);
+    try H.expect(remote, 1, 2, "");
+
+    // Moved by this window, the daemon still has it where it was.
+    const old_place: PersistedState = .{ .projects = try H.projects(arena, none, &.{moved}) };
+    remote = old_place;
+    try mergeCurrentLocalEdits(arena, &remote, old_place, .{ .projects = try H.projects(arena, &.{typed}, none) });
+    try std.testing.expectEqual(@as(usize, 0), remote.projects[1].threads.?.len);
+    try std.testing.expectEqualStrings("typed meanwhile", remote.projects[0].threads.?[0].draft);
 }
 
 test "three-way merge preserves live composer state for a new thread already visible remotely" {
