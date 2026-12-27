@@ -36,6 +36,9 @@ const persistence = @import("state/persistence.zig");
 // windows-gnu cross-compile surface unchanged.
 const cli_main = @import("cli/main.zig");
 const cli_output = @import("cli/output.zig");
+const daemon_guard = @import("platform/daemon_guard.zig");
+const inherited_files = @import("platform/inherited_files.zig");
+const own_scope = @import("platform/own_scope.zig");
 const chat_controller = @import("state/chat_controller.zig");
 const chat_types = @import("state/chat_types.zig");
 const live_endpoint = @import("platform/live_endpoint.zig");
@@ -142,7 +145,20 @@ pub fn main(init: std.process.Init) !void {
     defer iterator.deinit();
     _ = iterator.next(); // executable
 
+    // A real Codex that a daemon starts here ends with the test, also when the
+    // test is aborted.
+    daemon_guard.enableForChildren();
     if (iterator.next()) |arg| {
+        if (std.mem.startsWith(u8, arg, "__") and !std.mem.eql(u8, arg, "__session-daemon")) {
+            // A daemon here starts its children through its own executable.
+            var hidden: std.ArrayList([]const u8) = .empty;
+            defer hidden.deinit(allocator);
+            try hidden.append(allocator, arg);
+            while (iterator.next()) |rest| try hidden.append(allocator, rest);
+            // Never on to the scenarios: each would start the next daemon.
+            std.process.exit(own_scope.runCommand(allocator, io, hidden.items) orelse
+                daemon_guard.runCommand(std.heap.page_allocator, hidden.items) orelse 2);
+        }
         if (posix_pty_supported and std.mem.eql(u8, arg, "serve")) {
             // Exercise the standalone command's real SIGTERM watcher. Require
             // an explicit test directory and parent before entering the CLI.
@@ -238,6 +254,9 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
+    // Whatever ran this test may hold a lock; what the test starts must not.
+    inherited_files.handle(.keep_from_children);
+
     if (!daemon_transport_supported) {
         std.debug.print("headless-daemon-it: skip on this OS\n", .{});
         return;
@@ -270,6 +289,7 @@ pub fn main(init: std.process.Init) !void {
         try runCrewEventsScenario(allocator, io);
         return;
     };
+    if (scenario) |value| if (std.mem.eql(u8, value, "codex_leftover")) return runCodexLeftoverScenario(allocator, io);
     if (scenario) |value| if (std.mem.eql(u8, value, "chat_keys")) return runChatKeyScenario(allocator, io);
     if (scenario) |value| if (std.mem.eql(u8, value, "remote_hosts")) {
         try runRemoteHostsScenario(allocator, io);
@@ -298,6 +318,7 @@ pub fn main(init: std.process.Init) !void {
     };
     if (builtin.os.tag == .linux) try runProgramResumeScenario(allocator, io);
     if (posix_pty_supported) try runConnectUnlinkLogoutScenario(allocator, io);
+    try runCodexLeftoverScenario(allocator, io);
 
     // Transport tier first so a Windows subset exits cleanly without PTY work.
     try runRegistryFixtureScenario(allocator, io);
@@ -598,6 +619,8 @@ const IsolatedDaemonOptions = struct {
     /// Home of a daemon that runs real provider turns: nothing of the
     /// developer's environment, and only the fake agents in its `bin`.
     agent_home: ?[]const u8 = null,
+    /// How long a Codex that is still working may outlive this daemon.
+    codex_finish_ms: ?[]const u8 = null,
     /// Keep the daemon's log in this file.
     stderr_path: ?[]const u8 = null,
     /// Show the daemon's stderr in the IT output (startup failures).
@@ -689,6 +712,7 @@ fn spawnIsolatedDaemonWithOptions(
         try env_map.put("LANG", "C.UTF-8");
         try env_map.put("XDG_RUNTIME_DIR", pref_path);
     }
+    if (options.codex_finish_ms) |value| try env_map.put(daemon_guard.FINISH_ENV, value);
     const log_file: ?std.Io.File = if (options.stderr_path) |path| try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false }) else null;
     defer if (log_file) |file| file.close(io);
 
@@ -12639,6 +12663,145 @@ const OrchestrationSseCheck = struct {
         return error.OrchestrationSseClosed;
     }
 };
+
+/// A Codex app-server that never answers. Asked to stop it ends, but first
+/// finishes its work when `busy` says it has some. It has a helper process.
+/// When the test fails, it ends because its folder is gone.
+const FAKE_CODEX =
+    \\#!/bin/sh
+    \\case "$*" in 'app-server --listen '*) ;; *) echo "codex-cli 0.179.0"; exit 0 ;; esac
+    \\dir="$HOME/agent"
+    \\trap 'echo asked >> "$dir/asked"; [ -e "$dir/busy" ] || exit 0' TERM
+    \\sleep 60 &
+    \\echo "$$ $!" > "$dir/writing"
+    \\mv "$dir/writing" "$dir/processes"
+    \\i=0
+    \\while [ $i -lt 1200 ] && [ -d "$dir" ] && [ ! -e "$dir/finished" ]; do sleep 0.05; i=$((i + 1)); done
+    \\kill "$!"
+    \\
+;
+
+/// However the daemon ends, its Codex ends too, but not in the middle of a
+/// turn; and neither of them holds a lock of whatever started the daemon.
+fn runCodexLeftoverScenario(allocator: std.mem.Allocator, io: std.Io) !void {
+    if (comptime !posix_pty_supported) return;
+    const Case = struct {
+        end: std.posix.SIG,
+        busy: bool = false,
+        /// As a turn that waits for an approval.
+        never_finishes: bool = false,
+    };
+    for ([_]Case{
+        .{ .end = .TERM },
+        .{ .end = .KILL },
+        .{ .end = .HUP, .busy = true },
+        .{ .end = .KILL, .busy = true, .never_finishes = true },
+    }) |case| {
+        const pref = try makePrefPath(allocator, "leftover");
+        defer allocator.free(pref);
+        defer std.Io.Dir.cwd().deleteTree(io, pref) catch {};
+        var arena_state: std.heap.ArenaAllocator = .init(allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const home = try std.fs.path.join(arena, &.{ pref, "home" });
+        const agent_dir = try std.fs.path.join(arena, &.{ home, "agent" });
+        for ([_][]const u8{ agent_dir, try std.fs.path.join(arena, &.{ home, "bin" }) }) |dir| try std.Io.Dir.cwd().createDirPath(io, dir);
+        const codex = try std.fs.path.joinZ(arena, &.{ home, "bin/codex" });
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = codex, .data = FAKE_CODEX });
+        if (std.c.chmod(codex, 0o755) != 0) return error.LeftoverAgentMode;
+        const file = struct {
+            arena: std.mem.Allocator,
+            io: std.Io,
+            dir: []const u8,
+            fn path(self: @This(), name: []const u8) []const u8 {
+                return std.fs.path.join(self.arena, &.{ self.dir, name }) catch @panic("OOM");
+            }
+            fn make(self: @This(), name: []const u8) !void {
+                try std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = self.path(name), .data = "" });
+            }
+            fn read(self: @This(), name: []const u8) ?[]const u8 {
+                return std.Io.Dir.cwd().readFileAlloc(self.io, self.path(name), self.arena, .limited(4096)) catch null;
+            }
+        }{ .arena = arena, .io = io, .dir = agent_dir };
+        if (case.busy) try file.make("busy");
+
+        var isolation = try EndpointIsolation.install(allocator, pref);
+        defer isolation.deinit(allocator);
+        const exe = try std.process.executablePathAlloc(io, allocator);
+        defer allocator.free(exe);
+        const lock_path = try std.fs.path.joinZ(arena, &.{ pref, "build.lock" });
+        // Open in the daemon too, as `flock` does it for the command it runs.
+        const lock = std.c.open(lock_path, .{ .ACCMODE = .RDWR, .CREAT = true }, @as(c_uint, 0o600));
+        const locked = lock >= 0 and flock(lock, LOCK_EX | LOCK_NB) == 0;
+        var daemon = spawnIsolatedDaemonWithEnv(allocator, io, exe, pref, .{
+            .serve = true,
+            .auto_resume = false,
+            .agent_home = home,
+            .codex_finish_ms = if (case.never_finishes) "300" else null,
+        }) catch |err| {
+            _ = std.c.close(lock);
+            return err;
+        };
+        defer if (daemon.id != null) daemon.kill(io);
+        _ = std.c.close(lock);
+        if (!locked) return error.LeftoverLock;
+
+        var transport: sessionizer.HeadlessTransport = .{ .allocator = arena, .pref_path = pref };
+        var client = sessionizer.headlessClient(arena, &transport);
+        var registered = try client.call(headless.registry.METHOD_DAEMON_CLIENT_REGISTER, .{ .persistent = false });
+        const client_id = (try client.decodeClientRegister(&registered)).client_id;
+        const workspace = try client.call(headless.store.METHOD_WORKSPACE_UPSERT, headless.store.WorkspaceUpsertRequest{
+            .mutation = .{ .request_key = "leftover-ws", .client_id = client_id },
+            .workspace = .{ .workspace_id = "leftover", .label = "Leftover", .path = pref },
+        });
+        if (!workspace.response.isOk()) return error.LeftoverWorkspace;
+        const turn = try client.call("chat.turn.start", .{ .turn_id = "turn", .workspace_id = "leftover", .local_thread_id = "chat", .project_path = pref, .thread_title = "chat", .provider = "codex", .harness = "local_cli", .prompt = "hello" });
+        if (!turn.response.isOk()) return error.LeftoverTurn;
+
+        var processes: [2]std.posix.pid_t = undefined;
+        for (0..500) |_| {
+            if (file.read("processes")) |text| {
+                var numbers = std.mem.tokenizeAny(u8, text, " \n");
+                for (&processes) |*pid| pid.* = try std.fmt.parseInt(std.posix.pid_t, numbers.next() orelse return error.LeftoverProcesses, 10);
+                break;
+            }
+            std.Io.sleep(io, .fromMilliseconds(20), .awake) catch {};
+        } else return error.LeftoverCodexNotStarted;
+
+        const again = std.c.open(lock_path, .{ .ACCMODE = .RDWR, .CLOEXEC = true });
+        defer _ = std.c.close(again);
+        if (flock(again, LOCK_EX | LOCK_NB) != 0) return error.LeftoverHoldsLock;
+
+        try std.posix.kill(daemon.id.?, case.end);
+        _ = try daemon.wait(io);
+        // The daemon's own stop is allowed to cut a turn; nothing else is.
+        if (case.busy and !case.never_finishes) {
+            std.Io.sleep(io, .fromMilliseconds(3_000), .awake) catch {};
+            if (!processRuns(processes[0])) return error.LeftoverTurnCut;
+            const asked = file.read("asked") orelse return error.LeftoverNotAsked;
+            // Codex takes a second request as an order to stop at once.
+            if (!std.mem.eql(u8, asked, "asked\n")) return error.LeftoverAskedTwice;
+            try file.make("finished");
+        }
+        for (0..250) |_| {
+            if (!processRuns(processes[0]) and !processRuns(processes[1])) break;
+            std.Io.sleep(io, .fromMilliseconds(20), .awake) catch {};
+        } else {
+            std.debug.print("headless-daemon-it: after {s} Codex runs: {}, its helper: {}\n", .{ @tagName(case.end), processRuns(processes[0]), processRuns(processes[1]) });
+            return error.LeftoverCodex;
+        }
+    }
+    std.debug.print("headless-daemon-it: Codex ends with its daemon ok\n", .{});
+}
+
+fn processRuns(pid: std.posix.pid_t) bool {
+    std.posix.kill(pid, @fromBackingInt(@intCast(0))) catch |err| return err != error.ProcessNotFound;
+    return true;
+}
+
+extern "c" fn flock(fd: std.posix.fd_t, operation: c_int) c_int;
+const LOCK_EX: c_int = 2;
+const LOCK_NB: c_int = 4;
 
 /// An ACP agent under the name `grok`. It writes down what it was given and
 /// ends its turn when the test says so, or asks before a tool call.

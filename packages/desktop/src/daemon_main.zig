@@ -5,6 +5,8 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 const headless = @import("headless");
 
+const daemon_guard = @import("platform/daemon_guard.zig");
+const inherited_files = @import("platform/inherited_files.zig");
 const own_scope = @import("platform/own_scope.zig");
 const platform_paths = @import("platform_paths");
 const platform_runtime = @import("platform_runtime");
@@ -364,7 +366,10 @@ fn run(allocator: std.mem.Allocator, io: std.Io, process_args: std.process.Args)
     while (iterator.next()) |arg| try argv.append(allocator, arg);
 
     // Before parsing: everything after it belongs to the command.
-    if (argv.items.len > 1) if (own_scope.runCommand(allocator, io, argv.items[1..])) |code| return code;
+    if (argv.items.len > 1) {
+        if (own_scope.runCommand(allocator, io, argv.items[1..])) |code| return code;
+        if (daemon_guard.runCommand(allocator, argv.items[1..])) |code| return code;
+    }
 
     const options = parseArgs(argv.items) catch |err| {
         try writeParseError(io, err);
@@ -427,7 +432,9 @@ fn execute(
 ) !void {
     switch (options.command) {
         .session_daemon_compat, .serve => {
+            inherited_files.handle(.close);
             own_scope.enableForChildren(allocator);
+            daemon_guard.enableForChildren();
             try handleServe(allocator, io, data_dir, options.command);
         },
         .init => try handleInit(allocator, io, data_dir, options.json),
@@ -2248,6 +2255,8 @@ test {
     _ = @import("compile_tests/windows_conpty.zig");
     _ = @import("daemon/client.zig");
     _ = @import("mcp/http_server.zig");
+    _ = @import("platform/daemon_guard.zig");
+    _ = @import("platform/inherited_files.zig");
     _ = @import("platform/own_scope.zig");
     _ = @import("platform/loopback_listener.zig");
     _ = @import("daemon/features.zig");
@@ -2322,6 +2331,7 @@ test {
     _ = @import("providers/codex_conversations.zig");
     _ = @import("providers/codex_full_access.zig");
     _ = @import("providers/codex_launch.zig");
+    _ = @import("providers/codex_orphans.zig");
     _ = @import("providers/codex_peer.zig");
     _ = @import("providers/codex_project.zig");
     _ = @import("providers/codex_reviewer.zig");

@@ -1589,6 +1589,7 @@ pub const Client = struct {
             .cwd = .inherit,
             .environ_map = env_map,
             .scope = .agent,
+            .ends_with_daemon = true,
         }) catch |err| {
             runtime_log.diagnostic("codex.spawnWebSocketServer process.spawn failed: {s}", .{@errorName(err)});
             return err;
@@ -3087,7 +3088,7 @@ pub const Client = struct {
                     lifecycle_log.info("thread/resume waiting for a busy orphaned app-server to release the thread", .{});
                     if (wait.request) |request| if (request.on_stream_event) |on_event| on_event(request.stream_context, .{ .message = .{
                         .title = "Waiting for Codex",
-                        .body = "A Codex process left over from before Verde restarted is still finishing this chat's last reply. Verde will continue here once it's done.",
+                        .body = "Verde ended unexpectedly while Codex was working, and that Codex still has this chat open. This chat continues once it has finished. Verde waits up to 20 minutes for that. If the old Codex was waiting for an approval, nobody can give it any more, and it ends two hours after Verde did at the latest. Stop only ends the waiting here. The old Codex keeps working.",
                     } });
                 }
                 var slept: u64 = 0;
