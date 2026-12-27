@@ -150,9 +150,13 @@ pub const CompanionRef = struct {
     thread_id: []const u8 = "",
 };
 
+/// An agent's own id of 100 characters, and the mark that the daemon adds to a
+/// request's (`pendingApprovalAlloc` in terminal/sessionizer.zig).
+const MAX_ID_BYTES = 100 + 13;
+
 /// `id` can go into a payload and into the phone's dedupe key.
 fn shortId(id: []const u8) bool {
-    if (id.len == 0 or id.len > 100) return false;
+    if (id.len == 0 or id.len > MAX_ID_BYTES) return false;
     for (id) |c| if (c < 0x21 or c > 0x7e) return false;
     return true;
 }
@@ -1061,8 +1065,9 @@ test "push outbox separately seals each structured question in one turn" {
     try std.testing.expect(try next(store.conn, a, 100001) == null);
 
     // Each request of a turn alerts once, not only the first.
-    const long = repeatString("x", 101);
-    for ([_][]const u8{ "1", "2", "2", long, long, long ++ "y" }) |id| try enqueueAttention(store.conn, a, std.testing.io, .{
+    const fits = repeatString("x", MAX_ID_BYTES);
+    const long = fits ++ "x";
+    for ([_][]const u8{ "1", "2", "2", fits, long, long, long ++ "y" }) |id| try enqueueAttention(store.conn, a, std.testing.io, .{
         .runtime_id = "runtime",
         .turn_id = "asks",
         .approval = .{ .turn_id = "asks", .call_id = id },
@@ -1070,7 +1075,7 @@ test "push outbox separately seals each structured question in one turn" {
         .title = "Attention",
     }, 100002);
     // An id that doesn't fit is left out. That notification only opens the chat.
-    for ([_]?[]const u8{ "1", "2", null, null }) |id| {
+    for ([_]?[]const u8{ "1", "2", fits, null, null }) |id| {
         const event = (try next(store.conn, a, 100002)).?;
         const notice = try std.json.parseFromSliceLeaky(Payload, a, try seal.open(a, key.secret_key, event.ciphertext), .{});
         try std.testing.expectEqualStrings("", notice.turn_id);
