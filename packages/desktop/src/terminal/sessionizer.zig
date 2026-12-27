@@ -3129,6 +3129,8 @@ pub const Daemon = struct {
     test_slow_io_delay_ms: u64 = 0,
     /// Test-only: force stub chat turns without setting process-wide env vars.
     test_force_chat_stub: bool = false,
+    /// This computer's gateways. lockDaemon.
+    gateways: action_gate.Gateways = .{},
     /// `SideRun`s under way. lockDaemon.
     side_runs: std.DoublyLinkedList = .{},
     /// Test-only: called where an agent would run beside the turns, in its place.
@@ -3783,6 +3785,7 @@ pub const Daemon = struct {
         const agent = request_caller.marks(parsed.value);
         if (std.mem.eql(u8, method, request_caller.METHOD_FILTER)) return try privateFilterResponse(self, parsed.arena.allocator(), id_value, agent, params);
         if (std.mem.eql(u8, method, action_gate.METHOD)) return try toolCheckResponse(self, parsed.arena.allocator(), id_value, agent, params);
+        if (std.mem.eql(u8, method, access_protocol.METHOD_DAEMON_GATEWAY_HERE)) return try gatewayHereResponse(self, parsed.arena.allocator(), id_value, agent != null, params);
         const guarded: ?request_caller.Marks = if (request_caller.answersNoChat(method) or request_caller.isDaemonStatus(method)) null else agent;
         if (guarded) |marks| if (try privateChatRefusal(self, parsed.arena.allocator(), id_value, marks, method, &params)) |refusal| return refusal;
         if (agent) |marks| if (try deviceWorkRefusal(self, parsed.arena.allocator(), id_value, marks, method, &params)) |refusal| return refusal;
@@ -23205,8 +23208,10 @@ fn toolCheckResponse(daemon: *Daemon, arena: std.mem.Allocator, id_value: std.js
     } else if (tool) |name| {
         const arguments = params.object.get("arguments") orelse .null;
         var facts: action_gate.Facts = .{ .own_pane = startedBy(daemon, arena, caller, params.object.get("pane_chat") orelse .null) };
-        if (action_gate.opensAddress(name)) facts = .{ .own_pages = try pairedPagesAlloc(daemon, arena), .hostname = localHostLabelAlloc(arena) };
+        const in_page = action_gate.runsInPage(name);
+        if (in_page) facts = .{ .own_pages = try ownPagesAlloc(daemon, arena), .hostname = localHostLabelAlloc(arena) };
         answer.refusal = try action_gate.toolRefusal(arena, caller, name, arguments, facts);
+        if (in_page) answer.page_guard = try action_gate.pageGuardAlloc(arena, facts);
     } else answer.refusal = action_gate.UNCHECKED;
     return try okValueResponse(daemon.allocator, id_value, answer);
 }
@@ -23226,17 +23231,47 @@ fn startedBy(daemon: *Daemon, arena: std.mem.Allocator, caller: action_gate.Call
     return own.eql(start.starter);
 }
 
-/// The addresses in the list of paired computers. Without the list only this
-/// computer's own are known; a page of Verde's says so itself as well.
-fn pairedPagesAlloc(daemon: *Daemon, arena: std.mem.Allocator) error{OutOfMemory}![]const []const u8 {
-    const path = daemon.remote_hosts.resolveProfilePathAlloc() catch return &.{};
-    defer daemon.remote_hosts.allocator.free(path);
-    var threaded = std.Io.Threaded.init_single_threaded;
-    const bytes = std.Io.Dir.cwd().readFileAlloc(threaded.io(), path, arena, .limited(1024 * 1024)) catch return &.{};
-    const list = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch return &.{};
+/// The addresses where a Verde answers, besides this computer at the usual
+/// port: what its gateways say, what the app has set up here, and the paired
+/// computers. A file that can't be read adds nothing; a page of Verde's says
+/// so itself as well.
+fn ownPagesAlloc(daemon: *Daemon, arena: std.mem.Allocator) error{OutOfMemory}![]const []const u8 {
     var pages: std.ArrayList([]const u8) = .empty;
-    try collectAddresses(arena, list, &pages);
+    {
+        lockDaemon(daemon);
+        defer daemon.mutex.unlock();
+        try daemon.gateways.addTo(arena, &pages, monotonicNowMs());
+    }
+    // A gateway of an older Verde says nothing. Also when it is switched off:
+    // the address is Verde's all the same.
+    if (daemon.pref_path.len > 0) if (try jsonFile(arena, try std.fs.path.join(arena, &.{ daemon.pref_path, "remote-access.json" }))) |saved| if (saved == .object) {
+        if (saved.object.get("origin")) |origin| try collectAddresses(arena, origin, &pages);
+        if (saved.object.get("gateway_port")) |port| if (port == .integer and port.integer > 0)
+            try pages.append(arena, try std.fmt.allocPrint(arena, "http://localhost:{d}", .{port.integer}));
+    };
+    const path = daemon.remote_hosts.resolveProfilePathAlloc() catch return pages.items;
+    defer daemon.remote_hosts.allocator.free(path);
+    if (try jsonFile(arena, path)) |paired| try collectAddresses(arena, paired, &pages);
     return pages.items;
+}
+
+fn jsonFile(arena: std.mem.Allocator, path: []const u8) error{OutOfMemory}!?std.json.Value {
+    var threaded = std.Io.Threaded.init_single_threaded;
+    const bytes = std.Io.Dir.cwd().readFileAlloc(threaded.io(), path, arena, .limited(1024 * 1024)) catch return null;
+    return std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch null;
+}
+
+/// `METHOD_DAEMON_GATEWAY_HERE`. No agent says what a supervised chat may not
+/// open.
+fn gatewayHereResponse(daemon: *Daemon, arena: std.mem.Allocator, id_value: std.json.Value, by_agent: bool, params: std.json.Value) ![]u8 {
+    if (by_agent) return try errorResponseAlloc(daemon.allocator, id_value, access_level.REFUSAL_CODE, "Only Verde's gateway may say where it answers.");
+    const here = std.json.parseFromValueLeaky(access_protocol.GatewayHere, arena, params, .{ .ignore_unknown_fields = true }) catch
+        return try errorResponseAlloc(daemon.allocator, id_value, "invalid_params", "port is required");
+    if (here.port == 0) return try errorResponseAlloc(daemon.allocator, id_value, "invalid_params", "port is required");
+    lockDaemon(daemon);
+    defer daemon.mutex.unlock();
+    daemon.gateways.note(here, monotonicNowMs());
+    return try okValueResponse(daemon.allocator, id_value, .{ .accepted = true });
 }
 
 fn collectAddresses(arena: std.mem.Allocator, value: std.json.Value, pages: *std.ArrayList([]const u8)) error{OutOfMemory}!void {
@@ -47800,6 +47835,19 @@ test "a supervised chat whose agent doesn't ask gets no tool that needs a yes, a
     try std.testing.expect(asked.refusal == null and asked.supervised);
     try std.testing.expectEqualStrings(action_gate.ADDRESS, (try G.check(daemon, arena, .{ .tool = "open_browser", .arguments = .{ .url = "file:///etc/passwd" } }, claude_key)).refusal.?);
     try std.testing.expectEqualStrings(action_gate.OWN_PAGE, (try G.check(daemon, arena, .{ .tool = "open_browser", .arguments = .{ .url = "http://localhost:7420" } }, claude_key)).refusal.?);
+    // Where the gateway says it answers, and what the app has set up.
+    const elsewhere = .{ .tool = "open_browser", .arguments = .{ .url = "https://verde.example/icon.png" } };
+    const set_up = .{ .tool = "open_browser", .arguments = .{ .url = "https://desk.tail.ts.net/" } };
+    for ([_]action_gate.Answer{ try G.check(daemon, arena, elsewhere, claude_key), try G.check(daemon, arena, set_up, claude_key) }) |answer| try std.testing.expect(answer.refusal == null);
+    const here = .{ .port = 7500, .https_origin = "https://verde.example" };
+    try std.testing.expect((try G.asks(daemon, arena, access_protocol.METHOD_DAEMON_GATEWAY_HERE, here, claude_key)).object.get("error") != null);
+    try std.testing.expect((try G.check(daemon, arena, elsewhere, claude_key)).refusal == null);
+    _ = try testIssueResult(try testPrRpc(daemon, arena, access_protocol.METHOD_DAEMON_GATEWAY_HERE, here));
+    try std.testing.expectEqualStrings(action_gate.OWN_PAGE, (try G.check(daemon, arena, elsewhere, claude_key)).refusal.?);
+    try t.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "remote-access.json", .data = "{\"enabled\":false,\"origin\":\"https://desk.tail.ts.net\",\"gateway_port\":7600}" });
+    try std.testing.expectEqualStrings(action_gate.OWN_PAGE, (try G.check(daemon, arena, set_up, claude_key)).refusal.?);
+    const looks = try G.check(daemon, arena, .{ .tool = "inspect_browser_page" }, claude_key);
+    for ([_][]const u8{ "verde.example:443", "desk.tail.ts.net:443", "\"7500\"", "\"7600\"" }) |site| try std.testing.expect(std.mem.indexOf(u8, looks.page_guard.?, site) != null);
     try std.testing.expectEqualStrings(action_gate.FORCE, (try G.check(daemon, arena, .{ .tool = "acquire_lease", .arguments = .{ .resource = "db", .force = true } }, claude_key)).refusal.?);
     G.ends(claude);
 

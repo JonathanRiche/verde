@@ -91,9 +91,20 @@ pub const METHOD_DAEMON_DEVICE_AUTHORIZE: []const u8 = "daemon.access.device.aut
 // Gateway-only approval-pairing bridge RPCs (blocked from generic forwarding).
 pub const METHOD_DAEMON_PAIRING_REQUEST_SUBMIT: []const u8 = "daemon.access.pairing.request.submit";
 pub const METHOD_DAEMON_PAIRING_REQUEST_POLL: []const u8 = "daemon.access.pairing.request.poll";
+/// The gateway says where it answers, at its start and every
+/// `GATEWAY_HERE_EVERY_MS`: `GatewayHere`.
+pub const METHOD_DAEMON_GATEWAY_HERE: []const u8 = "daemon.gateway.here";
+pub const GATEWAY_HERE_EVERY_MS = 30_000;
 // Owner-only approval RPCs used by the desktop on the runtime machine.
 pub const METHOD_DAEMON_PAIRING_REQUEST_LIST: []const u8 = "daemon.access.pairing.request.list";
 pub const METHOD_DAEMON_PAIRING_REQUEST_DECIDE: []const u8 = "daemon.access.pairing.request.decide";
+
+pub const GatewayHere = struct {
+    /// On this computer.
+    port: u16,
+    /// Of the proxy in front of it.
+    https_origin: ?[]const u8 = null,
+};
 
 /// Secret-bearing protocol value whose default JSON representation is always
 /// redacted. A transport must deliberately call `reveal` and write the one

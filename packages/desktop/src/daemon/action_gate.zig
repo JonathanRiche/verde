@@ -23,6 +23,7 @@
 const std = @import("std");
 const provider_types = @import("../providers/types.zig");
 const usage = @import("../providers/usage.zig");
+const access_protocol = @import("headless").access_protocol;
 
 pub const Chat = @import("caller_token.zig").Caller;
 
@@ -70,6 +71,8 @@ pub const Answer = struct {
     supervised: bool = false,
     /// Owner of the leases it takes.
     chat: ?[]const u8 = null,
+    /// Comes before every script a tool runs in a page (`pageGuardAlloc`).
+    page_guard: ?[]const u8 = null,
 };
 
 /// Reads the daemon's response to `METHOD`. Whatever isn't a clear answer is a
@@ -202,6 +205,12 @@ const TOOLS = [_]Tool{
 pub fn toolUse(tool: []const u8) ?Use {
     for (TOOLS) |known| if (std.mem.eql(u8, known[0], tool)) return known[1];
     return null;
+}
+
+/// Whether `tool` may run a script in a page.
+pub fn runsInPage(tool: []const u8) bool {
+    const use = toolUse(tool) orelse return true;
+    return use == .ask and (use.ask == .read_page or use.ask == .use_page or use.ask == .unknown);
 }
 
 /// Whether the bridge has to ask the daemon before it runs `tool`: for a yes, or
@@ -423,8 +432,8 @@ pub fn isWebAddress(url: []const u8) bool {
 pub const GATEWAY_PORT = 7420;
 
 /// Whether Verde itself answers at `url`: on this computer, or at one of
-/// `facts.own_pages`, the addresses of paired ones. Pages it can't know by their
-/// address say so themselves (`MCP_BROWSER_PAGE_GUARD` in cli/main.zig).
+/// `facts.own_pages`, this computer's other addresses and those of paired ones.
+/// `pageGuardAlloc` looks again in the page, after every redirect.
 pub fn isOwnPage(url: []const u8, facts: Facts) bool {
     const asked = Site.parse(url) orelse return false;
     if (asked.port == GATEWAY_PORT and isThisComputer(asked.host, facts.hostname)) return true;
@@ -436,6 +445,67 @@ pub fn isOwnPage(url: []const u8, facts: Facts) bool {
     }
     return false;
 }
+
+/// A script for the start of every script of a supervised chat's tools. It
+/// throws where Verde itself answers, by the same addresses as `isOwnPage`, for
+/// whatever is served there. Verde's pages at an address nobody knows about say
+/// themselves what they are. The browser writes numbers and names in one form.
+pub fn pageGuardAlloc(arena: std.mem.Allocator, facts: Facts) error{OutOfMemory}![]const u8 {
+    var sites: std.ArrayList([]const u8) = .empty;
+    var ports: std.ArrayList([]const u8) = .empty;
+    try ports.append(arena, std.fmt.comptimePrint("{d}", .{GATEWAY_PORT}));
+    for (facts.own_pages) |page| {
+        const own = Site.parse(page) orelse continue;
+        try sites.append(arena, try std.ascii.allocLowerString(arena, try std.fmt.allocPrint(arena, "{s}:{d}", .{ own.host, own.port })));
+        if (isThisComputer(own.host, facts.hostname)) try ports.append(arena, try std.fmt.allocPrint(arena, "{d}", .{own.port}));
+    }
+    var script: std.Io.Writer.Allocating = .init(arena);
+    const w = &script.writer;
+    writeGuard(w, sites.items, ports.items, try std.ascii.allocLowerString(arena, facts.hostname)) catch return error.OutOfMemory;
+    return script.written();
+}
+
+fn writeGuard(w: *std.Io.Writer, sites: []const []const u8, ports: []const []const u8, hostname: []const u8) !void {
+    try w.print("{{const say=(text,code)=>{{throw Object.assign(new Error(text),{{code}})}},own=()=>say({f},'verde_page');", .{std.json.fmt(OWN_PAGE, .{})});
+    try w.print("if(!/^(https?|about):$/.test(location.protocol))say({f},'not_a_web_page');", .{std.json.fmt(NOT_WEB, .{})});
+    try w.print("const host=location.hostname.replace(/\\.$/,''),port=location.port||(location.protocol==='https:'?'443':'80'),name={f};", .{std.json.fmt(hostname, .{})});
+    try w.print("if({f}.includes(host+':'+port))own();", .{std.json.fmt(sites, .{})});
+    try w.print("if({f}.includes(port)&&(/^(localhost|.*\\.localhost|[\\d.]+|\\[.*\\])$/.test(host)||name&&(host===name||host.startsWith(name+'.'))))own();", .{std.json.fmt(ports, .{})});
+    try w.writeAll("if(document.querySelector('meta[name=\"application-name\"][content=\"Verde\"]')||document.title==='Sign in to Verde')own();}");
+}
+
+/// Where this computer's gateways said they answer (`GatewayHere`). Whoever has
+/// said nothing for a while is gone.
+pub const Gateways = struct {
+    const STAYS_MS = 4 * access_protocol.GATEWAY_HERE_EVERY_MS;
+    const Entry = struct { port: u16 = 0, origin: [300]u8 = undefined, origin_len: usize = 0, said_ms: i64 = 0 };
+
+    entries: [8]Entry = @splat(.{}),
+
+    pub fn note(self: *Gateways, here: access_protocol.GatewayHere, now_ms: i64) void {
+        var slot = &self.entries[0];
+        for (&self.entries) |*entry| {
+            if (entry.port == here.port) {
+                slot = entry;
+                break;
+            }
+            if (entry.port == 0 or entry.said_ms < slot.said_ms) slot = entry;
+        }
+        slot.* = .{ .port = here.port, .said_ms = now_ms };
+        const origin = here.https_origin orelse return;
+        if (origin.len > slot.origin.len) return;
+        @memcpy(slot.origin[0..origin.len], origin);
+        slot.origin_len = origin.len;
+    }
+
+    pub fn addTo(self: *const Gateways, arena: std.mem.Allocator, pages: *std.ArrayList([]const u8), now_ms: i64) error{OutOfMemory}!void {
+        for (&self.entries) |*entry| {
+            if (entry.port == 0 or now_ms - entry.said_ms > STAYS_MS) continue;
+            try pages.append(arena, try std.fmt.allocPrint(arena, "http://localhost:{d}", .{entry.port}));
+            if (entry.origin_len > 0) try pages.append(arena, try arena.dupe(u8, entry.origin[0..entry.origin_len]));
+        }
+    }
+};
 
 const Site = struct {
     host: []const u8,
@@ -597,6 +667,38 @@ test "only addresses on the web are opened, and none where Verde itself answers"
         errdefer std.debug.print("{s}\n", .{url});
         try testing.expect(!isOwnPage(url, facts));
     }
+}
+
+test "a page's own check knows the same addresses, and a gateway that is gone is forgotten" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var gateways: Gateways = .{};
+    gateways.note(.{ .port = 7500, .https_origin = "https://Desk.tail.ts.net" }, 1_000);
+    gateways.note(.{ .port = 7501 }, 1_000);
+    gateways.note(.{ .port = 7501, .https_origin = "https://verde.example:8443" }, 100_000);
+    var pages: std.ArrayList([]const u8) = .empty;
+    try gateways.addTo(arena, &pages, 100_000);
+    const facts: Facts = .{ .hostname = "Desk", .own_pages = pages.items };
+    for ([_][]const u8{ "http://127.0.0.1:7500", "https://desk.tail.ts.net/icon.png", "http://desk.local:7501/x", "https://verde.example:8443" }) |url| try testing.expect(isOwnPage(url, facts));
+    for ([_][]const u8{ "http://localhost:3000", "https://verde.example", "http://example.com:7500" }) |url| try testing.expect(!isOwnPage(url, facts));
+    const guard = try pageGuardAlloc(arena, facts);
+    for ([_][]const u8{ "\"desk.tail.ts.net:443\"", "\"verde.example:8443\"", "[\"7420\",\"7500\",\"7501\"]", "name=\"desk\"", OWN_PAGE, NOT_WEB }) |part| {
+        errdefer std.debug.print("{s} is missing in {s}\n", .{ part, guard });
+        try testing.expect(std.mem.indexOf(u8, guard, part) != null);
+    }
+    pages.clearRetainingCapacity();
+    try gateways.addTo(arena, &pages, 1_000 + Gateways.STAYS_MS + 1);
+    try testing.expectEqual(@as(usize, 2), pages.items.len);
+    // More than there is room for: the ones that spoke last stay.
+    for (0..20) |n| gateways.note(.{ .port = @intCast(8_000 + n) }, @intCast(200_000 + n));
+    pages.clearRetainingCapacity();
+    try gateways.addTo(arena, &pages, 200_020);
+    try testing.expectEqual(gateways.entries.len, pages.items.len);
+    try testing.expect(isOwnPage("http://localhost:8019", .{ .own_pages = pages.items }) and !isOwnPage("http://localhost:8011", .{ .own_pages = pages.items }));
+    // Every tool that runs a script in a page gets the check.
+    for ([_][]const u8{ "evaluate_browser_js", "inspect_browser_page", "capture_browser_screenshot", "click_browser_element", "type_browser_text", "open_browser", "a_tool_of_tomorrow" }) |tool| try testing.expect(runsInPage(tool));
+    try testing.expect(!runsInPage("start_process") and !runsInPage("list_panes"));
 }
 
 test "without a clear answer a tool isn't used" {

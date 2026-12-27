@@ -6025,6 +6025,8 @@ threadlocal var mcp_transport_caller_token: ?[]const u8 = null;
 threadlocal var mcp_transport_chat_key: ?[]const u8 = null;
 /// The call that runs now may come from a supervised chat (`mcpToolCheck`).
 threadlocal var mcp_supervised: bool = false;
+/// What comes before its scripts then (`action_gate.pageGuardAlloc`).
+threadlocal var mcp_page_guard: ?[]const u8 = null;
 
 /// The client's side of the tool call being handled, for a tool that waits.
 threadlocal var mcp_wait: ?*mcp_waiting.Wait = null;
@@ -8638,8 +8640,11 @@ fn mcpToolsCall(
     defer gate_arena.deinit();
     const gate = try mcpToolCheck(gate_arena.allocator(), io, tool_name, arguments);
     if (gate.refusal) |refusal| return try mcpError(allocator, out, id_value, -32000, refusal);
+    if (gate.supervised and gate.page_guard == null and action_gate.runsInPage(tool_name)) return try mcpError(allocator, out, id_value, -32000, action_gate.UNCHECKED);
     mcp_supervised = gate.supervised;
     defer mcp_supervised = false;
+    mcp_page_guard = gate.page_guard;
+    defer mcp_page_guard = null;
     if (std.mem.eql(u8, tool_name, "publish_link") or std.mem.eql(u8, tool_name, "update_link") or std.mem.eql(u8, tool_name, "unpublish_link") or std.mem.eql(u8, tool_name, "list_links"))
         return mcpLinks(allocator, out, id_value, tool_name, arguments, default_workspace);
     const workspace = if (browser_arguments.fields(tool_name)) |allowed|
@@ -11816,12 +11821,6 @@ fn mcpBrowserWaitUntilReady(
     }
 }
 
-/// Comes before each script of a supervised chat. Verde's own pages say what
-/// they are, whatever address they were reached at.
-const MCP_BROWSER_PAGE_GUARD =
-    "if(!/^(https?|about):$/.test(location.protocol))throw Object.assign(new Error(\"" ++ action_gate.NOT_WEB ++ "\"),{code:'not_a_web_page'});" ++
-    "if(document.querySelector('meta[name=\"application-name\"][content=\"Verde\"]')||document.title==='Sign in to Verde')throw Object.assign(new Error(\"" ++ action_gate.OWN_PAGE ++ "\"),{code:'verde_page'});";
-
 fn mcpBrowserEvalAndWaitAlloc(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -11843,7 +11842,7 @@ fn mcpBrowserEvalAndWaitAlloc(
     const nonce = try std.fmt.allocPrint(allocator, "{d}-{d}", .{ platform_runtime.processId(), platform_runtime.monotonicTimestampNs() });
     defer allocator.free(nonce);
     // In the same script, so that a page can't change in between.
-    const guarded: ?[]u8 = if (mcp_supervised) try std.mem.concat(allocator, u8, &.{ MCP_BROWSER_PAGE_GUARD, script_body }) else null;
+    const guarded: ?[]u8 = if (mcp_supervised) try std.mem.concat(allocator, u8, &.{ mcp_page_guard orelse return error.PageGuardMissing, script_body }) else null;
     defer if (guarded) |script| allocator.free(script);
     const start_script = try mcpBrowserStartScriptAlloc(allocator, nonce, guarded orelse script_body, mode);
     defer allocator.free(start_script);

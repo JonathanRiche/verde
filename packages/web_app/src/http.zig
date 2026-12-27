@@ -189,6 +189,10 @@ pub fn serve(
     defer auth.paired_clients.closeAll(allocator, io, daemon) catch {};
     defer group.cancel(io);
     try group.concurrent(io, reapPairedClients, .{ allocator, io, daemon, auth });
+    try group.concurrent(io, sayWhereItAnswers, .{ allocator, io, daemon, headless.access_protocol.GatewayHere{
+        .port = listener.socket.address.getPort(),
+        .https_origin = if (config.trusted_proxy_origin.len > 0) config.trusted_proxy_origin else null,
+    } });
     try group.concurrent(io, slice_queue.Queue.run, .{ &runtime.slices, io });
 
     while (true) {
@@ -219,10 +223,21 @@ pub fn serve(
 
 fn reapPairedClients(allocator: std.mem.Allocator, io: std.Io, daemon: *daemon_mod.Daemon, auth: *auth_mod.Service) void {
     while (true) {
-        std.Io.sleep(io, .fromMilliseconds(30_000), .awake) catch return;
+        std.Io.sleep(io, .fromMilliseconds(headless.access_protocol.GATEWAY_HERE_EVERY_MS), .awake) catch return;
         auth.paired_clients.reap(allocator, io, daemon) catch |err| {
             if (err == error.Canceled) return;
         };
+    }
+}
+
+/// Tells the daemon where this gateway answers, again and again: either of the
+/// two may start first or be restarted. An older daemon doesn't know the call.
+fn sayWhereItAnswers(allocator: std.mem.Allocator, io: std.Io, daemon: *daemon_mod.Daemon, here: headless.access_protocol.GatewayHere) void {
+    while (true) {
+        if (daemon.callMethod(headless.access_protocol.METHOD_DAEMON_GATEWAY_HERE, here)) |answer|
+            allocator.free(answer.json)
+        else |err| if (err == error.Canceled) return;
+        std.Io.sleep(io, .fromMilliseconds(headless.access_protocol.GATEWAY_HERE_EVERY_MS), .awake) catch return;
     }
 }
 
@@ -3482,7 +3497,8 @@ fn blockedRpcMethod(method: []const u8) bool {
         std.mem.eql(u8, method, headless.access_protocol.METHOD_DAEMON_PAIRING_REQUEST_SUBMIT) or
         std.mem.eql(u8, method, headless.access_protocol.METHOD_DAEMON_PAIRING_REQUEST_POLL) or
         std.mem.eql(u8, method, headless.access_protocol.METHOD_DAEMON_PAIRING_REQUEST_LIST) or
-        std.mem.eql(u8, method, headless.access_protocol.METHOD_DAEMON_PAIRING_REQUEST_DECIDE);
+        std.mem.eql(u8, method, headless.access_protocol.METHOD_DAEMON_PAIRING_REQUEST_DECIDE) or
+        std.mem.eql(u8, method, headless.access_protocol.METHOD_DAEMON_GATEWAY_HERE);
 }
 
 const SplitTarget = struct { path: []const u8, query: []const u8 };
@@ -4848,6 +4864,7 @@ test "approval pairing is reachable only through Tailscale Serve with a user ide
     try std.testing.expect(blockedRpcMethod(headless.access_protocol.METHOD_DAEMON_PAIRING_REQUEST_POLL));
     try std.testing.expect(blockedRpcMethod(headless.access_protocol.METHOD_DAEMON_PAIRING_REQUEST_LIST));
     try std.testing.expect(blockedRpcMethod(headless.access_protocol.METHOD_DAEMON_PAIRING_REQUEST_DECIDE));
+    try std.testing.expect(blockedRpcMethod(headless.access_protocol.METHOD_DAEMON_GATEWAY_HERE));
     const mapped = pairRequestSubmitError("too_many_pairing_requests");
     try std.testing.expectEqual(std.http.Status.too_many_requests, mapped.status);
     try std.testing.expectEqual(std.http.Status.service_unavailable, pairRequestSubmitError("pairing_request_queue_full").status);
