@@ -466,10 +466,13 @@ fn mergeTool(allocator: std.mem.Allocator, row: *Row, update: ToolUpdate) !void 
         .transcript = row.tool_transcript,
     }, title, author);
     defer allocator.free(body);
+    const owned_author = try allocator.dupe(u8, author);
+    errdefer allocator.free(owned_author);
+    const owned_body = try allocator.dupe(u8, body);
     allocator.free(row.message.author);
     allocator.free(row.message.body);
-    row.message.author = try allocator.dupe(u8, author);
-    row.message.body = try allocator.dupe(u8, body);
+    row.message.author = owned_author;
+    row.message.body = owned_body;
 }
 
 /// Replaces the row's uses with an event's; an event without any changes nothing.
@@ -938,4 +941,23 @@ test "a message row survives running out of memory at any point" {
             freeMessages(allocator, messages);
         }
     }.run, .{});
+}
+
+test "a tool row keeps its text when an update runs out of memory" {
+    const allocator = std.testing.allocator;
+    var rows: std.ArrayListUnmanaged(Row) = .empty;
+    defer freeRows(allocator, &rows);
+    try upsertTool(allocator, &rows, .{ .call_id = "c1", .kind = "execute", .status = "in_progress", .input = "ls" });
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index });
+        if (upsertTool(failing.allocator(), &rows, .{ .call_id = "c1", .status = "completed", .output = "a.txt" })) |_| break else |err| switch (err) {
+            // The body's writer reports a failed allocation as its own error.
+            error.OutOfMemory, error.WriteFailed => {},
+        }
+        try std.testing.expectEqualStrings("Command", rows.items[0].message.author);
+        try std.testing.expectEqualStrings("Input:\nls", rows.items[0].message.body);
+    }
+    try std.testing.expectEqualStrings("Ran command", rows.items[0].message.author);
+    try std.testing.expectEqualStrings("Input:\nls\n\nOutput:\na.txt", rows.items[0].message.body);
 }
