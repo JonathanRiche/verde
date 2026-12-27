@@ -89,8 +89,11 @@ access after the chat has finished its turn.
 
 Access is saved per thread. A change made while a turn is running, on any
 device, is kept when the turn ends, and messages that are already waiting then
-run with the new access. Reasoning and speed options can change when you
-switch models because not every provider exposes equivalent controls.
+run with the new access. After a switch from **Full access** to **Supervised**,
+the running turn keeps full access until it ends, and the chat says so. What you
+send in the meantime doesn't steer it but waits and goes out supervised.
+Reasoning and speed options can change when you switch models because not every
+provider exposes equivalent controls.
 
 ## Send, steer, and stop
 

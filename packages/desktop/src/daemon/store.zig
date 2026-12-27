@@ -517,7 +517,7 @@ pub const Store = struct {
         @import("chat_origins.zig").initialize(conn) catch |err| return mapOpenError(err);
         chat_private.initialize(conn);
         limited_device.initialize(conn) catch |err| return mapOpenError(err);
-        watchLoweredCodexChats(conn) catch |err| return mapOpenError(err);
+        watchLoweredChats(conn) catch |err| return mapOpenError(err);
         watchSupervisedSaves(conn) catch |err| return mapOpenError(err);
         @import("remote_hosts_store.zig").initialize(conn) catch |err| return mapOpenError(err);
         @import("peer_intro_store.zig").initialize(conn) catch |err| return mapOpenError(err);
@@ -5129,28 +5129,29 @@ pub const Store = struct {
         try self.conn.exec("insert into supervised_saves(thread) values (?1)", .{thread_row_id});
     }
 
-    pub const LoweredChat = struct { workspace_id: []const u8, local_thread_id: []const u8, provider_thread_id: []const u8 };
+    /// `codex_thread_id` is what Codex calls the chat, null with other agents and
+    /// before Codex knows it.
+    pub const LoweredChat = struct { workspace_id: []const u8, local_thread_id: []const u8, codex_thread_id: ?[]const u8 };
 
-    /// The Codex chats that went from full access to supervised since the last
-    /// call and still are supervised, whatever wrote it.
-    pub fn takeLoweredCodexChats(self: *Self, arena: std.mem.Allocator) ![]const LoweredChat {
+    /// The chats that went from full access to supervised since the last call
+    /// and still are supervised, whatever wrote it. Codex is provider 1.
+    pub fn takeLoweredChats(self: *Self, arena: std.mem.Allocator) ![]const LoweredChat {
         var chats: std.ArrayList(LoweredChat) = .empty;
         {
             var rows = try self.conn.rows(
-                "select distinct w.workspace_id, t.local_thread_id, t.provider_thread_id from lowered_codex_chats l " ++
-                    "join threads t on t.id = l.thread join workspaces w on w.id = t.workspace_id " ++
-                    "where t.access_mode = 1 and t.provider = 1 and t.provider_thread_id is not null",
+                "select distinct w.workspace_id, t.local_thread_id, case when t.provider = 1 then t.provider_thread_id end from lowered_chats l " ++
+                    "join threads t on t.id = l.thread join workspaces w on w.id = t.workspace_id where t.access_mode = 1",
                 .{},
             );
             defer rows.deinit();
             while (rows.next()) |row| try chats.append(arena, .{
                 .workspace_id = try arena.dupe(u8, row.text(0)),
                 .local_thread_id = try arena.dupe(u8, row.text(1)),
-                .provider_thread_id = try arena.dupe(u8, row.text(2)),
+                .codex_thread_id = if (row.nullableText(2)) |id| try arena.dupe(u8, id) else null,
             });
             if (rows.err) |err| return err;
         }
-        try self.conn.execNoArgs("delete from lowered_codex_chats");
+        try self.conn.execNoArgs("delete from lowered_chats");
         return chats.items;
     }
 
@@ -6940,14 +6941,14 @@ fn fastModeCode(value: []const u8) !i64 {
     return error.InvalidParams;
 }
 
-/// Notes each Codex chat whose access is lowered, for `takeLoweredCodexChats`.
-/// Codex is provider 1; access 1 is supervised, and none is full access.
-fn watchLoweredCodexChats(conn: zqlite.Conn) !void {
+/// Notes each chat whose access is lowered, for `takeLoweredChats`. Access 1 is
+/// supervised, and none is full access.
+fn watchLoweredChats(conn: zqlite.Conn) !void {
     try conn.execNoArgs(
-        \\create temp table if not exists lowered_codex_chats (thread integer not null);
-        \\create temp trigger if not exists codex_chat_lowered after update of access_mode on threads
-        \\when new.access_mode = 1 and old.access_mode is not 1 and new.provider = 1 and new.provider_thread_id is not null
-        \\begin insert into lowered_codex_chats values (new.id); end;
+        \\create temp table if not exists lowered_chats (thread integer not null);
+        \\create temp trigger if not exists chat_lowered after update of access_mode on threads
+        \\when new.access_mode = 1 and old.access_mode is not 1
+        \\begin insert into lowered_chats values (new.id); end;
     );
 }
 
@@ -8802,7 +8803,7 @@ test "a turn's commit keeps settings changed while it ran or was stopping" {
     try std.testing.expectEqual(try accessModeCode("supervised"), kept.int(3));
 }
 
-test "Codex chats that are lowered to supervised are noted once" {
+test "chats that are lowered to supervised are noted once" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const db_path = try testDbPath(&tmp);
@@ -8824,17 +8825,23 @@ test "Codex chats that are lowered to supervised are noted once" {
         "insert into threads(workspace_id,sort_index,title,local_thread_id,provider,harness,access_mode,provider_thread_id,committed) select id,(select count(*) from threads),?1,?1,?2,0,?3,?4,1 from workspaces",
         .{ chat[0], try providerCode(chat[1]), if (chat[2]) |level| try accessModeCode(level) else null, chat[3] },
     );
-    try std.testing.expectEqual(@as(usize, 0), (try store.takeLoweredCodexChats(arena)).len);
+    try std.testing.expectEqual(@as(usize, 0), (try store.takeLoweredChats(arena)).len);
 
     try store.conn.exec("update threads set access_mode = 1, title = 'x'", .{});
     try store.conn.exec("update threads set access_mode = 0 where local_thread_id = 'back'", .{});
-    const chats = try store.takeLoweredCodexChats(arena);
-    try std.testing.expectEqual(@as(usize, 2), chats.len);
+    const chats = try store.takeLoweredChats(arena);
+    var found: [4]bool = @splat(false);
     for (chats) |chat| {
         try std.testing.expectEqualStrings("ws", chat.workspace_id);
-        try std.testing.expect(std.mem.eql(u8, chat.provider_thread_id, "c-full") or std.mem.eql(u8, chat.provider_thread_id, "c-unset"));
+        for ([_]struct { []const u8, ?[]const u8 }{ .{ "full", "c-full" }, .{ "unset", "c-unset" }, .{ "new", null }, .{ "other", null } }, &found) |want, *seen| {
+            if (!std.mem.eql(u8, chat.local_thread_id, want[0])) continue;
+            seen.* = true;
+            try std.testing.expectEqualDeep(want[1], chat.codex_thread_id);
+        }
     }
-    try std.testing.expectEqual(@as(usize, 0), (try store.takeLoweredCodexChats(arena)).len);
+    try std.testing.expectEqual([4]bool{ true, true, true, true }, found);
+    try std.testing.expectEqual(@as(usize, 4), chats.len);
+    try std.testing.expectEqual(@as(usize, 0), (try store.takeLoweredChats(arena)).len);
 }
 
 test "a chat saved as supervised after a point in time is told from one saved before" {
