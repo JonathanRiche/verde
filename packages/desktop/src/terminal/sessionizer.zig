@@ -50373,18 +50373,21 @@ test "a tool call from a supervised chat's shell does no more than a command the
     const daemon = &t.daemon;
     const A = AccessTest;
     const G = GateTest;
+    const Y = ToolTest;
     codex_conversations.forgetAll();
     defer codex_conversations.forgetAll();
     const start = .{ .tool = "start_process" };
     const UNPLACED = "Verde can't tell which program asks, and something supervised is running";
     const OVER = "The turn that this call belongs to is over";
+    const process: tool_yes.Ask = .{ .tool = "start_process", .at = .{ .workspace_id = "ws", .id = "web", .kind = "process", .title = "web", .command = "npm run dev", .folder = "site" } };
     // `verde mcp` in a shell of each, and the agent's own call. Codex shows its
-    // chat's key with that; OpenCode has none, and asks before it.
+    // chat's key with that; OpenCode names its conversation.
     for ([_]harness.Provider{ .codex, .opencode }) |provider| for ([_]access_level.Level{ .supervised, .full_access }) |level| {
         errdefer std.debug.print("{t}, {t}\n", .{ provider, level });
         const name = try arena.print("{t}-{t}", .{ provider, level });
         const turn = try t.works(arena, name, provider, level, @tagName(level));
         defer G.ends(turn);
+        turn.daemon = daemon;
         turn.provider_thread_id = try daemon.allocator.dupe(u8, name);
         {
             const svc = daemon.store_service.?;
@@ -50403,18 +50406,31 @@ test "a tool call from a supervised chat's shell does no more than a command the
             const answer = try G.check(daemon, arena, start, caller);
             try std.testing.expectEqual(level == .supervised, answer.supervised);
             if (level == .supervised) try G.starts(answer.refusal.?, UNPLACED) else try std.testing.expect(answer.refusal == null);
+            // Nor is the person asked about it.
+            const asks = try Y.says(daemon, arena, process, caller);
+            try std.testing.expect(if (level == .supervised) asks.state == .refused else asks.given);
+            try std.testing.expect(turn.pending_approval == null);
         }
         const asked = try G.check(daemon, arena, start, own);
-        try std.testing.expectEqual(level == .supervised and provider == .codex, asked.refusal != null);
+        try std.testing.expect(asked.refusal == null);
         try std.testing.expectEqual(level == .supervised, asked.supervised);
+        try std.testing.expectEqual(level == .supervised, asked.asks orelse false);
+        // Its own call waits for the person, and only their yes lets it through.
+        if (level == .full_access) try std.testing.expect((try Y.says(daemon, arena, process, own)).given) else for ([_][]const u8{ "deny", "approve" }, [_]@FieldType(page_yes.Reply, "state"){ .no, .yes }) |decision, comes| {
+            const waits = try Y.waits(daemon, arena, process, own);
+            try std.testing.expectEqualStrings(turn.turn_id, waits.turn_id);
+            try Y.settles(daemon, arena, waits, own, decision, comes);
+        }
 
-        // An agent beside it that asks makes no difference.
+        // An agent beside it makes no difference.
         const beside_name = try arena.print("{s}-beside", .{name});
         const beside = try t.works(arena, beside_name, .claude, .supervised, "supervised");
         defer G.ends(beside);
         beside.key_withheld.store(true, .release);
         if (level == .supervised) try G.starts((try G.check(daemon, arena, start, shell)).refusal.?, UNPLACED);
-        try std.testing.expect((try G.check(daemon, arena, start, G.no_key)).refusal == null);
+        // What names no chat may be either of them, but not Codex, which has a key.
+        const nameless = try G.check(daemon, arena, start, G.no_key);
+        if (provider == .codex) try std.testing.expect(nameless.refusal == null and nameless.asks == true) else try G.starts(nameless.refusal.?, UNPLACED);
         G.ends(beside);
         G.ends(turn);
         const later = try G.check(daemon, arena, start, shell);
