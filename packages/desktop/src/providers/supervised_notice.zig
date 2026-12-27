@@ -177,15 +177,19 @@ pub const WideRules = struct {
         files: bool = false,
         tools: ToolSet = .empty,
 
-        fn with(kind: Kind, other: Kind) Kind {
+        pub fn with(kind: Kind, other: Kind) Kind {
             return .{ .commands = kind.commands or other.commands, .files = kind.files or other.files, .tools = kind.tools.unionWith(other.tools) };
         }
 
-        fn without(kind: Kind, held: Kind) Kind {
+        pub fn without(kind: Kind, held: Kind) Kind {
             return .{ .commands = kind.commands and !held.commands, .files = kind.files and !held.files, .tools = kind.tools.differenceWith(held.tools) };
         }
 
-        fn isNone(kind: Kind) bool {
+        pub fn both(kind: Kind, other: Kind) Kind {
+            return kind.without(kind.without(other));
+        }
+
+        pub fn isNone(kind: Kind) bool {
             return !kind.commands and !kind.files and kind.tools.count() == 0;
         }
     };
@@ -215,8 +219,8 @@ pub const WideRules = struct {
     }
 
     /// The sentences for the chat; null when no rule allows everything. They
-    /// name every such rule, because each one is enough. Tried with Grok and
-    /// Cursor: without these entries they ask again from the next message on.
+    /// name every such rule, because each one is enough. Tried with Grok,
+    /// Cursor and fx: without these entries they ask again from the next message on.
     pub fn text(rules: *WideRules) error{OutOfMemory}!?[]const u8 {
         const arena = rules.look.arena;
         var all: Kind = .{};
@@ -316,6 +320,32 @@ pub fn field(value: std.json.Value, name: []const u8) ?std.json.Value {
 pub fn stringField(value: std.json.Value, name: []const u8) ?[]const u8 {
     const found = field(value, name) orelse return null;
     return if (found == .string) found.string else null;
+}
+
+/// Whether all of `name` fits `pattern`, with `*` for anything and `?` for one character.
+pub fn matches(pattern: []const u8, name: []const u8, letters: enum { same_case, any_case }) bool {
+    var at: usize = 0;
+    var star: ?usize = null;
+    var after_star: usize = 0;
+    var index: usize = 0;
+    while (index < name.len) {
+        if (at < pattern.len and pattern[at] == '*') {
+            star = at;
+            after_star = index;
+            at += 1;
+        } else if (at < pattern.len and (pattern[at] == '?' or pattern[at] == name[index] or
+            (letters == .any_case and std.ascii.toLower(pattern[at]) == std.ascii.toLower(name[index]))))
+        {
+            at += 1;
+            index += 1;
+        } else {
+            // The last `*` takes one more character.
+            at = (star orelse return false) + 1;
+            after_star += 1;
+            index = after_star;
+        }
+    }
+    return std.mem.trimStart(u8, pattern[at..], "*").len == 0;
 }
 
 /// Whether a rule (`Edit(src/**)`) or a hook's matcher (`Read|Edit`) names only
@@ -435,6 +465,13 @@ test "a supervised notice names at most three files, always in the same order" {
     try std.testing.expectEqualStrings("`x` can't be read, so Verde treats it as one that can approve. " ++ MAY_RUN, (try look.text()).?);
     try look.add(&look.unread, "y");
     try std.testing.expectEqualStrings("`x`, `y` can't be read, so Verde treats them as ones that can approve. " ++ MAY_RUN, (try look.text()).?);
+}
+
+test "a pattern matches whole names, with letters as they are if asked" {
+    try std.testing.expect(matches("*a*", "verde__navigate", .same_case) and matches("**", "", .same_case) and matches("?*", "x", .same_case));
+    try std.testing.expect(!matches("", "x", .any_case) and !matches("verde__*x", "verde__", .any_case) and !matches("?*", "", .any_case));
+    try std.testing.expect(matches("Verde*", "verde__x", .any_case) and !matches("Verde*", "verde__x", .same_case));
+    try std.testing.expect(!matches("*e*e*e*e*e*e*e*e*e*e*e*e*e*e*e*e*x", "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", .any_case));
 }
 
 test "rules for reading, searching and editing leave commands alone, all others don't" {
