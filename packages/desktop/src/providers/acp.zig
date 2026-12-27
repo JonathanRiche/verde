@@ -2061,7 +2061,8 @@ fn handlePermissionRequest(
         break :blk on_approval_request(request.stream_context, .{
             .call_id = call_id,
             .details = details,
-            .tool = if (row) |event| .{ .call_id = event.call_id, .title = event.title, .kind = event.tool_kind, .input = event.input, .locations = event.locations } else null,
+            // A call of another session has no row in this chat.
+            .tool = if (foreign) null else if (row) |event| .{ .call_id = event.call_id, .title = event.title, .kind = event.tool_kind, .input = event.input, .locations = event.locations } else null,
         });
     } else .deny;
     if (stdin) |file| {
@@ -3982,8 +3983,10 @@ test "an ACP approval names the call it decides about" {
         id: [16]u8 = undefined,
         len: usize = 0,
         kind: ?provider_types.ToolCallKind = null,
+        asked: usize = 0,
         fn decide(context: ?*anyopaque, asked: provider_types.ApprovalRequest) provider_types.ApprovalDecision {
             const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.asked += 1;
             const tool = asked.tool orelse return .deny;
             self.len = tool.call_id.len;
             @memcpy(self.id[0..self.len], tool.call_id);
@@ -3999,4 +4002,12 @@ test "an ACP approval names the call it decides about" {
     try handlePermissionRequest(std.testing.allocator, TEST_HARNESS, parsed.value, .{ .prompt = "hi", .approval_policy = .on_request, .stream_context = &person, .on_approval_request = Person.decide }, null, null);
     try std.testing.expectEqualStrings("call-9", person.id[0..person.len]);
     try std.testing.expectEqual(provider_types.ToolCallKind.execute, person.kind.?);
+    // One from another session asks the person, but isn't a call of this chat.
+    var other = try std.json.parseFromSlice(std.json.Value, std.testing.allocator,
+        \\{"id":8,"method":"session/request_permission","params":{"sessionId":"other","toolCall":{"toolCallId":"call-9","title":"rm a","kind":"execute","rawInput":{"command":"rm a"}},"options":[]}}
+    , .{});
+    defer other.deinit();
+    var outside: Person = .{};
+    try handlePermissionRequest(std.testing.allocator, TEST_HARNESS, other.value, .{ .prompt = "hi", .approval_policy = .on_request, .stream_context = &outside, .on_approval_request = Person.decide }, "own", null);
+    try std.testing.expect(outside.asked == 1 and outside.kind == null);
 }

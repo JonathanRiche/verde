@@ -1784,7 +1784,8 @@ fn decideApproval(
         break :blk callback(request.stream_context, .{
             .call_id = approval_id,
             .details = details,
-            .tool = if (approvalCallId(params)) |id| .{ .call_id = id, .title = "", .kind = toolKind(tool_name) } else null,
+            // A call of another session has no row in this chat.
+            .tool = if (foreign) null else if (approvalCallId(params)) |id| .{ .call_id = id, .title = "", .kind = toolKind(tool_name) } else null,
         });
     } else provider_types.ApprovalDecision.deny;
     const choice_id = chooseApprovalChoice(choices.array.items, decision) orelse return error.MuseProtocolFailed;
@@ -2740,6 +2741,7 @@ const FixtureRun = struct {
     asked: usize = 0,
     /// How many of those cards said they come from another session.
     asked_foreign: usize = 0,
+    foreign_rows: usize = 0,
     asked_unnamed: bool = false,
 
     fn deinit(self: FixtureRun, a: std.mem.Allocator) void {
@@ -2874,6 +2876,7 @@ fn runFixture(a: std.mem.Allocator, muse: FixtureMuse, base: provider_types.Send
             target.asked += 1;
             const details = approval.details orelse provider_types.ApprovalDetails{ .agent = "", .kind = .tool };
             if (details.from == .other_session) target.asked_foreign += 1;
+            if (details.from == .other_session and approval.tool != null) target.foreign_rows += 1;
             if (details.kind != .command or !std.mem.eql(u8, details.command orelse "", "one && two")) target.asked_unnamed = true;
             return .approve;
         }
@@ -3201,6 +3204,7 @@ test "Muse asks a person about another session's commands, whatever the chat's a
         defer run.deinit(a);
         try std.testing.expectEqual(2, run.asked);
         try std.testing.expectEqual(2, run.asked_foreign);
+        try std.testing.expectEqual(0, run.foreign_rows);
         try std.testing.expect(!run.asked_unnamed);
         // The answer goes to the session that asked.
         var arena: std.heap.ArenaAllocator = .init(a);
