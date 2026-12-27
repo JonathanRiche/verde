@@ -4006,7 +4006,11 @@ pub const Daemon = struct {
         }
         try self.resolveWorkspaceAliasParam(parsed.arena.allocator(), method, params);
         try hideAgentPromptSecrets(parsed.arena.allocator(), method, parsed.value);
-        const agent = request_caller.marks(parsed.value);
+        // Copies, because fields are added to and taken from the params below.
+        const agent: ?request_caller.Marks = if (request_caller.marks(parsed.value)) |marks| .{
+            .first = try marks.first.clone(parsed.arena.allocator()),
+            .second = if (marks.second) |second| try second.clone(parsed.arena.allocator()) else null,
+        } else null;
         // `openerLimit` reads this with the marks of a call that may open something.
         if (agent) |marks| if (params == .object and approval_policy.fromAgent(params.object)) for (request_caller.SAID_FIELDS) |name| {
             if (marks.first.get(name)) |said| try params.object.put(parsed.arena.allocator(), name, said);
