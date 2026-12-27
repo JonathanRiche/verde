@@ -62,7 +62,7 @@ const select =
     \\ coalesce(nullif(d.source_message_id,''),(select ct.user_message_id from chat_turns ct where ct.turn_id='child-event:question:review:' || d.id)),
     \\ coalesce(d.snoozed_until_ms,0),c.name,c.thread_id,
     \\ case when d.continuation_state='pending' then coalesce(d.continuation_next_retry_at_ms,0) end,
-    \\ t.status
+    \\ t.status,exists(select 1 from chat_turns a where a.turn_id='child-event:question:delegate:' || d.id)
     \\from companion_decisions d join chat_turns t on t.turn_id=d.turn_id and t.local_thread_id=d.thread_id and t.workspace_id=d.workspace_id
     \\join workspaces w on w.workspace_id=d.workspace_id join threads h on h.workspace_id=w.id and h.local_thread_id=d.thread_id
     \\left join companions c on c.id=d.companion_id
@@ -135,7 +135,8 @@ fn read(conn: zqlite.Conn, arena: Allocator, row: anytype) !?Entry {
         .context_message_id = if (row.nullableText(12)) |id| try arena.dupe(u8, id) else null,
     };
     if (open and (route == .human or route == .escalated))
-        card.actions = if (companion_thread != null) &.{ "snooze", "dismiss", "delegate" } else &.{ "snooze", "dismiss" };
+        // A companion that was asked to decide and gave it back isn't asked again.
+        card.actions = if (companion_thread != null and row.int(18) == 0) &.{ "snooze", "dismiss", "delegate" } else &.{ "snooze", "dismiss" };
     return .{
         .card = card,
         .source_thread = thread,
@@ -437,12 +438,15 @@ pub fn answer(conn: zqlite.Conn, arena: Allocator, params: Value, caller: ?Strin
     const answers = params.object.get("answers") orelse Value.null;
     const action = try text(params, "action", 16);
     if (escalate.bool) {
-        if (caller == null or answers != .null or action != null or entry.route != .crew) return error.InvalidParams;
+        // What the user left to a supervised companion goes back when it may not
+        // answer it itself.
+        const returned = entry.route == .delegated and @import("action_gate.zig").isHeld(params);
+        if (caller == null or answers != .null or action != null or (entry.route != .crew and !returned)) return error.InvalidParams;
         const title = try text(params, "title", decisions.MAX_TITLE_BYTES) orelse card.title;
         const ask = try text(params, "ask", decisions.MAX_QUESTION_BYTES) orelse card.ask.?;
         const why = try text(params, "why", decisions.MAX_QUESTION_BYTES) orelse card.why.?;
         try conn.exec(
-            \\update companion_decisions set topic_key='escalated',title=?,waiting_on=?,relevance=?,updated_at_ms=?,continuation_state='none',
+            \\update companion_decisions set topic_key='escalated',delegated_at_ms=null,title=?,waiting_on=?,relevance=?,updated_at_ms=?,continuation_state='none',
             \\source_message_id=coalesce(nullif(source_message_id,''),(select user_message_id from chat_turns where turn_id='child-event:question:review:' || id),'turn:child-event:question:review:' || id || ':user')
             \\where id=? and status='open' and companion_id=?
         , .{ title, ask, why, now, card.id, caller.? });

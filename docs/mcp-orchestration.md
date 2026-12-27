@@ -446,10 +446,12 @@ Crew forms go first to the owning companion. Call `answer_question` with
 the companion's `caller_token`, card `id` and `answers` only within previously
 granted authority. For a human decision, pass `escalate: true` in place of
 `answers` and supply a short `title`, plain-language `ask` and one or two
-sentences of `why`. Only an explicit escalation puts a crew question in
-Needs you. A timeout or idle companion keeps it private. Avoid duplicating the
-form with `record_decision`. A structured answer never grants a provider
-tool approval.
+sentences of `why`. A supervised companion can't answer for a chat with full
+access and escalates its questions. Where the user chose "You decide", it picks
+one of the offered answers or gives the question back with `escalate: true`.
+Only an explicit escalation puts a crew question in Needs you. A timeout or idle
+companion keeps it private. Avoid duplicating the form with `record_decision`. A
+structured answer never grants a provider tool approval.
 
 Clients check `chat.questions.v1` before calling `chat.question.list`.
 Omit `thread_id` for open human questions across chats, or supply it for
