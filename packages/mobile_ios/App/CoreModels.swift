@@ -2335,6 +2335,8 @@ enum Event: Codable {
     case `companion_skill_open`(EventCompanionSkillOpen)
     case `companion_skill_write`(EventCompanionSkillWrite)
     case `companion_skill_remove`(EventCompanionSkillRemove)
+    case `companion_files_refresh`(EventCompanionFilesRefresh)
+    case `companion_files_more`(EventCompanionFilesMore)
     case `companion_routine_resolve`(EventCompanionRoutineResolve)
     case `companion_access_resolve`(EventCompanionAccessResolve)
     case `companion_self_change_resolve`(EventCompanionSelfChangeResolve)
@@ -2485,6 +2487,8 @@ enum Event: Codable {
         case "companion_skill_open": self = .`companion_skill_open`(try EventCompanionSkillOpen(from: decoder))
         case "companion_skill_write": self = .`companion_skill_write`(try EventCompanionSkillWrite(from: decoder))
         case "companion_skill_remove": self = .`companion_skill_remove`(try EventCompanionSkillRemove(from: decoder))
+        case "companion_files_refresh": self = .`companion_files_refresh`(try EventCompanionFilesRefresh(from: decoder))
+        case "companion_files_more": self = .`companion_files_more`(try EventCompanionFilesMore(from: decoder))
         case "companion_routine_resolve": self = .`companion_routine_resolve`(try EventCompanionRoutineResolve(from: decoder))
         case "companion_access_resolve": self = .`companion_access_resolve`(try EventCompanionAccessResolve(from: decoder))
         case "companion_self_change_resolve": self = .`companion_self_change_resolve`(try EventCompanionSelfChangeResolve(from: decoder))
@@ -2636,6 +2640,8 @@ enum Event: Codable {
         case .`companion_skill_open`(let value): try value.encode(to: encoder)
         case .`companion_skill_write`(let value): try value.encode(to: encoder)
         case .`companion_skill_remove`(let value): try value.encode(to: encoder)
+        case .`companion_files_refresh`(let value): try value.encode(to: encoder)
+        case .`companion_files_more`(let value): try value.encode(to: encoder)
         case .`companion_routine_resolve`(let value): try value.encode(to: encoder)
         case .`companion_access_resolve`(let value): try value.encode(to: encoder)
         case .`companion_self_change_resolve`(let value): try value.encode(to: encoder)
@@ -7823,6 +7829,88 @@ extension EventCompanionSkillRemove {
         try c.encode(self.`name`, forKey: .`name`)
         var tag = encoder.container(keyedBy: ModelDiscriminator.self)
         try tag.encode("companion_skill_remove", forKey: .type)
+    }
+}
+
+struct EventCompanionFilesRefresh: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `intent_id`: String
+    var `id`: String
+    var `shared_by`: String = ""
+}
+
+extension EventCompanionFilesRefresh {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `intent_id`
+        case `id`
+        case `shared_by`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
+        self.`id` = try c.decode(String.self, forKey: .`id`)
+        if !c.contains(.`shared_by`) { self.`shared_by` = "" } else {
+        self.`shared_by` = try c.decode(String.self, forKey: .`shared_by`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`intent_id`, forKey: .`intent_id`)
+        try c.encode(self.`id`, forKey: .`id`)
+        try c.encode(self.`shared_by`, forKey: .`shared_by`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("companion_files_refresh", forKey: .type)
+    }
+}
+
+struct EventCompanionFilesMore: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `intent_id`: String
+    var `id`: String
+}
+
+extension EventCompanionFilesMore {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `intent_id`
+        case `id`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
+        self.`id` = try c.decode(String.self, forKey: .`id`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`intent_id`, forKey: .`intent_id`)
+        try c.encode(self.`id`, forKey: .`id`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("companion_files_more", forKey: .type)
     }
 }
 
@@ -17249,6 +17337,212 @@ extension CompanionSkillsQuery {
         self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
         self.`revision` = try c.decode(String.self, forKey: .`revision`)
         self.`data` = try c.decodeIfPresent(CompanionSkillsView.self, forKey: .`data`)
+        self.`error` = try c.decodeIfPresent(LocalError.self, forKey: .`error`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`revision`, forKey: .`revision`)
+        try c.encode(self.`data`, forKey: .`data`)
+        try c.encode(self.`error`, forKey: .`error`)
+    }
+}
+
+struct CompanionSharedFile: Codable {
+    var `key`: String
+    var `kind`: String = ""
+    var `name`: String = ""
+    var `path`: String = ""
+    var `mime`: String = ""
+    var `size`: Int64? = nil
+    var `shared_by`: String = ""
+    var `sender_name`: String = ""
+    var `shared_at_ms`: Int64? = nil
+    var `earlier`: Bool = false
+    var `workspace_id`: String = ""
+    var `local_thread_id`: String = ""
+    var `message_id`: String = ""
+    var `image_index`: Int64? = nil
+    var `attachment_id`: String = ""
+    var `state`: String = ""
+}
+
+extension CompanionSharedFile {
+    private enum CodingKeys: String, CodingKey {
+        case `key`
+        case `kind`
+        case `name`
+        case `path`
+        case `mime`
+        case `size`
+        case `shared_by`
+        case `sender_name`
+        case `shared_at_ms`
+        case `earlier`
+        case `workspace_id`
+        case `local_thread_id`
+        case `message_id`
+        case `image_index`
+        case `attachment_id`
+        case `state`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`key` = try c.decode(String.self, forKey: .`key`)
+        if !c.contains(.`kind`) { self.`kind` = "" } else {
+        self.`kind` = try c.decode(String.self, forKey: .`kind`)
+        }
+        if !c.contains(.`name`) { self.`name` = "" } else {
+        self.`name` = try c.decode(String.self, forKey: .`name`)
+        }
+        if !c.contains(.`path`) { self.`path` = "" } else {
+        self.`path` = try c.decode(String.self, forKey: .`path`)
+        }
+        if !c.contains(.`mime`) { self.`mime` = "" } else {
+        self.`mime` = try c.decode(String.self, forKey: .`mime`)
+        }
+        if !c.contains(.`size`) { self.`size` = nil } else {
+        self.`size` = try c.decodeIfPresent(Int64.self, forKey: .`size`)
+        }
+        if !c.contains(.`shared_by`) { self.`shared_by` = "" } else {
+        self.`shared_by` = try c.decode(String.self, forKey: .`shared_by`)
+        }
+        if !c.contains(.`sender_name`) { self.`sender_name` = "" } else {
+        self.`sender_name` = try c.decode(String.self, forKey: .`sender_name`)
+        }
+        if !c.contains(.`shared_at_ms`) { self.`shared_at_ms` = nil } else {
+        self.`shared_at_ms` = try c.decodeIfPresent(Int64.self, forKey: .`shared_at_ms`)
+        }
+        if !c.contains(.`earlier`) { self.`earlier` = false } else {
+        self.`earlier` = try c.decode(Bool.self, forKey: .`earlier`)
+        }
+        if !c.contains(.`workspace_id`) { self.`workspace_id` = "" } else {
+        self.`workspace_id` = try c.decode(String.self, forKey: .`workspace_id`)
+        }
+        if !c.contains(.`local_thread_id`) { self.`local_thread_id` = "" } else {
+        self.`local_thread_id` = try c.decode(String.self, forKey: .`local_thread_id`)
+        }
+        if !c.contains(.`message_id`) { self.`message_id` = "" } else {
+        self.`message_id` = try c.decode(String.self, forKey: .`message_id`)
+        }
+        if !c.contains(.`image_index`) { self.`image_index` = nil } else {
+        self.`image_index` = try c.decodeIfPresent(Int64.self, forKey: .`image_index`)
+        }
+        if !c.contains(.`attachment_id`) { self.`attachment_id` = "" } else {
+        self.`attachment_id` = try c.decode(String.self, forKey: .`attachment_id`)
+        }
+        if !c.contains(.`state`) { self.`state` = "" } else {
+        self.`state` = try c.decode(String.self, forKey: .`state`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`key`, forKey: .`key`)
+        try c.encode(self.`kind`, forKey: .`kind`)
+        try c.encode(self.`name`, forKey: .`name`)
+        try c.encode(self.`path`, forKey: .`path`)
+        try c.encode(self.`mime`, forKey: .`mime`)
+        try c.encode(self.`size`, forKey: .`size`)
+        try c.encode(self.`shared_by`, forKey: .`shared_by`)
+        try c.encode(self.`sender_name`, forKey: .`sender_name`)
+        try c.encode(self.`shared_at_ms`, forKey: .`shared_at_ms`)
+        try c.encode(self.`earlier`, forKey: .`earlier`)
+        try c.encode(self.`workspace_id`, forKey: .`workspace_id`)
+        try c.encode(self.`local_thread_id`, forKey: .`local_thread_id`)
+        try c.encode(self.`message_id`, forKey: .`message_id`)
+        try c.encode(self.`image_index`, forKey: .`image_index`)
+        try c.encode(self.`attachment_id`, forKey: .`attachment_id`)
+        try c.encode(self.`state`, forKey: .`state`)
+    }
+}
+
+struct CompanionFilesView: Codable {
+    var `companion_id`: String = ""
+    var `shared_by`: String = ""
+    var `loaded`: Bool = false
+    var `loading`: Bool = false
+    var `loading_more`: Bool = false
+    var `supported`: Bool = false
+    var `has_more`: Bool = false
+    var `files`: [CompanionSharedFile] = []
+    var `error`: LocalError? = nil
+}
+
+extension CompanionFilesView {
+    private enum CodingKeys: String, CodingKey {
+        case `companion_id`
+        case `shared_by`
+        case `loaded`
+        case `loading`
+        case `loading_more`
+        case `supported`
+        case `has_more`
+        case `files`
+        case `error`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`companion_id`) { self.`companion_id` = "" } else {
+        self.`companion_id` = try c.decode(String.self, forKey: .`companion_id`)
+        }
+        if !c.contains(.`shared_by`) { self.`shared_by` = "" } else {
+        self.`shared_by` = try c.decode(String.self, forKey: .`shared_by`)
+        }
+        if !c.contains(.`loaded`) { self.`loaded` = false } else {
+        self.`loaded` = try c.decode(Bool.self, forKey: .`loaded`)
+        }
+        if !c.contains(.`loading`) { self.`loading` = false } else {
+        self.`loading` = try c.decode(Bool.self, forKey: .`loading`)
+        }
+        if !c.contains(.`loading_more`) { self.`loading_more` = false } else {
+        self.`loading_more` = try c.decode(Bool.self, forKey: .`loading_more`)
+        }
+        if !c.contains(.`supported`) { self.`supported` = false } else {
+        self.`supported` = try c.decode(Bool.self, forKey: .`supported`)
+        }
+        if !c.contains(.`has_more`) { self.`has_more` = false } else {
+        self.`has_more` = try c.decode(Bool.self, forKey: .`has_more`)
+        }
+        if !c.contains(.`files`) { self.`files` = [] } else {
+        self.`files` = try c.decode([CompanionSharedFile].self, forKey: .`files`)
+        }
+        if !c.contains(.`error`) { self.`error` = nil } else {
+        self.`error` = try c.decodeIfPresent(LocalError.self, forKey: .`error`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`companion_id`, forKey: .`companion_id`)
+        try c.encode(self.`shared_by`, forKey: .`shared_by`)
+        try c.encode(self.`loaded`, forKey: .`loaded`)
+        try c.encode(self.`loading`, forKey: .`loading`)
+        try c.encode(self.`loading_more`, forKey: .`loading_more`)
+        try c.encode(self.`supported`, forKey: .`supported`)
+        try c.encode(self.`has_more`, forKey: .`has_more`)
+        try c.encode(self.`files`, forKey: .`files`)
+        try c.encode(self.`error`, forKey: .`error`)
+    }
+}
+
+struct CompanionFilesQuery: Codable {
+    var `api_version`: UInt32
+    var `revision`: String
+    var `data`: CompanionFilesView?
+    var `error`: LocalError?
+}
+
+extension CompanionFilesQuery {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `revision`
+        case `data`
+        case `error`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        self.`revision` = try c.decode(String.self, forKey: .`revision`)
+        self.`data` = try c.decodeIfPresent(CompanionFilesView.self, forKey: .`data`)
         self.`error` = try c.decodeIfPresent(LocalError.self, forKey: .`error`)
     }
     func encode(to encoder: Encoder) throws {
