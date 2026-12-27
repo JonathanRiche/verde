@@ -14137,6 +14137,92 @@ test "every MCP tool says whether a supervised chat, or one that works for a lim
     }
 }
 
+test "every method that Verde's own tools send is decided for a chat that works for a limited device" {
+    // What such a chat may not do, or what only the desktop app answers, where
+    // the tool itself was checked. A method that is missing here and in
+    // `agentUse` would fail in such a chat without anybody noticing.
+    const refused = [_][]const u8{
+        // The user's decisions, and what a companion is told to be.
+        "chat.turn.approve",           "chat.question.answer",        "companion.access.request",    "companion.decision.create",     "companion.decision.update",
+        "companion.decision.resolve",  "companion.memory.forget",     "companion.routine.propose",   "companion.rule.upsert",         "companion.rule.delete",
+        "companion.self.create_skill", "companion.self.update_skill", "companion.self.remove_skill", "companion.self.finish_setup",   "companion.self.set_autonomy",
+        "companion.self.set_scope",    "companion.self.update_soul",  "companion.self.update_user",  "companion.self.update_profile",
+        // The user's rights, and work on another computer.
+        "session.create",
+        "session.write",               "session.kill",                "session.cleanup",             "session.resize",                "session.attach",
+        "session.detach",              "links.publish",               "links.open",                  "remote.hosts.call",             "schedule.create",
+        "schedule.update",             "schedule.delete",             "schedule.run",                "chat.thread.archive.set",
+        // The desktop app.
+              "chat.approve",
+        "chat.draft.append",           "chat.draft.get",              "chat.open.validate",          "chat.present",                  "chat.send",
+        "chat.status",                 "chat.stop",                   "process.start",               "process.stop",                  "process.restart",
+        "surface.inspect",             "surface.clearAttention",      "workspace.close",             "workspace.create",              "workspace.identity",
+        "workspace.rename",            "workspace.reopen",            "workspace.select",            "workspace.waitForResources",
+    };
+    const T = struct {
+        fn decided(method: []const u8) bool {
+            if (limited_device.agentUse(method, .null) != .refused) return true;
+            for (refused) |name| if (std.mem.eql(u8, name, method)) return true;
+            return false;
+        }
+        fn ofDaemon(text: []const u8) bool {
+            if (std.mem.endsWith(u8, text, ".zig")) return false;
+            for (text) |byte| if (!std.ascii.isAlphabetic(byte) and byte != '.' and byte != '_') return false;
+            for ([_][]const u8{ "chat.", "session.", "companion.", "schedule.", "device.", "remote.", "provider.", "lease.", "core.", "links.", "surface.", "daemon.", "peer.", "issue.", "workspace.", "process." }) |group|
+                if (std.mem.startsWith(u8, text, group) and text.len > group.len) return true;
+            return false;
+        }
+        /// The method behind a name such as `METHOD_CHAT_THREAD_GET`.
+        fn named(name: []const u8) ?[]const u8 {
+            @setEvalBranchQuota(50_000);
+            inline for (.{ headless.store, headless.registry, headless.issue_protocol, headless.providers_protocol, headless.changes_protocol, schedules, request_caller, action_gate }) |module|
+                inline for (comptime std.meta.declarations(module)) |declared| if (comptime std.mem.startsWith(u8, declared, "METHOD")) {
+                    if (std.mem.eql(u8, declared, name)) return @field(module, declared);
+                };
+            return null;
+        }
+    };
+    var found: usize = 0;
+    var missing = false;
+    var in_test = false;
+    var lines = std.mem.splitScalar(u8, @embedFile("main.zig"), '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "test \"")) in_test = true;
+        defer if (std.mem.eql(u8, line, "}")) {
+            in_test = false;
+        };
+        if (in_test or std.mem.startsWith(u8, std.mem.trimStart(u8, line, " "), "//")) continue;
+        var parts = std.mem.splitScalar(u8, line, '"');
+        var quoted = false;
+        while (parts.next()) |part| : (quoted = !quoted) {
+            if (quoted) {
+                if (!T.ofDaemon(part)) continue;
+                found += 1;
+                if (T.decided(part)) continue;
+                std.debug.print("{s} isn't decided in `agentUse` (daemon/limited_device.zig)\n", .{part});
+                missing = true;
+                continue;
+            }
+            var words = std.mem.tokenizeAny(u8, part, " .,;:(){}[]=!&|?");
+            while (words.next()) |word| if (std.mem.startsWith(u8, word, "METHOD_")) {
+                const method = T.named(word) orelse {
+                    std.debug.print("{s}: name its module in this test\n", .{word});
+                    missing = true;
+                    continue;
+                };
+                found += 1;
+                if (T.decided(method)) continue;
+                std.debug.print("{s} isn't decided in `agentUse` (daemon/limited_device.zig)\n", .{method});
+                missing = true;
+            };
+        }
+    }
+    try std.testing.expect(!missing);
+    try std.testing.expect(found > 100);
+    for ([_][]const u8{ "chat.question.create", "chat.question.get", "chat.question.received", "chat.question.release" }) |method|
+        try std.testing.expectEqual(limited_device.AgentUse.as_today, limited_device.agentUse(method, .null));
+}
+
 test "an agent's pane stop finds the turn running in that chat" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
