@@ -446,7 +446,11 @@ pub fn isWebAddress(url: []const u8) bool {
     for ([_][]const u8{ "http://", "https://" }) |scheme| if (std.ascii.startsWithIgnoreCase(trimmed, scheme))
         return trimmed.len > scheme.len and std.mem.indexOfScalar(u8, "/\\?#", trimmed[scheme.len]) == null;
     if (std.mem.startsWith(u8, trimmed, "\\")) return false;
-    // `host:port` is one, `javascript:` and `file:` are not.
+    // The app opens these as they are (`hasUriScheme`), a number behind the
+    // colon or not.
+    for ([_][]const u8{ "about:", "data:", "file:", "blob:", "javascript:", "mailto:" }) |scheme| if (std.ascii.startsWithIgnoreCase(trimmed, scheme)) return false;
+    if (std.mem.indexOf(u8, trimmed, "://") != null) return false;
+    // `host:port` is one, any other scheme is not.
     const end = std.mem.indexOfAny(u8, trimmed, "/?#") orelse trimmed.len;
     const colon = std.mem.indexOfScalar(u8, trimmed[0..end], ':') orelse return end > 0;
     const port = trimmed[colon + 1 .. end];
@@ -746,7 +750,7 @@ test "only addresses on the web are opened, and none where Verde itself answers"
         errdefer std.debug.print("{s}\n", .{url});
         try testing.expect(isWebAddress(url));
     }
-    for ([_][]const u8{ "", "https://", "file:///a", "FILE:/a", "javascript:alert(1)", "data:text/html,x", "about:blank", "view-source:https://a.b", "chrome://version", "java\nscript:x", ":80", "https:///localhost:7420", "http:/\\localhost:7420", "http://\\localhost:7420", "\\localhost:7420" }) |url| {
+    for ([_][]const u8{ "", "https://", "file:///a", "FILE:/a", "javascript:alert(1)", "data:text/html,x", "about:blank", "view-source:https://a.b", "chrome://version", "java\nscript:x", ":80", "https:///localhost:7420", "http:/\\localhost:7420", "http://\\localhost:7420", "\\localhost:7420", "file:1", "Data:1", "javascript:1", "example.com/a://b" }) |url| {
         errdefer std.debug.print("{s}\n", .{url});
         try testing.expect(!isWebAddress(url));
     }
