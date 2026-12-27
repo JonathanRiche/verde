@@ -700,12 +700,12 @@ been restarted; it can run on for days, and the gateway may be the new one
 already. Until then the device keeps working as with v0.1.137: what it starts
 is supervised. The new gateway refuses by itself what it can tell from the call:
 the methods in the list above, shell commands, giving a supervised chat full
-access, and an answer that an agent gave. What only the service can check stays
-open until the restart:
+access, starting an agent that never asks, and an answer that an agent gave.
+What only the service can check stays open until the restart:
 
 - which folder, conversation, picture or file a call names, and whether git
   would run a hook;
-- agents that never ask;
+- more messages into a running turn or a queue of an agent that never asks;
 - answers in its own words, and steering a turn that runs with full access;
 - what its work leads to later, and what the agents that work for it may do.
 

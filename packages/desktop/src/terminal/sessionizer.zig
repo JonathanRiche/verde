@@ -10008,7 +10008,7 @@ pub const Daemon = struct {
         if (limited_device.isFrom(params)) {
             const provider = jsonString(params.object.get("provider") orelse .null);
             if (!access_level.asksWhenSupervised(provider orelse ""))
-                return try errorResponseAlloc(self.allocator, id_value, access_level.REFUSAL_CODE, try limited_device.neverAsksAlloc(access_arena.allocator(), provider));
+                return try errorResponseAlloc(self.allocator, id_value, access_level.REFUSAL_CODE, access_protocol.limitedAgentRefusal(provider));
         }
         // `chat.reply_to.v1`: validated before attachments are claimed.
         var reply_arena = std.heap.ArenaAllocator.init(self.allocator);

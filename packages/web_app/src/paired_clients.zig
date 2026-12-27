@@ -895,6 +895,11 @@ test "in front of an older daemon the gateway checks what it can tell itself, an
         .{ .method = "chat.turn.steer", .params = "{\"turn_id\":\"x\",\"steer_id\":\"s\",\"automatic\":true}", .with = "\"steer_id\":\"s\"", .without = "automatic" },
         .{ .method = "provider.slash.run", .params = "{\"provider\":\"codex\",\"command\":\"goal\",\"access_mode\":\"full_access\"}", .with = supervised, .without = full },
         .{ .method = "provider.slash.run", .params = "{\"provider\":\"codex\",\"command\":\"shell\"}", .says = access.LIMITED_SHELL },
+        // An agent that never asks, by its name in the call.
+        .{ .method = "chat.turn.start", .params = "{\"workspace_id\":\"w\",\"local_thread_id\":\"t\",\"turn_id\":\"x\",\"provider\":\"pi\"}", .says = "Verde can't make Pi ask before it acts, so this device can't use it." },
+        .{ .method = "chat.turn.start", .params = "{\"workspace_id\":\"w\",\"local_thread_id\":\"t\",\"turn_id\":\"x\",\"provider\":\"custom_acp\"}", .says = "Verde can't make this agent ask before it acts, so this device can't use it." },
+        .{ .method = "chat.turn.start", .params = "{\"workspace_id\":\"w\",\"local_thread_id\":\"t\",\"turn_id\":\"x\",\"provider\":\"opencode\"}", .with = supervised },
+        .{ .method = "provider.slash.run", .params = "{\"provider\":\"pi\",\"command\":\"compact\"}", .says = "Verde can't make Pi ask before it acts, so this device can't use it." },
         .{ .method = "chat.turn.approve", .params = "{\"turn_id\":\"x\",\"call_id\":\"c\",\"decision\":\"approve\"}", .with = "\"approve\"" },
         .{ .method = "chat.turn.approve", .params = "{\"turn_id\":\"x\",\"call_id\":\"c\",\"decision\":\"approve\",\"answered_by\":\"agent\"}", .says = access.LIMITED_AGENT_ANSWER },
         // An agent stays one, whatever becomes of its token.

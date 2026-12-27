@@ -13,7 +13,6 @@ const approval_policy = @import("approval_policy.zig");
 const companions = @import("companions.zig");
 const harness = @import("../providers/harness.zig");
 const store = @import("store.zig");
-const usage = @import("../providers/usage.zig");
 const workspace_files = @import("workspace_files.zig");
 
 const access_protocol = headless.access_protocol;
@@ -437,18 +436,12 @@ fn agentRefusal(arena: std.mem.Allocator, io: std.Io, method: []const u8, params
         });
     } else if (access_protocol.limitedUse(method) == .supervised) try object.put(arena, access_level.FIELD, .{ .string = "supervised" });
     // A chat that has such an agent already may still be renamed and the like.
-    if (starts or runs or (saves and !same_agent)) if (!access_level.asksWhenSupervised(provider orelse "")) return try neverAsksAlloc(arena, provider);
+    if (starts or runs or (saves and !same_agent)) if (!access_level.asksWhenSupervised(provider orelse "")) return access_protocol.limitedAgentRefusal(provider);
     // What else stands there goes to the agent and is shown to nobody.
     if (object.get("orchestration_note")) |note| if (!std.mem.eql(u8, stringOf(note) orelse "", headless.protocol.VOICE_TURN_NOTE)) {
         _ = object.swapRemove("orchestration_note");
     };
     return null;
-}
-
-pub fn neverAsksAlloc(arena: std.mem.Allocator, provider: ?[]const u8) ![]const u8 {
-    const known = std.meta.stringToEnum(harness.Provider, provider orelse "");
-    const name = if (known == null or known == .custom_acp) "this agent" else usage.providerLabel(known.?);
-    return std.fmt.allocPrint(arena, "Verde can't make {s} ask before it acts, so this device can't use it.", .{name});
 }
 
 /// The pictures of a message are read back by anybody who may read the chat, so

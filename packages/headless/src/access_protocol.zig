@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const attachment_protocol = @import("attachment_protocol.zig");
+const Provider = @import("provider_types.zig").Provider;
 
 pub const ACCESS_PROTOCOL_VERSION: u32 = 1;
 
@@ -385,6 +386,23 @@ pub const LIMITED_SHELL = "Shell commands run outside the agent's sandbox, so th
 pub const LIMITED_RESERVED_ID = "This message ID is used by Verde itself. Send the message again with a new one.";
 pub const LIMITED_AGENT_ANSWER = "This device can only pass on a person's answer to a request, not an agent's. The user can answer it.";
 
+/// Whether a person's supervised chat with this agent asks before it acts. Pi
+/// has no approvals at all, and what a custom agent does is up to that agent.
+pub fn asksWhenSupervised(provider: []const u8) bool {
+    return switch (std.meta.stringToEnum(Provider, provider) orelse return false) {
+        .claude, .codex, .cursor, .grok, .antigravity, .fx, .muse, .opencode => true,
+        .pi, .custom_acp => false,
+    };
+}
+
+/// To a limited device that picks an agent which never asks.
+pub fn limitedAgentRefusal(provider: ?[]const u8) []const u8 {
+    return if (std.mem.eql(u8, provider orelse "", "pi"))
+        "Verde can't make Pi ask before it acts, so this device can't use it."
+    else
+        "Verde can't make this agent ask before it acts, so this device can't use it.";
+}
+
 /// Says on a passed on answer who gave it: "person" or "agent".
 pub const ANSWERED_BY = "answered_by";
 /// What Verde names its own messages by. `decision:` is missing, because
@@ -426,6 +444,9 @@ pub fn limitedCall(arena: std.mem.Allocator, method: []const u8, sent: std.json.
     // A computer that doesn't say who answered is an older one.
     if (kept.get(ANSWERED_BY)) |by| if (by != .null and !isText(by, "person")) return .{ .refused = LIMITED_AGENT_ANSWER };
     if (std.mem.eql(u8, method, "provider.slash.run")) if (kept.get("command")) |command| if (isText(command, "shell")) return .{ .refused = LIMITED_SHELL };
+    // Both name the agent they start. What goes on with a chat doesn't.
+    if (std.mem.eql(u8, method, "provider.slash.run") or std.mem.eql(u8, method, "chat.turn.start")) if (kept.get("provider")) |named|
+        if (named == .string and !asksWhenSupervised(named.string)) return .{ .refused = limitedAgentRefusal(named.string) };
     return .{ .passes = kept };
 }
 
