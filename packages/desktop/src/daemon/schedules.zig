@@ -64,6 +64,12 @@ pub const SCHEMA_SQL: [:0]const u8 =
     \\ maker_companion_id text,
     \\ maker_work text
     \\);
+    \\create table if not exists schedule_yes (
+    \\ id text primary key,
+    \\ work text not null,
+    \\ folder text not null,
+    \\ full_access integer not null
+    \\);
 ;
 
 pub fn initialize(conn: zqlite.Conn) !void {
@@ -82,6 +88,82 @@ pub const Maker = struct {
     /// then the companion's, whatever becomes of that conversation.
     companion_id: ?[]const u8 = null,
 };
+
+/// What the person can't see in a schedule itself: how things are with the chat
+/// it writes into, or with the workspace it opens chats in.
+pub const Place = struct {
+    folder: []const u8,
+    /// Whether the chat it writes into has full access. The chats it opens have
+    /// the schedule's own level.
+    full_access: bool,
+};
+
+/// Who decides that a schedule goes on as it is now.
+pub const Consent = enum {
+    /// An agent, with the person's yes to a card that shows all of it.
+    yes,
+    /// The person, who switched it on, aimed it elsewhere or runs it.
+    person,
+    /// Whoever may change the schedule by themselves. That says nothing about
+    /// what became of its chat.
+    edit,
+};
+
+/// Remembers what a schedule comes to with the yes an agent got for it.
+/// `schedule_yes` is a side table, which an older Verde leaves alone. `key` is
+/// the schedule's id, or the id of one run, which then counts for that run.
+/// Without a yes before, only a new one is remembered: what a person made
+/// themselves has none.
+pub fn rememberYes(conn: zqlite.Conn, arena: std.mem.Allocator, key: []const u8, schedule: Schedule, place: Place, consent: Consent) !void {
+    try conn.execNoArgs("delete from schedule_yes where not exists(select 1 from schedules s where schedule_yes.id in (s.id, s.pending_run_id))");
+    if (consent != .yes and !try hasYes(conn, schedule.id)) return;
+    const work = try yesWork(arena, schedule);
+    if (consent == .edit) return conn.exec("update schedule_yes set work=? where id=?", .{ work, key });
+    try conn.exec("insert or replace into schedule_yes(id,work,folder,full_access) values(?,?,?,?)", .{ key, work, place.folder, @as(i64, @intFromBool(place.full_access)) });
+}
+
+fn hasYes(conn: zqlite.Conn, id: []const u8) !bool {
+    var row = (try conn.row("select 1 from schedule_yes where id=?", .{id})) orelse return false;
+    row.deinit();
+    return true;
+}
+
+/// Why a claimed run isn't what was allowed any more. Null when it is, and when
+/// nobody was asked about the schedule. A chat that has less access than it had
+/// is fine.
+pub fn changedSinceYes(conn: zqlite.Conn, arena: std.mem.Allocator, schedule: Schedule, place: Place) !?[]const u8 {
+    var row = (try conn.row("select work,folder,full_access from schedule_yes where id in (?1,?2) order by id=?1 desc limit 1", .{ schedule.pending_run_id orelse "", schedule.id })) orelse return null;
+    defer row.deinit();
+    const gained = place.full_access and row.int(2) == 0;
+    if (!gained and std.mem.eql(u8, row.text(0), try yesWork(arena, schedule)) and std.mem.eql(u8, row.text(1), place.folder)) return null;
+    return try std.mem.concat(arena, u8, &.{ if (gained) CHAT_GAINED else NOT_AS_ALLOWED, againText(schedule.repeat) });
+}
+
+pub const CHAT_GAINED = "This run didn't start: the chat it writes into got full access after the user allowed this schedule.";
+pub const NOT_AS_ALLOWED = "This run didn't start: the schedule, or the folder it works in, isn't what the user allowed any more.";
+
+pub fn againText(repeat: std.meta.Tag(Repeat)) []const u8 {
+    return if (repeat == .once)
+        " To allow it as it is now, the user can give it a new time and turn it on again in Verde."
+    else
+        " To allow it as it is now, the user can turn the schedule off and on again in Verde.";
+}
+
+/// Stands for what a run does, where, when and with which access.
+fn yesWork(arena: std.mem.Allocator, schedule: Schedule) ![]const u8 {
+    return digestAlloc(arena, .{
+        schedule.prompt,
+        try encodeAlloc(arena, schedule.target, writeTarget),
+        try encodeAlloc(arena, schedule.repeat, writeRepeat),
+        schedule.access_mode orelse .full_access,
+    });
+}
+
+fn digestAlloc(arena: std.mem.Allocator, value: anytype) ![]const u8 {
+    var hash: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(try std.json.Stringify.valueAlloc(arena, value, .{}), &hash, .{});
+    return arena.dupe(u8, &std.fmt.bytesToHex(hash, .lower));
+}
 
 /// Names the prompt and target a maker stands for. An older Verde doesn't know
 /// the maker and leaves it when it changes them, and then it counts no more.
@@ -990,9 +1072,8 @@ pub const Planned = struct {
     access_mode: ?access_level.Level,
 
     /// Stands for what a run does, where, how often and with which access.
-    /// `chat_level` is that of the chat it writes into.
-    pub fn digest(self: Planned, arena: std.mem.Allocator, act: Act, chat_level: ?access_level.Level) ![]const u8 {
-        const text = try std.json.Stringify.valueAlloc(arena, .{
+    pub fn digest(self: Planned, arena: std.mem.Allocator, act: Act, place: Place) ![]const u8 {
+        return digestAlloc(arena, .{
             @tagName(act),
             if (self.before) |known| known.id else "",
             self.prompt,
@@ -1000,11 +1081,8 @@ pub const Planned = struct {
             try encodeAlloc(arena, self.repeat, writeRepeat),
             self.enabled,
             self.access_mode orelse .full_access,
-            chat_level,
-        }, .{});
-        var hash: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(text, &hash, .{});
-        return arena.dupe(u8, &std.fmt.bytesToHex(hash, .lower));
+            place,
+        });
     }
 };
 
@@ -1206,6 +1284,10 @@ pub fn repointThread(conn: zqlite.Conn, arena: std.mem.Allocator, workspace_id: 
     const target_json = try encodeAlloc(arena, Target{ .thread = .{ .workspace_id = workspace_id, .thread_id = new_thread_id } }, writeTarget);
     for (aimed) |schedule| {
         try conn.exec("update schedules set target_json=?,updated_at_ms=? where id=?", .{ target_json, now_ms, schedule.id });
+        // The yes follows, if it still was one for the schedule.
+        var moved = schedule;
+        moved.target = .{ .thread = .{ .workspace_id = workspace_id, .thread_id = new_thread_id } };
+        try conn.exec("update schedule_yes set work=? where id in (?,?) and work=?", .{ try yesWork(arena, moved), schedule.id, schedule.pending_run_id orelse "", try yesWork(arena, schedule) });
         try storeMaker(conn, schedule.id, schedule.maker, schedule.prompt, target_json);
     }
     try conn.exec(
@@ -1655,6 +1737,42 @@ test "a one-time schedule that can't open its chat is switched off and never run
     try testing.expect((try get(conn, arena, once.id)).?.pending_run_id == null);
     _ = try claimDue(conn, arena, zone, friday, false);
     try testing.expect((try get(conn, arena, once.id)).?.pending_run_id != null);
+}
+
+test "a yes for a schedule follows a companion's new conversation, and a run's own counts for that run" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var conn = try testConn();
+    defer conn.close();
+    const zone: Zone = .{ .fixed = 0 };
+    const now = utcMs(2026, 10, 19, 8, 0);
+    var diag: Diagnostic = .{};
+    const made = try create(conn, arena, zone, .{
+        .prompt = "Check in",
+        .target = .{ .thread = .{ .workspace_id = "ws", .thread_id = "companion" } },
+        .repeat = .{ .once = .{ .at_ms = now + MS_PER_DAY } },
+    }, now, &diag);
+    const low: Place = .{ .folder = "/a", .full_access = false };
+    const full: Place = .{ .folder = "/a", .full_access = true };
+    // Nobody was asked.
+    try rememberYes(conn, arena, made.id, made, low, .person);
+    try testing.expect(try changedSinceYes(conn, arena, made, full) == null);
+    try rememberYes(conn, arena, made.id, made, low, .yes);
+    try testing.expect(try changedSinceYes(conn, arena, made, low) == null);
+    try testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ CHAT_GAINED, againText(.once) }), (try changedSinceYes(conn, arena, made, full)).?);
+    try testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ NOT_AS_ALLOWED, againText(.once) }), (try changedSinceYes(conn, arena, made, .{ .folder = "/b", .full_access = false })).?);
+
+    try testing.expectEqual(@as(usize, 1), try repointThread(conn, arena, "ws", "companion", "fresh", now));
+    const moved = (try get(conn, arena, made.id)).?;
+    try testing.expect(try changedSinceYes(conn, arena, moved, low) == null);
+
+    const run = try beginManualRun(conn, arena, made.id, now);
+    try testing.expect(try changedSinceYes(conn, arena, run, full) != null);
+    try rememberYes(conn, arena, run.pending_run_id.?, run, full, .person);
+    try testing.expect(try changedSinceYes(conn, arena, run, full) == null);
+    try finishRun(conn, made.id, run.pending_run_id.?, .{ .status = "ok" }, now);
+    try testing.expect(try changedSinceYes(conn, arena, (try get(conn, arena, made.id)).?, full) != null);
 }
 
 test "a schedule keeps its maker until another agent changes what it does or the maker is deleted" {

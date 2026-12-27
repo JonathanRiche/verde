@@ -69,11 +69,17 @@ result's `access_mode` says what the chat got, and `access_note` why.
     Verde asks again.
   - For a message, the request also names a new name for the chat, another folder
     and other settings than the chat's own. If it has a field that Verde can't
-    explain, you can only say no.
+    explain, you can only say no. The chat has the name you know there: a name
+    that an agent gave it earlier in the same turn isn't shown.
   - A schedule has one yes for all its runs. The request says so, and shows the
-    prompt, how often it runs, and the chat it writes into with that chat's
-    access. If one of these changes while you are asked, nothing is done, and
-    Verde asks again at the next call.
+    prompt, how often it runs, the folder, and the chat it writes into with that
+    chat's access. If one of these changes while you are asked, nothing is done,
+    and Verde asks again at the next call.
+  - A run starts only while the schedule is what you allowed. If its chat got
+    full access since then, or works in another folder, the run fails and says
+    why. Turn the schedule off and on again to allow it as it is. What you change
+    in the schedule yourself is allowed. A schedule you made yourself has no such
+    check, and neither has one from before this version.
   - Where there is no running turn to ask in, the tool is refused and the agent
     is told what you can do instead.
 - The browser is yours and signed in, so Verde asks there too. The request names

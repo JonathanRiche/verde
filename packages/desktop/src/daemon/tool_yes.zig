@@ -283,6 +283,8 @@ pub const Schedule = struct {
         /// The chat it writes into, null when that isn't there any more.
         chat: ?[]const u8 = null,
         workspace: []const u8,
+        /// "" when that isn't known.
+        folder: []const u8 = "",
         full_access: bool,
 
         fn text(self: Place, arena: std.mem.Allocator, past: bool) error{OutOfMemory}![]const u8 {
@@ -332,6 +334,7 @@ pub fn scheduleCard(arena: std.mem.Allocator, schedule: Schedule, asker: page_ye
         try notes.append(arena, "It was paused and runs again from now on.");
     try notes.append(arena, try schedule.place.text(arena, false));
     if (schedule.place.level()) |level| try notes.append(arena, level);
+    if (schedule.place.folder.len > 0) try notes.append(arena, try print(arena, "It works in the folder \"{s}\".", .{schedule.place.folder}));
     if (schedule.old_place) |place| try notes.append(arena, try place.text(arena, true));
     try notes.append(arena, schedule.covers());
     if (asker.unproven) try notes.append(arena, UNPROVEN);
