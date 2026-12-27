@@ -121,8 +121,10 @@ private fun ApprovalRequestParts(key: String, request: ChatApprovalRequest) {
     val question = request.kind == "question"
     if (question) Text("${request.speaker} says:", style = plain, color = colors.onSurfaceVariant)
     if (request.text.isNotEmpty()) {
-        val text = remember(request.text, request.kind) {
-            if (request.kind == "file_change") approvalChangeText(request.text, VerdeColors.DiffAdd.copy(alpha = .08f), VerdeColors.Danger.copy(alpha = .10f))
+        val added = VerdeColors.DiffAdd.copy(alpha = .08f)
+        val removed = VerdeColors.Danger.copy(alpha = .10f)
+        val text = remember(request.text, request.kind, added, removed) {
+            if (request.kind == "file_change") approvalChangeText(request.text, added, removed)
             else AnnotatedString(request.text)
         }
         CutText("$key:text", text, if (question) MaterialTheme.typography.bodyMedium else plain.copy(fontFamily = VerdeMono), 6,
