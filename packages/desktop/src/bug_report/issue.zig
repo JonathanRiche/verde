@@ -298,3 +298,10 @@ test "bug report issue without triage says so and falls back for the title" {
     input.diagnostics.log_present = false;
     try testing.expect(std.mem.indexOf(u8, try findingsAlloc(arena, input.diagnostics), "was not found") != null);
 }
+
+test {
+    _ = @import("../app/config.zig");
+    _ = @import("../app/notifier.zig");
+    _ = @import("../cli/completion.zig");
+    _ = @import("../cli/workspace_process_poll.zig");
+}
