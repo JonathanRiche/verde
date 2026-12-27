@@ -4577,6 +4577,17 @@ fn ownedChildRunningLocked(url: []const u8) bool {
     return false;
 }
 
+/// Whether the app-server with this number still runs, or may: one that doesn't
+/// answer does. Whoever asks after `NotConnected` learns what that meant.
+pub fn ownedServerRuns(generation: u64) bool {
+    shared_server_state.mutex.lock();
+    defer shared_server_state.mutex.unlock();
+    if (shared_server_state.generation != generation) return false;
+    // Clears what it finds ended, and only that.
+    _ = ownedChildRunningLocked(shared_server_state.url_bytes[0..shared_server_state.url_len]);
+    return shared_server_state.generation == generation and shared_server_state.child != null;
+}
+
 fn acquireOwnedClientRef(url: []const u8, comptime caller_holds_lock: bool) ?u64 {
     if (!caller_holds_lock) shared_server_state.mutex.lock();
     defer if (!caller_holds_lock) shared_server_state.mutex.unlock();
@@ -12027,6 +12038,15 @@ fn adoptOwnedServerForTest(url: []const u8, token: ?[]const u8) !void {
     shared_server_state.socket_locked = token != null;
     if (token != null) shared_server_state.server_process = ownProcessForTest();
     shared_server_state.holder_unknown.store(false, .release);
+}
+
+/// Makes a process that serves nothing the owned app-server at `url`, and
+/// returns its number.
+pub fn runUnansweringServerForTest(url: []const u8) !u64 {
+    try adoptOwnedServerForTest(url, null);
+    shared_server_state.mutex.lock();
+    defer shared_server_state.mutex.unlock();
+    return shared_server_state.generation;
 }
 
 const OwnedServerUses = struct {

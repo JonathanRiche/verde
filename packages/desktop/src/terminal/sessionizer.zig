@@ -34672,8 +34672,7 @@ fn endOlderCodexThreads(daemon: *Daemon, chat: codex_full_access.Owner, current:
     if (older.len == 0) return;
     var client = send_runner.connectProvider(daemon.allocator, .codex, "", false) catch |err| {
         if (err != error.NotConnected) return error.CodexNotAllEnded;
-        // It isn't running, so nothing it ran is.
-        for (older) |thread| codex_full_access.forget(thread);
+        for (older) |thread| try forgetIfCodexEnded(thread);
         return;
     };
     defer client.deinit();
@@ -34681,14 +34680,23 @@ fn endOlderCodexThreads(daemon: *Daemon, chat: codex_full_access.Owner, current:
     var ended: codex_full_access.Ended = .{};
     for (older) |thread| {
         const same_codex = client.codex.endOlderThread(thread, request, &ended) catch |err| switch (err) {
-            // It isn't running, so nothing it ran is.
-            error.NotConnected => false,
+            error.NotConnected => {
+                try forgetIfCodexEnded(thread);
+                continue;
+            },
             error.CodexTurnInterrupted => return err,
             else => return if (codex_reviewer.refusalText(err) != null) err else error.CodexNotAllEnded,
         };
         if (!same_codex) codex_full_access.forget(thread);
     }
     if (try codex_full_access.lineAlloc(arena, ended)) |line| say(context, .{ .message = .{ .title = "Supervised chat", .body = line } });
+}
+
+/// After Codex couldn't be reached. Nothing outlasts a Codex that ended, but one
+/// that only doesn't answer may still run everything it ran.
+fn forgetIfCodexEnded(thread: codex_full_access.Older) !void {
+    if (codex_provider.ownedServerRuns(thread.server)) return error.CodexNotAllEnded;
+    codex_full_access.forget(thread);
 }
 
 /// For what is supervised only because of the device it comes from: refuses
@@ -34705,8 +34713,11 @@ fn confirmNothingRuns(daemon: *Daemon, chat: codex_full_access.Owner, current: ?
     for (older) |thread| if (codex_full_access.knownOf(thread.thread_id).at_work) return error.CodexFullAccessRuns;
     if (older.len == 0 and current == null) return;
     askWhatRuns(daemon, older, current, now.sent_to) catch |err| return switch (err) {
-        // It isn't running, so nothing it ran is.
-        error.NotConnected => {},
+        // What a Codex ran ends with it, but one that doesn't answer may go on.
+        error.NotConnected => {
+            for (older) |thread| if (codex_provider.ownedServerRuns(thread.server)) return error.CodexFullAccessUnclear;
+            if (now.sent_to) |server| if (codex_provider.ownedServerRuns(server)) return error.CodexFullAccessUnclear;
+        },
         error.OutOfMemory, error.CodexFullAccessRuns, error.CodexFullAccessUnclear => err,
         // Without full access before, whatever is wrong shows when it is sent.
         else => if (older.len != 0 or now.sent_to != null) error.CodexFullAccessUnclear else {},
@@ -52147,6 +52158,63 @@ test "what a chat's earlier Codex conversations still run ends before it goes on
     const last: codex_full_access.Owner = .{ .workspace_id = "other", .thread_id = "a" };
     try std.testing.expectError(error.CodexNotAllEnded, endOlderCodexThreads(&daemon, last, null, null, false, Told.say, null));
     for (try codex_full_access.olderAlloc(arena, last, null)) |thread| codex_full_access.forget(thread);
+}
+
+test "a Codex that runs but doesn't answer is not taken for one that ended" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    daemon.test_force_chat_stub = true;
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const Told = struct {
+        fn say(_: ?*anyopaque, _: harness.StreamEvent) void {
+            unreachable;
+        }
+    };
+
+    // It takes connections and says nothing.
+    const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var silent = try address.listen(std.testing.io, .{});
+    var listens = true;
+    defer if (listens) silent.deinit(std.testing.io);
+    defer codex_provider.shutdownOwnedServer();
+    const server = try codex_provider.runUnansweringServerForTest(try arena.print("ws://127.0.0.1:{d}", .{silent.socket.address.getPort()}));
+
+    const chat: codex_full_access.Owner = .{ .workspace_id = "ws", .thread_id = "silent" };
+    var use: codex_full_access.Use = .{};
+    _ = try codex_full_access.take(server, "silent-1", &use, .message, true);
+    use.sent = true;
+    try codex_full_access.belongs("silent-1", chat);
+    use.release();
+    defer codex_full_access.forget(.{ .thread_id = "silent-1", .server = server });
+
+    // The chat went on with another agent, so it has no Codex conversation now.
+    // Later nothing listens there any more, and the process still runs.
+    for (0..2) |_| {
+        try std.testing.expectError(error.CodexNotAllEnded, endOlderCodexThreads(&daemon, chat, null, .{ .prompt = "" }, false, Told.say, null));
+        try std.testing.expectEqual(@as(usize, 1), (try codex_full_access.olderAlloc(arena, chat, null)).len);
+        if (listens) silent.deinit(std.testing.io);
+        listens = false;
+    }
+    // What may end nothing hears it too, also in that conversation itself.
+    for ([_]?[]const u8{ null, "silent-1" }) |current|
+        try std.testing.expectError(error.CodexFullAccessUnclear, confirmNothingRuns(&daemon, chat, current));
+
+    codex_provider.shutdownOwnedServer();
+    for ([_]?[]const u8{ null, "silent-1" }) |current| try confirmNothingRuns(&daemon, chat, current);
+    try endOlderCodexThreads(&daemon, chat, null, .{ .prompt = "" }, false, Told.say, null);
+    try std.testing.expectEqual(@as(usize, 0), (try codex_full_access.olderAlloc(arena, chat, null)).len);
 }
 
 test "a companion's new conversation keeps the access of the one before" {
