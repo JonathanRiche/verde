@@ -34678,6 +34678,23 @@ fn runForChat(daemon: *Daemon, turn: *ChatTurn, request: send_runner.Request, si
     return send_runner.run(daemon.allocator, request, sink);
 }
 
+/// Gives the turn its key and has `run` send its message, once more as a
+/// supervised one if the chat was made that before the message went out. The
+/// key always goes by the level the message has.
+fn runAtChatLevel(daemon: *Daemon, turn: *ChatTurn, request: send_runner.Request, sink: send_runner.Sink, comptime run: anytype) !send_runner.Result {
+    beginTurnChatKey(daemon, turn);
+    return run(daemon, turn, request, sink) catch |err| {
+        if (err != error.CodexChatLowered) return err;
+        lockTurn(turn);
+        turn.request.access_mode = .supervised;
+        turn.mutex.unlock();
+        var lowered = request;
+        lowered.access_mode = .supervised;
+        beginTurnChatKey(daemon, turn);
+        return run(daemon, turn, lowered, sink);
+    };
+}
+
 /// A chat begins another Codex conversation in a new folder, and leaves Codex
 /// for another agent. What it still runs with full access in an earlier one ends
 /// before it goes on supervised. `request` is null for a command. With
@@ -34938,16 +34955,7 @@ fn chatTurnThread(daemon: *Daemon, turn: *ChatTurn) void {
             .on_approval_request = chatSinkApproval,
             .chat_access = chatSinkAccess,
         };
-        beginTurnChatKey(daemon, turn);
-        var result = runForChat(daemon, turn, provider_request, sink);
-        // The chat was switched to supervised before the message went out.
-        if (result) |_| {} else |err| if (err == error.CodexChatLowered) {
-            lockTurn(turn);
-            turn.request.access_mode = .supervised;
-            turn.mutex.unlock();
-            provider_request.access_mode = .supervised;
-            result = runForChat(daemon, turn, provider_request, sink);
-        }
+        const result = runAtChatLevel(daemon, turn, provider_request, sink, runForChat);
         // While what is left of the key can still be told from other numbers.
         if (result) |value| secret_text.hide(@constCast(value.reply_text)) else |_| {}
         endTurnChatKey(daemon, turn);
@@ -49898,6 +49906,20 @@ test "a supervised chat uses no tool that needs a yes without one, and nobody el
         leaveTurnChatKey();
         try std.testing.expectEqual(level == .supervised, (try G.check(daemon, arena, start, codex_key)).refusal != null);
     }
+    // Also where the chat was made supervised only while its turn began, and has
+    // full access again by now.
+    const Lowered = struct {
+        fn run(d: *Daemon, turn: *ChatTurn, request: send_runner.Request, _: send_runner.Sink) !send_runner.Result {
+            try std.testing.expectEqual(turn.request.access_mode, request.access_mode);
+            try std.testing.expectEqual(request.access_mode == .supervised, codex_chat_keys.currentTurn().?.supervised);
+            try std.testing.expect(codex_chat_keys.currentTurn().?.registry == &d.chat_keys);
+            return if (request.access_mode == .full_access) error.CodexChatLowered else error.SentSupervised;
+        }
+    };
+    try std.testing.expectEqual(access_level.Level.full_access, codex.request.access_mode);
+    try std.testing.expectError(error.SentSupervised, runAtChatLevel(daemon, codex, codex.request, undefined, Lowered.run));
+    leaveTurnChatKey();
+    try G.starts((try G.check(daemon, arena, start, codex_key)).refusal.?, "The turn that this call belongs to is over");
 }
 
 test "what a supervised chat left running opens, schedules and does no more than that chat could" {
