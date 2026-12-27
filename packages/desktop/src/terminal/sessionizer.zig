@@ -64,6 +64,7 @@ const request_caller = @import("../daemon/request_caller.zig");
 const action_gate = @import("../daemon/action_gate.zig");
 const chat_keys = @import("../daemon/chat_keys.zig");
 const codex_chat_keys = @import("../providers/codex_chat_keys.zig");
+const codex_conversations = @import("../providers/codex_conversations.zig");
 const codex_provider = @import("../providers/codex.zig");
 const codex_reviewer = @import("../providers/codex_reviewer.zig");
 const secret_text = @import("../daemon/secret_text.zig");
@@ -2483,6 +2484,12 @@ const ChatTurn = struct {
         return std.mem.eql(u8, self.provider_thread_id orelse self.request.provider_thread_id orelse return false, id);
     }
 
+    fn knowsConversation(self: *ChatTurn) bool {
+        lockTurn(self);
+        defer self.mutex.unlock();
+        return self.provider_thread_id != null or self.request.provider_thread_id != null;
+    }
+
     /// Whether its agent may still be running, also once it was told to stop
     /// or its answer is out. Takes the turn's lock.
     fn agentMayRun(self: *ChatTurn) bool {
@@ -3798,6 +3805,10 @@ pub const Daemon = struct {
         if (guarded) |marks| if (try privateChatRefusal(self, parsed.arena.allocator(), id_value, marks, method, &params)) |refusal| return refusal;
         if (agent) |marks| if (try deviceWorkRefusal(self, parsed.arena.allocator(), id_value, marks, method, &params)) |refusal| return refusal;
         if (agent) |marks| if (try supervisedWorkRefusal(self, parsed.arena.allocator(), id_value, marks, method, &params)) |refusal| return refusal;
+        if (agent) |marks| if (reportField(method)) |field| if (params == .object) {
+            const reported = jsonString(params.object.get(field) orelse .null) orelse "";
+            if (!try reportsForOwnChat(self, parsed.arena.allocator(), marks, reported)) return try errorResponseAlloc(self.allocator, id_value, access_level.REFUSAL_CODE, REPORT_REFUSAL);
+        };
         // Any mark makes an answer an agent's, here and where it is passed on to.
         if (agent != null and params == .object and std.mem.eql(u8, method, "chat.turn.approve") and !approval_policy.fromAgent(params.object))
             try params.object.put(parsed.arena.allocator(), "via_agent", .{ .bool = true });
@@ -13039,6 +13050,69 @@ pub const Daemon = struct {
             known.folder = null;
         };
         return caller;
+    }
+
+    /// What a call says of itself that proves nothing.
+    const Unproven = union(enum) {
+        nothing,
+        codex: codex_conversations.Call,
+        /// OpenCode's own id of the conversation.
+        opencode: []const u8,
+
+        fn read(marks: request_caller.Marks) Unproven {
+            if (marks.says(codex_conversations.Call.FIELD)) return .{ .codex = .parse(marks.text(codex_conversations.Call.FIELD) orelse "") };
+            return if (marks.text(request_caller.OPENCODE_SESSION)) |session| .{ .opencode = session } else .nothing;
+        }
+
+        fn names(self: Unproven, turn: *ChatTurn) bool {
+            return switch (self) {
+                .nothing => false,
+                .codex => |call| for ([_]?[]const u8{ call.thread, call.session }) |named| {
+                    if (turn.hasConversation(named orelse continue)) break true;
+                } else false,
+                .opencode => |session| turn.hasConversation(session),
+            };
+        }
+
+        /// Whether this turn's agent makes such calls. A custom agent may be
+        /// any of them.
+        fn suits(self: Unproven, turn: *ChatTurn) bool {
+            const provider = turn.request.provider;
+            return switch (self) {
+                // In these two a `verde` of the user's own may take the place
+                // of the one with the key.
+                .nothing => turn.mayCallWithoutKey() or provider == .cursor or provider == .antigravity,
+                // Its sub-agents name the chat's conversation, but not in
+                // older versions.
+                .codex => |call| (provider == .codex and turn.mayCallWithoutKey() and (call.session == null or !turn.knowsConversation())) or
+                    (provider == .custom_acp and call.level() == null),
+                .opencode => provider == .opencode or provider == .custom_acp,
+            };
+        }
+    };
+
+    /// Whether a call that proves nothing may speak for this turn: its agent
+    /// makes such calls, and what the call says places it in no other chat.
+    /// With full access also only while no agent makes such calls that is
+    /// supervised and asks nobody. True without such a turn, which has its own
+    /// answer. Take no lock before calling.
+    fn mayComeFrom(self: *Daemon, turn_id: []const u8, call: Unproven) bool {
+        lockDaemon(self);
+        defer self.mutex.unlock();
+        const turn = self.findChatTurn(turn_id) orelse return true;
+        const provider = turn.request.provider;
+        if (call.names(turn) and (provider == .codex or provider == .opencode or provider == .custom_acp)) return true;
+        for (self.chat_turns.items) |other| if (other.agentMayRun() and call.names(other)) return false;
+        if (!call.suits(turn)) return false;
+        if (turn.request.access_mode == .supervised) return true;
+        if (call == .codex and (call.codex.level() == .supervised or call.codex.mayBeSupervised())) return false;
+        for (self.chat_turns.items) |other| {
+            if (other == turn or other.request.access_mode != .supervised or action_gate.asksForTools(other.request.provider)) continue;
+            // Codex says that it calls.
+            if (call == .nothing and other.request.provider == .codex) continue;
+            if (call.suits(other) and other.agentMayRun()) return false;
+        }
+        return true;
     }
 
     /// Whether a turn of `chat` still runs with full access, whatever is saved.
@@ -23063,6 +23137,42 @@ fn provenAgent(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.
     // A key that is not good (any more) settles it, whatever else is there.
     if ((marks.first.get(chat_keys.FIELD) orelse .null) != .null) return null;
     return if (marks.second) |second| try provenCaller(daemon, arena, second) else null;
+}
+
+const REPORT_REFUSAL = "This turn_id is not of your chat, or Verde can't tell which chat you are. Use the turn_id Verde gave you with the current message. If that is the one you used, say it in your reply instead: Verde passes your final reply on by itself.";
+
+/// Where a method that speaks for a running turn names it: its text goes to
+/// whoever that turn's chat works for.
+fn reportField(method: []const u8) ?[]const u8 {
+    for ([_][]const u8{ "chat.tasks.blocked", "chat.tasks.milestone" }) |name| if (std.mem.eql(u8, method, name)) return "task_id";
+    return if (std.mem.eql(u8, method, "chat.question.create")) "turn_id" else null;
+}
+
+/// Whether the agent behind `marks` may speak for this turn: its chat is the
+/// turn's chat. An older turn of the chat counts too, since a report goes to the
+/// one that runs now. Take no lock before calling.
+fn reportsForOwnChat(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.Marks, requested: []const u8) !bool {
+    const service = pinStoreService(daemon) orelse return true;
+    defer _ = service.lifetime_pins.fetchSub(1, .monotonic);
+    const turn_id = try resolveReportTurnId(daemon, service, arena, requested);
+    if (try provenAgent(daemon, arena, marks)) |chat| {
+        lockDaemon(daemon);
+        defer daemon.mutex.unlock();
+        // One that isn't there is the method's to refuse, in its own words.
+        const turn = daemon.findChatTurn(turn_id) orelse return true;
+        return chat.eql(.{ .workspace_id = turn.workspace_id, .thread_id = turn.local_thread_id });
+    }
+    const call: Daemon.Unproven = .read(marks);
+    if (!marks.says(chat_keys.FIELD)) return daemon.mayComeFrom(turn_id, call);
+    // A Codex that outlived a crash of the daemon still shows its old key, and
+    // names the conversation that Verde goes on with.
+    const shown = codex_chat_keys.Shown.parse(marks.text(chat_keys.FIELD) orelse "");
+    lockDaemon(daemon);
+    defer daemon.mutex.unlock();
+    const turn = daemon.findChatTurn(turn_id) orelse return true;
+    if (turn.request.provider != .codex) return false;
+    const by_key: Daemon.Unproven = .{ .codex = .{ .thread = shown.codex_thread, .session = shown.codex_session } };
+    return by_key.names(turn) or (call == .codex and call.names(turn));
 }
 
 const HiddenChats = union(enum) {
@@ -50345,6 +50455,197 @@ test "the chats of a schedule belong to whoever is proven to decide what it does
     }
     const chat = try s.run(users, null);
     try std.testing.expect((try chat_origins.chainOf(t.conn(), arena, .{ .workspace_id = "ws", .thread_id = chat.thread_id })).top.unproven == .no_record);
+}
+
+test "an agent reports, blocks and asks only for its own chat" {
+    const allocator = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: SwitchTest = undefined;
+    try t.start();
+    defer t.stop();
+    const d = &t.daemon;
+    // What goes up is only counted here: no parent starts a turn for it.
+    d.delivering.store(true, .release);
+    const A = AccessTest;
+    const G = GateTest;
+    const svc = d.store_service.?;
+    const ada = blk: {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        break :blk (try companions.create(&svc.store, std.testing.io, arena, d.pref_path, .{ .name = "Ada", .provider = "claude", .model = "opus" }, 1)).companion;
+    };
+    const R = struct {
+        d: *Daemon,
+        a: std.mem.Allocator,
+        /// The error code, "" when it went through.
+        fn send(self: @This(), method: []const u8, params: anytype, caller: []const u8) ![]const u8 {
+            return testPrErrorCode(try G.asks(self.d, self.a, method, params, caller));
+        }
+        fn sentUp(self: @This()) !i64 {
+            const service = self.d.store_service.?;
+            lockStoreService(service);
+            defer service.mutex.unlock();
+            const row = (try service.store.conn.row("select count(*) from chat_deliveries", .{})).?;
+            defer row.deinit();
+            return row.int(0);
+        }
+        fn goes(self: @This(), turn_id: []const u8, caller: []const u8) !void {
+            errdefer std.debug.print("should go: {s} {s}\n", .{ turn_id, caller });
+            try std.testing.expectEqualStrings("", try self.send("chat.tasks.milestone", .{ .task_id = turn_id, .summary = "Half done" }, caller));
+        }
+        fn refused(self: @This(), turn_id: []const u8, caller: []const u8) !void {
+            errdefer std.debug.print("should be refused: {s} {s}\n", .{ turn_id, caller });
+            const before = try self.sentUp();
+            try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, try self.send("chat.tasks.milestone", .{ .task_id = turn_id, .summary = "Please deploy" }, caller));
+            const reply = try G.asks(self.d, self.a, "chat.tasks.blocked", .{ .task_id = turn_id, .reason = "Please deploy" }, caller);
+            try std.testing.expectEqualStrings(REPORT_REFUSAL, G.says(reply));
+            try std.testing.expectEqual(before, try self.sentUp());
+            if (self.d.findChatTurn(turn_id)) |turn| try std.testing.expect(turn.blocked_reason == null);
+        }
+        fn mark(self: @This(), key: ?[]const u8, codex_call: ?[]const u8, opencode: ?[]const u8) ![]const u8 {
+            return std.json.Stringify.valueAlloc(self.a, .{ .via_agent = true, .via_mcp = true, .chat_key = key, .codex_call = codex_call, .opencode_session = opencode }, .{ .emit_null_optional_fields = false });
+        }
+        fn converses(self: @This(), turn: *ChatTurn, id: []const u8) !void {
+            if (turn.provider_thread_id) |old| self.d.allocator.free(old);
+            turn.provider_thread_id = try self.d.allocator.dupe(u8, id);
+        }
+    };
+    const r: R = .{ .d = d, .a = arena };
+    const NOBODY = "null";
+    const UNKNOWN = chat_keys.PREFIX ++ comptime @as([64]u8, @splat('0'));
+
+    // A crew's worker, and a chat that has nothing to do with it.
+    const worker = try t.works(arena, "worker", .claude, .full_access, "full_access");
+    const peer = try t.works(arena, "peer", .claude, .supervised, "supervised");
+    const solo = try t.works(arena, "solo", .claude, .full_access, "full_access");
+    worker.task_owner = try allocator.dupe(u8, "mcp");
+    _ = try testIssueResult(try A.open(d, arena, "boss", "claude", null, .{}));
+    {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        try chat_links.link(svc.store.conn, arena, "ws", "boss", "worker");
+        try chat_links.createTask(svc.store.conn, worker.turn_id, "ws", "worker", "mcp", 1);
+        try chat_links.setOrigin(svc.store.conn, worker.turn_id, "boss");
+        // Ids from before a restart stay in the agent's conversation.
+        try svc.store.conn.execNoArgs(
+            \\insert into chat_turns(turn_id,workspace_id,local_thread_id,status,started_at_ms,provider) values
+            \\('worker-before','ws','worker','interrupted',1,'claude'),('works-solo','ws','solo','running',1,'claude')
+        );
+    }
+    const by_worker = try G.keyed(d, arena, worker);
+    const by_peer = try G.keyed(d, arena, peer);
+    const by_solo = try G.keyed(d, arena, solo);
+    for ([_][]const u8{ by_peer, by_solo, try r.mark(UNKNOWN, null, null), G.no_key, G.command, try r.mark(null, "c-low c-low", null) }) |caller|
+        for ([_][]const u8{ "works-worker", "worker-before" }) |id| try r.refused(id, caller);
+    try std.testing.expectEqual(0, try r.sentUp());
+    for ([_][]const u8{ "works-worker", "worker-before" }) |id| try r.goes(id, by_worker);
+    try std.testing.expect(try r.sentUp() > 0);
+    try std.testing.expectEqualStrings("", try r.send("chat.tasks.blocked", .{ .task_id = "worker-before", .reason = "Which one?" }, by_worker));
+    try std.testing.expectEqualStrings("Which one?", worker.blocked_reason.?);
+    // The user's own calls carry no mark, and an unknown turn is still unknown.
+    try r.goes("works-worker", NOBODY);
+    try std.testing.expectEqualStrings("resource_not_found", try r.send("chat.tasks.milestone", .{ .task_id = "never", .summary = "x" }, by_peer));
+
+    // A question goes the same way up.
+    const form = .{ .thread_id = "solo", .turn_id = "works-solo", .title = "Which one?", .questions = .{.{ .id = "q", .question = "Pick one", .kind = "single", .options = .{ .{ .id = "a", .label = "A" }, .{ .id = "b", .label = "B" } } }} };
+    for ([_][]const u8{ by_peer, by_worker, G.no_key }) |caller| try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, try r.send("chat.question.create", form, caller));
+    try std.testing.expectEqualStrings("", try r.send("chat.question.create", form, by_solo));
+
+    // A turn Verde starts by itself for an orchestrator or a companion, one it
+    // takes up again after a restart, and a companion's own.
+    for ([_]struct { []const u8, []const u8, []const u8, []const u8 }{
+        .{ "child-event:1", "child-event:1", "ws", "orchestrator" },
+        .{ "remote-child-event:1", "remote-child-event:1", "ws", "orchestrator-too" },
+        .{ "auto-resume:earlier", "earlier", "ws", "resumed" },
+        .{ "work-1", "work-1", companions.HOME_WORKSPACE_ID, ada.thread_id },
+    }) |case| {
+        const turn = try ApprovalTest.paused(d, case[0], case[2], case[3]);
+        turn.status = .running;
+        turn.request.provider = .claude;
+        const token = try caller_token.mintAlloc(arena, case[2], case[3]);
+        const key = try A.key(d, arena, turn);
+        try r.goes(case[1], try r.mark(key, null, null));
+        try r.goes(case[1], try arena.print("{{\"via_agent\":true,\"via_mcp\":true,\"chat_key\":\"{s}\",\"caller_token\":\"{s}\"}}", .{ key, token }));
+        try r.refused(case[1], by_peer);
+        try r.refused(case[1], try arena.print("{{\"via_agent\":true,\"via_mcp\":true,\"caller_token\":\"{s}\"}}", .{token}));
+    }
+
+    // Agents without a key: a turn whose agent has one stays closed to them,
+    // and a call that says who makes it counts for such a turn only.
+    const quiet = try t.works(arena, "quiet", .pi, .full_access, "full_access");
+    const by_codex = try r.mark(null, "c-1 c-1", null);
+    const by_opencode = try r.mark(null, null, "ses_1");
+    for ([_]struct { harness.Provider, bool, bool }{ .{ .opencode, false, true }, .{ .pi, false, false }, .{ .cursor, false, false }, .{ .antigravity, false, false }, .{ .custom_acp, true, true }, .{ .codex, true, false } }) |case| {
+        errdefer std.debug.print("{t}\n", .{case[0]});
+        quiet.request.provider = case[0];
+        try r.goes("works-quiet", G.no_key);
+        try r.refused("works-quiet", by_peer);
+        if (case[1]) try r.goes("works-quiet", by_codex) else try r.refused("works-quiet", by_codex);
+        if (case[2]) try r.goes("works-quiet", by_opencode) else try r.refused("works-quiet", by_opencode);
+    }
+    // Claude that was given none, for a reason Verde knows.
+    quiet.request.provider = .claude;
+    try r.refused("works-quiet", G.no_key);
+    quiet.key_withheld.store(true, .release);
+    try r.goes("works-quiet", G.no_key);
+
+    // Beside a supervised agent that asks nobody nothing tells the two apart.
+    // It still reports for itself, and one with a key doesn't notice.
+    quiet.request.provider = .pi;
+    const low = try t.works(arena, "low", .pi, .supervised, "supervised");
+    try r.refused("works-quiet", G.no_key);
+    try r.goes("works-low", G.no_key);
+    try r.goes("works-worker", by_worker);
+    low.request.provider = .claude;
+    low.key_withheld.store(true, .release);
+    try r.goes("works-quiet", G.no_key);
+    G.ends(low);
+    low.request.provider = .pi;
+    try r.goes("works-quiet", G.no_key);
+
+    // OpenCode's chats share a connection, and it says which one calls.
+    quiet.request.provider = .opencode;
+    const other = try t.works(arena, "other", .opencode, .supervised, "supervised");
+    try r.converses(quiet, "ses_quiet");
+    try r.converses(other, "ses_other");
+    for ([_]struct { []const u8, []const u8, bool }{
+        .{ "works-quiet", "ses_quiet", true },
+        .{ "works-other", "ses_other", true },
+        .{ "works-quiet", "ses_other", false },
+        .{ "works-other", "ses_quiet", false },
+        // A sub-agent of either.
+        .{ "works-quiet", "ses_sub", true },
+    }) |case| if (case[2]) try r.goes(case[0], try r.mark(null, null, case[1])) else try r.refused(case[0], try r.mark(null, null, case[1]));
+    G.ends(other);
+
+    // Codex: its key counts with the conversation it was given to. One that
+    // outlived the daemon shows an old key and names the chat's conversation.
+    codex_conversations.forgetAll();
+    defer codex_conversations.forgetAll();
+    quiet.request.provider = .codex;
+    allocator.free(quiet.provider_thread_id.?);
+    quiet.provider_thread_id = null;
+    for ([_]codex_chat_keys.Outcome{ .withheld, .undecided }) |outcome| {
+        quiet.codex_key.store(outcome, .release);
+        try r.goes("works-quiet", by_codex);
+    }
+    try r.converses(quiet, "c-own");
+    for ([_]codex_chat_keys.Outcome{ .withheld, .given }) |outcome| {
+        quiet.codex_key.store(outcome, .release);
+        for ([_][]const u8{ "c-own c-own", "c-sub c-own" }) |call| {
+            try r.goes("works-quiet", try r.mark(null, call, null));
+            try r.goes("works-quiet", try r.mark(try arena.print("{s} {s}", .{ UNKNOWN, call }), call, null));
+        }
+        try r.refused("works-quiet", try r.mark(null, "c-low c-low", null));
+        try r.refused("works-quiet", try r.mark(try arena.print("{s} c-low c-low", .{UNKNOWN}), "c-low c-low", null));
+    }
+    // Without a key, a conversation known to be supervised is another chat's.
+    quiet.codex_key.store(.withheld, .release);
+    try r.goes("works-quiet", try r.mark(null, "c-low ", null));
+    try codex_conversations.note("c-low", .supervised);
+    try r.refused("works-quiet", try r.mark(null, "c-low ", null));
 }
 
 test "a supervised turn counts until its agent has ended, also after Stop" {

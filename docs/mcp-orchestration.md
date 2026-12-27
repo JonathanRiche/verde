@@ -302,6 +302,15 @@ explicit milestone to the parent that asked for its work without ending its
 turn or task. The parent receives it as a `running` child notification. Use it
 for news the parent needs before the child finishes, not for routine progress.
 
+Both reports and `ask_user` speak for a running turn, and reach whoever its chat
+works for. So an agent can only name a turn of its own chat; any other returns
+`access_denied`, and the agent says it in its reply instead. A turn ID from
+earlier in the chat counts for the turn that runs now. Verde knows the chat by
+its key, or by the conversation that Codex and OpenCode name. An agent that shows
+neither, like Pi or a custom one, reports for a turn of such an agent. While a
+supervised one of them is at work, that turn has to be supervised too, as nothing
+tells the two apart.
+
 Human messages always go ahead of automatic child notifications in a parent's
 queue. A human message steered into an automatic notification turn is always
 answered visibly, even when that turn's guidance would allow `<no_reply/>`.
