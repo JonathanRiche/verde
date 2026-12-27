@@ -716,9 +716,8 @@ fn parseGhosttyThemeFile(
     defer allocator.free(content);
     var lines = std.mem.splitScalar(u8, content, '\n');
     while (lines.next()) |raw_line| {
-        const no_comment = if (std.mem.indexOfScalar(u8, raw_line, '#')) |index| raw_line[0..index] else raw_line;
-        const line = std.mem.trim(u8, no_comment, " \t\r");
-        if (line.len == 0) continue;
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
         const equals = std.mem.indexOfScalar(u8, line, '=') orelse continue;
         const key = std.mem.trim(u8, line[0..equals], " \t\r");
         const value = std.mem.trim(u8, line[equals + 1 ..], " \t\r");
@@ -763,4 +762,35 @@ fn resolveGhosttyPath(allocator: std.mem.Allocator, env_map: *const std.process.
 fn hexColor(comptime value: []const u8) [4]f32 {
     @setEvalBranchQuota(10_000);
     return comptime parseHex(value) orelse @compileError("invalid theme color " ++ value);
+}
+
+test "web theme ghostty parser loads hex colors while skipping whole-line comments" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "config",
+        .data =
+        \\# full-line comment
+        \\  # indented comment
+        \\background = #1e1e2e
+        \\foreground = #cdd6f4
+        \\cursor-color = #f5e0dc
+        \\palette = 0=#45475a
+        \\
+        ,
+    });
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const config_path = try std.fs.path.join(gpa, &.{ path_buf[0..dir_len], "config" });
+    defer gpa.free(config_path);
+
+    var env_map: std.process.Environ.Map = .init(gpa);
+    defer env_map.deinit();
+    var terminal = terminalFromColors(verde_legacy_colors);
+    try parseGhosttyThemeFile(gpa, std.testing.io, &env_map, config_path, &terminal, false);
+    try std.testing.expectApproxEqAbs(@as(f32, 0x1e) / 255.0, terminal.background[0], 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 0xcd) / 255.0, terminal.foreground[0], 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 0xf5) / 255.0, terminal.cursor[0], 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 0x45) / 255.0, terminal.palette[0][0], 0.001);
 }
