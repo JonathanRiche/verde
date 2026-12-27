@@ -6,8 +6,10 @@
 const Self = @This();
 
 const std = @import("std");
+const builtin = @import("builtin");
 const loop_wakeup = @import("loop_wakeup");
 const daemon_client = @import("../daemon/client.zig");
+const platform_ipc = @import("../platform/ipc.zig");
 
 const log = std.log.scoped(.linked_chats);
 
@@ -22,6 +24,13 @@ const SETTLED_REFRESH_MS: i64 = 6_000;
 const EMPTY_REFRESH_MS: i64 = 20_000;
 /// Parents not drawn for this long are forgotten so hidden panes stop polling.
 const FORGET_AFTER_MS: i64 = 30_000;
+/// Every chat row in the sidebar is a parent, and they come due together. One
+/// request each at once is more than the daemon's connection queue takes: it
+/// turns the rest away, those of other clients included.
+const MAX_LIST_JOBS: usize = 4;
+/// A daemon that stays away fails every refresh of every parent; one line per
+/// interval tells as much as thousands.
+const FAILURE_LOG_INTERVAL_MS: i64 = 10 * std.time.ms_per_min;
 
 pub const Status = enum {
     idle,
@@ -180,6 +189,20 @@ const Job = struct {
     link_id: []u8,
     result_json: ?[]u8 = null,
     failed: bool = false,
+    /// Why it failed, cut to fit; for the log.
+    reason_buffer: [160]u8 = undefined,
+    reason_len: usize = 0,
+
+    fn fail(self: *Job, code: []const u8, message: []const u8) void {
+        self.failed = true;
+        var writer: std.Io.Writer = .fixed(&self.reason_buffer);
+        writer.print("{s}{s}{s}", .{ code, if (message.len > 0) ": " else "", message }) catch {};
+        self.reason_len = writer.end;
+    }
+
+    fn reason(self: *const Job) []const u8 {
+        return self.reason_buffer[0..self.reason_len];
+    }
 
     fn destroy(self: *Job) void {
         const page = std.heap.page_allocator;
@@ -248,6 +271,9 @@ pub const Parent = struct {
 parents: std.ArrayList(Parent) = .empty,
 clear_jobs: std.ArrayList(*Job) = .empty,
 last_age_refresh_ms: i64 = 0,
+/// Failed list requests since the last line about them in the log.
+unlogged_failures: usize = 0,
+last_failure_log_ms: ?i64 = null,
 
 pub fn init() Self {
     return .{};
@@ -349,7 +375,7 @@ pub fn poll(self: *Self, allocator: std.mem.Allocator, pref_path: []const u8, no
         }
         finishJob(job);
         if (job.failed) {
-            log.warn("chat.links.clear failed for parent {s}", .{job.parent_thread_id});
+            log.warn("chat.links.clear failed for parent {s}: {s}", .{ job.parent_thread_id, job.reason() });
         }
         // Reconcile against the daemon either way: a failed clear must bring
         // the optimistically hidden row back.
@@ -358,6 +384,7 @@ pub fn poll(self: *Self, allocator: std.mem.Allocator, pref_path: []const u8, no
         _ = self.clear_jobs.swapRemove(clear_index);
     }
 
+    var running: usize = 0;
     var index: usize = 0;
     while (index < self.parents.items.len) {
         const parent = &self.parents.items[index];
@@ -366,9 +393,11 @@ pub fn poll(self: *Self, allocator: std.mem.Allocator, pref_path: []const u8, no
                 finishJob(job);
                 parent.list_job = null;
                 if (job.failed) {
-                    log.warn("chat.links.list failed for parent {s}", .{parent.parent_thread_id});
+                    self.noteListFailure(parent.parent_thread_id, job.reason(), now_ms);
                 } else if (job.result_json) |json| {
-                    changed = applyListResult(allocator, parent, json) or changed;
+                    if (applyListResult(allocator, parent, json)) |applied| {
+                        changed = applied or changed;
+                    } else |err| self.noteListFailure(parent.parent_thread_id, @errorName(err), now_ms);
                 }
                 parent.fetched_once = true;
                 job.destroy();
@@ -381,19 +410,44 @@ pub fn poll(self: *Self, allocator: std.mem.Allocator, pref_path: []const u8, no
             removed.deinit(allocator);
             continue;
         }
-        if (idle) {
-            const due = parent.refetch_requested or
-                !parent.fetched_once or
-                now_ms - parent.last_fetch_started_ms >= parent.refreshIntervalMs();
-            if (due and now_ms - parent.last_wanted_ms <= FORGET_AFTER_MS) {
-                parent.refetch_requested = false;
-                parent.last_fetch_started_ms = now_ms;
-                parent.list_job = spawnJob(.list, pref_path, parent.workspace_id, parent.parent_thread_id, "");
-            }
-        }
+        if (!idle) running += 1;
         index += 1;
     }
+
+    while (running < MAX_LIST_JOBS) : (running += 1) {
+        const parent = self.nextDueParent(now_ms) orelse break;
+        parent.refetch_requested = false;
+        parent.last_fetch_started_ms = now_ms;
+        parent.list_job = spawnJob(.list, pref_path, parent.workspace_id, parent.parent_thread_id, "") orelse {
+            parent.fetched_once = true;
+            self.noteListFailure(parent.parent_thread_id, "no worker", now_ms);
+            continue;
+        };
+    }
     return changed;
+}
+
+/// The due parent whose last fetch is longest ago, so that none is passed over
+/// while others come due again.
+fn nextDueParent(self: *Self, now_ms: i64) ?*Parent {
+    var next: ?*Parent = null;
+    for (self.parents.items) |*parent| {
+        if (parent.list_job != null or now_ms - parent.last_wanted_ms > FORGET_AFTER_MS) continue;
+        const due = parent.refetch_requested or
+            !parent.fetched_once or
+            now_ms - parent.last_fetch_started_ms >= parent.refreshIntervalMs();
+        if (!due) continue;
+        if (next == null or parent.last_fetch_started_ms < next.?.last_fetch_started_ms) next = parent;
+    }
+    return next;
+}
+
+fn noteListFailure(self: *Self, parent_thread_id: []const u8, reason: []const u8, now_ms: i64) void {
+    self.unlogged_failures += 1;
+    if (self.last_failure_log_ms) |logged_ms| if (now_ms - logged_ms < FAILURE_LOG_INTERVAL_MS) return;
+    log.warn("chat.links.list failed {d} time(s) since last reported, now for parent {s}: {s}", .{ self.unlogged_failures, parent_thread_id, reason });
+    self.unlogged_failures = 0;
+    self.last_failure_log_ms = now_ms;
 }
 
 /// Hides one link (or every finished link when `link_id` is null). The row
@@ -423,20 +477,20 @@ pub fn requestClear(
         workspace_id,
         parent_thread_id,
         link_id orelse "",
-    ) orelse return;
+    ) orelse {
+        log.warn("chat.links.clear failed for parent {s}: no worker", .{parent_thread_id});
+        return;
+    };
     self.clear_jobs.append(allocator, job) catch {
         finishJob(job);
         job.destroy();
     };
 }
 
-fn applyListResult(allocator: std.mem.Allocator, parent: *Parent, json: []const u8) bool {
-    var parsed = std.json.parseFromSlice(ListResult, allocator, json, .{
+fn applyListResult(allocator: std.mem.Allocator, parent: *Parent, json: []const u8) !bool {
+    var parsed = try std.json.parseFromSlice(ListResult, allocator, json, .{
         .ignore_unknown_fields = true,
-    }) catch |err| {
-        log.warn("chat.links.list decode failed: {s}", .{@errorName(err)});
-        return false;
-    };
+    });
     defer parsed.deinit();
 
     var fresh: std.ArrayList(Entry) = .empty;
@@ -579,8 +633,7 @@ fn spawnJob(
             return null;
         },
     };
-    job.worker = std.Thread.spawn(.{}, jobWorkerMain, .{job}) catch |err| {
-        log.warn("failed to spawn linked-chats worker: {s}", .{@errorName(err)});
+    job.worker = std.Thread.spawn(.{}, jobWorkerMain, .{job}) catch {
         job.destroy();
         return null;
     };
@@ -620,22 +673,21 @@ fn jobWorkerMain(job: *Job) void {
             .parent_thread_id = job.parent_thread_id,
         }),
     }) catch |err| {
-        log.debug("linked-chats request failed: {s}", .{@errorName(err)});
-        job.failed = true;
+        job.fail(@errorName(err), "");
         return;
     };
     defer parsed.deinit();
-    if (parsed.response.err != null) {
-        job.failed = true;
+    if (parsed.response.err) |err| {
+        job.fail(err.code, err.message);
         return;
     }
     if (job.kind != .list) return;
     const result = parsed.response.result orelse {
-        job.failed = true;
+        job.fail("no result", "");
         return;
     };
-    job.result_json = std.json.Stringify.valueAlloc(std.heap.page_allocator, result, .{}) catch {
-        job.failed = true;
+    job.result_json = std.json.Stringify.valueAlloc(std.heap.page_allocator, result, .{}) catch |err| {
+        job.fail(@errorName(err), "");
         return;
     };
 }
@@ -645,7 +697,7 @@ test "a linked chat keeps the machine it lives on" {
     var controller = init();
     defer controller.deinit(allocator);
     const parent = controller.markWanted(allocator, "ws", "chat-parent", 100).?;
-    try std.testing.expect(applyListResult(allocator, parent,
+    try std.testing.expect(try applyListResult(allocator, parent,
         \\{"links":[
         \\ {"link_id":"r","workspace_id":"ws","local_thread_id":"t-r","title":"Fix CI","updated_at_ms":2,"host":{"runtime_id":"rt-rich","label":"Richetech"}},
         \\ {"link_id":"l","workspace_id":"ws","local_thread_id":"t-l","title":"Docs","updated_at_ms":1}
@@ -675,7 +727,7 @@ test "linked chat list results decode, filter hidden rows, and sort by recent ac
         \\ {"link_id":"d","local_thread_id":"chat-d","status":"future_state","updated_at_ms":1}
         \\]}
     ;
-    try std.testing.expect(applyListResult(allocator, &parent, json));
+    try std.testing.expect(try applyListResult(allocator, &parent, json));
     try std.testing.expectEqual(@as(usize, 3), parent.entries.items.len);
     try std.testing.expectEqualStrings("a", parent.entries.items[0].link_id);
     try std.testing.expectEqual(@as(i64, 2), parent.entries.items[0].started_at_ms);
@@ -687,7 +739,7 @@ test "linked chat list results decode, filter hidden rows, and sort by recent ac
     try std.testing.expect(parent.hasActive());
     try std.testing.expect(parent.hasFinished());
     // Identical payloads do not report a change.
-    try std.testing.expect(!applyListResult(allocator, &parent, json));
+    try std.testing.expect(!try applyListResult(allocator, &parent, json));
 
     var controller = init();
     defer controller.deinit(allocator);
@@ -697,4 +749,105 @@ test "linked chat list results decode, filter hidden rows, and sort by recent ac
     try std.testing.expect(tracked.refetch_requested);
     try std.testing.expectEqual(@as(i64, 250), tracked.last_wanted_ms);
     try std.testing.expect(!controller.requestRefetch("ws", "missing", 250));
+}
+
+test "a full sidebar gets every list from the daemon, and a lost daemon is logged once" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    // The endpoint must come from the temporary pref path, never a live daemon.
+    if (std.c.getenv("VERDE_SESSIONIZER_SOCKET") != null) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    // Short private pref dir: the cache-rooted testing tmpDir exceeds the
+    // Unix socket path limit.
+    var random_bytes: [8]u8 = undefined;
+    io.random(&random_bytes);
+    const pref_path = try std.fmt.allocPrint(allocator, "/tmp/verde-links-{x}", .{std.mem.readInt(u64, &random_bytes, .little)});
+    defer allocator.free(pref_path);
+    try std.Io.Dir.createDirAbsolute(io, pref_path, .default_dir);
+    defer std.Io.Dir.cwd().deleteTree(io, pref_path) catch {};
+    const endpoint = try daemon_client.defaultSocketPath(allocator, pref_path);
+    defer allocator.free(endpoint);
+
+    const Daemon = struct {
+        ready: std.atomic.Value(bool) = .init(false),
+        stop: std.atomic.Value(bool) = .init(false),
+
+        fn shouldStop(context: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            return self.stop.load(.acquire);
+        }
+        fn onReady(context: *anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.ready.store(true, .release);
+        }
+        fn handle(_: *anyopaque, request: []u8) anyerror![]u8 {
+            defer std.testing.allocator.free(request);
+            try std.testing.io.sleep(.fromMilliseconds(20), .awake);
+            return std.testing.allocator.dupe(u8, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"links\":[{\"link_id\":\"a\",\"local_thread_id\":\"child\"}]}}");
+        }
+        fn run(self: *@This(), path: []const u8) void {
+            platform_ipc.serve(std.testing.allocator, path, .{
+                .context = self,
+                .should_stop = shouldStop,
+                .handle_request = handle,
+                .on_ready = onReady,
+            }, .{}) catch |err| std.debug.print("test daemon: {s}\n", .{@errorName(err)});
+        }
+    };
+    var daemon: Daemon = .{};
+    const server = try std.Thread.spawn(.{}, Daemon.run, .{ &daemon, endpoint });
+    var server_running = true;
+    defer if (server_running) {
+        daemon.stop.store(true, .release);
+        platform_ipc.wake(allocator, endpoint, .{ .timeout_ms = 250 });
+        server.join();
+    };
+
+    var controller = init();
+    defer controller.deinit(allocator);
+    const PARENTS = 2 * (platform_ipc.TRANSPORT_WORKER_COUNT + platform_ipc.TRANSPORT_ACCEPT_QUEUE_CAP);
+    var name_buffer: [32]u8 = undefined;
+    for (0..PARENTS) |i| _ = controller.markWanted(allocator, "ws", try std.fmt.bufPrint(&name_buffer, "chat-{d}", .{i}), 1000);
+    const Run = struct {
+        /// Polls at a standing clock until nothing is due or in flight.
+        fn settle(c: *Self, path: []const u8, now_ms: i64) !void {
+            for (0..2000) |_| {
+                _ = c.poll(std.testing.allocator, path, now_ms);
+                var running: usize = 0;
+                for (c.parents.items) |parent| running += @intFromBool(parent.list_job != null);
+                try std.testing.expect(running <= MAX_LIST_JOBS);
+                if (running == 0) return;
+                try std.testing.io.sleep(.fromMilliseconds(5), .awake);
+            }
+            return error.TestTimedOut;
+        }
+    };
+    for (0..1000) |_| {
+        if (daemon.ready.load(.acquire)) break;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    } else return error.TestTimedOut;
+
+    try Run.settle(&controller, pref_path, 1000);
+    try std.testing.expect(controller.last_failure_log_ms == null);
+    for (controller.parents.items) |parent| try std.testing.expectEqual(@as(usize, 1), parent.entries.items.len);
+
+    // Without a daemon every parent fails on every refresh.
+    daemon.stop.store(true, .release);
+    platform_ipc.wake(allocator, endpoint, .{ .timeout_ms = 250 });
+    server.join();
+    server_running = false;
+    var now_ms: i64 = 1000;
+    for (0..3) |_| {
+        now_ms += SETTLED_REFRESH_MS;
+        for (controller.parents.items) |*parent| parent.last_wanted_ms = now_ms;
+        try Run.settle(&controller, pref_path, now_ms);
+        try std.testing.expectEqual(1000 + SETTLED_REFRESH_MS, controller.last_failure_log_ms.?);
+    }
+    try std.testing.expectEqual(@as(usize, 3 * PARENTS - 1), controller.unlogged_failures);
+    // The last good list stays in view meanwhile.
+    for (controller.parents.items) |parent| try std.testing.expectEqual(@as(usize, 1), parent.entries.items.len);
+    now_ms = controller.last_failure_log_ms.? + FAILURE_LOG_INTERVAL_MS;
+    controller.noteListFailure("chat-0", "ConnectionRefused", now_ms);
+    try std.testing.expectEqual(@as(usize, 0), controller.unlogged_failures);
+    try std.testing.expectEqual(now_ms, controller.last_failure_log_ms.?);
 }
