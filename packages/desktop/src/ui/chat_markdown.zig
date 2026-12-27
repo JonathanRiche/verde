@@ -3365,7 +3365,7 @@ fn buildSelectableCodeLinesWithWrap(
                     col_on_row = 0;
                     continue;
                 }
-                const take = @min(remaining.len, room);
+                const take = utf8PrefixByteLenForColumns(remaining, room);
                 const slice = remaining[0..take];
                 const slice_cols = countColumns(slice);
                 const slice_width = transcriptTextWidthForRole(codeFontSize(options), .mono, slice);
@@ -3381,7 +3381,7 @@ fn buildSelectableCodeLinesWithWrap(
                 });
                 cursor_x += slice_width;
                 cursor_column += slice_cols;
-                col_on_row += take;
+                col_on_row += utf8ColumnCount(slice);
                 remaining = remaining[take..];
             }
         }
@@ -4489,4 +4489,40 @@ test "markdown mention tokens absorb leading @ and render clean clickable @Title
         }
     }
     try std.testing.expectEqual(@as(usize, 2), mention_links);
+}
+
+test "wrapped selectable code lines split on UTF-8 codepoints to match renderer" {
+    const allocator = std.testing.allocator;
+    const options: RenderOptions = .{};
+    const char_w = codeCharWidth(options);
+    // Width for exactly 3 character columns.
+    const wrap_width = char_w * 3.0 + 0.1;
+
+    var view = try buildBodyView(allocator, "```\naé😀bc\n```");
+    defer view.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), view.blocks.len);
+    const block = view.blocks[0].fenced_code;
+
+    const lines = try buildSelectableCodeLinesWithWrap(allocator, block, options, wrap_width);
+    defer deinitSelectableCodeLines(allocator, lines);
+
+    try std.testing.expectEqual(@as(usize, 1), lines.len);
+    var row0: std.ArrayList(u8) = .empty;
+    defer row0.deinit(allocator);
+    var row1: std.ArrayList(u8) = .empty;
+    defer row1.deinit(allocator);
+    var expected_col: usize = 0;
+    for (lines[0].chunks) |chunk| {
+        try std.testing.expect(std.unicode.utf8ValidateSlice(chunk.text));
+        try std.testing.expectEqual(expected_col, chunk.start_column);
+        expected_col = chunk.end_column;
+        if (chunk.y_offset == 0.0) {
+            try row0.appendSlice(allocator, chunk.text);
+        } else {
+            try row1.appendSlice(allocator, chunk.text);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 5), expected_col);
+    try std.testing.expectEqualStrings("aé😀", row0.items);
+    try std.testing.expectEqualStrings("bc", row1.items);
 }
