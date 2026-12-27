@@ -52,6 +52,38 @@ pub const ShownProcess = struct {
     }
 };
 
+/// The parts of `verde.toml` that decide what a start runs and where.
+pub const StartedProcess = struct {
+    command: []u8,
+    argv: std.ArrayList([]u8),
+    cwd: []u8,
+    hooks: ?stack_config.AgentProvider,
+
+    pub fn init(allocator: std.mem.Allocator, process: *const ManagedProcess) !StartedProcess {
+        const command = try allocator.dupe(u8, process.command);
+        errdefer allocator.free(command);
+        const cwd = try allocator.dupe(u8, process.cwd);
+        errdefer allocator.free(cwd);
+        var argv: std.ArrayList([]u8) = .empty;
+        errdefer ManagedProcess.deinitOwnedArgv(allocator, &argv);
+        for (process.argv.items) |arg| try appendOwnedString(allocator, &argv, arg);
+        return .{ .command = command, .argv = argv, .cwd = cwd, .hooks = process.hooksProvider() };
+    }
+
+    pub fn deinit(self: *StartedProcess, allocator: std.mem.Allocator) void {
+        allocator.free(self.command);
+        ManagedProcess.deinitOwnedArgv(allocator, &self.argv);
+        allocator.free(self.cwd);
+    }
+
+    pub fn is(self: *const StartedProcess, process: *const ManagedProcess) bool {
+        return std.mem.eql(u8, self.command, process.command) and
+            ManagedProcess.argvEqual(self.argv.items, process.argv.items) and
+            std.mem.eql(u8, self.cwd, process.cwd) and
+            std.meta.eql(self.hooks, process.hooksProvider());
+    }
+};
+
 pub const ManagedProcess = struct {
     name: []u8,
     kind: stack_config.ProcessKind,
@@ -83,6 +115,10 @@ pub const ManagedProcess = struct {
     dock_id: ?u32 = null,
     pane_id: ?WorkspacePaneId = null,
     explicit_stop: bool = false,
+    /// What the last start ran. An automatic restart runs nothing else.
+    started: ?StartedProcess = null,
+    /// The person knows that Verde doesn't restart it by itself any more.
+    restart_held: bool = false,
     muse_tracker: muse_tui.Tracker = .{},
 
     pub fn initFromDefinition(allocator: std.mem.Allocator, definition: stack_config.ProcessDefinition) !ManagedProcess {
@@ -168,7 +204,25 @@ pub const ManagedProcess = struct {
         self.watch.deinit(allocator);
         for (self.resources.items) |resource| allocator.free(resource);
         self.resources.deinit(allocator);
+        if (self.started) |*started| started.deinit(allocator);
         self.muse_tracker.deinit(allocator);
+    }
+
+    /// Takes over `started`.
+    pub fn setStarted(self: *ManagedProcess, allocator: std.mem.Allocator, started: StartedProcess) void {
+        if (self.started) |*previous| previous.deinit(allocator);
+        self.started = started;
+        self.restart_held = false;
+    }
+
+    /// Whether a start would run what the last one ran.
+    pub fn isAsStarted(self: *const ManagedProcess) bool {
+        return if (self.started) |*started| started.is(self) else false;
+    }
+
+    /// The agent whose hooks a start sets up. For Codex they add arguments.
+    fn hooksProvider(self: *const ManagedProcess) ?stack_config.AgentProvider {
+        return if (self.kind == .agent and self.hooks) self.provider else null;
     }
 
     /// What a start runs, as one text: the command, or its arguments with
@@ -1211,4 +1265,25 @@ test "legacy Companion cleanup preserves every non-pristine owner" {
     _ = try project.workspace_layout.createChatPane(allocator, 1);
     try std.testing.expect(!project.cleanupPristineLegacyCompanion(allocator));
     try std.testing.expectEqualStrings(companion.local_thread_id, project.companion_thread_local_id.?);
+}
+
+test "a process is as started until what a start runs changes" {
+    const allocator = std.testing.allocator;
+    const before: stack_config.ProcessDefinition = .{ .name = @constCast("codex"), .kind = .agent, .command = @constCast("codex"), .cwd = @constCast("."), .restart = .manual, .provider = .codex };
+    var process = try ManagedProcess.initFromDefinition(allocator, before);
+    defer process.deinit(allocator);
+    try std.testing.expect(!process.isAsStarted());
+    process.setStarted(allocator, try StartedProcess.init(allocator, &process));
+    // When it restarts isn't what it runs.
+    var after = before;
+    after.restart = .always;
+    after.notify = true;
+    try process.updateFromDefinition(allocator, after);
+    try std.testing.expect(process.isAsStarted());
+    // The hooks of Codex add arguments.
+    after.hooks = true;
+    try process.updateFromDefinition(allocator, after);
+    try std.testing.expect(!process.isAsStarted());
+    process.setStarted(allocator, try StartedProcess.init(allocator, &process));
+    try std.testing.expect(process.isAsStarted());
 }
