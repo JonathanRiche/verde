@@ -441,7 +441,7 @@ test "a key ends with its chat and its daemon" {
     try testing.expect(!(try one.registry.named(arena_state.allocator(), &kept)).?.supervised);
     two.deinit();
     try testing.expect(try one.good(&kept));
-    forgetConversation("c-a");
+    for ([_][]const u8{ "c-a", "c-low" }) |conversation| forgetConversation(conversation);
     try testing.expect(entries == null and !try one.good(&kept));
 }
 

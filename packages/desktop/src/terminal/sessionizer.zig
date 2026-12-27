@@ -48037,6 +48037,8 @@ test "a supervised agent's words go into no chat with full access unless the per
         harness: []const u8 = "local_cli",
         task_owner: []const u8 = "mcp",
         access_mode: ?[]const u8 = null,
+        // As the bridge sends it.
+        via_mcp: ?bool = true,
         _held_to_supervised: ?bool = null,
     };
     const codex = try t.works(arena, "codex", .codex, .supervised, "supervised");
@@ -48104,7 +48106,7 @@ test "a supervised agent's words go into no chat with full access unless the per
     // Also when it only became so after the check.
     for ([_][]const u8{ "chat.turn.steer", "chat.turn.mid_task_reply" }) |method|
         try std.testing.expectEqualStrings(action_gate.RAISED, G.says(try testPrRpc(daemon, arena, method, .{ .turn_id = wide.turn_id, .steer_id = "s-3", .prompt = "more", ._held_to_supervised = true })));
-    try std.testing.expectEqualStrings(action_gate.RAISED, G.says(try testPrRpc(daemon, arena, "chat.turn.start", Message{ .turn_id = "m-5", .local_thread_id = "full", .project_path = root, .access_mode = "full_access", ._held_to_supervised = true })));
+    try std.testing.expectEqualStrings(action_gate.RAISED, G.says(try testPrRpc(daemon, arena, "chat.turn.start", Message{ .turn_id = "m-5", .local_thread_id = "full", .project_path = root, .access_mode = "full_access", .via_mcp = null, ._held_to_supervised = true })));
 
     // One that waits stays supervised, whatever the chat becomes.
     const busy = try t.works(arena, "busy", .codex, .supervised, "supervised");
@@ -48335,13 +48337,14 @@ test "an agent that runs for a limited device beside the turns gets no more done
                 bridge[index] = (try ask(d, a, request_caller.METHOD_FILTER, .{}, caller)).object.get("result").?.object.get("refusal").? == .string;
                 held[index] = (try ask(d, a, action_gate.METHOD, .{ .tool = "start_process" }, caller)).object.get("result").?.object.get("refusal").? == .string;
             }
-            // And a chat it opens with full access.
+            // And a chat it opens, with whatever it may give.
             opened += 1;
             A.requests += 1;
             _ = try ask(d, a, store_protocol.METHOD_CHAT_THREAD_UPSERT, .{
                 .mutation = .{ .request_key = try a.print("beside-turns:{d}", .{A.requests}), .client_id = A.client[0..A.client_len] },
                 .workspace_id = "ws",
-                .thread = .{ .local_thread_id = try a.print("opened-{d}", .{opened}), .title = "New Chat", .provider = "codex", .harness = "local_cli", .access_mode = "full_access" },
+                .thread = .{ .local_thread_id = try a.print("opened-{d}", .{opened}), .title = "New Chat", .provider = "codex", .harness = "local_cli" },
+                .via_mcp = true,
             }, "{\"via_agent\":true,\"via_mcp\":true}");
         }
         fn ask(d: *Daemon, a: std.mem.Allocator, method: []const u8, params: anytype, caller: []const u8) !std.json.Value {
@@ -48399,7 +48402,7 @@ test "an agent that runs for a limited device beside the turns gets no more done
             try std.testing.expectEqual(limited, H.bridge[index]);
             try std.testing.expectEqual(supervised, H.held[index]);
         }
-        try std.testing.expectEqualStrings(if (supervised) "supervised" else "full_access", try A.saved(daemon, arena, try arena.print("opened-{d}", .{H.opened})));
+        try std.testing.expectEqualStrings(if (supervised) "supervised" else "unset", try A.saved(daemon, arena, try arena.print("opened-{d}", .{H.opened})));
         // Once it is over nothing is held back.
         const after = try testIssueResult(try H.ask(daemon, arena, request_caller.METHOD_FILTER, .{}, "{\"via_agent\":true}"));
         try std.testing.expect(after.get("refusal").? == .null);
@@ -49935,7 +49938,12 @@ test "the chats of a schedule get the level of the agent that made, changed or r
                 .repeat = .{ .kind = "interval", .every_minutes = 60 },
                 .access_mode = asked,
                 .chat_key = key,
+                .via_mcp = tool(key),
             });
+        }
+        /// Only a tool call has a key.
+        fn tool(key: ?[]const u8) ?bool {
+            return if (key != null) true else null;
         }
         fn made(reply: std.json.Value) !std.json.ObjectMap {
             return (try testIssueResult(reply)).get("schedule").?.object;
@@ -49945,7 +49953,7 @@ test "the chats of a schedule get the level of the agent that made, changed or r
         }
         /// The level of the chat a run opens, and of the turn in it.
         fn runs(d: *Daemon, a: std.mem.Allocator, id: []const u8, key: ?[]const u8) ![]const u8 {
-            const result = try testIssueResult(try testPrRpc(d, a, schedules.METHOD_RUN, .{ .id = id, .chat_key = key }));
+            const result = try testIssueResult(try testPrRpc(d, a, schedules.METHOD_RUN, .{ .id = id, .chat_key = key, .via_mcp = tool(key) }));
             const turn = try A.settled(d, result.get("turn_id").?.string);
             const chat = try A.saved(d, a, result.get("thread_id").?.string);
             try std.testing.expectEqual(!std.mem.eql(u8, chat, "supervised"), turn.request.access_mode == .full_access);
@@ -49982,7 +49990,7 @@ test "the chats of a schedule get the level of the agent that made, changed or r
     // Pausing changes no level, and nobody but a supervised agent does.
     const U = struct {
         fn update(d: *Daemon, a: std.mem.Allocator, id: []const u8, enabled: ?bool, prompt: ?[]const u8, key: ?[]const u8) !std.json.Value {
-            return try testPrRpc(d, a, schedules.METHOD_UPDATE, .{ .id = id, .enabled = enabled, .prompt = prompt, .chat_key = key });
+            return try testPrRpc(d, a, schedules.METHOD_UPDATE, .{ .id = id, .enabled = enabled, .prompt = prompt, .chat_key = key, .via_mcp = P.tool(key) });
         }
     };
     try std.testing.expectEqualStrings("full_access", P.level(try P.made(try U.update(&daemon, arena, boss_id, false, null, careful_key))));
@@ -49993,7 +50001,7 @@ test "the chats of a schedule get the level of the agent that made, changed or r
         try std.testing.expectEqualStrings("supervised", P.level(try P.made(try U.update(&daemon, arena, hand_id, null, "Again", key))));
     // Only the user gives it back.
     const back = .{ .id = hand_id, .access_mode = @as([]const u8, "full_access") };
-    try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(try testPrRpc(&daemon, arena, schedules.METHOD_UPDATE, .{ .id = hand_id, .access_mode = back.access_mode, .chat_key = boss_key })));
+    try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(try testPrRpc(&daemon, arena, schedules.METHOD_UPDATE, .{ .id = hand_id, .access_mode = back.access_mode, .chat_key = boss_key, .via_mcp = true })));
     try std.testing.expectEqualStrings("full_access", P.level(try P.made(try testPrRpc(&daemon, arena, schedules.METHOD_UPDATE, back))));
     try std.testing.expectEqualStrings("full", try P.runs(&daemon, arena, hand_id, null));
 }
@@ -50091,7 +50099,7 @@ test "an agent that could be a supervised chat changes, uses up and hides nothin
             }
         }
     };
-    const guesses = [_]P.Marks{ .{ .via_mcp = true }, .{ .via_agent = true } };
+    const guesses = [_]P.Marks{.{ .via_mcp = true }};
     const keyed: P.Marks = .{ .via_mcp = true, .chat_key = boss_key };
     const careful: P.Marks = .{ .via_mcp = true, .chat_key = careful_key };
 
@@ -50107,6 +50115,19 @@ test "an agent that could be a supervised chat changes, uses up and hides nothin
         try P.refused(try P.update(&daemon, arena, nightly, edit, marks), "a supervised chat it could be is running. Try again when that chat has ended");
         try std.testing.expectEqualDeep(before, try P.stored(&daemon, arena, nightly));
     };
+    // The `verde` command shows nothing at all, so there it changes nothing.
+    {
+        const by_command: P.Marks = .{ .via_agent = true };
+        const schedules_before = try P.count(&daemon, arena);
+        for ([_]std.json.Value{
+            try P.update(&daemon, arena, nightly, .{ .name = "CI" }, by_command),
+            try P.update(&daemon, arena, nightly, .{ .prompt = "Do more" }, by_command),
+            try P.run(&daemon, arena, nightly, by_command),
+            try P.create(&daemon, arena, "codex", false, "supervised", by_command),
+        }) |reply| try P.refused(reply, "Verde can't tell which chat runs this command");
+        try std.testing.expectEqualDeep(before, try P.stored(&daemon, arena, nightly));
+        try std.testing.expectEqual(schedules_before, try P.count(&daemon, arena));
+    }
     // Nobody else is held up: the user, and an agent that shows who it is.
     _ = try testIssueResult(try P.update(&daemon, arena, nightly, .{ .prompt = "Check it" }, .{}));
     try P.told(try P.update(&daemon, arena, nightly, .{ .prompt = "Do more" }, keyed), "full_access", "keep full access");
@@ -51722,11 +51743,12 @@ test "a caller token and a chat key are hidden wherever an agent's words come in
         }
     };
     const asking = try std.Thread.spawn(.{}, Ask.run, .{ working, input });
-    const paused = while (true) {
-        lockTurn(working);
-        const body = if (working.pending_approval) |approval| try arena.dupe(u8, approval.body) else null;
-        working.mutex.unlock();
-        if (body) |text| break text;
+    const call_id, const paused = while (true) {
+        {
+            lockTurn(working);
+            defer working.mutex.unlock();
+            if (working.pending_approval) |approval| break .{ try arena.dupe(u8, approval.call_id), try arena.dupe(u8, approval.body) };
+        }
         sleepMs(5);
     };
     try T.clean(paused, &secrets);
@@ -51734,7 +51756,7 @@ test "a caller token and a chat key are hidden wherever an agent's words come in
     // The reviewer's way in: read the running turn, take the token, answer
     // with it. There is nothing to take.
     try T.clean(try T.reply(&daemon, arena, "chat.turn.tail", .{ .turn_id = "turn-juniper" }), &secrets);
-    try std.testing.expect(try H.answer(&daemon, arena, "turn-juniper", "deny", .{}) == null);
+    try std.testing.expectEqualStrings("", testPrErrorCode(try testPrRpc(&daemon, arena, "chat.turn.approve", .{ .turn_id = "turn-juniper", .call_id = call_id, .decision = "deny" })));
     asking.join();
 
     // What is kept once the turn is done, and what a chat reads back.

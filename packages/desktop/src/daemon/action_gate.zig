@@ -780,7 +780,7 @@ test "a page's own check knows the same addresses, and a gateway that is gone is
     for ([_][]const u8{ "http://127.0.0.1:7500", "https://desk.tail.ts.net/icon.png", "http://desk.local:7501/x", "https://verde.example:8443" }) |url| try testing.expect(isOwnPage(url, facts));
     for ([_][]const u8{ "http://localhost:3000", "https://verde.example", "http://example.com:7500" }) |url| try testing.expect(!isOwnPage(url, facts));
     const guard = try pageGuardAlloc(arena, facts);
-    for ([_][]const u8{ "\"desk.tail.ts.net:443\"", "\"verde.example:8443\"", "[\"7420\",\"7500\",\"7501\"]", "name=\"desk\"", OWN_PAGE, NOT_WEB }) |part| {
+    for ([_][]const u8{ "\"desk.tail.ts.net:443\"", "\"verde.example:8443\"", "[\"7420\",\"7501\",\"7500\",\"443\"]", "name=\"desk\"", OWN_PAGE, NOT_WEB }) |part| {
         errdefer std.debug.print("{s} is missing in {s}\n", .{ part, guard });
         try testing.expect(std.mem.indexOf(u8, guard, part) != null);
     }
