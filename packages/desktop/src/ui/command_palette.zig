@@ -381,8 +381,9 @@ pub fn registerHits(
 /// Updates the hovered result row from the retained modal hits.
 pub fn updateHover(state: *runtime.AppState, x: f32, y: f32) void {
     if (!state.command_controller.open) {
-        if (hovered_row != null) {
+        if (hovered_row != null or hovered_gear != null) {
             hovered_row = null;
+            hovered_gear = null;
             state.markDirty();
         }
         return;
@@ -722,29 +723,36 @@ fn computeLayout(state: *runtime.AppState, width: f32, height: f32) void {
     // Row geometry: headers are shorter than selectable rows. A leading
     // section label gets 8px of air below the scope line.
     const lead: f32 = if (result_count > 0 and results[0].ref == .header) theme.scaledUi(8.0) else 0.0;
-    var y = list_rect.y - scroll_y + lead;
+    var content_h: f32 = lead;
     var i: usize = 0;
     while (i < result_count) : (i += 1) {
-        const h = if (results[i].ref == .header) theme.scaledUi(HEADER_H_CSS) else theme.scaledUi(ROW_H_CSS);
-        row_rects[i] = .{ .x = list_rect.x, .y = y, .w = list_rect.w, .h = h };
-        y += h;
+        content_h += if (results[i].ref == .header) theme.scaledUi(HEADER_H_CSS) else theme.scaledUi(ROW_H_CSS);
     }
-    const content_h = y + scroll_y - list_rect.y;
     max_scroll_y = @max(content_h - list_rect.h, 0.0);
     scroll_y = theme.clampf(scroll_y, 0.0, max_scroll_y);
 
-    if (reveal_selected) {
-        reveal_selected = false;
-        ensureSelectedVisible(state);
-    }
-
-    // Re-derive row rects after any scroll adjustment so hits match visuals.
-    y = list_rect.y - scroll_y + lead;
+    var y = list_rect.y - scroll_y + lead;
     i = 0;
     while (i < result_count) : (i += 1) {
         const h = if (results[i].ref == .header) theme.scaledUi(HEADER_H_CSS) else theme.scaledUi(ROW_H_CSS);
         row_rects[i] = .{ .x = list_rect.x, .y = y, .w = list_rect.w, .h = h };
         y += h;
+    }
+
+    if (reveal_selected) {
+        reveal_selected = false;
+        const prev_scroll_y = scroll_y;
+        ensureSelectedVisible(state);
+        if (scroll_y != prev_scroll_y) {
+            // Re-derive row rects after scroll adjustment so hits match visuals.
+            y = list_rect.y - scroll_y + lead;
+            i = 0;
+            while (i < result_count) : (i += 1) {
+                const h = if (results[i].ref == .header) theme.scaledUi(HEADER_H_CSS) else theme.scaledUi(ROW_H_CSS);
+                row_rects[i] = .{ .x = list_rect.x, .y = y, .w = list_rect.w, .h = h };
+                y += h;
+            }
+        }
     }
 
     computeActionMenuLayout(state);
@@ -4124,4 +4132,72 @@ test "searching command palette for connections or machines opens Machines setti
     try std.testing.expectEqual(settings_controller.Category.connections, state.settings_controller.active_category);
     settings_controller.cancelSettingsModal(&state);
     result_count = 0;
+}
+
+test {
+    _ = sidebar;
+    _ = text_measure;
+    _ = @import("../theme/package.zig");
+}
+
+test "closing command palette clears hovered_gear alongside hovered_row" {
+    const storage_mod = @import("../state/storage.zig");
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try runtime.AppState.init(allocator, &storage, @import("../app/config.zig").AppConfig{}, .{ .gl_texture_uploads_enabled = false, .browser_textures_enabled = false });
+    defer {
+        state.lifecycle.clearDirty();
+        state.deinit();
+        hovered_row = null;
+        hovered_gear = null;
+    }
+
+    state.command_controller.open = false;
+    hovered_row = null;
+    hovered_gear = 2;
+    updateHover(&state, 0.0, 0.0);
+    try std.testing.expectEqual(@as(?usize, null), hovered_gear);
+}
+
+test "command palette computeLayout clamps scroll_y before revealing selected row" {
+    const storage_mod = @import("../state/storage.zig");
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try runtime.AppState.init(allocator, &storage, @import("../app/config.zig").AppConfig{}, .{ .gl_texture_uploads_enabled = false, .browser_textures_enabled = false });
+    defer {
+        state.lifecycle.clearDirty();
+        state.deinit();
+        result_count = 0;
+        scroll_y = 0.0;
+        reveal_selected = false;
+    }
+
+    theme.applyTheme(1.0);
+    state.openCommandPalette(null);
+    // A low window, so the built-in rows alone need scrolling.
+    computeLayout(&state, 1280.0, 400.0);
+    try std.testing.expect(result_count > 6);
+    try std.testing.expect(max_scroll_y > 0.0);
+
+    // Select the last row and start with scroll_y far above max_scroll_y.
+    const last_idx = result_count - 1;
+    state.command_controller.selected = last_idx;
+    scroll_y = max_scroll_y + 1000.0;
+    reveal_selected = true;
+    computeLayout(&state, 1280.0, 400.0);
+
+    // After clamping and revealing the last row, it must remain visible inside list_rect.
+    const row = row_rects[last_idx];
+    try std.testing.expect(row.y >= list_rect.y - 0.5);
+    try std.testing.expect(row.y + row.h <= list_rect.y + list_rect.h + 0.5);
 }
