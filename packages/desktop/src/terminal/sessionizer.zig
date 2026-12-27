@@ -58396,12 +58396,13 @@ test "once a Stop is confirmed, no request that wasn't let through before gets a
             defer one.join();
             const two = try std.Thread.spawn(.{}, Round.takes, .{ &round, 1 });
             defer two.join();
-            const person = try std.Thread.spawn(.{}, Round.approves, .{&round});
-            defer person.join();
+            // Now and then the person only answers after the Stop.
+            const person: ?std.Thread = if (number % 20 == 0) null else try std.Thread.spawn(.{}, Round.approves, .{&round});
+            defer if (person) |thread| thread.join();
             // Before, between and after the two answers.
             for (0..number % 20) |_| std.Thread.yield() catch {};
-            // How far they are by then depends on the machine. Sometimes both
-            // have to be through, for the check at the end.
+            // How far they are by then depends on the machine, so now and then
+            // both have to be through.
             if (number % 20 == 19) for (0..10_000) |_| {
                 if (round.before.load(.monotonic) == 2) break;
                 std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
@@ -58409,6 +58410,7 @@ test "once a Stop is confirmed, no request that wasn't let through before gets a
             const confirmed = testPrRpc(&t.daemon, arena, "chat.turn.cancel", .{ .turn_id = ApprovalQueueTest.TURN });
             round.stopped.store(true, .release);
             try std.testing.expectEqualStrings("", testPrErrorCode(try confirmed));
+            if (person == null) for (round.ids) |id| try std.testing.expect((try t.answer(arena, id, "approve")).len > 0);
         }
         try std.testing.expectEqual(0, round.late.load(.monotonic));
         try std.testing.expectEqual(0, t.open());
