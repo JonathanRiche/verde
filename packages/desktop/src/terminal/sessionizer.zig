@@ -49606,8 +49606,7 @@ test "what a supervised chat left running opens, schedules and does no more than
         fn json(self: @This(), value: anytype) ![]const u8 {
             return std.json.Stringify.valueAlloc(self.a, value, .{ .emit_null_optional_fields = false });
         }
-        /// The level of the schedule, or of the run.
-        fn schedule(self: @This(), method: []const u8, id: ?[]const u8, said: ?Says) !struct { id: []const u8, level: []const u8 } {
+        fn sends(self: @This(), method: []const u8, id: ?[]const u8, said: ?Says) !std.json.Value {
             const running = std.mem.eql(u8, method, schedules.METHOD_RUN);
             var params = try std.json.parseFromSliceLeaky(std.json.Value, self.a, if (id) |known|
                 try self.json(.{ .id = known, .prompt = if (running) null else @as(?[]const u8, "Do more") })
@@ -49617,10 +49616,16 @@ test "what a supervised chat left running opens, schedules and does no more than
                 const extra = try std.json.parseFromSliceLeaky(std.json.Value, self.a, try self.json(marks), .{});
                 for (extra.object.keys(), extra.object.values()) |name, value| try params.object.put(self.a, name, value);
             }
-            const result = try testIssueResult(try testPrRpc(self.d, self.a, method, params));
-            if (running) {
-                _ = try A.settled(self.d, result.get("turn_id").?.string);
-                return .{ .id = id.?, .level = result.get(access_level.FIELD).?.string };
+            return testPrRpc(self.d, self.a, method, params);
+        }
+        /// The level of the schedule, or what the run's agent worked with.
+        fn schedule(self: @This(), method: []const u8, id: ?[]const u8, said: ?Says) !struct { id: []const u8, level: []const u8 } {
+            const result = try testIssueResult(try self.sends(method, id, said));
+            if (std.mem.eql(u8, method, schedules.METHOD_RUN)) {
+                const level = @tagName((try A.settled(self.d, result.get("turn_id").?.string)).request.access_mode);
+                // Only an agent is told.
+                if (said != null) try std.testing.expectEqualStrings(level, result.get(access_level.FIELD).?.string) else try std.testing.expect(!result.contains(access_level.FIELD));
+                return .{ .id = id.?, .level = level };
             }
             const made = result.get("schedule").?.object;
             return .{ .id = made.get("id").?.string, .level = if (made.get(access_level.FIELD)) |value| value.string else "unset" };
@@ -49677,6 +49682,13 @@ test "what a supervised chat left running opens, schedules and does no more than
             try G.starts(G.says(written), text);
         } else try std.testing.expect(answer.refusal == null);
 
+        // The bridge asks the person about its tools; nobody could be asked
+        // about a command.
+        if (refusal != null and said.via_mcp == null) {
+            for ([_][]const u8{ schedules.METHOD_RUN, schedules.METHOD_CREATE, schedules.METHOD_UPDATE }) |method|
+                try G.starts(G.says(try s.sends(method, if (std.mem.eql(u8, method, schedules.METHOD_CREATE)) null else by_hand.id, said)), refusal.?);
+            continue;
+        }
         // A schedule keeps no level that is a guess, so that one is refused.
         try std.testing.expectEqualStrings(@tagName(level), (try s.schedule(schedules.METHOD_RUN, by_hand.id, said)).level);
         if (std.mem.eql(u8, said.codex_call orelse "", "c-new ")) continue;
@@ -49690,9 +49702,9 @@ test "what a supervised chat left running opens, schedules and does no more than
     const proven = try arena.print("{s},\"agent_access\":\"supervised\"}}", .{own_key[0 .. own_key.len - 1]});
     try std.testing.expect((try G.check(daemon, arena, .{ .tool = "start_process" }, proven)).refusal == null);
 
-    // As it is sent: the mark beside the params is enough, but it makes no agent
-    // of a person's call.
-    for ([_][]const u8{ "true", "null" }, [_][]const u8{ "supervised", "unset" }) |via_agent, level| {
+    // As it is sent: the mark beside the params is enough. A person's call has
+    // none.
+    for ([_][]const u8{ "true", "null" }) |via_agent| {
         const shell = try request_caller.markAlloc(std.testing.allocator, "{}", .{ .agent_access = "supervised", .agent_conversations = "c-low" });
         defer request_caller.freeMarked(std.testing.allocator, shell);
         const thread = try arena.print("sent-{s}", .{via_agent});
@@ -49700,7 +49712,7 @@ test "what a supervised chat left running opens, schedules and does no more than
             \\{{"id":1,"method":"chat.thread.upsert","params":{{"mutation":{{"request_key":"{s}","client_id":"{s}"}},"workspace_id":"ws","thread":{{"local_thread_id":"{s}","title":"t","provider":"codex","harness":"local_cli"}},"via_agent":{s}}}{s}
         , .{ thread, A.client[0..A.client_len], thread, via_agent, shell[1..] });
         std.testing.allocator.free(try daemon.handleRequest(raw));
-        try std.testing.expectEqualStrings(level, try A.saved(daemon, arena, thread));
+        try std.testing.expectEqualStrings("supervised", try A.saved(daemon, arena, thread));
     }
 
     // While it runs it asks as before, and its own report still goes out.
@@ -52763,9 +52775,11 @@ test "an agent reports, blocks and asks only for its own chat" {
     try std.testing.expect(try r.sentUp() > 0);
     try std.testing.expectEqualStrings("", try r.send("chat.tasks.blocked", .{ .task_id = "worker-before", .reason = "Which one?" }, by_worker));
     try std.testing.expectEqualStrings("Which one?", worker.blocked_reason.?);
-    // The user's own calls carry no mark, and an unknown turn is still unknown.
+    // The user's own calls carry no mark, and a turn that isn't there gets the
+    // same answer for everybody.
     try r.goes("works-worker", NOBODY);
-    try std.testing.expectEqualStrings("resource_not_found", try r.send("chat.tasks.milestone", .{ .task_id = "never", .summary = "x" }, by_peer));
+    for ([_][]const u8{ by_peer, NOBODY }) |caller|
+        try std.testing.expectEqualStrings("ResourceNotFound", G.says(try G.asks(d, arena, "chat.tasks.milestone", .{ .task_id = "never", .summary = "x" }, caller)));
 
     // A question goes the same way up.
     const form = .{ .thread_id = "solo", .turn_id = "works-solo", .title = "Which one?", .questions = .{.{ .id = "q", .question = "Pick one", .kind = "single", .options = .{ .{ .id = "a", .label = "A" }, .{ .id = "b", .label = "B" } } }} };
@@ -53172,12 +53186,14 @@ test "a user's message that names no level runs at its chat's and leaves that as
     defer detachTestStoreService(&daemon);
     const A = AccessTest;
     try A.addWorkspace(&daemon, root);
+    const desktop = try A.device(&daemon, arena, null);
+    const limited = try A.device(&daemon, arena, .supervised);
 
     const S = struct {
         fn send(d: *Daemon, a: std.mem.Allocator, turn_id: []const u8, workspace_id: []const u8, chat: []const u8, named: ?std.json.Value, device: ?[]const u8) !std.json.Value {
             var params: std.json.ObjectMap = .empty;
             for ([_][2][]const u8{
-                .{ "turn_id", turn_id }, .{ "workspace_id", workspace_id }, .{ "local_thread_id", chat }, .{ "project_path", "/tmp" },
+                .{ "turn_id", turn_id }, .{ "workspace_id", workspace_id }, .{ "local_thread_id", chat }, .{ "project_path", d.pref_path },
                 .{ "prompt", "work" },   .{ "thread_title", "Work" },       .{ "provider", "codex" },     .{ "harness", "local_cli" },
             }) |field| try params.put(a, field[0], .{ .string = field[1] });
             if (named) |value| try params.put(a, access_level.FIELD, value);
@@ -53197,6 +53213,7 @@ test "a user's message that names no level runs at its chat's and leaves that as
         named: ?std.json.Value = null,
         device: ?[]const u8 = null,
         runs: access_level.Level,
+        /// What the chat has then, when that is something else.
         after: ?[]const u8 = null,
     };
     for ([_]Case{
@@ -53205,7 +53222,7 @@ test "a user's message that names no level runs at its chat's and leaves that as
         .{ .chat = "supervised", .named = .{ .string = "" }, .runs = .supervised },
         .{ .chat = "supervised", .named = .{ .string = "everything" }, .runs = .supervised },
         .{ .chat = "supervised", .named = .{ .integer = 1 }, .runs = .supervised },
-        .{ .chat = "supervised", .device = "phone", .runs = .supervised },
+        .{ .chat = "supervised", .device = desktop, .runs = .supervised },
         .{ .chat = "full_access", .runs = .full_access },
         .{ .chat = "full_access", .named = .{ .string = "everything" }, .runs = .full_access },
         .{ .chat = null, .runs = .full_access },
@@ -53215,8 +53232,8 @@ test "a user's message that names no level runs at its chat's and leaves that as
         .{ .chat = "supervised", .named = .{ .string = "full_access" }, .runs = .full_access },
         .{ .chat = "full_access", .named = .{ .string = "supervised" }, .runs = .supervised },
         .{ .chat = "missing", .named = .{ .string = "supervised" }, .runs = .supervised },
-        // A device limited to supervised always names it (paired_clients.zig).
-        .{ .chat = "full_access", .named = .{ .string = "supervised" }, .device = "limited", .runs = .supervised },
+        // What a limited device names is no choice for the chat.
+        .{ .chat = "full_access", .named = .{ .string = "supervised" }, .device = limited, .runs = .supervised, .after = "full_access" },
     }, 0..) |case, index| {
         errdefer std.debug.print("case {d}\n", .{index});
         const chat = try std.fmt.allocPrint(arena, "chat-{d}", .{index});
@@ -53227,7 +53244,7 @@ test "a user's message that names no level runs at its chat's and leaves that as
             const turn_id = try std.fmt.allocPrint(arena, "turn-{d}-{d}", .{ index, round });
             _ = try testIssueResult(try S.send(&daemon, arena, turn_id, "ws", chat, case.named, case.device));
             try std.testing.expectEqual(case.runs, (try A.settled(&daemon, turn_id)).request.access_mode);
-            try std.testing.expectEqualStrings(@tagName(case.runs), try A.saved(&daemon, arena, chat));
+            try std.testing.expectEqualStrings(case.after orelse @tagName(case.runs), try A.saved(&daemon, arena, chat));
         }
     }
 
@@ -53253,12 +53270,12 @@ test "a user's message that names no level runs at its chat's and leaves that as
         .workspace_id = companions.HOME_WORKSPACE_ID,
         .local_thread_id = juniper.thread_id,
         .prompt = "hello",
-        ._gateway_actor = .{ .device_id = "desktop" },
+        ._gateway_actor = .{ .device_id = desktop },
     });
     try std.testing.expectEqualStrings("invalid_params", testPrErrorCode(short));
     try std.testing.expectEqual(access_level.Level.supervised, (try HomeChat.level(&daemon, arena, juniper.thread_id)).?);
     // With the rest filled in and still no level.
-    _ = try testIssueResult(try S.send(&daemon, arena, "to-juniper", companions.HOME_WORKSPACE_ID, juniper.thread_id, null, "desktop"));
+    _ = try testIssueResult(try S.send(&daemon, arena, "to-juniper", companions.HOME_WORKSPACE_ID, juniper.thread_id, null, desktop));
     try std.testing.expectEqual(access_level.Level.supervised, (try A.settled(&daemon, "to-juniper")).request.access_mode);
     try std.testing.expectEqual(access_level.Level.supervised, (try HomeChat.level(&daemon, arena, juniper.thread_id)).?);
 }
