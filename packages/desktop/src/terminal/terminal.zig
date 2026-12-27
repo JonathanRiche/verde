@@ -965,8 +965,9 @@ pub const Dock = struct {
             true;
 
         if (cwd_changed) {
+            const next_cwd = try allocator.dupe(u8, project_path);
             if (self.cwd) |cwd| allocator.free(cwd);
-            self.cwd = try allocator.dupe(u8, project_path);
+            self.cwd = next_cwd;
         }
 
         if (cwd_changed or self.session_dock_id != dock_id) self.orphan_prune_done = false;
@@ -977,8 +978,9 @@ pub const Dock = struct {
             else
                 true;
             if (pref_changed) {
+                const next_pref = try allocator.dupe(u8, path);
                 if (self.pref_path) |existing| allocator.free(existing);
-                self.pref_path = try allocator.dupe(u8, path);
+                self.pref_path = next_pref;
                 self.orphan_prune_done = false;
             }
         }
@@ -1012,8 +1014,9 @@ pub const Dock = struct {
         pref_path: ?[]const u8,
         dock_id: u32,
     ) !void {
+        const next_cwd = try allocator.dupe(u8, cwd);
         if (self.cwd) |old_cwd| allocator.free(old_cwd);
-        self.cwd = try allocator.dupe(u8, cwd);
+        self.cwd = next_cwd;
         self.session_dock_id = dock_id;
         if (pref_path) |path| {
             const pref_changed = if (self.pref_path) |existing|
@@ -1021,8 +1024,9 @@ pub const Dock = struct {
             else
                 true;
             if (pref_changed) {
+                const next_pref = try allocator.dupe(u8, path);
                 if (self.pref_path) |existing| allocator.free(existing);
-                self.pref_path = try allocator.dupe(u8, path);
+                self.pref_path = next_pref;
             }
         }
         for (self.tabs.items) |*tab| try self.queuePaneSessionTeardowns(allocator, tab.root, .restarted);
@@ -1963,13 +1967,15 @@ pub const Dock = struct {
     }
 
     fn buildSinglePaneTab(self: *Dock, allocator: std.mem.Allocator) !Tab {
-        const tab = try self.buildSinglePaneTabWithoutSession(allocator);
+        var tab = try self.buildSinglePaneTabWithoutSession(allocator);
+        errdefer tab.deinit(allocator);
         try self.ensureSessionsInNode(allocator, tab.root);
         return tab;
     }
 
     fn buildSinglePaneTabWithRevivePolicy(self: *Dock, allocator: std.mem.Allocator, revive_policy: TerminalRevivePolicy) !Tab {
-        const tab = try self.buildSinglePaneTabWithoutSession(allocator);
+        var tab = try self.buildSinglePaneTabWithoutSession(allocator);
+        errdefer tab.deinit(allocator);
         setRevivePolicyInNode(tab.root, revive_policy);
         try self.ensureSessionsInNode(allocator, tab.root);
         return tab;
@@ -1986,9 +1992,10 @@ pub const Dock = struct {
     }
 
     fn createLeafNode(self: *Dock, allocator: std.mem.Allocator, ensure_session: bool) !*PaneNode {
+        const pane_id = try self.allocatePaneId();
         const node = try allocator.create(PaneNode);
-        errdefer allocator.destroy(node);
-        node.* = .{ .leaf = .{ .id = try self.allocatePaneId(), .session = null } };
+        node.* = .{ .leaf = .{ .id = pane_id, .session = null } };
+        errdefer deinitPaneNode(node, allocator);
         if (ensure_session) {
             try self.ensureLeafSession(allocator, &node.leaf);
         }
@@ -3059,7 +3066,8 @@ const UnixSession = struct {
             .max_scrollback_bytes = 10_000_000,
             .kitty_image_storage_limit = KITTY_IMAGE_STORAGE_LIMIT,
         });
-        errdefer terminal.deinit(allocator);
+        var terminal_moved = false;
+        errdefer if (!terminal_moved) terminal.deinit(allocator);
         configureTerminalTheme(allocator, &terminal);
         try terminal.setPwd(options.cwd);
 
@@ -3082,6 +3090,9 @@ const UnixSession = struct {
                 .launch_label = launch_label,
                 .created_at_ms = platform_runtime.unixTimestampMs(),
             };
+            terminal_moved = true;
+            errdefer self.terminal.deinit(allocator);
+            errdefer self.render_state.deinit(allocator);
             self.stream = self.terminal.vtStream();
             self.stream.handler.effects.write_pty = &UnixSession.streamWritePty;
             self.stream.handler.effects.clipboard_write = &UnixSession.streamClipboard;
@@ -3095,6 +3106,10 @@ const UnixSession = struct {
         }
 
         if (options.pref_path != null and options.session_id != null) {
+            const session_id = try allocator.dupe(u8, options.session_id.?);
+            errdefer allocator.free(session_id);
+            const pref_path = try allocator.dupe(u8, options.pref_path.?);
+            errdefer allocator.free(pref_path);
             self.* = .{
                 .backend = .daemon,
                 .master_fd = -1,
@@ -3108,10 +3123,15 @@ const UnixSession = struct {
                 .cell_height = CELL_PIXEL_HEIGHT,
                 .launch_kind = options.profile.kind,
                 .launch_label = launch_label,
-                .session_id = try allocator.dupe(u8, options.session_id.?),
-                .pref_path = try allocator.dupe(u8, options.pref_path.?),
+                .session_id = session_id,
+                .pref_path = pref_path,
                 .created_at_ms = platform_runtime.unixTimestampMs(),
             };
+            terminal_moved = true;
+            errdefer self.terminal.deinit(allocator);
+            errdefer self.render_state.deinit(allocator);
+            errdefer self.output_ring.deinit(allocator);
+            errdefer self.last_daemon_tail_response.deinit(allocator);
             self.stream = self.terminal.vtStream();
             self.stream.handler.effects.write_pty = &UnixSession.streamWritePty;
             self.stream.handler.effects.clipboard_write = &UnixSession.streamClipboard;
@@ -3120,9 +3140,7 @@ const UnixSession = struct {
             self.stream.handler.effects.xtversion = &UnixSession.streamXtVersion;
             self.stream.handler.effects.color_scheme = &UnixSession.streamColorScheme;
             errdefer self.stream.deinit();
-            errdefer if (self.session_id) |session_id| allocator.free(session_id);
             errdefer if (self.attach_id) |attach_id| allocator.free(attach_id);
-            errdefer if (self.pref_path) |pref_path| allocator.free(pref_path);
 
             try self.attachDaemonSession(allocator, options);
             self.parser_log_enabled = std.c.getenv("VERDE_TERMINAL_PARSER_LOG") != null;
@@ -3156,6 +3174,9 @@ const UnixSession = struct {
             .launch_label = launch_label,
             .created_at_ms = platform_runtime.unixTimestampMs(),
         };
+        terminal_moved = true;
+        errdefer self.terminal.deinit(allocator);
+        errdefer self.render_state.deinit(allocator);
         self.stream = self.terminal.vtStream();
         self.stream.handler.effects.write_pty = &UnixSession.streamWritePty;
         self.stream.handler.effects.clipboard_write = &UnixSession.streamClipboard;
@@ -4617,9 +4638,8 @@ const UnixSession = struct {
 
         var lines = std.mem.splitScalar(u8, content, '\n');
         while (lines.next()) |raw_line| {
-            const no_comment = if (std.mem.indexOfScalar(u8, raw_line, '#')) |index| raw_line[0..index] else raw_line;
-            const line = std.mem.trim(u8, no_comment, " \t\r");
-            if (line.len == 0) continue;
+            const line = std.mem.trim(u8, raw_line, " \t\r");
+            if (line.len == 0 or line[0] == '#') continue;
             const equals = std.mem.indexOfScalar(u8, line, '=') orelse continue;
             const key = std.mem.trim(u8, line[0..equals], " \t\r");
             const value = std.mem.trim(u8, line[equals + 1 ..], " \t\r");
@@ -4702,12 +4722,17 @@ const UnixSession = struct {
         if (self.exit_status != null) return false;
 
         var status: c_int = 0;
-        const wait_result = std.c.waitpid(self.child_pid, &status, std.c.W.NOHANG);
-        if (wait_result == 0) return false;
-
-        self.running = false;
-        self.exit_status = @intCast(status);
-        return true;
+        while (true) {
+            const wait_result = std.c.waitpid(self.child_pid, &status, std.c.W.NOHANG);
+            if (wait_result == 0) return false;
+            if (wait_result < 0) {
+                if (std.posix.errno(wait_result) == .INTR) continue;
+                return false;
+            }
+            self.running = false;
+            self.exit_status = @intCast(status);
+            return true;
+        }
     }
 
     fn applyWinsize(self: *UnixSession) void {
@@ -5925,7 +5950,7 @@ fn commandForProfile(allocator: std.mem.Allocator, profile: TerminalLaunchProfil
         .claude => dupeCommand(allocator, &.{"claude"}),
         .opencode => dupeCommand(allocator, &.{"opencode"}),
         .codex => dupeCommand(allocator, &.{"codex"}),
-        .cursor => dupeCommand(allocator, &.{"cursor"}),
+        .cursor => dupeCommand(allocator, &.{"cursor-agent"}),
         .custom => {
             if (profile.command.len == 0) return error.EmptyTerminalLaunchCommand;
             return dupeCommand(allocator, profile.command);
@@ -6432,4 +6457,138 @@ fn repeatString(comptime s: []const u8, comptime n: usize) *const [s.len * n:0]u
         break :blk buf;
     };
     return &repeated;
+}
+
+test "dock context and restart preserve existing paths when allocation fails" {
+    const gpa = std.testing.allocator;
+    {
+        var dock: Dock = .{};
+        defer dock.deinit(gpa);
+        dock.cwd = try gpa.dupe(u8, "/old/cwd");
+        dock.pref_path = try gpa.dupe(u8, "/old/pref");
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+        try std.testing.expectError(error.OutOfMemory, dock.ensureSessionWithContext(failing.allocator(), "/new/cwd", "/new/pref", 1));
+        try std.testing.expectEqualStrings("/old/cwd", dock.cwd.?);
+        try std.testing.expectEqualStrings("/old/pref", dock.pref_path.?);
+    }
+    {
+        var dock: Dock = .{};
+        defer dock.deinit(gpa);
+        dock.cwd = try gpa.dupe(u8, "/old/cwd");
+        dock.pref_path = try gpa.dupe(u8, "/old/pref");
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+        try std.testing.expectError(error.OutOfMemory, dock.restartWithProfileContext(failing.allocator(), "/new/cwd", .{}, "/new/pref", 1));
+        try std.testing.expectEqualStrings("/old/cwd", dock.cwd.?);
+        try std.testing.expectEqualStrings("/old/pref", dock.pref_path.?);
+    }
+}
+
+test "dock tab and leaf creation clean up owned fields when session creation fails" {
+    if (!SESSION_SUPPORTED) return;
+    const gpa = std.testing.allocator;
+    var dock: Dock = .{
+        .launch_profile = .{ .kind = .custom, .label = "CustomTool", .command = &.{} },
+    };
+    defer dock.deinit(gpa);
+    dock.cwd = try gpa.dupe(u8, "/tmp");
+
+    try std.testing.expectError(error.EmptyTerminalLaunchCommand, dock.buildSinglePaneTab(gpa));
+    try std.testing.expectError(error.EmptyTerminalLaunchCommand, dock.buildSinglePaneTabWithRevivePolicy(gpa, .restart));
+    try std.testing.expectError(error.EmptyTerminalLaunchCommand, dock.createLeafNode(gpa, true));
+}
+
+test "unix session creation cleans up allocations when setup fails" {
+    if (!SESSION_SUPPORTED) return;
+    const gpa = std.testing.allocator;
+    // Exercise failure on every allocation in remote creation (including render state).
+    var fail_index: usize = 0;
+    while (fail_index < 64) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_index });
+        const result = UnixSession.create(failing.allocator(), .{
+            .cwd = "/tmp",
+            .cols = 40,
+            .rows = 12,
+            .remote = true,
+        });
+        if (result) |session| {
+            session.deinit(failing.allocator());
+            failing.allocator().destroy(session);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
+    // Exercise failure between session_id dupe and pref_path dupe in daemon setup.
+    var daemon_fail: usize = 0;
+    while (daemon_fail < 64) : (daemon_fail += 1) {
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = daemon_fail });
+        const result = UnixSession.create(failing.allocator(), .{
+            .cwd = "/tmp",
+            .cols = 40,
+            .rows = 12,
+            .session_id = "sess-test",
+            .pref_path = "/nonexistent/verde-audit-pref",
+        });
+        if (result) |session| {
+            session.deinit(failing.allocator());
+            failing.allocator().destroy(session);
+            break;
+        } else |err| {
+            if (err != error.OutOfMemory) break;
+        }
+    }
+}
+
+test "ghostty theme parser loads hex colors while skipping whole-line comments" {
+    if (!SESSION_SUPPORTED) return;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "config",
+        .data =
+        \\# leading comment
+        \\  # indented comment
+        \\background = #1e1e2e
+        \\foreground = #cdd6f4
+        \\cursor-color = #f5e0dc
+        \\palette = 0=#45475a
+        \\palette = 1=#f38ba8
+        \\
+        ,
+    });
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const config_path = try std.fs.path.join(gpa, &.{ path_buf[0..dir_len], "config" });
+    defer gpa.free(config_path);
+
+    var terminal_theme = UnixSession.defaultTerminalTheme();
+    try UnixSession.parseGhosttyThemeFile(gpa, config_path, &terminal_theme, false);
+    try std.testing.expectEqual(@as(u8, 0x1e), terminal_theme.background.r);
+    try std.testing.expectEqual(@as(u8, 0x1e), terminal_theme.background.g);
+    try std.testing.expectEqual(@as(u8, 0x2e), terminal_theme.background.b);
+    try std.testing.expectEqual(@as(u8, 0xcd), terminal_theme.foreground.r);
+    try std.testing.expectEqual(@as(u8, 0xf5), terminal_theme.cursor.r);
+    try std.testing.expectEqual(@as(u8, 0x45), terminal_theme.palette[0].r);
+    try std.testing.expectEqual(@as(u8, 0xf3), terminal_theme.palette[1].r);
+}
+
+test "local terminal exit capture ignores waitpid errors instead of fabricating exit zero" {
+    if (!SESSION_SUPPORTED or !LOCAL_PTY_SUPPORTED) return;
+    var session: UnixSession = undefined;
+    session.backend = .local;
+    session.running = true;
+    session.exit_status = null;
+    session.child_pid = std.math.maxInt(std.c.pid_t);
+    try std.testing.expect(!session.captureExitStatus());
+    try std.testing.expect(session.running);
+    try std.testing.expect(session.exit_status == null);
+}
+
+test "local cursor terminal profile runs cursor-agent CLI" {
+    const gpa = std.testing.allocator;
+    const cmd = try commandForProfile(gpa, .{ .kind = .cursor });
+    defer freeCommand(gpa, cmd);
+    try std.testing.expectEqual(@as(usize, 1), cmd.len);
+    try std.testing.expectEqualStrings("cursor-agent", std.mem.sliceTo(cmd[0], 0));
 }
