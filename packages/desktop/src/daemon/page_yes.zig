@@ -227,7 +227,7 @@ pub fn card(arena: std.mem.Allocator, ask: Ask, wanted: Need, asker: Asker) erro
         try notes.append(arena, try print(arena, "In {s}. You may be signed in there.", .{place}))
     else
         try notes.append(arena, try print(arena, "Page: {s} in {s}. You may be signed in there.", .{ ask.url, place }));
-    if (on.sends) try notes.append(arena, if (on.sends_to) |url| try print(arena, "The form goes to {s}", .{url}) else "The page itself decides where this goes.");
+    if (on.sends) try notes.append(arena, if (on.sends_to) |url| try print(arena, "With a yes the form goes to {s} right away.", .{url}) else "The page itself decides where this goes.");
     switch (wanted) {
         .site => |yes| try notes.append(arena, if (yes.acts)
             try print(arena, "With a yes {s} may click and send anything on {s} until this turn ends, and read it. Pictures can also show parts from other sites.", .{ asker.agent, yes.site })
@@ -439,7 +439,7 @@ test "the card names the page, whose browser it is, and what a yes lets happen" 
     , try T.shown(arena, question));
     question.on = .{ .kind = "button", .name = "Save", .sends = true, .sends_to = "https://other.example/in" };
     const sent = try T.shown(arena, question);
-    for ([_][]const u8{ "Click \"Save\" and send the form", "The form goes to https://other.example/in", "The yes counts for this one time." }) |part| try T.has(sent, part);
+    for ([_][]const u8{ "Click \"Save\" and send the form", "With a yes the form goes to https://other.example/in right away.", "The yes counts for this one time." }) |part| try T.has(sent, part);
     question.on = .{ .kind = "link", .link = "https://b.example/?code=1" };
     const linked = try T.shown(arena, question);
     for ([_][]const u8{ "Click a link without a name, which opens https://b.example/?code=1", "read everything on https://b.example" }) |part| try T.has(linked, part);
