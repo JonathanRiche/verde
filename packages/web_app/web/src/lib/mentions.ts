@@ -737,8 +737,14 @@ export function parseMentionFragmentHref(href: string | null | undefined, fallba
   // Reject non-fragment URLs (e.g. external origin links carrying our fragment).
   if (hashIndex > 0) {
     const prefix = href.slice(0, hashIndex)
-    if (prefix !== '/' && prefix !== '' && !prefix.startsWith(typeof location !== 'undefined' ? location.origin : 'https://')) {
-      return null
+    if (prefix !== '/' && prefix !== '') {
+      if (typeof location === 'undefined') return null
+      try {
+        const parsed = new URL(href, location.origin)
+        if (parsed.origin === 'null' || parsed.origin !== location.origin) return null
+      } catch {
+        return null
+      }
     }
   }
   const encoded = href.slice(hashIndex + MENTION_HREF_PREFIX.length)

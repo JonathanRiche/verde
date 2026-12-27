@@ -286,7 +286,8 @@ function validateUrlShape(value: string, name: string): URL {
 
 function isLoopback(hostname: string): boolean {
   const lowered = hostname.toLowerCase();
-  return lowered === "localhost" || lowered === "::1" || /^127(?:\.\d{1,3}){3}$/.test(lowered);
+  // URL.hostname keeps the brackets of an IPv6 address.
+  return lowered === "localhost" || lowered === "[::1]" || /^127(?:\.\d{1,3}){3}$/.test(lowered);
 }
 
 function validateDatabaseUrl(value: string): void {

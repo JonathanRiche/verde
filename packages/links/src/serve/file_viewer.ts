@@ -4,7 +4,7 @@ import { iso } from '../lib/time'
 import { escape } from '../lib/html'
 import { page, errorPage } from '../pages'
 
-export async function viewer(env: Env, link: Link, file: Asset) {
+export async function viewer(env: Env, link: Link, file: Asset & { prefix?: string }) {
   const url = '/' + escape(encodePath(file.path))
   const type = file.content_type
   let preview = ''
@@ -16,7 +16,7 @@ export async function viewer(env: Env, link: Link, file: Asset) {
     (type.startsWith('text/') || ['application/json', 'application/xml'].includes(type)) &&
     file.size <= limit(env, 'TEXT_PREVIEW_BYTES')
   ) {
-    const obj = await env.BUCKET.get(link.storage_prefix + file.path)
+    const obj = await env.BUCKET.get((file.prefix ?? link.storage_prefix) + file.path)
     if (!obj) return errorPage(env, 404, link.slug)
     const lines = escape(await obj.text()).split('\n')
     preview = `<pre tabindex="0">${lines.map((line) => '<span>' + line + '</span>').join('\n')}</pre>`

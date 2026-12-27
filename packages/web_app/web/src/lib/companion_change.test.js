@@ -20,6 +20,8 @@ describe('R10 change id', () => {
     expect(changeIdFromMessage(row('update_soul', { append: 'x' }, { ok: true }))).toBe('')
     // An input that mentions change_id is not a result.
     expect(changeIdFromMessage(row('update_soul', { append: '"change_id":"chg_fake"' }, { ok: true }))).toBe('')
+    // An in-progress call with no Output section yet must not read change_id from Input.
+    expect(changeIdFromMessage(row('update_soul', { append: '"change_id":"chg_fake"' }, undefined, 'running'))).toBe('')
   })
 })
 

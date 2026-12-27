@@ -12408,7 +12408,8 @@ pub const Daemon = struct {
     /// Unreachable providers return provider_unavailable; clients fall back
     /// to their static tables. Passing `include_static: true` (used by MCP
     /// `list_models`) falls back to Verde's built-in catalog and allows
-    /// omitting `provider` to list all providers at once.
+    /// omitting `provider` to list all providers at once. OpenCode has no
+    /// such fallback: what it offers changes too often to vouch for.
     fn providerModelsListResponse(self: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
         if (params != .object) return try errorResponseAlloc(self.allocator, id_value, "invalid_params", "params must be an object");
         const include_static = if (params.object.get("include_static")) |v| (v == .bool and v.bool) else false;
@@ -12425,16 +12426,19 @@ pub const Daemon = struct {
             return try errorResponseAlloc(self.allocator, id_value, "invalid_params", "unknown provider");
 
         const models = send_runner.listModels(self.allocator, provider, project_path) catch |err| {
-            if (include_static) return try staticProviderModelsResponse(self.allocator, id_value, provider, provider_name);
-            return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_PROVIDER_UNAVAILABLE, @errorName(err));
+            if (include_static and provider != .opencode) return try staticProviderModelsResponse(self.allocator, id_value, provider, provider_name);
+            return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_PROVIDER_UNAVAILABLE, modelsListErrorMessage(err));
         };
         defer harness.freeModelInfos(self.allocator, models);
         if (include_static and models.len == 0) {
             return try staticProviderModelsResponse(self.allocator, id_value, provider, provider_name);
         }
+        var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena_state.deinit();
         return try okValueResponse(self.allocator, id_value, .{
             .provider = provider_name,
-            .models = models,
+            // Apps join the two OpenCode ids themselves; agents pass on `model_id` as it is.
+            .models = if (include_static and provider == .opencode) try qualifiedOpencodeModels(arena_state.allocator(), models) else models,
         });
     }
 
@@ -21727,7 +21731,9 @@ fn remoteReasoningCheck(
         defer listed.deinit(daemon.allocator);
         if (listed.rpc_error_code == null) {
             if (std.json.parseFromSliceLeaky(std.json.Value, arena, listed.json, .{ .allocate = .alloc_always })) |parsed| {
-                if (try listedModelOptionIn(arena, parsed, model)) |row| option = row;
+                if (std.meta.stringToEnum(harness.Provider, provider_name)) |listed_provider| {
+                    if (try listedModelOptionIn(arena, parsed, listed_provider, model)) |row| option = row;
+                }
             } else |_| {}
         }
     } else |err| log.info("remote reasoning check uses the built-in catalog provider={s} err={s}", .{ provider_name, @errorName(err) });
@@ -21735,7 +21741,7 @@ fn remoteReasoningCheck(
 }
 
 /// The row for `model` in a `provider.models.list` response, or null.
-fn listedModelOptionIn(arena: std.mem.Allocator, response: std.json.Value, model: []const u8) !?provider_models.ModelOption {
+fn listedModelOptionIn(arena: std.mem.Allocator, response: std.json.Value, provider: harness.Provider, model: []const u8) !?provider_models.ModelOption {
     if (response != .object) return null;
     const result = response.object.get("result") orelse response;
     if (result != .object) return null;
@@ -21743,7 +21749,12 @@ fn listedModelOptionIn(arena: std.mem.Allocator, response: std.json.Value, model
     if (models != .array) return null;
     for (models.array.items) |row| {
         if (row != .object) continue;
-        if (!std.mem.eql(u8, jsonString(row.object.get("model_id") orelse .null) orelse continue, model)) continue;
+        const provider_id = jsonString(row.object.get("provider_id") orelse .null) orelse "";
+        var model_id = jsonString(row.object.get("model_id") orelse .null) orelse continue;
+        // An older host lists OpenCode ids without their provider.
+        if (provider == .opencode and std.mem.startsWith(u8, model_id, provider_id) and
+            std.mem.startsWith(u8, model_id[provider_id.len..], "/")) model_id = model_id[provider_id.len + 1 ..];
+        if (!modelRefNames(provider, model, .{ .provider_id = provider_id, .provider_name = "", .model_id = model_id, .model_name = "" })) continue;
         return provider_models.listedModelOption(arena, row) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidListedModel => return null,
@@ -28429,7 +28440,7 @@ fn reasoningModelOption(daemon: *Daemon, arena: std.mem.Allocator, provider: pro
         if (send_runner.listModels(daemon.allocator, harness_provider, project_path)) |models| {
             defer harness.freeModelInfos(daemon.allocator, models);
             for (models) |model| {
-                if (!std.mem.eql(u8, model.model_id, model_ref)) continue;
+                if (!modelRefNames(harness_provider, model_ref, model)) continue;
                 const json = try std.json.Stringify.valueAlloc(arena, model, .{});
                 const row = try std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{});
                 return provider_models.listedModelOption(arena, row) catch |err| switch (err) {
@@ -37687,6 +37698,30 @@ fn mutableValues(arena: std.mem.Allocator, values: ?[]const [:0]const u8) !?[][:
     return if (values) |list| try arena.dupe([:0]const u8, list) else null;
 }
 
+/// OpenCode offers one model id under several of its providers, so only
+/// "<provider>/<model>" names a model.
+fn qualifiedOpencodeModels(arena: std.mem.Allocator, models: []const harness.ModelInfo) ![]const harness.ModelInfo {
+    const out = try arena.dupe(harness.ModelInfo, models);
+    for (out) |*model| model.model_id = try std.fmt.allocPrint(arena, "{s}/{s}", .{ model.provider_id, model.model_id });
+    return out;
+}
+
+/// Whether a chat on `model_ref` runs `model`. An OpenCode ref without a
+/// provider means its own `opencode` provider, as when the message is sent.
+fn modelRefNames(provider: harness.Provider, model_ref: []const u8, model: harness.ModelInfo) bool {
+    if (provider != .opencode) return std.mem.eql(u8, model.model_id, model_ref);
+    const slash = std.mem.indexOfScalar(u8, model_ref, '/') orelse
+        return std.mem.eql(u8, model.provider_id, "opencode") and std.mem.eql(u8, model.model_id, model_ref);
+    return std.mem.eql(u8, model.provider_id, model_ref[0..slash]) and std.mem.eql(u8, model.model_id, model_ref[slash + 1 ..]);
+}
+
+fn modelsListErrorMessage(err: anyerror) []const u8 {
+    return switch (err) {
+        error.OpencodeModelsNotReady => "OpenCode's model list is not ready yet; ask again in a few seconds",
+        else => @errorName(err),
+    };
+}
+
 fn staticProviderModelsResponse(allocator: std.mem.Allocator, id_value: std.json.Value, provider: harness.Provider, provider_name: []const u8) ![]u8 {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
@@ -37725,11 +37760,16 @@ fn staticAllProviderModelsResponse(allocator: std.mem.Allocator, id_value: std.j
     const ProviderEntry = struct {
         provider: []const u8,
         models: []const harness.ModelInfo,
+        note: ?[]const u8 = null,
     };
     const all_providers = [_]harness.Provider{ .codex, .claude, .antigravity, .opencode, .cursor, .pi, .fx, .grok, .muse };
     var entries: std.ArrayListUnmanaged(ProviderEntry) = .empty;
     for (all_providers) |provider| {
         const pname = @tagName(provider);
+        if (provider == .opencode) {
+            try entries.append(arena, .{ .provider = pname, .models = &.{}, .note = "pass provider: opencode to list its current models" });
+            continue;
+        }
         const opts = staticModelOptionsForProvider(provider);
         var infos: std.ArrayListUnmanaged(harness.ModelInfo) = .empty;
         for (opts) |opt| {
@@ -61117,9 +61157,9 @@ test "a remote chat's next turn keeps its stored settings unless effort changes"
     const listed = try std.json.parseFromSliceLeaky(std.json.Value, arena,
         \\{"result":{"models":[{"model_id":"opus","claude_effort_values":["low","high"]}]}}
     , .{});
-    const option = (try listedModelOptionIn(arena, listed, "opus")).?;
+    const option = (try listedModelOptionIn(arena, listed, .claude, "opus")).?;
     try std.testing.expect(try provider_models.checkReasoningAlloc(arena, .claude, "opus", option, "max", null) == .refused);
-    try std.testing.expect(try listedModelOptionIn(arena, listed, "sonnet") == null);
+    try std.testing.expect(try listedModelOptionIn(arena, listed, .claude, "sonnet") == null);
 }
 
 test "chat.thread.agent_review enforces parent/companion ownership, records reviewed_by, and allows human undo" {
@@ -61708,4 +61748,49 @@ test "a completed parent turn marks the agent-started children it consumed revie
     const crew = try H.review(&daemon, arena, "crew");
     try std.testing.expect(crew.at.? >= before);
     try std.testing.expectEqualStrings("Juniper", crew.by.?);
+}
+
+test "list_models never passes Verde's own OpenCode table off as current" {
+    const allocator = std.testing.allocator;
+    const response = try staticAllProviderModelsResponse(allocator, .{ .integer = 1 });
+    defer allocator.free(response);
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, response, .{});
+    defer parsed.deinit();
+    for (parsed.value.object.get("result").?.object.get("providers").?.array.items) |entry| {
+        const models = entry.object.get("models").?.array.items;
+        const live_only = std.mem.eql(u8, entry.object.get("provider").?.string, "opencode");
+        try std.testing.expectEqual(live_only, models.len == 0);
+        try std.testing.expectEqual(live_only, entry.object.get("note").? == .string);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, modelsListErrorMessage(error.OpencodeModelsNotReady), "not ready yet") != null);
+}
+
+test "OpenCode models are named with their provider" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const zen: harness.ModelInfo = .{ .provider_id = "opencode", .provider_name = "OpenCode", .model_id = "m1", .model_name = "M1" };
+    const go: harness.ModelInfo = .{ .provider_id = "opencode-go", .provider_name = "OpenCode Go", .model_id = "m1", .model_name = "M1" };
+    const listed = try qualifiedOpencodeModels(arena_state.allocator(), &.{ zen, go });
+    try std.testing.expectEqualStrings("opencode/m1", listed[0].model_id);
+    try std.testing.expectEqualStrings("opencode-go/m1", listed[1].model_id);
+
+    try std.testing.expect(modelRefNames(.opencode, "opencode-go/m1", go));
+    try std.testing.expect(!modelRefNames(.opencode, "opencode-go/m1", zen));
+    try std.testing.expect(modelRefNames(.opencode, "m1", zen));
+    try std.testing.expect(!modelRefNames(.opencode, "m1", go));
+    // Hosts before and after the full names answer the same for either form.
+    for ([_][]const u8{
+        \\{"models":[{"provider_id":"opencode-go","model_id":"m1","reasoning_variant_keys":["go"]},{"provider_id":"opencode","model_id":"m1","reasoning_variant_keys":["zen"]}]}
+        ,
+        \\{"models":[{"provider_id":"opencode-go","model_id":"opencode-go/m1","reasoning_variant_keys":["go"]},{"provider_id":"opencode","model_id":"opencode/m1","reasoning_variant_keys":["zen"]}]}
+        ,
+    }) |json| {
+        const response = try std.json.parseFromSliceLeaky(std.json.Value, arena_state.allocator(), json, .{});
+        for ([_][2][]const u8{ .{ "opencode-go/m1", "go" }, .{ "opencode/m1", "zen" }, .{ "m1", "zen" } }) |case| {
+            const option = (try listedModelOptionIn(arena_state.allocator(), response, .opencode, case[0])).?;
+            try std.testing.expectEqualStrings(case[1], option.reasoning_variant_keys.?[0]);
+        }
+    }
+
+    try std.testing.expect(modelRefNames(.claude, "opus", .{ .provider_id = "claude", .provider_name = "Claude", .model_id = "opus", .model_name = "Opus" }));
 }

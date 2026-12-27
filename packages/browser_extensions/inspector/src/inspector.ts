@@ -133,6 +133,7 @@ export function createInspector(options: InspectorOptions = {}): InspectorHandle
   let suppressNextClick = false;
   let promptPending = false;
   let promptPendingTimer: ReturnType<typeof setTimeout> | null = null;
+  let promptSubmitRaf: number | null = null;
   let promptTargets: InspectorPromptTarget[] = [];
   let selectedTargetId: string | null = null;
   let theme = resolveTheme(options.theme);
@@ -345,6 +346,11 @@ export function createInspector(options: InspectorOptions = {}): InspectorHandle
     if (promptPendingTimer != null) {
       clearTimeout(promptPendingTimer);
       promptPendingTimer = null;
+    }
+    if (promptSubmitRaf != null) {
+      win.cancelAnimationFrame(promptSubmitRaf);
+      promptSubmitRaf = null;
+      overlay.root.style.visibility = "visible";
     }
   };
 
@@ -583,7 +589,7 @@ export function createInspector(options: InspectorOptions = {}): InspectorHandle
       return fromPoint;
     }
 
-    return directTarget ?? fromPoint;
+    return null;
   };
 
   const handlePointerMove = (event: MouseEvent): void => {
@@ -780,9 +786,16 @@ export function createInspector(options: InspectorOptions = {}): InspectorHandle
     const submittedSelection = selection;
     promptPending = true;
     setPromptPendingUi(true);
+    clearPromptPendingTimer();
     overlay.root.style.visibility = "hidden";
-    win.requestAnimationFrame(() => {
-      win.requestAnimationFrame(() => {
+    promptSubmitRaf = win.requestAnimationFrame(() => {
+      if (destroyed || !enabled || !promptPending) {
+        promptSubmitRaf = null;
+        return;
+      }
+      promptSubmitRaf = win.requestAnimationFrame(() => {
+        promptSubmitRaf = null;
+        if (destroyed || !enabled || !promptPending) return;
         emit("prompt:submitted", {
           selection: submittedSelection,
           prompt,
@@ -799,7 +812,6 @@ export function createInspector(options: InspectorOptions = {}): InspectorHandle
       });
     });
 
-    clearPromptPendingTimer();
     promptPendingTimer = setTimeout(() => {
       notifyPromptResult("failed", "No response from Verde. Try again.");
     }, PROMPT_PENDING_TIMEOUT_MS);
@@ -1337,7 +1349,11 @@ function snapshotElement(node: Element, win: Window = window): ElementSnapshot {
   return {
     tagName: element.tagName.toLowerCase(),
     id: element.id || null,
-    className: normalizeWhitespace(element.className),
+    className: normalizeWhitespace(
+      typeof element.className === "string"
+        ? element.className
+        : (element.getAttribute("class") ?? ""),
+    ),
     selector: buildSelector(element),
     textSnippet: normalizeWhitespace(element.textContent ?? "").slice(0, 140),
     href: element instanceof HTMLAnchorElement ? element.href : element.getAttribute("href"),
@@ -1761,7 +1777,10 @@ function escapeIdent(value: string): string {
 }
 
 function shouldIgnoreElement(node: Element): boolean {
-  return Boolean(node.closest(`#${OVERLAY_ROOT_ID}`)) || node.hasAttribute(OVERLAY_IGNORE_ATTR);
+  return (
+    Boolean(node.closest(`#${OVERLAY_ROOT_ID}`)) ||
+    Boolean(node.closest(`[${OVERLAY_IGNORE_ATTR}]`))
+  );
 }
 
 function isInsideIgnoredSurface(node: EventTarget | null): boolean {

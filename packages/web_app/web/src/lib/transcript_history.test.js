@@ -124,3 +124,38 @@ test('identical bodies at different IDs survive prepend without borrowing the wr
   expect(merged.map(row => row.message_id)).toEqual(['old', 'new'])
   expect(merged[1]).toBe(newer)
 })
+
+test('mergeTranscriptPage refreshes cached rows when files, sender, or reactions change', () => {
+  const base = {
+    ...message('m1', 'hello'),
+    files: [{ path: '/a.txt', name: 'a.txt' }],
+    sender: { kind: 'user', label: 'Alice' },
+    reactions: [{ emoji: '👍', count: 1 }],
+  }
+  expect(mergeTranscriptPage([base], [{ ...base }])[0]).toBe(base)
+
+  const withReaction = { ...base, reactions: [{ emoji: '👍', count: 2 }] }
+  expect(mergeTranscriptPage([base], [withReaction])[0]).toBe(withReaction)
+
+  const withFile = { ...base, files: [{ path: '/b.txt', name: 'b.txt' }] }
+  expect(mergeTranscriptPage([base], [withFile])[0]).toBe(withFile)
+
+  const withSender = { ...base, sender: { kind: 'companion', label: 'Moss' } }
+  expect(mergeTranscriptPage([base], [withSender])[0]).toBe(withSender)
+})
+
+test('load waits for in-flight loadOlder and then fetches latest messages', async () => {
+  const older = deferred()
+  let hasLatest = false
+  const f = fixture(async cursor => {
+    if (cursor === 'older') return older.promise
+    return hasLatest ? page(['m2', 'm3'], 'older') : page(['m2'], 'older')
+  })
+  await f.api.load(f.context())
+  const olderReq = f.api.loadOlder(f.context())
+  hasLatest = true
+  const refreshReq = f.api.load(f.context())
+  older.resolve(page(['m1']))
+  await Promise.all([olderReq, refreshReq])
+  expect(f.messages().map(row => row.message_id)).toEqual(['m1', 'm2', 'm3'])
+})

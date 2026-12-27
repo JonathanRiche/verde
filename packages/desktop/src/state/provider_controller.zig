@@ -1029,13 +1029,19 @@ pub fn cachedDefaultModelRefForProvider(self: anytype, provider: Provider) [:0]c
             self.provider_controller.custom_acp_model_options.items[0].value orelse "default"
         else
             "default",
-        .opencode => blk: {
-            for (self.opencodeModelOptionsSnapshot()) |option| {
-                if (option.value) |value| break :blk value;
-            }
-            break :blk DEFAULT_OPENCODE_MODEL;
-        },
+        .opencode => defaultOpencodeModelRef(self.opencodeModelOptionsSnapshot()),
     };
+}
+
+/// Verde's preferred model among those OpenCode offers, else the first offered.
+fn defaultOpencodeModelRef(options: []const ModelOption) [:0]const u8 {
+    for (OPENCODE_MODEL_OPTIONS) |preset| {
+        for (options) |option| if (option.value) |value| {
+            if (std.mem.eql(u8, value, preset.value.?)) return value;
+        };
+    }
+    for (options) |option| if (option.value) |value| return value;
+    return DEFAULT_OPENCODE_MODEL;
 }
 
 pub fn startOpencodeModelOptionsRefresh(self: anytype) void {
@@ -1744,31 +1750,6 @@ pub fn populateOpencodeModelOptions(self: anytype, models: []const provider_type
         order[j] = cur_idx;
     }
 
-    // Preset `opencode/…` routes first when the API list omits them (common when only one vendor
-    // is configured). Skip a preset when any API row already exposes the same model id so we do
-    // not list two entries for the same model (e.g. `openai/gpt-5.4` vs `opencode/gpt-5.4`).
-    for (OPENCODE_MODEL_OPTIONS) |preset| {
-        const preset_value = preset.value orelse continue;
-        const preset_model_id = opencodeModelIdSuffixFromRef(preset_value) orelse continue;
-        if (opencodeSortedModelsContainModelIdFromOrder(order, models, preset_model_id)) continue;
-
-        const preset_label = try self.allocator.dupeSentinel(u8, preset.label, 0);
-        errdefer self.allocator.free(preset_label);
-        const preset_value_copy = try self.allocator.dupeSentinel(u8, preset_value, 0);
-        errdefer self.allocator.free(preset_value_copy);
-        const preset_keys = try duplicateReasoningVariantKeys(self.allocator, preset.reasoning_variant_keys);
-        errdefer if (preset_keys) |pk| {
-            for (pk) |k| self.allocator.free(k);
-            self.allocator.free(pk);
-        };
-        try self.opencode_model_options.append(self.allocator, .{
-            .label = preset_label,
-            .value = preset_value_copy,
-            .reasoning_supported = preset.reasoning_supported,
-            .reasoning_variant_keys = preset_keys,
-        });
-    }
-
     for (order) |mi| {
         const model = models[mi];
         const model_name = if (model.model_name.len > 0) model.model_name else model.model_id;
@@ -1796,19 +1777,6 @@ pub fn populateOpencodeModelOptions(self: anytype, models: []const provider_type
             .reasoning_variant_keys = keys,
         });
     }
-}
-
-pub fn opencodeModelIdSuffixFromRef(model_ref: []const u8) ?[]const u8 {
-    const slash = std.mem.lastIndexOfScalar(u8, model_ref, '/') orelse return null;
-    if (slash + 1 >= model_ref.len) return null;
-    return model_ref[slash + 1 ..];
-}
-
-pub fn opencodeSortedModelsContainModelIdFromOrder(order: []const usize, model_list: []const provider_types.ModelInfo, model_id: []const u8) bool {
-    for (order) |mi| {
-        if (std.mem.eql(u8, model_list[mi].model_id, model_id)) return true;
-    }
-    return false;
 }
 
 pub fn opencodeModelSortLessThan(a: provider_types.ModelInfo, b: provider_types.ModelInfo) bool {
@@ -2071,26 +2039,14 @@ pub fn normalizeCurrentOpencodeThreadModel(self: anytype) void {
     const thread = self.currentThreadMutable();
     if (thread.provider != .opencode) return;
 
-    const fallback_model_ref = blk: {
-        for (self.opencode_model_options.items) |option| {
-            if (option.value) |value| break :blk value;
-        }
+    // Keep a chosen model even when it isn't listed: a signed-out OpenCode
+    // leaves out models that are back after signing in.
+    if (thread.model_ref) |_| {
+        if (self.opencodeModelOptionForRef(thread.model_ref) != null) self.normalizeOpencodeReasoningVariant(thread);
         return;
-    };
-
-    if (thread.model_ref) |model_ref| {
-        for (self.opencode_model_options.items) |option| {
-            if (option.value) |value| {
-                if (std.mem.eql(u8, model_ref, value)) {
-                    self.normalizeOpencodeReasoningVariant(thread);
-                    return;
-                }
-            }
-        }
-        self.allocator.free(model_ref);
     }
 
-    thread.model_ref = self.allocator.dupeSentinel(u8, fallback_model_ref, 0) catch null;
+    thread.model_ref = self.allocator.dupeSentinel(u8, defaultOpencodeModelRef(self.opencode_model_options.items), 0) catch null;
     self.normalizeOpencodeReasoningVariant(thread);
     self.markDirty();
 }
@@ -3013,4 +2969,61 @@ test "codex default follows the host's live catalog and never names an unlisted 
     try stub.codex_model_options.append(std.testing.allocator, .{ .label = "GPT-6.2 Astra", .value = "gpt-6.2-astra" });
     try stub.codex_model_options.append(std.testing.allocator, .{ .label = "GPT-6.2 Sol", .value = "gpt-6.2-sol" });
     try std.testing.expectEqualStrings("gpt-6.2-astra", cachedDefaultModelRefForProvider(stub, .codex));
+}
+
+test "OpenCode models are only those it lists, and the default is one of them" {
+    const allocator = std.testing.allocator;
+    var stub: struct {
+        allocator: std.mem.Allocator,
+        opencode_model_options: std.ArrayList(ModelOption) = .empty,
+    } = .{ .allocator = allocator };
+    defer {
+        for (stub.opencode_model_options.items) |option| {
+            allocator.free(option.label);
+            allocator.free(option.value.?);
+        }
+        stub.opencode_model_options.deinit(allocator);
+    }
+    const listed = [_]provider_types.ModelInfo{
+        .{ .provider_id = "opencode", .provider_name = "OpenCode", .model_id = "a-free-model", .model_name = "A" },
+        .{ .provider_id = "opencode", .provider_name = "OpenCode", .model_id = "gpt-5.4", .model_name = "GPT-5.4" },
+    };
+    try populateOpencodeModelOptions(&stub, &listed);
+    try std.testing.expectEqual(listed.len, stub.opencode_model_options.items.len);
+    try std.testing.expectEqualStrings("opencode/gpt-5.4", defaultOpencodeModelRef(stub.opencode_model_options.items));
+    try std.testing.expectEqualStrings("opencode/a-free-model", defaultOpencodeModelRef(stub.opencode_model_options.items[0..1]));
+    try std.testing.expectEqualStrings("opencode/gpt-5.5", defaultOpencodeModelRef(&OPENCODE_MODEL_OPTIONS));
+}
+
+const modelOptionForRef = opencodeModelOptionForRef;
+
+test "a chat keeps its OpenCode model when the list leaves it out" {
+    const Thread = struct { provider: Provider = .opencode, model_ref: ?[:0]const u8 = null, checked: usize = 0 };
+    const Stub = struct {
+        allocator: std.mem.Allocator = std.testing.allocator,
+        project_controller: struct { projects: struct { items: [1]u8 = .{0} } = .{} } = .{},
+        opencode_model_options: struct { items: []const ModelOption } = .{ .items = &.{.{ .label = "A", .value = "opencode/a-free-model" }} },
+        thread: Thread = .{},
+
+        fn currentThreadMutable(self: *@This()) *Thread {
+            return &self.thread;
+        }
+        fn opencodeModelOptionForRef(self: *@This(), model_ref: ?[:0]const u8) ?ModelOption {
+            return modelOptionForRef(self, model_ref);
+        }
+        fn normalizeOpencodeReasoningVariant(_: *@This(), thread: *Thread) void {
+            thread.checked += 1;
+        }
+        fn markDirty(_: *@This()) void {}
+    };
+    var stub: Stub = .{};
+    stub.thread.model_ref = "opencode-go/m1";
+    normalizeCurrentOpencodeThreadModel(&stub);
+    try std.testing.expectEqualStrings("opencode-go/m1", stub.thread.model_ref.?);
+    try std.testing.expectEqual(@as(usize, 0), stub.thread.checked);
+
+    stub.thread.model_ref = null;
+    normalizeCurrentOpencodeThreadModel(&stub);
+    defer std.testing.allocator.free(stub.thread.model_ref.?);
+    try std.testing.expectEqualStrings("opencode/a-free-model", stub.thread.model_ref.?);
 }

@@ -4409,14 +4409,18 @@ fn revalidateListedModelAlloc(allocator: std.mem.Allocator, io: std.Io, validati
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, listed, .{}) catch return validation;
     defer parsed.deinit();
     var retry_params = params;
-    retry_params.listed_model = listedModelRow(parsed.value, model) orelse return validation;
+    const row = listedModelRow(parsed.value, params.provider, model) orelse return validation;
+    retry_params.listed_model = row;
+    retry_params.model = jsonString(row.object.get("model_id").?);
     const retry = sendLiveRequestAlloc(allocator, io, "chat.open.validate", retry_params, 1) catch return validation;
     allocator.free(validation);
     return retry;
 }
 
-/// The row for `model` in a `provider.models.list` envelope, or null.
-fn listedModelRow(envelope: std.json.Value, model: []const u8) ?std.json.Value {
+/// The row for `model` in a `provider.models.list` envelope, or null. An
+/// OpenCode model without a provider means its own `opencode` provider.
+fn listedModelRow(envelope: std.json.Value, provider: []const u8, model: []const u8) ?std.json.Value {
+    const implied_provider = if (std.mem.eql(u8, provider, "opencode") and std.mem.indexOfScalar(u8, model, '/') == null) "opencode/" else "";
     if (envelope != .object) return null;
     if (!(jsonBool(envelope.object.get("ok") orelse .null) orelse false)) return null;
     const result = envelope.object.get("result") orelse return null;
@@ -4426,7 +4430,10 @@ fn listedModelRow(envelope: std.json.Value, model: []const u8) ?std.json.Value {
     for (models.array.items) |row| {
         if (row != .object) continue;
         const id = jsonString(row.object.get("model_id") orelse .null) orelse continue;
-        if (std.mem.eql(u8, id, model)) return row;
+        if (std.mem.startsWith(u8, id, implied_provider) and std.mem.eql(u8, id[implied_provider.len..], model)) return row;
+        // An older daemon lists OpenCode ids without their provider.
+        if (implied_provider.len > 0 and std.mem.eql(u8, id, model) and
+            std.mem.eql(u8, jsonString(row.object.get("provider_id") orelse .null) orelse "", "opencode")) return row;
     }
     return null;
 }
@@ -6882,7 +6889,7 @@ fn mcpToolsList(allocator: std.mem.Allocator, out: output.Output, id_value: std.
         .{ .name = "caller_token", .type_name = "string", .description = "Companions: your caller token from your instructions (needed unless all is true)." },
         .{ .name = "all", .type_name = "boolean", .description = "true: every paired device of this computer instead of the one behind this conversation." },
     });
-    try writeMcpTypedTool(&s, "list_models", "List canonical provider model IDs accepted by open_chat. Pass provider (codex, claude, antigravity, opencode, cursor, pi, fx, grok, muse) for live discovery with static fallback, or omit provider to return Verde's built-in catalog across all providers.", &.{
+    try writeMcpTypedTool(&s, "list_models", "List canonical provider model IDs accepted by open_chat. Pass provider (codex, claude, antigravity, opencode, cursor, pi, fx, grok, muse) for live discovery with static fallback (OpenCode: live only), or omit provider to return Verde's built-in catalog across all providers.", &.{
         .{ .name = "provider", .type_name = "string", .description = "Optional provider name (codex, claude, antigravity, opencode, cursor, pi, fx, grok, muse). Omit to list all providers." },
         .{ .name = "project_path", .type_name = "string", .description = "Optional workspace path for dynamic provider model discovery." },
     });
@@ -15306,14 +15313,14 @@ test "open_chat revalidates against the row list_models returns" {
     , .{});
     defer listed.deinit();
     for ([_][]const u8{ "opus", "fable", "sonnet", "claude-opus-5-5", "claude-sonnet-5-5" }) |model| {
-        const row = listedModelRow(listed.value, model) orelse return error.TestExpectedListedRow;
+        const row = listedModelRow(listed.value, "claude", model) orelse return error.TestExpectedListedRow;
         try std.testing.expectEqualStrings(model, jsonString(row.object.get("model_id").?).?);
     }
-    try std.testing.expect(listedModelRow(listed.value, "opus-typo") == null);
+    try std.testing.expect(listedModelRow(listed.value, "claude", "opus-typo") == null);
 
     var failed = try std.json.parseFromSlice(std.json.Value, allocator, "{\"ok\":false,\"result\":{\"models\":[{\"model_id\":\"opus\"}]}}", .{});
     defer failed.deinit();
-    try std.testing.expect(listedModelRow(failed.value, "opus") == null);
+    try std.testing.expect(listedModelRow(failed.value, "claude", "opus") == null);
 
     // The retry carries the row, so the GUI can check effort against it.
     const params: ChatOpenValidateParams = .{
@@ -15326,11 +15333,31 @@ test "open_chat revalidates against the row list_models returns" {
         .target_pane_id = null,
         .axis = "horizontal",
         .focus = false,
-        .listed_model = listedModelRow(listed.value, "opus"),
+        .listed_model = listedModelRow(listed.value, "claude", "opus"),
     };
     const encoded = try std.json.Stringify.valueAlloc(allocator, params, .{});
     defer allocator.free(encoded);
     try std.testing.expect(std.mem.indexOf(u8, encoded, "\"listed_model\":{\"model_id\":\"opus\"") != null);
+}
+
+test "open_chat finds an OpenCode model by its provider" {
+    var listed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator,
+        \\{"ok":true,"result":{"models":[{"model_id":"opencode-go/m1"},{"model_id":"opencode/m1"},{"model_id":"opencode-go/m2"}]}}
+    , .{});
+    defer listed.deinit();
+    for ([_][2][]const u8{ .{ "opencode-go/m1", "opencode-go/m1" }, .{ "opencode/m1", "opencode/m1" }, .{ "m1", "opencode/m1" } }) |case| {
+        const row = listedModelRow(listed.value, "opencode", case[0]) orelse return error.TestExpectedListedRow;
+        try std.testing.expectEqualStrings(case[1], row.object.get("model_id").?.string);
+    }
+    // Only another provider has m2, so the bare name must not pick it.
+    try std.testing.expect(listedModelRow(listed.value, "opencode", "m2") == null);
+
+    var older = try std.json.parseFromSlice(std.json.Value, std.testing.allocator,
+        \\{"ok":true,"result":{"models":[{"provider_id":"opencode-go","model_id":"m1","n":1},{"provider_id":"opencode","model_id":"m1","n":2},{"provider_id":"opencode-go","model_id":"m2"}]}}
+    , .{});
+    defer older.deinit();
+    try std.testing.expectEqual(@as(i64, 2), listedModelRow(older.value, "opencode", "m1").?.object.get("n").?.integer);
+    try std.testing.expect(listedModelRow(older.value, "opencode", "m2") == null);
 }
 
 test "schedule add flags build create params and reject strays" {

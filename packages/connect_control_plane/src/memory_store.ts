@@ -244,17 +244,13 @@ export class MemoryStore implements ControlPlaneStore {
   ): Promise<StoreResult<BootstrapRecord>> {
     const deviceKey = `${record.principal.issuer}\u0000${record.principal.subject}\u0000${record.deviceId}`;
     const device = this.#devices.get(deviceKey);
-    if (device === undefined) {
-      this.#devices.set(deviceKey, {
-        principal: record.principal,
-        deviceId: record.deviceId,
-        thumbprint: record.deviceKeyThumbprint,
-        status: "active",
-      });
-    } else if (device.thumbprint !== record.deviceKeyThumbprint) {
-      conflict("device_key_mismatch", "device_id is already bound to another signing key");
-    } else if (device.status === "revoked") {
-      conflict("bootstrap_revoked", "Bootstrap request targets a revoked device");
+    if (device !== undefined) {
+      if (device.thumbprint !== record.deviceKeyThumbprint) {
+        conflict("device_key_mismatch", "device_id is already bound to another signing key");
+      }
+      if (device.status === "revoked") {
+        conflict("bootstrap_revoked", "Bootstrap request targets a revoked device");
+      }
     }
     if (
       (await this.isRevoked(record.principal, "runtime_link", record.linkId)) ||
@@ -280,6 +276,14 @@ export class MemoryStore implements ControlPlaneStore {
       link.descriptor === null
     ) {
       conflict("link_unavailable", "Runtime link is unavailable");
+    }
+    if (device === undefined) {
+      this.#devices.set(deviceKey, {
+        principal: record.principal,
+        deviceId: record.deviceId,
+        thumbprint: record.deviceKeyThumbprint,
+        status: "active",
+      });
     }
     this.#bootstraps.set(record.grantId, cloneBootstrap(record));
     this.#audits.push(structuredClone(audit));

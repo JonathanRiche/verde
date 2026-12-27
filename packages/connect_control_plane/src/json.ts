@@ -128,7 +128,11 @@ export async function readJsonBody(request: Request): Promise<unknown> {
     }
   }
 
-  const bytes = await readBoundedStream(request.body, MAX_REQUEST_BODY_BYTES);
+  const bytes = await readBoundedStream(
+    request.body,
+    MAX_REQUEST_BODY_BYTES,
+    () => new ApiError(413, "request_too_large", "Request body exceeds the 64 KiB limit"),
+  );
   try {
     return parseStrictJson(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
   } catch (error) {
@@ -180,9 +184,16 @@ export async function boundedJsonFetch(
     await response.body?.cancel();
     throw new Error("outbound metadata response must use a JSON content type");
   }
-  const bytes = await readBoundedStream(response.body, MAX_OUTBOUND_JSON_BYTES);
+  // Plain errors, not ApiError: the provider's bad answer is not the client's.
+  const bytes = await readBoundedStream(
+    response.body,
+    MAX_OUTBOUND_JSON_BYTES,
+    () => new Error(`outbound metadata response exceeds ${MAX_OUTBOUND_JSON_BYTES} bytes`),
+  );
   try {
     return parseStrictJson(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+  } catch {
+    throw new Error("outbound metadata response is not valid JSON");
   } finally {
     bytes.fill(0);
   }
@@ -191,6 +202,7 @@ export async function boundedJsonFetch(
 async function readBoundedStream(
   stream: ReadableStream<Uint8Array> | null,
   maximumBytes: number,
+  tooLarge: () => Error,
 ): Promise<Uint8Array> {
   if (stream === null) return new Uint8Array();
   const reader = stream.getReader();
@@ -201,9 +213,7 @@ async function readBoundedStream(
       const result = await reader.read();
       if (result.done) break;
       total += result.value.byteLength;
-      if (total > maximumBytes) {
-        throw new ApiError(413, "response_too_large", `JSON payload exceeds ${maximumBytes} bytes`);
-      }
+      if (total > maximumBytes) throw tooLarge();
       chunks.push(result.value);
     }
     const output = new Uint8Array(total);
