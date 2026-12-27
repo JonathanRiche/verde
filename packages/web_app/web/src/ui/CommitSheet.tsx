@@ -556,7 +556,7 @@ function FileRow(props: { root: string; file: ReviewFile }) {
             <p class="py-1 text-[12px] text-[var(--text-muted)]">Binary file — can only be committed whole.</p>
           </Show>
           <Show when={!props.file.binary && props.file.preview_truncated}>
-            <p class="py-1 text-[12px] text-[var(--text-muted)]">Diff too large to preview — can only be committed whole.</p>
+            <p class="py-1 text-[12px] text-[var(--text-muted)]">{props.file.preview_note ? `${props.file.preview_note} It can only be committed whole.` : 'Diff too large to preview — can only be committed whole.'}</p>
           </Show>
           <Show when={!props.file.binary && !props.file.preview_truncated}>
             <Show

@@ -461,7 +461,7 @@ function PatchBody(props: {
         {(patch) => (
           <Show when={!patch().clean} fallback={note('This file is no longer changed.')}>
             <Show when={!patch().binary} fallback={note('Binary file — no text diff.')}>
-              <Show when={!patch().truncated && patch().patch != null} fallback={note('This diff is too large to show here.')}>
+              <Show when={!patch().truncated && patch().patch != null} fallback={note(patch().preview_note ?? 'This diff is too large to show here.')}>
                 <DiffPatch
                   patch={patch().patch!}
                   path={props.file.path}

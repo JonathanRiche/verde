@@ -29402,7 +29402,6 @@ fn gitChangesSummaryResponse(daemon: *Daemon, id_value: std.json.Value, params: 
         else => return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_CAPABILITY_UNAVAILABLE, "git is not available"),
     };
     defer git.deinit();
-    git.runs_filters = false;
     for (repos.items) |*repo| {
         repo.entries = (git_changes.dirtyPaths(&git, repo.root) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -29566,7 +29565,8 @@ fn gitChangesReviewResponse(daemon: *Daemon, id_value: std.json.Value, params: s
                 .deletions = file.deletions,
                 .binary = file.binary,
                 .hunk_selectable = show_hunks and git_changes.hunkSelectable(file),
-                .preview_truncated = !file.binary and !show_hunks,
+                .preview_truncated = !file.binary and (!show_hunks or file.unshown != null),
+                .preview_note = file.unshown,
                 .hunks = hunks.items,
             });
         }
@@ -29705,7 +29705,7 @@ fn gitChangesCommitMessageResponse(daemon: *Daemon, id_value: std.json.Value, pa
             file_count += 1;
             if (diff.items.len >= GIT_COMMIT_MESSAGE_DIFF_BUDGET) continue;
             if (file.patch == null or file.binary) {
-                try diff.print(arena, "{s} {s} (binary or too large to show)\n", .{ @tagName(file.status), file.path });
+                try diff.print(arena, "{s} {s} ({s})\n", .{ @tagName(file.status), file.path, if (file.unshown == null) "binary or too large to show" else "content not shown" });
                 continue;
             }
             if (selected.hunks) |indices| {
@@ -29808,6 +29808,7 @@ fn gitChangesCommitError(err: git_changes.Error) struct { code: []const u8, mess
         error.MissingIdentity => .{ .code = git_changes_protocol.ERR_MISSING_IDENTITY, .message = "git needs user.name and user.email before it can commit." },
         error.NothingToCommit => .{ .code = headless.protocol.ERR_INVALID_PARAMS, .message = "The selected changes are already committed." },
         error.NothingSelected, error.InvalidSelection => .{ .code = headless.protocol.ERR_INVALID_PARAMS, .message = "The selection does not match the review." },
+        error.WholeFileOnly => .{ .code = headless.protocol.ERR_INVALID_PARAMS, .message = "This file has no preview, so its lines can't be picked. Commit the whole file instead." },
         error.BranchCreateFailed => .{ .code = git_changes_protocol.ERR_BRANCH_CREATE_FAILED, .message = "The new branch could not be created. Nothing was committed." },
         error.NotARepository => .{ .code = headless.protocol.ERR_INVALID_PARAMS, .message = "Not a git repository." },
         error.HookWouldRun => .{ .code = access_level.REFUSAL_CODE, .message = git_changes.HOOK_REFUSAL },
@@ -30250,7 +30251,6 @@ fn gitChangesWorkspaceResponse(daemon: *Daemon, id_value: std.json.Value, params
         else => return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_CAPABILITY_UNAVAILABLE, "git is not available"),
     };
     defer git.deinit();
-    git.runs_filters = false;
     const roots = try gitChangesWorkspaceRoots(daemon, arena, &git, workspace_id);
     var repo_claims: std.ArrayList(git_changes.RepoClaims) = .empty;
     const revision = blk: {
@@ -30341,7 +30341,6 @@ fn gitChangesFilePatchResponse(daemon: *Daemon, id_value: std.json.Value, params
         else => return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_CAPABILITY_UNAVAILABLE, "git is not available"),
     };
     defer git.deinit();
-    git.runs_filters = false;
     // Only this workspace's repositories may be read.
     const known = for (try gitChangesWorkspaceRoots(daemon, arena, &git, request.workspace_id)) |root| {
         if (std.mem.eql(u8, root, request.root)) break true;
@@ -30360,6 +30359,7 @@ fn gitChangesFilePatchResponse(daemon: *Daemon, id_value: std.json.Value, params
         .status = @tagName(patch.status),
         .binary = patch.binary,
         .truncated = patch.truncated,
+        .preview_note = patch.unshown,
         .additions = patch.additions,
         .deletions = patch.deletions,
         .context_lines = request.context_lines,
@@ -30389,7 +30389,6 @@ fn gitChangesStatusResponse(daemon: *Daemon, id_value: std.json.Value, params: s
         else => return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_CAPABILITY_UNAVAILABLE, "git is not available"),
     };
     defer git.deinit();
-    git.runs_filters = false;
     if (gitChangesRouteRoot(daemon, arena, request)) |route_root| {
         for (try git_changes.reachableRepos(&git, try gitChangesTurnPaths(arena, route_root, null))) |top| {
             const seen = for (roots.items) |root| {
@@ -32870,8 +32869,8 @@ fn claudeUnreadableText(comptime file: []const u8) []const u8 {
 
 /// Readable text for provider errors whose name alone would not tell the
 /// user what to do; everything else keeps its error name.
-    if (err == error.WorksInGitFolder) return "Not sent. This chat's folder is one that git keeps its own data in, so Verde can't supervise work there. Choose another folder, then send again." ++ OR_FULL_ACCESS;
 fn providerErrorText(err: anyerror) []const u8 {
+    if (err == error.WorksInGitFolder) return "Not sent. This chat's folder is one that git keeps its own data in, so Verde can't supervise work there. Choose another folder, then send again." ++ OR_FULL_ACCESS;
     if (err == error.CodexThreadActiveWriter) return "Another Codex process still has this thread open, so Verde can't resume it: a Codex session you have open, or one left over from before a restart that is still finishing. Close it or let it finish, then send again.";
     if (codex_reviewer.refusalText(err)) |text| return text;
     if (err == error.AcpAgentExited) return "The agent stopped before it finished its reply. Send a message to continue.";
@@ -32905,11 +32904,11 @@ test "quick replies say why they failed" {
     try std.testing.expect(std.mem.indexOf(u8, grok_reply, "full access") == null);
     try std.testing.expectEqualStrings("I couldn't get a quick reply. No changes were sent to the task.", sideFailureReply(arena.allocator(), error.InvalidReply));
 }
+
 test "a chat in git's own folder hears what to do" {
     try std.testing.expect(std.mem.startsWith(u8, providerErrorText(error.WorksInGitFolder), "Not sent. This chat's folder is one that git keeps its own data in"));
     try std.testing.expect(std.mem.endsWith(u8, supervisedErrorText(error.WorksInGitFolder), "then send again."));
 }
-
 
 test "codex writer conflicts explain how to recover" {
     try std.testing.expect(std.mem.indexOf(u8, providerErrorText(error.CodexThreadActiveWriter), "Codex") != null);
@@ -48494,6 +48493,28 @@ test "what a limited device may do with git, a chat's place and its linked chats
     try std.testing.expectEqualStrings("pushed", (try S.pushed(try A.from(daemon, arena, phone, "git.changes.push", .{ .workspace_id = "ws", .root = root }))).get("push").?.string);
     _ = try testIssueResult(try S.commit(daemon, arena, phone, t.tmp.dir, root, "3\n", false));
     try std.testing.expectEqualStrings("pushed", (try S.pushed(try A.from(daemon, arena, phone, "git.changes.pull_push", .{ .workspace_id = "ws", .root = root }))).get("push").?.string);
+
+    if (comptime std.Io.File.Permissions.has_executable_bit) {
+        // What it opens starts no filter that the repository names, and says why
+        // the file isn't shown.
+        try t.tmp.dir.writeFile(io, .{ .sub_path = ".git/filter", .data = "#!/bin/sh\necho ran >> \"$(dirname \"$0\")/filter-ran\"\ncat\n", .flags = .{ .permissions = .fromMode(0o755) } });
+        try t.tmp.dir.writeFile(io, .{ .sub_path = ".git/info/attributes", .data = "f.txt filter=own\n" });
+        try std.testing.expect((try git.run(root, &.{ "config", "filter.own.clean", try std.fs.path.join(arena, &.{ root, ".git", "filter" }) }, .{ .read_only = false })).ok());
+        try t.tmp.dir.writeFile(io, .{ .sub_path = "f.txt", .data = "4\n" });
+        const review = try testIssueResult(try A.from(daemon, arena, phone, "git.changes.review", .{ .workspace_id = "ws", .local_thread_id = "chat", .include_unassigned = true }));
+        const hidden = for (review.get("repos").?.array.items[0].object.get("files").?.array.items) |file| {
+            if (std.mem.eql(u8, "f.txt", file.object.get("path").?.string)) break file.object;
+        } else return error.FileNotReviewed;
+        try std.testing.expectEqualStrings(git_changes.FILTERED, hidden.get("preview_note").?.string);
+        try std.testing.expect(hidden.get("preview_truncated").?.bool and !hidden.get("hunk_selectable").?.bool and hidden.get("hunks").?.array.items.len == 0);
+        const alone = try testIssueResult(try A.from(daemon, arena, phone, "git.changes.file_patch", .{ .workspace_id = "ws", .root = root, .path = "f.txt" }));
+        try std.testing.expectEqualStrings(git_changes.FILTERED, alone.get("preview_note").?.string);
+        try std.testing.expect(alone.get("patch").? == .null and alone.get("truncated").?.bool);
+        const lines = try A.from(daemon, arena, full, "git.changes.commit", .{ .review_id = review.get("review_id").?.string, .message = "lines", .selections = &.{.{ .root = root, .files = &.{.{ .path = "f.txt", .hunks = &.{0} }} }} });
+        try std.testing.expect(std.mem.indexOf(u8, lines.object.get("error").?.object.get("message").?.string, "Commit the whole file") != null);
+        try std.testing.expectError(error.FileNotFound, t.tmp.dir.statFile(io, ".git/filter-ran", .{}));
+        try std.testing.expect((try git.run(root, &.{ "config", "--remove-section", "filter.own" }, .{ .read_only = false })).ok());
+    }
 
     // With one, none of them does, and it doesn't run. Without a limit it runs.
     if (comptime std.Io.File.Permissions.has_executable_bit) {

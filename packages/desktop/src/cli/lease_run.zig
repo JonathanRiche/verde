@@ -20,6 +20,7 @@ const output = @import("output.zig");
 const platform_ipc = @import("../platform/ipc.zig");
 const live_endpoint = @import("../platform/live_endpoint.zig");
 const daemon_client = @import("../daemon/client.zig");
+const git_changes = @import("../daemon/git_changes.zig");
 const own_scope = @import("../platform/own_scope.zig");
 const platform_paths = @import("platform_paths");
 const platform_runtime = @import("platform_runtime");
@@ -229,38 +230,80 @@ fn lessThanString(_: void, left: []const u8, right: []const u8) bool {
 
 /// Snapshot of the git checkout containing `cwd`. `arena` owns the result.
 fn readInputs(arena: std.mem.Allocator, io: std.Io, cwd: []const u8) Inputs {
-    const top_head = gitOutput(arena, io, cwd, &.{ "rev-parse", "--show-toplevel", "HEAD" }) orelse return .{};
+    var git = git_changes.Git.init(arena) catch return .{};
+    defer git.deinit();
+    const top_head = gitOutput(&git, cwd, &.{ "rev-parse", "--show-toplevel", "HEAD" }) orelse return .{};
     var lines = std.mem.tokenizeScalar(u8, top_head, '\n');
     const top = lines.next() orelse return .{};
     const head = lines.next() orelse "";
-    const porcelain = gitOutput(arena, io, top, &.{ "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames" }) orelse return .{};
+    const porcelain = gitOutput(&git, top, &.{ "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames" }) orelse return .{};
+    if (porcelain.len > MAX_RECORD_BYTES) return .{};
     const paths = statusPathsAlloc(arena, porcelain) catch return .{};
     var root = std.Io.Dir.openDirAbsolute(io, top, .{}) catch return .{};
     defer root.close(io);
-    const files = arena.alloc([]const u8, paths.len) catch return .{};
-    for (paths, files) |path, *stamp| {
-        stamp.* = if (root.statFile(io, path, .{ .follow_symlinks = false })) |stat|
-            std.fmt.allocPrint(arena, "{s}\t{d}\t{d}", .{ path, stat.size, stat.mtime.toNanoseconds() }) catch return .{}
-        else |_|
-            std.fmt.allocPrint(arena, "{s}\tdeleted", .{path}) catch return .{};
+    const submodules = submoduleStamps(arena, io, &git, top) catch return .{};
+    var files: std.ArrayList([]const u8) = .empty;
+    files.appendSlice(arena, submodules) catch return .{};
+    for (paths) |path| {
+        for (submodules) |stamp| {
+            if (std.mem.eql(u8, stampPath(stamp), path)) break;
+        } else files.append(arena, stampOf(arena, io, root, path) catch return .{}) catch return .{};
     }
-    return .{ .known = true, .head = std.mem.trim(u8, head, " \r\n"), .files = files };
+    std.mem.sort([]const u8, files.items, {}, struct {
+        fn lessThan(_: void, left: []const u8, right: []const u8) bool {
+            return std.mem.lessThan(u8, stampPath(left), stampPath(right));
+        }
+    }.lessThan);
+    return .{ .known = true, .head = std.mem.trim(u8, head, " \r\n"), .files = files.items };
 }
 
-fn gitOutput(arena: std.mem.Allocator, io: std.Io, cwd: []const u8, git_args: []const []const u8) ?[]const u8 {
-    var argv: std.ArrayList([]const u8) = .empty;
-    // Reading must not start a program that the repository names.
-    argv.appendSlice(arena, &.{ "git", "-C", cwd, "-c", "core.fsmonitor=false" }) catch return null;
-    argv.appendSlice(arena, git_args) catch return null;
-    const result = std.process.run(arena, io, .{
-        .argv = argv.items,
-        .stdout_limit = .limited(MAX_RECORD_BYTES),
-        .stderr_limit = .limited(64 * 1024),
-    }) catch return null;
-    return switch (result.term) {
-        .exited => |code| if (code == 0) result.stdout else null,
-        else => null,
-    };
+fn stampOf(arena: std.mem.Allocator, io: std.Io, folder: std.Io.Dir, path: []const u8) ![]const u8 {
+    const stat = folder.statFile(io, path, .{ .follow_symlinks = false }) catch return std.fmt.allocPrint(arena, "{s}\tdeleted", .{path});
+    return std.fmt.allocPrint(arena, "{s}\t{d}\t{d}", .{ path, stat.size, stat.mtime.toNanoseconds() });
+}
+
+/// One entry for each submodule that is checked out, over all of its files and
+/// those of its own submodules: `git status` here doesn't look into them.
+fn submoduleStamps(arena: std.mem.Allocator, io: std.Io, git: *git_changes.Git, top: []const u8) ![]const []const u8 {
+    var stamps: std.ArrayList([]const u8) = .empty;
+    for (try submodulePaths(arena, git, top)) |path| {
+        const start = try std.fs.path.join(arena, &.{ top, path });
+        var hasher = std.hash.Wyhash.init(0);
+        var folders: std.ArrayList([]const u8) = .empty;
+        try folders.append(arena, start);
+        var next: usize = 0;
+        while (next < folders.items.len) : (next += 1) {
+            const folder = folders.items[next];
+            var dir = std.Io.Dir.openDirAbsolute(io, folder, .{}) catch continue;
+            defer dir.close(io);
+            // Not checked out: git would answer for the repository around it.
+            dir.access(io, ".git", .{}) catch continue;
+            hasher.update(gitOutput(git, folder, &.{ "rev-parse", "HEAD" }) orelse "");
+            const listed = gitOutput(git, folder, &.{ "ls-files", "-z", "--cached", "--others", "--exclude-standard" }) orelse return error.GitUnavailable;
+            var files = std.mem.splitScalar(u8, listed, 0);
+            while (files.next()) |file| if (file.len != 0) hasher.update(try stampOf(arena, io, dir, file));
+            for (try submodulePaths(arena, git, folder)) |inner| try folders.append(arena, try std.fs.path.join(arena, &.{ folder, inner }));
+        }
+        try stamps.append(arena, try std.fmt.allocPrint(arena, "{s}\t{x}", .{ path, hasher.final() }));
+    }
+    return stamps.items;
+}
+
+fn submodulePaths(arena: std.mem.Allocator, git: *git_changes.Git, folder: []const u8) ![]const []const u8 {
+    var paths: std.ArrayList([]const u8) = .empty;
+    const named = gitOutput(git, folder, &.{ "config", "--file", ".gitmodules", "-z", "--get-regexp", "^submodule\\..*\\.path$" }) orelse return &.{};
+    var records = std.mem.splitScalar(u8, named, 0);
+    while (records.next()) |record| {
+        const path = record[(std.mem.indexOfScalar(u8, record, '\n') orelse continue) + 1 ..];
+        // The file is part of the repository, which may say anything there.
+        if (git_changes.validRelativePath(path)) try paths.append(arena, path);
+    }
+    return paths.items;
+}
+
+fn gitOutput(git: *git_changes.Git, cwd: []const u8, args: []const []const u8) ?[]const u8 {
+    const result = git.run(cwd, args, .{}) catch return null;
+    return if (result.ok()) result.stdout else null;
 }
 
 // ---------------------------------------------------------------------------
@@ -1213,6 +1256,43 @@ test "lease run follows an identical run only when sources are unchanged" {
     running.finished_ms = 9_000;
     me.inputs = clean;
     try std.testing.expectEqual(Decision{ .reuse = 0 }, decide(me, &.{running}, 10_000, true, &stale));
+}
+
+test "lease run notices a change in a submodule and starts none of its programs" {
+    if (!std.Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buffer[0..try tmp.dir.realPath(io, &buffer)];
+    const sub = try std.fs.path.join(arena, &.{ root, "sub" });
+    try tmp.dir.createDirPath(io, "sub");
+    for ([_][2][]const u8{ .{ "a.txt", "one\n" }, .{ "sub/in.txt", "one\n" }, .{ "sub/.gitattributes", "in.txt filter=own\n" }, .{ ".gitmodules", "[submodule \"sub\"]\n\tpath = sub\n\turl = ./sub\n[submodule \"away\"]\n\tpath = ../away\n" } }) |file| try tmp.dir.writeFile(io, .{ .sub_path = file[0], .data = file[1] });
+    var git = git_changes.Git.init(arena) catch return error.SkipZigTest;
+    defer git.deinit();
+    for ([_][]const u8{ sub, root }) |folder| for ([_][]const []const u8{ &.{ "init", "-q", "-b", "main" }, &.{ "add", "." }, &.{ "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "init" } }) |args|
+        try std.testing.expect((try git.run(folder, args, .{ .read_only = false })).ok());
+    const program = try std.fs.path.join(arena, &.{ root, ".git", "program" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".git/program", .data = try arena.print("#!/bin/sh\necho ran >> '{s}/.git/ran'\ncat\n", .{root}), .flags = .{ .permissions = .fromMode(0o755) } });
+    _ = try git.run(sub, &.{ "config", "filter.own.clean", program }, .{ .read_only = false });
+
+    const first = readInputs(arena, io, root);
+    try std.testing.expect(inputsEqual(first, readInputs(arena, io, root)));
+    var last = first;
+    for ([_][2][]const u8{ .{ "sub/in.txt", "two\n" }, .{ "sub/in.txt", "three\n" }, .{ "sub/new.txt", "x" }, .{ "a.txt", "two\n" } }) |change| {
+        errdefer std.debug.print("{s}\n", .{change[0]});
+        try tmp.dir.writeFile(io, .{ .sub_path = change[0], .data = change[1] });
+        const now = readInputs(arena, io, root);
+        try std.testing.expect(now.known and !inputsEqual(last, now));
+        const changed = try changedPathsAlloc(arena, last, now);
+        try std.testing.expectEqual(1, changed.len);
+        try std.testing.expectEqualStrings(if (std.mem.startsWith(u8, change[0], "sub/")) "sub" else change[0], changed[0]);
+        last = now;
+    }
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, ".git/ran", .{}));
 }
 
 test "lease run serves oldest live shared-resource waiter without starving or cycling" {

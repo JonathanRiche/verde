@@ -397,6 +397,8 @@ fn buildRows(allocator: std.mem.Allocator, sheet: *const Sheet) ![]Row {
             if (flat >= sheet.expanded.len or !sheet.expanded[flat]) continue;
             const note: ?[]const u8 = if (file.binary)
                 "Binary file \u{2014} can only be committed whole."
+            else if (file.preview_note) |reason|
+                try std.fmt.allocPrint(allocator, "{s} It can only be committed whole.", .{reason})
             else if (file.preview_truncated)
                 "Diff too large to preview \u{2014} can only be committed whole."
             else if (!git_changes.canSelectHunks(file))

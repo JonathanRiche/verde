@@ -555,7 +555,7 @@ fn diffBlock(state: *AppState, repo: changes.WorkspaceRepo, file: changes.Worksp
     };
     if (result.clean) return .{ .height = note_h, .note = "No longer changed. Refresh to update the list." };
     if (result.binary) return .{ .height = note_h, .note = "Binary file not shown." };
-    if (result.truncated) return .{ .height = note_h, .note = "Diff is too large to show here. Open the file instead." };
+    if (result.truncated) return .{ .height = note_h, .note = result.preview_note orelse "Diff is too large to show here. Open the file instead." };
     const text = result.patch orelse return .{ .height = note_h, .note = "No textual changes." };
     const expanded = state.workspace_changes.expandedEntry(repo.root, file.path);
     const context_lines = if (entry.full) changes.viewContextLines(if (expanded) |value| value.level else 1) else changes.BASE_CONTEXT_LINES;

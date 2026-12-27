@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const chat_handoff = @import("../chat/handoff.zig");
+const git_changes = @import("../daemon/git_changes.zig");
 const db_types = @import("../db/types.zig");
 const stack_config = @import("../workspace/stack.zig");
 const provider_models = @import("provider_models.zig");
@@ -544,32 +545,25 @@ fn buildHandoffPreviewAlloc(self: anytype) ![:0]u8 {
     });
 }
 
+const GIT_CONTEXT_PART: usize = 24 * 1024;
+
 fn collectHandoffGitContextAlloc(self: anytype, project_path: []const u8) ![]u8 {
     var output: std.ArrayList(u8) = .empty;
     defer output.deinit(self.allocator);
-    var threaded: std.Io.Threaded = .init(self.allocator, .{});
-    defer threaded.deinit();
-    // Reading must not start a program that the repository names.
-    const commands = [_][]const []const u8{
-        &.{ "git", "-c", "core.fsmonitor=false", "status", "--short", "--branch" },
-        &.{ "git", "-c", "core.fsmonitor=false", "diff", "--no-ext-diff", "--no-textconv", "--stat" },
-        &.{ "git", "-c", "core.fsmonitor=false", "diff", "--no-ext-diff", "--no-textconv", "--" },
+    var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+    defer arena_state.deinit();
+    var git: ?git_changes.Git = git_changes.Git.init(arena_state.allocator()) catch null;
+    defer if (git) |*one| one.deinit();
+    if (git) |*one| for ([_][]const []const u8{
+        &.{ "status", "--short", "--branch" },
+        &.{ "diff", "--no-ext-diff", "--no-textconv", "--stat" },
+        &.{ "diff", "--no-ext-diff", "--no-textconv", "--" },
+    }) |args| {
+        const result = one.run(project_path, args, .{}) catch continue;
+        // A longer part is left out as a whole.
+        if (result.ok() and result.stdout.len <= GIT_CONTEXT_PART) try output.appendSlice(self.allocator, result.stdout);
+        if (output.items.len > GIT_CONTEXT_PART) break;
     };
-    for (commands) |argv| {
-        const result = std.process.run(self.allocator, threaded.io(), .{
-            .argv = argv,
-            .cwd = .{ .path = project_path },
-            .stdout_limit = .limited(24 * 1024),
-            .stderr_limit = .limited(4 * 1024),
-        }) catch continue;
-        defer self.allocator.free(result.stdout);
-        defer self.allocator.free(result.stderr);
-        switch (result.term) {
-            .exited => |code| if (code == 0) try output.appendSlice(self.allocator, result.stdout),
-            else => {},
-        }
-        if (output.items.len > 24 * 1024) break;
-    }
     if (output.items.len == 0) try output.appendSlice(self.allocator, "Git state unavailable or this workspace is not a Git repository.\n");
     return try self.allocator.dupe(u8, output.items);
 }
@@ -599,4 +593,31 @@ fn collectHandoffProcessContextAlloc(self: anytype, project_index: usize) ![]u8 
     }
     if (output.items.len == 0) try output.appendSlice(self.allocator, "No active managed processes were reported.\n");
     return try self.allocator.dupe(u8, output.items);
+}
+
+test "a handoff starts no program that the repository names" {
+    if (!std.Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buffer[0..try tmp.dir.realPath(io, &buffer)];
+    var git = git_changes.Git.init(arena) catch return error.SkipZigTest;
+    defer git.deinit();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "one\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.txt", .data = "one\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".gitattributes", .data = "a.txt filter=own\n" });
+    const program = try std.fs.path.join(arena, &.{ root, ".git", "program" });
+    for ([_][]const []const u8{ &.{ "init", "-q", "-b", "main" }, &.{ "add", "." }, &.{ "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "init" }, &.{ "config", "filter.own.clean", program } }) |args|
+        try std.testing.expect((try git.run(root, args, .{ .read_only = false })).ok());
+    try tmp.dir.writeFile(io, .{ .sub_path = ".git/program", .data = try arena.print("#!/bin/sh\necho ran >> '{s}/.git/ran'\ncat\n", .{root}), .flags = .{ .permissions = .fromMode(0o755) } });
+    for ([_][]const u8{ "a.txt", "b.txt" }) |name| try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "two\n" });
+    const text = try collectHandoffGitContextAlloc(struct { allocator: std.mem.Allocator }{ .allocator = arena }, root);
+    for ([_][]const u8{ "## main", " M b.txt", "2 files changed", "+two" }) |part| try std.testing.expect(std.mem.indexOf(u8, text, part) != null);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, ".git/ran", .{}));
+    // Nor is a folder without a repository a failure.
+    try std.testing.expect((try collectHandoffGitContextAlloc(struct { allocator: std.mem.Allocator }{ .allocator = arena }, "/")).len != 0);
 }

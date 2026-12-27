@@ -4,7 +4,6 @@
 
 const std = @import("std");
 
-const process_env = @import("../platform/env.zig");
 const git_changes = @import("git_changes.zig");
 
 pub const MAX_QUERY_BYTES: usize = 256;
@@ -16,7 +15,6 @@ const MAX_CANDIDATES: usize = 200_000;
 const MAX_WALK_ENTRIES: usize = 60_000;
 const MAX_WALK_DEPTH: usize = 16;
 const GIT_TIMEOUT_MS: i64 = 3000;
-const GIT_STDOUT_LIMIT: usize = 48 * 1024 * 1024;
 
 const SKIPPED_DIRECTORIES = [_][]const u8{
     ".git",    ".hg",    ".svn", "node_modules", ".zig-cache",  "zig-cache",     "zig-out",
@@ -159,28 +157,15 @@ fn gitListFiles(
     out: *std.ArrayList([]const u8),
     truncated: *bool,
 ) !bool {
-    var env_map = try process_env.buildAugmentedEnvMap(arena);
-    defer env_map.deinit();
-    // Never take index.lock for a read-only listing.
-    try env_map.put("GIT_OPTIONAL_LOCKS", "0");
-    const git = process_env.resolveExecutableInEnvMapAlloc(arena, &env_map, "git") catch return false;
-
-    var threaded: std.Io.Threaded = .init(arena, .{});
-    defer threaded.deinit();
-    const result = std.process.run(arena, threaded.io(), .{
-        // Running inside `root` scopes output to that subtree with paths
-        // relative to it, which is exactly the mention namespace.
-        .argv = &([_][]const u8{git} ++ git_changes.READ_SETTINGS ++ [_][]const u8{ "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--deduplicate" }),
-        .cwd = .{ .path = root },
-        .environ_map = &env_map,
-        .stdout_limit = .limited(GIT_STDOUT_LIMIT),
-        .stderr_limit = .limited(4096),
-        .timeout = .{ .duration = .{ .raw = .fromMilliseconds(GIT_TIMEOUT_MS), .clock = .awake } },
-    }) catch return false;
-    switch (result.term) {
-        .exited => |code| if (code != 0) return false,
-        else => return false,
-    }
+    var git = git_changes.Git.init(arena) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
+    defer git.deinit();
+    // The list would name the files of whatever folder the repository's settings
+    // call its checkout.
+    if (try git_changes.repoToplevel(&git, root) == null) return false;
+    // Running inside `root` scopes output to that subtree with paths relative to
+    // it, which is exactly the mention namespace.
+    const result = git.run(root, &.{ "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--deduplicate" }, .{ .timeout_ms = GIT_TIMEOUT_MS }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
+    if (!result.ok()) return false;
     var entries = std.mem.splitScalar(u8, result.stdout, 0);
     while (entries.next()) |entry| {
         if (!safeRelativePath(entry)) continue;

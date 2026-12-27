@@ -32,6 +32,8 @@ export interface FilePatch {
   status: string
   binary: boolean
   truncated: boolean
+  /** Why there is no patch, when it isn't the size. */
+  preview_note?: string
   additions: number
   deletions: number
   context_lines: number | null
@@ -86,6 +88,7 @@ export function parseFilePatch(value: unknown): FilePatch | null {
   return {
     root: root.root, path: root.path, clean: root.clean === true, status: str(root.status) || 'modified',
     binary: root.binary === true, truncated: root.truncated === true,
+    ...(typeof root.preview_note === 'string' ? { preview_note: root.preview_note } : {}),
     additions: num(root.additions), deletions: num(root.deletions),
     context_lines: typeof root.context_lines === 'number' ? num(root.context_lines) : null,
     patch: typeof root.patch === 'string' ? root.patch : null,

@@ -1,7 +1,8 @@
 import { expect, test } from 'bun:test'
 import { createRoot } from 'solid-js'
 
-import { buildSelections, carryTicks, createGitChanges, defaultTicks, fileKey, normalizeTick, leftOutFileCount, parseReviewResult, quickCommitPlan, selectionFileCount, toggleFileTick, toggleHunkTick } from './git_changes.ts'
+import { buildSelections, canSelectHunks, carryTicks, createGitChanges, defaultTicks, fileKey, normalizeTick, leftOutFileCount, parseReviewResult, quickCommitPlan, selectionFileCount, toggleFileTick, toggleHunkTick } from './git_changes.ts'
+import { parseFilePatch } from './workspace_changes.ts'
 
 const hunks = (n) => Array.from({ length: n }, (_, index) => ({ index, header: `@@ -${index} +${index} @@`, text: `@@ -${index} +${index} @@\n-a\n+b` }))
 const file = (path, ownership, extra = {}) => ({
@@ -54,6 +55,17 @@ test('hunk toggles collapse to all/none and binary files stay whole-file', () =>
   const truncated = file('big.ts', 'mine', { preview_truncated: true })
   expect(normalizeTick(truncated, [1])).toBe('all')
   expect(normalizeTick(a, [9])).toBe('none')
+})
+
+test('a file without a preview says why', () => {
+  const reviewed = parseReviewResult({ review_id: 'r', repos: [{ root: '/repo', files: [
+    { path: 'a', preview_truncated: true, preview_note: 'No preview: because.' }, { path: 'b', preview_truncated: true, preview_note: null },
+  ] }] })
+  const [noted, large] = reviewed.repos[0].files
+  expect(noted.preview_note).toBe('No preview: because.')
+  expect(canSelectHunks(noted)).toBe(false)
+  expect(large.preview_note).toBeUndefined()
+  expect(parseFilePatch({ root: '/repo', path: 'a', truncated: true, preview_note: 'No preview: because.' }).preview_note).toBe('No preview: because.')
 })
 
 test('reload keeps whole-file choices but resets partial hunk picks', () => {

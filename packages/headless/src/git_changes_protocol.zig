@@ -448,6 +448,9 @@ pub const ReviewFile = struct {
     hunk_selectable: bool,
     /// Hunks were omitted from the response (large file); whole file only.
     preview_truncated: bool,
+    /// Why there are none, as a sentence to show, when it isn't the size.
+    /// `preview_truncated` is true then, too.
+    preview_note: ?[]const u8 = null,
     hunks: []const ReviewHunk = &.{},
 };
 
@@ -694,6 +697,9 @@ pub const FilePatchResult = struct {
     status: []const u8 = "modified",
     binary: bool = false,
     truncated: bool = false,
+    /// Why there is no patch, as a sentence to show, when it isn't the size.
+    /// `truncated` is true then, too.
+    preview_note: ?[]const u8 = null,
     additions: u32 = 0,
     deletions: u32 = 0,
     /// Echo of the request's `context_lines`.

@@ -40,6 +40,8 @@ export interface ReviewFile {
   binary: boolean
   hunk_selectable: boolean
   preview_truncated: boolean
+  /** Why there is no preview, when it isn't the size. */
+  preview_note?: string
   hunks: ReviewHunk[]
 }
 
@@ -163,6 +165,7 @@ export function parseReviewResult(value: unknown): ReviewResult | null {
         additions: num(file.additions), deletions: num(file.deletions),
         binary: file.binary === true, hunk_selectable: file.hunk_selectable === true,
         preview_truncated: file.preview_truncated === true, hunks,
+        ...(typeof file.preview_note === 'string' ? { preview_note: file.preview_note } : {}),
       }]
     })
     return [{ ...parseRepoStatus(repo as Record<string, unknown> & { root: string }), head: typeof repo.head === 'string' ? repo.head : null, files }]
