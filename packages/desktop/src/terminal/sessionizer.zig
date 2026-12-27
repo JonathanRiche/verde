@@ -3975,7 +3975,7 @@ pub const Daemon = struct {
             return response;
         }
         try self.resolveWorkspaceAliasParam(parsed.arena.allocator(), method, params);
-        try hideAgentPromptSecrets(parsed.arena.allocator(), method, params);
+        try hideAgentPromptSecrets(parsed.arena.allocator(), method, parsed.value);
         const agent = request_caller.marks(parsed.value);
         if (std.mem.eql(u8, method, request_caller.METHOD_FILTER)) return try privateFilterResponse(self, parsed.arena.allocator(), id_value, agent, params);
         if (std.mem.eql(u8, method, action_gate.METHOD)) return try toolCheckResponse(self, parsed.arena.allocator(), id_value, agent, params);
@@ -4044,8 +4044,9 @@ pub const Daemon = struct {
 
     /// A message an agent sends is somebody else's to read. A person's stays
     /// as typed.
-    fn hideAgentPromptSecrets(arena: std.mem.Allocator, method: []const u8, params: std.json.Value) !void {
-        if (params != .object or !std.mem.startsWith(u8, method, "chat.") or !approval_policy.fromAgent(params.object)) return;
+    fn hideAgentPromptSecrets(arena: std.mem.Allocator, method: []const u8, request: std.json.Value) !void {
+        const params = request.object.get("params") orelse return;
+        if (params != .object or !std.mem.startsWith(u8, method, "chat.") or request_caller.marks(request) == null) return;
         const prompt = params.object.getPtr("prompt") orelse return;
         if (prompt.* == .string) prompt.* = .{ .string = try secret_text.hiddenAlloc(arena, prompt.string) };
     }
@@ -52575,15 +52576,22 @@ test "a caller token and a chat key are hidden wherever an agent's words come in
     try std.testing.expectEqualStrings("old-row", merged[0].message_id);
     for (merged) |message| try T.clean(message.body, &secrets);
 
-    // An agent's message to another chat, but not a person's.
-    for ([_]bool{ true, false }) |agent| {
+    // An agent's message to another chat, wherever the call says that it is
+    // one's, but not a person's.
+    for ([_]enum { in_params, beside_them, person }{ .in_params, .beside_them, .person }) |mark| {
+        errdefer std.debug.print("{t}\n", .{mark});
         var params: std.json.ObjectMap = .empty;
-        try params.put(arena, "via_mcp", .{ .bool = agent });
+        try params.put(arena, "via_mcp", .{ .bool = mark == .in_params });
         try params.put(arena, "prompt", .{ .string = old });
-        const value: std.json.Value = .{ .object = params };
+        var caller: std.json.ObjectMap = .empty;
+        try caller.put(arena, "via_agent", .{ .bool = true });
+        var request: std.json.ObjectMap = .empty;
+        try request.put(arena, "params", .{ .object = params });
+        if (mark == .beside_them) try request.put(arena, request_caller.FIELD, .{ .object = caller });
+        const value: std.json.Value = .{ .object = request };
         try Daemon.hideAgentPromptSecrets(arena, "chat.turn.start", value);
-        const sent = value.object.get("prompt").?.string;
-        if (agent) try T.clean(sent, &secrets) else try std.testing.expectEqualStrings(old, sent);
+        const sent = value.object.get("params").?.object.get("prompt").?.string;
+        if (mark == .person) try std.testing.expectEqualStrings(old, sent) else try T.clean(sent, &secrets);
     }
     // Files and terminals are not Verde's words.
     try std.testing.expect(Daemon.returnsForeignText("workspace.files.read") and Daemon.returnsForeignText("session.tail"));
