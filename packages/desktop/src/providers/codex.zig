@@ -825,7 +825,7 @@ pub const Client = struct {
         if (!isGoalStatus(args) or std.mem.eql(u8, args, "active")) {
             if (request.supervised) return self.slashTextResultAlloc(allocator, "Goal", "Codex goal not set.", GOAL_NEEDS_FULL_ACCESS);
             const now = try self.changeAccess(thread_id, false);
-            if (now == null or now.?.asks) return self.slashTextResultAlloc(allocator, "Goal", "Codex goal not set.", "Codex still has this chat as supervised. Send a message first, then set the goal again.");
+            if (now.?.asks) return self.slashTextResultAlloc(allocator, "Goal", "Codex goal not set.", "Codex still has this chat as supervised. Send a message first, then set the goal again.");
         }
 
         if (isGoalStatus(args)) {
@@ -2892,8 +2892,8 @@ pub const Client = struct {
     }
 
     /// Gives a loaded thread the access of its chat, which otherwise only a
-    /// message does, and returns what Codex says it has then. Null when this
-    /// Codex can't change it without one.
+    /// message does, and returns what Codex says it has then. Null when it
+    /// should be supervised and this Codex can't change it without a message.
     fn changeAccess(self: *Client, thread_id: []const u8, supervised: bool) !?codex_reviewer.Answer {
         const temp = if (supervised) chat_temp.existingAlloc(self.allocator, thread_id) else null;
         defer if (temp) |path| self.allocator.free(path);
@@ -2913,7 +2913,11 @@ pub const Client = struct {
             .approvalPolicy = "never",
             .sandboxPolicy = .{ .type = "dangerFullAccess" },
         });
-        self.allocator.free(changed catch |err| return if (err == error.CodexRpcFailed) null else err);
+        if (changed) |payload| self.allocator.free(payload) else |err| {
+            if (err != error.CodexRpcFailed) return err;
+            // The last message may have given it full access already.
+            if (supervised) return null;
+        }
         const payload = try self.callRpcForResultAlloc("thread/resume", .{ .threadId = thread_id, .excludeTurns = true });
         defer self.allocator.free(payload);
         const parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, payload, .{});
@@ -11174,13 +11178,15 @@ test "a supervised Codex chat runs no shell command outside the sandbox" {
 
 test "a Codex goal is set only with full access" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
-    for ([_]struct { supervised: bool, keeps_access: bool = false, sets: usize }{
+    for ([_]struct { supervised: bool, keeps_access: bool = false, had_full_access: bool = false, sets: usize }{
         .{ .supervised = true, .sets = 0 },
         .{ .supervised = false, .sets = 1 },
         // Codex would go on with the access of the last message.
         .{ .supervised = false, .keeps_access = true, .sets = 0 },
+        .{ .supervised = false, .keeps_access = true, .had_full_access = true, .sets = 1 },
     }) |case| for ([_][]const u8{ "ship it", "active" }) |args| {
         var t: ChatKeyTest = .{ .codex = .{ .count = 1, .keeps_access = case.keeps_access } };
+        t.codex.chats[0].full_access = case.had_full_access;
         try t.start(true);
         defer t.stop();
         var client = try Client.init(std.testing.allocator, .{ .launch_on_connect = false });
