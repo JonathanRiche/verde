@@ -21950,6 +21950,9 @@ fn remoteSendChatMessageResponse(
     try start_params.put(arena, "harness", .{ .string = "local_cli" });
     try start_params.put(arena, "task_owner", .{ .string = "remote" });
     try putRemoteTurnSettings(arena, &start_params, remote_thread, reasoning_effort, reasoning_variant);
+    // The chat there is supervised now, and may not be when this goes out. No
+    // folder: this computer's mean nothing there.
+    if (held) try start_params.put(arena, action_gate.HELD, .{ .bool = true });
 
     // Phase 6: attach display-only `on_behalf_of` ONLY when B advertises `access.actor.v1`.
     if (remote_hosts.containsString(resolved.capabilities, headless.protocol.ACCESS_ACTOR_CAPABILITY)) {
@@ -46562,6 +46565,13 @@ test "companion decisions remote crew continuation end-to-end: offline retry, dr
         turn_tail_calls: std.atomic.Value(u32) = .init(0),
         accepted_turns: std.StringHashMapUnmanaged([]u8) = .empty,
         refuse_start: ?struct { code: []const u8, message: []const u8 } = null,
+        /// The next message gets lost on its way there.
+        lose_next_turn_start: std.atomic.Value(bool) = .init(false),
+        chat_access: ?[]const u8 = null,
+        /// What the last `chat.turn.start` said about access.
+        named: std.atomic.Value(Named) = .init(.{}),
+
+        const Named = packed struct(u8) { supervised: bool = false, held: bool = false, _: u6 = 0 };
 
         fn deinit(self: *SelfMock) void {
             var it = self.accepted_turns.iterator();
@@ -46671,6 +46681,7 @@ test "companion decisions remote crew continuation end-to-end: offline retry, dr
                             .local_thread_id = "remote-crew-1",
                             .title = "Remote Release Crew",
                             .provider = "codex",
+                            .access_mode = self.chat_access,
                         },
                     },
                 }, .{}) catch return error.OutOfMemory;
@@ -46688,6 +46699,11 @@ test "companion decisions remote crew continuation end-to-end: offline retry, dr
             }
             if (std.mem.eql(u8, method, "chat.turn.start")) {
                 _ = self.turn_start_calls.fetchAdd(1, .acq_rel);
+                self.named.store(.{
+                    .supervised = params == .object and std.mem.eql(u8, jsonString(params.object.get("access_mode") orelse .null) orelse "", "supervised"),
+                    .held = action_gate.isHeld(params) and action_gate.heldFolder(params) == null,
+                }, .release);
+                if (self.lose_next_turn_start.swap(false, .acq_rel)) return error.ConnectionClosed;
                 if (self.refuse_start) |refusal| return std.json.Stringify.valueAlloc(alloc, .{
                     .jsonrpc = "2.0",
                     .id = id_val,
@@ -47063,6 +47079,47 @@ test "companion decisions remote crew continuation end-to-end: offline retry, dr
             try std.testing.expectEqualStrings("running", (try remote_hosts_store.findRemoteTask(conn, arena, turn_id)).?.state);
             try std.testing.expect(mock_b.accepted_turns.contains(turn_id));
             try std.testing.expectEqual(starts + 2, mock_b.turn_start_calls.load(.acquire));
+        }
+
+        // What a supervised companion sends says that it stays supervised, also
+        // when it is sent again because it didn't arrive.
+        for ([_]access_level.Level{ .supervised, .full_access }) |level| {
+            errdefer std.debug.print("companion: {t}\n", .{level});
+            const works = try AccessTest.running(&daemon, companions.HOME_WORKSPACE_ID, juniper_thread, .codex, level);
+            defer GateTest.ends(works);
+            works.daemon = &daemon;
+            const key = try GateTest.codexKey(&daemon, arena, works);
+            mock_b.chat_access = "supervised";
+            defer mock_b.chat_access = null;
+            const expected: MockRemoteHost.Named = .{ .supervised = true, .held = level == .supervised };
+            for ([_]bool{ false, true }) |lost| {
+                const own_turn_id = try arena.print("{t}-{}", .{ level, lost });
+                const starts = mock_b.turn_start_calls.load(.acquire);
+                mock_b.named.store(.{}, .release);
+                mock_b.lose_next_turn_start.store(lost, .release);
+                const sent = try GateTest.asks(&daemon, arena, action_gate.REMOTE, .{
+                    .host = REMOTE_RUNTIME_ID,
+                    .tool = "send_chat_message",
+                    .caller_token = token,
+                    .arguments = .{ .workspace_id = "ws-remote", .local_thread_id = "remote-crew-1", .prompt = "hello", .turn_id = own_turn_id },
+                }, key);
+                errdefer std.debug.print("lost {}: {s}\n", .{ lost, GateTest.says(sent) });
+                try std.testing.expectEqual(lost, testPrErrorCode(sent).len > 0);
+                try std.testing.expectEqual(starts + 1, mock_b.turn_start_calls.load(.acquire));
+                try std.testing.expectEqual(expected, mock_b.named.load(.acquire));
+                if (!lost) continue;
+                mock_b.named.store(.{}, .release);
+                const turn_id = try remote_hosts_store.derivedTurnId(arena, juniper_id, own_turn_id);
+                const settle_deadline = nowMs() + 5_000;
+                while (nowMs() < settle_deadline and !mock_b.accepted_turns.contains(turn_id)) {
+                    clock.advance(60_000);
+                    _ = try runRemoteWatcherTick(&daemon, true);
+                    sleepMs(10);
+                }
+                try std.testing.expect(mock_b.accepted_turns.contains(turn_id));
+                try std.testing.expectEqual(starts + 2, mock_b.turn_start_calls.load(.acquire));
+                try std.testing.expectEqual(expected, mock_b.named.load(.acquire));
+            }
         }
 
         // The database refuses to queue a decision's answer: it is put off, not
@@ -51017,6 +51074,68 @@ test "only the person approves for a crew whose own chat is supervised" {
         // It may still say no.
         try std.testing.expectEqualStrings("", G.says(try G.asks(daemon, arena, "chat.turn.approve", Answer{ .turn_id = child.turn_id, .decision = "deny", .chat_key = chat_key }, key)));
     }
+}
+
+test "a message from a paired computer that is held to supervised stays so whatever its chat becomes" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: SwitchTest = undefined;
+    try t.start();
+    defer t.stop();
+    const daemon = &t.daemon;
+    const svc = daemon.store_service.?;
+    const A = AccessTest;
+    const G = GateTest;
+    try A.bind(daemon, arena, daemon.pref_path);
+    const computer = try A.device(daemon, arena, null);
+    // What `remoteSendChatMessageResponse` sends.
+    const Message = struct {
+        turn_id: []const u8,
+        local_thread_id: []const u8,
+        workspace_id: []const u8 = "ws",
+        repository_id: []const u8 = "primary",
+        prompt: []const u8 = "work",
+        thread_title: []const u8 = "Work",
+        provider: []const u8 = "codex",
+        harness: []const u8 = "local_cli",
+        task_owner: []const u8 = "remote",
+        access_mode: []const u8 = "supervised",
+        _held_to_supervised: ?bool = null,
+    };
+    // Without the mark it gets what its chat has by then.
+    for ([_]?bool{ true, true, false, null }, [_]bool{ false, true, false, false }, 0..) |held, restart, index| {
+        errdefer std.debug.print("held: {?}, restart: {}\n", .{ held, restart });
+        const level: access_level.Level = if (held orelse false) .supervised else .full_access;
+        const chat = try arena.print("waits-{d}", .{index});
+        const busy = try t.works(arena, chat, .codex, .supervised, "supervised");
+        try std.testing.expectEqual(AcceptanceOwnership.owned, try stageAcceptedChatTurn(daemon, busy));
+        const id = try arena.print("waiting-{d}", .{index});
+        const sent = try testIssueResult(try A.from(daemon, arena, computer, "chat.turn.start", Message{ .turn_id = id, .local_thread_id = chat, ._held_to_supervised = held }));
+        try std.testing.expect(sent.get("queued").?.bool);
+        // It says nothing about the chat, and the person raises that.
+        try std.testing.expectEqualStrings("supervised", try A.saved(daemon, arena, chat));
+        try G.raises(daemon, chat, .full_access);
+        if (restart) {
+            // As the next start of Verde reads it.
+            const at = queuedAgentPromptIndexLocked(daemon, id).?;
+            const saved = try arena.dupe(u8, daemon.queued_agent_prompts.items[at].turn.queued_start_params_json.?);
+            daemon.queued_agent_prompts.orderedRemove(at).turn.deinit(std.testing.allocator);
+            try restoreQueuedChatTurn(daemon, try std.json.parseFromSliceLeaky(std.json.Value, arena, saved, .{}));
+            daemon.queued_agent_prompts.items[queuedAgentPromptIndexLocked(daemon, id).?].turn.use_stub = true;
+        }
+        G.ends(busy);
+        try dispatchQueuedAgentPrompts(daemon, arena, svc);
+        try std.testing.expectEqual(level, (try A.settled(daemon, id)).request.access_mode);
+    }
+    // One that comes when the chat has full access already, or that says so.
+    _ = try testIssueResult(try A.open(daemon, arena, "raised", "codex", "full_access", .{}));
+    _ = try testIssueResult(try A.from(daemon, arena, computer, "chat.turn.start", Message{ .turn_id = "late", .local_thread_id = "raised", ._held_to_supervised = true }));
+    try std.testing.expectEqual(access_level.Level.supervised, (try A.settled(daemon, "late")).request.access_mode);
+    // The mark only takes away.
+    _ = try testIssueResult(try A.open(daemon, arena, "raised-2", "codex", "full_access", .{}));
+    try std.testing.expectEqualStrings(action_gate.RAISED, G.says(try A.from(daemon, arena, computer, "chat.turn.start", Message{ .turn_id = "more", .local_thread_id = "raised-2", .access_mode = "full_access", ._held_to_supervised = true })));
+    try std.testing.expect(daemon.findChatTurn("more") == null);
 }
 
 test "a limited device's call is checked for the chat and the workspace it writes" {

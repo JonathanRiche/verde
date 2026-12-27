@@ -39,7 +39,7 @@ A Verde companion running on machine **A** (the origin daemon) can discover mach
 
 `open_chat` on B follows the same access rule as on A (see [Access](mcp-orchestration.md#access)): A decides the level from the companion's running turn and sends it along when it is supervised. B must advertise `chat.opener_access.v1`, because an older one would let that chat open others with full access; without it the call fails with `not_supported_on_host` and "Update Verde on ...". Companions with full access open chats on older hosts as before. B still holds every turn from A to this device's own limit there, and `access_mode` in the result shows the lower of the two.
 
-Remote `send_chat_message` reads the chat's settings on B first and sends its access level along. If B can't read the chat, nothing is sent, because B would run a message without a level with full access. It resolves the working directory on B from B's workspace/repository binding and rejects A-local `project_path` values.
+Remote `send_chat_message` reads the chat's settings on B first and sends its access level along. If B can't read the chat, nothing is sent, because B would run a message without a level with full access. What a supervised companion sends without the user's yes carries `_held_to_supervised: true`: B runs it supervised, whatever level the chat has by the time it goes out. The mark can only lower what a message gets there. It resolves the working directory on B from B's workspace/repository binding and rejects A-local `project_path` values.
 
 ### Tools NOT host-qualified
 
@@ -95,6 +95,7 @@ Errors return MCP `isError: true` with stable `code`, plain-language `message`, 
 - All tables are additive side tables created at store open (no SQLite schema version bump, no `PROTOCOL_VERSION` bump).
 - Capabilities: `companion.remote_hosts.v1` (origin) and `access.actor.v1` (destination).
 - When A is paired with B as **Chat**, B treats it like any [device limited to supervised work](serve-pair-connect.md#devices-limited-to-supervised-work). A passes `answered_by: "person" | "agent"` along with an answer to a tool request, and B takes only a person's from such a device. An A on v0.1.137 or older doesn't say who answered; its answers count as a person's.
+- `_held_to_supervised` counts when both A and B know it. An older A doesn't send it, and an older B takes the message without it, at the level sent along.
 - Against an older B lacking these capabilities, A skips `on_behalf_of` attribution and falls back from `chat.tasks.watch` to `chat.turn.tail` (`chat.turns.v1`).
 
 ## Testing
