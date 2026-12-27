@@ -1416,9 +1416,10 @@ pub const GrokHook = enum {
     none,
     /// Installed by Verde without being asked, and unchanged since.
     automatic,
-    /// Turned on in the settings or with `verde integrations install`.
+    /// Turned on in the settings or with `verde integrations install`, and
+    /// unchanged since.
     by_user,
-    /// Verde's, but somebody changed it.
+    /// Verde's, but somebody changed it, whoever turned it on.
     edited,
 };
 
@@ -1447,13 +1448,15 @@ fn grokGlobalHookAt(parent: std.mem.Allocator, grok_home: []const u8) !GrokHook 
         error.FileNotFound => return .edited,
         else => return err,
     };
-    if (std.mem.indexOf(u8, script, GROK_USER_HOOK_MARK) != null) return .by_user;
+    const mark_at = std.mem.indexOf(u8, script, GROK_USER_HOOK_MARK);
+    const unmarked = if (mark_at) |at| try std.mem.concat(arena, u8, &.{ script[0..at], script[at + GROK_USER_HOOK_MARK.len ..] }) else script;
+    if (!isInstalledGrokScript(unmarked)) return .edited;
 
     const command = try hookCommandAllocForOs(arena, builtin.os.tag, hook_path);
     for ([_][]const []const u8{ &GROK_HOOK_EVENTS, &GROK_OLD_HOOK_EVENTS }) |events| {
         if (std.mem.eql(u8, json, try grokHooksJsonAlloc(arena, events, command))) break;
     } else return .edited;
-    return if (isInstalledGrokScript(script)) .automatic else .edited;
+    return if (mark_at != null) .by_user else .automatic;
 }
 
 fn isInstalledGrokScript(script: []const u8) bool {
@@ -3158,6 +3161,9 @@ test "Verde by itself never writes over a Grok hook somebody changed" {
     const arena = arena_state.allocator();
     const io = std.testing.io;
     const Grok = struct {
+        fn new(_: std.mem.Allocator) bool {
+            return true;
+        }
         fn old(_: std.mem.Allocator) bool {
             return false;
         }
@@ -3170,33 +3176,42 @@ test "Verde by itself never writes over a Grok hook somebody changed" {
     const command = try std.fs.path.join(arena, &.{ home, script });
     const files = [_][]const u8{ json, script };
 
-    // An older Grok gets the hook, and Verde refreshes its own earlier one.
-    try ensureNeededGrokHookAt(arena, home, .automatically, Grok.old);
-    try std.testing.expectEqual(.automatic, try grokGlobalHookAt(arena, home));
-    const installed = try tmp.dir.readFileAlloc(io, json, arena, .unlimited);
-    try tmp.dir.writeFile(io, .{ .sub_path = json, .data = try grokHooksJsonAlloc(arena, &GROK_OLD_HOOK_EVENTS, command) });
-    try ensureNeededGrokHookAt(arena, home, .automatically, Grok.old);
-    try std.testing.expectEqualStrings(installed, try tmp.dir.readFileAlloc(io, json, arena, .unlimited));
+    for ([_]Asked{ .automatically, .by_user }) |turned_on| {
+        const found: GrokHook = if (turned_on == .by_user) .by_user else .automatic;
+        try removeGrokGlobalHooksAt(arena, home);
+        try ensureNeededGrokHookAt(arena, home, turned_on, Grok.old);
+        try std.testing.expectEqual(found, try grokGlobalHookAt(arena, home));
+        const installed = try tmp.dir.readFileAlloc(io, json, arena, .unlimited);
+        const installed_script = try tmp.dir.readFileAlloc(io, script, arena, .unlimited);
 
-    // The events, another entry, the script, and the script without its entry.
-    const own_script = try std.mem.concat(arena, u8, &.{ grokHookScript(), "echo mine\n" });
-    for ([_][2]?[]const u8{
-        .{ try grokHooksJsonAlloc(arena, GROK_HOOK_EVENTS[1..], command), grokHookScript() },
-        .{ try std.mem.replaceOwned(u8, arena, installed, "\"timeout\": 5", "\"timeout\": 9"), grokHookScript() },
-        .{ installed, own_script },
-        .{ null, own_script },
-    }) |changed| {
-        for (files, changed) |file, content| if (content) |data| try tmp.dir.writeFile(io, .{ .sub_path = file, .data = data }) else try tmp.dir.deleteFile(io, file);
+        // Verde refreshes its own earlier one, and it stays the user's.
+        try tmp.dir.writeFile(io, .{ .sub_path = json, .data = try grokHooksJsonAlloc(arena, &GROK_OLD_HOOK_EVENTS, command) });
         try ensureNeededGrokHookAt(arena, home, .automatically, Grok.old);
-        for (files, changed) |file, content| if (content) |data|
-            try std.testing.expectEqualStrings(data, try tmp.dir.readFileAlloc(io, file, arena, .unlimited))
-        else
-            try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, file, .{}));
-        // The user turns it on: Verde writes its own, and refreshes it later.
-        try ensureNeededGrokHookAt(arena, home, .by_user, Grok.old);
-        try ensureNeededGrokHookAt(arena, home, .automatically, Grok.old);
-        try std.testing.expectEqual(.by_user, try grokGlobalHookAt(arena, home));
         try std.testing.expectEqualStrings(installed, try tmp.dir.readFileAlloc(io, json, arena, .unlimited));
+        try std.testing.expectEqualStrings(installed_script, try tmp.dir.readFileAlloc(io, script, arena, .unlimited));
+
+        // The events, another entry, the script, and the script without its entry.
+        const changed_script = try std.mem.concat(arena, u8, &.{ installed_script, "echo mine\n" });
+        for ([_][2]?[]const u8{
+            .{ try grokHooksJsonAlloc(arena, GROK_HOOK_EVENTS[1..], command), installed_script },
+            .{ try std.mem.replaceOwned(u8, arena, installed, "\"timeout\": 5", "\"timeout\": 9"), installed_script },
+            .{ installed, changed_script },
+            .{ null, changed_script },
+        }) |changed| {
+            for (files, changed) |file, content| if (content) |data| try tmp.dir.writeFile(io, .{ .sub_path = file, .data = data }) else try tmp.dir.deleteFile(io, file);
+            for ([_]*const fn (std.mem.Allocator) bool{ Grok.old, Grok.new }) |canDoWithout| {
+                try ensureNeededGrokHookAt(arena, home, .automatically, canDoWithout);
+                for (files, changed) |file, content| if (content) |data|
+                    try std.testing.expectEqualStrings(data, try tmp.dir.readFileAlloc(io, file, arena, .unlimited))
+                else
+                    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, file, .{}));
+            }
+            // The user turns it on: Verde writes its own, and refreshes it later.
+            try ensureNeededGrokHookAt(arena, home, .by_user, Grok.old);
+            try ensureNeededGrokHookAt(arena, home, .automatically, Grok.old);
+            try std.testing.expectEqual(.by_user, try grokGlobalHookAt(arena, home));
+            try std.testing.expectEqualStrings(installed, try tmp.dir.readFileAlloc(io, json, arena, .unlimited));
+        }
     }
 }
 
