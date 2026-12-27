@@ -33,6 +33,9 @@ export function mergeTranscriptPage(existing: Message[], page: Message[], before
       cached.created_at_ms === row.created_at_ms && cached.tool_call_id === row.tool_call_id &&
       cached.tool_call_kind === row.tool_call_kind && cached.tool_call_status === row.tool_call_status &&
       JSON.stringify(cached.images ?? []) === JSON.stringify(row.images ?? []) &&
+      JSON.stringify(cached.files ?? []) === JSON.stringify(row.files ?? []) &&
+      JSON.stringify(cached.sender ?? null) === JSON.stringify(row.sender ?? null) &&
+      JSON.stringify(cached.reactions ?? []) === JSON.stringify(row.reactions ?? []) &&
       JSON.stringify(cached.skill_uses ?? []) === JSON.stringify(row.skill_uses ?? []) ? cached : row
   })
   return [...existing.slice(0, index).filter(row => !ids.has(row.message_id)), ...rows, ...existing.slice(index).filter(row => !ids.has(row.message_id))]
@@ -60,7 +63,7 @@ export function createTranscriptHistory(options: {
   write: (key: string, messages: Message[]) => void
 }) {
   const [histories, setHistories] = createSignal<Record<string, History>>({})
-  const pending = new Map<string, Promise<void>>()
+  const pending = new Map<string, { kind: 'load' | 'older'; promise: Promise<void> }>()
   const requestKey = (context: TranscriptContext) => JSON.stringify([context.key, context.identity])
   const state = (key: string, identity: string): TranscriptState => {
     const history = histories()[key]
@@ -83,8 +86,8 @@ export function createTranscriptHistory(options: {
     const key = requestKey(context)
     const active = pending.get(key)
     if (active) {
-      await active
-      if (force && context.current()) return load(context)
+      await active.promise
+      if ((force || active.kind === 'older') && context.current()) return load(context)
       return
     }
     if (!context.current()) return
@@ -118,8 +121,9 @@ export function createTranscriptHistory(options: {
         update(context, { error: error instanceof Error ? error.message : 'Could not load messages.' })
       } finally { update(context, { loading: false }) }
     })()
-    pending.set(key, job)
-    try { await job } finally { if (pending.get(key) === job) pending.delete(key) }
+    const entry = { kind: 'load' as const, promise: job }
+    pending.set(key, entry)
+    try { await job } finally { if (pending.get(key) === entry) pending.delete(key) }
   }
   async function loadOlder(context: TranscriptContext): Promise<void> {
     const key = requestKey(context)
@@ -140,8 +144,9 @@ export function createTranscriptHistory(options: {
         update(context, { olderError: error instanceof Error ? error.message : 'Could not load older messages.' })
       } finally { update(context, { loadingOlder: false }) }
     })()
-    pending.set(key, job)
-    try { await job } finally { if (pending.get(key) === job) pending.delete(key) }
+    const entry = { kind: 'older' as const, promise: job }
+    pending.set(key, entry)
+    try { await job } finally { if (pending.get(key) === entry) pending.delete(key) }
   }
   const matches = (key: string, identity: string) => !histories()[key] || histories()[key]!.identity === identity
   return { state, load, loadOlder, matches }
