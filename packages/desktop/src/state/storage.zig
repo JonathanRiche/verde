@@ -20,7 +20,6 @@ const ORG_NAME: [:0]const u8 = "verde";
 const APP_NAME: [:0]const u8 = "Native";
 pub const LEGACY_STATE_FILE_NAME = "state.json";
 pub const PENDING_STATE_SPOOL_FILE_NAME = "pending-state-spool.json";
-const PENDING_STATE_SPOOL_TEMP_FILE_NAME = "pending-state-spool.json.tmp";
 /// Leave headroom above `MAX_MESSAGE_BYTES` (8 MiB) so an oversized snapshot
 /// plus its compact baseline and adoption repairs can still spool durably.
 const PENDING_STATE_SPOOL_MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -224,6 +223,41 @@ fn resolvePrefPath(allocator: std.mem.Allocator) ![]u8 {
     };
     defer allocator.free(pref_path);
     return allocator.dupe(u8, pref_path);
+}
+
+/// Replaces `name` in `dir_path` whole: after a crash or a power cut it holds
+/// either the old value or the new one.
+pub fn writeJsonDurably(allocator: std.mem.Allocator, dir_path: []const u8, comptime name: []const u8, value: anytype) !void {
+    var threaded: std.Io.Threaded = .init(allocator, .{});
+    defer threaded.deinit();
+    // Directory fsync cannot operate on Linux O_PATH handles; iteration
+    // capability makes std.Io open a real readable directory descriptor.
+    var dir = try std.Io.Dir.openDirAbsolute(threaded.io(), dir_path, .{
+        .iterate = builtin.os.tag != .windows,
+    });
+    defer dir.close(threaded.io());
+    var file = try dir.createFile(threaded.io(), name ++ ".tmp", .{ .truncate = true });
+    var file_open = true;
+    defer if (file_open) file.close(threaded.io());
+    // Stream the payload directly to disk.
+    var write_buffer: [64 * 1024]u8 = undefined;
+    var writer = file.writer(threaded.io(), &write_buffer);
+    try std.json.Stringify.value(value, .{ .whitespace = .minified, .emit_null_optional_fields = false }, &writer.interface);
+    try writer.interface.flush();
+    try file.sync(threaded.io());
+    file.close(threaded.io());
+    file_open = false;
+    try dir.rename(name ++ ".tmp", dir, name, threaded.io());
+    // POSIX rename durability requires the containing directory metadata
+    // to reach disk too. Windows does not expose directory sync through
+    // std.Io and its rename primitive has different persistence semantics.
+    if (builtin.os.tag != .windows) {
+        const dir_file: std.Io.File = .{
+            .handle = dir.handle,
+            .flags = .{ .nonblocking = false },
+        };
+        try dir_file.sync(threaded.io());
+    }
 }
 
 pub const Storage = struct {
@@ -752,37 +786,7 @@ pub const Storage = struct {
         var counter: std.Io.Writer.Discarding = .init(&.{});
         try std.json.Stringify.value(spool, .{ .whitespace = .minified, .emit_null_optional_fields = false }, &counter.writer);
         if (counter.fullCount() > PENDING_STATE_SPOOL_MAX_BYTES) return error.PendingStateSpoolTooLarge;
-
-        var threaded: std.Io.Threaded = .init(self.allocator, .{});
-        defer threaded.deinit();
-        // Directory fsync cannot operate on Linux O_PATH handles; iteration
-        // capability makes std.Io open a real readable directory descriptor.
-        var dir = try std.Io.Dir.openDirAbsolute(threaded.io(), self.pref_path, .{
-            .iterate = builtin.os.tag != .windows,
-        });
-        defer dir.close(threaded.io());
-        var file = try dir.createFile(threaded.io(), PENDING_STATE_SPOOL_TEMP_FILE_NAME, .{ .truncate = true });
-        var file_open = true;
-        defer if (file_open) file.close(threaded.io());
-        // Stream the preflight-bounded payload directly to disk.
-        var write_buffer: [64 * 1024]u8 = undefined;
-        var writer = file.writer(threaded.io(), &write_buffer);
-        try std.json.Stringify.value(spool, .{ .whitespace = .minified, .emit_null_optional_fields = false }, &writer.interface);
-        try writer.interface.flush();
-        try file.sync(threaded.io());
-        file.close(threaded.io());
-        file_open = false;
-        try dir.rename(PENDING_STATE_SPOOL_TEMP_FILE_NAME, dir, PENDING_STATE_SPOOL_FILE_NAME, threaded.io());
-        // POSIX rename durability requires the containing directory metadata
-        // to reach disk too. Windows does not expose directory sync through
-        // std.Io and its rename primitive has different persistence semantics.
-        if (builtin.os.tag != .windows) {
-            const dir_file: std.Io.File = .{
-                .handle = dir.handle,
-                .flags = .{ .nonblocking = false },
-            };
-            try dir_file.sync(threaded.io());
-        }
+        try writeJsonDurably(self.allocator, self.pref_path, PENDING_STATE_SPOOL_FILE_NAME, spool);
     }
 
     /// Conservative allocation-free preflight for the compatibility snapshot

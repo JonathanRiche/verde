@@ -2204,6 +2204,11 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
                 syncWindowTextInput(window, state);
                 return true;
             }
+            if (action == null and isTypingKey(key_event) and state.typingWasForReplacedChat()) {
+                transient_keys.capture(key_event);
+                syncWindowTextInput(window, state);
+                return true;
+            }
             if (file_viewer_ui.handleKeyDown(state, key_event)) {
                 syncWindowTextInput(window, state);
                 return true;
@@ -2506,6 +2511,10 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
                 syncWindowTextInput(window, state);
                 return true;
             }
+            if (state.typingWasForReplacedChat()) {
+                syncWindowTextInput(window, state);
+                return true;
+            }
             if (file_viewer_ui.handleTextInput(state, text_input)) {
                 syncWindowTextInput(window, state);
                 return true;
@@ -2616,7 +2625,10 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
                 sidebar_ui.clearKeyboardFocus(state);
                 side_panel_ui.clearHeaderFocus(state);
             }
-            if (button_event.down) tooltip_ui.notePress(button_event.x, button_event.y);
+            if (button_event.down) {
+                tooltip_ui.notePress(button_event.x, button_event.y);
+                state.endTypingHold();
+            }
             const popovers_before = popoverSnapshot(state);
             defer reconcilePopovers(state, popovers_before);
             if (handleNavigationMouseButton(state, keyboard, button_event)) {
@@ -2998,6 +3010,9 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
             if (approval_card_ui.handleWheel(state, wheel_event.mouse_x, wheel_event.mouse_y, wheel_event.y)) {
                 return true;
             }
+            if (chat_panel_ui.handleFollowupPinWheel(wheel_event.mouse_x, wheel_event.mouse_y, wheel_event.y)) {
+                return true;
+            }
             if (chat_panel_ui.handleLinkedChatsWheel(state, wheel_event.mouse_x, wheel_event.mouse_y, wheel_event.y)) {
                 return true;
             }
@@ -3064,6 +3079,8 @@ fn syncWindowTextInput(window: *palette.platform.Window, state: *AppState) void 
         side_panel_ui.wantsTextInput(state) or
         @import("ui/needs_you_view.zig").wantsTextInput() or
         agent_prompt_popover_ui.wantsTextInput() or
+        // Held back text still has to arrive, so the person is told.
+        state.composer_controller.chat_replaced == .typing or
         file_viewer_ui.wantsTextInput(state) or
         (state.isBrowserPaneFocused() and !macosNativeBrowserShouldOwnKeyboard(state));
     if (!needs_text_input) {
@@ -3271,6 +3288,44 @@ fn shouldPasteClipboardImage(state: *const AppState, event: *const palette.event
     return isPrimaryModifierPressed(event.mod);
 }
 
+/// Keys that write, delete or move in a text, with the usual editing chords.
+fn isTypingKey(event: *const palette.event.KeyEvent) bool {
+    if (!event.down or event.mod.alt) return false;
+    if (isPrimaryModifierPressed(event.mod)) return switch (event.key) {
+        .v, .x, .z, .y, .@"return", .kp_enter, .backspace, .delete => true,
+        else => false,
+    };
+    if (event.mod.ctrl or event.mod.super) return false;
+    return switch (event.key) {
+        .@"return", .kp_enter, .backspace, .delete, .tab, .space, .home, .end, .pageup, .pagedown, .left, .right, .up, .down => true,
+        // The letters up to the last key of the number pad are in one row.
+        else => @backingInt(event.key) >= @backingInt(palette.event.Keycode.a) and
+            @backingInt(event.key) <= @backingInt(palette.event.Keycode.kp_9),
+    };
+}
+
+test "tabs keep their chats: what was meant for a closed one is typing, not a shortcut" {
+    const Key = palette.event.KeyEvent;
+    const primary: palette.event.Mods = if (builtin.os.tag == .macos) .{ .super = true } else .{ .ctrl = true };
+    for ([_]Key{
+        .{ .key = .a },                 .{ .key = .q, .mod = .{ .shift = true } }, .{ .key = .@"7" },
+        .{ .key = .period },            .{ .key = .kp_5 },                         .{ .key = .character },
+        .{ .key = .@"return" },         .{ .key = .backspace },                    .{ .key = .space },
+        .{ .key = .v, .mod = primary },
+    }) |key| {
+        var event = key;
+        event.down = true;
+        try std.testing.expect(isTypingKey(&event));
+        event.down = false;
+        try std.testing.expect(!isTypingKey(&event));
+    }
+    for ([_]Key{ .{ .key = .escape }, .{ .key = .f6 }, .{ .key = .lshift }, .{ .key = .w, .mod = primary }, .{ .key = .z, .mod = .{ .alt = true } } }) |key| {
+        var event = key;
+        event.down = true;
+        try std.testing.expect(!isTypingKey(&event));
+    }
+}
+
 fn terminalOwnedShortcut(event: *const palette.event.KeyEvent) bool {
     if (!event.down) return false;
     if (event.mod.alt) return false;
@@ -3375,6 +3430,7 @@ fn handlePendingThreadFollowupShortcut(state: *AppState, event: *const palette.e
         return false;
     }
 
+    if (!state.composerIsInShownChat()) return true;
     state.queueDraftDuringSend();
     return true;
 }
@@ -4483,4 +4539,241 @@ test "macOS text input is not deduplicated by arrival time" {
     const source = @embedFile("main.zig");
     const needle = "suppressDuplicate" ++ "MacosTextInput";
     try std.testing.expect(std.mem.indexOf(u8, source, needle) == null);
+}
+
+test "waiting messages: closing the app keeps what waits" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    const db_types = @import("db/types.zig");
+    const chat_controller = @import("state/chat_controller.zig");
+    const threads = [_]db_types.PersistedThread{.{ .title = "Waiting", .local_thread_id = "waiting-thread", .provider = .opencode }};
+    const projects = [_]db_types.PersistedProject{.{ .id = "waiting-workspace", .label = "Waiting", .path = "/tmp/waiting", .threads = &threads }};
+    {
+        var closing = try AppState.init(allocator, &storage, app_config.AppConfig{}, .{
+            .gl_texture_uploads_enabled = false,
+            .browser_textures_enabled = false,
+        });
+        defer closing.deinit();
+        try closing.applyPersisted(.{ .projects = &projects });
+        const thread = &closing.project_controller.projects.items[0].threads.items[0];
+        thread.send_state.status = .pending;
+        closing.setDraft("message A");
+        closing.queueOrSteerDraftDuringSend();
+        try std.testing.expectEqualStrings("message A", thread.send_state.pending_followups.items[0].prompt);
+        closing.setDraft("still typing");
+        thread.send_state.status = .idle;
+        closing.lifecycle.dirty = true;
+        // Without a daemon the save on close goes to the spool.
+        chat_controller.markAdoptionTerminalRepairForTest(&closing, "waiting-workspace", "waiting-thread", "waiting-repair");
+        defer chat_controller.clearAdoptionRepairForTest("waiting-workspace", "waiting-thread", "waiting-repair");
+        try closing.handoffDirtyStateForShutdown();
+        closing.lifecycle.clearDirty();
+    }
+    var state = try AppState.init(allocator, &storage, app_config.AppConfig{}, .{
+        .gl_texture_uploads_enabled = false,
+        .browser_textures_enabled = false,
+    });
+    defer state.deinit();
+    defer state.lifecycle.clearDirty();
+    const thread = &state.project_controller.projects.items[0].threads.items[0];
+    try std.testing.expectEqualStrings("message A\n\nstill typing", thread.currentDraft());
+    try std.testing.expectEqual(@as(usize, 0), thread.send_state.pending_followups.items.len);
+    try std.testing.expect(!thread.isSendPending());
+}
+
+test "waiting messages: the file follows a chat to another workspace" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try AppState.init(allocator, &storage, app_config.AppConfig{}, .{
+        .gl_texture_uploads_enabled = false,
+        .browser_textures_enabled = false,
+    });
+    defer state.deinit();
+    defer state.lifecycle.clearDirty();
+    const db_types = @import("db/types.zig");
+    const threads = [_]db_types.PersistedThread{.{ .title = "Waiting", .local_thread_id = "waiting-thread", .provider = .opencode, .committed = false }};
+    const others = [_]db_types.PersistedThread{.{ .title = "Other", .local_thread_id = "other-thread", .provider = .opencode }};
+    const projects = [_]db_types.PersistedProject{
+        .{ .id = "from-here", .label = "From", .path = "/tmp/from", .threads = &threads },
+        .{ .id = "to-there", .label = "To", .path = "/tmp/to", .threads = &others },
+    };
+    try state.applyPersisted(.{ .projects = &projects });
+    const source = &state.project_controller.projects.items[0];
+    source.threads.items[0].send_state.status = .pending;
+    state.setDraft("message A");
+    state.queueOrSteerDraftDuringSend();
+    source.threads.items[0].send_state.status = .idle;
+    try std.testing.expect(state.moveChatPaneToProject(0, source.workspace_layout.visibleChatPaneIdForThread(0).?, 1));
+    const bytes = try tmp.dir.readFileAlloc(std.testing.io, "waiting-messages.json", allocator, .unlimited);
+    defer allocator.free(bytes);
+    try std.testing.expect(std.mem.find(u8, bytes, "message A") != null and std.mem.find(u8, bytes, "to-there") != null);
+    try std.testing.expect(std.mem.find(u8, bytes, "from-here") == null);
+}
+
+test "waiting messages: a chat they wait in is not closed, running or not" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try AppState.init(allocator, &storage, app_config.AppConfig{}, .{
+        .gl_texture_uploads_enabled = false,
+        .browser_textures_enabled = false,
+    });
+    defer state.deinit();
+    defer state.lifecycle.clearDirty();
+    const db_types = @import("db/types.zig");
+    const threads = [_]db_types.PersistedThread{.{ .title = "Waiting", .local_thread_id = "waiting-thread", .provider = .opencode }};
+    const projects = [_]db_types.PersistedProject{.{ .id = "waiting-workspace", .label = "Waiting", .path = "/tmp/waiting", .threads = &threads }};
+    try state.applyPersisted(.{ .projects = &projects });
+    const project = &state.project_controller.projects.items[0];
+    project.threads.items[0].send_state.status = .pending;
+    state.setDraft("message A");
+    state.queueOrSteerDraftDuringSend();
+    // The turn is over and the composer could not hold it.
+    project.threads.items[0].send_state.status = .idle;
+
+    try std.testing.expect(!state.closeProjectAtIndexResult(0));
+    try std.testing.expect(std.mem.find(u8, state.projectImportNotice(), "still waits in \u{201C}Waiting\u{201D}") != null);
+    state.setSidebarNotice("");
+    try std.testing.expect(state.closeWorkspacePane(0, project.workspace_layout.visibleChatPaneIdForThread(0).?));
+    try std.testing.expect(std.mem.find(u8, state.projectImportNotice(), "still waits") != null);
+    try std.testing.expectEqualStrings("waiting-thread", project.threads.items[0].local_thread_id);
+    try std.testing.expectEqualStrings("message A", project.threads.items[0].send_state.pending_followups.items[0].prompt);
+}
+
+test "waiting messages: the app gives them back after a crash" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    const db_types = @import("db/types.zig");
+    const chat_controller = @import("state/chat_controller.zig");
+    const threads = [_]db_types.PersistedThread{.{ .title = "Waiting", .local_thread_id = "waiting-thread", .provider = .opencode }};
+    const projects = [_]db_types.PersistedProject{.{ .id = "waiting-workspace", .label = "Waiting", .path = "/tmp/waiting", .threads = &threads }};
+    {
+        var crashing = try AppState.init(allocator, &storage, app_config.AppConfig{}, .{
+            .gl_texture_uploads_enabled = false,
+            .browser_textures_enabled = false,
+        });
+        defer crashing.deinit();
+        try crashing.applyPersisted(.{ .projects = &projects });
+        crashing.lifecycle.dirty = true;
+        chat_controller.markAdoptionTerminalRepairForTest(&crashing, "waiting-workspace", "waiting-thread", "waiting-repair");
+        defer chat_controller.clearAdoptionRepairForTest("waiting-workspace", "waiting-thread", "waiting-repair");
+        try crashing.handoffDirtyStateForShutdown();
+        const thread = &crashing.project_controller.projects.items[0].threads.items[0];
+        thread.send_state.status = .pending;
+        for ([_][]const u8{ "message A", "message B" }) |text| {
+            crashing.setDraft(text);
+            crashing.queueOrSteerDraftDuringSend();
+        }
+        thread.send_state.status = .idle;
+        // Nothing gets a chance to save what is in memory only.
+        chat_controller.forgetFollowupsForTest(allocator, thread);
+        crashing.lifecycle.clearDirty();
+    }
+    var state = try AppState.init(allocator, &storage, app_config.AppConfig{}, .{
+        .gl_texture_uploads_enabled = false,
+        .browser_textures_enabled = false,
+    });
+    defer state.deinit();
+    defer state.lifecycle.clearDirty();
+    const thread = &state.project_controller.projects.items[0].threads.items[0];
+    try std.testing.expectEqualStrings("message A\n\nmessage B", thread.currentDraft());
+    try std.testing.expect(!thread.isSendPending());
+}
+
+test "waiting messages: pulling one card back leaves the others waiting" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try AppState.init(allocator, &storage, app_config.AppConfig{}, .{
+        .gl_texture_uploads_enabled = false,
+        .browser_textures_enabled = false,
+    });
+    defer state.deinit();
+    defer state.lifecycle.clearDirty();
+    const db_types = @import("db/types.zig");
+    const threads = [_]db_types.PersistedThread{.{ .title = "Waiting", .local_thread_id = "waiting-thread", .provider = .opencode }};
+    const projects = [_]db_types.PersistedProject{.{ .id = "waiting-workspace", .label = "Waiting", .path = "/tmp/waiting", .threads = &threads }};
+    try state.applyPersisted(.{ .projects = &projects });
+    const thread = &state.project_controller.projects.items[0].threads.items[0];
+    thread.send_state.status = .pending;
+    defer thread.send_state.status = .idle;
+    defer @import("state/chat_controller.zig").forgetFollowupsForTest(allocator, thread);
+    for ([_][]const u8{ "message A", "message B\nsecond line", "" }) |text| {
+        state.setDraft(text);
+        try thread.addDraftImage(allocator, "/tmp/picture.png", "image/png", 4);
+        state.queueOrSteerDraftDuringSend();
+    }
+    const cards = state.pendingFollowupCards();
+    try std.testing.expectEqual(@as(usize, 3), cards.len);
+    try std.testing.expectEqualStrings("message A", cards[0].line);
+    try std.testing.expectEqualStrings("message B", cards[1].line);
+    const id = cards[1].id;
+
+    // Typed text is never replaced.
+    state.setDraft("typing");
+    state.editPendingFollowup(id);
+    try std.testing.expectEqualStrings("typing", thread.currentDraft());
+    state.setDraft("");
+    state.editPendingFollowup(id);
+    try std.testing.expectEqualStrings("message B\nsecond line", thread.currentDraft());
+    try std.testing.expectEqualStrings("/tmp/picture.png", thread.draft_image.?.path);
+    try std.testing.expectEqual(@as(usize, 2), state.pendingFollowupCards().len);
+    try std.testing.expectEqualStrings("message A", state.pendingFollowupCards()[0].line);
+}
+
+test "waiting messages: the end of a workspace command offers the next one" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try AppState.init(allocator, &storage, app_config.AppConfig{}, .{
+        .gl_texture_uploads_enabled = false,
+        .browser_textures_enabled = false,
+    });
+    defer state.deinit();
+    defer state.lifecycle.clearDirty();
+    const db_types = @import("db/types.zig");
+    const threads = [_]db_types.PersistedThread{.{ .title = "Waiting", .local_thread_id = "waiting-thread", .provider = .codex, .committed = false }};
+    const projects = [_]db_types.PersistedProject{.{ .id = "waiting-workspace", .label = "Waiting", .path = "/tmp/waiting", .threads = &threads }};
+    try state.applyPersisted(.{ .projects = &projects });
+    const thread = &state.project_controller.projects.items[0].threads.items[0];
+    // No such computer, so the start is refused before a daemon is involved
+    // and the message shows up where the person can see it.
+    try std.testing.expectEqual(.updated, try thread.selectRuntimeRoute(allocator, .{ .profile_id = "nowhere", .repository_id = "primary" }));
+    thread.send_state.status = .pending;
+    thread.send_state.local_command = true;
+    state.chat_controller.beginSend();
+    state.setDraft("message A");
+    state.queueOrSteerDraftDuringSend();
+    try std.testing.expectEqual(@as(usize, 1), thread.send_state.pending_followups.items.len);
+    thread.send_state.status = .completed;
+    _ = state.pollThreadSend(0, 0, thread);
+    try std.testing.expectEqual(@as(usize, 0), thread.send_state.pending_followups.items.len);
+    try std.testing.expectEqualStrings("message A", thread.currentDraft());
 }

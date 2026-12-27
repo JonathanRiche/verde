@@ -63,6 +63,11 @@ pub fn State(
         scratch_path: ?[]const u8 = null,
         run_config_open: bool = false,
         popover_restore_focus: bool = false,
+        /// Another device closed or moved the chat being typed in. The one shown
+        /// now takes nothing until the person has clicked its composer. With
+        /// `typing`, the rest of a sentence is still coming and may not reach
+        /// any other surface either, until the next click or change of tab.
+        chat_replaced: enum { no, pasting, typing } = .no,
         run_config_focused_row: usize = 0,
         /// The run-config popover draws its focus ring only after keyboard
         /// input; opening it or clicking a stepper clears this.
@@ -96,6 +101,7 @@ pub fn requestComposerFocus(self: anytype) void {
 pub fn restoreComposerFocus(self: anytype) void {
     self.composer_controller.composer.focused = true;
     self.composer_controller.focused = true;
+    self.composer_controller.chat_replaced = .no;
     self.terminal_controller.focused = false;
     self.unfocusBrowserPane();
     self.browser_controller.address_focused = false;

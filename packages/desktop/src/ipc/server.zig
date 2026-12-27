@@ -1214,6 +1214,10 @@ fn chatCommandResponse(allocator: std.mem.Allocator, id_value: std.json.Value, s
         accepted = try state.sendWorkspaceChatPanePromptForProject(target.project_index, target.pane_id, stringParam(params, "prompt"));
     } else if (std.mem.eql(u8, command, "followup")) {
         const prompt = stringParam(params, "prompt") orelse return try errorResponseAlloc(allocator, id_value, "invalid_request", "chat.followup requires prompt");
+        // What waits here counts as the person's own and may go back into the
+        // composer. The daemon's method knows agents and keeps their name.
+        if (approval_policy.fromAgent(params.object))
+            return try errorResponseAlloc(allocator, id_value, "invalid_request", "agents send chat.followup to the daemon, or use send_chat_message");
         accepted = try state.followupWorkspaceChatPanePromptForProject(target.project_index, target.pane_id, prompt);
     } else if (std.mem.eql(u8, command, "stop")) {
         const via_agent = params == .object and approval_policy.fromAgent(params.object);
@@ -5929,4 +5933,44 @@ test "an agent's process starts only as the person was shown it" {
         const process = state.project_controller.projects.items[0].managedProcessByName("web").?;
         try std.testing.expect(process.status == .stopped and process.restart_count == 0);
     }
+}
+
+test "waiting messages: an agent's follow-up does not wait among the person's" {
+    const allocator = std.testing.allocator;
+    const storage_mod = @import("../state/storage.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try app_state.AppState.init(allocator, &storage, app_config.AppConfig{}, .{ .gl_texture_uploads_enabled = false, .browser_textures_enabled = false });
+    defer {
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+    var project = try app_state.Project.init(allocator, "ws-waiting", "Waiting", "/tmp/ws-waiting", 0);
+    state.project_controller.projects.append(allocator, project) catch |err| {
+        project.deinit(allocator);
+        return err;
+    };
+    state.project_controller.selected_index = state.project_controller.projects.items.len - 1;
+    const send_state = state.currentThreadMutable().send_state;
+    send_state.status = .pending;
+    defer send_state.status = .idle;
+    defer @import("../state/chat_controller.zig").forgetFollowupsForTest(allocator, state.currentThreadMutable());
+
+    const refused = try handleRequest(allocator, &state,
+        \\{"id":1,"method":"chat.followup","params":{"workspace":"ws-waiting","focused":true,"prompt":"from an agent","via_agent":true}}
+    );
+    defer allocator.free(refused);
+    try std.testing.expect(std.mem.find(u8, refused, "invalid_request") != null);
+    try std.testing.expectEqual(@as(usize, 0), send_state.pending_followups.items.len);
+
+    const taken = try handleRequest(allocator, &state,
+        \\{"id":2,"method":"chat.followup","params":{"workspace":"ws-waiting","focused":true,"prompt":"message A"}}
+    );
+    defer allocator.free(taken);
+    try std.testing.expectEqual(@as(usize, 1), send_state.pending_followups.items.len);
+    try std.testing.expectEqualStrings("message A", send_state.pending_followups.items[0].prompt);
 }

@@ -31,6 +31,7 @@ const project_state = @import("project.zig");
 const provider_models = @import("provider_models.zig");
 const storage_mod = @import("storage.zig");
 const utils = @import("../utils.zig");
+const waiting_messages = @import("waiting_messages.zig");
 
 const log = std.log.scoped(.native_shell);
 const ChatMessage = chat_types.ChatMessage;
@@ -47,6 +48,7 @@ const SendStatus = chat_types.SendStatus;
 const FollowupKind = chat_types.FollowupKind;
 const FollowupState = chat_types.FollowupState;
 const PendingFollowup = chat_types.PendingFollowup;
+const FollowupCard = chat_types.FollowupCard;
 const TitleGenerationState = chat_types.TitleGenerationState;
 const TitleGenerationRequest = chat_types.TitleGenerationRequest;
 const Provider = provider_models.Provider;
@@ -54,7 +56,6 @@ const ProviderExecutionTarget = herdr_types.ProviderExecutionTarget;
 const Project = project_state.Project;
 const SlashCommandStatus = command_controller.SlashCommandStatus;
 const PendingSlashCommandDetails = command_controller.PendingSlashCommandDetails;
-const freePendingFollowup = chat_types.freePendingFollowup;
 const freePendingApprovalLocked = utils.freePendingApprovalLocked;
 const freePendingDiffFiles = utils.freePendingDiffFiles;
 const freePendingDiffFilesLocked = utils.freePendingDiffFilesLocked;
@@ -682,6 +683,7 @@ pub const State = struct {
     /// In-flight chat.turn.start acceptance workers (7.5): the RPC runs off
     /// the event thread; outcomes commit on the main thread in pollSend.
     acceptance_dispatches: std.ArrayListUnmanaged(*AcceptanceDispatch) = .empty,
+    waiting_messages: waiting_messages.State = .{},
     mid_task_requests: std.ArrayListUnmanaged(*MidTaskRequest) = .empty,
     /// In-flight chat.turn.tail long-polls, one per tailed daemon turn: each
     /// RPC parks off the render thread and its response commits on the main
@@ -705,6 +707,7 @@ pub const State = struct {
             dispatch.destroy(allocator);
         }
         self.acceptance_dispatches.deinit(std.heap.page_allocator);
+        self.waiting_messages.deinit(allocator);
         for (self.mid_task_requests.items) |request| request.destroy();
         self.mid_task_requests.deinit(std.heap.page_allocator);
         for (self.remote_tail_dispatches.items) |*dispatch| dispatch.deinit(allocator);
@@ -716,6 +719,12 @@ pub const State = struct {
         self.daemon_tail_connection.deinit();
         if (self.daemon_tail_response_buffer) |buffer| allocator.free(buffer);
         self.daemon_tail_response_buffer = null;
+    }
+
+    /// The turn just dispatched came over the desktop's socket.
+    pub fn noteLastSendNotTyped(self: *State) void {
+        if (self.acceptance_dispatches.items.len == 0) return;
+        self.acceptance_dispatches.items[self.acceptance_dispatches.items.len - 1].typed = false;
     }
 
     pub fn beginSend(self: *State) void {
@@ -1834,6 +1843,7 @@ test "a binding-missing rejection opens the workspace setup card instead of the 
             const arena = dispatch.arena.allocator();
             dispatch.project_id = try arena.dupe(u8, fake.project_controller.projects.items[0].id);
             dispatch.local_thread_id = try arena.dupe(u8, target.local_thread_id);
+            clearComposerForAcceptance(fake, target, dispatch, false);
             const send_state = target.send_state;
             send_state.mutex.lock();
             send_state.status = .pending;
@@ -2277,13 +2287,18 @@ pub fn sendThreadPrompt(
     if (!try self.preflightThreadPrompt(resolved.project_index, thread, prompt, images)) return false;
     var previous_draft = try ThreadDraftSnapshot.init(self.allocator, thread);
     defer previous_draft.deinit(self.allocator);
+    var started = false;
+    const saves_waiting = comptime @hasDecl(std.meta.Child(@TypeOf(self)), "saveWaitingMessages");
+    if (saves_waiting) waiting_messages.setAside(self, workspace_id, thread, &previous_draft);
+    defer if (saves_waiting) waiting_messages.sent(self, started);
     defer previous_draft.restore(self.allocator, thread);
     try stageThreadPrompt(self.allocator, thread, prompt, images);
     self.markDirty();
-    return try sendThreadDraftWithUiPolicy(self, resolved.project_index, resolved.thread_index, false);
+    started = try sendThreadDraftWithUiPolicy(self, resolved.project_index, resolved.thread_index, false);
+    return started;
 }
 
-const ThreadDraftSnapshot = struct {
+pub const ThreadDraftSnapshot = struct {
     storage: [chat_types.DRAFT_CAPACITY:0]u8,
     images: std.ArrayList(ChatImageAttachment) = .empty,
 
@@ -2298,6 +2313,10 @@ const ThreadDraftSnapshot = struct {
             snapshot.images.appendAssumeCapacity(try ChatImageAttachment.init(allocator, image.path, image.mime, image.byte_size));
         }
         return snapshot;
+    }
+
+    pub fn text(self: *const ThreadDraftSnapshot) []const u8 {
+        return std.mem.sliceTo(self.storage[0..], 0);
     }
 
     fn restore(self: *ThreadDraftSnapshot, allocator: std.mem.Allocator, thread: *ChatThread) void {
@@ -2493,7 +2512,8 @@ pub fn queueOrSteerDraftDuringSend(self: anytype) void {
     self.storeDraftDuringSend(kind);
 }
 
-/// Stores a follow-up for an explicitly addressed thread without selecting it in the desktop UI.
+/// Adds a message the person wrote to an explicitly addressed thread's list
+/// without selecting it in the desktop UI.
 pub fn storeThreadFollowupPrompt(self: anytype, project_index: usize, thread_index: usize, prompt: []const u8) bool {
     if (project_index >= self.project_controller.projects.items.len) return false;
     const project = &self.project_controller.projects.items[project_index];
@@ -2504,23 +2524,182 @@ pub fn storeThreadFollowupPrompt(self: anytype, project_index: usize, thread_ind
     // now could double-send the same prompt once acceptance commits.
     if (thread.isSendAcceptancePending()) return false;
     if (std.mem.trim(u8, prompt, &std.ascii.whitespace).len == 0) return false;
+    if (prompt.len >= chat_types.DRAFT_CAPACITY) return false;
 
-    const kind: FollowupKind = if (providerSupportsSteer(thread.provider)) .steer else .queue;
+    var followup: PendingFollowup = .{
+        .id = PendingFollowup.nextId(),
+        .kind = if (providerSupportsSteer(thread.provider)) .steer else .queue,
+        .prompt = self.allocator.dupe(u8, prompt) catch return false,
+    };
+    appendFollowup(self.allocator, thread, &followup) catch {
+        followup.deinit(self.allocator);
+        return false;
+    };
+    saveWaitingMessages(self);
+    self.markDirty();
+    return true;
+}
+
+/// Every change to what waits reaches the disk.
+fn saveWaitingMessages(self: anytype) void {
+    if (comptime @hasDecl(std.meta.Child(@TypeOf(self)), "saveWaitingMessages")) self.saveWaitingMessages();
+}
+
+/// Puts `followup` last in the thread's list, which owns it from then on.
+pub fn appendFollowup(allocator: std.mem.Allocator, thread: *ChatThread, followup: *PendingFollowup) !void {
     const send_state = thread.send_state;
     send_state.mutex.lock();
     defer send_state.mutex.unlock();
-
-    const owned_prompt = self.allocator.dupe(u8, prompt) catch return false;
-    freePendingFollowup(self.allocator, &send_state.pending_followup);
-    send_state.pending_followup_signal_sent = false;
-    send_state.pending_followup = .{
-        .kind = kind,
-        .state = .pending,
-        .prompt = owned_prompt,
+    // A workspace command takes no input, so everything waits for its end.
+    if (send_state.local_command) followup.kind = .queue;
+    // Joining the turn would overtake a message that already waits for its end.
+    if (followup.kind == .steer) for (send_state.pending_followups.items) |waiting| {
+        if (waiting.state == .fallback_next_turn) followup.state = .fallback_next_turn;
     };
+    try send_state.pending_followups.append(allocator, followup.*);
+    noteFollowupsChangedLocked(send_state);
+}
+
+fn noteFollowupsChangedLocked(send_state: *SendState) void {
+    send_state.pending_followups_revision +%= 1;
     send_state.ui_revision +%= 1;
-    self.markDirty();
+}
+
+/// Takes one entry out of the list; the caller owns it.
+pub fn takeFollowup(thread: *ChatThread, id: u64) ?PendingFollowup {
+    const send_state = thread.send_state;
+    send_state.mutex.lock();
+    defer send_state.mutex.unlock();
+    for (send_state.pending_followups.items, 0..) |followup, index| {
+        if (followup.id != id) continue;
+        noteFollowupsChangedLocked(send_state);
+        return send_state.pending_followups.orderedRemove(index);
+    }
+    return null;
+}
+
+/// Steers that have not joined the turn wait for its end like the rest, so
+/// none of them overtakes an older one.
+fn deferSteersLocked(send_state: *SendState) void {
+    for (send_state.pending_followups.items) |*followup| {
+        if (followup.kind == .steer and followup.state == .pending) followup.state = .fallback_next_turn;
+    }
+    noteFollowupsChangedLocked(send_state);
+}
+
+/// Moves messages into the thread's composer, oldest first and ahead of what
+/// is typed there, a blank line between two. Those the composer cannot hold
+/// stay in `followups`. False when nothing moved.
+pub fn moveToComposer(allocator: std.mem.Allocator, thread: *ChatThread, followups: *std.ArrayList(PendingFollowup)) bool {
+    const draft = thread.currentDraft();
+
+    var text_len = draft.len;
+    var image_count = thread.draftImageCount();
+    var count: usize = 0;
+    for (followups.items) |followup| {
+        const gap: usize = if (text_len > 0 and followup.prompt.len > 0) 2 else 0;
+        const next_len = text_len + gap + followup.prompt.len;
+        const next_images = image_count + followup.images.items.len;
+        if (next_len >= chat_types.DRAFT_CAPACITY) break;
+        // One message alone fits even with more images than a turn takes:
+        // that is how it was written.
+        if (next_images > headless.attachment_protocol.MAX_ATTACHMENTS_PER_TURN and image_count > 0) break;
+        text_len = next_len;
+        image_count = next_images;
+        count += 1;
+    }
+    if (count == 0) return false;
+
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(allocator);
+    var images: std.ArrayList(ChatImageAttachment) = .empty;
+    defer images.deinit(allocator);
+    text.ensureTotalCapacity(allocator, text_len) catch return false;
+    images.ensureTotalCapacity(allocator, image_count) catch return false;
+    // Nothing below can fail, so a message is either here or there.
+    for (followups.items[0..count]) |*followup| {
+        appendParagraph(&text, followup.prompt);
+        images.appendSliceAssumeCapacity(followup.images.items);
+        followup.images.clearRetainingCapacity();
+        followup.deinit(allocator);
+    }
+    followups.replaceRangeAssumeCapacity(0, count, &.{});
+    appendParagraph(&text, draft);
+    if (thread.draft_image) |image| images.appendAssumeCapacity(image);
+    images.appendSliceAssumeCapacity(thread.draft_extra_images.items);
+    thread.draft_image = null;
+    thread.draft_extra_images.clearRetainingCapacity();
+    thread.setDraft(text.items);
+    if (images.items.len > 0) {
+        thread.draft_image = images.orderedRemove(0);
+        std.mem.swap(std.ArrayList(ChatImageAttachment), &thread.draft_extra_images, &images);
+    }
     return true;
+}
+
+fn moveFollowupsToComposer(allocator: std.mem.Allocator, thread: *ChatThread) bool {
+    const send_state = thread.send_state;
+    send_state.mutex.lock();
+    defer send_state.mutex.unlock();
+    if (!moveToComposer(allocator, thread, &send_state.pending_followups)) return false;
+    noteFollowupsChangedLocked(send_state);
+    return true;
+}
+
+fn appendParagraph(text: *std.ArrayList(u8), paragraph: []const u8) void {
+    if (text.items.len > 0 and paragraph.len > 0) text.appendSliceAssumeCapacity("\n\n");
+    text.appendSliceAssumeCapacity(paragraph);
+}
+
+/// Gives waiting messages back to the person when no turn will take them.
+pub fn returnFollowupsToComposer(self: anytype, project_index: usize, thread: *ChatThread) bool {
+    if (!moveFollowupsToComposer(self.allocator, thread)) return false;
+    noteComposerRefilled(self, project_index, thread);
+    return true;
+}
+
+/// Saves a draft Verde wrote and shows it in every composer on that thread.
+pub fn noteComposerRefilled(self: anytype, project_index: usize, thread: *ChatThread) void {
+    markThreadDraftMutation(self, thread);
+    const project = &self.project_controller.projects.items[project_index];
+    if (comptime @hasDecl(std.meta.Child(@TypeOf(self)), "saveWaitingMessages")) {
+        waiting_messages.noteRefilled(self, project.id, thread.local_thread_id);
+        self.saveWaitingMessages();
+    }
+    if (project_index == self.project_controller.selected_index and project.threads.items.len > 0 and
+        &project.threads.items[project.currentThreadIndex()] == thread)
+    {
+        self.resetComposerInputWidget();
+    }
+    if (comptime @hasDecl(std.meta.Child(@TypeOf(self)), "showCompanionDraft")) self.showCompanionDraft(project.id, thread.local_thread_id);
+}
+
+/// The app is closing: what still waits goes into the saved drafts.
+pub fn returnAllFollowupsForClose(self: anytype) void {
+    var moved = false;
+    inline for (.{ &self.project_controller.projects, &self.project_controller.archived_projects }) |projects| {
+        for (projects.items) |*project| {
+            inline for (.{ &project.threads, &project.archived_threads }) |threads| {
+                for (threads.items) |*thread| {
+                    // A draft would lose the mark of one nobody confirmed; the
+                    // file has it, and the rest comes back from there as well.
+                    if (hasUnconfirmed(thread) and waiting_messages.isUpToDate(self)) continue;
+                    if (!moveFollowupsToComposer(self.allocator, thread)) continue;
+                    markThreadDraftMutation(self, thread);
+                    waiting_messages.noteRefilled(self, project.id, thread.local_thread_id);
+                    moved = true;
+                }
+            }
+        }
+    }
+    if (!moved) return;
+    saveWaitingMessages(self);
+    self.resetComposerInputWidget();
+}
+
+fn hasUnconfirmed(thread: *const ChatThread) bool {
+    for (thread.send_state.pending_followups.items) |followup| if (followup.state == .unconfirmed) return true;
+    return false;
 }
 
 fn copyFollowupImages(
@@ -2550,57 +2729,33 @@ fn copyDraftImagesToFollowup(
 
 const PendingSteerFailureOutcome = enum { queued_next_turn, restored, none };
 
-/// Settles a pending steer the provider did not take. A steer that provably
-/// never reached the provider (it arrived after the turn stopped accepting
-/// input, e.g. while Claude was idle but the turn was still closing) becomes
-/// the next turn, exactly like Enter-to-queue. Any other failure may have been
+/// Settles a steer the provider did not take. A steer that provably never
+/// reached the provider (it arrived after the turn stopped accepting input,
+/// e.g. while Claude was idle but the turn was still closing) becomes the
+/// next turn, exactly like Enter-to-queue. Any other failure may have been
 /// delivered, so it goes back to the composer rather than risk a duplicate.
-fn resolvePendingSteerFailure(allocator: std.mem.Allocator, thread: *ChatThread, err: anyerror) PendingSteerFailureOutcome {
+fn resolvePendingSteerFailure(self: anytype, project_index: usize, thread: *ChatThread, id: u64, err: anyerror) PendingSteerFailureOutcome {
+    const send_state = thread.send_state;
     if (err == error.SteerNotDelivered) {
-        const send_state = thread.send_state;
         send_state.mutex.lock();
         defer send_state.mutex.unlock();
-        if (send_state.pending_followup) |*pending| {
-            if (pending.kind == .steer) {
-                pending.state = .fallback_next_turn;
-                send_state.pending_followup_signal_sent = false;
-                send_state.ui_revision +%= 1;
-                return .queued_next_turn;
-            }
-        }
-        return .none;
+        deferSteersLocked(send_state);
+        return .queued_next_turn;
     }
-    return if (restorePendingSteerToDraft(allocator, thread)) .restored else .none;
-}
-
-fn restorePendingSteerToDraft(allocator: std.mem.Allocator, thread: *ChatThread) bool {
-    const send_state = thread.send_state;
+    // Only this one goes back; the others still wait for the turn.
+    var steer = [_]PendingFollowup{takeFollowup(thread, id) orelse return .none};
+    var single: std.ArrayList(PendingFollowup) = .fromOwnedSlice(&steer);
+    if (moveToComposer(self.allocator, thread, &single)) {
+        noteComposerRefilled(self, project_index, thread);
+        return .restored;
+    }
     send_state.mutex.lock();
-    const pending = send_state.pending_followup orelse {
-        send_state.mutex.unlock();
-        return false;
-    };
-    if (pending.kind != .steer) {
-        send_state.mutex.unlock();
-        return false;
-    }
-
-    // Provider steering runs synchronously on the render thread after Tab has
-    // cleared this draft, so restoring it cannot race with composer input.
-    std.debug.assert(thread.currentDraft().len == 0 and thread.draftImageCount() == 0);
-    var owned_pending = pending;
-    send_state.pending_followup = null;
-    send_state.pending_followup_signal_sent = false;
-    send_state.ui_revision +%= 1;
-    send_state.mutex.unlock();
-    defer owned_pending.deinit(allocator);
-
-    thread.setDraft(owned_pending.prompt);
-    if (owned_pending.images.items.len > 0) {
-        thread.draft_image = owned_pending.images.orderedRemove(0);
-        std.mem.swap(std.ArrayList(ChatImageAttachment), &thread.draft_extra_images, &owned_pending.images);
-    }
-    return true;
+    defer send_state.mutex.unlock();
+    steer[0].state = .unconfirmed;
+    // Taking it out left room for it.
+    send_state.pending_followups.insertAssumeCapacity(0, steer[0]);
+    noteFollowupsChangedLocked(send_state);
+    return .none;
 }
 
 /// Queues the current composer draft as a new turn after the active reply.
@@ -2641,33 +2796,37 @@ pub fn storeDraftDuringSend(self: anytype, kind: FollowupKind) void {
         });
 
     var next_followup: PendingFollowup = .{
+        .id = PendingFollowup.nextId(),
         .kind = kind,
         .prompt = expanded_prompt,
     };
+    // Mentions grow when expanded; a turn takes no more than a full composer.
+    if (expanded_prompt.len >= chat_types.DRAFT_CAPACITY) {
+        next_followup.deinit(self.allocator);
+        self.setSidebarNotice("This message is too long to send.");
+        return;
+    }
     copyDraftImagesToFollowup(self.allocator, thread, &next_followup.images) catch {
         next_followup.deinit(self.allocator);
         self.setSidebarNotice("Failed to store the pending follow-up attachments.");
         return;
     };
 
-    const send_state = thread.send_state;
-    send_state.mutex.lock();
-    defer send_state.mutex.unlock();
-
-    freePendingFollowup(self.allocator, &send_state.pending_followup);
-    send_state.pending_followup_signal_sent = false;
-    send_state.pending_followup = next_followup;
-    // The queued-pin snapshot cache keys on this revision; a re-queued prompt
-    // must invalidate it even though presence/state stay unchanged.
-    send_state.ui_revision +%= 1;
+    appendFollowup(self.allocator, thread, &next_followup) catch {
+        next_followup.deinit(self.allocator);
+        self.setSidebarNotice("Failed to store the pending follow-up.");
+        return;
+    };
 
     self.clearDraft();
     if (comptime @hasDecl(std.meta.Child(@TypeOf(self)), "clearDraftMentionsForTarget")) {
         self.clearDraftMentionsForTarget(.main);
     }
     thread.clearDraftImage(self.allocator);
+    // Only now: the text is in the list and no longer in the composer.
+    saveWaitingMessages(self);
     self.resetComposerInputWidget();
-    self.setSidebarNotice(switch (kind) {
+    self.setSidebarNotice(switch (if (next_followup.state == .pending) next_followup.kind else .queue) {
         .queue => "Queued. Sends after the current reply.",
         .steer => switch (thread.provider) {
             .claude => "Steer queued. Waiting for Claude to accept it.",
@@ -2680,54 +2839,44 @@ pub fn storeDraftDuringSend(self: anytype, kind: FollowupKind) void {
     });
 }
 
-pub fn pendingFollowupSnapshot(self: anytype) !?PendingFollowup {
-    if (self.project_controller.projects.items.len == 0) return null;
-    const send_state = self.currentThread().send_state;
-    send_state.mutex.lock();
-    defer send_state.mutex.unlock();
-
-    const pending = send_state.pending_followup orelse return null;
-    return .{
-        .kind = pending.kind,
-        .state = pending.state,
-        .prompt = try self.allocator.dupe(u8, pending.prompt),
-    };
-}
-
-/// Render-thread view of the queued follow-up, cached across frames on the
-/// send-state identity + ui_revision (+ in-place kind/state transitions, which
-/// do not bump the revision). The returned pointer stays valid until the next
-/// cached-snapshot refresh; render commands copy text into the frame arena.
-pub fn pendingFollowupSnapshotCached(self: anytype) ?*const PendingFollowup {
-    if (self.project_controller.projects.items.len == 0) return null;
+/// Render-thread view of the current thread's waiting messages, cached across
+/// frames on the send-state identity and the list's revision. The slice stays
+/// valid until the next call; render commands copy text into the frame arena.
+pub fn pendingFollowupCards(self: anytype) []const FollowupCard {
+    if (self.project_controller.projects.items.len == 0) return &.{};
     const send_state = self.currentThread().send_state;
     const cache = &self.pending_ui_snapshot_cache;
     const identity: usize = @intFromPtr(send_state);
     send_state.mutex.lock();
     defer send_state.mutex.unlock();
 
-    const revision = send_state.ui_revision;
-    const pending = &send_state.pending_followup;
-    const fresh = cache.followup_valid and
-        cache.followup_send_state == identity and
-        cache.followup_revision == revision and
-        (cache.followup != null) == (pending.* != null) and
-        (pending.* == null or
-            (cache.followup.?.state == pending.*.?.state and cache.followup.?.kind == pending.*.?.kind));
-    if (!fresh) {
-        if (cache.followup) |*existing| existing.deinit(self.allocator);
-        cache.followup = null;
-        cache.followup_valid = false;
-        if (pending.*) |value| {
-            const prompt = self.allocator.dupe(u8, value.prompt) catch return null;
-            cache.followup = .{ .kind = value.kind, .state = value.state, .prompt = prompt };
+    const revision = send_state.pending_followups_revision;
+    if (cache.followup_valid and cache.followup_send_state == identity and cache.followup_revision == revision) return cache.followups.items;
+    cache.followup_valid = false;
+    cache.clearFollowups(self.allocator);
+    cache.followups.ensureTotalCapacity(self.allocator, send_state.pending_followups.items.len) catch return &.{};
+    for (send_state.pending_followups.items) |followup| {
+        var line: []const u8 = followup.prompt[0 .. std.mem.findScalar(u8, followup.prompt, '\n') orelse followup.prompt.len];
+        if (line.len > FOLLOWUP_CARD_LINE_MAX) {
+            var end: usize = FOLLOWUP_CARD_LINE_MAX;
+            while (end > 0 and line[end] & 0xC0 == 0x80) end -= 1;
+            line = line[0..end];
         }
-        cache.followup_send_state = identity;
-        cache.followup_revision = revision;
-        cache.followup_valid = true;
+        cache.followups.appendAssumeCapacity(.{
+            .id = followup.id,
+            .kind = followup.kind,
+            .state = followup.state,
+            .line = self.allocator.dupe(u8, line) catch return cache.followups.items,
+        });
     }
-    return if (cache.followup) |*value| value else null;
+    cache.followup_send_state = identity;
+    cache.followup_revision = revision;
+    cache.followup_valid = true;
+    return cache.followups.items;
 }
+
+/// More than any card is wide.
+const FOLLOWUP_CARD_LINE_MAX = 512;
 
 // This worker only waits for acceptance. Both sides of the exchange are
 // delivered by the running turn's tail, including on other clients.
@@ -2859,11 +3008,15 @@ fn pollMidTaskRequests(self: anytype) bool {
         const target = self.projectThreadIndexByLocalId(request.project_id, request.thread_id) orelse continue;
         const project = &self.project_controller.projects.items[target.project_index];
         const thread = &project.threads.items[target.thread_index];
-        if (thread.currentDraft().len != 0 or thread.draftImageCount() != 0) continue;
-        thread.setDraft(request.prompt);
-        self.noteThreadDraftMutation(thread);
-        if (target.project_index == self.project_controller.selected_index and target.thread_index == project.currentThreadIndex())
-            self.resetComposerInputWidget();
+        var question = [_]PendingFollowup{.{
+            .id = PendingFollowup.nextId(),
+            .kind = .queue,
+            .prompt = self.allocator.dupe(u8, request.prompt) catch continue,
+        }};
+        var single: std.ArrayList(PendingFollowup) = .fromOwnedSlice(&question);
+        if (moveToComposer(self.allocator, thread, &single)) {
+            noteComposerRefilled(self, target.project_index, thread);
+        } else question[0].deinit(self.allocator);
     }
     return changed;
 }
@@ -3183,6 +3336,11 @@ pub const AcceptanceDispatch = struct {
     /// without adding allocations or file I/O to the submit path.
     submitted_image: ?ChatImageAttachment = null,
     submitted_extra_images: std.ArrayList(ChatImageAttachment) = .empty,
+    /// False for a prompt that came over the desktop's socket: refused, it may
+    /// fill an empty composer but never joins what the person typed.
+    typed: bool = true,
+    /// What the file of waiting messages says about this start.
+    waiting_record: ?waiting_messages.Record = null,
     rpc_started_at_ms: i64 = 0,
     rpc_elapsed_ms: i64 = 0,
     outcome: AcceptanceOutcome = .ambiguous,
@@ -3205,6 +3363,33 @@ pub const AcceptanceDispatch = struct {
         thread.draft_image = self.submitted_image;
         self.submitted_image = null;
         std.mem.swap(std.ArrayList(ChatImageAttachment), &thread.draft_extra_images, &self.submitted_extra_images);
+        return true;
+    }
+
+    /// Puts the refused message at the head of the thread's list. False, with
+    /// nothing changed, when memory is short.
+    fn takeRefusedMessage(self: *AcceptanceDispatch, allocator: std.mem.Allocator, thread: *ChatThread) bool {
+        const send_state = thread.send_state;
+        send_state.mutex.lock();
+        defer send_state.mutex.unlock();
+        send_state.pending_followups.ensureUnusedCapacity(allocator, 1) catch return false;
+        const image_count = self.submitted_extra_images.items.len + @intFromBool(self.submitted_image != null);
+        var images: std.ArrayList(ChatImageAttachment) = std.ArrayList(ChatImageAttachment).initCapacity(allocator, image_count) catch return false;
+        const prompt = allocator.dupe(u8, self.prompt) catch {
+            images.deinit(allocator);
+            return false;
+        };
+        if (self.submitted_image) |image| images.appendAssumeCapacity(image);
+        self.submitted_image = null;
+        images.appendSliceAssumeCapacity(self.submitted_extra_images.items);
+        self.submitted_extra_images.clearRetainingCapacity();
+        send_state.pending_followups.insertAssumeCapacity(0, .{
+            .id = PendingFollowup.nextId(),
+            .kind = .queue,
+            .prompt = prompt,
+            .images = images,
+        });
+        noteFollowupsChangedLocked(send_state);
         return true;
     }
 
@@ -3232,10 +3417,15 @@ fn clearComposerForAcceptance(self: anytype, thread: *ChatThread, dispatch: *Acc
     if (selected) self.resetComposerInputWidget();
 }
 
-fn restoreComposerAfterRejectedAcceptance(self: anytype, thread: *ChatThread, dispatch: *AcceptanceDispatch, selected: bool) void {
-    if (!dispatch.restoreSubmittedComposer(thread)) return;
-    markThreadDraftMutation(self, thread);
-    if (selected) self.resetComposerInputWidget();
+/// The daemon refused the start, so the message goes back to the composer,
+/// with everything that waited behind it.
+fn restoreComposerAfterRejectedAcceptance(self: anytype, project_index: usize, thread: *ChatThread, dispatch: *AcceptanceDispatch) void {
+    if (dispatch.typed) if (dispatch.takeRefusedMessage(self.allocator, thread)) {
+        if (!returnFollowupsToComposer(self, project_index, thread)) self.setSidebarNotice("The message could not be sent. It waits above the composer.");
+        return;
+    };
+    if (dispatch.restoreSubmittedComposer(thread)) noteComposerRefilled(self, project_index, thread);
+    _ = returnFollowupsToComposer(self, project_index, thread);
 }
 
 fn acceptanceWorkerMain(dispatch: *AcceptanceDispatch) void {
@@ -3872,6 +4062,8 @@ pub fn dispatchDaemonAcceptance(
     dispatch.snapshot = snapshot.*;
     snapshot.title = null;
     self.chat_controller.acceptance_dispatches.appendAssumeCapacity(dispatch);
+    // From here on a crash can no longer tell whether the message ran.
+    if (comptime @hasDecl(std.meta.Child(@TypeOf(self)), "saveWaitingMessages")) waiting_messages.noteStarting(self, thread, dispatch);
 
     const launch_error: ?anyerror = switch (execution_route) {
         .legacy_local, .repository_local => blk: {
@@ -3916,6 +4108,8 @@ pub fn dispatchDaemonAcceptance(
         dispatch.snapshot = .{ .message_count = 0, .committed = true, .last_activity_at = 0, .title = null };
         // The allocation and arena errdefers own cleanup on this error path.
         // The snapshot is back with the caller; composer ownership has not moved.
+        // The message is back with the caller, who puts it in its place first.
+        if (dispatch.waiting_record != null) waiting_messages.noteBehind(self);
         return err;
     }
     // Once the worker exists, submission is visibly complete. Clear the
@@ -3992,8 +4186,7 @@ pub fn pollAcceptanceDispatches(self: anytype) bool {
                     dispatch.outcome = .ambiguous;
                     dispatch.rpc_elapsed_ms = monotonicMs() - dispatch.rpc_started_at_ms;
                     _ = self.chat_controller.acceptance_dispatches.swapRemove(index);
-                    changed = commitAcceptanceDispatch(self, dispatch) or changed;
-                    dispatch.destroy(self.allocator);
+                    changed = settleAcceptanceDispatch(self, dispatch) or changed;
                     continue;
                 } orelse {
                     index += 1;
@@ -4005,9 +4198,15 @@ pub fn pollAcceptanceDispatches(self: anytype) bool {
             },
         }
         _ = self.chat_controller.acceptance_dispatches.swapRemove(index);
-        changed = commitAcceptanceDispatch(self, dispatch) or changed;
-        dispatch.destroy(self.allocator);
+        changed = settleAcceptanceDispatch(self, dispatch) or changed;
     }
+    return changed;
+}
+
+fn settleAcceptanceDispatch(self: anytype, dispatch: *AcceptanceDispatch) bool {
+    defer dispatch.destroy(self.allocator);
+    const changed = commitAcceptanceDispatch(self, dispatch);
+    if (dispatch.waiting_record != null) saveWaitingMessages(self);
     return changed;
 }
 
@@ -4028,10 +4227,37 @@ fn openSetupCardForRejectedSend(self: anytype, thread: *ChatThread, dispatch: *c
     return self.openWorkspaceSetupCardForSend(dispatch.project_id, thread.local_thread_id, dispatch.profile_id);
 }
 
+const DispatchedThread = struct { project_index: usize, thread: *ChatThread, thread_index: ?usize };
+
+/// The chat a start belongs to. Another device may have archived it since;
+/// its message is still the person's. `thread_index` is null then.
+fn dispatchedThread(self: anytype, dispatch: *const AcceptanceDispatch) ?DispatchedThread {
+    const projects = self.project_controller.projects.items;
+    if (self.projectThreadIndexByLocalId(dispatch.project_id, dispatch.local_thread_id)) |open| return .{
+        .project_index = open.project_index,
+        .thread = &projects[open.project_index].threads.items[open.thread_index],
+        .thread_index = open.thread_index,
+    };
+    for (projects, 0..) |*project, project_index| {
+        if (!std.mem.eql(u8, project.id, dispatch.project_id)) continue;
+        for (project.archived_threads.items) |*thread| {
+            if (std.mem.eql(u8, thread.local_thread_id, dispatch.local_thread_id)) return .{
+                .project_index = project_index,
+                .thread = thread,
+                .thread_index = null,
+            };
+        }
+    }
+    return null;
+}
+
 pub fn commitAcceptanceDispatch(self: anytype, dispatch: *AcceptanceDispatch) bool {
-    const resolved = self.projectThreadIndexByLocalId(dispatch.project_id, dispatch.local_thread_id) orelse return false;
+    const resolved = dispatchedThread(self, dispatch) orelse {
+        if (comptime @hasDecl(std.meta.Child(@TypeOf(self)), "saveWaitingMessages")) waiting_messages.keepUnansweredStart(self, dispatch);
+        return false;
+    };
     const project = &self.project_controller.projects.items[resolved.project_index];
-    const thread = &project.threads.items[resolved.thread_index];
+    const thread = resolved.thread;
     const send_state = thread.send_state;
     // Issue chips sent with this message link only once the daemon accepted
     // the turn; every other outcome drops them (a failed link never fails
@@ -4073,6 +4299,7 @@ pub fn commitAcceptanceDispatch(self: anytype, dispatch: *AcceptanceDispatch) bo
         }
         send_state.mutex.unlock();
         self.chat_controller.finishSend();
+        _ = returnFollowupsToComposer(self, resolved.project_index, thread);
         self.appendInitialSendFailure(thread, ambiguousInitialSendFailureMessage());
         return true;
     }
@@ -4098,12 +4325,14 @@ pub fn commitAcceptanceDispatch(self: anytype, dispatch: *AcceptanceDispatch) bo
     send_state.mutex.unlock();
 
     const selected = resolved.project_index == self.project_controller.selected_index and
-        resolved.thread_index == project.currentThreadIndex();
+        resolved.thread_index != null and resolved.thread_index.? == project.currentThreadIndex();
     switch (dispatch.outcome) {
         .accepted => {
             issue_turn_accepted = true;
             if (comptime @hasDecl(std.meta.Child(@TypeOf(self)), "markSidebarReviewed")) {
-                self.markSidebarReviewed(resolved.project_index, resolved.thread_index, self.sidebarReviewAt(resolved.project_index, resolved.thread_index));
+                if (resolved.thread_index) |thread_index| {
+                    self.markSidebarReviewed(resolved.project_index, thread_index, self.sidebarReviewAt(resolved.project_index, thread_index));
+                }
             }
             if (dispatch.runtime_id == null) thread.lockRuntimeRoute();
             // M4-P4: retain the acceptance-staged client id on the user row
@@ -4123,7 +4352,7 @@ pub fn commitAcceptanceDispatch(self: anytype, dispatch: *AcceptanceDispatch) bo
         .rejected => {
             self.chat_controller.finishSend();
             dispatch.snapshot.restore(self, thread);
-            restoreComposerAfterRejectedAcceptance(self, thread, dispatch, selected);
+            restoreComposerAfterRejectedAcceptance(self, resolved.project_index, thread, dispatch);
             if (!openSetupCardForRejectedSend(self, thread, dispatch)) {
                 self.appendInitialSendFailure(thread, initialSendStartFailureMessage(dispatch.err orelse error.DaemonRequestFailed));
             }
@@ -4137,6 +4366,9 @@ pub fn commitAcceptanceDispatch(self: anytype, dispatch: *AcceptanceDispatch) bo
                 // keep the staged row, and require an explicit user retry.
                 if (dispatch.runtime_id == null) thread.lockRuntimeRoute();
                 self.chat_controller.finishSend();
+                // This one may have started and stays in the transcript; what
+                // waited behind it certainly did not.
+                _ = returnFollowupsToComposer(self, resolved.project_index, thread);
                 self.appendInitialSendFailure(thread, ambiguousInitialSendFailureMessage());
                 project.invalidateSidebarThreadCache();
                 if (selected) self.requestTranscriptScrollToBottom();
@@ -4294,7 +4526,6 @@ fn armSendStateForDaemonTurn(self: anytype, thread: *ChatThread, turn_id: []u8, 
     // a render and seeds the visible "Working - 0:00" label.
     send_state.polled_working_seconds = -1;
     send_state.approval_decision = null;
-    send_state.pending_followup_signal_sent = false;
     send_state.stop_requested = false;
     send_state.stop_signal_sent = false;
     send_state.worker = null;
@@ -5147,6 +5378,7 @@ pub fn pollSend(self: anytype) bool {
     if (comptime @hasField(std.meta.Child(@TypeOf(self)), "storage")) {
         changed = retryPendingAdoptions(self) or changed;
     }
+    if (comptime @hasDecl(std.meta.Child(@TypeOf(self)), "saveWaitingMessages")) waiting_messages.poll(self);
     // The acceptance/tail commit paths need the full thread-resolution and
     // tail-apply surface; gate on those decls so slim poll-test fakes (which
     // never arm dispatches or tail workers) still instantiate pollSend.
@@ -7139,7 +7371,7 @@ pub fn pollThreadSend(self: anytype, project_index: usize, thread_index: usize, 
         },
         .completed => {
             completed_local_command = send_state.local_command;
-            had_pending_followup = send_state.pending_followup != null;
+            had_pending_followup = nextFollowupIndex(send_state) != null;
             completed_result = send_state.result;
             send_state.result = null;
             if (send_state.provisional_provider_thread_id) |thread_id| {
@@ -7172,7 +7404,7 @@ pub fn pollThreadSend(self: anytype, project_index: usize, thread_index: usize, 
         },
         .aborted => {
             completed_local_command = send_state.local_command;
-            had_pending_followup = send_state.pending_followup != null;
+            had_pending_followup = nextFollowupIndex(send_state) != null;
             if (send_state.provisional_provider_thread_id) |thread_id| {
                 std.heap.page_allocator.free(thread_id);
                 send_state.provisional_provider_thread_id = null;
@@ -7399,18 +7631,13 @@ pub fn pollThreadSend(self: anytype, project_index: usize, thread_index: usize, 
         else => {},
     }
 
-    if (next_status == .failed) {
-        self.clearPendingFollowupAfterFailure(thread);
-    }
-    if (!completed_local_command and (next_status == .completed or next_status == .aborted)) {
-        self.dispatchPendingFollowup(project_index, thread_index, thread);
-    }
+    const started_followup = settleFollowupsAfterTurn(self, project_index, thread_index, thread, next_status);
     // Record a real chat turn completion. Skip when a follow-up is queued
     // (the turn continues immediately) so DONE only appears once the agent
     // truly rests, mirroring the terminal-agent `.done` notification.
     // M4-P4 / Q3: daemon-owned completions already upserted the ledger row
     // in the commit transaction; GUI only focused-clears (or mirrors pending).
-    if (!completed_local_command and next_status == .completed and !had_pending_followup) {
+    if (!completed_local_command and next_status == .completed and !started_followup) {
         self.noteChatCompletion(project_index, thread_index, thread, completed_daemon_turn_id != null);
     }
     if (!completed_local_command and next_status == .failed) {
@@ -9672,10 +9899,8 @@ pub fn issuePendingProviderSteer(
     if (threadUsesRemoteRuntime(thread)) {
         const remote_send_state = thread.send_state;
         remote_send_state.mutex.lock();
-        if (pendingProviderSteerCanSignal(remote_send_state)) {
-            remote_send_state.pending_followup.?.state = .fallback_next_turn;
-            remote_send_state.pending_followup_signal_sent = false;
-            remote_send_state.ui_revision +%= 1;
+        if (nextProviderSteer(remote_send_state) != null) {
+            deferSteersLocked(remote_send_state);
             remote_send_state.mutex.unlock();
             self.setSidebarNotice("Remote steer is not available yet. This will send as the next turn.");
             return;
@@ -9688,6 +9913,7 @@ pub fn issuePendingProviderSteer(
     var turn_id: ?[]u8 = null;
     var daemon_turn_id: ?[]u8 = null;
     var prompt: ?[]u8 = null;
+    var followup_id: u64 = 0;
     var images: std.ArrayList(ChatImageAttachment) = .empty;
     defer {
         for (images.items) |*image| image.deinit(self.allocator);
@@ -9696,7 +9922,8 @@ pub fn issuePendingProviderSteer(
 
     const send_state = thread.send_state;
     if (!send_state.mutex.tryLock()) return;
-    if (pendingProviderSteerCanSignal(send_state)) {
+    if (nextProviderSteer(send_state)) |followup| {
+        followup_id = followup.id;
         const pending_thread_id: ?[]const u8 = if (thread.provider_thread_id) |existing|
             existing
         else if (send_state.provisional_provider_thread_id) |provisional|
@@ -9717,16 +9944,16 @@ pub fn issuePendingProviderSteer(
                         daemon_turn_id = self.allocator.dupe(u8, daemon_id) catch null;
                     }
                 }
-                prompt = self.allocator.dupe(u8, send_state.pending_followup.?.prompt) catch null;
+                prompt = self.allocator.dupe(u8, followup.prompt) catch null;
                 copyFollowupImages(
                     self.allocator,
                     &images,
-                    send_state.pending_followup.?.images.items,
+                    followup.images.items,
                 ) catch {};
                 const daemon_identity_ready = !providerSupportsSteer(provider) or !send_state.daemon_owned or daemon_turn_id != null;
-                send_state.pending_followup_signal_sent = thread_id != null and turn_id != null and prompt != null and daemon_identity_ready and
-                    images.items.len == send_state.pending_followup.?.images.items.len;
-                if (!send_state.pending_followup_signal_sent) {
+                const complete = thread_id != null and turn_id != null and prompt != null and daemon_identity_ready and
+                    images.items.len == followup.images.items.len;
+                if (!complete) {
                     if (thread_id) |owned_thread_id| {
                         self.allocator.free(owned_thread_id);
                         thread_id = null;
@@ -9773,6 +10000,9 @@ pub fn issuePendingProviderSteer(
         null;
     defer if (steer_id) |value| self.allocator.free(value);
     var steer_failure: ?anyerror = null;
+    const message_id = if (steer_id) |id| std.fmt.allocPrint(self.allocator, "turn:{s}:steer:{s}", .{ daemon_turn_id.?, id }) catch null else null;
+    defer if (message_id) |value| self.allocator.free(value);
+    if (comptime @hasDecl(std.meta.Child(@TypeOf(self)), "saveWaitingMessages")) if (message_id) |value| waiting_messages.beginJoin(self, followup_id, daemon_turn_id.?, value);
     if (daemon_steer and steer_id != null) {
         self.steerDaemonChatTurn(daemon_turn_id.?, steer_id.?, owned_prompt, images.items, @tagName(thread.access_mode)) catch |err| {
             steer_failure = err;
@@ -9786,9 +10016,12 @@ pub fn issuePendingProviderSteer(
     } else {
         steer_failure = error.UnsupportedExecutionTarget;
     }
+    if (comptime @hasDecl(std.meta.Child(@TypeOf(self)), "saveWaitingMessages")) self.chat_controller.waiting_messages.joining = null;
     if (steer_failure) |err| {
         log.warn("{s} steer failed: {s}", .{ @tagName(provider), @errorName(err) });
-        switch (resolvePendingSteerFailure(self.allocator, thread, err)) {
+        const outcome = resolvePendingSteerFailure(self, project_index, thread, followup_id, err);
+        saveWaitingMessages(self);
+        switch (outcome) {
             .queued_next_turn => {
                 self.markDirty();
                 self.setSidebarNotice(if (provider == .claude)
@@ -9799,13 +10032,12 @@ pub fn issuePendingProviderSteer(
                     "Codex was already finishing this turn, so your message will send next.");
                 return;
             },
-            .restored => {
+            .restored => self.markDirty(),
+            .none => {
                 self.markDirty();
-                if (project_index == self.project_controller.selected_index and thread_index == self.currentProject().selected_thread_index) {
-                    self.resetComposerInputWidget();
-                }
+                self.setSidebarNotice("The agent did not confirm this message. It waits above the composer; double-click it to send it again.");
+                return;
             },
-            .none => {},
         }
         self.setSidebarNotice(if (provider == .claude)
             "Claude could not steer this turn. The message was restored to the composer."
@@ -9823,11 +10055,13 @@ pub fn issuePendingProviderSteer(
         return;
     }
 
-    send_state.mutex.lock();
-    if (send_state.pending_followup) |*pending_followup| {
-        pending_followup.state = .sent_inline;
+    // The turn has it now, and the transcript shows it.
+    if (takeFollowup(thread, followup_id)) |taken| {
+        var accepted = taken;
+        accepted.deinit(self.allocator);
+        saveWaitingMessages(self);
     }
-    send_state.pending_followup_signal_sent = true;
+    send_state.mutex.lock();
     // Daemon-owned steering publishes the identified row through tail, which
     // also makes it durable. Harness-owned steering retains the existing local
     // projection path.
@@ -9871,14 +10105,22 @@ pub fn issuePendingProviderSteer(
         "Codex steer sent. Waiting for the current turn to update.");
 }
 
-fn pendingProviderSteerCanSignal(send_state: *const SendState) bool {
-    const followup = send_state.pending_followup orelse return false;
-    return send_state.status == .pending and
-        !send_state.stop_requested and
-        send_state.pending_approval == null and
-        followup.kind == .steer and
-        followup.state == .pending and
-        !send_state.pending_followup_signal_sent;
+/// The oldest steer that has not been offered to the turn, if it takes one now.
+/// Caller holds the send state's lock.
+fn nextProviderSteer(send_state: *const SendState) ?*const PendingFollowup {
+    if (send_state.status != .pending or send_state.stop_requested or send_state.pending_approval != null) return null;
+    for (send_state.pending_followups.items) |*followup| {
+        if (followup.kind == .steer and followup.state == .pending) return followup;
+    }
+    return null;
+}
+
+/// The message that starts when the turn ends. Caller holds the lock.
+fn nextFollowupIndex(send_state: *const SendState) ?usize {
+    for (send_state.pending_followups.items, 0..) |followup, index| {
+        if (followup.state != .unconfirmed) return index;
+    }
+    return null;
 }
 
 test "daemon steer refusals that prove non-delivery are distinguished from uncertain failures" {
@@ -9902,31 +10144,6 @@ test "daemon steer refusals that prove non-delivery are distinguished from uncer
     ));
 }
 
-test "late steer becomes the next turn instead of restoring the draft" {
-    const allocator = std.testing.allocator;
-    var thread = try ChatThread.init(allocator, "Late steer");
-    defer thread.deinit(allocator);
-    thread.send_state.status = .pending;
-    thread.send_state.pending_followup = .{
-        .kind = .steer,
-        .prompt = try allocator.dupe(u8, "ok hows it going"),
-    };
-    try thread.send_state.pending_followup.?.images.append(
-        allocator,
-        try ChatImageAttachment.init(allocator, "/tmp/shot.png", "image/png", 10),
-    );
-    thread.send_state.pending_followup_signal_sent = true;
-
-    try std.testing.expectEqual(PendingSteerFailureOutcome.queued_next_turn, resolvePendingSteerFailure(allocator, &thread, error.SteerNotDelivered));
-    const pending = thread.send_state.pending_followup.?;
-    try std.testing.expectEqual(FollowupState.fallback_next_turn, pending.state);
-    try std.testing.expectEqualStrings("ok hows it going", pending.prompt);
-    try std.testing.expectEqual(@as(usize, 1), pending.images.items.len);
-    try std.testing.expectEqualStrings("", thread.currentDraft());
-    // Not retried as a steer; dispatched on completion like a queued message.
-    try std.testing.expect(!pendingProviderSteerCanSignal(thread.send_state));
-}
-
 test "providerSupportsSteer matches steer-capable harnesses" {
     try std.testing.expect(providerSupportsSteer(.codex));
     try std.testing.expect(providerSupportsSteer(.claude));
@@ -9940,43 +10157,1199 @@ test "providerSupportsSteer matches steer-capable harnesses" {
     try std.testing.expect(!providerSupportsSteer(.custom_acp));
 }
 
-pub fn dispatchPendingFollowup(self: anytype, project_index: usize, thread_index: usize, thread: *ChatThread) void {
-    const send_state = thread.send_state;
-    send_state.mutex.lock();
-    const pending = send_state.pending_followup;
-    send_state.pending_followup = null;
-    send_state.pending_followup_signal_sent = false;
-    send_state.stop_requested = false;
-    send_state.stop_signal_sent = false;
-    send_state.mutex.unlock();
+/// Stands in for the desktop around the waiting-message code: one chat whose
+/// turn runs, and a `sendThreadPrompt` that records what reached the agent.
+const WaitingMessageHarness = struct {
+    allocator: std.mem.Allocator,
+    chat_controller: State = .{},
+    project_controller: struct {
+        projects: std.ArrayList(Project) = .empty,
+        archived_projects: std.ArrayList(Project) = .empty,
+        selected_index: usize = 0,
+    } = .{},
+    storage: struct {
+        pref_path: []const u8 = "",
+        pub fn daemonProjectionEverSynced(_: @This()) bool {
+            return true;
+        }
+    } = .{},
+    lifecycle: struct { dirty: bool = false, dirty_spooled: bool = false, dirty_generation: u64 = 0 } = .{},
+    /// What the file held after each save, for a crash at that moment.
+    versions: std.ArrayList([]u8) = .empty,
+    notices: std.ArrayList([]u8) = .empty,
+    steered: anyerror!void = {},
+    sent: std.ArrayList(Sent) = .empty,
+    /// `real` prepares the request for a daemon that is not there.
+    answer: enum { accept, refuse, fail, real } = .accept,
 
-    var followup = pending orelse return;
-    defer followup.deinit(self.allocator);
+    const Sent = struct { prompt: []u8, image: ?[]u8, images: usize };
 
-    if (followup.kind == .steer and followup.state == .sent_inline) {
-        self.setSidebarNotice(switch (thread.provider) {
-            .claude => "Claude steer applied.",
-            .codex => "Codex steer applied.",
-            .pi => "Pi steer applied.",
-            .fx => "FX steer applied.",
-            .antigravity => "Antigravity steer applied.",
-            else => "Steer applied.",
-        });
-        return;
+    fn init(allocator: std.mem.Allocator, provider: Provider) !WaitingMessageHarness {
+        var self: WaitingMessageHarness = .{ .allocator = allocator };
+        var project = try Project.init(allocator, "waiting", "Waiting", "/tmp/waiting", 0);
+        self.project_controller.projects.append(allocator, project) catch |err| {
+            project.deinit(allocator);
+            return err;
+        };
+        const chat = self.thread();
+        chat.provider = provider;
+        chat.send_state.status = .pending;
+        return self;
     }
 
-    const workspace_id = self.project_controller.projects.items[project_index].id;
+    fn deinit(self: *WaitingMessageHarness) void {
+        for (self.sent.items) |sent| {
+            self.allocator.free(sent.prompt);
+            if (sent.image) |path| self.allocator.free(path);
+        }
+        self.sent.deinit(self.allocator);
+        for ([_]*std.ArrayList([]u8){ &self.versions, &self.notices }) |list| {
+            for (list.items) |bytes| self.allocator.free(bytes);
+            list.deinit(self.allocator);
+        }
+        self.chat_controller.deinit(self.allocator);
+        for (self.project_controller.projects.items) |*project| project.deinit(self.allocator);
+        self.project_controller.projects.deinit(self.allocator);
+    }
+
+    /// The app is gone without a word and starts again, with `saved_draft` as
+    /// the last saved composer.
+    fn crash(self: *WaitingMessageHarness, saved_draft: []const u8) !void {
+        var next = try init(self.allocator, self.thread().provider);
+        errdefer next.deinit();
+        next.thread().send_state.status = .idle;
+        const id = try self.allocator.dupeSentinel(u8, self.thread().local_thread_id, 0);
+        self.allocator.free(next.thread().local_thread_id);
+        next.thread().local_thread_id = id;
+        next.thread().setDraft(saved_draft);
+        next.storage = self.storage;
+        try waiting_messages.read(&next);
+        self.deinit();
+        self.* = next;
+    }
+
+    /// The composer after the next start is `text`, whichever state of the file
+    /// from `since` on the crash left behind.
+    fn expectAfterAnyCrash(self: *WaitingMessageHarness, since: usize, saved_draft: []const u8, comptime answers: type, text: []const u8) !void {
+        try std.testing.expect(since < self.versions.items.len);
+        for (self.versions.items[since..]) |version| {
+            var next = try init(self.allocator, self.thread().provider);
+            defer next.deinit();
+            next.storage = self.storage;
+            try writeFileForTest(self.storage.pref_path, "waiting-messages.json", version);
+            const id = try self.allocator.dupeSentinel(u8, self.thread().local_thread_id, 0);
+            self.allocator.free(next.thread().local_thread_id);
+            next.thread().local_thread_id = id;
+            next.thread().send_state.status = .idle;
+            next.thread().setDraft(saved_draft);
+            try waiting_messages.read(&next);
+            waiting_messages.place(&next, answers);
+            try std.testing.expectEqualStrings(text, next.thread().currentDraft());
+            try std.testing.expectEqual(@as(usize, 0), next.waiting().len);
+        }
+        // Placing wrote the file; put the newest state back.
+        try writeFileForTest(self.storage.pref_path, "waiting-messages.json", self.versions.items[self.versions.items.len - 1]);
+    }
+
+    fn thread(self: *WaitingMessageHarness) *ChatThread {
+        return &self.project_controller.projects.items[0].threads.items[0];
+    }
+
+    fn waiting(self: *WaitingMessageHarness) []PendingFollowup {
+        return self.thread().send_state.pending_followups.items;
+    }
+
+    fn type_(self: *WaitingMessageHarness, text: []const u8, image: ?[]const u8) !void {
+        self.thread().setDraft(text);
+        if (image) |path| try self.thread().addDraftImage(self.allocator, path, "image/png", 4);
+    }
+
+    /// Types `text`, attaches `image` and presses Enter.
+    fn enter(self: *WaitingMessageHarness, text: []const u8, image: ?[]const u8) !void {
+        try self.type_(text, image);
+        queueOrSteerDraftDuringSend(self);
+        try std.testing.expectEqualStrings("", self.thread().currentDraft());
+        try std.testing.expectEqual(@as(usize, 0), self.thread().draftImageCount());
+    }
+
+    fn endTurn(self: *WaitingMessageHarness, status: SendStatus) void {
+        self.thread().send_state.status = .idle;
+        self.thread().send_state.local_command = false;
+        _ = settleFollowupsAfterTurn(self, 0, 0, self.thread(), status);
+    }
+
+    /// `prompt` is on its way to the daemon, as after Enter or a waiting
+    /// message's start; `answerStart` delivers the daemon's word.
+    fn beginStart(self: *WaitingMessageHarness, prompt: []const u8) !*AcceptanceDispatch {
+        const page_alloc = std.heap.page_allocator;
+        const chat = self.thread();
+        const dispatch = try page_alloc.create(AcceptanceDispatch);
+        dispatch.* = .{
+            .arena = .init(page_alloc),
+            .project_id = "waiting",
+            .local_thread_id = "",
+            .pref_path = "",
+            .profile_id = chat_types.LOCAL_RUNTIME_PROFILE_ID,
+            .repository_id = chat_types.PRIMARY_REPOSITORY_ID,
+            .relative_cwd = null,
+            .runtime_id = null,
+            .turn_id = "gui:waiting:turn",
+            .prompt = "",
+            .message_id = "gui-msg:waiting:turn",
+            .params = undefined,
+            .snapshot = .{ .message_count = chat.messages.items.len, .committed = chat.committed, .last_activity_at = chat.last_activity_at, .title = null },
+        };
+        dispatch.prompt = try dispatch.arena.allocator().dupe(u8, prompt);
+        dispatch.local_thread_id = try dispatch.arena.allocator().dupe(u8, chat.local_thread_id);
+        chat.setDraft(prompt);
+        try self.chat_controller.acceptance_dispatches.append(page_alloc, dispatch);
+        waiting_messages.noteStarting(self, chat, dispatch);
+        clearComposerForAcceptance(self, chat, dispatch, true);
+        try self.appendRow(.user, prompt);
+        chat.send_state.status = .pending;
+        chat.send_state.daemon_owned = true;
+        chat.send_state.acceptance_pending = true;
+        chat.send_state.daemon_turn_id = try page_alloc.dupe(u8, "gui:waiting:turn");
+        self.chat_controller.beginSend();
+        return dispatch;
+    }
+
+    fn answerStart(self: *WaitingMessageHarness, dispatch: *AcceptanceDispatch, outcome: AcceptanceOutcome) !void {
+        dispatch.outcome = outcome;
+        dispatch.err = if (outcome == .rejected) error.DaemonRequestFailed else null;
+        _ = self.chat_controller.acceptance_dispatches.pop();
+        try std.testing.expect(settleAcceptanceDispatch(self, dispatch));
+    }
+
+    /// In how many places the person finds `text`.
+    fn places(self: *WaitingMessageHarness, text: []const u8) usize {
+        var count: usize = 0;
+        for (self.sent.items) |sent| count += @intFromBool(std.mem.eql(u8, sent.prompt, text));
+        for (self.waiting()) |followup| count += @intFromBool(std.mem.eql(u8, followup.prompt, text));
+        for (self.thread().messages.items) |message| count += @intFromBool(message.role == .user and std.mem.eql(u8, message.body, text));
+        return count + std.mem.count(u8, self.thread().currentDraft(), text);
+    }
+
+    fn expectSent(self: *WaitingMessageHarness, prompts: []const []const u8) !void {
+        try std.testing.expectEqual(prompts.len, self.sent.items.len);
+        for (prompts, self.sent.items) |prompt, sent| try std.testing.expectEqualStrings(prompt, sent.prompt);
+    }
+
+    fn expectDraft(self: *WaitingMessageHarness, text: []const u8, images: []const []const u8) !void {
+        const chat = self.thread();
+        try std.testing.expectEqualStrings(text, chat.currentDraft());
+        try std.testing.expectEqual(images.len, chat.draftImageCount());
+        for (images, 0..) |path, index| {
+            const image = if (index == 0) chat.draft_image.? else chat.draft_extra_images.items[index - 1];
+            try std.testing.expectEqualStrings(path, image.path);
+        }
+    }
+
+    fn appendRow(self: *WaitingMessageHarness, role: provider_models.ChatRole, body: []const u8) !void {
+        try self.thread().messages.append(self.allocator, .{
+            .role = role,
+            .author = try self.allocator.dupeSentinel(u8, "You", 0),
+            .body = try self.allocator.dupeSentinel(u8, body, 0),
+            .extra_images = try self.allocator.alloc(ChatImageAttachment, 0),
+        });
+    }
+
+    pub fn currentThreadMutable(self: *WaitingMessageHarness) *ChatThread {
+        return self.thread();
+    }
+    pub fn currentProject(self: *WaitingMessageHarness) *Project {
+        return &self.project_controller.projects.items[0];
+    }
+    pub fn projectThreadIndexByLocalId(self: *WaitingMessageHarness, workspace_id: []const u8, local_thread_id: []const u8) ?ProjectThreadIndex {
+        return projectThreadIndexByLocalIdForTest(self, workspace_id, local_thread_id);
+    }
+    pub fn storeDraftDuringSend(self: *WaitingMessageHarness, kind: FollowupKind) void {
+        storeDraftDuringSendForTest(self, kind);
+    }
+    pub fn clearDraft(self: *WaitingMessageHarness) void {
+        self.thread().clearDraft();
+    }
+    pub fn sendThreadPrompt(self: *WaitingMessageHarness, workspace_id: []const u8, local_thread_id: []const u8, prompt: []const u8, images: []const ChatImageAttachment) !bool {
+        switch (self.answer) {
+            .accept => {},
+            .refuse => return false,
+            .fail => return error.DaemonUnavailable,
+            .real => return sendThreadPromptForTest(self, workspace_id, local_thread_id, prompt, images),
+        }
+        const copy = try self.allocator.dupe(u8, prompt);
+        errdefer self.allocator.free(copy);
+        const image = if (images.len > 0) try self.allocator.dupe(u8, images[0].path) else null;
+        errdefer if (image) |path| self.allocator.free(path);
+        try self.sent.append(self.allocator, .{ .prompt = copy, .image = image, .images = images.len });
+        self.thread().send_state.status = .pending;
+        return true;
+    }
+    pub fn preflightThreadPrompt(self: *WaitingMessageHarness, project_index: usize, chat: *const ChatThread, prompt: []const u8, images: []const ChatImageAttachment) !bool {
+        return preflightThreadPromptForTest(self, project_index, chat, prompt, images);
+    }
+    pub fn dispatchDaemonAcceptance(
+        self: *WaitingMessageHarness,
+        project_index: usize,
+        chat: *ChatThread,
+        prompt: []const u8,
+        execution_route: ChatExecutionRoute,
+        snapshot: *InitialSendSnapshot,
+        selected_target: bool,
+    ) !void {
+        return dispatchDaemonAcceptanceForTest(self, project_index, chat, prompt, execution_route, snapshot, selected_target);
+    }
+    pub fn ensureSessionDaemon(_: *WaitingMessageHarness) !void {}
+    pub fn shownModelRef(_: *const WaitingMessageHarness, _: *const ChatThread) []const u8 {
+        return "test-model";
+    }
+    pub fn cursorModelParamsJsonAlloc(_: *WaitingMessageHarness, _: std.mem.Allocator, _: *const ChatThread) !?[]u8 {
+        return null;
+    }
+    pub fn appendMessageToThread(
+        self: *WaitingMessageHarness,
+        _: *ChatThread,
+        role: provider_models.ChatRole,
+        _: []const u8,
+        body: []const u8,
+        _: ?*const ChatImageAttachment,
+        _: []const ChatImageAttachment,
+    ) !void {
+        try self.appendRow(role, body);
+    }
+    pub fn releaseMessage(self: *WaitingMessageHarness, message: ChatMessage) void {
+        self.allocator.free(message.author);
+        self.allocator.free(message.body);
+        self.allocator.free(message.extra_images);
+    }
+    pub fn appendInitialSendFailure(_: *WaitingMessageHarness, _: *ChatThread, _: []const u8) void {}
+    pub fn flushDirtyBlocking(_: *WaitingMessageHarness) void {}
+    pub fn resetComposerInputWidget(_: *WaitingMessageHarness) void {}
+    pub fn requestTranscriptScrollToBottom(_: *WaitingMessageHarness) void {}
+    pub fn setSidebarNotice(self: *WaitingMessageHarness, text: []const u8) void {
+        const copy = self.allocator.dupe(u8, text) catch return;
+        self.notices.append(self.allocator, copy) catch self.allocator.free(copy);
+    }
+    pub fn markDirty(self: *WaitingMessageHarness) void {
+        self.lifecycle.dirty = true;
+    }
+    pub fn saveWaitingMessages(self: *WaitingMessageHarness) void {
+        if (self.storage.pref_path.len == 0) return;
+        waiting_messages.save(self);
+        const bytes = readFileForTest(self.storage.pref_path, "waiting-messages.json") catch return;
+        self.versions.append(self.allocator, bytes) catch self.allocator.free(bytes);
+    }
+    pub fn applyDaemonChatEventLocked(self: *WaitingMessageHarness, send_state: *SendState, kind: []const u8, payload_json: []const u8) !void {
+        return applyDaemonChatEventLockedForTest(self, send_state, kind, payload_json);
+    }
+    pub fn steerDaemonChatTurn(self: *WaitingMessageHarness, _: []const u8, _: []const u8, _: []const u8, _: []const ChatImageAttachment, _: []const u8) !void {
+        return self.steered;
+    }
+    pub fn steerThreadViaHarness(_: *WaitingMessageHarness, _: ProviderExecutionTarget, _: Provider, _: []const u8, _: []const u8, _: []const u8, _: []const ChatImageAttachment) !void {
+        unreachable;
+    }
+    pub fn providerExecutionTargetForProjectThread(_: *WaitingMessageHarness, _: usize, _: *const ChatThread, _: usize) ?ProviderExecutionTarget {
+        return null;
+    }
+};
+
+fn writeFileForTest(dir_path: []const u8, name: []const u8, bytes: []const u8) !void {
+    var dir = try std.Io.Dir.openDirAbsolute(std.testing.io, dir_path, .{});
+    defer dir.close(std.testing.io);
+    try dir.writeFile(std.testing.io, .{ .sub_path = name, .data = bytes });
+}
+
+fn readFileForTest(dir_path: []const u8, name: []const u8) ![]u8 {
+    var dir = try std.Io.Dir.openDirAbsolute(std.testing.io, dir_path, .{});
+    defer dir.close(std.testing.io);
+    return dir.readFileAlloc(std.testing.io, name, std.testing.allocator, .unlimited);
+}
+
+const storeDraftDuringSendForTest = storeDraftDuringSend;
+const projectThreadIndexByLocalIdForTest = projectThreadIndexByLocalId;
+const sendThreadPromptForTest = sendThreadPrompt;
+const applyDaemonChatEventLockedForTest = applyDaemonChatEventLocked;
+const preflightThreadPromptForTest = preflightThreadPrompt;
+const dispatchDaemonAcceptanceForTest = dispatchDaemonAcceptance;
+
+/// Empties the list as the end of the process does, telling nobody.
+pub fn forgetFollowupsForTest(allocator: std.mem.Allocator, thread: *ChatThread) void {
+    const followups = &thread.send_state.pending_followups;
+    for (followups.items) |*followup| followup.deinit(allocator);
+    followups.clearRetainingCapacity();
+}
+
+fn expectBothWaitingMessagesRun(harness: *WaitingMessageHarness) !void {
+    for (0..3) |_| harness.endTurn(.completed);
+    try harness.expectSent(&.{ "message A", "message B" });
+    for ([_][]const u8{ "/tmp/a.png", "/tmp/b.png" }, harness.sent.items) |image, sent| {
+        try std.testing.expectEqualStrings(image, sent.image orelse "");
+        try std.testing.expectEqual(@as(usize, 1), sent.images);
+    }
+}
+
+test "waiting messages: both run in order with their own picture" {
+    for ([_]Provider{ .opencode, .cursor, .grok, .muse, .custom_acp }) |provider| {
+        var harness = try WaitingMessageHarness.init(std.testing.allocator, provider);
+        defer harness.deinit();
+        try harness.enter("message A", "/tmp/a.png");
+        try harness.enter("message B", "/tmp/b.png");
+        try expectBothWaitingMessagesRun(&harness);
+    }
+}
+
+test "waiting messages: Tab keeps both for an agent that can be steered" {
+    var harness = try WaitingMessageHarness.init(std.testing.allocator, .codex);
+    defer harness.deinit();
+    for ([_][]const u8{ "message A", "message B" }, [_][]const u8{ "/tmp/a.png", "/tmp/b.png" }) |text, image| {
+        try harness.type_(text, image);
+        queueDraftDuringSend(&harness);
+    }
+    try expectBothWaitingMessagesRun(&harness);
+}
+
+test "waiting messages: a second steer keeps the first that is not accepted yet" {
+    var harness = try WaitingMessageHarness.init(std.testing.allocator, .claude);
+    defer harness.deinit();
+    try harness.enter("message A", null);
+    try harness.enter("message B", null);
+    for (0..2) |_| harness.endTurn(.completed);
+    try harness.expectSent(&.{ "message A", "message B" });
+}
+
+test "waiting messages: one from the companion box keeps the one before it" {
+    var harness = try WaitingMessageHarness.init(std.testing.allocator, .opencode);
+    defer harness.deinit();
+    try harness.enter("message A", "/tmp/a.png");
+    try std.testing.expect(storeThreadFollowupPrompt(&harness, 0, 0, "from the companion box"));
+    for (0..2) |_| harness.endTurn(.completed);
+    try harness.expectSent(&.{ "message A", "from the companion box" });
+}
+
+test "waiting messages: Stop starts only the next one" {
+    var harness = try WaitingMessageHarness.init(std.testing.allocator, .codex);
+    defer harness.deinit();
+    try harness.enter("message A", null);
+    try harness.enter("message B", null);
+    try std.testing.expect(abortThreadSend(&harness, harness.thread(), false));
+    try std.testing.expect(harness.thread().send_state.stop_requested);
+    harness.endTurn(.aborted);
+    try harness.expectSent(&.{"message A"});
+    try std.testing.expect(!harness.thread().send_state.stop_requested);
+    try std.testing.expectEqual(@as(usize, 1), harness.places("message B"));
+    try std.testing.expectEqual(@as(usize, 1), harness.waiting().len);
+}
+
+test "waiting messages: one sent during a workspace command starts when it ends" {
+    var harness = try WaitingMessageHarness.init(std.testing.allocator, .codex);
+    defer harness.deinit();
+    harness.thread().send_state.local_command = true;
+    try harness.enter("message A", "/tmp/a.png");
+    // A command takes no input, so nothing may offer the message to it.
+    try std.testing.expect(nextProviderSteer(harness.thread().send_state) == null);
+    harness.endTurn(.completed);
+    try harness.expectSent(&.{"message A"});
+}
+
+test "waiting messages: one runs with the level the chat has when it starts" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var harness = try WaitingMessageHarness.init(std.testing.allocator, .opencode);
+    defer harness.deinit();
+    harness.storage.pref_path = path_buf[0..try tmp.dir.realPath(std.testing.io, &path_buf)];
+    harness.answer = .real;
+    harness.thread().access_mode = .full_access;
+    try harness.enter("message A", null);
+    harness.thread().access_mode = .supervised;
+    harness.endTurn(.completed);
+    const starts = harness.chat_controller.acceptance_dispatches.items;
+    try std.testing.expectEqual(@as(usize, 1), starts.len);
+    try std.testing.expectEqualStrings("message A", starts[0].params.legacy_local.prompt);
+    try std.testing.expectEqualStrings("supervised", starts[0].params.legacy_local.access_mode);
+}
+
+test "waiting messages: a failed turn puts them in the composer before the typed text" {
+    var harness = try WaitingMessageHarness.init(std.testing.allocator, .opencode);
+    defer harness.deinit();
+    try harness.enter("message A", "/tmp/a.png");
+    try harness.enter("message B", "/tmp/b.png");
+    try harness.type_("half of C", "/tmp/c.png");
+    harness.endTurn(.failed);
+    try harness.expectSent(&.{});
+    try harness.expectDraft("message A\n\nmessage B\n\nhalf of C", &.{ "/tmp/a.png", "/tmp/b.png", "/tmp/c.png" });
+    try std.testing.expectEqual(@as(usize, 0), harness.waiting().len);
+}
+
+test "waiting messages: what the composer cannot hold stays waiting" {
+    var harness = try WaitingMessageHarness.init(std.testing.allocator, .opencode);
+    defer harness.deinit();
+    const long: [chat_types.DRAFT_CAPACITY / 2]u8 = @splat('x');
+    try harness.enter(&long, null);
+    try harness.enter("y" ++ long[1..].*, "/tmp/b.png");
+    try harness.enter("message C", null);
+    harness.endTurn(.failed);
+    try harness.expectDraft(&long, &.{});
+    try std.testing.expectEqual(@as(usize, 2), harness.waiting().len);
+    try std.testing.expectEqual(@as(u8, 'y'), harness.waiting()[0].prompt[0]);
+    try std.testing.expectEqualStrings("/tmp/b.png", harness.waiting()[0].images.items[0].path);
+    try std.testing.expectEqualStrings("message C", harness.waiting()[1].prompt);
+}
+
+test "waiting messages: a start that is refused or fails puts them in the composer" {
+    var harness = try WaitingMessageHarness.init(std.testing.allocator, .opencode);
+    defer harness.deinit();
+    inline for (.{ .refuse, .fail }) |answer| {
+        harness.thread().send_state.status = .pending;
+        harness.thread().clearDraft();
+        harness.thread().clearDraftImage(std.testing.allocator);
+        try harness.enter("message A", "/tmp/a.png");
+        try harness.enter("message B", null);
+        harness.answer = answer;
+        harness.endTurn(.completed);
+        try harness.expectSent(&.{});
+        try harness.expectDraft("message A\n\nmessage B", &.{"/tmp/a.png"});
+        try std.testing.expectEqual(@as(usize, 0), harness.waiting().len);
+    }
+}
+
+test "waiting messages: a start the daemon rejects keeps what was typed meanwhile" {
+    var harness = try WaitingMessageHarness.init(std.testing.allocator, .opencode);
+    defer harness.deinit();
+    try harness.enter("message B", "/tmp/b.png");
+    const start = try harness.beginStart("message A");
+    try harness.type_("half of C", null);
+    try harness.answerStart(start, .rejected);
+    try harness.expectDraft("message A\n\nmessage B\n\nhalf of C", &.{"/tmp/b.png"});
+    for ([_][]const u8{ "message A", "message B" }) |text| try std.testing.expectEqual(@as(usize, 1), harness.places(text));
+}
+
+test "waiting messages: a refused start comes back although the chat was archived meanwhile" {
+    var harness = try WaitingMessageHarness.init(std.testing.allocator, .opencode);
+    defer harness.deinit();
+    try harness.enter("message B", null);
+    const start = try harness.beginStart("message A");
+    // Archived on another device; a refresh brought it here.
+    const project = harness.currentProject();
+    try project.archived_threads.append(std.testing.allocator, project.threads.orderedRemove(0));
+    _ = try project.addThread(std.testing.allocator);
+    try harness.answerStart(start, .rejected);
+    const archived = &project.archived_threads.items[0];
+    try std.testing.expectEqualStrings("message A\n\nmessage B", archived.currentDraft());
+    try std.testing.expect(!archived.isSendPending() and !archived.hasWaitingMessages());
+    try harness.expectDraft("", &.{});
+}
+
+test "waiting messages: a prompt from the socket never joins what the person typed" {
+    var harness = try WaitingMessageHarness.init(std.testing.allocator, .opencode);
+    defer harness.deinit();
+    const start = try harness.beginStart("from a script");
+    start.typed = false;
+    try harness.type_("half of A", null);
+    try harness.answerStart(start, .rejected);
+    try harness.expectDraft("half of A", &.{});
+}
+
+test "waiting messages: one whose start is answered late is in one place only" {
+    for ([_]AcceptanceOutcome{ .accepted, .ambiguous }) |outcome| {
+        var harness = try WaitingMessageHarness.init(std.testing.allocator, .opencode);
+        defer harness.deinit();
+        try harness.enter("message B", null);
+        const start = try harness.beginStart("message A");
+        // Nothing else starts, and nothing comes back, before the answer.
+        try std.testing.expectEqual(@as(usize, 1), harness.places("message A"));
+        try harness.type_("half of C", null);
+        try harness.answerStart(start, outcome);
+        // It is in the transcript and nowhere else, even when nobody can say
+        // whether it runs.
+        for ([_][]const u8{ "message A", "message B", "half of C" }) |text| try std.testing.expectEqual(@as(usize, 1), harness.places(text));
+        try std.testing.expect(std.mem.find(u8, harness.thread().currentDraft(), "message A") == null);
+        try std.testing.expectEqual(@as(usize, if (outcome == .accepted) 1 else 0), harness.waiting().len);
+    }
+}
+
+test "waiting messages: a steer that did not arrive becomes the next turn" {
+    var harness = try WaitingMessageHarness.init(std.testing.allocator, .claude);
+    defer harness.deinit();
+    try harness.enter("message A", "/tmp/a.png");
+    try harness.enter("message B", null);
+    const id = harness.waiting()[0].id;
+    try std.testing.expectEqual(PendingSteerFailureOutcome.queued_next_turn, resolvePendingSteerFailure(&harness, 0, harness.thread(), id, error.SteerNotDelivered));
+    // B must not reach the turn A could not join.
+    try std.testing.expect(nextProviderSteer(harness.thread().send_state) == null);
+    try harness.expectDraft("", &.{});
+    for (0..2) |_| harness.endTurn(.completed);
+    try harness.expectSent(&.{ "message A", "message B" });
+}
+
+test "waiting messages: a steer nobody confirmed comes back before the typed text" {
+    var harness = try WaitingMessageHarness.init(std.testing.allocator, .claude);
+    defer harness.deinit();
+    try harness.enter("message A", "/tmp/a.png");
+    try harness.enter("message B", null);
+    // A waited behind an approval, so the person had time to type on.
+    try harness.type_("half of C", null);
+    const id = harness.waiting()[0].id;
+    try std.testing.expectEqual(PendingSteerFailureOutcome.restored, resolvePendingSteerFailure(&harness, 0, harness.thread(), id, error.DaemonRequestFailed));
+    try harness.expectDraft("message A\n\nhalf of C", &.{"/tmp/a.png"});
+    harness.endTurn(.completed);
+    try harness.expectSent(&.{"message B"});
+}
+
+test "waiting messages: an unconfirmed steer the composer cannot hold never starts by itself" {
+    var harness = try WaitingMessageHarness.init(std.testing.allocator, .claude);
+    defer harness.deinit();
+    try harness.enter("message A", null);
+    try harness.enter("message B", null);
+    const full: [chat_types.DRAFT_CAPACITY - 4]u8 = @splat('x');
+    try harness.type_(&full, null);
+    _ = resolvePendingSteerFailure(&harness, 0, harness.thread(), harness.waiting()[0].id, error.DaemonRequestFailed);
+    for (0..2) |_| harness.endTurn(.completed);
+    try harness.expectSent(&.{"message B"});
+    try std.testing.expectEqual(FollowupState.unconfirmed, harness.waiting()[0].state);
+    try std.testing.expectEqualStrings("message A", harness.waiting()[0].prompt);
+}
+
+test "waiting messages: one can be taken out alone" {
+    var harness = try WaitingMessageHarness.init(std.testing.allocator, .opencode);
+    defer harness.deinit();
+    for ([_][]const u8{ "message A", "message B", "message C" }) |text| try harness.enter(text, null);
+    var taken = takeFollowup(harness.thread(), harness.waiting()[1].id).?;
+    defer taken.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("message B", taken.prompt);
+    for (0..3) |_| harness.endTurn(.completed);
+    try harness.expectSent(&.{ "message A", "message C" });
+}
+
+test "waiting messages: a crash gives them back, and saved drafts are not doubled" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(std.testing.io, &path_buf)];
+    var harness = try WaitingMessageHarness.init(std.testing.allocator, .opencode);
+    defer harness.deinit();
+    harness.storage.pref_path = path;
+    try harness.enter("message A", "/tmp/a.png");
+    try harness.enter("message B", null);
+    const restored = "message A\n\nmessage B\n\nhalf of C";
+    // Twice, because the refilled composer is not saved the first time either.
+    for (0..2) |_| {
+        try harness.crash("half of C");
+        waiting_messages.place(&harness, NotAsked);
+        try harness.expectSent(&.{});
+        try harness.expectDraft(restored, &.{"/tmp/a.png"});
+        try std.testing.expectEqual(@as(usize, 0), harness.waiting().len);
+    }
+    // Once the draft is saved the file has nothing to add.
+    harness.lifecycle.dirty = false;
+    waiting_messages.poll(&harness);
+    try harness.crash("");
+    waiting_messages.place(&harness, NotAsked);
+    try harness.expectDraft("", &.{});
+}
+
+test "waiting messages: after a crash one that had started does not come back" {
+    for ([_]waiting_messages.TurnFate{ .started, .not_started }) |fate| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var harness = try WaitingMessageHarness.init(std.testing.allocator, .opencode);
+        defer harness.deinit();
+        harness.storage.pref_path = path_buf[0..try tmp.dir.realPath(std.testing.io, &path_buf)];
+        try harness.enter("message A", null);
+        try harness.enter("message B", null);
+        var first = takeFollowup(harness.thread(), harness.waiting()[0].id).?;
+        first.deinit(std.testing.allocator);
+        _ = try harness.beginStart("message A");
+        try harness.crash("");
+        // Until the daemon can say, it stays on disk.
+        waiting_messages.place(&harness, Answers(.no_answer, .exists));
+        try harness.expectDraft("message B", &.{});
+        try harness.crash("message B");
+        switch (fate) {
+            .started => waiting_messages.place(&harness, Answers(.started, .exists)),
+            else => waiting_messages.place(&harness, Answers(.not_started, .exists)),
+        }
+        try harness.expectDraft(if (fate == .started) "message B" else "message A\n\nmessage B", &.{});
+        harness.lifecycle.dirty = false;
+        waiting_messages.poll(&harness);
+        try harness.crash("");
+        waiting_messages.place(&harness, Answers(.not_started, .exists));
+        try harness.expectDraft("", &.{});
+    }
+}
+
+test "waiting messages: a transcript that has the message settles it" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var harness = try WaitingMessageHarness.init(std.testing.allocator, .opencode);
+    defer harness.deinit();
+    harness.storage.pref_path = path_buf[0..try tmp.dir.realPath(std.testing.io, &path_buf)];
+    try harness.enter("message A", null);
+    var first = takeFollowup(harness.thread(), harness.waiting()[0].id).?;
+    first.deinit(std.testing.allocator);
+    _ = try harness.beginStart("message A");
+    try harness.crash("");
+    // A power cut took the running turn from the daemon's memory as well.
+    try harness.appendRow(.user, "message A");
+    harness.thread().messages.items[0].message_id = try std.testing.allocator.dupe(u8, "gui-msg:waiting:turn");
+    waiting_messages.place(&harness, Answers(.not_started, .exists));
+    try harness.expectDraft("", &.{});
+}
+
+test "waiting messages: an answered start leaves the file" {
+    for ([_]AcceptanceOutcome{ .accepted, .rejected }) |outcome| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var harness = try WaitingMessageHarness.init(std.testing.allocator, .opencode);
+        defer harness.deinit();
+        harness.storage.pref_path = path_buf[0..try tmp.dir.realPath(std.testing.io, &path_buf)];
+        try harness.enter("message A", null);
+        var first = takeFollowup(harness.thread(), harness.waiting()[0].id).?;
+        first.deinit(std.testing.allocator);
+        try harness.answerStart(try harness.beginStart("message A"), outcome);
+        try harness.crash("");
+        waiting_messages.place(&harness, Answers(.not_started, .exists));
+        try harness.expectDraft(if (outcome == .accepted) "" else "message A", &.{});
+    }
+}
+
+test "waiting messages: a crash at a start leaves each text in one place" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(std.testing.io, &path_buf)];
+    // The one that starts by itself takes the composer from what is typed there.
+    {
+        var harness = try WaitingMessageHarness.init(std.testing.allocator, .opencode);
+        defer harness.deinit();
+        harness.storage.pref_path = path;
+        harness.answer = .real;
+        try harness.enter("message A", null);
+        try harness.enter("message B", null);
+        try harness.type_("half of C", null);
+        const since = harness.versions.items.len;
+        harness.endTurn(.completed);
+        try std.testing.expectEqual(@as(usize, 1), harness.chat_controller.acceptance_dispatches.items.len);
+        try harness.expectDraft("half of C", &.{});
+        try harness.expectAfterAnyCrash(since, "", Answers(.started, .exists), "message B\n\nhalf of C");
+        try harness.expectAfterAnyCrash(since, "", Answers(.not_started, .exists), "message A\n\nmessage B\n\nhalf of C");
+        try harness.expectAfterAnyCrash(since, "half of", Answers(.not_started, .exists), "message A\n\nmessage B\n\nhalf of C");
+    }
+    // One that came back is sent again with Enter before its draft was saved.
+    {
+        var harness = try WaitingMessageHarness.init(std.testing.allocator, .opencode);
+        defer harness.deinit();
+        harness.storage.pref_path = path;
+        try harness.enter("message A", null);
+        harness.endTurn(.failed);
+        try harness.expectDraft("message A", &.{});
+        const since = harness.versions.items.len;
+        try std.testing.expect(try sendThreadDraft(&harness, 0, 0));
+        try harness.expectAfterAnyCrash(since, "", Answers(.started, .exists), "");
+        try harness.expectAfterAnyCrash(since, "", Answers(.not_started, .exists), "message A");
+    }
+}
+
+test "waiting messages: a crash as one is queued leaves its text in one place" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var harness = try WaitingMessageHarness.init(std.testing.allocator, .opencode);
+    defer harness.deinit();
+    harness.storage.pref_path = path_buf[0..try tmp.dir.realPath(std.testing.io, &path_buf)];
+    try harness.enter("message A", null);
+    harness.endTurn(.failed);
+    harness.thread().send_state.status = .pending;
+    const since = harness.versions.items.len;
+    queueOrSteerDraftDuringSend(&harness);
+    try std.testing.expectEqualStrings("message A", harness.waiting()[0].prompt);
+    for (harness.versions.items[since..]) |version| try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, version, "message A"));
+    try harness.expectAfterAnyCrash(since, "", NotAsked, "message A");
+}
+
+test "waiting messages: after a crash one that may have joined the turn waits for its end" {
+    for ([_]bool{ true, false }) |joined| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var harness = try WaitingMessageHarness.init(std.testing.allocator, .claude);
+        defer harness.deinit();
+        harness.storage.pref_path = path_buf[0..try tmp.dir.realPath(std.testing.io, &path_buf)];
+        const saved = &harness.chat_controller.waiting_messages;
+        const chat = harness.thread();
+        chat.provider_thread_id = try std.testing.allocator.dupeSentinel(u8, "session", 0);
+        chat.send_state.daemon_owned = true;
+        chat.send_state.daemon_turn_id = try std.heap.page_allocator.dupe(u8, "gui:waiting:turn");
+        try harness.enter("message A", null);
+        const offered = harness.versions.items.len;
+        issuePendingProviderSteer(&harness, 0, 0, chat);
+        try std.testing.expectEqual(@as(usize, 0), harness.waiting().len);
+        // The file as it was while the daemon had not answered yet.
+        const parsed = try std.json.parseFromSlice([]waiting_messages.Record, std.testing.allocator, harness.versions.items[offered], .{ .allocate = .alloc_always });
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(usize, 1), parsed.value.len);
+        const message_id = parsed.value[0].message_id.?;
+        try std.testing.expect(std.mem.startsWith(u8, message_id, "turn:gui:waiting:turn:steer:gui-steer:"));
+        try writeFileForTest(harness.storage.pref_path, "waiting-messages.json", harness.versions.items[offered]);
+        try harness.crash("");
+        // The turn runs, but this window does not follow it yet.
+        waiting_messages.place(&harness, Answers(.running, .exists));
+        try std.testing.expectEqual(@as(usize, 1), saved.unplaced.items.len);
+        try std.testing.expectEqual(@as(usize, 0), harness.waiting().len);
+        if (joined) {
+            harness.thread().send_state.status = .pending;
+            const payload = try std.json.Stringify.valueAlloc(std.testing.allocator, .{ .message_id = message_id, .title = "Steering current turn", .body = "message A" }, .{});
+            defer std.testing.allocator.free(payload);
+            const tail = try std.json.Stringify.valueAlloc(std.testing.allocator, .{ .result = .{
+                .status = "running",
+                .events = [_]struct { seq: u64, kind: []const u8, payload_json: []const u8 }{.{ .seq = 1, .kind = "steer", .payload_json = payload }},
+            } }, .{});
+            defer std.testing.allocator.free(tail);
+            try std.testing.expect(try applyDaemonChatTurnTail(&harness, harness.thread(), tail));
+            harness.thread().send_state.status = .idle;
+            waiting_messages.place(&harness, NotAsked);
+            try std.testing.expectEqual(@as(usize, 0), saved.unplaced.items.len);
+            try std.testing.expectEqual(@as(usize, 0), harness.waiting().len);
+            try harness.expectDraft("", &.{});
+            continue;
+        }
+        // It ended before the window could see the message, so nobody knows.
+        waiting_messages.place(&harness, Answers(.started, .exists));
+        for ([_]bool{ true, false }) |crashed| {
+            try harness.expectDraft("", &.{});
+            try std.testing.expectEqual(@as(usize, 1), harness.waiting().len);
+            try std.testing.expectEqualStrings("message A", harness.waiting()[0].prompt);
+            try std.testing.expectEqual(FollowupState.unconfirmed, harness.waiting()[0].state);
+            // The next start still knows it, after a crash and after closing.
+            if (!crashed) returnAllFollowupsForClose(&harness);
+            try harness.crash("");
+            waiting_messages.place(&harness, NotAsked);
+        }
+        try std.testing.expectEqual(FollowupState.unconfirmed, harness.waiting()[0].state);
+        harness.thread().send_state.status = .pending;
+        try harness.enter("message B", null);
+        for (0..2) |_| harness.endTurn(.completed);
+        try harness.expectSent(&.{"message B"});
+        try std.testing.expectEqualStrings("message A", harness.waiting()[0].prompt);
+    }
+}
+
+test "waiting messages: an unanswered start whose chat went away is kept" {
+    inline for (.{ AcceptanceOutcome.rejected, AcceptanceOutcome.ambiguous }) |outcome| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var harness = try WaitingMessageHarness.init(std.testing.allocator, .opencode);
+        defer harness.deinit();
+        harness.storage.pref_path = path_buf[0..try tmp.dir.realPath(std.testing.io, &path_buf)];
+        try harness.type_("", "/tmp/a.png");
+        const start = try harness.beginStart("message A");
+        const id = harness.thread().local_thread_id;
+        harness.thread().local_thread_id = "another-chat";
+        start.outcome = outcome;
+        _ = harness.chat_controller.acceptance_dispatches.pop();
+        _ = settleAcceptanceDispatch(&harness, start);
+        waiting_messages.poll(&harness);
+        const bytes = try readFileForTest(harness.storage.pref_path, "waiting-messages.json");
+        defer std.testing.allocator.free(bytes);
+        try std.testing.expect(std.mem.find(u8, bytes, "message A") != null);
+        // The chat is there again.
+        harness.thread().local_thread_id = id;
+        waiting_messages.place(&harness, if (outcome == .rejected) NotAsked else Answers(.not_started, .exists));
+        try harness.expectDraft("message A", &.{"/tmp/a.png"});
+    }
+}
+
+test "waiting messages: a draft saved after the file is not doubled" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var harness = try WaitingMessageHarness.init(std.testing.allocator, .opencode);
+    defer harness.deinit();
+    harness.storage.pref_path = path_buf[0..try tmp.dir.realPath(std.testing.io, &path_buf)];
+    try harness.enter("message A", null);
+    try harness.type_("half", null);
+    harness.endTurn(.failed);
+    // Typed on, saved, and gone before the file followed.
+    const later = "message A\n\nhalf of C";
+    const since = harness.versions.items.len - 1;
+    try harness.expectAfterAnyCrash(since, later, NotAsked, later);
+    // A draft that is neither earlier nor later keeps everything.
+    try harness.expectAfterAnyCrash(since, "other", NotAsked, "message A\n\nhalf\n\nother");
+}
+
+test "waiting messages: a damaged file is moved aside and the person is told once" {
+    for ([_][]const u8{ "[{\"kind\":\"waiting\",\"text\":\"half a mess", "{}", "" }) |damaged| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var harness = try WaitingMessageHarness.init(std.testing.allocator, .opencode);
+        defer harness.deinit();
+        harness.storage.pref_path = path_buf[0..try tmp.dir.realPath(std.testing.io, &path_buf)];
+        try writeFileForTest(harness.storage.pref_path, "waiting-messages.json", damaged);
+        try waiting_messages.read(&harness);
+        for (0..2) |_| waiting_messages.poll(&harness);
+        try std.testing.expectEqual(@as(usize, 1), harness.notices.items.len);
+        try harness.enter("message A", null);
+        const notice = harness.notices.items[0];
+        const kept = notice[std.mem.findScalar(u8, notice, '/').?..];
+        const bytes = try readFileForTest(harness.storage.pref_path, std.fs.path.basename(kept));
+        defer std.testing.allocator.free(bytes);
+        try std.testing.expectEqualStrings(damaged, bytes);
+        try std.testing.expectEqualStrings(harness.storage.pref_path, std.fs.path.dirname(kept).?);
+        // From here on the file is as good as new.
+        try harness.crash("");
+        waiting_messages.place(&harness, NotAsked);
+        try harness.expectDraft("message A", &.{});
+    }
+}
+
+test "waiting messages: of two windows only one uses the file" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var first = try WaitingMessageHarness.init(std.testing.allocator, .opencode);
+    defer first.deinit();
+    first.storage.pref_path = path_buf[0..try tmp.dir.realPath(std.testing.io, &path_buf)];
+    var second = try WaitingMessageHarness.init(std.testing.allocator, .opencode);
+    defer second.deinit();
+    second.storage = first.storage;
+    const id = try std.testing.allocator.dupeSentinel(u8, first.thread().local_thread_id, 0);
+    std.testing.allocator.free(second.thread().local_thread_id);
+    second.thread().local_thread_id = id;
+
+    waiting_messages.load(&first);
+    try first.enter("message A", null);
+    const file = try readFileForTest(first.storage.pref_path, "waiting-messages.json");
+    defer std.testing.allocator.free(file);
+    // The second works as ever, but neither gets nor changes what is there.
+    waiting_messages.load(&second);
+    try second.enter("message B", null);
+    waiting_messages.poll(&second);
+    try second.expectDraft("", &.{});
+    try std.testing.expectEqual(@as(usize, 1), second.waiting().len);
+    try std.testing.expectEqual(first.notices.items.len, second.notices.items.len);
+    // Nor does it after another error than the lock being held.
+    try tmp.dir.deleteFile(std.testing.io, "waiting-messages.lock");
+    try tmp.dir.createDir(std.testing.io, "waiting-messages.lock", .default_dir);
+    second.chat_controller.waiting_messages.next_lock_ms = 0;
+    waiting_messages.poll(&second);
+    try second.expectDraft("", &.{});
+    try tmp.dir.deleteDir(std.testing.io, "waiting-messages.lock");
+    const untouched = try readFileForTest(first.storage.pref_path, "waiting-messages.json");
+    defer std.testing.allocator.free(untouched);
+    try std.testing.expectEqualStrings(file, untouched);
+
+    // With the first gone, the second has the file and what was left in it.
+    first.chat_controller.waiting_messages.deinit(std.testing.allocator);
+    second.chat_controller.waiting_messages.next_lock_ms = 0;
+    waiting_messages.poll(&second);
+    try second.expectDraft("message A", &.{});
+    const both = try readFileForTest(first.storage.pref_path, "waiting-messages.json");
+    defer std.testing.allocator.free(both);
+    for ([_][]const u8{ "message A", "message B" }) |text| try std.testing.expect(std.mem.find(u8, both, text) != null);
+}
+
+test "waiting messages: a window without the file gives back what it kept" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var first = try WaitingMessageHarness.init(std.testing.allocator, .opencode);
+    defer first.deinit();
+    first.storage.pref_path = path_buf[0..try tmp.dir.realPath(std.testing.io, &path_buf)];
+    var second = try WaitingMessageHarness.init(std.testing.allocator, .opencode);
+    defer second.deinit();
+    second.storage = first.storage;
+    waiting_messages.load(&first);
+    waiting_messages.load(&second);
+    try second.enter("message A", null);
+    // Another device closes the chat; the refresh takes it out of the window.
+    const Nothing = struct {
+        const Projects = @TypeOf(second.project_controller.projects);
+        projects: Projects = .empty,
+        archived_projects: Projects = .empty,
+    };
+    try waiting_messages.keepFromReplacedChats(&second, &Nothing{});
+    const id = second.thread().local_thread_id;
+    second.thread().local_thread_id = "another-chat";
+    for (0..2) |_| waiting_messages.poll(&second);
+    try std.testing.expect(second.chat_controller.waiting_messages.elsewhere);
+    try std.testing.expectEqual(@as(usize, 1), second.chat_controller.waiting_messages.unplaced.items.len);
+    // Open again: due a little later, while the lock is still taken.
+    second.thread().local_thread_id = id;
+    second.chat_controller.waiting_messages.next_try_ms = 0;
+    second.chat_controller.waiting_messages.next_lock_ms = 0;
+    waiting_messages.poll(&second);
+    try std.testing.expect(second.chat_controller.waiting_messages.elsewhere);
+    try second.expectDraft("message A", &.{});
+}
+
+test "waiting messages: the last words before a chat is closed elsewhere are kept" {
+    inline for (.{ .gone_from_window, .put_away, .saved_before }) |step| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var harness = try WaitingMessageHarness.init(std.testing.allocator, .opencode);
+        defer harness.deinit();
+        harness.storage.pref_path = path_buf[0..try tmp.dir.realPath(std.testing.io, &path_buf)];
+        harness.thread().send_state.status = .idle;
+        harness.thread().setDraft("saved. last words");
+        harness.thread().draft_mutation_generation = 7;
+        if (step == .saved_before) harness.thread().draft_mutation_ack_revision = 3;
+        const controller = &harness.project_controller;
+        const Next = struct { projects: @TypeOf(controller.projects) = .empty, archived_projects: @TypeOf(controller.projects) = .empty };
+        const next: Next = .{ .archived_projects = if (step == .put_away) controller.projects else .empty };
+        try waiting_messages.keepFromReplacedChats(&harness, &next);
+        const unplaced = &harness.chat_controller.waiting_messages.unplaced;
+        if (step == .saved_before) {
+            try std.testing.expectEqual(@as(usize, 0), unplaced.items.len);
+            continue;
+        }
+
+        // The daemon has only the saved part, whatever this window still shows.
+        const project = harness.currentProject();
+        std.mem.swap(@TypeOf(project.threads), &project.threads, &project.archived_threads);
+        harness.lifecycle.dirty = false;
+        for (0..2) |_| {
+            harness.chat_controller.waiting_messages.next_try_ms = std.math.maxInt(i64);
+            waiting_messages.poll(&harness);
+            // A chat that is closed already is not kept again.
+            try waiting_messages.keepFromReplacedChats(&harness, &Next{});
+        }
+        try std.testing.expectEqual(@as(usize, 1), unplaced.items.len);
+        std.mem.swap(@TypeOf(project.threads), &project.threads, &project.archived_threads);
+        harness.thread().setDraft("");
+        try harness.crash("saved. ");
+        waiting_messages.place(&harness, NotAsked);
+        try harness.expectDraft("saved. last words", &.{});
+    }
+}
+
+test "waiting messages: a folder that cannot lock has them saved anyway" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var harness = try WaitingMessageHarness.init(std.testing.allocator, .opencode);
+    defer harness.deinit();
+    harness.storage.pref_path = path_buf[0..try tmp.dir.realPath(std.testing.io, &path_buf)];
+    // Nobody holds this lock, and nobody can take it.
+    try tmp.dir.createDir(std.testing.io, "waiting-messages.lock", .default_dir);
+    waiting_messages.load(&harness);
+    try harness.enter("message A", null);
+    const bytes = try readFileForTest(harness.storage.pref_path, "waiting-messages.json");
+    defer std.testing.allocator.free(bytes);
+    try std.testing.expect(std.mem.find(u8, bytes, "message A") != null);
+}
+
+test "waiting messages: an archived chat's composer is kept only until its draft is saved" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var harness = try WaitingMessageHarness.init(std.testing.allocator, .opencode);
+    defer harness.deinit();
+    harness.storage.pref_path = path_buf[0..try tmp.dir.realPath(std.testing.io, &path_buf)];
+    try harness.enter("message A", null);
+    harness.endTurn(.failed);
+    try harness.expectDraft("message A", &.{});
+    const project = harness.currentProject();
+    waiting_messages.keepFromArchivedChat(&harness, project, harness.thread());
+    // Archived, this is the only copy of the chat here.
+    std.mem.swap(@TypeOf(project.threads), &project.threads, &project.archived_threads);
+    for ([_]bool{ true, false }) |dirty| {
+        harness.lifecycle.dirty = dirty;
+        waiting_messages.poll(&harness);
+        try std.testing.expectEqual(@as(usize, @intFromBool(dirty)), harness.chat_controller.waiting_messages.unplaced.items.len);
+    }
+    std.mem.swap(@TypeOf(project.threads), &project.threads, &project.archived_threads);
+    // Another device has sent it since.
+    harness.thread().setDraft("");
+    waiting_messages.poll(&harness);
+    try harness.expectDraft("", &.{});
+    try std.testing.expectError(error.FileNotFound, readFileForTest(harness.storage.pref_path, "waiting-messages.json"));
+}
+
+test "waiting messages: an entry of a later version stays as it is" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var harness = try WaitingMessageHarness.init(std.testing.allocator, .opencode);
+    defer harness.deinit();
+    harness.storage.pref_path = path_buf[0..try tmp.dir.realPath(std.testing.io, &path_buf)];
+    const later = "{\"kind\":\"later\",\"text\":\"message B\",\"n\":12345678901234567890123,\"none\":null}";
+    const file = try std.fmt.allocPrint(std.testing.allocator, "[{s},{{\"kind\":\"waiting\",\"workspace_id\":\"waiting\",\"local_thread_id\":\"{s}\",\"text\":\"message A\"}}]", .{ later, harness.thread().local_thread_id });
+    defer std.testing.allocator.free(file);
+    try writeFileForTest(harness.storage.pref_path, "waiting-messages.json", file);
+    for (0..2) |_| {
+        try harness.crash("");
+        waiting_messages.place(&harness, NotAsked);
+        try harness.expectDraft("message A", &.{});
+    }
+    harness.lifecycle.dirty = false;
+    waiting_messages.poll(&harness);
+    const bytes = try readFileForTest(harness.storage.pref_path, "waiting-messages.json");
+    defer std.testing.allocator.free(bytes);
+    try std.testing.expectEqualStrings("[" ++ later ++ "]", bytes);
+}
+
+test "waiting messages: a long list is read whole" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var harness = try WaitingMessageHarness.init(std.testing.allocator, .opencode);
+    defer harness.deinit();
+    harness.storage.pref_path = path_buf[0..try tmp.dir.realPath(std.testing.io, &path_buf)];
+    var file: std.ArrayList(u8) = .empty;
+    defer file.deinit(std.testing.allocator);
+    try file.appendSlice(std.testing.allocator, "[{\"kind\":\"later\",\"text\":\"");
+    try file.appendNTimes(std.testing.allocator, 'x', 65 * 1024 * 1024);
+    try file.print(std.testing.allocator, "\"}},{{\"kind\":\"waiting\",\"workspace_id\":\"waiting\",\"local_thread_id\":\"{s}\",\"text\":\"message A\"}}]", .{harness.thread().local_thread_id});
+    try writeFileForTest(harness.storage.pref_path, "waiting-messages.json", file.items);
+    try waiting_messages.read(&harness);
+    waiting_messages.place(&harness, NotAsked);
+    try harness.expectDraft("message A", &.{});
+    try std.testing.expectEqual(@as(?[]u8, null), harness.chat_controller.waiting_messages.damaged_path);
+}
+
+test "waiting messages: an entry goes only when its chat is surely gone" {
+    inline for (.{ .exists, .gone, .unknown, .no_answer }) |fate| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var harness = try WaitingMessageHarness.init(std.testing.allocator, .opencode);
+        defer harness.deinit();
+        harness.storage.pref_path = path_buf[0..try tmp.dir.realPath(std.testing.io, &path_buf)];
+        for ([_][]const u8{ "message A", "message B" }) |text| try harness.enter(text, null);
+        try harness.crash("");
+        const id = harness.thread().local_thread_id;
+        harness.thread().local_thread_id = "another-chat";
+        waiting_messages.place(&harness, Answers(.not_started, fate));
+        // It is there again, for example reopened.
+        harness.thread().local_thread_id = id;
+        try harness.expectDraft("", &.{});
+        try std.testing.expectEqual(@as(usize, if (fate == .gone) 0 else 2), harness.chat_controller.waiting_messages.unplaced.items.len);
+        if (fate == .gone) {
+            try std.testing.expectError(error.FileNotFound, readFileForTest(harness.storage.pref_path, "waiting-messages.json"));
+        } else {
+            waiting_messages.place(&harness, NotAsked);
+            try harness.expectDraft("message A\n\nmessage B", &.{});
+        }
+    }
+}
+
+test "waiting messages: a chat that moved to another workspace gets them there" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var harness = try WaitingMessageHarness.init(std.testing.allocator, .opencode);
+    defer harness.deinit();
+    harness.storage.pref_path = path_buf[0..try tmp.dir.realPath(std.testing.io, &path_buf)];
+    try harness.enter("message A", null);
+    try harness.crash("");
+    const project = harness.currentProject();
+    std.testing.allocator.free(project.id);
+    project.id = try std.testing.allocator.dupeSentinel(u8, "another", 0);
+    waiting_messages.place(&harness, NotAsked);
+    try harness.expectDraft("message A", &.{});
+}
+
+test "waiting messages: a daemon that does not answer is asked once at a time" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var harness = try WaitingMessageHarness.init(std.testing.allocator, .opencode);
+    defer harness.deinit();
+    harness.storage.pref_path = path_buf[0..try tmp.dir.realPath(std.testing.io, &path_buf)];
+    const Silent = struct {
+        var asked: usize = 0;
+        pub fn turnFate(_: anytype, _: []const u8) waiting_messages.TurnFate {
+            asked += 1;
+            return .no_answer;
+        }
+        pub fn chatFate(_: anytype, _: []const u8, _: []const u8) waiting_messages.ChatFate {
+            asked += 1;
+            return .no_answer;
+        }
+    };
+    const record = "{{\"kind\":\"starting\",\"workspace_id\":\"waiting\",\"local_thread_id\":\"{s}\",\"text\":\"message\",\"turn_id\":\"turn\"}}";
+    const file = try std.fmt.allocPrint(std.testing.allocator, "[" ++ record ++ "," ++ record ++ "," ++ record ++ "]", .{ harness.thread().local_thread_id, harness.thread().local_thread_id, "elsewhere" });
+    defer std.testing.allocator.free(file);
+    try writeFileForTest(harness.storage.pref_path, "waiting-messages.json", file);
+    try waiting_messages.read(&harness);
+    waiting_messages.place(&harness, Silent);
+    try std.testing.expectEqual(@as(usize, 1), Silent.asked);
+    try std.testing.expectEqual(@as(usize, 3), harness.chat_controller.waiting_messages.unplaced.items.len);
+}
+
+/// Stands in for the daemon after a restart.
+fn Answers(comptime turn: waiting_messages.TurnFate, comptime chat: waiting_messages.ChatFate) type {
+    return struct {
+        pub fn turnFate(_: anytype, _: []const u8) waiting_messages.TurnFate {
+            return turn;
+        }
+        pub fn chatFate(_: anytype, _: []const u8, _: []const u8) waiting_messages.ChatFate {
+            return chat;
+        }
+    };
+}
+
+const NotAsked = struct {
+    pub fn turnFate(_: anytype, _: []const u8) waiting_messages.TurnFate {
+        unreachable;
+    }
+    pub fn chatFate(_: anytype, _: []const u8, _: []const u8) waiting_messages.ChatFate {
+        unreachable;
+    }
+};
+
+/// What waits once a turn or a workspace command is over: the next message
+/// starts, or after a failure all go back to the person. True when one started.
+fn settleFollowupsAfterTurn(self: anytype, project_index: usize, thread_index: usize, thread: *ChatThread, status: SendStatus) bool {
+    switch (status) {
+        .completed, .aborted => return dispatchPendingFollowup(self, project_index, thread_index, thread),
+        .failed => returnFollowupsAfterFailure(self, project_index, thread),
+        else => {},
+    }
+    return false;
+}
+
+/// Starts the oldest waiting message as a turn of its own; the others wait
+/// for that turn. True when it started.
+fn dispatchPendingFollowup(self: anytype, project_index: usize, thread_index: usize, thread: *ChatThread) bool {
+    const send_state = thread.send_state;
+    send_state.mutex.lock();
+    send_state.stop_requested = false;
+    send_state.stop_signal_sent = false;
+    const index = nextFollowupIndex(send_state) orelse {
+        send_state.mutex.unlock();
+        return false;
+    };
+    deferSteersLocked(send_state);
+    var followup = send_state.pending_followups.orderedRemove(index);
+    send_state.mutex.unlock();
+
     const sent = self.sendThreadPrompt(
-        workspace_id,
+        self.project_controller.projects.items[project_index].id,
         thread.local_thread_id,
         followup.prompt,
         followup.images.items,
-    ) catch |err| {
-        log.err("failed to start pending follow-up: {s}", .{@errorName(err)});
-        self.setSidebarNotice("Failed to send the pending follow-up.");
-        return;
+    ) catch |err| refused: {
+        log.warn("failed to start a waiting message: {s}", .{@errorName(err)});
+        break :refused false;
     };
-    if (!sent) return;
+    if (!sent) {
+        send_state.mutex.lock();
+        // Taking it out left room for it.
+        send_state.pending_followups.insertAssumeCapacity(index, followup);
+        noteFollowupsChangedLocked(send_state);
+        send_state.mutex.unlock();
+        if (returnFollowupsToComposer(self, project_index, thread))
+            self.setSidebarNotice("The waiting message could not be sent. It is back in the composer.");
+        saveWaitingMessages(self);
+        return false;
+    }
+    defer followup.deinit(self.allocator);
     if (project_index == self.project_controller.selected_index and thread_index == self.currentProject().selected_thread_index) {
         self.requestTranscriptScrollToBottom();
     }
@@ -9987,16 +11360,20 @@ pub fn dispatchPendingFollowup(self: anytype, project_index: usize, thread_index
         else
             "Codex follow-up sent as a new turn.",
     });
+    return true;
 }
 
-pub fn clearPendingFollowupAfterFailure(self: anytype, thread: *ChatThread) void {
-    const send_state = thread.send_state;
-    send_state.mutex.lock();
-    defer send_state.mutex.unlock();
-    freePendingFollowup(self.allocator, &send_state.pending_followup);
-    send_state.pending_followup_signal_sent = false;
-    send_state.stop_requested = false;
-    send_state.stop_signal_sent = false;
+/// The turn failed, so nothing starts by itself; the person has the text back.
+fn returnFollowupsAfterFailure(self: anytype, project_index: usize, thread: *ChatThread) void {
+    {
+        const send_state = thread.send_state;
+        send_state.mutex.lock();
+        defer send_state.mutex.unlock();
+        send_state.stop_requested = false;
+        send_state.stop_signal_sent = false;
+        deferSteersLocked(send_state);
+    }
+    _ = returnFollowupsToComposer(self, project_index, thread);
 }
 
 pub fn finishPickerThread(self: anytype) void {
@@ -10311,7 +11688,7 @@ pub fn pendingApprovalSnapshot(self: anytype) !?PendingApproval {
 }
 
 /// Render-thread view of the pending approval, cached like
-/// `pendingFollowupSnapshotCached`. Approval content changes always bump the
+/// `pendingFollowupCards`. Approval content changes always bump the
 /// send-state ui_revision (daemon tail apply, local worker), so identity +
 /// revision + presence fully key the copy.
 pub fn pendingApprovalSnapshotCached(self: anytype) ?*const PendingApproval {

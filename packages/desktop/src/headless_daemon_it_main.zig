@@ -243,6 +243,8 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    try isolateFromRunningVerde(allocator);
+
     const scenario = currentEnviron().getAlloc(allocator, "VERDE_IT_SCENARIO") catch null;
     defer if (scenario) |value| allocator.free(value);
     if (scenario) |value| if (std.mem.eql(u8, value, "program_resume")) {
@@ -484,6 +486,40 @@ fn itGetEnvAlloc(allocator: std.mem.Allocator, name: [:0]const u8) !?[]u8 {
     }
     if (std.c.getenv(name.ptr)) |p| return try allocator.dupe(u8, std.mem.span(p));
     return null;
+}
+
+/// `VERDE_` settings the IT takes from whoever starts it, besides `VERDE_IT_*`.
+const KEPT_ENV = [_][]const u8{ "VERDE_CONFIG", "VERDE_LIVE_7577_E2E", "VERDE_7577_CODEX" };
+
+/// Keeps this process and everything it starts away from the Verde app on this
+/// computer: drops what a Verde terminal hands down, and points the app's
+/// endpoint at a folder that never exists, so the app always counts as closed.
+fn isolateFromRunningVerde(allocator: std.mem.Allocator) !void {
+    var inherited = try std.process.Environ.createMap(currentEnviron(), allocator);
+    defer inherited.deinit();
+    const no_app = try makePrefPath(allocator, "no-app");
+    defer allocator.free(no_app);
+    const endpoint = try isolationEndpoint(allocator, no_app);
+    defer allocator.free(endpoint);
+    const endpoint_z = try allocator.dupeSentinel(u8, endpoint, 0);
+    defer allocator.free(endpoint_z);
+
+    if (comptime builtin.os.tag != .windows) {
+        // unsetenv closes the gap in the list itself, and `std.Io` still reads
+        // the one from startup by its old length: change a copy, kept for good.
+        std.c.environ = (try std.heap.c_allocator.dupeSentinel(?[*:0]u8, std.mem.span(std.c.environ), null)).ptr;
+    }
+    for (inherited.keys()) |name| {
+        if (!std.mem.startsWith(u8, name, "VERDE_") or std.mem.startsWith(u8, name, "VERDE_IT_")) continue;
+        for (KEPT_ENV) |kept| {
+            if (std.mem.eql(u8, name, kept)) break;
+        } else {
+            const name_z = try allocator.dupeSentinel(u8, name, 0);
+            defer allocator.free(name_z);
+            itUnsetEnv(name_z.ptr);
+        }
+    }
+    try itSetEnv(live_endpoint.ENDPOINT_ENV, endpoint_z.ptr);
 }
 
 /// Install `VERDE_SESSIONIZER_SOCKET` for both this process and the child so
@@ -10929,11 +10965,15 @@ fn runLifecycleBindGuard(allocator: std.mem.Allocator, io: std.Io) !void {
 
     // Second daemon on the same pref must refuse (live endpoint), not unlink.
     // No parent-pid guard needed: this process exits immediately on EndpointInUse.
+    // Without a map it would get the environment this process was started with.
+    var second_env = try std.process.Environ.createMap(currentEnviron(), allocator);
+    defer second_env.deinit();
     var second = try std.process.spawn(io, .{
         .argv = &.{ self_exe, "--daemon", pref_path },
         .stdin = .ignore,
         .stdout = .ignore,
         .stderr = .ignore,
+        .environ_map = &second_env,
     });
     // Bound wait: a hang regression fails instead of blocking CI forever.
     const second_term = waitChildBounded(&second, io, 5000) catch |err| {

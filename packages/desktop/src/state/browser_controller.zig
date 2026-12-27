@@ -67,8 +67,8 @@ const InspectorPromptSubmittedEvent = struct {
         prompt: []const u8,
         selection: InspectorSelectionPayload,
         viewport: ?InspectorViewportPayload = null,
-        /// Workspace pane id (stringified) the user picked in the bubble's
-        /// "Send to" selector; null when the host never pushed targets.
+        /// "chat:<local thread id>" or "tui:<pane id>" from the bubble's "Send
+        /// to" selector; null when the host never pushed targets.
         target: ?[]const u8 = null,
     },
 };
@@ -2778,6 +2778,18 @@ pub fn handleInspectorPromptSubmitted(self: anytype, message: []const u8) void {
     };
     defer self.allocator.free(context_block);
 
+    // The chat may have been closed while the person was writing. The bubble
+    // stays open with the text.
+    const target = parsed.value.payload.target orelse "";
+    if (target.len > 0 and !std.mem.startsWith(u8, target, "tui:")) {
+        if (!self.applyInspectorPromptTarget(target)) {
+            self.setSidebarNotice("Not sent: the chat this prompt is for is no longer open here.");
+            self.notifyInspectorPromptResult(.failed, "The chat this is for is no longer open here.");
+            return;
+        }
+    }
+    defer self.leavePromptChat();
+
     // Best-effort screenshot crop; text-only context still sends when the
     // backend has no CPU frame (or the selection is offscreen).
     const capture = self.captureInspectorSelectionImage(
@@ -2787,15 +2799,12 @@ pub fn handleInspectorPromptSubmitted(self: anytype, message: []const u8) void {
     defer if (capture) |c| self.allocator.free(c.path);
 
     // Route to the destination the user picked in the bubble's "Send to"
-    // selector: a TUI pane gets the prompt pasted into its input, a chat
-    // pane retargets the thread for the send below.
-    if (parsed.value.payload.target) |target| {
-        if (std.mem.startsWith(u8, target, "tui:")) {
-            runtime_log.trace("inspector prompt path=tui pane_token_len={d} prompt_len={d}", .{ target.len - "tui:".len, prompt.len });
-            self.fillInspectorPromptIntoTui(target["tui:".len..], context_block, prompt, capture);
-            return;
-        }
-        self.applyInspectorPromptTarget(target);
+    // selector: a TUI pane gets the prompt pasted into its input, a chat has
+    // been selected above for the send below.
+    if (std.mem.startsWith(u8, target, "tui:")) {
+        runtime_log.trace("inspector prompt path=tui pane_token_len={d} prompt_len={d}", .{ target.len - "tui:".len, prompt.len });
+        self.fillInspectorPromptIntoTui(target["tui:".len..], context_block, prompt, capture);
+        return;
     }
 
     const thread = self.currentThreadMutable();
@@ -2813,13 +2822,12 @@ pub fn handleInspectorPromptSubmitted(self: anytype, message: []const u8) void {
     // Mid-send with a clean composer: queue as a follow-up so the prompt
     // dispatches right after the current reply, matching what queuing a
     // message from the composer would do.
-    if (send_busy and !composer_dirty and !threadHasPendingFollowup(thread)) {
+    if (send_busy and !composer_dirty) {
         self.queueInspectorPromptAsFollowup(thread, context_block, prompt, capture);
         return;
     }
-    // A dirty composer (or an already-queued follow-up) means auto-sending
-    // would clobber or bundle the user's in-progress input; park the
-    // prompt in the draft instead.
+    // Auto-sending past a dirty composer would clobber or bundle the user's
+    // in-progress input; park the prompt in the draft instead.
     if (send_busy or composer_dirty) {
         self.fallbackInspectorPromptToDraft(thread, context_block, prompt, capture, send_busy);
         return;
@@ -2863,15 +2871,6 @@ pub fn handleInspectorPromptSubmitted(self: anytype, message: []const u8) void {
         self.setSidebarNotice("Browser inspector prompt was added to the composer draft.");
         self.notifyInspectorPromptResult(.drafted, null);
     }
-}
-
-// Reports whether a follow-up is already queued on the thread's in-flight
-// send; queuing another would silently clobber it.
-pub fn threadHasPendingFollowup(thread: *ChatThread) bool {
-    const send_state = thread.send_state;
-    send_state.mutex.lock();
-    defer send_state.mutex.unlock();
-    return send_state.pending_followup != null;
 }
 
 // Queues the design-mode prompt as a follow-up on the in-flight send
@@ -3064,18 +3063,11 @@ pub fn captureInspectorSelectionImage(
     return .{ .path = path, .byte_len = png.len };
 }
 
-// Switches the project's selected thread to the chat pane the user picked
-// in the bubble's "Send to" selector. Invalid/closed panes are ignored so
-// the send falls back to the last-focused thread. Accepts "chat:<pane>"
-// (current bundles) and bare "<pane>" (transitional).
-pub fn applyInspectorPromptTarget(self: anytype, target: []const u8) void {
-    const pane_token = if (std.mem.startsWith(u8, target, "chat:")) target["chat:".len..] else target;
-    const pane_id = std.fmt.parseInt(WorkspacePaneId, pane_token, 10) catch return;
-    const thread_index = self.workspaceChatThreadIndexByPane(pane_id) orelse return;
-    const project = &self.project_controller.projects.items[self.project_controller.selected_index];
-    if (project.selected_thread_index == thread_index) return;
-    project.selected_thread_index = thread_index;
-    self.syncPaletteComposerFromDraft();
+// Switches the project's selected thread to the chat the user picked in the
+// bubble's "Send to" selector. False when it is not open here any more.
+pub fn applyInspectorPromptTarget(self: anytype, target: []const u8) bool {
+    if (!std.mem.startsWith(u8, target, "chat:")) return false;
+    return self.selectPromptChat(target["chat:".len..]);
 }
 
 /// Pushes the current project's chat destinations into the inspector
@@ -3111,7 +3103,7 @@ pub fn pushInspectorPromptTargets(self: anytype) void {
             else => continue,
         };
         if (thread_index >= project.threads.items.len) continue;
-        const id = std.fmt.allocPrint(self.allocator, "chat:{d}", .{pane.id}) catch return;
+        const id = std.fmt.allocPrint(self.allocator, "chat:{s}", .{project.threads.items[thread_index].local_thread_id}) catch return;
         owned_strings.append(self.allocator, id) catch {
             self.allocator.free(id);
             return;
@@ -3143,6 +3135,18 @@ pub fn pushInspectorPromptTargets(self: anytype) void {
         };
         targets.append(self.allocator, .{ .id = id, .label = label }) catch return;
         target_pane_ids.append(self.allocator, pane_id) catch return;
+    }
+
+    // Without a pane the prompt goes to the current chat, also a named one.
+    if (targets.items.len == 0 and project.threads.items.len > 0) {
+        const thread = &project.threads.items[current_thread_index];
+        const id = std.fmt.allocPrint(self.allocator, "chat:{s}", .{thread.local_thread_id}) catch return;
+        owned_strings.append(self.allocator, id) catch {
+            self.allocator.free(id);
+            return;
+        };
+        targets.append(self.allocator, .{ .id = id, .label = thread.title }) catch return;
+        chat_default = id;
     }
 
     // Default: the last-focused chat/terminal pane wins, then the pane of

@@ -650,7 +650,7 @@ pub const Project = struct {
             send_state.control_error_message == null and send_state.provider == null and send_state.partial_text.items.len == 0 and
             !send_state.thinking and send_state.pending_events.items.len == 0 and send_state.pending_diff_files.items.len == 0 and
             !send_state.pending_diff_has_turn_snapshot and send_state.pending_approval == null and send_state.approval_decision == null and
-            send_state.pending_followup == null and !send_state.pending_followup_signal_sent and !send_state.stop_requested and
+            send_state.pending_followups.items.len == 0 and !send_state.stop_requested and
             !send_state.stop_signal_sent and send_state.worker == null and !send_state.local_command and send_state.local_command_text == null and
             send_state.local_command_cwd == null and send_state.local_command_shell == null and send_state.active_local_child == null;
         send_state.mutex.unlock();
@@ -677,6 +677,13 @@ pub const Project = struct {
         return true;
     }
 
+    pub fn openThreadIndexById(self: *const Project, local_thread_id: []const u8) ?usize {
+        for (self.threads.items, 0..) |*thread, index| {
+            if (std.mem.eql(u8, thread.local_thread_id, local_thread_id)) return index;
+        }
+        return null;
+    }
+
     /// Removes one thread from the open array and keeps every ordinal that
     /// points into it (chat pane refs, selected thread) consistent. The caller
     /// owns the returned thread.
@@ -697,6 +704,18 @@ pub const Project = struct {
         }
         self.invalidateSidebarThreadCache();
         return removed;
+    }
+
+    /// The composer writes to the selected chat, which has to be the one the
+    /// focused pane shows. A pane of another kind leaves the selection alone.
+    pub fn selectFocusedPaneChat(self: *Project) void {
+        const pane = self.workspace_layout.focusedPane() orelse return;
+        switch (pane.ref) {
+            .chat => |ref| if (ref.thread_index < self.threads.items.len) {
+                self.selected_thread_index = ref.thread_index;
+            },
+            else => {},
+        }
     }
 
     pub fn hasChatPaneForThread(self: *const Project, thread_index: usize) bool {

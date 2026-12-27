@@ -566,8 +566,8 @@ pub fn setWorkspaceChatPaneDraftForProject(self: anytype, project_index: usize, 
     } else {
         thread.setDraft(value);
     }
-    project.selected_thread_index = thread_index;
-    if (self.project_controller.selected_index == project_index) {
+    // The chat in the focused tab stays the one being typed in.
+    if (self.project_controller.selected_index == project_index and project.currentThreadIndex() == thread_index) {
         self.terminal_controller.focused = false;
         self.syncPaletteComposerFromDraft();
     }
@@ -590,7 +590,11 @@ pub fn sendWorkspaceChatPanePromptForProject(self: anytype, project_index: usize
     };
     if (thread_index >= project.threads.items.len) return false;
     const thread = &project.threads.items[thread_index];
-    if (prompt) |text| return try self.sendThreadPrompt(project.id, thread.local_thread_id, text, &.{});
+    if (prompt) |text| {
+        if (!try self.sendThreadPrompt(project.id, thread.local_thread_id, text, &.{})) return false;
+        self.chat_controller.noteLastSendNotTyped();
+        return true;
+    }
     return try self.sendThreadDraft(project_index, thread_index);
 }
 
@@ -1144,6 +1148,7 @@ fn focusWorkspacePaneWithCompletionPolicy(
     self.closePaletteDirectoryPicker();
     self.closePaletteRuntimePicker();
     self.closeRunConfigPopover();
+    self.endTypingHold();
     var persisted_focus_changed = pane_focus_changed or scroll_group_focus_changed;
     layout.focused_pane_id = pane_id;
     switch (pane.ref) {
@@ -1372,7 +1377,14 @@ pub fn closeWorkspacePane(self: anytype, project_index: usize, pane_id: Workspac
             }
             // Item 5b: the thread follows its last pane out of the open set.
             const closed = self.closeThreadAfterPaneClose(project_index, ref.thread_index);
-            self.setSidebarNotice(if (closed) "Chat closed. Find it again in the command palette." else "Chat pane closed.");
+            const waits = !closed and ref.thread_index < project.threads.items.len and
+                !project.hasChatPaneForThread(ref.thread_index) and project.threads.items[ref.thread_index].hasWaitingMessages();
+            self.setSidebarNotice(if (closed)
+                "Chat closed. Find it again in the command palette."
+            else if (waits)
+                "Chat pane closed. The chat stays in the sidebar: a message still waits in it."
+            else
+                "Chat pane closed.");
         },
         .terminal => |ref| {
             const preserve_agent_history = self.workspaceAgentTuiHistoryAt(project_index, ref.dock_id) != 0;
@@ -1666,7 +1678,7 @@ pub fn closeWorkspaceTab(self: anytype, project_index: usize, tab_id: workspace_
                         self.noteWebClientThreadTiled(thread.local_thread_id);
                     }
                     const is_pinned = self.isSidebarThreadPinned(project.id, thread.local_thread_id);
-                    const has_work = thread.committed or thread.completion_pending or thread.messages.items.len > 0 or thread.isSendPending();
+                    const has_work = thread.committed or thread.completion_pending or thread.messages.items.len > 0 or thread.isSendPending() or thread.hasWaitingMessages();
                     if (!is_pinned and !has_work) {
                         _ = self.closeThreadAfterPaneClose(project_index, ref.thread_index);
                     } else {

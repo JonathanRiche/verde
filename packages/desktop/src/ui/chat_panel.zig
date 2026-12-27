@@ -96,6 +96,9 @@ const COMPOSER_FOLLOWUP_PIN_Z: i32 = 126;
 /// Height of the pinned follow-up card shown above the composer while a reply
 /// streams and a message is queued/steered. One label line plus two prompt lines.
 const FOLLOWUP_PIN_HEIGHT: f32 = 60.0;
+const FOLLOWUP_PIN_GAP: f32 = 8.0;
+/// Waiting cards one pane shows at once; the wheel reaches the others.
+const MAX_FOLLOWUP_CARDS = 4;
 /// Running background-command cards sit above the composer (z 120) and draft
 /// attachments (125), sharing the follow-up pin layer so Stop/Output stay
 /// reachable after the stream commits and the transcript row is hidden.
@@ -166,9 +169,20 @@ var transcript_hits: [MAX_TRANSCRIPT_HITS]TranscriptHit = @as([MAX_TRANSCRIPT_HI
 const FollowupPinHit = struct {
     pane_id: ?app_state.WorkspacePaneId = null,
     rect: palette.Rect = .{},
+    /// The waiting message the card shows.
+    id: u64 = 0,
+    thread_key: u64 = 0,
+    /// Cards out of view in this pane.
+    hidden: usize = 0,
 };
 
-const MAX_FOLLOWUP_PIN_HITS = 16;
+const MAX_FOLLOWUP_PIN_HITS = 16 * MAX_FOLLOWUP_CARDS;
+/// Card the last single click landed on, so a list that moved between two
+/// clicks cannot pull back another message.
+var followup_pin_pressed_id: u64 = 0;
+/// How far the wheel moved one chat's waiting cards towards the older ones.
+/// Every other chat shows its newest.
+var followup_pin_scroll: struct { thread_key: u64 = 0, cards: f32 = 0.0 } = .{};
 var followup_pin_hit_count: usize = 0;
 var followup_pin_hits: [MAX_FOLLOWUP_PIN_HITS]FollowupPinHit = @as([MAX_FOLLOWUP_PIN_HITS]FollowupPinHit, @splat(.{}));
 
@@ -884,20 +898,7 @@ pub fn renderWorkspaceAtForPaneWithReserveAndTranscriptLayoutWidth(
     else
         0.0;
 
-    // Pin the queued/steered follow-up just above the composer (AMP-TUI style) so
-    // every provider gets a visible "this is waiting to send" affordance, not just
-    // provider inline steering. The snapshot is cached across frames on the
-    // send-state ui_revision (borrowed pointer — do not free); `stableText`
-    // dupes the prompt into the frame arena for the render commands. Hidden
-    // once the provider accepts steering inline (`.sent_inline`), since that
-    // prompt then appears in the transcript instead.
-    const followup_pin = state.pendingFollowupSnapshotCached();
-    const show_followup_pin = !blocked_by_quick and if (followup_pin) |fp| fp.state != .sent_inline else false;
-    const followup_reserve = if (show_followup_pin)
-        theme.scaledUi(FOLLOWUP_PIN_HEIGHT) + theme.scaledUi(10.0)
-    else
-        0.0;
-    // Cached like the follow-up pin above: a borrowed per-revision snapshot.
+    // Cached across frames: a borrowed per-revision snapshot.
     const pending_approval = if (live_composer) state.pendingApprovalSnapshotCached() else null;
     const unfocused_approval_pending = !live_composer and state.currentThread().activityStatusForUi() == .waiting;
     const approval_card_h: f32 = if (pending_approval) |approval|
@@ -984,6 +985,21 @@ pub fn renderWorkspaceAtForPaneWithReserveAndTranscriptLayoutWidth(
     else
         0.0;
     const background_task_reserve = pinned_background_reserve + agents_bar_reserve;
+
+    // Pin the messages waiting for this turn just above the composer (AMP-TUI
+    // style), one card each, so every provider shows what is still to be sent.
+    // Borrowed until the next pane asks; `queueText` copies into the frame arena.
+    const followup_cards: []const app_state.FollowupCard = if (blocked_by_quick) &.{} else state.pendingFollowupCards();
+    const followup_card_step = theme.scaledUi(FOLLOWUP_PIN_HEIGHT) + theme.scaledUi(FOLLOWUP_PIN_GAP);
+    const shown_followups = followupCardsShown(
+        followup_cards.len,
+        composer_y - (header.y + header.h + companion_strip_h) - attachment_reserve - bang_mode_reserve - background_task_reserve,
+        followup_card_step,
+    );
+    const followup_reserve = if (shown_followups > 0)
+        @as(f32, @floatFromInt(shown_followups)) * followup_card_step + theme.scaledUi(2.0)
+    else
+        0.0;
 
     const body = palette.Rect{
         .x = rect.x,
@@ -1083,20 +1099,25 @@ pub fn renderWorkspaceAtForPaneWithReserveAndTranscriptLayoutWidth(
         closeAgentsPopover();
     }
 
-    // The pin sits above the composer and any draft-image attachments, in the
-    // strip reserved by `followup_reserve`. Bottom edge clears the attachments.
-    if (show_followup_pin) {
-        if (followup_pin) |fp| {
+    // The cards sit above the composer and any draft-image attachments, in the
+    // strip reserved by `followup_reserve`; the newest is nearest the composer.
+    if (shown_followups > 0) {
+        const thread = state.currentThread();
+        const thread_key = threadKey(thread.local_thread_id);
+        const hidden = followup_cards.len - shown_followups;
+        const first = hidden - followupCardsScrolled(thread_key, hidden);
+        const top = composer_rect.y - bang_mode_reserve - attachment_reserve - background_task_reserve - @as(f32, @floatFromInt(shown_followups)) * followup_card_step;
+        for (followup_cards[first..][0..shown_followups], 0..) |card, slot| {
             const pin_rect = palette.Rect{
                 .x = composer_rect.x,
-                .y = composer_rect.y - bang_mode_reserve - attachment_reserve - background_task_reserve - theme.scaledUi(FOLLOWUP_PIN_HEIGHT) - theme.scaledUi(8.0),
+                .y = top + @as(f32, @floatFromInt(slot)) * followup_card_step,
                 .w = composer_rect.w,
                 .h = theme.scaledUi(FOLLOWUP_PIN_HEIGHT),
             };
-            renderPendingFollowupPin(state, pin_rect, fp.*, state.currentThread().provider);
+            renderFollowupCard(state, pin_rect, card, thread.provider, thread.isSendPendingForUi(), first + slot + 1, if (hidden > 0) followup_cards.len else 0);
             // Keep every pane's target: later panes must not erase an earlier
             // queued card before input routing runs for this frame.
-            appendFollowupPinHit(pane_id, pin_rect);
+            appendFollowupPinHit(.{ .pane_id = pane_id, .rect = pin_rect, .id = card.id, .thread_key = thread_key, .hidden = hidden });
         }
     }
     if (pending_approval) |approval| {
@@ -3293,9 +3314,32 @@ fn transcriptActionAt(x: f32, y: f32) ?TranscriptAction {
     return null;
 }
 
-fn appendFollowupPinHit(pane_id: ?app_state.WorkspacePaneId, rect: palette.Rect) void {
+/// Waiting cards a pane with `room` above its composer shows: at most
+/// `MAX_FOLLOWUP_CARDS` and two fifths of the room, but always one. The
+/// composer keeps its place however many messages wait.
+fn followupCardsShown(count: usize, room: f32, step: f32) usize {
+    if (count == 0) return 0;
+    const fitting: usize = @intFromFloat(@max(@floor(room * 0.4 / step), 1.0));
+    return @min(count, MAX_FOLLOWUP_CARDS, fitting);
+}
+
+test "waiting messages: many cards leave the composer its place" {
+    try std.testing.expectEqual(@as(usize, 0), followupCardsShown(0, 800.0, 68.0));
+    try std.testing.expectEqual(@as(usize, 2), followupCardsShown(2, 800.0, 68.0));
+    try std.testing.expectEqual(@as(usize, MAX_FOLLOWUP_CARDS), followupCardsShown(30, 2000.0, 68.0));
+    try std.testing.expectEqual(@as(usize, 2), followupCardsShown(30, 400.0, 68.0));
+    // Even a tiny pane shows that something waits.
+    try std.testing.expectEqual(@as(usize, 1), followupCardsShown(30, -20.0, 68.0));
+}
+
+fn followupCardsScrolled(thread_key: u64, hidden: usize) usize {
+    if (followup_pin_scroll.thread_key != thread_key) return 0;
+    return @min(@as(usize, @intFromFloat(@round(followup_pin_scroll.cards))), hidden);
+}
+
+fn appendFollowupPinHit(hit: FollowupPinHit) void {
     if (followup_pin_hit_count >= followup_pin_hits.len) return;
-    followup_pin_hits[followup_pin_hit_count] = .{ .pane_id = pane_id, .rect = rect };
+    followup_pin_hits[followup_pin_hit_count] = hit;
     followup_pin_hit_count += 1;
 }
 
@@ -3353,12 +3397,24 @@ fn followupPinHitAt(x: f32, y: f32) ?FollowupPinHit {
     return null;
 }
 
-/// Pulls a queued follow-up in any visible chat pane back into its composer.
+/// The wheel over waiting cards brings the hidden ones into view, one card at
+/// a time.
+pub fn handleFollowupPinWheel(x: f32, y: f32, wheel_y: f32) bool {
+    const hit = followupPinHitAt(x, y) orelse return false;
+    if (hit.hidden == 0) return true;
+    if (followup_pin_scroll.thread_key != hit.thread_key) followup_pin_scroll = .{ .thread_key = hit.thread_key };
+    followup_pin_scroll.cards = theme.clampf(followup_pin_scroll.cards + wheel_y, 0.0, @floatFromInt(hit.hidden));
+    return true;
+}
+
+/// Pulls the waiting message double-clicked in any visible chat pane back
+/// into that pane's composer.
 pub fn handleFollowupPinMouseButton(state: *app_state.AppState, x: f32, y: f32, down: bool, clicks: u8) bool {
     const hit = followupPinHitAt(x, y) orelse return false;
     if (!down) return true;
     if (hit.pane_id) |pane_id| _ = state.focusCurrentProjectWorkspacePane(pane_id);
-    if (clicks >= 2) state.editPendingFollowup();
+    if (clicks >= 2 and followup_pin_pressed_id == hit.id) state.editPendingFollowup(hit.id);
+    followup_pin_pressed_id = if (clicks >= 2) 0 else hit.id;
     return true;
 }
 
@@ -14483,12 +14539,17 @@ fn renderComposerFollowupHint(state: *app_state.AppState) void {
     }, short, paletteColor(theme.COLOR_TEXT_MUTED), font, clip);
 }
 
-/// Returns the short status label shown at the top of the pinned follow-up card.
+/// Returns the short status label shown at the top of a waiting message's
+/// card. `running` is whether the chat has a reply to wait for.
 fn pendingFollowupPinLabel(
     kind: app_state.FollowupKind,
     fstate: app_state.FollowupState,
     provider: app_state.Provider,
+    running: bool,
 ) []const u8 {
+    if (fstate == .unconfirmed) return "May have arrived \u{00B7} check the chat first";
+    // Without a running reply only what the composer cannot hold still waits.
+    if (!running) return "Didn't fit \u{00B7} sends after the next reply";
     if (fstate == .fallback_next_turn) return "Sends after the current reply";
     return switch (kind) {
         .queue => "Queued \u{00B7} sends after this reply",
@@ -14500,16 +14561,32 @@ fn pendingFollowupPinLabel(
     };
 }
 
-/// Renders the pinned follow-up card above the composer. Mirrors the AMP TUI:
+test "waiting messages: a card says what its message waits for" {
+    const unconfirmed = "May have arrived \u{00B7} check the chat first";
+    try std.testing.expectEqualStrings("Queued \u{00B7} sends after this reply", pendingFollowupPinLabel(.queue, .pending, .opencode, true));
+    // No reply runs, so it waits for the next one.
+    inline for (.{ .queue, .steer }) |kind| {
+        inline for (.{ .pending, .fallback_next_turn }) |fstate| {
+            try std.testing.expectEqualStrings("Didn't fit \u{00B7} sends after the next reply", pendingFollowupPinLabel(kind, fstate, .codex, false));
+        }
+        for ([_]bool{ true, false }) |running| try std.testing.expectEqualStrings(unconfirmed, pendingFollowupPinLabel(kind, .unconfirmed, .codex, running));
+    }
+}
+
+/// Renders one waiting message's card above the composer. Mirrors the AMP TUI:
 /// the queued/steered prompt stays pinned ("waiting to send") for every provider
 /// until it is dispatched as the next turn (or accepted inline by the provider, which
 /// removes the pin and shows it in the transcript instead). It is the user's own
 /// words, so it uses the user-bubble surface, matching the transcript steer.
-fn renderPendingFollowupPin(
+/// `total` is the whole list when part of it is out of view, else zero.
+fn renderFollowupCard(
     state: *app_state.AppState,
     rect: palette.Rect,
-    followup: app_state.PendingFollowup,
+    card: app_state.FollowupCard,
     provider: app_state.Provider,
+    running: bool,
+    position: usize,
+    total: usize,
 ) void {
     const previous_z = state.palette_overlay_batch.setZIndex(COMPOSER_FOLLOWUP_PIN_Z);
     defer state.palette_overlay_batch.restoreZIndex(previous_z);
@@ -14527,7 +14604,12 @@ fn renderPendingFollowupPin(
     const pad_x = theme.scaledUi(14.0);
     const inner_w = @max(rect.w - pad_x * 2.0, theme.scaledUi(1.0));
 
-    const label = pendingFollowupPinLabel(followup.kind, followup.state, provider);
+    const status = pendingFollowupPinLabel(card.kind, card.state, provider, running);
+    var label_buf: [128]u8 = undefined;
+    const label = if (total > 0)
+        std.fmt.bufPrint(&label_buf, "{d} of {d} \u{00B7} {s}", .{ position, total, status }) catch status
+    else
+        status;
     const label_font = theme.scaledUi(12.0);
 
     // Right-aligned "note" hinting the double-click edit affordance. Hidden on
@@ -14553,19 +14635,15 @@ fn renderPendingFollowupPin(
         }, note, paletteColor(theme.withAlpha(theme.COLOR_TEXT_MUTED, 220)), note_font, rect);
     }
 
-    // Preview only the first line so the pinned card stays compact; the renderer
-    // truncates to the available width for us.
-    const prompt = if (std.mem.findScalar(u8, followup.prompt, '\n')) |nl|
-        followup.prompt[0..nl]
-    else
-        followup.prompt;
+    // Only the first line, so the card stays compact; the renderer truncates
+    // to the available width for us.
     const body_font = theme.scaledUi(14.0);
     queueText(state, .{
         .x = rect.x + pad_x,
         .y = rect.y + theme.scaledUi(26.0),
         .w = inner_w,
         .h = @max(rect.h - theme.scaledUi(30.0), body_font),
-    }, prompt, paletteColor(theme.COLOR_WHITE), body_font, rect);
+    }, card.line, paletteColor(theme.COLOR_WHITE), body_font, rect);
 }
 
 /// Noto Sans cap height (em). Run-pill glyphs center on the label's cap band.
