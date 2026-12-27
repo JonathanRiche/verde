@@ -70,6 +70,7 @@ export function changeIdFromMessage(message: { body: string }): string {
   const direct = text(output.change_id) || text(record(output.result).change_id)
   if (direct) return direct
   const outputStart = message.body.search(/\n\s*Output:\s*\n/)
+  if (outputStart < 0 && /^\s*Input:\s*\n/.test(message.body)) return ''
   const tail = outputStart >= 0 ? message.body.slice(outputStart) : message.body
   return CHANGE_ID.exec(tail)?.[1] ?? ''
 }
