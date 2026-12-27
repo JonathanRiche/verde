@@ -1,10 +1,13 @@
 import { describe, expect, test } from 'bun:test'
 import { parseCompanion } from './companion'
 import {
-  SKILL_MAX_BYTES, acceptMention, attentionOf, companionRoutines, companionsHere, crewByWorkspace, crewFromLinks, fetchActivity,
-  fetchCrewIndex, fetchSkills, mentionAtCaret, mentionCandidates, nextUp, parseAsk, parseCrewEntries, parseMemory, parseNeedsCards,
-  parseOpenedSkill, parseSkillRemoveResult, parseSkillWriteResult, parseSkills, readSkill, rememberedEntries, removeSkill,
-  saveSkillDraft, skillProblemLabel, skillReplyTarget, startedBy, stripMemoryMarkers, utf8ByteLength, workspacesWorkingIn, writeMemory, writeSkill, isMemoryConflict,
+  COMPANION_FILES_MAX_ROWS, SKILL_MAX_BYTES, acceptMention, attentionOf, canOpenCompanionFile, companionFileAriaLabel,
+  companionFileMeta, companionFileTypeLabel, companionRoutines, companionsHere, crewByWorkspace, crewFromLinks, fetchActivity,
+  fetchCompanionFiles, fetchCrewIndex, fetchSkills, fileMediaKind, formatFileSize, isMemoryConflict, loadCompanionFilesPage,
+  mentionAtCaret, mentionCandidates, mergeCompanionFiles, nextUp, parseAsk, parseCompanionFiles, parseCrewEntries, parseMemory,
+  parseNeedsCards, parseOpenedSkill, parseSkillRemoveResult, parseSkillWriteResult, parseSkills, readChatAttachmentImage,
+  readSkill, rememberedEntries, removeSkill, saveSkillDraft, skillProblemLabel, skillReplyTarget, startedBy,
+  stripMemoryMarkers, utf8ByteLength, workspacesWorkingIn, writeMemory, writeSkill,
 } from './companion_r2'
 
 const comp = (id, extra = {}) => parseCompanion({ id, name: id[0].toUpperCase() + id.slice(1), thread_id: `t-${id}`, workspace_id: 'verde-companions', ...extra })
@@ -325,5 +328,198 @@ describe('companion skills', () => {
     expect(skillReplyTarget({ companionId: 'moss', skillName: 'triage' }, { companionId: 'moss', skillName: 'other' })).toBe('same_companion')
     expect(skillReplyTarget({ companionId: 'moss', skillName: 'triage' }, { companionId: 'moss', skillName: null })).toBe('same_companion')
     expect(skillReplyTarget({ companionId: 'moss', skillName: 'triage' }, { companionId: 'juniper', skillName: 'triage' })).toBe('stale')
+  })
+})
+
+describe('companion files', () => {
+  const fileRow = (overrides = {}) => ({
+    key: '/work/demo.png',
+    kind: 'path',
+    name: 'demo.png',
+    path: '/work/demo.png',
+    mime: 'image/png',
+    size: 2048,
+    shared_by: 'companion',
+    sender_name: '',
+    shared_at_ms: 1_700_000_000_000,
+    earlier: false,
+    workspace_id: 'ws-1',
+    local_thread_id: 't-1',
+    message_id: 'm-1',
+    image_index: null,
+    attachment_id: '',
+    state: 'available',
+    ...overrides,
+  })
+
+  test('parseCompanionFiles tolerates missing, null and unknown fields', () => {
+    const parsed = parseCompanionFiles({
+      files: [
+        { ...fileRow(), future_flag: true, nested: { a: 1 } },
+        { key: 'minimal-path', path: '/tmp/notes.md', state: 'available' },
+        { key: 'unknown-values', kind: 'hologram', shared_by: 'alien', state: 'quantum', size: -5, shared_at_ms: 'nope' },
+        { key: '' },
+        null,
+      ],
+      next_cursor: 'cur-2',
+      extra_root: 123,
+    })
+
+    expect(parsed.next_cursor).toBe('cur-2')
+    expect(parsed.files).toHaveLength(3)
+    expect(parsed.files[0]).toMatchObject({ key: '/work/demo.png', kind: 'path', name: 'demo.png', size: 2048, state: 'available' })
+    expect(parsed.files[1]).toMatchObject({
+      key: 'minimal-path', kind: 'path', name: 'notes.md', path: '/tmp/notes.md', shared_by: 'other', size: null, shared_at_ms: null, state: 'available',
+    })
+    expect(parsed.files[2]).toMatchObject({
+      key: 'unknown-values', kind: 'attachment', name: 'File', shared_by: 'other', size: null, shared_at_ms: null, state: 'missing',
+    })
+    expect(parseCompanionFiles(null)).toEqual({ files: [], next_cursor: null })
+  })
+
+  test('fetchCompanionFiles sends filter/cursor/limit and handles unsupported hosts', async () => {
+    const sent = []
+    const call = async (method, params) => {
+      sent.push([method, params])
+      return ok({ files: [fileRow()], next_cursor: null })
+    }
+    const res = await fetchCompanionFiles(call, 'hazel', { shared_by: 'user', cursor: 'c1', limit: 25 })
+    expect(res.status).toBe('ok')
+    expect(sent).toEqual([['companion.file.list', { id: 'hazel', shared_by: 'user', cursor: 'c1', limit: 25 }]])
+
+    sent.length = 0
+    await fetchCompanionFiles(call, 'hazel', { shared_by: '' })
+    expect(sent).toEqual([['companion.file.list', { id: 'hazel' }]])
+
+    expect((await fetchCompanionFiles(async () => unknown, 'hazel')).status).toBe('unsupported')
+  })
+
+  test('mergeCompanionFiles hides elsewhere rows, deduplicates by key, and enforces row cap', () => {
+    const a1 = fileRow({ key: 'k1', name: 'newer.png' })
+    const a2 = fileRow({ key: 'k1', name: 'older.png' })
+    const remote = fileRow({ key: 'k2', name: 'other-host.png', state: 'elsewhere' })
+    const b = fileRow({ key: 'k3', name: 'report.pdf', mime: 'application/pdf' })
+    const c = fileRow({ key: 'k4', name: 'extra.txt', mime: 'text/plain' })
+
+    const first = mergeCompanionFiles([], [a1, remote, a2, b])
+    expect(first.added).toBe(2)
+    expect(first.files.map((row) => [row.key, row.name])).toEqual([['k1', 'newer.png'], ['k3', 'report.pdf']])
+
+    const capped = mergeCompanionFiles(first.files, [c], 2)
+    expect(capped.added).toBe(0)
+    expect(capped.files.map((row) => row.key)).toEqual(['k1', 'k3'])
+    expect(COMPANION_FILES_MAX_ROWS).toBe(1000)
+  })
+
+  test('loadCompanionFilesPage auto-advances past pages with only hidden elsewhere rows', async () => {
+    const cursors = []
+    const pages = {
+      '': { files: [fileRow({ key: 'e1', state: 'elsewhere' }), fileRow({ key: 'e2', state: 'elsewhere' })], next_cursor: 'p2' },
+      p2: { files: [fileRow({ key: 'e3', state: 'elsewhere' })], next_cursor: 'p3' },
+      p3: { files: [fileRow({ key: 'v1', name: 'clip.mp4', mime: 'video/mp4' })], next_cursor: 'p4' },
+    }
+    const call = async (_method, params) => {
+      cursors.push(params.cursor ?? '')
+      return ok(pages[params.cursor ?? ''])
+    }
+    const result = await loadCompanionFilesPage(call, { id: 'hazel', shared_by: '', cursor: null }, [], () => true)
+    expect(cursors).toEqual(['', 'p2', 'p3'])
+    expect(result).toMatchObject({ status: 'ok', next_cursor: 'p4' })
+    expect(result.files.map((row) => row.key)).toEqual(['v1'])
+  })
+
+  test('loadCompanionFilesPage stops on repeated cursor and drops late replies', async () => {
+    // Repeated cursor guard prevents an infinite loop.
+    let calls = 0
+    const looping = await loadCompanionFilesPage(
+      async () => {
+        calls += 1
+        return ok({ files: [fileRow({ key: `e-${calls}`, state: 'elsewhere' })], next_cursor: 'same' })
+      },
+      { id: 'hazel', shared_by: '', cursor: 'same' },
+      [],
+      () => true,
+    )
+    expect(calls).toBe(1)
+    expect(looping).toEqual({ status: 'ok', files: [], next_cursor: null })
+
+    // Late reply for another companion or filter is dropped mid-flight.
+    let active = true
+    let fetched = 0
+    const stale = await loadCompanionFilesPage(
+      async () => {
+        fetched += 1
+        active = false
+        return ok({ files: [fileRow({ key: 'e1', state: 'elsewhere' })], next_cursor: 'p2' })
+      },
+      { id: 'hazel', shared_by: 'companion', cursor: null },
+      [],
+      () => active,
+    )
+    expect(fetched).toBe(1)
+    expect(stale).toEqual({ status: 'stale' })
+  })
+
+  test('labels, formatting, accessibility text, and openability match the contract', () => {
+    const now = 1_700_000_000_000
+    const twoHoursAgo = now - 2 * 3_600_000
+    const img = fileRow({ name: 'x.png', path: '/work/x.png', mime: 'image/png', size: 1_536_000, shared_by: 'companion', shared_at_ms: twoHoursAgo })
+    expect(companionFileTypeLabel(img)).toBe('PNG')
+    expect(formatFileSize(img.size)).toBe('1.5 MB')
+    expect(companionFileMeta(img, 'Hazel', now)).toBe('Hazel · PNG · 1.5 MB · 2h ago')
+    expect(companionFileAriaLabel(img, 'Hazel', now)).toBe('Image x.png, from Hazel, 2 hours ago')
+    expect(canOpenCompanionFile(img)).toBe(true)
+
+    const earlierDoc = fileRow({
+      key: '/work/spec.pdf', name: 'spec.pdf', path: '/work/spec.pdf', mime: 'application/pdf',
+      size: null, shared_by: 'user', shared_at_ms: null, earlier: true,
+    })
+    expect(companionFileMeta(earlierDoc, 'Hazel', now)).toBe('You · PDF · Earlier conversation')
+    expect(companionFileAriaLabel(earlierDoc, 'Hazel', now)).toBe('File spec.pdf, from you, earlier conversation')
+    expect(fileMediaKind(earlierDoc)).toBeNull()
+
+    const missing = fileRow({
+      key: 'gone', name: 'old.docx', path: '/work/old.docx', mime: '', size: null,
+      shared_by: 'other', sender_name: 'Otto', state: 'missing',
+    })
+    expect(companionFileMeta(missing, 'Hazel', now)).toBe('Otto · No longer available')
+    expect(companionFileAriaLabel(missing, 'Hazel', now)).toBe('File old.docx, from Otto, no longer available')
+    expect(canOpenCompanionFile(missing)).toBe(false)
+
+    const video = fileRow({
+      key: 'att-v', kind: 'attachment', name: 'walkthrough.mp4', path: '', mime: 'video/mp4',
+      attachment_id: '0123456789abcdef0123456789abcdef', state: 'available',
+    })
+    expect(fileMediaKind(video)).toBe('video')
+    expect(canOpenCompanionFile(video)).toBe(true)
+
+    const nonVideoAttachment = fileRow({
+      key: 'att-zip', kind: 'attachment', name: 'archive.zip', path: '', mime: 'application/zip',
+      attachment_id: '0123456789abcdef0123456789abcdef', state: 'available',
+    })
+    expect(canOpenCompanionFile(nonVideoAttachment)).toBe(false)
+  })
+
+  test('readChatAttachmentImage assembles chunks and enforces maxBytes', async () => {
+    const chunk1 = btoa('hello ')
+    const chunk2 = btoa('world')
+    const calls = []
+    const res = await readChatAttachmentImage(async (method, params) => {
+      calls.push([method, params.offset, params.index])
+      if (params.offset === 0) return ok({ mime: 'image/png', total_bytes: 11, offset: 0, data: chunk1 })
+      return ok({ mime: 'image/png', total_bytes: 11, offset: 6, data: chunk2 })
+    }, { workspace_id: 'ws', local_thread_id: 't1', message_id: 'm1', index: 2 })
+
+    expect(calls).toEqual([['chat.attachment.read', 0, 2], ['chat.attachment.read', 6, 2]])
+    expect(res.status).toBe('ok')
+    expect(res.bytes).toBe(11)
+    expect(await res.blob.text()).toBe('hello world')
+
+    const tooBig = await readChatAttachmentImage(
+      async () => ok({ mime: 'image/png', total_bytes: 5_000_000, offset: 0, data: chunk1 }),
+      { workspace_id: 'ws', local_thread_id: 't1', message_id: 'm1', index: 0 },
+      1024,
+    )
+    expect(tooBig).toEqual({ status: 'too_large' })
   })
 })

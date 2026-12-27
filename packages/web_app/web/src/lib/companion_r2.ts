@@ -8,9 +8,11 @@
 /// (`chat.links.list` for crew, the snapshot's approvals for Needs you,
 /// `schedule.list` for routines).
 
+import { fileCitationName } from './citations'
 import { crewStatusPill, type Companion, type CrewLink } from './companion'
 import { toolRefused } from './companion_change'
 import { parseChatHost, type ChatHost } from './connections'
+import { extOf, mediaKind } from './file_preview'
 import { unwrapResult } from './live'
 import type { RpcEnvelope } from './types'
 
@@ -618,6 +620,349 @@ export async function saveSkillDraft(
     }
     return { status: 'error', message: error instanceof Error ? error.message : 'Could not save skill' }
   }
+}
+
+// ---- Files ---------------------------------------------------------------------
+
+export const COMPANION_FILES_CAPABILITY = 'companion.files.v1'
+export const COMPANION_FILES_UNSUPPORTED = 'Update Verde on this machine to see shared files.'
+export const COMPANION_FILES_MAX_ROWS = 1000
+const MAX_EMPTY_FILE_PAGES = 25
+const ATTACHMENT_CHUNK_BYTES = 512 * 1024
+const ATTACHMENT_MAX_IMAGE_BYTES = 16 * 1024 * 1024
+
+export type CompanionFileKind = 'path' | 'image' | 'attachment'
+export type CompanionFileSender = 'companion' | 'user' | 'other'
+export type CompanionFileState = 'available' | 'missing' | 'elsewhere'
+export type CompanionFilesFilter = '' | 'companion' | 'user'
+
+export interface CompanionFile {
+  key: string
+  kind: CompanionFileKind
+  name: string
+  path: string
+  mime: string
+  size: number | null
+  shared_by: CompanionFileSender
+  sender_name: string
+  shared_at_ms: number | null
+  earlier: boolean
+  workspace_id: string
+  local_thread_id: string
+  message_id: string
+  image_index: number | null
+  attachment_id: string
+  state: CompanionFileState
+}
+
+export interface CompanionFilesPage {
+  files: CompanionFile[]
+  next_cursor: string | null
+}
+
+const nullableNonNegInt = (value: unknown): number | null =>
+  typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : null
+
+const nullablePosInt = (value: unknown): number | null =>
+  typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.floor(value) : null
+
+export function parseCompanionFiles(result: unknown): CompanionFilesPage {
+  const root = record(result)
+  const rows = Array.isArray(root.files) ? (root.files as unknown[]) : []
+  const files: CompanionFile[] = []
+  for (const raw of rows) {
+    const row = record(raw)
+    const key = text(row.key)
+    if (!key) continue
+    const path = text(row.path)
+    const kind: CompanionFileKind =
+      row.kind === 'path' || row.kind === 'image' || row.kind === 'attachment'
+        ? row.kind
+        : path ? 'path' : 'attachment'
+    const shared_by: CompanionFileSender =
+      row.shared_by === 'companion' || row.shared_by === 'user' || row.shared_by === 'other'
+        ? row.shared_by
+        : 'other'
+    const state: CompanionFileState =
+      row.state === 'available' || row.state === 'missing' || row.state === 'elsewhere'
+        ? row.state
+        : 'missing'
+    const name = text(row.name) || (path ? fileCitationName(path) : '') || 'File'
+    files.push({
+      key,
+      kind,
+      name,
+      path,
+      mime: text(row.mime),
+      size: nullableNonNegInt(row.size),
+      shared_by,
+      sender_name: text(row.sender_name),
+      shared_at_ms: nullablePosInt(row.shared_at_ms),
+      earlier: row.earlier === true,
+      workspace_id: text(row.workspace_id),
+      local_thread_id: text(row.local_thread_id) || text(row.thread_id),
+      message_id: text(row.message_id),
+      image_index: nullableNonNegInt(row.image_index),
+      attachment_id: text(row.attachment_id),
+      state,
+    })
+  }
+  return { files, next_cursor: nullableText(root.next_cursor) }
+}
+
+export function fetchCompanionFiles(
+  call: Call,
+  id: string,
+  options: { shared_by?: CompanionFilesFilter; cursor?: string | null; limit?: number } = {},
+): Promise<R2Read<CompanionFilesPage>> {
+  const params: Record<string, unknown> = { id }
+  if (options.shared_by === 'companion' || options.shared_by === 'user') params.shared_by = options.shared_by
+  if (options.cursor) params.cursor = options.cursor
+  if (typeof options.limit === 'number' && Number.isFinite(options.limit)) params.limit = Math.floor(options.limit)
+  return read(call, 'companion.file.list', params, parseCompanionFiles)
+}
+
+/// Filters out `elsewhere` rows (hidden on the web), de-duplicates by `key`
+/// keeping the first (newest) entry, and enforces the row cap.
+export function mergeCompanionFiles(
+  existing: readonly CompanionFile[],
+  incoming: readonly CompanionFile[],
+  maxRows = COMPANION_FILES_MAX_ROWS,
+): { files: CompanionFile[]; added: number } {
+  const seen = new Set<string>()
+  const out: CompanionFile[] = []
+  for (const row of existing) {
+    if (out.length >= maxRows) break
+    if (row.state === 'elsewhere' || seen.has(row.key)) continue
+    seen.add(row.key)
+    out.push(row)
+  }
+  let added = 0
+  for (const row of incoming) {
+    if (out.length >= maxRows) break
+    if (row.state === 'elsewhere' || seen.has(row.key)) continue
+    seen.add(row.key)
+    out.push(row)
+    added += 1
+  }
+  return { files: out, added }
+}
+
+export type CompanionFilesPageLoad =
+  | { status: 'ok'; files: CompanionFile[]; next_cursor: string | null }
+  | { status: 'unsupported' }
+  | { status: 'error'; message: string; next_cursor: string | null }
+  | { status: 'stale' }
+
+/// Loads the next visible page of companion files, automatically advancing
+/// past pages that contain only hidden (`elsewhere`) or duplicate rows.
+/// Drops the result immediately if `isCurrent()` turns false while waiting.
+export async function loadCompanionFilesPage(
+  call: Call,
+  request: { id: string; shared_by: CompanionFilesFilter; cursor: string | null; limit?: number },
+  existing: readonly CompanionFile[],
+  isCurrent: () => boolean,
+  maxRows = COMPANION_FILES_MAX_ROWS,
+): Promise<CompanionFilesPageLoad> {
+  let cursor = request.cursor
+  let merged = existing
+  let emptyPages = 0
+  const visitedCursors = new Set<string>()
+  if (cursor) visitedCursors.add(cursor)
+
+  while (true) {
+    const response = await fetchCompanionFiles(call, request.id, {
+      shared_by: request.shared_by,
+      cursor,
+      limit: request.limit,
+    })
+    if (!isCurrent()) return { status: 'stale' }
+    if (response.status === 'unsupported') return { status: 'unsupported' }
+    if (response.status === 'error') return { status: 'error', message: response.message, next_cursor: cursor }
+
+    const next = mergeCompanionFiles(merged, response.value.files, maxRows)
+    merged = next.files
+    const nextCursor = response.value.next_cursor
+    const atCap = merged.length >= maxRows
+
+    if (next.added > 0 || !nextCursor || atCap) {
+      return { status: 'ok', files: [...merged], next_cursor: atCap ? null : nextCursor }
+    }
+    if (visitedCursors.has(nextCursor) || ++emptyPages >= MAX_EMPTY_FILE_PAGES) {
+      return { status: 'ok', files: [...merged], next_cursor: null }
+    }
+    visitedCursors.add(nextCursor)
+    cursor = nextCursor
+  }
+}
+
+/// Whether a file row is an image or video (from kind, mime, path or name).
+export function fileMediaKind(file: Pick<CompanionFile, 'kind' | 'mime' | 'path' | 'name'>): 'image' | 'video' | null {
+  if (file.kind === 'image') return 'image'
+  const mime = file.mime.toLowerCase()
+  if (mime.startsWith('image/')) return 'image'
+  if (mime.startsWith('video/')) return 'video'
+  return mediaKind(file.path) ?? mediaKind(file.name)
+}
+
+/// Whether clicking a row opens a viewer/player.
+export function canOpenCompanionFile(file: CompanionFile): boolean {
+  if (file.state !== 'available') return false
+  if (file.kind === 'path') return Boolean(file.path)
+  if (file.kind === 'image') {
+    return Boolean(file.workspace_id && file.local_thread_id && file.message_id && file.image_index !== null)
+  }
+  return Boolean(file.attachment_id && file.workspace_id && file.local_thread_id && fileMediaKind(file) === 'video')
+}
+
+const MIME_TYPE_LABELS: Record<string, string> = {
+  'application/pdf': 'PDF',
+  'text/plain': 'TXT',
+  'text/markdown': 'MD',
+  'application/json': 'JSON',
+  'image/jpeg': 'JPEG',
+  'image/png': 'PNG',
+  'image/webp': 'WEBP',
+  'image/gif': 'GIF',
+  'image/svg+xml': 'SVG',
+  'video/mp4': 'MP4',
+  'video/quicktime': 'MOV',
+  'video/webm': 'WEBM',
+}
+
+/// Short uppercase file type label (e.g. "PNG", "PDF", "MP4"), or "" if unknown.
+export function companionFileTypeLabel(file: Pick<CompanionFile, 'name' | 'path' | 'mime'>): string {
+  const ext = extOf(file.name) || extOf(file.path)
+  if (ext && /^[a-z0-9]{1,6}$/.test(ext)) return ext.toUpperCase()
+  const mime = file.mime.toLowerCase().split(';')[0]!.trim()
+  if (MIME_TYPE_LABELS[mime]) return MIME_TYPE_LABELS[mime]!
+  const slash = mime.indexOf('/')
+  if (slash > 0) {
+    const sub = mime.slice(slash + 1).replace(/^x-/, '')
+    if (/^[a-z0-9]{1,6}$/.test(sub)) return sub.toUpperCase()
+  }
+  return ''
+}
+
+/// Compact human-readable byte size, or "" when null/unknown.
+export function formatFileSize(bytes: number | null): string {
+  if (bytes === null || !Number.isFinite(bytes) || bytes < 0) return ''
+  if (bytes < 1024) return `${Math.floor(bytes)} B`
+  const units = ['KB', 'MB', 'GB', 'TB']
+  let value = bytes / 1024
+  let unit = 0
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024
+    unit += 1
+  }
+  const rounded = value >= 10 ? Math.round(value) : Math.round(value * 10) / 10
+  return `${rounded} ${units[unit]!}`
+}
+
+export function companionFileSenderLabel(file: Pick<CompanionFile, 'shared_by' | 'sender_name'>, companionName: string): string {
+  if (file.shared_by === 'user') return 'You'
+  if (file.shared_by === 'companion') return companionName
+  return file.sender_name
+}
+
+/// Second line of a Files row:
+/// - available: `<who> · <TYPE> · <size> · <when>` (+ `Earlier conversation` when earlier)
+/// - missing: `<who> · No longer available` (+ `Earlier conversation` when earlier)
+export function companionFileMeta(file: CompanionFile, companionName: string, now = Date.now()): string {
+  const who = companionFileSenderLabel(file, companionName)
+  if (file.state === 'missing') {
+    return [who, 'No longer available', file.earlier ? 'Earlier conversation' : ''].filter(Boolean).join(' · ')
+  }
+  const type = companionFileTypeLabel(file)
+  const size = formatFileSize(file.size)
+  const when = file.shared_at_ms ? relativeTime(file.shared_at_ms, now) : ''
+  return [who, type, size, when, file.earlier ? 'Earlier conversation' : ''].filter(Boolean).join(' · ')
+}
+
+function relativeTimeLong(ms: number, now = Date.now()): string {
+  if (!ms) return ''
+  const abs = Math.abs(ms - now)
+  if (abs < 60_000) return 'just now'
+  if (abs < 3_600_000) {
+    const minutes = Math.max(1, Math.round(abs / 60_000))
+    return `${minutes} ${minutes === 1 ? 'minute' : 'minutes'} ago`
+  }
+  if (abs < 86_400_000) {
+    const hours = Math.max(1, Math.round(abs / 3_600_000))
+    return `${hours} ${hours === 1 ? 'hour' : 'hours'} ago`
+  }
+  const days = Math.max(1, Math.round(abs / 86_400_000))
+  return `${days} ${days === 1 ? 'day' : 'days'} ago`
+}
+
+/// Accessible label for a Files row, e.g. "Image x.png, from Hazel, 2 hours ago".
+export function companionFileAriaLabel(file: CompanionFile, companionName: string, now = Date.now()): string {
+  const media = fileMediaKind(file)
+  const noun = media === 'image' ? 'Image' : media === 'video' ? 'Video' : 'File'
+  const who = companionFileSenderLabel(file, companionName)
+  const from = who === 'You' ? 'from you' : who ? `from ${who}` : ''
+  const parts = [`${noun} ${file.name}`, from]
+  if (file.state === 'missing') {
+    parts.push('no longer available')
+  } else if (file.shared_at_ms) {
+    parts.push(relativeTimeLong(file.shared_at_ms, now))
+  }
+  if (file.earlier) parts.push('earlier conversation')
+  return parts.filter(Boolean).join(', ')
+}
+
+export type AttachmentImageRead =
+  | { status: 'ok'; blob: Blob; mime: string; bytes: number }
+  | { status: 'too_large' }
+  | { status: 'error'; message: string }
+
+function decodeBase64(encoded: string): Uint8Array {
+  const binary = atob(encoded)
+  const bytes = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i)
+  return bytes
+}
+
+/// Reads an attached image from `chat.attachment.read` in bounded chunks.
+export async function readChatAttachmentImage(
+  call: Call,
+  target: { workspace_id: string; local_thread_id: string; message_id: string; index: number },
+  maxBytes = ATTACHMENT_MAX_IMAGE_BYTES,
+): Promise<AttachmentImageRead> {
+  const chunks: BlobPart[] = []
+  let offset = 0
+  let total = 0
+  let mime = 'image/png'
+
+  while (true) {
+    const response = await call('chat.attachment.read', {
+      workspace_id: target.workspace_id,
+      local_thread_id: target.local_thread_id,
+      message_id: target.message_id,
+      index: target.index,
+      offset,
+      length: ATTACHMENT_CHUNK_BYTES,
+    })
+    if (failed(response)) {
+      return { status: 'error', message: response.error?.message ?? 'Could not load image' }
+    }
+    const payload = record(unwrapResult<unknown>(response))
+    const reportedMime = text(payload.mime)
+    if (reportedMime) mime = reportedMime
+    const totalBytes = nullableNonNegInt(payload.total_bytes) ?? 0
+    if (totalBytes <= 0) return { status: 'error', message: 'Image is empty' }
+    if (totalBytes > maxBytes) return { status: 'too_large' }
+    total = totalBytes
+    const encoded = text(payload.data)
+    if (!encoded) return { status: 'error', message: 'Image data missing' }
+    const bytes = decodeBase64(encoded)
+    if (bytes.byteLength === 0) return { status: 'error', message: 'Image data missing' }
+    chunks.push(bytes as BlobPart)
+    offset += bytes.byteLength
+    if (offset >= total) break
+  }
+
+  return { status: 'ok', blob: new Blob(chunks, { type: mime }), mime, bytes: offset }
 }
 
 // ---- Routines (schedule.*) ------------------------------------------------------

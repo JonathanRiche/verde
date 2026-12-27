@@ -15,7 +15,15 @@ let runtimeTarget: Readonly<RuntimeRequestTarget> | null = null
 let runtimeTargetBootstrap: Promise<Readonly<RuntimeRequestTarget>> | null = null
 let runtimeIdentityRejected = false
 const [supportsMidTaskReplies, setSupportsMidTaskReplies] = createSignal(false)
-export { supportsMidTaskReplies }
+const [runtimeCapabilities, setRuntimeCapabilities] = createSignal<readonly string[] | null>(null)
+export { supportsMidTaskReplies, runtimeCapabilities }
+
+/// Returns true/false once `core.status` has reported `runtime_capabilities`,
+/// or null before that status is known.
+export function hasRuntimeCapability(capability: string): boolean | null {
+  const caps = runtimeCapabilities()
+  return caps === null ? null : caps.includes(capability)
+}
 
 export class LiveClient {
   private ws: WebSocket | null = null
@@ -254,7 +262,9 @@ function rememberRuntimeTarget(status: unknown): Readonly<RuntimeRequestTarget> 
   }
 
   if (!runtimeTarget) runtimeTarget = Object.freeze({ runtime_id, instance_id })
-  setSupportsMidTaskReplies(capabilities.includes('chat.mid_task_reply.v1'))
+  const capStrings = capabilities.filter((item): item is string => typeof item === 'string')
+  setRuntimeCapabilities(capStrings)
+  setSupportsMidTaskReplies(capStrings.includes('chat.mid_task_reply.v1'))
   return runtimeTarget
 }
 
@@ -275,6 +285,7 @@ function statusResult(status: unknown): Record<string, unknown> | null {
 /// Clears page-lifetime identity state between transport security tests.
 export function resetRuntimeIdentityForTests(): void {
   setSupportsMidTaskReplies(false)
+  setRuntimeCapabilities(null)
   runtimeTarget = null
   runtimeTargetBootstrap = null
   runtimeIdentityRejected = false
