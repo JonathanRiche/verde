@@ -298,10 +298,12 @@ pub fn lineAlloc(allocator: std.mem.Allocator, ended: Ended) !?[]u8 {
 
 /// Whether a supervised chat still has to say that it had full access before.
 /// It says so once, unless something with full access has begun beside `use`.
+/// In Verde's own Codex never: there the next message ends what has begun.
 pub fn sayNow(use: *const Use) bool {
     mutex.lock();
     defer mutex.unlock();
     const chat = use.chat orelse return false;
+    if (chat.server != 0) return false;
     defer chat.sent = false;
     return chat.noted();
 }
@@ -337,6 +339,27 @@ pub fn atWork(server: u64, thread_id: []const u8) bool {
 fn known(server: u64, thread_id: []const u8) ?*Chat {
     const chat = chats.get(thread_id) orelse return null;
     return if (chat.server == server) chat else null;
+}
+
+test "what gets full access beside a supervised message is ended by the next one" {
+    // Zero is a Codex that Verde didn't start and ends nothing in.
+    for ([_]u64{ 0, 1 }) |server| {
+        var message: Use = .{};
+        var command: Use = .{};
+        defer for ([_]*Use{ &message, &command }) |use| use.release();
+        try std.testing.expect(try take(server, "beside", &message, .message, false) == .use);
+        try std.testing.expect(try take(server, "beside", &command, .command, true) == .use);
+        command.sent = true;
+        command.release();
+        try std.testing.expectEqual(server == 0, sayNow(&message));
+        try std.testing.expect(!sayNow(&message));
+        message.release();
+        const next = try take(server, "beside", &message, .message, false);
+        try std.testing.expectEqual(server != 0, next == .first_supervised);
+        if (next == .first_supervised) switched(&message, true);
+        message.release();
+        try std.testing.expect(!chats.contains("beside"));
+    }
 }
 
 test "one place decides who may use a Codex chat now" {
