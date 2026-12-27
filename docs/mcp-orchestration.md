@@ -55,18 +55,22 @@ result's `access_mode` says what the chat got, and `access_note` why.
   works inside its sandbox without asking, and asks you when it needs more. If
   Codex doesn't confirm that you are the one who answers, the message isn't sent
   and the chat says why.
-- Verde's own tools act outside every sandbox. Most agents ask you before they
-  use one in a supervised chat. Codex, Pi and custom agents don't, so there
-  Verde refuses the tools that would need your yes, and says what you can do
-  instead: typing into a terminal, starting and stopping processes, closing a
-  pane the chat didn't open, publishing, and changing or running schedules.
-  Writing into a chat that has full access is refused as well. Reading, opening
-  supervised chats and reporting stay.
-- The browser is yours and signed in, so Verde itself asks you before a
-  supervised chat uses it, whichever agent works there. Agents that ask before
-  every tool keep doing so; that question comes first. The request
-  is an ordinary one in the chat. It names the page and the computer the browser
-  is on.
+- Verde's own tools act outside every sandbox, so Verde itself asks you before a
+  supervised chat uses one that acts with your rights, whichever agent works
+  there: typing into a terminal, starting and stopping processes, closing a pane
+  the chat didn't open, publishing, changing or running schedules, and writing
+  into a chat that has full access. The request is an ordinary one in the chat.
+  Agents that ask before every tool keep doing so; that question comes first. If
+  you allowed an agent Verde's tools for good, it stops asking, and Verde still
+  does. Reading, opening supervised chats and reporting need no yes.
+  - Each yes counts for one call, with exactly what the request shows: the text,
+    the command, the files, the message. An Enter right after an approved text
+    belongs to it. If the command of a process changes while you are asked,
+    Verde asks again.
+  - Where there is no running turn to ask in, the tool is refused and the agent
+    is told what you can do instead.
+- The browser is yours and signed in, so Verde asks there too. The request names
+  the page and the computer the browser is on.
   - One yes counts for one site (scheme, name and port) in one browser pane until
     the turn ends, or until another agent sends the chat a message in between.
     The first covers reading the page and taking pictures of it. The first click
@@ -111,9 +115,6 @@ result's `access_mode` says what the chat got, and `access_note` why.
     agents from you, so an agent with a shell outside its sandbox can pair a new
     device with it.
   - A request that a program sends straight to the daemon's socket.
-  - A lasting permission you gave an agent for one of Verde's tools. Then the
-    agent doesn't ask any more, and no card comes. The limits for every
-    supervised chat above still hold.
 - Verde can't make Pi and custom agents ask before they act. Where a chat would
   have to be supervised, these are refused rather than opened as supervised in
   name only. OpenCode is refused there as well.

@@ -277,22 +277,21 @@ pub const AgentUse = enum { as_today, marked, refused };
 pub fn agentUse(method: []const u8, params: std.json.Value) AgentUse {
     for ([_][]const u8{
         // Notes and dates of a companion, which the user reads and can undo.
-        "companion.memory.remember", "companion.journal.append",      "companion.commitment.create", "companion.commitment.update",  "companion.snapshot.set",
+        "companion.memory.remember", "companion.journal.append", "companion.commitment.create",   "companion.commitment.update", "companion.snapshot.set",
         // Its own chat, and the ones that work for it.
-        "chat.question.create",      "chat.question.get",             "chat.question.received",      "chat.question.release",        "chat.tasks.blocked",
-        "chat.tasks.milestone",      "chat.tasks.retitle",            "chat.links.create",           "chat.links.clear",             "chat.thread.agent_review",
-        "chat.message.react",        "chat.turn.cancel",              "chat.draft.set",              "chat.issue.link",              "chat.attachment.create",
+        "chat.question.create",      "chat.question.get",        "chat.question.received",        "chat.question.release",       "chat.tasks.blocked",
+        "chat.tasks.milestone",      "chat.tasks.retitle",       "chat.links.create",             "chat.links.clear",            "chat.thread.agent_review",
+        "chat.message.react",        "chat.turn.cancel",         "chat.draft.set",                "chat.issue.link",             "chat.attachment.create",
         "chat.attachment.append",    "chat.attachment.commit",
         // Reading that no paired device does this way.
-               "chat.attachment.video",       "chat.rewind.preview",          "chat.reasoning.check",
-        "chat.private.filter",       "chat.tool.check",               "chat.page.yes",               "device.client_info.get",       "remote.hosts.list",
-        "workspace.processes",       "workspace.checkCommand",        "process.inspect",             "process.wait",                 "process.logs",
-        "provider.auth.status",      "provider.integrations.inspect", "provider.thread.read",        "browser.history.query",
+          "chat.attachment.video",         "chat.rewind.preview",         "chat.reasoning.check",
+        "chat.private.filter",       "chat.tool.check",          "chat.page.yes",                 "chat.tool.yes",               "device.client_info.get",
+        "remote.hosts.list",         "workspace.processes",      "workspace.checkCommand",        "process.inspect",             "process.wait",
+        "process.logs",              "provider.auth.status",     "provider.integrations.inspect", "provider.thread.read",        "browser.history.query",
         // Whose turn it is at a shared thing, and what a connection needs.
-               "lease.check",
-        "lease.acquire",             "lease.renew",                   "lease.release",               "workspace.acquireLease",       "workspace.releaseLease",
-        "daemon.client.heartbeat",   "daemon.client.close",           "daemon.notifications",        "core.subscribe",               "core.unsubscribe",
-        "surface.upsert",            "surface.clear",                 "surface.completion.observe",  "surface.commitProof.classify",
+        "lease.check",               "lease.acquire",            "lease.renew",                   "lease.release",               "workspace.acquireLease",
+        "workspace.releaseLease",    "daemon.client.heartbeat",  "daemon.client.close",           "daemon.notifications",        "core.subscribe",
+        "core.unsubscribe",          "surface.upsert",           "surface.clear",                 "surface.completion.observe",  "surface.commitProof.classify",
     }) |name| if (std.mem.eql(u8, method, name)) return .as_today;
     for ([_][]const u8{
         "chat.turn.start", "chat.turn.steer",    "chat.turn.mid_task_reply", "chat.followup", "chat.thread.upsert",
