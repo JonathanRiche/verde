@@ -63,6 +63,8 @@ pub const Refusal = error{
     CodexChatSwitching,
     CodexChatLowered,
     CodexChatAccessUnknown,
+    CodexNotAllEnded,
+    CodexCannotEnd,
 };
 
 pub fn refusalText(err: anyerror) ?[]const u8 {
@@ -84,6 +86,8 @@ pub fn refusalText(err: anyerror) ?[]const u8 {
         // For a command. A message goes out supervised instead.
         error.CodexChatLowered => "This chat is supervised now. The command wasn't run.",
         error.CodexChatAccessUnknown => "Verde couldn't read this chat's access. The command wasn't run.",
+        error.CodexNotAllEnded => "Not sent. Before this chat goes on supervised, Verde has to end what it started with full access, and that didn't work in time. Something may still be running with full access. Wait a moment and send again, or start a new chat.",
+        error.CodexCannotEnd => "Not sent. Something this chat started with full access may still be running, and Codex can't end it. To end it, run `verde daemon restart --force` in a terminal outside Verde, then send the message again. That restarts Verde's background service and also ends all running chats and terminals.",
         else => null,
     };
 }

@@ -8,6 +8,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const zqlite = @import("zqlite");
+const codex_full_access = @import("../providers/codex_full_access.zig");
 const harness = @import("../providers/harness.zig");
 const headless = @import("headless");
 const session_protocol = headless.session_protocol;
@@ -3383,6 +3384,7 @@ pub const Daemon = struct {
         }
         if (self.countLiveManagedProcesses() != 0) return true;
         if (self.registry_jobs.len() != 0) return true;
+        if (codex_full_access.anySwitch()) return true;
         // Active leases normally keep the daemon alive. During a store-backed
         // prepare drain they transfer via SQLite, so they must not block exit.
         if (!(self.store_service != null and self.shutdown_requested)) {
@@ -7171,7 +7173,9 @@ pub const Daemon = struct {
         // in_flight counts mutators only (not daemon.storeStatus), so this field
         // stays truthful under the concurrent transport (M5-P3).
         if (self.store_service) |service| {
-            const store_writes_in_flight = service.in_flight.load(.monotonic);
+            // A Codex chat that is being switched to supervised is over soon as
+            // well.
+            const store_writes_in_flight = service.in_flight.load(.monotonic) + @intFromBool(codex_full_access.anySwitch());
             if (store_writes_in_flight > 0) {
                 return prepareShutdownStoreRefusalResponse(self, id_value, store_writes_in_flight);
             }
@@ -40416,6 +40420,34 @@ test "a turn with full access is told what its chat has by now" {
     try std.testing.expectEqual(@as(usize, 0), daemon.store_service.?.in_flight.load(.monotonic));
     daemon.accepting_mutations = false;
     try std.testing.expectEqual(harness.types.ChatAccess.unknown, chatSinkAccess(turn));
+}
+
+test "Verde doesn't end Codex while it switches a chat to supervised" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var daemon = Daemon.init(allocator);
+    defer daemon.deinit();
+    try attachTestStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    // The command of a chat: no turn shows that something is at work.
+    var command: codex_full_access.Use = .{};
+    _ = try codex_full_access.take(1, "closing", &command, .command, true);
+    command.sent = true;
+    command.release();
+    _ = try codex_full_access.take(1, "closing", &command, .command, false);
+    defer command.release();
+    for ([_]bool{ true, false }) |switches| {
+        if (!switches) codex_full_access.switched(&command, true);
+        try std.testing.expectEqual(switches, daemon.hasLiveKeepAliveState());
+        const answer = try daemon.prepareShutdownResponse(.null, .{ .object = .empty });
+        defer allocator.free(answer);
+        // The app asks again by itself for this one.
+        try std.testing.expectEqual(switches, std.mem.indexOf(u8, answer, "\"store_writes_in_flight\":1") != null);
+        try std.testing.expectEqual(switches, daemon.accepting_mutations);
+    }
 }
 
 test "durable reads decode canonical and historical daemon chat role codes" {

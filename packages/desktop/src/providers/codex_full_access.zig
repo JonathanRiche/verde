@@ -71,6 +71,8 @@ const Chat = struct {
     /// Something was sent with full access, and no switch ended that since.
     sent: bool = false,
     switching: ?*Use = null,
+    /// Something with full access may still run that Codex can't end.
+    unended: bool = false,
     uses: ?*Use = null,
     shorts: usize = 0,
     /// False once a newer app-server has the chat.
@@ -108,13 +110,14 @@ var chats: std.StringHashMapUnmanaged(*Chat) = .empty;
 /// The one place that decides who may use a chat now. To be called before
 /// anything of the chat is loaded or sent. `use` counts from here on if the
 /// answer lets it go on.
-pub fn take(server: u64, thread_id: []const u8, use: *Use, kind: Kind, full_access: bool) error{ OutOfMemory, CodexChatBusy, CodexChatSwitching }!Answer {
+pub fn take(server: u64, thread_id: []const u8, use: *Use, kind: Kind, full_access: bool) error{ OutOfMemory, CodexChatBusy, CodexChatSwitching, CodexCannotEnd }!Answer {
     mutex.lock();
     defer mutex.unlock();
     std.debug.assert(use.chat == null);
     const chat = try chatOf(server, thread_id);
     defer chat.forgetIfIdle();
     if (chat.switching != null) return if (kind == .message) .{ .waits_for = null } else error.CodexChatSwitching;
+    if (!full_access and chat.unended) return error.CodexCannotEnd;
     // Whatever is at work in such a chat may have begun with full access.
     if (!full_access and chat.noted()) if (chat.blocker()) |other|
         return if (kind == .message) .{ .waits_for = other } else error.CodexChatBusy;
@@ -154,6 +157,51 @@ pub fn switched(use: *Use, ended_all: bool) void {
     std.debug.assert(chat.switching == use);
     chat.switching = null;
     if (ended_all) chat.sent = false;
+}
+
+/// Until this app-server ends, the chat takes nothing supervised any more.
+pub fn cannotEnd(use: *Use) void {
+    mutex.lock();
+    defer mutex.unlock();
+    use.chat.?.unended = true;
+}
+
+pub fn shortsAreOver(use: *const Use) bool {
+    mutex.lock();
+    defer mutex.unlock();
+    return use.chat.?.shorts == 0;
+}
+
+/// Whether some chat is being switched over. Codex mustn't be ended then: the
+/// chat may be archived for the moment.
+pub fn anySwitch() bool {
+    mutex.lock();
+    defer mutex.unlock();
+    var each = chats.valueIterator();
+    while (each.next()) |chat| if (chat.*.switching != null) return true;
+    return false;
+}
+
+/// What the person reads after a switch. Null when nothing was left to end.
+/// `commands` is null when this Codex doesn't say what runs.
+pub fn lineAlloc(allocator: std.mem.Allocator, agents: usize, commands: ?usize) !?[]u8 {
+    if (agents == 0 and commands == 0) return null;
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    const text = &out.writer;
+    try text.writeAll("Before going on supervised, Verde ended ");
+    if (agents == 0 and commands == null) {
+        try text.writeAll("the background commands this chat may still have had.");
+    } else {
+        try text.writeAll("the sub-agents and background commands this chat still had: ");
+        if (agents != 0) try text.print("{d} sub-agent{s}", .{ agents, if (agents == 1) "" else "s" });
+        if (commands) |count| {
+            if (count != 0) try text.print("{s}{d} command{s}", .{ if (agents == 0) "" else " and ", count, if (count == 1) "" else "s" });
+        } else try text.writeAll(" and its background commands");
+        try text.writeAll(".");
+    }
+    try text.writeAll(" Unfinished work was stopped; what was already done stays. A program that was started to run on its own may still be running with full access.");
+    return try out.toOwnedSlice();
 }
 
 /// Whether a supervised chat still has to say that it had full access before.
@@ -256,6 +304,26 @@ test "one place decides who may use a Codex chat now" {
         try std.testing.expectEqual(answer != .waits_for, use.chat != null);
     };
 
+    // What Codex can't end stays, and only full access goes on beside it.
+    {
+        var use: Use = .{};
+        _ = try take(1, "table", &use, .message, true);
+        use.sent = true;
+        use.release();
+        _ = try take(1, "table", &use, .message, false);
+        try std.testing.expect(anySwitch());
+        cannotEnd(&use);
+        use.release();
+        try std.testing.expect(!anySwitch());
+        for (people) |who| if (take(1, "table", &use, who.kind, who.full_access)) |answer| {
+            try std.testing.expect(who.full_access and answer == .use);
+            use.release();
+        } else |err| try std.testing.expect(!who.full_access and err == error.CodexCannotEnd);
+        // The next app-server knows nothing of it.
+        try std.testing.expect(try take(2, "table", &use, .message, false) == .use);
+        use.release();
+    }
+
     // Only what was sent stays, whoever is at work beside it.
     for ([_]bool{ false, true }) |sent| {
         var one: Use = .{};
@@ -279,4 +347,20 @@ test "one place decides who may use a Codex chat now" {
     try std.testing.expect(atWork(2, "servers"));
     new.release();
     try std.testing.expect(!chats.contains("servers"));
+}
+
+test "the person reads what a switch to supervised ended" {
+    for ([_]struct { usize, ?usize, ?[]const u8 }{
+        .{ 0, 0, null },
+        .{ 0, null, "Before going on supervised, Verde ended the background commands this chat may still have had. Unfinished" },
+        .{ 0, 1, "Before going on supervised, Verde ended the sub-agents and background commands this chat still had: 1 command. Unfinished" },
+        .{ 1, 0, "had: 1 sub-agent. Unfinished" },
+        .{ 2, 3, "had: 2 sub-agents and 3 commands. Unfinished" },
+        .{ 2, null, "had: 2 sub-agents and its background commands. Unfinished" },
+    }) |case| {
+        const line = try lineAlloc(std.testing.allocator, case[0], case[1]);
+        defer if (line) |text| std.testing.allocator.free(text);
+        try std.testing.expectEqual(case[2] == null, line == null);
+        if (line) |text| try std.testing.expect(std.mem.indexOf(u8, text, case[2].?) != null);
+    }
 }
