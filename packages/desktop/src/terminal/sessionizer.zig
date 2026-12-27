@@ -58360,6 +58360,12 @@ test "once a Stop is confirmed, no request that wasn't let through before gets a
             defer person.join();
             // Before, between and after the two answers.
             for (0..number % 20) |_| std.Thread.yield() catch {};
+            // How far they are by then depends on the machine. Sometimes both
+            // have to be through, for the check at the end.
+            if (number % 20 == 19) for (0..10_000) |_| {
+                if (round.before.load(.monotonic) == 2) break;
+                std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+            };
             const confirmed = testPrRpc(&t.daemon, arena, "chat.turn.cancel", .{ .turn_id = ApprovalQueueTest.TURN });
             round.stopped.store(true, .release);
             try std.testing.expectEqualStrings("", testPrErrorCode(try confirmed));
@@ -58369,7 +58375,8 @@ test "once a Stop is confirmed, no request that wasn't let through before gets a
         before += round.before.load(.monotonic);
         t.worksAgain();
     }
-    // Some got through, or this tried nothing.
+    errdefer std.debug.print("{d} got through\n", .{before});
+    // Some got through and some didn't, or this tried nothing.
     try std.testing.expect(before > 0 and before < 600);
 }
 
