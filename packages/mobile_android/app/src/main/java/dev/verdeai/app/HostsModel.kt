@@ -128,7 +128,10 @@ internal class HostsModel(private val store: SecureStore,
             } }
             try { pairing.coreHost().operations.collect { value ->
                 row(saved.id) { it.copy(operation=value?.data?.items?.find { op -> op.intent_id == operations[saved.id] }) }
-            } } catch (_: Exception) { row(saved.id) { it.copy(fatal=true) } }
+            } }
+            // Reopening or removing the host ends this observer; that isn't a failed connection.
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { row(saved.id) { it.copy(fatal=true) } }
         }
     }
     private fun reopen(id: String) {

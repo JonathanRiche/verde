@@ -20,6 +20,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk=[35])
@@ -40,11 +41,11 @@ class HostsScreenTest {
         for (id in listOf("alpha","beta")) for (record in listOf("credential","profile"))
             store.values["vc/1/$id/$record"]="Zml4dHVyZQ=="
     }
-    private fun launch(waitReady: Boolean = true) {
+    private fun launch(waitReady: Boolean = true, cache: ViewCache? = null) {
         compose.runOnUiThread {
             model=ViewModelProvider(models, object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")
-                override fun <T : ViewModel> create(modelClass: Class<T>): T = HostsModel(store) { saved ->
+                override fun <T : ViewModel> create(modelClass: Class<T>): T = HostsModel(store, cache=cache) { saved ->
                     val fake=FakeCore(saved, offline, revoked).also(cores::add)
                     CoreHost.create(dev.verdeai.core.Config(1,saved.id,saved.label,null,null,1,"",0uL),
                         EffectExecutor(store,saved.id),fake)
@@ -118,6 +119,24 @@ class HostsScreenTest {
         assertFalse(store.values.containsKey("vc/1/alpha/credential"))
         assertTrue(store.values.containsKey("vc/1/beta/credential"))
         assertFalse(cores.single { it.saved.id == "beta" }.events.any { it is EventForgetHost })
+    }
+    @Test fun aForgottenHostNeverSaysItsConnectionFailedOnItsWayOut() {
+        // Its cached chats are cleared twice: as the pairing goes, then as the entry leaves the list.
+        val clears=AtomicInteger()
+        val lastClear=CompletableDeferred<Unit>()
+        val views=object : SecureStore {
+            override suspend fun get(key: String): String? = null
+            override suspend fun put(key: String,value: String) {}
+            override suspend fun delete(key: String) { if (clears.incrementAndGet() == 2) lastClear.await() }
+        }
+        seed(); launch(cache=ViewCache(views))
+        compose.runOnIdle { model.forget("alpha") }
+        await { clears.get() == 2 }
+        // Still listed while that last clear is being written.
+        assertEquals("Signed out",hostStatus(row("alpha")))
+        assertFalse(row("alpha").fatal)
+        lastClear.complete(Unit)
+        await { model.state.value.rows.map { it.saved.id } == listOf("beta") }
     }
     @Test fun forgetIsOfferedForRevokedHostsButNotMidRemoval() {
         val view=HostView("a","A",null,null,null,"failed",Lifecycle.foreground,"repair_required","empty",emptyList(),emptyList(),null,null,false,null)
