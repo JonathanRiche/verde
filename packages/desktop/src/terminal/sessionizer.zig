@@ -12683,6 +12683,20 @@ pub const Daemon = struct {
             return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "invalid provider title request");
         defer parsed.deinit();
         const request = parsed.value;
+        const chat: chat_keys.Chat = .{ .workspace_id = request.workspace_id orelse "", .thread_id = request.local_thread_id orelse "" };
+        const limited = limited_device.isFrom(params);
+        var run: SideRun = .{ .chat = chat, .limited = limited };
+        // As for the title that a turn brings. A chat that isn't known counts as
+        // supervised.
+        var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena_state.deinit();
+        const supervised = limited or savedLevel(self, arena_state.allocator(), chat) != .full_access;
+        if (supervised) run.begin(self);
+        defer if (supervised) run.end(self);
+        if (self.test_agent_run) |hook| {
+            try hook(self);
+            return try providerTitleFailureResponse(self.allocator, id_value, "test");
+        }
         const route = resolveChatTitleRoute(
             self.allocator,
             request.provider,
@@ -12769,6 +12783,14 @@ pub const Daemon = struct {
         defer arena_state.deinit();
         const arena = arena_state.allocator();
 
+        // For no chat, so never more than supervised.
+        var run: SideRun = .{ .limited = limited_device.isFrom(params) };
+        run.begin(self);
+        defer run.end(self);
+        if (self.test_agent_run) |hook| {
+            try hook(self);
+            return try providerTriageFailureResponse(self.allocator, id_value, "test");
+        }
         var config = blk: {
             self.config_mutex.lock();
             defer self.config_mutex.unlock();
@@ -48981,12 +49003,21 @@ test "an agent that runs for a limited device beside the turns gets no more done
     _ = try testIssueResult(try A.open(daemon, arena, "chat", "codex", "full_access", .{}));
     const busy = try t.works(arena, "side", .claude, .full_access, "full_access");
     const busy_key = try arena.print("{{\"via_agent\":true,\"via_mcp\":true,\"chat_key\":\"{s}\"}}", .{try A.key(daemon, arena, busy)});
-    const Kind = enum { command, commit_text, pull_request_text, quick_answer, chat_title };
+    _ = try testIssueResult(try A.open(daemon, arena, "low", "codex", "supervised", .{}));
+    const Kind = enum { command, commit_text, pull_request_text, quick_answer, chat_title, title_again, title_again_full, bug_report };
     for ([_][]const u8{ phone, full }) |device| for (std.enums.values(Kind)) |kind| {
         const limited = device.ptr == phone.ptr;
-        // These two write for no chat.
-        const supervised = limited or kind == .commit_text or kind == .pull_request_text;
+        // The texts and the report are for no chat.
+        const supervised = switch (kind) {
+            .commit_text, .pull_request_text, .bug_report, .title_again => true,
+            .command, .quick_answer, .chat_title, .title_again_full => limited,
+        };
         errdefer std.debug.print("{t}, limited {}\n", .{ kind, limited });
+        // The gateway lets no limited device ask for these.
+        if (limited) switch (kind) {
+            .title_again, .title_again_full, .bug_report => continue,
+            else => {},
+        };
         const before = H.runs;
         switch (kind) {
             .command => _ = try A.from(daemon, arena, device, "provider.slash.run", .{ .provider = "codex", .project_path = root, .command = "review", .raw_text = "/review look", .args = "look", .workspace_id = "ws", .local_thread_id = "chat" }),
@@ -49006,6 +49037,8 @@ test "an agent that runs for a limited device beside the turns gets no more done
                 defer busy.from_limited_device = false;
                 try std.testing.expect(generateAutomaticChatTurnTitle(daemon, &config, busy, "", .{}) == null);
             },
+            .title_again, .title_again_full => _ = try testPrRpc(daemon, arena, "provider.title.generate", .{ .provider = "claude", .cwd = root, .user_text = "Hi", .assistant_text = "Hello", .workspace_id = "ws", .local_thread_id = if (kind == .title_again) "low" else "chat" }),
+            .bug_report => _ = try testPrRpc(daemon, arena, "provider.triage.run", .{ .prompt = "What broke?", .cwd = root }),
         }
         try std.testing.expectEqual(before + 1, H.runs);
         try std.testing.expectEqual(supervised, H.told);

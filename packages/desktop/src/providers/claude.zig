@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const agent_origin = @import("../platform/agent_origin.zig");
 const provider_diagnostics = @import("diagnostics.zig");
 const platform_process = @import("../platform/process.zig");
 const platform_runtime = @import("platform_runtime");
@@ -190,6 +191,8 @@ pub const Config = struct {
     executable: []const u8 = "node",
     claude_executable: []const u8 = "claude",
     cwd: ?[]const u8 = null,
+    /// Null finds the one that belongs to this Verde. Tests bring their own.
+    bridge_path: ?[]const u8 = null,
 };
 
 pub const Client = struct {
@@ -592,8 +595,10 @@ pub const Client = struct {
         const executable = try process_env.resolveExecutableInEnvMapAlloc(self.allocator, &env_map, self.config.executable);
         defer self.allocator.free(executable);
 
-        const bridge_path = try providerBridgePathAlloc(self.allocator);
+        const bridge_path = if (self.config.bridge_path) |path| try self.allocator.dupe(u8, path) else try providerBridgePathAlloc(self.allocator);
         defer self.allocator.free(bridge_path);
+        // The others only read, and run no agent.
+        const runs_agent = stream_request != null or std.mem.eql(u8, payload.command, "run_slash_command");
 
         var threaded: std.Io.Threaded = .init(self.allocator, .{});
         defer threaded.deinit();
@@ -605,7 +610,7 @@ pub const Client = struct {
             .stderr = .inherit,
             .cwd = if (self.config.cwd) |path| .{ .path = path } else .inherit,
             .environ_map = &env_map,
-            .scope = if (stream_request != null) .agent else null,
+            .scope = if (runs_agent) .agent else null,
         });
         errdefer child.kill(threaded.io());
         var stop_monitor: BridgeStopMonitor = .{
@@ -1464,6 +1469,35 @@ test "usage read keeps the bridge's last answer line and ignores noise" {
         \\{"type":"error","message":"boom"}
     , lastBridgeAnswerLine(std.testing.allocator, "{\"type\":\"error\",\"message\":\"boom\"}\r\n").?);
     try std.testing.expect(lastBridgeAnswerLine(std.testing.allocator, "") == null);
+}
+
+test "Claude's slash commands run as an agent that knows its level" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "bridge.sh", .data =
+        \\read -r request
+        \\printf '{"type":"result","notice":"%s %s"}\n' "$VERDE_AGENT_PROCESS" "$VERDE_AGENT_ACCESS"
+        \\
+    });
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = path_buffer[0..try tmp.dir.realPathFile(std.testing.io, "bridge.sh", &path_buffer)];
+    var client = try Client.init(allocator, .{ .executable = "/bin/sh", .bridge_path = path });
+    defer client.deinit();
+
+    const before = agent_origin.turn_is_supervised;
+    defer agent_origin.turn_is_supervised = before;
+    for ([_]bool{ true, false }) |supervised| {
+        agent_origin.turn_is_supervised = supervised;
+        const result = try client.runSlashCommand(allocator, .{ .thread_id = null, .command = .compact, .raw_text = "/compact", .args = "", .supervised = supervised });
+        defer result.deinit(allocator);
+        try std.testing.expectEqualStrings(if (supervised) "1 supervised" else "1 ", result.notice.?);
+        // What only reads is no agent.
+        var read = try client.runBridge(.{ .command = "auth" }, null);
+        defer read.deinit(allocator);
+        try std.testing.expectEqualStrings(" ", getOptionalObjectString(read.result.?, "notice").?);
+    }
 }
 
 test "only a user's Stop interrupts Claude, and an unanswered interrupt still ends it" {
