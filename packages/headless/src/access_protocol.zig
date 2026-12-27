@@ -696,14 +696,15 @@ pub const PAIRED_RPC_METHODS = [_]PairedRpcMethod{
     .{ .method = "git.changes.summary", .scope_mask = REPOSITORY_READ, .limited = .read },
     .{ .method = "git.changes.status", .scope_mask = REPOSITORY_READ, .limited = .read },
     .{ .method = "git.changes.review", .scope_mask = REPOSITORY_READ, .limited = .read },
-    .{ .method = "git.changes.commit_message", .scope_mask = REPOSITORY_READ, .limited = .read },
+    // Two that have an agent write a text, which then works for the device.
+    .{ .method = "git.changes.commit_message", .scope_mask = REPOSITORY_READ, .limited = .{ .fields = &.{ "review_id", "selections" } } },
     .{ .method = "git.changes.workspace", .scope_mask = REPOSITORY_READ, .limited = .read },
     .{ .method = "git.changes.file_patch", .scope_mask = REPOSITORY_READ, .limited = .read },
     .{ .method = "git.changes.commit", .scope_mask = GIT_COMMIT, .limited = .{ .fields = &.{ "review_id", "message", "selections", "push", "new_branch", "branch_name" } } },
     .{ .method = "git.changes.push", .scope_mask = GIT_COMMIT, .limited = .{ .fields = &.{ "workspace_id", "root", "local_thread_id", "request_id" } } },
     .{ .method = "git.changes.pull_push", .scope_mask = GIT_COMMIT, .limited = .{ .fields = &.{ "workspace_id", "root", "local_thread_id" } } },
     .{ .method = "git.changes.pr_prepare", .scope_mask = REPOSITORY_READ, .limited = .read },
-    .{ .method = "git.changes.pr_message", .scope_mask = REPOSITORY_READ, .limited = .read },
+    .{ .method = "git.changes.pr_message", .scope_mask = REPOSITORY_READ, .limited = .{ .fields = &.{ "workspace_id", "root", "local_thread_id" } } },
     .{ .method = "git.changes.pr_create", .scope_mask = GIT_COMMIT, .limited = .{ .fields = &.{ "workspace_id", "root", "local_thread_id", "title", "body", "draft" } } },
     .{ .method = "git.changes.pr_status", .scope_mask = REPOSITORY_READ, .limited = .read },
     // Marking ready acts on the chat's own PR, like pr_create. pr_merge is
