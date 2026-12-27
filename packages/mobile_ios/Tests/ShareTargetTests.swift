@@ -162,4 +162,42 @@ final class ShareTargetTests: XCTestCase {
         XCTAssertEqual(pinnedCompanion.defaultDestination?.companionID, "comp-juniper")
         XCTAssertEqual(pinnedCompanion.defaultDestination?.isLastActive, true)
     }
+
+    /// A chat keeps its last turn after the reply ended: sharing there sends a message, and only a
+    /// reply still going (one waiting for approval too) gets a queued follow-up.
+    @MainActor
+    func testSharingQueuesAFollowupOnlyWhileTheChatIsReplying() async throws {
+        let harness = ChatHarness()
+        try await harness.launch(setup: { $0.ensured = true })
+        let core = harness.core, hosts: HostsModel = harness.hosts
+        let batch = SharedShareBatch(id: "share", initialText: "", items: [], issues: [],
+                                     directory: FileManager.default.temporaryDirectory)
+        let destination = ShareDestination(hostID: "alpha", hostLabel: "Studio", workspaceID: chatWS, threadID: chatThread,
+                                           title: "Chat", subtitle: "", companionID: nil, companion: nil,
+                                           available: true, lastActivityMs: nil, isLastActive: false)
+        func submitted(after seen: Int) -> (id: String, queued: Bool)? {
+            for event in core.events.all.dropFirst(seen) {
+                if case .send(let e) = event { return (e.intent_id, false) }
+                if case .followup_submit(let e) = event { return (e.intent_id, e.kind == .queue) }
+            }
+            return nil
+        }
+        let statuses: [(String?, Bool)] = [
+            (nil, false), ("completed", false), ("failed", false), ("aborted", false), ("interrupted", false),
+            ("working", true), ("waiting", true), ("accepted", true), ("running", true), ("waiting_approval", true),
+        ]
+        for (status, queued) in statuses {
+            let name = status ?? "no turn"
+            core.turnStatus = status
+            let seen = core.events.all.count
+            let share = Task { await sendSharedBatch(hosts: hosts, batch: batch, destination: destination, text: "Look at this", items: []) }
+            try await waitUntil("shared with \(name)") { submitted(after: seen) != nil }
+            let sent = try XCTUnwrap(submitted(after: seen))
+            XCTAssertEqual(sent.queued, queued, name)
+            core.operation(sent.id, "succeeded")
+            let error = await share.value
+            XCTAssertNil(error, name)
+        }
+        await harness.close()
+    }
 }

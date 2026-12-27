@@ -382,7 +382,7 @@ struct ShareTargetSheet: View {
 }
 
 @MainActor
-private func sendSharedBatch(
+func sendSharedBatch(
     hosts: HostsModel,
     batch: SharedShareBatch,
     destination: ShareDestination,
@@ -480,7 +480,8 @@ private func sendSharedBatch(
 
     let updatedComposer = await queryShareComposer(host: host, selector: composerSelector) ?? initialComposer
     let threadView = await queryShareThread(host: host, selector: threadSelector)
-    let running = threadView?.turn != nil
+    // A finished turn stays on the view; only a live one takes a queued follow-up.
+    let running = threadView?.turn.map { activeTurn($0.status) } ?? false
     let revision = updatedComposer.draft.revision
 
     let sendOp = await dispatchShareIntent(host: host) { id in

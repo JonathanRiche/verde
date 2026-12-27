@@ -69,6 +69,9 @@ final class ChatCore: HostCore {
     var reply: ChatReply?
     /// Rows appended to the recorded thread (e.g. a sent message with `reply_to`).
     var extraRows: [ChatRow] = []
+    /// The recorded thread's turn with this status instead (e.g. one that has ended).
+    var turnStatus: String? { get { locked { _turnStatus } } set { locked { _turnStatus = newValue } } }
+    private var _turnStatus: String?
     var holdSelection = false
     var rejectSelection = false
     /// The `companion_skills` view this core answers; nil answers not found.
@@ -280,8 +283,9 @@ final class ChatCore: HostCore {
             if selector.hasPrefix("thread:") {
                 guard _ensured else { return Self.notFound }
                 let recorded = SharedFixtures.data(directory, "\(_thread).json")
-                guard !extraRows.isEmpty, var thread = try JSONDecoder().decode(ThreadQuery.self, from: recorded).data else { return recorded }
+                guard !extraRows.isEmpty || _turnStatus != nil, var thread = try JSONDecoder().decode(ThreadQuery.self, from: recorded).data else { return recorded }
                 thread.rows += extraRows
+                if let status = _turnStatus { thread.turn = ChatTurn(turn_id: "fixture-turn", status: status) }
                 return try encoded(ThreadQuery(api_version: 1, revision: String(sequence), data: thread, error: nil))
             }
             if selector.hasPrefix("composer:") {
