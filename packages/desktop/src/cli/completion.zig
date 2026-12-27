@@ -101,7 +101,7 @@ fn writePowerShell(w: *std.Io.Writer) !void {
     try w.writeAll(
         \\  }
         \\  $elements = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })
-        \\  $previous = if ($elements.Count -ge 2) { $elements[-2] } else { '' }
+        \\  $previous = if ($wordToComplete -eq '') { if ($elements.Count -ge 1) { $elements[-1] } else { '' } } elseif ($elements.Count -ge 2) { $elements[-2] } else { '' }
         \\  if ($fixedValues.ContainsKey($previous)) {
         \\    $candidates = $fixedValues[$previous]
         \\  } else {
@@ -992,4 +992,13 @@ fn writeFish(w: *std.Io.Writer) !void {
     try w.writeAll("'\ncomplete -c verde -n '__verde_prev_is --profile' -a '");
     try writeWords(w, &spec.runtime_profile_values);
     try w.writeAll("'\n");
+}
+
+test "powershell completion resolves previous flag when wordToComplete is empty" {
+    var writer: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer writer.deinit();
+    try writePowerShell(&writer.writer);
+    const script = writer.written();
+    try std.testing.expect(std.mem.indexOf(u8, script, "$wordToComplete -eq ''") != null);
+    try std.testing.expect(std.mem.indexOf(u8, script, "$elements[-1]") != null);
 }
