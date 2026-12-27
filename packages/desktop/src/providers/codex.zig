@@ -830,7 +830,8 @@ pub const Client = struct {
 
         // From here on Codex works towards the goal by itself, also between
         // messages, when nobody is there to answer it.
-        if (!isGoalStatus(args) or std.mem.eql(u8, args, "active")) {
+        const works = !isGoalStatus(args) or std.mem.eql(u8, args, "active");
+        if (works) {
             if (request.supervised) return self.slashTextResultAlloc(allocator, "Goal", "Codex goal not set.", GOAL_NEEDS_FULL_ACCESS);
             const now = try self.changeAccess(thread_id, false);
             if (now.?.asks) return self.slashTextResultAlloc(allocator, "Goal", "Codex goal not set.", "Codex still has this chat as supervised. Send a message first, then set the goal again.");
@@ -842,6 +843,7 @@ pub const Client = struct {
                 .status = args,
             });
             defer self.allocator.free(payload);
+            if (works) if (try self.pausedAgainAlloc(allocator, use, thread_id, request)) |paused| return paused;
 
             const notice = try std.fmt.allocPrint(allocator, "Codex goal marked {s}.", .{args});
             defer allocator.free(notice);
@@ -853,7 +855,36 @@ pub const Client = struct {
             .objective = args,
         });
         defer self.allocator.free(payload);
+        if (try self.pausedAgainAlloc(allocator, use, thread_id, request)) |paused| return paused;
         return self.slashGoalResultAlloc(allocator, "Codex goal updated.", payload);
+    }
+
+    /// Loading a chat can take long, and the person may have made it supervised
+    /// before it had the goal. Then this pauses the goal, ends what Codex began
+    /// for it, and says so. Null while the chat has full access.
+    fn pausedAgainAlloc(self: *Client, allocator: std.mem.Allocator, use: *codex_full_access.Use, thread_id: []const u8, request: provider_types.RunSlashCommandRequest) !?provider_types.RunSlashCommandResult {
+        const text = switch (accessNow(request)) {
+            .full_access => return null,
+            .supervised => GOAL_PAUSED_BY_SWITCH,
+            .unknown => codex_reviewer.refusalText(error.CodexChatAccessUnknown).?,
+        };
+        // Else the goal's turn would pass for this command's. A message at work
+        // keeps the access it began with.
+        use.release();
+        self.pauseNewGoal(thread_id) catch |err|
+            return try self.slashTextResultAlloc(allocator, "Goal", "Codex goal not changed.", codex_reviewer.refusalText(err) orelse return err);
+        return try self.slashTextResultAlloc(allocator, "Goal", "Codex goal marked paused.", text);
+    }
+
+    fn pauseNewGoal(self: *Client, thread_id: []const u8) !void {
+        // Making the chat supervised may have paused it, but ends no turn while
+        // a command is at work.
+        _ = try self.pauseGoal(thread_id);
+        // Its turn may only just begin.
+        for (0..5) |_| {
+            try self.stopRunningTurn(thread_id);
+            sleepMs(100);
+        }
     }
 
     fn loadForCommand(self: *Client, use: *codex_full_access.Use, thread_id: []const u8, request: provider_types.RunSlashCommandRequest) !void {
@@ -9160,6 +9191,8 @@ const FakeCodexChats = struct {
     others_load: usize = 0,
     /// 0.128.0: takes up a paused goal when it loads the chat.
     resumes_goals: bool = false,
+    /// It begins a turn as soon as a goal is set.
+    goals_begin: bool = false,
     chats: [8]Chat = @splat(.{}),
     count: usize = 0,
     /// Every request, one per line.
@@ -9371,6 +9404,7 @@ const FakeCodexChats = struct {
         } else if (is(method, "thread/goal/get") or is(method, "thread/goal/set")) {
             const chat = self.named(params);
             if (is(method, "thread/goal/set") and !self.keeps_goal) chat.goal_active = !is(getOptionalObjectString(params, "status") orelse "active", "paused");
+            if (is(method, "thread/goal/set") and self.goals_begin and chat.goal_active) chat.running = true;
             try out.append(arena, try ok(arena, id, if (chat.goal_active) "{\"goal\":{\"objective\":\"g\",\"status\":\"active\"}}" else "{\"goal\":{\"objective\":\"g\",\"status\":\"paused\"}}"));
         } else if (is(method, "thread/turns/list")) {
             try out.append(arena, try ok(arena, id, if (self.named(params).running) "{\"data\":[{\"id\":\"old\",\"status\":\"inProgress\"}]}" else "{\"data\":[{\"id\":\"old\",\"status\":\"completed\"}]}"));
@@ -9378,7 +9412,7 @@ const FakeCodexChats = struct {
             // A review names another turn than the one that can be ended.
             try out.append(arena, try ok(arena, id, "{\"turn\":{\"id\":\"first\"}}"));
             for ([_][]const u8{ "first", "last" }) |turn| try out.append(arena, try arena.print("{{\"method\":\"turn/started\",\"params\":{{\"threadId\":\"c-{d}\",\"turn\":{{\"id\":\"{s}\"}}}}}}", .{ self.indexOf(params), turn }));
-        } else if (is(method, "turn/interrupt") and self.resumes_goals) {
+        } else if (is(method, "turn/interrupt") and (self.resumes_goals or self.goals_begin)) {
             self.named(params).running = false;
             try out.append(arena, try ok(arena, id, "{}"));
         } else if (is(method, "review/start")) {
@@ -9805,6 +9839,8 @@ const AtOnceTest = struct {
         new: bool = false,
         /// What the chat's saved access is by the time it is asked for.
         access: provider_types.ChatAccess = .full_access,
+        /// What it is from the second time on.
+        later: ?provider_types.ChatAccess = null,
         thread: ?std.Thread = null,
         stop: std.atomic.Value(bool) = .init(false),
         waits: std.atomic.Value(usize) = .init(0),
@@ -9903,8 +9939,8 @@ const AtOnceTest = struct {
 
         fn accessNow(context: ?*anyopaque) provider_types.ChatAccess {
             const job: *Job = @ptrCast(@alignCast(context.?));
-            _ = job.asked_access.fetchAdd(1, .acq_rel);
-            return job.access;
+            const before = job.asked_access.fetchAdd(1, .acq_rel);
+            return if (before == 0) job.access else job.later orelse job.access;
         }
 
         /// Until it says that it waits.
@@ -11416,6 +11452,44 @@ test "a Codex goal is set only with full access" {
         try std.testing.expectEqual(case.sets == 0, std.mem.eql(u8, "Codex goal not set.", result.notice.?));
         try std.testing.expectEqual(case.sets == 1, t.codex.chats[0].full_access);
     };
+}
+
+test "a Codex goal is paused when its chat became supervised while it was set" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    for ([_]struct { args: []const u8, later: provider_types.ChatAccess, beside: bool = false }{
+        .{ .args = "ship it", .later = .supervised },
+        .{ .args = "active", .later = .unknown },
+        // A message at work goes on.
+        .{ .args = "ship it", .later = .supervised, .beside = true },
+    }) |case| {
+        var t: AtOnceTest = .{};
+        const codex = t.codex();
+        codex.goals_begin = true;
+        try t.keys.start(true);
+        var message: AtOnceTest.Job = .{};
+        var goal: AtOnceTest.Job = .{ .what = .{ .command = .goal }, .args = case.args, .later = case.later };
+        var next: AtOnceTest.Job = .{ .supervised = true };
+        defer t.stop(&.{ &message, &goal, &next });
+        if (case.beside) {
+            codex.holds = "turn/start";
+            try message.begin();
+            try codex.waitAsked(.held, 1);
+        }
+        try goal.run();
+        try std.testing.expectEqualStrings("Codex goal marked paused.", goal.notice);
+        try std.testing.expectEqualStrings(if (case.later == .supervised) GOAL_PAUSED_BY_SWITCH else codex_reviewer.refusalText(error.CodexChatAccessUnknown).?, goal.body);
+        try std.testing.expect(!codex.chats[0].goal_active);
+        try std.testing.expectEqual(case.beside, codex.chats[0].running);
+        try std.testing.expectEqual(@as(usize, @intFromBool(!case.beside)), codex.asked("\"turn/interrupt\""));
+        if (case.beside) {
+            codex.goOn();
+            try message.end();
+            codex.chats[0].running = false;
+        }
+        // The goal had full access, so what is left of it ends like the rest.
+        try next.run();
+        try std.testing.expectEqual(@as(usize, 1), codex.asked("\"thread/archive\""));
+    }
 }
 
 test "nothing goes on by itself in a supervised Codex chat" {
