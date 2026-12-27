@@ -23273,7 +23273,10 @@ threadlocal var caller_beside: ?std.json.ObjectMap = null;
 /// agent's. Take no lock before calling.
 fn openerLimit(daemon: *Daemon, arena: std.mem.Allocator, params: std.json.ObjectMap) error{OutOfMemory}!?access_level.Limit {
     const own = if (approval_policy.fromAgent(params)) params else null;
-    const marks: request_caller.Marks = if (caller_beside) |beside| .{ .first = beside, .second = own } else .{ .first = own orelse return null };
+    return try openerLimitOf(daemon, arena, if (caller_beside) |beside| .{ .first = beside, .second = own } else .{ .first = own orelse return null });
+}
+
+fn openerLimitOf(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.Marks) error{OutOfMemory}!access_level.Limit {
     if (try provenAgent(daemon, arena, marks)) |chat| {
         if (daemon.lowestAccess(.{ .chat = chat })) |level| return .{ .level = level, .reason = .opener };
         // Its turn ended just now.
@@ -23968,6 +23971,25 @@ fn toolYes(daemon: *Daemon, arena: std.mem.Allocator, agent: ?request_caller.Mar
     const caller = try toolCaller(daemon, arena, marks);
     if (!caller.supervised) return given;
     const turn_id = (try askedTurnAlloc(daemon, arena, caller)) orelse return .{ .text = try action_gate.yesRefusal(arena, nobodyToAsk(caller), asked.tool) };
+    if (tool_yes.scheduleAct(asked.tool)) |act| {
+        const limit = try openerLimitOf(daemon, arena, marks);
+        const service = pinStoreService(daemon) orelse return .{ .text = action_gate.UNCHECKED };
+        defer _ = service.lifetime_pins.fetchSub(1, .monotonic);
+        var diag: schedules.Diagnostic = .{};
+        const found = blk: {
+            lockStoreService(service);
+            defer service.mutex.unlock();
+            break :blk shownSchedule(service.store.conn, arena, act, asked.arguments, limit, nowMs(), &diag);
+        } catch |err| return .{ .text = switch (err) {
+            error.InvalidParams, error.AccessDenied => diag.message,
+            error.NotFound => tool_yes.NOT_THERE,
+            error.OutOfMemory => return error.OutOfMemory,
+            else => action_gate.UNCHECKED,
+        } };
+        const details = try tool_yes.scheduleCard(arena, found.schedule, whoAsks(arena, caller));
+        const call_id = (try askInTurn(daemon, arena, turn_id, .{ .call_id = tool_yes.CALL_ID, .details = details }, null)) orelse return .{ .text = page_yes.GONE };
+        return .{ .state = .waits, .exact = true, .turn_id = turn_id, .call_id = call_id, .shown = found.shown };
+    }
     var ask = asked;
     if (!try findPlace(daemon, arena, &ask)) return .{ .text = tool_yes.NOT_THERE };
     var gives: ?Gives = null;
@@ -23983,6 +24005,63 @@ fn toolYes(daemon: *Daemon, arena: std.mem.Allocator, agent: ?request_caller.Mar
     const details = (try tool_yes.card(arena, ask, whoAsks(arena, caller))) orelse return .{ .text = action_gate.UNCHECKED };
     const call_id = (try askInTurn(daemon, arena, turn_id, .{ .call_id = tool_yes.CALL_ID, .details = details }, gives)) orelse return .{ .text = page_yes.GONE };
     return .{ .state = .waits, .exact = true, .turn_id = turn_id, .call_id = call_id };
+}
+
+/// The schedule that an agent's call is about, for the card, and `shown`, which
+/// stands for what it does, where, how often and with which access. Store mutex
+/// held.
+fn shownSchedule(conn: zqlite.Conn, arena: std.mem.Allocator, act: schedules.Act, params: std.json.Value, limit: ?access_level.Limit, now: i64, diag: *schedules.Diagnostic) !struct { schedule: tool_yes.Schedule, shown: []const u8 } {
+    const plan = try schedules.planned(conn, arena, act, params, limit, now, diag);
+    const place = try schedulePlace(conn, arena, plan.target, plan.access_mode);
+    const times = try repeatText(arena, plan.repeat);
+    const before = plan.before;
+    const old_times = if (before) |known| try repeatText(arena, known.repeat) else times;
+    return .{
+        .schedule = .{
+            .act = act,
+            .old_name = if (before) |known| if (std.mem.eql(u8, known.name, plan.name)) null else known.name else null,
+            .name = plan.name,
+            .prompt = plan.prompt,
+            .new_prompt = if (before) |known| !std.mem.eql(u8, known.prompt, plan.prompt) else false,
+            .times = times,
+            .old_times = if (std.mem.eql(u8, old_times, times)) null else old_times,
+            .repeats = plan.repeat != .once,
+            .enabled = plan.enabled,
+            .was_enabled = if (before) |known| known.enabled else plan.enabled,
+            .place = place,
+            .old_place = if (before) |known| if (known.target.eql(plan.target)) null else try schedulePlace(conn, arena, known.target, known.access_mode) else null,
+        },
+        .shown = try plan.digest(arena, act, if (plan.target == .thread) (if (place.full_access) .full_access else .supervised) else null),
+    };
+}
+
+/// `level` is that of the chats it opens. Store mutex held.
+fn schedulePlace(conn: zqlite.Conn, arena: std.mem.Allocator, target: schedules.Target, level: ?access_level.Level) !tool_yes.Schedule.Place {
+    const workspace = try workspaceLabel(conn, arena, target.workspaceId());
+    switch (target) {
+        .new_chat => |chat| return .{
+            .opens = action_gate.agentName(parseEnum(harness.Provider, chat.provider)),
+            .model = chat.model,
+            .workspace = workspace,
+            .full_access = level != .supervised,
+        },
+        .thread => |chat| {
+            const row = try conn.row("select t.title from threads t join workspaces w on w.id=t.workspace_id where w.workspace_id=? and t.local_thread_id=?", .{ chat.workspace_id, chat.thread_id });
+            const saved = try savedAccess(conn, arena, chat.workspace_id, chat.thread_id);
+            defer if (row) |found| found.deinit();
+            return .{
+                .chat = if (row) |found| try arena.dupe(u8, found.nullableText(0) orelse "") else null,
+                .workspace = workspace,
+                .full_access = if (saved) |known| known.level != .supervised else false,
+            };
+        },
+    }
+}
+
+fn repeatText(arena: std.mem.Allocator, repeat: schedules.Repeat) ![]const u8 {
+    var text: std.Io.Writer.Allocating = .init(arena);
+    try schedules.describeRepeat(&text.writer, .local, repeat);
+    return text.written();
 }
 
 fn whoAsks(arena: std.mem.Allocator, caller: action_gate.Caller) page_yes.Asker {
@@ -24010,7 +24089,7 @@ fn takesEnterYes(daemon: *Daemon, turn_id: []const u8, terminal: []const u8) boo
     return !turn.approvalsOver() and turn.takeEnterYes(terminal);
 }
 
-/// Adds what the daemon knows of the terminal, schedule or workspace. False when
+/// Adds what the daemon knows of the terminal or workspace. False when
 /// what the call names isn't there.
 fn findPlace(daemon: *Daemon, arena: std.mem.Allocator, ask: *tool_yes.Ask) !bool {
     const at = &ask.at;
@@ -24032,16 +24111,6 @@ fn findPlace(daemon: *Daemon, arena: std.mem.Allocator, ask: *tool_yes.Ask) !boo
     lockStoreService(service);
     defer service.mutex.unlock();
     const conn = service.store.conn;
-    for ([_][]const u8{ "update_schedule", "run_schedule", "delete_schedule" }) |name| if (std.mem.eql(u8, name, ask.tool)) {
-        const id = (if (ask.arguments == .object) jsonString(ask.arguments.object.get("id") orelse .null) else null) orelse return false;
-        const schedule = (schedules.get(conn, arena, id) catch return false) orelse return false;
-        at.title = schedule.name;
-        at.command = schedule.prompt;
-        var target: std.Io.Writer.Allocating = .init(arena);
-        var s: std.json.Stringify = .{ .writer = &target.writer };
-        schedules.writeTarget(&s, schedule.target) catch return error.OutOfMemory;
-        at.target = std.json.parseFromSliceLeaky(std.json.Value, arena, target.written(), .{}) catch .null;
-    };
     if (at.workspace_id.len > 0 and at.workspace_name.len == 0) at.workspace_name = try workspaceLabel(conn, arena, at.workspace_id);
     return true;
 }
@@ -26768,6 +26837,10 @@ fn scheduleResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u
     if (kind == .create or kind == .update or kind == .run) {
         if (scheduleRule(daemon, arena, method, params)) |hit| return try ruleBlockedResponse(allocator, id_value, hit);
     }
+    // What the person said yes to. Compared under the lock that the call then
+    // works under.
+    const shown = if (params == .object) jsonString(params.object.get("shown") orelse .null) else null;
+    const asked_limit = if (shown != null) try openerLimit(daemon, arena, params.object) else null;
     daemon.schedule_mutex.lock();
     defer daemon.schedule_mutex.unlock();
     switch (kind) {
@@ -26802,6 +26875,7 @@ fn scheduleResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u
                     } else if (asked != null) return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "access_mode is for schedules that open new chats; this one writes to a chat that exists, which has its own access");
                     lockStoreService(svc);
                     defer svc.mutex.unlock();
+                    if (try scheduleChanged(allocator, svc.store.conn, arena, id_value, .create, params, shown, asked_limit, now, &diag)) |refusal| return refusal;
                     input.maker = scheduleMaker(svc.store.conn, arena, proven);
                     break :blk schedules.create(svc.store.conn, arena, .local, input, now, &diag) catch |err| return try scheduleErrorResponse(allocator, id_value, err, &diag);
                 }
@@ -26811,6 +26885,7 @@ fn scheduleResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u
                 if (patch.target) |target| if (!scheduleProviderKnown(target)) return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "target.provider is not a known provider");
                 lockStoreService(svc);
                 defer svc.mutex.unlock();
+                if (try scheduleChanged(allocator, svc.store.conn, arena, id_value, .update, params, shown, asked_limit, now, &diag)) |refusal| return refusal;
                 patch.maker = scheduleMaker(svc.store.conn, arena, proven);
                 const before = schedules.get(svc.store.conn, arena, id) catch null;
                 const after = schedules.update(svc.store.conn, arena, .local, id, patch, now, &diag) catch |err| return try scheduleErrorResponse(allocator, id_value, err, &diag);
@@ -26841,6 +26916,7 @@ fn scheduleResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u
             const deleted = blk: {
                 lockStoreService(svc);
                 defer svc.mutex.unlock();
+                if (try scheduleChanged(allocator, svc.store.conn, arena, id_value, .delete, params, shown, asked_limit, now, &diag)) |refusal| return refusal;
                 break :blk schedules.delete(svc.store.conn, id) catch |err| return try scheduleErrorResponse(allocator, id_value, err, &diag);
             };
             if (!deleted) return try scheduleErrorResponse(allocator, id_value, error.NotFound, &diag);
@@ -26852,6 +26928,7 @@ fn scheduleResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u
             var begun = blk: {
                 lockStoreService(svc);
                 defer svc.mutex.unlock();
+                if (try scheduleChanged(allocator, svc.store.conn, arena, id_value, .run, params, shown, asked_limit, now, &diag)) |refusal| return refusal;
                 // A run that can't open its chat must not use up a one-time
                 // schedule, so refuse before it begins.
                 const found = (schedules.get(svc.store.conn, arena, id) catch |err| return try scheduleErrorResponse(allocator, id_value, err, &diag)) orelse
@@ -26897,6 +26974,15 @@ fn scheduleResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u
             return writer.toOwnedSlice();
         },
     }
+}
+
+/// The answer when the schedule isn't what the person said yes to. Null when it
+/// is, and without `shown`. Store mutex held.
+fn scheduleChanged(allocator: std.mem.Allocator, conn: zqlite.Conn, arena: std.mem.Allocator, id_value: std.json.Value, act: schedules.Act, params: std.json.Value, shown: ?[]const u8, limit: ?access_level.Limit, now: i64, diag: *schedules.Diagnostic) !?[]u8 {
+    const wanted = shown orelse return null;
+    const found = shownSchedule(conn, arena, act, params, limit, now, diag) catch |err| return try scheduleErrorResponse(allocator, id_value, err, diag);
+    if (std.mem.eql(u8, found.shown, wanted)) return null;
+    return try errorResponseAlloc(allocator, id_value, tool_yes.SCHEDULE_CHANGED_CODE, tool_yes.SCHEDULE_CHANGED);
 }
 
 /// Tells an agent which access the chats got and why, like `open_chat` does.
@@ -56930,6 +57016,7 @@ test "before a tool acts with the person's rights Verde asks them, whichever age
         .prompt = "water the tulips",
         .target = .{ .kind = "new_chat", .workspace_id = "ws", .provider = "claude" },
         .repeat = .{ .kind = "interval", .every_minutes = 60 },
+        .access_mode = "supervised",
     }));
     const id = made.get("schedule").?.object.get("id").?.string;
     const terminal: tool_yes.At = .{ .workspace_id = "ws", .id = "s-1", .kind = "terminal", .title = "zsh" };
@@ -56944,9 +57031,9 @@ test "before a tool acts with the person's rights Verde asks them, whichever age
         .{ "close_pane", "{\"pane_id\":3}", terminal, "wants to close a pane", &.{"Close the terminal \"zsh\""} },
         .{ "publish_link", "{\"path\":\"/a/site\",\"title\":\"Tulips\"}", .{ .folder = "/a/site", .files = &.{ "index.html (3 bytes)", "b.css (4 bytes)" } }, "wants to publish files on the internet", &.{ "Publish /a/site", "index.html", "b.css", "Tulips", "2 files" } },
         .{ "update_link", "{\"path\":\"/a/site\",\"slug\":\"abc\"}", .{ .folder = "/a/site", .files = &.{"index.html (3 bytes)"} }, "wants to replace files on the internet", &.{ "Replace what abc shows", "1 file," } },
-        .{ "create_schedule", "{\"name\":\"Tidy\",\"prompt\":\"sweep\",\"repeat\":{\"kind\":\"interval\",\"every_minutes\":60}}", .{}, "wants to create a schedule", &.{ "sweep", "Tidy", "minutes" } },
+        .{ "create_schedule", "{\"name\":\"Tidy\",\"prompt\":\"sweep\",\"target\":{\"kind\":\"new_chat\",\"workspace_id\":\"ws\",\"provider\":\"claude\"},\"access_mode\":\"supervised\",\"repeat\":{\"kind\":\"interval\",\"every_minutes\":60}}", .{}, "wants to create a schedule", &.{ "sweep", "Tidy", "Every hour" } },
         .{ "update_schedule", try arena.print("{{\"id\":\"{s}\",\"prompt\":\"sweep\"}}", .{id}), .{}, "wants to change a schedule", &.{ "sweep", "Nightly", "new prompt" } },
-        .{ "run_schedule", try arena.print("{{\"id\":\"{s}\"}}", .{id}), .{}, "wants to run a schedule now", &.{ "water the tulips", "Nightly", "new_chat" } },
+        .{ "run_schedule", try arena.print("{{\"id\":\"{s}\"}}", .{id}), .{}, "wants to run a schedule now", &.{ "water the tulips", "Nightly", "a new Claude chat" } },
         .{ "delete_schedule", try arena.print("{{\"id\":\"{s}\"}}", .{id}), .{}, "wants to delete a schedule", &.{"Nightly"} },
     };
     // Nothing that needs a yes is missing here.
@@ -57005,6 +57092,126 @@ test "before a tool acts with the person's rights Verde asks them, whichever age
     const late = try Y.says(daemon, arena, start, key);
     try std.testing.expect(late.state == .refused);
     try G.starts(late.text, "The turn that this call belongs to is over, so nobody could be asked about starting or stopping a process.");
+}
+
+test "a schedule's card says where, how often and with which access it works, and after the yes nothing else is done" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: SwitchTest = undefined;
+    try t.start();
+    defer t.stop();
+    const daemon = &t.daemon;
+    const G = GateTest;
+    const Y = ToolTest;
+    const low = try t.works(arena, "low", .codex, .supervised, "supervised");
+    low.daemon = daemon;
+    defer G.ends(low);
+    const key = try G.codexKey(daemon, arena, low);
+    for ([_][3][]const u8{ .{ "full", "full_access", "Tulips" }, .{ "calm", "supervised", "Roses" } }) |chat| {
+        _ = try testIssueResult(try AccessTest.open(daemon, arena, chat[0], "codex", chat[1], .{}));
+        _ = try testIssueResult(try testPrRpc(daemon, arena, "chat.tasks.retitle", .{ .workspace_id = "ws", .local_thread_id = chat[0], .title = chat[2] }));
+    }
+    const T = struct {
+        daemon: *Daemon,
+        arena: std.mem.Allocator,
+        key: []const u8,
+        turn_id: []const u8,
+
+        /// The notes of the card, and what the call then has to name.
+        fn asks(self: @This(), tool: []const u8, params: std.json.Value, decision: []const u8) ![2][]const u8 {
+            const asked = try Y.waits(self.daemon, self.arena, .{ .tool = tool, .arguments = params }, self.key);
+            const request = (try PageTest.card(self.daemon, self.arena, self.turn_id)).get("request").?.object;
+            var notes: std.ArrayList(u8) = .empty;
+            for (request.get("notes").?.array.items) |note| try notes.print(self.arena, "{s}\n", .{note.string});
+            try std.testing.expect(request.get("whole").?.bool);
+            try Y.settles(self.daemon, self.arena, asked, self.key, decision, if (decision[0] == 'a') .yes else .no);
+            return .{ notes.items, asked.shown };
+        }
+        fn does(self: @This(), method: []const u8, params: std.json.Value, shown: []const u8) !std.json.Value {
+            var with = try params.object.clone(self.arena);
+            try with.put(self.arena, "shown", .{ .string = shown });
+            return G.asks(self.daemon, self.arena, method, std.json.Value{ .object = with }, self.key);
+        }
+        fn saved(self: @This(), id: []const u8) !?schedules.Schedule {
+            const service = self.daemon.store_service.?;
+            lockStoreService(service);
+            defer service.mutex.unlock();
+            return schedules.get(service.store.conn, self.arena, id);
+        }
+        fn json(self: @This(), comptime text: []const u8, args: anytype) !std.json.Value {
+            return std.json.parseFromSliceLeaky(std.json.Value, self.arena, try self.arena.print(text, args), .{});
+        }
+        fn isChanged(reply: std.json.Value) !void {
+            errdefer std.debug.print("got: {f}\n", .{std.json.fmt(reply, .{})});
+            try std.testing.expectEqualStrings(tool_yes.SCHEDULE_CHANGED_CODE, testPrErrorCode(reply));
+            try std.testing.expectEqualStrings(tool_yes.SCHEDULE_CHANGED, G.says(reply));
+        }
+    };
+    const c: T = .{ .daemon = daemon, .arena = arena, .key = key, .turn_id = low.turn_id };
+    const everyone = "Every run writes this into the chat, without asking again.\n";
+    const full = "It writes into the chat \"Tulips\" in workspace \"Project\".\nThat chat has full access: it does what the prompt says without asking.\n";
+
+    // A new one, for a chat with full access.
+    const create = try c.json("{{\"name\":\"Water\",\"prompt\":\"water them\",\"target\":{{\"kind\":\"thread\",\"workspace_id\":\"ws\",\"thread_id\":\"full\"}},\"repeat\":{{\"kind\":\"daily\",\"time\":\"09:00\"}}}}", .{});
+    const first = try c.asks("create_schedule", create, "approve");
+    try std.testing.expectEqualStrings("Schedule: \"Water\".\nWhen: Daily at 09:00.\n" ++ full ++ everyone, first[0]);
+    const id = (try testIssueResult(try c.does("schedule.create", create, first[1]))).get("schedule").?.object.get("id").?.string;
+
+    // Another prompt alone: the card still says where it goes and how often.
+    const sweep = try c.json("{{\"id\":\"{s}\",\"prompt\":\"sweep\"}}", .{id});
+    const second = try c.asks("update_schedule", sweep, "approve");
+    try std.testing.expectEqualStrings("Schedule: \"Water\".\nThis is its new prompt.\nWhen: Daily at 09:00.\n" ++ full ++ everyone, second[0]);
+    // The person changes it before the call goes on.
+    _ = try testIssueResult(try testPrRpc(daemon, arena, "schedule.update", .{ .id = id, .repeat = .{ .kind = "interval", .every_minutes = 60 } }));
+    try T.isChanged(try c.does("schedule.update", sweep, second[1]));
+    try std.testing.expectEqualStrings("water them", (try c.saved(id)).?.prompt);
+    const again = try c.asks("update_schedule", sweep, "approve");
+    try std.testing.expect(std.mem.indexOf(u8, again[0], "When: Every hour.\n") != null);
+    _ = try testIssueResult(try c.does("schedule.update", sweep, again[1]));
+    try std.testing.expectEqualStrings("sweep", (try c.saved(id)).?.prompt);
+
+    // What a run or a deletion is about is compared too, and so is the target.
+    const only = try c.json("{{\"id\":\"{s}\"}}", .{id});
+    for ([_][2][]const u8{ .{ "run_schedule", "The yes counts for this one run.\n" }, .{ "delete_schedule", "After that it doesn't run any more.\n" } }, [_][]const u8{ "schedule.run", "schedule.delete" }) |tool, method| {
+        errdefer std.debug.print("{s}\n", .{method});
+        const shown = try c.asks(tool[0], only, "approve");
+        try std.testing.expectEqualStrings(try arena.print("Schedule: \"Water\".\nWhen: Every hour.\n{s}{s}", .{ full, tool[1] }), shown[0]);
+        for ([_][]const u8{ "calm", "full" }) |chat| {
+            _ = try testIssueResult(try testPrRpc(daemon, arena, "schedule.update", .{ .id = id, .target = .{ .kind = "thread", .workspace_id = "ws", .thread_id = chat } }));
+            if (chat[0] == 'c') try T.isChanged(try c.does(method, only, shown[1]));
+        }
+        const kept = (try c.saved(id)).?;
+        try std.testing.expect(kept.run_count == 0 and kept.pending_run_id == null);
+    }
+    // So is the access of the chat it writes into.
+    const more = try c.json("{{\"id\":\"{s}\",\"name\":\"Roses\",\"prompt\":\"prune\",\"enabled\":false,\"target\":{{\"kind\":\"thread\",\"workspace_id\":\"ws\",\"thread_id\":\"calm\"}},\"repeat\":{{\"kind\":\"interval\",\"every_minutes\":1440}}}}", .{id});
+    const third = try c.asks("update_schedule", more, "approve");
+    try std.testing.expectEqualStrings("Schedule: \"Water\".\nIt gives that schedule a new name: \"Roses\".\nThis is its new prompt.\nWhen: Every day.\nUntil now: Every hour.\nFrom now on it is paused.\n" ++
+        "It writes into the chat \"Roses\" in workspace \"Project\".\nThat chat is supervised.\nUntil now it wrote into the chat \"Tulips\" in workspace \"Project\".\n" ++ everyone, third[0]);
+    try G.raises(daemon, "calm", .full_access);
+    try T.isChanged(try c.does("schedule.update", more, third[1]));
+    try G.raises(daemon, "calm", .supervised);
+    _ = try testIssueResult(try c.does("schedule.update", more, third[1]));
+
+    const now = try c.asks("run_schedule", only, "approve");
+    const ran = try testIssueResult(try c.does("schedule.run", only, now[1]));
+    try std.testing.expectEqual(access_level.Level.supervised, (try AccessTest.settled(daemon, ran.get("turn_id").?.string)).request.access_mode);
+
+    // Chats that a schedule opens have the level of the one that asks.
+    const opens = try c.json("{{\"id\":\"{s}\",\"target\":{{\"kind\":\"new_chat\",\"workspace_id\":\"ws\",\"provider\":\"claude\",\"model\":\"opus\"}},\"repeat\":{{\"kind\":\"once\",\"at_ms\":4102444800000}}}}", .{id});
+    const fourth = (try c.asks("update_schedule", opens, "deny"))[0];
+    for ([_][]const u8{ "Its prompt stays the same.\n", "It is paused.\n", "It opens a new Claude chat in workspace \"Project\" for each run, with opus.\nThese chats are supervised.\n", "The run opens a chat with this, without asking again.\n" }) |part| {
+        errdefer std.debug.print("\"{s}\" is missing in {s}\n", .{ part, fourth });
+        try std.testing.expect(std.mem.indexOf(u8, fourth, part) != null);
+    }
+    // Nobody is asked about a call that can't work.
+    const wrong = try Y.says(daemon, arena, .{ .tool = "update_schedule", .arguments = try c.json("{{\"id\":\"{s}\",\"prompt\":\" \"}}", .{id}) }, key);
+    try std.testing.expectEqualStrings("prompt cannot be empty", wrong.text);
+    try std.testing.expect(low.pending_approval == null);
+    const last = try c.asks("delete_schedule", only, "approve");
+    _ = try testIssueResult(try c.does("schedule.delete", only, last[1]));
+    try std.testing.expect((try c.saved(id)) == null);
 }
 
 test "an Enter right after an approved text needs no yes of its own, and nothing else does" {

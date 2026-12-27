@@ -67,6 +67,10 @@ result's `access_mode` says what the chat got, and `access_note` why.
     the command, the files, the message. An Enter right after an approved text
     belongs to it. If the command of a process changes while you are asked,
     Verde asks again.
+  - A schedule has one yes for all its runs. The request says so, and shows the
+    prompt, how often it runs, and the chat it writes into with that chat's
+    access. If one of these changes while you are asked, nothing is done, and
+    Verde asks again at the next call.
   - Where there is no running turn to ask in, the tool is refused and the agent
     is told what you can do instead.
 - The browser is yours and signed in, so Verde asks there too. The request names
