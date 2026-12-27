@@ -251,7 +251,8 @@ workspace: your companion orchestrates all of Verde from any workspace.
   provider keeps the conversation: the outgoing brain writes a handoff brief
   for the new one. A companion set to **Supervised** can't move to Pi or a
   custom agent, because Verde can't make those ask first. Give it full access
-  before you switch, or pick another agent.
+  before you switch, or pick another agent. For a companion on this computer,
+  the composer shows its level beside the model chip; click it to change it.
 
 - **Standing orders.** Open the companion menu → **Standing orders…** and write
   rules it follows on every turn ("Run tests before calling work done. Never
