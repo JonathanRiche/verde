@@ -1338,6 +1338,7 @@ pub fn applyPersistedReusing(
 
         cleaned_legacy_companion = loaded.cleanupPristineLegacyCompanion(self.allocator) or cleaned_legacy_companion;
         try loaded.normalize(self.allocator, self.app_config.terminal_font_size);
+        loaded.selectFocusedPaneChat();
 
         if (loaded.archived) {
             try self.project_controller.archived_projects.append(self.allocator, loaded);

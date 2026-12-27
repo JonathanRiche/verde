@@ -670,6 +670,18 @@ pub const Project = struct {
         return removed;
     }
 
+    /// The composer writes to the selected chat, which has to be the one the
+    /// focused pane shows. A pane of another kind leaves the selection alone.
+    pub fn selectFocusedPaneChat(self: *Project) void {
+        const pane = self.workspace_layout.focusedPane() orelse return;
+        switch (pane.ref) {
+            .chat => |ref| if (ref.thread_index < self.threads.items.len) {
+                self.selected_thread_index = ref.thread_index;
+            },
+            else => {},
+        }
+    }
+
     pub fn hasChatPaneForThread(self: *const Project, thread_index: usize) bool {
         for (self.workspace_layout.panes.items) |pane| switch (pane.ref) {
             .chat => |ref| if (ref.thread_index == thread_index) return true,

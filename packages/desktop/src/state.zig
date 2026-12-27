@@ -1162,8 +1162,6 @@ fn overlayCurrentProjectEdits(
     if (current.terminal_height != baseline.terminal_height) remote.terminal_height = current.terminal_height;
     if (!optionalSliceEqual(current.terminal_layout_json, baseline.terminal_layout_json)) remote.terminal_layout_json = current.terminal_layout_json;
     if (!optionalSliceEqual(current.terminal_docks_json, baseline.terminal_docks_json)) remote.terminal_docks_json = current.terminal_docks_json;
-    if (!optionalSliceEqual(current.workspace_layout_json, baseline.workspace_layout_json)) remote.workspace_layout_json = current.workspace_layout_json;
-    if (current.selected_thread_index != baseline.selected_thread_index) remote.selected_thread_index = current.selected_thread_index;
     if (!optionalSliceEqual(current.companion_thread_local_id, baseline.companion_thread_local_id)) remote.companion_thread_local_id = current.companion_thread_local_id;
     if (!optionalHerdrEqual(current.herdr_link, baseline.herdr_link)) remote.herdr_link = current.herdr_link;
     if (current.icon_index != baseline.icon_index) remote.icon_index = current.icon_index;
@@ -1171,6 +1169,92 @@ fn overlayCurrentProjectEdits(
     if (current.provider != baseline.provider) remote.provider = current.provider;
     if (current.harness != baseline.harness) remote.harness = current.harness;
     if (!std.mem.eql(u8, current.draft, baseline.draft)) remote.draft = current.draft;
+}
+
+/// The chat a pane ordinal stands for: ordinals count the open chats only.
+fn openThreadIdAt(threads: []const PersistedThread, thread_index: usize) ?[]const u8 {
+    var open: usize = 0;
+    for (threads) |thread| {
+        if (thread.archived) continue;
+        if (open == thread_index) return thread.local_thread_id;
+        open += 1;
+    }
+    return null;
+}
+
+fn openThreadIndexById(threads: []const PersistedThread, id: []const u8) ?usize {
+    var open: usize = 0;
+    for (threads) |thread| {
+        if (thread.archived) continue;
+        if (std.mem.eql(u8, thread.local_thread_id orelse "", id)) return open;
+        open += 1;
+    }
+    return null;
+}
+
+/// Takes over local pane edits once `remote` has the merged chats. The local
+/// ordinals count the local chats, so each pane is bound again by identity: a
+/// chat closed elsewhere takes its panes along, one opened elsewhere keeps the
+/// pane it got there. `remote_threads` are the chats before the merge.
+fn overlayCurrentLayoutEdits(
+    allocator: std.mem.Allocator,
+    remote: *PersistedProject,
+    remote_threads: []const PersistedThread,
+    baseline: PersistedProject,
+    current: PersistedProject,
+) !void {
+    const threads = remote.threads orelse &.{};
+    const local_threads = current.threads orelse &.{};
+    if (current.selected_thread_index != baseline.selected_thread_index) {
+        if (openThreadIdAt(local_threads, current.selected_thread_index)) |id| {
+            if (openThreadIndexById(threads, id)) |index| remote.selected_thread_index = index;
+        } else remote.selected_thread_index = current.selected_thread_index;
+    }
+    if (optionalSliceEqual(current.workspace_layout_json, baseline.workspace_layout_json)) return;
+    const remote_json = remote.workspace_layout_json;
+    remote.workspace_layout_json = current.workspace_layout_json;
+    var layout: WorkspaceLayout = .{};
+    defer layout.deinit(allocator);
+    layout.applyPersistedWorkspaceJson(allocator, current.workspace_layout_json orelse return) catch return;
+    var remote_layout: WorkspaceLayout = .{};
+    defer remote_layout.deinit(allocator);
+    if (remote_json) |json| remote_layout.applyPersistedWorkspaceJson(allocator, json) catch {};
+
+    var pane_index = layout.panes.items.len;
+    while (pane_index > 0) {
+        pane_index -= 1;
+        const pane = &layout.panes.items[pane_index];
+        const ref = switch (pane.ref) {
+            .chat => |*ref| ref,
+            else => continue,
+        };
+        const id = openThreadIdAt(local_threads, ref.thread_index) orelse continue;
+        if (openThreadIndexById(threads, id)) |index| {
+            ref.thread_index = index;
+        } else if (layout.closePaneWithZoomScope(allocator, pane.id, true)) |removed| {
+            var removed_ref = removed;
+            workspace_layout.deinitWorkspacePaneRef(&removed_ref, allocator);
+        }
+    }
+    for (remote_layout.panes.items) |pane| {
+        const ref = switch (pane.ref) {
+            .chat => |ref| ref,
+            else => continue,
+        };
+        const id = openThreadIdAt(remote_threads, ref.thread_index) orelse continue;
+        // Known here, it has its pane or was closed by the person.
+        if (threadIndexById(baseline.threads orelse &.{}, id) != null or threadIndexById(local_threads, id) != null) continue;
+        const thread_index = openThreadIndexById(threads, id) orelse continue;
+        const focused = layout.focused_pane_id;
+        const pane_id = try layout.createChatPane(allocator, thread_index);
+        if (focused orelse layout.firstVisiblePaneId()) |target_id| {
+            try layout.splitPaneWithLeaf(allocator, target_id, pane_id, .vertical, true);
+        } else {
+            try layout.replaceRootWithLeaf(allocator, pane_id);
+        }
+        layout.focused_pane_id = focused orelse pane_id;
+    }
+    remote.workspace_layout_json = try layout.persistedWorkspaceJson(allocator);
 }
 
 /// Three-way merge at the frame-thread apply boundary. `baseline` is the
@@ -1202,8 +1286,10 @@ fn mergeCurrentLocalEdits(
         }
         if (remote_index) |index| {
             const base_project = baseline.projects[baseline_index.?];
+            const remote_threads = merged.items[index].threads orelse &.{};
             overlayCurrentProjectEdits(&merged.items[index], base_project, current_project);
             try mergeCurrentThreads(allocator, &merged.items[index], base_project, current_project);
+            try overlayCurrentLayoutEdits(allocator, &merged.items[index], remote_threads, base_project, current_project);
         }
     }
     remote.projects = try merged.toOwnedSlice(allocator);
@@ -1882,6 +1968,7 @@ fn preserveProjectionRuntime(
                     !replacementDropsHydratedTranscript(&current_project.threads.items[current_ref.thread_index], &next_project.threads.items[next_ref.thread_index]);
                 next_ref.transcript_scroll_y = current_ref.transcript_scroll_y;
             }
+            next_project.selectFocusedPaneChat();
         }
     }
 }
@@ -3111,6 +3198,7 @@ fn paletteComposerPromptEvent(context: ?*anyopaque, event: palette.ComposerPromp
             state.clampSlashCommandPickerSelection();
         },
         .submitted => {
+            if (!state.composerIsInShownChat()) return;
             if (state.acceptPrimaryFileSearchResult()) return;
             // Never divert canonical `@[...]` tokens or picker-selected mention chips to `companion.ask`.
             const raw_draft = state.currentDraft();
@@ -8329,6 +8417,37 @@ pub const AppState = struct {
         return true;
     }
 
+    /// Closes every pane showing the thread, with its side panel, without
+    /// routing through pane close, which would close the thread as well.
+    fn detachChatPanes(self: *AppState, project_index: usize, thread_index: usize) void {
+        const layout = &self.project_controller.projects.items[project_index].workspace_layout;
+        var pane_index: usize = layout.panes.items.len;
+        while (pane_index > 0) {
+            pane_index -= 1;
+            const candidate = layout.panes.items[pane_index];
+            switch (candidate.ref) {
+                .chat => |ref| if (ref.thread_index == thread_index) {
+                    var removed = layout.closePaneWithZoomScope(self.allocator, candidate.id, self.workspaceScrollingStripActive(layout)) orelse continue;
+                    workspace_layout.deinitWorkspacePaneRef(&removed, self.allocator);
+                },
+                else => {},
+            }
+        }
+        while (layout.orphanDockedPaneId()) |orphan_id| {
+            var orphan = layout.closePaneWithZoomScope(self.allocator, orphan_id, self.workspaceScrollingStripActive(layout)) orelse break;
+            workspace_layout.deinitWorkspacePaneRef(&orphan, self.allocator);
+            self.reconcileBrowserRuntimeAfterPaneRemoval(project_index, orphan_id);
+        }
+        _ = layout.pruneSidePanels();
+        if (layout.root == null) {
+            if (layout.firstVisiblePaneId()) |next_id| {
+                layout.replaceRootWithLeaf(self.allocator, next_id) catch {
+                    layout.focused_pane_id = next_id;
+                };
+            }
+        }
+    }
+
     /// Sidebar drag-and-drop: reassigns the chat shown by `pane_id` in one
     /// workspace to another. The daemon moves the durable row first; only on
     /// success does the GUI detach the thread (and every pane showing it) from
@@ -8380,28 +8499,8 @@ pub const AppState = struct {
         const owned_cwd: ?[:0]const u8 = if (pinned_cwd) |path| (self.allocator.dupeSentinel(u8, path, 0) catch null) else null;
         _ = self.lifecycle.cancelThreadClose(self.allocator, source.id, thread.local_thread_id);
 
-        // Detach every pane showing the thread without routing through
-        // pane close, which would close the thread in the source workspace.
-        var source_layout = &source.workspace_layout;
-        var pane_index: usize = source_layout.panes.items.len;
-        while (pane_index > 0) {
-            pane_index -= 1;
-            const candidate = source_layout.panes.items[pane_index];
-            switch (candidate.ref) {
-                .chat => |ref| if (ref.thread_index == thread_index) {
-                    var removed = source_layout.closePaneWithZoomScope(self.allocator, candidate.id, self.workspaceScrollingStripActive(source_layout)) orelse continue;
-                    workspace_layout.deinitWorkspacePaneRef(&removed, self.allocator);
-                },
-                else => {},
-            }
-        }
-        if (source_layout.root == null) {
-            if (source_layout.firstVisiblePaneId()) |next_id| {
-                source_layout.replaceRootWithLeaf(self.allocator, next_id) catch {
-                    source_layout.focused_pane_id = next_id;
-                };
-            }
-        }
+        const source_layout = &source.workspace_layout;
+        self.detachChatPanes(source_index, thread_index);
         var moved = source.removeThreadAtIndex(thread_index);
         if (owned_cwd) |cwd| {
             if (moved.cwd) |previous| self.allocator.free(previous);
@@ -8744,23 +8843,14 @@ pub const AppState = struct {
             return;
         }
 
-        var archived_thread = project.threads.orderedRemove(thread_index);
-        archived_thread.archived = true;
-        project.archived_threads.append(self.allocator, archived_thread) catch |err| {
-            var failed = archived_thread;
-            failed.archived = false;
-            if (thread_index <= project.threads.items.len) {
-                project.threads.insert(self.allocator, thread_index, failed) catch {
-                    failed.deinit(self.allocator);
-                };
-            } else {
-                project.threads.append(self.allocator, failed) catch {
-                    failed.deinit(self.allocator);
-                };
-            }
+        project.archived_threads.ensureUnusedCapacity(self.allocator, 1) catch |err| {
             self.setSidebarNotice(@errorName(err));
             return;
         };
+        self.detachChatPanes(project_index, thread_index);
+        var archived_thread = project.removeThreadAtIndex(thread_index);
+        archived_thread.archived = true;
+        project.archived_threads.appendAssumeCapacity(archived_thread);
         project.invalidateSidebarThreadCache();
 
         if (project.threads.items.len == 0) {
@@ -8772,13 +8862,16 @@ pub const AppState = struct {
             self.applyNewChatDefaults(project_index, new_thread_index) catch |err| {
                 log.warn("failed to apply new-chat defaults after archive: {s}", .{@errorName(err)});
             };
-        } else if (thread_index < project.selected_thread_index) {
-            project.selected_thread_index -= 1;
-        } else if (project.selected_thread_index >= project.threads.items.len) {
-            project.selected_thread_index = project.threads.items.len - 1;
         }
 
         self.project_controller.selected_index = project_index;
+        const layout = &project.workspace_layout;
+        if (layout.panes.items.len == 0) {
+            // It was the only pane, which then shows the next chat.
+            _ = layout.ensureDefaultChat(self.allocator) catch |err| log.warn("failed to keep a chat pane after archive: {s}", .{@errorName(err)});
+            if (layout.panes.items.len > 0) layout.panes.items[0].ref.chat.thread_index = project.currentThreadIndex();
+        }
+        if (layout.focused_pane_id) |pane_id| _ = self.focusWorkspacePane(project_index, pane_id);
         self.syncRenameBuffer();
         self.requestTranscriptScrollToBottom();
         self.markDirty();
@@ -10387,16 +10480,40 @@ pub const AppState = struct {
         self.setSidebarNotice(notice);
     }
 
-    fn paletteComposerEditBlockedByAcceptance(self: *AppState) bool {
+    /// Asked before the composer takes anything: typed, pasted or sent.
+    pub fn paletteComposerEditBlocked(self: *AppState) bool {
         if (self.project_controller.projects.items.len == 0) return false;
+        if (self.composer_controller.focused) self.composer_controller.chat_replaced = false;
+        if (self.composer_controller.chat_replaced) {
+            self.setSidebarNotice("The chat you were writing in is gone. Click the composer to write in this one.");
+            return true;
+        }
+        if (!self.composerIsInShownChat()) return true;
         if (!self.currentThread().isSendAcceptancePending()) return false;
         self.setSidebarNotice("Still confirming the previous send...");
         return true;
     }
 
+    /// The composer's text belongs to the selected chat, which has to be the one
+    /// in the focused pane. If it is not, the composer goes to the shown chat and
+    /// takes nothing yet. The text stays with its chat.
+    pub fn composerIsInShownChat(self: *AppState) bool {
+        if (self.project_controller.projects.items.len == 0) return true;
+        const project = &self.project_controller.projects.items[self.project_controller.selected_index];
+        if (project.threads.items.len == 0) return true;
+        const selected = project.currentThreadIndex();
+        project.selectFocusedPaneChat();
+        if (project.currentThreadIndex() == selected) return true;
+        log.warn("the composer was in another chat than the one shown", .{});
+        self.noteTranscriptSelectionChanged();
+        self.syncPaletteComposerFromDraft();
+        self.setSidebarNotice("Nothing was typed or sent: the composer was in another chat. It is in this one now.");
+        return false;
+    }
+
     pub fn attachClipboardImageToCurrentDraft(self: *AppState) bool {
         if (self.project_controller.projects.items.len == 0) return false;
-        if (self.paletteComposerEditBlockedByAcceptance()) return true;
+        if (self.paletteComposerEditBlocked()) return true;
         const capture = captureClipboardImage(self.allocator) catch |err| {
             log.err("failed to capture clipboard image: {s}", .{@errorName(err)});
             runtime_log.diagnostic("clipboard image capture failed: {s}", .{@errorName(err)});
@@ -10442,7 +10559,7 @@ pub const AppState = struct {
             );
             return false;
         }
-        if (self.paletteComposerEditBlockedByAcceptance()) return true;
+        if (self.paletteComposerEditBlocked()) return true;
         const text = self.readClipboardTextForPaste() orelse {
             runtime_log.trace("palette paste clipboard text unavailable", .{});
             return false;
@@ -10526,7 +10643,7 @@ pub const AppState = struct {
 
     fn insertTextIntoPaletteComposer(self: *AppState, text: []const u8) bool {
         if (text.len == 0) return false;
-        if (self.paletteComposerEditBlockedByAcceptance()) return true;
+        if (self.paletteComposerEditBlocked()) return true;
         self.composer_controller.composer.focused = true;
         self.composer_controller.focused = true;
         self.terminal_controller.focused = false;
@@ -16682,6 +16799,7 @@ pub const AppState = struct {
         if (self.project_controller.projects.items.len == 0) return;
         const text = self.composer_controller.composer.text();
         if (std.mem.eql(u8, self.currentDraft(), text)) return;
+        if (!self.composerIsInShownChat()) return;
         self.setDraft(text);
     }
 
@@ -18229,7 +18347,7 @@ pub const AppState = struct {
         }
         if (self.terminal_controller.focused) return false;
         if (!self.composer_controller.composer.focused) return false;
-        if (self.paletteComposerEditBlockedByAcceptance()) return true;
+        if (self.paletteComposerEditBlocked()) return true;
         const insert_text = self.clampPaletteComposerInsertText(text);
         if (insert_text.len == 0) return true;
         const handled = self.composer_controller.composer.handleInput(self.allocator, .{ .text = insert_text }) catch |err| {
@@ -18299,7 +18417,7 @@ pub const AppState = struct {
         }
         if (self.routeRunConfigKey(palette_key)) return true;
         if (palette_key.primary and palette_key.code == .v) {
-            if (self.paletteComposerEditBlockedByAcceptance()) return true;
+            if (self.paletteComposerEditBlocked()) return true;
             runtime_log.trace(
                 "palette composer received primary-v focused={} draft_len={d}",
                 .{ self.composer_controller.composer.focused, self.currentDraft().len },
@@ -18307,7 +18425,7 @@ pub const AppState = struct {
             return self.pasteClipboardTextIntoPaletteComposer();
         }
         if (!self.composer_controller.composer.focused) return false;
-        if (self.paletteComposerEditBlockedByAcceptance()) return true;
+        if (self.paletteComposerEditBlocked()) return true;
         if (self.routeSlashCommandPickerKey(palette_key)) return true;
         // Palette normalizes plain Enter to a primary submit. Only the raw
         // platform modifier requests a reply alongside a running turn.
@@ -18393,6 +18511,7 @@ pub const AppState = struct {
         };
         self.composer_controller.focused = self.composer_controller.composer.focused;
         if (self.composer_controller.focused) {
+            self.composer_controller.chat_replaced = false;
             self.terminal_controller.focused = false;
             self.unfocusBrowserPane();
         }
@@ -18710,6 +18829,7 @@ pub const AppState = struct {
         self.composer_controller.composer.cursor = range.end;
         self.composer_controller.composer.dragging_selection = false;
         self.composer_controller.focused = true;
+        self.composer_controller.chat_replaced = false;
         self.terminal_controller.focused = false;
         self.unfocusBrowserPane();
         self.ensurePaletteComposerCursorVisible();
@@ -20045,6 +20165,10 @@ pub const AppState = struct {
         clearProjectedDraftMutationsInProjects(self.project_controller.projects.items, result.store_revision);
         clearProjectedDraftMutationsInProjects(self.project_controller.archived_projects.items, result.store_revision);
 
+        // Also with no baseline: a save that another device's change came before
+        // has taken it, which is the usual case while someone types.
+        self.followReplacedChat(&old_projects);
+
         var deinit_projects = old_projects;
         var deinit_surfaces = old_surfaces;
         // Borrowed projects now belong to the published containers; their
@@ -20078,6 +20202,25 @@ pub const AppState = struct {
         baseline_owned = false;
         self.daemon_projection_stale = false;
         self.daemon_projection_stale_notified = false;
+    }
+
+    /// Another device can close or move the chat being typed in. The composer
+    /// then belongs to the chat that took its place, and takes no more keys
+    /// or pasted text until the person has chosen it: the rest of a sentence
+    /// and its Enter were meant for the other one.
+    fn followReplacedChat(self: *AppState, old: *const project_controller.State) void {
+        if (old.projects.items.len == 0 or self.project_controller.projects.items.len == 0) return;
+        const old_project = &old.projects.items[@min(old.selected_index, old.projects.items.len - 1)];
+        if (old_project.threads.items.len == 0) return;
+        const old_id = old_project.threads.items[old_project.currentThreadIndex()].local_thread_id;
+        const thread = self.currentThreadOrNull() orelse return;
+        if (std.mem.eql(u8, thread.local_thread_id, old_id)) return;
+        self.noteTranscriptSelectionChanged();
+        self.syncPaletteComposerFromDraft();
+        self.blurPaletteComposer();
+        self.composer_controller.chat_replaced = true;
+        self.composer_controller.popover_restore_focus = false;
+        self.companion_restore_chat_focus = false;
     }
 
     /// Complete a conflict/adoption refresh after the cursor worker has
@@ -22643,6 +22786,215 @@ test "daemon refresh preserves explicit clears through clean and unrelated dirty
     try std.testing.expectEqual(@as(usize, 0), project.selected_thread_index);
     try std.testing.expectEqual(@as(u32, 9), project.unread_count);
     try std.testing.expect(state.lifecycle.dirty);
+}
+
+test "tabs keep their chats when the one being typed in is archived elsewhere" {
+    try expectTabsKeepTheirChats(.archived_elsewhere);
+}
+
+test "tabs keep their chats when the one being typed in is still open somewhere" {
+    try expectTabsKeepTheirChats(.moved_elsewhere);
+    try expectTabsKeepTheirChats(.pinned_closed_elsewhere);
+}
+
+test "tabs keep their chats when one is archived elsewhere before the focus is saved" {
+    try expectTabsKeepTheirChats(.archived_elsewhere_unsaved_focus);
+    try expectTabsKeepTheirChats(.archived_elsewhere_other_tab);
+}
+
+test "tabs keep their chats when one is reopened elsewhere before the focus is saved" {
+    try expectTabsKeepTheirChats(.reopened_elsewhere_unsaved_focus);
+}
+
+test "tabs keep their chats when one is archived in this window" {
+    try expectTabsKeepTheirChats(.archived_here);
+}
+
+test "tabs keep their chats when another one than the shown is selected" {
+    try expectTabsKeepTheirChats(.wrong_chat_selected);
+}
+
+const TabStepForTest = enum { archived_elsewhere, moved_elsewhere, pinned_closed_elsewhere, archived_elsewhere_unsaved_focus, archived_elsewhere_other_tab, reopened_elsewhere_unsaved_focus, archived_here, wrong_chat_selected };
+
+fn expectTabsKeepTheirChats(step: TabStepForTest) !void {
+    const allocator = std.testing.allocator;
+    const Thread = headless.store.Thread;
+    const one: Thread = .{ .local_thread_id = "one", .title = "One", .draft = "draft one" };
+    const two: Thread = .{ .local_thread_id = "two", .title = "Two", .draft = "draft two" };
+    const three: Thread = .{ .local_thread_id = "three", .title = "Three", .draft = "draft three" };
+    const Chats = struct {
+        /// The tabs as "pane:chat", with a star at the focused one.
+        fn expect(state: *AppState, expected: []const u8) !void {
+            const project = &state.project_controller.projects.items[0];
+            var tabs: std.Io.Writer.Allocating = .init(allocator);
+            defer tabs.deinit();
+            for (project.workspace_layout.panes.items) |pane| {
+                const id = project.threads.items[pane.ref.chat.thread_index].local_thread_id;
+                try tabs.writer.print("{s}{d}:{s} ", .{ if (project.workspace_layout.focused_pane_id == pane.id) "*" else "", pane.id, id });
+            }
+            try std.testing.expectEqualStrings(expected, std.mem.trim(u8, tabs.written(), " "));
+            // What is typed goes to the chat in the focused tab.
+            const focused = project.workspace_layout.focusedPane().?.ref.chat.thread_index;
+            try std.testing.expectEqual(focused, project.currentThreadIndex());
+            try std.testing.expectEqualStrings(project.threads.items[focused].currentDraft(), state.composer_controller.composer.text());
+        }
+
+        /// The layout as the daemon keeps it: panes with these ids show the
+        /// chats in order.
+        fn layoutJson(pane_ids: []const WorkspacePaneId, chats: []const usize, focused: WorkspacePaneId) ![]u8 {
+            var layout: WorkspaceLayout = .{};
+            defer layout.deinit(allocator);
+            for (pane_ids, chats) |id, chat| {
+                layout.next_pane_id = id;
+                const previous = layout.firstVisiblePaneId();
+                _ = try layout.createChatPane(allocator, chat);
+                if (previous) |anchor| try layout.splitPaneWithLeaf(allocator, anchor, id, .vertical, true) else try layout.replaceRootWithLeaf(allocator, id);
+            }
+            layout.focused_pane_id = focused;
+            layout.next_pane_id = 9;
+            return layout.persistedWorkspaceJson(allocator);
+        }
+
+        fn refresh(state: *AppState, revision: u64, threads: []const Thread, layout_json: []const u8, selected: usize) !void {
+            return refreshWithMoved(state, revision, threads, layout_json, selected, &.{});
+        }
+
+        /// The moved chats are in a second workspace.
+        fn refreshWithMoved(state: *AppState, revision: u64, threads: []const Thread, layout_json: []const u8, selected: usize, moved: []const Thread) !void {
+            const workspaces = [_]headless.store.Workspace{ .{
+                .workspace_id = "ws",
+                .label = "ws",
+                .path = "/tmp/tabs",
+                .workspace_layout_json = layout_json,
+                .selected_thread_index = @intCast(selected),
+                .threads = threads,
+            }, .{ .workspace_id = "other", .label = "other", .path = "/tmp/other", .threads = moved } };
+            try state.applyDaemonProjectionRefresh(.{
+                .snapshot = .{ .store_revision = revision, .workspaces = workspaces[0..if (moved.len > 0) 2 else 1] },
+                .store_revision = revision,
+                .envelope = .{ .instance_nonce = "tabs", .registry_revision = revision },
+                .change_cursor = revision,
+            });
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try AppState.init(allocator, &storage, app_config.AppConfig{}, .{
+        .gl_texture_uploads_enabled = false,
+        .browser_textures_enabled = false,
+    });
+    defer {
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+    const all = try Chats.layoutJson(&.{ 1, 2, 3 }, &.{ 0, 1, 2 }, 2);
+    defer allocator.free(all);
+    const without = try Chats.layoutJson(&.{ 1, 3 }, &.{ 0, 1 }, 1);
+    defer allocator.free(without);
+    state.lifecycle.dirty = false;
+    const Unsaved = struct {
+        /// A change of tab and typed text whose save came too late: another
+        /// device's change was first. The save has taken the baseline.
+        fn focus(app: *AppState, pane_id: WorkspacePaneId) !void {
+            _ = app.focusWorkspacePane(0, pane_id);
+            try std.testing.expect(app.routePaletteComposerTextInput("!"));
+            const lifecycle = &app.lifecycle;
+            lifecycle.rebase_snapshot = try app.buildPersistedState(allocator);
+            lifecycle.rebase_baseline = lifecycle.projection_baseline;
+            lifecycle.rebase_baseline_revision = lifecycle.projection_baseline_revision;
+            lifecycle.rebase_capture_revision = lifecycle.projection_baseline_revision;
+            lifecycle.projection_baseline = null;
+            lifecycle.projection_baseline_revision = null;
+        }
+    };
+    switch (step) {
+        .archived_elsewhere, .moved_elsewhere, .pinned_closed_elsewhere, .archived_elsewhere_unsaved_focus, .archived_elsewhere_other_tab => {
+            const pinned: Thread = .{ .local_thread_id = "two", .title = "Two", .draft = "draft two", .pinned = true };
+            const chats: []const Thread = if (step == .pinned_closed_elsewhere) &.{ one, pinned, three } else &.{ one, two, three };
+            try Chats.refresh(&state, 1, chats, all, 0);
+            if (step != .archived_elsewhere_unsaved_focus and step != .archived_elsewhere_other_tab) {
+                try std.testing.expect(state.focusWorkspacePane(0, 2));
+                state.lifecycle.dirty = false;
+            } else try Unsaved.focus(&state, if (step == .archived_elsewhere_other_tab) 3 else 2);
+            try Chats.expect(&state, if (step == .archived_elsewhere_other_tab) "1:one 2:two *3:three" else "1:one *2:two 3:three");
+            // The daemon leaves its own number at the chat that moved up.
+            switch (step) {
+                .moved_elsewhere => try Chats.refreshWithMoved(&state, 2, &.{ one, three }, without, 1, &.{two}),
+                .pinned_closed_elsewhere => {
+                    const closed = try Chats.layoutJson(&.{ 1, 3 }, &.{ 0, 2 }, 1);
+                    defer allocator.free(closed);
+                    try Chats.refresh(&state, 2, chats, closed, 1);
+                },
+                else => try Chats.refresh(&state, 2, &.{ one, three }, without, 1),
+            }
+            try Chats.expect(&state, if (step == .archived_elsewhere_other_tab) "1:one *3:three" else "*1:one 3:three");
+            // The rest of a sentence meant for the closed chat goes nowhere.
+            try std.testing.expectEqual(step == .archived_elsewhere_other_tab, state.composer_controller.focused);
+            if (step == .archived_elsewhere_other_tab) return;
+            // Pasted, it needs no focus. Only the person's click opens this chat.
+            try std.testing.expect(!state.routePaletteComposerTextInput("rest"));
+            try std.testing.expect(state.insertTextIntoPaletteComposer("rest"));
+            try std.testing.expect(state.attachClipboardImageToCurrentDraft());
+            try std.testing.expectEqualStrings("draft one", state.currentDraft());
+            state.requestComposerFocus();
+            state.blurPaletteComposer();
+            try std.testing.expect(state.insertTextIntoPaletteComposer("rest"));
+            try std.testing.expect(std.mem.find(u8, state.currentDraft(), "rest") != null);
+        },
+        .reopened_elsewhere_unsaved_focus => {
+            try Chats.refresh(&state, 1, &.{ one, three }, without, 0);
+            try Unsaved.focus(&state, 3);
+            const again = try Chats.layoutJson(&.{ 1, 3, 4 }, &.{ 0, 2, 1 }, 1);
+            defer allocator.free(again);
+            try Chats.refresh(&state, 2, &.{ one, two, three }, again, 0);
+            const project = &state.project_controller.projects.items[0];
+            try std.testing.expectEqual(@as(usize, 3), project.workspace_layout.panes.items.len);
+            try std.testing.expect(project.hasChatPaneForThread(1));
+            const focused = project.workspace_layout.focusedPane().?;
+            try std.testing.expectEqualStrings("three", project.threads.items[focused.ref.chat.thread_index].local_thread_id);
+            try std.testing.expectEqual(focused.ref.chat.thread_index, project.currentThreadIndex());
+        },
+        .wrong_chat_selected => {
+            try Chats.refresh(&state, 1, &.{ one, two, three }, all, 0);
+            const enter: palette.event.KeyEvent = .{ .key = .@"return" };
+            for (0..4) |way| {
+                try std.testing.expect(state.focusWorkspacePane(0, 2));
+                state.project_controller.projects.items[0].selected_thread_index = 2;
+                switch (way) {
+                    0 => try std.testing.expect(state.routePaletteComposerTextInput("x")),
+                    1 => try std.testing.expect(state.insertTextIntoPaletteComposer("x")),
+                    2 => try std.testing.expect(state.routePaletteComposerKeyDown(&enter)),
+                    else => paletteComposerPromptEvent(&state, .{ .submitted = state.composer_controller.composer.text() }),
+                }
+                // Neither chat got anything, and the shown one is next.
+                try Chats.expect(&state, "1:one *2:two 3:three");
+                const threads = state.project_controller.projects.items[0].threads.items;
+                for ([_][]const u8{ "draft one", "draft two", "draft three" }, threads) |draft, *thread| {
+                    try std.testing.expectEqualStrings(draft, thread.currentDraft());
+                    try std.testing.expect(!thread.isSendPending());
+                }
+            }
+            try std.testing.expect(state.routePaletteComposerTextInput("x"));
+            try std.testing.expect(std.mem.find(u8, state.currentDraft(), "x") != null);
+        },
+        .archived_here => {
+            try Chats.refresh(&state, 1, &.{ one, two, three }, all, 0);
+            try std.testing.expect(state.focusWorkspacePane(0, 2));
+            state.archiveThreadAtIndex(0, 1);
+            try Chats.expect(&state, "*1:one 3:three");
+            state.archiveThreadAtIndex(0, 0);
+            try Chats.expect(&state, "*3:three");
+            // The only tab stays and shows an empty chat.
+            state.archiveThreadAtIndex(0, 0);
+            const project = &state.project_controller.projects.items[0];
+            try std.testing.expectEqual(@as(usize, 1), project.workspace_layout.panes.items.len);
+            try std.testing.expectEqual(@as(usize, 1), project.threads.items.len);
+        },
+    }
 }
 
 test "daemon refresh keeps just-attached draft images and committed row image extras" {

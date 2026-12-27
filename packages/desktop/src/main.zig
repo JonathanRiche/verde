@@ -3361,6 +3361,7 @@ fn handlePendingThreadFollowupShortcut(state: *AppState, event: *const palette.e
         return false;
     }
 
+    if (!state.composerIsInShownChat()) return true;
     state.queueDraftDuringSend();
     return true;
 }
