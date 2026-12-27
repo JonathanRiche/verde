@@ -66,7 +66,7 @@ export default function DocsLayout(props: DocsLayoutProps): JSX.Element {
     }
     // Internal SPA link — let the router handle it.
     event.preventDefault()
-    void navigate(href)
+    void navigate({ href })
   }
 
   return (

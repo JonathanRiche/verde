@@ -10,6 +10,8 @@ import {
 } from '../../content/docs'
 
 export const Route = createFileRoute('/docs/$slug')({
+  // DocPage reads its document once, so another slug needs a new page.
+  remountDeps: ({ params }) => params,
   head: ({ params }) => {
     // `/docs/<slug>.md` is the raw-markdown mirror of the same doc; serve
     // it from the GET handler below with `text/markdown` and skip the page.
