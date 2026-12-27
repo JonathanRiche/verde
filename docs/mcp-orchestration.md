@@ -58,10 +58,33 @@ result's `access_mode` says what the chat got, and `access_note` why.
 - Verde's own tools act outside every sandbox. Most agents ask you before they
   use one in a supervised chat. Codex, Pi and custom agents don't, so there
   Verde refuses the tools that would need your yes, and says what you can do
-  instead: reading and using the browser, typing into a terminal, starting and
-  stopping processes, closing a pane the chat didn't open, publishing, and
-  changing or running schedules. Writing into a chat that has full access is
-  refused as well. Reading, opening supervised chats and reporting stay.
+  instead: typing into a terminal, starting and stopping processes, closing a
+  pane the chat didn't open, publishing, and changing or running schedules.
+  Writing into a chat that has full access is refused as well. Reading, opening
+  supervised chats and reporting stay.
+- The browser is yours and signed in, so Verde itself asks you before a
+  supervised chat uses it, whichever agent works there. Agents that ask before
+  every tool keep doing so; that question comes first. The request
+  is an ordinary one in the chat. It names the page and the computer the browser
+  is on.
+  - One yes counts for one site (scheme, name and port) in one browser pane until
+    the turn ends, or until another agent sends the chat a message in between.
+    The first covers reading the page and taking pictures of it. The first click
+    or typing asks once more, and a yes there means that the agent may click and
+    send anything on that site.
+  - A script, a form that is sent, a password or file field, and opening another
+    site need a yes each time. The request shows the script, or the full address.
+  - If the browser moved to another site while the request was open, nothing is
+    read or done, and Verde asks again.
+  - A page can send something with any click by a script of its own. Verde can't
+    see that beforehand.
+  - A picture can also show parts of other sites that the page has built in.
+  - The app doesn't keep the pictures it takes for these chats.
+  - If the agent's own time for a call is up first, the request goes away, and
+    the agent is told to tell you and to call again.
+  - A chat with full access isn't asked, and can answer these requests for the
+    supervised chats it started. A supervised one can't, and reads only that a
+    request is open, not what it says.
 - No supervised chat can click at a position in the browser, open one of Verde's
   own pages, or anything that isn't a website, take a lease away from somebody
   else, or put a notice on another terminal. It can have work done in its own

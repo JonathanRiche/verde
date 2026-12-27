@@ -3,7 +3,8 @@
 //! Verde's tools act outside every agent's sandbox: they type into terminals,
 //! click in the signed-in browser, start processes. Seven agents ask before
 //! they call one (`asksForTools`). The others don't, so here Verde refuses each
-//! tool that would need the person's yes and says what the person can do.
+//! tool that would need the person's yes and says what the person can do. For
+//! the browser Verde asks itself, whichever agent it is (daemon/page_yes.zig).
 //! Limits that hold for every supervised chat are here too: no pointer input,
 //! no address that isn't a website, nothing on Verde's own pages, no lease or
 //! terminal of somebody else's.
@@ -23,6 +24,7 @@
 const std = @import("std");
 const provider_types = @import("../providers/types.zig");
 const usage = @import("../providers/usage.zig");
+const page_yes = @import("page_yes.zig");
 const access_protocol = @import("headless").access_protocol;
 
 pub const Chat = @import("caller_token.zig").Caller;
@@ -76,6 +78,8 @@ pub const Answer = struct {
     chat: ?[]const u8 = null,
     /// Comes before every script a tool runs in a page (`pageGuardAlloc`).
     page_guard: ?[]const u8 = null,
+    /// The bridge asks the person before each page (daemon/page_yes.zig).
+    page_yes: bool = false,
     /// For a command: it could come from work for a limited device.
     for_device: bool = false,
 
@@ -310,6 +314,14 @@ pub fn writesIntoChat(method: []const u8) bool {
     return false;
 }
 
+/// The daemon puts this into the params of a message that joins a turn: an agent
+/// sent it.
+pub const FROM_AGENT = "_from_agent";
+
+pub fn isFromAgent(params: std.json.Value) bool {
+    return params == .object and (params.object.get(FROM_AGENT) orelse .null) != .null;
+}
+
 pub fn isHeld(params: std.json.Value) bool {
     if (params != .object) return false;
     const value = params.object.get(HELD) orelse return false;
@@ -359,9 +371,32 @@ pub fn toolRefusal(arena: std.mem.Allocator, caller: Caller, tool: []const u8, a
         .run => return null,
         .ask => |act| act,
     };
+    // Verde asks, if there is a turn to ask in.
+    if (isPageAct(act)) return if (canBeAsked(caller)) null else try askRefusal(arena, caller, act, null);
     if (!caller.unasked) return null;
     if (act == .close_pane and facts.own_pane) return null;
     return try askRefusal(arena, caller, act, null);
+}
+
+fn isPageAct(act: Act) bool {
+    return act == .read_page or act == .use_page;
+}
+
+/// Whether there is one chat whose person a card would reach. Which program
+/// calls may still not be proven.
+fn canBeAsked(caller: Caller) bool {
+    return caller.chat != null and (caller.who == .chat or caller.who == .unplaced);
+}
+
+/// Whether the person has to say yes to what this tool does with a page.
+pub fn needsPageYes(tool: []const u8) bool {
+    const use = toolUse(tool) orelse return false;
+    return use == .ask and isPageAct(use.ask);
+}
+
+/// Why there is nobody to ask about the browser.
+pub fn pageRefusal(arena: std.mem.Allocator, caller: Caller, reads: bool) error{OutOfMemory}![]const u8 {
+    return askRefusal(arena, caller, if (reads) .read_page else .use_page, null);
 }
 
 /// The same for the `verde` command, which every running chat could have run.
@@ -393,7 +428,7 @@ fn askRefusal(arena: std.mem.Allocator, caller: Caller, act: Act, tool: ?[]const
     };
 }
 
-fn agentName(provider: ?provider_types.Provider) []const u8 {
+pub fn agentName(provider: ?provider_types.Provider) []const u8 {
     const known = provider orelse return "this agent";
     return if (known == .custom_acp) "this agent" else usage.providerLabel(known);
 }
@@ -537,11 +572,11 @@ pub const Gateways = struct {
     }
 };
 
-const Site = struct {
+pub const Site = struct {
     host: []const u8,
     port: u16,
 
-    fn parse(url: []const u8) ?Site {
+    pub fn parse(url: []const u8) ?Site {
         const trimmed = std.mem.trim(u8, url, &std.ascii.whitespace);
         const at = std.mem.indexOf(u8, trimmed, "://");
         const secure = at == null or !std.ascii.eqlIgnoreCase(trimmed[0..at.?], "http");
@@ -598,18 +633,24 @@ pub fn browserStateOnly(arena: std.mem.Allocator, browser: std.json.ObjectMap) e
 /// What the desktop app answered to a method in `APP_READS`, for an agent that
 /// may be told `pages`. Null when there is nothing to leave out.
 pub fn withoutPagesAlloc(allocator: std.mem.Allocator, method: []const u8, response: []const u8, pages: Pages) !?[]u8 {
-    if (pages == .all or !tellsOfPages(method)) return null;
+    if (pages == .all) return null;
+    const asks = std.mem.indexOf(u8, response, "\"" ++ page_yes.CALL_ID) != null;
+    const browses = tellsOfPages(method);
+    if (!asks and !browses) return null;
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var root = try std.json.parseFromSliceLeaky(std.json.Value, arena, response, .{ .parse_numbers = false });
     if (root != .object) return error.InvalidResponse;
-    const result = root.object.getPtr("result") orelse return null;
-    if (result.* != .object) return error.InvalidResponse;
-    const browser = result.object.getPtr("browser") orelse return null;
-    if (pages == .nothing or browser.* != .object) {
-        _ = result.object.orderedRemove("browser");
-    } else browser.* = .{ .object = try browserStateOnly(arena, browser.object) };
+    if (asks) try page_yes.hideQuestions(arena, &root);
+    if (browses) if (root.object.getPtr("result")) |result| {
+        if (result.* != .object) return error.InvalidResponse;
+        if (result.object.getPtr("browser")) |browser| {
+            if (pages == .nothing or browser.* != .object) {
+                _ = result.object.orderedRemove("browser");
+            } else browser.* = .{ .object = try browserStateOnly(arena, browser.object) };
+        }
+    };
     return try std.json.Stringify.valueAlloc(allocator, root, .{});
 }
 

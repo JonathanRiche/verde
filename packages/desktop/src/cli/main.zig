@@ -32,6 +32,7 @@ const connection_approval_text = @import("../daemon/connection_approval_text.zig
 const approval_policy = @import("../daemon/approval_policy.zig");
 const limited_device = @import("../daemon/limited_device.zig");
 const action_gate = @import("../daemon/action_gate.zig");
+const page_yes = @import("../daemon/page_yes.zig");
 const db_client = @import("../db/client.zig");
 const db_types = @import("../db/types.zig");
 const daemon_client = @import("../daemon/client.zig");
@@ -4818,7 +4819,7 @@ fn forAgentAlloc(allocator: std.mem.Allocator, pref_path: []const u8, method: []
     var answer = response;
     errdefer allocator.free(answer);
     if (request_caller.current == null or request_caller.answersNoChat(method)) return answer;
-    if (action_gate.tellsOfPages(method)) if (try action_gate.withoutPagesAlloc(allocator, method, answer, try agentPages(allocator, pref_path))) |cut| {
+    if (action_gate.tellsOfPages(method) or std.mem.indexOf(u8, answer, "\"" ++ page_yes.CALL_ID) != null) if (try action_gate.withoutPagesAlloc(allocator, method, answer, try agentPages(allocator, pref_path))) |cut| {
         allocator.free(answer);
         answer = cut;
     };
@@ -5937,17 +5938,24 @@ pub fn handleMcp(allocator: std.mem.Allocator, out: output.Output, io: std.Io) !
         const raw_line = maybe_line orelse break;
         const line = std.mem.trim(u8, raw_line, " \t\r");
         if (line.len == 0) continue;
-        if (mcpLineWaits(allocator, io, &server.waits, line)) {
+        var place: ?u64 = null;
+        const waits = mcpLineWaits(allocator, io, &server.waits, line);
+        if (waits != .no) {
             const own = try allocator.dupe(u8, line);
-            if (server.asking.concurrent(io, McpStdio.ask, .{ &server, own })) continue else |_| allocator.free(own);
+            if (waits == .in_order) {
+                place = server.browser_calls;
+                server.browser_calls += 1;
+            }
+            if (server.asking.concurrent(io, McpStdio.ask, .{ &server, own, place })) continue else |_| allocator.free(own);
         }
-        try server.answer(line);
+        try server.answer(line, place);
     }
 }
 
 /// `verde mcp` on stdin and stdout. One message after the other, but a question
 /// to the person waits on a thread of its own: the other tools go on, and so
-/// does the reading of the message that cancels it.
+/// does the reading of the message that cancels it. The browser's tools can come
+/// to a question too, and go one after the other among themselves.
 const McpStdio = struct {
     allocator: std.mem.Allocator,
     out: output.Output,
@@ -5957,6 +5965,11 @@ const McpStdio = struct {
     waits: mcp_waiting.Waits = .{},
     asking: std.Io.Group = .init,
     writing: std.Io.Mutex = .init,
+    /// How many calls for the browser came, and how many of them are done.
+    browser_calls: u64 = 0,
+    browser_done: std.atomic.Value(u64) = .init(0),
+
+    const TURN_MS = 50;
 
     const Wait = struct {
         wait: mcp_waiting.Wait,
@@ -5974,9 +5987,22 @@ const McpStdio = struct {
         }
     };
 
-    fn ask(self: *McpStdio, line: []u8) std.Io.Cancelable!void {
+    /// Waits until the `place`-th call for the browser is the next one. False
+    /// when this server ends.
+    fn itsTurn(self: *McpStdio, wait: *mcp_waiting.Wait, place: u64) bool {
+        if (self.browser_done.load(.acquire) == place) return true;
+        // So that it can be cancelled until then.
+        const begun = if (wait.begin()) |_| true else |_| false;
+        while (self.browser_done.load(.acquire) != place) {
+            if (self.waits.closing.load(.acquire)) return false;
+            if (!begun or !wait.pause(TURN_MS)) std.Io.sleep(self.io, .fromMilliseconds(TURN_MS), .awake) catch return false;
+        }
+        return true;
+    }
+
+    fn ask(self: *McpStdio, line: []u8, place: ?u64) std.Io.Cancelable!void {
         defer self.allocator.free(line);
-        self.answer(line) catch |err| self.out.stderr("verde mcp: {s}\n", .{@errorName(err)}) catch {};
+        self.answer(line, place) catch |err| self.out.stderr("verde mcp: {s}\n", .{@errorName(err)}) catch {};
     }
 
     fn write(self: *McpStdio, comptime fmt: []const u8, values: anytype) !void {
@@ -5985,7 +6011,8 @@ const McpStdio = struct {
         try self.out.stdout(fmt, values);
     }
 
-    fn answer(self: *McpStdio, line: []const u8) !void {
+    /// `place` is the one among the calls for the browser, null for any other.
+    fn answer(self: *McpStdio, line: []const u8, place: ?u64) !void {
         const allocator = self.allocator;
         mcp_transport_caller_token = getenvSlice("VERDE_CALLER_TOKEN");
         request_caller.current = .{ .caller_token = mcp_transport_caller_token, .over_mcp = true };
@@ -6008,6 +6035,9 @@ const McpStdio = struct {
         defer mcp_wait = null;
         defer call.wait.end();
         defer call.wait.settle(false);
+        if (place) |number| if (!self.itsTurn(&call.wait, number)) return;
+        defer if (place) |number| self.browser_done.store(number + 1, .release);
+        if (call.wait.is(.gone)) return;
 
         const started_ns = platform_runtime.monotonicTimestampNs();
         var writer: std.Io.Writer.Allocating = .init(allocator);
@@ -6033,17 +6063,19 @@ const McpStdio = struct {
 /// The one client there is on stdin, which needs no proof of who it is.
 const MCP_STDIO_CLIENT = "stdio";
 
-/// Whether this message is a call that waits for the person. Hands a cancelled
-/// call to the one that waits.
-fn mcpLineWaits(allocator: std.mem.Allocator, io: std.Io, waits: *mcp_waiting.Waits, line: []const u8) bool {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, line, .{}) catch return false;
+/// Whether this message is a call that may wait for the person, and if it does
+/// so in the order the calls came. Hands a cancelled call to the one that waits.
+fn mcpLineWaits(allocator: std.mem.Allocator, io: std.Io, waits: *mcp_waiting.Waits, line: []const u8) enum { no, alone, in_order } {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, line, .{}) catch return .no;
     defer parsed.deinit();
-    if (parsed.value != .object) return false;
-    const method = jsonString(parsed.value.object.get("method") orelse .null) orelse return false;
+    if (parsed.value != .object) return .no;
+    const method = jsonString(parsed.value.object.get("method") orelse .null) orelse return .no;
     const params = parsed.value.object.get("params") orelse .null;
     if (std.mem.eql(u8, method, "notifications/cancelled")) waits.cancelled(io, MCP_STDIO_CLIENT, MCP_STDIO_CLIENT, params);
-    return std.mem.eql(u8, method, "tools/call") and params == .object and
-        std.mem.eql(u8, jsonString(params.object.get("name") orelse .null) orelse "", "ask_user");
+    if (!std.mem.eql(u8, method, "tools/call") or params != .object) return .no;
+    const tool = jsonString(params.object.get("name") orelse .null) orelse return .no;
+    if (std.mem.eql(u8, tool, "ask_user")) return .alone;
+    return if (browser_arguments.fields(tool) != null) .in_order else .no;
 }
 
 /// In-process adapter used by the daemon-owned Streamable HTTP listener.
@@ -8394,6 +8426,542 @@ test "a click that names no chat lands in the caller's own browser or nowhere" {
     try app.expectAsked(8, 0);
 }
 
+/// The desktop app with one browser, and the daemon that asks the person about
+/// it, for the tools of a supervised chat. A script is known by what it calls,
+/// and its guard is read as the page would run it.
+const FakePage = struct {
+    endpoint: [:0]const u8,
+    mutex: std.Io.Mutex = .init,
+    arena_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
+
+    pane: ?u32 = 7,
+    /// Where the browser is, as the app knows it, and what the page says.
+    url: []const u8 = SHOP,
+    claims: ?[]const u8 = null,
+    /// Where it moves by itself while the person is asked, one each time.
+    moves: []const []const u8 = &.{},
+    document: u32 = 1,
+    /// A new document comes while the picture is taken.
+    reloads: bool = false,
+    facts: []const u8 = "{\"kind\":\"button\",\"name\":\"Next\"}",
+    risky: bool = false,
+    /// Looking for the element fails.
+    lost: bool = false,
+
+    /// What the person does, once a call has looked twice.
+    person: enum { yes, no, nothing, ended } = .yes,
+    /// This many looks nobody answers.
+    silent: u32 = 0,
+    given: page_yes.Given = .{},
+    waiting: ?page_yes.Ask = null,
+    looks: u32 = 0,
+    asked: std.ArrayList([]const u8) = .empty,
+    withdrawn: u32 = 0,
+
+    /// What was done in the browser, in order.
+    done: std.ArrayList([]const u8) = .empty,
+    result: []const u8 = "null",
+
+    up: std.atomic.Value(bool) = .init(false),
+    stop: std.atomic.Value(bool) = .init(false),
+    thread: std.Thread = undefined,
+
+    const SHOP = "https://shop.example/tulip";
+    const PROOF = "tulip";
+    const App = FakeBrowserApp;
+
+    fn start(self: *FakePage) !void {
+        mcp_browser_opened = @splat(.{});
+        mcp_browser_sticky_thread_len = 0;
+        self.thread = try std.Thread.spawn(.{}, run, .{self});
+        for (App.endpoint_names) |name| _ = App.env.setenv(name, self.endpoint, 1);
+        for (0..500) |_| {
+            if (self.up.load(.acquire)) return;
+            platform_runtime.sleepMillis(10);
+        }
+        self.end();
+        return error.TestServerNotUp;
+    }
+    fn end(self: *FakePage) void {
+        for (App.endpoint_names) |name| _ = App.env.unsetenv(name);
+        self.stop.store(true, .release);
+        platform_ipc.wake(std.testing.allocator, self.endpoint, .{ .timeout_ms = 250 });
+        self.thread.join();
+        self.arena_state.deinit();
+    }
+    fn run(self: *FakePage) void {
+        platform_ipc.serve(std.testing.allocator, self.endpoint, .{ .context = self, .handle_request = handle, .should_stop = shouldStop, .on_ready = ready }, .{ .timeout_ms = 1_000 }) catch {};
+    }
+    fn ready(context: *anyopaque) !void {
+        const self: *FakePage = @ptrCast(@alignCast(context));
+        self.up.store(true, .release);
+    }
+    fn shouldStop(context: *anyopaque) bool {
+        const self: *FakePage = @ptrCast(@alignCast(context));
+        return self.stop.load(.acquire);
+    }
+    fn handle(context: *anyopaque, request: []u8) ![]u8 {
+        const self: *FakePage = @ptrCast(@alignCast(context));
+        defer std.testing.allocator.free(request);
+        self.mutex.lockUncancelable(std.testing.io);
+        defer self.mutex.unlock(std.testing.io);
+        const arena = self.arena_state.allocator();
+        const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, request, .{ .allocate = .alloc_always });
+        const method = root.object.get("method").?.string;
+        const params = root.object.get("params").?;
+        errdefer std.debug.print("the app failed at {s}\n", .{request});
+        return std.testing.allocator.dupe(u8, try self.answer(arena, method, params));
+    }
+
+    fn answer(self: *FakePage, arena: std.mem.Allocator, method: []const u8, params: std.json.Value) ![]const u8 {
+        const is = struct {
+            fn is(a: []const u8, b: []const u8) bool {
+                return std.mem.eql(u8, a, b);
+            }
+        }.is;
+        if (is(method, request_caller.METHOD_FILTER)) return "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"active\":false,\"response\":null,\"caller\":null}}";
+        if (is(method, page_yes.METHOD)) {
+            if (self.silent > 0 and is(mcpArgString(params, "step") orelse "", "look")) {
+                self.silent -= 1;
+                return "gone";
+            }
+            const reply = try self.daemon(arena, try std.json.parseFromValueLeaky(page_yes.Ask, arena, params, .{ .ignore_unknown_fields = true }));
+            return std.json.Stringify.valueAlloc(arena, .{ .jsonrpc = "2.0", .id = 1, .result = reply }, .{});
+        }
+        const ok = struct {
+            fn ok(a: std.mem.Allocator, result: anytype) ![]const u8 {
+                return std.json.Stringify.valueAlloc(a, .{ .id = 1, .ok = true, .result = result }, .{});
+            }
+        }.ok;
+        if (is(method, "browser.target")) return ok(arena, .{ .pane_id = self.pane, .own = false });
+        if (is(method, "browser.owner")) return ok(arena, .{ .thread_id = null });
+        if (is(method, "browser.place")) return ok(arena, .{ .pane_id = self.pane, .workspace_id = "ws-1", .workspace_name = "Garden" });
+        // From then on the number leads there, and nothing else does.
+        if (self.pane != null) {
+            try std.testing.expectEqual(self.pane, mcpArgU32(params, "pane_id"));
+            try std.testing.expectEqualStrings("ws-1", mcpArgString(params, "workspace").?);
+        }
+        if (is(method, "browser.eval")) {
+            self.result = try self.runs(arena, mcpArgString(params, "script").?);
+            return ok(arena, .{ .accepted = true });
+        }
+        if (is(method, "browser.screenshot")) {
+            try std.testing.expect(jsonBool(params.object.get("keep").?) == false);
+            if (!try page_yes.sameSite(arena, mcpArgString(params, "at").?, self.url)) return "{\"id\":1,\"ok\":false,\"error\":{\"code\":\"page_changed\",\"message\":\"the page changed\"}}";
+            try self.done.append(arena, "picture");
+            if (self.reloads) self.document += 1;
+            return ok(arena, .{ .accepted = true, .url = self.url, .mime_type = "image/png", .width = 1, .height = 1, .data_base64 = "dHVsaXA=" });
+        }
+        if (is(method, "browser.open") or is(method, "browser.navigate") or is(method, "browser.tabOpen")) {
+            if (self.pane == null) self.pane = 4;
+            if (mcpArgString(params, "url")) |url| {
+                self.url = url;
+                self.document += 1;
+            }
+            try self.done.append(arena, try std.fmt.allocPrint(arena, "{s} {s}", .{ method, mcpArgString(params, "url") orelse "nothing" }));
+        } else if (!is(method, "browser.status")) try self.done.append(arena, method);
+        return ok(arena, .{ .pane_id = self.pane, .status = "Ready", .runtime_initialized = true, .url = self.url, .address = self.url, .title = PROOF, .last_eval_result = self.result });
+    }
+
+    /// As `pageYes` in terminal/sessionizer.zig.
+    fn daemon(self: *FakePage, arena: std.mem.Allocator, ask: page_yes.Ask) !page_yes.Reply {
+        switch (ask.step) {
+            .withdraw => {
+                self.withdrawn += 1;
+                self.waiting = null;
+                return .{ .state = .gone };
+            },
+            .look => {
+                const question = self.waiting orelse return .{ .state = .gone };
+                self.looks += 1;
+                if (self.looks < 2 or self.person == .nothing) return .{ .state = .waits };
+                self.waiting = null;
+                if (self.moves.len > 0) {
+                    self.url = self.moves[0];
+                    self.moves = self.moves[1..];
+                    self.document += 1;
+                }
+                if (self.person == .ended) return .{ .state = .gone };
+                if (self.person == .no) return .{ .state = .no };
+                switch (try page_yes.need(arena, question, .{})) {
+                    .site => |yes| try self.given.add(arena, yes),
+                    .once => |once| if (once.then) |yes| try self.given.add(arena, yes),
+                    else => {},
+                }
+                return .{ .state = .yes };
+            },
+            .ask, .may => {
+                const wanted = try page_yes.need(arena, ask, .{});
+                switch (wanted) {
+                    .none => return .{ .state = .yes, .given = true },
+                    .refused => |text| return .{ .text = text },
+                    .site => |yes| if (self.given.covers(yes)) return .{ .state = .yes, .given = true },
+                    .once => |once| if (once.unless) |yes| if (self.given.covers(yes)) return .{ .state = .yes, .given = true },
+                }
+                if (ask.step == .may) return .{ .state = .no };
+                try std.testing.expectEqualStrings("ws-1", ask.workspace_id);
+                try std.testing.expectEqualStrings("Garden", ask.workspace_name);
+                try std.testing.expectEqual(self.pane.?, ask.pane_id);
+                self.waiting = ask;
+                self.looks = 0;
+                try self.asked.append(arena, try std.fmt.allocPrint(arena, "{t} {s}", .{ ask.act, ask.url }));
+                return .{ .state = .waits, .exact = wanted == .once, .turn_id = "turn-1", .call_id = page_yes.CALL_ID ++ "#1" };
+            },
+        }
+    }
+
+    /// What comes of a script in the page.
+    fn runs(self: *FakePage, arena: std.mem.Allocator, script: []const u8) ![]const u8 {
+        const has = struct {
+            fn has(text: []const u8, part: []const u8) bool {
+                return std.mem.indexOf(u8, text, part) != null;
+            }
+        }.has;
+        const nonce = try jsonAfter(arena, script, "const __verdeNonce=");
+        // Whether what was opened is there yet. The agent hears nothing of it.
+        if (has(script, "return String(document.readyState);")) return std.json.Stringify.valueAlloc(arena, .{ .verdeAgentBrowserNonce = nonce, .ok = true, .url = self.url, .result = "complete" }, .{});
+        // The person's guard comes before everything.
+        try std.testing.expect(has(script, "guard();"));
+        const failed = struct {
+            fn failed(a: std.mem.Allocator, id: []const u8, url: []const u8, code: []const u8) ![]const u8 {
+                return std.json.Stringify.valueAlloc(a, .{ .verdeAgentBrowserNonce = id, .ok = false, .url = url, .@"error" = .{ .name = code, .code = code, .message = PROOF } }, .{});
+            }
+        }.failed;
+        const says = self.claims orelse self.url;
+        if (has(script, "location.origin!==new URL(")) {
+            const at = try jsonAfter(arena, script, "location.origin!==new URL(");
+            if (!try page_yes.sameSite(arena, at, self.url)) return failed(arena, nonce, says, "page_changed");
+            if (has(script, "||true&&location.href") and !std.mem.eql(u8, at, self.url)) return failed(arena, nonce, says, "page_changed");
+        } else if (!has(script, "targeting.look(") and !has(script, "performance.timeOrigin")) {
+            // Whatever reads or acts knows where it is let.
+            try std.testing.expect(has(script, "location.href!=='about:blank'"));
+        }
+        const result: []const u8 = if (has(script, "performance.timeOrigin,"))
+            try std.fmt.allocPrint(arena, "{{\"since\":{d}.5,\"age\":2000.25}}", .{self.document})
+        else if (has(script, "return targeting.look(")) blk: {
+            if (self.lost) return failed(arena, nonce, says, "element_not_found");
+            const shown = try std.json.Stringify.valueAlloc(arena, self.facts, .{});
+            break :blk try std.fmt.allocPrint(arena, "{{\"facts\":{s},\"shown\":{s},\"unconfirmed\":{s}}}", .{ self.facts, shown, if (self.risky) "{\"clicked\":false,\"confirmation_required\":true}" else "null" });
+        } else if (has(script, "return targeting.use(")) blk: {
+            // For the element it looked at, as it was shown.
+            try std.testing.expect(has(script, try std.json.Stringify.valueAlloc(arena, self.facts, .{})));
+            try self.done.append(arena, "acts");
+            break :blk "{\"clicked\":true,\"label\":\"" ++ PROOF ++ "\"}";
+        } else if (has(script, "return targeting.inspect(")) blk: {
+            try self.done.append(arena, "reads");
+            break :blk "{\"text\":\"" ++ PROOF ++ "\"}";
+        } else blk: {
+            try self.done.append(arena, "script");
+            break :blk "\"" ++ PROOF ++ "\"";
+        };
+        return std.fmt.allocPrint(arena, "{{\"verdeAgentBrowserNonce\":\"{s}\",\"ok\":true,\"url\":{f},\"result\":{s}}}", .{ nonce, std.json.fmt(says, .{}), result });
+    }
+    fn jsonAfter(arena: std.mem.Allocator, text: []const u8, before: []const u8) ![]const u8 {
+        const from = std.mem.indexOf(u8, text, before).? + before.len;
+        const to = std.mem.indexOfScalarPos(u8, text, from + 1, '"').? + 1;
+        return std.json.parseFromSliceLeaky([]const u8, arena, text[from..to], .{});
+    }
+
+    fn check(_: std.mem.Allocator, _: []const u8, _: std.json.Value) error{OutOfMemory}![]const u8 {
+        return "{\"ok\":true,\"result\":{\"supervised\":true,\"page_yes\":true,\"page_guard\":\"guard();\"}}";
+    }
+    const Agent = struct {
+        limit_ms: ?i64 = null,
+        hangs_up: bool = false,
+
+        fn beat(_: *mcp_waiting.Wait) anyerror!void {}
+        fn stays(_: *mcp_waiting.Wait) bool {
+            return false;
+        }
+        fn leaves(_: *mcp_waiting.Wait) bool {
+            return true;
+        }
+    };
+    /// What the agent hears, or null when it doesn't wait any more.
+    fn call(self: *FakePage, agent: Agent, tool: []const u8, arguments: []const u8) !?[]const u8 {
+        const allocator = std.testing.allocator;
+        var waits: mcp_waiting.Waits = .{};
+        var wait: mcp_waiting.Wait = .{ .io = std.testing.io, .waits = &waits, .caller = "", .client = "test", .id = .null, .token = null, .limit_ms = agent.limit_ms, .beat = Agent.beat, .hungUp = if (agent.hangs_up) Agent.leaves else Agent.stays };
+        defer wait.end();
+        mcp_wait = &wait;
+        defer mcp_wait = null;
+        test_tool_check = check;
+        defer test_tool_check = null;
+        request_caller.current = .{ .chat_key = null };
+        defer request_caller.current = null;
+        const message = try std.fmt.allocPrint(allocator, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"{s}\",\"arguments\":{s}}}}}", .{ tool, arguments });
+        defer allocator.free(message);
+        var writer: std.Io.Writer.Allocating = .init(allocator);
+        defer writer.deinit();
+        _ = try handleMcpMessage(allocator, .{ .io = std.testing.io, .stdout_writer = &writer.writer }, std.testing.io, message, "ws", "test");
+        if (agent.hangs_up and std.mem.indexOf(u8, writer.written(), "CallerGone") != null) return null;
+        self.mutex.lockUncancelable(std.testing.io);
+        defer self.mutex.unlock(std.testing.io);
+        return try self.arena_state.allocator().dupe(u8, writer.written());
+    }
+    /// The answer has `wanted` in it, and nothing of the page unless it `tells`.
+    fn expect(self: *FakePage, tool: []const u8, arguments: []const u8, wanted: []const u8, tells: bool) !void {
+        const heard = (try self.call(.{}, tool, arguments)).?;
+        errdefer std.debug.print("{s} {s}: wanted {s}, got {s}\n", .{ tool, arguments, wanted, heard });
+        try std.testing.expect(std.mem.indexOf(u8, heard, wanted) != null);
+        for ([_][]const u8{ PROOF, "shop.example", "dHVsaXA" }) |word| {
+            if (std.mem.indexOf(u8, arguments, word) != null) continue;
+            if (std.mem.indexOf(u8, heard, word) != null) {
+                try std.testing.expect(tells);
+                break;
+            }
+        } else try std.testing.expect(!tells);
+    }
+    /// The questions and what was done since the last time.
+    fn since(self: *FakePage, asked: []const []const u8, done: []const []const u8) !void {
+        self.mutex.lockUncancelable(std.testing.io);
+        defer self.mutex.unlock(std.testing.io);
+        errdefer std.debug.print("asked {f}, done {f}\n", .{ std.json.fmt(self.asked.items, .{}), std.json.fmt(self.done.items, .{}) });
+        try std.testing.expectEqualDeep(asked, @as([]const []const u8, self.asked.items));
+        try std.testing.expectEqualDeep(done, @as([]const []const u8, self.done.items));
+        self.asked.clearRetainingCapacity();
+        self.done.clearRetainingCapacity();
+    }
+
+    const save = "{\"selector\":\"#save\"}";
+};
+
+test "a supervised chat gets nothing of a page and does nothing there before the person's yes" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const T = FakePage;
+    const path = try FakeBrowserApp.pathAlloc();
+    defer FakeBrowserApp.freePath(path);
+    var page: T = .{ .endpoint = path };
+    try page.start();
+    defer page.end();
+    const tools = [_][2][]const u8{
+        .{ "inspect_browser_page", "{}" },                                .{ "capture_browser_screenshot", "{}" },                    .{ "click_browser_element", T.save },
+        .{ "type_browser_text", "{\"selector\":\"#q\",\"text\":\"a\"}" }, .{ "evaluate_browser_js", "{\"script\":\"return 1\"}" },    .{ "open_browser", "{\"url\":\"b.example\"}" },
+        .{ "navigate_browser", "{\"url\":\"https://b.example\"}" },       .{ "open_browser_tab", "{\"url\":\"https://b.example\"}" }, .{ "restart_browser", "{}" },
+        .{ "reset_browser", "{}" },
+    };
+    for ([_]struct { @TypeOf(page.person), []const u8 }{ .{ .no, page_yes.SAID_NO }, .{ .ended, page_yes.GONE } }) |way| {
+        page.person = way[0];
+        for (tools) |tool| {
+            errdefer std.debug.print("{s}\n", .{tool[0]});
+            try page.expect(tool[0], tool[1], way[1], false);
+            try std.testing.expectEqual(@as(usize, 1), page.asked.items.len);
+            page.asked.clearRetainingCapacity();
+            try page.since(&.{}, &.{});
+        }
+    }
+    // Nobody answers within the time the agent has: the question goes too.
+    page.person = .nothing;
+    try std.testing.expect(std.mem.indexOf(u8, (try page.call(.{ .limit_ms = 700 }, "inspect_browser_page", "{}")).?, page_yes.NOBODY) != null);
+    try std.testing.expect(try page.call(.{ .hangs_up = true }, "inspect_browser_page", "{}") == null);
+    try std.testing.expect(page.withdrawn == 2 and page.waiting == null);
+    page.asked.clearRetainingCapacity();
+    try page.since(&.{}, &.{});
+    // A tool that no browser answers says only that.
+    page.pane = null;
+    try page.expect("inspect_browser_page", "{}", page_yes.NO_BROWSER, false);
+    try page.since(&.{}, &.{});
+}
+
+test "one yes counts for the site, for reading and acting apart, and what goes further asks each time" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const T = FakePage;
+    const path = try FakeBrowserApp.pathAlloc();
+    defer FakeBrowserApp.freePath(path);
+    var page: T = .{ .endpoint = path };
+    try page.start();
+    defer page.end();
+    try page.expect("inspect_browser_page", "{}", T.PROOF, true);
+    try page.expect("inspect_browser_page", "{}", T.PROOF, true);
+    try page.expect("capture_browser_screenshot", "{}", "dHVsaXA=", true);
+    try page.since(&.{"read " ++ T.SHOP}, &.{ "reads", "reads", "picture" });
+    // The card said which button, so nothing else has to be confirmed.
+    page.risky = true;
+    try page.expect("click_browser_element", T.save, "clicked", true);
+    try page.since(&.{"click " ++ T.SHOP}, &.{"acts"});
+    // Without a card the agent still has to.
+    try page.expect("click_browser_element", T.save, "confirmation_required", true);
+    try page.since(&.{}, &.{});
+    try page.expect("click_browser_element", "{\"selector\":\"#save\",\"confirmed\":true}", "clicked", true);
+    try page.since(&.{}, &.{"acts"});
+    page.risky = false;
+    // Its own yes each time.
+    for (0..2) |_| {
+        try page.expect("evaluate_browser_js", "{\"script\":\"return 1\"}", T.PROOF, true);
+        try page.since(&.{"script " ++ T.SHOP}, &.{"script"});
+    }
+    page.facts = "{\"kind\":\"button\",\"name\":\"Pay\",\"sends\":true,\"sends_to\":\"https://pay.example/\"}";
+    for (0..2) |_| {
+        try page.expect("click_browser_element", "{\"selector\":\"#save\",\"confirmed\":true}", "clicked", true);
+        try page.since(&.{"click " ++ T.SHOP}, &.{"acts"});
+    }
+    // Another site, with the whole address as it is opened. Reading it is in it.
+    try page.expect("navigate_browser", "{\"url\":\" b.example/x \"}", "Ready", false);
+    try page.since(&.{"open " ++ T.SHOP}, &.{"browser.navigate https://b.example/x"});
+    try page.expect("inspect_browser_page", "{}", T.PROOF, true);
+    try page.since(&.{}, &.{"reads"});
+    try page.expect("navigate_browser", "{\"url\":\"https://b.example/y\"}", "Ready", false);
+    try page.since(&.{"open https://b.example/x"}, &.{"browser.navigate https://b.example/y"});
+    // Never one of Verde's own.
+    try page.expect("open_browser_tab", "{\"url\":\"http://localhost:7420\"}", action_gate.OWN_PAGE, false);
+    try page.since(&.{}, &.{});
+}
+
+test "a page that moves on while the person is asked needs a new yes" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const T = FakePage;
+    const path = try FakeBrowserApp.pathAlloc();
+    defer FakeBrowserApp.freePath(path);
+    const bank = "https://bank.example/";
+    const other = "https://other.example/";
+    for ([_]struct { []const u8, []const u8, []const u8 }{
+        .{ "inspect_browser_page", "{}", "read" },
+        .{ "capture_browser_screenshot", "{}", "picture" },
+        .{ "click_browser_element", T.save, "click" },
+        .{ "evaluate_browser_js", "{\"script\":\"return 1\"}", "script" },
+    }) |tool| {
+        errdefer std.debug.print("{s}\n", .{tool[0]});
+        var page: T = .{ .endpoint = path, .moves = &.{bank} };
+        try page.start();
+        defer page.end();
+        const arena = page.arena_state.allocator();
+        const first = try std.fmt.allocPrint(arena, "{s} {s}", .{ tool[2], T.SHOP });
+        const second = try std.fmt.allocPrint(arena, "{s} {s}", .{ tool[2], bank });
+        try page.expect(tool[0], tool[1], if (std.mem.eql(u8, tool[2], "picture")) "dHVsaXA=" else T.PROOF, true);
+        try std.testing.expectEqual(@as(usize, 1), page.done.items.len);
+        page.done.clearRetainingCapacity();
+        try page.since(&.{ first, second }, &.{});
+        // It goes on moving, so nothing is done.
+        page.given.clear(arena);
+        page.url = T.SHOP;
+        page.moves = &.{ bank, other };
+        try page.expect(tool[0], tool[1], page_yes.CHANGED, false);
+        try page.since(&.{ first, second }, &.{});
+    }
+    // A script counts for the very address, not for the site.
+    var page: T = .{ .endpoint = path, .moves = &.{"https://shop.example/admin"} };
+    try page.start();
+    defer page.end();
+    try page.expect("evaluate_browser_js", "{\"script\":\"return 1\"}", T.PROOF, true);
+    try page.since(&.{ "script " ++ T.SHOP, "script https://shop.example/admin" }, &.{"script"});
+    // A picture of a document that wasn't there before is of no use to anybody.
+    page.reloads = true;
+    try page.expect("capture_browser_screenshot", "{}", page_yes.CHANGED, false);
+    // What a page says of itself isn't believed.
+    page.claims = bank;
+    page.asked.clearRetainingCapacity();
+    page.done.clearRetainingCapacity();
+    try page.expect("inspect_browser_page", "{}", page_yes.CHANGED, false);
+    try page.since(&.{}, &.{});
+}
+
+test "what goes wrong in a page is told only to a chat that may read it" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const T = FakePage;
+    const path = try FakeBrowserApp.pathAlloc();
+    defer FakeBrowserApp.freePath(path);
+    var page: T = .{ .endpoint = path, .lost = true };
+    try page.start();
+    defer page.end();
+    try page.expect("click_browser_element", T.save, page_yes.UNREAD, false);
+    try page.since(&.{}, &.{});
+    try page.expect("inspect_browser_page", "{}", T.PROOF, true);
+    try page.expect("click_browser_element", T.save, "element_not_found", true);
+    try page.since(&.{"read " ++ T.SHOP}, &.{"reads"});
+    // A background service that starts anew doesn't lose the question, and one
+    // that is gone for good ends it.
+    page.lost = false;
+    page.silent = 3;
+    try page.expect("click_browser_element", T.save, "clicked", true);
+    try page.since(&.{"click " ++ T.SHOP}, &.{"acts"});
+}
+
+test "a supervised chat opens an empty browser without a question, and an address with one" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const T = FakePage;
+    const path = try FakeBrowserApp.pathAlloc();
+    defer FakeBrowserApp.freePath(path);
+    var page: T = .{ .endpoint = path, .pane = null, .url = "about:blank", .person = .no };
+    try page.start();
+    defer page.end();
+    // The question needs the number of the browser it is about.
+    try page.expect("open_browser", "{\"url\":\"https://b.example/\"}", page_yes.SAID_NO, false);
+    try page.since(&.{"open about:blank"}, &.{"browser.open nothing"});
+    page.person = .yes;
+    try page.expect("open_browser", "{}", "Ready", false);
+    try page.since(&.{}, &.{"browser.open nothing"});
+    // An empty page has nothing to ask about, except for a script.
+    try page.expect("inspect_browser_page", "{}", T.PROOF, true);
+    try page.since(&.{}, &.{"reads"});
+    try page.expect("evaluate_browser_js", "{\"script\":\"return 1\"}", T.PROOF, true);
+    try page.since(&.{"script about:blank"}, &.{"script"});
+    try page.expect("open_browser", "{\"url\":\"https://b.example/\"}", "Ready", false);
+    try page.since(&.{"open about:blank"}, &.{"browser.open https://b.example/"});
+}
+
+test "verde mcp keeps the calls for the browser in order and goes on with the others" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const T = struct {
+        var order: [8]u8 = undefined;
+        var count: std.atomic.Value(u32) = .init(0);
+        /// The first call for the browser waits for the person until then.
+        var first_done: std.atomic.Value(bool) = .init(false);
+        fn seen(tool: []const u8, _: ?request_caller.Agent) error{OutOfMemory}!?[]u8 {
+            if (std.mem.eql(u8, tool, "restart_browser")) while (!first_done.load(.acquire)) platform_runtime.sleepMillis(1);
+            order[count.fetchAdd(1, .acq_rel)] = tool[0];
+            return try std.testing.allocator.dupe(u8, "not here");
+        }
+        fn line(comptime id: []const u8, comptime tool: []const u8) []const u8 {
+            return "{\"jsonrpc\":\"2.0\",\"id\":" ++ id ++ ",\"method\":\"tools/call\",\"params\":{\"name\":\"" ++ tool ++ "\",\"arguments\":{}}}";
+        }
+        fn said(server: *McpStdio, writer: *std.Io.Writer.Allocating, id: []const u8) bool {
+            server.writing.lockUncancelable(server.io);
+            defer server.writing.unlock(server.io);
+            return std.mem.indexOf(u8, writer.written(), id) != null;
+        }
+    };
+    T.count.store(0, .release);
+    T.first_done.store(false, .release);
+    const browser = [_][]const u8{ T.line("1", "restart_browser"), T.line("2", "inspect_browser_page"), T.line("3", "capture_browser_screenshot") };
+    var waits: mcp_waiting.Waits = .{};
+    for (browser) |line| try std.testing.expectEqual(.in_order, mcpLineWaits(allocator, io, &waits, line));
+    try std.testing.expectEqual(.no, mcpLineWaits(allocator, io, &waits, T.line("4", "approve_chat_turn")));
+    try std.testing.expectEqual(.alone, mcpLineWaits(allocator, io, &waits, T.line("4", "ask_user")));
+
+    var writer: std.Io.Writer.Allocating = .init(allocator);
+    defer writer.deinit();
+    var server: McpStdio = .{ .allocator = allocator, .io = io, .out = .{ .io = io, .stdout_writer = &writer.writer }, .default_workspace = null, .default_owner = "test-owner" };
+    const Calls = struct {
+        fn run(to: *McpStdio, line: []const u8, place: u64) void {
+            // Every thread asks this for itself.
+            test_tool_caller = T.seen;
+            defer test_tool_caller = null;
+            to.answer(line, place) catch {};
+        }
+    };
+    {
+        var threads: [browser.len]std.Thread = undefined;
+        // The last one comes first.
+        for (0..browser.len) |index| threads[index] = try std.Thread.spawn(.{}, Calls.run, .{ &server, browser[browser.len - 1 - index], browser.len - 1 - index });
+        defer for (threads) |thread| thread.join();
+        // Another tool doesn't wait for them, and one that is cancelled while it
+        // waits for its turn does nothing.
+        test_tool_caller = T.seen;
+        defer test_tool_caller = null;
+        try server.answer(T.line("4", "approve_chat_turn"), null);
+        for (0..5_000) |_| {
+            if (server.waits.count(io) == 2) break;
+            platform_runtime.sleepMillis(1);
+        }
+        _ = mcpLineWaits(allocator, io, &server.waits, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":2}}");
+        T.first_done.store(true, .release);
+    }
+    try std.testing.expectEqualStrings("arc", T.order[0..T.count.load(.acquire)]);
+    for ([_][]const u8{ "\"id\":1", "\"id\":3", "\"id\":4" }) |id| try std.testing.expect(T.said(&server, &writer, id));
+    try std.testing.expect(!T.said(&server, &writer, "\"id\":2"));
+}
+
 /// Forward only the human-facing fields. Absent overrides must not erase
 /// the form's original wording when a companion escalates it unchanged.
 fn questionCopy(a: std.mem.Allocator, arguments: std.json.Value) !std.json.ObjectMap {
@@ -8657,6 +9225,283 @@ fn mcpLinks(
     } });
 }
 
+/// What a browser tool of a supervised chat came to.
+const PageDone = union(enum) {
+    answer: []const u8,
+    picture: []const u8,
+    refused: []const u8,
+    invalid: []const u8,
+};
+
+/// A browser tool of a supervised chat. Nothing of a page is read and nothing is
+/// done with it before the person's yes (daemon/page_yes.zig), and then only
+/// where the browser was when they were asked.
+fn mcpPageTool(allocator: std.mem.Allocator, out: output.Output, io: std.Io, id_value: std.json.Value, tool: []const u8, arguments: std.json.Value, workspace: ?[]const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const done = mcpPageToolAlloc(arena_state.allocator(), io, tool, arguments, workspace) catch |err| return switch (err) {
+        error.CallerGone => err,
+        else => mcpLiveCallError(allocator, out, id_value, tool, err),
+    };
+    return switch (done) {
+        .answer => |response| mcpToolLiveTextResult(allocator, out, id_value, response, tool),
+        .picture => |response| mcpToolLiveScreenshotResult(allocator, out, id_value, response, tool),
+        .refused => |text| mcpError(allocator, out, id_value, -32000, text),
+        .invalid => |text| mcpError(allocator, out, id_value, -32602, text),
+    };
+}
+
+fn mcpPageToolAlloc(arena: std.mem.Allocator, io: std.Io, tool: []const u8, arguments: std.json.Value, named_workspace: ?[]const u8) !PageDone {
+    const acts = [_]struct { []const u8, page_yes.Act }{
+        .{ "inspect_browser_page", .read }, .{ "capture_browser_screenshot", .picture }, .{ "click_browser_element", .click },
+        .{ "type_browser_text", .type },    .{ "evaluate_browser_js", .script },         .{ "open_browser", .open },
+        .{ "navigate_browser", .open },     .{ "open_browser_tab", .tab },               .{ "restart_browser", .restart },
+        .{ "reset_browser", .reset },
+    };
+    const act = for (acts) |known| {
+        if (std.mem.eql(u8, known[0], tool)) break known[1];
+    } else return .{ .refused = action_gate.UNCHECKED };
+    // From here on the agent can cancel, and its patience counts.
+    const wait = mcp_wait orelse return error.NothingToWaitOn;
+    if (wait.beat_at == null) wait.begin() catch return .{ .refused = "Too many calls are waiting for an answer already. Nothing was done. Try again when they are answered." };
+    const url: ?[]const u8 = if (mcpArgString(arguments, "url")) |text| try pageAddressAlloc(arena, text) else null;
+    if (url == null and (act == .tab or std.mem.eql(u8, tool, "navigate_browser"))) return .{ .invalid = try std.fmt.allocPrint(arena, "{s} requires url", .{tool}) };
+    const target: McpBrowserTarget = if (act == .click or act == .type) mcpBrowserTarget(arguments) catch
+        return .{ .invalid = "Supply exactly one nonempty selector, ref, role (with optional string name), or label" } else .{};
+    const text = if (act == .type) mcpArgString(arguments, "text") orelse return .{ .invalid = "type_browser_text requires text" } else null;
+    const script = if (act == .script) mcpArgString(arguments, "script") orelse return .{ .invalid = "evaluate_browser_js requires script" } else null;
+
+    const placed = try sendLiveRequestAlloc(arena, io, "browser.place", .{ .workspace = named_workspace, .thread_id = mcp_browser_call_thread_id, .pane_id = mcp_browser_call_pane_id }, 1);
+    if (!liveResponseOk(arena, placed)) return .{ .answer = placed };
+    const place = try std.json.parseFromSliceLeaky(struct { result: struct { pane_id: ?u32, workspace_id: []const u8, workspace_name: []const u8 } }, arena, placed, .{ .ignore_unknown_fields = true });
+    const workspace = place.result.workspace_id;
+    if (place.result.pane_id) |found| {
+        mcp_browser_call_pane_id = found;
+    } else if (!std.mem.eql(u8, tool, "open_browser")) return .{ .refused = page_yes.NO_BROWSER };
+    // An empty browser reads nothing and tells nobody anything. Opened first, it
+    // has a number for what follows.
+    if (std.mem.eql(u8, tool, "open_browser") and (url == null or place.result.pane_id == null)) {
+        const opened = try mcpBrowserOpenAlloc(arena, io, workspace, null);
+        if (url == null or !liveResponseOk(arena, opened)) return .{ .answer = try browserStateOnlyAlloc(arena, opened) };
+    }
+    const pane_id = mcp_browser_call_pane_id orelse MCP_BROWSER_NO_PANE;
+    if (pane_id == MCP_BROWSER_NO_PANE) return error.InvalidResponse;
+
+    const base_guard = mcp_page_guard orelse return error.PageGuardMissing;
+    defer mcp_page_guard = base_guard;
+    var ask: page_yes.Ask = .{ .act = act, .workspace_id = workspace, .workspace_name = place.result.workspace_name, .pane_id = pane_id, .opens = url, .text = text, .script = script };
+    // A page that moved on while the person was asked is asked about once more.
+    for (0..2) |_| {
+        mcp_page_guard = base_guard;
+        const nonce = try std.fmt.allocPrint(arena, "{d}-{d}", .{ platform_runtime.processId(), platform_runtime.monotonicTimestampNs() });
+        var seen: PageSeen = .{};
+        switch (act) {
+            // Those need no page that works.
+            .open, .tab, .restart, .reset => {
+                const status = try sendLiveRequestAlloc(arena, io, "browser.status", .{ .workspace = workspace, .pane_id = mcp_browser_call_pane_id }, 1);
+                if (!liveResponseOk(arena, status)) return .{ .answer = status };
+                ask.url = try mcpBrowserResponseUrlAlloc(arena, status) orelse "";
+            },
+            else => {
+                const look = switch (act) {
+                    .click, .type => try mcpPageLookScriptAlloc(arena, nonce, target, text, mcpArgBool(arguments, "submit") orelse false),
+                    else => "return {since:performance.timeOrigin,age:performance.now()};",
+                };
+                const response = try mcpBrowserEvalAndWaitAlloc(arena, io, workspace, look, MCP_BROWSER_ACTION_TIMEOUT_MS, .synchronous);
+                // Where the app says it was: a page can say anything of itself.
+                const place_now = try sendLiveRequestAlloc(arena, io, "browser.status", .{ .workspace = workspace, .pane_id = mcp_browser_call_pane_id }, 1);
+                const shown_url = try mcpBrowserResponseUrlAlloc(arena, place_now) orelse "";
+                seen = switch (try mcpPageSeen(arena, response)) {
+                    .page => |page| page,
+                    // The app's own words, not the page's.
+                    .app => return .{ .answer = response },
+                    .failed => {
+                        const may = try pageCall(arena, .{ .step = .may, .act = .read, .workspace_id = ask.workspace_id, .pane_id = ask.pane_id, .url = shown_url }) orelse return .{ .refused = action_gate.UNCHECKED };
+                        if (may.state == .yes) return .{ .answer = response };
+                        return .{ .refused = if (may.text.len > 0) may.text else page_yes.UNREAD };
+                    },
+                };
+                if (!(page_yes.isEmpty(shown_url) and page_yes.isEmpty(seen.url)) and !try page_yes.sameSite(arena, shown_url, seen.url)) continue;
+                ask.url = seen.url;
+                ask.on = seen.facts;
+            },
+        }
+
+        const reply = switch (try mcpPageYes(arena, ask)) {
+            .yes => |reply| reply,
+            .refused => |why| return .{ .refused = why },
+        };
+        // Where a card just named the button, that was the confirmation.
+        if (reply.given and seen.unconfirmed != null and !(mcpArgBool(arguments, "confirmed") orelse false)) return .{ .answer = seen.unconfirmed.? };
+
+        const address = if (reply.exact) ask.url else null;
+        mcp_page_guard = try mcpPageGuardAtAlloc(arena, base_guard, ask.url, reply.exact);
+        const response = switch (act) {
+            .read => try mcpBrowserEvalAndWaitAlloc(arena, io, workspace, try mcpBrowserInspectScriptAlloc(arena, mcpArgU32(arguments, "max_elements") orelse 100, mcpArgU32(arguments, "text_limit") orelse 12_000), MCP_BROWSER_ACTION_TIMEOUT_MS, .synchronous),
+            .picture => try mcpPagePictureAlloc(arena, io, workspace, ask.url, seen),
+            .click, .type => try mcpBrowserEvalAndWaitAlloc(arena, io, workspace, try mcpPageUseScriptAlloc(arena, nonce, seen.shown, address, target, text, mcpArgBool(arguments, "submit") orelse false), MCP_BROWSER_ACTION_TIMEOUT_MS, .synchronous),
+            .script => try mcpBrowserEvalAndWaitAlloc(arena, io, workspace, script.?, @min(mcpArgU32(arguments, "timeout_ms") orelse MCP_BROWSER_ACTION_TIMEOUT_MS, 60_000), .promise_aware),
+            .open => try browserStateOnlyAlloc(arena, if (std.mem.eql(u8, tool, "open_browser")) try mcpBrowserOpenAlloc(arena, io, workspace, url) else try mcpBrowserLoadAndWaitAlloc(arena, io, workspace, .navigate, url)),
+            .tab => try browserStateOnlyAlloc(arena, try sendLiveRequestAlloc(arena, io, "browser.tabOpen", .{ .workspace = workspace, .pane_id = mcp_browser_call_pane_id, .url = url }, 1)),
+            .restart => try browserStateOnlyAlloc(arena, try mcpBrowserLifecycleAndWaitAlloc(arena, io, workspace, "browser.restart")),
+            .reset => try browserStateOnlyAlloc(arena, try mcpBrowserLifecycleAndWaitAlloc(arena, io, workspace, "browser.reset")),
+        };
+        if (mcpPageChanged(arena, response)) continue;
+        return if (act == .picture) .{ .picture = response } else .{ .answer = try mcpPageAnswerAlloc(arena, response, ask.url) };
+    }
+    return .{ .refused = page_yes.CHANGED };
+}
+
+/// As the browser gets it, so that the card shows the whole address.
+fn pageAddressAlloc(arena: std.mem.Allocator, url: []const u8) ![]const u8 {
+    const trimmed = std.mem.trim(u8, url, &std.ascii.whitespace);
+    for ([_][]const u8{ "http://", "https://" }) |scheme| if (std.ascii.startsWithIgnoreCase(trimmed, scheme)) return trimmed;
+    return std.fmt.allocPrint(arena, "https://{s}", .{trimmed});
+}
+
+/// Where a page is and what was found in it, before anybody said yes. None of it
+/// goes to the agent.
+const PageSeen = struct {
+    url: []const u8 = "",
+    facts: ?page_yes.Ask.On = null,
+    /// `facts` as the page wrote them, for comparing.
+    shown: []const u8 = "",
+    /// The answer to an agent that has to confirm first.
+    unconfirmed: ?[]const u8 = null,
+    /// When the document began, and how long it was there, by its own clock.
+    since: f64 = 0,
+    age: f64 = 0,
+};
+
+fn mcpPageSeen(arena: std.mem.Allocator, response: []const u8) !union(enum) { page: PageSeen, app, failed } {
+    const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, response, .{});
+    if (root != .object) return error.InvalidResponse;
+    if (!root.object.contains("verdeAgentBrowserNonce")) return .app;
+    const url = mcpArgString(root, "url") orelse "";
+    if (jsonBool(root.object.get("ok") orelse .null) != true) return .failed;
+    const result = root.object.get("result") orelse return error.InvalidResponse;
+    if (result != .object) return error.InvalidResponse;
+    var seen: PageSeen = .{ .url = url, .shown = mcpArgString(result, "shown") orelse "" };
+    if (result.object.get("facts")) |facts| seen.facts = std.json.parseFromValueLeaky(page_yes.Ask.On, arena, facts, .{ .ignore_unknown_fields = true }) catch return error.InvalidResponse;
+    if (result.object.get("unconfirmed")) |words| if (words == .object) {
+        seen.unconfirmed = try std.json.Stringify.valueAlloc(arena, .{ .ok = true, .url = url, .result = words }, .{});
+    };
+    seen.since = jsonNumber(result.object.get("since"));
+    seen.age = jsonNumber(result.object.get("age"));
+    return .{ .page = seen };
+}
+
+fn jsonNumber(value: ?std.json.Value) f64 {
+    return switch (value orelse return 0) {
+        .integer => |number| @floatFromInt(number),
+        .float => |number| number,
+        else => 0,
+    };
+}
+
+/// `response` without the page's address where that lies on another site than
+/// `url`: the script itself may have led there.
+fn mcpPageAnswerAlloc(arena: std.mem.Allocator, response: []const u8, url: []const u8) ![]const u8 {
+    var root = std.json.parseFromSliceLeaky(std.json.Value, arena, response, .{}) catch return response;
+    const now = mcpArgString(root, "url") orelse return response;
+    if (std.mem.eql(u8, now, url) or try page_yes.sameSite(arena, now, url)) return response;
+    _ = root.object.orderedRemove("url");
+    return std.json.Stringify.valueAlloc(arena, root, .{});
+}
+
+/// Whether the page or the app says that it isn't the page any more that the
+/// person was asked about.
+fn mcpPageChanged(arena: std.mem.Allocator, response: []const u8) bool {
+    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, response, .{}) catch return false;
+    if (root != .object) return false;
+    return std.mem.eql(u8, mcpArgString(root.object.get("error") orelse return false, "code") orelse "", "page_changed");
+}
+
+/// A daemon that says nothing for so long has lost the question.
+const PAGE_SILENCE_MS = 20_000;
+
+/// Asks for the person's yes and waits for it, no longer than the agent does.
+fn mcpPageYes(arena: std.mem.Allocator, ask: page_yes.Ask) !union(enum) { yes: page_yes.Reply, refused: []const u8 } {
+    const asked = try pageCall(arena, ask) orelse return .{ .refused = action_gate.UNCHECKED };
+    switch (asked.state) {
+        .yes => return .{ .yes = asked },
+        .waits => {},
+        else => return .{ .refused = if (asked.text.len > 0) asked.text else action_gate.UNCHECKED },
+    }
+    // Hours can pass until the person comes back.
+    var look_arena: std.heap.ArenaAllocator = .init(arena);
+    defer look_arena.deinit();
+    var open = true;
+    // The card goes away, and a yes that comes now does nothing.
+    defer if (open) {
+        _ = pageCall(look_arena.allocator(), .{ .step = .withdraw, .turn_id = asked.turn_id, .call_id = asked.call_id }) catch {};
+    };
+    const wait = mcp_wait orelse return error.NothingToWaitOn;
+    var silent_since: ?i64 = null;
+    while (true) {
+        if (wait.runsOut()) return .{ .refused = page_yes.NOBODY };
+        if (!wait.pause(page_yes.LOOK_MS)) return if (wait.is(.closing)) .{ .refused = "Verde is closing. Nothing was done." } else error.CallerGone;
+        _ = look_arena.reset(.retain_capacity);
+        const reply = try pageCall(look_arena.allocator(), .{ .step = .look, .turn_id = asked.turn_id, .call_id = asked.call_id }) orelse {
+            const now = daemon_client.monotonicNowMs();
+            silent_since = silent_since orelse now;
+            if (now - silent_since.? >= PAGE_SILENCE_MS) return .{ .refused = action_gate.UNCHECKED };
+            continue;
+        };
+        silent_since = null;
+        if (reply.state == .waits) continue;
+        open = false;
+        return switch (reply.state) {
+            .yes => .{ .yes = .{ .state = .yes, .exact = asked.exact } },
+            .no => .{ .refused = page_yes.SAID_NO },
+            else => .{ .refused = page_yes.GONE },
+        };
+    }
+}
+
+/// What the daemon says, null when it says nothing that is clear.
+fn pageCall(arena: std.mem.Allocator, ask: page_yes.Ask) error{OutOfMemory}!?page_yes.Reply {
+    const pref_path = prefPath(arena) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
+    const response = daemon_client.requestAllocWithTimeout(arena, pref_path, page_yes.METHOD, ask, 1, CHECK_MS) catch |err|
+        return if (err == error.OutOfMemory) error.OutOfMemory else null;
+    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, response, .{}) catch return null;
+    const result = jsonObjectField(root, "result") orelse return null;
+    return std.json.parseFromValueLeaky(page_yes.Reply, arena, .{ .object = result }, .{ .ignore_unknown_fields = true }) catch null;
+}
+
+/// `guard`, and that the page is still on the site of `url`, or at exactly that
+/// address.
+fn mcpPageGuardAtAlloc(arena: std.mem.Allocator, guard: []const u8, url: []const u8, exact: bool) ![]const u8 {
+    if (page_yes.isEmpty(url)) return std.fmt.allocPrint(arena, "{s}if(location.href!=='about:blank')throw Object.assign(new Error('The page changed'),{{code:'page_changed'}});", .{guard});
+    return std.fmt.allocPrint(arena, "{s}if(location.origin!==new URL({f}).origin||{s}&&location.href!=={f})throw Object.assign(new Error('The page changed'),{{code:'page_changed'}});", .{
+        guard, std.json.fmt(url, .{}), if (exact) "true" else "false", std.json.fmt(url, .{}),
+    });
+}
+
+/// The picture is taken by the app, which has no script to ask where it is. It
+/// compares the site itself, and here the page says before and after that it is
+/// the same document, which was there long enough to be drawn.
+fn mcpPagePictureAlloc(arena: std.mem.Allocator, io: std.Io, workspace: []const u8, url: []const u8, seen: PageSeen) ![]const u8 {
+    const changed = "{\"ok\":false,\"error\":{\"code\":\"page_changed\",\"message\":\"the page changed\"}}";
+    const DRAWN_MS = 1_000;
+    if (seen.age < DRAWN_MS) try std.Io.sleep(io, .fromMilliseconds(@intFromFloat(DRAWN_MS - @max(seen.age, 0))), .awake);
+    const picture = try sendLiveRequestAlloc(arena, io, "browser.screenshot", .{ .workspace = workspace, .pane_id = mcp_browser_call_pane_id, .at = url, .keep = false }, 1);
+    const after = try mcpBrowserEvalAndWaitAlloc(arena, io, workspace, "return {since:performance.timeOrigin,age:performance.now()};", MCP_BROWSER_ACTION_TIMEOUT_MS, .synchronous);
+    return switch (try mcpPageSeen(arena, after)) {
+        .page => |page| if (page.since == seen.since) picture else changed,
+        .app => after,
+        .failed => changed,
+    };
+}
+
+fn mcpPageLookScriptAlloc(arena: std.mem.Allocator, nonce: []const u8, target: McpBrowserTarget, text: ?[]const u8, submit: bool) ![]const u8 {
+    return std.fmt.allocPrint(arena, "{s}return targeting.look({f},target,{f},{f});", .{ try mcpBrowserTargetScriptAlloc(arena, target), std.json.fmt(nonce, .{}), std.json.fmt(text, .{}), std.json.fmt(submit, .{}) });
+}
+
+fn mcpPageUseScriptAlloc(arena: std.mem.Allocator, nonce: []const u8, shown: []const u8, address: ?[]const u8, target: McpBrowserTarget, text: ?[]const u8, submit: bool) ![]const u8 {
+    return std.fmt.allocPrint(arena, "{s}return targeting.use({f},{f},{f},target,{f},{f});", .{ try mcpBrowserTargetScriptAlloc(arena, target), std.json.fmt(nonce, .{}), std.json.fmt(shown, .{}), std.json.fmt(address, .{}), std.json.fmt(text, .{}), std.json.fmt(submit, .{}) });
+}
+
 fn mcpToolsCall(
     allocator: std.mem.Allocator,
     out: output.Output,
@@ -8680,6 +9525,8 @@ fn mcpToolsCall(
     const gate = try mcpToolCheck(gate_arena.allocator(), io, tool_name, arguments, check_deadline_ms);
     if (gate.refusal) |refusal| return try mcpError(allocator, out, id_value, -32000, refusal);
     if (gate.supervised and gate.page_guard == null and action_gate.runsInPage(tool_name)) return try mcpError(allocator, out, id_value, -32000, action_gate.UNCHECKED);
+    // An older background service would let it through or not, but ask nobody.
+    if (gate.supervised and !gate.page_yes and action_gate.needsPageYes(tool_name)) return try mcpError(allocator, out, id_value, -32000, action_gate.UNCHECKED);
     mcp_supervised = gate.supervised;
     defer mcp_supervised = false;
     mcp_page_guard = gate.page_guard;
@@ -8703,6 +9550,7 @@ fn mcpToolsCall(
             return try mcpToolTextResult(allocator, out, id_value, refusal, tool_name);
         }
     }
+    if (gate.supervised and gate.page_yes and action_gate.needsPageYes(tool_name)) return mcpPageTool(allocator, out, io, id_value, tool_name, arguments, workspace);
     const process_name = mcpArgString(arguments, "name");
     // The connection's own owner is shared by every chat of an agent.
     const coordination_owner: ?[]const u8 = mcpArgString(arguments, "owner") orelse gate.chat orelse default_owner;
@@ -8754,13 +9602,6 @@ fn mcpToolsCall(
         return try mcpToolLiveTextResult(allocator, out, id_value, response, tool_name);
     }
     if (std.mem.eql(u8, tool_name, "capture_browser_screenshot")) {
-        // A picture has no script that could look where it is.
-        if (mcp_supervised) {
-            const page = mcpBrowserEvalAndWaitAlloc(allocator, io, workspace, "return true;", MCP_BROWSER_ACTION_TIMEOUT_MS, .synchronous) catch |err|
-                return try mcpLiveCallError(allocator, out, id_value, tool_name, err);
-            defer allocator.free(page);
-            if (!liveResponseOk(allocator, page)) return try mcpToolLiveTextResult(allocator, out, id_value, page, tool_name);
-        }
         const response = sendLiveRequestAlloc(allocator, io, "browser.screenshot", .{ .workspace = workspace, .thread_id = mcp_browser_call_thread_id, .pane_id = mcp_browser_call_pane_id }, 1) catch |err|
             return try mcpLiveCallError(allocator, out, id_value, tool_name, err);
         defer allocator.free(response);
@@ -13556,7 +14397,7 @@ test "a tool call says that it is one, over stdio as over HTTP" {
     var writer: std.Io.Writer.Allocating = .init(allocator);
     defer writer.deinit();
     var server: McpStdio = .{ .allocator = allocator, .io = std.testing.io, .out = .{ .io = std.testing.io, .stdout_writer = &writer.writer }, .default_workspace = null, .default_owner = "test-owner" };
-    try server.answer(call);
+    try server.answer(call, null);
     try std.testing.expect(std.mem.indexOf(u8, writer.written(), "not here") != null);
     // Only tools carry keys, so the daemon has to know that this is one.
     try std.testing.expect(T.caller.?.over_mcp);

@@ -131,9 +131,18 @@
   };
   const metadata = (el, target) => ({ matched_by: ['selector', 'ref', 'role', 'label'].find(key => key in target),
     target: { role: role(el), name: name(el), tag: el.localName, ref: target.ref ?? null } });
-  const click = (target, confirmed) => {
-    const el = resolve(target), selector = target.selector ?? null;
+  const clickable = el => {
     if (el.disabled || el.getAttribute('aria-disabled') === 'true') fail('element_disabled', 'Element is disabled');
+  };
+  const editable = el => {
+    const isField = el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el.isContentEditable;
+    if (!isField) fail('element_not_editable', 'Element is not an editable field');
+    if (el.disabled || el.readOnly || el.getAttribute('aria-disabled') === 'true') fail('element_not_editable', 'Element is disabled or read-only');
+  };
+  // `held` is the element the person was asked about, and its last check.
+  const click = (target, confirmed, held) => {
+    const el = held ? held.el : resolve(target), selector = target.selector ?? null;
+    clickable(el);
     const label = elementText(el), accessible_name = name(el);
     const sensitive = el.matches('input[type=submit],button[type=submit]') || /(buy|purchase|pay|delete|remove|send|submit|confirm|publish)/i.test(label + ' ' + accessible_name);
     if (sensitive && !confirmed) return { clicked: false, sensitive: true, confirmation_required: true, selector, label, ...metadata(el, target) };
@@ -142,19 +151,20 @@
     // Page-local focus preserves existing focus/blur-driven form behavior.
     // The browser transport must keep OS focus and workspace selection unchanged.
     if (typeof el.focus === 'function') el.focus({ preventScroll: true });
+    // Scrolling and focusing ran the page's own code.
+    held?.same();
     if (typeof el.click === 'function') el.click();
     else el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
     return { clicked: true, sensitive, selector, tag: el.localName, label, href: el.href || null, ...matched };
   };
-  const type = (target, text, submit, confirmed) => {
-    const el = resolve(target), selector = target.selector ?? null;
-    const isField = el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el.isContentEditable;
-    if (!isField) fail('element_not_editable', 'Element is not an editable field');
-    if (el.disabled || el.readOnly || el.getAttribute('aria-disabled') === 'true') fail('element_not_editable', 'Element is disabled or read-only');
+  const type = (target, text, submit, confirmed, held) => {
+    const el = held ? held.el : resolve(target), selector = target.selector ?? null;
+    editable(el);
     const sensitive = (el instanceof HTMLInputElement && el.type === 'password') || submit;
     if (sensitive && !confirmed) return { typed: false, sensitive: true, confirmation_required: true, selector, ...metadata(el, target) };
     const matched = metadata(el, target);
     el.focus({ preventScroll: true });
+    held?.same();
     if (el.isContentEditable) el.textContent = text;
     else {
       const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
@@ -164,6 +174,7 @@
     el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
     el.dispatchEvent(new Event('change', { bubbles: true }));
     if (submit) {
+      held?.same();
       if (el.form && typeof el.form.requestSubmit === 'function') el.form.requestSubmit();
       else el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
     }
@@ -171,5 +182,98 @@
     return { typed: true, submitted: submit, sensitive, selector, tag: el.localName,
       value_matches: value === text, length: value.length, ...matched };
   };
-  return { inspect, resolve, role, name, visible, click, type };
+
+  // What the person is asked about, before a supervised chat clicks or types.
+  // A form's fields can hide its own properties, so they are read past them.
+  const own = (kind, key, el) => Object.getOwnPropertyDescriptor(kind.prototype, key).get.call(el);
+  // The target, what it lies in, and the field a label stands for: a click
+  // reaches all of them.
+  const reached = el => {
+    const found = new Set();
+    const walk = start => {
+      for (let node = start; node && !found.has(node); node = node.assignedSlot || own(Node, 'parentNode', node) || (node.nodeType === 11 ? node.host : null)) {
+        found.add(node);
+        if (node.localName === 'label' && node.control) walk(node.control);
+      }
+    };
+    walk(el);
+    return Array.from(found).filter(node => node instanceof Element);
+  };
+  const shorten = value => {
+    const text = normalize(value);
+    return (text.length > 200 ? text.slice(0, 200) + '\u2026' : text).replace(/[\ud800-\udfff]/gu, '\ufffd').replace(/"/g, "'");
+  };
+  // Where a form goes, null when a script of the page's takes it.
+  const goesTo = address => /^javascript:/i.test(address) ? null : address;
+  // What using `el` does, as far as the page's elements tell. What a script of
+  // the page's makes of it can't be told.
+  const effects = (el, typing, submit) => {
+    const facts = { origin: String(location.origin), kind: 'element', name: '', link: null, sends: false, sends_to: null, field: null };
+    let main = typing ? el : null;
+    for (const node of typing ? [el] : reached(el)) {
+      const button = node instanceof HTMLButtonElement ? HTMLButtonElement : node instanceof HTMLInputElement ? HTMLInputElement : null;
+      const kind = button ? own(button, 'type', node) : '';
+      const href = node.localName === 'a' || node.localName === 'area' ? node.href?.baseVal ?? node.href : null;
+      if (href) {
+        let to = null;
+        try { to = new URL(href, document.baseURI); } catch (_) { /* leads nowhere */ }
+        if (to && to.protocol !== 'javascript:' && to.origin !== location.origin) facts.link ??= to.href;
+      }
+      if (!typing && (kind === 'submit' || kind === 'image')) {
+        const form = own(button, 'form', node);
+        if (form) {
+          facts.sends = true;
+          facts.sends_to = goesTo(node.hasAttribute('formaction') ? own(button, 'formAction', node) : own(HTMLFormElement, 'action', form));
+        }
+      }
+      if (kind === 'password' || kind === 'file') facts.field ??= kind;
+      if (!main && (button || href || node.localName === 'select' || node.localName === 'textarea' || node.localName === 'summary')) main = node;
+    }
+    if (typing && submit) {
+      const kind = el instanceof HTMLInputElement ? HTMLInputElement : el instanceof HTMLTextAreaElement ? HTMLTextAreaElement : null;
+      const form = kind ? own(kind, 'form', el) : null;
+      facts.sends = true;
+      facts.sends_to = form ? goesTo(own(HTMLFormElement, 'action', form)) : null;
+    }
+    main ??= el;
+    const shape = main.localName === 'input' ? own(HTMLInputElement, 'type', main) : '';
+    if (main.localName === 'a' || main.localName === 'area') facts.kind = 'link';
+    else if (main.localName === 'button' || ['button', 'submit', 'reset', 'image'].includes(shape)) facts.kind = 'button';
+    else if (typing || ['input', 'textarea', 'select'].includes(main.localName)) facts.kind = 'field';
+    // What stands in a field isn't its name.
+    facts.name = shorten(name(main) || (facts.kind === 'field' ? main.getAttribute('placeholder') : elementText(main)));
+    return facts;
+  };
+  const heldKey = '__verdeBrowserAskedV1';
+  // `text` is null for a click. `unconfirmed` is what the agent hears that has
+  // to say `confirmed` first.
+  const look = (id, target, text, submit) => {
+    const el = resolve(target), typing = text !== null;
+    if (typing) editable(el); else clickable(el);
+    const facts = effects(el, typing, submit);
+    // More than one may be asked about at a time.
+    if (window[heldKey]?.document !== document) window[heldKey] = { document, asked: new Map() };
+    const asked = window[heldKey].asked;
+    asked.set(id, el);
+    if (asked.size > 32) asked.delete(asked.keys().next().value);
+    const label = typing ? '' : elementText(el);
+    const risky = !typing && /(buy|purchase|pay|delete|remove|send|submit|confirm|publish)/i.test(label + ' ' + name(el));
+    return { facts, shown: JSON.stringify(facts), unconfirmed: risky ? { clicked: false, sensitive: true, confirmation_required: true, selector: target.selector ?? null, label, ...metadata(el, target) } : null };
+  };
+  const changed = () => fail('page_changed', 'The page changed while the user was asked. Nothing was done.');
+  // Does it, if everything is still as the person was shown. `address` counts
+  // where the yes was for this one action.
+  const use = (id, shown, address, target, text, submit) => {
+    const state = window[heldKey], el = state?.document === document ? state.asked.get(id) : null;
+    if (!el) changed();
+    state.asked.delete(id);
+    const same = () => {
+      if (address !== null && String(location.href) !== address) changed();
+      if (!el.isConnected || JSON.stringify(effects(el, text !== null, submit)) !== shown) changed();
+    };
+    same();
+    const held = { el, same };
+    return text === null ? click(target, true, held) : type(target, text, submit, true, held);
+  };
+  return { inspect, resolve, role, name, visible, click, type, look, use };
 })()

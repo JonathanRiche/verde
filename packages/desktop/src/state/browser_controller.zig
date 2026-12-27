@@ -120,13 +120,14 @@ pub const BrowserOpenResult = struct {
 };
 
 pub const BrowserScreenshotResult = struct {
-    path: []u8,
+    /// Null for a picture that isn't kept.
+    path: ?[]u8,
     png_bytes: []u8,
     width: u32,
     height: u32,
 
     pub fn deinit(self: *BrowserScreenshotResult, allocator: std.mem.Allocator) void {
-        allocator.free(self.path);
+        if (self.path) |path| allocator.free(path);
         allocator.free(self.png_bytes);
         self.* = undefined;
     }
@@ -2098,8 +2099,9 @@ pub fn navigateBrowserFromAddress(self: anytype) void {
 }
 
 /// Captures the current CPU-side browser frame and stores the PNG beside
-/// other browser captures so live-control and MCP callers can reuse it.
-pub fn captureBrowserScreenshot(self: anytype) !BrowserScreenshotResult {
+/// other browser captures so live-control and MCP callers can reuse it. With
+/// `keep` false nothing is stored: other agents read that folder too.
+pub fn captureBrowserScreenshot(self: anytype, keep: bool) !BrowserScreenshotResult {
     if (!self.isBrowserRuntimeActive()) return error.BrowserNotVisible;
     const frame = (try self.browser_controller.runtime.controller.copyFramePixels(self.allocator)) orelse
         return error.BrowserScreenshotUnavailable;
@@ -2113,8 +2115,7 @@ pub fn captureBrowserScreenshot(self: anytype) !BrowserScreenshotResult {
     };
     const png_bytes = try browser_screenshot.encodeFrameCropPng(self.allocator, frame, crop);
     errdefer self.allocator.free(png_bytes);
-    const path = try self.writeImageBytesToStorage("browser-captures", "browser", "png", png_bytes);
-    errdefer self.allocator.free(path);
+    const path = if (keep) try self.writeImageBytesToStorage("browser-captures", "browser", "png", png_bytes) else null;
     return .{
         .path = path,
         .png_bytes = png_bytes,
