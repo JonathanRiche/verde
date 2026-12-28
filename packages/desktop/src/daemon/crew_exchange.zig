@@ -12,13 +12,14 @@ const std = @import("std");
 const zqlite = @import("zqlite");
 const store_protocol = @import("headless").store_protocol;
 const companions = @import("companions.zig");
+const message_askers = @import("message_askers.zig");
 
 const Allocator = std.mem.Allocator;
 const Message = store_protocol.Message;
 pub const Exchange = store_protocol.CrewExchange;
 
-const AGENT = "Agent";
-const AGENT_TITLED = "Agent \u{00B7} ";
+const AGENT = message_askers.AGENT;
+const AGENT_TITLED = message_askers.AGENT_TITLED;
 /// Opens a prompt that the daemon delivered for another chat.
 const PARENT_FENCE = "<verde_parent_message";
 /// Enough of a row's text to recognise a fence or the tool a call names.
@@ -111,13 +112,31 @@ fn threadRow(conn: zqlite.Conn, workspace_id: []const u8, thread_id: []const u8)
     return row.int(0);
 }
 
+const Other = struct { name: []const u8 = "", thread_id: []const u8 = "" };
+
+/// The chat a message came from: the one the daemon proved, else the parent the
+/// message named. Both or neither: a name without its chat could belong to
+/// a private one, and nobody could tell.
+fn otherChat(conn: zqlite.Conn, arena: Allocator, message_id: []const u8, thread_id: []const u8, named_parent: []const u8) !Other {
+    const chat = (try message_askers.find(conn, arena, message_id, .{ .workspace_id = companions.HOME_WORKSPACE_ID, .thread_id = thread_id })) orelse (try chatNamed(conn, arena, named_parent)) orelse return .{};
+    return .{ .name = (try message_askers.nameOf(conn, arena, chat)) orelse return .{}, .thread_id = chat.thread_id };
+}
+
+/// A named parent comes without its workspace. Null when two chats have the id.
+pub fn chatNamed(conn: zqlite.Conn, arena: Allocator, thread_id: []const u8) !?message_askers.Chat {
+    if (thread_id.len == 0) return null;
+    var row = (try conn.row("select min(w.workspace_id), count(*) from threads t join workspaces w on w.id=t.workspace_id where t.local_thread_id=?", .{thread_id})) orelse return null;
+    defer row.deinit();
+    if (row.int(1) != 1) return null;
+    return .{ .workspace_id = try arena.dupe(u8, row.text(0)), .thread_id = thread_id };
+}
+
 /// The turn when another chat provably started it.
 fn findTurn(conn: zqlite.Conn, arena: Allocator, thread_row: i64, thread_id: []const u8, turn_id: []const u8) !?Turn {
     var row = (try conn.row(
         \\select t.user_message_id, t.status, m.author, coalesce(s.kind,''), coalesce(s.name,''),
         \\ coalesce((select c.thread_id from companions c where c.id=s.companion_id),''),
-        \\ coalesce(o.parent_thread_id,''),
-        \\ coalesce((select p.title from threads p where p.local_thread_id=o.parent_thread_id limit 1),'')
+        \\ coalesce(o.parent_thread_id,'')
         \\from chat_turns t
         \\join messages m on m.thread_id=?1 and m.message_id=t.user_message_id
         \\left join message_senders s on s.message_id=m.message_id
@@ -129,20 +148,16 @@ fn findTurn(conn: zqlite.Conn, arena: Allocator, thread_row: i64, thread_id: []c
     const kind = row.text(3);
     const from_companion = isCompanion(kind);
     if (kind.len > 0 and !from_companion) return null;
-    const titled = std.mem.startsWith(u8, author, AGENT_TITLED);
-    if (!from_companion and !titled and !std.mem.eql(u8, author, AGENT)) return null;
-    const name = if (from_companion and row.text(4).len > 0)
-        row.text(4)
-    else if (titled)
-        author[AGENT_TITLED.len..]
+    if (!from_companion and !std.mem.startsWith(u8, author, AGENT_TITLED) and !std.mem.eql(u8, author, AGENT)) return null;
+    const other: Other = if (from_companion and row.text(4).len > 0)
+        .{ .name = row.text(4), .thread_id = if (row.text(5).len > 0) row.text(5) else row.text(6) }
     else
-        row.text(7);
-    const other = if (from_companion and row.text(5).len > 0) row.text(5) else row.text(6);
+        try otherChat(conn, arena, row.text(0), thread_id, row.text(6));
     return .{
         .exchange = .{
             .id = try arena.dupe(u8, turn_id),
-            .name = try arena.dupe(u8, name),
-            .thread_id = try arena.dupe(u8, other),
+            .name = try arena.dupe(u8, other.name),
+            .thread_id = try arena.dupe(u8, other.thread_id),
         },
         .user_message_id = try arena.dupe(u8, row.text(0)),
         .completed = std.mem.eql(u8, row.text(1), "completed"),
@@ -228,14 +243,14 @@ pub const Finished = struct {
 pub fn forFinishedTurn(conn: zqlite.Conn, arena: Allocator, workspace_id: []const u8, thread_id: []const u8, turn_id: []const u8) !?Finished {
     if (!std.mem.eql(u8, workspace_id, companions.HOME_WORKSPACE_ID)) return null;
     const thread_row = (try threadRow(conn, workspace_id, thread_id)) orelse return null;
-    const loaded = (try load(conn, arena, thread_row, thread_id, turn_id)) orelse return null;
+    const turn = (try findTurn(conn, arena, thread_row, thread_id, turn_id)) orelse return null;
+    const loaded = (try load(conn, arena, thread_row, turn_id, turn)) orelse return null;
     return .{ .exchange = loaded.exchange, .quiet = loaded.quiet };
 }
 
 const Loaded = struct { exchange: Exchange, quiet: bool, marked: std.StringHashMapUnmanaged(void) };
 
-fn load(conn: zqlite.Conn, arena: Allocator, thread_row: i64, thread_id: []const u8, turn_id: []const u8) !?Loaded {
-    const turn = (try findTurn(conn, arena, thread_row, thread_id, turn_id)) orelse return null;
+fn load(conn: zqlite.Conn, arena: Allocator, thread_row: i64, turn_id: []const u8, turn: Turn) !?Loaded {
     if (!turn.completed or try humanAnswered(conn, turn_id)) return null;
     // ';' follows ':', so this range is every id that starts with "turn:<id>:".
     // The unary plus keeps SQLite on the id index instead of the whole chat.
@@ -270,23 +285,37 @@ fn load(conn: zqlite.Conn, arena: Allocator, thread_row: i64, thread_id: []const
 
 /// Sets `crew_exchange` on the rows of a page that belong to one. Each turn on
 /// the page is judged by all its stored rows, so the marks are the same on
-/// every page. Release the marks with `free`.
+/// every page. `allocator` owns the messages; release the marks with `free`.
 pub fn annotate(allocator: Allocator, conn: zqlite.Conn, workspace_id: []const u8, thread_id: []const u8, messages: []Message) !void {
     if (messages.len == 0 or !std.mem.eql(u8, workspace_id, companions.HOME_WORKSPACE_ID)) return;
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const thread_row = (try threadRow(conn, workspace_id, thread_id)) orelse return;
-    var turns: std.StringHashMapUnmanaged(?Loaded) = .empty;
+    var turns: std.StringHashMapUnmanaged(?struct { Turn, ?Loaded }) = .empty;
     for (messages) |*message| {
         const turn_id = turnIdOf(message.message_id) orelse (try turnStartedBy(conn, arena, thread_id, message.*)) orelse continue;
         const entry = try turns.getOrPut(arena, turn_id);
         if (!entry.found_existing) {
             entry.value_ptr.* = null;
-            entry.value_ptr.* = try load(conn, arena, thread_row, thread_id, turn_id);
+            if (try findTurn(conn, arena, thread_row, thread_id, turn_id)) |turn| {
+                entry.value_ptr.* = .{ turn, try load(conn, arena, thread_row, turn_id, turn) };
+            }
         }
-        const loaded = entry.value_ptr.* orelse continue;
-        if (loaded.marked.contains(message.message_id)) message.crew_exchange = try dupe(allocator, loaded.exchange);
+        const turn, const loaded = entry.value_ptr.* orelse continue;
+        if (loaded) |found| if (found.marked.contains(message.message_id)) {
+            message.crew_exchange = try dupe(allocator, found.exchange);
+        };
+        // Stored roles are read by author, which makes an agent's message look
+        // like an answer (db/types.zig). This one is known to have started the
+        // turn, also while that still runs: clients keep the role they read.
+        // Companions are known by their sender instead.
+        const from_agent = std.mem.eql(u8, message.author, AGENT) or std.mem.startsWith(u8, message.author, AGENT_TITLED);
+        if (from_agent and std.mem.eql(u8, message.message_id, turn.user_message_id) and !std.mem.eql(u8, message.role, "user")) {
+            const role = try allocator.dupe(u8, "user");
+            allocator.free(message.role);
+            message.role = role;
+        }
     }
 }
 

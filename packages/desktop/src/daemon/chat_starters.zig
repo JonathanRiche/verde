@@ -18,6 +18,7 @@
 const std = @import("std");
 const zqlite = @import("zqlite");
 const chat_origins = @import("chat_origins.zig");
+const message_askers = @import("message_askers.zig");
 
 pub const SQL: [:0]const u8 =
     \\create table if not exists chat_starters (
@@ -46,6 +47,7 @@ pub fn initialize(conn: zqlite.Conn) !void {
     var row = try conn.row("select 1 from pragma_table_info('chat_starters') where name='starter_companion_id'", .{});
     if (row) |*found| found.deinit() else try conn.execNoArgs("alter table chat_starters add column starter_companion_id text");
     try chat_origins.createTables(conn);
+    try message_askers.initialize(conn);
 }
 
 /// Whether the daemon knows nothing of `chat` yet, so a create call really
@@ -97,6 +99,7 @@ pub fn move(conn: zqlite.Conn, from: Chat, to_workspace_id: []const u8) !void {
         .{ to_workspace_id, from.workspace_id, from.thread_id },
     );
     try chat_origins.move(conn, from, to_workspace_id);
+    try message_askers.move(conn, from, to_workspace_id);
 }
 
 /// Drops every row that names a deleted chat, as the one started or as the
@@ -108,6 +111,7 @@ pub fn forget(conn: zqlite.Conn, chat: Chat) !void {
         .{ chat.workspace_id, chat.thread_id },
     );
     try chat_origins.forget(conn, chat);
+    try message_askers.forget(conn, chat);
 }
 
 /// SQL: whether the chat these columns name is one that `isNew` would report.
@@ -123,6 +127,7 @@ pub fn forgetDeleted(conn: zqlite.Conn) !void {
     try conn.execNoArgs("delete from chat_starters where " ++ comptime (goneSql("chat_starters", "workspace_id", "local_thread_id") ++
         " or " ++ goneSql("chat_starters", "starter_workspace_id", "starter_thread_id")));
     try chat_origins.forgetDeleted(conn);
+    try message_askers.forgetDeleted(conn);
 }
 
 test "the first proven starter stands and moves with its chat" {

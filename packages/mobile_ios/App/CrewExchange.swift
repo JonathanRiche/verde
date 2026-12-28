@@ -82,11 +82,12 @@ func crewExchangeItems(_ exchange: ChatRowCrewExchange, rows: [ChatRow], compani
         var plain = row
         plain.crew_exchange = nil
         if row.role == "assistant", row.sender == nil { plain.sender = companion }
-        // The service proved an agent sent it, so it never reads as "You".
+        // The service proved an agent sent it, so it never reads as "You". It names the chat in the
+        // exchange and not in the author, which may be older or only what the sender claimed.
         if row.role == "user" {
             let who = rowAttribution(role: row.role, body: row.body, rowID: row.id, messageID: row.message_id, senderKind: row.sender?.kind,
                                      senderID: row.sender?.companion_id, senderName: row.sender?.name, companions: [], author: row.author)
-            if who.speaker == .you {
+            if who.speaker == .you || who.speaker == .agent {
                 let name = exchange.name.trimmingCharacters(in: .whitespacesAndNewlines)
                 plain.author = name.isEmpty ? "Agent" : "Agent \u{00b7} " + name
             }

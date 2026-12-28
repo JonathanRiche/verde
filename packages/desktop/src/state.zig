@@ -18965,6 +18965,12 @@ pub const AppState = struct {
         return handled;
     }
 
+    /// A command the human ran, not text another chat sent.
+    fn isBangCommand(message: ChatMessage) bool {
+        const body = message.body;
+        return message.role == .user and body.len >= 2 and body[0] == '!' and body[1] != '!' and !crew_exchanges.sentByAgent(message.author, message.message_id);
+    }
+
     fn recallBangCommand(self: *AppState, key: palette.Key) bool {
         if (key.primary or key.shift or key.alt) return false;
         if (key.code != .up and key.code != .down) return false;
@@ -18976,7 +18982,7 @@ pub const AppState = struct {
             while (index > 0) {
                 index -= 1;
                 const body = messages[index].body;
-                if (messages[index].role != .user or body.len < 2 or body[0] != '!' or body[1] == '!') continue;
+                if (!isBangCommand(messages[index])) continue;
                 self.setDraft(body);
                 self.syncPaletteComposerFromDraft();
                 self.composer_controller.bang_history_message_index = index;
@@ -18988,7 +18994,7 @@ pub const AppState = struct {
         var index = (self.composer_controller.bang_history_message_index orelse return false) + 1;
         while (index < messages.len) : (index += 1) {
             const body = messages[index].body;
-            if (messages[index].role != .user or body.len < 2 or body[0] != '!' or body[1] == '!') continue;
+            if (!isBangCommand(messages[index])) continue;
             self.setDraft(body);
             self.syncPaletteComposerFromDraft();
             self.composer_controller.bang_history_message_index = index;
@@ -24311,8 +24317,14 @@ test "crew exchange: the companion panel folds marked rows and keeps the reply t
     }
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, "{\"id\":\"t1\",\"name\":\"Connections crew\"}", .{});
     defer parsed.deinit();
+    var command = thread.messages.items[0];
+    command.body = "!ls";
+    try std.testing.expect(!AppState.isBangCommand(command));
+    command.author = "You";
+    try std.testing.expect(AppState.isBangCommand(command));
     crew_exchanges.noteJson("p1", parsed.value);
     crew_exchanges.noteJson("p3", parsed.value);
+    try std.testing.expect(!AppState.isBangCommand(command));
     const state = try allocator.create(AppState);
     defer allocator.destroy(state);
     state.expanded_cards = .init(allocator);

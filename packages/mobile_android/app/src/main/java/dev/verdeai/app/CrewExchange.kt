@@ -88,8 +88,9 @@ internal fun crewExchangeItems(item: TranscriptItem.CrewExchange, companion: Cha
             // All of them: the plain transcript leaves out blockers meant for the companion.
             notices != null -> { flush(); out += TranscriptItem.ChildNotice(plain, notices) }
             row.role == "assistant" && row.sender == null && companion != null -> run += plain.copy(sender = companion)
-            // The service proved an agent sent it, so it never reads as "You".
-            row.role == "user" && messageAuthor(row, { null }, { null }) is MessageAuthor.Human ->
+            // The service proved an agent sent it, so it never reads as "You". It names the chat in
+            // the exchange and not in the author, which may be older or only what the sender claimed.
+            row.role == "user" && messageAuthor(row, { null }, { null }).let { it is MessageAuthor.Human || it is MessageAuthor.Agent } ->
                 run += plain.copy(author = item.exchange.name.trim().let { if (it.isEmpty()) "Agent" else "Agent \u00b7 $it" })
             else -> run += plain
         }

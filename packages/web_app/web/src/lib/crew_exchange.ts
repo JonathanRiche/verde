@@ -110,6 +110,11 @@ export function exchangeLabel(group: ExchangeGroup, companion: string): string {
   return exchangeReply(group) ? `${companion} → ${other}` : `${other} → ${companion}`
 }
 
+/// Who an agent's message in the opened exchange is from. The daemon names the
+/// chat there and not in the author, which may be older or only what the sender
+/// claimed.
+export const exchangeAgentName = (group: ExchangeGroup): string => (group.exchange.name ? `Agent · ${group.exchange.name}` : 'Agent')
+
 export function exchangeTime(group: ExchangeGroup): number | null {
   return exchangeReply(group)?.created_at_ms ?? group.items.find((row) => row.role === 'user')?.created_at_ms ??
     group.items.find((row) => row.created_at_ms && !row.message_id.endsWith('-stream'))?.created_at_ms ?? null

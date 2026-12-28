@@ -1,6 +1,6 @@
 import { For, Show, createSignal } from 'solid-js'
 
-import { exchangeLabel, exchangeTime, type ExchangeGroup } from '../lib/crew_exchange'
+import { exchangeAgentName, exchangeLabel, exchangeTime, type ExchangeGroup } from '../lib/crew_exchange'
 import { companion } from '../lib/companion_state'
 import { cardKey, cardOpen, setCardOpen } from '../lib/opened_cards'
 import { paneTitle, type LivePane } from '../lib/types'
@@ -50,7 +50,7 @@ export function CrewExchangeRow(props: { group: ExchangeGroup; pane: LivePane })
           <For each={props.group.items.filter((row) => row.body || !row.message_id.endsWith('-stream'))}>
             {(message) => (
               <div class="min-w-0" data-transcript-item={`r:${message.message_id}`}>
-                <TranscriptRow message={message} pane={props.pane} agentName={props.group.exchange.name} />
+                <TranscriptRow message={message} pane={props.pane} agentName={exchangeAgentName(props.group)} />
                 <SkillUseChips messages={[message]} pane={props.pane} />
               </div>
             )}

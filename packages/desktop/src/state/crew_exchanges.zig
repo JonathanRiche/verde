@@ -8,6 +8,7 @@
 const std = @import("std");
 const state_sync = @import("sync.zig");
 const companion_roster = @import("companion_roster.zig");
+const message_senders = @import("message_senders.zig");
 
 pub const Name = companion_roster.Text(96);
 
@@ -107,12 +108,31 @@ pub fn get(thread_id: []const u8, message_id: ?[]const u8) ?Exchange {
     return if (running.prompt == id) running.exchange else null;
 }
 
+/// What the other chat is called when `message_id` belongs to an exchange, ""
+/// when nobody may know. For whichever chat the row is in.
+pub fn nameFor(message_id: ?[]const u8) ?Name {
+    const id = hashId(message_id orelse return null);
+    mutex.lock();
+    defer mutex.unlock();
+    if (rows.get(id)) |key| return names.get(key) orelse .{};
+    var running = live_turns.valueIterator();
+    while (running.next()) |turn| if (turn.prompt == id) return turn.exchange.name;
+    return null;
+}
+
 /// Whether a stored row belongs to an exchange, whichever chat it is in.
 pub fn marked(message_id: ?[]const u8) bool {
     const id = hashId(message_id orelse return false);
     mutex.lock();
     defer mutex.unlock();
     return rows.contains(id);
+}
+
+/// Whether an agent sent a user row, also in an exchange that still runs or
+/// failed. What another chat sent is not the human's to send again.
+pub fn sentByAgent(author: []const u8, message_id: ?[]const u8) bool {
+    return std.mem.eql(u8, author, "Agent") or std.mem.startsWith(u8, author, "Agent \u{00B7} ") or
+        message_senders.get(message_id) != null or marked(message_id);
 }
 
 pub fn live(thread_id: []const u8) ?Live {
@@ -176,6 +196,8 @@ test "stored rows keep their exchange until the daemon unmarks them" {
     const found = get("thread", "turn:t1:user") orelse return error.TestExpectedEqual;
     try std.testing.expectEqualStrings("Connections crew", found.name.slice());
     try std.testing.expect(marked("turn:t1:user"));
+    try std.testing.expectEqualStrings("Connections crew", nameFor("turn:t1:user").?.slice());
+    try std.testing.expect(nameFor("turn:t1:msg:1") == null);
     try std.testing.expect(get("thread", "turn:t1:msg:1") == null);
     try std.testing.expect(get("thread", "turn:t1:msg:2") == null);
     try std.testing.expect(get("thread", null) == null);

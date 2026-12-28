@@ -5129,22 +5129,28 @@ fn retryLastFailedTurn(state: *app_state.AppState) void {
         state.setSidebarNotice("Clear your draft before retrying the failed turn.");
         return;
     }
-    var i = thread.messages.items.len;
+    const last = lastHumanPrompt(thread.messages.items) orelse {
+        state.setSidebarNotice("No previous message to retry.");
+        return;
+    };
+    const prompt = state.allocator.dupe(u8, last) catch return;
+    defer state.allocator.free(prompt);
+    state.setDraft(prompt);
+    state.sendDraft() catch {
+        state.setSidebarNotice("Could not retry the last turn.");
+    };
+}
+
+/// Skips what another chat sent: that is not the human's to send again.
+fn lastHumanPrompt(messages: []const app_state.ChatMessage) ?[]const u8 {
+    var i = messages.len;
     while (i > 0) {
         i -= 1;
-        const msg = thread.messages.items[i];
-        if (msg.role != .user) continue;
-        const trimmed = std.mem.trim(u8, msg.body, &std.ascii.whitespace);
-        if (trimmed.len == 0) continue;
-        const prompt = state.allocator.dupe(u8, msg.body) catch return;
-        defer state.allocator.free(prompt);
-        state.setDraft(prompt);
-        state.sendDraft() catch {
-            state.setSidebarNotice("Could not retry the last turn.");
-        };
-        return;
+        const msg = messages[i];
+        if (msg.role != .user or crew_exchanges.sentByAgent(msg.author, msg.message_id)) continue;
+        if (std.mem.trim(u8, msg.body, &std.ascii.whitespace).len != 0) return msg.body;
     }
-    state.setSidebarNotice("No previous message to retry.");
+    return null;
 }
 
 fn renderEmptyProjects(state: *app_state.AppState, rect: palette.Rect) void {
@@ -9189,6 +9195,11 @@ fn rowAttribution(state: *app_state.AppState, buf: []u8, role: app_state.ChatRol
     }
     if (fenced) return .{ .label = if (role == .system or steer_id) "Parent agent" ++ STEERING_SUFFIX else "Parent agent" };
     if (steering) return .{ .label = HUMAN_STEER_LABEL };
+    // The daemon names the chat behind an exchange there and not in the author,
+    // which may be older or only what the sender claimed.
+    if (role == .user) if (crew_exchanges.nameFor(message_id)) |other| {
+        return .{ .label = if (other.isEmpty()) "Agent" else std.fmt.bufPrint(buf, "Agent \u{00B7} {s}", .{other.slice()}) catch "Agent" };
+    };
     return null;
 }
 
@@ -16577,6 +16588,7 @@ test "crew exchange: marked rows are one line, the unmarked reply stays, and it 
     try std.testing.expectError(error.TestExpectedExchangeLine, X.line());
     try std.testing.expect(T.textY(state, "WHICHPORT") != null);
 
+    try std.testing.expect(lastHumanPrompt(thread.messages.items) == null);
     try X.note(allocator, &.{ "m1", "m3", "m4" });
     T.frame(state, rect);
     const line_y = T.textY(state, "\u{2192} Connections crew") orelse return error.TestExpectedExchangeLine;
@@ -16586,7 +16598,7 @@ test "crew exchange: marked rows are one line, the unmarked reply stays, and it 
     try X.expectExactLayout(state, thread, rect);
 
     try X.click(state, rect);
-    for ([_][]const u8{ "WHICHPORT", "LOGINBROKEN", "USEPORT" }) |shown| try std.testing.expect(T.textY(state, shown) != null);
+    for ([_][]const u8{ "WHICHPORT", "LOGINBROKEN", "USEPORT", "Agent \u{00B7} Connections crew" }) |shown| try std.testing.expect(T.textY(state, shown) != null);
     try X.expectExactLayout(state, thread, rect);
 
     // A new message and an older page leave it open.

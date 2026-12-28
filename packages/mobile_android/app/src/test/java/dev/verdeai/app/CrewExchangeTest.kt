@@ -105,6 +105,14 @@ class CrewExchangeTest {
         assertEquals("Need a key.", (items[3] as TranscriptItem.ChildNotice).notifications.single().reply.trim())
     }
 
+    @Test fun theOpenedExchangeNamesTheChatTheServiceProvedAndNotTheStoredOne() {
+        fun author(stored: String, mark: ChatRowCrewExchange) = (crewExchangeItems(
+            TranscriptItem.CrewExchange(mark, listOf(exchange(mark)[0].copy(author = stored))), null)[0] as TranscriptItem.Message).row.author
+        assertEquals("Agent \u00b7 Connections crew", author("Agent", crew))
+        assertEquals("Agent \u00b7 Connections crew", author("Agent \u00b7 Old title", crew))
+        assertEquals("Agent", author("Agent \u00b7 Old title", crew.copy(name = "", thread_id = "")))
+    }
+
     @Test fun theLineIsOneNamedControlThatStaysOpenWhenOlderRowsArrive() {
         val model = model()
         val ctx = TranscriptContext(model, now = 5_000L, onCitation = {})

@@ -48,6 +48,17 @@ final class CrewExchangeTests: XCTestCase {
         XCTAssertEqual(reply.body, "Port 7070.")
     }
 
+    func testOpenedExchangeNamesTheChatTheServiceProvedAndNotTheStoredOne() {
+        let unnamed = ChatRowCrewExchange(id: crew.id, name: "", thread_id: "")
+        for (stored, mark, shown) in [("Agent", crew, "Agent · Connections crew"), ("Agent · Old title", crew, "Agent · Connections crew"),
+                                      ("Agent · Old title", unnamed, "Agent")] {
+            var row = exchange(mark)[0]
+            row.author = stored
+            guard case .message(let incoming) = crewExchangeItems(mark, rows: [row], companion: nil)[0] else { return XCTFail("message") }
+            XCTAssertEqual(incoming.author, shown)
+        }
+    }
+
     func testWithoutAReplyTheLineIsFromTheOtherChat() {
         let unknown = ChatRowCrewExchange(id: "t1", name: "", thread_id: "")
         let rows = [exchange(unknown)[0]]

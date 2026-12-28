@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 
-import { exchangeLabel, exchangeTime, groupExchanges, isExchangeGroup } from './crew_exchange.ts'
+import { exchangeAgentName, exchangeLabel, exchangeTime, groupExchanges, isExchangeGroup } from './crew_exchange.ts'
 import { attributeRow, tailUserRow } from './message_sender.ts'
 import { notificationStatus } from './notify.ts'
 import { mapTranscriptRows } from './store.ts'
@@ -40,7 +40,9 @@ describe('crew exchanges', () => {
     const [group] = groupExchanges(stored().slice(1, 2), null)
     expect(exchangeLabel(group, 'Juniper')).toBe('Connections crew → Juniper')
     expect(exchangeTime(group)).toBe(10)
-    expect(exchangeLabel({ ...group, exchange: { ...mark, name: '' } }, 'Juniper')).toBe('another chat → Juniper')
+    const unnamed = { ...group, exchange: { ...mark, name: '' } }
+    expect(exchangeLabel(unnamed, 'Juniper')).toBe('another chat → Juniper')
+    expect([exchangeAgentName(group), exchangeAgentName(unnamed)]).toEqual(['Agent · Connections crew', 'Agent'])
   })
 
   test('a running exchange folds and unfolds completely when the live field disappears', () => {
