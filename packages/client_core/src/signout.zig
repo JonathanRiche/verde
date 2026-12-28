@@ -14,6 +14,8 @@ pub const State = struct {
     /// of the K-17 index; `chat` walks `chat_digests` one record at a time.
     record: enum { credential, profile, sync, attention, push, chat_index_read, chat, chat_index } = .credential,
     delete_pending: bool = false,
+    /// The step in flight. Another feature's delete can still be answered during removal.
+    delete_id: []const u8 = "",
     delete_failed: bool = false,
     /// K-10 chat record digests captured before the in-memory state resets.
     chat_digests: []const []const u8 = &.{},
@@ -42,6 +44,7 @@ fn deleteRecord(tx: *h.Transaction) E!void {
         const key = try std.fmt.allocPrint(tx.allocator(), "vc/1/{s}/{s}", .{ host, chat_index.RECORD });
         const id = try tx.emit("secure_store_get", .{ .key = key });
         try tx.track(.store_get, id, key);
+        s.delete_id = id;
         s.delete_pending = true;
         s.delete_failed = false;
         outcome(tx, "pending", null);
@@ -53,6 +56,7 @@ fn deleteRecord(tx: *h.Transaction) E!void {
         try std.fmt.allocPrint(tx.allocator(), "vc/1/{s}/{s}", .{ host, @tagName(s.record) });
     const id = try tx.emit("secure_store_delete", .{ .key = key });
     try tx.track(.store_delete, id, key);
+    s.delete_id = id;
     s.delete_pending = true;
     s.delete_failed = false;
     outcome(tx, "pending", null);
@@ -153,8 +157,7 @@ pub fn advance(tx: *h.Transaction) E!void {
 
 pub fn complete(tx: *h.Transaction, p: h.Pending, event: V) E!bool {
     const s = &tx.state.auth.removal;
-    const expected: h.PendingKind = if (s.record == .chat_index_read) .store_get else .store_delete;
-    if (p.kind != expected or !s.wiping or !s.delete_pending) return false;
+    if (!s.wiping or !s.delete_pending or !h.eq(p.id, s.delete_id)) return false;
     s.delete_pending = false;
     if ((try h.field(event, "error")) != .null) {
         s.delete_failed = true;

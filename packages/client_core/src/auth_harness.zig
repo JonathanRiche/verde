@@ -750,3 +750,38 @@ test "an accepted host is kept while its save waits for the phone to be unlocked
     try no(batch, "http_request");
     try expect(h.eq(f.host.state.auth.pin.?.spki_sha256, pin));
 }
+
+test "sign out removes the credential even when another record's removal is answered late" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try readyForRemoval(&f);
+    const request = try findUrl(try removal(&f, "sign_out", "out"), "/api/rpc");
+    // While the computer answers, sync gives up on a saved copy that has grown too large.
+    var tx = try h.Transaction.init(&f.host);
+    defer tx.deinit();
+    const a = tx.allocator();
+    const pad = try a.alloc(u8, h.sync.delta.CHECKPOINT_MAX + 1);
+    @memset(pad, 'x');
+    var snapshot: std.json.ObjectMap = .empty;
+    try snapshot.put(a, "pad", .{ .string = pad });
+    tx.state.rpc.runtime_capabilities = &.{h.sync.delta.CAPABILITY};
+    tx.state.sync.snapshot = .{ .object = snapshot };
+    tx.state.sync.has_catalog = true;
+    tx.state.sync.cursor = 1;
+    tx.state.sync.nonce = "nonce";
+    tx.state.sync.delta.loaded = true;
+    tx.state.sync.delta.instance_id = instance_id;
+    try h.sync.delta.persist(&tx);
+    const late = try find(try h.parse(f.arena.allocator(), try tx.commit(&f.host, f.arena.allocator())), "secure_store_delete");
+    try expect(std.mem.endsWith(u8, get(late, "key").string, "/sync"));
+
+    const first = try find(try revokeResponse(&f, request), "secure_store_delete");
+    try expect(std.mem.endsWith(u8, get(first, "key").string, "/credential"));
+    try no(try f.done(late), "secure_store_delete");
+    // The phone locks before the credential is gone: the retry has to remove that one.
+    _ = try f.event("secure_store_done", .{ .effect_id = get(first, "effect_id").string, .generation = get(first, "generation").string, .key = get(first, "key").string, .@"error" = .{ .code = "locked" } });
+    try expect(h.eq(f.host.state.host_error.?.code, "sign_out_delete_failed"));
+    const again = try find(try f.event("retry_connection", .{ .intent_id = "unlocked" }), "secure_store_delete");
+    try expect(std.mem.endsWith(u8, get(again, "key").string, "/credential"));
+    try finishRemoval(&f, again);
+}
