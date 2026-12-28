@@ -740,7 +740,11 @@ fn unixEndpointLockPathAlloc(allocator: std.mem.Allocator, endpoint: []const u8)
 }
 
 fn deleteUnixEndpoint(io: std.Io, endpoint: []const u8) void {
-    std.Io.Dir.deleteFileAbsolute(io, endpoint) catch {};
+    if (std.fs.path.isAbsolute(endpoint)) {
+        std.Io.Dir.deleteFileAbsolute(io, endpoint) catch {};
+    } else {
+        std.Io.Dir.cwd().deleteFile(io, endpoint) catch {};
+    }
 }
 
 fn serveWindows(
@@ -1556,4 +1560,30 @@ test "unix request cancel abandons a pending response promptly" {
         requestAlloc(std.testing.allocator, endpoint, "{}", .{ .timeout_ms = 10_000, .cancel = &cancel }),
     );
     try std.testing.expect(monotonicMilliseconds() - started < 2_000);
+}
+
+test "UnixEndpointGuard reclaims and deletes relative unix endpoint paths" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init_single_threaded;
+    const io = threaded.io();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const rel_endpoint = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/rel.sock", .{tmp.sub_path});
+    defer std.testing.allocator.free(rel_endpoint);
+
+    const stale = try std.Io.Dir.cwd().createFile(io, rel_endpoint, .{});
+    stale.close(io);
+
+    var guard = try UnixEndpointGuard.acquire(std.testing.allocator, io, rel_endpoint);
+    defer guard.deinit();
+
+    try guard.reclaimStaleEndpoint();
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, rel_endpoint, .{}));
+
+    const owned = try std.Io.Dir.cwd().createFile(io, rel_endpoint, .{});
+    owned.close(io);
+    guard.claimListener();
+    guard.deleteIfOwned();
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, rel_endpoint, .{}));
 }
