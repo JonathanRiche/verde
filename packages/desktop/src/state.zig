@@ -1041,6 +1041,7 @@ test "committed thread merge never downgrades an immutable route to legacy local
     var current_pinned = committed;
     current_pinned.runtime_id = "0123456789abcdef0123456789abcdef";
     var omitted_pin = committed;
+    omitted_pin.runtime_id = null;
     try overlayCurrentThreadEdits(&omitted_pin, current_pinned, current_pinned);
     try std.testing.expectEqualStrings(
         "0123456789abcdef0123456789abcdef",
@@ -3186,21 +3187,30 @@ var palette_advance_cache_stamp: u64 = 0;
 
 fn paletteCachedGlyphAdvance(text: []const u8, byte_offset: usize, font_size: f32) f32 {
     palette_advance_cache_stamp += 1;
+    const text_ptr = @intFromPtr(text.ptr);
     var oldest: *PaletteAdvanceCacheEntry = &palette_advance_cache[0];
+    var reuse_slot: ?*PaletteAdvanceCacheEntry = null;
     for (&palette_advance_cache) |*entry| {
         if (entry.stamp < oldest.stamp) oldest = entry;
         if (entry.font_size != font_size) continue;
-        if (entry.ptr != @intFromPtr(text.ptr) or entry.text.items.len != text.len) continue;
+        // A row and the whole text can start at the same address: both stay.
+        if (entry.ptr != text_ptr or entry.text.items.len != text.len) continue;
         // A walk restarted (offset went backward): the buffer may have been
         // edited in place since this entry was built, so re-verify content.
         const restarted = byte_offset <= entry.last_offset;
-        if (restarted and !std.mem.eql(u8, entry.text.items, text)) continue;
+        if (restarted and !std.mem.eql(u8, entry.text.items, text)) {
+            entry.ptr = 0;
+            entry.last_offset = std.math.maxInt(usize);
+            if (reuse_slot == null) reuse_slot = entry;
+            continue;
+        }
         entry.last_offset = byte_offset;
         entry.stamp = palette_advance_cache_stamp;
         return entry.advances.items[byte_offset];
     }
 
-    rebuildPaletteAdvanceEntry(oldest, text, font_size) catch {
+    const target = reuse_slot orelse oldest;
+    rebuildPaletteAdvanceEntry(target, text, font_size) catch {
         // Allocation failure: fall back to a single uncached prefix pair.
         var line_start: usize = byte_offset;
         while (line_start > 0 and text[line_start - 1] != '\n') : (line_start -= 1) {}
@@ -3211,9 +3221,9 @@ fn paletteCachedGlyphAdvance(text: []const u8, byte_offset: usize, font_size: f3
         const through = text_measure.textPrefixWidth(.ui, line, font_size, end - line_start);
         return @max(through - before, 0.0);
     };
-    oldest.last_offset = byte_offset;
-    oldest.stamp = palette_advance_cache_stamp;
-    return oldest.advances.items[byte_offset];
+    target.last_offset = byte_offset;
+    target.stamp = palette_advance_cache_stamp;
+    return target.advances.items[byte_offset];
 }
 
 fn rebuildPaletteAdvanceEntry(entry: *PaletteAdvanceCacheEntry, text: []const u8, font_size: f32) !void {
@@ -20978,6 +20988,7 @@ pub const AppState = struct {
             try std.Io.Dir.realPathFileAbsoluteAlloc(threaded.io(), expanded, self.allocator)
         else
             try std.Io.Dir.cwd().realPathFileAlloc(threaded.io(), expanded, self.allocator);
+        errdefer self.allocator.free(resolved);
 
         var threaded_check = std.Io.Threaded.init_single_threaded;
         const dir = try std.Io.Dir.openDirAbsolute(threaded_check.io(), resolved, .{});
@@ -24859,4 +24870,48 @@ test "a process the daemon started isn't restarted by the app, which says so onc
     try Look.daemonSays(&state, .crashed, web.last_start_ms + 1);
     try Look.notice(&state, elsewhere);
     try std.testing.expectEqual(@as(usize, 1), project.terminal_docks.items.len);
+}
+
+test "paletteCachedGlyphAdvance does not return stale advances after same-length in-place edits" {
+    const font_size: f32 = 14.0;
+    var buf: [4]u8 = "iiii".*;
+    const narrow_adv = paletteCachedGlyphAdvance(&buf, 0, font_size);
+
+    // Edit in place keeping ptr and len identical.
+    @memcpy(&buf, "WWWW");
+    const wide_first = paletteCachedGlyphAdvance(&buf, 0, font_size);
+    const wide_second = paletteCachedGlyphAdvance(&buf, 1, font_size);
+
+    // No stale entry for `&buf` with the old content may remain in the cache.
+    var live_matches: usize = 0;
+    for (&palette_advance_cache) |*entry| {
+        if (entry.ptr == @intFromPtr(&buf) and entry.font_size == font_size) {
+            try std.testing.expectEqualStrings("WWWW", entry.text.items);
+            live_matches += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), live_matches);
+
+    var reference: [4]u8 = "WWWW".*;
+    const expected_wide = paletteCachedGlyphAdvance(&reference, 1, font_size);
+    try std.testing.expectApproxEqAbs(expected_wide, wide_first, 0.01);
+    try std.testing.expectApproxEqAbs(expected_wide, wide_second, 0.01);
+    if (expected_wide != narrow_adv) {
+        try std.testing.expect(wide_second != narrow_adv);
+    }
+}
+
+test "resolveProjectPath frees resolved path when target is not a directory" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "not-a-dir.txt", .data = "hi" });
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const file_path = try std.fs.path.join(allocator, &.{ path_buf[0..dir_len], "not-a-dir.txt" });
+    defer allocator.free(file_path);
+
+    var state: AppState = undefined;
+    state.allocator = allocator;
+    try std.testing.expectError(error.NotDir, state.resolveProjectPath(file_path));
 }
