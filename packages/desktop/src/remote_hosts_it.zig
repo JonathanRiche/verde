@@ -87,6 +87,11 @@ const DaemonRunner = struct {
         };
         errdefer allocator.free(self.pref_path);
         self.thread = try std.Thread.spawn(.{}, threadMain, .{self});
+        errdefer {
+            self.stop_requested.store(true, .release);
+            if (self.thread) |thread| thread.join();
+            self.thread = null;
+        }
         const deadline = platform_runtime.unixTimestampMs() + 15_000;
         while (!self.ready.load(.acquire)) {
             if (self.failed.load(.acquire)) return error.TestDaemonStartFailed;

@@ -1626,12 +1626,15 @@ fn runSlowConfigDoesNotBlockTailScenario(allocator: std.mem.Allocator, io: std.I
         .workspace_path = workspace_path,
     };
     const thread = try std.Thread.spawn(.{}, slowStartThread, .{&context});
+    var thread_joined = false;
+    defer if (!thread_joined) thread.join();
     std.Io.sleep(io, .fromMilliseconds(50), .awake) catch {};
     const started_at_ms = sessionizer.nowMs();
     var tail = try client.call("session.tail", .{ .id = session_id, .after_cursor = 0, .max_bytes = 1024 });
     defer tail.deinit();
     const elapsed_ms = sessionizer.nowMs() - started_at_ms;
     thread.join();
+    thread_joined = true;
     const start_response = context.response orelse return error.ManagedSlowTailStartMissingResponse;
     defer allocator.free(start_response);
     var parsed_start = try std.json.parseFromSlice(std.json.Value, allocator, start_response, .{});
