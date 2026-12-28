@@ -694,8 +694,9 @@ internal fun CompanionScreen(
         return
     }
     val workspaces = browse.workspaces?.items.orEmpty()
-    val isActive = state.active?.id == id
-    val crew = crewRows(index, id, if (isActive) snapshot.crew else null)
+    // While the phone switches computers, the old one's companion can have the same id.
+    val isActive = hostMatches && state.active?.id == id
+    val crew = crewRows(index.takeIf { hostMatches }, id, if (isActive) snapshot.crew else null)
     val working = crew.count { it.status.running }
     val structured = (device?.view ?: host.takeIf { hostMatches }).supportsQuestions()
     val questions = companionQuestions(device?.questions.orEmpty(), entry)
