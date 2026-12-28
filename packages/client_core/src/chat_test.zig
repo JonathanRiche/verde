@@ -5123,3 +5123,24 @@ test "a draft takes more files beside the ones it holds, and one over a limit is
     try eql("abcdef", f.host.blobs.get("draft:mine").?);
     try eql("abc", f.host.blobs.get("draft:shared").?);
 }
+
+test "dismissing or cancelling a follow-up drops unreferenced draft attachment blobs" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    try f.seedTurn();
+
+    const file = .{ .local_id = "followup-blob", .name = "a.png", .mime = "image/png", .byte_size = "6", .bytes_base64 = "YWJjZGVm" };
+    _ = try f.intent("draft_set", .{ .text = "Queued with file", .attachments = .{file} });
+    _ = try f.storage(null, false);
+    try eql("abcdef", f.host.blobs.get("draft:followup-blob").?);
+
+    _ = try f.intent("followup_submit", .{ .draft_revision = try draftRevision(&f), .kind = "queue" });
+    while (f.host.state.chat.threads[0].storage_id != null) _ = try f.storage(null, false);
+    const fid = try f.a().dupe(u8, f.host.state.chat.threads[0].saved.followup.?.id);
+    try expect(f.host.blobs.get("draft:followup-blob") != null);
+
+    _ = try f.intent("followup_dismiss", .{ .followup_id = fid, .restore_to_draft = false });
+    while (f.host.state.chat.threads[0].storage_id != null) _ = try f.storage(null, false);
+    try expect(f.host.blobs.get("draft:followup-blob") == null);
+}

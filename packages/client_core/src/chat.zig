@@ -1309,6 +1309,7 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
                 t.saved.revision += 1;
             }
         }
+        const previous_followup_inputs = t.saved.followup_inputs;
         t.saved.followup = null;
         t.saved.followup_inputs = &.{};
         t.saved.followup_settings = null;
@@ -1316,6 +1317,7 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
         t.followup_dispatch = false;
         t.followup_clear_draft = false;
         t.followup_check = null;
+        try dropUnusedDraftBlobs(tx, previous_followup_inputs);
         try add([]const u8, tx.allocator(), &t.storage_intents, id);
         operation(tx, id, "pending", null);
         try persist(tx, i);
