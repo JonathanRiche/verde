@@ -142,7 +142,7 @@ final class BrowseModel {
             savedRevision = nil
             return
         }
-        if store.synced { cached = nil }
+        if store.synced, cached != nil { cached = nil }
         scheduleSave()
     }
 

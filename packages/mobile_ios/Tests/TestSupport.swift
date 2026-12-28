@@ -1,3 +1,4 @@
+import Observation
 import XCTest
 @testable import VerdeApp
 
@@ -137,6 +138,16 @@ final class NullTransport: CoreTransport {
 }
 
 func encoded<T: Encodable>(_ value: T) throws -> Data { try JSONEncoder().encode(value) }
+
+/// Whether `change` makes SwiftUI draw a view again whose body reads what `body` reads.
+@MainActor
+func redraws(_ body: () -> Void, after change: () throws -> Void) rethrows -> Bool {
+    final class Flag: @unchecked Sendable { var set = false }
+    let drawn = Flag()
+    withObservationTracking(body) { drawn.set = true }
+    try change()
+    return drawn.set
+}
 
 /// SwiftUI builds its accessibility tree only for assistive clients. Turns automation on (or off)
 /// like UI-test tools do, so a test can find SwiftUI controls and press them (simulator test host only).

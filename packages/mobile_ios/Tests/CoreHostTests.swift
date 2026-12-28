@@ -136,6 +136,18 @@ final class CoreHostTests: XCTestCase {
         XCTAssertFalse(store.failed)
     }
 
+    @MainActor
+    func testAFinishedSyncIsPublishedOnce() throws {
+        let store = CoreViewStore()
+        func ready(_ revision: String) throws -> [String: Data] {
+            ["hosts": try encoded(HostsQuery(api_version: 1, revision: revision,
+                data: HostsView(items: [hostView("alpha", "Studio", sync: "ready")], operations: []), error: nil))]
+        }
+        XCTAssertTrue(try redraws({ _ = store.synced }, after: { store.apply(try ready("1")) }))
+        XCTAssertTrue(store.synced)
+        XCTAssertFalse(try redraws({ _ = store.synced }, after: { store.apply(try ready("2")) }))
+    }
+
     /// D-12 `file_fetch` (no iOS viewer until I-09) and effect tags newer than this build
     /// are handled without failing the host: the fetch is refused with a bodiless transport
     /// failure so the core settles its intent, and the unknown effect is dropped.

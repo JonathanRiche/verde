@@ -168,7 +168,7 @@ final class CoreViewStore {
                     synced = false
                     threadViews.removeAll()
                     snapshots = snapshots.filter { $0.key == "hosts" || $0.key == "operations" }
-                } else if row.sync_state == "ready" { synced = true }
+                } else if row.sync_state == "ready", !synced { synced = true } // Writing it again would draw the lists again.
             }
         } catch { failed = true }
         onApply?()

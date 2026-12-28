@@ -64,14 +64,14 @@ private final class BrowseCore: HostCore {
         }
     }
 
-    /// As the core writes it: the revision first, then the data, always in the same order.
-    private func answer<T: Encodable>(_ revision: String, _ data: T) throws -> Data {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = .sortedKeys
-        return try Data(#"{"api_version":1,"revision":"\#(revision)","data":"#.utf8) + encoder.encode(data) + Data(#","error":null}"#.utf8)
-    }
-
     func close() {}
+}
+
+/// As the core writes it: the revision first, then the data, always in the same order.
+private func answer<T: Encodable>(_ revision: String, _ data: T) throws -> Data {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = .sortedKeys
+    return try Data(#"{"api_version":1,"revision":"\#(revision)","data":"#.utf8) + encoder.encode(data) + Data(#","error":null}"#.utf8)
 }
 
 @MainActor
@@ -81,6 +81,7 @@ final class BrowseTests: XCTestCase {
     private var cache: ViewCache!
     private var hosts: HostsModel!
     private var browse: BrowseModel!
+    private var revision = 0
 
     override func setUp() async throws {
         directory = FileManager.default.temporaryDirectory.appendingPathComponent("browse-\(UUID().uuidString)")
@@ -122,6 +123,19 @@ final class BrowseTests: XCTestCase {
         }
         XCTAssertEqual(session.store.workspaces?.revision, revision)
         XCTAssertEqual(try Data(contentsOf: file), saved)
+    }
+
+    private func publish<T: Encodable>(_ selector: String, _ data: T) throws {
+        revision += 1
+        try XCTUnwrap(hosts.session("alpha")).store.apply([selector: answer("t\(revision)", data)])
+    }
+
+    /// The list also reads the saved copy, which goes with the first sync, not again with every update.
+    func testTheSavedCopyIsDroppedOnce() async throws {
+        try launch()
+        try await waitUntil("live list") { browse.state.hasSynced && browse.state.savedAtMs == nil }
+        XCTAssertFalse(try redraws({ _ = browse.cached }) { try publish("manage", ["fixture": true]) })
+        XCTAssertNil(browse.cached)
     }
 
     func testSignOutClearsCachedAndShownViews() async throws {
