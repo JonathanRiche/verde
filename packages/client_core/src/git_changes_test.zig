@@ -430,3 +430,38 @@ test "git pull request eligibility and text helpers match desktop" {
     try eql("Fix typo", try g.joinPrText(arena.allocator(), " Fix typo ", "  "));
     try eql("Opened pull request #12", try g.prOutcomeTitle(arena.allocator(), .{ .number = 12, .url = "u" }, false));
 }
+
+test "git commit and push clear expired retained mutations" {
+    // 1) An expired retained commit is cleared by retryRetained so a new commit is not blocked.
+    {
+        var f = try Fixture.init(all_scopes, &.{});
+        defer f.deinit();
+        try loaded(&f);
+        const first = try f.intent("git_commit", .{ .review_id = "review-1", .message = "Fixture", .selections = selection, .push = false });
+        const call = try f.find("git.changes.commit");
+        _ = try f.event("http_response", .{ .effect_id = call.effect_id, .generation = try std.fmt.allocPrint(f.a(), "{d}", .{f.host.state.generation}), .status = @as(?u16, null), .headers = .{}, .body_base64 = @as(?[]const u8, null), .@"error" = .{ .kind = "network", .code = "reset" } });
+        try eql("uncertain", (try f.receipt(first)).state);
+        f.now += 3_600_000;
+        try retryTick(&f);
+        try eql("retry_expired", p.s(p.get(try f.view(), "error"), "code"));
+        const second = try f.intent("git_commit", .{ .review_id = "review-1", .message = "Retry fresh", .selections = selection, .push = false });
+        try eql("pending", (try f.receipt(second)).state);
+        try expect(f.pending("git.changes.commit") == 1);
+    }
+    // 2) An expired retained push is cleared directly by a new git_push without requiring review_open.
+    {
+        var f = try Fixture.init(all_scopes, &.{});
+        defer f.deinit();
+        var unpushed = feature_status;
+        unpushed.ahead = 1;
+        try status(&f, unpushed);
+        const first = try f.intent("git_push", .{ .workspace_id = "ws-1", .root = "/repo" });
+        const call = try f.find("git.changes.push");
+        _ = try f.event("http_response", .{ .effect_id = call.effect_id, .generation = try std.fmt.allocPrint(f.a(), "{d}", .{f.host.state.generation}), .status = @as(?u16, null), .headers = .{}, .body_base64 = @as(?[]const u8, null), .@"error" = .{ .kind = "network", .code = "reset" } });
+        try eql("uncertain", (try f.receipt(first)).state);
+        f.now += 600_001;
+        const second = try f.intent("git_push", .{ .workspace_id = "ws-1", .root = "/repo" });
+        try eql("pending", (try f.receipt(second)).state);
+        try expect(f.pending("git.changes.push") == 1);
+    }
+}

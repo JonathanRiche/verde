@@ -298,7 +298,10 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, v: V) E!void {
             };
         };
         if (!known) return reject(tx, id, failure("invalid_selection", "Refresh branch status before pushing."));
-        if (s.retained != null) return reject(tx, id, failure("busy", "Resolve the interrupted operation first."));
+        if (s.retained) |retained| {
+            if ((tx.state.now_ms orelse 0) < retained.expires_ms) return reject(tx, id, failure("busy", "Resolve the interrupted operation first."));
+            s.retained = null;
+        }
         const key = try std.fmt.allocPrint(tx.allocator(), "{s}:{s}", .{ tx.state.config.session_nonce, id });
         const r = m.PushRequest{ .workspace_id = ws, .root = root, .request_id = key };
         s.view.pull_push_result = null;
@@ -336,7 +339,10 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, v: V) E!void {
         try track(tx, try rpc.request(tx, "git.changes.commit_message", r, .{ .mutation = false, .intent_id = "@git", .timeout_ms = 120_000 }), .message, id, review.workspace_id);
     } else if (eq(tag, "git_commit")) {
         const r = try h.decode(m.CommitRequest, tx.allocator(), v);
-        if (s.retained != null) return reject(tx, id, failure("busy", "Resolve the interrupted operation first."));
+        if (s.retained) |retained| {
+            if ((tx.state.now_ms orelse 0) < retained.expires_ms) return reject(tx, id, failure("busy", "Resolve the interrupted operation first."));
+            s.retained = null;
+        }
         if (std.mem.trim(u8, r.message, " \n\r\t").len == 0 or r.message.len > 65536 or !validSelections(review, r.selections)) return reject(tx, id, failure("invalid_selection", "Choose files and enter a commit message."));
         s.view.result = null;
         s.view.pull_request_root = null;
@@ -737,7 +743,7 @@ fn retryRetained(tx: *h.Transaction) E!void {
     const now = tx.state.now_ms orelse 0;
     if (now < due) return;
     if (now >= r.expires_ms) {
-        r.due_ms = null;
+        s.retained = null;
         s.view.@"error" = failure("retry_expired", "The safe retry window expired. Refresh changes and check the repository on your computer.");
         return;
     }
