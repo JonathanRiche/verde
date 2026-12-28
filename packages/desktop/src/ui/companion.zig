@@ -475,7 +475,7 @@ pub fn handleMouseButton(state: *runtime.AppState, x: f32, y: f32, button: u8, d
                 runMenuAction(state, action, result.index);
             },
             .recap => state.sendCompanionRecap(),
-            .sheet_backdrop, .sheet_body, .sheet_home, .sheet_name_field, .sheet_name_suggest, .sheet_tab, .sheet_look, .sheet_shape, .sheet_color, .sheet_color_reset, .sheet_scope, .sheet_scope_workspace, .sheet_brain, .sheet_model, .sheet_effort, .sheet_speed, .sheet_autonomy, .sheet_cancel, .sheet_submit => {
+            .sheet_backdrop, .sheet_body, .sheet_home, .sheet_name_field, .sheet_name_suggest, .sheet_tab, .sheet_look, .sheet_shape, .sheet_color, .sheet_color_reset, .sheet_scope, .sheet_scope_workspace, .sheet_brain, .sheet_model, .sheet_catalog_retry, .sheet_effort, .sheet_speed, .sheet_autonomy, .sheet_cancel, .sheet_submit => {
                 if (down and button == 1) handleSheetPress(state, x, action, result.index, clicks);
             },
             .brain_provider => state.selectCompanionBrainProvider(result.index),
@@ -736,6 +736,7 @@ pub fn handleEscapeKey(state: *runtime.AppState, down: bool) bool {
     const was_open = state.companion_controller.visibility == .sidecar_open;
     const leaving_create = down and state.companion_controller.menu == .create;
     if (!state.companion_controller.handleEscapeKey(down)) return false;
+    if (leaving_create) state.remote_companion_sync.cancelCreateSheet(state);
     // With no companion there is nothing behind the Create sheet: close the panel.
     if (leaving_create and state.companion_roster.loaded and state.companion_roster.count == 0) state.companion_controller.collapse();
     if (down and was_open and state.companion_controller.visibility != .sidecar_open) {
@@ -6828,6 +6829,16 @@ fn sheetChipRow(pass: *SheetPass, labels: []const []const u8, selected: usize, a
     pass.y = row_y + SHEET_CHIP_H * s;
 }
 
+fn sheetRetryChip(pass: *SheetPass) void {
+    const s = pass.s;
+    pass.y += 4.0 * s;
+    const w = text_measure.textWidth(.ui_bold, SHEET_SMALL_FONT * s, "Try again") + 24.0 * s;
+    const rect = pass.body(pass.frame.x, pass.y, @min(w, pass.frame.w), SHEET_CHIP_H * s);
+    pass.control(rect, .sheet_catalog_retry, 0, 0, false);
+    if (pass.mode == .draw) renderSheetChip(pass, rect, "Try again", false, .sheet_catalog_retry, 0);
+    pass.y += SHEET_CHIP_H * s;
+}
+
 /// Real harnesses only (R1), bound to the selected Home machine.
 fn sheetBrainChips(pass: *SheetPass) void {
     const state = pass.state;
@@ -6843,9 +6854,11 @@ fn sheetBrainChips(pass: *SheetPass) void {
             sheetNote(pass, "Loading harnesses from selected home machine…");
             return;
         }
-        if (!cat.host_id.eql(home.host_id.slice()) or cat.provider_count == 0) {
-            const msg = if (!cat.error_message.isEmpty()) cat.error_message.slice() else "No harness is available on the selected home machine.";
+        const matches_host = cat.host_id.eql(home.host_id.slice());
+        if (!matches_host or cat.provider_count == 0) {
+            const msg = if (matches_host and !cat.error_message.isEmpty()) cat.error_message.slice() else "No harness is available on the selected home machine.";
             sheetNote(pass, msg);
+            if (!cat.loading and (!matches_host or !cat.error_message.isEmpty())) sheetRetryChip(pass);
             return;
         }
         var labels: [@import("../state/remote_companion_sync.zig").MAX_REMOTE_PROVIDERS][]const u8 = undefined;
@@ -6878,7 +6891,17 @@ fn sheetModelChips(pass: *SheetPass) void {
         const remote_sync = @import("../state/remote_companion_sync.zig");
         const count = cat.modelCountForProvider(pid);
         if (count == 0) {
-            sheetNote(pass, if (cat.loading) "Loading models from selected home machine…" else "No models available for this harness.");
+            if (cat.loading) {
+                sheetNote(pass, "Loading models from selected home machine…");
+            } else if (std.mem.eql(u8, pid, "opencode") and !cat.opencode_error.isEmpty()) {
+                sheetNote(pass, cat.opencode_error.slice());
+                sheetRetryChip(pass);
+            } else if (!cat.error_message.isEmpty()) {
+                sheetNote(pass, cat.error_message.slice());
+                sheetRetryChip(pass);
+            } else {
+                sheetNote(pass, "No models available for this harness.");
+            }
             return;
         }
         var labels: [remote_sync.MAX_REMOTE_MODELS][]const u8 = undefined;
@@ -7303,11 +7326,20 @@ fn activateSheetControl(state: *runtime.AppState, action: controller.HitAction, 
     const editing = companion.menu == .edit;
     switch (action) {
         .sheet_home => {
+            if (sheet.submitting) return;
             var homes: [companion_roster.MAX_REMOTE_HOSTS + 2]companion_roster.CreateHome = undefined;
             const count = state.companionCreateHomeChoices(&homes);
             if (index < count) {
+                if (!homes[index].is_remote) state.remote_companion_sync.clearCreateCatalog(state.runtime_service);
                 state.selectCompanionCreateHome(homes[index].host_id.slice(), homes[index].label.slice());
             }
+        },
+        .sheet_catalog_retry => {
+            const home = state.resolveCompanionCreateHome();
+            if (home.is_remote and home.can_create) if (state.runtime_service) |service| {
+                sheet.error_text.set("");
+                state.remote_companion_sync.fetchCreateCatalog(service, home.host_id.slice());
+            };
         },
         .sheet_name_suggest => suggestName(state),
         .sheet_tab => if (index < std.enums.values(controller.SheetTab).len) {
@@ -7373,7 +7405,17 @@ fn activateSheetControl(state: *runtime.AppState, action: controller.HitAction, 
         .sheet_cancel => cancelSheet(state),
         .budget_step => state.stepActiveCompanionBudget(index == 1),
         .routines_freely => state.toggleActiveCompanionRoutinesFreely(),
-        .sheet_submit => if (editing) companion.closeMenu() else state.submitCompanionCreate(name_field.value()),
+        .sheet_submit => if (editing)
+            companion.closeMenu()
+        else blk: {
+            const home = state.resolveCompanionCreateHome();
+            const cleaned = companion_roster.cleanName(name_field.value());
+            if (home.is_remote and state.remote_companion_sync.createAnswerUncertain(home.host_id.slice(), cleaned)) {
+                sheet.error_text.set("Connection to selected home machine was lost before it answered. Wait a moment to check if it was created before trying again.");
+                break :blk;
+            }
+            state.submitCompanionCreate(name_field.value());
+        },
         else => {},
     }
     state.markDirty();
@@ -7392,6 +7434,7 @@ fn applySheetAppearance(state: *runtime.AppState, next: companion_roster.Appeara
 fn cancelSheet(state: *runtime.AppState) void {
     const companion = &state.companion_controller;
     const creating = companion.menu == .create;
+    if (creating) state.remote_companion_sync.cancelCreateSheet(state);
     companion.closeMenu();
     if (creating and state.companion_roster.loaded and state.companion_roster.count == 0) {
         companion.collapse();
@@ -11386,6 +11429,66 @@ test "create sheet Home machine selector covers single-host, two isolated hosts,
     try std.testing.expectEqualStrings("Cedar", active.name.slice());
     try std.testing.expectEqualStrings("prof-richetech", active.hostIdSlice());
     try std.testing.expectEqualStrings("Richetech", active.hostLabelSlice());
+}
+
+test "create sheet shows error and retry when remote models fail after harnesses load" {
+    const allocator = std.testing.allocator;
+    theme.applyTheme(1.0);
+    var state: runtime.AppState = undefined;
+    try testState(allocator, &state);
+    defer deinitTestState(allocator, &state);
+    defer resetNameField(allocator);
+
+    state.companion_controller.show();
+    state.companion_controller.settleTransition();
+    state.companion_controller.frame_width = 1360.0;
+    state.companion_controller.frame_height = 860.0;
+    state.companion_roster.setLocalIdentity("rt-lightning", "Lightning");
+    try state.companion_roster.applyRemoteHostList(
+        allocator,
+        "prof-richetech",
+        "rt-richetech",
+        "Richetech",
+        true,
+        "{\"revision\":1,\"active_id\":\"\",\"companions\":[]}",
+    );
+
+    openCreateSheet(&state);
+    state.selectCompanionCreateHome("prof-richetech", "Richetech");
+
+    const cat = &state.remote_companion_sync.create_catalog;
+    cat.resetFor("prof-richetech");
+    cat.providers[0].id.set("claude");
+    cat.providers[0].label.set("Claude");
+    cat.provider_count = 1;
+    cat.loading = false;
+    cat.error_message.set("Could not load models from the selected home machine. Try again.");
+
+    const geometry = computeGeometry(&state, 1360.0, 860.0);
+    const sheet = &state.companion_controller.sheet;
+    registerHits(&state, geometry);
+    sheet.scroll_y = sheet.max_scroll;
+    registerHits(&state, geometry);
+    state.palette_overlay_batch.clear();
+    render(&state, 1360.0, 860.0);
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Could not load models from the selected home machine. Try again."));
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Try again"));
+    try std.testing.expectEqual(@as(usize, 1), countHits(&state, .sheet_catalog_retry));
+
+    // OpenCode-only host where the third request fails with error_message.
+    cat.resetFor("prof-richetech");
+    cat.providers[0].id.set("opencode");
+    cat.providers[0].label.set("OpenCode");
+    cat.provider_count = 1;
+    cat.loading = false;
+    cat.error_message.set("Connection to selected home machine was lost. Try again.");
+    registerHits(&state, geometry);
+    sheet.scroll_y = sheet.max_scroll;
+    registerHits(&state, geometry);
+    state.palette_overlay_batch.clear();
+    render(&state, 1360.0, 860.0);
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Connection to selected home machine was lost. Try again."));
+    try std.testing.expectEqual(@as(usize, 1), countHits(&state, .sheet_catalog_retry));
 }
 
 test "sidecar conversationalTextWithMentions renders clean @Title links without raw URIs" {

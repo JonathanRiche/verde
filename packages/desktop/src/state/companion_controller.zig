@@ -144,6 +144,8 @@ pub const HitAction = enum {
     sheet_brain,
     /// Index into the chosen harness's model options.
     sheet_model,
+    /// Retries loading remote harnesses/models for the selected home machine.
+    sheet_catalog_retry,
     /// R3 create sheet: Effort level (index) and Speed (0 standard, 1 fast).
     sheet_effort,
     sheet_speed,

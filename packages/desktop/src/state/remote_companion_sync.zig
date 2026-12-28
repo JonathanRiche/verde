@@ -224,10 +224,54 @@ pub const RemoteCreateRequest = struct {
     speed: []const u8 = "",
 };
 
+const PendingCreateParams = struct {
+    name: roster_mod.Text(64) = .{},
+    look: roster_mod.Text(32) = .{},
+    shape: roster_mod.Text(32) = .{},
+    color: roster_mod.Text(16) = .{},
+    autonomy: roster_mod.Text(32) = .{},
+    provider: roster_mod.Text(32) = .{},
+    model: roster_mod.Text(160) = .{},
+    effort: roster_mod.Text(32) = .{},
+    speed: roster_mod.Text(16) = .{},
+
+    fn fromRequest(req: RemoteCreateRequest) PendingCreateParams {
+        var out: PendingCreateParams = .{};
+        out.name.set(req.name);
+        out.look.set(req.look);
+        out.shape.set(req.shape);
+        out.color.set(req.color);
+        out.autonomy.set(req.autonomy);
+        out.provider.set(req.provider);
+        out.model.set(req.model);
+        out.effort.set(req.effort);
+        out.speed.set(req.speed);
+        return out;
+    }
+};
+
+const UncertainCreate = struct {
+    host_id: roster_mod.Text(64) = .{},
+    name: roster_mod.Text(64) = .{},
+};
+
 const RemoteCreateJob = struct {
     host_id: roster_mod.Text(64) = .{},
+    params: PendingCreateParams = .{},
+    pending_send: bool = false,
+    next_try_ms: i64 = 0,
+    give_up_ms: i64 = 0,
     in_flight: ?runtime_service_mod.RpcTicket = null,
     outcome: RemoteCreateOutcome = .{},
+    uncertain: ?UncertainCreate = null,
+
+    pub fn isActive(self: *const RemoteCreateJob) bool {
+        return self.pending_send or self.in_flight != null;
+    }
+
+    pub fn needsProfile(self: *const RemoteCreateJob, profile_id: []const u8) bool {
+        return self.isActive() and self.host_id.eql(profile_id);
+    }
 };
 
 pub const RemoteChatView = struct {
@@ -433,16 +477,18 @@ pub fn poll(
                             if (val == .object) {
                                 const json = std.json.Stringify.valueAlloc(allocator, val, .{}) catch continue;
                                 defer allocator.free(json);
-                                roster.applyRemoteHostList(
+                                if (roster.applyRemoteHostList(
                                     allocator,
                                     tracker.profile_id.slice(),
                                     tracker.runtime_id.slice(),
                                     tracker.label.slice(),
                                     true,
                                     json,
-                                ) catch |err| {
+                                )) {
+                                    self.noteCompanionListApplied(tracker.profile_id.slice());
+                                } else |err| {
                                     log.warn("ignoring unreadable remote companion.list from {s}: {s}", .{ tracker.profile_id.slice(), @errorName(err) });
-                                };
+                                }
                                 if (tracker.last_chats_ms == 0 or now_ms - tracker.last_chats_ms >= CHAT_REFRESH_INTERVAL_MS) {
                                     tracker.chats_due = true;
                                 }
@@ -502,7 +548,7 @@ pub fn poll(
     }
     if (self.stepRemoteChatPreview(allocator, service)) changed = true;
     if (self.stepCreateCatalog(allocator, service, now_ms)) changed = true;
-    if (self.pollRemoteCreateJob(allocator, service, roster)) changed = true;
+    if (self.stepCreateJob(allocator, service, roster, now_ms)) changed = true;
 
     // 3. Reconcile snapshots from RuntimeService.
     const snapshots = service.snapshotsAlloc(allocator) catch return changed;
@@ -524,6 +570,19 @@ pub fn poll(
                 self.failCreateCatalog("Access to this device was revoked. Re-pair to continue.");
                 changed = true;
             }
+            if (self.create_job.host_id.eql(snap.profile_id) and self.create_job.isActive()) {
+                abandon(service, self.create_job.in_flight);
+                self.create_job.in_flight = null;
+                self.create_job.pending_send = false;
+                var out: RemoteCreateOutcome = .{ .finished = true };
+                out.host_id = self.create_job.host_id;
+                out.error_message.set("Access to this device was revoked. Re-pair to continue.");
+                self.create_job.outcome = out;
+                changed = true;
+            }
+            if (self.create_job.uncertain) |unc| if (unc.host_id.eql(snap.profile_id)) {
+                self.create_job.uncertain = null;
+            };
             continue;
         }
 
@@ -652,9 +711,11 @@ const KnownMachines = struct {
     }
 };
 
-/// User-initiated sends/changes that go ahead of catalog steps too.
+/// User-initiated sends/changes/creates that go ahead of catalog steps too.
 fn priorityWorkWaits(self: *const Self, profile_id: []const u8) bool {
-    return self.outbox.needsProfile(profile_id) or self.change.needsProfile(profile_id);
+    return self.outbox.needsProfile(profile_id) or
+        self.change.needsProfile(profile_id) or
+        self.create_job.needsProfile(profile_id);
 }
 
 /// What the person asked for goes before every background reader of the one request slot.
@@ -812,30 +873,97 @@ fn trySendCatalogStep(self: *Self, service: anytype, now_ms: i64) bool {
     }
 }
 
-/// Starts `companion.create` strictly on `profile_id` (never falls back to the local daemon).
-pub fn beginCreateCompanion(
-    self: *Self,
-    service: *runtime_service_mod,
-    profile_id: []const u8,
-    req: RemoteCreateRequest,
-) bool {
-    self.create_job = .{};
-    self.create_job.host_id.set(profile_id);
-    const ticket = service.beginRpc(profile_id, "companion.create", .{
-        .name = req.name,
-        .look = req.look,
-        .shape = req.shape,
-        .color = req.color,
-        .autonomy = req.autonomy,
-        .provider = req.provider,
-        .model = req.model,
-        .effort = req.effort,
-        .speed = req.speed,
-    }) catch {
-        return false;
+/// True when a prior `companion.create` for `name` on `profile_id` lost its
+/// answer (or was canceled after leaving this device) and no fresh
+/// `companion.list` has confirmed whether the daemon created it yet.
+pub fn createAnswerUncertain(self: *const Self, profile_id: []const u8, name: []const u8) bool {
+    const unc = self.create_job.uncertain orelse return false;
+    return unc.host_id.eql(profile_id) and std.ascii.eqlIgnoreCase(unc.name.slice(), name);
+}
+
+/// Cancels an active remote create/catalog and clears the sheet's submitting flag.
+pub fn cancelCreateSheet(self: *Self, state: anytype) void {
+    self.cancelCreate(state.runtime_service);
+    state.companion_controller.sheet.submitting = false;
+}
+
+/// Cancels any active create-sheet catalog fetch or pending/in-flight remote
+/// create when the user leaves the create sheet.
+pub fn cancelCreate(self: *Self, service: anytype) void {
+    if (service) |svc| if (self.create_catalog.in_flight) |ticket| svc.abandonRpc(ticket);
+    self.create_catalog = .{};
+    if (self.create_job.in_flight) |ticket| {
+        if (service) |svc| svc.abandonRpc(ticket);
+        self.create_job.in_flight = null;
+        self.create_job.pending_send = false;
+        self.create_job.uncertain = .{ .host_id = self.create_job.host_id, .name = self.create_job.params.name };
+        if (self.findTracker(self.create_job.host_id.slice())) |t| t.last_list_ms = 0;
+        self.create_job.outcome = .{};
+        return;
+    }
+    if (self.create_job.pending_send) {
+        self.create_job.pending_send = false;
+        self.create_job.host_id = .{};
+        self.create_job.outcome = .{};
+    }
+}
+
+fn noteCompanionListApplied(self: *Self, profile_id: []const u8) void {
+    if (self.create_job.uncertain) |unc| if (unc.host_id.eql(profile_id)) {
+        self.create_job.uncertain = null;
     };
-    self.create_job.in_flight = ticket;
-    return true;
+}
+
+/// Starts `companion.create` strictly on `profile_id` (never falls back to the local daemon).
+pub fn beginCreateCompanion(self: *Self, service: *runtime_service_mod, profile_id: []const u8, req: RemoteCreateRequest) bool {
+    return self.beginCreateCompanionWith(service, profile_id, req, 0);
+}
+
+fn beginCreateCompanionWith(self: *Self, service: anytype, profile_id: []const u8, req: RemoteCreateRequest, now_ms: i64) bool {
+    if (profile_id.len == 0 or self.create_job.isActive() or self.createAnswerUncertain(profile_id, req.name)) return false;
+    self.create_job.host_id.set(profile_id);
+    self.create_job.params = PendingCreateParams.fromRequest(req);
+    self.create_job.pending_send = false;
+    self.create_job.next_try_ms = 0;
+    self.create_job.give_up_ms = if (now_ms > 0) now_ms + CATALOG_GIVE_UP_MS else 0;
+    self.create_job.in_flight = null;
+    self.create_job.outcome = .{};
+    switch (self.trySendCreateJob(service, now_ms)) {
+        .sent, .busy => return true,
+        .failed => {
+            self.create_job.pending_send = false;
+            self.create_job.host_id = .{};
+            return false;
+        },
+    }
+}
+
+fn trySendCreateJob(self: *Self, service: anytype, now_ms: i64) enum { sent, busy, failed } {
+    const p = &self.create_job.params;
+    const ticket_or_err = service.beginRpc(self.create_job.host_id.slice(), "companion.create", .{
+        .name = p.name.slice(),
+        .look = p.look.slice(),
+        .shape = p.shape.slice(),
+        .color = p.color.slice(),
+        .autonomy = p.autonomy.slice(),
+        .provider = p.provider.slice(),
+        .model = p.model.slice(),
+        .effort = p.effort.slice(),
+        .speed = p.speed.slice(),
+    });
+    if (ticket_or_err) |ticket| {
+        self.create_job.in_flight = ticket;
+        self.create_job.pending_send = false;
+        self.create_job.next_try_ms = 0;
+        return .sent;
+    } else |err| return switch (@as(anyerror, err)) {
+        error.RuntimeRpcBusy, error.RuntimeRpcResultPending => blk: {
+            self.create_job.pending_send = true;
+            self.create_job.next_try_ms = if (now_ms > 0) now_ms + BUSY_RETRY_MS else 0;
+            break :blk .busy;
+        },
+        else => .failed,
+    };
 }
 
 /// Consumes a completed remote `companion.create` outcome once.
@@ -1004,69 +1132,93 @@ fn handleCatalogResponse(self: *Self, allocator: std.mem.Allocator, service: any
     }
 }
 
-fn pollRemoteCreateJob(
-    self: *Self,
-    allocator: std.mem.Allocator,
-    service: *runtime_service_mod,
-    roster: *roster_mod,
-) bool {
-    const ticket = self.create_job.in_flight orelse return false;
-    const res_const = (service.takeRpcResult(ticket) catch null) orelse return false;
-    var res = res_const;
-    defer res.deinit();
-    self.create_job.in_flight = null;
-    var out: RemoteCreateOutcome = .{ .finished = true };
-    out.host_id = self.create_job.host_id;
-    switch (res) {
-        .response => |resp| {
-            const parsed = std.json.parseFromSlice(std.json.Value, allocator, resp.json, .{}) catch {
-                out.error_message.set("Selected home machine returned an unreadable create response.");
+const LOST_CREATE_ANSWER_MSG = "Connection to selected home machine was lost before it answered. Wait a moment to check if it was created before trying again.";
+
+fn finishCreateUncertain(self: *Self, out: *RemoteCreateOutcome, message: []const u8) bool {
+    self.create_job.uncertain = .{ .host_id = self.create_job.host_id, .name = self.create_job.params.name };
+    if (self.findTracker(self.create_job.host_id.slice())) |t| t.last_list_ms = 0;
+    out.error_message.set(message);
+    self.create_job.outcome = out.*;
+    return true;
+}
+
+fn stepCreateJob(self: *Self, allocator: std.mem.Allocator, service: anytype, roster: *roster_mod, now_ms: i64) bool {
+    var out: RemoteCreateOutcome = .{ .finished = true, .host_id = self.create_job.host_id };
+    if (self.create_job.pending_send) {
+        if (self.create_job.give_up_ms == 0) self.create_job.give_up_ms = now_ms + CATALOG_GIVE_UP_MS;
+        if (now_ms < self.create_job.next_try_ms) return false;
+        if (now_ms >= self.create_job.give_up_ms) {
+            self.create_job.pending_send = false;
+            out.error_message.set("Selected home machine didn't answer in time. Your form was preserved.");
+            self.create_job.outcome = out;
+            return true;
+        }
+        switch (self.trySendCreateJob(service, now_ms)) {
+            .sent, .busy => return false,
+            .failed => {
+                self.create_job.pending_send = false;
+                out.error_message.set("Selected home machine is not connected. Your form was preserved.");
                 self.create_job.outcome = out;
                 return true;
-            };
+            },
+        }
+    }
+
+    const ticket = self.create_job.in_flight orelse return false;
+    const maybe: ?runtime_service_mod.RpcCallResult = service.takeRpcResult(ticket) catch {
+        self.create_job.in_flight = null;
+        return self.finishCreateUncertain(&out, LOST_CREATE_ANSWER_MSG);
+    };
+    var res = maybe orelse return false;
+    defer res.deinit();
+    self.create_job.in_flight = null;
+    switch (res) {
+        .response => |resp| {
+            const parsed = std.json.parseFromSlice(std.json.Value, allocator, resp.json, .{}) catch
+                return self.finishCreateUncertain(&out, "Selected home machine returned an unreadable create response.");
             defer parsed.deinit();
             if (parsed.value == .object) {
-                if (parsed.value.object.get("error")) |err_val| {
-                    if (err_val == .object) {
-                        if (err_val.object.get("message")) |m| if (m == .string and m.string.len > 0) {
-                            out.error_message.set(m.string);
-                        };
+                if (parseRpcError(parsed.value.object)) |err_info| {
+                    self.noteCompanionListApplied(self.create_job.host_id.slice());
+                    if (isPermissionErrorCode(err_info.code)) {
+                        out.error_message.set("Selected home machine doesn't let this device create companions.");
+                    } else if (isUnknownMethodCode(err_info.code)) {
+                        out.error_message.set("Update Verde on the selected home machine to create companions there.");
+                    } else if (roster_mod.errorText(err_info.code)) |mapped| {
+                        out.error_message.set(mapped);
+                    } else {
+                        out.error_message.set("Selected home machine couldn't create the companion.");
                     }
-                    if (out.error_message.isEmpty()) out.error_message.set("Selected home machine refused to create companion.");
                     self.create_job.outcome = out;
                     return true;
                 }
-                if (parsed.value.object.get("result")) |val| {
-                    if (val == .object) {
-                        const result_json = std.json.Stringify.valueAlloc(allocator, val, .{}) catch {
-                            out.error_message.set("Could not decode created companion.");
-                            self.create_job.outcome = out;
-                            return true;
-                        };
-                        defer allocator.free(result_json);
-                        if (roster.applyRemoteCreatedCompanion(allocator, self.create_job.host_id.slice(), result_json)) |created_id| {
-                            out.succeeded = true;
-                            out.created_id.set(created_id);
-                        } else {
-                            out.succeeded = true;
-                        }
-                        if (self.findTracker(self.create_job.host_id.slice())) |t| t.last_list_ms = 0;
-                        self.create_job.outcome = out;
-                        return true;
+                if (parsed.value.object.get("result")) |val| if (val == .object) {
+                    const result_json = std.json.Stringify.valueAlloc(allocator, val, .{}) catch
+                        return self.finishCreateUncertain(&out, "Could not decode created companion.");
+                    defer allocator.free(result_json);
+                    if (roster.applyRemoteCreatedCompanion(allocator, self.create_job.host_id.slice(), result_json)) |created_id| {
+                        out.created_id.set(created_id);
                     }
-                }
+                    out.succeeded = true;
+                    self.noteCompanionListApplied(self.create_job.host_id.slice());
+                    if (self.findTracker(self.create_job.host_id.slice())) |t| t.last_list_ms = 0;
+                    self.create_job.outcome = out;
+                    return true;
+                };
             }
-            out.error_message.set("Selected home machine returned an empty create response.");
+            return self.finishCreateUncertain(&out, "Selected home machine returned an empty create response.");
         },
-        .failed => {
-            out.error_message.set("Selected home machine is unreachable.");
+        .failed => |failure| {
+            if (failure == .permission_denied) {
+                self.noteCompanionListApplied(self.create_job.host_id.slice());
+                out.error_message.set("Selected home machine doesn't let this device create companions.");
+                self.create_job.outcome = out;
+                return true;
+            }
+            return self.finishCreateUncertain(&out, LOST_CREATE_ANSWER_MSG);
         },
-        .canceled => {
-            out.error_message.set("Connection to selected home machine was lost.");
-        },
+        .canceled => return self.finishCreateUncertain(&out, LOST_CREATE_ANSWER_MSG),
     }
-    self.create_job.outcome = out;
-    return true;
 }
 
 fn parseProvidersStatusValue(self: *Self, value: std.json.Value) bool {
@@ -1848,4 +2000,88 @@ test "remote create catalog maps daemon errors and older daemons without raw err
     sync.beginCreateCatalog(&older, "prof-bad", 4_000);
     try std.testing.expect(sync.stepCreateCatalog(allocator, &older, 4_100));
     try std.testing.expect(!sync.create_catalog.loading and !sync.create_catalog.error_message.isEmpty());
+}
+
+test "remote companion create queues on busy slot, refuses duplicate submits, and maps daemon errors" {
+    const allocator = std.testing.allocator;
+    const sync = try allocator.create(Self);
+    defer {
+        sync.deinit(allocator);
+        allocator.destroy(sync);
+    }
+    sync.* = .{};
+    const roster = try allocator.create(roster_mod);
+    defer allocator.destroy(roster);
+    roster.* = roster_mod.init();
+    try roster.applyRemoteHostList(allocator, "prof-b", "rt-b", "Lightning", true, "{\"revision\":1,\"companions\":[]}");
+
+    var fake: FakeSlotService = .{ .allocator = allocator, .busy_rejects = 1, .replies = &.{
+        .{ .json = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":\"duplicate_name\",\"message\":\"raw\"}}" },
+        .{ .json = "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":\"insufficient_scope\",\"message\":\"denied\"}}" },
+        .{ .json = "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"revision\":2,\"companion\":{\"id\":\"cmp_new\",\"name\":\"Cedar\",\"look\":\"sprout\",\"shape\":\"cube\",\"color\":\"auto\",\"scope\":\"all\",\"autonomy\":\"steady\",\"thread_id\":\"ct_1\",\"workspace_id\":\"verde-companions\"}}}" },
+    } };
+    defer fake.deinit();
+
+    const req: RemoteCreateRequest = .{ .name = "Cedar", .look = "sprout", .shape = "cube", .color = "auto", .autonomy = "steady", .provider = "codex", .model = "gpt-5.4" };
+
+    // Queues on busy slot and refuses duplicate submits.
+    try std.testing.expect(sync.beginCreateCompanionWith(&fake, "prof-b", req, 1_000));
+    try std.testing.expect(sync.create_job.pending_send and sync.priorityWorkWaits("prof-b"));
+    try std.testing.expect(!sync.beginCreateCompanionWith(&fake, "prof-b", req, 1_050));
+
+    try std.testing.expect(!sync.stepCreateJob(allocator, &fake, roster, 1_000 + BUSY_RETRY_MS));
+    try std.testing.expectEqual(@as(usize, 1), fake.calls.items.len);
+    try std.testing.expect(!sync.beginCreateCompanionWith(&fake, "prof-b", req, 1_300));
+
+    try std.testing.expect(sync.stepCreateJob(allocator, &fake, roster, 1_400));
+    const dup = sync.takeCreateOutcome() orelse return error.TestExpectedEqual;
+    try std.testing.expect(!dup.succeeded and std.mem.eql(u8, dup.error_message.slice(), "Another companion already uses that name."));
+
+    try std.testing.expect(sync.beginCreateCompanionWith(&fake, "prof-b", req, 2_000));
+    try std.testing.expect(sync.stepCreateJob(allocator, &fake, roster, 2_100));
+    const perm = sync.takeCreateOutcome() orelse return error.TestExpectedEqual;
+    try std.testing.expect(!perm.succeeded and std.mem.eql(u8, perm.error_message.slice(), "Selected home machine doesn't let this device create companions."));
+
+    try std.testing.expect(sync.beginCreateCompanionWith(&fake, "prof-b", req, 3_000));
+    try std.testing.expect(sync.stepCreateJob(allocator, &fake, roster, 3_100));
+    const ok = sync.takeCreateOutcome() orelse return error.TestExpectedEqual;
+    try std.testing.expect(ok.succeeded and std.mem.eql(u8, ok.created_id.slice(), "cmp_new"));
+    try std.testing.expect(roster.indexForIdentity("prof-b", "cmp_new") != null);
+}
+
+test "remote companion create refuses blind resend after a lost answer until companion list confirms" {
+    const allocator = std.testing.allocator;
+    const sync = try allocator.create(Self);
+    defer {
+        sync.deinit(allocator);
+        allocator.destroy(sync);
+    }
+    sync.* = .{};
+    const tracker = sync.ensureTracker("prof-b").?;
+    tracker.last_list_ms = 9_999;
+
+    const roster = try allocator.create(roster_mod);
+    defer allocator.destroy(roster);
+    roster.* = roster_mod.init();
+    try roster.applyRemoteHostList(allocator, "prof-b", "rt-b", "Lightning", true, "{\"revision\":1,\"companions\":[]}");
+
+    var fake: FakeSlotService = .{ .allocator = allocator, .replies = &.{.canceled} };
+    defer fake.deinit();
+    const req: RemoteCreateRequest = .{ .name = "Cedar", .look = "sprout", .shape = "cube", .color = "auto", .autonomy = "steady", .provider = "codex", .model = "gpt-5.4" };
+
+    try std.testing.expect(sync.beginCreateCompanionWith(&fake, "prof-b", req, 1_000));
+    try std.testing.expect(sync.stepCreateJob(allocator, &fake, roster, 1_100));
+    const lost = sync.takeCreateOutcome() orelse return error.TestExpectedEqual;
+    try std.testing.expect(!lost.succeeded and std.mem.indexOf(u8, lost.error_message.slice(), "lost before it answered") != null);
+    try std.testing.expectEqual(@as(i64, 0), tracker.last_list_ms);
+    try std.testing.expect(sync.createAnswerUncertain("prof-b", "cedar"));
+    try std.testing.expect(!sync.beginCreateCompanionWith(&fake, "prof-b", req, 1_200));
+
+    // Fresh companion.list clears uncertainty; cancel while in flight frees slot and marks uncertain again.
+    sync.noteCompanionListApplied("prof-b");
+    try std.testing.expect(!sync.createAnswerUncertain("prof-b", "Cedar"));
+    try std.testing.expect(sync.beginCreateCompanionWith(&fake, "prof-b", req, 2_000));
+    sync.cancelCreate(@as(?*FakeSlotService, &fake));
+    try std.testing.expectEqual(@as(usize, 1), fake.abandoned_count);
+    try std.testing.expect(fake.active_ticket == null and sync.createAnswerUncertain("prof-b", "Cedar"));
 }

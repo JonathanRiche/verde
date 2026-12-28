@@ -50,7 +50,10 @@ pub fn toggleSidePanel(self: anytype) void {
     };
     panel.open = !panel.open;
     if (!panel.open) {
-        if (self.companionMainViewActive()) self.companion_controller.closeMenu();
+        if (self.companionMainViewActive()) {
+            if (self.companion_controller.menu == .create) self.remote_companion_sync.cancelCreateSheet(self);
+            self.companion_controller.closeMenu();
+        }
         self.browser_controller.address_focused = false;
         self.unfocusBrowserPane();
     }

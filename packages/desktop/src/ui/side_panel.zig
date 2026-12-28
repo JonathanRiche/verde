@@ -1277,19 +1277,24 @@ pub fn containsPoint(x: f32, y: f32) bool {
     return rectContains(rect, x, y);
 }
 
+fn closeCompanionMenu(state: *runtime.AppState) void {
+    if (state.companion_controller.menu == .create) state.remote_companion_sync.cancelCreateSheet(state);
+    state.companion_controller.closeMenu();
+}
+
 fn activateCompanionMoreItem(state: *runtime.AppState, index: usize) void {
     companion_more_open = false;
     const item = companionMoreItemAt(index) orelse return;
     switch (item) {
         .companion => |c| {
-            state.companion_controller.closeMenu();
+            closeCompanionMenu(state);
             state.companion_controller.inspector_page = .companion;
             state.companion_controller.full_tab = c.tab;
             state.requestCompanionReads();
             state.markDirty();
         },
         .workspace => |w| {
-            state.companion_controller.closeMenu();
+            closeCompanionMenu(state);
             state.companion_controller.inspector_page = .workspace;
             state.setSidePanelView(w.view);
             state.markDirty();
@@ -1301,12 +1306,12 @@ fn activate(state: *runtime.AppState, hit: Hit) void {
     switch (hit.kind) {
         .view_tab => {
             companion_more_open = false;
-            if (state.companionMainViewActive()) state.companion_controller.closeMenu();
+            if (state.companionMainViewActive()) closeCompanionMenu(state);
             state.setSidePanelView(hit.view);
         },
         .companion_tab => {
             companion_more_open = false;
-            state.companion_controller.closeMenu();
+            closeCompanionMenu(state);
             state.companion_controller.inspector_page = .companion;
             state.companion_controller.full_tab = hit.companion_tab;
             state.requestCompanionReads();
