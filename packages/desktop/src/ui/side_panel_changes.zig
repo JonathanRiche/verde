@@ -339,6 +339,10 @@ fn renderTitleRow(state: *AppState, rect: palette.Rect, y: f32, data: ?changes.W
     return y + row_h;
 }
 
+fn diffAreaWidth(panel_w: f32) f32 {
+    return @max(panel_w - theme.scaledUi(PAD_UI) * 2.0, 0.0);
+}
+
 fn renderStatsRow(state: *AppState, rect: palette.Rect, y: f32, result: changes.WorkspaceResult, clip: palette.Rect) f32 {
     const first_focus = focus_count;
     // Right-anchored controls paint from right to left, but Tab follows the
@@ -366,7 +370,7 @@ fn renderStatsRow(state: *AppState, rect: palette.Rect, y: f32, result: changes.
     x = queueLabelRun(state, x, text_y, dels, theme.danger(), font, clip) + theme.scaledUi(10.0);
 
     var right = rect.x + rect.w - pad;
-    const list_w = rect.w;
+    const list_w = diffAreaWidth(rect.w);
     if (diff_render.canSplit(list_w)) {
         const toggle_w = theme.scaledUi(124.0);
         const toggle_rect = palette.Rect{ .x = right - toggle_w, .y = y + theme.scaledUi(1.0), .w = toggle_w, .h = row_h - theme.scaledUi(2.0) };
@@ -583,7 +587,7 @@ fn renderList(state: *AppState, rect: palette.Rect, result: changes.WorkspaceRes
     const row_h = theme.scaledUi(FILE_ROW_UI);
     const line_h = theme.scaledUi(CODE_LINE_UI);
     const code_font = theme.scaledUi(CODE_FONT_UI);
-    const layout = diff_render.layoutForWidth(state, rect.w - pad * 2.0);
+    const layout = diff_render.layoutForWidth(state, diffAreaWidth(rect.w));
     const totals = changes.totals(result, active);
     const show_repo_headers = totals.repos_with_files > 1;
 
@@ -1579,4 +1583,65 @@ test "changes filters scroll one row reveal keyboard focus and clamp after shrin
     keyboard_active = false;
     try std.testing.expect(handleKey(&state, &.{ .key = .tab }));
     try std.testing.expect(keyboard_active);
+}
+
+test "changes layout toggle matches the padded diff list split threshold" {
+    const allocator = std.testing.allocator;
+    theme.applyTheme(1.0);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try @import("../state/storage.zig").Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try AppState.init(allocator, &storage, @import("../app/config.zig").AppConfig{ .diff_layout_preference = .split }, .{ .gl_texture_uploads_enabled = false, .browser_textures_enabled = false });
+    defer {
+        state.lifecycle.clearDirty();
+        state.deinit();
+        resetHitCache();
+    }
+
+    const files = [_]changes.WorkspaceFile{.{
+        .path = "src/main.zig",
+        .status = "modified",
+        .ownership = "unassigned",
+        .additions = 3,
+        .deletions = 1,
+        .binary = false,
+    }};
+    const repos = [_]changes.WorkspaceRepo{.{
+        .root = "/tmp",
+        .name = "repo",
+        .branch = "main",
+        .files = &files,
+        .too_many_files = false,
+    }};
+    const result: changes.WorkspaceResult = .{ .workspace_id = "ws-1", .repos = &repos };
+
+    // Inside the 2*pad band: panel is >= SPLIT_MIN_WIDTH_UI, but the padded diff area is stacked.
+    const narrow_w = theme.scaledUi(diff_render.SPLIT_MIN_WIDTH_UI + PAD_UI);
+    const narrow_rect: palette.Rect = .{ .x = 0.0, .y = 0.0, .w = narrow_w, .h = 400.0 };
+    try std.testing.expect(diff_render.canSplit(narrow_w));
+    try std.testing.expect(!diff_render.canSplit(diffAreaWidth(narrow_w)));
+    try std.testing.expectEqual(diff_render.Layout.stacked, diff_render.layoutForWidth(&state, diffAreaWidth(narrow_w)));
+
+    resetHitCache();
+    _ = renderStatsRow(&state, narrow_rect, 30.0, result, narrow_rect);
+    for (hits[0..hit_count]) |hit| {
+        try std.testing.expect(hit.kind != .layout);
+    }
+
+    // Wide enough after subtracting 2*pad: toggle appears and diffs split.
+    const wide_w = theme.scaledUi(diff_render.SPLIT_MIN_WIDTH_UI + PAD_UI * 2.0 + 10.0);
+    const wide_rect: palette.Rect = .{ .x = 0.0, .y = 0.0, .w = wide_w, .h = 400.0 };
+    try std.testing.expect(diff_render.canSplit(diffAreaWidth(wide_w)));
+    try std.testing.expectEqual(diff_render.Layout.split, diff_render.layoutForWidth(&state, diffAreaWidth(wide_w)));
+
+    resetHitCache();
+    _ = renderStatsRow(&state, wide_rect, 30.0, result, wide_rect);
+    var layout_hits: usize = 0;
+    for (hits[0..hit_count]) |hit| {
+        if (hit.kind == .layout) layout_hits += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), layout_hits);
 }
