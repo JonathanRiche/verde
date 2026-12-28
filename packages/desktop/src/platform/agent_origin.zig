@@ -377,6 +377,16 @@ test "this machine's own process list is readable" {
     _ = ancestry();
 }
 
+/// For tests, before they unset a variable. Zig goes on reading the list of
+/// variables the process started with, and `unsetenv` leaves a hole in it. A
+/// new name makes libc work on a copy of its own.
+pub fn ownEnvironmentForTest() void {
+    const c = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+    };
+    if (c.setenv("VERDE_TEST_OWN_ENVIRONMENT", "1", 1) != 0) @panic("OOM");
+}
+
 test "only the agents Verde starts carry the mark" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const process = @import("process.zig");
@@ -385,6 +395,7 @@ test "only the agents Verde starts carry the mark" {
         extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
         extern "c" fn unsetenv(name: [*:0]const u8) c_int;
     };
+    ownEnvironmentForTest();
     // As in a Verde that an agent's process started.
     try std.testing.expectEqualStrings(@import("../providers/mcp.zig").CALLER_ENV, AGENT_ENV[1]);
     var env = env: {

@@ -4080,6 +4080,7 @@ test "an agent's command says what its shell knows of the turn" {
         extern "c" fn unsetenv(name: [*:0]const u8) c_int;
     };
     // The one who runs the tests may be an agent too.
+    agent_origin.ownEnvironmentForTest();
     for (agent_origin.AGENT_ENV) |name| _ = c.unsetenv(name);
     const allocator = std.testing.allocator;
     const plain = try request_caller.markAlloc(allocator, "{}", shellAgent(null));
@@ -8134,6 +8135,7 @@ const FakeBrowserApp = struct {
         mcp_browser_opened = @splat(.{});
         mcp_browser_sticky_thread_len = 0;
         self.thread = try std.Thread.spawn(.{}, run, .{self});
+        agent_origin.ownEnvironmentForTest();
         for (endpoint_names) |name| _ = env.setenv(name, self.endpoint, 1);
         for (0..500) |_| {
             if (self.up.load(.acquire)) return;
@@ -8582,6 +8584,7 @@ const FakePage = struct {
         mcp_browser_opened = @splat(.{});
         mcp_browser_sticky_thread_len = 0;
         self.thread = try std.Thread.spawn(.{}, run, .{self});
+        agent_origin.ownEnvironmentForTest();
         for (App.endpoint_names) |name| _ = App.env.setenv(name, self.endpoint, 1);
         for (0..500) |_| {
             if (self.up.load(.acquire)) return;
@@ -14905,6 +14908,7 @@ test "a tool call from a shell says which conversation the shell belongs to" {
     test_tool_caller = T.seen;
     defer test_tool_caller = null;
     // The one who runs the tests may be an agent too.
+    agent_origin.ownEnvironmentForTest();
     for (agent_origin.AGENT_ENV) |name| _ = c.unsetenv(name);
     defer for (agent_origin.AGENT_ENV) |name| {
         _ = c.unsetenv(name);
