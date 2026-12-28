@@ -42,6 +42,7 @@ signal.pause()
 """
     (root / "__session-daemon").write_bytes(fake)
     (root / "gui.py").write_bytes(fake)
+    (root / "__end-with-daemon").write_bytes(fake)
     env = dict(os.environ, DISPLAY=":fake", XDG_DATA_HOME=str(root))
     env.pop("VERDE_SESSIONIZER_SOCKET", None)
     child_env = dict(env, FAKE_IGNORE_TERM="verde-daemon" if stuck_daemon else "")
@@ -50,6 +51,7 @@ signal.pause()
         return subprocess.run([sys.executable, script, *args], cwd=root, env=env, timeout=10)
 
     children = []
+    helper = None
     try:
         with open(root / "gui.py") as source:
             for command in ([gui], [daemon, "__session-daemon"]):
@@ -58,6 +60,11 @@ signal.pause()
                 children.append(child)
                 assert select.select([child.stdout], [], [], 5)[0]
                 assert child.stdout.readline() == b"ready\n"
+        # The daemon's helper is the same program; it is neither counted nor signalled.
+        helper = subprocess.Popen([daemon, "__end-with-daemon", str(children[1].pid)], cwd=root,
+                                  stdout=subprocess.PIPE, env=child_env)
+        assert select.select([helper.stdout], [], [], 5)[0]
+        assert helper.stdout.readline() == b"ready\n"
         # Simulate a rebuild while the old GUI is still running.
         gui.unlink()
         gui.write_text("#!/bin/sh\necho relaunch >> events\n")
@@ -75,8 +82,9 @@ signal.pause()
         run("--force").check_returncode()
         assert all(child.wait(timeout=5) == 0 for child in children)
         assert (root / "events").read_text().splitlines() == ["verde-gui", "verde-daemon", "relaunch"]
+        assert helper.poll() is None
     finally:
-        for child in children:
+        for child in children + ([helper] if helper else []):
             if child.poll() is None:
                 child.kill()
             child.wait(timeout=5)

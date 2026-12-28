@@ -26,6 +26,9 @@ def desktop_pair():
             if proc.stat().st_uid != os.getuid():
                 continue
             path = Path(executable(proc))
+            # The daemon's helper that ends a provider with it is the same program.
+            if (proc / "cmdline").read_bytes().split(b"\0")[1:2] == [b"__end-with-daemon"]:
+                continue
         except (FileNotFoundError, PermissionError, ProcessLookupError):
             continue
         if path not in (GUI, DAEMON):
