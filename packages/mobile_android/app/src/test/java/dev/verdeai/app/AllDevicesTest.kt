@@ -159,6 +159,25 @@ class AllDevicesTest {
         assertTrue(rows.filter { it.hostId == "lightning" }.none { it.stale })
     }
 
+    @Test fun closedSelectedWorkspaceKeepsActiveThreadsInNeedsAndRunningWithoutAttention() {
+        val closedWs = Workspace(
+            WS_RICHE, "richetech", "/srv/richetech", open = false, panes = emptyList(),
+            threads = listOf(
+                thread(WS_RICHE, "n1", "Needs approval", NOW - 10_000, state = "needs_you", status = "waiting_approval"),
+                thread(WS_RICHE, "r1", "Still working", NOW - 20_000, state = "running", status = "working"),
+                thread(WS_RICHE, "i1", "Finished chat", NOW - 30_000, state = "idle", status = "idle"),
+            ),
+        )
+        val cached = device("sls", "SLS", listOf(closedWs), synced = false, cachedAt = NOW - 60_000)
+        val scoped = deviceSections(cached, wsId = WS_RICHE, hidden = emptySet(), stale = true)
+        assertEquals(listOf("n1"), scoped.needs.map { it.threadId })
+        assertEquals(listOf("r1"), scoped.running.map { it.threadId })
+        assertEquals(listOf("i1"), scoped.recent.map { it.threadId })
+
+        val unscoped = deviceSections(cached, wsId = null, hidden = emptySet(), stale = true)
+        assertTrue(unscoped.all.isEmpty())
+    }
+
     // ---- The real shell ----
 
     @Test fun twoPairedDevicesDefaultToAllDevicesAndMergeTheirChats() {

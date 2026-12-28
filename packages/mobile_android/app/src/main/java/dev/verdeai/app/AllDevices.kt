@@ -444,7 +444,8 @@ internal fun deviceSections(device: DeviceProjection, wsId: String?, hidden: Set
         running = attention.running.filter { inScope(it.workspace_id, it.thread_id) }
             .map { row(it.workspace_id, it.thread_id, it.title, it.status, it.last_activity_at_ms, ChatState.Running) }.once()
     } else {
-        val live = items.filter { it.open }.flatMap { it.threads }.filter { !it.archived && listed(it) && inScope(it.workspace_id, it.thread_id) }
+        val live = items.filter { (wsId != null && it.workspace_id == wsId) || (wsId == null && it.open) }
+            .flatMap { it.threads }.filter { !it.archived && listed(it) && inScope(it.workspace_id, it.thread_id) }
         // Older cached summaries omit state. Keep their live work out of Done.
         fun projected(t: ThreadSummary) = if (t.state == null && activeTurn(t.status)) ChatState.Running else chatState(t.state)
         needs = live.filter { projected(it) in setOf(ChatState.NeedsYou, ChatState.Failed) }
