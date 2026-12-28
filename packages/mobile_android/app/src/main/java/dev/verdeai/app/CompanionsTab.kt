@@ -104,15 +104,17 @@ internal fun toolRefused(output: String?): Boolean = output != null && REFUSED.c
 private val SKILL_NAME = Regex("""\\?"name\\?"\s*:\s*\\?"([a-z0-9-]{1,64})\\?"""")
 internal fun skillNameIn(output: String?): String? = output?.let { SKILL_NAME.find(it.take(1000))?.groupValues?.get(1) }
 
+private val UNDONE = setOf("running", "pending", "in_progress", "cancelled", "denied", "error", "failed")
+
 /** The R5 self tools (`update_soul`, `update_user`, `update_profile`, `finish_setup`, `set_autonomy`, `set_scope`) and skill tools as chips. */
 internal fun selfChipFrom(row: ChatRow): SelfChip? {
     val tool = row.tool ?: return null
-    if (tool.status == "failed" || tool.error != null || toolRefused(tool.output)) return null
+    // Nothing has changed before the call is done, or when it was stopped or denied.
+    if (tool.status.lowercase() in UNDONE || tool.error != null || toolRefused(tool.output)) return null
     val name = toolName(tool)
     val input = try { CoreJson.parseToJsonElement(tool.input.orEmpty()) as? kotlinx.serialization.json.JsonObject } catch (_: Exception) { null }
     fun str(key: String) = (input?.get(key) as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { it.isString }?.content?.trim()?.takeIf { it.isNotEmpty() }
-    val running = tool.status.lowercase() in setOf("running", "pending", "in_progress", "cancelled", "error")
-    fun skill(verb: String) = if (running) null else Triple((str("name") ?: skillNameIn(tool.output))?.let { "\uD83E\uDDE9 $verb skill: $it" } ?: "\uD83E\uDDE9 $verb a skill", false, true)
+    fun skill(verb: String) = Triple((str("name") ?: skillNameIn(tool.output))?.let { "\uD83E\uDDE9 $verb skill: $it" } ?: "\uD83E\uDDE9 $verb a skill", false, true)
     val text = when {
         hasTool(name, "update_soul") -> Triple("\u270f\ufe0f Updated personality", true, false)
         hasTool(name, "update_user") -> Triple("\u270f\ufe0f Updated what it knows about you", true, false)
@@ -120,9 +122,9 @@ internal fun selfChipFrom(row: ChatRow): SelfChip? {
         hasTool(name, "finish_setup") -> Triple("\u2713 Finished setting up", true, false)
         hasTool(name, "set_autonomy") -> Triple("\u270f\ufe0f Autonomy: ${str("level") ?: "changed"}", false, false)
         hasTool(name, "set_scope") -> Triple("\u270f\ufe0f Works across: ${if (str("scope") == "selected") "selected workspaces" else "all workspaces"}", false, false)
-        hasTool(name, "create_skill") -> skill("Created") ?: return null
-        hasTool(name, "update_skill") -> skill("Updated") ?: return null
-        hasTool(name, "remove_skill") -> skill("Removed") ?: return null
+        hasTool(name, "create_skill") -> skill("Created")
+        hasTool(name, "update_skill") -> skill("Updated")
+        hasTool(name, "remove_skill") -> skill("Removed")
         else -> return null
     }
     return SelfChip(row.id, text.first, text.second, row.created_at_ms, text.third)

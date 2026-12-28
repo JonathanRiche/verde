@@ -275,7 +275,10 @@ class CompanionR2Test {
         assertEquals("\u270f\ufe0f Updated its profile", selfChipFrom(tool("update_profile", """{"look":"leo"}"""))?.text)
         assertEquals("\u2713 Finished setting up", selfChipFrom(tool("finish_setup"))?.text)
         assertEquals(false, selfChipFrom(tool("set_autonomy", """{"level":"careful"}"""))?.memory)
-        assertNull(selfChipFrom(tool("update_soul", status = "failed")))
+        for (status in listOf("failed", "error", "running", "pending", "in_progress", "cancelled", "denied")) {
+            assertNull(status, selfChipFrom(tool("update_soul", status = status)))
+            assertNull(status, selfChipFrom(tool("set_autonomy", """{"level":"careful"}""", status)))
+        }
         assertNull(selfChipFrom(tool("update_soulmate")))
         assertEquals("Pip asks to raise autonomy to autonomous", needsCardTitle(CompanionNeedsYouCard("self_change", title = "Raise autonomy to autonomous"), "Pip", ""))
         assertTrue(visibleCard(CompanionNeedsYouCard("self_change")))
