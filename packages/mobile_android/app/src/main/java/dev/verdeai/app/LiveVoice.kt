@@ -300,7 +300,15 @@ internal class LiveVoice(
 
     /** A companion turn is streaming in that thread: periodic saves wait so lines don't land mid-reply. */
     private fun companionTurnRunning(target: Pair<String, String>): Boolean {
-        if (companionTranscript?.state?.value?.turn != null) return true
+        val visible = companionTranscript
+        if (matchingTranscriptTurnId(
+                visible?.workspaceId,
+                visible?.threadId,
+                visible?.state?.value?.turn?.turn_id,
+                target.first,
+                target.second,
+            ) != null
+        ) return true
         val thread = browse.value.workspaces?.items?.find { it.workspace_id == target.first }?.threads?.find { it.thread_id == target.second }
         return thread != null && activeTurn(thread.status)
     }
@@ -585,8 +593,7 @@ internal class LiveVoice(
     private suspend fun currentStatus(): JsonObject {
         val state = browse.value
         val hostId = state.hostId ?: return buildJsonObject { put("error", "not_ready") }
-        val entry = companion.state.value.companions?.firstOrNull { it.id == activeCompanionId }
-            ?: companion.state.value.active?.takeIf { activeCompanionId == null }
+        val entry = resolveLiveCompanion(companion.state.value.companions, companion.state.value.active, activeCompanionId)
             ?: return buildJsonObject { put("error", "not_ready") }
         if (statusHostId != null && statusHostId != hostId || statusTarget?.let {
             it.id != entry.id || it.workspace_id != entry.workspace_id || it.thread_id != entry.thread_id
@@ -628,7 +635,8 @@ internal class LiveVoice(
     /** Hands [request] to the companion as a spoken turn and reports its reply into the conversation when done. */
     private suspend fun ask(request: String, supersedes: Boolean, supersedesId: String?): JsonObject {
         if (request.isBlank()) return buildJsonObject { put("accepted", false); put("error", "empty_request") }
-        val target = companion.state.value.active ?: return buildJsonObject { put("accepted", false); put("error", "companion_not_ready") }
+        val target = resolveLiveCompanion(companion.state.value.companions, companion.state.value.active, activeCompanionId)
+            ?: return buildJsonObject { put("accepted", false); put("error", "companion_not_ready") }
         if (target.thread_id.isEmpty()) return buildJsonObject { put("accepted", false); put("error", "companion_not_ready") }
         if (supersedes) (supersedesId ?: latestRequestId)?.let { supersededRequests.add(it) }
         val revision = replyRevision
@@ -684,12 +692,17 @@ internal class LiveVoice(
 
     private suspend fun stopCompanion(): JsonObject {
         val revision = replyRevision
-        val target = companion.state.value.active ?: return buildJsonObject { put("stopped", false); put("error", "companion_not_ready") }
+        val target = resolveLiveCompanion(companion.state.value.companions, companion.state.value.active, activeCompanionId)
+            ?: return buildJsonObject { put("stopped", false); put("error", "companion_not_ready") }
         val host = core() ?: return buildJsonObject { put("stopped", false); put("error", "offline") }
-        val pending = decodeVoice(host.query("voice"))?.requests.orEmpty().filter {
-            it.workspace_id == target.workspace_id && it.thread_id == target.thread_id && it.status in setOf("sending", "queued", "running", "waiting_approval", "uncertain")
-        }.map { it.turn_id }
-        val ids = (pending + listOfNotNull(companionTranscript?.state?.value?.turn?.turn_id)).distinct()
+        val visible = companionTranscript
+        val ids = stopCompanionTurnIds(
+            requests = decodeVoice(host.query("voice"))?.requests.orEmpty(),
+            target = target,
+            transcriptWorkspaceId = visible?.workspaceId,
+            transcriptThreadId = visible?.threadId,
+            transcriptTurnId = visible?.state?.value?.turn?.turn_id,
+        )
         if (revision != replyRevision) return buildJsonObject { put("stopped", false); put("error", "call_ended") }
         if (ids.isEmpty()) return buildJsonObject { put("stopped", false); put("error", "not_running") }
         replyRevision++; replyJobs.forEach { it.cancel() }; replyJobs.clear()
@@ -802,4 +815,45 @@ internal class LiveVoice(
         /** Mic level that counts as the user talking for the silence timeout. */
         const val SPEECH_LEVEL = .08f
     }
+}
+
+/** Resolves the companion targeted by a live voice call without silently redirecting to a later UI selection. */
+internal fun resolveLiveCompanion(
+    companions: List<CompanionEntry>?,
+    active: CompanionEntry?,
+    activeCompanionId: String?,
+): CompanionEntry? =
+    if (activeCompanionId != null) companions?.firstOrNull { it.id == activeCompanionId }
+    else active
+
+/** Returns the visible transcript's running turn id only when that transcript belongs to [workspaceId]/[threadId]. */
+internal fun matchingTranscriptTurnId(
+    transcriptWorkspaceId: String?,
+    transcriptThreadId: String?,
+    transcriptTurnId: String?,
+    workspaceId: String,
+    threadId: String,
+): String? =
+    transcriptTurnId?.takeIf { transcriptWorkspaceId == workspaceId && transcriptThreadId == threadId }
+
+/** Collects turn ids to cancel for `stop_companion`, ignoring requests and visible transcripts for other companions. */
+internal fun stopCompanionTurnIds(
+    requests: List<VoiceRequest>,
+    target: CompanionEntry,
+    transcriptWorkspaceId: String?,
+    transcriptThreadId: String?,
+    transcriptTurnId: String?,
+): List<String> {
+    val pending = requests.filter {
+        it.workspace_id == target.workspace_id && it.thread_id == target.thread_id &&
+            it.status in setOf("sending", "queued", "running", "waiting_approval", "uncertain")
+    }.map { it.turn_id }
+    val visible = matchingTranscriptTurnId(
+        transcriptWorkspaceId,
+        transcriptThreadId,
+        transcriptTurnId,
+        target.workspace_id,
+        target.thread_id,
+    )
+    return (pending + listOfNotNull(visible)).distinct()
 }

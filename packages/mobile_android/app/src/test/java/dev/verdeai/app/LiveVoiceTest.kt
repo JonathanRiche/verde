@@ -343,4 +343,75 @@ class LiveVoiceTest {
         assertEquals("Muted", liveStatusLabel(LiveUi(phase = LivePhase.Live, muted = true), false, "Moss"))
         assertEquals("Listening", liveStatusLabel(LiveUi(phase = LivePhase.Live), false, "Moss"))
     }
+
+    @Test fun liveCompanionLookupPrefersActiveCallCompanionOverCurrentUiActive() {
+        val moss = CompanionEntry("moss", "Moss", thread_id = "t-moss", workspace_id = "ws")
+        val wren = CompanionEntry("wren", "Wren", thread_id = "t-wren", workspace_id = "ws")
+        // When a call targets Moss, switching the UI's active companion to Wren must not redirect tools.
+        assertEquals(moss, resolveLiveCompanion(listOf(moss, wren), active = wren, activeCompanionId = "moss"))
+        // If the called companion disappeared, do not silently fall back to another companion.
+        assertNull(resolveLiveCompanion(listOf(wren), active = wren, activeCompanionId = "moss"))
+        // Without a pinned call companion, fall back to the active companion.
+        assertEquals(wren, resolveLiveCompanion(listOf(moss, wren), active = wren, activeCompanionId = null))
+    }
+
+    @Test fun stopCompanionDoesNotCancelTurnOfDifferentCompanionOnScreen() {
+        val moss = CompanionEntry("moss", "Moss", thread_id = "t-moss", workspace_id = "ws")
+        val wren = CompanionEntry("wren", "Wren", thread_id = "t-wren", workspace_id = "ws")
+        val wrenReq = VoiceRequest(
+            intent_id = "i-wren",
+            workspace_id = wren.workspace_id,
+            thread_id = wren.thread_id,
+            turn_id = "turn-wren-req",
+            prompt = "work",
+            status = "running",
+            reply = "",
+        )
+        val mossReq = VoiceRequest(
+            intent_id = "i-moss",
+            workspace_id = moss.workspace_id,
+            thread_id = moss.thread_id,
+            turn_id = "turn-moss-req",
+            prompt = "work",
+            status = "running",
+            reply = "",
+        )
+        // Call is with Moss while Wren is on screen with a running transcript turn: stopping Moss
+        // must never cancel Wren's transcript turn or Wren's voice request.
+        assertTrue(
+            stopCompanionTurnIds(
+                requests = listOf(wrenReq),
+                target = moss,
+                transcriptWorkspaceId = wren.workspace_id,
+                transcriptThreadId = wren.thread_id,
+                transcriptTurnId = "turn-wren-visible",
+            ).isEmpty()
+        )
+        assertNull(matchingTranscriptTurnId(wren.workspace_id, wren.thread_id, "turn-wren-visible", moss.workspace_id, moss.thread_id))
+
+        // When Moss also has its own running request, only Moss's turn is cancelled.
+        assertEquals(
+            listOf("turn-moss-req"),
+            stopCompanionTurnIds(
+                requests = listOf(wrenReq, mossReq),
+                target = moss,
+                transcriptWorkspaceId = wren.workspace_id,
+                transcriptThreadId = wren.thread_id,
+                transcriptTurnId = "turn-wren-visible",
+            ),
+        )
+
+        // When Moss itself is on screen, its visible transcript turn is included once.
+        assertEquals(
+            listOf("turn-moss-req", "turn-moss-visible"),
+            stopCompanionTurnIds(
+                requests = listOf(mossReq),
+                target = moss,
+                transcriptWorkspaceId = moss.workspace_id,
+                transcriptThreadId = moss.thread_id,
+                transcriptTurnId = "turn-moss-visible",
+            ),
+        )
+        assertEquals("turn-moss-visible", matchingTranscriptTurnId(moss.workspace_id, moss.thread_id, "turn-moss-visible", moss.workspace_id, moss.thread_id))
+    }
 }
