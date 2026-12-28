@@ -2823,7 +2823,7 @@ pub fn pump(tx: *h.Transaction) E!void {
             t.metadata.last_activity_at = latest.last_activity_at;
             const provider_changed = !eq(t.metadata.provider, latest.provider);
             try reconcileSelection(tx, i, latest);
-            inline for (.{ "provider", "model_ref", "reasoning_effort", "reasoning_variant", "access_mode", "fast_mode" }) |field| {
+            inline for (.{ "provider", "harness", "archived", "pinned", "pinned_at_ms", "reviewed_at_ms", "reviewed_by", "model_ref", "reasoning_effort", "reasoning_variant", "access_mode", "fast_mode" }) |field| {
                 @field(t.metadata, field) = @field(latest, field);
             }
             if (provider_changed or latest.provider_thread_id != null or (!active(t) and t.send == null and !t.reconcile)) {

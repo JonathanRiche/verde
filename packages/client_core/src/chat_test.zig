@@ -5181,3 +5181,32 @@ test "receiveTail preserves oversized prior assistant_delta instead of dropping 
     };
     try expect(found_assistant);
 }
+
+test "sync catalog updates archived, pinned, and reviewed fields without route changes" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    {
+        var tx = try h.Transaction.init(&f.host);
+        defer tx.deinit();
+        tx.state.chat.threads[0].metadata.archived = false;
+        tx.state.chat.threads[0].metadata.pinned = false;
+        tx.state.chat.threads[0].metadata.reviewed_at_ms = null;
+        tx.state.chat.threads[0].metadata.reviewed_by = null;
+        var catalog_row = try h.parse(tx.allocator(), try h.encode(tx.allocator(), tx.state.sync.catalog[0]));
+        try catalog_row.object.put(tx.allocator(), "archived", .{ .bool = true });
+        try catalog_row.object.put(tx.allocator(), "pinned", .{ .bool = true });
+        try catalog_row.object.put(tx.allocator(), "pinned_at_ms", .{ .integer = 1234 });
+        try catalog_row.object.put(tx.allocator(), "reviewed_at_ms", .{ .integer = 5678 });
+        try catalog_row.object.put(tx.allocator(), "reviewed_by", .{ .string = "Juniper" });
+        tx.state.sync.catalog = try tx.allocator().dupe(V, &.{catalog_row});
+        std.testing.allocator.free(try tx.commit(&f.host, std.testing.allocator));
+    }
+    _ = try f.event("timer_fired", .{ .timer_id = "unrelated", .generation = "0" });
+    const meta = f.host.state.chat.threads[0].metadata;
+    try expect(meta.archived);
+    try expect(meta.pinned == true);
+    try std.testing.expectEqual(@as(?i64, 1234), meta.pinned_at_ms);
+    try std.testing.expectEqual(@as(?i64, 5678), meta.reviewed_at_ms);
+    try eql("Juniper", meta.reviewed_by.?);
+}
