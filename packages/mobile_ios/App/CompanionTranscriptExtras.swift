@@ -163,13 +163,12 @@ private func skillName(in output: String?) -> String? {
 }
 
 /// "🧩 Created skill: triage" for a finished `create_skill`, `update_skill` or `remove_skill` call, else nil.
-private func skillToolChipText(_ name: String, status: String, input: String, output: String?) -> String? {
+private func skillToolChipText(_ name: String, input: String, output: String?) -> String? {
     let verb: String
     if name.contains("create_skill") { verb = "Created" }
     else if name.contains("update_skill") { verb = "Updated" }
     else if name.contains("remove_skill") { verb = "Removed" }
     else { return nil }
-    guard !["failed", "error", "running", "pending", "in_progress", "cancelled"].contains(status.lowercased()) else { return nil }
     // Some providers don't send their input as JSON; the result names the skill too.
     guard let skill = jsonString("name", in: input) ?? skillName(in: output), !skill.isEmpty else { return "🧩 \(verb) a skill" }
     return "🧩 \(verb) skill: \(skill)"
@@ -181,13 +180,16 @@ func toolRefused(_ output: String?) -> Bool {
     return String(output.prefix(200)).range(of: #"\\?"ok\\?"\s*:\s*false"#, options: .regularExpression) != nil
 }
 
+/// Nothing has changed before a call is done, or when it was stopped or denied.
+private let undoneToolStatuses: Set<String> = ["running", "pending", "in_progress", "cancelled", "denied", "error", "failed"]
+
 /// The self tool chips among `rows` (only completed calls).
 func selfToolChips(_ rows: [ChatRow]) -> [SelfToolChip] {
     rows.compactMap { row in
-        guard let tool = row.tool, tool.error?.isEmpty ?? true, tool.status != "failed", !toolRefused(tool.output) else { return nil }
+        guard let tool = row.tool, tool.error?.isEmpty ?? true, !undoneToolStatuses.contains(tool.status.lowercased()), !toolRefused(tool.output) else { return nil }
         let name = [tool.title ?? "", tool.kind, tool.summary ?? ""].joined(separator: " ").lowercased()
         let input = tool.input ?? ""
-        if let text = skillToolChipText(name, status: tool.status, input: input, output: tool.output) {
+        if let text = skillToolChipText(name, input: input, output: tool.output) {
             return SelfToolChip(id: row.id, text: text, memoryLink: false, change: companionChangeRef(row, title: text), skillsLink: true)
         }
         let chip: (String, Bool)?
