@@ -146,6 +146,21 @@ internal fun VerdeApp(hosts: HostsModel, browse: BrowseModel, clock: UiClock = r
     }
 }
 
+@Composable
+internal fun SyncThreadHostEffect(
+    entry: NavBackStackEntry?,
+    switchingToCompanionHost: String?,
+    onSelectHost: (String) -> Unit,
+) {
+    val route = entry?.destination?.route
+    LaunchedEffect(entry?.id, route) {
+        if (route == Routes.THREAD && switchingToCompanionHost == null) {
+            val expected = entry?.arguments?.getString("host")?.takeIf { it.isNotEmpty() }
+            if (expected != null) onSelectHost(expected)
+        }
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState, cache: ViewCache?) {
@@ -220,13 +235,10 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
         contentHost = active
     }
     // Returning Back to a host-tagged thread restores its owning host without ever rerouting it.
-    LaunchedEffect(route) {
-        if (route == Routes.THREAD && switchingToCompanionHost == null) {
-            val expected = entry?.arguments?.getString("host")?.takeIf { it.isNotEmpty() }
-            if (expected != null && hosts.state.value.active != expected) {
-                contentHost = expected
-                hosts.select(expected)
-            }
+    SyncThreadHostEffect(entry, switchingToCompanionHost) { expected ->
+        if (hosts.state.value.active != expected) {
+            contentHost = expected
+            hosts.select(expected)
         }
     }
     // Saved as ids, so an open Rename/Close dialog survives a fold.

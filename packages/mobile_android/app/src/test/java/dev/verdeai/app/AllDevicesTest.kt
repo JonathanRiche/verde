@@ -17,6 +17,12 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
+import androidx.navigation.NavHostController
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
+import androidx.navigation.compose.rememberNavController
+import androidx.navigation.navArgument
 import dev.verdeai.core.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
@@ -256,6 +262,29 @@ class AllDevicesTest {
         compose.onNodeWithTag("ws-option-lightning-$WS_VERDE").performClick()
         await { exists(row("lightning", "l1")) && !exists(row("sls", "s1")) }
         compose.onNodeWithTag(WORKSPACE_CHIP).assertContentDescriptionEquals("Workspace filter: verde · Lightning")
+    }
+
+    @Test fun threadToThreadNavigationAndBackRestoresEachThreadsHost() {
+        val selected = mutableListOf<String>()
+        lateinit var nav: NavHostController
+        compose.setContent {
+            val controller = rememberNavController()
+            nav = controller
+            val entry by controller.currentBackStackEntryAsState()
+            SyncThreadHostEffect(entry, null) { selected += it }
+            NavHost(controller, startDestination = Routes.HOME) {
+                composable(Routes.HOME) { Box(Modifier) }
+                composable(Routes.THREAD, arguments = listOf(navArgument("host") { defaultValue = "" })) { Box(Modifier) }
+            }
+        }
+        compose.waitForIdle()
+        compose.runOnIdle { nav.navigate(Routes.thread(WS_VERDE, "l1", "lightning")) }
+        compose.waitForIdle()
+        compose.runOnIdle { nav.navigate(Routes.thread(WS_VERDE, "s1", "sls")) }
+        compose.waitForIdle()
+        compose.runOnIdle { nav.popBackStack() }
+        compose.waitForIdle()
+        assertEquals(listOf("lightning", "sls", "lightning"), selected)
     }
 
     @Test fun aSlowDeviceLoadsOnItsOwnWhileTheOtherRenders() {
