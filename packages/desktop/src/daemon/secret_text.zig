@@ -63,10 +63,11 @@ pub fn hideWhole(text: []u8) void {
 
 /// `hideWhole` for text somebody else holds. The result is `text` or `arena`'s.
 pub fn hiddenAlloc(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]const u8 {
-    if (find(text, 0) == null) return text;
     const copy = try arena.dupe(u8, text);
     hide(copy);
-    return copy;
+    if (!std.mem.eql(u8, copy, text)) return copy;
+    arena.free(copy);
+    return text;
 }
 
 /// Whether `kept`, which may be from before secrets were hidden, is `hidden`.
@@ -208,6 +209,8 @@ test "secrets are hidden whole and cut, and nothing else changes" {
         hide(tail);
         try testing.expect(std.mem.indexOf(u8, tail, secret[cut..]) == null);
         try testing.expect(std.mem.endsWith(u8, tail, "***\" done"));
+        const tail_kept = try std.fmt.allocPrint(arena, "...{s}\" done", .{secret[cut..]});
+        try testing.expectEqualStrings(tail, try hiddenAlloc(arena, tail_kept));
         var stream: Stream = .{};
         const piece = try stream.push(arena, try std.fmt.allocPrint(arena, "{s} ", .{secret[cut..]}));
         try testing.expect(std.mem.allEqual(u8, piece[0 .. piece.len - 1], '*'));
