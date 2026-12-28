@@ -3788,6 +3788,7 @@ pub fn selectAllBrowserFocusedElement(self: anytype) void {
     ;
     self.browser_controller.runtime.expectSuppressedEvalResult();
     self.browser_controller.runtime.controller.eval(script) catch |err| {
+        _ = self.browser_controller.runtime.consumeSuppressedEvalResult();
         log.warn("failed to select browser focused element text: {s}", .{@errorName(err)});
         return;
     };
@@ -3839,6 +3840,7 @@ pub fn pasteBrowserTextIntoFocusedElement(self: anytype, text: []const u8) void 
     defer self.allocator.free(script);
     self.browser_controller.runtime.expectSuppressedEvalResult();
     self.browser_controller.runtime.controller.eval(script) catch |err| {
+        _ = self.browser_controller.runtime.consumeSuppressedEvalResult();
         log.warn("failed to paste browser text: {s}", .{@errorName(err)});
         return;
     };
@@ -3909,6 +3911,7 @@ pub fn copyBrowserFocusedSelection(self: anytype, cut: bool) void {
     ;
     self.browser_controller.runtime.expectSuppressedEvalResult();
     self.browser_controller.runtime.controller.eval(script) catch |err| {
+        _ = self.browser_controller.runtime.consumeSuppressedEvalResult();
         log.warn("failed to capture browser focused selection: {s}", .{@errorName(err)});
         return;
     };
@@ -3958,4 +3961,59 @@ pub fn isInspectorPromptSubmittedMessage(message: []const u8) bool {
 
 pub fn isInspectorPromptChangedMessage(message: []const u8) bool {
     return std.mem.indexOf(u8, message, "\"type\":\"prompt:changed\"") != null;
+}
+
+test "failed browser clipboard and select-all evals roll back eval suppression" {
+    const FailingController = struct {
+        eval_calls: usize = 0,
+        pub fn eval(self: *@This(), _: []const u8) !void {
+            self.eval_calls += 1;
+            return error.BrowserEvalFailed;
+        }
+    };
+    const FakeRuntime = struct {
+        inner: browser_runtime.State,
+        controller: FailingController = .{},
+
+        pub fn expectSuppressedEvalResult(self: *@This()) void {
+            self.inner.expectSuppressedEvalResult();
+        }
+        pub fn consumeSuppressedEvalResult(self: *@This()) bool {
+            return self.inner.consumeSuppressedEvalResult();
+        }
+    };
+    const FakeBrowser = struct {
+        runtime: FakeRuntime,
+    };
+    const FakeState = struct {
+        allocator: std.mem.Allocator,
+        browser_controller: FakeBrowser,
+        dirty: bool = false,
+
+        pub fn markDirty(self: *@This()) void {
+            self.dirty = true;
+        }
+    };
+
+    var fake: FakeState = .{
+        .allocator = std.testing.allocator,
+        .browser_controller = .{
+            .runtime = .{ .inner = try browser_runtime.State.init(std.testing.allocator) },
+        },
+    };
+    defer fake.browser_controller.runtime.inner.deinit();
+
+    selectAllBrowserFocusedElement(&fake);
+    try std.testing.expectEqual(@as(u8, 0), fake.browser_controller.runtime.inner.suppressed_eval_results);
+
+    pasteBrowserTextIntoFocusedElement(&fake, "hello");
+    try std.testing.expectEqual(@as(u8, 0), fake.browser_controller.runtime.inner.suppressed_eval_results);
+
+    copyBrowserFocusedSelection(&fake, false);
+    try std.testing.expectEqual(@as(u8, 0), fake.browser_controller.runtime.inner.suppressed_eval_results);
+
+    copyBrowserFocusedSelection(&fake, true);
+    try std.testing.expectEqual(@as(u8, 0), fake.browser_controller.runtime.inner.suppressed_eval_results);
+    try std.testing.expectEqual(@as(usize, 4), fake.browser_controller.runtime.controller.eval_calls);
+    try std.testing.expect(!fake.dirty);
 }
