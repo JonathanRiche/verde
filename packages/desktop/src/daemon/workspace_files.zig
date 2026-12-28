@@ -84,6 +84,12 @@ pub fn openBeneath(allocator: std.mem.Allocator, io: std.Io, root: std.Io.Dir, r
             }
         }
     }
+    return openByParts(io, root, relative, directory);
+}
+
+/// `openBeneath` where the system can't confine a path itself: one part after
+/// the other, following no symlink.
+fn openByParts(io: std.Io, root: std.Io.Dir, relative: []const u8, directory: bool) Error!std.posix.fd_t {
     var dir = root;
     defer if (dir.handle != root.handle) dir.close(io);
     var parts = std.mem.tokenizeScalar(u8, relative, '/');
@@ -100,7 +106,8 @@ pub fn openBeneath(allocator: std.mem.Allocator, io: std.Io, root: std.Io.Dir, r
         }
         const next = dir.openDir(io, part, .{ .iterate = true, .follow_symlinks = false }) catch |err| return switch (err) {
             error.FileNotFound => error.FileNotFound,
-            error.NotDir => error.NotDir,
+            // A symlink that isn't followed is reported as "not a folder" too.
+            error.NotDir => if (isSymlink(io, dir, part)) error.PathOutsideRoots else error.NotDir,
             else => error.PathOutsideRoots,
         };
         if (dir.handle != root.handle) dir.close(io);
@@ -114,6 +121,11 @@ pub fn openBeneath(allocator: std.mem.Allocator, io: std.Io, root: std.Io.Dir, r
     const result = dir.handle;
     dir = root;
     return result;
+}
+
+fn isSymlink(io: std.Io, dir: std.Io.Dir, name: []const u8) bool {
+    const stat = dir.statFile(io, name, .{ .follow_symlinks = false }) catch return false;
+    return stat.kind == .sym_link;
 }
 
 fn refuseGitFile(io: std.Io, file: std.Io.File) Error!void {
@@ -485,6 +497,32 @@ const TestFixture = struct {
     }
 };
 
+test "files opened part by part tell a symlinked folder from a file in the way" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "root/folder");
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/folder/a.txt", .data = "a" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/secret.txt", .data = "s" });
+    try tmp.dir.symLink(io, "../outside", "root/leak", .{ .is_directory = true });
+    try tmp.dir.symLink(io, "nowhere", "root/dangling", .{ .is_directory = true });
+    const root = try tmp.dir.openDir(io, "root", .{ .iterate = true });
+    defer root.close(io);
+
+    const file: std.Io.File = .{ .handle = try openByParts(io, root, "folder/a.txt", false), .flags = .{ .nonblocking = false } };
+    file.close(io);
+    const folder: std.Io.Dir = .{ .handle = try openByParts(io, root, "folder", true) };
+    folder.close(io);
+    for ([_][]const u8{ "leak/secret.txt", "leak/none.txt", "dangling/a.txt", "folder/../folder/a.txt" }) |path| {
+        try std.testing.expectError(error.PathOutsideRoots, openByParts(io, root, path, false));
+    }
+    try std.testing.expectError(error.PathOutsideRoots, openByParts(io, root, "leak", true));
+    try std.testing.expectError(error.NotDir, openByParts(io, root, "folder/a.txt/b.txt", false));
+    try std.testing.expectError(error.FileNotFound, openByParts(io, root, "none/a.txt", false));
+}
+
 test "files list sorts folders first, hides .git and confines symlinks" {
     var f = try TestFixture.init();
     defer f.deinit();
@@ -518,16 +556,15 @@ test "files list sorts folders first, hides .git and confines symlinks" {
         try std.testing.expectEqualStrings("src-link", linked.path.?);
         try std.testing.expectEqualStrings("src-link/nested", linked.entries[0].path);
     } else {
-        try std.testing.expectError(error.NotDir, list(a, io, f.roots(), "home", "./src-link/", null));
-        try std.testing.expectError(error.NotDir, list(a, io, f.roots(), "home", "src-link/nested", null));
+        try std.testing.expectError(error.PathOutsideRoots, list(a, io, f.roots(), "home", "./src-link/", null));
+        try std.testing.expectError(error.PathOutsideRoots, list(a, io, f.roots(), "home", "src-link/nested", null));
     }
 
     const capped = try list(a, io, f.roots(), "home", "", 2);
     try std.testing.expectEqual(@as(usize, 2), capped.entries.len);
     try std.testing.expect(capped.truncated);
 
-    // Off Linux an outside link is refused like any other link.
-    try std.testing.expectError(if (FOLLOWS_INNER_LINKS) error.PathOutsideRoots else error.NotDir, list(a, io, f.roots(), "home", "escape", null));
+    try std.testing.expectError(error.PathOutsideRoots, list(a, io, f.roots(), "home", "escape", null));
     // One link further in is no way out either.
     try f.tmp.dir.symLink(io, "../../outside", "root/src/nested/up", .{ .is_directory = true });
     try f.tmp.dir.symLink(io, f.base, "root/src/nested/absolute", .{ .is_directory = true });
@@ -570,7 +607,7 @@ test "files read classifies, caps and confines" {
         try std.testing.expectEqualStrings("const x = 1;\n", through.content);
     } else {
         try std.testing.expectError(error.PathOutsideRoots, read(a, io, f.roots(), "home", "b-link.txt", .{}));
-        try std.testing.expectError(error.FileNotFound, read(a, io, f.roots(), "home", "src-link/main.zig", .{}));
+        try std.testing.expectError(error.PathOutsideRoots, read(a, io, f.roots(), "home", "src-link/main.zig", .{}));
     }
 
     try f.tmp.dir.writeFile(io, .{ .sub_path = "root/blob.dat", .data = "ab\x00cd" });
@@ -590,8 +627,7 @@ test "files read classifies, caps and confines" {
     try std.testing.expectError(error.NotFile, read(a, io, f.roots(), "home", "src", .{}));
     try std.testing.expectError(error.NotFile, read(a, io, f.roots(), "home", "", .{}));
     try std.testing.expectError(error.PathOutsideRoots, read(a, io, f.roots(), "home", "escape.txt", .{}));
-    // Off Linux a linked folder in the middle of a path isn't a folder.
-    try std.testing.expectError(if (FOLLOWS_INNER_LINKS) error.PathOutsideRoots else error.FileNotFound, read(a, io, f.roots(), "home", "escape/secret.txt", .{}));
+    try std.testing.expectError(error.PathOutsideRoots, read(a, io, f.roots(), "home", "escape/secret.txt", .{}));
     try f.tmp.dir.symLink(io, try std.fs.path.join(a, &.{ f.base, "outside/secret.txt" }), "root/absolute.txt", .{});
     try std.testing.expectError(error.PathOutsideRoots, read(a, io, f.roots(), "home", "absolute.txt", .{}));
     try std.testing.expectError(error.InvalidPath, read(a, io, f.roots(), "home", "../outside/secret.txt", .{}));
@@ -660,8 +696,7 @@ test "files write refuses escapes, non-text, large and new files" {
     try std.testing.expectError(error.InvalidPath, write(a, io, f.roots(), "home", "../outside/secret.txt", "x", &secret));
     try std.testing.expectError(error.InvalidPath, write(a, io, f.roots(), "home", f.root, "x", &hash));
     try std.testing.expectError(error.NotFile, write(a, io, f.roots(), "home", "escape.txt", "x", &secret));
-    // Off Linux a linked folder in the middle of a path isn't a folder.
-    try std.testing.expectError(if (FOLLOWS_INNER_LINKS) error.PathOutsideRoots else error.FileNotFound, write(a, io, f.roots(), "home", "escape/secret.txt", "x", &secret));
+    try std.testing.expectError(error.PathOutsideRoots, write(a, io, f.roots(), "home", "escape/secret.txt", "x", &secret));
     try std.testing.expect(std.meta.isError(write(a, io, f.roots(), "home", "escape/new.txt", "x", &secret)));
     try f.expectOutsideUntouched();
     // A symlink inside the root is not written through either.
