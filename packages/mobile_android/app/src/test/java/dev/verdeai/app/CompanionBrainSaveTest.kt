@@ -208,7 +208,7 @@ class CompanionBrainSaveTest {
         @Volatile var answer: (EventCompanionUpdate) -> String? = { null }
         /** Updates wait for [release]. */
         @Volatile var hold = false
-        @Volatile private var held: EventCompanionUpdate? = null
+        private val held = CopyOnWriteArrayList<EventCompanionUpdate>()
         @Volatile var selection = ChatSelection(provider = "codex", model = "gpt-6-sol", effort = "medium", access = "full_access", speed = "off")
         @Volatile var companion = CompanionEntry("juniper", "Juniper", provider = "codex", model = "gpt-6-sol", effort = "medium", speed = "off",
             thread_id = THREAD, workspace_id = WS)
@@ -219,8 +219,9 @@ class CompanionBrainSaveTest {
 
         fun release() {
             hold = false
-            held?.let(::update)
-            held = null
+            val pending = held.toList()
+            held.clear()
+            pending.forEach(::update)
             runBlocking { host.send { n, w -> EventForeground(now_ms = n, wall_time_ms = w) } }
         }
         private fun update(e: EventCompanionUpdate) {
@@ -239,7 +240,7 @@ class CompanionBrainSaveTest {
                 }
                 is EventCompanionUpdate -> {
                     updates += e
-                    if (hold) { held = e; operations[e.intent_id] = Operation(e.intent_id, "pending", null) } else update(e)
+                    if (hold) { held += e; operations[e.intent_id] = Operation(e.intent_id, "pending", null) } else update(e)
                 }
                 is EventCompanionBrainSwitch -> {
                     switches += e
