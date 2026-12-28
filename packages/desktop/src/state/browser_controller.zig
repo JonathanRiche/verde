@@ -280,6 +280,9 @@ pub const State = struct {
         if (self.runtime_project_index) |runtime_index| {
             self.runtime_project_index = adjustedProjectIndexAfterMove(runtime_index, from, insert_at);
         }
+        if (self.dev_server_project_index) |probe_index| {
+            self.dev_server_project_index = adjustedProjectIndexAfterMove(probe_index, from, insert_at);
+        }
         for (self.retained_runtimes.items) |*entry| {
             entry.project_index = adjustedProjectIndexAfterMove(entry.project_index, from, insert_at);
         }
@@ -296,6 +299,13 @@ pub const State = struct {
                 self.runtime_pane_id = null;
             } else if (runtime_index > index) {
                 self.runtime_project_index = runtime_index - 1;
+            }
+        }
+        if (self.dev_server_project_index) |probe_index| {
+            if (probe_index == index) {
+                self.clearDevServerProbe();
+            } else if (probe_index > index) {
+                self.dev_server_project_index = probe_index - 1;
             }
         }
 
@@ -475,6 +485,32 @@ test "browser runtime ownership follows workspace moves and removals" {
     try std.testing.expectEqual(@as(?usize, 0), state.runtime_project_index);
     try std.testing.expect(state.projectRemoved(0));
     try std.testing.expectEqual(@as(?usize, null), state.runtime_project_index);
+}
+
+test "pending browser dev server probe follows workspace moves and removals" {
+    var state = try State.init(std.testing.allocator);
+    defer state.deinit(std.testing.allocator);
+
+    state.beginDevServerProbe(2, 1, 1_000);
+    state.projectMoved(0, 2);
+    try std.testing.expectEqual(@as(?usize, 1), state.dev_server_project_index);
+    try std.testing.expectEqual(@as(?usize, 1), state.dev_server_process_index);
+
+    state.projectMoved(1, 0);
+    try std.testing.expectEqual(@as(?usize, 0), state.dev_server_project_index);
+
+    try std.testing.expect(!state.projectRemoved(2));
+    try std.testing.expectEqual(@as(?usize, 0), state.dev_server_project_index);
+
+    try std.testing.expect(!state.projectRemoved(0));
+    try std.testing.expectEqual(@as(?usize, null), state.dev_server_project_index);
+    try std.testing.expectEqual(@as(?usize, null), state.dev_server_process_index);
+    try std.testing.expectEqual(@as(i64, 0), state.dev_server_deadline_ms);
+
+    state.beginDevServerProbe(2, 3, 2_000);
+    try std.testing.expect(!state.projectRemoved(0));
+    try std.testing.expectEqual(@as(?usize, 1), state.dev_server_project_index);
+    try std.testing.expectEqual(@as(?usize, 3), state.dev_server_process_index);
 }
 
 test "workspace switches retain each live browser runtime" {
