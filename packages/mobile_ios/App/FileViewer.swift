@@ -194,7 +194,7 @@ func markdownChunks(_ text: String, maxBytes: Int = markdownChunkBytes) -> [Stri
                 if lines[i - 1].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { lastBlankSplit = i }
                 lastOutsideFence = i
             }
-            if chunkBytes > 0 && chunkBytes + bytes > maxBytes {
+            if i > chunkStart && chunkBytes > 0 && chunkBytes + bytes > maxBytes {
                 if let safeSplit = lastHeadingSplit ?? lastBlankSplit ?? lastOutsideFence, safeSplit > chunkStart {
                     splitAt = safeSplit
                 } else {
