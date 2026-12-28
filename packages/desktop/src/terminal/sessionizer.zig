@@ -77,6 +77,7 @@ const skill_uses = @import("../daemon/skill_uses.zig");
 const connection_approvals = @import("../daemon/connection_approvals.zig");
 const connection_approval_rpc = @import("../daemon/connection_approval_rpc.zig");
 const companion_rules = @import("../daemon/companion_rules.zig");
+const companion_files = @import("../daemon/companion_files.zig");
 const companion_skills = @import("../daemon/companion_skills.zig");
 const chat_questions = @import("../daemon/chat_questions.zig");
 const decision_cards = @import("../daemon/decision_cards.zig");
@@ -445,7 +446,7 @@ const StoreReadGuard = struct {
     uses_writer_lock: bool = false,
     txn_open: bool = false,
 
-    fn store(self: *StoreReadGuard) *daemon_store.Store {
+    pub fn store(self: *StoreReadGuard) *daemon_store.Store {
         return if (self.uses_writer_lock) &self.service.store else &self.view;
     }
 
@@ -463,7 +464,7 @@ const StoreReadGuard = struct {
         self.txn_open = false;
     }
 
-    fn deinit(self: *StoreReadGuard) void {
+    pub fn deinit(self: *StoreReadGuard) void {
         if (self.txn_open) {
             self.view.conn.rollback();
             self.txn_open = false;
@@ -499,7 +500,7 @@ const StoreService = struct {
     lifetime_pins: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     draining: bool = false, // set by prepare-shutdown in S3
 
-    fn acquireReadView(self: *StoreService) StoreReadGuard {
+    pub fn acquireReadView(self: *StoreService) StoreReadGuard {
         const has_reactions = self.has_message_reactions.load(.acquire);
         if (self.read_pool.acquireSlot(self.store.path)) |acquired| {
             var view = self.store.readOnlyView(acquired.conn);
@@ -19779,6 +19780,7 @@ fn companionResponse(daemon: *Daemon, id_value: std.json.Value, method: []const 
     if (isCompanionOpsMethod(method)) return try companionOpsResponse(daemon, id_value, method, params);
     if (isCompanionRulesMethod(method)) return try companionRulesResponse(daemon, id_value, method, params);
     if (isCompanionSkillsMethod(method)) return try companionSkillsResponse(daemon, id_value, method, params);
+    if (std.mem.eql(u8, method, companion_files.METHOD_LIST)) return try companionFilesResponse(daemon, id_value, params);
     if (isCompanionDecisionsMethod(method)) return try companionDecisionsResponse(daemon, id_value, method, params);
     if (isAnyOf(&companion_changes.READ_METHODS, method)) return try companionChangesResponse(daemon, id_value, method, params);
     const allocator = daemon.allocator;
@@ -22667,7 +22669,8 @@ fn addHiddenTurn(hidden: *chat_private.Hidden, arena: std.mem.Allocator, turn: *
 }
 
 /// The refusal for an agent that asks for a private chat of somebody else's.
-/// Also makes a search leave out what it may not find.
+/// Also makes a search leave out what it may not find, and a companion's files
+/// the chats they may not come from.
 fn privateChatRefusal(daemon: *Daemon, arena: std.mem.Allocator, id_value: std.json.Value, marks: request_caller.Marks, method: []const u8, params: *std.json.Value) !?[]u8 {
     const hidden = switch (try hiddenChats(daemon, arena, marks)) {
         .none => return null,
@@ -22679,6 +22682,8 @@ fn privateChatRefusal(daemon: *Daemon, arena: std.mem.Allocator, id_value: std.j
         const query = jsonString(params.object.get("query") orelse .null) orelse "";
         if (query.len > 0) try params.object.put(arena, chat_private.SKIP_FIELD, .{ .string = try hidden.searchSkipAlloc(arena) });
     }
+    if (std.mem.eql(u8, method, companion_files.METHOD_LIST) and params.* == .object)
+        try params.object.put(arena, chat_private.SKIP_FIELD, .{ .string = try hidden.searchSkipAlloc(arena) });
     return null;
 }
 
@@ -23796,6 +23801,7 @@ fn isCompanionMethod(method: []const u8) bool {
     if (isCompanionOpsMethod(method)) return true;
     if (isCompanionRulesMethod(method)) return true;
     if (isCompanionSkillsMethod(method)) return true;
+    if (std.mem.eql(u8, method, companion_files.METHOD_LIST)) return true;
     if (isCompanionDecisionsMethod(method)) return true;
     if (isAnyOf(&companion_changes.READ_METHODS, method)) return true;
     for ([_][]const u8{ companions.METHOD_LIST, companions.METHOD_CREATE, companions.METHOD_UPDATE, companions.METHOD_DELETE, companions.METHOD_SET_ACTIVE, companions.METHOD_NEW_CONVERSATION }) |name| {
@@ -24324,6 +24330,35 @@ fn changeCompanionSkills(daemon: *Daemon, svc: *StoreService, io: std.Io, arena:
     const result = try companion_ops.changeSkills(svc.store.conn, io, arena, pref_path, companion, request, companionChangeOrigin(live_origin, companion), nowMs());
     publishCompanionsChange(daemon, svc, companion.id);
     return result;
+}
+
+// ---- files shared in a companion's chat ------------------------------------------
+
+/// `companion.file.list` (see daemon/companion_files.zig). The store is read
+/// in short views; parsing and file checks run with no lock held.
+fn companionFilesResponse(daemon: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
+    const allocator = daemon.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const service, const pref_path = blk: {
+        lockDaemon(daemon);
+        defer daemon.mutex.unlock();
+        const pref = try arena.dupe(u8, daemon.pref_path);
+        if (daemon.store_service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
+        break :blk .{ daemon.store_service, pref };
+    };
+    const svc = service orelse return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_STORE_UNAVAILABLE, "store is unavailable");
+    defer _ = svc.in_flight.fetchSub(1, .monotonic);
+
+    var threaded: std.Io.Threaded = .init(allocator, .{});
+    defer threaded.deinit();
+    const host: companion_files.Host = .{ .pref_path = pref_path, .runtime_id = daemon.runtime_id };
+    const listing = companion_files.list(svc, threaded.io(), arena, host, params) catch |err| {
+        if (err == error.PrivateChat) return try errorResponseAlloc(allocator, id_value, chat_private.REFUSAL_CODE, chat_private.REFUSAL);
+        return try companionErrorResponse(allocator, id_value, err);
+    };
+    return try okValueResponse(allocator, id_value, listing);
 }
 
 // ---- companion pending user decisions ------------------------------------------
@@ -45002,6 +45037,78 @@ test "companion skills: RPCs publish companions, link tool calls and refuse othe
     const removed = try rpc.ok(companion_skills.METHOD_REMOVE, .{ .id = juniper.id, .name = "notes" });
     try std.testing.expect(!removed.get("legacy_remains").?.bool);
     try rpc.expectPublished(juniper.id);
+}
+
+test "companion files: the RPC's shape and refusals, and a private chat's files stay with those who may read it" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    const root = std.fs.path.dirname(db_path).?;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const T = ChatsTest;
+    const t: T = try .init(&daemon, arena, root);
+    const params = try std.fmt.allocPrint(arena, "{{\"id\":\"{s}\"}}", .{t.wren.id});
+    const svc = daemon.store_service.?;
+    const home = companions.HOME_WORKSPACE_ID;
+    {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        _ = try svc.store.appendMessage(.{
+            .mutation = .{ .request_key = "shared", .client_id = "test" },
+            .workspace_id = home,
+            .thread_id = t.wren.thread_id,
+            .message = .{ .message_id = "shared", .role = "assistant", .author = "Codex", .body = "Here: `/pictures/tulip.png`" },
+        });
+    }
+    const advertised = (try testPrRpc(&daemon, arena, "core.capabilities", .{ .client = "test" })).object.get("result").?.object.get("runtime_capabilities").?.array.items;
+    try std.testing.expect(for (advertised) |name| {
+        if (std.mem.eql(u8, name.string, headless.protocol.COMPANION_FILES_CAPABILITY)) break true;
+    } else false);
+    try std.testing.expectEqualStrings("not_found", testPrErrorCode(try testPrRpc(&daemon, arena, companion_files.METHOD_LIST, .{ .id = "cmp_ghost" })));
+    try std.testing.expectEqualStrings("invalid_params", testPrErrorCode(try testPrRpc(&daemon, arena, companion_files.METHOD_LIST, .{ .id = t.wren.id, .limit = 0 })));
+
+    const shown = try t.ask(companion_files.METHOD_LIST, params, "");
+    const expected = try std.fmt.allocPrint(arena,
+        \\"result":{{"files":[{{"key":"/pictures/tulip.png","kind":"path","name":"tulip.png","path":"/pictures/tulip.png","mime":"image/png","size":null,"shared_by":"companion","sender_name":"","shared_at_ms":null,"earlier":false,"workspace_id":"{s}","local_thread_id":"{s}","message_id":"shared","image_index":null,"attachment_id":"","state":"elsewhere"}}],"next_cursor":null}}
+    , .{ home, t.wren.thread_id });
+    errdefer std.debug.print("{s}\n", .{shown});
+    try std.testing.expect(std.mem.indexOf(u8, shown, expected) != null);
+
+    const strangers = [_][]const u8{ try t.withKey(t.boss), "{\"via_agent\":true}" };
+    for (strangers) |caller| try std.testing.expectEqualStrings(shown, try t.ask(companion_files.METHOD_LIST, params, caller));
+    defer chat_private.forgetSeenForTest(.none);
+    {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        try chat_private.set(svc.store.conn, .{ .workspace_id = home, .thread_id = t.wren.thread_id }, 5);
+    }
+    // The person and the companion notice nothing; others get what a read of
+    // the chat's messages gets them.
+    for ([_][]const u8{ "", try t.withKey(t.her) }) |caller| try std.testing.expectEqualStrings(shown, try t.ask(companion_files.METHOD_LIST, params, caller));
+    for (strangers) |caller| {
+        const answer = try t.ask(companion_files.METHOD_LIST, params, caller);
+        try std.testing.expect(T.has(answer, "\"code\":\"" ++ chat_private.REFUSAL_CODE ++ "\"") and !T.has(answer, "tulip"));
+    }
+    // Once it is an earlier conversation, only its files are left out.
+    {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        _ = try companions.newConversation(&svc.store, std.testing.io, arena, root, t.wren.id, 9);
+    }
+    try std.testing.expect(T.has(try t.ask(companion_files.METHOD_LIST, params, ""), "\"earlier\":true"));
+    for (strangers) |caller| {
+        const answer = try t.ask(companion_files.METHOD_LIST, params, caller);
+        try std.testing.expect(T.has(answer, "\"files\":[]") and !T.has(answer, "tulip"));
+    }
 }
 
 test "opened skills: one chip per skill, the same live and stored, readable, and private to their companion" {

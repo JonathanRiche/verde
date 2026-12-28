@@ -174,7 +174,7 @@ pub const Resolved = struct {
     mime: []u8,
 };
 
-const ExtraImage = struct { path: []const u8 = "", mime: []const u8 = "", byte_size: usize = 0, attachment_id: ?[]const u8 = null };
+pub const ExtraImage = struct { path: []const u8 = "", mime: []const u8 = "", byte_size: usize = 0, attachment_id: ?[]const u8 = null };
 
 /// Finds image `index` of a message in a thread and maps it to a readable
 /// file. Null when the message, image, or stored bytes do not exist.

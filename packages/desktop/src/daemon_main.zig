@@ -2259,6 +2259,7 @@ test {
     _ = @import("daemon/connection_vault.zig");
     _ = @import("daemon/companion_memory.zig");
     _ = @import("daemon/companion_skills.zig");
+    _ = @import("daemon/companion_files.zig");
     _ = @import("daemon/companion_ops.zig");
     _ = @import("daemon/push.zig");
     _ = @import("daemon/device_client_info.zig");

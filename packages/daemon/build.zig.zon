@@ -20,6 +20,7 @@
             .url = "https://github.com/ghostty-org/ghostty/archive/573c4a21e02311ae87844af26b6a7a179f82858e.tar.gz",
             .hash = "ghostty-1.4.1-dev-5UdBCxbdqAWvTbEDu8LHIX61u3JHpYit3s8zjCphO4mh",
         },
+        .zig_markdown = .{ .path = "../zig_markdown" },
         .zqlite = .{
             .url = "git+https://github.com/karlseguin/zqlite.zig#4fcb7569f12876522cff1e822877dc6f1ed0c523",
             .hash = "zqlite-0.0.1-RWLaY3o_nABef7vfEg_1qMYOsuieweAwgEVHpxwOn5_f",
