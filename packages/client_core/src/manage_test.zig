@@ -623,3 +623,19 @@ test "No workspace reuses the listed workspace, reopens a closed one, and is fla
     try g.reply("chat.thread.upsert", .{ .store_revision = 7, .applied = true });
     try eql("succeeded", p.s(try g.job(reopen), "state"));
 }
+
+test "signing out clears the listed folder, the new-chat choice and the device introduction" {
+    var f = try Fixture.init(all_scopes, &.{});
+    defer f.deinit();
+    // Without a snapshot no stored attention is read, which would hold the sign-out back.
+    f.host.state.sync.snapshot = .null;
+    f.host.state.manage.directory = .{ .path = "/home/u/private", .supported = true };
+    f.host.state.manage.chat_workspace = "ws-1";
+    f.host.state.manage.selection = .{ .provider = "claude" };
+    f.host.state.peer_intro.status = .{ .intent_id = "status", .runtime_id = "r", .instance_id = "i", .label = "Old computer" };
+    _ = try f.intent("forget_host", .{ .host_id = "manage" });
+    try eql("signing_out", f.host.state.auth_state);
+    try eql("", f.host.state.manage.directory.path);
+    try expect(f.host.state.manage.chat_workspace == null);
+    try expect(f.host.state.peer_intro.status == null);
+}
