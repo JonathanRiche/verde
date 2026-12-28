@@ -1283,7 +1283,10 @@ struct CompanionConversation: View {
             model?.setVisible(true)
             takeStarter()
             takeVoicePrompt()
+            takeSharedDraft()
         }
+        // Shared into while this conversation is already on screen.
+        .onReceive(NotificationCenter.default.publisher(for: .verdeChatHandoff)) { _ in takeSharedDraft() }
         .onDisappear {
             // A rebuilt screen shares the model (and may appear first): only the last one to go hides it.
             if let model, let surface, !surface.hide(model) { return }
@@ -1328,6 +1331,12 @@ struct CompanionConversation: View {
         let selection = model.input.displayedSelection
         return companionBrainName(provider: selection?.provider ?? model.thread?.thread.provider ?? "", models: view.catalogs.models,
                                   model: selection?.model, defaultLabel: view.catalogs.default_model_label)
+    }
+
+    /// The share sheet added to this chat's unsent draft: say so.
+    private func takeSharedDraft() {
+        guard let model, SharedDraftHandoff.take(host: hostID ?? browse.hostID, workspace: workspaceID, thread: threadID) else { return }
+        model.input.notice = ComposerModel.addedToDraft
     }
 
     /// The first message from before this chat existed: sent if the user had asked to, else a draft.

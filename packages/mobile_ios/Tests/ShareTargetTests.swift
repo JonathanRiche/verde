@@ -163,41 +163,206 @@ final class ShareTargetTests: XCTestCase {
         XCTAssertEqual(pinnedCompanion.defaultDestination?.isLastActive, true)
     }
 
+    // MARK: Sending
+
+    private let destination = ShareDestination(hostID: "alpha", hostLabel: "Studio", workspaceID: chatWS, threadID: chatThread,
+                                               title: "Chat", subtitle: "", companionID: nil, companion: nil,
+                                               available: true, lastActivityMs: nil, isLastActive: false)
+
+    @MainActor
+    private func launched() async throws -> ChatHarness {
+        SharedDraftHandoff.clear()
+        let harness = ChatHarness()
+        try await harness.launch(setup: { $0.ensured = true })
+        return harness
+    }
+
+    /// What the person left in the chat before sharing.
+    @MainActor
+    private func leaveDraft(_ text: String, _ files: [String] = [], in harness: ChatHarness) async throws {
+        let host = try XCTUnwrap(harness.hosts.session("alpha")?.host)
+        try await host.send(.draft_set(EventDraftSet(now_ms: 0, wall_time_ms: 0, intent_id: UUID().uuidString, workspace_id: chatWS, thread_id: chatThread,
+            text: text, attachments: files.map { AttachmentInput(local_id: $0, name: "\($0).pdf", mime: "application/pdf", byte_size: "3", bytes_base64: "YWJj") })))
+    }
+
+    /// A staged share of PDFs of these sizes, "shared-0", "shared-1", …
+    private func staged(_ sizes: [Int]) throws -> SharedShareBatch {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("verde-share-tests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let items = try sizes.enumerated().map { index, size in
+            try Data(repeating: 0x25, count: size).write(to: directory.appendingPathComponent("\(index).pdf"))
+            return SharedShareItemManifest(id: "shared-\(index)", name: "\(index).pdf", mime: "application/pdf", kind: .pdf,
+                                           byteSize: Int64(size), relativePath: "\(index).pdf")
+        }
+        return SharedShareBatch(id: "share", initialText: "", items: items, issues: [], directory: directory)
+    }
+
+    @MainActor
+    private func share(_ batch: SharedShareBatch, _ text: String, in harness: ChatHarness, leftover: ShareLeftover = ShareLeftover()) async -> String? {
+        await sendSharedBatch(hosts: harness.hosts, batch: batch, destination: destination, text: text, items: batch.items, leftover: leftover)
+    }
+
+    private func drafts(_ core: ChatCore) -> [EventDraftSet] {
+        core.events.all.compactMap { if case .draft_set(let e) = $0 { return e }; return nil }
+    }
+    private func submitted(_ core: ChatCore, after seen: Int = 0) -> [(id: String, queued: Bool)] {
+        core.events.all.dropFirst(seen).compactMap { (event: Event) -> (id: String, queued: Bool)? in
+            if case .send(let e) = event { return (e.intent_id, false) }
+            if case .followup_submit(let e) = event { return (e.intent_id, e.kind == .queue) }
+            return nil
+        }
+    }
+    @MainActor
+    private func toldChat() -> Bool { SharedDraftHandoff.take(host: "alpha", workspace: chatWS, thread: chatThread) }
+
     /// A chat keeps its last turn after the reply ended: sharing there sends a message, and only a
     /// reply still going (one waiting for approval too) gets a queued follow-up.
     @MainActor
     func testSharingQueuesAFollowupOnlyWhileTheChatIsReplying() async throws {
-        let harness = ChatHarness()
-        try await harness.launch(setup: { $0.ensured = true })
-        let core = harness.core, hosts: HostsModel = harness.hosts
-        let batch = SharedShareBatch(id: "share", initialText: "", items: [], issues: [],
-                                     directory: FileManager.default.temporaryDirectory)
-        let destination = ShareDestination(hostID: "alpha", hostLabel: "Studio", workspaceID: chatWS, threadID: chatThread,
-                                           title: "Chat", subtitle: "", companionID: nil, companion: nil,
-                                           available: true, lastActivityMs: nil, isLastActive: false)
-        func submitted(after seen: Int) -> (id: String, queued: Bool)? {
-            for event in core.events.all.dropFirst(seen) {
-                if case .send(let e) = event { return (e.intent_id, false) }
-                if case .followup_submit(let e) = event { return (e.intent_id, e.kind == .queue) }
-            }
-            return nil
-        }
+        let harness = try await launched()
+        let core = harness.core, batch = try staged([3])
         let statuses: [(String?, Bool)] = [
             (nil, false), ("completed", false), ("failed", false), ("aborted", false), ("interrupted", false),
             ("working", true), ("waiting", true), ("accepted", true), ("running", true), ("waiting_approval", true),
         ]
         for (status, queued) in statuses {
             let name = status ?? "no turn"
+            try await leaveDraft("", in: harness)
             core.turnStatus = status
             let seen = core.events.all.count
-            let share = Task { await sendSharedBatch(hosts: hosts, batch: batch, destination: destination, text: "Look at this", items: []) }
-            try await waitUntil("shared with \(name)") { submitted(after: seen) != nil }
-            let sent = try XCTUnwrap(submitted(after: seen))
+            let sharing = Task { await share(batch, "Look at this", in: harness) }
+            try await waitUntil("shared with \(name)") { !submitted(core, after: seen).isEmpty }
+            let sent = try XCTUnwrap(submitted(core, after: seen).first)
             XCTAssertEqual(sent.queued, queued, name)
-            core.operation(sent.id, "succeeded")
-            let error = await share.value
+            if queued { core.operation(sent.id, "succeeded") } else { core.completeSend() }
+            let error = await sharing.value
             XCTAssertNil(error, name)
+            XCTAssertEqual(drafts(core).last?.text, "Look at this", name)
+            XCTAssertFalse(toldChat(), name)
         }
+        await harness.close()
+    }
+
+    func testSharedTextGoesBelowTheDraft() {
+        XCTAssertEqual(sharedDraftText("Mine", "Shared"), "Mine\n\nShared")
+        XCTAssertEqual(sharedDraftText("Mine\n", "Shared"), "Mine\n\nShared")
+        XCTAssertEqual(sharedDraftText("Mine\n", ""), "Mine\n")
+        XCTAssertEqual(sharedDraftText(" \n", "Shared"), "Shared")
+        XCTAssertEqual(sharedDraftText("", ""), "")
+    }
+
+    @MainActor
+    func testSharingIntoAChatWithADraftAddsToItAndSendsNothing() async throws {
+        for status in [nil, "running"] as [String?] {
+            let harness = try await launched()
+            harness.core.turnStatus = status
+            try await leaveDraft("My unsent words", in: harness)
+            let error = try await share(staged([3]), "Look at this", in: harness)
+            XCTAssertNil(error)
+            XCTAssertTrue(submitted(harness.core).isEmpty)
+            let draft = try XCTUnwrap(drafts(harness.core).last)
+            XCTAssertEqual(draft.text, "My unsent words\n\nLook at this")
+            XCTAssertEqual(draft.attachments.map(\.local_id), ["shared-0"])
+            XCTAssertTrue(toldChat())
+            await harness.close()
+        }
+    }
+
+    /// The draft's own files go back by reference: the core keeps their bytes.
+    @MainActor
+    func testSharingKeepsTheDraftsAttachments() async throws {
+        let harness = try await launched()
+        try await leaveDraft("", ["mine-0", "mine-1"], in: harness)
+        let error = try await share(staged([3]), "", in: harness)
+        XCTAssertNil(error)
+        XCTAssertTrue(submitted(harness.core).isEmpty)
+        let draft = try XCTUnwrap(drafts(harness.core).last)
+        XCTAssertEqual(draft.text, "")
+        XCTAssertEqual(draft.attachments.map(\.local_id), ["mine-0", "mine-1", "shared-0"])
+        XCTAssertEqual(draft.attachments.map { $0.bytes_base64.isEmpty }, [true, true, false])
+        XCTAssertTrue(toldChat())
+        await harness.close()
+    }
+
+    @MainActor
+    func testAReplyQuoteAloneIsADraftToo() async throws {
+        let harness = try await launched()
+        harness.core.canReply = true
+        harness.core.reply = ChatReply(message_id: "m1", quote: "Done.")
+        try await leaveDraft("", in: harness)
+        let error = try await share(staged([3]), "Look at this", in: harness)
+        XCTAssertNil(error)
+        XCTAssertTrue(submitted(harness.core).isEmpty)
+        XCTAssertEqual(drafts(harness.core).last?.text, "Look at this")
+        XCTAssertEqual(harness.core.reply?.message_id, "m1")
+        XCTAssertTrue(toldChat())
+        await harness.close()
+    }
+
+    @MainActor
+    func testAShareThatDoesNotFitLeavesTheDraftAlone() async throws {
+        let harness = try await launched()
+        try await leaveDraft("Mine", (0..<15).map { "mine-\($0)" }, in: harness)
+        let error = try await share(staged([3, 3]), "Look at this", in: harness)
+        XCTAssertEqual(error?.contains("15 of the 16"), true)
+        XCTAssertTrue(submitted(harness.core).isEmpty)
+        XCTAssertEqual(drafts(harness.core).count, 1)
+        XCTAssertFalse(toldChat())
+        await harness.close()
+    }
+
+    /// The core itself may refuse, for the draft or for a file's bytes: an error, and the host stays usable.
+    @MainActor
+    func testARefusedShareLeavesTheDraftAndTheHostAlone() async throws {
+        let harness = try await launched()
+        try await leaveDraft("Mine", ["mine-0"], in: harness)
+        harness.core.rejectChunks = true
+        let large = try await share(staged([SharedAttachmentSupport.inlineThresholdBytes + 1]), "Look at this", in: harness)
+        XCTAssertNotNil(large)
+        XCTAssertEqual(drafts(harness.core).count, 1)
+        harness.core.rejectDraft = true
+        let small = try await share(staged([3]), "Look at this", in: harness)
+        XCTAssertEqual(small, "Draft is too large.")
+        XCTAssertTrue(submitted(harness.core).isEmpty)
+        XCTAssertFalse(toldChat())
+        await harness.close()
+    }
+
+    /// A share that couldn't be sent stays behind as the draft; trying again sends it, not a second copy.
+    @MainActor
+    func testTryingAgainAfterAFailedSendStillSends() async throws {
+        let harness = try await launched()
+        let core = harness.core, batch = try staged([3]), leftover = ShareLeftover()
+        for attempt in 1...2 {
+            let sharing = Task { await share(batch, "Look at this", in: harness, leftover: leftover) }
+            try await waitUntil("send \(attempt)") { submitted(core).count == attempt }
+            core.completeSend(attempt == 1 ? "failed" : "succeeded", attempt == 1 ? LocalError(code: "offline", message: "No answer.") : nil)
+            let error = await sharing.value
+            XCTAssertEqual(error, attempt == 1 ? "No answer." : nil)
+        }
+        XCTAssertEqual(drafts(core).map(\.text), ["Look at this", "Look at this"])
+        XCTAssertEqual(drafts(core).last?.attachments.map(\.local_id), ["shared-0"])
+        await harness.close()
+    }
+
+    /// Until the host answers, the draft is the message on its way: sharing waits for it.
+    @MainActor
+    func testSharingWaitsForAMessageOnItsWay() async throws {
+        let harness = try await launched()
+        let core = harness.core, batch = try staged([3])
+        let first = Task { await share(batch, "First", in: harness) }
+        try await waitUntil("first send") { submitted(core).count == 1 }
+        let second = Task { await share(batch, "Second", in: harness) }
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(drafts(core).map(\.text), ["First"])
+        core.completeSend()
+        _ = await first.value
+        try await waitUntil("second send") { submitted(core).count == 2 }
+        core.completeSend()
+        let error = await second.value
+        XCTAssertNil(error)
+        XCTAssertEqual(drafts(core).last?.text, "Second")
         await harness.close()
     }
 }

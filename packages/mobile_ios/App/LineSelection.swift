@@ -253,6 +253,19 @@ enum CommentHandoff {
     static func clear() { pending.removeAll() }
 }
 
+/// Chats whose unsent draft just got shared files or text: the chat says so once it opens
+/// (`ComposerModel.addedToDraft`). In memory only, taken once.
+@MainActor
+enum SharedDraftHandoff {
+    private static var pending: Set<String> = []
+    private static func key(_ host: String?, _ workspace: String, _ thread: String) -> String {
+        (host ?? "") + "\u{0}" + workspace + "\u{0}" + thread
+    }
+    static func put(host: String?, workspace: String, thread: String) { pending.insert(key(host, workspace, thread)) }
+    static func take(host: String?, workspace: String, thread: String) -> Bool { pending.remove(key(host, workspace, thread)) != nil }
+    static func clear() { pending.removeAll() }
+}
+
 /// Selection gestures on one viewer row: a tap on the line-number gutter starts or extends a
 /// selection; a tap on the text clears a selection it is inside, or extends an active one; a
 /// long press starts one. Plain drags still scroll.

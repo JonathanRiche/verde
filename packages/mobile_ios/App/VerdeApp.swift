@@ -995,6 +995,7 @@ struct RootView: View {
                 roster: unifiedRoster,
                 lastActive: lastActiveChat,
                 onSent: { dest in
+                    let before = navigation.path
                     let rec = LastActiveChatRecord(hostID: dest.hostID, workspaceID: dest.workspaceID, threadID: dest.threadID, companionID: dest.companionID)
                     lastActiveChat = rec
                     LastActiveChatPrefs.save(rec)
@@ -1010,6 +1011,8 @@ struct RootView: View {
                         if hosts.active != dest.hostID { _ = hosts.select(dest.hostID) }
                         navigation.path = [HostRoute(host: dest.hostID, route: .thread(workspace: dest.workspaceID, thread: dest.threadID))]
                     }
+                    // A chat already on screen stays there: it takes what the share left for it now.
+                    if navigation.path == before { NotificationCenter.default.post(name: .verdeChatHandoff, object: nil) }
                 },
                 onDismiss: {
                     batch.cleanup()

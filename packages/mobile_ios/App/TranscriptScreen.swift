@@ -194,6 +194,10 @@ extension TranscriptScreen {
         if let comment = CommentHandoff.take(host: browse.hostID, workspace: workspaceID, thread: threadID) {
             model.input.appendComment(comment)
         }
+        // The share sheet already added to the core's draft; the field shows it by itself.
+        if SharedDraftHandoff.take(host: browse.hostID, workspace: workspaceID, thread: threadID) {
+            model.input.notice = ComposerModel.addedToDraft
+        }
         if let request = ApprovalHandoff.take(host: browse.hostID, workspace: workspaceID, thread: threadID) {
             Task { _ = await model.decideFromNotification(request) }
         }

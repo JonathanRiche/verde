@@ -63,6 +63,8 @@ final class ChatCore: HostCore {
         new_chat: ManageNewChat(selection: ChatSelection(), catalogs: ChatCatalogs()),
         can_manage_workspaces: true, can_create_threads: true)
     var rejectDraft = false
+    /// The core has no room for more staged file bytes.
+    var rejectChunks = false
     /// Reply (`chat.reply_to.v1`): the composer projection's `can_reply` and pending `reply`
     /// (`composer_reply` saves or clears it); set them before launch.
     var canReply = false
@@ -125,12 +127,13 @@ final class ChatCore: HostCore {
     func setThreadLocked(_ name: String) { _thread = name }
     func operation(_ id: String, _ state: String, _ error: LocalError? = nil) { locked { setOperation(id, state, error) } }
 
-    /// The host took the pending send.
-    func completeSend() {
+    /// The host took the pending send, or refused it.
+    func completeSend(_ state: String = "succeeded", _ error: LocalError? = nil) {
         locked {
             guard let id = draftView?.send_operation?.intent_id else { return }
-            draftView?.send_operation = CoreOperation(intent_id: id, state: "succeeded", error: nil)
-            setOperation(id, "succeeded")
+            draftView?.send_operation = CoreOperation(intent_id: id, state: state, error: error)
+            if state == "succeeded" { draftView?.draft.attachments = [] }
+            setOperation(id, state, error)
         }
     }
 
@@ -216,6 +219,8 @@ final class ChatCore: HostCore {
         case .composer_select(let e):
             if holdSelection { heldSelection = e; setOperation(e.intent_id, "pending") }
             else { try saveSelection(e) }
+        case .draft_attachment_chunk(let e):
+            if rejectChunks && !e.data_base64.isEmpty { throw CoreBridgeError.status(5) }
         case .draft_set(let e):
             if rejectDraft { setOperation(e.intent_id, "failed", LocalError(code: "resource_limit", message: "Draft is too large.")); break }
             var view = try draftView ?? JSONDecoder().decode(ComposerQuery.self, from: SharedFixtures.data("d06", "composer-idle.json")).data!
