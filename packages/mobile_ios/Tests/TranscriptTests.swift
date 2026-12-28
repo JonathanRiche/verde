@@ -18,6 +18,28 @@ final class TailGeometryTests: XCTestCase {
         let noise = TailGeometry(offset: 600.2, insetTop: 0, insetBottom: 0, content: 1200.2, container: 600)
         XCTAssertEqual(before, noise)
     }
+
+    func testCancelledPendingAnchorDoesNotClearReplacementToken() {
+        var gate = TailPendingGate()
+        let first = gate.begin(contentGrew: false)
+        let second = gate.begin(contentGrew: true)
+        XCTAssertNotEqual(first, second)
+
+        // When the cancelled first task wakes up, it must not clear the newer growth task.
+        XCTAssertFalse(gate.complete(first, cancelled: true))
+        XCTAssertTrue(gate.active)
+        XCTAssertTrue(gate.isGrowth)
+
+        // Even an uncancelled stale completion cannot clear the replacement.
+        XCTAssertFalse(gate.complete(first, cancelled: false))
+        XCTAssertTrue(gate.active)
+        XCTAssertTrue(gate.isGrowth)
+
+        // The replacement completes and clears the gate cleanly.
+        XCTAssertTrue(gate.complete(second, cancelled: false))
+        XCTAssertFalse(gate.active)
+        XCTAssertFalse(gate.isGrowth)
+    }
 }
 
 /// Pure transcript rules over real K-11 core render results (shared Android fixtures, d06/README.md).

@@ -855,6 +855,34 @@ struct TailGeometry: Equatable {
     }
 }
 
+/// Tracks the active scheduled re-anchor token so a cancelled older sleep cannot
+/// clear a newer pending anchor's state when it resumes.
+struct TailPendingGate {
+    private(set) var token: UInt64 = 0
+    private(set) var active = false
+    private(set) var isGrowth = false
+
+    mutating func begin(contentGrew: Bool) -> UInt64 {
+        token &+= 1
+        active = true
+        isGrowth = contentGrew
+        return token
+    }
+
+    mutating func cancel() {
+        token &+= 1
+        active = false
+        isGrowth = false
+    }
+
+    mutating func complete(_ finishedToken: UInt64, cancelled: Bool) -> Bool {
+        guard !cancelled, finishedToken == token else { return false }
+        active = false
+        isGrowth = false
+        return true
+    }
+}
+
 /// Bookkeeping that must not re-render the transcript: writing it on every scroll frame (as
 /// `@State`) re-evaluated the scroll view inside its own layout pass.
 @available(iOS 18.0, *)
@@ -863,7 +891,7 @@ private final class TailState {
     var geometry: TailGeometry?
     var allowance = tailReanchors
     var pending: Task<Void, Never>?
-    var pendingIsGrowth = false
+    var gate = TailPendingGate()
 }
 
 @available(iOS 18.0, *)
@@ -880,7 +908,7 @@ private struct TailFollowerGeometry: ViewModifier {
             .onScrollPhaseChange { _, next in
                 tail.phase = next
                 // Dragging the transcript puts the keyboard away (I3-5).
-                if next == .interacting { if follow { follow = false }; tail.pending?.cancel(); dismissKeyboard() }
+                if next == .interacting { if follow { follow = false }; tail.pending?.cancel(); tail.pending = nil; tail.gate.cancel(); dismissKeyboard() }
                 if next == .idle, !follow, abs(tail.geometry?.gap ?? 0) <= bottomSlack { follow = true }
             }
             .onScrollGeometryChange(for: TailGeometry.self) { g in
@@ -900,10 +928,10 @@ private struct TailFollowerGeometry: ViewModifier {
                 schedule(contentGrew: contentGrew)
             }
             .onChange(of: follow) { _, following in
-                if following { tail.allowance = tailReanchors } else { tail.pending?.cancel(); tail.pending = nil; tail.pendingIsGrowth = false }
+                if following { tail.allowance = tailReanchors } else { tail.pending?.cancel(); tail.pending = nil; tail.gate.cancel() }
             }
             .onChange(of: output) { tail.allowance = tailReanchors }
-            .onDisappear { tail.pending?.cancel(); tail.pending = nil; tail.pendingIsGrowth = false }
+            .onDisappear { tail.pending?.cancel(); tail.pending = nil; tail.gate.cancel() }
     }
 
     /// Re-anchors while following the bottom. Streaming content growth runs on a bounded
@@ -913,22 +941,22 @@ private struct TailFollowerGeometry: ViewModifier {
         guard follow, tail.phase == .idle, abs(tail.geometry?.gap ?? 0) > bottomSlack else {
             tail.pending?.cancel()
             tail.pending = nil
-            tail.pendingIsGrowth = false
+            tail.gate.cancel()
             return
         }
-        if contentGrew, tail.pending != nil, tail.pendingIsGrowth {
+        if contentGrew, tail.gate.active, tail.gate.isGrowth {
             // A growth anchor is already queued; let it fire instead of starving on rapid frames.
             return
         }
         tail.pending?.cancel()
         let tail = tail
-        tail.pendingIsGrowth = contentGrew
+        let token = tail.gate.begin(contentGrew: contentGrew)
         let delay = contentGrew ? tailGrowthCadence : tailSettle
         tail.pending = Task { @MainActor in
             try? await Task.sleep(for: delay)
+            guard tail.gate.complete(token, cancelled: Task.isCancelled) else { return }
             tail.pending = nil
-            tail.pendingIsGrowth = false
-            guard !Task.isCancelled, follow, tail.phase == .idle, abs(tail.geometry?.gap ?? 0) > bottomSlack else { return }
+            guard follow, tail.phase == .idle, abs(tail.geometry?.gap ?? 0) > bottomSlack else { return }
             if tail.allowance > 0 {
                 tail.allowance -= 1
                 // The panel animates its width; a corrective scroll must land immediately
