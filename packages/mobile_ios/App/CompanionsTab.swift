@@ -228,7 +228,8 @@ struct CompanionsTabScreen: View {
             }
             .navigationDestination(for: String.self) { id in
                 CompanionMainScreen(model: model, browse: browse, voice: voice, live: live, companionID: id,
-                                    open: open, settings: settings, create: create, onHosts: onHosts)
+                                    open: open, settings: settings, create: create, onHosts: onHosts,
+                                    onSwitch: { targetID in path = switchedCompanionPath(path, to: targetID) })
                     .toolbarRole(.editor)
                     .minimalBackTitle()
             }
@@ -444,6 +445,14 @@ func companionCardAccessibilityLabel(_ row: CompanionRow, info: CompanionCardInf
 
 // MARK: - Companion screen
 
+/// Replaces the currently shown companion at the top of the navigation path.
+func switchedCompanionPath(_ path: [String], to companionID: String) -> [String] {
+    guard !path.isEmpty else { return [companionID] }
+    var next = path
+    next[next.count - 1] = companionID
+    return next
+}
+
 /// The full companion view: pills, the six sections and the conversation with its composer.
 struct CompanionMainScreen: View {
     let model: CompanionModel
@@ -455,6 +464,7 @@ struct CompanionMainScreen: View {
     let settings: () -> Void
     var create: (() -> Void)? = nil
     let onHosts: () -> Void
+    var onSwitch: ((String) -> Void)? = nil
     @State private var tab = CompanionMainTab.chat
     /// Keeps the tab when the companion moves between its sheet and pane.
     @Environment(\.companionSurface) private var surface
@@ -539,11 +549,11 @@ struct CompanionMainScreen: View {
                             onSelect: { item in
                                 switcherOpen = false
                                 guard !item.isCurrent else { return }
-                                if let surface {
-                                    surface.flushActiveDraft()
-                                    if !surface.browserPath.isEmpty {
-                                        surface.browserPath[surface.browserPath.count - 1] = item.companionID
-                                    }
+                                surface?.flushActiveDraft()
+                                if let onSwitch {
+                                    onSwitch(item.companionID)
+                                } else if let surface {
+                                    surface.browserPath = switchedCompanionPath(surface.browserPath, to: item.companionID)
                                 }
                                 Task { await model.select(item.companionID) }
                             },

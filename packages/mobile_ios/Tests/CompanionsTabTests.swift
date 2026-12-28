@@ -235,4 +235,10 @@ final class CompanionsTabTests: XCTestCase {
         XCTAssertEqual(companionCardTitle(card, name: "Juniper"), "Juniper wants to change: Autonomy to Autonomous")
         XCTAssertEqual(CompanionIntent.tag(.selfChangeResolve), "companion_self_change_resolve")
     }
+
+    func testSwitchedCompanionPathReplacesTopOfStack() {
+        XCTAssertEqual(switchedCompanionPath(["cmp_a"], to: "cmp_b"), ["cmp_b"])
+        XCTAssertEqual(switchedCompanionPath(["cmp_root", "cmp_a"], to: "cmp_b"), ["cmp_root", "cmp_b"])
+        XCTAssertEqual(switchedCompanionPath([], to: "cmp_b"), ["cmp_b"])
+    }
 }
