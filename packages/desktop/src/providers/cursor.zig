@@ -761,11 +761,28 @@ fn appendCursorReasoningModel(
     var values: [CURSOR_REASONING_VALUES.len][]const u8 = undefined;
     var values_len: usize = 0;
     const default_index: ?usize = rawModelIndex(raw_models, base_id);
+    const base_fast_id = try std.fmt.allocPrint(allocator, "{s}-fast", .{base_id});
+    defer allocator.free(base_fast_id);
+    const fast_default_index: ?usize = rawModelIndex(raw_models, base_fast_id);
     var first_variant_index: ?usize = null;
     var clean_name_index: ?usize = null;
     var medium_index: ?usize = null;
     var high_index: ?usize = null;
+    var fast_first_variant_index: ?usize = null;
+    var fast_clean_name_index: ?usize = null;
+    var fast_medium_index: ?usize = null;
+    var fast_high_index: ?usize = null;
+    var has_normal_variant = default_index != null;
     var fast_supported = false;
+
+    for (CURSOR_REASONING_VALUES) |value| {
+        const variant_id = try std.fmt.allocPrint(allocator, "{s}-{s}", .{ base_id, value });
+        defer allocator.free(variant_id);
+        if (rawModelIndex(raw_models, variant_id) != null) {
+            has_normal_variant = true;
+            break;
+        }
+    }
 
     for (CURSOR_REASONING_VALUES) |value| {
         const variant_id = try std.fmt.allocPrint(allocator, "{s}-{s}", .{ base_id, value });
@@ -777,7 +794,19 @@ fn appendCursorReasoningModel(
             if (clean_name_index == null and !modelNameEndsWithReasoningValue(raw_models[index].name, value)) clean_name_index = index;
             if (std.mem.eql(u8, value, "medium")) medium_index = index;
             if (std.mem.eql(u8, value, "high")) high_index = index;
-        } else if (std.mem.eql(u8, value, "medium") and default_index != null) {
+            continue;
+        }
+        const variant_fast_id = try std.fmt.allocPrint(allocator, "{s}-{s}-fast", .{ base_id, value });
+        defer allocator.free(variant_fast_id);
+        const fast_index = if (has_normal_variant) null else rawModelIndex(raw_models, variant_fast_id);
+        if (fast_index) |index| {
+            if (fast_first_variant_index == null) fast_first_variant_index = index;
+            values[values_len] = value;
+            values_len += 1;
+            if (fast_clean_name_index == null and !modelNameEndsWithReasoningValue(raw_models[index].name, value)) fast_clean_name_index = index;
+            if (std.mem.eql(u8, value, "medium")) fast_medium_index = index;
+            if (std.mem.eql(u8, value, "high")) fast_high_index = index;
+        } else if (std.mem.eql(u8, value, "medium") and (default_index != null or (!has_normal_variant and fast_default_index != null))) {
             values[values_len] = value;
             values_len += 1;
         }
@@ -792,7 +821,20 @@ fn appendCursorReasoningModel(
         }
     }
 
-    const selected_index = default_index orelse clean_name_index orelse medium_index orelse high_index orelse first_variant_index orelse unreachable;
+    // Prefer non-fast variants over fast-only fallbacks so mixed groups keep
+    // their normal representative, and fall back to fast variants (trying
+    // `<base>-fast` only when no non-fast model exists) without panicking.
+    const selected_index = default_index orelse
+        clean_name_index orelse
+        medium_index orelse
+        high_index orelse
+        first_variant_index orelse
+        fast_default_index orelse
+        fast_clean_name_index orelse
+        fast_medium_index orelse
+        fast_high_index orelse
+        fast_first_variant_index orelse
+        return;
     const selected = raw_models[selected_index];
     try appendReasoningModel(
         allocator,
@@ -912,8 +954,14 @@ fn cursorModelArgAlloc(allocator: std.mem.Allocator, model: []const u8, params_j
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    const model_reasoning = stripReasoningSuffix(model);
-    try out.appendSlice(allocator, if (reasoning != null and model_reasoning != null) model_reasoning.?.base_id else model);
+    // Strip `-fast` before adjusting the reasoning suffix so fast-only models
+    // produce `<base>-<level>-fast` rather than `<base>-fast-<level>`.
+    const model_fast_base = stripFastSuffix(model);
+    const model_without_fast = model_fast_base orelse model;
+    const model_reasoning = stripReasoningSuffix(model_without_fast);
+    // A listed model ends in `-fast` only when it has no slower variant.
+    const keep_fast = fast == true or model_fast_base != null;
+    try out.appendSlice(allocator, if (reasoning != null and model_reasoning != null) model_reasoning.?.base_id else model_without_fast);
     if (reasoning) |value| {
         const keep_unsuffixed_medium = model_reasoning == null and std.mem.eql(u8, value, "medium");
         if (!keep_unsuffixed_medium) {
@@ -921,7 +969,7 @@ fn cursorModelArgAlloc(allocator: std.mem.Allocator, model: []const u8, params_j
             try out.appendSlice(allocator, value);
         }
     }
-    if (fast == true and !std.mem.endsWith(u8, out.items, "-fast")) {
+    if (keep_fast and !std.mem.endsWith(u8, out.items, "-fast")) {
         try out.appendSlice(allocator, "-fast");
     }
     return try out.toOwnedSlice(allocator);
@@ -1395,4 +1443,73 @@ test "cursor supervised chats name the person's own rules that allow everything"
         try folders.put(file, case[0]);
         try folders.expectNotice(case[1], "project", supervisedNotice, .{});
     }
+}
+
+test "parseModelsTextAlloc keeps non-fast representative for mixed groups and valid ids for fast-only groups" {
+    const allocator = std.testing.allocator;
+
+    // Mixed group: non-fast high variant stays selected over `<base>-fast`.
+    const mixed = try parseModelsTextAlloc(allocator,
+        \\foo-fast - Foo Fast
+        \\foo-low - Foo Low
+        \\foo-high - Foo High
+        \\
+    );
+    defer provider_types.freeModelInfos(allocator, mixed);
+    try std.testing.expectEqual(@as(usize, 1), mixed.len);
+    try std.testing.expect(mixed[0].cursor_fast_supported);
+    try std.testing.expectEqualStrings("foo-high", mixed[0].model_id);
+    try std.testing.expectEqual(@as(usize, 2), mixed[0].cursor_reasoning_values.?.len);
+    try std.testing.expectEqualStrings("low", mixed[0].cursor_reasoning_values.?[0]);
+    try std.testing.expectEqualStrings("high", mixed[0].cursor_reasoning_values.?[1]);
+
+    // Fast-only group with `<base>-fast` + `<base>-high-fast` does not panic and builds valid CLI ids.
+    const fast_only = try parseModelsTextAlloc(allocator,
+        \\bar-fast - Bar Fast
+        \\bar-high-fast - Bar High
+        \\
+    );
+    defer provider_types.freeModelInfos(allocator, fast_only);
+    try std.testing.expectEqual(@as(usize, 1), fast_only.len);
+    try std.testing.expect(fast_only[0].cursor_fast_supported);
+    try std.testing.expectEqualStrings("bar-fast", fast_only[0].model_id);
+    try std.testing.expectEqual(@as(usize, 2), fast_only[0].cursor_reasoning_values.?.len);
+    try std.testing.expectEqualStrings("medium", fast_only[0].cursor_reasoning_values.?[0]);
+    try std.testing.expectEqualStrings("high", fast_only[0].cursor_reasoning_values.?[1]);
+
+    const high_arg = try cursorModelArgAlloc(allocator, fast_only[0].model_id, "[{\"id\":\"effort\",\"value\":\"high\"}]");
+    defer allocator.free(high_arg.?);
+    try std.testing.expectEqualStrings("bar-high-fast", high_arg.?);
+
+    const med_arg = try cursorModelArgAlloc(allocator, fast_only[0].model_id, "[{\"id\":\"effort\",\"value\":\"medium\"}]");
+    defer allocator.free(med_arg.?);
+    try std.testing.expectEqualStrings("bar-fast", med_arg.?);
+
+    // The composer sends "fast": false whenever Fast is off.
+    const slow_arg = try cursorModelArgAlloc(allocator, fast_only[0].model_id, "[{\"id\":\"fast\",\"value\":\"false\"}]");
+    defer allocator.free(slow_arg.?);
+    try std.testing.expectEqualStrings("bar-fast", slow_arg.?);
+
+    // A level that only exists as a fast variant is not offered next to a normal one.
+    const partly_fast = try parseModelsTextAlloc(allocator,
+        \\qux-high - Qux High
+        \\qux-medium - Qux Medium
+        \\qux-low-fast - Qux Low Fast
+        \\
+    );
+    defer provider_types.freeModelInfos(allocator, partly_fast);
+    for (partly_fast[0].cursor_reasoning_values.?) |value| try std.testing.expect(!std.mem.eql(u8, value, "low"));
+
+    // Fast-only reasoning variants without `<base>-fast` also build valid ids when switching levels.
+    const fast_variants = try parseModelsTextAlloc(allocator,
+        \\baz-low-fast - Baz Low
+        \\baz-high-fast - Baz High
+        \\
+    );
+    defer provider_types.freeModelInfos(allocator, fast_variants);
+    try std.testing.expectEqual(@as(usize, 1), fast_variants.len);
+    try std.testing.expectEqualStrings("baz-high-fast", fast_variants[0].model_id);
+    const low_arg = try cursorModelArgAlloc(allocator, fast_variants[0].model_id, "[{\"id\":\"effort\",\"value\":\"low\"}]");
+    defer allocator.free(low_arg.?);
+    try std.testing.expectEqualStrings("baz-low-fast", low_arg.?);
 }
