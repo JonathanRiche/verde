@@ -5,7 +5,11 @@ import XCTest
 final class PeerIntroCoordinatorTests: XCTestCase {
     private final class MemorySecureStorage: SecureStorage {
         var map: [String: Data] = [:]
-        func get(_ key: String) throws -> Data? { map[key] }
+        var locked = false
+        func get(_ key: String) throws -> Data? {
+            if locked { throw StorageError(code: .locked) }
+            return map[key]
+        }
         func put(_ key: String, value: Data) throws { map[key] = value }
         func delete(_ key: String) throws { map.removeValue(forKey: key) }
     }
@@ -310,6 +314,34 @@ final class PeerIntroCoordinatorTests: XCTestCase {
         XCTAssertTrue(richetech.lastGrantForce)
         XCTAssertTrue(sls.lastAcceptForce)
         XCTAssertEqual(restarted.links["sls"]?.first?.state, PeerIntroCoordinator.statePaired)
+    }
+
+    /// Only this phone still knows that both directions were revoked; neither host reports it.
+    func testNothingIsLinkedOrOverwrittenWhileTheRecordCannotBeRead() async throws {
+        let storage = MemorySecureStorage()
+        let sls = FakeHostNode(hostID: "sls", runtimeID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", label: "SLS")
+        let richetech = FakeHostNode(hostID: "richetech", runtimeID: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", label: "Richetech")
+        func revoked(_ from: FakeHostNode, _ to: FakeHostNode) -> PeerLedgerEntry {
+            PeerLedgerEntry(source_runtime_id: from.runtimeID, target_runtime_id: to.runtimeID, target_label: to.label,
+                            state: PeerIntroCoordinator.stateRevoked, attempts: 0, next_retry_ms: 0, updated_at_ms: 0)
+        }
+        let record = try JSONEncoder().encode(PeerIntroLedger(version: 1, entries: [revoked(sls, richetech), revoked(richetech, sls)]))
+        storage.map[PeerIntroCoordinator.ledgerKey] = record
+        let coordinator = PeerIntroCoordinator(storage: storage, client: FakeClient([sls, richetech]), nowMs: { 200_000 })
+        let bothReady = [
+            PeerHostCandidate(hostID: "sls", label: "SLS", ownership: HostOwnership.owned, paired: true, ready: true),
+            PeerHostCandidate(hostID: "richetech", label: "Richetech", ownership: HostOwnership.owned, paired: true, ready: true),
+        ]
+
+        storage.locked = true
+        await coordinator.reconcile(hosts: bothReady)
+        XCTAssertEqual([sls.grantCalls, richetech.grantCalls], [0, 0])
+        XCTAssertEqual(storage.map[PeerIntroCoordinator.ledgerKey], record)
+
+        storage.locked = false
+        await coordinator.reconcile(hosts: bothReady)
+        XCTAssertEqual([sls.grantCalls, richetech.grantCalls], [0, 0])
+        XCTAssertEqual(coordinator.links["sls"]?.first?.state, PeerIntroCoordinator.stateRevoked)
     }
 
     func testOlderHostWithoutCapabilitySurfacesUpdateHint() async {

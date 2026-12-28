@@ -275,14 +275,13 @@ final class PeerIntroCoordinator {
         forceSourceHostID: String?,
         forceTargetKey: String?
     ) async {
-
-        ensureLoaded()
         let now = nowMs()
         let owned = hosts.filter { HostOwnership.normalize($0.ownership) == HostOwnership.owned && $0.paired }
         if owned.count < 2 {
             publish([:])
             return
         }
+        guard ensureLoaded() else { return }
 
         struct HostSnapshot {
             let candidate: PeerHostCandidate
@@ -695,15 +694,19 @@ final class PeerIntroCoordinator {
         )
     }
 
-    private func ensureLoaded() {
-        guard !loaded else { return }
-        loaded = true
-        guard let raw = try? storage.get(Self.ledgerKey),
-              let decoded = try? JSONDecoder().decode(PeerIntroLedger.self, from: raw) else { return }
-        ledger.removeAll()
-        for entry in decoded.entries {
-            ledger[pairKey(entry.source_runtime_id, entry.target_runtime_id)] = entry
+    /// The saved record knows which links were revoked. False when it can't be read: nothing may be
+    /// introduced and nothing saved over it; the next run reads it again.
+    private func ensureLoaded() -> Bool {
+        if loaded { return true }
+        let raw: Data?
+        do { raw = try storage.get(Self.ledgerKey) } catch { return false }
+        if let raw, let decoded = try? JSONDecoder().decode(PeerIntroLedger.self, from: raw) {
+            for entry in decoded.entries {
+                ledger[pairKey(entry.source_runtime_id, entry.target_runtime_id)] = entry
+            }
         }
+        loaded = true
+        return true
     }
 
     private func persistLedger() {
