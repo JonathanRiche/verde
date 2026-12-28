@@ -410,7 +410,7 @@ struct CompanionSheet: View {
 
     private func content(_ active: CompanionRow) -> some View {
         VStack(spacing: 0) {
-            CompanionHeader(model: model, browse: browse, live: live, entry: active,
+            CompanionHeader(model: model, browse: browse, live: live, entry: active, hostMatches: hostMatches,
                             identity: navBarHidden ? identityButton(active) : nil,
                             panel: $surface.panel, showHome: showHome,
                             newCompanion: startCreating, selectCompanion: selectCompanion,
@@ -724,6 +724,8 @@ private struct CompanionHeader: View {
     let browse: BrowseModel
     let live: LiveVoice
     let entry: CompanionRow
+    /// False while the phone switches computers: the old one's companion can have the same id.
+    let hostMatches: Bool
     /// The avatar and name; nil while the navigation bar above holds them, right after Back.
     var identity: CompanionIdentityButton? = nil
     @Binding var panel: CompanionPanel?
@@ -754,7 +756,7 @@ private struct CompanionHeader: View {
         let working = (presence.state == .working || presence.state == .thinking) && running == 0
         let connected = presence.connected
         let online = browse.state.host?.phase == "ready" && browse.state.networkAvailable
-        let liveState = companionLiveButtonState(phase: live.phase, liveSupported: live.supported, online: online, isActive: model.active?.id == entry.id)
+        let liveState = companionLiveButtonState(phase: live.phase, liveSupported: live.supported, online: online, isActive: hostMatches && model.active?.id == entry.id)
         let suffix = companionHeaderSuffix(model)
         let target = companionHeaderPanel(needsYou: needs, running: running, working: working,
                                           failed: presence.failure, connected: connected, failedChats: model.failedCount)
