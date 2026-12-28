@@ -2181,7 +2181,7 @@ fn elicitationResponseAlloc(
     }
 
     var writer: std.Io.Writer.Allocating = .init(allocator);
-    errdefer writer.deinit();
+    defer writer.deinit();
     var stringify: std.json.Stringify = .{ .writer = &writer.writer, .options = .{} };
     try stringify.beginObject();
     try stringify.objectField("jsonrpc");
@@ -4058,4 +4058,64 @@ test "an ACP approval names the call it decides about" {
     var outside: Person = .{};
     try handlePermissionRequest(std.testing.allocator, TEST_HARNESS, other.value, .{ .prompt = "hi", .approval_policy = .on_request, .stream_context = &outside, .on_approval_request = Person.decide }, "own", null);
     try std.testing.expect(outside.asked == 1 and outside.kind == null);
+}
+
+test "elicitationResponseAlloc frees buffer on cancel and enum decline" {
+    const State = struct {
+        stop_after_prompt: bool = false,
+        stopped: bool = false,
+
+        fn decide(context: ?*anyopaque, _: provider_types.ApprovalRequest) provider_types.ApprovalDecision {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            if (self.stop_after_prompt) self.stopped = true;
+            return .deny;
+        }
+
+        fn shouldStop(context: ?*anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            return self.stopped;
+        }
+    };
+
+    const allocator = std.testing.allocator;
+    var enum_parsed = try std.json.parseFromSlice(std.json.Value, allocator,
+        \\{"message":"Pick one","requestedSchema":{"properties":{"choice":{"type":"string","enum":["a","b"]}}}}
+    , .{});
+    defer enum_parsed.deinit();
+
+    var decline_state: State = .{};
+    const declined = try elicitationResponseAlloc(
+        allocator,
+        TEST_HARNESS,
+        .chat,
+        .{ .integer = 11 },
+        enum_parsed.value,
+        .{
+            .prompt = "hi",
+            .approval_policy = .on_request,
+            .stream_context = &decline_state,
+            .on_approval_request = State.decide,
+            .on_should_stop = State.shouldStop,
+        },
+    );
+    defer allocator.free(declined);
+    try std.testing.expect(std.mem.indexOf(u8, declined, "\"action\":\"decline\"") != null);
+
+    var cancel_state: State = .{ .stop_after_prompt = true };
+    const cancelled = try elicitationResponseAlloc(
+        allocator,
+        TEST_HARNESS,
+        .chat,
+        .{ .integer = 12 },
+        enum_parsed.value,
+        .{
+            .prompt = "hi",
+            .approval_policy = .on_request,
+            .stream_context = &cancel_state,
+            .on_approval_request = State.decide,
+            .on_should_stop = State.shouldStop,
+        },
+    );
+    defer allocator.free(cancelled);
+    try std.testing.expect(std.mem.indexOf(u8, cancelled, "\"action\":\"cancel\"") != null);
 }
