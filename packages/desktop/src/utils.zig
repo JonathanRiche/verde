@@ -1047,6 +1047,49 @@ fn launchConfiguredEditorInLinuxTerminal(
     };
 }
 
+fn shellSingleQuoteAlloc(allocator: std.mem.Allocator, value: []const u8) std.mem.Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.append(allocator, '\'');
+    for (value) |ch| {
+        if (ch == '\'') {
+            try out.appendSlice(allocator, "'\\''");
+        } else {
+            try out.append(allocator, ch);
+        }
+    }
+    try out.append(allocator, '\'');
+    return out.toOwnedSlice(allocator);
+}
+
+fn buildMacTerminalAppleScriptAlloc(
+    allocator: std.mem.Allocator,
+    project_path: []const u8,
+    script: []const u8,
+) std.mem.Allocator.Error![]u8 {
+    const quoted_path = try shellSingleQuoteAlloc(allocator, project_path);
+    defer allocator.free(quoted_path);
+    const quoted_script = try shellSingleQuoteAlloc(allocator, script);
+    defer allocator.free(quoted_script);
+    const shell_command = try std.fmt.allocPrint(
+        allocator,
+        "cd {s}; sh -lc {s} verde-open-editor {s}",
+        .{ quoted_path, quoted_script, quoted_path },
+    );
+    defer allocator.free(shell_command);
+    const escaped_command = try escapeAppleScriptString(allocator, shell_command);
+    defer allocator.free(escaped_command);
+    return std.fmt.allocPrint(
+        allocator,
+        \\tell application "Terminal"
+        \\activate
+        \\do script "{s}"
+        \\end tell
+    ,
+        .{escaped_command},
+    );
+}
+
 fn launchConfiguredEditorInMacTerminal(
     allocator: std.mem.Allocator,
     project_path: []const u8,
@@ -1054,19 +1097,7 @@ fn launchConfiguredEditorInMacTerminal(
 ) OpenProjectError!void {
     if (!commandExists("osascript")) return error.LauncherUnavailable;
 
-    const escaped_path = try escapeAppleScriptString(allocator, project_path);
-    defer allocator.free(escaped_path);
-    const escaped_script = try escapeAppleScriptString(allocator, script);
-    defer allocator.free(escaped_script);
-    const apple_script = try std.fmt.allocPrint(
-        allocator,
-        \\tell application "Terminal"
-        \\activate
-        \\do script "cd \"{s}\"; {s} verde-open-editor \"{s}\""
-        \\end tell
-    ,
-        .{ escaped_path, escaped_script, escaped_path },
-    );
+    const apple_script = try buildMacTerminalAppleScriptAlloc(allocator, project_path, script);
     defer allocator.free(apple_script);
 
     return spawnDetached(allocator, &.{ "osascript", "-e", apple_script }, null);
@@ -1244,16 +1275,28 @@ fn openMacApplication(allocator: std.mem.Allocator, app_name: []const u8, projec
     return spawnDetached(allocator, &.{ "open", "-a", app_name, project_path }, project_path);
 }
 
+fn openKnownEditorPathWithLaunchers(
+    allocator: std.mem.Allocator,
+    working_dir: []const u8,
+    file_path: []const u8,
+    launchers: []const *const fn (std.mem.Allocator, []const u8, []const u8) OpenProjectError!void,
+) OpenProjectError!void {
+    for (launchers) |launcher| {
+        launcher(allocator, working_dir, file_path) catch |err| switch (err) {
+            error.LauncherUnavailable => continue,
+            else => return err,
+        };
+        return;
+    }
+    return error.LauncherUnavailable;
+}
+
 fn openKnownEditorPath(allocator: std.mem.Allocator, working_dir: []const u8, file_path: []const u8) OpenProjectError!void {
-    openCursorPath(allocator, working_dir, file_path) catch |err| switch (err) {
-        error.LauncherUnavailable => {},
-        else => return err,
-    };
-    openVsCodePath(allocator, working_dir, file_path) catch |err| switch (err) {
-        error.LauncherUnavailable => {},
-        else => return err,
-    };
-    return openZedPath(allocator, working_dir, file_path);
+    return openKnownEditorPathWithLaunchers(allocator, working_dir, file_path, &.{
+        openCursorPath,
+        openVsCodePath,
+        openZedPath,
+    });
 }
 
 pub fn revealFileInFileManager(allocator: std.mem.Allocator, file_path: []const u8) OpenProjectError!void {
@@ -2470,6 +2513,14 @@ fn decodeAppleScriptClipboardData(
     return decoded;
 }
 
+var clipboard_temp_seq: std.atomic.Value(u64) = .init(0);
+
+fn clipboardTempBaseAlloc(allocator: std.mem.Allocator, temp_dir: []const u8) std.mem.Allocator.Error![]u8 {
+    const timestamp_ms: u64 = @intCast(@max(platform_runtime.unixTimestampMs(), 0));
+    const seq = clipboard_temp_seq.fetchAdd(1, .monotonic);
+    return std.fmt.allocPrint(allocator, "{s}/clipboard-{d}-{d}-{d}", .{ temp_dir, platform_runtime.processId(), timestamp_ms, seq });
+}
+
 fn convertClipboardTiffToPng(
     allocator: std.mem.Allocator,
     capture: ClipboardImageCapture,
@@ -2484,11 +2535,14 @@ fn convertClipboardTiffToPng(
         else => return err,
     };
 
-    const timestamp_ms = @as(u64, @intCast(@max(@as(i64, 0), 0)));
-    const input_path = try std.fmt.allocPrint(allocator, "{s}/clipboard-{d}.tiff", .{ temp_dir, timestamp_ms });
+    const temp_base = try clipboardTempBaseAlloc(allocator, temp_dir);
+    defer allocator.free(temp_base);
+    const input_path = try std.fmt.allocPrint(allocator, "{s}.tiff", .{temp_base});
     defer allocator.free(input_path);
-    const output_path = try std.fmt.allocPrint(allocator, "{s}/clipboard-{d}.png", .{ temp_dir, timestamp_ms });
+    defer std.Io.Dir.deleteFileAbsolute(threaded.io(), input_path) catch {};
+    const output_path = try std.fmt.allocPrint(allocator, "{s}.png", .{temp_base});
     defer allocator.free(output_path);
+    defer std.Io.Dir.deleteFileAbsolute(threaded.io(), output_path) catch {};
 
     {
         var file = try std.Io.Dir.createFileAbsolute(threaded.io(), input_path, .{ .truncate = true });
@@ -2520,8 +2574,6 @@ fn convertClipboardTiffToPng(
         var reader = png_file.reader(threaded.io(), &read_buffer);
         break :png_bytes try reader.interface.readAlloc(allocator, @intCast(png_size.size));
     };
-    std.Io.Dir.deleteFileAbsolute(threaded.io(), input_path) catch {};
-    std.Io.Dir.deleteFileAbsolute(threaded.io(), output_path) catch {};
 
     return .{
         .bytes = png_bytes,
@@ -2846,4 +2898,58 @@ test "wayland prelude keeps the inherited display and never invents one" {
     defer allocator.free(unset.stdout);
     defer allocator.free(unset.stderr);
     try std.testing.expectEqualStrings("", unset.stdout);
+}
+
+test "macOS terminal editor script runs through sh -lc with quoted arguments" {
+    const allocator = std.testing.allocator;
+    const apple_script = try buildMacTerminalAppleScriptAlloc(
+        allocator,
+        "/tmp/o'neil \"proj\"",
+        "exec nvim \"$1\"",
+    );
+    defer allocator.free(apple_script);
+    try std.testing.expect(std.mem.indexOf(u8, apple_script, "sh -lc 'exec nvim \\\"$1\\\"' verde-open-editor '/tmp/o'\\\\''neil \\\"proj\\\"'") != null);
+}
+
+test "openKnownEditorPath stops after the first available launcher" {
+    const Recorder = struct {
+        var calls: usize = 0;
+
+        fn first(_: std.mem.Allocator, _: []const u8, _: []const u8) OpenProjectError!void {
+            calls += 1;
+        }
+
+        fn second(_: std.mem.Allocator, _: []const u8, _: []const u8) OpenProjectError!void {
+            calls += 10;
+        }
+
+        fn unavailable(_: std.mem.Allocator, _: []const u8, _: []const u8) OpenProjectError!void {
+            calls += 100;
+            return error.LauncherUnavailable;
+        }
+    };
+
+    Recorder.calls = 0;
+    try openKnownEditorPathWithLaunchers(std.testing.allocator, "/tmp", "/tmp/a.zig", &.{ Recorder.first, Recorder.second });
+    try std.testing.expectEqual(@as(usize, 1), Recorder.calls);
+
+    Recorder.calls = 0;
+    try openKnownEditorPathWithLaunchers(std.testing.allocator, "/tmp", "/tmp/a.zig", &.{ Recorder.unavailable, Recorder.first, Recorder.second });
+    try std.testing.expectEqual(@as(usize, 101), Recorder.calls);
+
+    Recorder.calls = 0;
+    try std.testing.expectError(
+        error.LauncherUnavailable,
+        openKnownEditorPathWithLaunchers(std.testing.allocator, "/tmp", "/tmp/a.zig", &.{Recorder.unavailable}),
+    );
+    try std.testing.expectEqual(@as(usize, 100), Recorder.calls);
+}
+
+test "clipboard temp path generator produces distinct paths" {
+    const allocator = std.testing.allocator;
+    const first = try clipboardTempBaseAlloc(allocator, "/tmp/test");
+    defer allocator.free(first);
+    const second = try clipboardTempBaseAlloc(allocator, "/tmp/test");
+    defer allocator.free(second);
+    try std.testing.expect(!std.mem.eql(u8, first, second));
 }
