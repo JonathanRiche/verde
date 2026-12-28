@@ -349,6 +349,102 @@ func highlighted(_ code: String, _ spans: [RenderSpan]) -> AttributedString {
 
 // MARK: - Views
 
+/// Rendered stable prefix paired with the exact prefix text it was parsed from.
+struct RenderedStableMarkdown {
+    let text: String
+    let result: RenderResult<[MdBlock]>
+}
+
+/// Rendered streaming tail paired with the stable prefix and tail text it was parsed from.
+struct RenderedTailMarkdown {
+    let stablePrefix: String
+    let text: String
+    let result: RenderResult<[MdBlock]>
+}
+
+/// Complete rendered frame for a streaming message: settled prefix blocks plus active tail blocks.
+struct StreamingMarkdownFrame: Equatable {
+    let stable: [MdBlock]
+    let tail: [MdBlock]
+
+    var isEmpty: Bool { stable.isEmpty && tail.isEmpty }
+    var allBlocks: [MdBlock] { stable + tail }
+}
+
+/// What `MarkdownText` renders while streaming.
+enum StreamingMarkdownDisplay: Equatable {
+    case rendered(stable: [MdBlock], tail: [MdBlock])
+    case plain
+}
+
+/// Returns a complete `(stable, tail)` frame only when both halves match the current `split`.
+/// A tail parsed under the same `split.stable` stays valid while the tail grows token-by-token.
+func completeStreamingMarkdownFrame(
+    split: (stable: String, tail: String),
+    cachedStable: [MdBlock]?,
+    cachedTail: [MdBlock]?,
+    renderedStable: RenderedStableMarkdown?,
+    renderedTail: RenderedTailMarkdown?
+) -> StreamingMarkdownFrame? {
+    let stableBlocks: [MdBlock]?
+    if split.stable.isEmpty {
+        stableBlocks = []
+    } else if let cachedStable {
+        stableBlocks = cachedStable
+    } else if let renderedStable, renderedStable.text == split.stable {
+        stableBlocks = renderedStable.result.value
+    } else {
+        stableBlocks = nil
+    }
+
+    let tailBlocks: [MdBlock]?
+    if split.tail.isEmpty {
+        tailBlocks = []
+    } else if let cachedTail {
+        tailBlocks = cachedTail
+    } else if let renderedTail, renderedTail.stablePrefix == split.stable {
+        tailBlocks = renderedTail.result.value
+    } else {
+        tailBlocks = nil
+    }
+
+    guard let sBlocks = stableBlocks, let tBlocks = tailBlocks else { return nil }
+    return StreamingMarkdownFrame(stable: sBlocks, tail: tBlocks)
+}
+
+/// Resolves streaming display blocks:
+/// - Renders the current `(stable, tail)` once both halves are ready for `split`.
+/// - Falls back to plain text if the current `split`'s parse explicitly returned `nil` (e.g. oversized).
+/// - Otherwise holds `lastComplete` so paragraph splits never hide or duplicate earlier paragraphs.
+func resolveStreamingMarkdownDisplay(
+    split: (stable: String, tail: String),
+    cachedStable: [MdBlock]?,
+    cachedTail: [MdBlock]?,
+    renderedStable: RenderedStableMarkdown?,
+    renderedTail: RenderedTailMarkdown?,
+    lastComplete: StreamingMarkdownFrame?
+) -> StreamingMarkdownDisplay {
+    if let frame = completeStreamingMarkdownFrame(
+        split: split,
+        cachedStable: cachedStable,
+        cachedTail: cachedTail,
+        renderedStable: renderedStable,
+        renderedTail: renderedTail
+    ) {
+        return .rendered(stable: frame.stable, tail: frame.tail)
+    }
+    let stableFailed = !split.stable.isEmpty && cachedStable == nil
+        && renderedStable?.text == split.stable && renderedStable?.result.value == nil
+    let tailFailed = !split.tail.isEmpty && cachedTail == nil
+        && renderedTail?.stablePrefix == split.stable && renderedTail?.text == split.tail
+        && renderedTail?.result.value == nil
+    if stableFailed || tailFailed { return .plain }
+    if let lastComplete, !lastComplete.isEmpty {
+        return .rendered(stable: lastComplete.stable, tail: lastComplete.tail)
+    }
+    return .plain
+}
+
 /// Renders `text` from the core's markdown AST, falling back to the literal source.
 struct MarkdownText: View {
     let text: String
@@ -358,9 +454,11 @@ struct MarkdownText: View {
     var previews = false
     @Environment(\.compactChat) private var compact
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var result: RenderResult<[MdBlock]>?
-    @State private var stableResult: RenderResult<[MdBlock]>?
-    @State private var requested: String?
+    @State private var settledResult: RenderResult<[MdBlock]>?
+    @State private var renderedTail: RenderedTailMarkdown?
+    @State private var renderedStable: RenderedStableMarkdown?
+    @State private var lastComplete: StreamingMarkdownFrame?
+    @State private var requested: (body: String, stablePrefix: String)?
     @State private var rendering: Task<Void, Never>?
     @State private var stableRequested: String?
     @State private var stableRendering: Task<Void, Never>?
@@ -393,8 +491,9 @@ struct MarkdownText: View {
             if !streaming {
                 // A newer body keeps showing the previous render until its own arrives (no plain flash
                 // while streaming); a cached render is used at once.
-                let current = model.cachedMarkdown(text) ?? result
-                if let blocks = current?.value {
+                let current = model.cachedMarkdown(text) ?? settledResult
+                let blocks: [MdBlock]? = current?.value ?? (current == nil ? lastComplete?.allBlocks : nil)
+                if let blocks {
                     let media = previews ? mediaCitations(blocks) : []
                     if media.isEmpty {
                         MarkdownBlocks(blocks: blocks, source: model).accessibilityIdentifier("markdown")
@@ -433,12 +532,18 @@ struct MarkdownText: View {
     private var streamingContent: some View {
         let visible = visibleText
         let split = splitStreamingMarkdown(visible)
-        let stableCurrent: RenderResult<[MdBlock]>? = split.stable.isEmpty ? nil : (model.cachedMarkdown(split.stable) ?? stableResult)
-        let tailCurrent: RenderResult<[MdBlock]>? = split.tail.isEmpty ? nil : (model.cachedMarkdown(split.tail) ?? result)
-        let stableBlocks = split.stable.isEmpty ? [] : stableCurrent?.value
-        let tailBlocks = split.tail.isEmpty ? [] : tailCurrent?.value
+        let cachedStable = split.stable.isEmpty ? nil : model.cachedMarkdown(split.stable)?.value
+        let cachedTail = split.tail.isEmpty ? nil : model.cachedMarkdown(split.tail)?.value
 
-        if let sBlocks = stableBlocks, let tBlocks = tailBlocks {
+        switch resolveStreamingMarkdownDisplay(
+            split: split,
+            cachedStable: cachedStable,
+            cachedTail: cachedTail,
+            renderedStable: renderedStable,
+            renderedTail: renderedTail,
+            lastComplete: lastComplete
+        ) {
+        case .rendered(let sBlocks, let tBlocks):
             VStack(alignment: .leading, spacing: 6) {
                 if !sBlocks.isEmpty {
                     MarkdownBlocks(blocks: sBlocks, source: model, streaming: false)
@@ -448,10 +553,7 @@ struct MarkdownText: View {
                 }
             }
             .accessibilityIdentifier("markdown")
-        } else if let fallback = result?.value {
-            // Keep showing the previous rendered AST on the first paragraph split so there is no plain flash.
-            MarkdownBlocks(blocks: fallback, source: model, streaming: true).accessibilityIdentifier("markdown")
-        } else {
+        case .plain:
             Text(visible).font(VerdeTheme.ui(compact ? 14 : 15)).textSelection(.enabled).accessibilityIdentifier("plain-text")
         }
     }
@@ -511,7 +613,7 @@ struct MarkdownText: View {
     private func scheduleVisible(_ source: String, isStreaming: Bool, revealed: Int) {
         if !isStreaming {
             stableRequested = nil
-            scheduleTail(source, isStreaming: false)
+            scheduleTail(source, isStreaming: false, stablePrefix: "")
             return
         }
         let split = splitStreamingMarkdown(visibleTextFor(source, isStreaming: true, revealed: revealed))
@@ -521,16 +623,34 @@ struct MarkdownText: View {
             stableRequested = nil
         }
         if !split.tail.isEmpty {
-            scheduleTail(split.tail, isStreaming: true)
+            scheduleTail(split.tail, isStreaming: true, stablePrefix: split.stable)
         } else {
             requested = nil
+        }
+        updateLastComplete()
+    }
+
+    private func updateLastComplete() {
+        guard latestStreaming else { return }
+        let split = splitStreamingMarkdown(visibleTextFor(latestText, isStreaming: true, revealed: revealedLen))
+        let cachedStable = split.stable.isEmpty ? nil : model.cachedMarkdown(split.stable)?.value
+        let cachedTail = split.tail.isEmpty ? nil : model.cachedMarkdown(split.tail)?.value
+        if let frame = completeStreamingMarkdownFrame(
+            split: split,
+            cachedStable: cachedStable,
+            cachedTail: cachedTail,
+            renderedStable: renderedStable,
+            renderedTail: renderedTail
+        ) {
+            lastComplete = frame
         }
     }
 
     private func scheduleStable(_ prefix: String) {
         if let cached = model.cachedMarkdown(prefix) {
-            stableResult = cached
+            renderedStable = RenderedStableMarkdown(text: prefix, result: cached)
             stableRequested = nil
+            updateLastComplete()
             return
         }
         stableRequested = prefix
@@ -540,26 +660,32 @@ struct MarkdownText: View {
                 stableRequested = nil
                 let decoded = await model.markdown(next)
                 guard !Task.isCancelled else { return }
-                stableResult = decoded
+                renderedStable = RenderedStableMarkdown(text: next, result: decoded)
+                updateLastComplete()
             }
             stableRendering = nil
         }
     }
 
-    private func scheduleTail(_ body: String, isStreaming: Bool) {
+    private func scheduleTail(_ body: String, isStreaming: Bool, stablePrefix: String) {
         if !isStreaming, let cached = model.cachedMarkdown(body) {
-            result = cached
+            settledResult = cached
             requested = nil
             return
         }
-        requested = body
+        requested = (body, stablePrefix)
         guard rendering == nil else { return }
         rendering = Task { @MainActor in
             while let next = requested, !Task.isCancelled {
                 requested = nil
-                let decoded = isStreaming ? await model.markdownStreaming(next) : await model.markdown(next)
+                let decoded = isStreaming ? await model.markdownStreaming(next.body) : await model.markdown(next.body)
                 guard !Task.isCancelled else { return }
-                result = decoded
+                if isStreaming {
+                    renderedTail = RenderedTailMarkdown(stablePrefix: next.stablePrefix, text: next.body, result: decoded)
+                    updateLastComplete()
+                } else {
+                    settledResult = decoded
+                }
             }
             rendering = nil
         }

@@ -76,4 +76,96 @@ final class StreamRevealTests: XCTestCase {
         let blocks = markdownBlocks(nodes)
         XCTAssertEqual(blocks.count, 1)
     }
+
+    func testStreamingDisplayHoldsPreviousCompleteFrameAcrossParagraphSplits() {
+        let p1: [MdBlock] = [.paragraph(AttributedString("First paragraph."))]
+        let p2: [MdBlock] = [.paragraph(AttributedString("Second paragraph."))]
+        let p3: [MdBlock] = [.paragraph(AttributedString("Third paragraph."))]
+
+        // Frame 1: single paragraph rendered.
+        let split1 = splitStreamingMarkdown("First paragraph.")
+        let tail1 = RenderedTailMarkdown(stablePrefix: "", text: split1.tail, result: RenderResult(p1))
+        let frame1 = completeStreamingMarkdownFrame(
+            split: split1, cachedStable: nil, cachedTail: nil, renderedStable: nil, renderedTail: tail1
+        )
+        XCTAssertEqual(frame1, StreamingMarkdownFrame(stable: [], tail: p1))
+
+        // First paragraph split: tail ("Second paragraph.") finishes before stable ("First paragraph.").
+        // Display must keep showing frame1 instead of dropping "First paragraph." and showing only p2.
+        let split2 = splitStreamingMarkdown("First paragraph.\n\nSecond paragraph.")
+        let tail2 = RenderedTailMarkdown(stablePrefix: split2.stable, text: split2.tail, result: RenderResult(p2))
+        XCTAssertEqual(
+            resolveStreamingMarkdownDisplay(
+                split: split2, cachedStable: nil, cachedTail: nil,
+                renderedStable: nil, renderedTail: tail2, lastComplete: frame1
+            ),
+            .rendered(stable: [], tail: p1)
+        )
+
+        // Once stable ("First paragraph.") finishes, both halves advance together.
+        let stable2 = RenderedStableMarkdown(text: split2.stable, result: RenderResult(p1))
+        let frame2 = completeStreamingMarkdownFrame(
+            split: split2, cachedStable: nil, cachedTail: nil, renderedStable: stable2, renderedTail: tail2
+        )
+        XCTAssertEqual(frame2, StreamingMarkdownFrame(stable: p1, tail: p2))
+        XCTAssertEqual(
+            resolveStreamingMarkdownDisplay(
+                split: split2, cachedStable: nil, cachedTail: nil,
+                renderedStable: stable2, renderedTail: tail2, lastComplete: frame1
+            ),
+            .rendered(stable: p1, tail: p2)
+        )
+
+        // Second paragraph split: tail ("Third paragraph.") finishes before stable ("First\n\nSecond").
+        // Must hold frame2 (p1 + p2), never mixing stale stable2 (p1) with new tail3 (p3) and hiding p2.
+        let split3 = splitStreamingMarkdown("First paragraph.\n\nSecond paragraph.\n\nThird paragraph.")
+        let tail3 = RenderedTailMarkdown(stablePrefix: split3.stable, text: split3.tail, result: RenderResult(p3))
+        XCTAssertEqual(
+            resolveStreamingMarkdownDisplay(
+                split: split3, cachedStable: nil, cachedTail: nil,
+                renderedStable: stable2, renderedTail: tail3, lastComplete: frame2
+            ),
+            .rendered(stable: p1, tail: p2)
+        )
+
+        // Conversely, if stable ("First\n\nSecond") finishes before tail ("Third"), must hold frame2
+        // instead of duplicating p2 from stale tail2.
+        let stable3 = RenderedStableMarkdown(text: split3.stable, result: RenderResult(p1 + p2))
+        XCTAssertEqual(
+            resolveStreamingMarkdownDisplay(
+                split: split3, cachedStable: nil, cachedTail: nil,
+                renderedStable: stable3, renderedTail: tail2, lastComplete: frame2
+            ),
+            .rendered(stable: p1, tail: p2)
+        )
+
+        // Once both halves for split3 match, display advances cleanly to p1 + p2 + p3.
+        XCTAssertEqual(
+            resolveStreamingMarkdownDisplay(
+                split: split3, cachedStable: nil, cachedTail: nil,
+                renderedStable: stable3, renderedTail: tail3, lastComplete: frame2
+            ),
+            .rendered(stable: p1 + p2, tail: p3)
+        )
+
+        // Token-by-token growth within the same stable prefix keeps updating without stalling.
+        let split3More = splitStreamingMarkdown("First paragraph.\n\nSecond paragraph.\n\nThird paragraph. More")
+        XCTAssertEqual(
+            resolveStreamingMarkdownDisplay(
+                split: split3More, cachedStable: nil, cachedTail: nil,
+                renderedStable: stable3, renderedTail: tail3, lastComplete: frame2
+            ),
+            .rendered(stable: p1 + p2, tail: p3)
+        )
+
+        // Explicit nil render (e.g. oversized prefix) degrades to plain text instead of freezing stale blocks.
+        let failedStable = RenderedStableMarkdown(text: split3.stable, result: RenderResult(nil))
+        XCTAssertEqual(
+            resolveStreamingMarkdownDisplay(
+                split: split3, cachedStable: nil, cachedTail: nil,
+                renderedStable: failedStable, renderedTail: tail3, lastComplete: frame2
+            ),
+            .plain
+        )
+    }
 }
