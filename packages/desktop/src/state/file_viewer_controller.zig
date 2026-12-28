@@ -2437,6 +2437,7 @@ test {
     _ = file_editor;
     _ = @import("herdr_types.zig");
     _ = @import("surface_controller.zig");
+    _ = @import("../ui/agent_prompt_popover.zig");
 }
 
 test "roots completion does not restart an in-flight remote skill read" {

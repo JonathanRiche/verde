@@ -139,6 +139,7 @@ pub fn open(state: *AppState, request: Request) void {
     field_scroll = 0.0;
     field_drag = false;
     goal_x = null;
+    visual_count = 0;
     is_open = true;
     state.markDirty();
 }
@@ -147,6 +148,7 @@ pub fn close(state: *AppState) void {
     if (!is_open) return;
     is_open = false;
     field_drag = false;
+    visual_count = 0;
     field.clear();
     state.markDirty();
 }
@@ -426,6 +428,14 @@ fn layoutVisualLines(text: []const u8, width: f32, font: f32) void {
     }
 }
 
+fn ensureVisualLines() void {
+    const width = if (field_text_rect.w > 1.0)
+        field_text_rect.w
+    else
+        @max(theme.scaledUi(CARD_W_UI - PAD_UI * 2.0 - FIELD_PAD_UI * 2.0), 1.0);
+    layoutVisualLines(field.value(), width, theme.scaledUi(FIELD_FONT_UI));
+}
+
 /// Visual line holding `offset`: the last one starting at or before it.
 fn visualLineOf(offset: usize) usize {
     var index: usize = 0;
@@ -436,14 +446,18 @@ fn visualLineOf(offset: usize) usize {
 }
 
 fn offsetInLine(index: usize, x: f32) usize {
+    if (visual_count == 0) return 0;
     const line = visual[@min(index, visual_count - 1)];
     const text = field.value();
+    const start = @min(line.start, text.len);
+    const end = @min(line.end, text.len);
     const font = theme.scaledUi(FIELD_FONT_UI);
-    const local = text_edit.offsetAtX(text[line.start..line.end], x, font, measurePrefix);
-    return line.start + local;
+    const local = text_edit.offsetAtX(text[start..end], x, font, measurePrefix);
+    return start + local;
 }
 
 fn offsetAtPoint(x: f32, y: f32) usize {
+    ensureVisualLines();
     if (visual_count == 0) return 0;
     const line_h = theme.scaledUi(FIELD_LINE_UI);
     const row = (y - field_text_rect.y + field_scroll) / line_h;
@@ -452,9 +466,12 @@ fn offsetAtPoint(x: f32, y: f32) usize {
 }
 
 fn caretX() f32 {
+    if (visual_count == 0) return 0.0;
     const line = visual[visualLineOf(field.cursor)];
     const text = field.value();
-    return prefixWidth(text[line.start..line.end], field.cursor - line.start, theme.scaledUi(FIELD_FONT_UI));
+    const start = @min(line.start, text.len);
+    const end = @min(line.end, text.len);
+    return prefixWidth(text[start..end], field.cursor -| start, theme.scaledUi(FIELD_FONT_UI));
 }
 
 // ------------------------------------------------------------------
@@ -474,6 +491,7 @@ pub fn handleKeyDown(state: *AppState, event: *const palette.event.KeyEvent) boo
         },
         .up, .down => if (!primary) {
             // Visual-line motion over the wrapped layout.
+            ensureVisualLines();
             const current = visualLineOf(field.cursor);
             const x = goal_x orelse caretX();
             const target: usize = if (event.key == .up)
@@ -809,4 +827,25 @@ fn queueIcon(state: *AppState, rect: palette.Rect, glyph: []const u8, fill: [4]f
         .w = @max(glyph_w, 1.0),
         .h = glyph_h,
     }, glyph, fill, font, .icon, clip);
+}
+
+test "caretX and offsetInLine handle empty or unrendered visual layout safely" {
+    defer {
+        field.deinit(std.testing.allocator);
+        visual_count = 0;
+        field_text_rect = .{};
+    }
+
+    visual_count = 0;
+    field_text_rect = .{};
+    field.clear();
+    try std.testing.expectEqual(@as(f32, 0.0), caretX());
+    try std.testing.expectEqual(@as(usize, 0), offsetInLine(0, 10.0));
+
+    _ = try field.insert(std.testing.allocator, "hello\nworld");
+    visual_count = 0;
+    ensureVisualLines();
+    try std.testing.expectEqual(@as(usize, 2), visual_count);
+    try std.testing.expect(caretX() > 0.0);
+    try std.testing.expectEqual(@as(usize, 0), offsetInLine(0, 0.0));
 }
