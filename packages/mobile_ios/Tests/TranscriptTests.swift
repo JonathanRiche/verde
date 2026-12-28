@@ -49,4 +49,45 @@ final class TranscriptRulesTests: XCTestCase {
         XCTAssertEqual(cited.line, 42)
         XCTAssertEqual(links.filter { $0.scheme == "https" }.map(\.absoluteString), ["https://ziglang.org/documentation/"])
     }
+
+    @MainActor
+    func testRenderUtilitiesWorkBeforeHostConnectsAndSkipNilCaching() async {
+        let hosts = HostsModel(storage: MemoryStorage(), cache: nil, deviceLabel: "Test phone") { _, _ in
+            fatalError("host should not be created")
+        }
+        let browse = BrowseModel(hosts: hosts)
+        let model = TranscriptModel(browse: browse, workspaceID: "ws-offline", threadID: "t-offline")
+        XCTAssertNil(model.host)
+
+        let md = await model.markdown("Hello **offline** world")
+        XCTAssertNotNil(md.value)
+        XCTAssertFalse(md.value?.isEmpty ?? true)
+        XCTAssertNotNil(model.cachedMarkdown("Hello **offline** world")?.value)
+
+        let streamingMd = await model.markdownStreaming("Hello **stream")
+        XCTAssertNotNil(streamingMd.value)
+        XCTAssertNil(model.cachedMarkdown("Hello **stream"), "streaming renders must not populate the LRU cache")
+
+        let spans = await model.highlight("let x = 1", language: "swift")
+        XCTAssertNotNil(spans.value)
+        XCTAssertNotNil(model.cachedHighlight("let x = 1", language: "swift")?.value)
+
+        let streamingSpans = await model.highlightStreaming("let y = 2", language: "swift")
+        XCTAssertNotNil(streamingSpans.value)
+        XCTAssertNil(model.cachedHighlight("let y = 2", language: "swift"))
+
+        let patch = "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n"
+        let diff = await model.diff(patch)
+        XCTAssertNotNil(diff.value)
+        XCTAssertNotNil(model.cachedDiff(patch)?.value)
+
+        let index = await model.index("VERDE_DIFF_V2\n")
+        XCTAssertNotNil(index.value)
+        XCTAssertNotNil(model.cachedIndex("VERDE_DIFF_V2\n")?.value)
+
+        let oversized = String(repeating: "a", count: TranscriptModel.maxRenderSelector + 1)
+        let overResult = await model.markdown(oversized)
+        XCTAssertNil(overResult.value)
+        XCTAssertNil(model.cachedMarkdown(oversized), "failed or oversized nil renders must not be cached")
+    }
 }
