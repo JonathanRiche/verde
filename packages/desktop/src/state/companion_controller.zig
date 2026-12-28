@@ -104,6 +104,12 @@ pub const HitAction = enum {
     skill_control,
     /// The open skill's text (click places the caret; drag selects).
     skill_text,
+    /// Files tab: a file in the list (index into the list).
+    shared_file_row,
+    /// Files tab filter chip (index is a `companion_files.Filter`).
+    shared_file_filter,
+    /// Files tab: asks again after an error.
+    shared_file_retry,
     /// R9 Rules tab control (index encodes control and item, see `companion_rules_panel`).
     rule_control,
     /// R9 rule editor text field.
@@ -858,6 +864,8 @@ pub const InspectorPage = enum { companion, workspace, chat_actions };
 pub const FullTab = enum {
     needs_you,
     activity,
+    /// Files and media shared in the companion's chat.
+    files,
     crew,
     routines,
     memory,
@@ -871,6 +879,7 @@ pub const FullTab = enum {
         return switch (self) {
             .needs_you => "Needs you",
             .activity => "Activity",
+            .files => "Files",
             .crew => "Crew",
             .routines => "Routines",
             .memory => "Memory",

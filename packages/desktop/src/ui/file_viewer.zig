@@ -1782,7 +1782,7 @@ pub fn wantsTextInput(state: *runtime.AppState) bool {
 // ------------------------------------------------------------------
 
 /// "12 B", "3.4 KB", "2.0 MB" (1024-based, matching web/mobile).
-fn formatSize(buffer: []u8, bytes: u64) []const u8 {
+pub fn formatSize(buffer: []u8, bytes: u64) []const u8 {
     const value: f64 = @floatFromInt(bytes);
     if (bytes < 1024) return std.fmt.bufPrint(buffer, "{d} B", .{bytes}) catch "";
     if (bytes < 1024 * 1024) return std.fmt.bufPrint(buffer, "{d:.1} KB", .{value / 1024.0}) catch "";

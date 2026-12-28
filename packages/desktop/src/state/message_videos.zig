@@ -42,7 +42,7 @@ pub const Videos = struct {
 var mutex: state_sync.Mutex = .{};
 var map: std.StringHashMapUnmanaged([]Video) = .empty;
 
-fn isVideo(name: []const u8, mime: []const u8) bool {
+pub fn isVideo(name: []const u8, mime: []const u8) bool {
     for ([_][]const u8{ "video/mp4", "video/x-m4v", "video/quicktime", "video/webm" }) |known| {
         if (std.ascii.eqlIgnoreCase(mime, known)) return true;
     }

@@ -815,6 +815,11 @@ pub fn openFileInViewerWith(self: anytype, abs_path: []const u8, placement: File
 /// opened (no workspace, or the file is outside its folders).
 fn openFileInViewerAt(self: anytype, abs_path: []const u8, line: ?usize) bool {
     const pane_id = openFilePane(self, abs_path, .auto) orelse return false;
+    // From a companion's chat: the tab lives in the user's own workspace.
+    if (selectedProjectIndex(self)) |project_index| if (self.project_controller.selected_index != project_index) {
+        self.focusWorkspaceOpenPaneFromSidebar(project_index, pane_id);
+        focusFilePane(self);
+    };
     const target = line orelse return true;
     // Only the text view has source lines (markdown renders, images draw).
     if (target == 0 or proto.kindForPath(abs_path) != .text) return true;

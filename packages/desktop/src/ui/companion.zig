@@ -24,6 +24,7 @@ const companion_art_data = @import("companion_art_data.zig");
 const rules_panel = @import("companion_rules_panel.zig");
 const memory_panel = @import("companion_memory_panel.zig");
 const skills_panel = @import("companion_skills_panel.zig");
+const files_panel = @import("companion_files_panel.zig");
 const crew_exchange = @import("crew_exchange.zig");
 const companion_chat_bits = @import("companion_chat_bits.zig");
 const skill_use_chips = @import("skill_use_chips.zig");
@@ -312,6 +313,7 @@ pub fn refreshHits(state: *runtime.AppState, width: f32, height: f32) void {
         // Still collects answers: a paired host's one request slot stays
         // taken until they are.
         skills_panel.tick(state, false);
+        files_panel.tick(state, false);
         return;
     }
     state.syncCompanionProjection();
@@ -323,6 +325,7 @@ pub fn refreshHits(state: *runtime.AppState, width: f32, height: f32) void {
     if (schedules.changed) state.markDirty();
     rules_panel.tick(state);
     skills_panel.tick(state, inspectorTabShown(state, .skills));
+    files_panel.tick(state, inspectorTabShown(state, .files));
     companion.frame_width = width;
     companion.frame_height = height;
     const geometry = computeGeometry(state, width, height);
@@ -409,7 +412,7 @@ pub fn handleMouseButton(state: *runtime.AppState, x: f32, y: f32, button: u8, d
     if (down and button == 1) {
         companion.main_focus_visible = false;
         if (result.action) |action| {
-            const grouped = action == .full_tab;
+            const grouped = action == .full_tab or action == .shared_file_filter;
             companion.main_focus = for (companion.main_stops[0..companion.main_stop_count]) |stop| {
                 if (stop.action == action and (grouped or stop.index == result.index)) break stop;
             } else null;
@@ -445,6 +448,7 @@ pub fn handleMouseButton(state: *runtime.AppState, x: f32, y: f32, button: u8, d
             .skill_row, .skill_control, .skill_text => if (down and button == 1) {
                 skills_panel.press(state, inspectorTabBody(state), action, result.index, x, y, clicks);
             },
+            .shared_file_row, .shared_file_filter, .shared_file_retry => if (down and button == 1) files_panel.activate(state, action, result.index),
             .rule_control, .rule_field, .rule_scope, .rule_pick => if (down and button == 1) {
                 const main = mainViewGeometry(state) orelse computeGeometry(state, companion.frame_width, companion.frame_height);
                 rules_panel.press(state, main.tab_body, action, result.index, x, y, clicks);
@@ -672,6 +676,11 @@ pub fn handleWheel(state: *runtime.AppState, x: f32, y: f32, wheel_y: f32) bool 
     }
     if (companion.menu == .none and wheel_geometry.right_panel.w > 0.0 and companion.full_tab == .skills and pointInRect(wheel_geometry.tab_body, x, y)) {
         skills_panel.scrollBy(delta);
+        refreshAfterKey(state);
+        return true;
+    }
+    if (companion.menu == .none and wheel_geometry.right_panel.w > 0.0 and companion.full_tab == .files and pointInRect(wheel_geometry.tab_body, x, y)) {
+        files_panel.scrollBy(delta);
         refreshAfterKey(state);
         return true;
     }
@@ -5116,6 +5125,7 @@ fn registerFullViewHits(state: *runtime.AppState, geometry: Geometry) void {
         .memory => memory_panel.registerHits(state, geometry.tab_body),
         .skills => skills_panel.registerHits(state, geometry.tab_body),
         .rules => rules_panel.registerHits(state, geometry.tab_body),
+        .files => files_panel.registerHits(state, geometry.tab_body),
         .activity => {},
     }
 }
@@ -5213,7 +5223,7 @@ pub fn handleMainViewKeyDown(state: *runtime.AppState, event: *const palette.eve
                 const main = mainViewGeometry(state) orelse computeGeometry(state, companion.frame_width, companion.frame_height);
                 rules_panel.revealFocus(companion.main_stops[next].rect, main.tab_body);
             }
-            revealSkillRow(state);
+            revealTabFocus(state);
         },
         .escape => if (companion.full_tab == .skills and skills_panel.isControl(companion.main_focus.?.action) and skills_panel.escape(state)) {
             // One layer closed: a question, the editor, or the open skill.
@@ -5248,7 +5258,14 @@ pub fn handleMainViewKeyDown(state: *runtime.AppState, event: *const palette.eve
             if (event.key == .home or event.key == .end) return true;
             if (companion.main_focus.?.action == .skill_row) {
                 skills_panel.moveRow(state, event.key == .down);
-                revealSkillRow(state);
+                revealTabFocus(state);
+                refreshAfterKey(state);
+                companion.main_focus_visible = true;
+                return true;
+            }
+            if (companion.main_focus.?.action == .shared_file_row) {
+                files_panel.moveRow(state, inspectorTabBody(state), event.key == .down);
+                revealTabFocus(state);
                 refreshAfterKey(state);
                 companion.main_focus_visible = true;
                 return true;
@@ -5260,6 +5277,8 @@ pub fn handleMainViewKeyDown(state: *runtime.AppState, event: *const palette.eve
             const focus = companion.main_focus.?;
             if (focus.action == .rule_scope) {
                 rules_panel.moveScope(state, event.key == .right);
+            } else if (focus.action == .shared_file_filter) {
+                files_panel.moveFilter(event.key == .right);
             } else if (focus.action == .rule_pick) {
                 rules_panel.movePick(state, event.key == .right);
             } else {
@@ -5296,10 +5315,11 @@ pub fn focusMainStop(state: *runtime.AppState, last: bool) bool {
     return true;
 }
 
-/// Scrolls the focused skill into view.
-fn revealSkillRow(state: *runtime.AppState) void {
+/// Scrolls the focused skill or file into view.
+fn revealTabFocus(state: *runtime.AppState) void {
     const focus = state.companion_controller.main_focus orelse return;
     if (focus.action == .skill_row) skills_panel.revealFocus(focus.rect, inspectorTabBody(state));
+    if (files_panel.isControl(focus.action)) files_panel.revealFocus(state, inspectorTabBody(state), focus.action, focus.rect);
 }
 
 fn refreshAfterKey(state: *runtime.AppState) void {
@@ -5344,6 +5364,7 @@ fn runMainAction(state: *runtime.AppState, action: controller.HitAction, index: 
         },
         .memory_file, .memory_save, .memory_text => memory_panel.activate(state, action, index),
         .skill_row, .skill_control, .skill_text => skills_panel.activate(state, action, index),
+        .shared_file_row, .shared_file_retry => files_panel.activate(state, action, index),
         // Scope chips are one stop; arrows pick, Enter/Space do nothing more.
         .rule_scope => {},
         .rule_control, .rule_field => rules_panel.activate(state, action, index),
@@ -5661,7 +5682,7 @@ fn fullTabLayout(state: *runtime.AppState, geometry: Geometry) FullTabLayout {
         .routines => {
             _ = layoutCards(state, &layout, body, body.y, proposalCard);
         },
-        .activity, .memory, .skills, .rules => {},
+        .activity, .files, .memory, .skills, .rules => {},
     }
     if (companion.full_tab == .crew) if (nextRoutine(state)) |schedule| {
         const card_h = 96.0 * s;
@@ -5854,6 +5875,7 @@ fn renderRightPanel(state: *runtime.AppState, geometry: Geometry) void {
             renderSchedules(state, geometry);
         },
         .activity => renderActivityTab(state, body),
+        .files => files_panel.render(state, body),
         .memory => memory_panel.render(state, body),
         .skills => skills_panel.render(state, body),
         .rules => rules_panel.render(state, body),
@@ -6262,6 +6284,10 @@ fn inspectorTabShown(state: *const runtime.AppState, tab: controller.FullTab) bo
 fn inspectorTabBody(state: *runtime.AppState) palette.Rect {
     const companion = &state.companion_controller;
     return (mainViewGeometry(state) orelse computeGeometry(state, companion.frame_width, companion.frame_height)).tab_body;
+}
+
+pub fn filesTabBody(state: *runtime.AppState) palette.Rect {
+    return inspectorTabBody(state);
 }
 
 fn releaseHiddenInspectorInput(state: *runtime.AppState) bool {
@@ -11500,4 +11526,75 @@ test "opened skills are chips in the side panel: folded tools keep them, and a c
     skillsFrame(&state);
     try std.testing.expectEqualStrings("my one", skills_panel.editorText());
     try std.testing.expect(skills_panel.isEditing());
+}
+
+test "files tab opens rows from the keyboard, asks for more at the end, and reports empty and old daemons" {
+    const files_store = @import("../state/companion_files.zig");
+    const allocator = std.testing.allocator;
+    theme.applyTheme(1.0);
+    var state: runtime.AppState = undefined;
+    try testState(allocator, &state);
+    defer deinitTestState(allocator, &state);
+    var storage: @typeInfo(@TypeOf(state.storage)).pointer.child = undefined;
+    storage.pref_path = "/nowhere";
+    state.storage = &storage;
+    state.media_previews = .{};
+    defer state.media_previews.deinit();
+    state.modal_image_path = null;
+    defer files_store.reset();
+    defer files_panel.reset();
+    defer daemon_features.resetForTesting();
+    _ = daemon_features.publish(.{ .known = true, .store = true, .companion_files = true });
+    addTestCompanion(&state, 0, "cmp_a", "Juniper");
+    openTestPanel(&state, 2000.0, 900.0);
+    const companion = &state.companion_controller;
+    companion.identity.name.set("Juniper");
+    companion.expanded = true;
+    companion.full_tab = .files;
+    files_panel.reset();
+    files_store.reset();
+    files_store.captureRequests();
+    const frame = struct {
+        fn run(app: *runtime.AppState) void {
+            files_panel.tick(app, inspectorTabShown(app, .files));
+            registerHits(app, computeGeometry(app, 2000.0, 900.0));
+            app.palette_overlay_batch.clear();
+            render(app, 2000.0, 900.0);
+        }
+    }.run;
+    frame(&state);
+    // Nothing to show on this page (a file that is not here): the next is read.
+    files_store.deliver("{\"result\":{\"files\":[{\"key\":\"/nowhere/x.md\",\"kind\":\"path\",\"name\":\"x.md\",\"path\":\"/nowhere/x.md\",\"state\":\"elsewhere\"}],\"next_cursor\":\"c1\"}}");
+    frame(&state);
+    try std.testing.expect(std.mem.indexOf(u8, files_store.lastRequest().?, "\"cursor\":\"c1\"") != null);
+    files_store.deliver(
+        \\{"result":{"files":[{"key":"/p/notes.md","kind":"path","name":"notes.md","path":"/p/notes.md","size":2048,"shared_by":"companion","earlier":true,"state":"available"},
+        \\{"key":"/p/gone.md","kind":"path","name":"gone.md","path":"/p/gone.md","shared_by":"user","state":"missing"},
+        \\{"key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","kind":"image","name":"image.png","path":"","mime":"image/png","shared_by":"user","state":"available"}],"next_cursor":null}}
+    );
+    frame(&state);
+    try expectSkillsText(&state, "Juniper · MD · 2.0 KB");
+    try expectSkillsText(&state, "You · No longer available");
+    try std.testing.expectEqual(@as(usize, 2), countHits(&state, .shared_file_row));
+    companion.main_focus = for (companion.main_stops[0..companion.main_stop_count]) |stop| {
+        if (stop.action == .shared_file_row) break stop;
+    } else return error.TestStopMissing;
+    const down: palette.event.KeyEvent = .{ .key = .down };
+    const enter: palette.event.KeyEvent = .{ .key = .@"return" };
+    // Past the missing one, which opens nothing.
+    try std.testing.expect(handleMainViewKeyDown(&state, &down));
+    try std.testing.expectEqual(@as(usize, 2), companion.main_focus.?.index);
+    try std.testing.expect(handleMainViewKeyDown(&state, &enter));
+    try std.testing.expectEqualStrings("verde-attachment:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", state.modal_image_path.?);
+    allocator.free(state.modal_image_path.?);
+    state.modal_image_path = null;
+
+    files_panel.activate(&state, .shared_file_filter, 1);
+    frame(&state);
+    files_store.deliver("{\"result\":{\"files\":[],\"next_cursor\":null}}");
+    frame(&state);
+    try expectSkillsText(&state, "Nothing from Juniper yet");
+    _ = daemon_features.publish(.{ .known = true, .store = true });
+    frame(&state);
+    try expectSkillsText(&state, "Update Verde on this machine to see shared files.");
 }

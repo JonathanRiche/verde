@@ -9992,7 +9992,7 @@ fn mediaTiles(state: *app_state.AppState, message_index: usize, message: app_sta
     if (!std.mem.eql(u8, state.currentThread().selectedRuntimeRoute().profile_id, chat_types.LOCAL_RUNTIME_PROFILE_ID)) return tiles;
     const now_ms = unixTimestampMs();
     for (attached.slice()) |*video| {
-        const entry = state.media_previews.touchStored(state.storage.pref_path, &video.id, video.name.slice(), now_ms) orelse continue;
+        const entry = state.media_previews.touchStored(state.storage.pref_path, &video.id, .video, video.name.slice(), now_ms) orelse continue;
         if (entry.status == .hidden) continue;
         tiles.entries[tiles.count] = entry;
         tiles.count += 1;
@@ -10159,7 +10159,7 @@ fn renderVideoMarks(state: *app_state.AppState, media: palette.Rect, entry: *con
 
 /// Images open as their link does. Verde has no video player, so videos
 /// always open in the system one.
-fn openMediaTile(state: *app_state.AppState, entry: *const media_previews.Entry) void {
+pub fn openMediaTile(state: *app_state.AppState, entry: *const media_previews.Entry) void {
     state.blurPaletteComposer();
     state.clearTranscriptMarkdownSelection();
     if (entry.name.len > 0) {

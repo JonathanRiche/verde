@@ -115,15 +115,19 @@ fn dirty() bool {
 
 // ---- per frame -------------------------------------------------------------------------
 
+/// The active companion and the daemon it lives on.
+pub fn activeTarget(state: *const runtime.AppState) store.Target {
+    var wanted: store.Target = .{};
+    const active = state.companion_roster.activeConst() orelse return wanted;
+    wanted.companion.set(active.id.slice());
+    if (active.is_remote) wanted.host.set(active.profile_id.slice());
+    // Without its route a remote companion must not read as a local one.
+    return if (active.is_remote and wanted.host.isEmpty()) .{} else wanted;
+}
+
 /// Once per frame. `shown` is true while the Skills tab is on screen.
 pub fn tick(state: *runtime.AppState, shown: bool) void {
-    var wanted: store.Target = .{};
-    if (state.companion_roster.activeConst()) |active| {
-        wanted.companion.set(active.id.slice());
-        if (active.is_remote) wanted.host.set(active.profile_id.slice());
-        // Without its route a remote companion must not read as a local one.
-        if (active.is_remote and wanted.host.isEmpty()) wanted = .{};
-    }
+    const wanted = activeTarget(state);
     if (!target.eql(&wanted)) {
         if (!stashDraft(state.allocator)) return;
         closeDoc(state.allocator);

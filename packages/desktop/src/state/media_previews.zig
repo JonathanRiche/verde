@@ -174,15 +174,15 @@ pub const State = struct {
         return entry;
     }
 
-    /// The entry for video `id` in the attachment store under `pref_path`.
-    pub fn touchStored(self: *State, pref_path: []const u8, id: []const u8, name: []const u8, now_ms: i64) ?*Entry {
+    /// The entry for image or video `id` in the attachment store under `pref_path`.
+    pub fn touchStored(self: *State, pref_path: []const u8, id: []const u8, kind: Kind, name: []const u8, now_ms: i64) ?*Entry {
         const separator = [_]u8{std.fs.path.sep};
         var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const root = std.fmt.bufPrint(&buf, "{s}{s}{s}", .{
             std.mem.trimEnd(u8, pref_path, "/\\"), separator, headless.attachment_protocol.ATTACHMENT_STORE_DIR_NAME,
         }) catch return null;
         const path = std.fmt.bufPrint(buf[root.len..], "{s}{s}{s}", .{ root, separator, id }) catch return null;
-        const entry = self.touch(path, root, .video, now_ms) orelse return null;
+        const entry = self.touch(path, root, kind, now_ms) orelse return null;
         if (entry.name.len == 0) entry.name = page.dupe(u8, name) catch &.{};
         return entry;
     }
@@ -399,8 +399,8 @@ fn probe(path: []const u8, root: []const u8, kind: Kind) ?Stamp {
     const stat = cwd.statFile(io, real, .{ .follow_symlinks = false }) catch return null;
     if (stat.kind != .file or stat.size == 0) return null;
     if (kind == .image and stat.size > MAX_IMAGE_FILE_BYTES) return null;
-    // A stored attachment has no extension: its bytes must name a video.
-    if (std.fs.path.extension(real).len == 0 and storedVideoExtension(real) == null) return null;
+    // A stored attachment has no extension: a video's bytes must name one.
+    if (kind == .video and std.fs.path.extension(real).len == 0 and storedVideoExtension(real) == null) return null;
     return .{ .size = stat.size, .mtime_ns = @intCast(stat.mtime.nanoseconds) };
 }
 
@@ -856,9 +856,9 @@ test "stored videos preview and open under their own name" {
     var app: TestApp = .{};
     defer app.media_previews.deinit();
     const state = &app.media_previews;
-    const video = state.touchStored(pref, "aa", "Trip.mp4", 0).?;
-    const fake = state.touchStored(pref, "bb", "x.mp4", 0).?;
-    const gone = state.touchStored(pref, "cc", "y.mp4", 0).?;
+    const video = state.touchStored(pref, "aa", .video, "Trip.mp4", 0).?;
+    const fake = state.touchStored(pref, "bb", .video, "x.mp4", 0).?;
+    const gone = state.touchStored(pref, "cc", .video, "y.mp4", 0).?;
     testSettle(&app, 1);
     try std.testing.expectEqual(Status.present, video.status);
     try std.testing.expectEqual(Status.hidden, fake.status);

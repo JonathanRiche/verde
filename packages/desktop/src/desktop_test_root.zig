@@ -98,6 +98,7 @@ test {
     _ = @import("state/sync.zig");
     _ = @import("state/companion_memory.zig");
     _ = @import("state/companion_skills.zig");
+    _ = @import("state/companion_files.zig");
     _ = @import("ui/companion_text_editor.zig");
     _ = @import("state/remote_companion_sync.zig");
     _ = @import("state/remote_companion_outbox.zig");
