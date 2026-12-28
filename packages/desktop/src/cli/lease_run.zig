@@ -851,7 +851,16 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, out: output.Output, rest: [
             .join => |index| {
                 switch (try followRun(allocator, io, out, runs, others[index], &me, cwd)) {
                     .reused, .stopped => |code| return code,
-                    .rerun => {},
+                    .rerun => {
+                        // Refresh our checkout snapshot right away so the next
+                        // decide() sees the post-change files instead of
+                        // reusing the finished run that triggered .rerun.
+                        _ = inputs_arena.reset(.retain_capacity);
+                        me.inputs = readInputs(inputs_arena.allocator(), io, cwd);
+                        inputs_read_ms = platform_runtime.unixTimestampMs();
+                        me.heartbeat_ms = inputs_read_ms;
+                        runs.write(allocator, io, me) catch {};
+                    },
                 }
                 continue;
             },
