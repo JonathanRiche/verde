@@ -13,6 +13,8 @@ import { tanstackStart } from '@tanstack/solid-start/plugin/vite'
 
 import solidPlugin from 'vite-plugin-solid'
 
+import { distAssetPath } from './src/lib/dist-asset'
+
 const packageRoot = dirname(fileURLToPath(import.meta.url))
 
 const alchemyWranglerConfig = '.alchemy/local/wrangler.jsonc'
@@ -76,7 +78,10 @@ function serveStaleClientAssetsFromDist(): Plugin {
           return next()
         }
 
-        const diskPath = join(packageRoot, 'dist/client', pathname)
+        const diskPath = distAssetPath(join(packageRoot, 'dist/client'), pathname)
+        if (!diskPath) {
+          return next()
+        }
         let filePath = diskPath
         if (!existsSync(filePath)) {
           if (mime === 'text/css') {
