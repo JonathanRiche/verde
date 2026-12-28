@@ -281,7 +281,7 @@ const Setting = struct {
 /// The settings whose name `pattern` matches, in lower case but for the part
 /// that a repository chooses.
 fn settings(git: *Git, root: []const u8, pattern: []const u8) Error![]const Setting {
-    var found = try git.run(root, &.{ "config", "--show-scope", "-z", "--get-regexp", pattern }, .{});
+    var found = try git.run(root, &.{ "config", "--show-scope", "--show-origin", "-z", "--get-regexp", pattern }, .{});
     // Git before 2.26 doesn't say where a setting is from, and in none of its
     // lists for the repository are the settings of a worktree.
     const scoped = found.exit_code != 129;
@@ -302,14 +302,22 @@ fn settings(git: *Git, root: []const u8, pattern: []const u8) Error![]const Sett
     var records = std.mem.splitScalar(u8, found.stdout, 0);
     while (records.next()) |first| {
         if (first.len == 0) break;
+        const origin = if (scoped) records.next() orelse break else "";
         const record = if (scoped) records.next() orelse break else first;
-        const own = if (scoped) !(std.mem.eql(u8, first, "global") or std.mem.eql(u8, first, "system")) else for (persons.items) |theirs| {
+        const own = if (scoped) !(std.mem.eql(u8, first, "global") or std.mem.eql(u8, first, "system") or isApples(first, origin)) else for (persons.items) |theirs| {
             if (std.mem.eql(u8, theirs, record)) break false;
         } else true;
         const end = std.mem.indexOfScalar(u8, record, '\n') orelse record.len;
         list.append(git.arena, .{ .own = own, .name = record[0..end], .value = record[@min(end + 1, record.len)..] }) catch return error.OutOfMemory;
     }
     return list.items;
+}
+
+/// Apple's git reads one more file, which comes with it and names the keychain's
+/// helper. It has no name for that scope, and the scope of everything that a
+/// repository brings along has one.
+fn isApples(scope: []const u8, origin: []const u8) bool {
+    return std.mem.eql(u8, scope, "unknown") and std.mem.startsWith(u8, origin, "file:/") and std.mem.endsWith(u8, origin, "/share/git-core/gitconfig");
 }
 
 /// What `git lfs install` writes.
@@ -4311,6 +4319,43 @@ test "a limited device pushes and commits only where git runs no hook" {
     try testing.expect(!S.ran(&repo));
     try S.remove(&repo, "reference-transaction");
     try testing.expectEqual(@as(usize, 1), (try commitRepo(arena, input)).files);
+}
+
+test "what Apple's git brings along doesn't keep a limited device from pushing" {
+    if (!std.Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    defer test_git = .{};
+    var repo = (try TestRepo.init()) orelse return error.SkipZigTest;
+    defer repo.deinit();
+    var remote = (try TestRepo.init()) orelse return error.SkipZigTest;
+    defer remote.deinit();
+    const arena = repo.arena_state.allocator();
+    _ = try remote.runGit(&.{ "config", "receive.denyCurrentBranch", "ignore" });
+    for ([_]*TestRepo{ &repo, &remote }) |each| _ = try each.runGit(&.{ "config", "core.hooksPath", ".git/hooks" });
+    try repo.write("a.txt", "1\n");
+    try repo.commitAll("init");
+    _ = try repo.runGit(&.{ "remote", "add", "origin", remote.root });
+    _ = try repo.runGit(&.{ "push", "-q", "-u", "origin", "main" });
+    const asks = struct {
+        fn asks(r: *TestRepo) !bool {
+            var git = try Git.init(r.arena_state.allocator());
+            defer git.deinit();
+            return try withoutHooks(&git, r.root, &PUSH_HOOKS) == .would_run;
+        }
+    }.asks;
+    const lists = "*' --show-scope '*credential*) printf 'unknown\\0file:";
+    const helper = "\\0credential.helper\\nosxkeychain\\0'; \"$git\" \"$@\"; exit 0";
+    try fakeGit(&repo, lists ++ "/Applications/Xcode.app/Contents/Developer/usr/share/git-core/gitconfig" ++ helper);
+    try testing.expect(!try asks(&repo));
+    try testing.expectEqual(.pushed, (try pushRepo(arena, repo.root, false)).status);
+    // The repository's own is still one.
+    try repo.set("credential.helper", "!program");
+    try testing.expect(try asks(&repo));
+    _ = try repo.runGit(&.{ "config", "--unset", "credential.helper" });
+    try testing.expect(!try asks(&repo));
+    // So is one from any other file.
+    test_git = .{};
+    try fakeGit(&remote, lists ++ ".git/share/git-core/gitconfig" ++ helper);
+    try testing.expect(try asks(&repo));
 }
 
 test "a limited device pulls and pushes without git working in the submodules" {
