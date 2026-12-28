@@ -21972,6 +21972,40 @@ fn putRemoteTurnSettings(arena: std.mem.Allocator, start_params: *std.json.Objec
     if (changed) try start_params.put(arena, "reasoning_changed", .{ .bool = true });
 }
 
+/// An existing chat stays in its repository: the other machine refuses to move
+/// one that was used. False when the chat names none.
+fn putRemoteChatRoute(arena: std.mem.Allocator, start_params: *std.json.ObjectMap, thread: std.json.ObjectMap) !bool {
+    const repository_id = jsonString(thread.get("repository_id") orelse .null) orelse return false;
+    if (repository_id.len == 0) return false;
+    try start_params.put(arena, "repository_id", .{ .string = repository_id });
+    if (jsonString(thread.get("repository_cwd") orelse .null)) |cwd| {
+        if (cwd.len > 0) try start_params.put(arena, "relative_cwd", .{ .string = cwd });
+    }
+    return true;
+}
+
+fn resolveRemoteWorkspaceRepositoryId(arena: std.mem.Allocator, ws_json: []const u8, workspace_id: []const u8) []const u8 {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, ws_json, .{ .allocate = .alloc_always }) catch return "primary";
+    if (parsed != .object) return "primary";
+    const res = parsed.object.get("result") orelse return "primary";
+    if (res != .object) return "primary";
+    const wlist = res.object.get("workspaces") orelse return "primary";
+    if (wlist != .array) return "primary";
+    for (wlist.array.items) |w| {
+        if (w != .object) continue;
+        const wid = jsonString(w.object.get("workspace_id") orelse .null) orelse continue;
+        if (!std.mem.eql(u8, wid, workspace_id)) continue;
+        if (jsonString(w.object.get("default_repository_id") orelse .null)) |dr| if (dr.len > 0) return dr;
+        if (w.object.get("repositories")) |repos| {
+            if (repos == .array and repos.array.items.len > 0 and repos.array.items[0] == .object) {
+                if (jsonString(repos.array.items[0].object.get("repository_id") orelse .null)) |rid| if (rid.len > 0) return rid;
+            }
+        }
+        break;
+    }
+    return "primary";
+}
+
 fn remoteSendChatMessageResponse(
     daemon: *Daemon,
     svc: *StoreService,
@@ -22136,52 +22170,21 @@ fn remoteSendChatMessageResponse(
         }
     }
 
+    var start_params: std.json.ObjectMap = .empty;
     var repository_id: []const u8 = "primary";
-    {
-        if (daemon.remote_hosts.call(.foreground, resolved.profile_id, host_runtime_id, null, "workspace.list", .{ .object = .empty })) |ws_val| {
-            var ws_out = ws_val;
-            defer ws_out.deinit(allocator);
-            if (ws_out.rpc_error_code == null) {
-                if (std.json.parseFromSliceLeaky(std.json.Value, arena, ws_out.json, .{})) |parsed| {
-                    if (parsed == .object) {
-                        if (parsed.object.get("result")) |res| {
-                            if (res == .object) {
-                                if (res.object.get("workspaces")) |wlist| {
-                                    if (wlist == .array) {
-                                        for (wlist.array.items) |w| {
-                                            if (w == .object) {
-                                                if (jsonString(w.object.get("workspace_id") orelse .null)) |wid| {
-                                                    if (std.mem.eql(u8, wid, workspace_id)) {
-                                                        if (jsonString(w.object.get("default_repository_id") orelse .null)) |dr| if (dr.len > 0) {
-                                                            repository_id = dr;
-                                                        };
-                                                        if (w.object.get("repositories")) |repos| {
-                                                            if (repos == .array and repos.array.items.len > 0 and repos.array.items[0] == .object) {
-                                                                if (jsonString(repos.array.items[0].object.get("repository_id") orelse .null)) |rid| if (rid.len > 0) {
-                                                                    repository_id = rid;
-                                                                };
-                                                            }
-                                                        }
-                                                        break;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } else |_| {}
-            }
-        } else |_| {}
-    }
+    const own_route = try putRemoteChatRoute(arena, &start_params, remote_thread);
+    if (!own_route) if (daemon.remote_hosts.call(.foreground, resolved.profile_id, host_runtime_id, null, "workspace.list", .{ .object = .empty })) |ws_val| {
+        var ws_out = ws_val;
+        defer ws_out.deinit(allocator);
+        if (ws_out.rpc_error_code == null) {
+            repository_id = resolveRemoteWorkspaceRepositoryId(arena, ws_out.json, workspace_id);
+        }
+    } else |_| {};
 
     // Build B's `chat.turn.start` params (route mode using repository_id).
-    var start_params: std.json.ObjectMap = .empty;
     try start_params.put(arena, "turn_id", .{ .string = turn_id });
     try start_params.put(arena, "workspace_id", .{ .string = workspace_id });
-    try start_params.put(arena, "repository_id", .{ .string = repository_id });
+    if (!own_route) try start_params.put(arena, "repository_id", .{ .string = repository_id });
     try start_params.put(arena, "local_thread_id", .{ .string = local_thread_id });
     try start_params.put(arena, "prompt", .{ .string = prompt });
     try start_params.put(arena, "thread_title", .{ .string = thread_title });
@@ -36691,49 +36694,20 @@ fn dispatchRemoteDecisionContinuationLocked(
         }
     }
 
+    var start_params: std.json.ObjectMap = .empty;
     var repository_id: []const u8 = "primary";
-    if (daemon.remote_hosts.call(.foreground, resolved.profile_id, host_runtime_id, resolved.instance_id, "workspace.list", .{ .object = .empty })) |ws_val| {
+    const own_route = putRemoteChatRoute(arena, &start_params, thread_settings orelse .empty) catch return finish.retry(daemon, arena, svc, decision, "oom", now);
+    if (!own_route) if (daemon.remote_hosts.call(.foreground, resolved.profile_id, host_runtime_id, resolved.instance_id, "workspace.list", .{ .object = .empty })) |ws_val| {
         var ws_out = ws_val;
         defer ws_out.deinit(allocator);
         if (ws_out.rpc_error_code == null) {
-            if (std.json.parseFromSliceLeaky(std.json.Value, arena, ws_out.json, .{})) |parsed| {
-                if (parsed == .object) {
-                    if (parsed.object.get("result")) |res| {
-                        if (res == .object) {
-                            if (res.object.get("workspaces")) |wlist| {
-                                if (wlist == .array) {
-                                    for (wlist.array.items) |w| {
-                                        if (w == .object) {
-                                            if (jsonString(w.object.get("workspace_id") orelse .null)) |wid| {
-                                                if (std.mem.eql(u8, wid, target_ws)) {
-                                                    if (jsonString(w.object.get("default_repository_id") orelse .null)) |dr| if (dr.len > 0) {
-                                                        repository_id = dr;
-                                                    };
-                                                    if (w.object.get("repositories")) |repos| {
-                                                        if (repos == .array and repos.array.items.len > 0 and repos.array.items[0] == .object) {
-                                                            if (jsonString(repos.array.items[0].object.get("repository_id") orelse .null)) |rid| if (rid.len > 0) {
-                                                                repository_id = rid;
-                                                            };
-                                                        }
-                                                    }
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            } else |_| {}
+            repository_id = resolveRemoteWorkspaceRepositoryId(arena, ws_out.json, target_ws);
         }
-    } else |_| {}
+    } else |_| {};
 
-    var start_params: std.json.ObjectMap = .empty;
     start_params.put(arena, "turn_id", .{ .string = identity }) catch return finish.retry(daemon, arena, svc, decision, "oom", now);
     start_params.put(arena, "workspace_id", .{ .string = target_ws }) catch return finish.retry(daemon, arena, svc, decision, "oom", now);
-    start_params.put(arena, "repository_id", .{ .string = repository_id }) catch return finish.retry(daemon, arena, svc, decision, "oom", now);
+    if (!own_route) start_params.put(arena, "repository_id", .{ .string = repository_id }) catch return finish.retry(daemon, arena, svc, decision, "oom", now);
     start_params.put(arena, "local_thread_id", .{ .string = target_thread }) catch return finish.retry(daemon, arena, svc, decision, "oom", now);
     start_params.put(arena, "prompt", .{ .string = routed_prompt }) catch return finish.retry(daemon, arena, svc, decision, "oom", now);
     start_params.put(arena, "thread_title", .{ .string = thread_title }) catch return finish.retry(daemon, arena, svc, decision, "oom", now);
@@ -40324,6 +40298,55 @@ test "cancelling a queued agent prompt clears durability_pending when sqlite fai
     defer turn.mutex.unlock();
     try std.testing.expect(!turn.durability_pending);
     try std.testing.expectEqual(ChatTurnStatus.aborted, chatTurnPublishedStatus(turn));
+}
+
+test "a message to a chat on another computer stays in the chat's own repository" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Case = struct { chat: []const u8, repository: ?[]const u8, cwd: ?[]const u8 = null };
+    for ([_]Case{
+        .{ .chat = "{\"repository_id\":\"tools\",\"repository_cwd\":\"api\"}", .repository = "tools", .cwd = "api" },
+        .{ .chat = "{\"repository_id\":\"tools\",\"repository_cwd\":null}", .repository = "tools" },
+        .{ .chat = "{\"repository_id\":null}", .repository = null },
+        .{ .chat = "{}", .repository = null },
+    }) |case| {
+        const chat = try std.json.parseFromSliceLeaky(std.json.Value, arena, case.chat, .{});
+        var params: std.json.ObjectMap = .empty;
+        try std.testing.expectEqual(case.repository != null, try putRemoteChatRoute(arena, &params, chat.object));
+        if (case.repository) |id| try std.testing.expectEqualStrings(id, params.get("repository_id").?.string) else try std.testing.expect(params.get("repository_id") == null);
+        if (case.cwd) |cwd| try std.testing.expectEqualStrings(cwd, params.get("relative_cwd").?.string) else try std.testing.expect(params.get("relative_cwd") == null);
+    }
+}
+
+test "resolveRemoteWorkspaceRepositoryId prefers default_repository_id and owns its slice" {
+    const allocator = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Multi-repo workspace where default_repository_id is not repositories[0].
+    const multi_buf = try allocator.dupe(u8,
+        \\{"result":{"workspaces":[
+        \\  {"workspace_id":"ws-multi","default_repository_id":"backend","repositories":[
+        \\    {"repository_id":"alpha"},
+        \\    {"repository_id":"backend"}
+        \\  ]},
+        \\  {"workspace_id":"ws-fallback","repositories":[
+        \\    {"repository_id":"only-repo"}
+        \\  ]},
+        \\  {"workspace_id":"ws-empty","repositories":[]}
+        \\]}}
+    );
+    const chosen_default = resolveRemoteWorkspaceRepositoryId(arena, multi_buf, "ws-multi");
+    const chosen_fallback = resolveRemoteWorkspaceRepositoryId(arena, multi_buf, "ws-fallback");
+    const chosen_empty = resolveRemoteWorkspaceRepositoryId(arena, multi_buf, "ws-empty");
+    // Free source JSON immediately to verify returned slices are arena-owned.
+    allocator.free(multi_buf);
+
+    try std.testing.expectEqualStrings("backend", chosen_default);
+    try std.testing.expectEqualStrings("only-repo", chosen_fallback);
+    try std.testing.expectEqualStrings("primary", chosen_empty);
 }
 
 test "steering retains completed consumed turns until the RPC returns" {
