@@ -148,14 +148,14 @@ pub fn validateRef(ref: []const u8) !void {
     }
 }
 
-const MemoryKeyBuffer = [secret_store.MAX_PROFILE_ID_BYTES]u8;
+const MemoryKeyBuffer = [std.crypto.hash.sha2.Sha256.digest_length * 2]u8;
 
-// The in-memory store restricts ids to `[A-Za-z0-9._-]`; refs contain '/'.
+// The in-memory store takes shorter ids than a ref may be, and no '/'.
 fn memoryKey(buffer: *MemoryKeyBuffer, ref: []const u8) []const u8 {
-    const tail = ref[CREDENTIAL_REF_PREFIX.len..];
-    const len = @min(tail.len, buffer.len);
-    for (tail[0..len], 0..) |byte, index| buffer[index] = if (byte == '/') '.' else byte;
-    return buffer[0..len];
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(ref, &digest, .{});
+    buffer.* = std.fmt.bytesToHex(digest, .lower);
+    return buffer;
 }
 
 fn detectBackend() Backend {
@@ -259,4 +259,24 @@ test "credential refs are namespaced and shell-safe" {
     defer std.testing.allocator.free(cloud);
     try std.testing.expectEqualStrings("verde-runtime/cloud.verdeai.dev/cloud-session", cloud);
     try std.testing.expectError(error.InvalidCredentialRef, cloudSessionRefAlloc(std.testing.allocator, "a b"));
+}
+
+test "refs that differ only past the in-memory id limit, or in a separator, keep their own credential" {
+    const allocator = std.testing.allocator;
+    var store = Store.initMemoryOnly(allocator, std.testing.io);
+    defer store.deinit();
+    const long = &@as([127]u8, @splat('a'));
+    const refs = [_][]const u8{ CREDENTIAL_REF_PREFIX ++ long ++ "/device", CREDENTIAL_REF_PREFIX ++ long ++ "/cloud-session", CREDENTIAL_REF_PREFIX ++ "a.b/device", CREDENTIAL_REF_PREFIX ++ "a/b/device" };
+    const pad = &@as([32]u8, @splat('x'));
+    const credentials = [_][]const u8{ "credential-0-" ++ pad, "credential-1-" ++ pad, "credential-2-" ++ pad, "credential-3-" ++ pad };
+    for (refs, credentials) |ref, credential| try store.put(ref, credential);
+    for (refs, credentials) |ref, credential| {
+        const held = (try store.getAlloc(allocator, ref)).?;
+        defer allocator.free(held);
+        try std.testing.expectEqualStrings(credential, held);
+    }
+    try std.testing.expect(try store.remove(refs[0]));
+    const other = (try store.getAlloc(allocator, refs[1])).?;
+    defer allocator.free(other);
+    try std.testing.expectEqualStrings(credentials[1], other);
 }
