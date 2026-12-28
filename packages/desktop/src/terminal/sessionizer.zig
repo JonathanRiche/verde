@@ -11580,22 +11580,28 @@ pub const Daemon = struct {
             const service = self.store_service;
             if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
             self.mutex.unlock();
+            defer {
+                lockTurn(queued);
+                queued.durability_pending = false;
+                queued.mutex.unlock();
+                self.delivery_requested.store(true, .release);
+                self.signalTurnEventWaiters();
+                // No turn commit follows; the scheduler thread publishes the
+                // parent's orchestrating state.
+                self.signalBackgroundThreads();
+            }
             if (service) |svc| {
                 defer _ = svc.in_flight.fetchSub(1, .monotonic);
                 lockStoreService(svc);
                 defer svc.mutex.unlock();
-                try svc.store.conn.exec("insert into terminal_turn_replay_guard (turn_id,status) values (?1,'aborted') on conflict(turn_id) do nothing", .{requested_id});
-                try agent_prompt_queue.forget(svc.store.conn, requested_id);
+                // One that fails doesn't keep the others from running: a row left
+                // in the queue would send the message after a restart.
+                const guarded = svc.store.conn.exec("insert into terminal_turn_replay_guard (turn_id,status) values (?1,'aborted') on conflict(turn_id) do nothing", .{requested_id});
+                const forgotten = agent_prompt_queue.forget(svc.store.conn, requested_id);
                 try chat_links.updateTask(svc.store.conn, requested_id, "aborted", "Stopped before starting", null, null, nowMs());
+                try forgotten;
+                try guarded;
             }
-            lockTurn(queued);
-            queued.durability_pending = false;
-            queued.mutex.unlock();
-            self.delivery_requested.store(true, .release);
-            self.signalTurnEventWaiters();
-            // No turn commit follows; the scheduler thread publishes the
-            // parent's orchestrating state.
-            self.signalBackgroundThreads();
             return try okValueResponse(self.allocator, id_value, .{ .accepted = true });
         }
         const turn = self.findChatTurn(requested_id) orelse {
@@ -40280,6 +40286,44 @@ test "queued agent prompt start refusals retry only transient errors" {
         try std.testing.expectEqual(100 + queuedAgentPromptBackoffMs(attempt), daemon.queued_agent_prompts.items[0].retry_at_ms);
     }
     try std.testing.expect(noteQueuedAgentPromptTransientFailure(&daemon, "retry-turn", 100));
+}
+
+test "cancelling a queued agent prompt clears durability_pending when sqlite fails" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+
+    var daemon = Daemon.init(allocator);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+
+    {
+        const svc = daemon.store_service.?;
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        try svc.store.conn.execNoArgs(
+            "create trigger fail_replay_guard_insert before insert on terminal_turn_replay_guard begin select raise(abort, 'injected_sqlite_error'); end",
+        );
+    }
+
+    const turn = try appendTestChatTurn(&daemon, allocator, "cancel-fail-turn", "cancel-ws", "/tmp/cancel", "Cancel", "hello", .running, 1);
+    _ = daemon.chat_turns.pop();
+    try daemon.queued_agent_prompts.append(allocator, .{ .turn = turn });
+
+    var params = try std.json.parseFromSlice(std.json.Value, allocator, "{\"turn_id\":\"cancel-fail-turn\"}", .{});
+    defer params.deinit();
+    if (daemon.chatTurnCancelResponse(.{ .integer = 1 }, params.value)) |resp| {
+        allocator.free(resp);
+        return error.TestExpectedError;
+    } else |_| {}
+
+    lockTurn(turn);
+    defer turn.mutex.unlock();
+    try std.testing.expect(!turn.durability_pending);
+    try std.testing.expectEqual(ChatTurnStatus.aborted, chatTurnPublishedStatus(turn));
 }
 
 test "steering retains completed consumed turns until the RPC returns" {
