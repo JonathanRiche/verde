@@ -1153,6 +1153,11 @@ pub const Window = struct {
         if (!w.frame_pending) return;
         w.frame_pending = false;
         if (w.display_link) |l| send(void, l, "setPaused:", .{objc.YES});
+        if (w.frame_timer) |t| {
+            send(void, t, "invalidate", .{});
+            objc.release(t);
+            w.frame_timer = null;
+        }
         w.app.push(.{ .frame = .{ .window = w.id } });
     }
 
