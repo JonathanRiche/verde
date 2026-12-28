@@ -117,9 +117,39 @@ pub fn respond(io: std.Io, request: *std.http.Server.Request, file: std.Io.File,
         for (headers[0..count]) |*header| if (std.ascii.eqlIgnoreCase(header.name, "content-type")) {
             header.value = "text/plain; charset=utf-8";
         };
+        settleBody(request);
         return request.respond("invalid_range\n", .{ .status = .range_not_satisfiable, .extra_headers = headers[0..count] });
     }
     try stream(io, request, file, stat, range, if (partial) .partial_content else .ok, headers[0..count], options.one_version, null);
+}
+
+/// Call before every response. Keeps the connection for another request only when
+/// the whole request body is accounted for. Never waits for the client: a body that
+/// isn't fully buffered yet closes the connection, see `hasUnreadBody`.
+/// Invalidates `head` strings.
+pub fn settleBody(request: *std.http.Server.Request) void {
+    const reader = &request.server.reader;
+    if (reader.state == .received_head) {
+        const has_body = request.head.transfer_encoding != .none or request.head.content_length != null;
+        if (!has_body) return;
+        // A HEAD request has no body to read.
+        if (request.head.method != .HEAD) {
+            // Don't invite a body nobody will read.
+            request.head.expect = null;
+            const buffered = if (request.head.transfer_encoding == .none) request.head.content_length.? <= reader.in.bufferedLen() else false;
+            const body = request.readerExpectNone(&.{});
+            if (buffered) _ = body.discardRemaining() catch {};
+        }
+    }
+    if (reader.state != .ready) request.head.keep_alive = false;
+}
+
+/// Whether the client may still be sending a body that nobody read.
+pub fn hasUnreadBody(server: *const std.http.Server) bool {
+    return switch (server.reader.state) {
+        .body_remaining_content_length, .body_remaining_chunk_len => true,
+        else => false,
+    };
 }
 
 /// `from..to` of a file, `to` exclusive. An empty file has the one slice 0..0.
@@ -166,6 +196,7 @@ fn stream(io: std.Io, request: *std.http.Server.Request, file: std.Io.File, stat
     const first_n = if (request.head.method != .HEAD and range.length != 0)
         file.readPositional(io, &.{buffer[0..@intCast(@min(range.length, buffer.len))]}, range.start) catch |err| {
             if (err == error.Canceled) return err;
+            settleBody(request);
             return request.respond("file_read_failed\n", .{
                 .status = .internal_server_error,
                 .extra_headers = &.{
@@ -179,7 +210,11 @@ fn stream(io: std.Io, request: *std.http.Server.Request, file: std.Io.File, stat
         0;
     if (request.head.method != .HEAD and ((range.length != 0 and first_n == 0) or
         (one_version and first_n == range.length and !sameVersion(io, file, stat))))
+    {
+        settleBody(request);
         return request.respond("file_changed\n", .{ .status = .internal_server_error });
+    }
+    settleBody(request);
     var response = try request.respondStreaming(&.{}, .{
         .content_length = range.length,
         .respond_options = .{ .status = status, .extra_headers = headers },

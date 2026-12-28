@@ -18,6 +18,8 @@ const loopback_listener = @import("web_runtime").loopback_listener;
 const log = std.log.scoped(.web_http);
 
 pub const MAX_CONNECTIONS: usize = 64;
+/// How long a connection stays after an answer that didn't wait for the request body.
+const UNREAD_BODY_LINGER_MS: i64 = 2_000;
 pub const MAX_WEBSOCKETS: usize = 16;
 pub const MAX_KEEPALIVE_REQUESTS: usize = 32;
 pub const MAX_HEADER_BYTES: usize = 4 * 1024;
@@ -265,6 +267,7 @@ fn handleConnection(
     var connection_reader = stream.reader(io, &recv_buffer);
     var connection_writer = stream.writer(io, &send_buffer);
     var server: std.http.Server = .init(&connection_reader.interface, &connection_writer.interface);
+    defer if (!handed_over and file_response.hasUnreadBody(&server)) lingerBeforeClose(io, stream, UNREAD_BODY_LINGER_MS);
 
     var client_address = stream.socket.address;
     client_address.setPort(0);
@@ -370,6 +373,24 @@ const STALLED_DOWNLOAD_MS: u32 = slice_queue.GIVE_UP_MS;
 fn savesFile(split: SplitTarget) bool {
     return (std.mem.eql(u8, split.path, "/api/file") or std.mem.eql(u8, split.path, ATTACHED_VIDEO_PATH)) and
         queryValue(split.query, "download") != null;
+}
+
+/// Closing while a request body is still arriving resets the connection, and the
+/// client may lose the answer it was already sent. Say that no more is coming and
+/// throw away what still arrives, for `ms` in total however slow the client is.
+fn lingerBeforeClose(io: std.Io, stream: std.Io.net.Stream, ms: i64) void {
+    if (builtin.os.tag == .windows) return;
+    stream.shutdown(io, .send) catch return;
+    const deadline = auth_mod.bootMillis(io) + ms;
+    var discarded: [4096]u8 = undefined;
+    defer std.crypto.secureZero(u8, discarded[0..]);
+    while (true) {
+        const left = deadline - auth_mod.bootMillis(io);
+        if (left <= 0) return;
+        var polled = [_]std.posix.pollfd{.{ .fd = stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+        if ((std.posix.poll(&polled, @intCast(left)) catch return) == 0) return;
+        if ((std.posix.read(stream.socket.handle, &discarded) catch return) == 0) return;
+    }
 }
 
 /// Ends the connection once its peer has made no room for `ms` (0: no limit),
@@ -717,6 +738,7 @@ fn handleLogin(
                 .{ .name = "cache-control", .value = "no-store" },
                 .{ .name = "set-cookie", .value = cookie },
             };
+            file_response.settleBody(request);
             try request.respond(response_body, .{
                 .status = .ok,
                 .extra_headers = &headers,
@@ -3764,6 +3786,7 @@ fn respondUnauthorized(request: *std.http.Server.Request) !void {
         .{ .name = "cache-control", .value = "no-store" },
         .{ .name = "www-authenticate", .value = "Bearer" },
     };
+    file_response.settleBody(request);
     try request.respond("{\"ok\":false,\"error\":\"unauthorized\"}", .{
         .status = .unauthorized,
         .extra_headers = &headers,
@@ -3775,6 +3798,7 @@ fn respondLoginRedirect(request: *std.http.Server.Request) !void {
         .{ .name = "location", .value = "/login" },
         .{ .name = "cache-control", .value = "no-store" },
     };
+    file_response.settleBody(request);
     try request.respond("", .{
         .status = .found,
         .extra_headers = &headers,
@@ -3790,6 +3814,7 @@ fn respondAuthAsset(
         .{ .name = "content-type", .value = content_type },
         .{ .name = "cache-control", .value = "no-store" },
     };
+    file_response.settleBody(request);
     try request.respond(body, .{
         .status = .ok,
         .extra_headers = &headers,
@@ -3801,6 +3826,7 @@ fn respondJson(request: *std.http.Server.Request, status: std.http.Status, body:
         .{ .name = "content-type", .value = "application/json; charset=utf-8" },
         .{ .name = "cache-control", .value = "no-store" },
     };
+    file_response.settleBody(request);
     try request.respond(body, .{
         .status = status,
         .extra_headers = &headers,
@@ -3817,6 +3843,7 @@ fn respondData(
         .{ .name = "content-type", .value = content_type },
         .{ .name = "cache-control", .value = "no-store" },
     };
+    file_response.settleBody(request);
     try request.respond(body, .{
         .status = status,
         .extra_headers = &headers,
@@ -3838,6 +3865,7 @@ fn respondFramedFile(
         .{ .name = "content-type", .value = content_type },
         .{ .name = "cache-control", .value = "no-store" },
     };
+    file_response.settleBody(request);
     try request.respond(body, .{
         .status = .ok,
         .extra_headers = &headers,
@@ -3853,6 +3881,7 @@ fn respondStatic(
         .{ .name = "content-type", .value = content_type },
         .{ .name = "cache-control", .value = "no-store" },
     };
+    file_response.settleBody(request);
     try request.respond(body, .{
         .status = .ok,
         .extra_headers = &headers,
@@ -4939,6 +4968,78 @@ test "workspace file route integrates confinement errors metadata and streaming"
             }
         }
     }
+}
+
+test "a connection is reused only when the whole request body is accounted for" {
+    const t = std.testing;
+    const post = "POST /auth/access-token HTTP/1.1\r\nHost: localhost\r\n";
+    const next = "GET /next HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    // request, whether the connection may take another one afterwards
+    const unread = .{
+        .{ post ++ "Content-Length: 100\r\n\r\nabc", false },
+        .{ post ++ "Content-Length: 100\r\n\r\n", false },
+        .{ post ++ "Content-Length: 100\r\nExpect: 100-continue\r\n\r\n", false },
+        .{ post ++ "Transfer-Encoding: chunked\r\n\r\n5\r\nab", false },
+        .{ post ++ "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n" ++ next, false },
+        .{ "HEAD / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\n\r\n", false },
+        .{ post ++ "Content-Length: 3\r\n\r\nabc" ++ next, true },
+        .{ post ++ "Content-Length: 0\r\n\r\n" ++ next, true },
+        .{ "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n" ++ next, true },
+    };
+    inline for (unread) |case| {
+        var input = std.Io.Reader.fixed(case[0]);
+        var output: std.Io.Writer.Allocating = .init(t.allocator);
+        defer output.deinit();
+        var server = std.http.Server.init(&input, &output.writer);
+        var request = try server.receiveHead();
+        try respondUnauthorized(&request);
+        try t.expect(std.mem.startsWith(u8, output.written(), "HTTP/1.1 401 "));
+        try t.expectEqual(case[1], request.head.keep_alive);
+        if (case[1]) try t.expectEqualStrings("/next", (try server.receiveHead()).head.target);
+    }
+    // A body over the limit was read in part: the connection ends.
+    inline for (.{ "Transfer-Encoding: chunked\r\n\r\n20\r\n" ++ next ++ "\r\n0\r\n\r\n", "Content-Length: 400\r\n\r\n" ++ next }) |rest| {
+        var input = std.Io.Reader.fixed(post ++ rest);
+        var output: std.Io.Writer.Allocating = .init(t.allocator);
+        defer output.deinit();
+        var server = std.http.Server.init(&input, &output.writer);
+        var request = try server.receiveHead();
+        const body = try request.readerExpectContinue(&.{});
+        try t.expectError(error.StreamTooLong, body.allocRemaining(t.allocator, .limited(4)));
+        try t.expect(request.head.keep_alive);
+        try respondUnauthorized(&request);
+        try t.expect(!request.head.keep_alive);
+        try t.expect(file_response.hasUnreadBody(&server));
+    }
+}
+
+test "a connection with an unread body closes in time, and its client still gets the answer" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const io = t.io;
+    const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+    var client = try listener.socket.address.connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    const accepted = try listener.accept(io);
+    var closed = false;
+    defer if (!closed) accepted.close(io);
+
+    var out: [256]u8 = undefined;
+    var writer = client.writer(io, &out);
+    try writer.interface.writeAll("still sending");
+    try writer.interface.flush();
+    const start = auth_mod.bootMillis(io);
+    lingerBeforeClose(io, accepted, 200);
+    const took = auth_mod.bootMillis(io) - start;
+    try t.expect(took >= 150 and took < 2_000);
+    accepted.close(io);
+    closed = true;
+    // An orderly end, not a reset.
+    var in: [16]u8 = undefined;
+    var reader = client.reader(io, &in);
+    try t.expectError(error.EndOfStream, reader.interface.takeByte());
 }
 
 test "a file pass reads slices of one version of one file for its paired device and nothing else" {
