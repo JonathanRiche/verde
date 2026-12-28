@@ -262,6 +262,8 @@ fn handleConnection(
     // advertised 4 KiB header ceiling is also the parser's allocation ceiling.
     var recv_buffer: [MAX_HEADER_BYTES]u8 = undefined;
     defer std.crypto.secureZero(u8, recv_buffer[0..]);
+    var head_buffer: [MAX_HEADER_BYTES]u8 = undefined;
+    defer std.crypto.secureZero(u8, head_buffer[0..]);
     var send_buffer: [16 * 1024]u8 = undefined;
     defer std.crypto.secureZero(u8, send_buffer[0..]);
     var connection_reader = stream.reader(io, &recv_buffer);
@@ -283,6 +285,10 @@ fn handleConnection(
                 log.err("receiveHead: {s}", .{@errorName(err)});
                 return;
             },
+        };
+        keepHead(&request, &head_buffer) catch |err| {
+            log.err("receiveHead: {s}", .{@errorName(err)});
+            return;
         };
         request_count += 1;
         if (request_count == MAX_KEEPALIVE_REQUESTS) request.head.keep_alive = false;
@@ -373,6 +379,18 @@ const STALLED_DOWNLOAD_MS: u32 = slice_queue.GIVE_UP_MS;
 fn savesFile(split: SplitTarget) bool {
     return (std.mem.eql(u8, split.path, "/api/file") or std.mem.eql(u8, split.path, ATTACHED_VIDEO_PATH)) and
         queryValue(split.query, "download") != null;
+}
+
+/// Keeps the request's head in a buffer of its own, so that header values stay
+/// valid while the body is read.
+fn keepHead(request: *std.http.Server.Request, buffer: *[MAX_HEADER_BYTES]u8) !void {
+    const received = request.head_buffer;
+    if (received.len > buffer.len) return error.HttpHeadersOversize;
+    const kept = buffer[0..received.len];
+    @memcpy(kept, received);
+    request.head = std.http.Server.Request.Head.parse(kept) catch return error.HttpHeadersInvalid;
+    request.head_buffer = kept;
+    std.crypto.secureZero(u8, @constCast(received));
 }
 
 /// Closing while a request body is still arriving resets the connection, and the
