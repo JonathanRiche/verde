@@ -1385,6 +1385,93 @@ test "prospective prompt preflight rejects before thread staging" {
     try std.testing.expectEqual(@as(usize, 0), prospective.messages.items.len);
 }
 
+test "prospective prompt preflight exercises production project_controller route" {
+    const allocator = std.testing.allocator;
+    const FakeProject = struct {
+        herdr_link: ?[]const u8 = null,
+    };
+    const FakeState = struct {
+        project_controller: struct {
+            projects: struct { items: []FakeProject },
+        },
+        test_remote_route_snapshot: RuntimeService.Snapshot = .{
+            .profile_id = "remote-box",
+            .label = "Remote",
+            .transport = .ssh_tunnel,
+            .phase = .ready,
+            .failure = null,
+            .retry_at_ms = null,
+            .local_port = null,
+            .tunnel_lifecycle = .stopped,
+            .tunnel_pid = null,
+            .runtime = .{
+                .runtime_id = "0123456789abcdef0123456789abcdef",
+                .instance_id = "inst-1",
+                .server_version = "1.0.0",
+                .protocol_major = 1,
+                .protocol_minor = 0,
+                .negotiated_headless_protocol_version = 1,
+            },
+            .identity_pin_required = false,
+            .rpc_in_flight = false,
+            .last_heartbeat_ms = null,
+            .verified_runtime_matches_pin = true,
+            .repository_manifest_capable = true,
+            .repository_chat_route_capable = true,
+            .execution_ready = true,
+        },
+        daemon_ready: bool = true,
+        daemon_checks: usize = 0,
+        last_notice: ?[]const u8 = null,
+
+        pub fn setSidebarNotice(self: *@This(), msg: []const u8) void {
+            self.last_notice = msg;
+        }
+
+        pub fn ensureSessionDaemon(self: *@This()) !void {
+            self.daemon_checks += 1;
+            if (!self.daemon_ready) return error.DaemonUnavailable;
+        }
+    };
+
+    var projects = [_]FakeProject{
+        .{ .herdr_link = null },
+        .{ .herdr_link = "herdr-1" },
+    };
+    var fake: FakeState = .{
+        .project_controller = .{ .projects = .{ .items = &projects } },
+    };
+    var thread = try ChatThread.init(allocator, "Production preflight");
+    defer thread.deinit(allocator);
+
+    // Out-of-bounds project and Herdr-linked project reject before daemon check.
+    try std.testing.expect(!try preflightThreadPrompt(&fake, 9, &thread, "hello", &.{}));
+    try std.testing.expect(!try preflightThreadPrompt(&fake, 1, &thread, "hello", &.{}));
+    try std.testing.expectEqual(@as(usize, 0), fake.daemon_checks);
+
+    // Local route checks the session daemon.
+    fake.daemon_ready = false;
+    try std.testing.expectError(error.DaemonUnavailable, preflightThreadPrompt(&fake, 0, &thread, "hello", &.{}));
+    try std.testing.expectEqual(@as(usize, 1), fake.daemon_checks);
+
+    fake.daemon_ready = true;
+    try std.testing.expect(try preflightThreadPrompt(&fake, 0, &thread, "hello", &.{}));
+    try std.testing.expectEqual(@as(usize, 2), fake.daemon_checks);
+
+    // Remote route skips the local session daemon when ready and rejects when unready.
+    try std.testing.expectEqual(.updated, try thread.selectRuntimeRoute(allocator, .{
+        .profile_id = "remote-box",
+        .repository_id = chat_types.PRIMARY_REPOSITORY_ID,
+    }));
+    fake.daemon_ready = false;
+    try std.testing.expect(try preflightThreadPrompt(&fake, 0, &thread, "hello", &.{}));
+    try std.testing.expectEqual(@as(usize, 2), fake.daemon_checks);
+
+    fake.test_remote_route_snapshot.execution_ready = false;
+    try std.testing.expect(!try preflightThreadPrompt(&fake, 0, &thread, "hello", &.{}));
+    try std.testing.expectEqual(@as(usize, 2), fake.daemon_checks);
+}
+
 test "failed dispatch restores retryable draft; async acceptance arms one addressed turn" {
     // M4-P3 via 7.5: durability is the acceptance receipt, now awaited on a
     // worker. A dispatch failure restores the draft (nothing reached the
