@@ -3883,6 +3883,7 @@ fn repeatString(comptime s: []const u8, comptime n: usize) *const [s.len * n:0]u
         @setEvalBranchQuota(1000 + 2 * n);
         var buf: [s.len * n:0]u8 = undefined;
         for (0..n) |i| @memcpy(buf[i * s.len ..][0..s.len], s);
+        buf[s.len * n] = 0;
         break :blk buf;
     };
     return &repeated;
