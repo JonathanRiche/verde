@@ -36440,10 +36440,11 @@ fn dispatchDecisionContinuationOne(
                 return .{ .dispatched = false, .outcome = .deferred, .decision = refreshed };
             }
             if (permanent) {
-                _ = companion_decisions.markContinuationFailed(svc.store.conn, decision.companion_id, decision.user_scope, decision.id, reason, now) catch {};
+                const handed_over = companion_decisions.markContinuationFailed(svc.store.conn, decision.companion_id, decision.user_scope, decision.id, reason, now) catch false;
+                if (handed_over) noteDecisionContinuationPending(daemon);
                 publishCompanionsChange(daemon, svc, change_key);
                 const refreshed = (companion_decisions.findDecisionRow(svc.store.conn, arena, decision.companion_id, decision.user_scope, decision.id) catch null) orelse decision;
-                return .{ .dispatched = false, .outcome = .failed, .decision = refreshed };
+                return .{ .dispatched = false, .outcome = if (handed_over) .deferred else .failed, .decision = refreshed };
             }
             const still_pending = companion_decisions.scheduleContinuationRetry(svc.store.conn, decision.companion_id, decision.user_scope, decision.id, reason, now) catch false;
             publishCompanionsChange(daemon, svc, change_key);
@@ -36520,10 +36521,11 @@ fn dispatchRemoteDecisionContinuationLocked(
         ) DecisionContinuationDispatchResult {
             lockStoreService(s);
             defer s.mutex.unlock();
-            _ = companion_decisions.markContinuationFailed(s.store.conn, dec.companion_id, dec.user_scope, dec.id, reason, ts) catch {};
+            const handed_over = companion_decisions.markContinuationFailed(s.store.conn, dec.companion_id, dec.user_scope, dec.id, reason, ts) catch false;
+            if (handed_over) noteDecisionContinuationPending(d);
             publishCompanionsChange(d, s, dec.companion_id);
             const refreshed = (companion_decisions.findDecisionRow(s.store.conn, a, dec.companion_id, dec.user_scope, dec.id) catch null) orelse dec;
-            return .{ .dispatched = false, .outcome = .failed, .decision = refreshed };
+            return .{ .dispatched = false, .outcome = if (handed_over) .deferred else .failed, .decision = refreshed };
         }
     };
 
@@ -46929,6 +46931,8 @@ test "a decision outlives the crew turn it came from, and its answer still reach
     var sent = (try svc.store.conn.row("select local_thread_id from chat_turns where turn_id=?", .{try arena.print("decision:{s}", .{id})})) orelse return error.AnswerNotSent;
     defer sent.deinit();
     try std.testing.expectEqualStrings("local-thread", sent.text(0));
+    var told = (try svc.store.conn.row("select 1 from messages m join threads t on t.id=m.thread_id where t.local_thread_id='local-thread' and body like '%Yellow%'", .{})) orelse return error.AnswerNotSent;
+    told.deinit();
 }
 
 test "companion decisions local continuation crash recovery: claim-before-delivery gap, retry after deferral, and post-commit crash dedupe" {
@@ -47057,7 +47061,7 @@ test "companion decisions local continuation crash recovery: claim-before-delive
             .{steer_msg_id},
         );
 
-        // 4) Archived target thread: permanent refusal marks `continuation_state='failed'`.
+        // 4) Archived target thread: its answer goes to the companion instead.
         const c4 = try companion_decisions.createDecision(svc.store.conn, arena, juniper.id, .{
             .title = "Archived crew decision",
             .question = "Continue archived chat?",
@@ -47113,9 +47117,19 @@ test "companion decisions local continuation crash recovery: claim-before-delive
         defer count3.deinit();
         try std.testing.expectEqual(@as(i64, 0), count3.int(0));
 
-        // 4) Archived thread permanently failed (stops retrying cleanly).
+        // 4) The archived chat can't get its answer: the companion does.
+        dispatchDecisionContinuationsForTest(&daemon);
+        try waitTestTurnsSettled(&daemon);
         const d4 = (try companion_decisions.findDecision(svc.store.conn, arena, juniper_id, null, dec_archived_id)).?;
-        try std.testing.expectEqualStrings("failed", d4.continuation_state);
+        try std.testing.expectEqualStrings("dispatched", d4.continuation_state);
+        try std.testing.expectEqualStrings(juniper_thread, d4.thread_id.?);
+        var handed = (try svc.store.conn.row(
+            "select body from messages m join threads t on t.id=m.thread_id where t.local_thread_id=? and body like '%Verde answer not delivered: Archived crew decision%'",
+            .{juniper_thread},
+        )) orelse return error.CompanionNotTold;
+        defer handed.deinit();
+        for ([_][]const u8{ "Continue archived chat?", "Continue.", "chat crew-archived in workspace ws-local" }) |part|
+            try std.testing.expect(std.mem.indexOf(u8, handed.text(0), part) != null);
         try std.testing.expect(!decisionContinuationsDue(&daemon));
 
         // Repeated dispatch & duplicate resolve RPC never start another turn.

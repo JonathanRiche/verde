@@ -175,7 +175,7 @@ const ListResult = struct {
     parents: []const WireLink = &.{},
 };
 
-const JobKind = enum { list, clear_one, clear_completed };
+const JobKind = enum { list, clear_one, clear_one_finished, clear_completed };
 
 /// One daemon round trip on a worker thread. Inputs and the raw result are
 /// page-allocated so the job never depends on the app allocator's lifetime.
@@ -460,6 +460,9 @@ pub fn requestClear(
     workspace_id: []const u8,
     parent_thread_id: []const u8,
     link_id: ?[]const u8,
+    /// Clears `link_id` only as "clear done" does, which keeps a chat whose
+    /// decision still waits for the user.
+    finished_only: bool,
 ) void {
     const parent = self.find(workspace_id, parent_thread_id) orelse return;
     var i: usize = 0;
@@ -472,7 +475,7 @@ pub fn requestClear(
         } else i += 1;
     }
     const job = spawnJob(
-        if (link_id != null) .clear_one else .clear_completed,
+        if (link_id == null) .clear_completed else if (finished_only) .clear_one_finished else .clear_one,
         pref_path,
         workspace_id,
         parent_thread_id,
@@ -667,6 +670,12 @@ fn jobWorkerMain(job: *Job) void {
             .workspace_id = job.workspace_id,
             .parent_thread_id = job.parent_thread_id,
             .link_id = job.link_id,
+        }),
+        .clear_one_finished => client.call(METHOD_LINKS_CLEAR, .{
+            .workspace_id = job.workspace_id,
+            .parent_thread_id = job.parent_thread_id,
+            .link_id = job.link_id,
+            .completed_only = true,
         }),
         .clear_completed => client.call(METHOD_LINKS_CLEAR, ClearCompletedParams{
             .workspace_id = job.workspace_id,

@@ -704,6 +704,12 @@ pub fn clearRemoteLinks(conn: zqlite.Conn, parent_workspace_id: []const u8, pare
     return clearRemoteLinksForHost(conn, parent_workspace_id, parent_thread_id, null, link_id, completed_only);
 }
 
+fn hasDecisionsTable(conn: zqlite.Conn) bool {
+    var row = (conn.row("select 1 from sqlite_master where type='table' and name='companion_decisions'", .{}) catch return false) orelse return false;
+    row.deinit();
+    return true;
+}
+
 /// Clears remote links optionally filtered to a single `runtime_id`.
 pub fn clearRemoteLinksForHost(
     conn: zqlite.Conn,
@@ -713,11 +719,19 @@ pub fn clearRemoteLinksForHost(
     link_id: ?[]const u8,
     completed_only: bool,
 ) !void {
-    try conn.exec(
+    const sql =
         \\update remote_links set hidden=1, delivery_enabled=0
         \\where parent_workspace_id=? and parent_thread_id=? and (? is null or runtime_id=?) and (? is null or link_id=?)
         \\and (not ? or coalesce((select state from remote_tasks where runtime_id=remote_links.runtime_id and workspace_id=remote_links.workspace_id and local_thread_id=remote_links.local_thread_id and parent_thread_id=remote_links.parent_thread_id order by created_at_ms desc, rowid desc limit 1), 'completed') in ('completed','failed','canceled','access_revoked','lost'))
-    , .{ parent_workspace_id, parent_thread_id, runtime_id_filter, runtime_id_filter, link_id, link_id, completed_only });
+    ;
+    const args = .{ parent_workspace_id, parent_thread_id, runtime_id_filter, runtime_id_filter, link_id, link_id, completed_only };
+    // A chat whose decision still waits for the user stays, as in `chat_links.clear`.
+    if (completed_only and hasDecisionsTable(conn)) {
+        try conn.exec(sql ++
+            \\ and not exists(select 1 from companion_decisions d where d.origin_kind='crew' and d.status in ('open','clarifying')
+            \\ and d.companion_id=remote_links.companion_id and d.runtime_id=remote_links.runtime_id and d.workspace_id=remote_links.workspace_id and d.thread_id=remote_links.local_thread_id)
+        , args);
+    } else try conn.exec(sql, args);
     try conn.exec(
         "update remote_deliveries set delivered=1 where delivered=0 and link_id in (select link_id from remote_links where parent_workspace_id=? and parent_thread_id=? and hidden=1)",
         .{ parent_workspace_id, parent_thread_id },

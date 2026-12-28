@@ -471,7 +471,8 @@ decision continuation once. An answer that a supervised chat saves with
 sends it with `send_chat_message`. View details uses the companion conversation
 and `context_message_id`. A request stays open when the crew's turn ends or
 another one starts, until it is answered, dismissed or retired. Unlinking the
-chat retires it.
+chat retires it; clearing finished chats keeps a chat with an open request.
+If the crew chat can't get the answer, the companion's chat does.
 
 For actions advertised by a card, submit `{id, answers: [], action}`.
 `snooze` hides the card for two hours. `dismiss` ends a request without

@@ -465,11 +465,20 @@ pub fn writeLinks(conn: zqlite.Conn, s: *std.json.Stringify, workspace: []const 
     try s.endObject();
 }
 
+/// `completed_only` keeps a chat whose decision still waits for the user:
+/// clearing its link would close that decision.
 pub fn clear(conn: zqlite.Conn, workspace: []const u8, parent: []const u8, link_id: ?[]const u8, completed_only: bool) !void {
-    try conn.exec(
+    const sql =
         \\update chat_links set hidden=1,delivery_enabled=0 where coalesce(parent_workspace_id,workspace_id)=? and parent_thread_id=? and (? is null or link_id=?)
         \\and (not ? or (select status from chat_tasks where workspace_id=chat_links.workspace_id and local_thread_id=chat_links.local_thread_id order by created_at_ms desc,rowid desc limit 1) in ('completed','failed','aborted','interrupted'))
-    , .{ workspace, parent, link_id, link_id, completed_only });
+    ;
+    const args = .{ workspace, parent, link_id, link_id, completed_only };
+    if (completed_only and hasTable(conn, "companion_decisions")) {
+        try conn.exec(sql ++
+            \\ and not exists(select 1 from companion_decisions d where d.origin_kind='crew' and d.status in ('open','clarifying') and d.runtime_id is null
+            \\ and d.workspace_id=chat_links.workspace_id and d.thread_id=chat_links.local_thread_id)
+        , args);
+    } else try conn.exec(sql, args);
     // Removing a child from the panel unlinks it: queued results are dropped
     // and it stops notifying the parent until the parent delegates to it again.
     try conn.exec("update chat_deliveries set delivered=1 where delivered=0 and link_id in (select link_id from chat_links where coalesce(parent_workspace_id,workspace_id)=? and parent_thread_id=? and hidden=1)", .{ workspace, parent });

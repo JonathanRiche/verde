@@ -61,7 +61,7 @@ pub const DEFAULT_MIN_INTERVENING_TURNS: i64 = 2;
 pub const PERSONA_TOOLS_NOTE =
     \\- Pending decisions: ask_user already tracks a structured form. For decisions requested in prose, use `record_decision` (include title, ask, why, and origin_kind crew plus workspace_id/thread_id/turn_id if crew work is waiting on it).
     \\- Keep unrelated work moving: never treat silence or unrelated replies about other topics as approval or resolution. Resurface due items briefly in one grouped note when `<pending_decisions>` marks them due; leave quietly-tracked items alone unless the user asks or answers them.
-    \\- Resolving decisions: when the user gives a clear natural-language answer, call `resolve_decision` once (with the exact answer; Verde routes it back to waiting work at most once. In a supervised chat Verde only saves it: send it yourself as the result says). If an answer is ambiguous or could apply to multiple open decisions, call `update_decision` with `action: "clarify"` and ask one short clarifying question without acting. Call `update_decision` with `action: "snooze"`, `"dismiss"`, or `"retire"` when the user defers/drops an item or the underlying work is obsolete.
+    \\- Resolving decisions: when the user gives a clear natural-language answer, call `resolve_decision` once (with the exact answer; Verde routes it back to waiting work at most once. In a supervised chat Verde only saves it: send it yourself as the result says). If an answer is ambiguous or could apply to multiple open decisions, call `update_decision` with `action: "clarify"` and ask one short clarifying question without acting. Call `update_decision` with `action: "snooze"`, `"dismiss"`, or `"retire"` when the user defers/drops an item or the underlying work is obsolete. Crew decisions stay open when the crew moves on, so retire those nobody needs any more, and reword one with `action: "edit"` instead of recording it again.
     \\- Crew questions: a supervised chat can't answer for a chat with full access. Pass such a question to the user with `answer_question` and `escalate: true`.
 ;
 
@@ -794,7 +794,7 @@ pub fn hasTrackedCrewDecision(conn: zqlite.Conn, companion_id: []const u8, works
 }
 
 /// Records an open pending user decision, deduplicating identical active items
-/// for the same companion, user scope, target chat/topic, or title+question.
+/// for the same companion, user scope, target chat and title+question.
 pub fn createDecision(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id: []const u8, input: CreateInput, now_ms: i64) !CreatedDecision {
     const user_scope = try normalizeUserScope(input.user_scope);
     const title = try cleanText(input.title, MAX_TITLE_BYTES, false, false);
@@ -829,7 +829,8 @@ pub fn createDecision(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id:
             _ = try updateDecision(conn, arena, companion_id, d.id, .{ .user_scope = user_scope, .action = "retire" }, now_ms);
         };
     }
-    // Dedupe 1: exact normalized title + question while active.
+    // Dedupe: exact normalized title + question while active. Anything else is a
+    // decision of its own and must not overwrite an unanswered one.
     if (try conn.row(
         "select id from companion_decisions where origin_kind<>'question' and companion_id=? and user_scope=? and status in ('open','clarifying') and lower(title)=lower(?) and lower(question)=lower(?) and workspace_id is ? and thread_id is ? and runtime_id is ? limit 1",
         .{ companion_id, user_scope, title, question, workspace_id, thread_id, runtime_id },
@@ -841,25 +842,6 @@ pub fn createDecision(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id:
             .{ waiting_on, waiting_on, relevance, relevance, @as(i64, @intFromBool(input.blocking)), turn_id, now_ms, existing_id },
         );
         return .{ .decision = (try findDecision(conn, arena, companion_id, user_scope, existing_id)).?, .created = false };
-    }
-
-    // Dedupe 2: same waiting chat + same topic_key. Another question for the same
-    // chat is a decision of its own and must not overwrite an unanswered one.
-    if (workspace_id != null and thread_id != null and topic_key.len > 0) {
-        if (try conn.row(
-            "select id from companion_decisions where origin_kind<>'question' and companion_id=? and user_scope=? and status in ('open','clarifying') " ++
-                "and workspace_id=? and thread_id=? and coalesce(runtime_id,'')=coalesce(?,'') " ++
-                "and lower(topic_key)=lower(?) limit 1",
-            .{ companion_id, user_scope, workspace_id.?, thread_id.?, runtime_id, topic_key },
-        )) |row| {
-            defer row.deinit();
-            const existing_id = try arena.dupe(u8, row.text(0));
-            try conn.exec(
-                "update companion_decisions set title=?,question=?,waiting_on=case when ?<>'' then ? else waiting_on end,relevance=case when ?<>'' then ? else relevance end,blocking=case when ?=1 then 1 else blocking end,turn_id=coalesce(?,turn_id),updated_at_ms=? where id=?",
-                .{ title, question, waiting_on, waiting_on, relevance, relevance, @as(i64, @intFromBool(input.blocking)), turn_id, now_ms, existing_id },
-            );
-            return .{ .decision = (try findDecision(conn, arena, companion_id, user_scope, existing_id)).?, .created = false };
-        }
     }
 
     {
@@ -1118,6 +1100,7 @@ pub fn scheduleContinuationRetry(conn: zqlite.Conn, companion_id: []const u8, us
     const trimmed = std.mem.trim(u8, err_text, " \t\r\n");
     const bounded = if (trimmed.len > 240) trimmed[0..240] else trimmed;
     if (next_attempts >= MAX_CONTINUATION_ATTEMPTS) {
+        if (try handOverToCompanion(conn, companion_id, user_scope, id, bounded, now_ms)) return true;
         try conn.exec(
             "update companion_decisions set continuation_state='failed', continuation_attempts=?, " ++
                 "continuation_last_error=?, continuation_next_retry_at_ms=null, updated_at_ms=? " ++
@@ -1162,19 +1145,46 @@ pub fn wakePendingContinuationsForThread(conn: zqlite.Conn, workspace_id: []cons
     return conn.changes() > 0;
 }
 
+/// Starts the note of an answer that went to the companion instead.
+const HANDED_OVER = "Not delivered to chat ";
+
+/// Sends an answer that its crew chat can't get to the companion's own chat, so
+/// that it isn't lost without anybody knowing. False when it has none to go to.
+/// A send without an answer may have arrived, so it isn't repeated from here on.
+fn handOverToCompanion(conn: zqlite.Conn, companion_id: []const u8, user_scope: []const u8, id: []const u8, reason: []const u8, now_ms: i64) !bool {
+    if (try conn.row("select 1 from sqlite_master where type='table' and name='remote_tasks'", .{})) |table| {
+        table.deinit();
+        try conn.exec(
+            "update remote_tasks set attempts=max(attempts,?) where state='sending' and turn_id=(select continuation_key from companion_decisions where id=? and companion_id=? and user_scope=?)",
+            .{ @import("remote_hosts_store.zig").MAX_SEND_RETRY_ATTEMPTS, id, companion_id, user_scope },
+        );
+    }
+    try conn.exec(
+        "update companion_decisions set clarification_note='" ++ HANDED_OVER ++ "'||thread_id||' in workspace '||workspace_id||coalesce(' on '||runtime_id,'')||': '||?, " ++
+            "workspace_id=?, thread_id=(select thread_id from companions where id=companion_id), runtime_id=null, " ++
+            "continuation_attempts=0, continuation_last_error=?, continuation_next_retry_at_ms=?, updated_at_ms=? " ++
+            "where id=? and companion_id=? and user_scope=? and origin_kind<>'question' and workspace_id<>? and thread_id is not null and status='resolved' and continuation_state='pending' " ++
+            "and continuation_dispatched_at_ms is null and exists(select 1 from companions where id=companion_id and thread_id<>'')",
+        .{ reason, HOME, reason, now_ms, now_ms, id, companion_id, user_scope, HOME },
+    );
+    return conn.changes() > 0;
+}
+
 /// Permanently fails a pending continuation (e.g. target thread archived/deleted
 /// or remote host revoked/forbidden) so retry loops stop cleanly.
+/// Returns true when the companion's own chat gets the answer instead.
 pub fn markContinuationFailed(conn: zqlite.Conn, companion_id: []const u8, user_scope_raw: ?[]const u8, id: []const u8, err_text: []const u8, now_ms: i64) !bool {
     const user_scope = try normalizeUserScope(user_scope_raw);
     const trimmed = std.mem.trim(u8, err_text, " \t\r\n");
     const bounded = if (trimmed.len > 240) trimmed[0..240] else trimmed;
+    if (try handOverToCompanion(conn, companion_id, user_scope, id, bounded, now_ms)) return true;
     try conn.exec(
         "update companion_decisions set continuation_state='failed', continuation_last_error=?, " ++
             "continuation_next_retry_at_ms=null, updated_at_ms=? " ++
             "where id=? and companion_id=? and user_scope=? and status='resolved' and continuation_state='pending' and continuation_dispatched_at_ms is null",
         .{ bounded, now_ms, id, companion_id, user_scope },
     );
-    return conn.changes() > 0;
+    return false;
 }
 
 /// Lists resolved decisions whose continuation outbox entry is pending and due
@@ -1269,6 +1279,12 @@ pub fn formatContinuationPromptAlloc(arena: std.mem.Allocator, decision: Decisio
         (try formatQuestionAnswersAlloc(arena, decision.question, raw)) orelse raw
     else
         raw;
+    const note = decision.clarification_note orelse "";
+    if (std.mem.eql(u8, decision.workspace_id orelse "", HOME) and std.mem.startsWith(u8, note, HANDED_OVER)) return std.fmt.allocPrint(
+        arena,
+        "[Verde answer not delivered: {s} ({s})]\nQuestion: {s}\n{s}:\n{s}\n\n{s}\nIt may still have arrived there: read that chat before you send the answer again. If the work no longer needs it, tell the user what happens now.",
+        .{ decision.title, decision.id, decision.question, source, formatted, note },
+    );
     return std.fmt.allocPrint(
         arena,
         "[Verde decision resolved: {s} ({s})]\n{s}:\n{s}\n\nContinue the waiting work using this decision.",
@@ -2063,6 +2079,11 @@ test "companion decisions: a crew card stays open while its chat moves on, until
     try std.testing.expect(answered.should_dispatch_continuation);
     try std.testing.expectEqualStrings("child", answered.decision.thread_id.?);
 
+    // Clearing finished chats keeps the one with an open decision.
+    try links.updateTask(c, "second", "completed", "done", null, null, 15);
+    try links.clear(c, HOME, owner.thread_id, null, true);
+    try std.testing.expectEqual(@as(usize, 1), (try activeForNeedsYou(c, a, null, null, 16)).len);
+
     // A chat that is no longer the companion's can't get an answer.
     try links.clear(c, HOME, owner.thread_id, null, false);
     try std.testing.expectEqual(@as(usize, 0), (try activeForNeedsYou(c, a, null, null, 16)).len);
@@ -2152,9 +2173,33 @@ test "companion decisions: remote crew infers runtime_id and stays active when b
     );
     try std.testing.expectEqual(@as(usize, 1), (try activeForNeedsYou(c, a, owner.id, null, 37)).len);
 
+    // Clearing finished chats keeps it as well.
+    try c.exec("update remote_tasks set state='completed' where turn_id='remote-turn-2'", .{});
+    try remote.clearRemoteLinks(c, HOME, owner.thread_id, null, true);
+    try std.testing.expectEqual(@as(usize, 1), (try activeForNeedsYou(c, a, owner.id, null, 38)).len);
+
     // Resolving queues a remote continuation instead of failing as a missing local thread.
     const res = try resolveDecision(c, a, owner.id, created.id, .{ .answer = "Approved" }, 40);
     try std.testing.expect(res.should_dispatch_continuation);
     try std.testing.expectEqualStrings("rt_richetech", res.decision.runtime_id.?);
     try std.testing.expectEqualStrings("pending", res.decision.continuation_state);
+
+    // That computer refuses for good: the companion gets the answer, once, and
+    // a send that may have arrived isn't repeated.
+    try c.exec(
+        "insert into remote_tasks(turn_id,runtime_id,instance_id,profile_id,host_label,workspace_id,local_thread_id,title,parent_workspace_id,parent_thread_id,companion_id,state,summary,attempts,created_at_ms,updated_at_ms) " ++
+            "values(?,'rt_richetech','','p','richetech','ws_remote','remote-thread-1','Preview',?,?,?,'sending','',1,40,40)",
+        .{ res.decision.continuation_key.?, HOME, owner.thread_id, owner.id },
+    );
+    try std.testing.expect(try markContinuationFailed(c, owner.id, null, created.id, "access revoked", 41));
+    const handed = (try listPendingContinuations(c, a, 41, 0))[0];
+    try std.testing.expectEqualStrings(owner.thread_id, handed.thread_id.?);
+    try std.testing.expect(handed.runtime_id == null);
+    try std.testing.expectEqualStrings("sending", (try remote.findRemoteTask(c, a, res.decision.continuation_key.?)).?.state);
+    try std.testing.expect(!try remote.bumpSendAttempt(c, res.decision.continuation_key.?, 42, "again"));
+    const told = try formatContinuationPromptAlloc(a, handed);
+    for ([_][]const u8{ "Approved", "Approve device code QQDD-VGCW?", "chat remote-thread-1 in workspace ws_remote on rt_richetech: access revoked" }) |part|
+        try std.testing.expect(std.mem.indexOf(u8, told, part) != null);
+    try std.testing.expect(!try markContinuationFailed(c, owner.id, null, created.id, "archived", 42));
+    try std.testing.expectEqualStrings("failed", (try findDecision(c, a, owner.id, null, created.id)).?.continuation_state);
 }

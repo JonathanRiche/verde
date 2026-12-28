@@ -8056,7 +8056,7 @@ pub const AppState = struct {
     /// Hides one linked row (or every finished row when `link_id` is null).
     /// Never cancels or deletes the child conversation.
     pub fn clearLinkedChats(self: *AppState, workspace_id: []const u8, parent_thread_id: []const u8, link_id: ?[]const u8) void {
-        self.linked_chats.requestClear(self.allocator, self.storage.pref_path, workspace_id, parent_thread_id, link_id);
+        self.linked_chats.requestClear(self.allocator, self.storage.pref_path, workspace_id, parent_thread_id, link_id, link_id == null);
         loop_wakeup.notify();
     }
 
@@ -16087,7 +16087,7 @@ pub const AppState = struct {
                 continue;
             };
         }
-        for (ids.items) |id| self.clearLinkedChats(project.id, thread.local_thread_id, id);
+        for (ids.items) |id| self.linked_chats.requestClear(self.allocator, self.storage.pref_path, project.id, thread.local_thread_id, id, true);
     }
 
     /// Every chat on the machine that is waiting on the user, so the
