@@ -1320,6 +1320,23 @@ class CompanionDockNavigationTest {
         assertFullSizeCompanion("Juniper")
     }
 
+    @Test fun aFullMachineStillOffersANewCompanionForAnotherOne() {
+        fun entry(id: String, name: String) = CompanionEntry(id, name, thread_id = "th_$id", workspace_id = COMPANIONS_WS)
+        launch(
+            savedHosts = listOf(SavedHost("lightning", "Lightning"), SavedHost("richetech", "Richetech")),
+            activeHost = "lightning",
+            companionsByHost = mapOf(
+                "lightning" to listOf(CompanionEntry(JUNIPER, "Juniper", thread_id = JUNIPER_THREAD, workspace_id = COMPANIONS_WS)) +
+                    (2..MAX_COMPANIONS).map { entry("c$it", "Friend $it") },
+                "richetech" to emptyList(),
+            ),
+        )
+        compose.onNode(avatar).performClick()
+        assertFullSizeCompanion("Juniper")
+        compose.onNodeWithContentDescription("More for Juniper").performClick()
+        await { compose.onAllNodes(hasTestTag("companion-menu-new") and isEnabled()).fetchSemanticsNodes().isNotEmpty() }
+    }
+
     @Test fun activityShowsTwoEventsThatAreAlike() {
         launch(activeCompanionId = JUNIPER)
         val alike = CompanionActivityEvent(ts_ms = NOW - 60_000, kind = "crew_result", summary = "Crew update")

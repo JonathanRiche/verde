@@ -797,7 +797,7 @@ internal fun CompanionScreen(
                     DropdownMenuItem(text = { Text("Edit\u2026") }, onClick = { menu = false; onEdit() })
                     if (onNewCompanion != null) {
                         DropdownMenuItem(text = { Text("New companion") },
-                            enabled = state.canEdit && (state.companions?.size ?: 0) < MAX_COMPANIONS,
+                            enabled = addEnabled,
                             modifier = Modifier.testTag("companion-menu-new"),
                             onClick = { menu = false; onNewCompanion() })
                     }
