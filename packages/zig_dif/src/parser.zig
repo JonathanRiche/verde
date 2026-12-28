@@ -25,6 +25,8 @@ const HunkBuilder = struct {
     old_count: usize,
     new_start: usize,
     new_count: usize,
+    old_seen: usize = 0,
+    new_seen: usize = 0,
     lines: std.ArrayListUnmanaged(ast.Line) = .empty,
 };
 
@@ -63,6 +65,10 @@ const Parser = struct {
 
             if (startsNewFile(line)) {
                 try self.beginFile(line);
+                continue;
+            }
+            if (self.inActiveHunk() and line.len > 0 and (line[0] == ' ' or line[0] == '+' or line[0] == '-')) {
+                try self.appendHunkLine(line);
                 continue;
             }
             if (std.mem.startsWith(u8, line, "--- ")) {
@@ -133,6 +139,11 @@ const Parser = struct {
         };
     }
 
+    fn inActiveHunk(self: *const Parser) bool {
+        const hunk = self.current_hunk orelse return false;
+        return hunk.old_seen < hunk.old_count or hunk.new_seen < hunk.new_count;
+    }
+
     fn appendHunkLine(self: *Parser, line: []const u8) ParseError!void {
         if (self.current_hunk == null) {
             try self.appendMetadataLine(line);
@@ -145,7 +156,16 @@ const Parser = struct {
             '-' => .deletion,
             else => unreachable,
         };
-        try self.current_hunk.?.lines.append(self.arena, .{
+        const hunk = &self.current_hunk.?;
+        switch (line_kind) {
+            .context => {
+                hunk.old_seen += 1;
+                hunk.new_seen += 1;
+            },
+            .deletion => hunk.old_seen += 1,
+            .addition => hunk.new_seen += 1,
+        }
+        try hunk.lines.append(self.arena, .{
             .kind = line_kind,
             .text = if (line.len > 1) line[1..] else "",
         });
@@ -428,4 +448,30 @@ test "parse file change kinds and rename paths" {
 test "parse hunk header rejects malformed headers" {
     try std.testing.expectError(error.InvalidHunkHeader, parseHunkHeader("@@ -1,2 +1,2"));
     try std.testing.expectError(error.InvalidRange, parseHunkHeader("@@ 1,2 +1,2 @@"));
+}
+
+test "parse unified diff keeps hunk lines starting with triple dashes or pluses" {
+    const allocator = std.testing.allocator;
+    const input =
+        \\diff --git a/query.sql b/query.sql
+        \\--- a/query.sql
+        \\+++ b/query.sql
+        \\@@ -1,2 +1,2 @@
+        \\ select 1;
+        \\--- old comment
+        \\+++ new counter
+    ;
+
+    var document = try parseUnifiedDiff(allocator, input);
+    defer document.deinit();
+
+    try std.testing.expectEqual(@as(usize, 1), document.files.len);
+    try std.testing.expectEqualStrings("a/query.sql", document.files[0].old_path.?);
+    try std.testing.expectEqualStrings("b/query.sql", document.files[0].new_path.?);
+    try std.testing.expectEqual(@as(usize, 1), document.files[0].hunks.len);
+    try std.testing.expectEqual(@as(usize, 3), document.files[0].hunks[0].lines.len);
+    try std.testing.expectEqual(ast.LineKind.deletion, document.files[0].hunks[0].lines[1].kind);
+    try std.testing.expectEqualStrings("-- old comment", document.files[0].hunks[0].lines[1].text);
+    try std.testing.expectEqual(ast.LineKind.addition, document.files[0].hunks[0].lines[2].kind);
+    try std.testing.expectEqualStrings("++ new counter", document.files[0].hunks[0].lines[2].text);
 }
