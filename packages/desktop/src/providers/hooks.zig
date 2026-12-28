@@ -389,6 +389,7 @@ fn writeCodexHookScript(allocator: std.mem.Allocator, io: std.Io, path: []const 
         \\[ -z "$title" ] || printf '%s' "$title" > "$title_path"
         \\
         \\cli="${VERDE_CLI:-verde}"
+        \\cli="${cli% (deleted)}"
         \\if ! command -v "$cli" >/dev/null 2>&1; then
         \\  if [ -x "./zig-out/bin/verde" ]; then
         \\    cli="./zig-out/bin/verde"
@@ -2173,7 +2174,10 @@ fn writeOpencodePlugin(allocator: std.mem.Allocator, io: std.Io, path: []const u
         \\          child.stdout?.on('data', (chunk: Buffer) => {
         \\            out += chunk.toString();
         \\          });
-        \\          child.on('error', () => resolve());
+        \\          child.on('error', () => {
+        \\            refreshInFlight = false;
+        \\            resolve();
+        \\          });
         \\          child.on('close', () => {
         \\            try {
         \\              const parsed = JSON.parse(out) as { result?: { surfaces?: typeof surfaces } };
@@ -2409,7 +2413,7 @@ fn writeAmpPlugin(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !v
         \\}
         \\
         \\function normalizeTitle(value: string | null): string {
-        \\  return (value || '').replace(/\\s+/g, ' ').trim().slice(0, 72);
+        \\  return (value || '').replace(/\s+/g, ' ').trim().slice(0, 72);
         \\}
         \\
         \\async function notify(amp: PluginAPI, shell: PluginAPI['$'], status: 'idle' | 'working' | 'done' | 'waiting' | 'error', title: string): Promise<void> {
@@ -3273,4 +3277,37 @@ test "Antigravity hook commands quote the script path and pass the event" {
     const command = try antigravityHookCommandAllocForOs(std.testing.allocator, .linux, "/home/o'neil/.gemini/config/h.sh", "Stop");
     defer std.testing.allocator.free(command);
     try std.testing.expectEqualStrings("'/home/o'\\''neil/.gemini/config/h.sh' Stop", command);
+}
+
+test "generated Codex, OpenCode, and Amp hooks sanitize CLI paths, reset refresh errors, and collapse whitespace" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var threaded: std.Io.Threaded = .init(allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(base);
+
+    const codex_path = try std.fs.path.join(allocator, &.{ base, "codex-hook.sh" });
+    defer allocator.free(codex_path);
+    try writeCodexHookScript(allocator, io, codex_path);
+    const codex_script = try std.Io.Dir.cwd().readFileAlloc(io, codex_path, allocator, .limited(64 * 1024));
+    defer allocator.free(codex_script);
+    try std.testing.expect(std.mem.indexOf(u8, codex_script, "cli=\"${cli% (deleted)}\"") != null);
+
+    const opencode_path = try std.fs.path.join(allocator, &.{ base, "opencode-plugin.ts" });
+    defer allocator.free(opencode_path);
+    try writeOpencodePlugin(allocator, io, opencode_path);
+    const opencode_script = try std.Io.Dir.cwd().readFileAlloc(io, opencode_path, allocator, .limited(64 * 1024));
+    defer allocator.free(opencode_script);
+    try std.testing.expect(std.mem.indexOf(u8, opencode_script, "child.on('error', () => {\n            refreshInFlight = false;\n            resolve();\n          });") != null);
+
+    const amp_path = try std.fs.path.join(allocator, &.{ base, "amp-plugin.ts" });
+    defer allocator.free(amp_path);
+    try writeAmpPlugin(allocator, io, amp_path);
+    const amp_script = try std.Io.Dir.cwd().readFileAlloc(io, amp_path, allocator, .limited(64 * 1024));
+    defer allocator.free(amp_script);
+    try std.testing.expect(std.mem.indexOf(u8, amp_script, ".replace(/\\s+/g, ' ')") != null);
+    try std.testing.expect(std.mem.indexOf(u8, amp_script, ".replace(/\\\\s+/g, ' ')") == null);
 }
