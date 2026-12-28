@@ -161,7 +161,7 @@ internal fun companionStartedChat(index: CompanionCrewIndexView?, workspaceId: S
     index?.crew.orEmpty().firstOrNull { it.host == null && it.thread_id == threadId && it.workspace_id == workspaceId }?.companion_id
 
 /** The tabs of the companion screen, in the mockup's order; Memory, Skills and Crew may scroll into view. */
-internal enum class CompanionTab(val label: String) { Chat("Chat"), Needs("Needs you"), Activity("Activity"), Routines("Routines"), Memory("Memory"), Skills("Skills"), Rules("Rules"), Crew("Crew") }
+internal enum class CompanionTab(val label: String) { Chat("Chat"), Needs("Needs you"), Activity("Activity"), Files("Files"), Routines("Routines"), Memory("Memory"), Skills("Skills"), Rules("Rules"), Crew("Crew") }
 
 /** Crew rows grouped by workspace label (or the other machine they run on), in first-seen order ("Crew by workspace"). */
 internal fun crewByWorkspace(crew: List<CrewRow>, label: (String) -> String): List<Pair<String, List<CrewRow>>> =
@@ -872,6 +872,8 @@ internal fun CompanionScreen(
                 CompanionTab.Needs -> NeedsTab(companion, entry, myCards, cards, if (isActive) snapshot else null, ::label,
                     onOpenChat, questions, device?.inbox, structured)
                 CompanionTab.Activity -> ActivityTab(companion, entry, if (isActive) snapshot.activity else emptyList(), ::label, onOpenChat)
+                CompanionTab.Files -> FilesTab(companion, entry, hostId.ifEmpty { browse.hostId.orEmpty() }, online,
+                    LocalMediaPreviews.current?.devices.orEmpty()) { onCitation(entry.workspace_id, it) }
                 CompanionTab.Routines -> RoutinesTab(
                     companion = companion,
                     manage = manage,
