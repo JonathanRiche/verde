@@ -1394,8 +1394,10 @@ pub const ProcessRegistry = struct {
     pub fn ensureWorkspace(self: *ProcessRegistry, allocator: std.mem.Allocator, workspace_id: []const u8) !*WorkspaceRecord {
         if (workspace_id.len == 0) return error.WorkspaceIdRequired;
         if (self.workspace(workspace_id)) |workspace_record| return workspace_record;
-        _ = self.evictIdleWorkspaces(allocator, 0);
-        if (self.workspaces.items.len >= WORKSPACE_RECORD_MAX) return error.WorkspaceCapacityExceeded;
+        while (self.workspaces.items.len >= WORKSPACE_RECORD_MAX) {
+            const evict_index = self.oldestEvictableWorkspaceIndex() orelse return error.WorkspaceCapacityExceeded;
+            self.removeWorkspaceAt(allocator, evict_index);
+        }
         var workspace_record = try WorkspaceRecord.init(allocator, workspace_id);
         errdefer workspace_record.deinit(allocator);
         try self.workspaces.append(allocator, workspace_record);
@@ -2784,4 +2786,25 @@ test "forced lease with empty command succeeds and reports the acquired lease" {
     try std.testing.expectEqualStrings("agent-b", forced.lease.owner);
     try std.testing.expectEqual(@as(usize, 1), forced.affected_agents.items.len);
     try std.testing.expectEqualStrings("agent-a", forced.affected_agents.items[0].owner);
+}
+
+test "ensureWorkspace evicts the oldest idle workspace when at capacity" {
+    const a = std.testing.allocator;
+    var registry = try ProcessRegistry.init(a, "ws-evict-cap");
+    defer registry.deinit(a);
+
+    var id_buf: [32]u8 = undefined;
+    var path_buf: [64]u8 = undefined;
+    for (0..WORKSPACE_RECORD_MAX) |i| {
+        const ws_id = try std.fmt.bufPrint(&id_buf, "workspace-{d}", .{i});
+        const ws_path = try std.fmt.bufPrint(&path_buf, "/work/ws-{d}", .{i});
+        _ = try registry.registerWorkspacePath(a, ws_id, ws_path, @intCast(1_000 + i));
+    }
+    try std.testing.expectEqual(WORKSPACE_RECORD_MAX, registry.workspaces.items.len);
+
+    const added = try registry.ensureWorkspace(a, "workspace-overflow");
+    try std.testing.expectEqualStrings("workspace-overflow", added.id);
+    try std.testing.expectEqual(WORKSPACE_RECORD_MAX, registry.workspaces.items.len);
+    try std.testing.expect(registry.workspace("workspace-0") == null);
+    try std.testing.expect(registry.workspace("workspace-1") != null);
 }
