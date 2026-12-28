@@ -9986,6 +9986,34 @@ fn nonDaemonStopIdentityMatches(
         std.mem.eql(u8, current_thread_id.?, thread_id) and same_turn;
 }
 
+fn steerQueuedNextTurnNotice(buf: []u8, provider: Provider) []const u8 {
+    return providerNotice(
+        buf,
+        provider,
+        "was already finishing this turn, so your message will send next.",
+        "The provider was already finishing this turn, so your message will send next.",
+    );
+}
+
+fn steerRestoredNotice(buf: []u8, provider: Provider, err: anyerror, image_count: usize) []const u8 {
+    if (provider == .fx and image_count > 0) {
+        return "FX steering accepts text only. The message was restored to the composer.";
+    }
+    if (provider == .codex and err != error.CodexActiveTurnNotSteerable) {
+        return "Failed to send Codex steer. The message was restored to the composer.";
+    }
+    return providerNotice(
+        buf,
+        provider,
+        "could not steer this turn. The message was restored to the composer.",
+        "The provider could not steer this turn. The message was restored to the composer.",
+    );
+}
+
+fn steerFollowupSentNotice(buf: []u8, provider: Provider) []const u8 {
+    return providerNotice(buf, provider, "follow-up sent as a new turn.", "Follow-up sent as a new turn.");
+}
+
 pub fn issuePendingProviderSteer(
     self: anytype,
     project_index: usize,
@@ -10122,12 +10150,8 @@ pub fn issuePendingProviderSteer(
         switch (outcome) {
             .queued_next_turn => {
                 self.markDirty();
-                self.setSidebarNotice(if (provider == .claude)
-                    "Claude was already finishing this turn, so your message will send next."
-                else if (provider == .antigravity)
-                    "Antigravity was already finishing this turn, so your message will send next."
-                else
-                    "Codex was already finishing this turn, so your message will send next.");
+                var notice_buf: [128]u8 = undefined;
+                self.setSidebarNotice(steerQueuedNextTurnNotice(&notice_buf, provider));
                 return;
             },
             .restored => self.markDirty(),
@@ -10137,19 +10161,8 @@ pub fn issuePendingProviderSteer(
                 return;
             },
         }
-        self.setSidebarNotice(if (provider == .claude)
-            "Claude could not steer this turn. The message was restored to the composer."
-        else if (provider == .antigravity)
-            "Antigravity could not steer this turn. The message was restored to the composer."
-        else if (provider == .fx)
-            (if (images.items.len > 0)
-                "FX steering accepts text only. The message was restored to the composer."
-            else
-                "FX could not steer this turn. The message was restored to the composer.")
-        else switch (err) {
-            error.CodexActiveTurnNotSteerable => "Codex could not steer this turn. The message was restored to the composer.",
-            else => "Failed to send Codex steer. The message was restored to the composer.",
-        });
+        var notice_buf: [128]u8 = undefined;
+        self.setSidebarNotice(steerRestoredNotice(&notice_buf, provider, err, images.items.len));
         return;
     }
 
@@ -11451,14 +11464,44 @@ fn dispatchPendingFollowup(self: anytype, project_index: usize, thread_index: us
     if (project_index == self.project_controller.selected_index and thread_index == self.currentProject().selected_thread_index) {
         self.requestTranscriptScrollToBottom();
     }
+    var notice_buf: [128]u8 = undefined;
     self.setSidebarNotice(switch (followup.kind) {
         .queue => "Queued message sent.",
-        .steer => if (thread.provider == .claude)
-            "Claude follow-up sent as a new turn."
-        else
-            "Codex follow-up sent as a new turn.",
+        .steer => steerFollowupSentNotice(&notice_buf, thread.provider),
     });
     return true;
+}
+
+test "steer and follow-up notices name each steerable provider" {
+    var buf: [128]u8 = undefined;
+    const cases = [_]struct { provider: Provider, label: []const u8 }{
+        .{ .provider = .codex, .label = "Codex" },
+        .{ .provider = .claude, .label = "Claude" },
+        .{ .provider = .pi, .label = "Pi" },
+        .{ .provider = .fx, .label = "FX" },
+        .{ .provider = .antigravity, .label = "Antigravity" },
+    };
+    for (cases) |case| {
+        try std.testing.expect(providerSupportsSteer(case.provider));
+        const queued = steerQueuedNextTurnNotice(&buf, case.provider);
+        try std.testing.expect(std.mem.startsWith(u8, queued, case.label));
+        const sent = steerFollowupSentNotice(&buf, case.provider);
+        try std.testing.expect(std.mem.startsWith(u8, sent, case.label));
+        const restored = steerRestoredNotice(&buf, case.provider, error.CodexActiveTurnNotSteerable, 0);
+        try std.testing.expect(std.mem.startsWith(u8, restored, case.label));
+    }
+    try std.testing.expectEqualStrings(
+        "FX steering accepts text only. The message was restored to the composer.",
+        steerRestoredNotice(&buf, .fx, error.UnsupportedExecutionTarget, 1),
+    );
+    try std.testing.expectEqualStrings(
+        "Pi could not steer this turn. The message was restored to the composer.",
+        steerRestoredNotice(&buf, .pi, error.UnsupportedExecutionTarget, 0),
+    );
+    try std.testing.expectEqualStrings(
+        "Failed to send Codex steer. The message was restored to the composer.",
+        steerRestoredNotice(&buf, .codex, error.UnsupportedExecutionTarget, 0),
+    );
 }
 
 /// The turn failed, so nothing starts by itself; the person has the text back.
