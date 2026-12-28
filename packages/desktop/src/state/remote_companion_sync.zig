@@ -463,7 +463,7 @@ pub fn poll(
         self.active_chat_revision +%= 1;
         changed = true;
     }
-    if (self.pollRemoteChatPreview(allocator, service)) changed = true;
+    if (self.stepRemoteChatPreview(allocator, service)) changed = true;
     if (self.pollRemoteCreateCatalog(allocator, service)) changed = true;
     if (self.pollRemoteCreateJob(allocator, service, roster)) changed = true;
 
@@ -970,6 +970,12 @@ fn noteDeliveredMessages(self: *Self, allocator: std.mem.Allocator, val: std.jso
     }
 }
 
+fn messageBodyText(obj: std.json.ObjectMap) []const u8 {
+    if (obj.get("body")) |b| if (b == .string and b.string.len > 0) return b.string;
+    if (obj.get("content")) |c| if (c == .string and c.string.len > 0) return c.string;
+    return "";
+}
+
 fn applyRemoteMessages(self: *Self, val: std.json.Value) void {
     if (val != .object) return;
     const msgs = val.object.get("messages") orelse return;
@@ -981,10 +987,8 @@ fn applyRemoteMessages(self: *Self, val: std.json.Value) void {
         var out: RemoteMessage = .{};
         if (item.object.get("role")) |r| if (r == .string) out.role.set(r.string);
         if (item.object.get("author")) |a| if (a == .string) out.author.set(a.string);
-        if (item.object.get("content")) |c| if (c == .string) out.body.set(c.string);
-        if (out.body.isEmpty()) {
-            if (item.object.get("body")) |b| if (b == .string) out.body.set(b.string);
-        }
+        const body_text = messageBodyText(item.object);
+        if (body_text.len > 0) out.body.set(body_text);
         if (item.object.get("tool_call_id")) |v| if (v == .string) out.tool_call_id.set(v.string);
         if (item.object.get("tool_call_kind")) |v| if (v == .string) out.tool_call_kind.set(v.string);
         if (item.object.get("tool_call_status")) |v| if (v == .string) out.tool_call_status.set(v.string);
@@ -1137,10 +1141,10 @@ fn purgeRemoteHostChats(self: *Self, profile_id: []const u8) void {
     if (c_write != before) self.remote_chats_revision +%= 1;
 }
 
-fn pollRemoteChatPreview(self: *Self, allocator: std.mem.Allocator, service: *runtime_service_mod) bool {
+fn stepRemoteChatPreview(self: *Self, allocator: std.mem.Allocator, service: anytype) bool {
     const ticket = self.remote_chat_preview.in_flight orelse return false;
-    const res_const = (service.takeRpcResult(ticket) catch null) orelse return false;
-    var res = res_const;
+    const maybe: ?runtime_service_mod.RpcCallResult = service.takeRpcResult(ticket) catch null;
+    var res = maybe orelse return false;
     defer res.deinit();
     self.remote_chat_preview.in_flight = null;
     switch (res) {
@@ -1169,7 +1173,7 @@ fn pollRemoteChatPreview(self: *Self, allocator: std.mem.Allocator, service: *ru
                             if (item != .object) continue;
                             const role = if (item.object.get("role")) |r| (if (r == .string) r.string else "") else "";
                             const author = if (item.object.get("author")) |a| (if (a == .string) a.string else "") else "";
-                            const body = if (item.object.get("content")) |c| (if (c == .string) c.string else "") else if (item.object.get("body")) |b| (if (b == .string) b.string else "") else "";
+                            const body = messageBodyText(item.object);
                             if (body.len == 0) continue;
                             const speaker = if (author.len > 0) author else if (std.mem.eql(u8, role, "user")) "You" else if (std.mem.eql(u8, role, "assistant")) "Assistant" else "System";
                             buf.print(allocator, "{s}:\n{s}\n\n", .{ speaker, body }) catch break;
@@ -1323,4 +1327,34 @@ test "a remote companion's rows keep the skills they opened, and a cut id is nev
     try std.testing.expectEqualStrings("cmp_r", uses[1].companion_id);
     try std.testing.expectEqual(skill_uses.Open.none, sync.active_remote_chat.messages[1].skill_uses[0].open);
     try std.testing.expectEqual(@as(usize, 0), sync.active_remote_chat.messages[2].skill_use_count);
+}
+
+test "remote chat preview reads daemon body field even when content is null or empty" {
+    const allocator = std.testing.allocator;
+    const FakePreview = struct {
+        json: []const u8,
+        pub fn takeRpcResult(self: *@This(), _: runtime_service_mod.RpcTicket) !?runtime_service_mod.RpcCallResult {
+            return .{ .response = .{ .allocator = allocator, .json = try allocator.dupe(u8, self.json) } };
+        }
+    };
+    const sync = try allocator.create(Self);
+    defer {
+        sync.deinit(allocator);
+        allocator.destroy(sync);
+    }
+    sync.* = .{};
+    sync.remote_chat_preview.host_id.set("prof-b");
+    sync.remote_chat_preview.title.set("Deploy");
+    sync.remote_chat_preview.in_flight = .{ .id = 1 };
+    var fake: FakePreview = .{ .json =
+        \\{"jsonrpc":"2.0","id":1,"result":{"messages":[
+        \\  {"role":"user","author":"You","body":"Ship the fix","content":null},
+        \\  {"role":"assistant","author":"Claude","body":"Done.","content":""}
+        \\]}}
+    };
+    try std.testing.expect(sync.stepRemoteChatPreview(allocator, &fake));
+    const preview = sync.takeRemoteChatPreviewText() orelse return error.TestExpectedEqual;
+    defer allocator.free(preview);
+    try std.testing.expect(std.mem.indexOf(u8, preview, "You:\nShip the fix") != null);
+    try std.testing.expect(std.mem.indexOf(u8, preview, "Claude:\nDone.") != null);
 }
