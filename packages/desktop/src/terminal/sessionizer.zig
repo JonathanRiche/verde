@@ -28958,8 +28958,8 @@ fn chatMessageReactResponse(daemon: *Daemon, id_value: std.json.Value, params: s
     var target: Target = undefined;
     var revision: ?u64 = null;
     var changed = false;
-    var reactions: []const store_protocol.MessageReaction = &.{};
-    defer message_reactions.freeReactions(allocator, reactions);
+    var reactions: ?[]const store_protocol.MessageReaction = null;
+    defer if (reactions) |list| message_reactions.freeReactions(allocator, list);
     {
         lockStoreService(svc);
         defer svc.mutex.unlock();
@@ -29009,22 +29009,37 @@ fn chatMessageReactResponse(daemon: *Daemon, id_value: std.json.Value, params: s
             conn.execNoArgs("update store_state set store_revision = store_revision + 1 where id = 1") catch {};
             revision = svc.store.storeRevision() catch null;
         }
-        reactions = message_reactions.forMessageAlloc(conn, allocator, target.message_id) catch &.{};
+        reactions = message_reactions.forMessageAlloc(conn, allocator, target.message_id) catch null;
     }
 
+    if (changed) {
+        if (revision) |value| daemon.appendJournalEntry(.chat_thread, target.thread_id, target.workspace_id, .{ .store = value });
+    }
     const reactor_wire: store_protocol.MessageReactor = if (std.mem.eql(u8, reactor.kind, "user"))
         .{ .kind = "user" }
     else
         .{ .kind = reactor.kind, .companion_id = reactor.id, .name = reactor.name };
-    if (changed) {
-        if (revision) |value| daemon.appendJournalEntry(.chat_thread, target.thread_id, target.workspace_id, .{ .store = value });
+    // Without the list, clients keep what they show.
+    if (changed and reactions != null) {
         // The full current list for the message (same shape as
         // chat.message.list), so every client can apply it idempotently.
         const payload = try std.json.Stringify.valueAlloc(arena, .{
             .message_id = target.message_id,
-            .reactions = reactions,
+            .reactions = reactions.?,
         }, .{});
         appendReactionTailEvent(daemon, target.workspace_id, target.thread_id, payload);
+    }
+    if (reactions) |list| {
+        return try okValueResponse(allocator, id_value, .{
+            .message_id = target.message_id,
+            .workspace_id = target.workspace_id,
+            .thread_id = target.thread_id,
+            .emoji = emoji,
+            .on = on,
+            .changed = changed,
+            .reactor = reactor_wire,
+            .reactions = list,
+        });
     }
     return try okValueResponse(allocator, id_value, .{
         .message_id = target.message_id,
@@ -29034,7 +29049,6 @@ fn chatMessageReactResponse(daemon: *Daemon, id_value: std.json.Value, params: s
         .on = on,
         .changed = changed,
         .reactor = reactor_wire,
-        .reactions = reactions,
     });
 }
 
@@ -48335,6 +48349,57 @@ test "message reactions: production dispatch unlocked, add/remove, responsivenes
         try std.testing.expectEqualStrings(headless.protocol.ERR_INVALID_STATE, after_prep.value.object.get("error").?.object.get("code").?.string);
         try std.testing.expectEqual(@as(usize, 0), service.in_flight.load(.monotonic));
     }
+}
+
+test "chat.message.react leaves the list out when it cannot be read after saving" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buffer);
+    const root = root_buffer[0..root_len];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const service = daemon.store_service.?;
+    {
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        _ = try service.store.upsertWorkspace(.{
+            .mutation = .{ .request_key = "react-err-ws", .client_id = "r8-err" },
+            .workspace = .{ .workspace_id = "react-ws", .label = "React", .path = root },
+        });
+        _ = try service.store.upsertThread(.{
+            .mutation = .{ .request_key = "react-err-th", .client_id = "r8-err" },
+            .workspace_id = "react-ws",
+            .thread = .{ .local_thread_id = "local-thread", .title = "Chat", .provider = "claude", .harness = "local_cli" },
+        });
+        _ = try service.store.appendMessage(.{
+            .mutation = .{ .request_key = "react-err-msg", .client_id = "r8-err" },
+            .workspace_id = "react-ws",
+            .thread_id = "local-thread",
+            .message = .{ .message_id = "m-err", .role = "user", .author = "You", .body = "hi", .created_at_ms = 1, .updated_at_ms = 1 },
+        });
+        // Dropping companions makes forMessageAlloc fail its left join after set succeeds.
+        try service.store.conn.execNoArgs("drop table companions");
+    }
+    const live = try appendTestChatTurn(&daemon, allocator, "react-err-live", "react-ws", root, "Chat", "hi", .running, 5);
+
+    var params = try std.json.parseFromSlice(std.json.Value, allocator, "{\"message_id\":\"m-err\",\"emoji\":\"👍\"}", .{});
+    defer params.deinit();
+    const response = try chatMessageReactResponse(&daemon, .{ .integer = 1 }, params.value);
+    defer allocator.free(response);
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, response, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("", testPrErrorCode(parsed.value));
+    const result = parsed.value.object.get("result").?.object;
+    try std.testing.expect(result.get("changed").?.bool);
+    try std.testing.expect(result.get("reactions") == null);
+    try std.testing.expectEqual(@as(usize, 0), live.events.items.len);
 }
 
 test "message reactions: user and companion, idempotent, listed, tailed, validated (R8)" {
