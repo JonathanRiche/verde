@@ -410,7 +410,7 @@ struct CompanionSheet: View {
 
     private func content(_ active: CompanionRow) -> some View {
         VStack(spacing: 0) {
-            CompanionHeader(model: model, browse: browse, live: live, entry: active, hostMatches: hostMatches,
+            CompanionHeader(model: model, browse: browse, live: live, entry: active, hostMatches: hostMatches, canAddCompanion: canAddCompanion,
                             identity: navBarHidden ? identityButton(active) : nil,
                             panel: $surface.panel, showHome: showHome,
                             newCompanion: startCreating, selectCompanion: selectCompanion,
@@ -726,6 +726,8 @@ private struct CompanionHeader: View {
     let entry: CompanionRow
     /// False while the phone switches computers: the old one's companion can have the same id.
     let hostMatches: Bool
+    /// Some paired computer has room for another companion.
+    let canAddCompanion: Bool
     /// The avatar and name; nil while the navigation bar above holds them, right after Back.
     var identity: CompanionIdentityButton? = nil
     @Binding var panel: CompanionPanel?
@@ -822,7 +824,7 @@ private struct CompanionHeader: View {
             }
             Menu {
                 Button(action: newCompanion) { Label("New companion", systemImage: "plus") }
-                    .disabled(model.list?.isFull == true)
+                    .disabled(!canAddCompanion)
                     .accessibilityIdentifier("companion-new-companion")
                 Button(action: showScheduled) { Label("Scheduled tasks…", systemImage: "clock") }
                 Button(action: showHome) { Label("All activity", systemImage: "list.bullet.rectangle") }
