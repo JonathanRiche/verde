@@ -2488,7 +2488,10 @@ fn focusedValue(state: *runtime.AppState) []const u8 {
 /// anchor is cleared.
 fn deleteModalSelection(state: *runtime.AppState) bool {
     const value = focusedValue(state);
-    const sel = modalSelectionRange(state, value) orelse return false;
+    const sel = modalSelectionRange(state, value) orelse {
+        clearModalSelection(state);
+        return false;
+    };
     const buf = focusedBuffer(state) orelse return false;
     const cursor = focusedCursor(state) orelse return false;
     const current_len = std.mem.sliceTo(buf, 0).len;
@@ -2531,6 +2534,10 @@ fn pasteIntoModal(state: *runtime.AppState) bool {
         if (secret) std.crypto.secureZero(u8, text);
         state.allocator.free(text);
     }
+    return pasteTextIntoModal(state, text);
+}
+
+fn pasteTextIntoModal(state: *runtime.AppState, text: []const u8) bool {
     if (text.len == 0) return false;
     // Wizard fields apply their own per-field filters (hex, digits, URL).
     if (runtime_connections.focusedWizardField(state.palette_modal_text_focus) != null) {
@@ -2555,6 +2562,7 @@ fn pasteIntoModal(state: *runtime.AppState) bool {
     const buf = focusedBuffer(state) orelse return false;
     const cursor = focusedCursor(state) orelse return false;
     _ = insertIntoZBuffer(buf, cursor, sanitized[0..n]);
+    clearModalSelection(state);
     return true;
 }
 
@@ -2583,13 +2591,18 @@ fn insertRuntimeCredentialText(state: *runtime.AppState, text: []const u8) bool 
         sanitized[len] = byte;
         len += 1;
     }
-    if (len == 0) return true;
+    if (len == 0) {
+        if (modalSelectionRange(state, focusedValue(state)) == null) clearModalSelection(state);
+        return true;
+    }
     _ = deleteModalSelection(state);
-    return insertIntoZBuffer(
+    const inserted = insertIntoZBuffer(
         state.runtimeCredentialTokenBuffer(),
         &state.runtime_credential_token_cursor,
         sanitized[0..len],
     );
+    clearModalSelection(state);
+    return inserted;
 }
 
 fn pasteIntoRuntimeCredential(state: *runtime.AppState) bool {
@@ -2626,7 +2639,12 @@ fn pointInRect(x: f32, y: f32, rect: palette.Rect) bool {
 
 pub fn handlePaletteMouseButton(state: *runtime.AppState, x: f32, y: f32, down: bool, clicks: u8) bool {
     if (!down) {
-        if (state.modal_text_drag_active) state.modal_text_drag_active = false;
+        if (state.modal_text_drag_active) {
+            state.modal_text_drag_active = false;
+            if (modalSelectionRange(state, focusedValue(state)) == null) {
+                clearModalSelection(state);
+            }
+        }
         settings_modal.endBrowserScrollSpeedDrag(state);
     }
     if (state.palette_modal_hits.items.len == 0) return false;
@@ -3507,6 +3525,7 @@ fn handleCommitSheetKeyDown(state: *runtime.AppState, event: *const palette.even
             if (editing and !sheet.locked()) {
                 _ = deleteModalSelection(state);
                 _ = insertIntoZBuffer(sheet.messageBuffer(), &sheet.message_cursor, "\n");
+                clearModalSelection(state);
                 state.markDirty();
             }
             return true;
@@ -3567,7 +3586,10 @@ fn deleteModalText(state: *runtime.AppState, backwards: bool) bool {
     const buf = focusedBuffer(state) orelse return true;
     const len = std.mem.sliceTo(buf, 0).len;
     if (backwards) {
-        if (cursor.* == 0 or len == 0) return true;
+        if (cursor.* == 0 or len == 0) {
+            clearModalSelection(state);
+            return true;
+        }
         const at = cursor.* - 1;
         std.mem.copyForwards(u8, buf[at .. len - 1], buf[at + 1 .. len]);
         if (isSecretModalFocus(state, state.palette_modal_text_focus)) {
@@ -3577,7 +3599,10 @@ fn deleteModalText(state: *runtime.AppState, backwards: bool) bool {
         }
         cursor.* = at;
     } else {
-        if (cursor.* >= len) return true;
+        if (cursor.* >= len) {
+            clearModalSelection(state);
+            return true;
+        }
         std.mem.copyForwards(u8, buf[cursor.* .. len - 1], buf[cursor.* + 1 .. len]);
         if (isSecretModalFocus(state, state.palette_modal_text_focus)) {
             std.crypto.secureZero(u8, buf[len - 1 .. len]);
@@ -3585,6 +3610,7 @@ fn deleteModalText(state: *runtime.AppState, backwards: bool) bool {
             buf[len - 1] = 0;
         }
     }
+    clearModalSelection(state);
     return true;
 }
 
@@ -5333,6 +5359,85 @@ test "runtimeWizardLayout reserves space for overflow notice when 6 to 32 runtim
     const overflow_line_y = six_layout.inventory_y + @as(f32, @floatFromInt(WIZARD_INVENTORY_VISIBLE_ROWS)) * (theme.scaledUi(44.0) + theme.scaledUi(8.0));
     try std.testing.expect(six_layout.notice_y >= overflow_line_y + theme.scaledUi(20.0) - 0.01);
     try std.testing.expect(six_layout.modal.h > five_layout.modal.h);
+}
+
+test "modal text fields clear collapsed selection anchor on mouse-up and edits" {
+    const storage_mod = @import("../state/storage.zig");
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try runtime.AppState.init(allocator, &storage, app_config.AppConfig{}, .{ .gl_texture_uploads_enabled = false, .browser_textures_enabled = false });
+    defer {
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+    state.settings_controller.provider_onboarding_visible = false;
+    state.settings_controller.mcp_onboarding_visible = false;
+    state.settings_controller.folder_access_onboarding_visible = false;
+
+    // 1. Single click followed by mouse-up clears collapsed anchor, while drag selection survives.
+    state.palette_modal_text_focus = .project_rename;
+    const rename_buf = state.renameBuffer();
+    @memcpy(rename_buf[0..5], "hello");
+    rename_buf[5] = 0;
+    state.project_rename_cursor = 2;
+    state.modal_text_selection_anchor = 2;
+    state.modal_text_drag_active = true;
+    _ = handlePaletteMouseButton(&state, 0.0, 0.0, false, 1);
+    try std.testing.expect(!state.modal_text_drag_active);
+    try std.testing.expectEqual(@as(?usize, null), state.modal_text_selection_anchor);
+
+    state.project_rename_cursor = 4;
+    state.modal_text_selection_anchor = 1;
+    state.modal_text_drag_active = true;
+    _ = handlePaletteMouseButton(&state, 0.0, 0.0, false, 1);
+    try std.testing.expectEqual(@as(?usize, 1), state.modal_text_selection_anchor);
+
+    // 2. Typing after a stale collapsed anchor clears it so the next key does not replace typed text.
+    state.project_rename_cursor = 2;
+    state.modal_text_selection_anchor = 2;
+    try std.testing.expect(handlePaletteTextInput(&state, "X"));
+    try std.testing.expectEqualStrings("heXllo", state.renameInput());
+    try std.testing.expectEqual(@as(?usize, null), state.modal_text_selection_anchor);
+    try std.testing.expect(handlePaletteTextInput(&state, "Y"));
+    try std.testing.expectEqualStrings("heXYllo", state.renameInput());
+
+    // 3. Pasting clears a collapsed anchor so subsequent Shift+arrow starts at the new cursor.
+    state.project_rename_cursor = 2;
+    state.modal_text_selection_anchor = 2;
+    try std.testing.expect(pasteTextIntoModal(&state, "ZZ"));
+    try std.testing.expectEqualStrings("heZZXYllo", state.renameInput());
+    try std.testing.expectEqual(@as(?usize, null), state.modal_text_selection_anchor);
+
+    // 4. Backspace/Delete via deleteModalText clears a collapsed anchor (even at cursor 0 / end).
+    state.project_rename_cursor = 0;
+    state.modal_text_selection_anchor = 0;
+    try std.testing.expect(deleteModalText(&state, true));
+    try std.testing.expectEqual(@as(?usize, null), state.modal_text_selection_anchor);
+
+    state.project_rename_cursor = 2;
+    state.modal_text_selection_anchor = 2;
+    try std.testing.expect(deleteModalText(&state, true));
+    try std.testing.expectEqualStrings("hZZXYllo", state.renameInput());
+    try std.testing.expectEqual(@as(?usize, null), state.modal_text_selection_anchor);
+
+    // 5. Enter in the commit message field clears a collapsed anchor.
+    var sheet: git_changes.Sheet = .{ .phase = .ready };
+    state.git_changes.sheet = &sheet;
+    defer state.git_changes.sheet = null;
+    @memcpy(sheet.messageBuffer()[0..4], "subj");
+    sheet.messageBuffer()[4] = 0;
+    sheet.message_cursor = 4;
+    state.palette_modal_text_focus = .commit_message;
+    state.modal_text_selection_anchor = 4;
+    const enter: palette.event.KeyEvent = .{ .key = .@"return", .down = true };
+    try std.testing.expect(handleCommitSheetKeyDown(&state, &enter));
+    try std.testing.expectEqualStrings("subj\n", sheet.message());
+    try std.testing.expectEqual(@as(?usize, null), state.modal_text_selection_anchor);
 }
 
 test "workspace settings modal owns keyboard and text input while open" {
