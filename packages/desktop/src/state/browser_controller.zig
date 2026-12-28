@@ -1660,6 +1660,7 @@ pub fn restoreBrowserSurfaceForRenderedLayout(self: anytype) void {
     if (!self.browser_controller.surface_suspended_for_layout) return;
     self.browser_controller.surface_suspended_for_layout = false;
     if (self.browserBlockedByPaletteOverlay()) return;
+    self.browser_controller.surface_suspended_for_palette_overlay = false;
     if (self.browser_controller.surface_suspended_for_empty_state) return;
     self.browser_controller.runtime.status = .opening;
     self.browser_controller.runtime.controller.show() catch |err| {
@@ -1691,7 +1692,7 @@ pub fn syncBrowserSurfaceOcclusion(self: anytype) bool {
         },
         .restore => {
             self.browser_controller.surface_suspended_for_palette_overlay = false;
-            if (self.browser_controller.surface_suspended_for_empty_state) return false;
+            if (self.browser_controller.surface_suspended_for_layout or self.browser_controller.surface_suspended_for_empty_state) return false;
             self.browser_controller.runtime.status = .opening;
             self.browser_controller.runtime.controller.show() catch |err| {
                 log.warn("failed to restore browser runtime after palette overlay: {s}", .{@errorName(err)});
@@ -1713,6 +1714,92 @@ pub fn syncBrowserSurfaceOcclusion(self: anytype) bool {
 fn paletteSurfaceTransition(blocked: bool, suspended: bool) PaletteSurfaceTransition {
     if (blocked) return if (suspended) .none else .hide;
     return if (suspended) .restore else .none;
+}
+
+test "browser surface stays hidden across overlapping layout and overlay suspends and restores once" {
+    const FakeController = struct {
+        show_calls: usize = 0,
+        hide_calls: usize = 0,
+        blur_calls: usize = 0,
+
+        pub fn show(self: *@This()) !void {
+            self.show_calls += 1;
+        }
+        pub fn hide(self: *@This()) !void {
+            self.hide_calls += 1;
+        }
+        pub fn blur(self: *@This()) !void {
+            self.blur_calls += 1;
+        }
+    };
+    const FakeRuntime = struct {
+        status: browser_runtime.Status = .hidden,
+        controller: FakeController = .{},
+
+        pub fn setLastError(_: *@This(), _: []const u8) !void {}
+    };
+    const FakeBrowser = struct {
+        surface_suspended_for_layout: bool = false,
+        surface_suspended_for_palette_overlay: bool = false,
+        surface_suspended_for_empty_state: bool = false,
+        pane_focused: bool = false,
+        runtime: FakeRuntime = .{},
+    };
+    const FakeState = struct {
+        blocked: bool = false,
+        browser_controller: FakeBrowser = .{},
+
+        pub fn browserBlockedByPaletteOverlay(self: *const @This()) bool {
+            return self.blocked;
+        }
+        pub fn suppressNextBrowserClosedEvent(_: *@This()) void {}
+        pub fn unfocusBrowserPane(_: *@This()) void {}
+    };
+
+    // Overlay closes while pane is still suspended for layout: must not show until layout returns.
+    var s1: FakeState = .{
+        .blocked = false,
+        .browser_controller = .{
+            .surface_suspended_for_layout = true,
+            .surface_suspended_for_palette_overlay = true,
+        },
+    };
+    try std.testing.expect(!syncBrowserSurfaceOcclusion(&s1));
+    try std.testing.expect(!s1.browser_controller.surface_suspended_for_palette_overlay);
+    try std.testing.expectEqual(@as(usize, 0), s1.browser_controller.runtime.controller.show_calls);
+    restoreBrowserSurfaceForRenderedLayout(&s1);
+    try std.testing.expectEqual(@as(usize, 1), s1.browser_controller.runtime.controller.show_calls);
+
+    // Overlay closed and layout returns before syncBrowserSurfaceOcclusion runs: restores once without double-show.
+    var s2: FakeState = .{
+        .blocked = false,
+        .browser_controller = .{
+            .surface_suspended_for_layout = true,
+            .surface_suspended_for_palette_overlay = true,
+        },
+    };
+    restoreBrowserSurfaceForRenderedLayout(&s2);
+    try std.testing.expect(!s2.browser_controller.surface_suspended_for_layout);
+    try std.testing.expect(!s2.browser_controller.surface_suspended_for_palette_overlay);
+    try std.testing.expectEqual(@as(usize, 1), s2.browser_controller.runtime.controller.show_calls);
+    try std.testing.expect(!syncBrowserSurfaceOcclusion(&s2));
+    try std.testing.expectEqual(@as(usize, 1), s2.browser_controller.runtime.controller.show_calls);
+
+    // Layout returns while overlay is still open: stays hidden until overlay closes.
+    var s3: FakeState = .{
+        .blocked = true,
+        .browser_controller = .{
+            .surface_suspended_for_layout = true,
+            .surface_suspended_for_palette_overlay = true,
+        },
+    };
+    restoreBrowserSurfaceForRenderedLayout(&s3);
+    try std.testing.expect(!s3.browser_controller.surface_suspended_for_layout);
+    try std.testing.expect(s3.browser_controller.surface_suspended_for_palette_overlay);
+    try std.testing.expectEqual(@as(usize, 0), s3.browser_controller.runtime.controller.show_calls);
+    s3.blocked = false;
+    try std.testing.expect(!syncBrowserSurfaceOcclusion(&s3));
+    try std.testing.expectEqual(@as(usize, 1), s3.browser_controller.runtime.controller.show_calls);
 }
 
 pub fn browserBlockedByPaletteOverlay(self: anytype) bool {
