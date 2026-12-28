@@ -31,6 +31,7 @@ final class BrowseModel {
     private let cache: ViewCache?
     private let wallClock: () -> Int64
     private let saveInterval: TimeInterval
+    private static let resaveInterval: TimeInterval = 300
     /// Set for a per-host model from `pinned(_:)`; nil for the root model.
     let pinnedHost: String?
     private(set) var cached: CachedViews?
@@ -168,14 +169,15 @@ final class BrowseModel {
               let homeRevision = session.store.home?.revision,
               let workspacesRevision = session.store.workspaces?.revision else { return }
         let revision = homeRevision + "/" + workspacesRevision
-        guard revision != savedRevision else { return }
+        // The same rows again only keep "saved data from …" honest.
+        if revision == savedRevision, let lastSave, Date().timeIntervalSince(lastSave) < Self.resaveInterval { return }
         home.loading = false; home.stale = false; home.error = nil
         workspaces.loading = false; workspaces.stale = false; workspaces.error = nil
         workspaces.history.loading = false; workspaces.history.error = nil
-        if cache.save(id, CachedViews(saved_at_ms: wallClock(), home: home, workspaces: workspaces)) {
-            savedRevision = revision
-            lastSave = Date()
-        }
+        // A copy that is refused (too large) is as expensive to make: it waits for new rows as well.
+        savedRevision = revision
+        lastSave = Date()
+        cache.save(id, CachedViews(saved_at_ms: wallClock(), home: home, workspaces: workspaces))
     }
 
     /// Pull-to-refresh / Retry: `retry_connection` skips any reconnect backoff and,

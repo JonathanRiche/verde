@@ -296,12 +296,10 @@ final class NavScreenshotTests: XCTestCase {
         /// What the core holds and has published: the screen reads the snapshot, a call's wait asks the core.
         func show(_ view: CompanionSkillsView) throws {
             fake.companionSkills = view
-            store.apply(["companion_skills": try encoded(CompanionSkillsQuery(api_version: 1, revision: "1", data: view, error: nil))],
-                        notifications: [])
+            store.apply(["companion_skills": try encoded(CompanionSkillsQuery(api_version: 1, revision: "1", data: view, error: nil))])
         }
         // A connected device that may edit (Edit and Remove show).
-        store.apply(["companion": Data(#"{"api_version":1,"revision":"1","data":{"supported":true,"can_edit":true}}"#.utf8)],
-                    notifications: [])
+        store.apply(["companion": Data(#"{"api_version":1,"revision":"1","data":{"supported":true,"can_edit":true}}"#.utf8)])
         let push = PushRegistry(config: PushConfig(relayURL: nil, environment: "sandbox"), storage: MemoryStorage(), system: QuietPush())
         let schemes: [(String, AppearanceMode, UIUserInterfaceStyle)] = [("light", .light, .light), ("dark", .dark, .dark)]
         for (size, frame) in sizes {
@@ -453,11 +451,9 @@ final class NavScreenshotTests: XCTestCase {
         func show(_ files: [CompanionSharedFile], filter: CompanionFilesFilter = .all) throws {
             let view = CompanionFilesView(companion_id: "juniper", shared_by: filter.rawValue, loaded: true, supported: true, files: files)
             fake.companionFiles = view
-            store.apply(["companion_files": try encoded(CompanionFilesQuery(api_version: 1, revision: "1", data: view, error: nil))],
-                        notifications: [])
+            store.apply(["companion_files": try encoded(CompanionFilesQuery(api_version: 1, revision: "1", data: view, error: nil))])
         }
-        store.apply(["companion": Data(#"{"api_version":1,"revision":"1","data":{"supported":true,"can_edit":true}}"#.utf8)],
-                    notifications: [])
+        store.apply(["companion": Data(#"{"api_version":1,"revision":"1","data":{"supported":true,"can_edit":true}}"#.utf8)])
         let push = PushRegistry(config: PushConfig(relayURL: nil, environment: "sandbox"), storage: MemoryStorage(), system: QuietPush())
         let schemes: [(String, AppearanceMode, UIUserInterfaceStyle)] = [("light", .light, .light), ("dark", .dark, .dark)]
         for (size, frame) in sizes {
@@ -637,8 +633,7 @@ final class NavScreenshotTests: XCTestCase {
         let store = try XCTUnwrap(hosts.session("alpha")?.store)
         let fake = try XCTUnwrap(core)
         store.apply(["companion": Data(#"{"api_version":1,"revision":"1","data":{"supported":true,"can_edit":true}}"#.utf8),
-                     "companion_skills": try encoded(CompanionSkillsQuery(api_version: 1, revision: "1", data: full, error: nil))],
-                    notifications: [])
+                     "companion_skills": try encoded(CompanionSkillsQuery(api_version: 1, revision: "1", data: full, error: nil))])
         let push = PushRegistry(config: PushConfig(relayURL: nil, environment: "sandbox"), storage: MemoryStorage(), system: QuietPush())
         let chat = HostRoute(host: "alpha", route: .thread(workspace: chatWS, thread: chatThread))
         let schemes: [(String, AppearanceMode, UIUserInterfaceStyle)] = [("light", .light, .light), ("dark", .dark, .dark)]

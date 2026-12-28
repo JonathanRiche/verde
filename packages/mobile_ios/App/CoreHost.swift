@@ -89,7 +89,6 @@ final class CoreViewStore {
     // complete typed transcript, reconstructed without re-encoding saved rows.
     private(set) var snapshots: [String: Data] = [:]
     private(set) var threadViews: [String: ThreadSnapshot] = [:]
-    private(set) var notifications: [EffectNotify] = []
     private(set) var failed = false
     /// Set once this handle's core has reported a completed sync; its projections
     /// are then at least as new as any warm-start cache.
@@ -127,16 +126,27 @@ final class CoreViewStore {
         for waiter in waiters { waiter.resume() }
     }
 
-    func apply(_ published: [String: Data], notifications: [EffectNotify], threads: [String: ThreadSnapshot] = [:]) {
+    /// The chat lists can be hundreds of rows, and every envelope carries a new revision.
+    private static let lists: Set<String> = ["home", "workspaces", "attention", "manage"]
+    /// Whether two envelopes differ in their revision only.
+    static func sameData(_ old: Data, _ new: Data) -> Bool {
+        let marker = Data(#","data":"#.utf8)
+        guard let a = old.range(of: marker), let b = new.range(of: marker) else { return false }
+        return old[a.lowerBound...] == new[b.lowerBound...]
+    }
+
+    func apply(_ published: [String: Data], threads: [String: ThreadSnapshot] = [:]) {
         var updates = published
         if let data = updates.removeValue(forKey: "downloads") {
             if let query = try? JSONDecoder().decode(DownloadsQuery.self, from: data) { downloads = query.data } else { failed = true }
             onDownloads?()
             // Never wakes chat lists, caches or push registration for a byte count.
-            if updates.isEmpty && notifications.isEmpty { return }
+            if updates.isEmpty { return }
         }
         do {
             for (selector, data) in updates {
+                // Unchanged rows are not decoded, drawn or cached again.
+                if Self.lists.contains(selector), let old = snapshots[selector], Self.sameData(old, data) { continue }
                 switch selector {
                 case "hosts": hosts = try JSONDecoder().decode(HostsQuery.self, from: data)
                 case "operations": operations = try JSONDecoder().decode(OperationsQuery.self, from: data)
@@ -160,13 +170,11 @@ final class CoreViewStore {
                     snapshots = snapshots.filter { $0.key == "hosts" || $0.key == "operations" }
                 } else if row.sync_state == "ready" { synced = true }
             }
-            self.notifications.append(contentsOf: notifications)
         } catch { failed = true }
         onApply?()
         wakeApplyWaiters()
     }
     func markFailed() { failed = true; onApply?(); wakeApplyWaiters() }
-    func dismissNotifications() { notifications.removeAll() }
 }
 
 /// A batch's effects, tolerating tags newer than this build's generated models: those are
@@ -464,7 +472,6 @@ actor CoreHost {
     }
     private func dispatch(_ effects: [Effect]) throws {
         var updates: [String: Data] = [:]
-        var notices: [EffectNotify] = []
         let continuation = self.continuation
         let emit: (Event) -> Void = { continuation.yield($0) }
         var threads: [String: ThreadSnapshot] = [:]
@@ -505,15 +512,16 @@ actor CoreHost {
                     updates[selector] = data
                     if selector.hasPrefix("terminal:") { terminalViews[selector] = data }
                 }
-            case .notify(let value): notices.append(value)
+            // Alerts arrive by push; the lists show the same state while the app is open.
+            case .notify: break
             case .log: break // No effect fields are sent to platform logs.
             case .terminal_output(let value): terminalOutput(value, emit: emit)
             default: transport.execute(effect, emit: emit)
             }
         }
-        if !updates.isEmpty || !notices.isEmpty {
+        if !updates.isEmpty {
             let previous = publication
-            publication = Task { await previous?.value; await store.apply(updates, notifications: notices, threads: threads) }
+            publication = Task { await previous?.value; await store.apply(updates, threads: threads) }
         }
     }
     private func finish() {

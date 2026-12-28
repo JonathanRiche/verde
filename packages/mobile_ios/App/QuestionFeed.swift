@@ -177,7 +177,8 @@ final class QuestionFeed {
                     if !retired.isEmpty {
                         for transcript in transcripts { transcript.feed?.retire(retired) }
                     }
-                    failed.formIntersection(active)
+                    // Every write redraws the rows, also one that changes nothing.
+                    if !failed.isSubset(of: active) { failed.formIntersection(active) }
                     // Only a whole-host read can retire delivered notices. A notice delivered after
                     // this read began may be for a question the read did not see yet.
                     if let host = session.row?.host_id {

@@ -48,22 +48,27 @@ private final class BrowseCore: HostCore {
         switch selector {
         case "home":
             var home = K09.homeLive
-            home.revision = revision
             if !synced {
                 home.data = HomeView(items: [], loading: row.sync_state == "loading", stale: false, incomplete_scopes: [], error: nil)
             }
-            return try encoded(home)
+            return try answer(revision, home.data)
         case "workspaces":
             var workspaces = K09.workspacesLive
-            workspaces.revision = revision
             if !synced {
                 workspaces.data = WorkspacesView(items: [], loading: row.sync_state == "loading", stale: false, error: nil,
                     history: HistoryView(query: "", items: [], next_cursor: nil, loading: false, error: nil))
             }
-            return try encoded(workspaces)
+            return try answer(revision, workspaces.data)
         default:
             return try encoded(HostsQuery(api_version: 1, revision: revision, data: HostsView(items: [row], operations: []), error: nil))
         }
+    }
+
+    /// As the core writes it: the revision first, then the data, always in the same order.
+    private func answer<T: Encodable>(_ revision: String, _ data: T) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        return try Data(#"{"api_version":1,"revision":"\#(revision)","data":"#.utf8) + encoder.encode(data) + Data(#","error":null}"#.utf8)
     }
 
     func close() {}
@@ -98,6 +103,25 @@ final class BrowseTests: XCTestCase {
         hosts.foreground(true)
         hosts.network(NetworkState(available: true, id: "net-1"))
         hosts.begin()
+    }
+
+    func testUnchangedListsAreNotDrawnOrSavedAgain() async throws {
+        try launch()
+        try await waitUntil("cache saved") { cache.load("alpha") != nil }
+        let session = try XCTUnwrap(hosts.session("alpha"))
+        let host = try XCTUnwrap(session.host)
+        let revision = try XCTUnwrap(session.store.workspaces?.revision)
+        let file = directory.appendingPathComponent("alpha.views")
+        // Every save seals the copy anew, so the bytes tell whether there was one.
+        let saved = try Data(contentsOf: file)
+        for _ in 0..<3 {
+            let seq = session.store.currentApplySeq
+            try await host.send(.retry_connection(EventRetryConnection(now_ms: 0, wall_time_ms: 0, intent_id: UUID().uuidString)))
+            try await waitUntil("published") { session.store.currentApplySeq > seq }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        XCTAssertEqual(session.store.workspaces?.revision, revision)
+        XCTAssertEqual(try Data(contentsOf: file), saved)
     }
 
     func testSignOutClearsCachedAndShownViews() async throws {

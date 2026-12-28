@@ -118,6 +118,24 @@ final class CoreHostTests: XCTestCase {
         XCTAssertNil(try storage.get(key))
     }
 
+    @MainActor
+    func testAnUnchangedListIsNotPublishedAgain() {
+        func home(_ revision: String, loading: Bool = false) -> [String: Data] {
+            ["home": Data(#"{"api_version":1,"revision":"\#(revision)","data":{"items":[],"loading":\#(loading),"stale":false,"incomplete_scopes":[],"error":null},"error":null}"#.utf8)]
+        }
+        let store = CoreViewStore()
+        store.apply(home("1"))
+        XCTAssertEqual(store.home?.revision, "1")
+        let seq = store.currentApplySeq
+        store.apply(home("2"))
+        XCTAssertEqual(store.home?.revision, "1")
+        // Whoever waits for the core's next answer still hears of it.
+        XCTAssertGreaterThan(store.currentApplySeq, seq)
+        store.apply(home("3", loading: true))
+        XCTAssertEqual(store.home?.revision, "3")
+        XCTAssertFalse(store.failed)
+    }
+
     /// D-12 `file_fetch` (no iOS viewer until I-09) and effect tags newer than this build
     /// are handled without failing the host: the fetch is refused with a bodiless transport
     /// failure so the core settles its intent, and the unknown effect is dropped.
