@@ -51,6 +51,11 @@ final class StreamRevealTests: XCTestCase {
         let closedFence = splitStreamingMarkdown("Intro\n\n```swift\nlet a = 1\n\nlet b = 2\n```\n\nSummary")
         XCTAssertEqual(closedFence.stable, "Intro\n\n```swift\nlet a = 1\n\nlet b = 2\n```")
         XCTAssertEqual(closedFence.tail, "Summary")
+
+        // The fence is only the run at the start of the line, not every such character on it.
+        let tilde = splitStreamingMarkdown("Intro\n\n~~~sh ~/run.sh\necho hi\n~~~\n\nSummary")
+        XCTAssertEqual(tilde.stable, "Intro\n\n~~~sh ~/run.sh\necho hi\n~~~")
+        XCTAssertEqual(tilde.tail, "Summary")
     }
 
     func testTranscriptTailKeyTracksStreamingMessageBehindWorkingRow() {
