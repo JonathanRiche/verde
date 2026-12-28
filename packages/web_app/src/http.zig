@@ -5382,6 +5382,9 @@ const TestDaemon = struct {
     checks: std.atomic.Value(usize) = .init(0),
     held_check: usize = 0,
     error_code: ?[]const u8 = null,
+    /// Who the last approval request was from, as the owner would see it.
+    requester_buffer: [256]u8 = undefined,
+    requester: []const u8 = "",
     holding: std.Io.Event = .unset,
     release: std.Io.Event = .unset,
 
@@ -5398,12 +5401,16 @@ const TestDaemon = struct {
         var reader = stream.reader(io, &in);
         var writer = stream.writer(io, &out);
         const line = reader.interface.takeDelimiter('\n') catch return orelse return;
-        const Call = struct { id: u64, method: []const u8, params: struct { device_id: []const u8 = "" } = .{} };
+        const Call = struct { id: u64, method: []const u8, params: struct { device_id: []const u8 = "", requester_login: []const u8 = "", requester_name: ?[]const u8 = null, requester_address: []const u8 = "" } = .{} };
         const call = std.json.parseFromSlice(Call, std.testing.allocator, line, .{ .ignore_unknown_fields = true }) catch return;
         defer call.deinit();
         const id = call.value.id;
         if (std.mem.eql(u8, call.value.method, "core.status")) {
             writer.interface.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"runtime_id\":\"{s}\",\"instance_id\":\"{s}\",\"runtime_capabilities\":[\"rpc.target.v1\",\"access.pair.v1\"]}}}}\n", .{ id, @as([32]u8, @splat('1')), @as([32]u8, @splat('2')) }) catch return;
+        } else if (std.mem.eql(u8, call.value.method, headless.access_protocol.METHOD_DAEMON_PAIRING_REQUEST_SUBMIT)) {
+            const from = call.value.params;
+            self.requester = std.fmt.bufPrint(&self.requester_buffer, "{s} {s} {s}", .{ from.requester_login, from.requester_name orelse "-", from.requester_address }) catch return;
+            writer.interface.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"access_protocol_version\":1,\"status\":\"pending\",\"match_code\":\"ABCD\",\"expires_at_ms\":1}}}}\n", .{id}) catch return;
         } else if (self.error_code) |code| {
             writer.interface.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":\"{s}\",\"message\":\"no\"}}}}\n", .{ id, code }) catch return;
         } else {
@@ -5492,6 +5499,75 @@ test "a ticket or RPC answers 503 while the daemon gives no verdict and 403 once
     // The device is unpaired: refused, and its bearer is gone.
     fake.error_code = "authentication_rejected";
     for ([_]Route{ .ticket, .rpc }) |route| try @call(.auto, Phone.expect, .{ phone, route, granted, false } ++ refused ++ .{false});
+}
+
+test "an approval request names the person Tailscale Serve identified" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const io = t.io;
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "token", .data = "test-only-gateway-token-01234567890123456789", .flags = .{ .permissions = .fromMode(0o600) } });
+    const socket_path = try std.fmt.allocPrint(a, "/tmp/verde-web-test-{x}.sock", .{std.mem.readInt(u64, tmp.sub_path[0..8], .little)});
+    std.Io.Dir.deleteFileAbsolute(io, socket_path) catch {};
+    defer std.Io.Dir.deleteFileAbsolute(io, socket_path) catch {};
+    const daemon_address = try std.Io.net.UnixAddress.init(socket_path);
+    var fake: TestDaemon = .{ .listener = try daemon_address.listen(io, .{}) };
+    defer fake.listener.deinit(io);
+    defer fake.group.cancel(io);
+    try fake.group.concurrent(io, TestDaemon.run, .{&fake});
+    const config: config_mod = .{ .sessionizer_endpoint = socket_path, .trusted_proxy_origin = "https://computer.example.ts.net" };
+    var auth = try auth_mod.Service.initFromTokenFile(t.allocator, io, try tmp.dir.realPathFileAlloc(io, "token", a), .{}, .{});
+    defer auth.deinit();
+    var daemon = daemon_mod.Daemon.init(t.allocator, io, config);
+    defer daemon.deinit();
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+    var sender: SliceSender(PairedDevices) = .{ .allocator = t.allocator, .config = config, .daemon = &daemon, .auth = &auth, .env_map = &env, .devices = .{ .allocator = t.allocator, .daemon = &daemon, .auth = &auth } };
+    var runtime: Runtime = .{ .slices = .{ .allocator = t.allocator, .sender = sender.interface(), .port = listener.socket.address.getPort() } };
+    var group: std.Io.Group = .init;
+    defer group.cancel(io);
+
+    // The person's login and the label their device gave itself, which may look like a login.
+    const people = [_][2][]const u8{
+        .{ "jonathan@example.com", "Jonathan's new phone" },
+        .{ "stranger@example.com", "jonathan@example.com" },
+    };
+    for (people) |person| for (0..256) |step| {
+        // At first the body comes along with the head, then after it, with the label in every position.
+        const json = try std.fmt.allocPrint(a, "{{\"device_label\":\"{s}\",\"access_protocol_version\":1,\"request_id\":\"{x:0>32}\"}}", .{ person[1], step });
+        var body: [headless.access_protocol.MAX_PAIR_REQUEST_BODY_BYTES]u8 = @splat(' ');
+        @memcpy(body[step..][0..json.len], json);
+        const head = try std.fmt.allocPrint(a, "POST /auth/pair/request HTTP/1.1\r\nHost: 127.0.0.1:6783\r\nTailscale-User-Login: {s}\r\nTailscale-User-Name: Someone\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: computer.example.ts.net\r\nX-Forwarded-For: 100.64.0.7\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {d}\r\n", .{ person[0], body.len });
+        const client = try listener.socket.address.connect(io, .{ .mode = .stream });
+        defer client.close(io);
+        try runtime.connection_slots.wait(io);
+        try group.concurrent(io, handleConnection, .{ t.allocator, io, config, &daemon, &auth, &env, &runtime, try listener.accept(io) });
+        var writer = client.writer(io, &.{});
+        var buffer: [4096]u8 = undefined;
+        var reader = client.reader(io, &buffer);
+        try writer.interface.writeAll(head);
+        if (step == 0) {
+            try writer.interface.writeAll("\r\n");
+        } else {
+            const go = "HTTP/1.1 100 Continue\r\n\r\n";
+            try writer.interface.writeAll("Expect: 100-continue\r\n\r\n");
+            try t.expectEqualStrings(go, try reader.interface.take(go.len));
+        }
+        try writer.interface.writeAll(&body);
+        const answer = try reader.interface.allocRemaining(a, .limited(4096));
+        errdefer std.debug.print("{s}, step {d}: {s}\n", .{ person[0], step, answer });
+        auth.pair_request_rate_limiter.deinit();
+        auth.pair_request_rate_limiter = .{ .options = auth_mod.PAIR_REQUEST_RATE_LIMIT };
+        try t.expect(std.mem.startsWith(u8, answer, "HTTP/1.1 202 "));
+        try t.expectEqualStrings(try std.fmt.allocPrint(a, "{s} Someone 100.64.0.7", .{person[0]}), fake.requester);
+    };
 }
 
 test "a connection with a pass waits, is replaced, expires and answers HEAD as documented" {
