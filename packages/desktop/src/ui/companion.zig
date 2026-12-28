@@ -5411,7 +5411,6 @@ fn addTabHit(companion: *controller, rect: palette.Rect, action: controller.HitA
 }
 
 const MAX_TAB_ROWS: usize = controller.MAX_INBOX + controller.MAX_CREW;
-const CARD_H: f32 = 104.0;
 const MAX_CARD_BUTTONS: usize = 3;
 
 /// Button labels for a needs-you card (R2.2): routine proposals Approve /
@@ -5618,18 +5617,41 @@ fn proposalCard(kind: controller.CardKind) bool {
     return kind == .routine_proposal;
 }
 
-/// Height the Routines tab's proposals take above the schedules list.
-fn routineProposalsHeight(state: *const runtime.AppState, s: f32) f32 {
-    var count: f32 = 0.0;
-    for (state.companion_controller.cards[0..state.companion_controller.card_count]) |card| {
-        if (card.kind == .routine_proposal) count += 1.0;
+fn routineProposalCardHeight(card: *const controller.NeedsCard, card_w: f32, s: f32) f32 {
+    const m = needsCardBodyMetrics(card, card_w, s);
+    var card_h = m.base_card_h;
+    const s_btn = 28.0 * s;
+    var bx = 14.0 * s;
+    for ([_][]const u8{ "Approve", "Deny" }) |label| {
+        const w = @min(text_measure.textWidth(.ui_bold, 12.0 * s, label) + 20.0 * s, card_w - 28.0 * s);
+        if (bx + w > card_w - 14.0 * s and bx > 14.0 * s) {
+            bx = 14.0 * s;
+            card_h += s_btn + 6.0 * s;
+        }
+        bx += w + 6.0 * s;
     }
-    return if (count == 0.0) 0.0 else count * (CARD_H + ROW_GAP) * s + 4.0 * s;
+    return card_h;
+}
+
+/// Height the Routines tab's proposals take above the schedules list.
+fn routineProposalsHeight(state: *const runtime.AppState, tab_body: palette.Rect, s: f32) f32 {
+    const companion = &state.companion_controller;
+    const bottom = tab_body.y + tab_body.h;
+    var y = tab_body.y;
+    var laid_out: usize = 0;
+    for (companion.cards[0..companion.card_count]) |*card| {
+        if (card.kind != .routine_proposal) continue;
+        const m = needsCardBodyMetrics(card, tab_body.w, s);
+        if (y + m.base_card_h > bottom) continue;
+        y += routineProposalCardHeight(card, tab_body.w, s) + ROW_GAP * s;
+        laid_out += 1;
+    }
+    return if (laid_out == 0) 0.0 else (y - tab_body.y) + 4.0 * s;
 }
 
 /// The Routines tab's schedules list, below any routine proposals.
 fn routinesListRect(state: *const runtime.AppState, tab_body: palette.Rect, s: f32) palette.Rect {
-    const top = @min(routineProposalsHeight(state, s), tab_body.h);
+    const top = @min(routineProposalsHeight(state, tab_body, s), tab_body.h);
     return .{ .x = tab_body.x, .y = tab_body.y + top, .w = tab_body.w, .h = tab_body.h - top };
 }
 
@@ -11709,4 +11731,26 @@ test "expanded schedule detail divider stays clipped to the list viewport" {
     try std.testing.expect(state.palette_overlay_batch.commands.items.len >= 1);
     const divider = state.palette_overlay_batch.commands.items[0].rect;
     try std.testing.expect(divider.y >= clip.y and divider.y + divider.h <= clip.y + clip.h);
+}
+
+test "routines list starts below laid-out multi-line routine proposal cards" {
+    const allocator = std.testing.allocator;
+    theme.applyTheme(1.0);
+    var state: runtime.AppState = undefined;
+    try testState(allocator, &state);
+    defer deinitTestState(allocator, &state);
+
+    const companion = &state.companion_controller;
+    companion.cards[0] = .{ .kind = .routine_proposal };
+    companion.cards[0].title.set("Morning CI check");
+    companion.cards[0].summary.set("Run every weekday morning at 09:00 across all open workspaces and summarize any failing tests or blocked pull requests.");
+    companion.card_count = 1;
+
+    const tab_body: palette.Rect = .{ .x = 20.0, .y = 60.0, .w = 280.0, .h = 500.0 };
+    var layout: FullTabLayout = .{};
+    const end_y = layoutCards(&state, &layout, tab_body, tab_body.y, proposalCard);
+    const list_rect = routinesListRect(&state, tab_body, companionScale());
+    try std.testing.expect(layout.card_rects[0].h > 104.0);
+    try std.testing.expect(list_rect.y >= layout.card_rects[0].y + layout.card_rects[0].h);
+    try std.testing.expect(list_rect.y >= end_y);
 }
