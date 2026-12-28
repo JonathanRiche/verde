@@ -1320,6 +1320,17 @@ class CompanionDockNavigationTest {
         assertFullSizeCompanion("Juniper")
     }
 
+    @Test fun activityShowsTwoEventsThatAreAlike() {
+        launch(activeCompanionId = JUNIPER)
+        val alike = CompanionActivityEvent(ts_ms = NOW - 60_000, kind = "crew_result", summary = "Crew update")
+        cores.single().companionActivity = CompanionActivityView(companion_id = JUNIPER, loaded = true, events = listOf(alike, alike))
+        compose.onNode(avatar).performClick()
+        assertFullSizeCompanion("Juniper")
+        compose.onNodeWithTag("companion-tab-More").performClick()
+        compose.onNodeWithTag("companion-tab-Activity").performClick()
+        await { compose.onAllNodesWithText("Crew update").fetchSemanticsNodes().size == 2 }
+    }
+
     @Test fun newCompanionHomeMachineSelectsRichetechBindsModelsCreatesAndOpensOnRichetech() {
         launch(
             savedHosts = listOf(SavedHost("lightning", "Lightning"), SavedHost("richetech", "Richetech")),
@@ -1458,6 +1469,7 @@ class CompanionDockNavigationTest {
         @Volatile private var openedSkill: OpenedSkill? = null
         @Volatile private var skillIntent: String? = null
         @Volatile private var companionSkills = CompanionSkillsView()
+        @Volatile var companionActivity = CompanionActivityView()
         fun answerSkill() {
             openedSkill = openedSkill?.copy(status = "ready", content = SKILL_TEXT)
             skillIntent?.let { operations[it] = Operation(it, "succeeded", null) }
@@ -1559,7 +1571,7 @@ class CompanionDockNavigationTest {
                 else -> Unit
             }
             val threadIds = companions.map { it.thread_id }.filter { it.isNotEmpty() }
-            effects.add(EffectStateChanged("s${sequence++}", "1", "1", listOf("hosts", "home", "workspaces", "manage", "voice", COMPANION_SELECTOR, "operations", "companion_skills") +
+            effects.add(EffectStateChanged("s${sequence++}", "1", "1", listOf("hosts", "home", "workspaces", "manage", "voice", COMPANION_SELECTOR, "operations", "companion_skills", "companion_activity") +
                 threadIds.flatMap { listOf(chatSelector("thread", COMPANIONS_WS, it), chatSelector("composer", COMPANIONS_WS, it)) } + extraSelectors))
             return CoreJson.encodeToString(EffectBatch(1, "1", effects)).encodeToByteArray()
         }
@@ -1568,6 +1580,7 @@ class CompanionDockNavigationTest {
             selector.startsWith("thread:") -> companionThread(selector)
             selector.startsWith("composer:") -> composer(selector)
             selector == "opened_skill" -> CoreJson.encodeToString(OpenedSkillQuery(1, "1", OpenedSkillView(openedSkill), null))
+            selector == "companion_activity" -> CoreJson.encodeToString(CompanionActivityQuery(1, "1", companionActivity, null))
             selector == "companion_skills" -> CoreJson.encodeToString(CompanionSkillsQuery(1, "1", companionSkills, null))
             selector == "operations" -> CoreJson.encodeToString(OperationsQuery(1, "1", OperationsView(operations.values.toList()), null))
             else -> query(selector)

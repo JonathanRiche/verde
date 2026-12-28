@@ -8,6 +8,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -1073,7 +1074,8 @@ private fun ActivityTab(companion: CompanionModel, entry: CompanionEntry, fallba
     when {
         mine != null && mine.loaded -> if (mine.events.isEmpty()) Note("No activity yet.") else
             LazyColumn(Modifier.fillMaxSize().testTag("companion-activity")) {
-                items(mine.events, key = { "${it.ts_ms}:${it.kind}:${it.summary.hashCode()}" }) { e ->
+                // Two events can be alike in every field, and a repeated key stops the app.
+                itemsIndexed(mine.events, key = { i, e -> "$i:${e.ts_ms}:${e.kind}" }) { _, e ->
                     val open = if (e.thread_id.isNotEmpty() && e.workspace_id.isNotEmpty()) ({ onOpenChat(e.workspace_id, e.thread_id) }) else null
                     Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).then(if (open != null) Modifier.clickable(onClickLabel = "Open chat", onClick = open) else Modifier)
                         .padding(horizontal = 16.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
