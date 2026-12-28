@@ -192,6 +192,22 @@ class ScheduleTest {
         assertNull(draftProblem(draftOf(fired, home).copy(name = "Renamed"), home, now, fired))
     }
 
+    @Test fun switchingAnEditedRecurringTaskToOncePopulatesADefaultTime() {
+        for (original in listOf(entry(repeat = "daily"), entry(repeat = "interval", every = 60))) {
+            val draft = draftOf(original, home)
+            assertNull(draft.atMs)
+            val switched = draft.withRepeat(RepeatChoice.Once, now, utc)
+            assertEquals(nextHourMs(now, utc), switched.atMs)
+            assertNull(draftProblem(switched, home, now, original))
+            assertEquals(ScheduleRepeat(kind = "once", at_ms = nextHourMs(now, utc)),
+                updateEvent(original, switched, home, 1, 2, "i")!!.repeat)
+        }
+        // An existing one-off keeps its chosen instant when toggling away and back.
+        val kept = now + 2 * hour
+        val existingOnce = draftOf(entry(repeat = "once", at = kept), home)
+        assertEquals(kept, existingOnce.withRepeat(RepeatChoice.Daily, now, utc).withRepeat(RepeatChoice.Once, now, utc).atMs)
+    }
+
     @Test fun anotherChatTargetIsKeptOnEdit() {
         val other = entry().copy(target_workspace_id = "api", target_thread_id = "cli-thread")
         val draft = draftOf(other, home)
