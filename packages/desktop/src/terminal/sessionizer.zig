@@ -53377,6 +53377,11 @@ test "a supervised companion moves only to an agent that asks before it acts" {
         break :blk (try companions.create(&service.store, std.testing.io, arena, root, .{ .name = "Juniper", .provider = "codex", .model = "gpt-5" }, 1)).companion;
     };
     const S = struct {
+        /// A switch is named after its millisecond. No person makes two in one.
+        fn nextMoment() void {
+            const now = nowMs();
+            while (nowMs() == now) platform_runtime.sleepMillis(1);
+        }
         fn exec(d: *Daemon, sql: []const u8, args: anytype) !void {
             const svc = d.store_service.?;
             lockStoreService(svc);
@@ -53417,17 +53422,21 @@ test "a supervised companion moves only to an agent that asks before it acts" {
             .other_agent = true,
             .brief = false,
         };
+        S.nextMoment();
         try performBrainSwitch(&daemon, service, arena, &job, "");
         try std.testing.expectEqualStrings("codex/1", try S.brain(&daemon, arena, her.id));
 
         // With full access she may, and there another model is no other agent.
         try S.exec(&daemon, "update threads set access_mode=0 where local_thread_id=?", .{her.thread_id});
+        S.nextMoment();
         _ = try testIssueResult(try testPrRpc(&daemon, arena, to, .{ .companion_id = her.id, .provider = provider, .model = "m", .brief = false }));
         try std.testing.expect(std.mem.startsWith(u8, try S.brain(&daemon, arena, her.id), provider));
         try S.exec(&daemon, "update threads set access_mode=1 where local_thread_id=?", .{her.thread_id});
+        S.nextMoment();
         _ = try testIssueResult(try testPrRpc(&daemon, arena, to, .{ .companion_id = her.id, .provider = provider, .model = "m2", .brief = false }));
         // Back to agents that ask.
         for ([_][]const u8{ "opencode", "claude" }) |asks| {
+            S.nextMoment();
             _ = try testIssueResult(try testPrRpc(&daemon, arena, to, .{ .companion_id = her.id, .provider = asks, .model = "m", .brief = false }));
             try std.testing.expect(std.mem.startsWith(u8, try S.brain(&daemon, arena, her.id), asks));
         }

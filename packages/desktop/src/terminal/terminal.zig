@@ -6105,8 +6105,9 @@ test "terminal keys follow the active keyboard layout, not the US physical posit
     // layout's character and logical key win, including for Ctrl+C.
     try std.testing.expectEqualStrings("a", try encodeHostKeyForTest(&buffer, .{ .key = .a, .scancode = 1, .codepoint = 'a', .base_codepoint = 'a' }));
     try std.testing.expectEqualStrings("\x03", try encodeHostKeyForTest(&buffer, .{ .key = .c, .scancode = 1, .codepoint = 'c', .base_codepoint = 'c', .mod = .{ .ctrl = true } }));
-    // Dvorak Alt+B on the physical N key.
-    try std.testing.expectEqualStrings("\x1bb", try encodeHostKeyForTest(&buffer, .{ .key = .b, .scancode = 49, .codepoint = 'b', .base_codepoint = 'b', .mod = .{ .alt = true } }));
+    // Dvorak Alt+B on the physical N key. On a Mac, Option types characters,
+    // which come as text input.
+    try std.testing.expectEqualStrings(if (builtin.os.tag == .macos) "" else "\x1bb", try encodeHostKeyForTest(&buffer, .{ .key = .b, .scancode = 49, .codepoint = 'b', .base_codepoint = 'b', .mod = .{ .alt = true } }));
     // German AltGr+Q (level 3, no Alt modifier) types `@`, not `q`.
     try std.testing.expectEqualStrings("@", try encodeHostKeyForTest(&buffer, .{ .key = .q, .scancode = 16, .codepoint = '@', .base_codepoint = 'q' }));
     // Caps Lock remapped to Escape.
