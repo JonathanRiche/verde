@@ -20,6 +20,12 @@
             .url = "git+https://github.com/karlseguin/zqlite.zig#4fcb7569f12876522cff1e822877dc6f1ed0c523",
             .hash = "zqlite-0.0.1-RWLaY3o_nABef7vfEg_1qMYOsuieweAwgEVHpxwOn5_f",
         },
+        // Not used directly. Ghostty's translate_c takes it from codeberg.org; naming it here with
+        // the same hash fetches it from Ghostty's mirror. Zig 0.17.1 crashes when Codeberg fails.
+        .aro = .{
+            .url = "https://deps.files.ghostty.org/aro-d0c8c4d9c55daa7ef6e40cf0f630a5b5e900989b.tar.gz",
+            .hash = "aro-0.0.0-JSD1QtuBNwCASyBtNF3pqTl_W3oAJQGEVyFAtrBSE_Pa",
+        },
         // Immutable upstream pin (issue #101): libghostty-vt consumed as a
         // regular Zig package instead of the vendored packages/ghostty tree.
         // Same commit as the web app's pre-built ghostty-vt.wasm artifact.
