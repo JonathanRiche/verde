@@ -395,7 +395,7 @@ pub fn turnChanged(tx: *h.Transaction) void {
 pub fn observe(tx: *h.Transaction, event: V) E!void {
     const s = &tx.state.explorer;
     if (tx.state.auth.credential == null) {
-        if (s.files.len > 0 or s.changes.len > 0 or s.patch.path.len > 0 or s.file.path.len > 0 or s.watched.len > 0) {
+        if (!clone.equal(State, s.*, .{})) {
             tx.state.explorer = .{};
             tx.changed = true;
         }
