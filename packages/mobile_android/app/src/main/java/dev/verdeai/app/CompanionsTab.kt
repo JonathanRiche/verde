@@ -131,6 +131,7 @@ internal fun selfChipsIn(items: List<TranscriptItem>): List<SelfChip> = items.fl
     when (item) {
         is TranscriptItem.Tool -> listOfNotNull(selfChipFrom(item.row))
         is TranscriptItem.ToolGroup -> item.rows.mapNotNull(::selfChipFrom)
+        is TranscriptItem.CrewExchange -> item.rows.mapNotNull(::selfChipFrom)
         else -> emptyList()
     }
 }
@@ -1379,6 +1380,7 @@ internal fun rememberedIn(items: List<TranscriptItem>): List<Remembered> = items
     when (item) {
         is TranscriptItem.Tool -> listOfNotNull(rememberedFrom(item.row))
         is TranscriptItem.ToolGroup -> item.rows.mapNotNull(::rememberedFrom)
+        is TranscriptItem.CrewExchange -> item.rows.mapNotNull(::rememberedFrom)
         else -> emptyList()
     }
 }
@@ -1544,6 +1546,7 @@ internal fun toolRowsIn(items: List<TranscriptItem>): Map<String, ChatRow> = bui
         when (item) {
             is TranscriptItem.Tool -> put(item.row.id, item.row)
             is TranscriptItem.ToolGroup -> item.rows.forEach { put(it.id, it) }
+            is TranscriptItem.CrewExchange -> item.rows.forEach { put(it.id, it) }
             else -> {}
         }
     }

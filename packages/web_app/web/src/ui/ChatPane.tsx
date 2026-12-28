@@ -25,6 +25,7 @@ import { type CommitNotice, commitNoticeLink, commitNoticeLocalOnly, parseCommit
 import { UsageCard } from './UsageCard'
 import { parseUsageSummary } from '../lib/usage'
 import { interleaveByTime, parseAsk } from '../lib/companion_r2'
+import { groupExchanges, isExchangeGroup, type ExchangeGroup } from '../lib/crew_exchange'
 import { attributeRow } from '../lib/message_sender'
 import { annotationTargets, liveTurnPrefix } from '../lib/transcript_anchor'
 import { cardKey, cardOpen, cardRowId, groupCardKey, setCardOpen } from '../lib/opened_cards'
@@ -32,6 +33,7 @@ import { CompanionAvatar } from './CompanionAvatar'
 import { Reactable } from './Reactions'
 import { companion } from '../lib/companion_state'
 import { AskedChips, StartedBy } from './CompanionChatBits'
+import { CrewExchangeRow } from './CrewExchangeRow'
 import { RoutineEventRow } from './RoutineEventRow'
 import { SkillUseChips } from './SkillUseChips'
 import { toolDenied } from '../lib/tool_labels'
@@ -194,15 +196,26 @@ export function ChatPane(props: { pane: LivePane; embedded?: EmbeddedChat }) {
     | { kind: 'row'; message: Message }
     | { kind: 'group'; items: Message[]; groupKind: 'tool' | 'subagent' }
     | { kind: 'extra'; extra: TranscriptExtra }
+    /// Looked up by id in `exchanges`, so new rows never remount an open one.
+    | { kind: 'exchange'; id: string }
     /// The "Using skill" chips of folded live tool rows, kept in their place.
     | { kind: 'skills'; items: Message[] }
+  const entries = createMemo(() => groupExchanges(
+    // Internal Codex resume metadata is persisted for the daemon, but it is
+    // not part of the user-facing web transcript.
+    messages().filter((message) => message.author !== '__verde_codex_background_snapshot'),
+    store.liveExchange(props.pane),
+  ))
+  const exchanges = createMemo(() => new Map(entries().filter(isExchangeGroup).map((group): [string, ExchangeGroup] => [group.id, group])))
   const itemKey = (item: RenderItem) =>
     item.kind === 'row' ? `r:${item.message.message_id}`
       : item.kind === 'extra' ? `x:${item.extra.key}`
+        : item.kind === 'exchange' ? `e:${item.id}`
         : item.kind === 'skills' ? `s:${item.items[0]?.message_id ?? ''}`
           : `g:${item.groupKind}:${item.items[0]?.message_id ?? ''}`
   const itemTime = (item: RenderItem) =>
-    item.kind === 'row' ? item.message.created_at_ms : item.kind === 'group' ? item.items[0]?.created_at_ms : null
+    item.kind === 'row' ? item.message.created_at_ms : item.kind === 'group' ? item.items[0]?.created_at_ms
+      : item.kind === 'exchange' ? exchanges().get(item.id)?.items[0]?.created_at_ms : null
   const allItems = createMemo<RenderItem[]>((prev) => {
     const out: RenderItem[] = []
     let run: Message[] = []
@@ -218,10 +231,12 @@ export function ChatPane(props: { pane: LivePane; embedded?: EmbeddedChat }) {
       run = []
       runKind = null
     }
-    for (const message of messages()) {
-      // Internal Codex resume metadata is persisted for the daemon, but it is
-      // not part of the user-facing web transcript.
-      if (message.author === '__verde_codex_background_snapshot') continue
+    for (const message of entries()) {
+      if (isExchangeGroup(message)) {
+        flush()
+        out.push({ kind: 'exchange', id: message.id })
+        continue
+      }
       if (!props.embedded?.liveAvatar && message.message_id.endsWith('-stream') && !message.body) continue
       if (isCommandCardRow(message)) {
         const nextKind: 'tool' | 'subagent' = isSubagentCardRow(message) ? 'subagent' : 'tool'
@@ -270,6 +285,7 @@ export function ChatPane(props: { pane: LivePane; embedded?: EmbeddedChat }) {
       if (old.kind === 'row' && item.kind === 'row') {
         return old.message === item.message ? old : item
       }
+      if (old.kind === 'exchange') return old
       if (old.kind === 'extra' && item.kind === 'extra') {
         return old.extra.version === item.extra.version ? old : item
       }
@@ -460,6 +476,8 @@ export function ChatPane(props: { pane: LivePane; embedded?: EmbeddedChat }) {
             {(item) => <div data-transcript-item={itemKey(item)}>
               {item.kind === 'extra'
                 ? item.extra.render()
+                : item.kind === 'exchange'
+                  ? <Show when={exchanges().get(item.id)}>{(group) => <CrewExchangeRow group={group()} pane={props.pane} />}</Show>
                 : item.kind === 'skills'
                   ? <SkillUseChips messages={item.items} pane={props.pane} />
                 : item.kind === 'row' && props.embedded?.liveAvatar && item.message.message_id.endsWith('-stream')
@@ -483,7 +501,7 @@ export function ChatPane(props: { pane: LivePane; embedded?: EmbeddedChat }) {
                 ? <SkillUseChips messages={item.kind === 'row' ? [item.message] : item.items} pane={props.pane} />
                 : null}
               <Show when={props.embedded?.annotate && item.kind !== 'extra'}>
-                <For each={annotationTargets(item, liveDetails() ? [] : liveHidden())}>
+                <For each={annotationTargets(item.kind === 'exchange' ? { kind: 'group', items: exchanges().get(item.id)?.items ?? [] } : item, liveDetails() ? [] : liveHidden())}>
                   {(message) => props.embedded!.annotate!(message)}
                 </For>
               </Show>
@@ -1067,7 +1085,8 @@ function MarkdownBody(props: { html: string; highlight: boolean }) {
 
 // ---- Rows ------------------------------------------------------------------
 
-export function TranscriptRow(props: { message: Message; pane: LivePane }) {
+/// `agentName` names the chat behind an agent-sent prompt when it is known.
+export function TranscriptRow(props: { message: Message; pane: LivePane; agentName?: string }) {
   if (props.message.message_id.endsWith('-stream')) {
     return <WorkingRow message={props.message} />
   }
@@ -1128,7 +1147,7 @@ export function TranscriptRow(props: { message: Message; pane: LivePane }) {
             <Show when={who().who === 'companion' && sender()}>
               {(row) => <CompanionAvatar look={row().look} shape={row().shape} color={row().color} state="idle" class="h-4 w-4" decorations={false} />}
             </Show>
-            <span>{who().name}</span>
+            <span>{(who().who === 'agent' && props.agentName) || who().name}</span>
             <Show when={who().steered}>
               <span class="rounded-full bg-[color-mix(in_srgb,var(--accent)_16%,transparent)] px-1.5 text-[10px] text-[var(--accent)]">steered</span>
             </Show>

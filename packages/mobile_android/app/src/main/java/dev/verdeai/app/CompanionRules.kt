@@ -211,6 +211,7 @@ internal fun ruleChipsIn(items: List<TranscriptItem>, labels: RuleLabels): List<
     when (item) {
         is TranscriptItem.Tool -> listOfNotNull(ruleChipFrom(item.row, labels))
         is TranscriptItem.ToolGroup -> item.rows.mapNotNull { ruleChipFrom(it, labels) }
+        is TranscriptItem.CrewExchange -> item.rows.mapNotNull { ruleChipFrom(it, labels) }
         else -> emptyList()
     }
 }

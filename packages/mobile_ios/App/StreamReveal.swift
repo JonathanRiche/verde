@@ -137,6 +137,9 @@ func transcriptTailKey(_ items: [TranscriptItem]) -> String {
         case .think(let row):
             key += "|t:\(row.id):\(row.body.utf16.count):\(row.delivery)"
             return key
+        case .crewExchange(_, let rows):
+            key += "|x:\(rows.count):\(rows.last?.body.utf16.count ?? 0)"
+            return key
         case .working, .approval:
             continue
         default:

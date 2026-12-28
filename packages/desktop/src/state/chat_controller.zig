@@ -1,6 +1,7 @@
 //! Cross-thread send accounting and approval state transitions.
 
 const std = @import("std");
+const crew_exchanges = @import("crew_exchanges.zig");
 const message_senders = @import("message_senders.zig");
 const message_reactions = @import("message_reactions.zig");
 const message_videos = @import("message_videos.zig");
@@ -6854,6 +6855,10 @@ pub fn applyDaemonChatTurnTailValue(self: anytype, thread: *ChatThread, root: st
     defer send_state.mutex.unlock();
     if (send_state.status != .pending) return false;
 
+    // A finished turn keeps its fold until its saved rows (which carry their own
+    // marks) are adopted, see `pollThreadSend`; a failed one shows everything.
+    if (!std.mem.eql(u8, status_text, "completed")) crew_exchanges.noteTail(thread.local_thread_id, result.object);
+    if (result.object.get("quiet")) |value| send_state.quiet = value == .bool and value.bool;
     if (jsonValueString(result.object.get("provider_thread_id") orelse .null)) |thread_id| {
         try replacePageOwned(&send_state.provisional_provider_thread_id, thread_id);
     }
@@ -7383,7 +7388,9 @@ pub fn pollThreadSend(self: anytype, project_index: usize, thread_index: usize, 
         },
         else => {},
     }
+    const quiet = send_state.quiet and next_status == .completed;
     if (next_status != .idle) {
+        send_state.quiet = false;
         send_state.last_turn_failed = next_status == .failed;
         clearControlFailureLocked(send_state);
     }
@@ -7548,13 +7555,15 @@ pub fn pollThreadSend(self: anytype, project_index: usize, thread_index: usize, 
         else => {},
     }
 
+    if (next_status != .idle) crew_exchanges.endTurn(thread.local_thread_id);
     const started_followup = settleFollowupsAfterTurn(self, project_index, thread_index, thread, next_status);
     // Record a real chat turn completion. Skip when a follow-up is queued
     // (the turn continues immediately) so DONE only appears once the agent
     // truly rests, mirroring the terminal-agent `.done` notification.
     // M4-P4 / Q3: daemon-owned completions already upserted the ledger row
     // in the commit transaction; GUI only focused-clears (or mirrors pending).
-    if (!completed_local_command and next_status == .completed and !started_followup) {
+    // A turn that only answered another chat left nothing for the human.
+    if (!completed_local_command and next_status == .completed and !started_followup and !quiet) {
         self.noteChatCompletion(project_index, thread_index, thread, completed_daemon_turn_id != null);
     }
     if (!completed_local_command and next_status == .failed) {
@@ -7678,6 +7687,7 @@ fn adoptTranscriptIdentitiesFromStoreMessages(
         }
         const store_id = jsonValueString(message_value.object.get("message_id") orelse .null) orelse continue;
         if (store_id.len == 0) continue;
+        crew_exchanges.noteJson(store_id, message_value.object.get("crew_exchange"));
         if (projectionMessageById(thread, store_id)) |row| {
             // A row adopted before the host recorded the skills it opened.
             skill_uses.fillCommitted(self.allocator, &row.skill_uses, message_value.object.get("skill_uses")) catch {
@@ -7866,6 +7876,7 @@ fn appendStoreMessageToThread(
     errdefer skill_uses.free(allocator, uses);
     if (message_id) |value| {
         message_senders.noteJson(value, object.get("sender"));
+        crew_exchanges.noteJson(value, object.get("crew_exchange"));
         message_reactions.noteJson(value, object.get("reactions"), false);
         message_videos.noteJson(value, object.get("files"));
         message_senders.noteRoutineJson(object.get("sender"), body);

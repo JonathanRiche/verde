@@ -82,7 +82,7 @@ func transcriptItemTime(_ item: TranscriptItem) -> Int64? {
     case .message(let row), .tool(let row), .think(let row), .diff(let row), .notice(let row), .usage(let row, _),
          .childNotification(let row, _), .routine(let row), .decisionResolved(let row, _):
         return row.created_at_ms
-    case .toolGroup(let rows, _), .background(let rows): return rows.first?.created_at_ms
+    case .toolGroup(let rows, _), .background(let rows), .crewExchange(_, let rows): return rows.first?.created_at_ms
     case .working, .approval: return nil
     }
 }
@@ -221,7 +221,7 @@ func selfToolChips(_ rows: [ChatRow]) -> [SelfToolChip] {
 func transcriptItemRows(_ item: TranscriptItem) -> [ChatRow] {
     switch item {
     case .tool(let row): return [row]
-    case .toolGroup(let rows, _): return rows
+    case .toolGroup(let rows, _), .crewExchange(_, let rows): return rows
     default: return []
     }
 }

@@ -106,6 +106,8 @@ test {
     _ = @import("state/schedules_sync.zig");
     _ = @import("state/composer_mentions.zig");
     _ = @import("state/message_senders.zig");
+    _ = @import("state/crew_exchanges.zig");
+    _ = @import("ui/crew_exchange.zig");
     _ = @import("state/message_videos.zig");
     _ = @import("state/message_reactions.zig");
     _ = @import("ui/reaction_picker.zig");

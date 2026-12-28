@@ -607,7 +607,7 @@ internal fun CompanionConversation(model: TranscriptModel, active: CompanionEntr
     val items = live.items.map { item ->
         if (item !is TranscriptItem.Working) item
         else TranscriptItem.Extra("live-status") {
-            CompanionLiveStatus(active, liveStatusLabel(item, live.hidden), live.hidden, context,
+            CompanionLiveStatus(active, liveStatusLabel(item, live.hidden + merged.filterIsInstance<TranscriptItem.CrewExchange>()), live.hidden, context,
                 onNeedsYou = merged.firstOrNull { it is TranscriptItem.Approval }?.let { approval -> { jump.target = approval.key } })
         }
     }

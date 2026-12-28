@@ -11,6 +11,7 @@ import {
   type PrefixTarget,
   type WebKeybindConfig,
 } from './keybinds'
+import { parseCrewExchange, type LiveExchange } from './crew_exchange'
 import { parseSender, tailUserRow } from './message_sender'
 import { parseReactions, type Reaction } from './reactions'
 import { parseSkillUses, updatedSkillUses } from './skill_uses'
@@ -148,6 +149,8 @@ export interface SnapshotTurn {
   next_seq?: number
   /// Daemon acceptance timestamp; absent on daemons predating the field.
   started_at_ms?: number
+  /// The finished turn only answered another chat (nothing for the human).
+  quiet?: boolean
 }
 
 interface SnapshotPayload {
@@ -716,6 +719,7 @@ export function mapTranscriptRows(raw: unknown, fallbackId: string): Message[] {
       tool_call_status: typeof record.tool_call_status === 'string' ? record.tool_call_status : null,
       created_at_ms: typeof record.created_at_ms === 'number' ? record.created_at_ms : null,
       ...(parseSender(record.sender) ? { sender: parseSender(record.sender) } : {}),
+      ...(parseCrewExchange(record.crew_exchange) ? { crew_exchange: parseCrewExchange(record.crew_exchange) } : {}),
       ...(Array.isArray(record.reactions) && record.reactions.length > 0 ? { reactions: parseReactions(record.reactions) } : {}),
       ...(skill_uses.length > 0 ? { skill_uses } : {}),
     }
@@ -2636,6 +2640,9 @@ export function createAppStore() {
     /// The turn's prompt when a companion or routine started it (the tail's
     /// `user_prompt` + `user_sender`); human turns already show their own row.
     user_row?: Message | null
+    /// The running turn is an exchange with another chat; null once the human
+    /// steers it.
+    exchange?: LiveExchange | null
   }
   const [tailApprovals, setTailApprovals] = createSignal<Record<string, PendingApproval | null>>({})
   const approvalTracker = createApprovalTracker()
@@ -2659,11 +2666,14 @@ export function createAppStore() {
   }
   const turnTails = new Map<string, TurnTail>()
   const [overlays, setOverlays] = createSignal<TranscriptMap>({})
+  const [liveExchanges, setLiveExchanges] = createSignal<Record<string, LiveExchange | null>>({})
+  const liveExchange = (pane: LivePane | null | undefined) => (pane ? liveExchanges()[paneKey(pane.workspace_id, pane.pane_id)] ?? null : null)
 
   const clearOverlay = (key: string) => {
     const turn_id = turnTails.get(key)?.turn_id
     if (turn_id) setTailApprovals((prev) => ({ ...prev, [turn_id]: null }))
     turnTails.delete(key)
+    setLiveExchanges((prev) => (prev[key] ? { ...prev, [key]: null } : prev))
     setOverlays((prev) => {
       if (!(key in prev)) return prev
       const next = { ...prev }
@@ -2958,12 +2968,19 @@ export function createAppStore() {
         user_message_id?: string
         user_prompt?: string
         user_sender?: unknown
+        user_author?: string
+        crew_exchange?: unknown
+        quiet?: boolean
       }>(response)
       if (!result) {
         clearOverlay(key)
         return
       }
       if (!tail.user_row) tail.user_row = tailUserRow(result, tail.turn_id)
+      const exchange = parseCrewExchange(result.crew_exchange)
+      tail.exchange = exchange
+        ? { turn_id: tail.turn_id, user_message_id: result.user_message_id || `${tail.turn_id}-user`, exchange }
+        : null
       // Prefer the daemon's acceptance clock over any local estimate.
       if (typeof result.started_at_ms === 'number' && result.started_at_ms > 0) {
         tail.started_at_ms = result.started_at_ms
@@ -2986,6 +3003,7 @@ export function createAppStore() {
           turn_id: tail.turn_id, status: result.status,
           ...(result.provider_thread_id ? { provider_thread_id: result.provider_thread_id } : {}),
           pending_approval: result.pending_approval, next_seq: result.next_seq,
+          ...(result.quiet === true ? { quiet: true } : {}),
         }, 'tail')
         setLastTurns((turns) => turns.map((turn) => turn.turn_id === tail.turn_id ? { ...turn, ...observed } : turn))
         setTailApprovals((prev) => ({ ...prev, [tail.turn_id]: approvalFromTurn(observed) }))
@@ -3008,7 +3026,10 @@ export function createAppStore() {
         await followups.flushReady()
         return
       }
-      setOverlays((prev) => ({ ...prev, [key]: overlayMessages(pane, tail) }))
+      batch(() => {
+        setLiveExchanges((prev) => ({ ...prev, [key]: tail.exchange ?? null }))
+        setOverlays((prev) => ({ ...prev, [key]: overlayMessages(pane, tail) }))
+      })
       if (tail.last_seq === cursor_before && Date.now() - started < TAIL_FAST_EMPTY_MS) {
         await sleep(TAIL_FALLBACK_DELAY_MS)
       }
@@ -3428,9 +3449,9 @@ export function createAppStore() {
     const key = paneKey(pane.workspace_id, pane.pane_id)
     const committed = transcriptHistory.matches(key, transcriptIdentity(pane)) ? transcripts()[key] ?? [] : []
     let overlay = overlays()[key]
-    // The tail's sender-attributed prompt row yields to its committed copy.
+    // The tail's prompt row yields to its committed copy.
     const live_user = overlay?.[0]
-    if (live_user?.sender && live_user.role === 'user') {
+    if (live_user?.role === 'user') {
       for (let index = committed.length - 1; index >= 0; index--) {
         if (committed[index].message_id === live_user.message_id) { overlay = overlay!.slice(1); break }
       }
@@ -5701,7 +5722,7 @@ export function createAppStore() {
     uploadingAttachmentsFor,
     attachFiles,
     removeAttachment,
-    messagesFor, transcriptState, loadOlderTranscript, retryTranscript,
+    messagesFor, liveExchange, transcriptState, loadOlderTranscript, retryTranscript,
     ensureTranscript,
     selectWorkspace,
     focusPane,

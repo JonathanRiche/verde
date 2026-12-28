@@ -2275,6 +2275,7 @@ test {
     _ = @import("daemon/access_level.zig");
     _ = @import("daemon/approval_policy.zig");
     _ = @import("daemon/message_senders.zig");
+    _ = @import("daemon/crew_exchange.zig");
     _ = @import("daemon/agent_prompt_queue.zig");
     _ = @import("daemon/message_reactions.zig");
     _ = @import("daemon/message_replies.zig");

@@ -170,6 +170,13 @@ data class ChatSkillUse(
 )
 
 @Serializable
+data class ChatRowCrewExchange(
+    val `id`: String,
+    val `name`: String = "",
+    val `thread_id`: String = "",
+)
+
+@Serializable
 data class ChatRow(
     val `id`: String,
     val `role`: String,
@@ -187,6 +194,7 @@ data class ChatRow(
     val `reactions`: List<ChatReaction> = emptyList(),
     val `reply_to`: ChatReplyTo? = null,
     val `skill_uses`: List<ChatSkillUse> = emptyList(),
+    val `crew_exchange`: ChatRowCrewExchange? = null,
 )
 
 @Serializable
@@ -204,6 +212,7 @@ data class ChatTurn(
     val `started_at_ms`: Long? = null,
     val `elapsed_ms`: Long = 0,
     val `stop_pending`: Boolean = false,
+    val `crew`: Boolean = false,
 )
 
 @Serializable

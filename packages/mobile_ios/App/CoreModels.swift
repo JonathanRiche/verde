@@ -709,6 +709,36 @@ extension ChatSkillUse {
     }
 }
 
+struct ChatRowCrewExchange: Codable {
+    var `id`: String
+    var `name`: String = ""
+    var `thread_id`: String = ""
+}
+
+extension ChatRowCrewExchange {
+    private enum CodingKeys: String, CodingKey {
+        case `id`
+        case `name`
+        case `thread_id`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`id` = try c.decode(String.self, forKey: .`id`)
+        if !c.contains(.`name`) { self.`name` = "" } else {
+        self.`name` = try c.decode(String.self, forKey: .`name`)
+        }
+        if !c.contains(.`thread_id`) { self.`thread_id` = "" } else {
+        self.`thread_id` = try c.decode(String.self, forKey: .`thread_id`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`id`, forKey: .`id`)
+        try c.encode(self.`name`, forKey: .`name`)
+        try c.encode(self.`thread_id`, forKey: .`thread_id`)
+    }
+}
+
 struct ChatRow: Codable {
     var `id`: String
     var `role`: String
@@ -726,6 +756,7 @@ struct ChatRow: Codable {
     var `reactions`: [ChatReaction] = []
     var `reply_to`: ChatReplyTo? = nil
     var `skill_uses`: [ChatSkillUse] = []
+    var `crew_exchange`: ChatRowCrewExchange? = nil
 }
 
 extension ChatRow {
@@ -746,6 +777,7 @@ extension ChatRow {
         case `reactions`
         case `reply_to`
         case `skill_uses`
+        case `crew_exchange`
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -791,6 +823,9 @@ extension ChatRow {
         if !c.contains(.`skill_uses`) { self.`skill_uses` = [] } else {
         self.`skill_uses` = try c.decode([ChatSkillUse].self, forKey: .`skill_uses`)
         }
+        if !c.contains(.`crew_exchange`) { self.`crew_exchange` = nil } else {
+        self.`crew_exchange` = try c.decodeIfPresent(ChatRowCrewExchange.self, forKey: .`crew_exchange`)
+        }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -810,6 +845,7 @@ extension ChatRow {
         try c.encode(self.`reactions`, forKey: .`reactions`)
         try c.encode(self.`reply_to`, forKey: .`reply_to`)
         try c.encode(self.`skill_uses`, forKey: .`skill_uses`)
+        try c.encode(self.`crew_exchange`, forKey: .`crew_exchange`)
     }
 }
 
@@ -848,6 +884,7 @@ struct ChatTurn: Codable {
     var `started_at_ms`: Int64? = nil
     var `elapsed_ms`: Int64 = 0
     var `stop_pending`: Bool = false
+    var `crew`: Bool = false
 }
 
 extension ChatTurn {
@@ -858,6 +895,7 @@ extension ChatTurn {
         case `started_at_ms`
         case `elapsed_ms`
         case `stop_pending`
+        case `crew`
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -875,6 +913,9 @@ extension ChatTurn {
         if !c.contains(.`stop_pending`) { self.`stop_pending` = false } else {
         self.`stop_pending` = try c.decode(Bool.self, forKey: .`stop_pending`)
         }
+        if !c.contains(.`crew`) { self.`crew` = false } else {
+        self.`crew` = try c.decode(Bool.self, forKey: .`crew`)
+        }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -884,6 +925,7 @@ extension ChatTurn {
         try c.encode(self.`started_at_ms`, forKey: .`started_at_ms`)
         try c.encode(self.`elapsed_ms`, forKey: .`elapsed_ms`)
         try c.encode(self.`stop_pending`, forKey: .`stop_pending`)
+        try c.encode(self.`crew`, forKey: .`crew`)
     }
 }
 

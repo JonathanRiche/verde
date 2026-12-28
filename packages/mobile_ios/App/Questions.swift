@@ -126,7 +126,7 @@ func resolvedQuestionsByItem(_ cards: [UserQuestionCard], items: [TranscriptItem
         case .message(let row), .tool(let row), .childNotification(let row, _),
              .routine(let row), .decisionResolved(let row, _), .think(let row), .diff(let row), .notice(let row), .usage(let row, _):
             rows = [row]
-        case .toolGroup(let group, _), .background(let group):
+        case .toolGroup(let group, _), .background(let group), .crewExchange(_, let group):
             rows = group
         default: continue
         }

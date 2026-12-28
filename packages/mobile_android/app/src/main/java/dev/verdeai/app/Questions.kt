@@ -331,6 +331,7 @@ internal fun questionInlines(
             is TranscriptItem.Usage -> listOf(item.row)
             is TranscriptItem.Voice -> item.rows
             is TranscriptItem.Background -> item.rows
+            is TranscriptItem.CrewExchange -> item.rows
             else -> emptyList()
         }
     }

@@ -40,6 +40,8 @@ const terminal = @import("terminal/terminal.zig");
 const theme = @import("ui/theme.zig");
 const text_measure = @import("ui/text_measure.zig");
 const companion_ui = @import("ui/companion.zig");
+const crew_exchange = @import("ui/crew_exchange.zig");
+const crew_exchanges = @import("state/crew_exchanges.zig");
 const utils = @import("utils.zig");
 const browser_pane = @import("state/browser_pane.zig");
 const workspace_layout = @import("state/workspace_layout.zig");
@@ -11777,6 +11779,7 @@ pub const AppState = struct {
             .tool_call_status = message.tool_call_status,
             .skill_uses = uses,
             .message_id = message_id,
+            .updated_at_ms = message.updated_at_ms,
         };
     }
 
@@ -14313,8 +14316,18 @@ pub const AppState = struct {
         frame.appendActivity(item);
     }
 
-    fn projectCompanionTranscript(frame: *companion_controller.Frame, thread: *const ChatThread) void {
+    /// A companion's exchanges with other chats fold as in a chat pane; null
+    /// shows every row.
+    const CompanionExchanges = struct { state: *AppState, companion: []const u8 };
+
+    fn projectCompanionTranscript(frame: *companion_controller.Frame, thread: *const ChatThread, exchanges: ?CompanionExchanges) void {
         for (thread.messages.items, 0..) |message, index| {
+            const group: ?*const crew_exchange.Group = if (exchanges != null) crew_exchange.groupOf(thread, index) else null;
+            if (group) |exchange| {
+                const open = crew_exchange.isOpen(exchanges.?.state, exchange.key);
+                if (exchange.head == index) appendCompanionExchange(frame, exchange, exchanges.?.companion, open, @intCast(index));
+                if (!open) continue;
+            }
             projectCompanionRow(frame, .{
                 .role = message.role,
                 .author = message.author,
@@ -14323,8 +14336,19 @@ pub const AppState = struct {
                 .tool_call_kind = message.tool_call_kind,
                 .tool_call_status = message.tool_call_status,
                 .skill_uses = message.skill_uses,
+                .exchange = if (group) |exchange| exchange.key else 0,
             }, @intCast(index));
         }
+    }
+
+    /// The exchange's line, placed before the row it starts at.
+    fn appendCompanionExchange(frame: *companion_controller.Frame, group: *const crew_exchange.Group, companion: []const u8, open: bool, sequence: i64) void {
+        var label_buf: [256]u8 = undefined;
+        var time_buf: [32]u8 = undefined;
+        var item: companion_controller.ActivityItem = .{ .kind = .exchange, .sequence = sequence, .order = if (open) 1 else 0, .exchange = group.key };
+        item.author.set(crew_exchange.label(&label_buf, group, companion));
+        item.body.set(crew_exchange.timeText(&time_buf, group.at_ms, unixTimestampMs()));
+        frame.appendActivity(item);
     }
 
     const CompanionRow = struct {
@@ -14335,12 +14359,20 @@ pub const AppState = struct {
         tool_call_kind: ?provider_types.ToolCallKind = null,
         tool_call_status: ?provider_types.ToolCallStatus = null,
         skill_uses: []const skill_uses.SkillUse = &.{},
+        exchange: u64 = 0,
     };
 
     /// One durable transcript row into the panel frame. Shared by the local
     /// companion thread and a remote companion's host transcript so both
     /// present (objective, answer, tool rows, steers) identically.
     fn projectCompanionRow(frame: *companion_controller.Frame, message: CompanionRow, sequence: i64) void {
+        // Said to another chat: neither the human's objective nor their answer.
+        if (message.exchange != 0 and message.tool_call_id == null) {
+            var item: companion_controller.ActivityItem = .{ .kind = .assistant, .sequence = sequence, .order = 2, .exchange = message.exchange };
+            item.author.set(message.author);
+            item.body.set(message.body);
+            return frame.appendActivity(item);
+        }
         // Saved Live voice lines read like typed turns but keep their
         // "(voice)" author for the label, and never become the objective.
         const voice = live_voice_controller_mod.isVoiceAuthor(message.author);
@@ -14408,7 +14440,7 @@ pub const AppState = struct {
         self.companion_remote_frame_revision = sync.active_chat_revision;
         var frame: companion_controller.Frame = .{ .has_thread = true };
         _ = frame.setOwner(chat.host_id.slice(), chat.thread_id.slice());
-        projectRemoteCompanionTranscript(&frame, chat, entry.hostLabelSlice());
+        projectRemoteCompanionTranscript(&frame, chat, entry.hostLabelSlice(), .{ .state = self, .companion = entry.name.slice() });
         frame.working = sync.outbox.isSending(entry);
         if (!owner_matches) self.companion_controller.clearHits();
         self.companion_controller.setFrame(frame);
@@ -14418,8 +14450,26 @@ pub const AppState = struct {
         frame: *companion_controller.Frame,
         chat: *const remote_companion_sync_mod.RemoteChatView,
         host_label: []const u8,
+        exchanges: CompanionExchanges,
     ) void {
-        for (chat.messages[0..chat.message_count], 0..) |*message, index| {
+        const rows = chat.messages[0..chat.message_count];
+        for (rows, 0..) |*message, index| {
+            if (message.exchange.key != 0) {
+                const open = crew_exchange.isOpen(exchanges.state, message.exchange.key);
+                const head = for (rows[0..index]) |*earlier| {
+                    if (earlier.exchange.key == message.exchange.key) break false;
+                } else true;
+                if (head) {
+                    var group: crew_exchange.Group = .{ .key = message.exchange.key, .name = message.exchange.name, .head = index, .at_ms = message.updated_at_ms };
+                    for (rows[index..]) |*row| {
+                        if (row.exchange.key != group.key or !std.mem.eql(u8, row.role.slice(), "assistant")) continue;
+                        group.replied = true;
+                        group.at_ms = row.updated_at_ms orelse group.at_ms;
+                    }
+                    appendCompanionExchange(frame, &group, exchanges.companion, open, @intCast(index));
+                }
+                if (!open) continue;
+            }
             const role = std.meta.stringToEnum(@FieldType(ChatMessage, "role"), message.role.slice()) orelse .system;
             var uses_buf: [remote_companion_sync_mod.MAX_REMOTE_SKILL_USES]skill_uses.SkillUse = undefined;
             projectCompanionRow(frame, .{
@@ -14430,6 +14480,7 @@ pub const AppState = struct {
                 .tool_call_kind = std.meta.stringToEnum(provider_types.ToolCallKind, message.tool_call_kind.slice()),
                 .tool_call_status = std.meta.stringToEnum(provider_types.ToolCallStatus, message.tool_call_status.slice()),
                 .skill_uses = message.skillUses(&uses_buf),
+                .exchange = message.exchange.key,
             }, @intCast(index));
         }
         // An empty remote page is a loading or unreachable host, not a new
@@ -14446,12 +14497,17 @@ pub const AppState = struct {
         }
     }
 
-    fn projectCompanionPending(frame: *companion_controller.Frame, send_state: *const SendState) void {
+    /// `folded`: the running turn is a closed exchange with another chat.
+    fn projectCompanionPending(frame: *companion_controller.Frame, send_state: *const SendState, folded: bool) void {
         const base_sequence: i64 = 1_000_000;
         for (send_state.pending_events.items, 0..) |event, index| {
+            if (folded and crew_exchange.foldsLiveRow(&event)) continue;
             const sequence = base_sequence + @as(i64, @intCast(index));
             if (event.tool_call_id) |call_id| {
                 appendCompanionTool(frame, call_id, event.author, event.body, event.tool_call_kind, event.tool_call_status, sequence, &event);
+                if (folded) for (frame.activity[0..frame.activity_count]) |*item| {
+                    if (item.kind == .tool and item.sequence == sequence) item.for_human = true;
+                };
                 appendCompanionSkills(frame, call_id, event.skill_uses, sequence);
             } else {
                 const steer = event.role == .system and std.mem.eql(u8, event.author, COMPANION_STEER_AUTHOR);
@@ -14489,7 +14545,7 @@ pub const AppState = struct {
         // Deltas arrive in bursts; like a chat pane, the reply shows only the
         // revealed prefix, which `pollSend` advances once per frame for every
         // in-flight thread (the Companion's included) at the chat's pace.
-        const revealed = send_state.streamRevealedText();
+        const revealed = if (folded) "" else send_state.streamRevealedText();
         frame.partial_text.set(revealed);
         if (revealed.len > 0) {
             // Streaming deltas are this turn's answer-in-progress, so the
@@ -15249,8 +15305,9 @@ pub const AppState = struct {
         var frame: companion_controller.Frame = .{ .has_thread = true };
         _ = frame.setOwner(project.id, thread.local_thread_id);
         frame.working = send_state.status == .pending;
-        projectCompanionTranscript(&frame, thread);
-        projectCompanionPending(&frame, send_state);
+        projectCompanionTranscript(&frame, thread, .{ .state = self, .companion = self.companionNameForThread(project, thread) orelse "Companion" });
+        const live_exchange: ?*const crew_exchange.Group = if (send_state.status == .pending) crew_exchange.liveGroup(thread) else null;
+        projectCompanionPending(&frame, send_state, if (live_exchange) |group| !crew_exchange.isOpen(self, group.key) else false);
         projectCompanionProcesses(&frame, project, thread);
         frame.has_approval = send_state.status == .pending and send_state.pending_approval != null and send_state.approval_decision == null;
         if (frame.has_approval) {
@@ -15308,6 +15365,9 @@ pub const AppState = struct {
         fold.hasher.update(&.{0});
         fold.hasher.update(thread.local_thread_id);
         const messages = thread.messages.items;
+        fold.int(crew_exchange.layoutHash(thread));
+        fold.int(crew_exchanges.currentRevision());
+        fold.int(self.expanded_cards_revision);
         fold.int(messages.len);
         for (messages, 0..) |message, index| {
             fold.int(@backingInt(message.role));
@@ -21394,7 +21454,7 @@ fn testCompletedHydrationArgs(state: *AppState, before_offset: usize) !*Transcri
     errdefer arena.deinit();
     const page_messages = try arena.allocator().alloc(db_types.PersistedMessage, 2);
     page_messages[0] = .{ .role = .user, .author = "You", .body = "old prompt" };
-    page_messages[1] = .{ .role = .assistant, .author = "Claude", .body = "old reply" };
+    page_messages[1] = .{ .role = .assistant, .author = "Claude", .body = "old reply", .updated_at_ms = 5 };
     const args = try allocator.create(TranscriptHydrationArgs);
     errdefer allocator.destroy(args);
     const workspace_id = try allocator.dupe(u8, state.currentProject().id);
@@ -21552,6 +21612,7 @@ test "async transcript hydration commits by identity into an unfocused thread ex
     try std.testing.expect(state.pollTranscriptHydration());
     try std.testing.expectEqual(@as(usize, 3), thread_x.messages.items.len);
     try std.testing.expectEqualStrings("old prompt", thread_x.messages.items[0].body);
+    try std.testing.expectEqual(@as(?i64, 5), thread_x.messages.items[1].updated_at_ms);
     try std.testing.expectEqualStrings("tail prompt", thread_x.messages.items[2].body);
     try std.testing.expectEqual(@as(usize, 0), thread_x.persisted_message_offset);
     // X's numeric offsets rebase by the estimated height of its two prepended
@@ -23646,6 +23707,40 @@ fn pixelLuma(pixel: *const [4]u8) f32 {
     return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0;
 }
 
+test "crew exchange: the companion panel folds marked rows and keeps the reply to the human" {
+    const allocator = std.testing.allocator;
+    crew_exchanges.reset();
+    defer crew_exchanges.reset();
+    var thread = try ChatThread.init(allocator, "Juniper");
+    defer thread.deinit(allocator);
+    const roles = [_]@FieldType(ChatMessage, "role"){ .user, .assistant, .assistant };
+    for (roles, [_][]const u8{ "Which port?", "The login is broken.", "Use 6783." }, [_][]const u8{ "p1", "p2", "p3" }) |role, body, id| {
+        try thread.messages.append(allocator, .{
+            .role = role,
+            .author = try allocator.dupeSentinel(u8, "Agent", 0),
+            .body = try allocator.dupeSentinel(u8, body, 0),
+            .message_id = try allocator.dupe(u8, id),
+        });
+    }
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, "{\"id\":\"t1\",\"name\":\"Connections crew\"}", .{});
+    defer parsed.deinit();
+    crew_exchanges.noteJson("p1", parsed.value);
+    crew_exchanges.noteJson("p3", parsed.value);
+    const state = try allocator.create(AppState);
+    defer allocator.destroy(state);
+    state.expanded_cards = .init(allocator);
+    defer state.expanded_cards.deinit();
+    const frame = try allocator.create(companion_controller.Frame);
+    defer allocator.destroy(frame);
+    frame.* = .{ .has_thread = true };
+    AppState.projectCompanionTranscript(frame, &thread, .{ .state = state, .companion = "Juniper" });
+    try std.testing.expectEqual(@as(usize, 2), frame.activity_count);
+    try std.testing.expectEqualStrings("Juniper \u{2192} Connections crew", frame.activity[0].author.slice());
+    try std.testing.expectEqualStrings("The login is broken.", frame.activity[1].body.slice());
+    try std.testing.expectEqualStrings("The login is broken.", frame.answer.slice());
+    try std.testing.expectEqualStrings("", frame.objective.slice());
+}
+
 test "companion panel lists each opened skill under its tool row, once, live and saved" {
     const allocator = std.testing.allocator;
     const uses = [_]skill_uses.SkillUse{ .{ .name = "mail", .companion_id = "cmp", .open = "companion" }, .{ .name = "plan", .open = "none" } };
@@ -23677,8 +23772,8 @@ test "companion panel lists each opened skill under its tool row, once, live and
     defer allocator.destroy(frame);
     frame.* = .{ .has_thread = true };
     _ = frame.setOwner("ws", "chat");
-    AppState.projectCompanionTranscript(frame, &thread);
-    AppState.projectCompanionPending(frame, &send_state);
+    AppState.projectCompanionTranscript(frame, &thread, null);
+    AppState.projectCompanionPending(frame, &send_state, false);
     frame.sortActivity();
     var kinds: [8]companion_controller.ActivityKind = undefined;
     for (frame.activity[0..frame.activity_count], kinds[0..frame.activity_count]) |*item, *kind| kind.* = item.kind;
@@ -23700,7 +23795,7 @@ test "companion stream projection shows only the revealed prefix" {
     defer std.testing.allocator.destroy(frame);
     frame.* = .{ .has_thread = true };
     _ = frame.setOwner("ws", "chat");
-    AppState.projectCompanionPending(frame, &send_state);
+    AppState.projectCompanionPending(frame, &send_state, false);
     try std.testing.expectEqual(@as(usize, 1), frame.activity_count);
     try std.testing.expectEqual(companion_controller.ActivityKind.streaming, frame.activity[0].kind);
     try std.testing.expectEqualStrings("Hello", frame.activity[0].body.slice());
@@ -23709,7 +23804,7 @@ test "companion stream projection shows only the revealed prefix" {
     // Nothing revealed yet: no streaming row, even with text buffered.
     send_state.reveal_len = 0;
     frame.* = .{ .has_thread = true };
-    AppState.projectCompanionPending(frame, &send_state);
+    AppState.projectCompanionPending(frame, &send_state, false);
     try std.testing.expectEqual(@as(usize, 0), frame.activity_count);
 }
 

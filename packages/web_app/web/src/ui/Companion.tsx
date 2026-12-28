@@ -26,6 +26,8 @@ import type { CompanionState } from '../lib/companionLooks'
 import { useStartedBy } from './CompanionChatBits'
 import { providerLabel } from '../lib/web_actions'
 import { ApprovalCard, TranscriptRow } from './ChatPane'
+import { CrewExchangeRow } from './CrewExchangeRow'
+import { groupExchanges, isExchangeGroup, type ExchangeGroup } from '../lib/crew_exchange'
 import { CompanionAvatar } from './CompanionAvatar'
 import { ComposerSuggest, type ComposerSuggestControls } from './ComposerSuggest'
 import { Icon, Spinner } from './Icons'
@@ -570,7 +572,17 @@ function Conversation(props: { fieldRef: (node: HTMLTextAreaElement) => void }) 
     if (!live) return []
     return store.messagesFor(live).filter((row) => row.author !== '__verde_codex_background_snapshot')
   })
-  const visible = createMemo(() => messages().slice(-limit()))
+  const entries = createMemo(() => groupExchanges(messages(), store.liveExchange(pane())))
+  const exchanges = createMemo(() => new Map(entries().filter(isExchangeGroup).map((group): [string, ExchangeGroup] => [group.id, group])))
+  // Exchange rows are listed by a lasting reference: new rows must not remount
+  // (and so reset the focus or selection in) an open one.
+  const exchangeRefs = new Map<string, { exchange_id: string }>()
+  const visible = createMemo(() => entries().slice(-limit()).map((entry) => {
+    if (!isExchangeGroup(entry)) return entry
+    const ref = exchangeRefs.get(entry.id) ?? { exchange_id: entry.id }
+    exchangeRefs.set(entry.id, ref)
+    return ref
+  }))
   const hasThread = () => Boolean(current()?.thread_id)
   const empty = () => messages().length === 0 && (!hasThread() || Boolean(transcript()?.loaded))
   const missing = () => hasThread() && !pane()
@@ -586,7 +598,7 @@ function Conversation(props: { fieldRef: (node: HTMLTextAreaElement) => void }) 
 
   // Stay pinned to the newest message unless the user scrolled up.
   let pinned = true
-  createEffect(on(() => [visible().length, visible().at(-1)?.body.length], () => {
+  createEffect(on(() => [visible().length, messages().at(-1)?.body.length], () => {
     queueMicrotask(() => {
       if (scroller && pinned) scroller.scrollTop = scroller.scrollHeight
     })
@@ -594,7 +606,7 @@ function Conversation(props: { fieldRef: (node: HTMLTextAreaElement) => void }) 
 
   const showEarlier = async () => {
     pinned = false
-    if (messages().length > limit()) {
+    if (entries().length > limit()) {
       setLimit((value) => value + CONVERSATION_WINDOW)
       return
     }
@@ -721,7 +733,7 @@ function Conversation(props: { fieldRef: (node: HTMLTextAreaElement) => void }) 
             </div>
           }>
             <div class="flex flex-col gap-3">
-              <Show when={messages().length > limit() || transcript()?.hasOlder}>
+              <Show when={entries().length > limit() || transcript()?.hasOlder}>
                 <button
                   type="button"
                   class="mx-auto rounded-full bg-[var(--panel-alt)] px-3 py-1.5 text-[12px] text-[var(--text-muted)] hover:text-[var(--text)]"
@@ -734,8 +746,9 @@ function Conversation(props: { fieldRef: (node: HTMLTextAreaElement) => void }) 
               <Show when={pane()}>
                 {(live) => (
                   <For each={visible()}>
-                    {(message) => (
-                      <Show when={message.skill_uses?.length} fallback={<TranscriptRow message={message} pane={live()} />}>
+                    {(message) => ('exchange_id' in message
+                      ? <Show when={exchanges().get(message.exchange_id)}>{(group) => <CrewExchangeRow group={group()} pane={live()} />}</Show>
+                      : <Show when={message.skill_uses?.length} fallback={<TranscriptRow message={message} pane={live()} />}>
                         <div class="min-w-0">
                           <TranscriptRow message={message} pane={live()} />
                           <SkillUseChips messages={[message]} pane={live()} />

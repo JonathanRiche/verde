@@ -124,6 +124,7 @@ internal data class TranscriptRenderers(
         is TranscriptItem.ChildNotice -> childNotice(item, ctx)
         is TranscriptItem.Voice -> voice(item, ctx)
         is TranscriptItem.Background -> background(item, ctx)
+        is TranscriptItem.CrewExchange -> CrewExchangeRow(item, ctx, this)
         is TranscriptItem.Extra -> item.content()
     }
 
@@ -930,7 +931,7 @@ private fun ChildResultRow(notification: ChildNotification, key: String, ctx: Tr
         ?: childTitle(notification.childId, child?.title)
     var menu by remember { mutableStateOf(false) }
     // Keyed per message and child index, so the choice survives scrolling for the screen session.
-    val disclosure = rememberDisclosure(key, notification.status.expandedByDefault)
+    val disclosure = rememberDisclosure(key, notification.status.expandedByDefault || LocalInCrewExchange.current)
     val expanded = disclosure.expanded
     val summary = remember(notification.reply) { childReplySummary(notification.reply) }
     val colors = MaterialTheme.colorScheme

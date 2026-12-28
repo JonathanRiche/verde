@@ -47,9 +47,16 @@ pub const ReplyTo = struct { host_id: ?[]const u8 = null, workspace_id: []const 
 /// `skill_open` with the row's `tool.id` and this `name`; `none` (or anything newer) is a plain
 /// label. `path` is the host path for display, "" when unknown.
 pub const SkillUse = struct { name: []const u8, path: []const u8 = "", companion_id: []const u8 = "", open: []const u8 = "none" };
+/// An exchange with another chat (a crew or another companion) in a companion's chat that the human
+/// was not part of. `id` is the same on every row of one exchange; `name` is the other chat's title
+/// or companion name, "" when unknown ("another chat"); `thread_id` is "" when unknown.
+pub const CrewExchange = struct { id: []const u8, name: []const u8 = "", thread_id: []const u8 = "" };
 /// `skill_uses`: one entry per skill, on the row that first opened it in its turn.
-pub const Row = struct { id: []const u8, role: []const u8, kind: []const u8 = "message", author: []const u8 = "", body: []const u8, created_at_ms: ?i64 = null, delivery: []const u8 = "committed", attachments: []const Attachment = &.{}, tool: ?Tool = null, message_id: ?[]const u8 = null, background: ?Background = null, updated_at_ms: ?i64 = null, sender: ?Sender = null, reactions: []const Reaction = &.{}, reply_to: ?ReplyTo = null, skill_uses: []const SkillUse = &.{} };
-pub const Turn = struct { turn_id: []const u8, status: []const u8, after_seq: []const u8 = "0", started_at_ms: ?i64 = null, elapsed_ms: i64 = 0, stop_pending: bool = false };
+/// `crew_exchange`: set by the host on rows to fold together by its `id` into one line; null rows show
+/// normally. On live rows it goes away as soon as the human writes in that turn.
+pub const Row = struct { id: []const u8, role: []const u8, kind: []const u8 = "message", author: []const u8 = "", body: []const u8, created_at_ms: ?i64 = null, delivery: []const u8 = "committed", attachments: []const Attachment = &.{}, tool: ?Tool = null, message_id: ?[]const u8 = null, background: ?Background = null, updated_at_ms: ?i64 = null, sender: ?Sender = null, reactions: []const Reaction = &.{}, reply_to: ?ReplyTo = null, skill_uses: []const SkillUse = &.{}, crew_exchange: ?CrewExchange = null };
+/// `crew`: the turn is only an exchange with another chat, with nothing in it for the human (yet).
+pub const Turn = struct { turn_id: []const u8, status: []const u8, after_seq: []const u8 = "0", started_at_ms: ?i64 = null, elapsed_ms: i64 = 0, stop_pending: bool = false, crew: bool = false };
 pub const Approval = struct { turn_id: []const u8, call_id: []const u8, title: []const u8, body: []const u8, resolution: []const u8 = "idle", @"error": ?h.LocalError = null };
 pub const Followup = struct { id: []const u8, kind: []const u8, state: []const u8 = "pending", delivery: []const u8 = "unsent", turn_id: []const u8, steer_id: []const u8, next_turn_id: []const u8, text: []const u8, attachments: []const Attachment = &.{}, voice: bool = false, paused: bool = false, can_retry: bool = false, can_pull_back: bool = true, can_dismiss: bool = false, can_send_again: bool = false, checking: bool = false, @"error": ?h.LocalError = null };
 pub const Selection = struct { provider: ?[]const u8 = null, model: ?[]const u8 = null, effort: ?[]const u8 = null, access: ?[]const u8 = null, speed: ?[]const u8 = null };

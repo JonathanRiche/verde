@@ -179,6 +179,15 @@ test "attention transitions follow notify.ts advanceAttention" {
     r = attention.advance(entry("a", .done, null), entry("b", .done, null), false);
     try expect(r.raised and r.entry.attention == .unread);
     try expect(!attention.advance(entry("a", .done, null), entry("a", .done, null), false).raised);
+    // An exchange with another chat neither raises attention nor clears an earlier unread mark.
+    var crew = entry("b", .working, null);
+    crew.crew = true;
+    try expect(attention.advance(entry("a", .done, .unread), crew, false).entry.attention == .unread);
+    crew.status = .done;
+    r = attention.advance(entry("b", .working, null), crew, false);
+    try expect(!r.raised and r.entry.attention == null);
+    r = attention.advance(entry("b", .waiting, .needs_approval), crew, false);
+    try expect(!r.raised and r.entry.attention == null);
 }
 
 const Fixture = struct {

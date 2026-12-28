@@ -1681,6 +1681,44 @@ test "rows carry the companion sender from stored messages, the tail's user_send
     try expect(std.mem.indexOf(u8, json, "\"sender\":{\"kind\":\"companion\"") != null);
 }
 
+test "rows carry the host's crew exchange until the human writes in the live turn" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    _ = try f.intent("thread_open", .{});
+    _ = try f.storage(null, false);
+    var page0 = try h.parse(f.a(), @embedFile("fixtures/chat/page-0.json"));
+    try page0.object.getPtr("messages").?.array.items[0].object.put(f.a(), "crew_exchange", try f.value(.{ .id = "turn-9", .name = "Connections", .thread_id = "crew-1" }));
+    _ = try f.response("chat.message.list", page0, null);
+    if (@import("chat_catalogs.zig").supportsModelDiscovery(f.host.state.chat.threads[0].metadata.provider)) try f.reply("provider.models.list", .{ .models = .{} });
+    var marked: usize = 0;
+    for (f.host.state.chat.threads[0].rows) |r| if (r.crew_exchange) |exchange| {
+        try eql("turn-9", exchange.id);
+        try eql("Connections", exchange.name);
+        try eql("crew-1", exchange.thread_id);
+        marked += 1;
+    };
+    try expect(marked == 1);
+
+    try f.seedTurn();
+    try f.tail(.{ .status = "running", .user_message_id = "turn-user", .user_prompt = "Ready?", .crew_exchange = .{ .id = "fixture-turn", .name = "", .thread_id = "" }, .events = .{
+        .{ .seq = 1, .kind = "message", .payload_json = "{\"title\":\"Ran command\",\"body\":\"ls\"}" },
+        .{ .seq = 2, .kind = "message", .payload_json = "{\"title\":\"Background command\",\"body\":\"build\"}" },
+        .{ .seq = 3, .kind = "assistant_delta", .payload_json = "{\"text\":\"Go ahead\"}" },
+    } });
+    try expect(f.host.state.chat.threads[0].turn.?.crew);
+    try expect(f.host.state.chat.threads[0].overlay.len == 4);
+    for (f.host.state.chat.threads[0].overlay) |r| {
+        // A background task can be stopped, so it stays outside the fold.
+        if (h.eq(r.author, "Background command")) try expect(r.crew_exchange == null) else try eql("fixture-turn", r.crew_exchange.?.id);
+    }
+    // The human wrote: the host drops the field, and every live row shows again.
+    try f.tick(160);
+    try f.tail(.{ .status = "running", .user_message_id = "turn-user", .user_prompt = null, .events = .{} });
+    try expect(!f.host.state.chat.threads[0].turn.?.crew);
+    try expect(f.host.state.chat.threads[0].overlay.len >= 2);
+    for (f.host.state.chat.threads[0].overlay) |r| try expect(r.crew_exchange == null);
+}
+
 // ---- Routine provenance (scheduled routine runs) ----
 
 fn threadRow(f: *Fixture, id: []const u8) !V {

@@ -346,15 +346,20 @@ pub const Message = struct {
     /// Skills this tool row opened (`chat.skill_uses.v1`), recorded by the
     /// daemon; values sent by a client are ignored. Omitted when empty.
     skill_uses: []const MessageSkillUse = &.{},
+    /// Set by the daemon while reading: this row belongs to an exchange with
+    /// another chat (its message, the reply to it, or a tool call between),
+    /// which clients fold into one line. Values sent by a client are ignored.
+    /// Omitted when absent.
+    crew_exchange: ?CrewExchange = null,
 
-    /// Same JSON as the default struct encoding, except that a null `sender`
-    /// or `reply_to` and empty `reactions`, `files` or `skill_uses` are
+    /// Same JSON as the default struct encoding, except that a null `sender`,
+    /// `reply_to` or `crew_exchange` and empty `reactions`, `files` or `skill_uses` are
     /// omitted, so message fingerprints from before R6 still match.
     pub fn jsonStringify(self: Message, s: anytype) !void {
         try s.beginObject();
         inline for (@typeInfo(Message).@"struct".field_names, @typeInfo(Message).@"struct".field_types) |field_name, field_type| {
             const value = @field(self, field_name);
-            const skip = if (comptime std.mem.eql(u8, field_name, "sender") or std.mem.eql(u8, field_name, "reply_to"))
+            const skip = if (comptime std.mem.eql(u8, field_name, "sender") or std.mem.eql(u8, field_name, "reply_to") or std.mem.eql(u8, field_name, "crew_exchange"))
                 value == null
             else if (comptime std.mem.eql(u8, field_name, "reactions") or std.mem.eql(u8, field_name, "files") or std.mem.eql(u8, field_name, "skill_uses"))
                 value.len == 0
@@ -476,6 +481,44 @@ pub const MessageReactor = struct {
         try s.endObject();
     }
 };
+
+/// An exchange between a companion and another chat (a crew or another
+/// companion) that the human was not part of. Also on the live turn
+/// (`chat.turn.tail`), where it goes away once the human writes.
+pub const CrewExchange = struct {
+    /// The turn that holds the exchange.
+    id: []const u8,
+    /// The other chat's title or companion name, "" when unknown.
+    name: []const u8 = "",
+    /// "" when unknown.
+    thread_id: []const u8 = "",
+};
+
+/// The tool a tool row's text names, without its server ("ask_user" for
+/// "Tool:\nverde.ask_user\n..."). Providers write the name under a "Tool:" or
+/// "Input:" line, some as "MCP Tool ask_user". `body` may be cut off after that.
+pub fn toolRowName(body: []const u8) []const u8 {
+    const space = &std.ascii.whitespace;
+    var text = std.mem.trimStart(u8, body, space);
+    for ([_][]const u8{ "Tool:", "Input:" }) |label| {
+        if (std.mem.startsWith(u8, text, label)) text = std.mem.trimStart(u8, text[label.len..], space);
+    }
+    var name = std.mem.trimEnd(u8, text[0 .. std.mem.indexOfScalar(u8, text, '\n') orelse text.len], space);
+    if (std.mem.startsWith(u8, name, "MCP Tool ")) name = name["MCP Tool ".len..];
+    if (std.mem.lastIndexOf(u8, name, "__")) |end| name = name[end + 2 ..];
+    return name[if (std.mem.lastIndexOfScalar(u8, name, '.')) |end| end + 1 else 0..];
+}
+
+/// A tool row that folds with its exchange: nothing in it is for the human.
+/// Shared by the daemon (stored rows) and the phone core (live rows). Some
+/// providers report shell commands as messages, without a tool call.
+pub fn foldsAsTool(author: []const u8, body: []const u8, tool_call: bool) bool {
+    const name = toolRowName(body);
+    for ([_][]const u8{ "ask_user", "record_decision", "update_decision", "resolve_decision", "answer_question", "report_chat_blocked", "propose_routine", "approve_chat_turn" }) |tool| {
+        if (std.mem.eql(u8, name, tool)) return false;
+    }
+    return tool_call or std.mem.eql(u8, author, "Ran command") or std.mem.eql(u8, author, "Command failed");
+}
 
 pub const MessageSender = struct {
     /// "companion" | "remote_companion" | "routine" (a scheduled routine run).

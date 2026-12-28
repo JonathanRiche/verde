@@ -21,6 +21,7 @@ struct TranscriptReveal: Equatable {
 func transcriptItemID(forMessage messageID: String, in items: [TranscriptItem]) -> String? {
     for item in items {
         if case .message(let row) = item, reactionMessageID(row) == messageID || row.id == messageID { return item.id }
+        if case .crewExchange(_, let rows) = item, rows.contains(where: { reactionMessageID($0) == messageID || $0.id == messageID }) { return item.id }
     }
     return nil
 }

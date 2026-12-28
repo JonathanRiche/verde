@@ -96,6 +96,8 @@ pub const HitAction = enum {
     memory_save,
     /// Conversation: a skill the companion opened (index into the activity).
     skill_use,
+    /// Conversation: an exchange with another chat (index into the activity).
+    exchange,
     /// Skills tab: a skill in the list (index into the list).
     skill_row,
     /// Skills tab button (index is a `companion_skills_panel.Control`).
@@ -550,6 +552,8 @@ pub const ActivityKind = enum {
     tool,
     /// "🧩 Using skill: X" under the tool row that opened it.
     skill,
+    /// A companion ↔ crew exchange as one line, see `ui/crew_exchange.zig`.
+    exchange,
     process,
     streaming,
 };
@@ -571,6 +575,10 @@ pub const ActivityItem = struct {
     /// Place among items of one sequence: a tool row, then its skills.
     order: u8 = 0,
     skill: SkillRef = .{},
+    /// The exchange this line, or this row of an opened one, belongs to.
+    exchange: u64 = 0,
+    /// A tool the human acts on in a folded running exchange: always shown.
+    for_human: bool = false,
 
     fn before(self: *const ActivityItem, other: *const ActivityItem) bool {
         if (self.sequence != other.sequence) return self.sequence < other.sequence;

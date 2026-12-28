@@ -29,6 +29,9 @@ pub const Entry = struct {
     status: Status = .idle,
     attention: ?Kind = null,
     since_ms: i64 = 0,
+    /// The turn is only an exchange with another chat (daemon `crew_exchange`), so it neither
+    /// raises nor clears attention.
+    crew: bool = false,
 };
 const Record = struct { version: u32 = 1, entries: []const Entry = &.{} };
 pub const State = struct {
@@ -107,7 +110,10 @@ pub fn advance(before: ?Entry, observed: Entry, focused: bool) struct { entry: E
         const new_turn = observed.turn_id.len > 0 and !eq(observed.turn_id, b.turn_id);
         break :blk if (new_turn and observed.status != .working and observed.status != .idle) .working else b.status;
     } else null;
-    if (focused or next.attention == .blocked or observed.status == .working or observed.status == .idle) next.attention = null;
+    const news = next.attention == .unread or next.attention == .failed;
+    const settles = observed.status == .working or observed.status == .idle or (observed.crew and observed.status == .done);
+    if (focused or next.attention == .blocked or (settles and !(observed.crew and news))) next.attention = null;
+    if (observed.crew and observed.status == .done) return .{ .entry = next, .raised = false };
     const needs = if (previous) |b| (b == .working and (observed.status == .done or observed.status == .waiting or observed.status == .@"error")) or
         (b == .waiting and (observed.status == .done or observed.status == .@"error")) else false;
     if (needs and !focused) {
@@ -127,7 +133,7 @@ fn find(entries: []const Entry, ws: []const u8, thread: []const u8) ?usize {
     return null;
 }
 fn same(x: Entry, y: Entry) bool {
-    return eq(x.turn_id, y.turn_id) and x.status == y.status and x.attention == y.attention and x.since_ms == y.since_ms;
+    return eq(x.turn_id, y.turn_id) and x.status == y.status and x.attention == y.attention and x.since_ms == y.since_ms and x.crew == y.crew;
 }
 
 const Thread = struct { workspace_id: []const u8, thread: V, label: []const u8 };
@@ -153,7 +159,8 @@ fn observable(state: *const h.State) bool {
 
 /// A thread's current turn: the newest sync turn, led by the chat engine's turn
 /// for a loaded thread. `live` is set when the engine's turn won.
-const Current = struct { turn_id: []const u8 = "", status: []const u8 = "", approval: bool = false, live: bool = false };
+/// `crew`: the turn is, or was with nothing in it for the human, an exchange with another chat.
+const Current = struct { turn_id: []const u8 = "", status: []const u8 = "", approval: bool = false, live: bool = false, crew: bool = false };
 fn current(state: *const h.State, ws: []const u8, thread_id: []const u8) Current {
     var out: Current = .{};
     var started: i64 = std.math.minInt(i64);
@@ -164,6 +171,7 @@ fn current(state: *const h.State, ws: []const u8, thread_id: []const u8) Current
         started = at;
         out.turn_id = p.s(turn, "turn_id");
         out.status = p.s(turn, "status");
+        out.crew = if (eq(out.status, "completed")) p.yes(p.get(turn, "quiet")) else p.get(turn, "crew_exchange") == .object;
     }
     for (state.chat.threads) |t| {
         if (!eq(t.workspace_id, ws) or !eq(t.id, thread_id)) continue;
@@ -176,7 +184,7 @@ fn current(state: *const h.State, ws: []const u8, thread_id: []const u8) Current
         const settled_by_sync = same_turn and !t.focused and notificationStatus(out.status, false) != .working and notificationStatus(live.status, false) == .working;
         const later = if (live.started_at_ms) |at| at > started else false;
         if (out.turn_id.len == 0 or (same_turn and !settled_by_sync) or (!same_turn and later)) {
-            out = .{ .turn_id = live.turn_id, .status = live.status, .approval = if (t.approval) |pending| eq(pending.turn_id, live.turn_id) else false, .live = true };
+            out = .{ .turn_id = live.turn_id, .status = live.status, .approval = if (t.approval) |pending| eq(pending.turn_id, live.turn_id) else false, .live = true, .crew = live.crew };
         }
         break;
     }
@@ -184,7 +192,7 @@ fn current(state: *const h.State, ws: []const u8, thread_id: []const u8) Current
 }
 fn observe(tx: *h.Transaction, ws: []const u8, thread_id: []const u8) Entry {
     const turn = current(&tx.state, ws, thread_id);
-    return .{ .workspace_id = ws, .thread_id = thread_id, .turn_id = turn.turn_id, .status = notificationStatus(turn.status, turn.approval), .since_ms = tx.state.wall_time_ms };
+    return .{ .workspace_id = ws, .thread_id = thread_id, .turn_id = turn.turn_id, .status = notificationStatus(turn.status, turn.approval), .since_ms = tx.state.wall_time_ms, .crew = turn.crew };
 }
 
 pub fn pump(tx: *h.Transaction) E!void {
@@ -234,6 +242,13 @@ pub fn lastFailure(state: *const h.State) ?i64 {
     return last;
 }
 
+fn finishedOnHost(state: *const h.State, ws: []const u8, thread_id: []const u8) bool {
+    for (p.rows(p.get(p.get(state.sync.snapshot, "snapshot"), "chat_completions"))) |row| {
+        if (eq(p.s(row, "workspace_id"), ws) and eq(p.s(row, "local_thread_id"), thread_id)) return true;
+    }
+    return false;
+}
+
 fn step(tx: *h.Transaction) E!void {
     const a = tx.allocator();
     const s = &tx.state.attention;
@@ -247,7 +262,12 @@ fn step(tx: *h.Transaction) E!void {
         const before: ?Entry = if (before_index) |i| s.entries[i] else null;
         var observed = observe(tx, t.workspace_id, thread_id);
         // A consumed turn leaves the snapshot; keep attributing to the last turn.
-        if (observed.turn_id.len == 0 and before != null) observed.turn_id = before.?.turn_id;
+        // An exchange with another chat that left before its end was seen is news only when the
+        // host lists the chat as finished: it doesn't when every answer went to the other chat.
+        if (observed.turn_id.len == 0 and before != null) {
+            observed.turn_id = before.?.turn_id;
+            observed.crew = before.?.crew and !finishedOnHost(&tx.state, t.workspace_id, thread_id);
+        }
         var result = advance(before, observed, focusedOn(tx, t.workspace_id, thread_id));
         result.entry.attention = visibleKind(&tx.state, result.entry);
         try next.append(a, result.entry);
