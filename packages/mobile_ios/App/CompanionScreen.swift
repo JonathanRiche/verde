@@ -235,6 +235,11 @@ struct CompanionSheet: View {
     private var framed: some View {
         mainBody
             .toolbar { leadingBar }
+            .alert("Workspace choice not saved", isPresented: Binding(get: { model.scopeWarning != nil }, set: { if !$0 { model.scopeWarning = nil } })) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(model.scopeWarning ?? "")
+            }
             .task(id: "\(targetHostID ?? "")/\(effectiveCompanionID ?? "")/\(browse.hostID ?? "")/\(model.active?.id ?? "")") {
                 guard !targetHostRevoked, !targetHostMissing else { return }
                 if let targetHostID, browse.hostID != targetHostID {

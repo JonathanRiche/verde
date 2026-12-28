@@ -332,3 +332,44 @@ final class CompanionLookTests: XCTestCase {
         )
     }
 }
+
+/// A new companion works everywhere until its chosen workspaces are saved on it.
+@MainActor
+final class CompanionCreateScopeTests: XCTestCase {
+    private var harness: ChatHarness!
+
+    override func tearDown() async throws {
+        await harness?.close()
+        harness = nil
+        CompanionModel.makeRPC = CompanionModel.liveRPC
+        try await super.tearDown()
+    }
+
+    private func create(update: FakeCompanionRPC.Reply) async throws -> (rpc: FakeCompanionRPC, error: String?) {
+        let rpc = FakeCompanionRPC()
+        rpc.replies[.create] = [.ok(#"{"revision":8,"companion":{"id":"c","name":"Pip"}}"#)]
+        rpc.replies[.update] = [update]
+        rpc.replies[.setActive] = [.ok(#"{"revision":9,"active_id":"c"}"#)]
+        CompanionModel.makeRPC = { _, _ in rpc }
+        harness = ChatHarness()
+        try await harness.launch()
+        var draft = CompanionDraft(name: "Pip")
+        draft.provider = "claude"
+        draft.model = "opus"
+        let made = await CompanionModel(browse: harness.browse).create(draft, onHost: "alpha", scope: .selected, scopeWorkspaceIDs: ["ws-1"])
+        return (rpc, made.error)
+    }
+
+    func testAFailedWorkspaceChoiceIsReported() async throws {
+        let result = try await create(update: .fail(.remote(code: "unavailable")))
+        XCTAssertEqual(result.error, companionScopeNotSet)
+        XCTAssertEqual(result.rpc.count(.setActive), 0)
+    }
+
+    func testASavedWorkspaceChoiceSucceeds() async throws {
+        let result = try await create(update: .ok(#"{"revision":9,"companion":{"id":"c","name":"Pip"}}"#))
+        XCTAssertNil(result.error)
+        XCTAssertEqual(result.rpc.calls.first { $0.method == .update }?.params["scope_workspace_ids"] as? [String], ["ws-1"])
+        XCTAssertEqual(result.rpc.count(.setActive), 1)
+    }
+}

@@ -18,6 +18,9 @@ final class CompanionModel {
     private(set) var snapshot: CompanionList?
     private(set) var crewLinks: [CrewLink] = []
     private(set) var notice: String?
+    /// Names the companion, since another one can be open by now.
+    /// Kept here because the first companion's create form is replaced by its chat before the user can read it.
+    var scopeWarning: String?
     private(set) var saving = false
     /// Set when this host answered that it doesn't know the companion methods.
     private(set) var unsupportedHost: String?
@@ -429,16 +432,21 @@ final class CompanionModel {
                     if let row = reply.companion, !list.companions.contains(where: { $0.id == row.id }) { list.companions.append(row) }
                 }
             }
+            if scope == .selected {
+                var patch = CompanionPatch()
+                patch.scope = .selected
+                patch.scope_workspace_ids = scopeWorkspaceIDs
+                var limited = false
+                if let createdID { limited = (try? await client.update(createdID, patch)) != nil }
+                if !limited {
+                    CompanionModel.triggerHostRefresh(session)
+                    return (createdID, companionScopeNotSet)
+                }
+            }
             if let createdID {
                 let active = try await client.setActive(createdID)
                 if hostID == browse.hostID {
                     adopt(revision: active.revision) { $0.active_id = active.activeID }
-                }
-                if scope == .selected, !scopeWorkspaceIDs.isEmpty {
-                    var patch = CompanionPatch()
-                    patch.scope = .selected
-                    patch.scope_workspace_ids = scopeWorkspaceIDs
-                    _ = try await client.update(createdID, patch)
                 }
             }
             if hostID == browse.hostID { crewLinks = [] }

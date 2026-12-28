@@ -202,6 +202,29 @@ class CompanionTest {
         assertEquals(5L, session.view.value?.revision)
     }
 
+    @Test fun aNewCompanionThatCouldNotBeLimitedToItsWorkspacesIsReported() {
+        val draft = CompanionDraft(name = "Pip", provider = "claude", model = "opus")
+        for (failing in listOf(true, false)) fixture { core, session ->
+            core.handle = { event ->
+                when (event) {
+                    is EventCompanionCreate -> {
+                        core.companions(5, listOf(juniper, CompanionEntry("b", event.name)), active = "a", created = CompanionCreated(event.intent_id, "b"))
+                        core.settle(event.intent_id, "succeeded")
+                    }
+                    is EventCompanionUpdate -> if (failing) core.settle(event.intent_id, "failed", "unavailable") else core.settle(event.intent_id, "succeeded")
+                    is EventCompanionSetActive -> core.settle(event.intent_id, "succeeded")
+                    else -> {}
+                }
+            }
+            val result = session.createScoped(draft, listOf("w1"))
+            val sent = core.sent.filterIsInstance<EventCompanionUpdate>().single()
+            assertEquals("selected", sent.scope)
+            assertEquals(listOf("w1"), sent.scope_workspace_ids)
+            if (failing) assertEquals(COMPANION_SCOPE_NOT_SET, (result as CompanionSave.Failed).message)
+            else assertEquals(CompanionSave.Saved("b"), result)
+        }
+    }
+
     @Test fun updateSendsOnlyChangesAndReportsFailures() = fixture { core, session ->
         core.handle = { event -> if (event is EventCompanionUpdate) core.settle(event.intent_id, "failed", "duplicate_name") }
         assertEquals(CompanionSave.Unchanged, session.update("a", CompanionPatch(name = "Juniper", look = "moss")))

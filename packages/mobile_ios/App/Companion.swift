@@ -434,6 +434,14 @@ func suggestCompanionName(taken list: CompanionList?, avoiding current: String =
     return pick(free.isEmpty ? companionNameIdeas : free) ?? "Juniper"
 }
 
+/// A new companion works everywhere until its workspaces are set, so a failure there must be said.
+let companionScopeNotSet = "Created, but the workspace choice wasn't saved: it works in all your workspaces. Choose them again in its settings."
+
+/// `companionScopeNotSet` for an alert that can appear away from the create form.
+func companionScopeWarning(_ name: String) -> String {
+    "\(name) was created, but its workspace choice wasn't saved: it works in all your workspaces. Choose them again in \(name)'s settings."
+}
+
 /// The daemon's companion error codes as one line for people.
 func companionErrorText(_ code: String?) -> String {
     switch code {

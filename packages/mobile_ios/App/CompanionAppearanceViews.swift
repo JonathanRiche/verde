@@ -663,7 +663,11 @@ struct CompanionCreateView: View {
                                    effort: effort, speed: speed)
         if let targetHost = resolvedHome?.hostID {
             let outcome = await model.create(draft, onHost: targetHost, scope: scope, scopeWorkspaceIDs: scopeIDs.sorted())
-            if let failure = outcome.error { error = failure; return }
+            if let failure = outcome.error {
+                error = failure
+                if firstRun, failure == companionScopeNotSet { model.scopeWarning = companionScopeWarning(draft.name) }
+                return
+            }
             if let onCreatedHost {
                 onCreatedHost(targetHost, outcome.id)
             }
@@ -673,11 +677,15 @@ struct CompanionCreateView: View {
         }
         if let failure = await model.create(draft) { error = failure; return }
         // Create never sends a scope; "Only selected…" is set on the new companion right away.
-        if scope == .selected, let id = model.active?.id {
+        if scope == .selected {
             var patch = CompanionPatch()
             patch.scope = .selected
             patch.scope_workspace_ids = scopeIDs.sorted()
-            if let failure = await model.update(id, patch) { error = failure }
+            guard let id = model.active?.id, await model.update(id, patch) == nil else {
+                error = companionScopeNotSet
+                if firstRun { model.scopeWarning = companionScopeWarning(draft.name) }
+                return
+            }
         }
         done()
         if !firstRun { dismiss() }

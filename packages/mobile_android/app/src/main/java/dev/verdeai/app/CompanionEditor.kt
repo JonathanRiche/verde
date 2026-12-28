@@ -386,9 +386,7 @@ private fun CreateCompanion(companion: CompanionModel, manage: ManageModel, stat
                     onCreated(createdHost, id)
                 }
             } else {
-                companion.create(draft) { id ->
-                    val ids = scopeIds
-                    if (id != null && ids != null) companion.update(id, CompanionPatch(scope = "selected", scopeWorkspaceIds = ids))
+                companion.create(draft, scopeIds) { id ->
                     onCreated(browse.hostId.orEmpty(), id)
                 }
             }

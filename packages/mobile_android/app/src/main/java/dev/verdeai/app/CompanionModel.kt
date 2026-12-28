@@ -450,6 +450,9 @@ internal sealed interface CompanionSave {
     data class Failed(val message: String, val code: String? = null) : CompanionSave
 }
 
+/** A new companion works everywhere until its workspaces are set, so a failure there must be said. */
+internal const val COMPANION_SCOPE_NOT_SET = "Created, but the workspace choice wasn't saved: it works in all your workspaces. Choose them again in its settings."
+
 /** Failure text for a settled companion intent (contract §4 error codes). */
 internal fun companionError(error: LocalError?): String = when (error?.code) {
     null -> "Something went wrong. Try again."
@@ -582,6 +585,17 @@ internal class CompanionSession(private val core: CompanionCore, private val sco
         val created = view.value?.last_created?.takeIf { it.intent_id == intent }?.companion_id
             ?: withTimeoutOrNull(REREAD_TIMEOUT_MS) { view.mapNotNull { v -> v?.last_created?.takeIf { it.intent_id == intent }?.companion_id }.first() }
         return CompanionSave.Saved(created)
+    }
+
+    /** Creates a companion, limits it to [scopeIds] (null = all workspaces) and makes it the active one. */
+    suspend fun createScoped(draft: CompanionDraft, scopeIds: List<String>?): CompanionSave {
+        val created = create(draft)
+        if (created !is CompanionSave.Saved) return created
+        val limited = scopeIds == null || created.id != null &&
+            update(created.id, CompanionPatch(scope = "selected", scopeWorkspaceIds = scopeIds)) !is CompanionSave.Failed
+        if (!limited) return CompanionSave.Failed(COMPANION_SCOPE_NOT_SET, "scope_not_set")
+        if (created.id != null) setActive(created.id)
+        return created
     }
 
     suspend fun update(id: String, patch: CompanionPatch): CompanionSave {
@@ -919,12 +933,8 @@ internal class CompanionModel(
     }
 
     /** `companion.create`, then makes it the active companion. [onSaved] gets the new id when known. */
-    fun create(draft: CompanionDraft, onSaved: (String?) -> Unit = {}) = save({ s ->
-        val created = s.create(draft)
-        val id = (created as? CompanionSave.Saved)?.id
-        if (id != null) s.setActive(id)
-        created
-    }) { onSaved((it as? CompanionSave.Saved)?.id) }
+    fun create(draft: CompanionDraft, scopeIds: List<String>? = null, onSaved: (String?) -> Unit = {}) =
+        save({ s -> s.createScoped(draft, scopeIds) }) { onSaved((it as? CompanionSave.Saved)?.id) }
 
     /**
      * Creates a companion strictly on [hostId] (never silently falling back to another host).
@@ -937,15 +947,7 @@ internal class CompanionModel(
         }
         val activeSession = session
         if (hostId == state.value.hostId && activeSession != null) {
-            save({ s ->
-                val created = s.create(draft)
-                val id = (created as? CompanionSave.Saved)?.id
-                if (id != null) {
-                    s.setActive(id)
-                    if (scopeIds != null) s.update(id, CompanionPatch(scope = "selected", scopeWorkspaceIds = scopeIds))
-                }
-                created
-            }) { onSaved(hostId, (it as? CompanionSave.Saved)?.id) }
+            save({ s -> s.createScoped(draft, scopeIds) }) { onSaved(hostId, (it as? CompanionSave.Saved)?.id) }
             return
         }
         mutableState.update { it.copy(saving = true, saveError = null) }
@@ -965,12 +967,8 @@ internal class CompanionModel(
                     mutableState.update { it.copy(saving = false, saveError = "The selected home machine is not ready yet.") }
                     return@launch
                 }
-                val created = targetSession.create(draft)
+                val created = targetSession.createScoped(draft, scopeIds)
                 val id = (created as? CompanionSave.Saved)?.id
-                if (created is CompanionSave.Saved && id != null) {
-                    targetSession.setActive(id)
-                    if (scopeIds != null) targetSession.update(id, CompanionPatch(scope = "selected", scopeWorkspaceIds = scopeIds))
-                }
                 mutableState.update { it.copy(saving = false, saveError = (created as? CompanionSave.Failed)?.message) }
                 if (created !is CompanionSave.Failed) onSaved(hostId, id)
             } catch (e: CancellationException) {
