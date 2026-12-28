@@ -91,6 +91,8 @@ internal class CorePeerIntroClient(
         val core = coreLookup(hostId) ?: return null
         return try {
             CoreJson.decodeFromJsonElement<PeerIntroQuery>(core.query("peer_intro")).data
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             null
         }
@@ -182,6 +184,8 @@ internal class CorePeerIntroClient(
     ): Boolean {
         try {
             core.send(event)
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             return false
         }
@@ -454,6 +458,8 @@ internal class PeerIntroCoordinator(
                         preset = "full",
                         forceReintroduce = forced,
                     )
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (_: Exception) {
                     null
                 }
@@ -571,7 +577,7 @@ internal class PeerIntroCoordinator(
                     }
                 } finally {
                     // Always wipe the single-use grant from client_core memory immediately after handoff.
-                    client.clearGrant(target.hostId)
+                    withContext(NonCancellable) { client.clearGrant(target.hostId) }
                 }
             }
         }
@@ -616,16 +622,21 @@ internal class PeerIntroCoordinator(
 
     private suspend fun ensureLoaded() {
         if (loaded) return
-        loaded = true
         try {
-            val raw = store.get(LEDGER_KEY) ?: return
-            val decoded = CoreJson.decodeFromString<PeerIntroLedger>(raw)
-            ledger.clear()
-            for (entry in decoded.entries) {
-                ledger[entry.source_runtime_id to entry.target_runtime_id] = entry
+            val raw = store.get(LEDGER_KEY)
+            if (raw != null) {
+                val decoded = CoreJson.decodeFromString<PeerIntroLedger>(raw)
+                ledger.clear()
+                for (entry in decoded.entries) {
+                    ledger[entry.source_runtime_id to entry.target_runtime_id] = entry
+                }
             }
+            loaded = true
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             ledger.clear()
+            loaded = true
         }
     }
 
