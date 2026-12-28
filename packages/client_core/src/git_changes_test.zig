@@ -465,3 +465,28 @@ test "git commit and push clear expired retained mutations" {
         try expect(f.pending("git.changes.push") == 1);
     }
 }
+
+test "closing or re-preparing a pull request settles a queued blank create receipt" {
+    var f = try Fixture.init(all_scopes, &.{});
+    defer f.deinit();
+
+    // Closing while a blank create waits for pr_message fails the queued receipt as cancelled.
+    _ = try f.intent("git_pr_prepare", .{ .workspace_id = "ws-1", .thread_id = "thread" });
+    try f.reply("git.changes.pr_prepare", prepared);
+    const queued_close = try f.intent("git_pr_create", .{ .text = "  ", .draft = false });
+    try eql("pending", (try f.receipt(queued_close)).state);
+    _ = try f.intent("git_pr_close", .{});
+    const close_op = try f.receipt(queued_close);
+    try eql("failed", close_op.state);
+    try eql("cancelled", close_op.@"error".?.code);
+
+    // Re-preparing while a blank create waits for pr_message fails the queued receipt as superseded.
+    _ = try f.intent("git_pr_prepare", .{ .workspace_id = "ws-1", .thread_id = "thread" });
+    try f.reply("git.changes.pr_prepare", prepared);
+    const queued_reprepare = try f.intent("git_pr_create", .{ .text = "", .draft = true });
+    try eql("pending", (try f.receipt(queued_reprepare)).state);
+    _ = try f.intent("git_pr_prepare", .{ .workspace_id = "ws-1", .thread_id = "thread" });
+    const reprepare_op = try f.receipt(queued_reprepare);
+    try eql("failed", reprepare_op.state);
+    try eql("superseded", reprepare_op.@"error".?.code);
+}

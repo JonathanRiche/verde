@@ -877,6 +877,7 @@ fn prIntent(tx: *h.Transaction, tag: []const u8, id: []const u8, v: V) E!void {
     const s = &tx.state.git;
     if (eq(tag, "git_pr_close")) {
         if (eq(s.pr.state, "creating")) return prReject(tx, id, failure("busy", "Wait for the pull request to be created."));
+        if (s.pr_pending_intent) |pending| receipt(tx, pending, "failed", failure("cancelled", "Pull request creation was cancelled."));
         const supported = s.pr.supported;
         s.pr = .{ .supported = supported };
         s.pr_epoch += 1;
@@ -894,6 +895,7 @@ fn prIntent(tx: *h.Transaction, tag: []const u8, id: []const u8, v: V) E!void {
         const ws = try h.string(v, "workspace_id");
         const thread = try h.string(v, "thread_id");
         const supported = s.pr.supported;
+        if (s.pr_pending_intent) |pending| receipt(tx, pending, "failed", failure("superseded", "A newer pull request replaced this request."));
         s.pr_epoch += 1;
         s.pr = .{ .state = "preparing", .supported = supported, .workspace_id = ws, .thread_id = thread };
         s.pr_pending_intent = null;
