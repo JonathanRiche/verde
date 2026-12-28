@@ -799,7 +799,7 @@ const Parser = struct {
                         if (g == .word) {
                             var gw = g.word;
                             if (std.ascii.startsWithIgnoreCase(gw, "group")) gw = gw[5..];
-                            k.redirect = @intCast((parseNumber(gw) orelse 1) -| 1);
+                            k.redirect = @intCast(@min((parseNumber(gw) orelse 1) -| 1, std.math.maxInt(u8)));
                         }
                         k.group_mode = .redirect;
                     } else {
@@ -1150,4 +1150,20 @@ test "malformed keymaps fail cleanly" {
     try testing.expectError(error.InvalidKeymap, parse(testing.allocator, ""));
     try testing.expectError(error.InvalidKeymap, parse(testing.allocator, "xkb_keymap { xkb_keycodes { <A> = ; }; };"));
     try testing.expectError(error.InvalidKeymap, parse(testing.allocator, "xkb_keymap { xkb_symbols { key <A> { [ a ] }; }; };"));
+}
+
+test "out-of-range groupsRedirect does not panic" {
+    const text =
+        \\xkb_keymap {
+        \\  xkb_keycodes { minimum = 8; maximum = 255; <AD01> = 24; };
+        \\  xkb_types { type "ONE_LEVEL" { modifiers = none; }; };
+        \\  xkb_compatibility { };
+        \\  xkb_symbols {
+        \\    key <AD01> { groupsRedirect = Group999, [ a ] };
+        \\  };
+        \\};
+    ;
+    var km = try parse(testing.allocator, text);
+    defer km.deinit();
+    try testing.expectEqual(@as(u32, 'a'), km.lookup(24, .{ .group = 2 }).sym);
 }
