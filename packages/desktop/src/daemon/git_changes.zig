@@ -2081,13 +2081,14 @@ fn freezePatches(
         try git.run(root, &.{ "read-tree", "--empty" }, .{ .index_file = scratch });
     if (!read_tree.ok()) return error.GitUnavailable;
 
-    // Intent-to-add untracked files so they diff as new files.
+    // Intent-to-add untracked files and newly staged files (absent from HEAD)
+    // so they diff as new files against the HEAD-seeded scratch index.
     var untracked: std.ArrayList([]const u8) = .empty;
     untracked.appendSlice(arena, &.{ "add", "-N", "--" }) catch return error.OutOfMemory;
     var untracked_count: usize = 0;
     for (files, 0..) |file, i| {
         if (i >= MAX_REVIEW_PATCH_FILES) break;
-        for (entries) |entry| if (std.mem.eql(u8, entry.path, file.path) and entry.untracked()) {
+        for (entries) |entry| if (std.mem.eql(u8, entry.path, file.path) and (entry.untracked() or (entry.x == 'A' and entry.y != 'D'))) {
             untracked.append(arena, file.path) catch return error.OutOfMemory;
             untracked_count += 1;
         };
@@ -4546,4 +4547,28 @@ test "commit rows round-trip and gain pushed state and links" {
 
     try testing.expect((try parseCommitRow(arena, "Push rejected: nope")) == null);
     try testing.expect((try parseCommitRow(arena, "Committed 1 file: zzz")) == null);
+}
+
+test "review freezes patches for newly staged files absent from HEAD" {
+    var repo = (try TestRepo.init()) orelse return error.SkipZigTest;
+    defer repo.deinit();
+    try repo.write("base.txt", "base\n");
+    try repo.commitAll("init");
+
+    try repo.write("added.txt", "hello staged\n");
+    _ = try repo.runGit(&.{ "add", "added.txt" });
+
+    var review = try buildReview(testing.allocator, .{
+        .id = "r-staged-new",
+        .workspace_id = "ws",
+        .thread_id = "chat-1",
+        .repos = &.{.{ .root = repo.root, .claims = &.{} }},
+        .now_ms = 1,
+    });
+    defer review.deinit();
+    try testing.expectEqual(@as(usize, 1), review.repos.len);
+    const added = findFile(&review.repos[0], "added.txt").?;
+    try testing.expect(added.patch != null);
+    try testing.expect(std.mem.indexOf(u8, added.patch.?, "+hello staged") != null);
+    try testing.expect(added.hunks.len > 0);
 }
