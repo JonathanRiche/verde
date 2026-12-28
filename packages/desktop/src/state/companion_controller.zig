@@ -228,7 +228,8 @@ pub const PresentationText = struct {
     storage: [PRESENTATION_TEXT_CAPACITY:0]u8 = std.mem.zeroes([PRESENTATION_TEXT_CAPACITY:0]u8),
 
     pub fn set(self: *PresentationText, value: []const u8) void {
-        const len = @min(value.len, self.storage.len - 1);
+        var len = @min(value.len, self.storage.len - 1);
+        while (len > 0 and len < value.len and (value[len] & 0xC0) == 0x80) len -= 1;
         @memcpy(self.storage[0..len], value[0..len]);
         self.storage[len] = 0;
     }
@@ -474,7 +475,8 @@ pub const InspectorText = struct {
     storage: [INSPECTOR_TEXT_CAPACITY:0]u8 = std.mem.zeroes([INSPECTOR_TEXT_CAPACITY:0]u8),
 
     pub fn set(self: *InspectorText, value: []const u8) void {
-        const len = @min(value.len, self.storage.len - 1);
+        var len = @min(value.len, self.storage.len - 1);
+        while (len > 0 and len < value.len and (value[len] & 0xC0) == 0x80) len -= 1;
         @memcpy(self.storage[0..len], value[0..len]);
         self.storage[len] = 0;
     }
@@ -2868,4 +2870,23 @@ test "crew ring state reflects live crew and crew index priority and Escape clos
     try std.testing.expectEqual(CrewRingState.working, companion.crewRingStateForIndex("cmp_a"));
     try std.testing.expectEqual(CrewRingState.needs_you, companion.crewRingStateForIndex("cmp_b"));
     try std.testing.expectEqual(CrewRingState.none, companion.crewRingStateForIndex("cmp_c"));
+}
+
+test "presentation and inspector text truncate on utf8 codepoint boundaries" {
+    var pres: PresentationText = .{};
+    var pres_input: [PRESENTATION_TEXT_CAPACITY + 4]u8 = undefined;
+    @memset(pres_input[0 .. PRESENTATION_TEXT_CAPACITY - 2], 'a');
+    @memcpy(pres_input[PRESENTATION_TEXT_CAPACITY - 2 .. PRESENTATION_TEXT_CAPACITY + 1], "—");
+    pres_input[PRESENTATION_TEXT_CAPACITY + 1] = 'z';
+    pres.set(pres_input[0 .. PRESENTATION_TEXT_CAPACITY + 2]);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(pres.slice()));
+    try std.testing.expectEqual(@as(usize, PRESENTATION_TEXT_CAPACITY - 2), pres.slice().len);
+
+    var insp: InspectorText = .{};
+    var insp_input: [INSPECTOR_TEXT_CAPACITY + 4]u8 = undefined;
+    @memset(insp_input[0 .. INSPECTOR_TEXT_CAPACITY - 3], 'b');
+    @memcpy(insp_input[INSPECTOR_TEXT_CAPACITY - 3 .. INSPECTOR_TEXT_CAPACITY + 1], "🚀");
+    insp.set(insp_input[0 .. INSPECTOR_TEXT_CAPACITY + 1]);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(insp.slice()));
+    try std.testing.expectEqual(@as(usize, INSPECTOR_TEXT_CAPACITY - 3), insp.slice().len);
 }
