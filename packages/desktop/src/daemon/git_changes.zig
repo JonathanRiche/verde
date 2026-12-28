@@ -4352,6 +4352,13 @@ test "what Apple's git brings along doesn't keep a limited device from pushing" 
     try testing.expect(try asks(&repo));
     _ = try repo.runGit(&.{ "config", "--unset", "credential.helper" });
     try testing.expect(!try asks(&repo));
+    // So is what it includes, whatever the file is called.
+    try repo.tmp.dir.createDirPath(testing.io, "share/git-core");
+    try repo.write("share/git-core/gitconfig", "[credential]\n\thelper = !program\n");
+    try repo.set("include.path", try std.fs.path.join(arena, &.{ repo.root, "share/git-core/gitconfig" }));
+    try testing.expect(try asks(&repo));
+    _ = try repo.runGit(&.{ "config", "--unset", "include.path" });
+    try testing.expect(!try asks(&repo));
     // So is one from any other file.
     test_git = .{};
     try fakeGit(&remote, lists ++ ".git/share/git-core/gitconfig" ++ helper);

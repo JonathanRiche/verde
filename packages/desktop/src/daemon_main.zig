@@ -2318,6 +2318,7 @@ test {
     _ = @import("daemon/checkpoint_store.zig");
     _ = @import("daemon/turn_checkpoints.zig");
     _ = @import("daemon/turn_rewind.zig");
+    _ = @import("daemon/git_changes.zig");
     _ = @import("daemon/repo_origin.zig");
     _ = @import("daemon/pull_request.zig");
     _ = @import("daemon/pull_request_status.zig");
