@@ -178,8 +178,8 @@ class VoiceTranscriptTest {
         core.refuseSend = true
         say("check the build")
         settle(20_000)
+        await("the refusal") { chat.composer.notice != null }
         assertEquals("check the build", chat.composer.field.text)
-        assertNotNull(chat.composer.notice)
         core.refuseSend = false
         chat.composer.submit()
         await("retry") { core.sent.isNotEmpty() }
