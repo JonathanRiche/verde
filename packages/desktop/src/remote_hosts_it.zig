@@ -984,11 +984,55 @@ const DesktopClient = struct {
     fn draft(self: *DesktopClient, id: []const u8) ![]const u8 {
         return self.sync.outbox.draft(try self.companion(id));
     }
+
+    fn profileId(self: *DesktopClient) ![]const u8 {
+        const deadline = platform_runtime.unixTimestampMs() + 10_000;
+        while (platform_runtime.unixTimestampMs() < deadline) {
+            try self.poll();
+            if (self.sync.tracker_count > 0 and self.sync.trackers[0].was_ready) {
+                return self.sync.trackers[0].profile_id.slice();
+            }
+            try self.io.sleep(.fromMilliseconds(5), .awake);
+        }
+        return error.DesktopProfileNotReady;
+    }
+
+    fn fetchCreateCatalog(self: *DesktopClient, profile_id: []const u8) !void {
+        self.sync.fetchCreateCatalog(&self.service, profile_id);
+        const deadline = platform_runtime.unixTimestampMs() + 15_000;
+        while (platform_runtime.unixTimestampMs() < deadline) {
+            try self.poll();
+            if (!self.sync.create_catalog.loading) return;
+            try self.io.sleep(.fromMilliseconds(5), .awake);
+        }
+        return error.DesktopCreateCatalogTimeout;
+    }
+
+    fn createCompanion(
+        self: *DesktopClient,
+        profile_id: []const u8,
+        req: RemoteCompanionSync.RemoteCreateRequest,
+    ) !RemoteCompanionSync.RemoteCreateOutcome {
+        if (!self.sync.beginCreateCompanion(&self.service, profile_id, req)) return error.DesktopCreateNotStarted;
+        const deadline = platform_runtime.unixTimestampMs() + 20_000;
+        while (platform_runtime.unixTimestampMs() < deadline) {
+            try self.poll();
+            if (self.sync.takeCreateOutcome()) |outcome| return outcome;
+            try self.io.sleep(.fromMilliseconds(5), .awake);
+        }
+        return error.DesktopCreateTimeout;
+    }
 };
 
 /// How often B's transcript has this text as a person's message.
 fn sentOnB(conn_b: zqlite.Conn, thread_id: []const u8, text: []const u8) !i64 {
     var row = (try conn_b.row("select count(*) from messages m join threads t on t.id=m.thread_id where t.local_thread_id=? and m.role=0 and m.body=?", .{ thread_id, text })).?;
+    defer row.deinit();
+    return row.int(0);
+}
+
+fn companionCountByName(conn: zqlite.Conn, name: []const u8) !i64 {
+    var row = (try conn.row("select count(*) from companions where name=?", .{name})).?;
     defer row.deinit();
     return row.int(0);
 }
@@ -1024,6 +1068,29 @@ const RouterConfigureCtx = struct {
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
+const EnvOverride = struct {
+    name: [:0]const u8,
+    saved: ?[:0]u8 = null,
+
+    fn set(allocator: std.mem.Allocator, name: [:0]const u8, value: []const u8) !EnvOverride {
+        const saved: ?[:0]u8 = if (std.c.getenv(name.ptr)) |p| try allocator.dupeSentinel(u8, std.mem.span(p), 0) else null;
+        errdefer if (saved) |s| allocator.free(s);
+        const val_z = try allocator.dupeSentinel(u8, value, 0);
+        defer allocator.free(val_z);
+        if (setenv(name.ptr, val_z.ptr, 1) != 0) return error.SetEnvFailed;
+        return .{ .name = name, .saved = saved };
+    }
+
+    fn restore(self: EnvOverride, allocator: std.mem.Allocator) void {
+        if (self.saved) |s| {
+            _ = setenv(self.name.ptr, s.ptr, 1);
+            allocator.free(s);
+        } else {
+            _ = unsetenv(self.name.ptr);
+        }
+    }
+};
+
 pub fn run(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -1036,6 +1103,37 @@ pub fn run(
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+
+    // Isolate HOME, XDG folders, and PATH before any daemon thread starts so
+    // providers.status / provider.models.list never touch a real OpenCode,
+    // sign-in state, or user CLI on the host machine.
+    const test_home = try std.fs.path.join(arena, &.{ root_dir, "test-home" });
+    const xdg_state = try std.fs.path.join(arena, &.{ root_dir, "xdg-state" });
+    const xdg_config = try std.fs.path.join(arena, &.{ root_dir, "xdg-config" });
+    const xdg_cache = try std.fs.path.join(arena, &.{ root_dir, "xdg-cache" });
+    const xdg_data = try std.fs.path.join(arena, &.{ root_dir, "xdg-data" });
+    const fake_bin = try std.fs.path.join(arena, &.{ root_dir, "fake-bin" });
+    for ([_][]const u8{ test_home, xdg_state, xdg_config, xdg_cache, xdg_data, fake_bin }) |dir| {
+        try std.Io.Dir.cwd().createDirPath(io, dir);
+    }
+    const fake_codex = try std.fs.path.join(arena, &.{ fake_bin, "codex" });
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = fake_codex,
+        .data = "#!/bin/sh\necho codex 0.0.1\n",
+        .flags = .{ .permissions = .fromMode(0o755) },
+    });
+    const env_home = try EnvOverride.set(allocator, "HOME", test_home);
+    defer env_home.restore(allocator);
+    const env_state = try EnvOverride.set(allocator, "XDG_STATE_HOME", xdg_state);
+    defer env_state.restore(allocator);
+    const env_config = try EnvOverride.set(allocator, "XDG_CONFIG_HOME", xdg_config);
+    defer env_config.restore(allocator);
+    const env_cache = try EnvOverride.set(allocator, "XDG_CACHE_HOME", xdg_cache);
+    defer env_cache.restore(allocator);
+    const env_data = try EnvOverride.set(allocator, "XDG_DATA_HOME", xdg_data);
+    defer env_data.restore(allocator);
+    const env_path = try EnvOverride.set(allocator, "PATH", fake_bin);
+    defer env_path.restore(allocator);
 
     const pref_a = try std.fs.path.join(arena, &.{ root_dir, "daemon-a" });
     const pref_b = try std.fs.path.join(arena, &.{ root_dir, "daemon-b" });
@@ -2107,6 +2205,73 @@ pub fn run(
         if (try desktop.change(fern_id, .delete, "")) |told| {
             std.debug.print("T19 delete: {s}\n", .{told});
             return error.T19NotDeleted;
+        }
+
+        // Desktop fetches B's provider/model catalog and creates a companion on B (never on A).
+        {
+            const desktop_profile = try desktop.profileId();
+            try desktop.fetchCreateCatalog(desktop_profile);
+            if (!desktop.sync.create_catalog.loaded or !desktop.sync.create_catalog.error_message.isEmpty()) {
+                std.debug.print("T19 catalog error: {s}\n", .{desktop.sync.create_catalog.error_message.slice()});
+                return error.T19CreateCatalogFailed;
+            }
+            if (!desktop.sync.create_catalog.hasProvider("codex")) return error.T19CatalogMissingCodex;
+            const codex_model = desktop.sync.create_catalog.modelForProviderAt("codex", 0) orelse return error.T19CatalogMissingCodexModels;
+
+            const created = try desktop.createCompanion(desktop_profile, .{
+                .name = "Cedar",
+                .look = "sprout",
+                .shape = "cube",
+                .color = "auto",
+                .autonomy = "steady",
+                .provider = "codex",
+                .model = codex_model.id.slice(),
+            });
+            if (!created.succeeded or created.created_id.isEmpty()) {
+                std.debug.print("T19 create failed: {s}\n", .{created.error_message.slice()});
+                return error.T19RemoteCreateFailed;
+            }
+            const cedar_id = created.created_id.slice();
+            try waitTurnTerminalOnClient(io, &client_b, try std.fmt.allocPrint(arena, "onboard:{s}", .{cedar_id}));
+            if (!(try desktop.companion(cedar_id)).name.eql("Cedar")) return error.T19CreatedNotListed;
+            if (try companionCountByName(conn_b, "Cedar") != 1) return error.T19NotPersistedOnB;
+            if (try companionCountByName(conn_a, "Cedar") != 0) return error.T19LeakedToLocalA;
+
+            const dup = try desktop.createCompanion(desktop_profile, .{
+                .name = "Cedar",
+                .look = "sprout",
+                .shape = "cube",
+                .color = "auto",
+                .autonomy = "steady",
+                .provider = "codex",
+                .model = codex_model.id.slice(),
+            });
+            if (dup.succeeded or !std.mem.eql(u8, dup.error_message.slice(), "Another companion already uses that name.")) {
+                std.debug.print("T19 duplicate error: {s}\n", .{dup.error_message.slice()});
+                return error.T19DuplicateNotMapped;
+            }
+
+            const watch_profile = try watch.profileId();
+            const denied = try watch.createCompanion(watch_profile, .{
+                .name = "Bramble",
+                .look = "moss",
+                .shape = "cube",
+                .color = "auto",
+                .autonomy = "steady",
+                .provider = "codex",
+                .model = codex_model.id.slice(),
+            });
+            if (denied.succeeded or !std.mem.eql(u8, denied.error_message.slice(), "Selected home machine doesn't let this device create companions.")) {
+                std.debug.print("T19 monitor create refusal: {s}\n", .{denied.error_message.slice()});
+                return error.T19MonitorCreateNotRefused;
+            }
+            if (try companionCountByName(conn_b, "Bramble") != 0) return error.T19MonitorCreatedOnB;
+
+            if (try desktop.change(cedar_id, .delete, "")) |told| {
+                std.debug.print("T19 cedar cleanup: {s}\n", .{told});
+                return error.T19CedarNotDeleted;
+            }
+            std.debug.print("remote_hosts_it: PASS T19b (the desktop fetches B's catalog and creates on B)\n", .{});
         }
         std.debug.print("remote_hosts_it: PASS T19 (the desktop's companion panel sends to B)\n", .{});
     }
