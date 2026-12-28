@@ -11,9 +11,14 @@ pub const SQL: [:0]const u8 =
     \\create table if not exists chat_moves (
     \\ workspace_id text not null,
     \\ local_thread_id text not null,
+    \\ moved_at_ms integer not null,
     \\ primary key(workspace_id, local_thread_id)
     \\);
 ;
+
+/// How long a moved chat nothing was sent in stays although a window leaves it
+/// out of its saves. After that an empty one goes like any other.
+pub const UNSENT_KEPT_MS: i64 = 24 * std.time.ms_per_hour;
 
 /// Moves of chats that are deleted by now are of no use any more.
 pub fn initialize(conn: zqlite.Conn) !void {
@@ -21,8 +26,8 @@ pub fn initialize(conn: zqlite.Conn) !void {
 }
 
 /// With the chat's own move. Back in a workspace, it is no longer gone from it.
-pub fn record(conn: zqlite.Conn, from_workspace_id: []const u8, thread_id: []const u8, to_workspace_id: []const u8) !void {
-    try conn.exec("insert or ignore into chat_moves(workspace_id,local_thread_id) values(?,?)", .{ from_workspace_id, thread_id });
+pub fn record(conn: zqlite.Conn, from_workspace_id: []const u8, thread_id: []const u8, to_workspace_id: []const u8, now_ms: i64) !void {
+    try conn.exec("insert or replace into chat_moves(workspace_id,local_thread_id,moved_at_ms) values(?,?,?)", .{ from_workspace_id, thread_id, now_ms });
     try forget(conn, to_workspace_id, thread_id);
 }
 
@@ -55,15 +60,15 @@ test "moved chats: a workspace is left until the chat is back or deleted" {
         \\insert into threads values(7,3,'chat'),(8,2,'other');
     );
     try initialize(conn);
-    try record(conn, "a", "chat", "b");
-    try record(conn, "b", "chat", "c");
+    try record(conn, "a", "chat", "b", 1);
+    try record(conn, "b", "chat", "c", 2);
     try std.testing.expectEqual(@as(?i64, 7), try rowElsewhere(conn, "a", "chat"));
     try std.testing.expectEqual(@as(?i64, 7), try rowElsewhere(conn, "b", "chat"));
     try std.testing.expectEqual(@as(?i64, null), try rowElsewhere(conn, "c", "chat"));
     // Never moved, only named alike.
     try std.testing.expectEqual(@as(?i64, null), try rowElsewhere(conn, "a", "other"));
 
-    try record(conn, "c", "chat", "a");
+    try record(conn, "c", "chat", "a", 3);
     try conn.execNoArgs("update threads set workspace_id=1 where id=7");
     try std.testing.expectEqual(@as(?i64, null), try rowElsewhere(conn, "a", "chat"));
     try std.testing.expectEqual(@as(?i64, 7), try rowElsewhere(conn, "c", "chat"));

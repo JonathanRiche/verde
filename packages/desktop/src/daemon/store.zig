@@ -2741,7 +2741,8 @@ pub const Store = struct {
         // by a daemon turn; abandoned GUI drafts are deletions. Closed
         // workspaces ship without their chats, so for one that was closed
         // already an omission says nothing: `closed_threads` names what the
-        // person closed.
+        // person closed. Neither does it for a chat that was moved here a
+        // short time ago: the window has no tab for it, or an old list.
         try self.conn.exec("delete from threads where workspace_id = ?1 and local_thread_id is null", .{workspace_row_id});
         if (!was_closed) try self.conn.exec(
             \\delete from threads
@@ -2758,7 +2759,11 @@ pub const Store = struct {
             \\      select 1 from chat_turns turn
             \\      where turn.workspace_id = ?2 and turn.local_thread_id = threads.local_thread_id
             \\  )
-        , .{ workspace_row_id, workspace.workspace_id });
+            \\  and not exists (
+            \\      select 1 from chat_moves moved
+            \\      where moved.local_thread_id = threads.local_thread_id and moved.moved_at_ms > ?3
+            \\  )
+        , .{ workspace_row_id, workspace.workspace_id, platform_runtime.unixTimestampMs() - chat_moves.UNSENT_KEPT_MS });
 
         const snapshot_thread_count: usize = if (workspace.threads.len == 0) 1 else workspace.threads.len;
         const reconcile_thread_order = try self.snapshotThreadOrderNeedsReconcile(
@@ -4378,7 +4383,7 @@ pub const Store = struct {
             .{ request.workspace_id, request.local_thread_id },
         );
         const moved: chat_starters.Chat = .{ .workspace_id = request.workspace_id, .thread_id = request.local_thread_id };
-        try chat_moves.record(self.conn, request.workspace_id, request.local_thread_id, request.target_workspace_id);
+        try chat_moves.record(self.conn, request.workspace_id, request.local_thread_id, request.target_workspace_id, platform_runtime.unixTimestampMs());
         try chat_starters.move(self.conn, moved, request.target_workspace_id);
         try schedules.moveMaker(self.conn, moved, request.target_workspace_id);
         try chat_private.move(self.conn, moved, request.target_workspace_id);
@@ -7812,6 +7817,50 @@ test "moved chats: the workspace a chat left does not get it again" {
     try std.testing.expect(try store.threadMovedAway("right", "chat"));
     _ = try store.upsertThread(.{ .mutation = testHeader("upsert-back", null), .workspace_id = "left", .thread = chat });
     try expectChatsForTest(&store, "left", "chat:typed stays:");
+    try expectChatsForTest(&store, "right", "there:");
+}
+
+test "moved chats: one nothing was sent in stays until it is closed or a day old" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try testDbPath(&tmp);
+    defer std.testing.allocator.free(db_path);
+    var store = try Store.init(std.testing.allocator, db_path);
+    defer store.deinit();
+
+    var chat = testThread("chat", "New Chat");
+    chat.committed = false;
+    var other = testThread("other", "New Chat");
+    other.committed = false;
+    var third = testThread("third", "New Chat");
+    third.committed = false;
+    var left = testWorkspace("left", "Left");
+    left.threads = &.{ testThread("stays", "Stays"), chat, other, third };
+    var right = testWorkspace("right", "Right");
+    right.threads = &.{testThread("there", "There")};
+    var written = try store.replaceSnapshot(testSnapshotRequest("boot", null, true, testSnapshot(&.{ left, right })));
+    for ([_][]const u8{ "chat", "other" }) |id| written = try store.moveThread(.{
+        .mutation = testHeader(id, written.store_revision),
+        .workspace_id = "left",
+        .local_thread_id = id,
+        .target_workspace_id = "right",
+    });
+
+    // The window has no tab for them and leaves them out, as it does with
+    // "third", which it had itself.
+    left.threads = &.{testThread("stays", "Stays")};
+    for ([_][]const u8{ "first", "second" }) |key| {
+        written = try store.replaceSnapshot(testSnapshotRequest(key, written.store_revision, false, testSnapshot(&.{ left, right })));
+        try expectChatsForTest(&store, "left", "stays:");
+        try expectChatsForTest(&store, "right", "chat: other: there:");
+    }
+    var snapshot = testSnapshot(&.{ left, right });
+    snapshot.closed_threads = &.{.{ .workspace_id = "right", .local_thread_id = "other" }};
+    written = try store.replaceSnapshot(testSnapshotRequest("closed", written.store_revision, false, snapshot));
+    try expectChatsForTest(&store, "right", "chat: there:");
+
+    try store.conn.exec("update chat_moves set moved_at_ms = moved_at_ms - ?1", .{chat_moves.UNSENT_KEPT_MS});
+    _ = try store.replaceSnapshot(testSnapshotRequest("next-day", written.store_revision, false, testSnapshot(&.{ left, right })));
     try expectChatsForTest(&store, "right", "there:");
 }
 
