@@ -1376,6 +1376,7 @@ pub fn RichPicker(comptime config: RichPickerConfig) type {
 
         fn handleMouseMove(self: *Component, allocator: std.mem.Allocator, point: draw.Vec2, dragging: bool) !bool {
             if (!self.open) return false;
+            try self.ensureRows(allocator);
             self.hovered_rail = self.railItemAtPoint(point);
             if (self.hovered_rail != null and !dragging) return true;
             if (self.dragging_scrollbar and dragging) {
@@ -1907,6 +1908,7 @@ fn subsequenceGaps(haystack: []const u8, needle: []const u8) ?usize {
 
 const TestContext = struct {
     selected: ?usize = null,
+    highlighted: ?usize = null,
 
     const labels = [_][]const u8{ "GPT-5.6 Sol", "GPT-5.5", "Claude Opus 4.7", "Claude Sonnet 4.5", "Composer 2", "Auto" };
     const groups = [_][]const u8{ "Codex", "Codex", "Claude", "Claude", "Cursor", "Cursor" };
@@ -1932,6 +1934,7 @@ const TestContext = struct {
         const self: *TestContext = @ptrCast(@alignCast(context.?));
         switch (event) {
             .selected => |index| self.selected = index,
+            .highlighted => |index| self.highlighted = index,
             else => {},
         }
     }
@@ -1993,6 +1996,23 @@ test "rich picker keyboard navigation skips headers" {
     try std.testing.expectEqual(@as(?usize, 4), picker.highlighted);
     _ = try picker.handleInput(std.testing.allocator, .{ .key = .{ .code = .up } });
     try std.testing.expectEqual(@as(?usize, 2), picker.highlighted);
+}
+
+test "rich picker mouse move after shrinking item count rebuilds stale rows" {
+    var context: TestContext = .{};
+    var picker = try openedTestPicker(&context);
+    defer picker.deinit(std.testing.allocator);
+
+    try picker.ensureRows(std.testing.allocator);
+    const last_row = picker.rows.items[picker.rows.items.len - 1];
+    try std.testing.expectEqual(@as(usize, TestContext.labels.len - 1), last_row.item);
+    const rect = picker.rowRect(last_row);
+    const stale_point: draw.Vec2 = .{ .x = rect.x + rect.w * 0.5, .y = rect.y + rect.h * 0.5 };
+
+    picker.setItemCount(3);
+    context.highlighted = null;
+    _ = try picker.handleInput(std.testing.allocator, .{ .mouse_move = stale_point });
+    try std.testing.expect(context.highlighted == null or context.highlighted.? < 3);
 }
 
 const RailTestContext = struct {
