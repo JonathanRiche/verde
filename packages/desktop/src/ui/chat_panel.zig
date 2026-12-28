@@ -13302,12 +13302,24 @@ fn truncateMonoToWidth(allocator: std.mem.Allocator, text: []const u8, max_width
     const char_w = font_size * 0.55;
     if (char_w <= 0.0 or max_width <= 0.0) return .{ .text = text, .allocated = false };
     const fits: usize = @intFromFloat(@max(max_width / char_w, 0.0));
-    if (text.len <= fits) return .{ .text = text, .allocated = false };
+    var count: usize = 0;
+    var keep_bytes: usize = 0;
+    var fits_bytes: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+        const next = @min(i + seq_len, text.len);
+        count += 1;
+        if (fits > 1 and count == fits - 1) keep_bytes = next;
+        if (count <= fits) fits_bytes = next;
+        i = next;
+        if (count > fits) break;
+    }
+    if (count <= fits) return .{ .text = text, .allocated = false };
     if (fits <= 1) return .{ .text = "…", .allocated = false };
-    const keep = fits - 1;
-    const buf = allocator.alloc(u8, keep + "…".len) catch return .{ .text = text[0..@min(text.len, fits)], .allocated = false };
-    @memcpy(buf[0..keep], text[0..keep]);
-    @memcpy(buf[keep..], "…");
+    const buf = allocator.alloc(u8, keep_bytes + "…".len) catch return .{ .text = text[0..fits_bytes], .allocated = false };
+    @memcpy(buf[0..keep_bytes], text[0..keep_bytes]);
+    @memcpy(buf[keep_bytes..], "…");
     return .{ .text = buf, .allocated = true };
 }
 
@@ -14080,6 +14092,17 @@ fn queueComposerPopoverChrome(state: *app_state.AppState, panel: palette.Rect) v
     _ = context_menu.queuePanel(state, panel);
 }
 
+fn composerDraftImageChipLayout(composer_w: f32, gap: f32) struct { per_row: usize, preview_w: f32 } {
+    const wide = composer_w >= theme.scaledUi(700.0);
+    const per_row: usize = if (wide) 2 else 1;
+    const inner_w = composer_w - theme.scaledUi(48.0);
+    const preview_w = if (wide)
+        @min(theme.scaledUi(330.0), (inner_w - gap) * 0.5)
+    else
+        inner_w;
+    return .{ .per_row = per_row, .preview_w = preview_w };
+}
+
 fn renderComposerDraftImage(state: *app_state.AppState) void {
     const count = state.currentThread().draftImageCount();
     if (count == 0) {
@@ -14098,9 +14121,9 @@ fn renderComposerDraftImage(state: *app_state.AppState) void {
     const preview_h = theme.scaledUi(68.0);
     const thumb_max: f32 = theme.scaledUi(56.0);
     const gap = theme.scaledUi(10.0);
-    const max_preview_w = if (composer.w >= theme.scaledUi(700.0)) theme.scaledUi(330.0) else composer.w - theme.scaledUi(48.0);
-    const preview_w = @min(max_preview_w, (composer.w - theme.scaledUi(48.0) - gap) * 0.5);
-    const per_row: usize = if (composer.w >= theme.scaledUi(700.0)) 2 else 1;
+    const chip_layout = composerDraftImageChipLayout(composer.w, gap);
+    const preview_w = chip_layout.preview_w;
+    const per_row = chip_layout.per_row;
     const start_x = composer.x + theme.scaledUi(24.0);
     const top_offset = if (state.composerInBangCommandMode())
         theme.scaledUi(BANG_MODE_BANNER_HEIGHT) + theme.scaledUi(8.0)
@@ -16991,4 +17014,41 @@ test "a companion's folded live tools still show skill chips, reached and opened
     try std.testing.expectEqual(@as(usize, 2), viewer.test_requests.items.len);
     skill_use_chips.open(state, .{ .profile_id = "local", .workspace_id = "w", .thread_id = "t", .tool_call_id = "c1", .name = "mail", .open = .none });
     try std.testing.expectEqual(@as(usize, 2), viewer.test_requests.items.len);
+}
+
+test "truncateMonoToWidth never splits multi-byte UTF-8 characters" {
+    const allocator = std.testing.allocator;
+    const font_size: f32 = 10.0; // char_w = 5.5
+    const text = "a\u{2192}b\u{2192}c"; // 5 codepoints, 9 bytes
+
+    // Fits 5 codepoints without truncation.
+    const whole = truncateMonoToWidth(allocator, text, 5.5 * 5.0 + 0.1, font_size);
+    defer if (whole.allocated) allocator.free(whole.text);
+    try std.testing.expect(!whole.allocated);
+    try std.testing.expectEqualStrings(text, whole.text);
+
+    // Fits 4 codepoints -> keeps 3 codepoints ("a→b") + "…", valid UTF-8.
+    const trunc4 = truncateMonoToWidth(allocator, text, 5.5 * 4.0 + 0.1, font_size);
+    defer if (trunc4.allocated) allocator.free(trunc4.text);
+    try std.testing.expect(trunc4.allocated);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(trunc4.text));
+    try std.testing.expectEqualStrings("a\u{2192}b\u{2026}", trunc4.text);
+
+    // Fits 3 codepoints -> keeps 2 codepoints ("a→") + "…", valid UTF-8.
+    const trunc3 = truncateMonoToWidth(allocator, text, 5.5 * 3.0 + 0.1, font_size);
+    defer if (trunc3.allocated) allocator.free(trunc3.text);
+    try std.testing.expect(trunc3.allocated);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(trunc3.text));
+    try std.testing.expectEqualStrings("a\u{2192}\u{2026}", trunc3.text);
+}
+
+test "composerDraftImageChipLayout uses full width for single-column narrow composers" {
+    theme.applyTheme(1.0);
+    const narrow = composerDraftImageChipLayout(400.0, 10.0);
+    try std.testing.expectEqual(@as(usize, 1), narrow.per_row);
+    try std.testing.expectApproxEqAbs(@as(f32, 352.0), narrow.preview_w, 0.01);
+
+    const wide = composerDraftImageChipLayout(800.0, 10.0);
+    try std.testing.expectEqual(@as(usize, 2), wide.per_row);
+    try std.testing.expectApproxEqAbs(@as(f32, 330.0), wide.preview_w, 0.01);
 }
