@@ -27,11 +27,14 @@ pub const CHAT_REFRESH_INTERVAL_MS: i64 = 30_000;
 /// notifications, or this desktop) appear by re-reading its newest page.
 pub const ACTIVE_CHAT_REFRESH_MS: i64 = 3_000;
 pub const BUSY_RETRY_MS: i64 = 350;
+pub const CATALOG_GIVE_UP_MS: i64 = 20_000;
 pub const MAX_REMOTE_PROFILES: usize = roster_mod.MAX_REMOTE_HOSTS;
 pub const MAX_REMOTE_WORKSPACES_PER_HOST: usize = 64;
 pub const MAX_REMOTE_CHATS_PER_HOST: usize = 48;
 
+const EmptyParams = struct {};
 const PollKind = enum { none, companions, workspaces, threads };
+const CatalogPhase = enum { idle, providers_status, all_models, opencode_models, done, failed };
 
 const ProfileTracker = struct {
     profile_id: roster_mod.Text(64) = .{},
@@ -117,8 +120,9 @@ pub const RemoteSkillUse = struct {
 };
 
 pub const MAX_REMOTE_MESSAGES: usize = 64;
-pub const MAX_REMOTE_PROVIDERS: usize = 8;
-pub const MAX_REMOTE_MODELS: usize = 32;
+pub const MAX_REMOTE_PROVIDERS: usize = 16;
+pub const MAX_REMOTE_MODELS: usize = 256;
+pub const MAX_REMOTE_MODEL_ID: usize = 96;
 
 pub const RemoteProviderOption = struct {
     id: roster_mod.Text(32) = .{},
@@ -128,7 +132,7 @@ pub const RemoteProviderOption = struct {
 
 pub const RemoteModelOption = struct {
     provider: roster_mod.Text(32) = .{},
-    id: roster_mod.Text(96) = .{},
+    id: roster_mod.Text(MAX_REMOTE_MODEL_ID) = .{},
     label: roster_mod.Text(96) = .{},
 };
 
@@ -139,11 +143,15 @@ pub const RemoteCreateCatalog = struct {
     provider_count: usize = 0,
     models: [MAX_REMOTE_MODELS]RemoteModelOption = @as([MAX_REMOTE_MODELS]RemoteModelOption, @splat(.{})),
     model_count: usize = 0,
+    models_truncated: bool = false,
     loading: bool = false,
     loaded: bool = false,
     error_message: roster_mod.Text(160) = .{},
-    in_flight_providers: ?runtime_service_mod.RpcTicket = null,
-    in_flight_models: ?runtime_service_mod.RpcTicket = null,
+    opencode_error: roster_mod.Text(160) = .{},
+    phase: CatalogPhase = .idle,
+    next_try_ms: i64 = 0,
+    give_up_ms: i64 = 0,
+    in_flight: ?runtime_service_mod.RpcTicket = null,
 
     pub fn resetFor(self: *RemoteCreateCatalog, host_id: []const u8) void {
         self.* = .{};
@@ -151,14 +159,43 @@ pub const RemoteCreateCatalog = struct {
         self.loading = host_id.len > 0;
     }
 
+    pub fn needsProfile(self: *const RemoteCreateCatalog, profile_id: []const u8) bool {
+        return self.loading and self.host_id.eql(profile_id);
+    }
+
+    pub fn hasProvider(self: *const RemoteCreateCatalog, provider_id: []const u8) bool {
+        for (self.providers[0..self.provider_count]) |*p| {
+            if (p.id.eql(provider_id)) return true;
+        }
+        return false;
+    }
+
     pub fn providerSlice(self: *const RemoteCreateCatalog) []const RemoteProviderOption {
         return self.providers[0..self.provider_count];
+    }
+
+    pub fn modelCountForProvider(self: *const RemoteCreateCatalog, provider_id: []const u8) usize {
+        var count: usize = 0;
+        for (self.models[0..self.model_count]) |*m| {
+            if (m.provider.eql(provider_id)) count += 1;
+        }
+        return count;
+    }
+
+    pub fn modelForProviderAt(self: *const RemoteCreateCatalog, provider_id: []const u8, index: usize) ?*const RemoteModelOption {
+        var seen: usize = 0;
+        for (self.models[0..self.model_count]) |*m| {
+            if (!m.provider.eql(provider_id)) continue;
+            if (seen == index) return m;
+            seen += 1;
+        }
+        return null;
     }
 
     pub fn modelsForProvider(self: *const RemoteCreateCatalog, provider_id: []const u8, out: *[MAX_REMOTE_MODELS]RemoteModelOption) usize {
         var count: usize = 0;
         for (self.models[0..self.model_count]) |m| {
-            if (m.provider.isEmpty() or m.provider.eql(provider_id)) {
+            if (m.provider.eql(provider_id)) {
                 out[count] = m;
                 count += 1;
             }
@@ -464,7 +501,7 @@ pub fn poll(
         changed = true;
     }
     if (self.stepRemoteChatPreview(allocator, service)) changed = true;
-    if (self.pollRemoteCreateCatalog(allocator, service)) changed = true;
+    if (self.stepCreateCatalog(allocator, service, now_ms)) changed = true;
     if (self.pollRemoteCreateJob(allocator, service, roster)) changed = true;
 
     // 3. Reconcile snapshots from RuntimeService.
@@ -480,6 +517,11 @@ pub fn poll(
                 self.active_remote_chat.error_message.set("Access to this device was revoked. Re-pair to continue.");
                 self.active_remote_chat.loading = false;
                 self.active_chat_revision +%= 1;
+                changed = true;
+            }
+            if (self.create_catalog.host_id.eql(snap.profile_id)) {
+                abandon(service, self.create_catalog.in_flight);
+                self.failCreateCatalog("Access to this device was revoked. Re-pair to continue.");
                 changed = true;
             }
             continue;
@@ -610,9 +652,14 @@ const KnownMachines = struct {
     }
 };
 
-/// What the person asked for goes before every reader of the one request slot.
-fn messageOrChangeWaits(self: *const Self, profile_id: []const u8) bool {
+/// User-initiated sends/changes that go ahead of catalog steps too.
+fn priorityWorkWaits(self: *const Self, profile_id: []const u8) bool {
     return self.outbox.needsProfile(profile_id) or self.change.needsProfile(profile_id);
+}
+
+/// What the person asked for goes before every background reader of the one request slot.
+fn messageOrChangeWaits(self: *const Self, profile_id: []const u8) bool {
+    return self.priorityWorkWaits(profile_id) or self.create_catalog.needsProfile(profile_id);
 }
 
 /// Lets go of a request nobody waits for any more. Its unread answer would
@@ -696,25 +743,72 @@ pub fn sendRemotePrompt(
     return self.outbox.send(allocator, entry, prompt, box, now_ms);
 }
 
-/// Fetches provider & model choices strictly from the selected remote Home daemon.
-pub fn fetchCreateCatalog(
-    self: *Self,
-    service: *runtime_service_mod,
-    profile_id: []const u8,
-) void {
-    abandon(service, self.create_catalog.in_flight_providers);
-    abandon(service, self.create_catalog.in_flight_models);
+/// Fetches provider & model choices strictly from the selected remote Home daemon,
+/// one request at a time (`providers.status` -> `provider.models.list` -> OpenCode).
+pub fn fetchCreateCatalog(self: *Self, service: *runtime_service_mod, profile_id: []const u8) void {
+    self.beginCreateCatalog(service, profile_id, 0);
+}
+
+/// Abandons any in-flight remote catalog RPC and clears cached create-sheet catalog state.
+pub fn clearCreateCatalog(self: *Self, service: ?*runtime_service_mod) void {
+    if (service) |svc| abandon(svc, self.create_catalog.in_flight);
+    self.create_catalog = .{};
+}
+
+fn beginCreateCatalog(self: *Self, service: anytype, profile_id: []const u8, now_ms: i64) void {
+    if (self.create_catalog.in_flight) |ticket| service.abandonRpc(ticket);
     self.create_catalog.resetFor(profile_id);
     if (profile_id.len == 0) return;
-    if (service.beginRpc(profile_id, "providers.status", .{})) |ticket| {
-        self.create_catalog.in_flight_providers = ticket;
-    } else |_| {}
-    if (service.beginRpc(profile_id, "provider.models.list", .{})) |ticket| {
-        self.create_catalog.in_flight_models = ticket;
-    } else |_| {}
-    if (self.create_catalog.in_flight_providers == null and self.create_catalog.in_flight_models == null) {
-        self.create_catalog.loading = false;
-        self.create_catalog.error_message.set("Unable to reach selected home machine for provider options.");
+    self.create_catalog.phase = .providers_status;
+    self.create_catalog.give_up_ms = if (now_ms > 0) now_ms + CATALOG_GIVE_UP_MS else 0;
+    if (!self.priorityWorkWaits(profile_id)) _ = self.trySendCatalogStep(service, now_ms);
+}
+
+fn failCreateCatalog(self: *Self, message: []const u8) void {
+    self.create_catalog.in_flight = null;
+    self.create_catalog.loading = false;
+    self.create_catalog.phase = .failed;
+    self.create_catalog.error_message.set(message);
+}
+
+fn finishOpencodeError(self: *Self, message: []const u8) void {
+    self.create_catalog.in_flight = null;
+    self.create_catalog.opencode_error.set(message);
+    self.create_catalog.loading = false;
+    self.create_catalog.loaded = true;
+    self.create_catalog.phase = .done;
+}
+
+fn trySendCatalogStep(self: *Self, service: anytype, now_ms: i64) bool {
+    const cat = &self.create_catalog;
+    const profile_id = cat.host_id.slice();
+    if (profile_id.len == 0) return false;
+    const ticket_or_err = switch (cat.phase) {
+        .providers_status => service.beginRpc(profile_id, "providers.status", EmptyParams{}),
+        .all_models => service.beginRpc(profile_id, "provider.models.list", .{ .include_static = true }),
+        .opencode_models => service.beginRpc(profile_id, "provider.models.list", .{
+            .provider = "opencode",
+            .project_path = ".",
+        }),
+        .idle, .done, .failed => return false,
+    };
+    if (ticket_or_err) |ticket| {
+        cat.in_flight = ticket;
+        cat.next_try_ms = 0;
+        return false;
+    } else |err| switch (@as(anyerror, err)) {
+        error.RuntimeRpcBusy, error.RuntimeRpcResultPending => {
+            cat.next_try_ms = if (now_ms > 0) now_ms + BUSY_RETRY_MS else 0;
+            return false;
+        },
+        else => {
+            if (cat.phase == .opencode_models and cat.model_count > 0) {
+                self.finishOpencodeError("Could not load OpenCode models from that computer.");
+            } else {
+                self.failCreateCatalog("Selected home machine is not connected. Reconnect and try again.");
+            }
+            return true;
+        },
     }
 }
 
@@ -752,41 +846,162 @@ pub fn takeCreateOutcome(self: *Self) ?RemoteCreateOutcome {
     return out;
 }
 
-fn pollRemoteCreateCatalog(
-    self: *Self,
-    allocator: std.mem.Allocator,
-    service: *runtime_service_mod,
-) bool {
-    var changed = false;
-    if (self.create_catalog.in_flight_providers) |ticket| {
-        if (service.takeRpcResult(ticket) catch null) |res_const| {
-            var res = res_const;
-            defer res.deinit();
-            self.create_catalog.in_flight_providers = null;
-            switch (res) {
-                .response => |resp| self.applyProvidersStatusJson(allocator, resp.json),
-                .failed, .canceled => self.create_catalog.error_message.set("Failed to load providers from selected home machine."),
+const RpcErrorInfo = struct {
+    code: []const u8 = "",
+    message: []const u8 = "",
+};
+
+fn parseRpcError(root: std.json.ObjectMap) ?RpcErrorInfo {
+    const err_val = root.get("error") orelse return null;
+    if (err_val != .object) return .{};
+    return .{
+        .code = if (err_val.object.get("code")) |c| (if (c == .string) c.string else "") else "",
+        .message = if (err_val.object.get("message")) |m| (if (m == .string) m.string else "") else "",
+    };
+}
+
+fn isUnknownMethodCode(code: []const u8) bool {
+    return std.mem.eql(u8, code, "method_not_found") or std.mem.eql(u8, code, "unknown_method");
+}
+
+fn isPermissionErrorCode(code: []const u8) bool {
+    return std.mem.eql(u8, code, "insufficient_scope") or std.mem.eql(u8, code, "forbidden");
+}
+
+fn opencodeErrorMessage(err_info: RpcErrorInfo) []const u8 {
+    if (std.mem.eql(u8, err_info.message, "OpencodeServerUnavailable")) {
+        return "OpenCode isn't running on that computer.";
+    }
+    if (std.mem.indexOf(u8, err_info.message, "not ready yet") != null) {
+        return "OpenCode's model list isn't ready yet. Try again in a few seconds.";
+    }
+    return "Could not load OpenCode models from that computer.";
+}
+
+fn stepCreateCatalog(self: *Self, allocator: std.mem.Allocator, service: anytype, now_ms: i64) bool {
+    const cat = &self.create_catalog;
+    if (cat.phase == .idle or cat.phase == .done or cat.phase == .failed) return false;
+
+    if (cat.in_flight) |ticket| {
+        const maybe: ?runtime_service_mod.RpcCallResult = service.takeRpcResult(ticket) catch {
+            if (cat.phase == .opencode_models and cat.model_count > 0) {
+                self.finishOpencodeError("Connection dropped while loading OpenCode models.");
+            } else {
+                self.failCreateCatalog("Connection to selected home machine was lost. Try again.");
             }
-            changed = true;
+            return true;
+        };
+        var res = maybe orelse return false;
+        defer res.deinit();
+        cat.in_flight = null;
+        switch (res) {
+            .response => |resp| self.handleCatalogResponse(allocator, service, resp.json, now_ms),
+            .failed => |failure| {
+                if (failure == .permission_denied) {
+                    self.failCreateCatalog("Selected home machine doesn't let this device load provider options.");
+                } else if (cat.phase == .opencode_models and cat.model_count > 0) {
+                    self.finishOpencodeError("Could not load OpenCode models from that computer.");
+                } else {
+                    self.failCreateCatalog("Failed to load providers from selected home machine. Try again.");
+                }
+            },
+            .canceled => {
+                if (cat.phase == .opencode_models and cat.model_count > 0) {
+                    self.finishOpencodeError("Connection dropped while loading OpenCode models.");
+                } else {
+                    self.failCreateCatalog("Connection to selected home machine was lost. Try again.");
+                }
+            },
         }
+        return true;
     }
-    if (self.create_catalog.in_flight_models) |ticket| {
-        if (service.takeRpcResult(ticket) catch null) |res_const| {
-            var res = res_const;
-            defer res.deinit();
-            self.create_catalog.in_flight_models = null;
-            switch (res) {
-                .response => |resp| self.applyProviderModelsJson(allocator, resp.json),
-                .failed, .canceled => {},
+
+    if (cat.give_up_ms == 0) cat.give_up_ms = now_ms + CATALOG_GIVE_UP_MS;
+    if (now_ms >= cat.give_up_ms) {
+        if (cat.phase == .opencode_models and cat.model_count > 0) {
+            self.finishOpencodeError("OpenCode models did not finish loading in time.");
+        } else {
+            self.failCreateCatalog("Selected home machine didn't answer in time. Try again.");
+        }
+        return true;
+    }
+    if (self.priorityWorkWaits(cat.host_id.slice()) or now_ms < cat.next_try_ms) return false;
+    return self.trySendCatalogStep(service, now_ms);
+}
+
+fn handleCatalogResponse(self: *Self, allocator: std.mem.Allocator, service: anytype, raw_json: []const u8, now_ms: i64) void {
+    const cat = &self.create_catalog;
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, raw_json, .{}) catch {
+        if (cat.phase == .opencode_models and cat.model_count > 0) {
+            self.finishOpencodeError("Selected home machine returned unreadable OpenCode models.");
+        } else {
+            self.failCreateCatalog("Selected home machine returned an unreadable provider response.");
+        }
+        return;
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) {
+        self.failCreateCatalog("Selected home machine returned an unreadable provider response.");
+        return;
+    }
+    if (parseRpcError(parsed.value.object)) |err_info| {
+        if (isPermissionErrorCode(err_info.code)) {
+            self.failCreateCatalog("Selected home machine doesn't let this device load provider options.");
+        } else if (isUnknownMethodCode(err_info.code)) {
+            if (cat.phase == .opencode_models and cat.model_count > 0) {
+                self.finishOpencodeError("Update Verde on that computer to load OpenCode models.");
+            } else {
+                self.failCreateCatalog("Update Verde on the selected home machine to load its providers.");
             }
-            changed = true;
+        } else if (cat.phase == .opencode_models) {
+            self.finishOpencodeError(opencodeErrorMessage(err_info));
+        } else if (cat.phase == .all_models) {
+            self.failCreateCatalog("Could not load models from the selected home machine. Try again.");
+        } else {
+            self.failCreateCatalog("Could not load providers from the selected home machine. Try again.");
         }
+        return;
     }
-    if (changed and self.create_catalog.in_flight_providers == null and self.create_catalog.in_flight_models == null) {
-        self.create_catalog.loading = false;
-        self.create_catalog.loaded = true;
+
+    switch (cat.phase) {
+        .providers_status => {
+            if (!self.parseProvidersStatusValue(parsed.value)) {
+                self.failCreateCatalog("Selected home machine returned an incomplete provider list. Update Verde there.");
+                return;
+            }
+            if (cat.provider_count == 0) {
+                cat.loading = false;
+                cat.loaded = true;
+                cat.phase = .done;
+                return;
+            }
+            cat.phase = .all_models;
+            cat.give_up_ms = now_ms + CATALOG_GIVE_UP_MS;
+            if (!self.priorityWorkWaits(cat.host_id.slice())) _ = self.trySendCatalogStep(service, now_ms);
+        },
+        .all_models => {
+            if (!self.parseProviderModelsValue(parsed.value, null)) {
+                self.failCreateCatalog("Selected home machine returned an incomplete model list. Update Verde there.");
+                return;
+            }
+            if (cat.hasProvider("opencode")) {
+                cat.phase = .opencode_models;
+                cat.give_up_ms = now_ms + CATALOG_GIVE_UP_MS;
+                if (!self.priorityWorkWaits(cat.host_id.slice())) _ = self.trySendCatalogStep(service, now_ms);
+                return;
+            }
+            cat.loading = false;
+            cat.loaded = true;
+            cat.phase = .done;
+        },
+        .opencode_models => {
+            _ = self.parseProviderModelsValue(parsed.value, "opencode");
+            cat.loading = false;
+            cat.loaded = true;
+            cat.phase = .done;
+        },
+        .idle, .done, .failed => {},
     }
-    return changed;
 }
 
 fn pollRemoteCreateJob(
@@ -854,28 +1069,22 @@ fn pollRemoteCreateJob(
     return true;
 }
 
-pub fn applyProvidersStatusJson(self: *Self, allocator: std.mem.Allocator, raw_json: []const u8) void {
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, raw_json, .{}) catch return;
-    defer parsed.deinit();
-    if (parsed.value != .object) return;
-    const root = parsed.value.object.get("result") orelse parsed.value;
-    if (root != .object) return;
-    const items = root.object.get("providers") orelse return;
-    if (items != .array) return;
+fn parseProvidersStatusValue(self: *Self, value: std.json.Value) bool {
+    if (value != .object) return false;
+    const root = value.object.get("result") orelse value;
+    if (root != .object) return false;
+    const items = root.object.get("providers") orelse return false;
+    if (items != .array) return false;
     self.create_catalog.provider_count = 0;
     for (items.array.items) |item| {
-        if (self.create_catalog.provider_count >= MAX_REMOTE_PROVIDERS) break;
         if (item != .object) continue;
-        const id_val = item.object.get("id") orelse item.object.get("provider") orelse continue;
+        const id_val = item.object.get("provider") orelse continue;
         if (id_val != .string or id_val.string.len == 0) continue;
-        var ready = true;
-        if (item.object.get("available")) |a| if (a == .bool) {
-            ready = a.bool;
+        if (item.object.get("surfaces")) |surfaces| if (surfaces == .object) {
+            if (surfaces.object.get("native_chat")) |nc| if (nc == .bool and !nc.bool) continue;
         };
-        if (item.object.get("ready")) |r| if (r == .bool) {
-            ready = r.bool;
-        };
-        if (!ready) continue;
+        if (!providerRowUsable(item.object)) continue;
+        if (self.create_catalog.provider_count >= MAX_REMOTE_PROVIDERS) break;
         var opt: RemoteProviderOption = .{ .ready = true };
         opt.id.set(id_val.string);
         if (item.object.get("label")) |l| if (l == .string and l.string.len > 0) opt.label.set(l.string);
@@ -883,47 +1092,77 @@ pub fn applyProvidersStatusJson(self: *Self, allocator: std.mem.Allocator, raw_j
         self.create_catalog.providers[self.create_catalog.provider_count] = opt;
         self.create_catalog.provider_count += 1;
     }
+    return true;
 }
 
-pub fn applyProviderModelsJson(self: *Self, allocator: std.mem.Allocator, raw_json: []const u8) void {
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, raw_json, .{}) catch return;
-    defer parsed.deinit();
-    if (parsed.value != .object) return;
-    const root = parsed.value.object.get("result") orelse parsed.value;
-    if (root != .object) return;
-    const items = root.object.get("models") orelse return;
-    if (items != .array) return;
+fn providerRowUsable(row: std.json.ObjectMap) bool {
+    if (row.get("state")) |s| if (s == .string) {
+        if (std.mem.eql(u8, s.string, "missing") or std.mem.eql(u8, s.string, "unavailable")) return false;
+    };
+    if (row.get("authentication")) |auth| if (auth == .string) {
+        if (std.mem.eql(u8, auth.string, "unauthenticated")) return false;
+    };
+    return if (row.get("installed")) |inst| inst == .bool and inst.bool else false;
+}
+
+fn parseProviderModelsValue(self: *Self, value: std.json.Value, forced_provider: ?[]const u8) bool {
+    if (value != .object) return false;
+    const root = value.object.get("result") orelse value;
+    if (root != .object) return false;
+
+    if (forced_provider) |pid| {
+        const items = root.object.get("models") orelse return false;
+        if (items != .array) return false;
+        for (items.array.items) |item| {
+            if (item != .object) continue;
+            self.appendRemoteModelItem(pid, item.object);
+        }
+        return true;
+    }
+
+    const providers_val = root.object.get("providers") orelse return false;
+    if (providers_val != .array) return false;
     self.create_catalog.model_count = 0;
-    for (items.array.items) |item| {
-        if (self.create_catalog.model_count >= MAX_REMOTE_MODELS) break;
-        if (item != .object) continue;
-        const id_val = item.object.get("id") orelse item.object.get("model") orelse continue;
-        if (id_val != .string or id_val.string.len == 0) continue;
-        var opt: RemoteModelOption = .{};
-        opt.id.set(id_val.string);
-        if (item.object.get("provider")) |p| if (p == .string) opt.provider.set(p.string);
-        if (item.object.get("label")) |l| if (l == .string and l.string.len > 0) opt.label.set(l.string);
-        if (opt.label.isEmpty()) opt.label.set(id_val.string);
-        self.create_catalog.models[self.create_catalog.model_count] = opt;
-        self.create_catalog.model_count += 1;
-        // Also ensure provider is listed if providers.status wasn't populated yet.
-        if (!opt.provider.isEmpty() and self.create_catalog.provider_count < MAX_REMOTE_PROVIDERS) {
-            var known = false;
-            for (self.create_catalog.providers[0..self.create_catalog.provider_count]) |*p| {
-                if (p.id.eql(opt.provider.slice())) {
-                    known = true;
-                    break;
-                }
-            }
-            if (!known) {
-                var p_opt: RemoteProviderOption = .{ .ready = true };
-                p_opt.id = opt.provider;
-                p_opt.label.set(opt.provider.slice());
-                self.create_catalog.providers[self.create_catalog.provider_count] = p_opt;
-                self.create_catalog.provider_count += 1;
-            }
+    self.create_catalog.models_truncated = false;
+    for (providers_val.array.items) |entry| {
+        if (entry != .object) continue;
+        const entry_provider = if (entry.object.get("provider")) |p| (if (p == .string) p.string else "") else "";
+        if (entry_provider.len == 0 or std.mem.eql(u8, entry_provider, "opencode")) continue;
+        if (!self.create_catalog.hasProvider(entry_provider)) continue;
+        const models_val = entry.object.get("models") orelse continue;
+        if (models_val != .array) continue;
+        for (models_val.array.items) |item| {
+            if (item != .object) continue;
+            self.appendRemoteModelItem(entry_provider, item.object);
         }
     }
+    return true;
+}
+
+fn appendRemoteModelItem(self: *Self, outer_provider: []const u8, item: std.json.ObjectMap) void {
+    const id_val = item.get("model_id") orelse return;
+    if (id_val != .string or id_val.string.len == 0) return;
+    const row_provider_id = if (item.get("provider_id")) |p| (if (p == .string) p.string else "") else "";
+
+    // OpenCode returns raw model_id values that may themselves contain "/"; always join provider_id/model_id.
+    var qualified_buf: [MAX_REMOTE_MODEL_ID]u8 = undefined;
+    const final_id: []const u8 = if (std.mem.eql(u8, outer_provider, "opencode") and row_provider_id.len > 0)
+        std.fmt.bufPrint(&qualified_buf, "{s}/{s}", .{ row_provider_id, id_val.string }) catch return
+    else
+        id_val.string;
+    if (final_id.len == 0 or final_id.len > MAX_REMOTE_MODEL_ID) return;
+
+    if (self.create_catalog.model_count >= MAX_REMOTE_MODELS) {
+        self.create_catalog.models_truncated = true;
+        return;
+    }
+    var opt: RemoteModelOption = .{};
+    opt.provider.set(outer_provider);
+    opt.id.set(final_id);
+    if (item.get("model_name")) |n| if (n == .string and n.string.len > 0) opt.label.set(n.string);
+    if (opt.label.isEmpty()) opt.label.set(final_id);
+    self.create_catalog.models[self.create_catalog.model_count] = opt;
+    self.create_catalog.model_count += 1;
 }
 
 fn pollActiveRemoteChat(
@@ -1357,4 +1596,256 @@ test "remote chat preview reads daemon body field even when content is null or e
     defer allocator.free(preview);
     try std.testing.expect(std.mem.indexOf(u8, preview, "You:\nShip the fix") != null);
     try std.testing.expect(std.mem.indexOf(u8, preview, "Claude:\nDone.") != null);
+}
+
+const FakeSlotService = struct {
+    const RecordedCall = struct {
+        profile_id: roster_mod.Text(64) = .{},
+        method: roster_mod.Text(48) = .{},
+        params_json: []u8,
+    };
+    const ScriptedReply = union(enum) {
+        json: []const u8,
+        failed: @FieldType(runtime_service_mod.RpcCallResult, "failed"),
+        canceled,
+    };
+
+    allocator: std.mem.Allocator,
+    active_ticket: ?u64 = null,
+    next_ticket_id: u64 = 1,
+    busy_rejects: usize = 0,
+    abandoned_count: usize = 0,
+    calls: std.ArrayListUnmanaged(RecordedCall) = .empty,
+    replies: []const ScriptedReply = &.{},
+    reply_index: usize = 0,
+
+    fn deinit(self: *FakeSlotService) void {
+        for (self.calls.items) |call| self.allocator.free(call.params_json);
+        self.calls.deinit(self.allocator);
+    }
+
+    pub fn beginRpc(self: *FakeSlotService, profile_id: []const u8, method: []const u8, params: anytype) !runtime_service_mod.RpcTicket {
+        if (self.active_ticket != null) return error.RuntimeRpcBusy;
+        if (self.busy_rejects > 0) {
+            self.busy_rejects -= 1;
+            return error.RuntimeRpcBusy;
+        }
+        const params_json = try std.json.Stringify.valueAlloc(self.allocator, params, .{});
+        errdefer self.allocator.free(params_json);
+        var call: RecordedCall = .{ .params_json = params_json };
+        call.profile_id.set(profile_id);
+        call.method.set(method);
+        try self.calls.append(self.allocator, call);
+        const id = self.next_ticket_id;
+        self.next_ticket_id += 1;
+        self.active_ticket = id;
+        return .{ .id = id };
+    }
+
+    pub fn takeRpcResult(self: *FakeSlotService, ticket: runtime_service_mod.RpcTicket) !?runtime_service_mod.RpcCallResult {
+        if (self.active_ticket == null or self.active_ticket.? != ticket.id) return error.UnknownRuntimeRpcTicket;
+        if (self.reply_index >= self.replies.len) return null;
+        const reply = self.replies[self.reply_index];
+        self.reply_index += 1;
+        self.active_ticket = null;
+        return switch (reply) {
+            .json => |json| .{ .response = .{ .allocator = self.allocator, .json = try self.allocator.dupe(u8, json) } },
+            .failed => |f| .{ .failed = f },
+            .canceled => .canceled,
+        };
+    }
+
+    pub fn abandonRpc(self: *FakeSlotService, ticket: runtime_service_mod.RpcTicket) void {
+        if (self.active_ticket != null and self.active_ticket.? == ticket.id) self.active_ticket = null;
+        self.abandoned_count += 1;
+    }
+};
+
+test "remote create catalog loads status, static models, and opencode one request at a time" {
+    const allocator = std.testing.allocator;
+    const sync = try allocator.create(Self);
+    defer {
+        sync.deinit(allocator);
+        allocator.destroy(sync);
+    }
+    sync.* = .{};
+
+    // 10 providers: amp has native_chat=false (excluded), all 9 others fit (> old cap of 8).
+    const status_json =
+        \\{"jsonrpc":"2.0","id":1,"result":{"providers":[
+        \\  {"provider":"codex","label":"Codex","surfaces":{"native_chat":true},"installed":true,"state":"unknown","authentication":"unknown"},
+        \\  {"provider":"claude","label":"Claude","surfaces":{"native_chat":true},"installed":true,"state":"unknown","authentication":"unknown"},
+        \\  {"provider":"cursor","label":"Cursor","surfaces":{"native_chat":true},"installed":true,"state":"unknown","authentication":"unknown"},
+        \\  {"provider":"opencode","label":"OpenCode","surfaces":{"native_chat":true},"installed":true,"state":"unknown","authentication":"unknown"},
+        \\  {"provider":"amp","label":"Amp","surfaces":{"native_chat":false},"installed":true,"state":"unknown","authentication":"unknown"},
+        \\  {"provider":"pi","label":"Pi","surfaces":{"native_chat":true},"installed":true,"state":"unknown","authentication":"unknown"},
+        \\  {"provider":"fx","label":"FX","surfaces":{"native_chat":true},"installed":true,"state":"unknown","authentication":"unknown"},
+        \\  {"provider":"grok","label":"Grok","surfaces":{"native_chat":true},"installed":true,"state":"unknown","authentication":"unknown"},
+        \\  {"provider":"muse","label":"Muse","surfaces":{"native_chat":true},"installed":true,"state":"unknown","authentication":"unknown"},
+        \\  {"provider":"antigravity","label":"Antigravity","surfaces":{"native_chat":true},"installed":true,"state":"unknown","authentication":"unknown"}
+        \\]}}
+    ;
+
+    // 40 codex models (>32) + an overlong id (skipped) + a stale static opencode row (skipped).
+    var all_models: std.ArrayList(u8) = .empty;
+    defer all_models.deinit(allocator);
+    const overlong: [110]u8 = @splat('z');
+    try all_models.appendSlice(allocator, "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"source\":\"static_catalog\",\"providers\":[{\"provider\":\"codex\",\"models\":[");
+    for (0..40) |idx| {
+        if (idx > 0) try all_models.append(allocator, ',');
+        try all_models.print(allocator, "{{\"provider_id\":\"codex\",\"model_id\":\"gpt-test-{d}\",\"model_name\":\"GPT {d}\"}}", .{ idx, idx });
+    }
+    try all_models.print(allocator, ",{{\"provider_id\":\"codex\",\"model_id\":\"{s}\",\"model_name\":\"Too Long\"}}]}},{{\"provider\":\"opencode\",\"models\":[{{\"provider_id\":\"opencode\",\"model_id\":\"stale/old\",\"model_name\":\"Stale\"}}]}}]}}}}", .{&overlong});
+
+    // Realistic raw OpenCode answer (including a slash model_id under openrouter).
+    const opencode_json =
+        \\{"jsonrpc":"2.0","id":3,"result":{"provider":"opencode","models":[
+        \\  {"provider_id":"openrouter","model_id":"anthropic/claude-opus-4-6","model_name":"Claude Opus 4.6"},
+        \\  {"provider_id":"openai","model_id":"gpt-5.4","model_name":"GPT-5.4"}
+        \\]}}
+    ;
+
+    var fake: FakeSlotService = .{ .allocator = allocator, .replies = &.{
+        .{ .json = status_json },
+        .{ .json = all_models.items },
+        .{ .json = opencode_json },
+    } };
+    defer fake.deinit();
+
+    sync.beginCreateCatalog(&fake, "prof-b", 1_000);
+    try std.testing.expectEqual(@as(usize, 1), fake.calls.items.len);
+    try std.testing.expectEqualStrings("providers.status", fake.calls.items[0].method.slice());
+    try std.testing.expectEqualStrings("{}", fake.calls.items[0].params_json);
+
+    try std.testing.expect(sync.stepCreateCatalog(allocator, &fake, 1_100));
+    try std.testing.expectEqual(@as(usize, 2), fake.calls.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, fake.calls.items[1].params_json, "\"include_static\":true") != null);
+    try std.testing.expectEqual(@as(usize, 9), sync.create_catalog.provider_count);
+    try std.testing.expect(!sync.create_catalog.hasProvider("amp"));
+
+    try std.testing.expect(sync.stepCreateCatalog(allocator, &fake, 1_200));
+    try std.testing.expectEqual(@as(usize, 3), fake.calls.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, fake.calls.items[2].params_json, "\"provider\":\"opencode\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fake.calls.items[2].params_json, "include_static") == null);
+
+    try std.testing.expect(sync.stepCreateCatalog(allocator, &fake, 1_300));
+    try std.testing.expect(!sync.create_catalog.loading and sync.create_catalog.loaded);
+    try std.testing.expectEqual(@as(usize, 40), sync.create_catalog.modelCountForProvider("codex"));
+    try std.testing.expectEqual(@as(usize, 2), sync.create_catalog.modelCountForProvider("opencode"));
+    try std.testing.expectEqualStrings("openrouter/anthropic/claude-opus-4-6", sync.create_catalog.modelForProviderAt("opencode", 0).?.id.slice());
+    try std.testing.expectEqualStrings("openai/gpt-5.4", sync.create_catalog.modelForProviderAt("opencode", 1).?.id.slice());
+}
+
+test "remote create catalog retries busy slot, holds for waiting work, and abandons on switch" {
+    const allocator = std.testing.allocator;
+    const sync = try allocator.create(Self);
+    defer {
+        sync.deinit(allocator);
+        allocator.destroy(sync);
+    }
+    sync.* = .{};
+
+    var fake: FakeSlotService = .{
+        .allocator = allocator,
+        .busy_rejects = 1,
+        .replies = &.{
+            .{ .json = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"providers\":[{\"provider\":\"claude\",\"label\":\"Claude\",\"surfaces\":{\"native_chat\":true},\"installed\":true,\"state\":\"unknown\",\"authentication\":\"unknown\"}]}}" },
+            .{ .json = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"source\":\"static_catalog\",\"providers\":[{\"provider\":\"claude\",\"models\":[{\"provider_id\":\"claude\",\"model_id\":\"opus\",\"model_name\":\"Opus\"}]}]}}" },
+        },
+    };
+    defer fake.deinit();
+
+    // Busy slot retries on next poll.
+    sync.beginCreateCatalog(&fake, "prof-a", 1_000);
+    try std.testing.expect(sync.create_catalog.in_flight == null and sync.create_catalog.loading);
+    _ = sync.stepCreateCatalog(allocator, &fake, 1_000 + BUSY_RETRY_MS);
+    try std.testing.expectEqual(@as(usize, 1), fake.calls.items.len);
+
+    // Switching hosts abandons prof-a's ticket before starting prof-b.
+    sync.beginCreateCatalog(&fake, "prof-b", 2_000);
+    try std.testing.expectEqual(@as(usize, 1), fake.abandoned_count);
+    try std.testing.expectEqualStrings("prof-b", fake.calls.items[1].profile_id.slice());
+
+    // Hold next catalog step while a pending change wants prof-b's slot.
+    var entry: roster_mod.Companion = .{ .is_remote = true, .host_online = true };
+    entry.id.set("cmp_1");
+    entry.profile_id.set("prof-b");
+    try std.testing.expect(sync.change.begin(&entry, .rename, "Oak", true, 2_050));
+    try std.testing.expect(sync.stepCreateCatalog(allocator, &fake, 2_100));
+    try std.testing.expectEqual(@as(usize, 2), fake.calls.items.len);
+    try std.testing.expect(sync.create_catalog.in_flight == null);
+    try std.testing.expect(!sync.stepCreateCatalog(allocator, &fake, 2_200));
+
+    // Once priority work clears, step 2 proceeds and completes.
+    sync.change = .{};
+    _ = sync.stepCreateCatalog(allocator, &fake, 2_300);
+    try std.testing.expectEqual(@as(usize, 3), fake.calls.items.len);
+    try std.testing.expect(sync.stepCreateCatalog(allocator, &fake, 2_400));
+    try std.testing.expect(sync.create_catalog.loaded and sync.create_catalog.model_count == 1);
+}
+
+test "remote create catalog maps daemon errors and older daemons without raw error names" {
+    const allocator = std.testing.allocator;
+    const sync = try allocator.create(Self);
+    defer {
+        sync.deinit(allocator);
+        allocator.destroy(sync);
+    }
+    sync.* = .{};
+
+    // OpenCode raw @errorName is never shown to the user; "not ready yet" gets a clear message.
+    const status_oc = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"providers\":[{\"provider\":\"codex\",\"label\":\"Codex\",\"surfaces\":{\"native_chat\":true},\"installed\":true,\"state\":\"unknown\",\"authentication\":\"unknown\"},{\"provider\":\"opencode\",\"label\":\"OpenCode\",\"surfaces\":{\"native_chat\":true},\"installed\":true,\"state\":\"unknown\",\"authentication\":\"unknown\"}]}}";
+    const static_codex = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"source\":\"static_catalog\",\"providers\":[{\"provider\":\"codex\",\"models\":[{\"provider_id\":\"codex\",\"model_id\":\"gpt-5.4\",\"model_name\":\"GPT-5.4\"}]}]}}";
+
+    var oc_down: FakeSlotService = .{ .allocator = allocator, .replies = &.{
+        .{ .json = status_oc },
+        .{ .json = static_codex },
+        .{ .json = "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":\"internal_error\",\"message\":\"OpencodeServerUnavailable\"}}" },
+    } };
+    defer oc_down.deinit();
+    sync.beginCreateCatalog(&oc_down, "prof-b", 1_000);
+    try std.testing.expect(sync.stepCreateCatalog(allocator, &oc_down, 1_100));
+    try std.testing.expect(sync.stepCreateCatalog(allocator, &oc_down, 1_200));
+    try std.testing.expect(sync.stepCreateCatalog(allocator, &oc_down, 1_300));
+    try std.testing.expect(!sync.create_catalog.loading and sync.create_catalog.loaded);
+    try std.testing.expectEqualStrings("OpenCode isn't running on that computer.", sync.create_catalog.opencode_error.slice());
+
+    var oc_warming: FakeSlotService = .{ .allocator = allocator, .replies = &.{
+        .{ .json = status_oc },
+        .{ .json = static_codex },
+        .{ .json = "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":\"internal_error\",\"message\":\"OpenCode's model list is not ready yet; ask again in a few seconds\"}}" },
+    } };
+    defer oc_warming.deinit();
+    sync.beginCreateCatalog(&oc_warming, "prof-b", 2_000);
+    try std.testing.expect(sync.stepCreateCatalog(allocator, &oc_warming, 2_100));
+    try std.testing.expect(sync.stepCreateCatalog(allocator, &oc_warming, 2_200));
+    try std.testing.expect(sync.stepCreateCatalog(allocator, &oc_warming, 2_300));
+    try std.testing.expectEqualStrings("OpenCode's model list isn't ready yet. Try again in a few seconds.", sync.create_catalog.opencode_error.slice());
+
+    var oc_other: FakeSlotService = .{ .allocator = allocator, .replies = &.{
+        .{ .json = status_oc },
+        .{ .json = static_codex },
+        .{ .json = "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":\"internal_error\",\"message\":\"PermissionDenied\"}}" },
+    } };
+    defer oc_other.deinit();
+    sync.beginCreateCatalog(&oc_other, "prof-b", 2_500);
+    try std.testing.expect(sync.stepCreateCatalog(allocator, &oc_other, 2_600));
+    try std.testing.expect(sync.stepCreateCatalog(allocator, &oc_other, 2_700));
+    try std.testing.expect(sync.stepCreateCatalog(allocator, &oc_other, 2_800));
+    try std.testing.expectEqualStrings("Could not load OpenCode models from that computer.", sync.create_catalog.opencode_error.slice());
+
+    // Unknown method and missing fields stop loading with clear errors.
+    var older: FakeSlotService = .{ .allocator = allocator, .replies = &.{
+        .{ .json = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":\"method_not_found\",\"message\":\"unknown\"}}" },
+        .{ .json = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}" },
+    } };
+    defer older.deinit();
+    sync.beginCreateCatalog(&older, "prof-old", 3_000);
+    try std.testing.expect(sync.stepCreateCatalog(allocator, &older, 3_100));
+    try std.testing.expect(!sync.create_catalog.loading);
+    try std.testing.expect(std.mem.indexOf(u8, sync.create_catalog.error_message.slice(), "Update Verde") != null);
+
+    sync.beginCreateCatalog(&older, "prof-bad", 4_000);
+    try std.testing.expect(sync.stepCreateCatalog(allocator, &older, 4_100));
+    try std.testing.expect(!sync.create_catalog.loading and !sync.create_catalog.error_message.isEmpty());
 }

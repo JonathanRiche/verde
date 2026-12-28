@@ -6874,17 +6874,24 @@ fn sheetModelChips(pass: *SheetPass) void {
             return;
         }
         const p_idx = @min(pass.sheet().brain, cat.provider_count - 1);
+        const pid = cat.providers[p_idx].id.slice();
         const remote_sync = @import("../state/remote_companion_sync.zig");
-        var models: [remote_sync.MAX_REMOTE_MODELS]remote_sync.RemoteModelOption = undefined;
-        const count = cat.modelsForProvider(cat.providers[p_idx].id.slice(), &models);
+        const count = cat.modelCountForProvider(pid);
         if (count == 0) {
             sheetNote(pass, if (cat.loading) "Loading models from selected home machine…" else "No models available for this harness.");
             return;
         }
-        const shown = @min(count, MAX_SHEET_MODELS);
-        var labels: [MAX_SHEET_MODELS][]const u8 = undefined;
-        for (models[0..shown], 0..) |*m, idx| labels[idx] = framePrint(state, "{s}", .{m.label.slice()});
+        var labels: [remote_sync.MAX_REMOTE_MODELS][]const u8 = undefined;
+        const shown = @min(count, labels.len);
+        for (0..shown) |idx| {
+            const m = cat.modelForProviderAt(pid, idx) orelse break;
+            labels[idx] = framePrint(state, "{s}", .{m.label.slice()});
+        }
         sheetChipRow(pass, labels[0..shown], @min(pass.sheet().model, shown - 1), .sheet_model);
+        if (count > shown or cat.models_truncated) {
+            pass.y += 4.0 * pass.s;
+            sheetNote(pass, "Showing a partial list of models from that computer.");
+        }
         return;
     }
     // Follows the harness chips: no harness listed, no models either.
@@ -6897,6 +6904,10 @@ fn sheetModelChips(pass: *SheetPass) void {
     var labels: [MAX_SHEET_MODELS][]const u8 = undefined;
     for (options[0..shown], 0..) |option, index| labels[index] = option.label;
     sheetChipRow(pass, labels[0..shown], @min(pass.sheet().model, shown - 1), .sheet_model);
+    if (options.len > shown) {
+        pass.y += 4.0 * pass.s;
+        sheetNote(pass, "Showing a partial list of models.");
+    }
 }
 
 /// R3: Effort and Speed after the model, when the harness and model offer
@@ -7345,10 +7356,7 @@ fn activateSheetControl(state: *runtime.AppState, action: controller.HitAction, 
             if (home.is_remote) {
                 const cat = &state.remote_companion_sync.create_catalog;
                 if (cat.provider_count > 0) {
-                    const p_idx = @min(sheet.brain, cat.provider_count - 1);
-                    const remote_sync = @import("../state/remote_companion_sync.zig");
-                    var models: [remote_sync.MAX_REMOTE_MODELS]remote_sync.RemoteModelOption = undefined;
-                    const count = cat.modelsForProvider(cat.providers[p_idx].id.slice(), &models);
+                    const count = cat.modelCountForProvider(cat.providers[@min(sheet.brain, cat.provider_count - 1)].id.slice());
                     if (index < count and index != sheet.model) sheet.model = index;
                 }
             } else if (index < state.companionSheetModelOptions().len and index != sheet.model) {
@@ -7437,10 +7445,8 @@ fn sheetGroupValue(state: *runtime.AppState, action: controller.HitAction) ?stru
             if (home.is_remote) {
                 const cat = &state.remote_companion_sync.create_catalog;
                 if (cat.provider_count == 0) break :blk .{ .value = 0, .count = 0, .columns = 0 };
-                const remote_sync = @import("../state/remote_companion_sync.zig");
-                var models: [remote_sync.MAX_REMOTE_MODELS]remote_sync.RemoteModelOption = undefined;
-                const count = cat.modelsForProvider(cat.providers[@min(sheet.brain, cat.provider_count - 1)].id.slice(), &models);
-                break :blk .{ .value = sheet.model, .count = @min(count, MAX_SHEET_MODELS), .columns = 0 };
+                const count = cat.modelCountForProvider(cat.providers[@min(sheet.brain, cat.provider_count - 1)].id.slice());
+                break :blk .{ .value = sheet.model, .count = count, .columns = 0 };
             }
             break :blk .{ .value = sheet.model, .count = @min(state.companionSheetModelOptions().len, MAX_SHEET_MODELS), .columns = 0 };
         },
@@ -11308,15 +11314,17 @@ test "create sheet Home machine selector covers single-host, two isolated hosts,
         \\{"revision":1,"active_id":"","companions":[]}
         ,
     );
-    state.remote_companion_sync.create_catalog.resetFor("prof-richetech");
-    state.remote_companion_sync.applyProvidersStatusJson(allocator,
-        \\{"result":{"providers":[{"id":"claude","label":"Claude","ready":true}]}}
-    );
-    state.remote_companion_sync.applyProviderModelsJson(allocator,
-        \\{"result":{"models":[{"provider":"claude","id":"claude-sonnet-4-5","label":"Claude Sonnet 4.5"}]}}
-    );
-    state.remote_companion_sync.create_catalog.loading = false;
-    state.remote_companion_sync.create_catalog.loaded = true;
+    const cat = &state.remote_companion_sync.create_catalog;
+    cat.resetFor("prof-richetech");
+    cat.providers[0].id.set("claude");
+    cat.providers[0].label.set("Claude");
+    cat.provider_count = 1;
+    cat.models[0].provider.set("claude");
+    cat.models[0].id.set("claude-sonnet-4-5");
+    cat.models[0].label.set("Claude Sonnet 4.5");
+    cat.model_count = 1;
+    cat.loading = false;
+    cat.loaded = true;
 
     // Re-open create sheet with both homes present: .sheet_home is the first keyboard Tab stop!
     openCreateSheet(&state);
