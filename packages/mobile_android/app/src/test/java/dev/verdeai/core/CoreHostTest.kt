@@ -127,6 +127,35 @@ class CoreHostTest {
         } finally { host.close() }
     }
 
+    @Test fun coreWipeIgnoresTrailingScopesInSameBatch() = runBlocking {
+        val core = FakeCore()
+        val host = CoreHost.create(config, executor(), core)
+        try {
+            core.effects = listOf(EffectStateChanged("view", "1", "1", listOf("hosts", "thread:fixture", "manage", "peer_intro")))
+            start(host)
+            assertTrue(host.views.value.containsKey("manage"))
+            assertTrue(host.views.value.containsKey("peer_intro"))
+            core.selectors.clear()
+            core.authState = "signing_out"
+            core.effects = listOf(
+                EffectStateChanged(
+                    "wipe",
+                    "1",
+                    "2",
+                    listOf("hosts", "operations", "thread:fixture", "home", "workspaces", "attention", "manage", "companion", "schedules", "peer_intro"),
+                ),
+            )
+            host.send { n, w -> EventForgetHost(now_ms = n, wall_time_ms = w, intent_id = "forget", host_id = "test") }
+            // The companion and the schedules answer empty, which is what clears their screens.
+            assertEquals(setOf("hosts", "operations", "companion", "schedules"), host.views.value.keys)
+            assertEquals(listOf("hosts", "operations", "companion", "schedules"), core.selectors)
+            assertNull(host.home.value)
+            assertNull(host.workspaces.value)
+            assertNull(host.attention.value)
+            assertNull(host.downloads.value)
+        } finally { host.close() }
+    }
+
     private class TlsFixture : AutoCloseable {
         val cert = HeldCertificate.Builder().addSubjectAlternativeName("localhost").build()
         val server = MockWebServer()

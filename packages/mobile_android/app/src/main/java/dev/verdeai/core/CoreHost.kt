@@ -392,25 +392,29 @@ class CoreHost private constructor(
                 // Decode every changed scope before publishing so subscribers never observe
                 // `hosts.sync_state == "ready"` paired with stale/empty home or workspaces.
                 effect.scopes.forEach {
+                    // The other scopes answer empty after a wipe, and their readers need that to clear.
+                    if (wiped && (it.startsWith(THREAD) || it in KEPT_AFTER_WIPE)) return@forEach
                     queries++
                     val snapshot = if (it.startsWith(THREAD)) threadView(it) else read(it)
+                    if (it == "hosts") {
+                        val hosts = CoreJson.decodeFromJsonElement<HostsQuery>(snapshot)
+                        if (hosts.data?.items?.any { host -> host.auth_state == "signing_out" || host.auth_state == "signed_out" } == true) {
+                            // A core-driven wipe also retires any platform-cached projections.
+                            wiped = true
+                            val ops = updated["operations"]
+                            updated.clear()
+                            liveBases.clear()
+                            if (ops != null) updated["operations"] = ops
+                            executor.files.clear()
+                            nextHome = null; homeChanged = true
+                            nextAttention = null; attentionChanged = true
+                            nextWorkspaces = null; workspacesChanged = true
+                            nextDownloads = null
+                        }
+                        nextHosts = hosts; hostsChanged = true
+                    }
                     updated[it] = snapshot
                     when (it) {
-                        "hosts" -> {
-                            val hosts = CoreJson.decodeFromJsonElement<HostsQuery>(snapshot)
-                            if (hosts.data?.items?.any { host -> host.auth_state == "signing_out" || host.auth_state == "signed_out" } == true) {
-                                // A core-driven wipe also retires any platform-cached projections.
-                                wiped = true
-                                updated.clear()
-                                liveBases.clear()
-                                updated[it] = snapshot
-                                executor.files.clear()
-                                nextHome = null; homeChanged = true
-                                nextAttention = null; attentionChanged = true
-                                nextWorkspaces = null; workspacesChanged = true
-                            }
-                            nextHosts = hosts; hostsChanged = true
-                        }
                         "operations" -> { nextOperations = CoreJson.decodeFromJsonElement<OperationsQuery>(snapshot); operationsChanged = true }
                         "downloads" -> nextDownloads = CoreJson.decodeFromJsonElement<DownloadsQuery>(snapshot).data
                         "home" -> if (!wiped) { nextHome = CoreJson.decodeFromJsonElement<HomeQuery>(snapshot); homeChanged = true }
@@ -499,6 +503,8 @@ class CoreHost private constructor(
 
     companion object {
         private const val THREAD = "thread:"
+        /** Views the core still answers from what it held before a sign-out. */
+        private val KEPT_AFTER_WIPE = setOf("home", "workspaces", "attention", "manage", "peer_intro")
         suspend fun create(config: Config, executor: EffectExecutor, core: CoreBridge = JniCoreBridge,
             terminals: TerminalBridge = JniTerminalBridge, traceMetadata: ((String) -> Unit)? = null): CoreHost {
             val dispatcher = Executors.newSingleThreadExecutor { r -> Thread(r, "verde-core") }.asCoroutineDispatcher()
