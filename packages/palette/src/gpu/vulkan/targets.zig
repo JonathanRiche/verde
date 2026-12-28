@@ -156,7 +156,14 @@ pub const SyncMode = enum {
 pub const DmabufTarget = struct {
     base: Target = .{},
     memory: context.Allocation = .{},
-    image: present.DmabufImage = undefined,
+    image: present.DmabufImage = .{
+        .width = 0,
+        .height = 0,
+        .format = .xrgb8888,
+        .modifier = 0,
+        .plane_count = 0,
+        .planes = undefined,
+    },
     /// Held by the compositor (attached and not yet released).
     busy: bool = false,
     wait_semaphore: vk.Semaphore = .null_handle,
@@ -348,7 +355,7 @@ pub const DmabufTargets = struct {
             .height = self.height,
             .format = self.format,
             .modifier = modifier,
-            .plane_count = plane_count,
+            .plane_count = 0,
             .planes = undefined,
         };
         const plane_aspects = [_]vk.Flags{
@@ -364,6 +371,7 @@ pub const DmabufTargets = struct {
                 .offset = @intCast(layout.offset),
                 .stride = @intCast(layout.rowPitch),
             };
+            t.image.plane_count = @intCast(i + 1);
         }
 
         // Semaphores for the sync_file path.
