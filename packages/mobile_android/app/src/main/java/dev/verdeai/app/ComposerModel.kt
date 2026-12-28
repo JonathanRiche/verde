@@ -602,7 +602,7 @@ internal class ComposerModel(
         lock.withLock {
             if (field.text != text || editing) return
             val op = setDraft("", references())
-            if (op?.state != "failed") {
+            if (op != null && op.state != "failed") {
                 field = TextFieldValue("")
                 clearDraftMentions()
                 updateTokens(field)
