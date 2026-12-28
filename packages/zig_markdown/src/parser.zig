@@ -387,10 +387,14 @@ fn parseListBlock(
 
     while (scan < lines.len) {
         if (isBlank(lines[scan].text)) {
-            if (scan + 1 < lines.len and parseListMarker(lines[scan + 1].text) != null) {
-                loose = true;
-                scan += 1;
-                continue;
+            if (scan + 1 < lines.len) {
+                if (parseListMarker(lines[scan + 1].text)) |next_marker| {
+                    if (sameListFamily(first_marker, next_marker)) {
+                        loose = true;
+                        scan += 1;
+                        continue;
+                    }
+                }
             }
             break;
         }
@@ -440,8 +444,10 @@ fn parseListBlock(
 
         last_line = item_last_line;
         scan = item_end;
-        if (scan < lines.len and isBlank(lines[scan].text) and scan + 1 < lines.len and parseListMarker(lines[scan + 1].text) != null) {
-            continue;
+        if (scan < lines.len and isBlank(lines[scan].text) and scan + 1 < lines.len) {
+            if (parseListMarker(lines[scan + 1].text)) |next_marker| {
+                if (sameListFamily(first_marker, next_marker)) continue;
+            }
         }
     }
 
@@ -864,10 +870,14 @@ fn countRun(source: []const u8, start: usize) usize {
 fn findCodeSpanEnd(source: []const u8, start: usize) ?usize {
     const ticks = countRun(source, start);
     var index = start + ticks;
-    while (index < source.len) : (index += 1) {
-        if (source[index] != '`') continue;
+    while (index < source.len) {
+        if (source[index] != '`') {
+            index += 1;
+            continue;
+        }
         const length = countRun(source, index);
         if (length == ticks) return index;
+        index += length;
     }
     return null;
 }
@@ -1022,4 +1032,26 @@ test "intraword underscores never open or close emphasis" {
     try std.testing.expectEqual(@as(usize, 1), try testEmphasisCount("an _emphasized_ word"));
     try std.testing.expectEqual(@as(usize, 1), try testEmphasisCount("__strong__ text"));
     try std.testing.expectEqual(@as(usize, 1), try testEmphasisCount("snake_case *star*emphasis"));
+}
+
+test "blank line before a different list family does not make the first list loose" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const document = try (Parser{}).parse(arena.allocator(), "- a\n\n1. b");
+    try std.testing.expectEqual(@as(usize, 3), document.blocks.len);
+    try std.testing.expectEqual(model.ListKind.unordered, document.blocks[0].list.kind);
+    try std.testing.expect(!document.blocks[0].list.loose);
+    try std.testing.expect(document.blocks[1] == .blank);
+    try std.testing.expectEqual(model.ListKind.ordered, document.blocks[2].list.kind);
+    try std.testing.expect(!document.blocks[2].list.loose);
+}
+
+test "inline code span skips mismatched backtick runs in full" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const document = try (Parser{}).parse(arena.allocator(), "`a``b`");
+    try std.testing.expectEqual(@as(usize, 1), document.blocks.len);
+    const inlines = document.blocks[0].paragraph.inlines;
+    try std.testing.expectEqual(@as(usize, 1), inlines.len);
+    try std.testing.expectEqualStrings("a``b", inlines[0].code.text);
 }
