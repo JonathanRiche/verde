@@ -6004,6 +6004,10 @@ fn renderRailCard(state: *runtime.AppState, rect: palette.Rect, accent: [4]f32) 
     queuePanel(state, theme.ui.snapEdges(rect), color(fill), color(border), theme.ui.RADIUS_MD * s, theme.ui.hairlineWidth());
 }
 
+fn isPrimaryCardButton(nth: usize, label: []const u8) bool {
+    return nth == 0 and !std.mem.eql(u8, label, "View details");
+}
+
 /// A needs-you card: semantic badge + bold title, wrapped summary/command body,
 /// and accessible action buttons.
 fn renderNeedsCard(state: *runtime.AppState, rect: palette.Rect, index: usize, buttons: []const palette.Rect) void {
@@ -6090,7 +6094,7 @@ fn renderNeedsCard(state: *runtime.AppState, rect: palette.Rect, index: usize, b
     var labels: [MAX_CARD_BUTTONS][]const u8 = undefined;
     const names = cardButtons(state, card, &labels);
     for (buttons, names, 0..) |button, label, nth| {
-        const primary = nth == 0 and !std.mem.eql(u8, label, "Open");
+        const primary = isPrimaryCardButton(nth, label);
         const danger = std.mem.eql(u8, label, "Deny");
         const hovered = headerButtonHovered(state, button);
         const btn_fill = if (primary) theme.ui.primaryButtonFill(hovered) else if (hovered) theme.ui.surfaceControlHover() else theme.ui.surfaceControl();
@@ -11753,4 +11757,13 @@ test "routines list starts below laid-out multi-line routine proposal cards" {
     try std.testing.expect(layout.card_rects[0].h > 104.0);
     try std.testing.expect(list_rect.y >= layout.card_rects[0].y + layout.card_rects[0].h);
     try std.testing.expect(list_rect.y >= end_y);
+}
+
+test "view details buttons render as secondary controls on needs-you cards" {
+    try std.testing.expect(!isPrimaryCardButton(0, "View details"));
+    try std.testing.expect(isPrimaryCardButton(0, "Approve"));
+    try std.testing.expect(isPrimaryCardButton(0, "Allow once"));
+    try std.testing.expect(!isPrimaryCardButton(1, "Deny"));
+    try std.testing.expect(!isPrimaryCardButton(1, "Dismiss"));
+    try std.testing.expect(!isPrimaryCardButton(2, "View details"));
 }
