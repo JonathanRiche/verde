@@ -540,8 +540,10 @@ fn handleRequest(state: *State, io: std.Io, request: *std.http.Server.Request, s
         defer state.allocator.free(bytes);
         const message = std.mem.trimEnd(u8, bytes, "\r\n");
         const gone = call.wait.is(.gone);
+        // macOS doesn't say afterwards that one had left before.
+        const left = call.wait.receipt != null and peerClosed(stream.socket);
         const sent = if (call.body != null) call.finish(message) else respondJson(request, .ok, message, protocol_version);
-        if (call.wait.receipt != null) call.wait.settle(if (sent) |_| call.wasHeard(stream) else |_| false);
+        if (call.wait.receipt != null) call.wait.settle(if (sent) |_| !left and call.wasHeard(stream) else |_| false);
         return if (gone) {} else sent;
     }
     return request.respond("", .{ .status = .accepted, .keep_alive = false });
