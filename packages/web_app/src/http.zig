@@ -2643,6 +2643,10 @@ const WsSession = struct {
     }
 };
 
+fn daemonUnavailableResponseAlloc(allocator: std.mem.Allocator, request_id: u64) ![]u8 {
+    return headless.encodeErrorResponse(allocator, request_id, "unavailable", "daemon unavailable");
+}
+
 fn serveWebSocket(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -2757,7 +2761,7 @@ fn serveWebSocket(
                 else
                     session.daemon.callRaw(trimmed)) catch |err| {
                     if (err == error.Canceled) return error.Canceled;
-                    const encoded = try headless.encodeErrorResponse(allocator, 0, "unavailable", "daemon unavailable");
+                    const encoded = try daemonUnavailableResponseAlloc(allocator, parsed.request.id);
                     defer allocator.free(encoded);
                     session.send(encoded) catch {};
                     continue;
@@ -5736,4 +5740,13 @@ test "attached video route serves only stored video bytes by id" {
     try t.expect(blockedRpcMethod(headless.attachment_protocol.METHOD_CHAT_ATTACHMENT_VIDEO));
     const all = try headless.access_protocol.scopeMask(&headless.access_protocol.DEFAULT_SCOPE_NAMES);
     try t.expectEqual(PairedRpcPolicy.forbidden, pairedRpcPolicy(headless.attachment_protocol.METHOD_CHAT_ATTACHMENT_VIDEO, all));
+}
+
+test "daemonUnavailableResponseAlloc preserves the JSON-RPC request id" {
+    const encoded = try daemonUnavailableResponseAlloc(std.testing.allocator, 42);
+    defer std.testing.allocator.free(encoded);
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, encoded, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(i64, 42), parsed.value.object.get("id").?.integer);
+    try std.testing.expectEqualStrings("unavailable", parsed.value.object.get("error").?.object.get("code").?.string);
 }
