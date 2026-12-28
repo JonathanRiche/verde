@@ -110,7 +110,7 @@ internal fun bubbleArea(width: Float, height: Float, size: Float, insetLeft: Flo
     val top = insetTop + reserveTop + margin
     var bottom = height - insetBottom - reserveBottom - margin
     // A tall keyboard can eat the reserve; give up the reserve before the safe insets.
-    if (bottom - top < size) bottom = max(height - insetBottom - margin, top + size)
+    if (bottom - top < size) bottom = height - insetBottom - margin
     val clampedTop = if (bottom - top < size) max(insetTop + margin, bottom - size) else top
     return BubbleArea(left, clampedTop, right, max(bottom, clampedTop + size))
 }

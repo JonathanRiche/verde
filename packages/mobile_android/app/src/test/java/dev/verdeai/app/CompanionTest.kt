@@ -115,6 +115,17 @@ class CompanionTest {
         assertEquals(ArtPose.Idle, CompanionState.Thinking.pose)
     }
 
+    @Test fun bubbleAreaGivesUpTopReserveBeforeFallingBehindKeyboard() {
+        val area = bubbleArea(
+            width = 800f, height = 400f, size = 56f,
+            insetLeft = 0f, insetTop = 24f, insetRight = 0f, insetBottom = 260f,
+            reserveTop = 64f, reserveBottom = 80f, margin = 12f,
+        )
+        assertEquals(72f, area.top, 0.01f)
+        assertEquals(128f, area.bottom, 0.01f)
+        assertTrue(area.bottom - area.top >= 56f)
+    }
+
     @Test fun createPreselectsARealHarnessAndItsDefaultModel() {
         fun chat(provider: String?, model: String?, providers: List<ChatChoice>, models: List<ChatChoice> = emptyList(), loading: Boolean = false) =
             ManageNewChat(workspace_id = "w", selection = ChatSelection(provider = provider, model = model), providers = providers,
