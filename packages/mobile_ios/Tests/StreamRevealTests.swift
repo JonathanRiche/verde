@@ -168,4 +168,68 @@ final class StreamRevealTests: XCTestCase {
             .plain
         )
     }
+
+    @MainActor
+    func testSettledRenderQueuedBehindStreamingRenderRunsNonStreamingAndCaches() async {
+        let hosts = HostsModel(storage: MemoryStorage(), cache: nil, deviceLabel: "Test phone") { _, _ in
+            fatalError("host should not be created")
+        }
+        let browse = BrowseModel(hosts: hosts)
+        let model = TranscriptModel(browse: browse, workspaceID: "ws-md", threadID: "t-md")
+        let scheduler = MarkdownTailScheduler()
+
+        var firstReached = false
+        var startedFirst: CheckedContinuation<Void, Never>?
+        var releaseFirst: CheckedContinuation<Void, Never>?
+        var renderedModes: [(body: String, isStreaming: Bool)] = []
+        var delivered: [(body: String, isStreaming: Bool, hasValue: Bool)] = []
+
+        let render: @MainActor (TailRenderRequest) async -> RenderResult<[MdBlock]> = { req in
+            renderedModes.append((req.body, req.isStreaming))
+            if req.isStreaming {
+                firstReached = true
+                startedFirst?.resume()
+                startedFirst = nil
+                await withCheckedContinuation { continuation in
+                    releaseFirst = continuation
+                }
+                return await model.markdownStreaming(req.body)
+            }
+            return await model.markdown(req.body)
+        }
+        let deliver: @MainActor (TailRenderRequest, RenderResult<[MdBlock]>) -> Void = { req, result in
+            delivered.append((req.body, req.isStreaming, result.value != nil))
+        }
+
+        scheduler.schedule(TailRenderRequest(body: "Hello **wor", isStreaming: true, stablePrefix: ""),
+                           render: render, deliver: deliver)
+        if !firstReached {
+            await withCheckedContinuation { continuation in
+                if firstReached {
+                    continuation.resume()
+                } else {
+                    startedFirst = continuation
+                }
+            }
+        }
+
+        // Turn finishes while the streaming parse is still running.
+        scheduler.schedule(TailRenderRequest(body: "Hello **world**", isStreaming: false, stablePrefix: ""),
+                           render: render, deliver: deliver)
+
+        releaseFirst?.resume()
+        releaseFirst = nil
+        await scheduler.waitForIdle()
+
+        XCTAssertEqual(renderedModes.count, 2)
+        XCTAssertEqual(renderedModes[0].body, "Hello **wor")
+        XCTAssertTrue(renderedModes[0].isStreaming)
+        XCTAssertEqual(renderedModes[1].body, "Hello **world**")
+        XCTAssertFalse(renderedModes[1].isStreaming, "settled render queued behind streaming must run non-streaming")
+
+        XCTAssertEqual(delivered.count, 2)
+        XCTAssertTrue(delivered[1].hasValue)
+        XCTAssertNil(model.cachedMarkdown("Hello **wor"), "streaming prefix must not enter the cache")
+        XCTAssertNotNil(model.cachedMarkdown("Hello **world**")?.value, "settled message must populate the cache")
+    }
 }

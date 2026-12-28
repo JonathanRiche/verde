@@ -445,6 +445,61 @@ func resolveStreamingMarkdownDisplay(
     return .plain
 }
 
+/// Pending tail or settled markdown render request; carries its own `isStreaming` mode so a
+/// settled render queued behind an in-flight streaming render runs non-streaming and caches.
+struct TailRenderRequest: Equatable {
+    let body: String
+    let isStreaming: Bool
+    let stablePrefix: String
+}
+
+/// Serializes tail markdown renders, coalescing intermediate updates while preserving each request's
+/// `isStreaming` mode.
+@MainActor
+final class MarkdownTailScheduler {
+    private struct Pending {
+        let request: TailRenderRequest
+        let render: @MainActor (TailRenderRequest) async -> RenderResult<[MdBlock]>
+        let deliver: @MainActor (TailRenderRequest, RenderResult<[MdBlock]>) -> Void
+    }
+
+    private var pending: Pending?
+    private var rendering: Task<Void, Never>?
+
+    func schedule(
+        _ request: TailRenderRequest,
+        render: @escaping @MainActor (TailRenderRequest) async -> RenderResult<[MdBlock]>,
+        deliver: @escaping @MainActor (TailRenderRequest, RenderResult<[MdBlock]>) -> Void
+    ) {
+        pending = Pending(request: request, render: render, deliver: deliver)
+        guard rendering == nil else { return }
+        rendering = Task { @MainActor [weak self] in
+            while let self, let next = self.pending, !Task.isCancelled {
+                self.pending = nil
+                let decoded = await next.render(next.request)
+                guard !Task.isCancelled else { return }
+                next.deliver(next.request, decoded)
+            }
+            self?.rendering = nil
+        }
+    }
+
+    func clearPending() {
+        pending = nil
+    }
+
+    func cancel() {
+        rendering?.cancel()
+        rendering = nil
+        pending = nil
+    }
+
+    /// Waits for the active render loop to finish (for deterministic tests).
+    func waitForIdle() async {
+        await rendering?.value
+    }
+}
+
 /// Renders `text` from the core's markdown AST, falling back to the literal source.
 struct MarkdownText: View {
     let text: String
@@ -458,8 +513,7 @@ struct MarkdownText: View {
     @State private var renderedTail: RenderedTailMarkdown?
     @State private var renderedStable: RenderedStableMarkdown?
     @State private var lastComplete: StreamingMarkdownFrame?
-    @State private var requested: (body: String, stablePrefix: String)?
-    @State private var rendering: Task<Void, Never>?
+    @State private var tailScheduler = MarkdownTailScheduler()
     @State private var stableRequested: String?
     @State private var stableRendering: Task<Void, Never>?
     @State private var revealedLen: Int = -1
@@ -560,7 +614,7 @@ struct MarkdownText: View {
 
     private func cancelTasks() {
         revealTask?.cancel(); revealTask = nil
-        rendering?.cancel(); rendering = nil; requested = nil
+        tailScheduler.cancel()
         stableRendering?.cancel(); stableRendering = nil; stableRequested = nil
     }
 
@@ -625,7 +679,7 @@ struct MarkdownText: View {
         if !split.tail.isEmpty {
             scheduleTail(split.tail, isStreaming: true, stablePrefix: split.stable)
         } else {
-            requested = nil
+            tailScheduler.clearPending()
         }
         updateLastComplete()
     }
@@ -670,25 +724,24 @@ struct MarkdownText: View {
     private func scheduleTail(_ body: String, isStreaming: Bool, stablePrefix: String) {
         if !isStreaming, let cached = model.cachedMarkdown(body) {
             settledResult = cached
-            requested = nil
+            tailScheduler.clearPending()
             return
         }
-        requested = (body, stablePrefix)
-        guard rendering == nil else { return }
-        rendering = Task { @MainActor in
-            while let next = requested, !Task.isCancelled {
-                requested = nil
-                let decoded = isStreaming ? await model.markdownStreaming(next.body) : await model.markdown(next.body)
-                guard !Task.isCancelled else { return }
-                if isStreaming {
+        let request = TailRenderRequest(body: body, isStreaming: isStreaming, stablePrefix: stablePrefix)
+        tailScheduler.schedule(
+            request,
+            render: { next in
+                next.isStreaming ? await model.markdownStreaming(next.body) : await model.markdown(next.body)
+            },
+            deliver: { next, decoded in
+                if next.isStreaming {
                     renderedTail = RenderedTailMarkdown(stablePrefix: next.stablePrefix, text: next.body, result: decoded)
                     updateLastComplete()
                 } else {
                     settledResult = decoded
                 }
             }
-            rendering = nil
-        }
+        )
     }
 }
 
