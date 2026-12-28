@@ -1385,9 +1385,12 @@ pub fn pollProviderReadiness(self: anytype) void {
 
     const readiness = &self.provider_controller.readiness;
     readiness.mutex.lock();
+    var finished_worker: ?std.Thread = null;
     if (readiness.status == .completed) {
         snapshot = readiness.snapshot;
         readiness.status = .idle;
+        finished_worker = readiness.worker;
+        readiness.worker = null;
         completed = true;
     }
     const idle = readiness.status == .idle;
@@ -1401,7 +1404,9 @@ pub fn pollProviderReadiness(self: anytype) void {
         return;
     }
 
-    self.finishProviderReadinessThread();
+    // `finishProviderReadinessThread` is for shutdown: it also tells every later
+    // check to give up. `.completed` is the worker's last step, so this is quick.
+    if (finished_worker) |worker| worker.join();
     if (!readiness.startup_defaults_applied) {
         readiness.startup_defaults_applied = true;
         self.reapplyDefaultsToUnstartedChats();
@@ -3065,6 +3070,124 @@ test "spawnProviderReadinessCheck does not overwrite an uncollected completed ch
     spawnProviderReadinessCheck(&fake);
     try std.testing.expectEqual(ProviderReadinessStatus.completed, fake.provider_controller.readiness.status);
     try std.testing.expectEqual(@as(u32, 7), fake.provider_controller.readiness.generation);
+}
+
+test "pollProviderReadiness does not silence subsequent readiness checks" {
+    const platform_ipc = @import("../platform/ipc.zig");
+    const state_mod = @import("../state.zig");
+    const storage_mod = @import("storage.zig");
+    const allocator = std.testing.allocator;
+
+    // Unix domain sockets are limited to ~104-108 bytes; `.zig-cache/tmp/...`
+    // in deep workspaces exceeds that, so use a short per-test dir under /tmp.
+    var dir_buf: [96]u8 = undefined;
+    const pref_path = try std.fmt.bufPrint(&dir_buf, "/tmp/verde-pc-{x}", .{@as(u64, @bitCast(platform_runtime.unixTimestampMs())) ^ @as(u64, @intFromPtr(&dir_buf))});
+    var threaded: std.Io.Threaded = .init(allocator, .{});
+    defer threaded.deinit();
+    try std.Io.Dir.cwd().createDirPath(threaded.io(), pref_path);
+    defer std.Io.Dir.cwd().deleteTree(threaded.io(), pref_path) catch {};
+
+    const endpoint = try daemon_client.defaultSocketPath(allocator, pref_path);
+    defer allocator.free(endpoint);
+
+    const ServerCtx = struct {
+        stop: std.atomic.Value(bool) = .init(false),
+        ready: std.atomic.Value(bool) = .init(false),
+        requests: std.atomic.Value(u32) = .init(0),
+        allocator: std.mem.Allocator,
+
+        fn shouldStop(raw: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return self.stop.load(.acquire);
+        }
+
+        fn onReady(raw: *anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.ready.store(true, .release);
+        }
+
+        fn handleRequest(raw: *anyopaque, request: []u8) anyerror![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            defer self.allocator.free(request);
+            _ = self.requests.fetchAdd(1, .release);
+            // Echo the requested provider back as installed + signed_out.
+            var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, request, .{}) catch {
+                return self.allocator.dupe(u8, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}");
+            };
+            defer parsed.deinit();
+            const provider_name: []const u8 = blk: {
+                if (parsed.value != .object) break :blk "claude";
+                const params = parsed.value.object.get("params") orelse break :blk "claude";
+                if (params != .object) break :blk "claude";
+                const prov = params.object.get("provider") orelse break :blk "claude";
+                if (prov != .string) break :blk "claude";
+                break :blk prov.string;
+            };
+            return std.fmt.allocPrint(
+                self.allocator,
+                "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"provider\":\"{s}\",\"installed\":true,\"auth_state\":\"signed_out\",\"ready\":false}}}}",
+                .{provider_name},
+            );
+        }
+
+        fn run(self: *@This(), sock_path: []const u8) void {
+            platform_ipc.serve(self.allocator, sock_path, .{
+                .context = self,
+                .should_stop = shouldStop,
+                .handle_request = handleRequest,
+                .on_ready = onReady,
+            }, .{}) catch {};
+        }
+    };
+
+    var server_ctx: ServerCtx = .{ .allocator = allocator };
+    const server_thread = try std.Thread.spawn(.{}, ServerCtx.run, .{ &server_ctx, endpoint });
+    defer {
+        server_ctx.stop.store(true, .release);
+        if (platform_ipc.requestAlloc(allocator, endpoint, "{}", .{ .timeout_ms = 200 })) |resp| {
+            allocator.free(resp);
+        } else |_| {}
+        server_thread.join();
+    }
+    var spin: usize = 0;
+    while (!server_ctx.ready.load(.acquire) and spin < 200) : (spin += 1) {
+        std.Io.sleep(std.testing.io, .fromMilliseconds(10), .awake) catch {};
+    }
+    try std.testing.expect(server_ctx.ready.load(.acquire));
+
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, pref_path);
+    defer storage.deinit();
+    var app_state = try state_mod.AppState.init(
+        allocator,
+        &storage,
+        app_config.AppConfig{},
+        .{ .gl_texture_uploads_enabled = false, .browser_textures_enabled = false },
+    );
+    defer {
+        app_state.lifecycle.clearDirty();
+        app_state.deinit();
+    }
+
+    // A finished launch check that found nothing installed, with its real worker.
+    const readiness = &app_state.provider_controller.readiness;
+    readiness.status = .completed;
+    readiness.worker = try std.Thread.spawn(.{}, struct {
+        fn run() void {}
+    }.run, .{});
+    pollProviderReadiness(&app_state);
+    try std.testing.expectEqual(ProviderReadinessStatus.idle, readiness.status);
+    try std.testing.expect(readiness.worker == null);
+
+    // The next check still asks the daemon and applies its answer. Custom agents
+    // have no program of their own, so nothing installed here is started.
+    runProviderReadinessJob(.{
+        .state = readiness,
+        .provider = .custom_acp,
+        .pref_path = pref_path,
+        .project_path = "",
+    });
+    try std.testing.expectEqual(ProviderReadiness.signed_out, readiness.snapshot.forProvider(.custom_acp));
+    try std.testing.expect(server_ctx.requests.load(.acquire) > 0);
 }
 
 test "duplicateReasoningVariantKeys and cursor disk cache handle OOM without freeing uninitialized slices" {
