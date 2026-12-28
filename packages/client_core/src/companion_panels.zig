@@ -122,7 +122,8 @@ pub const SharedFile = struct {
     /// `path`, `image`, `attachment`, or newer.
     kind: []const u8 = "",
     name: []const u8 = "",
-    /// Absolute path on the companion's host for `path`, else empty.
+    /// Absolute path on the companion's host for `path`, and for an `image` the host keeps no copy of
+    /// (open that one by its message and `image_index` all the same); else empty.
     path: []const u8 = "",
     /// Empty when unknown.
     mime: []const u8 = "",
