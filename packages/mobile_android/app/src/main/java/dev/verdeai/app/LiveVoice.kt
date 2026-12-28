@@ -494,7 +494,7 @@ internal class LiveVoice(
                     // Transcript events: merged per utterance/response in the record; captions show the same lines.
                     is LiveEvent.AssistantText -> { responseGate.started(); reading.said(event.delta); transcribe(event) }
                     LiveEvent.ResponseStarted -> { responseGate.started(); reading.began(); transcribe(event) }
-                    LiveEvent.TurnDone -> { responseGate.finished(); reading.ended(); transcribe(event) }
+                    LiveEvent.TurnDone -> { responseGate.finished(); reading.ended(); askToGoOn(ws); transcribe(event) }
                     is LiveEvent.UserText, is LiveEvent.UserPartial -> {
                         val words = if (event is LiveEvent.UserText) event.text else (event as LiveEvent.UserPartial).text
                         if (words.isNotEmpty()) reading.userSpoke(steady())
@@ -507,19 +507,27 @@ internal class LiveVoice(
                         lastActivity = System.currentTimeMillis()
                         transcribe(event)
                     }
-                    is LiveEvent.ToolCall -> viewModelScope.launch {
-                        if (socket !== ws || (event.callId.isNotEmpty() && event.callId in answeredCalls)) return@launch
-                        responseGate.started()
-                        val output = try { if (event.name == "ask_companion") handoffCalls.result(viewModelScope, event.callId) { runTool(event.name, event.arguments) } else runTool(event.name, event.arguments) } catch (e: CancellationException) { throw e }
-                            catch (_: Exception) { buildJsonObject { put("error", "failed") } }
-                        if (socket !== ws || (event.callId.isNotEmpty() && event.callId in answeredCalls)) return@launch
-                        responseGate.requested()
-                        if (proto.toolResult(event.callId, event.name, output).map { ws.send(it) }.all { it }) {
-                            if (event.callId.isNotEmpty()) answeredCalls += event.callId
-                            if (output["accepted"]?.jsonPrimitive?.booleanOrNull == true) {
-                                output["request_id"]?.jsonPrimitive?.contentOrNull?.let { acceptedRequests.value += it }
-                            }
-                        } else responseGate.cancelRequested()
+                    is LiveEvent.ToolCall -> {
+                        responseGate.called()
+                        viewModelScope.launch {
+                            // A new connection reset the gate; this call isn't one of its own.
+                            if (socket !== ws) return@launch
+                            if (event.callId.isNotEmpty() && event.callId in answeredCalls) { responseGate.dropped(); askToGoOn(ws); return@launch }
+                            val output = try { if (event.name == "ask_companion") handoffCalls.result(viewModelScope, event.callId) { runTool(event.name, event.arguments) } else runTool(event.name, event.arguments) } catch (e: CancellationException) { if (socket === ws) responseGate.dropped(); throw e }
+                                catch (_: Exception) { buildJsonObject { put("error", "failed") } }
+                            if (socket !== ws) return@launch
+                            val repeated = event.callId.isNotEmpty() && event.callId in answeredCalls
+                            // The first message is the result; the rest ask the model to go on.
+                            val messages = proto.toolResult(event.callId, event.name, output)
+                            if (!repeated && messages.take(1).all { ws.send(it) }) {
+                                if (event.callId.isNotEmpty()) answeredCalls += event.callId
+                                responseGate.answered(messages.drop(1))
+                                if (output["accepted"]?.jsonPrimitive?.booleanOrNull == true) {
+                                    output["request_id"]?.jsonPrimitive?.contentOrNull?.let { acceptedRequests.value += it }
+                                }
+                            } else responseGate.dropped()
+                            askToGoOn(ws)
+                        }
                     }
                     LiveEvent.GoAway -> return Ending.Reconnect
                     is LiveEvent.Conversation -> resume.conversationId = event.id
@@ -549,6 +557,12 @@ internal class LiveVoice(
             // Unless a newer call is already up by now.
             if (socket == null) { mutableInput.value = 0f; mutableOutput.value = 0f }
         }
+    }
+
+    /** Asks the model to go on after its tool calls, if that is due. */
+    private fun askToGoOn(ws: WebSocket) {
+        val ask = responseGate.takeAsk()
+        if (ask.isNotEmpty() && !ask.all { ws.send(it) }) responseGate.cancelRequested()
     }
 
     private fun transcribe(event: LiveEvent) {

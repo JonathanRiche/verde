@@ -80,6 +80,7 @@ pub fn responseOk(root: std.json.Value) bool {
 fn terminalProcessIdPrefix(process_id: []const u8) ?[]const u8 {
     if (!std.mem.startsWith(u8, process_id, "term:")) return null;
     const separator = std.mem.lastIndexOfScalar(u8, process_id, ':') orelse return null;
+    if (separator < "term:".len) return null;
     return process_id[0 .. separator + 1];
 }
 
@@ -148,4 +149,15 @@ fn jsonString(value: std.json.Value) ?[]const u8 {
         .string => |text| text,
         else => null,
     };
+}
+
+test "terminal process poll does not treat bare term: prefix as matching other terminals" {
+    const gpa = std.testing.allocator;
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa,
+        \\{"ok":true,"result":{"processes":[{"id":"term:other-session:1","status":"running"}]}}
+    , .{});
+    defer parsed.deinit();
+
+    const result = poll(parsed.value, "term:no-generation");
+    try std.testing.expectEqual(Outcome.gone, result.outcome);
 }

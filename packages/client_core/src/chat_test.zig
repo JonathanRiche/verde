@@ -1740,6 +1740,44 @@ test "rows carry the companion sender from stored messages, the tail's user_send
     try expect(std.mem.indexOf(u8, json, "\"sender\":{\"kind\":\"companion\"") != null);
 }
 
+test "rows carry the host's crew exchange until the human writes in the live turn" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    _ = try f.intent("thread_open", .{});
+    _ = try f.storage(null, false);
+    var page0 = try h.parse(f.a(), @embedFile("fixtures/chat/page-0.json"));
+    try page0.object.getPtr("messages").?.array.items[0].object.put(f.a(), "crew_exchange", try f.value(.{ .id = "turn-9", .name = "Connections", .thread_id = "crew-1" }));
+    _ = try f.response("chat.message.list", page0, null);
+    if (@import("chat_catalogs.zig").supportsModelDiscovery(f.host.state.chat.threads[0].metadata.provider)) try f.reply("provider.models.list", .{ .models = .{} });
+    var marked: usize = 0;
+    for (f.host.state.chat.threads[0].rows) |r| if (r.crew_exchange) |exchange| {
+        try eql("turn-9", exchange.id);
+        try eql("Connections", exchange.name);
+        try eql("crew-1", exchange.thread_id);
+        marked += 1;
+    };
+    try expect(marked == 1);
+
+    try f.seedTurn();
+    try f.tail(.{ .status = "running", .user_message_id = "turn-user", .user_prompt = "Ready?", .crew_exchange = .{ .id = "fixture-turn", .name = "", .thread_id = "" }, .events = .{
+        .{ .seq = 1, .kind = "message", .payload_json = "{\"title\":\"Ran command\",\"body\":\"ls\"}" },
+        .{ .seq = 2, .kind = "message", .payload_json = "{\"title\":\"Background command\",\"body\":\"build\"}" },
+        .{ .seq = 3, .kind = "assistant_delta", .payload_json = "{\"text\":\"Go ahead\"}" },
+    } });
+    try expect(f.host.state.chat.threads[0].turn.?.crew);
+    try expect(f.host.state.chat.threads[0].overlay.len == 4);
+    for (f.host.state.chat.threads[0].overlay) |r| {
+        // A background task can be stopped, so it stays outside the fold.
+        if (h.eq(r.author, "Background command")) try expect(r.crew_exchange == null) else try eql("fixture-turn", r.crew_exchange.?.id);
+    }
+    // The human wrote: the host drops the field, and every live row shows again.
+    try f.tick(160);
+    try f.tail(.{ .status = "running", .user_message_id = "turn-user", .user_prompt = null, .events = .{} });
+    try expect(!f.host.state.chat.threads[0].turn.?.crew);
+    try expect(f.host.state.chat.threads[0].overlay.len >= 2);
+    for (f.host.state.chat.threads[0].overlay) |r| try expect(r.crew_exchange == null);
+}
+
 // ---- Routine provenance (scheduled routine runs) ----
 
 fn threadRow(f: *Fixture, id: []const u8) !V {
@@ -5040,4 +5078,44 @@ test "a message on its way doesn't undo a switch to Supervised made on the compu
         try r.reply("chat.attachment.commit", .{ .attachment_id = "att" });
         try eql(case[1], p.s(try r.params("chat.turn.start"), "access_mode"));
     }
+}
+
+test "a draft takes more files beside the ones it holds, and one over a limit is refused whole" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    const mine = .{ .local_id = "mine", .name = "a.png", .mime = "image/png", .byte_size = "6", .bytes_base64 = "YWJjZGVm" };
+    const kept: wire.AttachmentInput = .{ .local_id = "mine", .name = "a.png", .mime = "image/png", .byte_size = "6", .bytes_base64 = "" };
+    const shared: wire.AttachmentInput = .{ .local_id = "shared", .name = "b.png", .mime = "image/png", .byte_size = "3", .bytes_base64 = "YWJj" };
+    _ = try f.intent("draft_set", .{ .text = "Mine", .attachments = .{mine} });
+    _ = try f.storage(null, false);
+    f.host.state.rpc.runtime_capabilities = &.{"chat.reply_to.v1"};
+    _ = try f.intent("composer_reply", .{ .message_id = "m1", .quote = "Done.", .author = "Codex" });
+    _ = try f.storage(null, false);
+    const before = f.host.state.chat.threads[0].saved.revision;
+
+    // One attachment too many, then one file over the host's size: text, files, quote and revision stay.
+    var many: [17]wire.AttachmentInput = undefined;
+    many[0] = kept;
+    for (many[1..], 1..) |*item, n| item.* = .{ .local_id = try std.fmt.allocPrint(f.a(), "shared-{d}", .{n}), .name = "b.png", .mime = "image/png", .byte_size = "3", .bytes_base64 = "YWJj" };
+    try std.testing.expectError(error.ResourceLimit, f.intent("draft_set", .{ .text = "Mine and more", .attachments = many }));
+    const limit = f.host.state.rpc.limits.max_attachment_bytes;
+    f.host.state.rpc.limits.max_attachment_bytes = 6;
+    const large = .{ .local_id = "large", .name = "c.png", .mime = "image/png", .byte_size = "7", .bytes_base64 = "YWJjZGVmZw==" };
+    if (f.intent("draft_set", .{ .text = "Mine and more", .attachments = .{ kept, shared, large } })) |_| return error.TestUnexpectedResult else |_| {}
+    f.host.state.rpc.limits.max_attachment_bytes = limit;
+    var t = f.host.state.chat.threads[0];
+    try eql("Mine", t.saved.text);
+    try expect(t.saved.inputs.len == 1 and t.saved.revision == before and t.saved.reply != null and t.storage_id == null);
+    try eql("abcdef", f.host.blobs.get("draft:mine").?);
+    try expect(f.host.blobs.get("draft:shared") == null and f.host.blobs.get("draft:shared-1") == null);
+
+    // Within the limits both are there, the first one without sending its bytes again.
+    _ = try f.intent("draft_set", .{ .text = "Mine\n\nShared", .attachments = .{ kept, shared } });
+    _ = try f.storage(null, false);
+    t = f.host.state.chat.threads[0];
+    try eql("Mine\n\nShared", t.saved.text);
+    try expect(t.saved.inputs.len == 2 and t.saved.reply != null);
+    try eql("abcdef", f.host.blobs.get("draft:mine").?);
+    try eql("abc", f.host.blobs.get("draft:shared").?);
 }

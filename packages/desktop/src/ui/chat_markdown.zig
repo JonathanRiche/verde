@@ -2769,9 +2769,8 @@ pub fn hitTestLinkPaletteBody(
                 context_cursor.h = @max(context_cursor.h, height);
             },
             .text => |text_block| {
-                const indent = indentWidth(text_block.indent);
-                const start = .{ context_cursor.x + indent, context_cursor.y };
-                const line_width = @max(width - indent, 1.0);
+                const frame = textBlockFrame(text_block, width, options);
+                const start = .{ context_cursor.x + frame.offset_x, context_cursor.y + frame.offset_y };
                 const HitContext = struct {
                     start: [2]f32,
                     mouse_x: f32,
@@ -2796,10 +2795,11 @@ pub fn hitTestLinkPaletteBody(
                 };
 
                 var hit_context: HitContext = .{ .start = start, .mouse_x = mouse_x, .mouse_y = mouse_y };
-                const height = walkTextBlockLayout(text_block, line_width, options, &hit_context, HitContext.onStep);
+                const height = walkTextBlockLayout(text_block, frame.width, options, &hit_context, HitContext.onStep);
                 if (hit_context.found) |hit| return hit;
-                context_cursor.y += height;
-                context_cursor.h = @max(context_cursor.h, height);
+                const total_height = height + frame.extra_height;
+                context_cursor.y += total_height;
+                context_cursor.h = @max(context_cursor.h, total_height);
             },
             .fenced_code => |code_block| {
                 const indent = indentWidth(code_block.indent);
@@ -4525,4 +4525,34 @@ test "wrapped selectable code lines split on UTF-8 codepoints to match renderer"
     try std.testing.expectEqual(@as(usize, 5), expected_col);
     try std.testing.expectEqualStrings("aé😀", row0.items);
     try std.testing.expectEqualStrings("bc", row1.items);
+}
+
+test "hitTestLinkPaletteBody aligns link hits inside and below blockquotes" {
+    const allocator = std.testing.allocator;
+    const options: RenderOptions = .{};
+    const body: palette.Rect = .{ .x = 20.0, .y = 10.0, .w = 400.0, .h = 0.0 };
+
+    var view = try buildBodyView(allocator, "> [quote link](https://example.com/q)\n\n[after link](https://example.com/a)");
+    defer view.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 3), view.blocks.len);
+
+    const quote_block = view.blocks[0].text;
+    const frame = textBlockFrame(quote_block, body.w, options);
+    try std.testing.expect(frame.offset_x > 1.0);
+    try std.testing.expect(frame.extra_height > 0.0);
+
+    // Left chrome padding before the quote text must not hit the link.
+    try std.testing.expect(hitTestLinkPaletteBody(view, options, body, body.w, body.x + frame.offset_x - 2.0, body.y + frame.offset_y + 2.0) == null);
+
+    // Inside the framed quote text hits the quote link.
+    const quote_hit = hitTestLinkPaletteBody(view, options, body, body.w, body.x + frame.offset_x + 4.0, body.y + frame.offset_y + 29.0);
+    try std.testing.expect(quote_hit != null);
+    try std.testing.expectEqualStrings("https://example.com/q", quote_hit.?.href);
+
+    // The link below the blockquote is offset by the quote's full framed height.
+    const quote_h = measureTextBlockHeight(quote_block, body.w, options);
+    const after_y = body.y + quote_h + blankBlockHeight(options);
+    const after_hit = hitTestLinkPaletteBody(view, options, body, body.w, body.x + 4.0, after_y + 29.0);
+    try std.testing.expect(after_hit != null);
+    try std.testing.expectEqualStrings("https://example.com/a", after_hit.?.href);
 }

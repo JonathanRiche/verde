@@ -14,6 +14,7 @@ const roster_mod = @import("companion_roster.zig");
 const outbox_mod = @import("remote_companion_outbox.zig");
 const change_mod = @import("remote_companion_change.zig");
 const runtime_service_mod = @import("../runtime/service.zig");
+const crew_exchanges = @import("crew_exchanges.zig");
 const skill_uses = @import("skill_uses.zig");
 
 const log = std.log.scoped(.remote_companion_sync);
@@ -92,6 +93,9 @@ pub const RemoteMessage = struct {
     tool_call_id: roster_mod.Text(96) = .{},
     tool_call_kind: roster_mod.Text(32) = .{},
     tool_call_status: roster_mod.Text(32) = .{},
+    /// Its exchange with another chat, as the host marked it (key 0 = none).
+    exchange: crew_exchanges.Exchange = .{},
+    updated_at_ms: ?i64 = null,
     skill_uses: [MAX_REMOTE_SKILL_USES]RemoteSkillUse = @as([MAX_REMOTE_SKILL_USES]RemoteSkillUse, @splat(.{})),
     skill_use_count: usize = 0,
 
@@ -984,6 +988,10 @@ fn applyRemoteMessages(self: *Self, val: std.json.Value) void {
         if (item.object.get("tool_call_id")) |v| if (v == .string) out.tool_call_id.set(v.string);
         if (item.object.get("tool_call_kind")) |v| if (v == .string) out.tool_call_kind.set(v.string);
         if (item.object.get("tool_call_status")) |v| if (v == .string) out.tool_call_status.set(v.string);
+        if (crew_exchanges.parse(item.object.get("crew_exchange"))) |exchange| out.exchange = exchange;
+        if (item.object.get("updated_at_ms")) |v| if (v == .integer) {
+            out.updated_at_ms = v.integer;
+        };
         applyRemoteSkillUses(&out, item.object);
         self.active_remote_chat.messages[self.active_remote_chat.message_count] = out;
         self.active_remote_chat.message_count += 1;

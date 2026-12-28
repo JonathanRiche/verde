@@ -324,10 +324,15 @@ internal class ExplorerModel(
         intent { id, n, w -> EventWorkspaceChangesOpen(now_ms = n, wall_time_ms = w, intent_id = id, workspace_id = workspaceId) }
     }
 
+    /** Stops watching. Detached: leaving the screen cancels whatever this model's own scope hasn't sent yet. */
     fun closeChanges() {
         if (!watching) return
         watching = false
-        intent { id, n, w -> EventWorkspaceChangesClose(now_ms = n, wall_time_ms = w, intent_id = id, workspace_id = workspaceId) }
+        detached.launch {
+            val c = connection.await() ?: return@launch
+            try { c.send { n, w -> EventWorkspaceChangesClose(now_ms = n, wall_time_ms = w, intent_id = UUID.randomUUID().toString(), workspace_id = workspaceId) } }
+            catch (_: Exception) { }
+        }
     }
 
     fun openPatch(root: String, path: String, full: Boolean) = intent { id, n, w ->
@@ -384,15 +389,11 @@ internal class ExplorerModel(
         } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
     }
 
-    @OptIn(ExperimentalCoroutinesApi::class)
     override fun onCleared() {
-        // Detached: stop the core refreshing this workspace once the screen is gone.
-        if (watching) connection.getCompleted()?.let { c ->
-            detached.launch {
-                try { c.send { n, w -> EventWorkspaceChangesClose(now_ms = n, wall_time_ms = w, intent_id = UUID.randomUUID().toString(), workspace_id = workspaceId) } }
-                catch (_: Exception) { }
-            }
-        }
+        // Stop the core refreshing this workspace once the screen is gone.
+        closeChanges()
+        // Gone before the host connected: nothing was opened, so nobody has to wait for it any more.
+        connection.complete(null)
     }
 
     // ---- K-11 rendering utilities for the diff screen (pure core queries) ----

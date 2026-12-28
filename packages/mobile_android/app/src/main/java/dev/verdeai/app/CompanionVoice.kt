@@ -404,6 +404,28 @@ internal class SpeechInput(private val context: Context, private val onEvent: (T
 
 // ---- Text-to-speech ----
 
+/** Tracks queued TTS utterance ids so late callbacks from stopped utterances never end newer speech. */
+internal class UtteranceTracker {
+    private val active = LinkedHashSet<String>()
+    private var serial = 0
+    val isSpeaking: Boolean get() = active.isNotEmpty()
+    fun next(): Pair<String, Boolean> {
+        val started = active.isEmpty()
+        val id = "verde-${serial++}"
+        active.add(id)
+        return id to started
+    }
+    fun finish(utteranceId: String?): Boolean {
+        if (utteranceId == null || !active.remove(utteranceId)) return false
+        return active.isEmpty()
+    }
+    fun clear(): Boolean {
+        if (active.isEmpty()) return false
+        active.clear()
+        return true
+    }
+}
+
 /** Speaks queued sentences on the media stream with transient, duckable audio focus. */
 internal class SpeechOutput(context: Context, private val onSpeaking: (Boolean) -> Unit) {
     private val app = context.applicationContext
@@ -418,8 +440,7 @@ internal class SpeechOutput(context: Context, private val onSpeaking: (Boolean) 
     private val backlog = ArrayList<String>()
     private var ready = false
     private var failed = false
-    private var pending = 0
-    private var serial = 0
+    private val utterances = UtteranceTracker()
     private var rate = 1f
     private var voiceName: String? = null
     private lateinit var tts: TextToSpeech
@@ -445,22 +466,22 @@ internal class SpeechOutput(context: Context, private val onSpeaking: (Boolean) 
     fun speak(text: String) {
         if (failed || text.isBlank()) return
         if (!ready) { backlog += text; return }
-        if (pending == 0) {
+        val (id, started) = utterances.next()
+        if (started) {
             audio?.requestAudioFocus(focus)
             onSpeaking(true)
         }
         tts.setSpeechRate(rate)
         val chosen = voiceName?.let { name -> try { tts.voices?.firstOrNull { it.name == name } } catch (_: Exception) { null } }
         if (chosen != null && tts.voice?.name != chosen.name) tts.setVoice(chosen)
-        pending++
         val params = Bundle().apply { putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC) }
-        if (tts.speak(text, TextToSpeech.QUEUE_ADD, params, "verde-${serial++}") == TextToSpeech.ERROR) done()
+        if (tts.speak(text, TextToSpeech.QUEUE_ADD, params, id) == TextToSpeech.ERROR) done(id)
     }
 
     fun stop() {
         backlog.clear()
         if (ready) try { tts.stop() } catch (_: Exception) { }
-        if (pending > 0) { pending = 0; finish() }
+        if (utterances.clear()) finish()
     }
 
     /** Installed voices for the phone's language, for the settings picker. */
@@ -471,10 +492,8 @@ internal class SpeechOutput(context: Context, private val onSpeaking: (Boolean) 
 
     fun shutdown() { stop(); try { tts.shutdown() } catch (_: Exception) { } }
 
-    private fun done() {
-        if (pending == 0) return
-        pending--
-        if (pending == 0) finish()
+    private fun done(utteranceId: String?) {
+        if (utterances.finish(utteranceId)) finish()
     }
 
     private fun finish() {
@@ -484,10 +503,10 @@ internal class SpeechOutput(context: Context, private val onSpeaking: (Boolean) 
 
     private val progress = object : UtteranceProgressListener() {
         override fun onStart(utteranceId: String?) {}
-        override fun onDone(utteranceId: String?) { main.post { done() } }
+        override fun onDone(utteranceId: String?) { main.post { done(utteranceId) } }
         @Deprecated("Deprecated in Java")
-        override fun onError(utteranceId: String?) { main.post { done() } }
-        override fun onError(utteranceId: String?, errorCode: Int) { main.post { done() } }
+        override fun onError(utteranceId: String?) { main.post { done(utteranceId) } }
+        override fun onError(utteranceId: String?, errorCode: Int) { main.post { done(utteranceId) } }
     }
 }
 

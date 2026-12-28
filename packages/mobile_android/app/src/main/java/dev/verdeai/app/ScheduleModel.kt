@@ -364,6 +364,10 @@ internal fun draftOf(entry: ScheduleEntry, home: ScheduleHome?): ScheduleDraft {
         customDays = days.toSet().ifEmpty { WEEKDAYS.toSet() })
 }
 
+/** Switches the form's repeat kind, filling the default one-off instant when switching to Once. */
+internal fun ScheduleDraft.withRepeat(choice: RepeatChoice, nowMs: Long, zone: ZoneId = ZoneId.systemDefault()): ScheduleDraft =
+    copy(repeat = choice, atMs = if (choice == RepeatChoice.Once) atMs ?: nextHourMs(nowMs, zone) else atMs)
+
 /**
  * The first problem that keeps Save disabled, mirroring the core's checks so the form never sends
  * something it would refuse; null when the draft can be saved. A one-off time must be in the

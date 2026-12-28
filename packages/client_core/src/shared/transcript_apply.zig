@@ -335,7 +335,7 @@ fn appendOwnedRow(
             .message_id = "",
             .role = role,
             .author = try allocator.dupe(u8, author),
-            .body = undefined,
+            .body = "",
         },
     };
     errdefer freeRow(allocator, &row);
@@ -466,10 +466,13 @@ fn mergeTool(allocator: std.mem.Allocator, row: *Row, update: ToolUpdate) !void 
         .transcript = row.tool_transcript,
     }, title, author);
     defer allocator.free(body);
+    const owned_author = try allocator.dupe(u8, author);
+    errdefer allocator.free(owned_author);
+    const owned_body = try allocator.dupe(u8, body);
     allocator.free(row.message.author);
     allocator.free(row.message.body);
-    row.message.author = try allocator.dupe(u8, author);
-    row.message.body = try allocator.dupe(u8, body);
+    row.message.author = owned_author;
+    row.message.body = owned_body;
 }
 
 /// Replaces the row's uses with an event's; an event without any changes nothing.
@@ -685,10 +688,11 @@ fn applyDiffEvent(
         var found = false;
         for (diff_files.items) |*existing| {
             if (!std.mem.eql(u8, existing.path, path)) continue;
+            const owned_patch = try dupeOptional(allocator, patch);
             existing.additions = additions;
             existing.deletions = deletions;
             if (existing.patch) |old| allocator.free(old);
-            existing.patch = try dupeOptional(allocator, patch);
+            existing.patch = owned_patch;
             found = true;
             break;
         }
@@ -705,8 +709,9 @@ fn applyDiffEvent(
     defer allocator.free(body);
     for (rows.items) |*row| {
         if (std.mem.eql(u8, row.message.role, "system") and std.mem.eql(u8, row.message.author, "Changed files") and std.mem.startsWith(u8, row.message.body, "VERDE_DIFF_V2\n")) {
+            const owned = try allocator.dupe(u8, body);
             allocator.free(row.message.body);
-            row.message.body = try allocator.dupe(u8, body);
+            row.message.body = owned;
             return;
         }
     }
@@ -929,4 +934,69 @@ test "a command says Ran only once it ran, and a refused call says denied" {
         defer freeMessages(allocator, messages);
         try std.testing.expectEqualStrings(case.author, messages[0].author);
     }
+}
+
+test "a message row survives running out of memory at any point" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            const messages = try apply(allocator, &.{.{ .kind = "message", .payload_json = "{\"title\":\"Notice\",\"body\":\"ready\",\"message_id\":\"m1\"}" }}, .{ .status = .completed });
+            freeMessages(allocator, messages);
+        }
+    }.run, .{});
+}
+
+test "a tool row keeps its text when an update runs out of memory" {
+    const allocator = std.testing.allocator;
+    var rows: std.ArrayListUnmanaged(Row) = .empty;
+    defer freeRows(allocator, &rows);
+    try upsertTool(allocator, &rows, .{ .call_id = "c1", .kind = "execute", .status = "in_progress", .input = "ls" });
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index });
+        if (upsertTool(failing.allocator(), &rows, .{ .call_id = "c1", .status = "completed", .output = "a.txt" })) |_| break else |err| switch (err) {
+            // The body's writer reports a failed allocation as its own error.
+            error.OutOfMemory, error.WriteFailed => {},
+        }
+        try std.testing.expectEqualStrings("Command", rows.items[0].message.author);
+        try std.testing.expectEqualStrings("Input:\nls", rows.items[0].message.body);
+    }
+    try std.testing.expectEqualStrings("Ran command", rows.items[0].message.author);
+    try std.testing.expectEqualStrings("Input:\nls\n\nOutput:\na.txt", rows.items[0].message.body);
+}
+
+test "the changed files row keeps its list when an update runs out of memory" {
+    const allocator = std.testing.allocator;
+    var rows: std.ArrayListUnmanaged(Row) = .empty;
+    defer freeRows(allocator, &rows);
+    var files: std.ArrayListUnmanaged(DiffFile) = .empty;
+    defer freeDiffFiles(allocator, &files);
+    var partial: std.ArrayListUnmanaged(u8) = .empty;
+    var snapshot = false;
+    try applyDiffEvent(allocator, &rows, &files, &snapshot, "{\"files\":[{\"path\":\"a.zig\",\"additions\":1}]}", &partial, "codex");
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index });
+        if (applyDiffEvent(failing.allocator(), &rows, &files, &snapshot, "{\"files\":[{\"path\":\"a.zig\",\"additions\":2}]}", &partial, "codex")) |_| break else |err| try std.testing.expectEqual(error.OutOfMemory, err);
+        try std.testing.expectEqualStrings("VERDE_DIFF_V2\nFILE\t5\t1\t0\t0\na.zig", rows.items[0].message.body);
+    }
+    try std.testing.expectEqualStrings("VERDE_DIFF_V2\nFILE\t5\t2\t0\t0\na.zig", rows.items[0].message.body);
+}
+
+test "a changed file keeps its patch when an update runs out of memory" {
+    const allocator = std.testing.allocator;
+    var rows: std.ArrayListUnmanaged(Row) = .empty;
+    defer freeRows(allocator, &rows);
+    var files: std.ArrayListUnmanaged(DiffFile) = .empty;
+    defer freeDiffFiles(allocator, &files);
+    var partial: std.ArrayListUnmanaged(u8) = .empty;
+    var snapshot = false;
+    try applyDiffEvent(allocator, &rows, &files, &snapshot, "{\"files\":[{\"path\":\"a.zig\",\"patch\":\"+one\"}]}", &partial, "codex");
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index });
+        if (applyDiffEvent(failing.allocator(), &rows, &files, &snapshot, "{\"files\":[{\"path\":\"a.zig\",\"patch\":\"+two\"}]}", &partial, "codex")) |_| break else |err| try std.testing.expectEqual(error.OutOfMemory, err);
+        const patch = files.items[0].patch.?;
+        try std.testing.expect(std.mem.eql(u8, patch, "+one") or std.mem.eql(u8, patch, "+two"));
+    }
+    try std.testing.expectEqualStrings("+two", files.items[0].patch.?);
 }

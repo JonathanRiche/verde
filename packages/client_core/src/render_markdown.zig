@@ -1,12 +1,16 @@
 //! Compact zig_markdown projection with source-byte ranges and inert citations.
+//! The daemon links this file on its own to find the files a message shares
+//! (desktop daemon/companion_files.zig), so it imports nothing else of the core.
 const std = @import("std");
 const md = @import("zig_markdown");
-const rendering = @import("rendering.zig");
 const file_citation = @import("verde_remote").file_citation;
 const mentions = @import("verde_remote").mentions;
 const A = std.mem.Allocator;
-const Error = rendering.Error;
-const eq = rendering.eq;
+const Error = error{ OutOfMemory, InvalidInput, ResourceLimit };
+
+fn eq(a: []const u8, b: []const u8) bool {
+    return std.mem.eql(u8, a, b);
+}
 
 /// `end_line` is set only for a range (`#L10-L20`, `:10-20`) and is never before `line`.
 pub const Citation = struct { path: []const u8, line: ?usize = null, end_line: ?usize = null };

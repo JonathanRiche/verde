@@ -410,7 +410,7 @@ struct CompanionSheet: View {
 
     private func content(_ active: CompanionRow) -> some View {
         VStack(spacing: 0) {
-            CompanionHeader(model: model, browse: browse, live: live, entry: active,
+            CompanionHeader(model: model, browse: browse, live: live, entry: active, hostMatches: hostMatches, canAddCompanion: canAddCompanion,
                             identity: navBarHidden ? identityButton(active) : nil,
                             panel: $surface.panel, showHome: showHome,
                             newCompanion: startCreating, selectCompanion: selectCompanion,
@@ -724,6 +724,10 @@ private struct CompanionHeader: View {
     let browse: BrowseModel
     let live: LiveVoice
     let entry: CompanionRow
+    /// False while the phone switches computers: the old one's companion can have the same id.
+    let hostMatches: Bool
+    /// Some paired computer has room for another companion.
+    let canAddCompanion: Bool
     /// The avatar and name; nil while the navigation bar above holds them, right after Back.
     var identity: CompanionIdentityButton? = nil
     @Binding var panel: CompanionPanel?
@@ -754,7 +758,7 @@ private struct CompanionHeader: View {
         let working = (presence.state == .working || presence.state == .thinking) && running == 0
         let connected = presence.connected
         let online = browse.state.host?.phase == "ready" && browse.state.networkAvailable
-        let liveState = companionLiveButtonState(phase: live.phase, liveSupported: live.supported, online: online, isActive: model.active?.id == entry.id)
+        let liveState = companionLiveButtonState(phase: live.phase, liveSupported: live.supported, online: online, isActive: hostMatches && model.active?.id == entry.id)
         let suffix = companionHeaderSuffix(model)
         let target = companionHeaderPanel(needsYou: needs, running: running, working: working,
                                           failed: presence.failure, connected: connected, failedChats: model.failedCount)
@@ -820,7 +824,7 @@ private struct CompanionHeader: View {
             }
             Menu {
                 Button(action: newCompanion) { Label("New companion", systemImage: "plus") }
-                    .disabled(model.list?.isFull == true)
+                    .disabled(!canAddCompanion)
                     .accessibilityIdentifier("companion-new-companion")
                 Button(action: showScheduled) { Label("Scheduled tasks…", systemImage: "clock") }
                 Button(action: showHome) { Label("All activity", systemImage: "list.bullet.rectangle") }
@@ -1283,7 +1287,10 @@ struct CompanionConversation: View {
             model?.setVisible(true)
             takeStarter()
             takeVoicePrompt()
+            takeSharedDraft()
         }
+        // Shared into while this conversation is already on screen.
+        .onReceive(NotificationCenter.default.publisher(for: .verdeChatHandoff)) { _ in takeSharedDraft() }
         .onDisappear {
             // A rebuilt screen shares the model (and may appear first): only the last one to go hides it.
             if let model, let surface, !surface.hide(model) { return }
@@ -1328,6 +1335,12 @@ struct CompanionConversation: View {
         let selection = model.input.displayedSelection
         return companionBrainName(provider: selection?.provider ?? model.thread?.thread.provider ?? "", models: view.catalogs.models,
                                   model: selection?.model, defaultLabel: view.catalogs.default_model_label)
+    }
+
+    /// The share sheet added to this chat's unsent draft: say so.
+    private func takeSharedDraft() {
+        guard let model, SharedDraftHandoff.take(host: hostID ?? browse.hostID, workspace: workspaceID, thread: threadID) else { return }
+        model.input.notice = ComposerModel.addedToDraft
     }
 
     /// The first message from before this chat existed: sent if the user had asked to, else a draft.

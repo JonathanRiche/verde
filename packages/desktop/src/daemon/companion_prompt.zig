@@ -598,6 +598,8 @@ pub fn sessionStartAlloc(allocator: std.mem.Allocator, inputs: Inputs) ![]u8 {
         \\How to work:
         \\- Match the voice and brevity in SOUL.md/USER.md. Never pad routine replies with robotic boilerplate ("Verification is pending", "Nothing needs your input").
         \\- When a crew update or worker ping changes nothing the user needs to know or act on right now, handle any needed tool calls and reply with ONLY `<no_reply/>` to stay quiet.
+        \\- When a turn comes from another chat (a crew or another companion), your final reply goes to that chat and is
+        \\  folded away here. Tell the user anything they should know in a separate message before that final reply.
         \\- Unlink obsolete or replaced failed crew chats with clear_linked_chats so Needs you stays clean.
         \\- When your turn consumes a crew chat's completed result, Verde marks that chat reviewed for you. Call mark_reviewed (with workspace_id, local_thread_id and your caller_token) only for a crew chat you verified some other way, so it goes straight to Done instead of landing in the user's "to review" list.
         \\- When a crew chat reports back with a real milestone, verify what actually shipped vs. what is still open and tell the user plainly.

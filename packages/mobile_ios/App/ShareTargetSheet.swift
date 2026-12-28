@@ -41,6 +41,7 @@ struct ShareTargetSheet: View {
     @State private var sending = false
     @State private var sendError: String?
     @State private var thumbnails: [String: UIImage] = [:]
+    @State private var leftover = ShareLeftover()
 
     init(
         batch: SharedShareBatch,
@@ -183,7 +184,8 @@ struct ShareTargetSheet: View {
                                     batch: batch,
                                     destination: target,
                                     text: text,
-                                    items: currentItems
+                                    items: currentItems,
+                                    leftover: leftover
                                 )
                                 sending = false
                                 if let err {
@@ -381,13 +383,30 @@ struct ShareTargetSheet: View {
     }
 }
 
+/// Draft revisions, by destination, that this share left behind when it couldn't be sent: they hold
+/// its own message and files, so trying again replaces them instead of adding to them.
+final class ShareLeftover {
+    var revisions: [String: String] = [:]
+}
+
+/// The draft's text, a blank line, then the shared message; just the one that isn't empty otherwise.
+func sharedDraftText(_ draft: String, _ message: String) -> String {
+    if message.isEmpty { return draft }
+    var before = Substring(draft)
+    while before.last?.isWhitespace == true { before.removeLast() }
+    return before.isEmpty ? message : "\(before)\n\n\(message)"
+}
+
+/// Sends a shared batch to a chat. A chat with an unsent draft gets the message and files added to
+/// that draft instead, and nothing is sent. Returns nil on success or an error for the user.
 @MainActor
-private func sendSharedBatch(
+func sendSharedBatch(
     hosts: HostsModel,
     batch: SharedShareBatch,
     destination: ShareDestination,
     text: String,
-    items: [SharedShareItemManifest]
+    items: [SharedShareItemManifest],
+    leftover: ShareLeftover = ShareLeftover()
 ) async -> String? {
     guard let host = hosts.session(destination.hostID)?.host else {
         return "Couldn't reach \(destination.hostLabel)."
@@ -416,18 +435,48 @@ private func sendSharedBatch(
         return "\(destination.hostLabel) is offline. Connect and try again."
     }
 
+    func isLeftover(_ view: ChatComposerView) -> Bool { leftover.revisions[destination.id] == view.draft.revision }
+    func hasDraft(_ view: ChatComposerView) -> Bool {
+        !isLeftover(view) && (!view.draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+            !view.draft.attachments.isEmpty || view.reply != nil)
+    }
+    /// Why this draft can't be decided on yet; until the host answers, a message on its way still is the draft.
+    func undecided(_ view: ChatComposerView) -> String? {
+        if view.send_operation?.state == "pending" { return "\(destination.title) is still sending your last message. Try again in a moment." }
+        return view.draft.persisted || isLeftover(view) ? nil : "Couldn't read your draft in \(destination.title). Open that chat and try again."
+    }
+    if let problem = undecided(initialComposer) { return problem }
+
+    // Checked before any file is handed over: over a limit, the draft and the core's files stay as they are.
+    let addingToDraft = hasDraft(initialComposer)
+    let already = Set(initialComposer.draft.attachments.map(\.local_id))
+    let newItems = addingToDraft ? items.filter { !already.contains($0.id) } : items
+    if addingToDraft, already.count + newItems.count > SharedAttachmentSupport.maxItems {
+        return "Your draft in \(destination.title) already has \(already.count) of the \(SharedAttachmentSupport.maxItems) attachments a message can have. Remove some and try again."
+    }
+    var totalBytes = initialComposer.draft.attachments.reduce(0) { $0 + (Int($1.byte_size) ?? 0) }
+    var staged: [String] = []
+    /// Not added: frees the files handed over for it, unless a draft holds them after all.
+    func notAdded(_ message: String) async -> String {
+        guard addingToDraft, !staged.isEmpty, let view = await queryShareComposer(host: host, selector: composerSelector) else { return message }
+        for id in staged where !view.draft.attachments.contains(where: { $0.local_id == id }) {
+            try? await host.send(.draft_attachment_chunk(EventDraftAttachmentChunk(now_ms: 0, wall_time_ms: 0, local_id: id, offset: 0, data_base64: "")))
+        }
+        return message
+    }
+
     var inputs: [AttachmentInput] = []
-    for item in items {
+    for item in newItems {
         let url = batch.fileURL(for: item)
         guard let raw = try? Data(contentsOf: url), !raw.isEmpty else {
-            return "Couldn't read \(item.name)."
+            return await notAdded("Couldn't read \(item.name).")
         }
         let uploadData: Data
         let uploadMime: String
         let uploadName: String
         if item.kind == .image {
             guard let uiImage = UIImage(data: raw), let encoded = composerImage(uiImage) else {
-                return "Couldn't prepare \(item.name)."
+                return await notAdded("Couldn't prepare \(item.name).")
             }
             uploadData = encoded
             uploadMime = "image/jpeg"
@@ -436,21 +485,27 @@ private func sendSharedBatch(
             LocalAttachmentPreviews.shared.put(item.id, encoded)
         } else {
             if raw.count > SharedAttachmentSupport.maxFileBytes {
-                return "\(item.name) is over the 25 MB limit."
+                return await notAdded("\(item.name) is over the 25 MB limit.")
             }
             uploadData = raw
             uploadMime = item.mime
             uploadName = item.name
         }
 
+        totalBytes += uploadData.count
+        if addingToDraft, totalBytes > SharedAttachmentSupport.maxDraftBytes {
+            return await notAdded("Your draft in \(destination.title) and these files are over 100 MB together. Remove some and try again.")
+        }
+
         let b64: String
         if uploadData.count <= SharedAttachmentSupport.inlineThresholdBytes {
             b64 = uploadData.base64EncodedString()
         } else {
+            staged.append(item.id)
             do {
                 try await stageDraftAttachmentBytes(host: host, localID: item.id, data: uploadData)
             } catch {
-                return "Couldn't stage \(item.name)."
+                return await notAdded("Couldn't stage \(item.name).")
             }
             b64 = ""
         }
@@ -461,6 +516,37 @@ private func sendSharedBatch(
             byte_size: String(uploadData.count),
             bytes_base64: b64
         ))
+    }
+
+    // Handing the files over takes a while: decide on the draft as the core has it now.
+    guard let composer = await awaitShareComposerReady(host: host, selector: composerSelector) else {
+        return await notAdded("Couldn't attach files to that chat.")
+    }
+    if let problem = undecided(composer) { return await notAdded(problem) }
+    if hasDraft(composer) {
+        // What the draft already has goes back by reference (no bytes): the core keeps it, and the reply quote.
+        let kept = composer.draft.attachments.map {
+            AttachmentInput(local_id: $0.local_id, name: $0.name, mime: $0.mime, byte_size: $0.byte_size, bytes_base64: "")
+        }
+        let keptIDs = Set(kept.map(\.local_id))
+        let addedBefore = batch.items.contains { keptIDs.contains($0.id) }
+        let op = await dispatchShareIntent(host: host) { id in
+            .draft_set(EventDraftSet(
+                now_ms: 0,
+                wall_time_ms: 0,
+                intent_id: id,
+                workspace_id: destination.workspaceID,
+                thread_id: destination.threadID,
+                text: addedBefore ? composer.draft.text : sharedDraftText(composer.draft.text, text),
+                attachments: kept + inputs.filter { !keptIDs.contains($0.local_id) }
+            ))
+        }
+        guard let op, op.state != "failed" else {
+            return await notAdded(op?.error?.message ??
+                "This doesn't fit in your draft in \(destination.title), so nothing was added. Shorten the message or remove a file.")
+        }
+        SharedDraftHandoff.put(host: destination.hostID, workspace: destination.workspaceID, thread: destination.threadID)
+        return nil
     }
 
     let draftOp = await dispatchShareIntent(host: host) { id in
@@ -474,13 +560,15 @@ private func sendSharedBatch(
             attachments: inputs
         ))
     }
+    let updatedComposer = await queryShareComposer(host: host, selector: composerSelector) ?? composer
+    leftover.revisions[destination.id] = updatedComposer.draft.revision
     guard let draftOp, draftOp.state != "failed" else {
         return draftOp?.error?.message ?? "Couldn't attach files to that chat."
     }
 
-    let updatedComposer = await queryShareComposer(host: host, selector: composerSelector) ?? initialComposer
     let threadView = await queryShareThread(host: host, selector: threadSelector)
-    let running = threadView?.turn != nil
+    // A finished turn stays on the view; only a live one takes a queued follow-up.
+    let running = threadView?.turn.map { activeTurn($0.status) } ?? false
     let revision = updatedComposer.draft.revision
 
     let sendOp = await dispatchShareIntent(host: host) { id in
@@ -514,7 +602,7 @@ private func sendSharedBatch(
 private func awaitShareComposerReady(host: CoreHost, selector: String) async -> ChatComposerView? {
     let deadline = ContinuousClock.now.advanced(by: .seconds(6))
     while ContinuousClock.now < deadline {
-        if let view = await queryShareComposer(host: host, selector: selector), view.draft.persisted {
+        if let view = await queryShareComposer(host: host, selector: selector), view.draft.persisted, view.send_operation?.state != "pending" {
             return view
         }
         try? await Task.sleep(for: .milliseconds(60))

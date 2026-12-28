@@ -61,7 +61,7 @@ internal fun SubagentRoute(
         key = "transcript:${targetHost}:$workspaceId:$threadId",
         factory = viewModelFactory {
             initializer {
-                TranscriptModel(hosts, browse.state, workspaceId, threadId, targetHostId = hostId?.takeIf { it.isNotEmpty() })
+                TranscriptModel(hosts, browse.state, workspaceId, threadId, targetHostId = hostId?.takeIf { it.isNotEmpty() }, directRender = JniCoreBridge::renderQuery)
             }
         },
     )

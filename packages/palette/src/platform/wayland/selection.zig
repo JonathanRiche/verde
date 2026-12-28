@@ -169,7 +169,9 @@ pub fn Selection(comptime Offer: type, comptime Source: type) type {
         pub fn set(s: *Self, conn: *wire.Connection, gpa: std.mem.Allocator, src: Source, device: anytype, serial: u32, text: []const u8) !void {
             const owned = try gpa.create(Owned);
             errdefer gpa.destroy(owned);
-            owned.* = .{ .refs = 1, .bytes = try gpa.dupe(u8, text) };
+            const bytes = try gpa.dupe(u8, text);
+            errdefer gpa.free(bytes);
+            owned.* = .{ .refs = 1, .bytes = bytes };
             for (mime_types) |m| try src.offer(conn, m);
             try device.setSelection(conn, src, serial);
             if (s.source != 0) (@as(Source, @enumFromInt(s.source))).destroy(conn) catch {};
@@ -251,4 +253,27 @@ pub fn Selection(comptime Offer: type, comptime Source: type) type {
             j.* = .{};
         }
     };
+}
+
+test "Selection.set frees clipboard bytes when offer fails" {
+    const StubOffer = enum(u32) {
+        _,
+        pub fn destroy(_: @This(), _: *wire.Connection) !void {}
+    };
+    const StubSource = enum(u32) {
+        _,
+        pub fn offer(_: @This(), _: *wire.Connection, _: []const u8) !void {
+            return error.BrokenPipe;
+        }
+        pub fn destroy(_: @This(), _: *wire.Connection) !void {}
+    };
+    const StubDevice = struct {
+        pub fn setSelection(_: @This(), _: *wire.Connection, _: StubSource, _: u32) !void {}
+    };
+    var sel: Selection(StubOffer, StubSource) = .{};
+    var conn: wire.Connection = undefined;
+    try std.testing.expectError(
+        error.BrokenPipe,
+        sel.set(&conn, std.testing.allocator, @enumFromInt(1), StubDevice{}, 1, "clipboard payload"),
+    );
 }

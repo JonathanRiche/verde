@@ -94,13 +94,16 @@ export interface RowAttribution {
   body: string
 }
 
+/// The daemon writes "Agent" or "Agent · <chat title>" on prompts an agent sent.
+const isAgentAuthor = (author: unknown): author is string => typeof author === 'string' && (author === 'Agent' || author.startsWith('Agent · '))
+
 export interface Roster {
   nameOf: (companion_id: string) => string | undefined
   byThread: (thread_id: string) => { id: string; name: string } | undefined
 }
 
 export function attributeRow(
-  message: { message_id?: string; role: string; body: string; sender?: MessageSender | null },
+  message: { message_id?: string; role: string; author?: string; body: string; sender?: MessageSender | null },
   roster: Roster,
 ): RowAttribution {
   const fenced = parentSteer(message.body)
@@ -119,6 +122,9 @@ export function attributeRow(
       ? { who: 'companion', companion_id: owner.id, name: owner.name, steered: true, body }
       : { who: 'agent', companion_id: '', name: 'Agent', steered: true, body }
   }
+  if (message.role === 'user' && isAgentAuthor(message.author)) {
+    return { who: 'agent', companion_id: '', name: message.author!, steered: isSteerId(message.message_id), body }
+  }
   if (message.role === 'user') {
     return { who: 'you', companion_id: '', name: 'You', steered: isSteerId(message.message_id), body }
   }
@@ -127,17 +133,19 @@ export function attributeRow(
 
 /// The live user row a `chat.turn.tail` result announces for a turn another
 /// sender started (a companion or a scheduled routine): `user_prompt` keyed
-/// by `user_message_id`, attributed by `user_sender`. Human turns return null
+/// by `user_message_id`, attributed by `user_sender`, else by an agent's
+/// `user_author`. Human turns return null
 /// because the sending client already shows its own optimistic row. Live rows
 /// carry no timestamp.
 export function tailUserRow(
-  result: { user_message_id?: unknown; user_prompt?: unknown; user_sender?: unknown } | null | undefined,
+  result: { user_message_id?: unknown; user_prompt?: unknown; user_sender?: unknown; user_author?: unknown } | null | undefined,
   turn_id: string,
-): { message_id: string; role: 'user'; author: string; body: string; sender: MessageSender } | null {
+): { message_id: string; role: 'user'; author: string; body: string; sender?: MessageSender } | null {
   if (!result || typeof result.user_prompt !== 'string') return null
   const sender = parseSender(result.user_sender)
-  if (!sender) return null
+  if (!sender && !isAgentAuthor(result.user_author)) return null
   const message_id = typeof result.user_message_id === 'string' && result.user_message_id ? result.user_message_id : `${turn_id}-user`
+  if (!sender) return { message_id, role: 'user', author: result.user_author as string, body: result.user_prompt }
   const author = sender.kind === 'routine' ? routineLabel(sender.name) : sender.name || 'Companion'
   return { message_id, role: 'user', author, body: result.user_prompt, sender }
 }

@@ -167,16 +167,35 @@ fn notifyWindows(allocator: std.mem.Allocator, title: []const u8, body: []const 
 
 // Linux/BSD path: `notify-send` for the toast. The Verde chime is played
 // separately so we suppress the desktop's default notification sound.
+fn linuxNotifyArgv(buf: *[12][]const u8, title: []const u8, body: []const u8, icon_path: ?[]const u8, chime: Chime) []const []const u8 {
+    const urgency: []const u8 = if (chime == .@"error") "critical" else "normal";
+    // `-a Verde` sets the application name; `-i` sets the provider logo; `--`
+    // ends option parsing so titles or bodies starting with `-` are not treated as flags.
+    if (icon_path) |path| {
+        buf[0..12].* = .{ "notify-send", "-a", "Verde", "-u", urgency, "-h", "boolean:suppress-sound:true", "-i", path, "--", title, body };
+        return buf[0..12];
+    }
+    buf[0..10].* = .{ "notify-send", "-a", "Verde", "-u", urgency, "-h", "boolean:suppress-sound:true", "--", title, body };
+    return buf[0..10];
+}
+
 fn notifyLinux(allocator: std.mem.Allocator, title: []const u8, body: []const u8, icon_path: ?[]const u8, chime: Chime) void {
     if (!process_env.commandExists("notify-send")) return;
+    var buf: [12][]const u8 = undefined;
+    spawnDetached(allocator, linuxNotifyArgv(&buf, title, body, icon_path, chime));
+}
 
-    const urgency: []const u8 = if (chime == .@"error") "critical" else "normal";
-    // `-a Verde` sets the application name; `-i` sets the provider logo.
-    if (icon_path) |path| {
-        spawnDetached(allocator, &.{ "notify-send", "-a", "Verde", "-u", urgency, "-h", "boolean:suppress-sound:true", "-i", path, title, body });
-    } else {
-        spawnDetached(allocator, &.{ "notify-send", "-a", "Verde", "-u", urgency, "-h", "boolean:suppress-sound:true", title, body });
-    }
+test "notify-send argv terminates options before title and body" {
+    var buf: [12][]const u8 = undefined;
+    const with_icon = linuxNotifyArgv(&buf, "-title", "--body", "/tmp/icon.png", .done);
+    try std.testing.expectEqualStrings("--", with_icon[with_icon.len - 3]);
+    try std.testing.expectEqualStrings("-title", with_icon[with_icon.len - 2]);
+    try std.testing.expectEqualStrings("--body", with_icon[with_icon.len - 1]);
+
+    const no_icon = linuxNotifyArgv(&buf, "-title", "--body", null, .@"error");
+    try std.testing.expectEqualStrings("--", no_icon[no_icon.len - 3]);
+    try std.testing.expectEqualStrings("-title", no_icon[no_icon.len - 2]);
+    try std.testing.expectEqualStrings("--body", no_icon[no_icon.len - 1]);
 }
 
 fn playFileChime(allocator: std.mem.Allocator, sound_path: ?[]const u8) void {

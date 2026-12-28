@@ -98,6 +98,7 @@ test {
     _ = @import("state/sync.zig");
     _ = @import("state/companion_memory.zig");
     _ = @import("state/companion_skills.zig");
+    _ = @import("state/companion_files.zig");
     _ = @import("ui/companion_text_editor.zig");
     _ = @import("state/remote_companion_sync.zig");
     _ = @import("state/remote_companion_outbox.zig");
@@ -106,6 +107,8 @@ test {
     _ = @import("state/schedules_sync.zig");
     _ = @import("state/composer_mentions.zig");
     _ = @import("state/message_senders.zig");
+    _ = @import("state/crew_exchanges.zig");
+    _ = @import("ui/crew_exchange.zig");
     _ = @import("state/message_videos.zig");
     _ = @import("state/message_reactions.zig");
     _ = @import("ui/reaction_picker.zig");

@@ -454,7 +454,12 @@ pub fn handlePaletteMouseButton(state: *app_state.AppState, x: f32, y: f32, down
         tab_drag_source = null;
         tab_drag_target = null;
         tab_drag_active = false;
-        state.browser_controller.address_drag_active = false;
+        if (state.browser_controller.address_drag_active) {
+            state.browser_controller.address_drag_active = false;
+            if (addressSelectionRange(state, state.browserState().addressInput()) == null) {
+                clearAddressSelection(state);
+            }
+        }
         return dragged or rectContainsPoint(palette_toolbar_rect, x, y) or
             (state.browser_controller.inspector_menu_open and rectContainsPoint(palette_menu_rect, x, y));
     }
@@ -467,9 +472,10 @@ pub fn handlePaletteMouseButton(state: *app_state.AppState, x: f32, y: f32, down
 
         switch (hit.kind) {
             .address => {
+                const was_focused = state.browser_controller.address_focused;
                 focusAddress(state);
                 const address = state.browserState().addressInput();
-                const offset = cursorForAddressPoint(state, hit.rect, x);
+                const offset = cursorForAddressPointWithFocus(state, hit.rect, x, was_focused);
                 if (clicks >= 3) {
                     // Triple-click: select the whole URL — single-line field,
                     // no need for a line scan.
@@ -935,6 +941,10 @@ fn copyCurrentUrl(state: *app_state.AppState) void {
 fn pasteIntoAddress(state: *app_state.AppState) void {
     const text = state.readClipboardTextForPaste() orelse return;
     defer state.allocator.free(text);
+    pasteTextIntoAddress(state, text);
+}
+
+fn pasteTextIntoAddress(state: *app_state.AppState, text: []const u8) void {
     if (text.len == 0) return;
     _ = deleteAddressSelection(state);
     // Strip control chars (newlines from multi-line clipboard contents); the
@@ -1920,11 +1930,7 @@ fn renderPaletteAddressField(state: *app_state.AppState, rect: palette.Rect) voi
     // Horizontal scroll while editing keeps the caret visible in narrow panes.
     const cursor = if (focused) utf8PrefixLen(address, state.browser_controller.address_cursor) else 0;
     const prefix_w = if (focused) app_state.paletteUiTextPrefixWidth(address, font_size, cursor) else 0.0;
-    const caret_margin = theme.scaledUi(8.0);
-    const scroll_x: f32 = if (focused and text_rect.w > caret_margin and prefix_w > text_rect.w - caret_margin)
-        prefix_w - (text_rect.w - caret_margin)
-    else
-        0.0;
+    const scroll_x = addressScrollX(address, rect, font_size, focused, cursor);
 
     // Draw selection highlight underneath the text so glyphs read over it.
     if (focused) {
@@ -2080,7 +2086,10 @@ fn clearAddressSelection(state: *app_state.AppState) void {
 fn deleteAddressSelection(state: *app_state.AppState) bool {
     const browser_state = state.browserState();
     const address = browser_state.addressInput();
-    const sel = addressSelectionRange(state, address) orelse return false;
+    const sel = addressSelectionRange(state, address) orelse {
+        clearAddressSelection(state);
+        return false;
+    };
     const buffer = browser_state.addressBuffer();
     const current_len = address.len;
     std.mem.copyForwards(u8, buffer[sel.start .. current_len - (sel.end - sel.start)], buffer[sel.end..current_len]);
@@ -2168,12 +2177,29 @@ fn addressIndexForClick(address: []const u8, font_size: f32, rel: f32) usize {
     return address.len;
 }
 
+fn addressScrollX(address: []const u8, rect: palette.Rect, font_size: f32, focused: bool, raw_cursor: usize) f32 {
+    if (!focused) return 0.0;
+    const pad_x = theme.scaledUi(10.0);
+    const security_slot = theme.scaledUi(20.0);
+    const text_w = rect.w - pad_x * 2.0 - security_slot;
+    const caret_margin = theme.scaledUi(8.0);
+    if (text_w <= caret_margin) return 0.0;
+    const cursor = utf8PrefixLen(address, raw_cursor);
+    const prefix_w = app_state.paletteUiTextPrefixWidth(address, font_size, cursor);
+    return if (prefix_w > text_w - caret_margin) prefix_w - (text_w - caret_margin) else 0.0;
+}
+
 fn cursorForAddressPoint(state: *app_state.AppState, rect: palette.Rect, x: f32) usize {
-    const font_size = theme.scaledUi(14.0);
+    return cursorForAddressPointWithFocus(state, rect, x, state.browser_controller.address_focused);
+}
+
+fn cursorForAddressPointWithFocus(state: *app_state.AppState, rect: palette.Rect, x: f32, focused: bool) usize {
+    const font_size = theme.scaledUi(theme.ui.FONT_BODY);
     const pad_x = theme.scaledUi(10.0);
     const security_slot = theme.scaledUi(20.0);
     const address = state.browserState().addressInput();
-    const rel = @max(x - rect.x - pad_x - security_slot, 0.0);
+    const scroll_x = addressScrollX(address, rect, font_size, focused, state.browser_controller.address_cursor);
+    const rel = @max(x - rect.x - pad_x - security_slot + scroll_x, 0.0);
     return @min(addressIndexForClick(address, font_size, rel), address.len);
 }
 
@@ -2191,6 +2217,7 @@ fn insertAddressText(state: *app_state.AppState, text: []const u8) void {
     @memcpy(buffer[cursor .. cursor + insert_len], text[0..insert_len]);
     buffer[current_len + insert_len] = 0;
     state.browser_controller.address_cursor = cursor + insert_len;
+    clearAddressSelection(state);
 }
 
 fn deleteAddressBackward(state: *app_state.AppState) void {
@@ -2198,12 +2225,16 @@ fn deleteAddressBackward(state: *app_state.AppState) void {
     const buffer = browser_state.addressBuffer();
     const current_len = browser_state.addressInput().len;
     const cursor = utf8PrefixLen(browser_state.addressInput(), state.browser_controller.address_cursor);
-    if (cursor == 0) return;
+    if (cursor == 0) {
+        clearAddressSelection(state);
+        return;
+    }
     const previous = text_edit.prevBoundary(browser_state.addressInput(), cursor);
     const removed = cursor - previous;
     std.mem.copyForwards(u8, buffer[previous .. current_len - removed], buffer[cursor..current_len]);
     buffer[current_len - removed] = 0;
     state.browser_controller.address_cursor = previous;
+    clearAddressSelection(state);
 }
 
 fn deleteAddressForward(state: *app_state.AppState) void {
@@ -2211,12 +2242,16 @@ fn deleteAddressForward(state: *app_state.AppState) void {
     const buffer = browser_state.addressBuffer();
     const current_len = browser_state.addressInput().len;
     const cursor = utf8PrefixLen(browser_state.addressInput(), state.browser_controller.address_cursor);
-    if (cursor >= current_len) return;
+    if (cursor >= current_len) {
+        clearAddressSelection(state);
+        return;
+    }
     const next = text_edit.nextBoundary(browser_state.addressInput(), cursor);
     const removed = next - cursor;
     std.mem.copyForwards(u8, buffer[cursor .. current_len - removed], buffer[next..current_len]);
     buffer[current_len - removed] = 0;
     state.browser_controller.address_cursor = cursor;
+    clearAddressSelection(state);
 }
 
 fn isPrimaryModifierPressed(modifier_state: palette.event.Mods) bool {
@@ -2747,4 +2782,223 @@ test "browser stale menus cannot capture input before paint or after hiding" {
     resetPaletteHitCache();
     state.browser_controller.background_access = false;
     try std.testing.expect(!menuOpen(state));
+}
+
+test {
+    _ = @import("../state/cookie_import_controller.zig");
+}
+
+test "address bar click hit-testing matches rendered font size and horizontal scroll" {
+    var fixture: SuggestionTestFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const state = &fixture.state;
+    const long_url = "https://example.com/very/long/path/segment/one/two/three/four/five/six/seven/end";
+    state.browserState().setAddress(long_url);
+    state.browser_controller.address_focused = true;
+    state.browser_controller.address_cursor = long_url.len;
+
+    const rect: palette.Rect = .{ .x = 10.0, .y = 10.0, .w = 200.0, .h = 30.0 };
+    const font_size = theme.scaledUi(theme.ui.FONT_BODY);
+    const pad_x = theme.scaledUi(10.0);
+    const security_slot = theme.scaledUi(20.0);
+    const text_w = rect.w - pad_x * 2.0 - security_slot;
+    const total_w = app_state.paletteUiTextPrefixWidth(long_url, font_size, long_url.len);
+    try std.testing.expect(total_w > text_w);
+
+    // Clicking near the right edge of the scrolled address bar must land near the end of the URL.
+    const click_x = rect.x + pad_x + security_slot + text_w - theme.scaledUi(10.0);
+    const offset = cursorForAddressPoint(state, rect, click_x);
+    try std.testing.expect(offset >= long_url.len - 4);
+}
+
+const AddressBarEditFixture = struct {
+    const storage_mod = @import("../state/storage.zig");
+
+    tmp: std.testing.TmpDir = undefined,
+    storage: storage_mod.Storage = undefined,
+    state: app_state.AppState = undefined,
+    navigation: std.ArrayList(u8) = .empty,
+
+    fn init(self: *AddressBarEditFixture) !void {
+        const allocator = std.testing.allocator;
+        self.tmp = std.testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path_len = try self.tmp.dir.realPath(std.testing.io, &path_buf);
+        self.storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+        errdefer self.storage.deinit();
+        self.state = try app_state.AppState.init(allocator, &self.storage, .{}, .{
+            .gl_texture_uploads_enabled = false,
+            .browser_textures_enabled = true,
+        });
+        errdefer {
+            self.state.lifecycle.clearDirty();
+            self.state.deinit();
+        }
+        self.navigation = .empty;
+        errdefer self.navigation.deinit(allocator);
+
+        for (self.state.project_controller.projects.items) |*project| project.deinit(allocator);
+        self.state.project_controller.projects.clearRetainingCapacity();
+        var project = try app_state.Project.init(allocator, "browser-edit", "Browser edit", "/tmp/browser-edit", 0);
+        self.state.project_controller.projects.append(allocator, project) catch |err| {
+            project.deinit(allocator);
+            return err;
+        };
+        try self.state.project_controller.projects.items[0].workspace_layout.applyPersistedWorkspaceJson(allocator,
+            \\{"v":2,"next":2,"focused":1,"maximized":null,"panes":[
+            \\{"id":1,"kind":"browser","active_tab":0,"tabs":[{"url":"https://start.example/","title":"Start","history_index":0,"history":["https://start.example/"]}]}],
+            \\"root":{"leaf":1}}
+        );
+        self.state.browser_controller.runtime.controller.test_navigation_capture = &self.navigation;
+        try std.testing.expect(self.state.restoreWorkspacePaneFocus(0, 1));
+        self.navigation.clearRetainingCapacity();
+        browser_history_controller.hideBrowserSuggestions(&self.state);
+    }
+
+    fn deinit(self: *AddressBarEditFixture) void {
+        self.state.lifecycle.clearDirty();
+        self.state.deinit();
+        self.navigation.deinit(std.testing.allocator);
+        self.storage.deinit();
+        self.tmp.cleanup();
+    }
+};
+
+fn addressClickX(rect: palette.Rect, text: []const u8, offset: usize) f32 {
+    const font_size = theme.scaledUi(theme.ui.FONT_BODY);
+    const pad_x = theme.scaledUi(10.0);
+    const security_slot = theme.scaledUi(20.0);
+    return rect.x + pad_x + security_slot + app_state.paletteUiTextPrefixWidth(text, font_size, offset);
+}
+
+test "address bar click then typing keeps all typed characters" {
+    var fixture: AddressBarEditFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    defer resetPaletteHitCache();
+    const state = &fixture.state;
+
+    const addr_rect: palette.Rect = .{ .x = 10.0, .y = 5.0, .w = 300.0, .h = 30.0 };
+    resetPaletteHitCache();
+    palette_toolbar_rect = .{ .x = 0.0, .y = 0.0, .w = 400.0, .h = 40.0 };
+    addPaletteHit(addr_rect, .address);
+
+    state.browserState().setAddress("");
+    const x0 = addressClickX(addr_rect, "", 0);
+    try std.testing.expect(handlePaletteMouseButton(state, x0, 20.0, true, 1));
+    try std.testing.expect(handlePaletteMouseButton(state, x0, 20.0, false, 1));
+    try std.testing.expect(handlePaletteTextInput(state, "a"));
+    try std.testing.expect(handlePaletteTextInput(state, "b"));
+    try std.testing.expect(handlePaletteTextInput(state, "c"));
+    try std.testing.expect(handlePaletteTextInput(state, "d"));
+    try std.testing.expectEqualStrings("abcd", state.browserState().addressInput());
+
+    // Even if an edit arrives with a collapsed anchor still present (before mouse-up).
+    state.browser_controller.address_selection_anchor = state.browser_controller.address_cursor;
+    try std.testing.expect(handlePaletteTextInput(state, "e"));
+    try std.testing.expect(handlePaletteTextInput(state, "f"));
+    try std.testing.expectEqualStrings("abcdef", state.browserState().addressInput());
+}
+
+test "address bar click then paste then typing keeps pasted text" {
+    var fixture: AddressBarEditFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    defer resetPaletteHitCache();
+    const state = &fixture.state;
+
+    const addr_rect: palette.Rect = .{ .x = 10.0, .y = 5.0, .w = 300.0, .h = 30.0 };
+    resetPaletteHitCache();
+    palette_toolbar_rect = .{ .x = 0.0, .y = 0.0, .w = 400.0, .h = 40.0 };
+    addPaletteHit(addr_rect, .address);
+
+    state.browserState().setAddress("");
+    const x0 = addressClickX(addr_rect, "", 0);
+    try std.testing.expect(handlePaletteMouseButton(state, x0, 20.0, true, 1));
+    try std.testing.expect(handlePaletteMouseButton(state, x0, 20.0, false, 1));
+    pasteTextIntoAddress(state, "foo\nbar");
+    try std.testing.expect(handlePaletteTextInput(state, "z"));
+    try std.testing.expectEqualStrings("foobarz", state.browserState().addressInput());
+
+    // Collapsed anchor still set before paste must not leave pasted text selected.
+    state.browser_controller.address_selection_anchor = state.browser_controller.address_cursor;
+    pasteTextIntoAddress(state, "12");
+    try std.testing.expect(handlePaletteTextInput(state, "3"));
+    try std.testing.expectEqualStrings("foobarz123", state.browserState().addressInput());
+}
+
+test "address bar click in middle, Backspace, then typing preserves following text" {
+    var fixture: AddressBarEditFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    defer resetPaletteHitCache();
+    const state = &fixture.state;
+
+    const addr_rect: palette.Rect = .{ .x = 10.0, .y = 5.0, .w = 300.0, .h = 30.0 };
+    resetPaletteHitCache();
+    palette_toolbar_rect = .{ .x = 0.0, .y = 0.0, .w = 400.0, .h = 40.0 };
+    addPaletteHit(addr_rect, .address);
+
+    state.browserState().setAddress("abcd");
+    const x2 = addressClickX(addr_rect, "abcd", 2);
+    try std.testing.expect(handlePaletteMouseButton(state, x2, 20.0, true, 1));
+    try std.testing.expect(handlePaletteMouseButton(state, x2, 20.0, false, 1));
+    try std.testing.expectEqual(@as(usize, 2), state.browser_controller.address_cursor);
+
+    try std.testing.expect(handlePaletteKeyDown(state, &.{ .key = .backspace, .down = true }));
+    try std.testing.expectEqualStrings("acd", state.browserState().addressInput());
+    try std.testing.expect(handlePaletteTextInput(state, "X"));
+    try std.testing.expectEqualStrings("aXcd", state.browserState().addressInput());
+
+    // Delete with a collapsed anchor must not leave the next typed character selected either.
+    state.browser_controller.address_selection_anchor = state.browser_controller.address_cursor;
+    try std.testing.expect(handlePaletteKeyDown(state, &.{ .key = .delete, .down = true }));
+    try std.testing.expectEqualStrings("aXd", state.browserState().addressInput());
+    try std.testing.expect(handlePaletteTextInput(state, "Y"));
+    try std.testing.expect(handlePaletteTextInput(state, "Z"));
+    try std.testing.expectEqualStrings("aXYZd", state.browserState().addressInput());
+}
+
+test "address bar drag, double-click, triple-click, and Shift+arrows still select" {
+    var fixture: AddressBarEditFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    defer resetPaletteHitCache();
+    const state = &fixture.state;
+
+    const addr_rect: palette.Rect = .{ .x = 10.0, .y = 5.0, .w = 300.0, .h = 30.0 };
+    resetPaletteHitCache();
+    palette_toolbar_rect = .{ .x = 0.0, .y = 0.0, .w = 400.0, .h = 40.0 };
+    addPaletteHit(addr_rect, .address);
+
+    // Drag selection replaces the dragged range.
+    state.browserState().setAddress("abcd");
+    const x0 = addressClickX(addr_rect, "abcd", 0);
+    const x2 = addressClickX(addr_rect, "abcd", 2);
+    try std.testing.expect(handlePaletteMouseButton(state, x0, 20.0, true, 1));
+    handlePaletteMouseMotion(state, x2, 20.0);
+    try std.testing.expect(handlePaletteMouseButton(state, x2, 20.0, false, 1));
+    try std.testing.expect(handlePaletteTextInput(state, "Z"));
+    try std.testing.expectEqualStrings("Zcd", state.browserState().addressInput());
+
+    // Double-click selects a word.
+    state.browserState().setAddress("foo/bar");
+    const x_foo = addressClickX(addr_rect, "foo/bar", 1);
+    try std.testing.expect(handlePaletteMouseButton(state, x_foo, 20.0, true, 2));
+    try std.testing.expect(handlePaletteMouseButton(state, x_foo, 20.0, false, 2));
+    try std.testing.expect(handlePaletteTextInput(state, "baz"));
+    try std.testing.expectEqualStrings("baz/bar", state.browserState().addressInput());
+
+    // Triple-click selects the entire address.
+    try std.testing.expect(handlePaletteMouseButton(state, x_foo, 20.0, true, 3));
+    try std.testing.expect(handlePaletteMouseButton(state, x_foo, 20.0, false, 3));
+    try std.testing.expect(handlePaletteTextInput(state, "xy"));
+    try std.testing.expectEqualStrings("xy", state.browserState().addressInput());
+
+    // Shift+Left extends a selection from the caret.
+    try std.testing.expect(handlePaletteKeyDown(state, &.{ .key = .left, .down = true, .mod = .{ .shift = true } }));
+    try std.testing.expect(handlePaletteTextInput(state, "z"));
+    try std.testing.expectEqualStrings("xz", state.browserState().addressInput());
 }

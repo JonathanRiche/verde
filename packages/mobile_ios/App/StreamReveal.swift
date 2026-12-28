@@ -74,10 +74,9 @@ func splitStreamingMarkdown(_ text: String) -> (stable: String, tail: String) {
         if fenceChar == nil {
             if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
                 let ch = trimmed.first!
-                var count = 0
-                for c in trimmed where c == ch { count += 1 }
                 fenceChar = ch
-                fenceLen = count
+                // Only the run that opens the line: the text after it may hold the same character.
+                fenceLen = trimmed.prefix(while: { $0 == ch }).count
                 prevBlank = false
             } else if trimmed.isEmpty {
                 if !prevBlank, lineEnd < text.endIndex {
@@ -136,6 +135,9 @@ func transcriptTailKey(_ items: [TranscriptItem]) -> String {
             return key
         case .think(let row):
             key += "|t:\(row.id):\(row.body.utf16.count):\(row.delivery)"
+            return key
+        case .crewExchange(_, let rows):
+            key += "|x:\(rows.count):\(rows.last?.body.utf16.count ?? 0)"
             return key
         case .working, .approval:
             continue

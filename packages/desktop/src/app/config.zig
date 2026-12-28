@@ -1923,13 +1923,14 @@ fn parseTerminalLaunchProfile(allocator: std.mem.Allocator, value: std.json.Valu
     }
 
     const owned_label = allocator.dupe(u8, label) catch return null;
-    errdefer allocator.free(owned_label);
+    var owned = true;
+    defer if (owned) allocator.free(owned_label);
     var command = allocator.alloc([]u8, command_value.array.items.len) catch return null;
     var initialized: usize = 0;
-    errdefer {
+    defer if (owned) {
         for (command[0..initialized]) |arg| allocator.free(arg);
         allocator.free(command);
-    }
+    };
     for (command_value.array.items, 0..) |arg_value, index| {
         if (arg_value != .string) {
             log.warn("terminal profile command entries must be strings", .{});
@@ -1944,6 +1945,7 @@ fn parseTerminalLaunchProfile(allocator: std.mem.Allocator, value: std.json.Valu
         initialized += 1;
     }
 
+    owned = false;
     return .{ .label = owned_label, .command = command };
 }
 
@@ -2330,5 +2332,19 @@ test "tabs Always is the default; a legacy implicit automatic upgrades, explicit
         applyAppOverrides(std.testing.allocator, &loaded, saved.value);
         try std.testing.expectEqual(mode, loaded.workspace_tabs);
         try std.testing.expect(loaded.workspace_tabs_chosen);
+    }
+}
+
+test "parseTerminalLaunchProfile frees partial allocations when a command entry is invalid" {
+    const gpa = std.testing.allocator;
+    for ([_][]const u8{
+        \\{"label":"Dev","command":["echo",""]}
+        ,
+        \\{"label":"Dev","command":["echo",42]}
+        ,
+    }) |raw| {
+        var parsed = try parseTestRoot(raw);
+        defer parsed.deinit();
+        try std.testing.expect(parseTerminalLaunchProfile(gpa, parsed.value) == null);
     }
 }

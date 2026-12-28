@@ -170,6 +170,13 @@ data class ChatSkillUse(
 )
 
 @Serializable
+data class ChatRowCrewExchange(
+    val `id`: String,
+    val `name`: String = "",
+    val `thread_id`: String = "",
+)
+
+@Serializable
 data class ChatRow(
     val `id`: String,
     val `role`: String,
@@ -187,6 +194,7 @@ data class ChatRow(
     val `reactions`: List<ChatReaction> = emptyList(),
     val `reply_to`: ChatReplyTo? = null,
     val `skill_uses`: List<ChatSkillUse> = emptyList(),
+    val `crew_exchange`: ChatRowCrewExchange? = null,
 )
 
 @Serializable
@@ -204,6 +212,7 @@ data class ChatTurn(
     val `started_at_ms`: Long? = null,
     val `elapsed_ms`: Long = 0,
     val `stop_pending`: Boolean = false,
+    val `crew`: Boolean = false,
 )
 
 @Serializable
@@ -1883,6 +1892,27 @@ data class EventCompanionSkillRemove(
     val `intent_id`: String,
     val `id`: String,
     val `name`: String,
+) : Event()
+
+@Serializable
+@SerialName("companion_files_refresh")
+data class EventCompanionFilesRefresh(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `id`: String,
+    val `shared_by`: String = "",
+) : Event()
+
+@Serializable
+@SerialName("companion_files_more")
+data class EventCompanionFilesMore(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `id`: String,
 ) : Event()
 
 @Serializable
@@ -4203,6 +4233,47 @@ data class CompanionSkillsQuery(
     val `api_version`: Long,
     val `revision`: String,
     val `data`: CompanionSkillsView?,
+    val `error`: LocalError?,
+)
+
+@Serializable
+data class CompanionSharedFile(
+    val `key`: String,
+    val `kind`: String = "",
+    val `name`: String = "",
+    val `path`: String = "",
+    val `mime`: String = "",
+    val `size`: Long? = null,
+    val `shared_by`: String = "",
+    val `sender_name`: String = "",
+    val `shared_at_ms`: Long? = null,
+    val `earlier`: Boolean = false,
+    val `workspace_id`: String = "",
+    val `local_thread_id`: String = "",
+    val `message_id`: String = "",
+    val `image_index`: Long? = null,
+    val `attachment_id`: String = "",
+    val `state`: String = "",
+)
+
+@Serializable
+data class CompanionFilesView(
+    val `companion_id`: String = "",
+    val `shared_by`: String = "",
+    val `loaded`: Boolean = false,
+    val `loading`: Boolean = false,
+    val `loading_more`: Boolean = false,
+    val `supported`: Boolean = false,
+    val `has_more`: Boolean = false,
+    val `files`: List<CompanionSharedFile> = emptyList(),
+    val `error`: LocalError? = null,
+)
+
+@Serializable
+data class CompanionFilesQuery(
+    val `api_version`: Long,
+    val `revision`: String,
+    val `data`: CompanionFilesView?,
     val `error`: LocalError?,
 )
 

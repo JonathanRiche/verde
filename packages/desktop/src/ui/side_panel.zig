@@ -106,6 +106,7 @@ const CompanionMenuItem = union(enum) {
 /// Secondary companion tabs + workspace-scoped tools under "More ▾".
 const COMPANION_MORE_ITEMS = [_]CompanionMenuItem{
     .{ .companion = .{ .tab = .activity, .label = "Activity" } },
+    .{ .companion = .{ .tab = .files, .label = "Files" } },
     .{ .companion = .{ .tab = .rules, .label = "Rules" } },
     .{ .workspace = .{ .view = .changes, .label = "Changes" } },
     .{ .workspace = .{ .view = .files, .label = "Files" } },
@@ -480,6 +481,7 @@ fn companionMoreActiveLabel(state: *const runtime.AppState, view: SidePanelView)
     }
     return switch (state.companion_controller.full_tab) {
         .activity => "Activity",
+        .files => "Files",
         .rules => "Rules",
         else => null,
     };
@@ -1046,6 +1048,11 @@ pub fn handleHeaderKeyDown(state: *runtime.AppState, event: *const palette.event
         },
     }
     return true;
+}
+
+/// The More menu is open: it takes every press, on a row or to close.
+pub fn companionMoreMenuOpen(state: *const runtime.AppState) bool {
+    return companion_more_open and panel_rect != null and state.companionMainViewActive();
 }
 
 /// Clicks on the panel: chrome and resize grip first, then the selected
@@ -1629,16 +1636,16 @@ test "companion inspector tab model keeps every destination and keyboard target"
     }
     theme.applyTheme(1);
     companion_primary_shown = COMPANION_PRIMARY_TABS.len;
-    // Overflow menu exposes Activity, Rules, and workspace-scoped Changes/Files/Browser.
+    // Overflow menu exposes Activity, Files, Rules, and workspace-scoped Changes/Files/Browser.
     companion_more_open = false;
-    activateCompanionMoreItem(state, 2); // Changes
+    activateCompanionMoreItem(state, 3); // Changes
     try std.testing.expectEqual(companion_controller.InspectorPage.workspace, state.companion_controller.inspector_page);
     try std.testing.expectEqual(SidePanelView.changes, state.currentSidePanel().?.view);
     try std.testing.expectEqualStrings("Changes", companionMoreActiveLabel(state, .changes).?);
-    activateCompanionMoreItem(state, 3); // Files
+    activateCompanionMoreItem(state, 4); // Files
     try std.testing.expectEqual(SidePanelView.files, state.currentSidePanel().?.view);
     try std.testing.expectEqualStrings("Files", companionMoreActiveLabel(state, .files).?);
-    activateCompanionMoreItem(state, 4); // Browser
+    activateCompanionMoreItem(state, 5); // Browser
     try std.testing.expectEqual(SidePanelView.browser, state.currentSidePanel().?.view);
     try std.testing.expectEqualStrings("Browser", companionMoreActiveLabel(state, .browser).?);
     // Narrow < 560px workspace opens the inspector as a dismissible slide-over drawer.

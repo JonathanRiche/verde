@@ -68,7 +68,7 @@ final class CompanionsTabTests: XCTestCase {
         XCTAssertEqual(companionScopePill(limited, labels: labels), "↔ 3 workspaces")
         XCTAssertEqual(companionWorkingPill(3), "3 working")
         XCTAssertNil(companionWorkingPill(0))
-        XCTAssertEqual(CompanionMainTab.allCases.map(\.label), ["Chat", "Needs you", "Activity", "Routines", "Memory", "Skills", "Rules", "Crew"])
+        XCTAssertEqual(CompanionMainTab.allCases.map(\.label), ["Chat", "Needs you", "Activity", "Files", "Routines", "Memory", "Skills", "Rules", "Crew"])
     }
 
     func testCrewByWorkspace() {
@@ -217,6 +217,10 @@ final class CompanionsTabTests: XCTestCase {
         XCTAssertEqual(chips.map(\.text), ["✏️ Updated personality", "✏️ Renamed to Otto", "✏️ Changed its look",
                                             "✏️ Autonomy: Autonomous", "✓ Setup finished"])
         XCTAssertEqual(chips.map(\.memoryLink), [true, true, false, false, true])
+        for status in ["running", "pending", "in_progress", "cancelled", "denied", "error", "failed"] {
+            XCTAssertTrue(selfToolChips([toolRow("8", "verde · update_soul", status: status),
+                                         toolRow("9", "verde · set_autonomy", input: #"{"level":"steady"}"#, status: status)]).isEmpty, status)
+        }
     }
 
     func testSetupAndSelfChange() throws {

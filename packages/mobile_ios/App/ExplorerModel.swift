@@ -431,11 +431,18 @@ final class ExplorerModel: DiffRenderSource {
         intent { .workspace_changes_open(EventWorkspaceChangesOpen(now_ms: 0, wall_time_ms: 0, intent_id: $0, workspace_id: ws)) }
     }
 
+    /// Stops watching. Keeps the model until this is sent: the screen lets go of it on its way out,
+    /// and other queued intents end with it.
     func closeChanges() {
         guard watching else { return }
         watching = false
-        let ws = workspaceID
-        intent { .workspace_changes_close(EventWorkspaceChangesClose(now_ms: 0, wall_time_ms: 0, intent_id: $0, workspace_id: ws)) }
+        let previous = lane
+        lane = Task {
+            await previous?.value
+            guard await self.ensureConnected() else { return }
+            try? await self.sendEvent(.workspace_changes_close(EventWorkspaceChangesClose(
+                now_ms: 0, wall_time_ms: 0, intent_id: UUID().uuidString, workspace_id: self.workspaceID)))
+        }
     }
 
     func openPatch(root: String, path: String, full: Bool) {

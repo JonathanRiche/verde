@@ -1,10 +1,11 @@
-//! Companions R2 side panels for the companion screen: activity, memory,
-//! needs-you cards, private skills and the all-companion crew index, each its
-//! own selector (`companion_activity`, `companion_memory`,
+//! Companions R2 side panels for the companion screen: activity, shared files,
+//! memory, needs-you cards, private skills and the all-companion crew index, each
+//! its own selector (`companion_activity`, `companion_files`, `companion_memory`,
 //! `companion_needs_you`, `companion_skills`, `companion_crew_index`), plus the
 //! R2 actions (memory write/undo, skill write/remove, routine and
 //! workspace-access decisions, ask). Reads coalesce
-//! per key; a `companions` change re-reads every panel the platform has loaded.
+//! per key; a `companions` change re-reads every panel the platform has loaded
+//! except the shared files, whose pages would jump under the reader.
 //! Results share the `@companion` RPC tag; `companion.zig` forwards them here.
 //! Sans-IO: every step is an owned `/api/rpc` call.
 const std = @import("std");
@@ -14,6 +15,7 @@ const p = @import("projection.zig");
 const clone = @import("state_clone.zig");
 const c = @import("companion.zig");
 const SKILLS_CAPABILITY = @import("headless").protocol.COMPANION_SKILLS_CAPABILITY;
+const FILES_CAPABILITY = @import("headless").protocol.COMPANION_FILES_CAPABILITY;
 const add = @import("chat_catalogs.zig").append;
 const A = std.mem.Allocator;
 const V = std.json.Value;
@@ -33,6 +35,8 @@ pub const MAX_ASK_BYTES = 16 * 1024;
 pub const MAX_SKILLS = 64;
 pub const MAX_SKILL_NAME = 64;
 pub const MAX_SKILL_CONTENT = 64 * 1024;
+pub const FILES_PAGE = 40;
+pub const MAX_FILES = 1000;
 
 /// One activity line (`activity/*.jsonl`), newest first. Empty strings mean "not set".
 pub const ActivityEvent = struct {
@@ -109,6 +113,51 @@ pub const SkillsView = struct {
     skills: []const Skill = &.{},
     total: i64 = 0,
     opened: ?OpenedSkill = null,
+    @"error": ?h.LocalError = null,
+};
+/// One file or picture shared in the companion's chat (its latest share), newest first.
+pub const SharedFile = struct {
+    /// Stable identity, for list keys.
+    key: []const u8,
+    /// `path`, `image`, `attachment`, or newer.
+    kind: []const u8 = "",
+    name: []const u8 = "",
+    /// Absolute path on the companion's host for `path`, and for an `image` the host keeps no copy of
+    /// (open that one by its message and `image_index` all the same); else empty.
+    path: []const u8 = "",
+    /// Empty when unknown.
+    mime: []const u8 = "",
+    size: ?i64 = null,
+    /// `companion`, `user`, or `other` (then `sender_name` says who).
+    shared_by: []const u8 = "",
+    sender_name: []const u8 = "",
+    shared_at_ms: ?i64 = null,
+    /// Shared in an earlier conversation of this companion.
+    earlier: bool = false,
+    workspace_id: []const u8 = "",
+    local_thread_id: []const u8 = "",
+    message_id: []const u8 = "",
+    /// `image`: which of the message's images.
+    image_index: ?i64 = null,
+    /// `attachment`: its id, else empty.
+    attachment_id: []const u8 = "",
+    /// `available`, `missing`, or `elsewhere` (not a file this host serves: show the row only
+    /// when another paired device has `path`, else hide it).
+    state: []const u8 = "",
+};
+/// `supported` is false on a host without `companion.files.v1`: nothing is requested there.
+/// `loading` is the first page, `loading_more` a later one; after a failed later page the rows
+/// stay, `error` is set and `companion_files_more` tries again.
+pub const FilesView = struct {
+    companion_id: []const u8 = "",
+    /// The filter: empty (all), `companion` or `user`.
+    shared_by: []const u8 = "",
+    loaded: bool = false,
+    loading: bool = false,
+    loading_more: bool = false,
+    supported: bool = false,
+    has_more: bool = false,
+    files: []const SharedFile = &.{},
     @"error": ?h.LocalError = null,
 };
 /// One needs-you card. `kind` is `approval`, `routine_proposal`, `workspace_request`,
@@ -197,7 +246,7 @@ const Read = struct {
     rpc_id: ?u64 = null,
     intent_id: []const u8 = "",
     dirty: bool = false,
-    /// The read in flight is an older activity page to append.
+    /// The read in flight is an older page (activity, files) to append.
     older: bool = false,
     limit: u32 = DEFAULT_ACTIVITY_LIMIT,
 };
@@ -212,6 +261,10 @@ pub const State = struct {
     /// `supported` is filled in by `skillsView`.
     skills: SkillsView = .{},
     skill_edits: []const SkillEdit = &.{},
+    /// `supported` and `has_more` are filled in by `filesView`.
+    files: FilesView = .{},
+    /// Where the next page of `files` starts; empty when there is none.
+    files_cursor: []const u8 = "",
     needs_you: NeedsYouView = .{},
     crew_index: CrewIndexView = .{},
     /// Asks in flight, by intent id.
@@ -220,11 +273,12 @@ pub const State = struct {
     memory_read: Read = .{},
     skills_read: Read = .{},
     skill_open: Read = .{},
+    files_read: Read = .{},
     needs_read: Read = .{},
     crew_read: Read = .{},
 };
 
-const reads = [_][]const u8{ "companion_activity_refresh", "companion_memory_refresh", "companion_needs_you_refresh", "companion_crew_index_refresh", "companion_skills_refresh", "companion_skill_open" };
+const reads = [_][]const u8{ "companion_activity_refresh", "companion_memory_refresh", "companion_needs_you_refresh", "companion_crew_index_refresh", "companion_skills_refresh", "companion_skill_open", "companion_files_refresh", "companion_files_more" };
 const writes = [_][]const u8{ "companion_memory_write", "companion_memory_undo", "companion_skill_write", "companion_skill_remove", "companion_routine_resolve", "companion_access_resolve", "companion_self_change_resolve", "companion_decision_update", "companion_ask" };
 
 const ActivityRefresh = struct { id: []const u8, limit: ?u32 = null, before_ms: ?i64 = null };
@@ -232,6 +286,7 @@ const Id = struct { id: []const u8 };
 const NeedsRefresh = struct { id: ?[]const u8 = null };
 const MemoryWrite = struct { id: []const u8, file: []const u8, body: []const u8, expected_fingerprint: ?[]const u8 = null };
 const MemoryUndo = struct { id: []const u8, memory_id: []const u8 };
+const FilesRefresh = struct { id: []const u8, shared_by: []const u8 = "" };
 const SkillName = struct { id: []const u8, name: []const u8 };
 const SkillWrite = struct { id: []const u8, name: []const u8, content: []const u8, expected_fingerprint: ?[]const u8 = null };
 const RoutineResolve = struct { id: []const u8, schedule_id: []const u8, approve: bool };
@@ -253,7 +308,8 @@ pub fn receiptFields(context: []const u8) ?[]const u8 {
     if (eq(context, "companion_crew_index_refresh")) return "";
     if (eq(context, "companion_memory_write")) return "id file body expected_fingerprint";
     if (eq(context, "companion_memory_undo")) return "id memory_id";
-    if (eq(context, "companion_skills_refresh")) return "id";
+    if (eq(context, "companion_skills_refresh") or eq(context, "companion_files_more")) return "id";
+    if (eq(context, "companion_files_refresh")) return "id shared_by";
     if (eq(context, "companion_skill_open") or eq(context, "companion_skill_remove")) return "id name";
     if (eq(context, "companion_skill_write")) return "id name content expected_fingerprint";
     if (eq(context, "companion_routine_resolve")) return "id schedule_id approve";
@@ -267,8 +323,10 @@ pub fn receiptFields(context: []const u8) ?[]const u8 {
 pub fn validate(a: A, tag: []const u8, event: V) E!void {
     if (eq(tag, "companion_activity_refresh")) {
         _ = try h.decode(ActivityRefresh, a, event);
-    } else if (eq(tag, "companion_memory_refresh") or eq(tag, "companion_skills_refresh")) {
+    } else if (eq(tag, "companion_memory_refresh") or eq(tag, "companion_skills_refresh") or eq(tag, "companion_files_more")) {
         _ = try h.decode(Id, a, event);
+    } else if (eq(tag, "companion_files_refresh")) {
+        _ = try h.decode(FilesRefresh, a, event);
     } else if (eq(tag, "companion_skill_open") or eq(tag, "companion_skill_remove")) {
         _ = try h.decode(SkillName, a, event);
     } else if (eq(tag, "companion_skill_write")) {
@@ -336,6 +394,29 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, id: []const u8, event: V) E!v
             // Opening the skill on screen again reloads it; its text stays until the reply.
             if (!same) ps.skills.opened = .{ .name = r.name };
             return requestSkill(tx, id);
+        }
+        if (eq(tag, "companion_files_refresh")) {
+            const r = try h.decode(FilesRefresh, a, event);
+            if (!c.ref(r.id)) return c.receipt(tx, id, "failed", c.failure("not_found", "This companion no longer exists."));
+            if (!isValidFilesFilter(r.shared_by)) return c.receipt(tx, id, "failed", c.failure("invalid_params", "Choose all files, the companion's or yours."));
+            showFiles(tx, r.id, r.shared_by);
+            if (filesRefusal(&tx.state)) |err| {
+                // The panel says `unsupported` by itself.
+                if (filesSupported(&tx.state)) {
+                    ps.files.@"error" = err;
+                    tx.changed = true;
+                }
+                return c.receipt(tx, id, "failed", err);
+            }
+            if (ps.files.loading) return c.receipt(tx, id, "succeeded", null);
+            return requestFiles(tx, id, false);
+        }
+        if (eq(tag, "companion_files_more")) {
+            const r = try h.decode(Id, a, event);
+            if (filesRefusal(&tx.state)) |err| return c.receipt(tx, id, "failed", err);
+            // Nothing to add: a page is on its way, this was the last one, or another companion's list is shown.
+            if (!eq(ps.files.companion_id, r.id) or ps.files_read.rpc_id != null or ps.files_cursor.len == 0) return c.receipt(tx, id, "succeeded", null);
+            return requestFiles(tx, id, true);
         }
         // companion_activity_refresh
         const r = try h.decode(ActivityRefresh, a, event);
@@ -504,6 +585,8 @@ pub fn readResult(tx: *h.Transaction, r: rpc.Result) E!bool {
         try skillsRead(tx, r);
     } else if (ps.skill_open.rpc_id != null and ps.skill_open.rpc_id.? == r.id) {
         skillRead(tx, r);
+    } else if (ps.files_read.rpc_id != null and ps.files_read.rpc_id.? == r.id) {
+        try filesRead(tx, r);
     } else if (ps.needs_read.rpc_id != null and ps.needs_read.rpc_id.? == r.id) {
         try needsRead(tx, r);
     } else if (ps.crew_read.rpc_id != null and ps.crew_read.rpc_id.? == r.id) {
@@ -550,7 +633,7 @@ fn settle(r: *Read, loaded: bool, ready: bool) bool {
 
 pub fn active(s: *const c.State) bool {
     const ps = &s.panels;
-    return ps.activity.loaded or ps.memory.loaded or ps.skills.companion_id.len > 0 or ps.needs_you.loaded or ps.crew_index.loaded or ps.activity_read.rpc_id != null or ps.memory_read.rpc_id != null or ps.needs_read.rpc_id != null or ps.crew_read.rpc_id != null or ps.crew_index.last_asked != null;
+    return ps.activity.loaded or ps.memory.loaded or ps.skills.companion_id.len > 0 or ps.files.companion_id.len > 0 or ps.needs_you.loaded or ps.crew_index.loaded or ps.activity_read.rpc_id != null or ps.memory_read.rpc_id != null or ps.needs_read.rpc_id != null or ps.crew_read.rpc_id != null or ps.crew_index.last_asked != null;
 }
 
 pub fn query(a: A, state: *const h.State, selector: []const u8) E!?V {
@@ -558,6 +641,7 @@ pub fn query(a: A, state: *const h.State, selector: []const u8) E!?V {
     if (eq(selector, "companion_activity")) return try h.parseLimit(a, try h.encode(a, ps.activity), h.MAX_HTTP_INPUT);
     if (eq(selector, "companion_memory")) return try h.parseLimit(a, try h.encode(a, ps.memory), h.MAX_HTTP_INPUT);
     if (eq(selector, "companion_skills")) return try h.parseLimit(a, try h.encode(a, skillsView(state)), h.MAX_HTTP_INPUT);
+    if (eq(selector, "companion_files")) return try h.parseLimit(a, try h.encode(a, filesView(state)), h.MAX_HTTP_INPUT);
     if (eq(selector, "companion_needs_you")) return try h.parseLimit(a, try h.encode(a, ps.needs_you), h.MAX_HTTP_INPUT);
     if (eq(selector, "companion_crew_index")) return try h.parseLimit(a, try h.encode(a, ps.crew_index), h.MAX_HTTP_INPUT);
     return null;
@@ -569,6 +653,7 @@ pub fn scopes(a: A, before: *const h.State, after: *const h.State, host_changed:
     if (host_changed or !clone.equal(ActivityView, x.activity, y.activity)) try add([]const u8, a, out, "companion_activity");
     if (host_changed or !clone.equal(MemoryView, x.memory, y.memory)) try add([]const u8, a, out, "companion_memory");
     if (host_changed or !clone.equal(SkillsView, skillsView(before), skillsView(after))) try add([]const u8, a, out, "companion_skills");
+    if (host_changed or !clone.equal(FilesView, filesView(before), filesView(after))) try add([]const u8, a, out, "companion_files");
     if (host_changed or !clone.equal(NeedsYouView, x.needs_you, y.needs_you)) try add([]const u8, a, out, "companion_needs_you");
     if (host_changed or !clone.equal(CrewIndexView, x.crew_index, y.crew_index)) try add([]const u8, a, out, "companion_crew_index");
 }
@@ -1033,7 +1118,133 @@ fn nonEmpty(text: []const u8) ?[]const u8 {
     return if (text.len == 0) null else text;
 }
 
+// ---- Shared files ----
+
+const FILES_UNSUPPORTED = c.failure("unsupported", "Update Verde on this machine to see shared files.");
+
+fn filesSupported(state: *const h.State) bool {
+    for (state.rpc.runtime_capabilities) |name| if (eq(name, FILES_CAPABILITY)) return true;
+    return false;
+}
+
+/// Why nothing can be asked of this host. The caller already checked `chat:read`.
+fn filesRefusal(state: *const h.State) ?h.LocalError {
+    if (!filesSupported(state)) return FILES_UNSUPPORTED;
+    if (!c.scoped(state, "repository:read")) return c.failure("insufficient_scope", "This phone can't read files on this host.");
+    return null;
+}
+
+fn filesView(state: *const h.State) FilesView {
+    const ps = &state.companion.panels;
+    var view = ps.files;
+    view.supported = filesSupported(state);
+    view.has_more = ps.files_cursor.len > 0;
+    return view;
+}
+
+/// Points the panel at `companion_id` and a filter. Replies still on their way for another one are dropped.
+fn showFiles(tx: *h.Transaction, companion_id: []const u8, shared_by: []const u8) void {
+    const ps = &tx.state.companion.panels;
+    if (eq(ps.files.companion_id, companion_id) and eq(ps.files.shared_by, shared_by)) return;
+    drop(tx, &ps.files_read);
+    ps.files = .{ .companion_id = companion_id, .shared_by = shared_by };
+    ps.files_cursor = "";
+    tx.changed = true;
+}
+
+/// Asks for the page after the shown rows (`more`), or for the first one, which overtakes a later page in flight.
+fn requestFiles(tx: *h.Transaction, intent_id: []const u8, more: bool) E!void {
+    const ps = &tx.state.companion.panels;
+    const a = tx.allocator();
+    begin(tx, &ps.files_read, intent_id);
+    ps.files_read.older = more;
+    ps.files.loading = !more;
+    ps.files.loading_more = more;
+    ps.files.@"error" = null;
+    var params: std.json.ObjectMap = .empty;
+    try params.put(a, "id", .{ .string = ps.files.companion_id });
+    if (ps.files.shared_by.len > 0) try params.put(a, "shared_by", .{ .string = ps.files.shared_by });
+    try params.put(a, "limit", .{ .integer = FILES_PAGE });
+    if (more) try params.put(a, "cursor", .{ .string = ps.files_cursor });
+    ps.files_read.rpc_id = try rpc.request(tx, "companion.file.list", V{ .object = params }, c.read);
+}
+
+fn filesRead(tx: *h.Transaction, r: rpc.Result) E!void {
+    const ps = &tx.state.companion.panels;
+    const a = tx.allocator();
+    const more = ps.files_read.older;
+    const id = ps.files_read.intent_id;
+    ps.files_read = .{};
+    ps.files.loading = false;
+    ps.files.loading_more = false;
+    if (r.@"error") |e| {
+        ps.files.@"error" = namedFiles(e);
+        return c.receipt(tx, id, "failed", ps.files.@"error");
+    }
+    const v = r.value orelse .null;
+    if (p.get(v, "files") != .array) return unreadable(tx, id, &ps.files.@"error");
+    var files: std.ArrayList(SharedFile) = .empty;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    if (more) for (ps.files.files) |file| {
+        try files.append(a, file);
+        try seen.put(a, file.key, {});
+    };
+    for (p.rows(p.get(v, "files"))) |row| {
+        if (files.items.len >= MAX_FILES) break;
+        const key = p.s(row, "key");
+        const name = p.s(row, "name");
+        if (key.len == 0 or name.len == 0) continue;
+        // The first one is the latest share.
+        if ((try seen.getOrPut(a, key)).found_existing) continue;
+        try files.append(a, .{
+            .key = key,
+            .kind = p.s(row, "kind"),
+            .name = name,
+            .path = p.s(row, "path"),
+            .mime = p.s(row, "mime"),
+            .size = p.num(p.get(row, "size")),
+            .shared_by = p.s(row, "shared_by"),
+            .sender_name = p.s(row, "sender_name"),
+            .shared_at_ms = p.num(p.get(row, "shared_at_ms")),
+            .earlier = p.yes(p.get(row, "earlier")),
+            .workspace_id = p.s(row, "workspace_id"),
+            .local_thread_id = p.s(row, "local_thread_id"),
+            .message_id = p.s(row, "message_id"),
+            .image_index = p.num(p.get(row, "image_index")),
+            .attachment_id = p.s(row, "attachment_id"),
+            .state = p.s(row, "state"),
+        });
+    }
+    const next = p.s(v, "next_cursor");
+    // A cursor that doesn't advance would page forever.
+    const stuck = more and eq(next, ps.files_cursor);
+    ps.files_cursor = if (stuck or files.items.len >= MAX_FILES) "" else next;
+    ps.files.files = files.items;
+    ps.files.loaded = true;
+    c.receipt(tx, id, "succeeded", null);
+}
+
+/// The daemon's codes with this phone's own words (host text is never shown).
+fn namedFiles(e: h.LocalError) h.LocalError {
+    var out = c.named(e);
+    if (c.unsupported(e)) {
+        out.message = FILES_UNSUPPORTED.message;
+    } else if (eq(out.code, "invalid_params")) {
+        out.message = "The host rejected this request for files.";
+    } else if (eq(out.code, "cancelled") or eq(out.code, "offline") or eq(e.domain, "transport")) {
+        out.message = "Connect to the host to see shared files.";
+    } else if (!eq(out.code, "not_found")) {
+        out.message = "The host couldn't list shared files.";
+    }
+    return out;
+}
+
 // ---- Local rules ----
+
+/// All files, the companion's, or the user's.
+pub fn isValidFilesFilter(shared_by: []const u8) bool {
+    return shared_by.len == 0 or eq(shared_by, "companion") or eq(shared_by, "user");
+}
 
 /// 1..64 of `[a-z0-9-]` (the daemon's rule).
 pub fn isValidSkillName(name: []const u8) bool {

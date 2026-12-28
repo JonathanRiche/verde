@@ -22,6 +22,7 @@ pub const Feature = enum {
     interrupted_resume,
     mid_task_reply,
     companion_skills,
+    companion_files,
 
     pub fn capabilityName(self: Feature) []const u8 {
         return switch (self) {
@@ -34,6 +35,7 @@ pub const Feature = enum {
             .interrupted_resume => protocol.CHAT_INTERRUPTED_RESUME_CAPABILITY,
             .mid_task_reply => protocol.CHAT_MID_TASK_REPLY_CAPABILITY,
             .companion_skills => protocol.COMPANION_SKILLS_CAPABILITY,
+            .companion_files => protocol.COMPANION_FILES_CAPABILITY,
         };
     }
 
@@ -68,6 +70,7 @@ pub const Availability = struct {
     interrupted_resume: bool = false,
     mid_task_reply: bool = false,
     companion_skills: bool = false,
+    companion_files: bool = false,
 
     pub fn fromRuntimeCapabilities(names: []const []const u8) Availability {
         if (!contains(names, BASE_MARKER)) return .{};
@@ -83,6 +86,7 @@ pub const Availability = struct {
             .interrupted_resume = contains(names, Feature.interrupted_resume.capabilityName()),
             .mid_task_reply = contains(names, Feature.mid_task_reply.capabilityName()),
             .companion_skills = contains(names, Feature.companion_skills.capabilityName()),
+            .companion_files = contains(names, Feature.companion_files.capabilityName()),
         };
     }
 
@@ -99,6 +103,7 @@ pub const Availability = struct {
             .interrupted_resume => self.interrupted_resume,
             .mid_task_reply => self.mid_task_reply,
             .companion_skills => self.companion_skills,
+            .companion_files => self.companion_files,
         };
     }
 
@@ -120,6 +125,7 @@ pub const Availability = struct {
         if (self.interrupted_resume) bits |= 1 << 7;
         if (self.mid_task_reply) bits |= 1 << 9;
         if (self.companion_skills) bits |= 1 << 10;
+        if (self.companion_files) bits |= 1 << 11;
         return bits;
     }
 
@@ -136,6 +142,7 @@ pub const Availability = struct {
             .interrupted_resume = bits & (1 << 7) != 0,
             .mid_task_reply = bits & (1 << 9) != 0,
             .companion_skills = bits & (1 << 10) != 0,
+            .companion_files = bits & (1 << 11) != 0,
         };
     }
 };

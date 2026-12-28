@@ -16,6 +16,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import dev.verdeai.core.*
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -225,6 +226,37 @@ class ComposerMentionsTest {
         compose.onNodeWithText("Ask @Moss today").assertIsDisplayed()
     }
 
+    @Test fun markdownFallsBackToDirectRenderWhenCoreIsNullAndDoesNotCacheErrors() {
+        lateinit var model: TranscriptModel
+        var failNext = true
+        val nodes = listOf(
+            MarkdownNode("paragraph", 0uL, 7uL, children = listOf(MarkdownNode("text", 0uL, 7uL, text = "offline"))),
+        )
+        compose.runOnUiThread {
+            fun <T : ViewModel> factory(make: () -> T) = object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST") override fun <V : ViewModel> create(modelClass: Class<V>): V = make() as V
+            }
+            val hosts = ViewModelProvider(models, factory { HostsModel(store) { error("No host is opened") } })[HostsModel::class.java]
+            model = ViewModelProvider(models, factory {
+                TranscriptModel(hosts, MutableStateFlow(BrowseState(hostId = null)), WS, THREAD, directRender = {
+                    if (failNext) throw IllegalStateException("transient")
+                    CoreJson.encodeToString(MarkdownQuery(1, "1", MarkdownView(nodes), null)).encodeToByteArray()
+                })
+            })[TranscriptModel::class.java]
+        }
+
+        // A transient render error must not poison the LRU cache with RenderResult(null).
+        val failed = runBlocking { model.markdown("offline") }
+        assertNull(failed.value)
+        assertNull(model.cachedMarkdown("offline"))
+
+        // With core == null, directRender still parses Markdown and caches the successful AST.
+        failNext = false
+        val rendered = runBlocking { model.markdown("offline") }
+        assertEquals(nodes, rendered.value)
+        assertEquals(nodes, model.cachedMarkdown("offline")?.value)
+    }
+
     // ---- ComposerModel & ChatComposer picker, chips, and submit expansion ----
 
     @Test fun composerPicksMentionsRemovesChipAndExpandsOnSubmitWithoutCompanionAsk() {
@@ -370,6 +402,47 @@ class ComposerMentionsTest {
         assertTrue(model.composer.draftMentions.isEmpty())
     }
 
+    @Test fun clearIfUnchangedKeepsDraftWhenResetReturnsNull() {
+        val core = MentionFakeCore()
+        store.values[HostsModel.CATALOG_KEY] = CoreJson.encodeToString(HostCatalog(listOf(SavedHost("alpha", "Studio")), "alpha"))
+        lateinit var model: TranscriptModel
+        compose.runOnUiThread {
+            fun <T : ViewModel> factory(make: () -> T) = object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST") override fun <V : ViewModel> create(modelClass: Class<V>): V = make() as V
+            }
+            val hosts = ViewModelProvider(models, factory {
+                HostsModel(store) { saved ->
+                    CoreHost.create(Config(1, saved.id, saved.label, null, null, 1, "", 0uL), EffectExecutor(store, saved.id), core)
+                }
+            })[HostsModel::class.java]
+            model = ViewModelProvider(models, factory {
+                TranscriptModel(hosts, MutableStateFlow(BrowseState(hostId = "alpha")), WS, THREAD)
+            })[TranscriptModel::class.java]
+        }
+        compose.waitUntil(5_000) {
+            shadowOf(Looper.getMainLooper()).idle()
+            model.state.value.composer != null && model.state.value.thread != null
+        }
+
+        compose.runOnUiThread { model.composer.edit(TextFieldValue("!echo hi", TextRange(8))) }
+        compose.waitUntil(5_000) {
+            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(100))
+            model.state.value.composer?.draft?.text == "!echo hi"
+        }
+
+        // Core accepts confirmShell, then fails the draft-clearing setDraft("") so dispatch returns null.
+        core.failDraftText = ""
+        compose.runOnUiThread {
+            model.composer.confirmShell(ChatShellConfirmation("c1", "echo hi", "/w"), accept = true)
+        }
+        compose.waitUntil(5_000) {
+            shadowOf(Looper.getMainLooper()).idle()
+            !model.composer.busy && model.state.value.fatal
+        }
+
+        assertEquals("!echo hi", model.composer.field.text)
+    }
+
     @Test fun compactUserBubbleRendersMentionLinksViaMarkdown() {
         val ref = MentionRef(
             kind = MentionRefKind.companion,
@@ -434,6 +507,7 @@ class ComposerMentionsTest {
 
     private class MentionFakeCore(private val markdownNodes: List<MarkdownNode>? = null) : CoreBridge {
         val sentTexts = mutableListOf<String>()
+        var failDraftText: String? = null
         private var draft = ""
         private var rev = 1
         private var seq = 1
@@ -451,8 +525,12 @@ class ComposerMentionsTest {
             val decoded = CoreJson.decodeFromString(Event.serializer(), event.decodeToString())
             when (decoded) {
                 is EventDraftSet -> {
+                    if (failDraftText != null && decoded.text == failDraftText) throw RuntimeException("disconnected")
                     draft = decoded.text
                     rev++
+                    operations[decoded.intent_id] = Operation(decoded.intent_id, "succeeded", null)
+                }
+                is EventShellConfirm -> {
                     operations[decoded.intent_id] = Operation(decoded.intent_id, "succeeded", null)
                 }
                 is EventSend -> {

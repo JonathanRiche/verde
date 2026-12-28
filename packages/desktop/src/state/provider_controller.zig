@@ -1106,7 +1106,7 @@ pub fn requestFreshProviderReadinessCheck(self: anytype) u32 {
 fn spawnProviderReadinessCheck(self: anytype) void {
     self.provider_controller.readiness.mutex.lock();
     defer self.provider_controller.readiness.mutex.unlock();
-    if (self.provider_controller.readiness.status == .pending) return;
+    if (self.provider_controller.readiness.status != .idle) return;
 
     const allocator = std.heap.page_allocator;
     const pref_path = allocator.dupe(u8, self.storage.pref_path) catch return;
@@ -1270,7 +1270,12 @@ pub fn mcpEnableNotice(buf: []u8, installed: usize, conflicts: usize, failed: us
 fn syncMcpForNewProviders(self: anytype, snapshot: ProviderReadinessSnapshot) void {
     if (!self.app_config.mcp_integration_enabled) return;
     const sync = &self.provider_controller.mcp_sync;
-    if (sync.status != .idle) return;
+    sync.mutex.lock();
+    if (sync.status != .idle) {
+        sync.mutex.unlock();
+        return;
+    }
+    sync.mutex.unlock();
     const summary = self.settings_controller.mcp_summary;
     var wanted = false;
     for (MCP_CAPABLE_PROVIDERS) |provider| {
@@ -1286,10 +1291,19 @@ fn syncMcpForNewProviders(self: anytype, snapshot: ProviderReadinessSnapshot) vo
     }
     if (!wanted) return;
     const pref_path = std.heap.page_allocator.dupe(u8, self.storage.pref_path) catch return;
+    sync.mutex.lock();
+    if (sync.status != .idle) {
+        sync.mutex.unlock();
+        std.heap.page_allocator.free(pref_path);
+        return;
+    }
     sync.status = .pending;
+    sync.mutex.unlock();
     sync.worker = std.Thread.spawn(.{}, mcpSyncWorker, .{ sync, pref_path }) catch {
         std.heap.page_allocator.free(pref_path);
+        sync.mutex.lock();
         sync.status = .idle;
+        sync.mutex.unlock();
         return;
     };
 }
@@ -1555,7 +1569,7 @@ pub fn refreshOpencodeModelOptionsCacheAsync(self: anytype) void {
 
     self.provider_controller.opencode_model_cache.mutex.lock();
     defer self.provider_controller.opencode_model_cache.mutex.unlock();
-    if (self.provider_controller.opencode_model_cache.status == .pending) return;
+    if (self.provider_controller.opencode_model_cache.status != .idle) return;
 
     self.provider_controller.opencode_model_cache.status = .pending;
     self.provider_controller.opencode_model_cache.worker = spawnModelCacheWorker(
@@ -1574,7 +1588,7 @@ pub fn refreshCursorModelOptionsCacheAsync(self: anytype) void {
 
     self.provider_controller.cursor_model_cache.mutex.lock();
     defer self.provider_controller.cursor_model_cache.mutex.unlock();
-    if (self.provider_controller.cursor_model_cache.status == .pending) return;
+    if (self.provider_controller.cursor_model_cache.status != .idle) return;
 
     self.provider_controller.cursor_model_cache.status = .pending;
     self.provider_controller.cursor_model_cache.worker = spawnModelCacheWorker(
@@ -1593,7 +1607,7 @@ pub fn refreshClaudeModelOptionsCacheAsync(self: anytype) void {
 
     self.provider_controller.claude_model_cache.mutex.lock();
     defer self.provider_controller.claude_model_cache.mutex.unlock();
-    if (self.provider_controller.claude_model_cache.status == .pending) return;
+    if (self.provider_controller.claude_model_cache.status != .idle) return;
 
     self.provider_controller.claude_model_cache.status = .pending;
     self.provider_controller.claude_model_cache.worker = spawnModelCacheWorker(
@@ -1612,7 +1626,7 @@ pub fn refreshPiModelOptionsCacheAsync(self: anytype) void {
 
     self.provider_controller.pi_model_cache.mutex.lock();
     defer self.provider_controller.pi_model_cache.mutex.unlock();
-    if (self.provider_controller.pi_model_cache.status == .pending) return;
+    if (self.provider_controller.pi_model_cache.status != .idle) return;
 
     self.provider_controller.pi_model_cache.status = .pending;
     self.provider_controller.pi_model_cache.worker = spawnModelCacheWorker(
@@ -1631,7 +1645,7 @@ pub fn refreshFxModelOptionsCacheAsync(self: anytype) void {
 
     self.provider_controller.fx_model_cache.mutex.lock();
     defer self.provider_controller.fx_model_cache.mutex.unlock();
-    if (self.provider_controller.fx_model_cache.status == .pending) return;
+    if (self.provider_controller.fx_model_cache.status != .idle) return;
 
     self.provider_controller.fx_model_cache.status = .pending;
     self.provider_controller.fx_model_cache.worker = spawnModelCacheWorker(
@@ -1650,7 +1664,7 @@ pub fn refreshAntigravityModelOptionsCacheAsync(self: anytype) void {
 
     self.provider_controller.antigravity_model_cache.mutex.lock();
     defer self.provider_controller.antigravity_model_cache.mutex.unlock();
-    if (self.provider_controller.antigravity_model_cache.status == .pending) return;
+    if (self.provider_controller.antigravity_model_cache.status != .idle) return;
 
     self.provider_controller.antigravity_model_cache.status = .pending;
     self.provider_controller.antigravity_model_cache.worker = spawnModelCacheWorker(
@@ -1669,7 +1683,7 @@ pub fn refreshGrokModelOptionsCacheAsync(self: anytype) void {
 
     self.provider_controller.grok_model_cache.mutex.lock();
     defer self.provider_controller.grok_model_cache.mutex.unlock();
-    if (self.provider_controller.grok_model_cache.status == .pending) return;
+    if (self.provider_controller.grok_model_cache.status != .idle) return;
 
     self.provider_controller.grok_model_cache.status = .pending;
     self.provider_controller.grok_model_cache.worker = spawnModelCacheWorker(
@@ -1688,7 +1702,7 @@ pub fn refreshMuseModelOptionsCacheAsync(self: anytype) void {
 
     self.provider_controller.muse_model_cache.mutex.lock();
     defer self.provider_controller.muse_model_cache.mutex.unlock();
-    if (self.provider_controller.muse_model_cache.status == .pending) return;
+    if (self.provider_controller.muse_model_cache.status != .idle) return;
 
     self.provider_controller.muse_model_cache.status = .pending;
     self.provider_controller.muse_model_cache.worker = spawnModelCacheWorker(
@@ -1707,7 +1721,7 @@ pub fn refreshCodexModelOptionsCacheAsync(self: anytype) void {
 
     self.provider_controller.codex_model_cache.mutex.lock();
     defer self.provider_controller.codex_model_cache.mutex.unlock();
-    if (self.provider_controller.codex_model_cache.status == .pending) return;
+    if (self.provider_controller.codex_model_cache.status != .idle) return;
 
     self.provider_controller.codex_model_cache.status = .pending;
     self.provider_controller.codex_model_cache.worker = spawnModelCacheWorker(
@@ -1725,12 +1739,14 @@ pub fn duplicateReasoningVariantKeys(allocator: std.mem.Allocator, src: ?[]const
     const keys = src orelse return null;
     if (keys.len == 0) return null;
     const out = try allocator.alloc([:0]const u8, keys.len);
+    var initialized: usize = 0;
     errdefer {
-        for (out) |k| allocator.free(k);
+        for (out[0..initialized]) |k| allocator.free(k);
         allocator.free(out);
     }
     for (keys, 0..) |k, i| {
         out[i] = try allocator.dupeSentinel(u8, k, 0);
+        initialized += 1;
     }
     return out;
 }
@@ -2593,11 +2609,15 @@ pub fn loadCursorModelOptionsDiskCache(self: anytype) !void {
         errdefer if (reasoning_param_id) |param_id| self.allocator.free(param_id);
         const reasoning_values = if (option.reasoning_values) |values| blk: {
             const out = try self.allocator.alloc([:0]const u8, values.len);
+            var initialized: usize = 0;
             errdefer {
-                for (out) |v| self.allocator.free(v);
+                for (out[0..initialized]) |v| self.allocator.free(v);
                 self.allocator.free(out);
             }
-            for (values, 0..) |v, i| out[i] = try self.allocator.dupeSentinel(u8, v, 0);
+            for (values, 0..) |v, i| {
+                out[i] = try self.allocator.dupeSentinel(u8, v, 0);
+                initialized += 1;
+            }
             break :blk out;
         } else null;
         errdefer if (reasoning_values) |values| {
@@ -3026,4 +3046,93 @@ test "a chat keeps its OpenCode model when the list leaves it out" {
     normalizeCurrentOpencodeThreadModel(&stub);
     defer std.testing.allocator.free(stub.thread.model_ref.?);
     try std.testing.expectEqualStrings("opencode/a-free-model", stub.thread.model_ref.?);
+}
+
+test "spawnProviderReadinessCheck does not overwrite an uncollected completed check" {
+    const FakeState = struct {
+        provider_controller: State = .{},
+        storage: struct { pref_path: []const u8 = "" } = .{},
+        project_controller: struct { projects: struct { items: []const struct { path: []const u8 } = &.{} } = .{}, selected_index: usize = 0 } = .{},
+        dirty: usize = 0,
+        pub fn markDirty(self: *@This()) void {
+            self.dirty += 1;
+        }
+    };
+    var fake: FakeState = .{};
+    fake.provider_controller.readiness.status = .completed;
+    fake.provider_controller.readiness.generation = 7;
+
+    spawnProviderReadinessCheck(&fake);
+    try std.testing.expectEqual(ProviderReadinessStatus.completed, fake.provider_controller.readiness.status);
+    try std.testing.expectEqual(@as(u32, 7), fake.provider_controller.readiness.generation);
+}
+
+test "duplicateReasoningVariantKeys and cursor disk cache handle OOM without freeing uninitialized slices" {
+    const gpa = std.testing.allocator;
+    const keys = [_][:0]const u8{ "low", "medium", "high" };
+    var fail_index: usize = 0;
+    while (fail_index < 6) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_index });
+        const result = duplicateReasoningVariantKeys(failing.allocator(), &keys);
+        if (result) |owned| {
+            if (owned) |slice| {
+                for (slice) |k| failing.allocator().free(k);
+                failing.allocator().free(slice);
+            }
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
+
+    // Exercise loadCursorModelOptionsDiskCache OOM inside reasoning_values duplication.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = CURSOR_MODEL_CACHE_FILE_NAME,
+        .data =
+        \\[{"label":"Cursor Fast","value":"cursor-fast","fast_supported":true,"reasoning_param_id":"effort","reasoning_values":["low","medium","high"],"reasoning_requires_thinking":false}]
+        ,
+    });
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+
+    const FakeCursorState = struct {
+        allocator: std.mem.Allocator,
+        storage: struct { pref_path: []const u8 },
+        cursor_model_options: std.ArrayList(ModelOption) = .empty,
+
+        pub fn clearCursorModelOptions(self: *@This()) void {
+            for (self.cursor_model_options.items) |opt| {
+                self.allocator.free(opt.label);
+                if (opt.value) |v| self.allocator.free(v);
+                if (opt.cursor_reasoning_param_id) |p| self.allocator.free(p);
+                if (opt.cursor_reasoning_values) |vals| {
+                    for (vals) |v| self.allocator.free(v);
+                    self.allocator.free(vals);
+                }
+            }
+            self.cursor_model_options.clearRetainingCapacity();
+        }
+    };
+
+    var disk_fail: usize = 0;
+    while (disk_fail < 64) : (disk_fail += 1) {
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = disk_fail });
+        var fake: FakeCursorState = .{
+            .allocator = failing.allocator(),
+            .storage = .{ .pref_path = path_buf[0..path_len] },
+        };
+        defer {
+            fake.clearCursorModelOptions();
+            fake.cursor_model_options.deinit(failing.allocator());
+        }
+        const res = loadCursorModelOptionsDiskCache(&fake);
+        if (res) |_| {
+            try std.testing.expectEqual(@as(usize, 1), fake.cursor_model_options.items.len);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
 }

@@ -84,6 +84,9 @@ fn wipe(tx: *h.Transaction) E!void {
     tx.state.sync = .{};
     tx.state.chat = .{};
     tx.state.terminal = .{};
+    // The jobs stay: an open screen still waits for their results.
+    tx.state.manage = .{ .tasks = tx.state.manage.tasks };
+    tx.state.peer_intro = .{};
     tx.state.stale = false;
     tx.state.auth_state = "signing_out";
     try deleteRecord(tx);

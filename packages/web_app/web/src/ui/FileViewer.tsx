@@ -13,7 +13,12 @@ import { PdfPages } from './PdfPages'
 /// `path` is a host file; an `image` is a chat attachment the gateway already
 /// serves at `url` (it has no workspace path), as is `video`. `play` starts a video at once:
 /// set only when the user pressed a play button.
-type ViewerTarget = { path: string; play?: boolean } | { image: string; name: string } | { video: AttachedVideo; name: string; play: boolean } | SkillTarget
+type ViewerTarget =
+  | { path: string; play?: boolean }
+  | { image: string; name: string }
+  | { attachmentImage: string; load: () => Promise<FilePreview> }
+  | { video: AttachedVideo; name: string; play: boolean }
+  | SkillTarget
 /// A skill an agent opened, often outside every workspace: the caller reads
 /// it over RPC, so there is no file route and no download. `path` is display only.
 interface SkillTarget { skill: string; path: string; load: () => Promise<FilePreview> }
@@ -31,6 +36,10 @@ export function openFileViewer(path: string, play = false): void {
 
 export function openImageViewer(url: string, name: string): void {
   setViewerTarget({ image: url, name })
+}
+
+export function openAttachmentImageViewer(name: string, load: () => Promise<FilePreview>): void {
+  setViewerTarget({ attachmentImage: name, load })
 }
 
 export function openVideoViewer(video: AttachedVideo, play: boolean): void {
@@ -58,6 +67,7 @@ export function handleFileCitationClick(event: MouseEvent): void {
 export function FileViewer() {
   const [preview] = createResource(viewerTarget, async (target): Promise<FilePreview> =>
     'image' in target ? { kind: 'image', url: target.image }
+      : 'attachmentImage' in target ? target.load()
       : 'video' in target ? loadVideo(target.video.url)
       : 'skill' in target ? target.load()
       : loadFilePreview(target.path))
@@ -84,10 +94,20 @@ export function FileViewer() {
   return (
     <Show when={viewerTarget()}>
       {(target) => {
-        const path = () => { const current = target(); return 'skill' in current ? 'SKILL.md' : 'path' in current ? current.path : current.name }
+        const path = () => { const current = target(); return 'skill' in current ? 'SKILL.md' : 'path' in current ? current.path : 'attachmentImage' in current ? current.attachmentImage : current.name }
         const title = () => { const current = target(); return 'skill' in current ? current.skill : fileCitationName(path()) }
         const subtitle = () => { const current = target(); return 'path' in current ? current.path || 'Skill' : 'Chat attachment' }
-        const downloadUrl = () => { const current = target(); return 'image' in current ? current.image : 'video' in current ? current.video.download : 'skill' in current ? '' : workspaceFileUrl(current.path, true) }
+        const downloadUrl = () => {
+          const current = target()
+          if ('image' in current) return current.image
+          if ('attachmentImage' in current) {
+            const loaded = preview()
+            return loaded?.kind === 'image' ? loaded.url : ''
+          }
+          if ('video' in current) return current.video.download
+          if ('skill' in current) return ''
+          return workspaceFileUrl(current.path, true)
+        }
         const play = () => { const current = target(); return 'play' in current && current.play === true }
         return (
         <div class="anim-fade fixed inset-0 z-50 bg-black/55" onClick={close}>

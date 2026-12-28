@@ -619,6 +619,7 @@ internal class CompanionSession(private val core: CompanionCore, private val sco
     val activity = panel("companion_activity") { CoreJson.decodeFromJsonElement<CompanionActivityQuery>(it).data }
     val memory = panel("companion_memory") { CoreJson.decodeFromJsonElement<CompanionMemoryQuery>(it).data }
     val skills = panel("companion_skills") { CoreJson.decodeFromJsonElement<CompanionSkillsQuery>(it).data }
+    val files = panel("companion_files") { CoreJson.decodeFromJsonElement<CompanionFilesQuery>(it).data }
     val needsYou = panel("companion_needs_you") { CoreJson.decodeFromJsonElement<CompanionNeedsYouQuery>(it).data }
     val crewIndex = panel("companion_crew_index") { CoreJson.decodeFromJsonElement<CompanionCrewIndexQuery>(it).data }
 
@@ -626,6 +627,8 @@ internal class CompanionSession(private val core: CompanionCore, private val sco
     suspend fun refreshMemory(id: String) { dispatch { n, w, rid -> EventCompanionMemoryRefresh(now_ms = n, wall_time_ms = w, intent_id = rid, id = id) } }
     suspend fun refreshSkills(id: String) { dispatch { n, w, rid -> EventCompanionSkillsRefresh(now_ms = n, wall_time_ms = w, intent_id = rid, id = id) } }
     suspend fun openSkill(id: String, name: String) { dispatch { n, w, rid -> EventCompanionSkillOpen(now_ms = n, wall_time_ms = w, intent_id = rid, id = id, name = name) } }
+    suspend fun refreshFiles(id: String, sharedBy: String) { dispatch { n, w, rid -> EventCompanionFilesRefresh(now_ms = n, wall_time_ms = w, intent_id = rid, id = id, shared_by = sharedBy) } }
+    suspend fun moreFiles(id: String) { dispatch { n, w, rid -> EventCompanionFilesMore(now_ms = n, wall_time_ms = w, intent_id = rid, id = id) } }
     suspend fun refreshNeedsYou(id: String?) { dispatch { n, w, rid -> EventCompanionNeedsYouRefresh(now_ms = n, wall_time_ms = w, intent_id = rid, id = id) } }
     suspend fun refreshCrewIndex() { dispatch { n, w, rid -> EventCompanionCrewIndexRefresh(now_ms = n, wall_time_ms = w, intent_id = rid) } }
 
@@ -1098,6 +1101,7 @@ internal class CompanionModel(
     val activity: StateFlow<CompanionActivityView?> = panelOf { it.activity }
     val memory: StateFlow<CompanionMemoryView?> = panelOf { it.memory }
     val skills: StateFlow<CompanionSkillsView?> = panelOf { it.skills }
+    val files: StateFlow<CompanionFilesView?> = panelOf { it.files }
     val needsYouCards: StateFlow<CompanionNeedsYouView?> = panelOf { it.needsYou }
     val crewIndex: StateFlow<CompanionCrewIndexView?> = panelOf { it.crewIndex }
 
@@ -1105,6 +1109,10 @@ internal class CompanionModel(
     fun refreshMemory(id: String) { val s = session ?: return; scope.launch { s.refreshMemory(id) } }
     fun refreshSkills(id: String) { val s = session ?: return; scope.launch { s.refreshSkills(id) } }
     fun openSkill(id: String, name: String) { val s = session ?: return; scope.launch { s.openSkill(id, name) } }
+    fun refreshFiles(id: String, sharedBy: String) { val s = session ?: return; scope.launch { s.refreshFiles(id, sharedBy) } }
+    fun moreFiles(id: String) { val s = session ?: return; scope.launch { s.moreFiles(id) } }
+    /** Images attached to the messages behind the Files tab, which may be in earlier conversations. */
+    val sharedImages by lazy { AttachmentImages(scope, { core }, { state.value.hostId }) }
     fun refreshNeedsYou(id: String?) { val s = session ?: return; scope.launch { s.refreshNeedsYou(id) } }
     fun refreshCrewIndex() { val s = session ?: return; scope.launch { s.refreshCrewIndex() } }
     fun refreshCrew(workspaceId: String, threadId: String) { val s = session ?: return; scope.launch { s.refreshCrew(workspaceId, threadId) } }

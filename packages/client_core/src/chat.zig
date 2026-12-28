@@ -1723,7 +1723,7 @@ fn messageRow(a: A, message: store.Message, fallback: []const u8, delivery: []co
     for (message.files) |file| try add(m.Attachment, a, &items, .{ .local_id = file.path, .name = if (file.name.len > 0) file.name else baseName(file.path), .mime = file.mime, .byte_size = try decimal(a, file.byte_size), .reference = file.path, .status = "committed", .index = null });
     var uses: []const m.SkillUse = &.{};
     for (message.skill_uses) |use| try add(m.SkillUse, a, &uses, .{ .name = use.name, .path = use.path, .companion_id = use.companion_id, .open = use.open });
-    return .{ .skill_uses = uses, .message_id = if (message.message_id.len > 0) message.message_id else null, .id = if (message.message_id.len > 0) message.message_id else fallback, .role = message.role, .author = message.author, .body = message.body, .delivery = delivery, .created_at_ms = message.created_at_ms, .updated_at_ms = message.updated_at_ms, .attachments = items, .kind = if (message.tool_call_id != null) "tool" else "message", .tool = if (message.tool_call_id) |id| try toolView(a, id, message) else null, .sender = if (message.sender) |s| senderFrom(s.kind, s.companion_id, s.name, s.schedule_id) else null };
+    return .{ .skill_uses = uses, .message_id = if (message.message_id.len > 0) message.message_id else null, .id = if (message.message_id.len > 0) message.message_id else fallback, .role = message.role, .author = message.author, .body = message.body, .delivery = delivery, .created_at_ms = message.created_at_ms, .updated_at_ms = message.updated_at_ms, .attachments = items, .kind = if (message.tool_call_id != null) "tool" else "message", .tool = if (message.tool_call_id) |id| try toolView(a, id, message) else null, .sender = if (message.sender) |s| senderFrom(s.kind, s.companion_id, s.name, s.schedule_id) else null, .crew_exchange = if (message.crew_exchange) |x| crewExchangeFrom(x.id, x.name, x.thread_id) else null };
 }
 /// R6 `sender` (`{kind, companion_id, name}`) on a stored message, steer event or the tail's
 /// `user_sender`; null when absent (a human row).
@@ -1926,6 +1926,21 @@ fn replyToOf(v: V) ?m.ReplyTo {
     const quote = p.s(v, "quote");
     if (message_id.len == 0 or quote.len == 0) return null;
     return .{ .host_id = if (p.get(v, "host_id") == .string) p.s(v, "host_id") else null, .workspace_id = p.s(v, "workspace_id"), .thread_id = p.s(v, "thread_id"), .message_id = message_id, .quote = quote, .author = p.s(v, "author") };
+}
+/// Live rows that fold with their exchange, as the host marks stored ones: the prompt, the answer and
+/// plain tools. Steered updates, background tasks, questions and notices stay visible.
+fn foldsLive(row: m.Row) bool {
+    if (eq(row.role, "user")) return row.message_id == null;
+    return eq(row.role, "assistant") or store.foldsAsTool(row.author, row.body, row.tool != null);
+}
+/// `crew_exchange` on a stored message or the tail; null when absent or without an ID to group by.
+fn crewExchangeOf(v: V) ?m.CrewExchange {
+    if (v != .object) return null;
+    return crewExchangeFrom(p.s(v, "id"), p.s(v, "name"), p.s(v, "thread_id"));
+}
+fn crewExchangeFrom(id: []const u8, name: []const u8, thread_id: []const u8) ?m.CrewExchange {
+    if (id.len == 0) return null;
+    return .{ .id = id, .name = name, .thread_id = thread_id };
 }
 fn senderOf(v: V) ?m.Sender {
     if (v != .object) return null;
@@ -2209,10 +2224,16 @@ fn receiveTail(tx: *h.Transaction, i: usize, result: V) E!void {
     t.turn.?.status = status;
     t.turn.?.after_seq = try decimal(tx.allocator(), t.after_seq);
     t.turn.?.started_at_ms = p.num(p.get(result, "started_at_ms"));
+    t.turn.?.crew = if (eq(status, "completed")) p.yes(p.get(result, "quiet")) else p.get(result, "crew_exchange") == .object;
     if (p.get(result, "provider_thread_id") == .string) t.metadata.provider_thread_id = p.s(result, "provider_thread_id");
     try approvalFromTurn(tx, t, result);
     const user_sender = senderOf(p.get(result, "user_sender"));
     const user_reply_to = replyToOf(p.get(result, "user_reply_to"));
+    // The host drops this from the live turn as soon as the human writes in it.
+    const crew_exchange = crewExchangeOf(p.get(result, "crew_exchange"));
+    var was_marked = false;
+    for (t.overlay) |r| was_marked = was_marked or r.crew_exchange != null;
+    const crew_changed = was_marked != (crew_exchange != null);
     var has_user_row = false;
     // Only the initiating prompt has no message_id. Mid-task user rows have
     // their own event IDs and will be replayed in order with the agent's reply.
@@ -2221,7 +2242,7 @@ fn receiveTail(tx: *h.Transaction, i: usize, result: V) E!void {
         break;
     };
     const needs_replay = events_mutated or !eq(prev_status, status) or terminal(status) or t.overlay.len == 0 or
-        (!has_user_row and p.get(result, "user_prompt") == .string) or user_sender != null or user_reply_to != null or
+        (!has_user_row and p.get(result, "user_prompt") == .string) or user_sender != null or user_reply_to != null or crew_changed or
         p.s(result, "result_reply_text").len > 0 or p.get(result, "error_message") == .string;
     if (needs_replay) {
         var overlay_list: std.ArrayList(m.Row) = .empty;
@@ -2263,6 +2284,7 @@ fn receiveTail(tx: *h.Transaction, i: usize, result: V) E!void {
             };
             overlay_list.appendAssumeCapacity(row);
         }
+        for (overlay_list.items) |*r| r.crew_exchange = if (foldsLive(r.*)) crew_exchange else null;
         t.overlay = overlay_list.items;
     }
     t.@"error" = null;
@@ -2811,7 +2833,7 @@ pub fn pump(tx: *h.Transaction) E!void {
                 if (next == .null or (p.num(p.get(turn, "started_at_ms")) orelse 0) >= (p.num(p.get(next, "started_at_ms")) orelse 0)) next = turn;
             }
             if (next != .null) {
-                t.turn = .{ .turn_id = p.s(next, "turn_id"), .status = p.s(next, "status"), .started_at_ms = p.num(p.get(next, "started_at_ms")) };
+                t.turn = .{ .turn_id = p.s(next, "turn_id"), .status = p.s(next, "status"), .started_at_ms = p.num(p.get(next, "started_at_ms")), .crew = p.get(next, "crew_exchange") == .object };
                 t.events = &.{};
                 t.overlay = &.{};
                 t.after_seq = 0;
@@ -3127,7 +3149,7 @@ fn sameTurnView(a: ?m.Turn, b: ?m.Turn) bool {
     if (a == null or b == null) return false;
     const x = a.?;
     const y = b.?;
-    return eq(x.turn_id, y.turn_id) and eq(x.status, y.status) and x.started_at_ms == y.started_at_ms and x.stop_pending == y.stop_pending;
+    return eq(x.turn_id, y.turn_id) and eq(x.status, y.status) and x.started_at_ms == y.started_at_ms and x.stop_pending == y.stop_pending and x.crew == y.crew;
 }
 
 fn sameThreadView(a: Thread, b: Thread) bool {

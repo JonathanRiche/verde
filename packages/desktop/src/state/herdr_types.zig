@@ -64,16 +64,27 @@ pub const HerdrPaneLink = struct {
         cwd: ?[]const u8,
         title: ?[]const u8,
     ) !HerdrPaneLink {
+        const tab_copy = if (herdr_tab_id) |value| try allocator.dupe(u8, value) else null;
+        errdefer if (tab_copy) |value| allocator.free(value);
+        const pane_copy = if (herdr_pane_id) |value| try allocator.dupe(u8, value) else null;
+        errdefer if (pane_copy) |value| allocator.free(value);
+        const thread_copy = if (provider_thread_id) |value| try allocator.dupe(u8, value) else null;
+        errdefer if (thread_copy) |value| allocator.free(value);
+        const session_copy = if (provider_session_ref) |value| try allocator.dupe(u8, value) else null;
+        errdefer if (session_copy) |value| allocator.free(value);
+        const cwd_copy = if (cwd) |value| try allocator.dupe(u8, value) else null;
+        errdefer if (cwd_copy) |value| allocator.free(value);
+        const title_copy = if (title) |value| try allocator.dupe(u8, value) else null;
         return .{
             .verde_pane_id = verde_pane_id,
-            .herdr_tab_id = if (herdr_tab_id) |value| try allocator.dupe(u8, value) else null,
-            .herdr_pane_id = if (herdr_pane_id) |value| try allocator.dupe(u8, value) else null,
+            .herdr_tab_id = tab_copy,
+            .herdr_pane_id = pane_copy,
             .provider = provider,
             .presentation = presentation,
-            .provider_thread_id = if (provider_thread_id) |value| try allocator.dupe(u8, value) else null,
-            .provider_session_ref = if (provider_session_ref) |value| try allocator.dupe(u8, value) else null,
-            .cwd = if (cwd) |value| try allocator.dupe(u8, value) else null,
-            .title = if (title) |value| try allocator.dupe(u8, value) else null,
+            .provider_thread_id = thread_copy,
+            .provider_session_ref = session_copy,
+            .cwd = cwd_copy,
+            .title = title_copy,
             .updated_at_ms = unixTimestampMs(),
         };
     }
@@ -246,7 +257,9 @@ pub const HerdrWorkspaceLink = struct {
         if (parsed.value != .array) return;
         for (parsed.value.array.items) |entry| {
             if (entry != .object) continue;
-            const pane_id: WorkspacePaneId = @intCast(herdrJsonInt(entry.object.get("verde_pane_id") orelse .null) orelse continue);
+            const raw_pane_id = herdrJsonInt(entry.object.get("verde_pane_id") orelse .null) orelse continue;
+            if (raw_pane_id < 0 or raw_pane_id > std.math.maxInt(WorkspacePaneId)) continue;
+            const pane_id: WorkspacePaneId = @intCast(raw_pane_id);
             var link = try HerdrPaneLink.init(
                 allocator,
                 pane_id,
@@ -276,7 +289,11 @@ fn herdrJsonString(value: std.json.Value) ?[]const u8 {
 fn herdrJsonInt(value: std.json.Value) ?i64 {
     return switch (value) {
         .integer => |i| i,
-        .float => |f| @intFromFloat(f),
+        .float => |f| blk: {
+            if (!std.math.isFinite(f)) break :blk null;
+            if (f < -9223372036854775808.0 or f >= 9223372036854775808.0) break :blk null;
+            break :blk @intFromFloat(f);
+        },
         else => null,
     };
 }
@@ -297,4 +314,46 @@ fn herdrPanePresentationFromLabel(label: []const u8) HerdrPanePresentation {
     if (std.mem.eql(u8, label, "terminal")) return .terminal;
     if (std.mem.eql(u8, label, "browser_link")) return .browser_link;
     return .unknown;
+}
+
+test "HerdrPaneLink.init frees earlier strings on allocation failure" {
+    const gpa = std.testing.allocator;
+    var fail_index: usize = 0;
+    while (fail_index < 8) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_index });
+        const res = HerdrPaneLink.init(
+            failing.allocator(),
+            1,
+            "tab-1",
+            "pane-1",
+            .codex,
+            .gui_chat,
+            "thread-1",
+            "session-1",
+            "/tmp/cwd",
+            "Title",
+        );
+        if (res) |owned| {
+            var link = owned;
+            link.deinit(failing.allocator());
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
+}
+
+test "applyPaneLinksJson ignores invalid floats and out-of-range pane ids without panicking" {
+    const gpa = std.testing.allocator;
+    try std.testing.expectEqual(@as(?i64, null), herdrJsonInt(.{ .float = 1e30 }));
+    try std.testing.expectEqual(@as(?i64, null), herdrJsonInt(.{ .float = std.math.nan(f64) }));
+    try std.testing.expectEqual(@as(?i64, null), herdrJsonInt(.{ .float = std.math.inf(f64) }));
+
+    var ws = try HerdrWorkspaceLink.init(gpa, "sess", "ws-1", "/tmp/ws", null, null, null);
+    defer ws.deinit(gpa);
+    try ws.applyPaneLinksJson(gpa,
+        \\[{"verde_pane_id":-1,"provider":"codex"},{"verde_pane_id":999999999999,"provider":"codex"},{"verde_pane_id":1e30,"provider":"codex"},{"verde_pane_id":7,"provider":"codex","presentation":"gui_chat"}]
+    );
+    try std.testing.expectEqual(@as(usize, 1), ws.pane_links.items.len);
+    try std.testing.expectEqual(@as(WorkspacePaneId, 7), ws.pane_links.items[0].verde_pane_id);
 }

@@ -815,6 +815,11 @@ pub fn openFileInViewerWith(self: anytype, abs_path: []const u8, placement: File
 /// opened (no workspace, or the file is outside its folders).
 fn openFileInViewerAt(self: anytype, abs_path: []const u8, line: ?usize) bool {
     const pane_id = openFilePane(self, abs_path, .auto) orelse return false;
+    // From a companion's chat: the tab lives in the user's own workspace.
+    if (selectedProjectIndex(self)) |project_index| if (self.project_controller.selected_index != project_index) {
+        self.focusWorkspaceOpenPaneFromSidebar(project_index, pane_id);
+        focusFilePane(self);
+    };
     const target = line orelse return true;
     // Only the text view has source lines (markdown renders, images draw).
     if (target == 0 or proto.kindForPath(abs_path) != .text) return true;
@@ -1151,6 +1156,14 @@ fn startLoad(self: anytype, doc: *Document) void {
     const entry = rootsEntry(self, doc.workspace_id) orelse {
         doc.status = if (doc.has_content) doc.status else .waiting_roots;
         refreshRoots(self, doc.workspace_id);
+        const refreshed = rootsEntry(self, doc.workspace_id) orelse {
+            failDocument(doc, "Could not start a daemon request.");
+            return;
+        };
+        if (refreshed.status == .failed) {
+            failDocument(doc, refreshed.message);
+            return;
+        }
         doc.loading = true;
         return;
     };
@@ -1351,6 +1364,15 @@ fn failDocument(doc: *Document, message: []const u8) void {
     doc.loading = false;
     doc.status = .failed;
     doc.message = message;
+    failPendingOverwrite(doc, message);
+}
+
+fn failPendingOverwrite(doc: *Document, message: []const u8) void {
+    const buffer = doc.edit orelse return;
+    if (!buffer.overwrite_pending) return;
+    buffer.overwrite_pending = false;
+    buffer.save_state = .failed;
+    buffer.save_message = if (message.len > 0) message else "Could not overwrite this file.";
 }
 
 fn findDocument(self: anytype, workspace_id: []const u8, pane_id: WorkspacePaneId, path: []const u8) ?*Document {
@@ -1414,6 +1436,7 @@ fn applyCall(self: anytype, call: *Call) void {
             // Documents that waited for these roots start now.
             for (self.file_viewer.documents.items) |doc| {
                 if (!std.mem.eql(u8, doc.workspace_id, call.workspace_id)) continue;
+                if (doc.isSkill()) continue;
                 if (doc.status == .waiting_roots or (doc.loading and !hasReadInFlight(self, doc))) {
                     doc.loading = false;
                     startLoad(self, doc);
@@ -1431,7 +1454,12 @@ fn applyCall(self: anytype, call: *Call) void {
                     doc.roots_retried = true;
                     if (rootsEntry(self, doc.workspace_id)) |entry| entry.status = .loading;
                     refreshRoots(self, doc.workspace_id);
-                    doc.loading = true;
+                    const refreshed = rootsEntry(self, doc.workspace_id);
+                    if (refreshed == null or refreshed.?.status == .failed) {
+                        failDocument(doc, if (refreshed) |e| e.message else "Could not start a daemon request.");
+                    } else {
+                        doc.loading = true;
+                    }
                     return;
                 }
                 doc.dropContent(self);
@@ -1443,6 +1471,7 @@ fn applyCall(self: anytype, call: *Call) void {
                 if (doc.message.ptr == call.err_message.ptr) {
                     doc.message = doc.arena.allocator().dupe(u8, call.err_message) catch "Could not load this file.";
                 }
+                failPendingOverwrite(doc, doc.message);
                 return;
             }
             // Swap in the new content. Root strings move with the arena, so
@@ -1530,6 +1559,9 @@ fn explorerErrorMessage(code: ?[]const u8, message: []const u8) []const u8 {
 fn hasReadInFlight(self: anytype, doc: *const Document) bool {
     for (self.file_viewer.calls.items) |call| {
         if ((call.kind == .read or call.kind == .skill) and call.pane_id == doc.pane_id and std.mem.eql(u8, call.workspace_id, doc.workspace_id)) return true;
+    }
+    for (self.file_viewer.skill_reads.items) |read| {
+        if (read.pane_id == doc.pane_id and std.mem.eql(u8, read.workspace_id, doc.workspace_id)) return true;
     }
     return false;
 }
@@ -1737,7 +1769,10 @@ fn saveErrorMessage(code: []const u8, message: []const u8) []const u8 {
 
 /// After a read: keep the editing buffer in step with the disk.
 fn syncEditAfterRead(self: anytype, doc: *Document) void {
-    const sha = doc.loaded.sha256 orelse return;
+    const sha = doc.loaded.sha256 orelse {
+        failPendingOverwrite(doc, "Could not verify the file version on disk.");
+        return;
+    };
     const buffer = doc.edit orelse {
         if (!doc.draft_checked) {
             doc.draft_checked = true;
@@ -2401,4 +2436,83 @@ test "text model splits lines, expands tabs, and keeps source spans" {
     try std.testing.expect(!plain.highlighted);
     const empty = try buildTextModel(arena.allocator(), "", null);
     try std.testing.expectEqual(@as(usize, 0), empty.lines.len);
+}
+
+test {
+    _ = file_editor;
+    _ = @import("herdr_types.zig");
+    _ = @import("surface_controller.zig");
+    _ = @import("../ui/agent_prompt_popover.zig");
+}
+
+test "roots completion does not restart an in-flight remote skill read" {
+    // Only the file viewer part of the app state is read here.
+    var app: @import("../state.zig").AppState = undefined;
+    app.file_viewer = .{};
+    defer app.file_viewer.deinit(std.testing.allocator);
+
+    const target: skill_uses.Target = .{
+        .profile_id = "remote-host",
+        .workspace_id = "ws-remote",
+        .thread_id = "th-1",
+        .tool_call_id = "tc-1",
+        .name = "my-skill",
+    };
+    const skill_path = try skill_uses.panePathAlloc(page, target);
+    const doc = try page.create(Document);
+    doc.* = .{
+        .workspace_id = try page.dupe(u8, "ws-local"),
+        .pane_id = 2,
+        .path = skill_path,
+    };
+    try app.file_viewer.documents.append(page, doc);
+    try app.file_viewer.roots.append(page, .{ .workspace_id = try page.dupe(u8, "ws-local"), .status = .loading });
+
+    startLoad(&app, doc);
+    try std.testing.expectEqual(@as(usize, 1), app.file_viewer.skill_reads.items.len);
+    const gen_before = doc.load_generation;
+
+    const call = try page.create(Call);
+    call.* = .{
+        .kind = .roots,
+        .workspace_id = try page.dupe(u8, "ws-local"),
+        .pref_path = try page.dupe(u8, ""),
+        .params_json = try page.dupe(u8, ""),
+    };
+    defer call.destroy();
+    applyCall(&app, call);
+
+    try std.testing.expectEqual(gen_before, doc.load_generation);
+    try std.testing.expectEqual(@as(usize, 1), app.file_viewer.skill_reads.items.len);
+}
+
+test "overwrite prompt clears saving state when reload fails" {
+    // Only the file viewer part of the app state is read here.
+    var app: @import("../state.zig").AppState = undefined;
+    app.file_viewer = .{};
+    defer app.file_viewer.deinit(std.testing.allocator);
+
+    const sha: [file_editor.SHA256_HEX_LEN]u8 = @splat('a');
+    const doc = try page.create(Document);
+    doc.* = .{
+        .workspace_id = try page.dupe(u8, "ws-1"),
+        .pane_id = 3,
+        .path = try page.dupe(u8, "/w/b.zig"),
+        .status = .ready,
+        .has_content = true,
+        .edit = try file_editor.Buffer.init(page, "hello", &sha),
+    };
+    try app.file_viewer.documents.append(page, doc);
+    try app.file_viewer.roots.append(page, .{
+        .workspace_id = try page.dupe(u8, "ws-1"),
+        .status = .failed,
+        .message = "roots failed",
+    });
+
+    const buffer = doc.edit.?;
+    buffer.overwrite_pending = true;
+    buffer.save_state = .saving;
+    startLoad(&app, doc);
+    try std.testing.expect(!buffer.overwrite_pending);
+    try std.testing.expectEqual(file_editor.SaveState.failed, buffer.save_state);
 }

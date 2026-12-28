@@ -332,6 +332,25 @@ private struct ScheduleRow: View {
 
 // MARK: - Form
 
+/// Builds the form's initial draft for `subject` without triggering unit-switch conversion.
+func scheduleFormInitialDraft(subject: ScheduleFormSubject,
+                              companionChat: (workspace: String, thread: String)?,
+                              now: Date = Date()) -> ScheduleDraft {
+    switch subject {
+    case .new: return ScheduleDraft(now: now)
+    case .example: return ScheduleDraft.example(now: now)
+    case .edit(let entry): return ScheduleDraft(entry: entry, companionChat: companionChat, now: now)
+    }
+}
+
+/// Applies an explicit user interval-unit change, converting `every` to the new unit.
+func scheduleApplyIntervalUnit(_ draft: inout ScheduleDraft, to newUnit: ScheduleIntervalUnit) {
+    guard draft.unit != newUnit else { return }
+    let previous = draft.unit
+    draft.unit = newUnit
+    draft.every = scheduleConvertEvery(draft.every, from: previous, to: newUnit)
+}
+
 /// "New scheduled task" and Edit: prompt, optional name, where it goes and when it repeats.
 /// The core validates every field with the daemon's rules; its message is shown here.
 struct ScheduleForm: View {
@@ -340,13 +359,23 @@ struct ScheduleForm: View {
     let browse: BrowseModel
     let subject: ScheduleFormSubject
     @Environment(\.dismiss) private var dismiss
-    @State private var draft = ScheduleDraft()
-    @State private var original = ScheduleDraft()
-    @State private var loaded = false
+    @State private var draft: ScheduleDraft
+    @State private var original: ScheduleDraft
+    @State private var focusedOnce = false
     @State private var saving = false
     @State private var error: String?
     @State private var manage: ManageModel?
     @FocusState private var promptFocused: Bool
+
+    init(model: ScheduleModel, companion: CompanionModel, browse: BrowseModel, subject: ScheduleFormSubject) {
+        self.model = model
+        self.companion = companion
+        self.browse = browse
+        self.subject = subject
+        let initial = scheduleFormInitialDraft(subject: subject, companionChat: companion.conversation)
+        _draft = State(initialValue: initial)
+        _original = State(initialValue: initial)
+    }
 
     private var companionName: String { companion.active?.name ?? "Companion" }
     private var editing: ScheduleEntry? {
@@ -409,9 +438,8 @@ struct ScheduleForm: View {
                     .accessibilityIdentifier("schedule-save")
                 }
             }
-            .onAppear { load() }
+            .onAppear { focusInitialPromptIfNeeded() }
             .task(id: catalogKey) { await loadCatalog() }
-            .onChange(of: draft.unit) { old, new in draft.every = scheduleConvertEvery(draft.every, from: old, to: new) }
             .onChange(of: draft.name) { _, value in
                 let clipped = utf8Prefix(value, 120)
                 if clipped != value { draft.name = clipped }
@@ -485,7 +513,7 @@ struct ScheduleForm: View {
                 }
                 .buttonStyle(.borderless)
                 .accessibilityValue("Every \(draft.every) \(draft.unit.noun(draft.every))")
-                SegmentedChoice(title: "Unit", options: ScheduleIntervalUnit.allCases.map { ($0, $0.title) }, selection: $draft.unit)
+                SegmentedChoice(title: "Unit", options: ScheduleIntervalUnit.allCases.map { ($0, $0.title) }, selection: unitBinding)
             case .daily:
                 ScheduleDateField(title: "At", selection: timeBinding, components: .hourAndMinute)
                 WeekdayChips(selection: $draft.weekdays)
@@ -493,6 +521,14 @@ struct ScheduleForm: View {
         } header: { SectionTitle("Repeat") } footer: {
             Text(draft.repeatText() + ". Times follow the computer's clock; the shortest repeat is 5 minutes.")
         }
+    }
+
+    /// Converts `draft.every` only when the user explicitly switches the interval unit.
+    private var unitBinding: Binding<ScheduleIntervalUnit> {
+        Binding(
+            get: { draft.unit },
+            set: { scheduleApplyIntervalUnit(&draft, to: $0) }
+        )
     }
 
     /// The daily time as a phone clock value (only its hour and minute are used).
@@ -529,15 +565,9 @@ struct ScheduleForm: View {
 
     // MARK: Effects
 
-    private func load() {
-        guard !loaded else { return }
-        loaded = true
-        switch subject {
-        case .new: draft = ScheduleDraft()
-        case .example: draft = ScheduleDraft.example()
-        case .edit(let entry): draft = ScheduleDraft(entry: entry, companionChat: companion.conversation)
-        }
-        original = draft
+    private func focusInitialPromptIfNeeded() {
+        guard !focusedOnce else { return }
+        focusedOnce = true
         if editing == nil && draft.prompt.isEmpty { promptFocused = true }
     }
 

@@ -178,8 +178,8 @@ class VoiceTranscriptTest {
         core.refuseSend = true
         say("check the build")
         settle(20_000)
+        await("the refusal") { chat.composer.notice != null }
         assertEquals("check the build", chat.composer.field.text)
-        assertNotNull(chat.composer.notice)
         core.refuseSend = false
         chat.composer.submit()
         await("retry") { core.sent.isNotEmpty() }
@@ -194,6 +194,33 @@ class VoiceTranscriptTest {
         settle(20_000)
         assertEquals("check the build", chat.composer.field.text)
         assertEquals(emptyList<String>(), core.sent.toList())
+    }
+
+    @Test fun stoppedUtteranceCallbackDoesNotEndNewerSpeech() {
+        val tracker = UtteranceTracker()
+        val (firstId, firstStarted) = tracker.next()
+        assertTrue(firstStarted)
+        assertTrue(tracker.isSpeaking)
+
+        // Interrupting playback clears active utterances; starting a new reply gets a fresh id.
+        assertTrue(tracker.clear())
+        assertFalse(tracker.isSpeaking)
+        val (secondId, secondStarted) = tracker.next()
+        assertTrue(secondStarted)
+        assertNotEquals(firstId, secondId)
+
+        // A delayed onDone/onError for the stopped utterance must not end the new one.
+        assertFalse(tracker.finish(firstId))
+        assertTrue(tracker.isSpeaking)
+
+        // Duplicate callbacks for one utterance must not clear another queued utterance.
+        val (thirdId, thirdStarted) = tracker.next()
+        assertFalse(thirdStarted)
+        assertFalse(tracker.finish(secondId))
+        assertFalse(tracker.finish(secondId))
+        assertTrue(tracker.isSpeaking)
+        assertTrue(tracker.finish(thirdId))
+        assertFalse(tracker.isSpeaking)
     }
 
     // ---- The text of a Live call ----

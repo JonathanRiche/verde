@@ -575,6 +575,9 @@ pub const PAIRED_RPC_METHODS = [_]PairedRpcMethod{
     // A companion's private skills.
     .{ .method = "companion.skill.list", .scope_mask = CHAT_READ, .limited = .read },
     .{ .method = "companion.skill.read", .scope_mask = CHAT_READ, .limited = .read },
+    // Files shared in a companion's chat: chat text, plus the file checks of
+    // the gateway's `/api/file`.
+    .{ .method = "companion.file.list", .scope_mask = CHAT_READ | REPOSITORY_READ, .limited = .read },
     // Change-chip detail: what one self-change did (contract R10).
     .{ .method = "companion.change.get", .scope_mask = CHAT_READ, .limited = .read },
     .{ .method = "companion.change.for_tool", .scope_mask = CHAT_READ, .limited = .read },
@@ -1453,6 +1456,7 @@ test "paired RPC scope policy is exact and fails closed" {
     // A skill a chat opened is read with the same access as its messages.
     try std.testing.expectEqual(scopeBit(.chat_read), requiredScopeMaskForRpc("chat.skill.read").?);
     try std.testing.expectEqual(requiredScopeMaskForRpc("chat.message.list").?, requiredScopeMaskForRpc("chat.skill.read").?);
+    try std.testing.expectEqual(scopeBit(.chat_read) | scopeBit(.repository_read), requiredScopeMaskForRpc("companion.file.list").?);
     // Issue intake: reads like pr_prepare, links like other chat metadata.
     try std.testing.expectEqual(scopeBit(.repository_read), requiredScopeMaskForRpc("issue.list").?);
     try std.testing.expectEqual(scopeBit(.repository_read), requiredScopeMaskForRpc("issue.view").?);

@@ -36,6 +36,10 @@ import androidx.compose.ui.unit.dp
 import dev.verdeai.core.ExplorerRoot
 import dev.verdeai.core.GitWorkspaceOwner
 import dev.verdeai.core.ThreadSummary
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.getAndUpdate
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -334,6 +338,20 @@ internal object CommentHandoff {
     }
     @Synchronized fun take(host: String?, workspace: String, thread: String): String? = pending.remove(key(host, workspace, thread))
     @Synchronized fun clear() = pending.clear()
+}
+
+/**
+ * Chats whose unsent draft just got shared files or text: the chat says so ([ADDED_TO_DRAFT]) once
+ * it opens. In memory only, taken once.
+ */
+internal object SharedDraftHandoff {
+    private val pending = MutableStateFlow<Set<String>>(emptySet())
+    /** For a chat that may already be on screen. */
+    val waiting: StateFlow<Set<String>> = pending
+    private fun key(host: String?, workspace: String, thread: String) = "${host.orEmpty()}\u0000$workspace\u0000$thread"
+    fun put(host: String?, workspace: String, thread: String) { val k = key(host, workspace, thread); pending.update { it + k } }
+    fun take(host: String?, workspace: String, thread: String): Boolean { val k = key(host, workspace, thread); return k in pending.getAndUpdate { it - k } }
+    fun clear() { pending.value = emptySet() }
 }
 
 /**

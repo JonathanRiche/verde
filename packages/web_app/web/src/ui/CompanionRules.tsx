@@ -103,6 +103,12 @@ export async function revealTranscriptMessage(thread_id: string, message_id: str
       }, 2500)
       return true
     }
+    // Inside a folded companion ↔ crew exchange: open it first.
+    const folded = scrollers.map((scroller) => scroller.querySelector<HTMLButtonElement>(`[data-exchange-messages~="${CSS.escape(message_id)}"] > button[aria-expanded="false"]`)).find(Boolean)
+    if (folded) {
+      folded.click()
+      continue
+    }
     const earlier = scrollers.map((scroller) => scroller.querySelector<HTMLButtonElement>('[data-show-earlier]')).find((button) => button && !button.disabled)
     if (earlier) {
       earlier.click()

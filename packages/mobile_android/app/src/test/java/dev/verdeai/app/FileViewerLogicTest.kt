@@ -105,4 +105,13 @@ class FileViewerLogicTest {
         assertNull(decodeText(byteArrayOf('a'.code.toByte(), 0)))
         assertNull(decodeText(byteArrayOf(0xFF.toByte(), 0xFE.toByte())))
     }
+
+    @Test fun markdownChunksKeepsOversizedLineAfterFenceSplit() {
+        val longLine = "x".repeat(40) + "\n"
+        val doc = "```txt\n" + "a".repeat(20) + "\n" + longLine + "tail\n```\n"
+        val chunks = markdownChunks(doc, maxBytes = 42)
+        assertTrue(chunks.size >= 2)
+        assertTrue("Expected oversized line to be preserved across fence split", chunks.any { it.contains(longLine.trimEnd()) })
+        assertTrue("Expected no empty code block chunk", chunks.none { it == "```txt\n```" })
+    }
 }

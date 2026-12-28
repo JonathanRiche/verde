@@ -237,6 +237,7 @@ final class ComposerModel {
     }
 
     nonisolated static let askWait: Duration = .seconds(15)
+    nonisolated static let addedToDraft = "Added to your draft. Send when ready."
 
     /// Ask-agent hand-off from the file/diff viewers: once the chat and its draft load, sends
     /// `prompt` (as a follow-up when a turn is running). An unsent draft is never replaced: the
@@ -263,7 +264,7 @@ final class ComposerModel {
             let next = before.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? prompt : before + (before.hasSuffix("\n") ? "\n" : "\n\n") + prompt
             edit(next, selection: NSRange(location: (next as NSString).length, length: 0))
             flushNow()
-            notice = ready ? "Added to your draft. Send when ready." : "Couldn't reach this chat yet. Your request is in the draft."
+            notice = ready ? Self.addedToDraft : "Couldn't reach this chat yet. Your request is in the draft."
         }
     }
 

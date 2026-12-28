@@ -211,6 +211,9 @@ pub const TurnCommitRequest = struct {
     /// A completed turn gets a notification ledger row. When omitted, the
     /// store derives it from the turn identity and finish timestamp.
     completion: ?store_protocol.ChatCompletion = null,
+    /// The turn's answers all went to another chat: write no notification row
+    /// and leave an earlier one as it is. Outside the receipt fingerprint.
+    quiet: bool = false,
     /// Internal daemon commits do not need a registered client identity, but
     /// receipts retain the existing non-empty client-id invariant.
     client_id: []const u8 = "daemon",
@@ -1868,7 +1871,7 @@ pub const Store = struct {
         self.conn.exec("delete from chat_turn_recovery where turn_id=?", .{request.turn_id}) catch |err| return mapStoreError(err);
         self.insertTerminalTurnReplayGuard(request) catch |err| return mapStoreError(err);
         if (request.crew) |crew| crew.publish(self.conn, self.allocator, request.turn_id, request.workspace_id, request.local_thread_id, request.finished_at_ms orelse request.started_at_ms) catch |err| return mapStoreError(err);
-        if (request.status == .completed) {
+        if (request.status == .completed and !request.quiet) {
             const completion: store_protocol.ChatCompletion = request.completion orelse .{
                 .workspace_id = request.workspace_id,
                 .local_thread_id = request.local_thread_id,
@@ -2396,6 +2399,7 @@ pub const Store = struct {
     fn messageFingerprint(message: store_protocol.Message) StoreError![FINGERPRINT_LEN]u8 {
         var row = message;
         row.skill_uses = &.{};
+        row.crew_exchange = null;
         return fingerprintValueBuf(row);
     }
 

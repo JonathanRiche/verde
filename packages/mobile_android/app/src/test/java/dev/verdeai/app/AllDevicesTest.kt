@@ -17,6 +17,12 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
+import androidx.navigation.NavHostController
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
+import androidx.navigation.compose.rememberNavController
+import androidx.navigation.navArgument
 import dev.verdeai.core.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
@@ -153,6 +159,25 @@ class AllDevicesTest {
         assertTrue(rows.filter { it.hostId == "lightning" }.none { it.stale })
     }
 
+    @Test fun closedSelectedWorkspaceKeepsActiveThreadsInNeedsAndRunningWithoutAttention() {
+        val closedWs = Workspace(
+            WS_RICHE, "richetech", "/srv/richetech", open = false, panes = emptyList(),
+            threads = listOf(
+                thread(WS_RICHE, "n1", "Needs approval", NOW - 10_000, state = "needs_you", status = "waiting_approval"),
+                thread(WS_RICHE, "r1", "Still working", NOW - 20_000, state = "running", status = "working"),
+                thread(WS_RICHE, "i1", "Finished chat", NOW - 30_000, state = "idle", status = "idle"),
+            ),
+        )
+        val cached = device("sls", "SLS", listOf(closedWs), synced = false, cachedAt = NOW - 60_000)
+        val scoped = deviceSections(cached, wsId = WS_RICHE, hidden = emptySet(), stale = true)
+        assertEquals(listOf("n1"), scoped.needs.map { it.threadId })
+        assertEquals(listOf("r1"), scoped.running.map { it.threadId })
+        assertEquals(listOf("i1"), scoped.recent.map { it.threadId })
+
+        val unscoped = deviceSections(cached, wsId = null, hidden = emptySet(), stale = true)
+        assertTrue(unscoped.all.isEmpty())
+    }
+
     // ---- The real shell ----
 
     @Test fun twoPairedDevicesDefaultToAllDevicesAndMergeTheirChats() {
@@ -256,6 +281,29 @@ class AllDevicesTest {
         compose.onNodeWithTag("ws-option-lightning-$WS_VERDE").performClick()
         await { exists(row("lightning", "l1")) && !exists(row("sls", "s1")) }
         compose.onNodeWithTag(WORKSPACE_CHIP).assertContentDescriptionEquals("Workspace filter: verde · Lightning")
+    }
+
+    @Test fun threadToThreadNavigationAndBackRestoresEachThreadsHost() {
+        val selected = mutableListOf<String>()
+        lateinit var nav: NavHostController
+        compose.setContent {
+            val controller = rememberNavController()
+            nav = controller
+            val entry by controller.currentBackStackEntryAsState()
+            SyncThreadHostEffect(entry, null) { selected += it }
+            NavHost(controller, startDestination = Routes.HOME) {
+                composable(Routes.HOME) { Box(Modifier) }
+                composable(Routes.THREAD, arguments = listOf(navArgument("host") { defaultValue = "" })) { Box(Modifier) }
+            }
+        }
+        compose.waitForIdle()
+        compose.runOnIdle { nav.navigate(Routes.thread(WS_VERDE, "l1", "lightning")) }
+        compose.waitForIdle()
+        compose.runOnIdle { nav.navigate(Routes.thread(WS_VERDE, "s1", "sls")) }
+        compose.waitForIdle()
+        compose.runOnIdle { nav.popBackStack() }
+        compose.waitForIdle()
+        assertEquals(listOf("lightning", "sls", "lightning"), selected)
     }
 
     @Test fun aSlowDeviceLoadsOnItsOwnWhileTheOtherRenders() {

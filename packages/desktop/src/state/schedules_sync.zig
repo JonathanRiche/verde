@@ -410,7 +410,7 @@ extern "c" fn _localtime64_s(result: *CTm, timer: *const i64) c_int;
 
 /// Converts epoch ms to the host's local wall clock (as the daemon fires
 /// schedules in host-local time). Null without libc.
-fn localStamp(ms: i64) ?controller.LocalStamp {
+pub fn localStamp(ms: i64) ?controller.LocalStamp {
     if (!builtin.link_libc) return null;
     var tm: CTm = undefined;
     const seconds = @divFloor(ms, std.time.ms_per_s);

@@ -25,6 +25,9 @@ const companion_art_data = @import("companion_art_data.zig");
 const rules_panel = @import("companion_rules_panel.zig");
 const memory_panel = @import("companion_memory_panel.zig");
 const skills_panel = @import("companion_skills_panel.zig");
+const files_panel = @import("companion_files_panel.zig");
+const crew_exchange = @import("crew_exchange.zig");
+const companion_chat_bits = @import("companion_chat_bits.zig");
 const skill_use_chips = @import("skill_use_chips.zig");
 const skill_uses = @import("../state/skill_uses.zig");
 const chat_types = @import("../state/chat_types.zig");
@@ -313,6 +316,7 @@ pub fn refreshHits(state: *runtime.AppState, width: f32, height: f32) void {
         // Still collects answers: a paired host's one request slot stays
         // taken until they are.
         skills_panel.tick(state, false);
+        files_panel.tick(state, false);
         return;
     }
     state.syncCompanionProjection();
@@ -324,6 +328,7 @@ pub fn refreshHits(state: *runtime.AppState, width: f32, height: f32) void {
     if (schedules.changed) state.markDirty();
     rules_panel.tick(state);
     skills_panel.tick(state, inspectorTabShown(state, .skills));
+    files_panel.tick(state, inspectorTabShown(state, .files));
     companion.frame_width = width;
     companion.frame_height = height;
     const geometry = computeGeometry(state, width, height);
@@ -410,7 +415,7 @@ pub fn handleMouseButton(state: *runtime.AppState, x: f32, y: f32, button: u8, d
     if (down and button == 1) {
         companion.main_focus_visible = false;
         if (result.action) |action| {
-            const grouped = action == .full_tab;
+            const grouped = action == .full_tab or action == .shared_file_filter;
             companion.main_focus = for (companion.main_stops[0..companion.main_stop_count]) |stop| {
                 if (stop.action == action and (grouped or stop.index == result.index)) break stop;
             } else null;
@@ -447,6 +452,7 @@ pub fn handleMouseButton(state: *runtime.AppState, x: f32, y: f32, button: u8, d
             .skill_row, .skill_control, .skill_text => if (down and button == 1) {
                 skills_panel.press(state, inspectorTabBody(state), action, result.index, x, y, clicks);
             },
+            .shared_file_row, .shared_file_filter, .shared_file_retry => if (down and button == 1) files_panel.activate(state, action, result.index),
             .rule_control, .rule_field, .rule_scope, .rule_pick => if (down and button == 1) {
                 const main = mainViewGeometry(state) orelse computeGeometry(state, companion.frame_width, companion.frame_height);
                 rules_panel.press(state, main.tab_body, action, result.index, x, y, clicks);
@@ -477,6 +483,7 @@ pub fn handleMouseButton(state: *runtime.AppState, x: f32, y: f32, button: u8, d
             .brain_reasoning => state.setCompanionReasoning(result.index),
             .brain_speed => state.setCompanionFast(result.index == 1),
             .skill_use => if (down and button == 1) openSkillItem(state, result.index),
+            .exchange => if (down and button == 1) toggleExchangeItem(state, result.index),
             .live_status => state.companion_controller.live_details_open = !state.companion_controller.live_details_open,
             .text_copy => {
                 copyConversationSelection(state);
@@ -673,6 +680,11 @@ pub fn handleWheel(state: *runtime.AppState, x: f32, y: f32, wheel_y: f32) bool 
     }
     if (companion.menu == .none and wheel_geometry.right_panel.w > 0.0 and companion.full_tab == .skills and pointInRect(wheel_geometry.tab_body, x, y)) {
         skills_panel.scrollBy(delta);
+        refreshAfterKey(state);
+        return true;
+    }
+    if (companion.menu == .none and wheel_geometry.right_panel.w > 0.0 and companion.full_tab == .files and pointInRect(wheel_geometry.tab_body, x, y)) {
+        files_panel.scrollBy(delta);
         refreshAfterKey(state);
         return true;
     }
@@ -3518,9 +3530,9 @@ fn conversationItemHeight(state: *runtime.AppState, item: *const controller.Acti
             break :blk @as(f32, @floatFromInt(wrapped.count)) * bodyLineHeight() + 14.0 * s + label_h;
         },
         // R8: while the turn runs its tool rows fold under the live status.
-        .tool, .process => if (item.sequence >= PENDING_SEQUENCE and state.companion_controller.presentation.working and !state.companion_controller.live_details_open) 0.0 else TRACE_ROW_HEIGHT * s,
+        .tool, .process => if (!item.for_human and item.sequence >= PENDING_SEQUENCE and state.companion_controller.presentation.working and !state.companion_controller.live_details_open) 0.0 else TRACE_ROW_HEIGHT * s,
         // A skill it opened stays in view, folded tools or not.
-        .skill => SKILL_ROW_HEIGHT * s,
+        .skill, .exchange => SKILL_ROW_HEIGHT * s,
         .system => if (std.mem.trim(u8, item.body.slice(), " \t\r\n").len == 0) 0.0 else NOTE_ROW_HEIGHT * s,
     };
 }
@@ -3597,7 +3609,7 @@ pub fn liveLabel(frame: *const controller.Frame) LiveLabel {
 fn pendingToolCount(frame: *const controller.Frame) usize {
     var count: usize = 0;
     for (frame.activity[0..frame.activity_count]) |*item| {
-        if (item.sequence >= PENDING_SEQUENCE and (item.kind == .tool or item.kind == .process)) count += 1;
+        if (!item.for_human and item.sequence >= PENDING_SEQUENCE and (item.kind == .tool or item.kind == .process)) count += 1;
     }
     return count;
 }
@@ -3684,7 +3696,51 @@ fn openSkillItem(state: *runtime.AppState, index: usize) void {
     skill_use_chips.open(state, target);
 }
 
-/// Click targets and keyboard stops of the chips in view.
+/// "▸ Juniper → Connections crew · 14:05": a companion's exchange with another
+/// chat, folded into one line like the crew notes of a chat pane.
+fn exchangeRow(conversation: palette.Rect, y: f32) palette.Rect {
+    const s = companionScale();
+    return .{ .x = @round(columnX(conversation)), .y = @round(y + 2.0 * s), .w = @round(conversationWidths(conversation).text), .h = @round((SKILL_ROW_HEIGHT - 6.0) * s) };
+}
+
+fn renderExchangeItem(state: *runtime.AppState, item: *const controller.ActivityItem, conversation: palette.Rect, y: f32) void {
+    const s = companionScale();
+    const chrome = theme.companionChrome();
+    const row = exchangeRow(conversation, y);
+    const over = if (intersectRect(row, conversation)) |visible| headerButtonHovered(state, visible) else false;
+    if (over) queuePanelClipped(state, row, color(opaqueOver(surface(), chrome.ready_fill)), color(hairline()), 7.0 * s, 1.0 * s, conversation);
+    const font = SKILL_FONT * s;
+    const line_h = font * 1.4;
+    const text_y = row.y + (row.h - line_h) * 0.5;
+    const ink = color(if (over) chrome.text else chrome.text_muted);
+    const label_x = row.x + 18.0 * s;
+    queueText(state, .{ .x = row.x + 4.0 * s, .y = text_y, .w = 14.0 * s, .h = line_h }, if (crew_exchange.isOpen(state, item.exchange)) "▾" else "▸", ink, font, conversation);
+    const time = item.body.slice();
+    const time_w = if (time.len > 0) text_measure.textWidth(.ui, font, time) + 10.0 * s else 0.0;
+    const label = truncatedText(state, .ui, font, @max(row.w - 22.0 * s - time_w, 0.0), item.author.slice());
+    const label_w = text_measure.textWidth(.ui, font, label);
+    queueText(state, .{ .x = label_x, .y = text_y, .w = label_w + 1.0, .h = line_h }, label, ink, font, conversation);
+    if (time.len > 0) queueText(state, .{ .x = label_x + label_w + 10.0 * s, .y = text_y, .w = time_w, .h = line_h }, time, color(chrome.text_subtle), font, conversation);
+    if (over and label.len < item.author.slice().len) tooltip.queue(state, row, framePrint(state, "{s}", .{item.author.slice()}));
+}
+
+/// Opens or folds an exchange where it stands: the line under the pointer
+/// stays put, and text selected by item no longer matches.
+fn toggleExchangeItem(state: *runtime.AppState, index: usize) void {
+    const companion = &state.companion_controller;
+    if (index >= companion.presentation.activity_count) return;
+    const item = &companion.presentation.activity[index];
+    if (item.kind != .exchange) return;
+    companion.clearTextSelection();
+    companion.conversation_follow_tail = false;
+    companion.tail_gliding = false;
+    // The next extent update must not read "at the end" as "follow it".
+    companion.conversation_max_scroll = std.math.floatMax(f32);
+    crew_exchange.toggle(state, item.exchange);
+    state.companion_remote_frame_revision = 0;
+}
+
+/// Click targets and keyboard stops of the chips and exchange lines in view.
 fn registerSkillHits(state: *runtime.AppState, geometry: Geometry) void {
     const companion = &state.companion_controller;
     if (companion.view != .conversation) return;
@@ -3695,6 +3751,10 @@ fn registerSkillHits(state: *runtime.AppState, geometry: Geometry) void {
     for (companion.presentation.activity[0..companion.presentation.activity_count], 0..) |*item, index| {
         const height = conversationItemHeight(state, item, conversation);
         defer y += height;
+        if (item.kind == .exchange) {
+            if (intersectRect(exchangeRow(conversation, y), conversation)) |visible| addTabHit(companion, visible, .exchange, index);
+            continue;
+        }
         if (item.kind != .skill or !skillTarget(state, item).clickable()) continue;
         const visible = intersectRect(skillChip(state, item, conversation, y).rect, conversation) orelse continue;
         addTabHit(companion, visible, .skill_use, index);
@@ -3703,6 +3763,7 @@ fn registerSkillHits(state: *runtime.AppState, geometry: Geometry) void {
 
 fn renderConversationItem(state: *runtime.AppState, item_index: usize, item: *const controller.ActivityItem, conversation: palette.Rect, y: f32) void {
     if (item.kind == .skill) return renderSkillChip(state, item, conversation, y);
+    if (item.kind == .exchange) return renderExchangeItem(state, item, conversation, y);
     const s = companionScale();
     const chrome = theme.companionChrome();
     const layout = itemTextLayout(state, item, conversation, y);
@@ -3714,7 +3775,7 @@ fn renderConversationItem(state: *runtime.AppState, item_index: usize, item: *co
     if (layout.live_note_icon) |icon| queueWaveform(state, icon, color(chrome.text_subtle), conversation);
     const text_color = switch (item.kind) {
         .user, .assistant, .streaming => chrome.text,
-        .tool, .process, .system, .skill => chrome.text_muted,
+        .tool, .process, .system, .skill, .exchange => chrome.text_muted,
     };
     if (item.kind == .tool or item.kind == .process) {
         const status = item.status orelse .completed;
@@ -3885,8 +3946,8 @@ fn itemTextLayout(state: *runtime.AppState, item: *const controller.ActivityItem
             layout.lines[0] = .{ .x = x + 18.0 * s, .y = y + 4.0 * s, .w = text_w, .h = TRACE_LINE_HEIGHT * s, .text = layout.text, .offset = 0, .role = .mono, .font = TRACE_FONT * s };
             layout.count = 1;
         },
-        // A chip, not selectable text.
-        .skill => {},
+        // Buttons, not selectable text.
+        .skill, .exchange => {},
         .system => {
             if (std.mem.trim(u8, item.body.slice(), " \t\r\n").len == 0) return layout;
             // Live notes lead with the waveform, like the phones' VoiceNote.
@@ -5082,6 +5143,7 @@ fn registerFullViewHits(state: *runtime.AppState, geometry: Geometry) void {
         .memory => memory_panel.registerHits(state, geometry.tab_body),
         .skills => skills_panel.registerHits(state, geometry.tab_body),
         .rules => rules_panel.registerHits(state, geometry.tab_body),
+        .files => files_panel.registerHits(state, geometry.tab_body),
         .activity => {},
     }
 }
@@ -5149,6 +5211,8 @@ pub fn handleMainViewKeyDown(state: *runtime.AppState, event: *const palette.eve
         }
     }
     if (companion.main_focus == null) {
+        // F6 while a button of the chat has the keyboard leaves it.
+        if (companion_chat_bits.keyboardFocus() != null and !state.composer_controller.focused) return false;
         if (event.key != .f6 or event.mod.shift) return false;
         companion.main_focus = companion.main_stops[0];
         companion.main_focus_visible = true;
@@ -5164,13 +5228,20 @@ pub fn handleMainViewKeyDown(state: *runtime.AppState, event: *const palette.eve
         .tab => {
             const count = companion.main_stop_count;
             if ((if (event.mod.shift) current == 0 else current + 1 == count) and needs_view.focusTab(state, event.mod.shift)) return true;
+            if ((if (event.mod.shift) current == 0 else current + 1 == count) and companion.visibility != .sidecar_open and
+                state.companionMainViewActive() and companion_chat_bits.enterFromHeader(state, event.mod.shift))
+            {
+                companion.main_focus = null;
+                companion.main_focus_visible = false;
+                return true;
+            }
             const next = if (event.mod.shift) (current + count - 1) % count else (current + 1) % count;
             companion.main_focus = companion.main_stops[next];
             if (companion.full_tab == .rules and rules_panel.isControl(companion.main_stops[next].action)) {
                 const main = mainViewGeometry(state) orelse computeGeometry(state, companion.frame_width, companion.frame_height);
                 rules_panel.revealFocus(companion.main_stops[next].rect, main.tab_body);
             }
-            revealSkillRow(state);
+            revealTabFocus(state);
         },
         .escape => if (companion.full_tab == .skills and skills_panel.isControl(companion.main_focus.?.action) and skills_panel.escape(state)) {
             // One layer closed: a question, the editor, or the open skill.
@@ -5205,7 +5276,14 @@ pub fn handleMainViewKeyDown(state: *runtime.AppState, event: *const palette.eve
             if (event.key == .home or event.key == .end) return true;
             if (companion.main_focus.?.action == .skill_row) {
                 skills_panel.moveRow(state, event.key == .down);
-                revealSkillRow(state);
+                revealTabFocus(state);
+                refreshAfterKey(state);
+                companion.main_focus_visible = true;
+                return true;
+            }
+            if (companion.main_focus.?.action == .shared_file_row) {
+                files_panel.moveRow(state, inspectorTabBody(state), event.key == .down);
+                revealTabFocus(state);
                 refreshAfterKey(state);
                 companion.main_focus_visible = true;
                 return true;
@@ -5217,6 +5295,8 @@ pub fn handleMainViewKeyDown(state: *runtime.AppState, event: *const palette.eve
             const focus = companion.main_focus.?;
             if (focus.action == .rule_scope) {
                 rules_panel.moveScope(state, event.key == .right);
+            } else if (focus.action == .shared_file_filter) {
+                files_panel.moveFilter(event.key == .right);
             } else if (focus.action == .rule_pick) {
                 rules_panel.movePick(state, event.key == .right);
             } else {
@@ -5242,10 +5322,22 @@ pub fn handleMainViewKeyDown(state: *runtime.AppState, event: *const palette.eve
     return true;
 }
 
-/// Scrolls the focused skill into view.
-fn revealSkillRow(state: *runtime.AppState) void {
+/// Tab past the buttons of a companion's own chat: the header's first stop, or
+/// its last with `last`. False elsewhere.
+pub fn focusMainStop(state: *runtime.AppState, last: bool) bool {
+    const companion = &state.companion_controller;
+    if (!state.isCompanionEnabled() or companion.visibility == .sidecar_open or companion.main_stop_count == 0 or !state.companionMainViewActive()) return false;
+    companion.main_focus = companion.main_stops[if (last) companion.main_stop_count - 1 else 0];
+    companion.main_focus_visible = true;
+    refreshAfterKey(state);
+    return true;
+}
+
+/// Scrolls the focused skill or file into view.
+fn revealTabFocus(state: *runtime.AppState) void {
     const focus = state.companion_controller.main_focus orelse return;
     if (focus.action == .skill_row) skills_panel.revealFocus(focus.rect, inspectorTabBody(state));
+    if (files_panel.isControl(focus.action)) files_panel.revealFocus(state, inspectorTabBody(state), focus.action, focus.rect);
 }
 
 fn refreshAfterKey(state: *runtime.AppState) void {
@@ -5268,6 +5360,7 @@ fn runMainAction(state: *runtime.AppState, action: controller.HitAction, index: 
             companion.main_focus_visible = false;
             openSkillItem(state, index);
         },
+        .exchange => toggleExchangeItem(state, index),
         .live_status => companion.live_details_open = !companion.live_details_open,
         .brain_menu => companion.openMenu(.brain),
         .card_action => handleCardAction(state, index / 4, @intCast(index % 4)),
@@ -5289,6 +5382,7 @@ fn runMainAction(state: *runtime.AppState, action: controller.HitAction, index: 
         },
         .memory_file, .memory_save, .memory_text => memory_panel.activate(state, action, index),
         .skill_row, .skill_control, .skill_text => skills_panel.activate(state, action, index),
+        .shared_file_row, .shared_file_retry => files_panel.activate(state, action, index),
         // Scope chips are one stop; arrows pick, Enter/Space do nothing more.
         .rule_scope => {},
         .rule_control, .rule_field => rules_panel.activate(state, action, index),
@@ -5607,7 +5701,7 @@ fn fullTabLayout(state: *runtime.AppState, geometry: Geometry) FullTabLayout {
         .routines => {
             _ = layoutCards(state, &layout, body, body.y, proposalCard);
         },
-        .activity, .memory, .skills, .rules => {},
+        .activity, .files, .memory, .skills, .rules => {},
     }
     if (companion.full_tab == .crew) if (nextRoutine(state)) |schedule| {
         const card_h = 96.0 * s;
@@ -5800,6 +5894,7 @@ fn renderRightPanel(state: *runtime.AppState, geometry: Geometry) void {
             renderSchedules(state, geometry);
         },
         .activity => renderActivityTab(state, body),
+        .files => files_panel.render(state, body),
         .memory => memory_panel.render(state, body),
         .skills => skills_panel.render(state, body),
         .rules => rules_panel.render(state, body),
@@ -6222,6 +6317,10 @@ fn inspectorTabShown(state: *const runtime.AppState, tab: controller.FullTab) bo
 fn inspectorTabBody(state: *runtime.AppState) palette.Rect {
     const companion = &state.companion_controller;
     return (mainViewGeometry(state) orelse computeGeometry(state, companion.frame_width, companion.frame_height)).tab_body;
+}
+
+pub fn filesTabBody(state: *runtime.AppState) palette.Rect {
+    return inspectorTabBody(state);
 }
 
 fn releaseHiddenInspectorInput(state: *runtime.AppState) bool {
@@ -7853,16 +7952,19 @@ fn queueWaveform(state: *runtime.AppState, rect: palette.Rect, fill: palette.Col
 /// Speaker of a saved Live voice line ("You", "Moss"), or null for typed turns.
 /// The small label above a voice line ("Moss · voice", with a waveform) or
 /// a mid-turn steer ("You · steering").
-const RowLabel = struct { speaker: []const u8, steer: bool = false };
+const RowLabel = struct { speaker: []const u8, steer: bool = false, exchange: bool = false };
 
 /// Speaker of a saved Live voice line or a steer, or null for typed turns.
 fn voiceSpeaker(item: *const controller.ActivityItem) ?RowLabel {
     if (item.kind != .user and item.kind != .assistant) return null;
+    // Rows of an opened exchange each say who wrote them.
+    if (item.exchange != 0) return .{ .speaker = item.author.slice(), .exchange = true };
     if (item.kind == .user and std.mem.eql(u8, item.author.slice(), runtime.AppState.COMPANION_STEER_AUTHOR)) return .{ .speaker = "You", .steer = true };
     return .{ .speaker = live_voice.voiceSpeaker(item.author.slice()) orelse return null };
 }
 
 fn voiceLabelText(state: *runtime.AppState, label: RowLabel) []const u8 {
+    if (label.exchange) return truncatedText(state, .ui, VOICE_LABEL_FONT * companionScale(), theme.scaledUi(READING_MAX_CSS) * 0.5, label.speaker);
     return framePrint(state, "{s} · {s}", .{ label.speaker, if (label.steer) "steering" else "voice" });
 }
 
@@ -7875,18 +7977,18 @@ fn isLiveNote(item: *const controller.ActivityItem) bool {
 fn renderVoiceLabel(state: *runtime.AppState, x: f32, y: f32, row_label: RowLabel, user: bool, clip: palette.Rect) void {
     const s = companionScale();
     const chrome = theme.companionChrome();
-    const icon: f32 = if (row_label.steer) 0.0 else 11.0 * s;
+    const icon: f32 = if (row_label.steer or row_label.exchange) 0.0 else 11.0 * s;
     const font = VOICE_LABEL_FONT * s;
     const label = voiceLabelText(state, row_label);
     const label_w = text_measure.textWidth(.ui, font, label);
-    if (!row_label.steer) queueWaveform(state, .{ .x = x, .y = y + (VOICE_LABEL_H * s - icon) * 0.5, .w = icon, .h = icon }, color(if (user) chrome.text_muted else chrome.accent), clip);
-    const text_x = x + if (row_label.steer) 0.0 else icon + 4.0 * s;
+    if (!row_label.steer and !row_label.exchange) queueWaveform(state, .{ .x = x, .y = y + (VOICE_LABEL_H * s - icon) * 0.5, .w = icon, .h = icon }, color(if (user) chrome.text_muted else chrome.accent), clip);
+    const text_x = x + if (row_label.steer or row_label.exchange) 0.0 else icon + 4.0 * s;
     queueText(state, .{ .x = text_x, .y = y + (VOICE_LABEL_H * s - font * 1.3) * 0.5, .w = label_w + 1.0, .h = font * 1.3 }, label, color(if (user) chrome.text_muted else chrome.text_subtle), font, clip);
 }
 
 fn voiceLabelWidth(state: *runtime.AppState, row_label: RowLabel) f32 {
     const s = companionScale();
-    const icon: f32 = if (row_label.steer) 0.0 else 11.0 * s + 4.0 * s;
+    const icon: f32 = if (row_label.steer or row_label.exchange) 0.0 else 11.0 * s + 4.0 * s;
     return icon + text_measure.textWidth(.ui, VOICE_LABEL_FONT * s, voiceLabelText(state, row_label));
 }
 
@@ -11394,6 +11496,53 @@ test "sidebar and header companion avatar ring uses live crew for active and cre
     try std.testing.expect(state.sidebar_pulse_animating);
 }
 
+test "crew exchange: one line in the side panel, a button that leaves the scroll where it is" {
+    const allocator = std.testing.allocator;
+    theme.applyTheme(1.0);
+    var state: runtime.AppState = undefined;
+    try testState(allocator, &state);
+    defer deinitTestState(allocator, &state);
+    state.expanded_cards = .init(allocator);
+    defer state.expanded_cards.deinit();
+    state.expanded_cards_revision = 0;
+    openTestPanel(&state, 1360.0, 860.0);
+    var frame: controller.Frame = .{ .has_thread = true };
+    _ = frame.setOwner("companion-ui", "chat-1");
+    var line: controller.ActivityItem = .{ .kind = .exchange, .sequence = 0, .exchange = 7 };
+    line.author.set("Juniper \u{2192} Connections crew");
+    line.body.set("14:05");
+    frame.appendActivity(line);
+    state.companion_controller.setFrame(frame);
+    render(&state, 1360.0, 860.0);
+    const batch = &state.palette_overlay_batch;
+    try std.testing.expect(batchHasText(batch, "Juniper \u{2192} Connections crew"));
+    try std.testing.expect(batchHasText(batch, "14:05"));
+    registerHits(&state, computeGeometry(&state, 1360.0, 860.0));
+    const companion = &state.companion_controller;
+    try std.testing.expectEqual(@as(usize, 1), countHits(&state, .exchange));
+    for (companion.main_stops[0..companion.main_stop_count]) |stop| {
+        if (stop.action != .exchange) continue;
+        try std.testing.expectEqual(@as(?palette.platform.CursorShape, .pointer), systemCursorAt(&state, stop.rect.x + 6.0, stop.rect.y + 6.0));
+        break;
+    } else return error.TestExpectedKeyboardStop;
+    toggleExchangeItem(&state, 0);
+    try std.testing.expect(crew_exchange.isOpen(&state, 7));
+
+    // Its rows say who wrote them; the reader stays at the line.
+    var reply: controller.ActivityItem = .{ .kind = .assistant, .sequence = 0, .order = 2, .exchange = 7 };
+    reply.author.set("Connections crew");
+    var long: [300]u8 = undefined;
+    for (&long, 0..) |*byte, index| byte.* = "word\n"[index % 5];
+    reply.body.set(&long);
+    frame.appendActivity(reply);
+    companion.setFrame(frame);
+    render(&state, 1360.0, 860.0);
+    try std.testing.expect(batchHasText(batch, "Connections crew"));
+    try std.testing.expectEqual(@as(f32, 0.0), companion.conversation_scroll_y);
+    toggleExchangeItem(&state, 0);
+    try std.testing.expect(!crew_exchange.isOpen(&state, 7));
+}
+
 test "opened skills are chips in the side panel: folded tools keep them, and a click keeps unsaved text" {
     const allocator = std.testing.allocator;
     theme.applyTheme(1.0);
@@ -11462,4 +11611,75 @@ test "opened skills are chips in the side panel: folded tools keep them, and a c
     skillsFrame(&state);
     try std.testing.expectEqualStrings("my one", skills_panel.editorText());
     try std.testing.expect(skills_panel.isEditing());
+}
+
+test "files tab opens rows from the keyboard, asks for more at the end, and reports empty and old daemons" {
+    const files_store = @import("../state/companion_files.zig");
+    const allocator = std.testing.allocator;
+    theme.applyTheme(1.0);
+    var state: runtime.AppState = undefined;
+    try testState(allocator, &state);
+    defer deinitTestState(allocator, &state);
+    var storage: @typeInfo(@TypeOf(state.storage)).pointer.child = undefined;
+    storage.pref_path = "/nowhere";
+    state.storage = &storage;
+    state.media_previews = .{};
+    defer state.media_previews.deinit();
+    state.modal_image_path = null;
+    defer files_store.reset();
+    defer files_panel.reset();
+    defer daemon_features.resetForTesting();
+    _ = daemon_features.publish(.{ .known = true, .store = true, .companion_files = true });
+    addTestCompanion(&state, 0, "cmp_a", "Juniper");
+    openTestPanel(&state, 2000.0, 900.0);
+    const companion = &state.companion_controller;
+    companion.identity.name.set("Juniper");
+    companion.expanded = true;
+    companion.full_tab = .files;
+    files_panel.reset();
+    files_store.reset();
+    files_store.captureRequests();
+    const frame = struct {
+        fn run(app: *runtime.AppState) void {
+            files_panel.tick(app, inspectorTabShown(app, .files));
+            registerHits(app, computeGeometry(app, 2000.0, 900.0));
+            app.palette_overlay_batch.clear();
+            render(app, 2000.0, 900.0);
+        }
+    }.run;
+    frame(&state);
+    // Nothing to show on this page (a file that is not here): the next is read.
+    files_store.deliver("{\"result\":{\"files\":[{\"key\":\"/nowhere/x.md\",\"kind\":\"path\",\"name\":\"x.md\",\"path\":\"/nowhere/x.md\",\"state\":\"elsewhere\"}],\"next_cursor\":\"c1\"}}");
+    frame(&state);
+    try std.testing.expect(std.mem.indexOf(u8, files_store.lastRequest().?, "\"cursor\":\"c1\"") != null);
+    files_store.deliver(
+        \\{"result":{"files":[{"key":"/p/notes.md","kind":"path","name":"notes.md","path":"/p/notes.md","size":2048,"shared_by":"companion","earlier":true,"state":"available"},
+        \\{"key":"/p/gone.md","kind":"path","name":"gone.md","path":"/p/gone.md","shared_by":"user","state":"missing"},
+        \\{"key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","kind":"image","name":"image.png","path":"","mime":"image/png","shared_by":"user","state":"available"}],"next_cursor":null}}
+    );
+    frame(&state);
+    try expectSkillsText(&state, "Juniper · MD · 2.0 KB");
+    try expectSkillsText(&state, "You · No longer available");
+    try std.testing.expectEqual(@as(usize, 2), countHits(&state, .shared_file_row));
+    companion.main_focus = for (companion.main_stops[0..companion.main_stop_count]) |stop| {
+        if (stop.action == .shared_file_row) break stop;
+    } else return error.TestStopMissing;
+    const down: palette.event.KeyEvent = .{ .key = .down };
+    const enter: palette.event.KeyEvent = .{ .key = .@"return" };
+    // Past the missing one, which opens nothing.
+    try std.testing.expect(handleMainViewKeyDown(&state, &down));
+    try std.testing.expectEqual(@as(usize, 2), companion.main_focus.?.index);
+    try std.testing.expect(handleMainViewKeyDown(&state, &enter));
+    try std.testing.expectEqualStrings("verde-attachment:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", state.modal_image_path.?);
+    allocator.free(state.modal_image_path.?);
+    state.modal_image_path = null;
+
+    files_panel.activate(&state, .shared_file_filter, 1);
+    frame(&state);
+    files_store.deliver("{\"result\":{\"files\":[],\"next_cursor\":null}}");
+    frame(&state);
+    try expectSkillsText(&state, "Nothing from Juniper yet");
+    _ = daemon_features.publish(.{ .known = true, .store = true });
+    frame(&state);
+    try expectSkillsText(&state, "Update Verde on this machine to see shared files.");
 }

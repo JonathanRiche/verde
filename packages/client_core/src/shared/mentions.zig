@@ -340,19 +340,21 @@ pub fn parseHref(href: []const u8) ?MentionRef {
 /// Parses a mention href and allocates decoded/unescaped strings owned by `a`.
 pub fn parseHrefAlloc(a: A, href: []const u8, raw_title: []const u8) A.Error!?MentionRef {
     const raw = parseHref(href) orelse return null;
+    // Freed on every way out but the last: an invalid part returns null, not an error.
+    var valid = false;
     const decoded_ws = try percentDecodeAlloc(a, raw.workspace_id);
     if (!isValidDecodedId(decoded_ws)) {
         a.free(decoded_ws);
         return null;
     }
-    errdefer a.free(decoded_ws);
+    defer if (!valid) a.free(decoded_ws);
 
     const decoded_tid = try percentDecodeAlloc(a, raw.thread_id);
     if (decoded_tid.len > 0 and !isValidDecodedId(decoded_tid)) {
         a.free(decoded_tid);
         return null;
     }
-    errdefer a.free(decoded_tid);
+    defer if (!valid) a.free(decoded_tid);
 
     const decoded_cid: ?[]u8 = if (raw.companion_id) |cid| blk: {
         const dec = try percentDecodeAlloc(a, cid);
@@ -362,7 +364,7 @@ pub fn parseHrefAlloc(a: A, href: []const u8, raw_title: []const u8) A.Error!?Me
         }
         break :blk dec;
     } else null;
-    errdefer if (decoded_cid) |cid| a.free(cid);
+    defer if (!valid) if (decoded_cid) |cid| a.free(cid);
 
     const decoded_host: ?[]u8 = if (raw.host) |h| blk: {
         const dec = try percentDecodeAlloc(a, h);
@@ -372,7 +374,7 @@ pub fn parseHrefAlloc(a: A, href: []const u8, raw_title: []const u8) A.Error!?Me
         }
         break :blk dec;
     } else null;
-    errdefer if (decoded_host) |h| a.free(h);
+    defer if (!valid) if (decoded_host) |h| a.free(h);
 
     const unescaped = try unescapeLabel(a, raw_title);
     const title = if (unescaped.len > 0) unescaped else blk: {
@@ -380,6 +382,7 @@ pub fn parseHrefAlloc(a: A, href: []const u8, raw_title: []const u8) A.Error!?Me
         break :blk try a.dupe(u8, decoded_cid orelse decoded_tid);
     };
 
+    valid = true;
     return .{
         .kind = raw.kind,
         .title = title,
@@ -462,12 +465,14 @@ pub fn expandDraftMentions(a: A, draft: []const u8, chips: []const DraftChip) A.
     if (chips.len == 0) return a.dupe(u8, draft);
 
     const tokens = try a.alloc([]u8, chips.len);
+    var made: usize = 0;
     defer {
-        for (tokens) |t| a.free(t);
+        for (tokens[0..made]) |t| a.free(t);
         a.free(tokens);
     }
     for (chips, 0..) |chip, idx| {
         tokens[idx] = try formatToken(a, chip.ref);
+        made += 1;
     }
 
     const Replacement = struct {
@@ -1147,6 +1152,35 @@ test "expandDraftMentions replaces placeholders inline and prepends detached chi
         "@[Moss](companion:cmp_1?workspace_id=verde-companions&local_thread_id=companion-thread-1) Review this thread",
         prepended,
     );
+}
+
+test "a mention link that decodes to something invalid leaves no memory behind" {
+    const a = std.testing.allocator;
+    const cases = [_][]const u8{
+        "chat:ws%20one/th_1",
+        "chat:ws_1/th%20one",
+        "companion:cmp%20one?workspace_id=ws_1&local_thread_id=th_1",
+        "companion:cmp_1?workspace_id=ws_1&local_thread_id=th_1&host=mac%0Aone",
+    };
+    for (cases) |href| {
+        // The raw link looks fine; only its decoded parts are refused.
+        try std.testing.expect(parseHref(href) != null);
+        try std.testing.expect(try parseHrefAlloc(a, href, "Title") == null);
+    }
+}
+
+test "expanding mentions survives running out of memory at any point" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(a: A) !void {
+            const ref: MentionRef = .{ .kind = .chat, .title = "Fix pins", .workspace_id = "ws_1", .thread_id = "th_2" };
+            const expanded = try expandDraftMentions(a, "See @one and @two", &.{
+                .{ .placeholder = "@one", .ref = ref },
+                .{ .placeholder = "@two", .ref = ref },
+                .{ .placeholder = "@gone", .ref = ref },
+            });
+            a.free(expanded);
+        }
+    }.run, .{});
 }
 
 test "searchAndRank orders recently active companions, then recent chats, then files" {

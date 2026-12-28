@@ -56,6 +56,17 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{.{ .name = "headless", .module = headless_module }},
     });
+    const zig_markdown = b.dependency("zig_markdown", .{ .target = target, .optimize = optimize });
+    // The phone's rule for which text in a message opens as a file.
+    const render_markdown_module = b.createModule(.{
+        .root_source_file = b.path("../client_core/src/render_markdown.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "verde_remote", .module = remote_module },
+            .{ .name = "zig_markdown", .module = zig_markdown.module("zig_markdown") },
+        },
+    });
     const platform_runtime_module = b.createModule(.{
         .root_source_file = b.path("../desktop/src/platform/runtime.zig"),
         .target = target,
@@ -82,6 +93,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "ghostty-vt", .module = ghostty.module("ghostty-vt") },
         .{ .name = "headless", .module = headless_module },
         .{ .name = "verde_remote", .module = remote_module },
+        .{ .name = "render_markdown", .module = render_markdown_module },
         .{ .name = "toml", .module = toml_module },
         .{ .name = "platform_paths", .module = platform_paths_module },
         .{ .name = "platform_runtime", .module = platform_runtime_module },

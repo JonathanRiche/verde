@@ -154,6 +154,8 @@ pub fn handleCommandPaletteWheel(state: *runtime.AppState, width: f32, height: f
 
 /// Routes pointer buttons to the visible Companion surface only.
 pub fn handleCompanionMouseButton(state: *runtime.AppState, x: f32, y: f32, button: u8, down: bool, clicks: u8) bool {
+    // The inspector's open More menu covers the companion panel.
+    if (down and side_panel.companionMoreMenuOpen(state)) return false;
     // The main-area Needs-you list sits under the Companion surface. The
     // Rules tab's selectable text sits on the panel's body hit, so it goes first.
     return companion_rules_panel.handleMouseButton(state, x, y, button, down, clicks) or companion.handleMouseButton(state, x, y, button, down, clicks) or reaction_picker.handleMouseButton(state, x, y, button, down) or needs_you_view.handleMouseButton(state, x, y, button, down, clicks) or

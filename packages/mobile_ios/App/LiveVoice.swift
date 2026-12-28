@@ -567,31 +567,29 @@ final class LiveVoice {
             lastActivity = Date()
         case .toolCall(let id, let name, let arguments):
             guard id.isEmpty || !answeredCalls.contains(id) else { return }
-            responseGate.started()
+            responseGate.called()
             let task = Task { [weak self] in
-                guard let self, id.isEmpty || !self.answeredCalls.contains(id) else { return }
+                guard let self else { return }
+                guard id.isEmpty || !self.answeredCalls.contains(id) else {
+                    guard current == self.generation else { return }
+                    self.responseGate.dropped()
+                    await self.askToGoOn(generation: current)
+                    return
+                }
                 let output: String
                 if name == LiveToolName.askCompanion {
                     output = await self.handoffCalls.result(id: id) { await self.runTool(name, arguments, generation: current) }
                 } else { output = await self.runTool(name, arguments, generation: current) }
+                // A new connection reset the gate; this call isn't one of its own.
                 guard current == self.generation, let proto = self.proto else { return }
-                guard id.isEmpty || !self.answeredCalls.contains(id) else { return }
-                if !id.isEmpty { self.answeredCalls.insert(id) }
-                self.responseGate.requested()
-                guard await self.sendMessages(proto.toolResult(id: id, name: name, output: output), generation: current) else {
-                    if current == self.generation {
-                        self.answeredCalls.remove(id)
-                        self.responseGate.cancelRequested()
-                    }
-                    return
-                }
-                if let result = jsonObject(output) as? [String: Any], result["accepted"] as? Bool == true,
-                   let request = result["request_id"] as? String { self.acceptedRequests.insert(request) }
+                await self.answer(id: id, proto.toolResult(id: id, name: name, output: output), output: output, generation: current)
+                await self.askToGoOn(generation: current)
             }
             watchers.append(task)
         case .turnComplete:
             responseGate.finished()
             reading.ended()
+            Task { [weak self] in await self?.askToGoOn(generation: current) }
             outputLevel = 0
             record?.endResponse(newTurn: proto?.kind == .geminiLive)
         case .goAway:
@@ -609,6 +607,30 @@ final class LiveVoice {
                 await self.reconnect(current)
             }
         }
+    }
+
+    /// Sends a tool call's result, the first of `messages`; the rest ask the model to go on.
+    private func answer(id: String, _ messages: [String], output: String, generation current: Int) async {
+        guard id.isEmpty || !answeredCalls.contains(id) else { return responseGate.dropped() }
+        if !id.isEmpty { answeredCalls.insert(id) }
+        guard await sendMessages(Array(messages.prefix(1)), generation: current) else {
+            if current == generation {
+                answeredCalls.remove(id)
+                responseGate.dropped()
+            }
+            return
+        }
+        responseGate.answered(next: Array(messages.dropFirst()))
+        if let result = jsonObject(output) as? [String: Any], result["accepted"] as? Bool == true,
+           let request = result["request_id"] as? String { acceptedRequests.insert(request) }
+    }
+
+    /// Asks the model to go on after its tool calls, if that is due.
+    private func askToGoOn(generation current: Int) async {
+        guard current == generation else { return }
+        let ask = responseGate.takeAsk()
+        guard !ask.isEmpty else { return }
+        if await !sendMessages(ask, generation: current), current == generation { responseGate.cancelRequested() }
     }
 
     private func heard(_ level: Double) {

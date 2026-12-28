@@ -34,6 +34,8 @@ enum TranscriptItem: Identifiable {
     /// A `[Verde decision resolved: ...]` continuation wake row (new `system` or legacy `user`):
     /// compact settled answered summary ("✓ title · Answered: choice labels"), never a user bubble.
     case decisionResolved(ChatRow, ResolvedDecisionPrompt)
+    /// A companion's exchange with another chat, folded into one line (see CrewExchange.swift).
+    case crewExchange(ChatRowCrewExchange, [ChatRow])
 
     var id: String {
         switch self {
@@ -44,6 +46,7 @@ enum TranscriptItem: Identifiable {
         case .working: return "working"
         case .approval(let approval): return "approval:\(approval.turn_id):\(approval.call_id)"
         case .background(let rows): return "b:" + (rows.first?.id ?? "")
+        case .crewExchange(let exchange, _): return "crew:" + exchange.id
         }
     }
 
@@ -63,6 +66,7 @@ enum TranscriptItem: Identifiable {
         case .background: return "Background"
         case .routine: return "Routine"
         case .decisionResolved: return "DecisionResolved"
+        case .crewExchange: return "CrewExchange"
         }
     }
 }
@@ -422,6 +426,7 @@ func backgroundBarText(_ count: Int) -> String {
 
 /// Pure projection from the core's thread view to renderable items (oldest first).
 func transcriptItems(_ view: ChatThreadView) -> [TranscriptItem] {
+    if view.rows.contains(where: { $0.crew_exchange != nil }) { return foldCrewExchanges(view) }
     var out: [TranscriptItem] = []
     out.reserveCapacity(view.rows.count + 2)
     var run: [ChatRow] = []

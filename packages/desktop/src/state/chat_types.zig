@@ -86,6 +86,10 @@ pub const TranscriptHeightEntry = struct {
     height: f32 = 0.0,
 };
 
+/// A row of a folded exchange shows nothing but the cards placed after it; the
+/// first one shows the exchange's line, alone or (open) above itself.
+pub const ExchangeRow = enum { none, folded, folded_head, open_head };
+
 pub const TranscriptLayoutItem = struct {
     message_index: usize,
     group_end: usize,
@@ -99,6 +103,8 @@ pub const TranscriptLayoutItem = struct {
     orchestration_collapsed: bool = false,
     /// The row itself is not shown; only the skills it opened are.
     row_hidden: bool = false,
+    /// How the row shows its companion ↔ crew exchange (see ui/crew_exchange).
+    exchange: ExchangeRow = .none,
 };
 
 pub const ChatMessage = struct {
@@ -1012,6 +1018,8 @@ pub const SendState = struct {
     status: SendStatus = .idle,
     /// The worker status returns to idle as soon as the UI consumes a failure.
     last_turn_failed: bool = false,
+    /// The finished turn only answered another chat (see state/crew_exchanges).
+    quiet: bool = false,
     started_at_ms: i64 = 0,
     result: ?SendResultPayload = null,
     error_message: ?[]u8 = null,

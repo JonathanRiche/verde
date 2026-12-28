@@ -83,7 +83,8 @@ const ChromiumBrowser = struct {
     label: []const u8,
     /// Directory (under $HOME) holding profile subdirectories.
     home_subpath: []const u8,
-    /// libsecret label prefix, e.g. "Chrome" in "Chrome Safe Storage".
+    /// libsecret label prefix, e.g. "Chrome" in "Chrome Safe Storage". Edge and
+    /// Vivaldi on Linux store theirs under the name of the browser they build on.
     keyring_product: []const u8,
 };
 
@@ -97,9 +98,9 @@ const CHROMIUM_BROWSERS = [_]ChromiumBrowser{
     .{ .browser_id = "chrome", .label = "Chrome", .home_subpath = ".config/google-chrome", .keyring_product = "Chrome" },
     .{ .browser_id = "chromium", .label = "Chromium", .home_subpath = ".config/chromium", .keyring_product = "Chromium" },
     .{ .browser_id = "brave", .label = "Brave", .home_subpath = ".config/BraveSoftware/Brave-Browser", .keyring_product = "Brave" },
-    .{ .browser_id = "edge", .label = "Edge", .home_subpath = ".config/microsoft-edge", .keyring_product = "Microsoft Edge" },
+    .{ .browser_id = "edge", .label = "Edge", .home_subpath = ".config/microsoft-edge", .keyring_product = "Chromium" },
     .{ .browser_id = "helium", .label = "Helium", .home_subpath = ".config/net.imput.helium", .keyring_product = "Helium" },
-    .{ .browser_id = "vivaldi", .label = "Vivaldi", .home_subpath = ".config/vivaldi", .keyring_product = "Vivaldi" },
+    .{ .browser_id = "vivaldi", .label = "Vivaldi", .home_subpath = ".config/vivaldi", .keyring_product = "Chrome" },
 };
 
 fn homeDir(arena: std.mem.Allocator) !?[]const u8 {
@@ -468,6 +469,9 @@ fn decryptChromiumValue(
     // Strip PKCS#7 padding.
     const pad = buf[buf.len - 1];
     if (pad == 0 or pad > 16 or pad > buf.len) return error.DecryptFailed;
+    for (buf[buf.len - pad ..]) |b| {
+        if (b != pad) return error.DecryptFailed;
+    }
     var plain = buf[0 .. buf.len - pad];
 
     // Chromium >= v24 prepends a 32-byte SHA256(host_key) domain-bound prefix.
@@ -514,21 +518,42 @@ fn keyringPassword(arena: std.mem.Allocator, io: std.Io, product: []const u8) !?
 /// the secret whose record carries the matching label.
 fn parseSecretToolSearch(arena: std.mem.Allocator, output: []const u8, label: []const u8) !?[]const u8 {
     var lines = std.mem.splitScalar(u8, output, '\n');
-    var pending_secret: ?[]const u8 = null;
-    var matched_label = false;
+    var only_secret: ?[]const u8 = null;
+    var secret_count: usize = 0;
+    var record_matched = false;
+    var record_secret: ?[]const u8 = null;
     while (lines.next()) |raw| {
         const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len >= 2 and line[0] == '[' and line[line.len - 1] == ']') {
+            if (record_matched) {
+                if (record_secret) |sec| return try arena.dupe(u8, sec);
+            }
+            record_matched = false;
+            record_secret = null;
+            continue;
+        }
         if (std.mem.startsWith(u8, line, "label = ")) {
             const val = line["label = ".len..];
-            matched_label = std.mem.eql(u8, val, label);
+            record_matched = std.mem.eql(u8, val, label);
+            if (record_matched) {
+                if (record_secret) |sec| return try arena.dupe(u8, sec);
+            }
         } else if (std.mem.startsWith(u8, line, "secret = ")) {
             const val = line["secret = ".len..];
-            if (matched_label) return try arena.dupe(u8, val);
-            pending_secret = try arena.dupe(u8, val);
+            record_secret = val;
+            secret_count += 1;
+            if (secret_count == 1) only_secret = val;
+            if (record_matched) return try arena.dupe(u8, val);
         }
     }
+    if (record_matched) {
+        if (record_secret) |sec| return try arena.dupe(u8, sec);
+    }
     // Fall back to the only secret found if no label matched exactly.
-    return pending_secret;
+    if (secret_count == 1) {
+        if (only_secret) |sec| return try arena.dupe(u8, sec);
+    }
+    return null;
 }
 
 // ------------------------------------------------------------------
@@ -644,4 +669,80 @@ test "secret-tool search parse" {
     const pw = try parseSecretToolSearch(a, output, "Chrome Safe Storage");
     try testing.expect(pw != null);
     try testing.expectEqualStrings("correctpw", pw.?);
+}
+
+test "chromium decrypt rejects invalid pkcs7 padding bytes" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const key = deriveKey("peanuts");
+
+    // Encrypt a 16-byte block ending in [0xAA, 0x02] (last byte is 2, but penultimate is not 2).
+    var bad_block: [16]u8 = @splat(0x41);
+    bad_block[14] = 0xAA;
+    bad_block[15] = 0x02;
+    const enc_ctx = std.crypto.core.aes.Aes128.initEnc(key);
+    const iv = @as([16]u8, @splat(0x20));
+    var xored: [16]u8 = undefined;
+    for (0..16) |i| xored[i] = bad_block[i] ^ iv[i];
+    var cipher: [16]u8 = undefined;
+    enc_ctx.encrypt(&cipher, &xored);
+    const enc = try std.fmt.allocPrint(a, "v10{s}", .{cipher});
+
+    try testing.expectError(error.DecryptFailed, decryptChromiumValue(a, enc, key, null, false));
+}
+
+test "secret-tool search resets per record, handles reversed order, and avoids multi-record fallback" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Reversed field order (secret before label) in the matching record must still match.
+    const reversed =
+        \\[/org/freedesktop/secrets/collection/login/1]
+        \\secret = wantedpw
+        \\label = Chrome Safe Storage
+        \\
+        \\[/org/freedesktop/secrets/collection/login/2]
+        \\secret = otherpw
+        \\label = Brave Safe Storage
+        \\
+    ;
+    try testing.expectEqualStrings("wantedpw", (try parseSecretToolSearch(a, reversed, "Chrome Safe Storage")).?);
+
+    // A matching label in a record with no secret must not bleed into the next record.
+    const bleeding =
+        \\[/org/freedesktop/secrets/collection/login/1]
+        \\label = Chrome Safe Storage
+        \\
+        \\[/org/freedesktop/secrets/collection/login/2]
+        \\secret = bravepw
+        \\
+        \\[/org/freedesktop/secrets/collection/login/3]
+        \\secret = edgepw
+        \\
+    ;
+    try testing.expect((try parseSecretToolSearch(a, bleeding, "Chrome Safe Storage")) == null);
+
+    // Multiple non-matching records must not fall back to the last arbitrary browser's secret.
+    const multi_nomatch =
+        \\[/org/freedesktop/secrets/collection/login/1]
+        \\label = Chromium Safe Storage
+        \\secret = pw1
+        \\
+        \\[/org/freedesktop/secrets/collection/login/2]
+        \\label = Brave Safe Storage
+        \\secret = pw2
+        \\
+    ;
+    try testing.expect((try parseSecretToolSearch(a, multi_nomatch, "Vivaldi Safe Storage")) == null);
+
+    // Single secret still falls back when label differs.
+    const single_fallback =
+        \\[/org/freedesktop/secrets/collection/login/1]
+        \\label = Chromium Safe Storage
+        \\secret = onlypw
+        \\
+    ;
+    try testing.expectEqualStrings("onlypw", (try parseSecretToolSearch(a, single_fallback, "Chrome Safe Storage")).?);
 }

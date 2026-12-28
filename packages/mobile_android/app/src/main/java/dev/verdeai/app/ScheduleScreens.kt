@@ -737,7 +737,7 @@ internal fun ScheduleFormSheet(request: ScheduleFormRequest, companion: Companio
             VerdeSection("Repeat")
             ChipRow {
                 RepeatChoice.entries.forEach { choice ->
-                    FilterChip(selected = draft.repeat == choice, onClick = { draft = draft.copy(repeat = choice) }, enabled = canEdit,
+                    FilterChip(selected = draft.repeat == choice, onClick = { draft = draft.withRepeat(choice, phoneNow, zone) }, enabled = canEdit,
                         label = { Text(when (choice) { RepeatChoice.Once -> "Once"; RepeatChoice.Interval -> "Every…"; RepeatChoice.Daily -> "Daily" }) })
                 }
             }

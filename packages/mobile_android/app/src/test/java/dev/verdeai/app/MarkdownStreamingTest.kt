@@ -50,4 +50,73 @@ class MarkdownStreamingTest {
         }
         compose.onNodeWithText("latest complete response").assertIsDisplayed()
     }
+
+    @Test fun streamingParagraphSplitKeepsPreviousParagraphVisibleWhileStableParses() {
+        val releaseStable = CompletableDeferred<Unit>()
+        val text = mutableStateOf("First paragraph")
+        fun node(body: String) = RenderResult(
+            listOf(
+                MarkdownNode(
+                    "paragraph",
+                    0uL,
+                    body.length.toULong(),
+                    children = listOf(MarkdownNode("text", 0uL, body.length.toULong(), text = body.trim())),
+                ),
+            ),
+        )
+        val source = object : MarkdownSource {
+            override fun cachedMarkdown(text: String): RenderResult<List<MarkdownNode>>? = null
+            override suspend fun markdown(text: String): RenderResult<List<MarkdownNode>> {
+                if (text == "First paragraph") releaseStable.await()
+                return node(text)
+            }
+            override suspend fun markdownStreaming(text: String): RenderResult<List<MarkdownNode>> = node(text)
+            override fun cachedHighlight(code: String, language: String): RenderResult<List<RenderSpan>>? = null
+            override suspend fun highlight(code: String, language: String): RenderResult<List<RenderSpan>> = error("Unexpected code block")
+        }
+        compose.setContent { VerdeTheme { MarkdownText(text.value, source, {}, streaming = true) } }
+        compose.waitForIdle()
+        compose.onNodeWithText("First paragraph").assertIsDisplayed()
+
+        // Split into a second paragraph while the stable prefix parse is still in flight:
+        // the settled first paragraph must stay visible instead of being replaced by only the tail.
+        compose.runOnIdle { text.value = "First paragraph\n\nSecond paragraph" }
+        compose.waitForIdle()
+        compose.onNodeWithText("First paragraph").assertIsDisplayed()
+
+        compose.runOnIdle { releaseStable.complete(Unit) }
+        compose.waitForIdle()
+        compose.onNodeWithText("First paragraph").assertIsDisplayed()
+        compose.onNodeWithText("Second paragraph").assertIsDisplayed()
+    }
+
+    @Test fun growingTailShowsItsLatestFinishedRender() {
+        val releaseSecond = CompletableDeferred<Unit>()
+        val never = CompletableDeferred<Unit>()
+        val text = mutableStateOf("First")
+        val rendered = mutableListOf<String>()
+        val source = object : MarkdownSource {
+            override fun cachedMarkdown(text: String): RenderResult<List<MarkdownNode>>? = null
+            override suspend fun markdown(text: String): RenderResult<List<MarkdownNode>> = error("Unexpected settled render")
+            override suspend fun markdownStreaming(text: String): RenderResult<List<MarkdownNode>> {
+                rendered += text
+                if (rendered.size == 2) releaseSecond.await()
+                if (rendered.size == 3) never.await()
+                val end = text.length.toULong()
+                return RenderResult(listOf(MarkdownNode("paragraph", 0uL, end, children = listOf(MarkdownNode("text", 0uL, end, text = text)))))
+            }
+            override fun cachedHighlight(code: String, language: String): RenderResult<List<RenderSpan>>? = null
+            override suspend fun highlight(code: String, language: String): RenderResult<List<RenderSpan>> = error("Unexpected code block")
+        }
+        compose.setContent { VerdeTheme { MarkdownText(text.value, source, {}, streaming = true) } }
+        compose.waitForIdle()
+        compose.runOnIdle { text.value = "FirstSecond" }
+        compose.waitForIdle()
+        compose.runOnIdle { text.value = "FirstSecondThird" }
+        compose.waitForIdle()
+        compose.runOnIdle { releaseSecond.complete(Unit) }
+        compose.waitForIdle()
+        assertEquals(3, rendered.size)
+        compose.onNodeWithText(rendered[1]).assertIsDisplayed()
+    }
 }

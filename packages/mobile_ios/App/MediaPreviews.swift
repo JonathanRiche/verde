@@ -136,11 +136,15 @@ func attachedVideoExtension(_ attachment: ChatAttachment) -> String? {
 /// Where to read a user's attached video, or nil when the row keeps its chip: not sent yet, not a
 /// playable video, or not kept by the host under an id.
 func attachedVideoPath(_ attachment: ChatAttachment, row: ChatRow, workspaceID: String, threadID: String) -> String? {
-    guard row.role == "user", row.delivery == "committed", attachedVideoExtension(attachment) != nil,
+    guard row.role == "user", row.delivery == "committed",
           let reference = attachment.reference, reference.hasPrefix(attachmentPrefix) else { return nil }
-    let id = reference.dropFirst(attachmentPrefix.count)
-    guard isAttachmentID(id), !workspaceID.isEmpty, !workspaceID.contains("/"), !threadID.isEmpty else { return nil }
-    return attachmentPrefix + workspaceID + "/" + threadID + "/" + String(id) + "/" + attachedVideoName(attachment)
+    return attachedVideoPath(attachment, id: String(reference.dropFirst(attachmentPrefix.count)), workspaceID: workspaceID, threadID: threadID)
+}
+
+/// The same for an attachment the host keeps under `id`, such as a companion's shared file.
+func attachedVideoPath(_ attachment: ChatAttachment, id: String, workspaceID: String, threadID: String) -> String? {
+    guard attachedVideoExtension(attachment) != nil, isAttachmentID(id[...]), !workspaceID.isEmpty, !workspaceID.contains("/"), !threadID.isEmpty else { return nil }
+    return attachmentPrefix + workspaceID + "/" + threadID + "/" + id + "/" + attachedVideoName(attachment)
 }
 
 /// The name the chip shows as one path component, always with a video extension.
@@ -228,6 +232,8 @@ struct MediaCache {
     private var active: [String: Int] = [:]
 
     func cached(_ key: String) -> MediaThumbnail? { cache.value(key) }
+    /// Puts a finished preview in place without reading it from a host (screenshots).
+    func keep(_ key: String, host: String, _ value: MediaThumbnail) { cache.put(key, host: host, value) }
     func missed(_ key: String) -> Bool { cache.missed(key) }
     /// Signing out or forgetting a host drops what was fetched from it.
     func clear(host: String) { cache.clear(host: host) }

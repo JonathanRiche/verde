@@ -1820,6 +1820,7 @@ pub const Storage = struct {
         var transport: daemon_client.HeadlessTransport = .{
             .allocator = decode_arena.allocator(),
             .pref_path = self.pref_path,
+            .timeout_ms = CLIENT_CLOSE_TIMEOUT_MS,
         };
         var client = daemon_client.headlessClient(decode_arena.allocator(), &transport);
         var closed = client.call(headless.registry.METHOD_DAEMON_CLIENT_CLOSE, .{ .client_id = id_copy }) catch return;

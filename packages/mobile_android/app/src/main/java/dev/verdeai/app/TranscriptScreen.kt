@@ -124,6 +124,7 @@ internal data class TranscriptRenderers(
         is TranscriptItem.ChildNotice -> childNotice(item, ctx)
         is TranscriptItem.Voice -> voice(item, ctx)
         is TranscriptItem.Background -> background(item, ctx)
+        is TranscriptItem.CrewExchange -> CrewExchangeRow(item, ctx, this)
         is TranscriptItem.Extra -> item.content()
     }
 
@@ -186,7 +187,7 @@ internal fun ThreadRoute(hosts: HostsModel, browse: BrowseModel, manage: ManageM
         }
     }
     val model: TranscriptModel = viewModel(key = "transcript:${targetHost}:$workspaceId:$threadId",
-        factory = viewModelFactory { initializer { TranscriptModel(hosts, browse.state, workspaceId, threadId, targetHostId = hostId?.takeIf { it.isNotEmpty() }) } })
+        factory = viewModelFactory { initializer { TranscriptModel(hosts, browse.state, workspaceId, threadId, targetHostId = hostId?.takeIf { it.isNotEmpty() }, directRender = JniCoreBridge::renderQuery) } })
     val workspaces = if (browseState.hostId == targetHost) browseState.workspaces?.items.orEmpty() else emptyList()
     val threads = workspaces.find { it.workspace_id == workspaceId }?.threads.orEmpty()
     // Child chats may live in another workspace; this workspace's threads win the lookup.
@@ -202,6 +203,8 @@ internal fun ThreadRoute(hosts: HostsModel, browse: BrowseModel, manage: ManageM
     LaunchedEffect(model) { PromptHandoff.take(targetHost, workspaceId, threadId)?.let(model.composer::ask) }
     // A Changes-view Comment arrives as draft text: appended and focused, never sent.
     LaunchedEffect(model) { CommentHandoff.take(targetHost, workspaceId, threadId)?.let(model.composer::appendComment) }
+    // The share sheet already added to the core's draft; it always opens the chat anew, with its own model.
+    LaunchedEffect(model) { if (SharedDraftHandoff.take(targetHost, workspaceId, threadId)) model.composer.showNotice(ADDED_TO_DRAFT) }
     TranscriptScreen(model, title, onBack, onHosts, { targetHost?.let(hosts::retry); browse.refresh() }, onCitation,
         onMention = onMention,
         canEditThread = manageState.view?.can_create_threads == true, onThreadAction = onThreadAction,
@@ -928,7 +931,7 @@ private fun ChildResultRow(notification: ChildNotification, key: String, ctx: Tr
         ?: childTitle(notification.childId, child?.title)
     var menu by remember { mutableStateOf(false) }
     // Keyed per message and child index, so the choice survives scrolling for the screen session.
-    val disclosure = rememberDisclosure(key, notification.status.expandedByDefault)
+    val disclosure = rememberDisclosure(key, notification.status.expandedByDefault || LocalInCrewExchange.current)
     val expanded = disclosure.expanded
     val summary = remember(notification.reply) { childReplySummary(notification.reply) }
     val colors = MaterialTheme.colorScheme

@@ -20,6 +20,8 @@ enum SharedAttachmentSupport {
     /// 25 MiB per-file ceiling shared with `client_core` and daemon file staging.
     static let maxFileBytes: Int = 25 * 1024 * 1024
     static let maxItems: Int = 16
+    /// All attachments of one draft together, as `client_core` allows.
+    static let maxDraftBytes: Int = 100 * 1024 * 1024
     /// Chunk size for `draft_attachment_chunk` (1 MiB raw -> ~1.33 MiB base64).
     static let stageChunkBytes: Int = 1024 * 1024
     /// Attachments larger than this stream via `draft_attachment_chunk` instead of inline `draft_set`.

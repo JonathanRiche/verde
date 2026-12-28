@@ -392,9 +392,10 @@ pub const Layouter = struct {
                 const width = @ceil(width_raw);
                 var last_break: ?usize = null;
                 var i: usize = 0;
-                while (i < glyphs.len) : (i += 1) {
+                while (i < glyphs.len) {
                     if (isSpaceAt(paragraph, glyphs[i].cluster)) {
                         last_break = i + 1;
+                        i += 1;
                         continue;
                     }
                     const right = pens[i] + glyphs[i].x_advance - pens[line_start];
@@ -404,7 +405,9 @@ pub const Layouter = struct {
                         baseline += line_skip;
                         line_start = brk;
                         last_break = null;
+                        continue;
                     }
+                    i += 1;
                 }
             };
             try self.emitLine(sink, paragraph, glyphs, pens, line_start, glyphs.len, origin_x, baseline, size_px, color, pixel_clip);
@@ -581,4 +584,44 @@ test "glyph cache evicts when the atlas is full" {
     try std.testing.expect((try cache.get(src, GlyphKey.init(@enumFromInt(0), 'Z', 20, 0))) != null);
     try std.testing.expectEqual(@as(u64, 1), cache.stats.evicted_shelves);
     try std.testing.expectEqual(@as(usize, 3), cache.glyphCount());
+}
+
+test "natural text wrap re-checks overflowing glyph after word break" {
+    const WideGlyphSource = struct {
+        stub: StubGlyphSource = .{},
+        pub fn source(self: *@This()) GlyphSource {
+            return GlyphSource.adapt(@This(), self);
+        }
+        pub fn shape(_: *@This(), gpa: std.mem.Allocator, _: Role, _: f32, text: []const u8, out: *std.ArrayList(ShapedGlyph)) !void {
+            for (text, 0..) |byte, idx| {
+                const adv: f32 = if (byte == 'W') 14 else 4;
+                try out.append(gpa, .{
+                    .face = @enumFromInt(@as(u16, 0)),
+                    .glyph = byte,
+                    .x_advance = adv,
+                    .cluster = @intCast(idx),
+                });
+            }
+        }
+        pub fn rasterize(self: *@This(), key: GlyphKey, scratch: std.mem.Allocator) !Bitmap {
+            return self.stub.rasterize(key, scratch);
+        }
+        pub fn lineMetrics(self: *@This(), role: Role, size_px: f32) LineMetrics {
+            return self.stub.lineMetrics(role, size_px);
+        }
+    };
+    const gpa = std.testing.allocator;
+    var wide: WideGlyphSource = .{};
+    var cache = GlyphCache.init(gpa, .{ .coverage_initial = 256 });
+    defer cache.deinit();
+    var lay: Layouter = .{ .gpa = gpa, .source = wide.source(), .cache = &cache, .scale = 1.0 };
+    defer lay.deinit();
+    var sink: TestSink = .{ .gpa = gpa };
+    defer sink.quads.deinit(gpa);
+
+    try lay.drawNatural(&sink, "a bW", 0, 0, .{}, 10, null, 16, .ui);
+    try std.testing.expectEqual(@as(usize, 3), sink.quads.items.len);
+    const y0 = sink.quads.items[0].y;
+    try std.testing.expectEqual(y0 + 12, sink.quads.items[1].y);
+    try std.testing.expectEqual(y0 + 24, sink.quads.items[2].y);
 }

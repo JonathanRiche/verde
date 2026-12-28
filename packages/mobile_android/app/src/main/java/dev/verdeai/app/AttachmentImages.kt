@@ -357,7 +357,7 @@ private fun ImagePlaceholder() {
 
 /** Full-screen image: pinch to zoom, drag to pan, swipe down (unzoomed) to close, share the cached file. */
 @Composable
-private fun ImageViewer(file: File?, local: ByteArray?, mime: String, label: String, onDismiss: () -> Unit) {
+internal fun ImageViewer(file: File?, local: ByteArray?, mime: String, label: String, onDismiss: () -> Unit) {
     val context = LocalContext.current
     val bitmap by produceState<Bitmap?>(null, file, local) { value = withContext(Dispatchers.IO) { decodeImage(file, local, VIEWER_PX) } }
     var scale by remember { mutableFloatStateOf(1f) }

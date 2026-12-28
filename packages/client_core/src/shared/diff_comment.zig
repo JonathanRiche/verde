@@ -152,7 +152,7 @@ pub fn lineSummary(allocator: std.mem.Allocator, patch: []const u8) ?[]u8 {
         const piece = if (count <= 1)
             std.fmt.bufPrint(&piece_buf, "{s}{d}", .{ if (hunk_count == 1) "lines " else ", ", start }) catch continue
         else
-            std.fmt.bufPrint(&piece_buf, "{s}{d}-{d}", .{ if (hunk_count == 1) "lines " else ", ", start, start + count - 1 }) catch continue;
+            std.fmt.bufPrint(&piece_buf, "{s}{d}-{d}", .{ if (hunk_count == 1) "lines " else ", ", start, @as(u64, start) + count - 1 }) catch continue;
         out.appendSlice(allocator, piece) catch return null;
     }
     if (hunk_count == 0 or out.items.len == 0) return null;
@@ -301,6 +301,13 @@ test "diff comment whole-file draft keeps the transcript format and appends" {
     const many = lineSummary(allocator, "@@ -1 +1 @@\n@@ -2 +2 @@\n@@ -3 +3 @@\n@@ -4 +4 @@\n@@ -5 +5 @@\n@@ -6 +6 @@\n") orelse return error.TestExpectedEqual;
     defer allocator.free(many);
     try std.testing.expectEqualStrings("lines 1, 2, 3, 4, +2 more", many);
+}
+
+test "diff comment line summary handles u32 max hunk headers without overflow" {
+    const allocator = std.testing.allocator;
+    const summary = lineSummary(allocator, "@@ -1,2 +4294967295,2 @@\n-a\n+b\n+c\n") orelse return error.TestExpectedEqual;
+    defer allocator.free(summary);
+    try std.testing.expectEqualStrings("lines 4294967295-4294967296", summary);
 }
 
 test "diff comment picked lines name the range and quote the lines" {

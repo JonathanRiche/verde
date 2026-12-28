@@ -32,12 +32,14 @@ export function notificationBody(status: AttentionStatus, workspace?: Pick<Works
   return status === 'waiting' ? 'Needs approval' : status === 'error' ? 'Turn failed' : `Reply ready in ${workspace?.label || 'workspace'}`
 }
 
-interface Turn { workspace_id?: string; local_thread_id?: string; status?: string }
+interface Turn { workspace_id?: string; local_thread_id?: string; status?: string; quiet?: boolean }
 export function notificationStatus(pane: LivePane, turn?: Turn, approval = false): AttentionStatus {
   if (approval || pane.pending_approval || turn?.status === 'waiting_approval') return 'waiting'
   if (turn?.status === 'failed' || pane.attention_reasons?.includes('error')) return 'error'
   if (turn?.status === 'aborted') return 'idle'
   if (pane.send_pending || pane.working || ['working', 'running', 'accepted', 'waiting'].includes(turn?.status ?? '')) return 'working'
+  // Only answered another chat: nothing here is for the human.
+  if (turn?.quiet) return 'idle'
   return 'done'
 }
 

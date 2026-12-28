@@ -31,10 +31,14 @@ pub const Source = struct {
     browser_id: []const u8,
 
     fn deinit(self: Source) void {
-        page.free(self.id);
-        page.free(self.label);
-        page.free(self.family);
-        page.free(self.browser_id);
+        self.deinitWith(page);
+    }
+
+    fn deinitWith(self: Source, allocator: std.mem.Allocator) void {
+        allocator.free(self.id);
+        allocator.free(self.label);
+        allocator.free(self.family);
+        allocator.free(self.browser_id);
     }
 };
 
@@ -44,7 +48,11 @@ pub const Domain = struct {
     selected: bool = false,
 
     fn deinit(self: Domain) void {
-        page.free(self.domain);
+        self.deinitWith(page);
+    }
+
+    fn deinitWith(self: Domain, allocator: std.mem.Allocator) void {
+        allocator.free(self.domain);
     }
 };
 
@@ -102,6 +110,10 @@ pub const State = struct {
         if (self.worker) |w| {
             w.join();
             self.worker = null;
+        }
+        if (self.request) |req| {
+            req.deinit();
+            self.request = null;
         }
         self.clearSources();
         self.clearDomains();
@@ -202,24 +214,37 @@ fn runSources(client: *headless.Client, result: *WorkerResult) void {
         return;
     };
     if (arr != .array) return;
-    var list = page.alloc(Source, arr.array.items.len) catch {
+    result.sources = parseSourcesAlloc(page, arr.array.items) catch {
         callError(result, "Out of memory listing browsers.");
         return;
     };
-    var n: usize = 0;
-    for (arr.array.items) |item| {
-        if (item != .object) continue;
-        const id = dupField(item, "id") orelse continue;
-        const label = dupField(item, "label") orelse "";
-        list[n] = .{
-            .id = id,
-            .label = page.dupe(u8, label) catch id,
-            .family = page.dupe(u8, jsonStr(item, "family") orelse "") catch &.{},
-            .browser_id = page.dupe(u8, jsonStr(item, "browser_id") orelse "") catch &.{},
-        };
-        n += 1;
+}
+
+fn parseSourcesAlloc(allocator: std.mem.Allocator, items: []const std.json.Value) ![]Source {
+    var list: std.ArrayList(Source) = .empty;
+    errdefer {
+        for (list.items) |source| source.deinitWith(allocator);
+        list.deinit(allocator);
     }
-    result.sources = list[0..n];
+    for (items) |item| {
+        if (item != .object) continue;
+        const id_str = jsonStr(item, "id") orelse continue;
+        const id = try allocator.dupe(u8, id_str);
+        errdefer allocator.free(id);
+        const label = try allocator.dupe(u8, jsonStr(item, "label") orelse "");
+        errdefer allocator.free(label);
+        const family = try allocator.dupe(u8, jsonStr(item, "family") orelse "");
+        errdefer allocator.free(family);
+        const browser_id = try allocator.dupe(u8, jsonStr(item, "browser_id") orelse "");
+        errdefer allocator.free(browser_id);
+        try list.append(allocator, .{
+            .id = id,
+            .label = label,
+            .family = family,
+            .browser_id = browser_id,
+        });
+    }
+    return try list.toOwnedSlice(allocator);
 }
 
 fn runDomains(client: *headless.Client, request: *WorkerRequest, result: *WorkerResult) void {
@@ -236,21 +261,32 @@ fn runDomains(client: *headless.Client, request: *WorkerRequest, result: *Worker
         return;
     }
     const value = parsed.response.result orelse return;
-    result.total_cookies = @intCast(jsonInt(value, "total_cookies") orelse 0);
+    const raw_total = jsonInt(value, "total_cookies") orelse 0;
+    result.total_cookies = if (raw_total > 0) std.math.cast(usize, raw_total) orelse 0 else 0;
     const arr = jsonField(value, "domains") orelse return;
     if (arr != .array) return;
-    var list = page.alloc(Domain, arr.array.items.len) catch {
+    result.domains = parseDomainsAlloc(page, arr.array.items) catch {
         callError(result, "Out of memory reading cookies.");
         return;
     };
-    var n: usize = 0;
-    for (arr.array.items) |item| {
-        if (item != .object) continue;
-        const domain = dupField(item, "domain") orelse continue;
-        list[n] = .{ .domain = domain, .count = @intCast(jsonInt(item, "count") orelse 0) };
-        n += 1;
+}
+
+fn parseDomainsAlloc(allocator: std.mem.Allocator, items: []const std.json.Value) ![]Domain {
+    var list: std.ArrayList(Domain) = .empty;
+    errdefer {
+        for (list.items) |domain| domain.deinitWith(allocator);
+        list.deinit(allocator);
     }
-    result.domains = list[0..n];
+    for (items) |item| {
+        if (item != .object) continue;
+        const domain_str = jsonStr(item, "domain") orelse continue;
+        const domain = try allocator.dupe(u8, domain_str);
+        errdefer allocator.free(domain);
+        const raw_count = jsonInt(item, "count") orelse 0;
+        const count: usize = if (raw_count > 0) std.math.cast(usize, raw_count) orelse 0 else 0;
+        try list.append(allocator, .{ .domain = domain, .count = count });
+    }
+    return try list.toOwnedSlice(allocator);
 }
 
 fn runExport(client: *headless.Client, request: *WorkerRequest, result: *WorkerResult) void {
@@ -292,11 +328,6 @@ fn jsonStr(value: std.json.Value, name: []const u8) ?[]const u8 {
         .string => |s| s,
         else => null,
     };
-}
-
-fn dupField(value: std.json.Value, name: []const u8) ?[]u8 {
-    const s = jsonStr(value, name) orelse return null;
-    return page.dupe(u8, s) catch null;
 }
 
 fn jsonInt(value: std.json.Value, name: []const u8) ?i64 {
@@ -499,9 +530,10 @@ pub fn pollCookieImport(self: anytype) void {
         .sources => {
             state.clearSources();
             if (result.sources) |list| {
-                state.sources.appendSlice(page, list) catch {};
-                page.free(list); // slice container freed; elements now owned by list items
-                result.sources = null;
+                if (state.sources.appendSlice(page, list)) |_| {
+                    page.free(list); // slice container freed; elements now owned by list items
+                    result.sources = null;
+                } else |_| {}
             }
             if (state.sources.items.len == 0) {
                 state.setNotice("No supported browsers with cookies were found.");
@@ -512,9 +544,10 @@ pub fn pollCookieImport(self: anytype) void {
         .domains => {
             state.clearDomains();
             if (result.domains) |list| {
-                state.domains.appendSlice(page, list) catch {};
-                page.free(list);
-                result.domains = null;
+                if (state.domains.appendSlice(page, list)) |_| {
+                    page.free(list);
+                    result.domains = null;
+                } else |_| {}
             }
             state.total_cookies = result.total_cookies;
             state.setNotice(AGENT_WARNING);
@@ -553,6 +586,67 @@ pub fn cookieImportFilteredIndices(self: anytype, out: *std.ArrayList(usize)) vo
     for (state.domains.items, 0..) |domain, i| {
         if (query.len == 0 or std.mem.indexOf(u8, domain.domain, query) != null) {
             out.append(page, i) catch return;
+        }
+    }
+}
+
+test "cookie import State.deinit clears and releases pending WorkerRequest" {
+    var state: State = .{};
+    const req = try page.create(WorkerRequest);
+    req.* = .{
+        .phase = .sources,
+        .pref_path = try page.dupe(u8, "/tmp/verde-cookie-test"),
+    };
+    state.request = req;
+    state.deinit();
+    try std.testing.expect(state.request == null);
+}
+
+test "cookie import source and domain parsers handle skipped items and OOM without leaks" {
+    const gpa = std.testing.allocator;
+    var parsed_sources = try std.json.parseFromSlice(std.json.Value, gpa,
+        \\[null, {"label":"missing-id"}, {"id":"chrome-1","label":"Chrome","family":"chromium","browser_id":"chrome"}]
+    , .{});
+    defer parsed_sources.deinit();
+
+    var fail_index: usize = 0;
+    while (fail_index < 16) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_index });
+        const res = parseSourcesAlloc(failing.allocator(), parsed_sources.value.array.items);
+        if (res) |sources| {
+            defer {
+                for (sources) |source| source.deinitWith(failing.allocator());
+                failing.allocator().free(sources);
+            }
+            try std.testing.expectEqual(@as(usize, 1), sources.len);
+            try std.testing.expectEqualStrings("chrome-1", sources[0].id);
+            try std.testing.expectEqualStrings("Chrome", sources[0].label);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
+
+    var parsed_domains = try std.json.parseFromSlice(std.json.Value, gpa,
+        \\[null, {"count":5}, {"domain":"example.com","count":3}]
+    , .{});
+    defer parsed_domains.deinit();
+
+    fail_index = 0;
+    while (fail_index < 16) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_index });
+        const res = parseDomainsAlloc(failing.allocator(), parsed_domains.value.array.items);
+        if (res) |domains| {
+            defer {
+                for (domains) |domain| domain.deinitWith(failing.allocator());
+                failing.allocator().free(domains);
+            }
+            try std.testing.expectEqual(@as(usize, 1), domains.len);
+            try std.testing.expectEqualStrings("example.com", domains[0].domain);
+            try std.testing.expectEqual(@as(usize, 3), domains[0].count);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
         }
     }
 }

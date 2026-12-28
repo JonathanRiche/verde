@@ -29,6 +29,8 @@ internal object AttachmentSupport {
     /** 25 MiB per-file ceiling shared with client_core and daemon file staging. */
     const val MAX_FILE_BYTES: Long = 25L * 1024L * 1024L
     const val MAX_ITEMS: Int = ComposerModel.MAX_IMAGES
+    /** All attachments of one draft together, as client_core allows. */
+    const val MAX_DRAFT_BYTES: Long = 100L * 1024L * 1024L
     /** Chunk size for `draft_attachment_chunk` (1 MiB raw -> ~1.33 MiB base64, well under 12 MiB FFI cap). */
     const val STAGE_CHUNK_BYTES: Int = 1024 * 1024
     /** Inline threshold: attachments larger than this stream via `draft_attachment_chunk`. */

@@ -482,7 +482,8 @@ final class TerminalGridView: UIView, UITextInput {
         if let selection {
             context.setFillColor(UIColor.systemBlue.withAlphaComponent(0.4).cgColor)
             let start = selection.start, end = selection.end
-            for row in max(start.row, 0)...max(min(end.row, plan.rows - 1), 0) {
+            // The grid can get smaller than the selection (rotation, keyboard, another device).
+            for row in 0..<plan.rows where start.row <= row && row <= end.row {
                 let from = row == start.row ? start.col : 0
                 let to = row == end.row ? end.col : plan.cols - 1
                 if from <= to { context.fill(rect(row, from, to - from + 1)) }

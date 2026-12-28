@@ -8,6 +8,8 @@ const needs_you_view = @import("needs_you_view.zig");
 const approval_card = @import("approval_card.zig");
 const companion_roster = @import("../state/companion_roster.zig");
 const companion_controller = @import("../state/companion_controller.zig");
+const crew_exchange = @import("crew_exchange.zig");
+const crew_exchanges = @import("../state/crew_exchanges.zig");
 const message_senders = @import("../state/message_senders.zig");
 const message_reactions = @import("../state/message_reactions.zig");
 const message_videos = @import("../state/message_videos.zig");
@@ -3708,7 +3710,7 @@ fn resolveTranscriptBodyTarget(state: *app_state.AppState, mouse_x: f32, mouse_y
     const content_offset_y = mouse_y - column.y + scroll_y;
     const estimated_height = estimatedPartialTranscriptHeight(thread);
     if (transcriptLayoutItemAtContentY(thread.transcript_layout_items.items, estimated_height, content_offset_y)) |item| {
-        if (layoutItemInRange(item, thread.messages.items.len) and !item.orchestration_collapsed and !item.row_hidden and !commandGroupRendersGrouped(thread.messages.items, item.message_index, item.group_end)) {
+        if (layoutItemInRange(item, thread.messages.items.len) and !item.orchestration_collapsed and !item.row_hidden and !exchangeRowFolded(item) and !commandGroupRendersGrouped(thread.messages.items, item.message_index, item.group_end)) {
             const message = thread.messages.items[item.message_index];
             const header = orchestrationHeaderOffset(item);
             if (!(message.role == .system and shouldRenderPaletteCommandRow(message.author, message.body))) {
@@ -5903,6 +5905,10 @@ fn transcriptLayoutVariantHash(state: *app_state.AppState) u64 {
     // answered question rows add height after their anchor rows; moving them relayouts.
     const companion_items = companion_transcript.layoutHash(state);
     hasher.update(std.mem.asBytes(&companion_items));
+    if (state.project_controller.projects.items.len > 0) {
+        const exchange_items = crew_exchange.layoutHash(state.currentThread());
+        hasher.update(std.mem.asBytes(&exchange_items));
+    }
     const answered_items = needs_you_view.answeredLayoutHash(state);
     hasher.update(std.mem.asBytes(&answered_items));
     // Preview tiles come and go as files are checked and folders load.
@@ -5984,7 +5990,8 @@ fn tryPatchToggledCardLayout(
     // Folding or unfolding an orchestration run changes which rows exist, so
     // only a reset can rebuild it; a card inside an expanded run's header row
     // still patches (with the header re-added below).
-    if (item.orchestration_collapsed or item.row_hidden) return false;
+    if (item.orchestration_collapsed or item.row_hidden or exchangeRowFolded(item)) return false;
+    if (crew_exchange.rowKind(state, thread, item.message_index) != item.exchange) return false;
     const header_updates = expandedOrchestrationHeaderUpdates(state, messages, item.message_index, orchestrationKeepsReplies(state, thread));
     if (header_updates != item.orchestration_updates) return false;
     // Mirror the build loop's measurement exactly so patched and rebuilt
@@ -6084,7 +6091,9 @@ fn ensureTranscriptLayout(
     const started_at_ms = unixTimestampMs();
     while (thread.transcript_layout_first_message_index > 0) {
         const reset_anchor_pending = if (reset_anchor) |anchor|
-            thread.transcript_layout_first_message_index > anchor.message_index
+            // The anchored row itself can fold away; then the next older one that
+            // still shows stands in for it.
+            if (thread.transcript_layout_items.last()) |oldest| oldest.message_index > anchor.message_index else true
         else
             false;
         if (!reset_anchor_pending) {
@@ -6097,6 +6106,30 @@ fn ensureTranscriptLayout(
         const before = thread.transcript_layout_first_message_index;
         const previous_index = before - 1;
         const previous = thread.messages.items[previous_index];
+        // A row of a folded companion ↔ crew exchange: the first one is the
+        // exchange's line, the others keep only cards the human can act on.
+        const exchange_row = crew_exchange.rowKind(state, thread, previous_index);
+        if (exchange_row == .folded or exchange_row == .folded_head) {
+            var height = companion_transcript.rowExtrasHeight(state, thread, previous_index, before) +
+                needs_you_view.answeredRowsHeight(state, thread, previous_index, before);
+            if (exchange_row == .folded_head) height += orchestrationSummaryRowHeight();
+            if (height > 0.0) {
+                const committed_height = thread.transcript_layout_committed_height + height + theme.scaledUi(12.0);
+                thread.transcript_layout_items.append(state.allocator, .{
+                    .message_index = previous_index,
+                    .group_end = before,
+                    .top = -committed_height,
+                    .height = height,
+                    .exchange = exchange_row,
+                }) catch return;
+                thread.transcript_layout_committed_height = committed_height;
+                if (committed_height >= visible_height) thread.transcript_layout_visible_ready = true;
+            }
+            thread.transcript_layout_first_message_index = previous_index;
+            thread.transcript_layout_message_count += 1;
+            rows_built += 1;
+            continue;
+        }
         // Superseded orchestration exchanges fold into one summary row. The
         // span check runs before hidden-row skipping so folded rows (hidden
         // or not) all belong to the summary item.
@@ -6151,6 +6184,7 @@ fn ensureTranscriptLayout(
                 const candidate = thread.messages.items[message_index - 1];
                 if (!shouldGroupCommandRow(candidate)) break;
                 if (isSubagentTimelineEntry(candidate) != subagent) break;
+                if (!crew_exchange.sameGroup(thread, message_index, message_index - 1)) break;
                 message_index -= 1;
             }
         }
@@ -6164,6 +6198,8 @@ fn ensureTranscriptLayout(
         // notification so it can be folded again.
         const orchestration_updates = expandedOrchestrationHeaderUpdates(state, thread.messages.items, message_index, orchestrationKeepsReplies(state, thread));
         if (orchestration_updates > 0) height += orchestrationHeaderHeight();
+        const exchange = crew_exchange.rowKind(state, thread, message_index);
+        if (exchange == .open_head) height += orchestrationHeaderHeight();
         height += skill_use_chips.blockHeight(thread.messages.items, message_index, group_end) +
             companion_transcript.rowExtrasHeight(state, thread, message_index, group_end) +
             needs_you_view.answeredRowsHeight(state, thread, message_index, group_end);
@@ -6176,6 +6212,7 @@ fn ensureTranscriptLayout(
             .top = -committed_height,
             .height = height,
             .orchestration_updates = orchestration_updates,
+            .exchange = exchange,
         }) catch return;
         thread.transcript_layout_committed_height = committed_height;
         rows_built += group_end - message_index;
@@ -6290,9 +6327,10 @@ fn transcriptScrollForLayoutAnchor(
     anchor: TranscriptLayoutAnchor,
 ) ?f32 {
     for (items) |item| {
-        // Containment, not equality: the anchored row may have been folded
-        // into an orchestration summary since the anchor was taken.
-        if (anchor.message_index < item.message_index or anchor.message_index >= @max(item.group_end, item.message_index + 1)) continue;
+        // Not equality: the anchored row may have been folded into a summary
+        // since the anchor was taken. Items run newest first, so this is the
+        // row itself, the summary holding it, or the next older row on show.
+        if (anchor.message_index < item.message_index) continue;
         return @max(estimated_height + item.top - anchor.viewport_y, 0.0);
     }
     return null;
@@ -6473,7 +6511,7 @@ fn renderSkillUses(state: *app_state.AppState, thread: *const app_state.ChatThre
 const MAX_OFFSCREEN_SKILL_ROWS: usize = 24;
 
 fn renderItemSkillUses(state: *app_state.AppState, thread: *const app_state.ChatThread, item: chat_types.TranscriptLayoutItem, column: palette.Rect, scroll_y: f32, clip: palette.Rect, chips: skill_use_chips.Pass) bool {
-    if (!layoutItemInRange(item, thread.messages.items.len)) return false;
+    if (!layoutItemInRange(item, thread.messages.items.len) or exchangeRowFolded(item)) return false;
     const chips_h = skill_use_chips.blockHeight(thread.messages.items, item.message_index, item.group_end);
     if (chips_h <= 0.0) return false;
     // Hidden and folded rows reserve no companion items.
@@ -6542,7 +6580,13 @@ fn renderCommittedTranscript(
         // Companion thread items and answered question rows take the bottom of the row (drawn after).
         if (!item.orchestration_collapsed) item_height -= companion_transcript.rowExtrasHeight(state, thread, item.message_index, item.group_end);
         item_height -= needs_you_view.answeredRowsHeight(state, thread, item.message_index, item.group_end);
-        item_height -= skill_use_chips.blockHeight(thread.messages.items, item.message_index, item.group_end);
+        if (item.exchange != .none) {
+            renderExchangeLine(state, thread, column, content_y, item, clip);
+            const header = if (item.exchange == .open_head) orchestrationHeaderHeight() else item_height;
+            content_y += header;
+            item_height -= header;
+        }
+        if (!exchangeRowFolded(item)) item_height -= skill_use_chips.blockHeight(thread.messages.items, item.message_index, item.group_end);
         const message = thread.messages.items[item.message_index];
         if (item.orchestration_updates > 0) {
             renderOrchestrationSummaryRow(state, column, content_y, item, message.body, clip);
@@ -6552,6 +6596,8 @@ fn renderCommittedTranscript(
         }
         if (item.orchestration_collapsed) {
             // The summary row stands in for every folded message.
+        } else if (exchangeRowFolded(item)) {
+            // Its exchange's line stands in for it.
         } else if (item.row_hidden) {
             // Only its skill chips show (drawn after).
         } else if (commandGroupRendersGrouped(thread.messages.items, item.message_index, item.group_end)) {
@@ -6853,6 +6899,8 @@ fn transcriptPendingStreamHeight(state: *app_state.AppState, thread: *const app_
     var total: f32 = 0;
     // R8: a companion's running turn leads with its compact status row.
     const live = companionLiveStatus(state, thread);
+    // An exchange with another chat folds into its line above (its prompt row).
+    const exchange_folded = liveExchangeFolded(state, thread);
     if (live != null) total += theme.scaledUi(LIVE_STATUS_H_CSS) + theme.scaledUi(12.0);
     const stream_text = quiet_markers.stripAssistantQuietMarker(send_state.streamRevealedText(), true);
     var folded = false;
@@ -6867,13 +6915,18 @@ fn transcriptPendingStreamHeight(state: *app_state.AppState, thread: *const app_
             pi += 1;
             continue;
         }
-        if (live) |status| if (status.folded and isPendingToolEvent(event)) {
+        if (exchange_folded and crew_exchange.foldsLiveRow(event)) {
+            pi += 1;
+            continue;
+        }
+        if (live) |status| if (status.folded and !exchange_folded and isPendingToolEvent(event)) {
             total += skill_use_chips.aloneHeight(send_state.pending_events.items, pi, pi + 1);
             folded = false;
             pi += 1;
             continue;
         };
-        const group_end = if (shouldGroupCommandRow(event.*))
+        // What a folded exchange leaves on show is for the human: never grouped.
+        const group_end = if (!exchange_folded and shouldGroupCommandRow(event.*))
             toolCallGroupEnd(send_state.pending_events.items, pi)
         else
             pi + 1;
@@ -6888,7 +6941,7 @@ fn transcriptPendingStreamHeight(state: *app_state.AppState, thread: *const app_
         total += pendingSingleRowHeight(state, event, send_state.started_at_ms, msg_idx, column_width, variant_hash) + skill_use_chips.blockHeight(send_state.pending_events.items, pi, pi + 1) + theme.scaledUi(12.0);
         pi += 1;
     }
-    if (!folded and (send_state.local_command or stream_text.len > 0)) {
+    if (!exchange_folded and !folded and (send_state.local_command or stream_text.len > 0)) {
         const stream_msg_idx = base + send_state.pending_events.items.len;
         total += pendingStreamBodyHeight(state, send_state, stream_msg_idx, column_width, variant_hash) + theme.scaledUi(12.0);
     }
@@ -6940,6 +6993,12 @@ fn companionLiveStatus(state: *app_state.AppState, thread: *const app_state.Chat
     return .{ .index = index, .folded = !companion_transcript.liveDetailsOpen(thread) };
 }
 
+/// The running turn talks to another chat and its line is closed.
+fn liveExchangeFolded(state: *app_state.AppState, thread: *const app_state.ChatThread) bool {
+    const group = crew_exchange.liveGroup(thread) orelse return false;
+    return !crew_exchange.isOpen(state, group.key);
+}
+
 fn isPendingToolEvent(event: *const chat_types.PendingTimelineEvent) bool {
     return event.tool_call_id != null or shouldGroupCommandRow(event.*);
 }
@@ -6957,17 +7016,19 @@ fn liveStatusLabel(send_state: anytype) LiveStatusLabel {
     return .thinking;
 }
 
-fn renderCompanionLiveStatus(state: *app_state.AppState, send_state: anytype, status: CompanionLiveStatus, rect: palette.Rect, clip: palette.Rect) void {
+/// `exchange_folded`: the running tools are behind the exchange's line, so this
+/// row has no details of its own to show.
+fn renderCompanionLiveStatus(state: *app_state.AppState, send_state: anytype, status: CompanionLiveStatus, exchange_folded: bool, rect: palette.Rect, clip: palette.Rect) void {
     var tools: usize = 0;
     for (send_state.pending_events.items) |*event| {
         if (isPendingToolEvent(event)) tools += 1;
     }
     const row = snapRect(rect);
-    companion_chat_bits.registerHit(.{ .rect = row, .kind = .live_status, .index = 0, .live = true, .clip = clip });
+    if (!exchange_folded) companion_chat_bits.registerHit(.{ .rect = row, .kind = .live_status, .index = 0, .live = true, .clip = clip });
     if (row.y + row.h < clip.y or row.y > clip.y + clip.h) return;
     const label = liveStatusLabel(send_state);
     const tone = if (label == .needs_you) theme.warning() else theme.accent();
-    const hovered = rectContains(intersectRect(row, clip), state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y);
+    const hovered = !exchange_folded and rectContains(intersectRect(row, clip), state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y);
     queueRoundedShellClipped(state, row, paletteColor(theme.mix(theme.background(), tone, if (hovered) 0.14 else 0.08)), paletteColor(theme.mix(theme.background(), tone, 0.4)), row.h * 0.5, clip);
     const avatar = row.h - theme.scaledUi(8.0);
     companion_ui.drawSidebarAvatarAt(state, status.index, .{ .x = row.x + theme.scaledUi(6.0), .y = row.y + theme.scaledUi(4.0), .w = avatar, .h = avatar }, clip);
@@ -6979,7 +7040,7 @@ fn renderCompanionLiveStatus(state: *app_state.AppState, send_state: anytype, st
     const font = theme.scaledUi(13.5);
     const text_x = row.x + theme.scaledUi(14.0) + avatar;
     queueChromeLabel(state, .{ .x = text_x, .y = row.y + (row.h - font * 1.4) * 0.5, .w = row.w * 0.5, .h = font * 1.4 }, text, paletteColor(if (label == .needs_you) theme.warning() else theme.COLOR_WHITE), font, clip);
-    if (tools > 0) {
+    if (tools > 0 and !exchange_folded) {
         var buf: [64]u8 = undefined;
         const detail = std.fmt.bufPrint(&buf, "{d} tool{s} \u{00B7} {s}", .{ tools, if (tools == 1) "" else "s", if (status.folded) "Show" else "Hide" }) catch "";
         const meta_font = theme.scaledUi(12.0);
@@ -7017,9 +7078,10 @@ fn renderPendingTranscriptStream(state: *app_state.AppState, thread: *const app_
     var folded = false;
     const pinned = strip_clip.h > 0 or agents_bar_owns_turn_status;
     const live = companionLiveStatus(state, thread);
+    const exchange_folded = liveExchangeFolded(state, thread);
     if (live) |status| {
         const row_h = theme.scaledUi(LIVE_STATUS_H_CSS);
-        renderCompanionLiveStatus(state, send_state, status, .{ .x = column.x, .y = y, .w = column.w, .h = row_h }, clip);
+        renderCompanionLiveStatus(state, send_state, status, exchange_folded, .{ .x = column.x, .y = y, .w = column.w, .h = row_h }, clip);
         y += row_h + theme.scaledUi(12.0);
     }
 
@@ -7035,14 +7097,19 @@ fn renderPendingTranscriptStream(state: *app_state.AppState, thread: *const app_
             pi += 1;
             continue;
         }
-        if (live) |status| if (status.folded and isPendingToolEvent(event)) {
+        if (exchange_folded and crew_exchange.foldsLiveRow(event)) {
+            pi += 1;
+            continue;
+        }
+        if (live) |status| if (status.folded and !exchange_folded and isPendingToolEvent(event)) {
             skill_use_chips.renderBlock(state, thread, send_state.pending_events.items, pi, pi + 1, column, y, clip, chips);
             y += skill_use_chips.aloneHeight(send_state.pending_events.items, pi, pi + 1);
             folded = false;
             pi += 1;
             continue;
         };
-        const group_end = if (shouldGroupCommandRow(event.*))
+        // What a folded exchange leaves on show is for the human: never grouped.
+        const group_end = if (!exchange_folded and shouldGroupCommandRow(event.*))
             toolCallGroupEnd(send_state.pending_events.items, pi)
         else
             pi + 1;
@@ -7159,7 +7226,7 @@ fn renderPendingTranscriptStream(state: *app_state.AppState, thread: *const app_
         // A1: a wait on agents is told once, by the agents banner above the
         // composer; the turn's own label stays "Working".
         formatPendingWorkingLabel(&status_buf, send_state.started_at_ms, thinking);
-    if (folded or (!send_state.local_command and stream_text.len == 0)) {
+    if (exchange_folded or folded or (!send_state.local_command and stream_text.len == 0)) {
         renderTurnFinishLines(state, column, y, clip, agents[0..agent_count]);
     } else {
         const body: []const u8 = if (stream_text.len > 0) stream_text else "Waiting for streamed output...";
@@ -8740,6 +8807,8 @@ const OrchestrationRun = struct {
 
 fn orchestrationNotificationCount(message: app_state.ChatMessage) u32 {
     if (message.role != .user) return 0;
+    // Marked exchanges each keep their own line.
+    if (crew_exchanges.marked(message.message_id)) return 0;
     const batch = childNotificationBatch(.user, message.body) orelse return 0;
     return @intCast(@min(batch.count, std.math.maxInt(u32)));
 }
@@ -8861,7 +8930,13 @@ fn orchestrationHeaderHeight() f32 {
     return orchestrationSummaryRowHeight() + theme.scaledUi(12.0);
 }
 
+/// The row shows only its exchange's line, or nothing.
+fn exchangeRowFolded(item: chat_types.TranscriptLayoutItem) bool {
+    return item.exchange == .folded or item.exchange == .folded_head;
+}
+
 fn orchestrationHeaderOffset(item: chat_types.TranscriptLayoutItem) f32 {
+    if (item.exchange == .open_head) return orchestrationHeaderHeight();
     if (item.orchestration_updates == 0 or item.orchestration_collapsed) return 0.0;
     return orchestrationHeaderHeight();
 }
@@ -9837,7 +9912,7 @@ fn mediaTiles(state: *app_state.AppState, message_index: usize, message: app_sta
     if (!std.mem.eql(u8, state.currentThread().selectedRuntimeRoute().profile_id, chat_types.LOCAL_RUNTIME_PROFILE_ID)) return tiles;
     const now_ms = unixTimestampMs();
     for (attached.slice()) |*video| {
-        const entry = state.media_previews.touchStored(state.storage.pref_path, &video.id, video.name.slice(), now_ms) orelse continue;
+        const entry = state.media_previews.touchStored(state.storage.pref_path, &video.id, .video, video.name.slice(), now_ms) orelse continue;
         if (entry.status == .hidden) continue;
         tiles.entries[tiles.count] = entry;
         tiles.count += 1;
@@ -10004,7 +10079,7 @@ fn renderVideoMarks(state: *app_state.AppState, media: palette.Rect, entry: *con
 
 /// Images open as their link does. Verde has no video player, so videos
 /// always open in the system one.
-fn openMediaTile(state: *app_state.AppState, entry: *const media_previews.Entry) void {
+pub fn openMediaTile(state: *app_state.AppState, entry: *const media_previews.Entry) void {
     state.blurPaletteComposer();
     state.clearTranscriptMarkdownSelection();
     if (entry.name.len > 0) {
@@ -12376,11 +12451,48 @@ fn renderOrchestrationSummaryRow(
     first_body: []const u8,
     clip: palette.Rect,
 ) void {
+    var summary_buf: [96]u8 = undefined;
+    const noun = if (item.orchestration_updates == 1) "update" else "updates";
+    const expanded = !item.orchestration_collapsed;
+    const summary = std.fmt.bufPrint(
+        &summary_buf,
+        "{s} {d} earlier {s} from linked chats",
+        .{ if (expanded) "Hide" else "Show", item.orchestration_updates, noun },
+    ) catch "Earlier updates from linked chats";
+    const visible = renderSummaryLine(state, column, y, summary, "", expanded, clip) orelse return;
+    state.recordCardToggleHit(.{
+        .rect = visible,
+        .key = orchestrationRunKey(first_body),
+        .kind = .tool_output,
+        .message_index = item.message_index,
+    });
+}
+
+/// The line of a companion ↔ crew exchange, alone or above its open rows. A
+/// keyboard stop like the transcript's other companion buttons, on screen or not.
+fn renderExchangeLine(state: *app_state.AppState, thread: *const app_state.ChatThread, column: palette.Rect, y: f32, item: chat_types.TranscriptLayoutItem, clip: palette.Rect) void {
+    if (item.exchange != .folded_head and item.exchange != .open_head) return;
+    const group = crew_exchange.groupOf(thread, item.message_index) orelse return;
+    var label_buf: [256]u8 = undefined;
+    var time_buf: [32]u8 = undefined;
+    const companion = if (companion_transcript.companionForThread(state, thread)) |index| state.companion_roster.entries[index].name.slice() else thread.title;
+    companion_chat_bits.registerHit(.{
+        .rect = snapRect(.{ .x = column.x, .y = y, .w = column.w, .h = orchestrationSummaryRowHeight() }),
+        .kind = .exchange,
+        .index = group.key,
+        .live = true,
+        .clip = clip,
+    });
+    _ = renderSummaryLine(state, column, y, crew_exchange.label(&label_buf, group, companion), crew_exchange.timeText(&time_buf, group.at_ms, unixTimestampMs()), item.exchange == .open_head, clip);
+}
+
+/// One quiet line with a disclosure chevron and an optional trailing note.
+/// Returns its visible part, or null off screen.
+fn renderSummaryLine(state: *app_state.AppState, column: palette.Rect, y: f32, summary: []const u8, note: []const u8, expanded: bool, clip: palette.Rect) ?palette.Rect {
     const row_h = orchestrationSummaryRowHeight();
     const row = snapRect(palette.Rect{ .x = column.x, .y = y, .w = column.w, .h = row_h });
     const visible = intersectRect(row, clip);
-    if (visible.w <= 0.0 or visible.h <= 0.0) return;
-    const expanded = !item.orchestration_collapsed;
+    if (visible.w <= 0.0 or visible.h <= 0.0) return null;
     const hover = rectContains(visible, state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y);
     queueRoundedShellClipped(
         state,
@@ -12392,27 +12504,22 @@ fn renderOrchestrationSummaryRow(
     );
     const pad_x = theme.scaledUi(14.0);
     const chev_w = theme.scaledUi(22.0);
-    var summary_buf: [96]u8 = undefined;
-    const noun = if (item.orchestration_updates == 1) "update" else "updates";
-    const summary = std.fmt.bufPrint(
-        &summary_buf,
-        "{s} {d} earlier {s} from linked chats",
-        .{ if (expanded) "Hide" else "Show", item.orchestration_updates, noun },
-    ) catch "Earlier updates from linked chats";
     const font = theme.scaledUi(13.0);
-    queueFixedTextLine(state, .{
-        .x = row.x + pad_x,
-        .y = row.y + (row_h - theme.scaledUi(18.0)) * 0.5,
-        .w = @max(row.w - pad_x * 2.0 - chev_w, theme.scaledUi(40.0)),
-        .h = theme.scaledUi(18.0),
-    }, summary, paletteColor(if (hover) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED), font, clip);
+    const text_y = row.y + (row_h - theme.scaledUi(18.0)) * 0.5;
+    const right = row.x + row.w - pad_x - chev_w;
+    const ink = paletteColor(if (hover) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED);
+    if (note.len > 0) {
+        const note_font = theme.scaledUi(12.0);
+        const note_w = chromeLabelWidth(note_font, note);
+        const text_w = @max(right - note_w - theme.scaledUi(20.0) - row.x - pad_x, theme.scaledUi(40.0));
+        var fit_buf: [260]u8 = undefined;
+        queueChromeLabel(state, .{ .x = row.x + pad_x, .y = text_y, .w = text_w, .h = theme.scaledUi(18.0) }, truncateUiLabel(&fit_buf, summary, text_w, font), ink, font, clip);
+        queueChromeLabel(state, .{ .x = right - note_w - theme.scaledUi(6.0), .y = text_y, .w = note_w + 1.0, .h = theme.scaledUi(18.0) }, note, paletteColor(theme.COLOR_TEXT_SUBTLE), note_font, clip);
+    } else {
+        queueFixedTextLine(state, .{ .x = row.x + pad_x, .y = text_y, .w = @max(right - row.x - pad_x, theme.scaledUi(40.0)), .h = theme.scaledUi(18.0) }, summary, ink, font, clip);
+    }
     queueCardChevron(state, row.x + row.w - pad_x - chev_w * 0.5, row.y + row_h * 0.5, expanded, paletteColor(theme.COLOR_TEXT_SUBTLE), clip);
-    state.recordCardToggleHit(.{
-        .rect = visible,
-        .key = orchestrationRunKey(first_body),
-        .kind = .tool_output,
-        .message_index = item.message_index,
-    });
+    return visible;
 }
 
 // Child result row inside the notification container.
@@ -16402,6 +16509,150 @@ const SkillChipTest = struct {
         return error.TestExpectedHit;
     }
 };
+
+const ExchangeTest = struct {
+    const mark = "{\"user_message_id\":\"u2\",\"crew_exchange\":{\"id\":\"t1\",\"name\":\"Connections crew\",\"thread_id\":\"crew\"}}";
+
+    fn insert(allocator: std.mem.Allocator, thread: *app_state.ChatThread, at: usize, role: @FieldType(chat_types.ChatMessage, "role"), body: []const u8, id: []const u8) !void {
+        const tool = role == .system;
+        try thread.messages.insert(allocator, at, .{
+            .role = role,
+            .author = try allocator.dupeSentinel(u8, if (tool) "Ran command" else if (role == .user) "Agent" else "Claude", 0),
+            .body = try allocator.dupeSentinel(u8, body, 0),
+            .message_id = try allocator.dupe(u8, id),
+            .tool_call_id = if (tool) try allocator.dupe(u8, id) else null,
+            .tool_call_kind = if (tool) .execute else null,
+            .tool_call_status = if (tool) .completed else null,
+        });
+    }
+
+    fn note(allocator: std.mem.Allocator, ids: []const []const u8) !void {
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, mark, .{});
+        defer parsed.deinit();
+        for (ids) |id| crew_exchanges.noteJson(id, parsed.value.object.get("crew_exchange"));
+    }
+
+    fn line() !companion_chat_bits.Hit {
+        for (companion_chat_bits.chipHits()) |hit| if (hit.kind == .exchange) return hit;
+        return error.TestExpectedExchangeLine;
+    }
+
+    fn click(state: *app_state.AppState, rect: palette.Rect) !void {
+        const hit = try line();
+        try std.testing.expect(companion_chat_bits.wantsPointerAt(hit.rect.x + 8.0, hit.rect.y + 8.0));
+        try std.testing.expect(companion_chat_bits.handleMouseButton(state, hit.rect.x + 8.0, hit.rect.y + 8.0));
+        SkillChipTest.frame(state, rect);
+    }
+
+    /// Items stay contiguous, and a rebuild measures the same height.
+    fn expectExactLayout(state: *app_state.AppState, thread: *app_state.ChatThread, rect: palette.Rect) !void {
+        const items = thread.transcript_layout_items.items;
+        for (items[0 .. items.len - 1], items[1..]) |newer, older| {
+            try std.testing.expectApproxEqAbs(newer.top - theme.scaledUi(12.0), older.top + older.height, 0.01);
+        }
+        const height = thread.transcript_layout_committed_height;
+        thread.transcript_layout_width = 0.0;
+        SkillChipTest.frame(state, rect);
+        try std.testing.expectApproxEqAbs(height, thread.transcript_layout_committed_height, 0.01);
+    }
+};
+
+test "crew exchange: marked rows are one line, the unmarked reply stays, and it opens and closes in place" {
+    const allocator = std.testing.allocator;
+    const T = SkillChipTest;
+    const X = ExchangeTest;
+    crew_exchanges.reset();
+    defer crew_exchanges.reset();
+    var fixture = try CursorBenchFixture.init(allocator, 0, 0);
+    defer fixture.deinit(allocator);
+    const state = fixture.state;
+    const thread = state.currentThreadMutable();
+    thread.send_state.status = .idle;
+    const rect: palette.Rect = .{ .x = 0.0, .y = 0.0, .w = 900.0, .h = 900.0 };
+    try X.insert(allocator, thread, 0, .user, "WHICHPORT", "m1");
+    try X.insert(allocator, thread, 1, .assistant, "LOGINBROKEN", "m2");
+    try X.insert(allocator, thread, 2, .system, "PROBEPORT", "m3");
+    try X.insert(allocator, thread, 3, .assistant, "USEPORT", "m4");
+    T.frame(state, rect);
+    try std.testing.expectError(error.TestExpectedExchangeLine, X.line());
+    try std.testing.expect(T.textY(state, "WHICHPORT") != null);
+
+    try X.note(allocator, &.{ "m1", "m3", "m4" });
+    T.frame(state, rect);
+    const line_y = T.textY(state, "\u{2192} Connections crew") orelse return error.TestExpectedExchangeLine;
+    try std.testing.expect(line_y < (T.textY(state, "LOGINBROKEN") orelse return error.TestExpectedReply));
+    for ([_][]const u8{ "WHICHPORT", "PROBEPORT", "USEPORT" }) |hidden| try std.testing.expect(T.textY(state, hidden) == null);
+    try std.testing.expectEqual(@as(usize, 2), thread.transcript_layout_items.items.len);
+    try X.expectExactLayout(state, thread, rect);
+
+    try X.click(state, rect);
+    for ([_][]const u8{ "WHICHPORT", "LOGINBROKEN", "USEPORT" }) |shown| try std.testing.expect(T.textY(state, shown) != null);
+    try X.expectExactLayout(state, thread, rect);
+
+    // A new message and an older page leave it open.
+    try X.insert(allocator, thread, 4, .assistant, "NEWER", "m5");
+    try X.insert(allocator, thread, 0, .assistant, "OLDER", "m0");
+    thread.transcript_layout_width = 0.0;
+    T.frame(state, rect);
+    for ([_][]const u8{ "OLDER", "WHICHPORT", "USEPORT", "NEWER" }) |shown| try std.testing.expect(T.textY(state, shown) != null);
+    try X.click(state, rect);
+    try std.testing.expect(T.textY(state, "USEPORT") == null);
+    try std.testing.expect(T.textY(state, "LOGINBROKEN") != null);
+    try X.expectExactLayout(state, thread, rect);
+}
+
+test "crew exchange: a running one folds and shows everything when the live field goes away" {
+    const allocator = std.testing.allocator;
+    const page = std.heap.page_allocator;
+    const T = SkillChipTest;
+    const X = ExchangeTest;
+    crew_exchanges.reset();
+    defer crew_exchanges.reset();
+    var fixture = try CursorBenchFixture.init(allocator, 0, 0);
+    defer fixture.deinit(allocator);
+    const state = fixture.state;
+    const thread = state.currentThreadMutable();
+    const rect: palette.Rect = .{ .x = 0.0, .y = 0.0, .w = 900.0, .h = 900.0 };
+    try X.insert(allocator, thread, 0, .user, "WHICHPORT", "u2");
+    try thread.send_state.pending_events.append(page, .{ .role = .assistant, .author = try page.dupe(u8, ""), .body = try page.dupe(u8, "LOOKING") });
+    for ([_][2][]const u8{ .{ "q1", "Tool:\nverde.ask_user\n\nInput:\n{}" }, .{ "q2", "Input:\nHIDDENTOOL" } }) |tool| try thread.send_state.pending_events.append(page, .{
+        .role = .system,
+        .author = try page.dupe(u8, "MCP tool"),
+        .body = try page.dupe(u8, tool[1]),
+        .tool_call_id = try page.dupe(u8, tool[0]),
+        .tool_call_kind = .other,
+        .tool_call_status = .completed,
+    });
+    try std.testing.expect(!crew_exchange.foldsLiveRow(&thread.send_state.pending_events.items[1]));
+    try std.testing.expect(crew_exchange.foldsLiveRow(&thread.send_state.pending_events.items[2]));
+    try thread.send_state.partial_text.appendSlice(page, "STREAMED");
+    thread.send_state.reveal_len = thread.send_state.partial_text.items.len;
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, X.mark, .{});
+    defer parsed.deinit();
+    crew_exchanges.noteTail(thread.local_thread_id, parsed.value.object);
+    T.frame(state, rect);
+    // No reply yet: the other chat is the one speaking.
+    try std.testing.expect(T.textY(state, "Connections crew \u{2192}") != null);
+    for ([_][]const u8{ "WHICHPORT", "LOOKING", "STREAMED" }) |hidden| try std.testing.expect(T.textY(state, hidden) == null);
+    const folded = transcriptPendingStreamHeight(state, thread, 600.0);
+    // The question for the human takes its own row; the other tool takes none.
+    thread.send_state.pending_events.items.len = 1;
+    const without_question = transcriptPendingStreamHeight(state, thread, 600.0);
+    thread.send_state.pending_events.items.len = 2;
+    const with_question = transcriptPendingStreamHeight(state, thread, 600.0);
+    thread.send_state.pending_events.items.len = 3;
+    try std.testing.expect(with_question > without_question);
+    try std.testing.expectApproxEqAbs(with_question, folded, 0.01);
+
+    // The human wrote: the daemon drops the field.
+    _ = parsed.value.object.orderedRemove("crew_exchange");
+    crew_exchanges.noteTail(thread.local_thread_id, parsed.value.object);
+    T.frame(state, rect);
+    try std.testing.expectError(error.TestExpectedExchangeLine, X.line());
+    for ([_][]const u8{ "WHICHPORT", "LOOKING", "STREAMED" }) |shown| try std.testing.expect(T.textY(state, shown) != null);
+    try std.testing.expect(transcriptPendingStreamHeight(state, thread, 600.0) > folded);
+}
 
 test "skill chips show under a folded tool group, live and saved, and keep the layout exact" {
     const allocator = std.testing.allocator;

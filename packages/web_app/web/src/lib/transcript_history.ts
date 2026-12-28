@@ -35,6 +35,7 @@ export function mergeTranscriptPage(existing: Message[], page: Message[], before
       JSON.stringify(cached.images ?? []) === JSON.stringify(row.images ?? []) &&
       JSON.stringify(cached.files ?? []) === JSON.stringify(row.files ?? []) &&
       JSON.stringify(cached.sender ?? null) === JSON.stringify(row.sender ?? null) &&
+      JSON.stringify(cached.crew_exchange ?? null) === JSON.stringify(row.crew_exchange ?? null) &&
       JSON.stringify(cached.reactions ?? []) === JSON.stringify(row.reactions ?? []) &&
       JSON.stringify(cached.skill_uses ?? []) === JSON.stringify(row.skill_uses ?? []) ? cached : row
   })

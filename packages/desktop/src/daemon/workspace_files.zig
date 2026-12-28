@@ -64,7 +64,7 @@ fn locate(arena: std.mem.Allocator, io: std.Io, roots: []const proto.Root, root_
 
 /// Opens `relative` beneath `root`. `directory` selects O_DIRECTORY; files
 /// open non-blocking so a FIFO never stalls a worker.
-fn openBeneath(allocator: std.mem.Allocator, io: std.Io, root: std.Io.Dir, relative: []const u8, directory: bool) Error!std.posix.fd_t {
+pub fn openBeneath(allocator: std.mem.Allocator, io: std.Io, root: std.Io.Dir, relative: []const u8, directory: bool) Error!std.posix.fd_t {
     if (builtin.os.tag == .linux) {
         const linux = std.os.linux;
         const path_z = try allocator.dupeSentinel(u8, relative, 0);

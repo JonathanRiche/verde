@@ -841,7 +841,19 @@ fn identityHash(avatar: Avatar, colors: ThemeColors, bw: f32, bh: f32, reduce_mo
         .original => h.update("o"),
         .custom => |rgb| h.update(&rgb),
     }
-    h.update(std.mem.asBytes(&colors));
+    for ([_][4]f32{
+        colors.background,
+        colors.text,
+        colors.text_muted,
+        colors.panel_muted,
+        colors.border,
+        colors.accent,
+        colors.warning,
+        colors.danger,
+    }) |rgba| {
+        h.update(std.mem.asBytes(&rgba));
+    }
+    h.update(&.{@intFromBool(colors.light)});
     h.update(std.mem.asBytes(&[2]f32{ bw, bh }));
     return h.final();
 }
@@ -1054,4 +1066,25 @@ test "companion art caches static avatars and re-rasterizes animation frames" {
     _ = try prepare(&c, fake.host(), gpa, rect, working, legacy_theme, 2080, false, true);
     try testing.expectEqual(@as(u32, 3), fake.live);
     try testing.expectEqual(@as(i64, 2080), c.last_animated_ms);
+}
+
+test {
+    _ = @import("companion_skills_panel.zig");
+}
+
+test "companion art identityHash ignores ThemeColors struct padding bytes" {
+    var a_bytes: [@sizeOf(ThemeColors)]u8 = @splat(0x00);
+    var b_bytes: [@sizeOf(ThemeColors)]u8 = @splat(0x00);
+    const a: *ThemeColors = @ptrCast(@alignCast(&a_bytes));
+    const b: *ThemeColors = @ptrCast(@alignCast(&b_bytes));
+    a.* = legacy_theme;
+    b.* = legacy_theme;
+    const pad_start = @offsetOf(ThemeColors, "light") + @sizeOf(bool);
+    @memset(a_bytes[pad_start..], 0x00);
+    @memset(b_bytes[pad_start..], 0xAA);
+    const avatar: Avatar = .{ .look = .moss, .state = .idle };
+    try testing.expectEqual(
+        identityHash(avatar, a.*, 24.0, 24.0, false, true),
+        identityHash(avatar, b.*, 24.0, 24.0, false, true),
+    );
 }

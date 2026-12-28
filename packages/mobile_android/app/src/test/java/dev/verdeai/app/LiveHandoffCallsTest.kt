@@ -24,6 +24,70 @@ class LiveHandoffCallsTest {
         assertTrue(gate.idle.value)
     }
 
+    /** Feeds the gate a provider's messages the way a call does. */
+    private fun LiveResponseGate.hear(proto: LiveProtocol, message: String) = proto.parse(message).forEach { event ->
+        when (event) {
+            is LiveEvent.Audio, is LiveEvent.AssistantText, LiveEvent.ResponseStarted -> started()
+            is LiveEvent.ToolCall -> called()
+            LiveEvent.TurnDone -> finished()
+            else -> {}
+        }
+    }
+    private fun LiveResponseGate.answer(proto: LiveProtocol, id: String) =
+        answered(proto.toolResult(id, "companion_status", buildJsonObject {}).drop(1))
+
+    @Test fun findingsAreSpokenAfterGeminiGoesOnInTheTurnThatCalledATool() {
+        val proto = GeminiLive()
+        val call = """{"toolCall":{"functionCalls":[{"id":"f1","name":"ask_companion","args":{}},{"id":"f2","name":"companion_status","args":{}}]}}"""
+        val speech = """{"serverContent":{"outputTranscription":{"text":"On it."}}}"""
+        val done = """{"serverContent":{"turnComplete":true}}"""
+        val gate = LiveResponseGate()
+        // It speaks, calls two tools, and goes on in the same turn.
+        gate.hear(proto, speech)
+        gate.hear(proto, call)
+        gate.answer(proto, "f1")
+        gate.answer(proto, "f2")
+        assertEquals("Gemini is never asked to go on", emptyList<String>(), gate.takeAsk())
+        assertFalse(gate.idle.value)
+        gate.hear(proto, speech)
+        gate.hear(proto, done)
+        assertTrue("the companion's findings would wait until the user speaks again", gate.idle.value)
+        // The turn ended with the calls: their results start one new turn.
+        gate.hear(proto, call)
+        assertFalse(gate.idle.value)
+        gate.answer(proto, "f1")
+        gate.answer(proto, "f2")
+        assertFalse(gate.idle.value)
+        gate.hear(proto, speech)
+        gate.hear(proto, done)
+        assertTrue(gate.idle.value)
+    }
+
+    @Test fun theModelIsAskedToGoOnOnceAfterAllItsToolCalls() {
+        val proto = OpenAiRealtime(ga = false)
+        fun call(id: String) = """{"type":"response.function_call_arguments.done","call_id":"$id","name":"companion_status","arguments":"{}"}"""
+        val gate = LiveResponseGate()
+        gate.hear(proto, """{"type":"response.created"}""")
+        gate.hear(proto, call("c1"))
+        gate.answer(proto, "c1")
+        assertEquals("refused while the response is still open", emptyList<String>(), gate.takeAsk())
+        gate.hear(proto, call("c2"))
+        gate.hear(proto, """{"type":"response.done"}""")
+        assertEquals("c2 has no result yet", emptyList<String>(), gate.takeAsk())
+        assertFalse(gate.idle.value)
+        gate.answer(proto, "c2")
+        assertEquals(1, gate.takeAsk().size)
+        assertEquals("asked once", emptyList<String>(), gate.takeAsk())
+        assertFalse(gate.idle.value)
+        gate.hear(proto, """{"type":"response.created"}""")
+        gate.hear(proto, """{"type":"response.done"}""")
+        assertTrue(gate.idle.value)
+        // A repeated call and a failed write leave nothing behind.
+        gate.called()
+        gate.dropped()
+        assertTrue(gate.idle.value)
+    }
+
     @Test(timeout = 5_000) fun delayedDuplicateAndReconnectReplayShareOneHandoffButNewFollowupRuns() = runBlocking {
         val calls = LiveHandoffCalls()
         val proto = OpenAiRealtime(ga = true)

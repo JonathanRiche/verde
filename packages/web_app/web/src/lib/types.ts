@@ -1,3 +1,4 @@
+import type { CrewExchange } from './crew_exchange'
 import type { MessageSender } from './message_sender'
 import type { Reaction } from './reactions'
 import type { SkillUse } from './skill_uses'
@@ -30,6 +31,8 @@ export interface Message {
   /// Set when a companion sent this row (Revision R6) or a scheduled routine
   /// started it; absent means the human.
   sender?: MessageSender | null
+  /// Set by the daemon on rows of a companion's exchange with another chat.
+  crew_exchange?: CrewExchange | null
   /// Reaction chips (Revision R8).
   reactions?: Reaction[]
   /// Skills this tool row opened, decided by the daemon; absent means none.

@@ -751,7 +751,7 @@ fn handleFocusKeyDown(state: *runtime.AppState, event: *const palette.event.KeyE
             if (event.key == .space) return false;
             // Nothing focused: Enter runs the dialog's primary action.
             if (providerVisible(state)) {
-                state.recheckProviderReadiness();
+                activate(state, .provider_onboarding_recheck, 0);
             } else if (mcpVisible(state)) {
                 state.completeMcpOnboarding(true);
             } else {
@@ -2019,4 +2019,40 @@ test "selection copies across lines, joining wrapped lines and splitting blocks"
     try std.testing.expect(selectionRange() == null);
     resetInput();
     text_line_count = 0;
+}
+
+test "Enter with no focus after provider setup finishes runs setup primary action" {
+    const storage_mod = @import("../state/storage.zig");
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try runtime.AppState.init(allocator, &storage, @import("../app/config.zig").AppConfig{}, .{ .gl_texture_uploads_enabled = false, .browser_textures_enabled = false });
+    defer {
+        resetInput();
+        focus_stop_count = 0;
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+
+    resetInput();
+    focus_stop_count = 0;
+    state.settings_controller.provider_onboarding_visible = true;
+    const dock = try allocator.create(@import("../terminal/terminal.zig").Dock);
+    dock.* = .{};
+    state.settings_controller.provider_setup.dock = dock;
+    state.settings_controller.provider_setup.provider = .codex;
+    state.settings_controller.provider_setup.mode = .update;
+    state.settings_controller.provider_setup.status = .succeeded;
+    state.provider_controller.readiness.snapshot.setForProvider(.codex, .ready);
+    try std.testing.expectEqual(provider_setup.Primary.done, provider_setup.primaryAction(&state));
+    try std.testing.expect(keyboard_focus == null);
+
+    const enter: palette.event.KeyEvent = .{ .key = .@"return" };
+    try std.testing.expect(handleFocusKeyDown(&state, &enter));
+    // Primary action `.done` finishes the setup flow (closing the setup sub-view).
+    try std.testing.expect(!state.settings_controller.provider_setup.visible());
 }

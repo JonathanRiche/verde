@@ -65,7 +65,9 @@ server=Server(('127.0.0.1',0),Handler)
 tls=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 tls.load_cert_chain(root/'server.pem',root/'server.key')
 server.socket=tls.wrap_socket(server.socket,server_side=True)
-(root/'ready').write_text(str(server.server_port))
+# The test reads this file as soon as it exists, so it must never be seen empty.
+(root/'ready.tmp').write_text(str(server.server_port))
+(root/'ready.tmp').replace(root/'ready')
 # Child kill/wait is deterministic; this timer also bounds orphan lifetime.
 timer=threading.Timer(60,lambda:os._exit(0));timer.daemon=True;timer.start()
 server.serve_forever(poll_interval=.05)

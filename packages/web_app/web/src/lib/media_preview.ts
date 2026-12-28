@@ -165,6 +165,59 @@ export function loadThumbnail(scope: string, path: string, video_url?: string): 
   return job
 }
 
+/// Thumbnail for a chat-attached image loaded through `chat.attachment.read`.
+/// Shares the LRU cache, concurrency cap and metered-connection limits.
+export function loadAttachmentImageThumbnail(
+  scope: string,
+  cacheId: string,
+  readBlob: (maxBytes: number) => Promise<{ status: 'ok'; blob: Blob } | { status: 'too_large' } | { status: 'error' }>,
+): Promise<Thumbnail> {
+  const key = cacheKey(scope, cacheId)
+  const known = cache.get(key)
+  if (known) return Promise.resolve(known)
+  const running = pending.get(key)
+  if (running) return running
+  const job = limited(async () => {
+    try {
+      const metered = meteredConnection()
+      const limit = metered ? MAX_METERED_IMAGE_BYTES : MAX_IMAGE_BYTES
+      const loaded = await readBlob(limit)
+      if (loaded.status === 'too_large') {
+        const made: Made = metered ? { thumb: { state: 'plain' }, bytes: 0 } : MISSING
+        cache.put(key, made.thumb, made.bytes)
+        return made.thumb
+      }
+      if (loaded.status !== 'ok') {
+        cache.put(key, MISSING.thumb, 0)
+        return MISSING.thumb
+      }
+      const made = await blobThumbnail(loaded.blob)
+      cache.put(key, made.thumb, made.bytes)
+      return made.thumb
+    } catch {
+      return { state: 'missing' } as const
+    } finally {
+      pending.delete(key)
+    }
+  })
+  pending.set(key, job)
+  return job
+}
+
+async function blobThumbnail(blob: Blob): Promise<Made> {
+  let bitmap: ImageBitmap
+  try {
+    bitmap = await createImageBitmap(blob)
+  } catch {
+    return MISSING
+  }
+  try {
+    return await snapshot(bitmap, bitmap.width, bitmap.height) ?? MISSING
+  } finally {
+    bitmap.close()
+  }
+}
+
 async function limited<T>(run: () => Promise<T>): Promise<T> {
   if (active >= MAX_ACTIVE) await new Promise<void>((resolve) => waiting.push(resolve))
   else active += 1

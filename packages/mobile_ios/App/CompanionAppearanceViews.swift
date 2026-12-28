@@ -25,6 +25,24 @@ func companionAppearanceCaption(_ appearance: CompanionAppearance, matchTheme: B
     return parts.joined(separator: " · ")
 }
 
+/// Preview caption in the create sheet: appearance summary plus the chosen workspace scope.
+func companionCreatePreviewCaption(_ appearance: CompanionAppearance, matchTheme: Bool,
+                                   scope: CompanionScope, selectedWorkspaces: Int) -> String {
+    let scopeText: String
+    switch scope {
+    case .all:
+        scopeText = "works across all your workspaces"
+    case .selected:
+        if selectedWorkspaces == 0 {
+            scopeText = "pick at least one workspace"
+        } else {
+            let noun = selectedWorkspaces == 1 ? "workspace" : "workspaces"
+            scopeText = "works in \(selectedWorkspaces) selected \(noun)"
+        }
+    }
+    return companionAppearanceCaption(appearance, matchTheme: matchTheme) + " · " + scopeText
+}
+
 /// A selectable tile: the avatar with its label, outlined when chosen.
 private struct PickerTile: View {
     let appearance: CompanionAppearance
@@ -461,7 +479,7 @@ struct CompanionCreateView: View {
                             if value.translation.width < -24 { appearance.look = companionLookStep(appearance.look, by: 1) }
                             else if value.translation.width > 24 { appearance.look = companionLookStep(appearance.look, by: -1) }
                         })
-                    Text(companionAppearanceCaption(appearance, matchTheme: matchTheme) + " · works across all your workspaces")
+                    Text(companionCreatePreviewCaption(appearance, matchTheme: matchTheme, scope: scope, selectedWorkspaces: scopeIDs.count))
                         .font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.subtle).multilineTextAlignment(.center)
                 }
                 .frame(maxWidth: .infinity)

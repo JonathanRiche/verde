@@ -245,6 +245,34 @@ final class ScheduleFormTests: XCTestCase {
         XCTAssertEqual(scheduleConvertEvery(200, from: .hours, to: .hours), 168, "maximum 7 days")
     }
 
+    func testOpeningMinuteIntervalEditKeepsSavedIntervalAndManualUnitSwitchConverts() throws {
+        let fifteen = try entry(#"{"id":"sch-15","prompt":"Check queue.","target_kind":"thread","target_workspace_id":"ws-home","target_thread_id":"web-thread-1","repeat_kind":"interval","repeat_every_minutes":15,"enabled":true}"#)
+        var draft = scheduleFormInitialDraft(subject: .edit(fifteen), companionChat: companionChat, now: monday)
+        let original = draft
+        XCTAssertEqual(draft.repeatKind, .interval)
+        XCTAssertEqual(draft.unit, .minutes)
+        XCTAssertEqual(draft.every, 15)
+        XCTAssertEqual(draft.everyMinutes, 15)
+        XCTAssertEqual(draft, original)
+        let unchanged = try XCTUnwrap(draft.updateEvent(intentID: "u-keep", id: "sch-15", original: original, companionChat: companionChat))
+        XCTAssertTrue(scheduleUpdateIsEmpty(unchanged))
+
+        // Re-selecting the active unit is a no-op.
+        scheduleApplyIntervalUnit(&draft, to: .minutes)
+        XCTAssertEqual(draft.unit, .minutes)
+        XCTAssertEqual(draft.every, 15)
+
+        // Switching units by hand still converts the interval.
+        scheduleApplyIntervalUnit(&draft, to: .hours)
+        XCTAssertEqual(draft.unit, .hours)
+        XCTAssertEqual(draft.every, 1)
+
+        draft.every = 2
+        scheduleApplyIntervalUnit(&draft, to: .minutes)
+        XCTAssertEqual(draft.unit, .minutes)
+        XCTAssertEqual(draft.every, 120)
+    }
+
     func testCanSaveNeedsAPromptAndACompleteTarget() {
         var draft = ScheduleDraft(now: monday)
         XCTAssertFalse(draft.canSave)

@@ -161,6 +161,7 @@ const PrefixWidthCache = struct {
     ptr: [*]const u8,
     len: usize,
     end: usize,
+    hash: u64,
     font_size: f32,
     role: palette.FontRole,
     width: f32,
@@ -170,6 +171,7 @@ const PrefixWidthCache = struct {
             .ptr = text.ptr,
             .len = text.len,
             .end = end,
+            .hash = std.hash.Wyhash.hash(0, text),
             .font_size = font_size,
             .role = role,
             .width = width,
@@ -181,7 +183,8 @@ const PrefixWidthCache = struct {
             self.len == text.len and
             self.end == end and
             self.font_size == font_size and
-            self.role == role;
+            self.role == role and
+            self.hash == std.hash.Wyhash.hash(0, text);
     }
 };
 
@@ -210,4 +213,14 @@ pub fn utf8SafePrefix(text: []const u8, max_bytes: usize) []const u8 {
     var end = max_bytes;
     while (end > 0 and (text[end] & 0xC0) == 0x80) end -= 1;
     return text[0..end];
+}
+
+test "textPrefixWidth does not serve stale cached width when buffer bytes change in place" {
+    clear();
+    defer clear();
+    var buf: [4]u8 = .{ 'i', 'i', 'i', 'i' };
+    const narrow = textPrefixWidth(.ui, &buf, 14.0, buf.len);
+    buf = .{ 'W', 'W', 'W', 'W' };
+    const wide = textPrefixWidth(.ui, &buf, 14.0, buf.len);
+    try std.testing.expect(wide > narrow * 2.0);
 }

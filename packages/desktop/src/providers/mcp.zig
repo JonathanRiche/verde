@@ -777,7 +777,7 @@ fn piExtensionAlloc(allocator: std.mem.Allocator, endpoint: *const Endpoint) ![]
         \\
         \\function resultText(result: any): string {
         \\  if (Array.isArray(result?.content)) {
-        \\    const text = result.content.filter((item: any) => item?.type === "text").map((item: any) => item.text).join("\\n");
+        \\    const text = result.content.filter((item: any) => item?.type === "text").map((item: any) => item.text).join("\n");
         \\    if (text) return text;
         \\  }
         \\  return JSON.stringify(result);
@@ -1218,4 +1218,13 @@ test "Grok MCP survives comment-stripping TOML rewrites while keeping user confl
     try writeFileAtomic(std.testing.allocator, io, path, user_owned);
     try std.testing.expectEqual(RegistrationStatus.conflict, inspectGrokAtHome(std.testing.allocator, home));
     try std.testing.expectError(error.ProviderMcpConflict, installGrokAtHome(std.testing.allocator, home, &next_endpoint));
+}
+
+test "pi extension joins multi-block tool text with newline escape" {
+    const endpoint = testEndpoint(47_371);
+    const content = try piExtensionAlloc(std.testing.allocator, &endpoint);
+    defer std.testing.allocator.free(content);
+
+    try std.testing.expect(std.mem.indexOf(u8, content, ".join(\"\\n\")") != null);
+    try std.testing.expect(std.mem.indexOf(u8, content, ".join(\"\\\\n\")") == null);
 }

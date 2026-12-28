@@ -1273,9 +1273,11 @@ pub const Renderer = struct {
             try vk.check(self.ctx.vkd.vkWaitForFences(self.ctx.device, 1, @ptrCast(&frame.fence), vk.true_, std.math.maxInt(u64)));
             stats.wait_ns = clock.monotonicTimestampNs() - t_wait;
             self.ctx.markCompleted(frame.serial);
+            frame.serial = 0;
         }
-        try vk.check(self.ctx.vkd.vkResetFences(self.ctx.device, 1, @ptrCast(&frame.fence)));
-        frame.serial = self.ctx.nextSerial();
+        // What this frame retires while recording belongs to its own serial.
+        // The slot takes it only once submitted, so a failed frame is never waited on.
+        const serial = self.ctx.nextSerial();
         self.collectDeadImports();
         try self.gatherFrameImports();
 
@@ -1354,7 +1356,9 @@ pub const Renderer = struct {
             .signalSemaphoreCount = signal_count,
             .pSignalSemaphores = &signals,
         };
+        try vk.check(vkd.vkResetFences(self.ctx.device, 1, @ptrCast(&frame.fence)));
         try vk.check(vkd.vkQueueSubmit(self.ctx.queue, 1, @ptrCast(&submit), frame.fence));
+        frame.serial = serial;
         self.finishFrameImports(frame.serial, import_signalled);
         target.layout = target.final_layout;
         target.last_frame = self.enc.damage_frame;

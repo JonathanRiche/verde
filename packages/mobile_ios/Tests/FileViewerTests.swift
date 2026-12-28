@@ -148,6 +148,27 @@ final class FileViewerTests: XCTestCase {
         XCTAssertTrue(chunks.contains { $0.contains("```zig\nconst marker = \"inside fence\";\n// ## Not a heading\n```") })
     }
 
+    func testMarkdownChunksKeepOversizedLineAfterFenceSplit() {
+        let first = String(repeating: "a", count: 70) + "\n"
+        let oversized = "{\"payload\":\"" + String(repeating: "x", count: 140) + "\"}\n"
+        let trailing = "{\"done\":true}\n"
+        let doc = "```json\n" + first + oversized + trailing + "```\n"
+
+        let chunks = markdownChunks(doc, maxBytes: 100)
+        XCTAssertEqual(chunks.count, 3)
+        XCTAssertFalse(chunks.contains("```json\n```"), "must never emit an empty fence chunk")
+        XCTAssertEqual(chunks[0], "```json\n" + first + "```")
+        XCTAssertEqual(chunks[1], "```json\n" + oversized + "```")
+        XCTAssertEqual(chunks[2], "```json\n" + trailing + "```\n")
+
+        let tildeDoc = "~~~log\n" + first + oversized + "~~~\n"
+        let tildeChunks = markdownChunks(tildeDoc, maxBytes: 100)
+        XCTAssertEqual(tildeChunks.count, 3)
+        XCTAssertFalse(tildeChunks.contains("~~~log\n~~~"))
+        XCTAssertEqual(tildeChunks[1], "~~~log\n" + oversized + "~~~")
+        XCTAssertEqual(tildeChunks[2], "~~~log\n~~~\n")
+    }
+
     @MainActor
     func testLargeAndSmallMarkdownRenderThroughRealCoreViaReader() async throws {
         let storage = MemoryStorage()

@@ -2268,6 +2268,7 @@ test {
     _ = @import("daemon/connection_vault.zig");
     _ = @import("daemon/companion_memory.zig");
     _ = @import("daemon/companion_skills.zig");
+    _ = @import("daemon/companion_files.zig");
     _ = @import("daemon/companion_ops.zig");
     _ = @import("daemon/push.zig");
     _ = @import("daemon/device_client_info.zig");
@@ -2288,6 +2289,7 @@ test {
     _ = @import("daemon/tool_yes.zig");
     _ = @import("daemon/approval_policy.zig");
     _ = @import("daemon/message_senders.zig");
+    _ = @import("daemon/crew_exchange.zig");
     _ = @import("daemon/agent_prompt_queue.zig");
     _ = @import("daemon/message_reactions.zig");
     _ = @import("daemon/message_replies.zig");

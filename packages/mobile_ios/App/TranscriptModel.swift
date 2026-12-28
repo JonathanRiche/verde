@@ -663,11 +663,10 @@ final class TranscriptModel: DiffRenderSource {
 
     func markdown(_ text: String) async -> RenderResult<[MdBlock]> {
         if let cached = markdownCache[text] { return cached }
-        guard let host else { return RenderResult(nil) }
         let result = RenderResult(await utility(host, utilitySelector("markdown", text)) { data in
             try JSONDecoder().decode(MarkdownQuery.self, from: data).data.map { markdownBlocks($0.nodes) }
         })
-        markdownCache[text] = result
+        if result.value != nil { markdownCache[text] = result }
         return result
     }
 
@@ -675,7 +674,6 @@ final class TranscriptModel: DiffRenderSource {
     /// and skips LRU cache insertion so ephemeral streaming prefixes never evict settled messages.
     func markdownStreaming(_ text: String) async -> RenderResult<[MdBlock]> {
         if let cached = markdownCache[text] { return cached }
-        guard let host else { return RenderResult(nil) }
         return RenderResult(await utility(host, utilitySelector("markdown", text, streaming: true)) { data in
             try JSONDecoder().decode(MarkdownQuery.self, from: data).data.map { markdownBlocks($0.nodes) }
         })
@@ -686,11 +684,10 @@ final class TranscriptModel: DiffRenderSource {
     func highlight(_ code: String, language: String) async -> RenderResult<[RenderSpan]> {
         let key = language + "\u{0}" + code
         if let cached = highlightCache[key] { return cached }
-        guard let host else { return RenderResult(nil) }
         let result = RenderResult(await utility(host, utilitySelector("highlight", code, language: language)) { data in
             try JSONDecoder().decode(HighlightQuery.self, from: data).data?.spans
         })
-        highlightCache[key] = result
+        if result.value != nil { highlightCache[key] = result }
         return result
     }
 
@@ -698,7 +695,6 @@ final class TranscriptModel: DiffRenderSource {
     func highlightStreaming(_ code: String, language: String) async -> RenderResult<[RenderSpan]> {
         let key = language + "\u{0}" + code
         if let cached = highlightCache[key] { return cached }
-        guard let host else { return RenderResult(nil) }
         return RenderResult(await utility(host, utilitySelector("highlight", code, language: language)) { data in
             try JSONDecoder().decode(HighlightQuery.self, from: data).data?.spans
         })
@@ -708,11 +704,10 @@ final class TranscriptModel: DiffRenderSource {
 
     func diff(_ text: String) async -> RenderResult<DiffView> {
         if let cached = diffCache[text] { return cached }
-        guard let host else { return RenderResult(nil) }
         let result = RenderResult(await utility(host, utilitySelector("diff", text)) { data in
             try JSONDecoder().decode(DiffQuery.self, from: data).data
         })
-        diffCache[text] = result
+        if result.value != nil { diffCache[text] = result }
         return result
     }
 
@@ -721,24 +716,23 @@ final class TranscriptModel: DiffRenderSource {
 
     func index(_ body: String) async -> RenderResult<DiffIndexView> {
         if let cached = indexCache[body] { return cached }
-        guard let host else { return RenderResult(nil) }
         let result = RenderResult(await utility(host, utilitySelector("diff_index", body), limit: Self.maxIndexSelector) { data in
             try JSONDecoder().decode(DiffIndexQuery.self, from: data).data
         })
-        indexCache[body] = result
+        if result.value != nil { indexCache[body] = result }
         return result
     }
 
-    private func utility<T>(_ host: CoreHost, _ selector: String, limit: Int = TranscriptModel.maxRenderSelector,
+    private func utility<T>(_ host: CoreHost?, _ selector: String, limit: Int = TranscriptModel.maxRenderSelector,
                             _ transform: @escaping (Data) throws -> T?) async -> T? {
         guard selector.utf8.count <= limit else { return nil }
-        if host.supportsDirectRenderQuery {
+        if host?.supportsDirectRenderQuery ?? true {
             return await Task.detached(priority: .userInitiated) {
                 guard let data = try? NativeHostCore.renderQuery(selector) else { return nil }
                 return try? transform(data)
             }.value ?? nil
         }
-        guard let data = try? await host.query(selector) else { return nil }
+        guard let host, let data = try? await host.query(selector) else { return nil }
         return await decodeDetached(data, transform)
     }
 }

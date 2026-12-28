@@ -350,31 +350,49 @@ internal fun MarkdownText(
     val latestStable by rememberUpdatedState(stablePrefix)
     val latestTail by rememberUpdatedState(activeTail)
 
-    val stableResult by produceState(if (stablePrefix.isEmpty()) null else model.cachedMarkdown(stablePrefix), model) {
+    val stableResult by produceState<Pair<String, RenderResult<List<MarkdownNode>>>?>(
+        if (stablePrefix.isEmpty()) null else model.cachedMarkdown(stablePrefix)?.let { stablePrefix to it },
+        model,
+    ) {
         snapshotFlow { latestStable }.conflate().collect { prefix ->
-            value = if (prefix.isEmpty()) null else model.markdown(prefix)
+            value = if (prefix.isEmpty()) null else prefix to model.markdown(prefix)
         }
     }
-    val tailResult by produceState<RenderResult<List<MarkdownNode>>?>(if (activeTail.isEmpty()) null else model.cachedMarkdown(activeTail), model) {
-        snapshotFlow { latestTail }.conflate().collect { tail ->
-            value = if (tail.isEmpty()) null else model.markdownStreaming(tail)
+    val tailResult by produceState<RenderedStreamingTail?>(
+        if (activeTail.isEmpty()) null else model.cachedMarkdown(activeTail)?.let { RenderedStreamingTail(stablePrefix, activeTail, it) },
+        model,
+    ) {
+        snapshotFlow { latestStable to latestTail }.conflate().collect { (prefix, tail) ->
+            value = if (tail.isEmpty()) null else RenderedStreamingTail(prefix, tail, model.markdownStreaming(tail))
         }
     }
 
-    val stableNodes = if (stablePrefix.isEmpty()) emptyList() else (model.cachedMarkdown(stablePrefix) ?: stableResult)?.value
-    val tailNodes = if (activeTail.isEmpty()) emptyList() else (model.cachedMarkdown(activeTail) ?: tailResult)?.value
-    if ((stablePrefix.isNotEmpty() && stableNodes == null) || (activeTail.isNotEmpty() && tailNodes == null)) {
-        val fallback = tailResult?.value
-        if (fallback != null) {
-            val colors = MaterialTheme.colorScheme
-            val callback by rememberUpdatedState(onCitation)
-            val mentionCallback by rememberUpdatedState(onMention)
-            val blocks = remember(fallback, colors) {
-                markdownBlocks(fallback, MdStyle(colors.primary, colors.surfaceVariant, colors.onSurface), { callback(it) }, { mentionCallback(it) })
-            }
-            MarkdownBlocks(blocks, model, modifier.testTag(MARKDOWN_TAG), streaming = true)
-            return
-        }
+    val currentStable = if (stablePrefix.isEmpty()) null else model.cachedMarkdown(stablePrefix) ?: stableResult?.takeIf { it.first == stablePrefix }?.second
+    // The tail grows faster than it renders: under the same prefix an older render of it stays valid.
+    val renderedTail = tailResult?.takeIf { it.prefix == stablePrefix && (it.result.value != null || it.text == activeTail) }
+    val currentTail = if (activeTail.isEmpty()) null else model.cachedMarkdown(activeTail) ?: renderedTail?.result
+    val stableFailed = stablePrefix.isNotEmpty() && currentStable != null && currentStable.value == null
+    val tailFailed = activeTail.isNotEmpty() && currentTail != null && currentTail.value == null
+    val lastRendered = remember(model) { RenderedStreamingNodes() }
+
+    if (stableFailed || tailFailed) {
+        Text(visible, modifier.testTag(PLAIN_TAG), style = MaterialTheme.typography.bodyMedium)
+        return
+    }
+    val stableReady = stablePrefix.isEmpty() || currentStable?.value != null
+    val tailReady = activeTail.isEmpty() || currentTail?.value != null
+    val displayStable: List<MarkdownNode>
+    val displayTail: List<MarkdownNode>
+    if (stableReady && tailReady) {
+        displayStable = currentStable?.value.orEmpty()
+        displayTail = currentTail?.value.orEmpty()
+        lastRendered.stable = displayStable
+        lastRendered.tail = displayTail
+        lastRendered.hasValue = true
+    } else if (lastRendered.hasValue) {
+        displayStable = lastRendered.stable
+        displayTail = lastRendered.tail
+    } else {
         Text(visible, modifier.testTag(PLAIN_TAG), style = MaterialTheme.typography.bodyMedium)
         return
     }
@@ -382,17 +400,26 @@ internal fun MarkdownText(
     val callback by rememberUpdatedState(onCitation)
     val mentionCallback by rememberUpdatedState(onMention)
     val style = remember(colors) { MdStyle(colors.primary, colors.surfaceVariant, colors.onSurface) }
-    val stableBlocks = remember(stableNodes, style) {
-        if (stableNodes.isNullOrEmpty()) emptyList() else markdownBlocks(stableNodes, style, { callback(it) }, { mentionCallback(it) })
+    val stableBlocks = remember(displayStable, style) {
+        if (displayStable.isEmpty()) emptyList() else markdownBlocks(displayStable, style, { callback(it) }, { mentionCallback(it) })
     }
-    val tailBlocks = remember(tailNodes, style) {
-        if (tailNodes.isNullOrEmpty()) emptyList() else markdownBlocks(tailNodes, style, { callback(it) }, { mentionCallback(it) })
+    val tailBlocks = remember(displayTail, style) {
+        if (displayTail.isEmpty()) emptyList() else markdownBlocks(displayTail, style, { callback(it) }, { mentionCallback(it) })
     }
     Column(modifier.testTag(MARKDOWN_TAG), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         stableBlocks.forEach { MdBlockView(it, model, streaming = false) }
         tailBlocks.forEach { MdBlockView(it, model, streaming = true) }
     }
 }
+
+/** A tail render with the settled prefix and the tail text it belongs to. */
+private class RenderedStreamingTail(val prefix: String, val text: String, val result: RenderResult<List<MarkdownNode>>)
+
+private class RenderedStreamingNodes(
+    var stable: List<MarkdownNode> = emptyList(),
+    var tail: List<MarkdownNode> = emptyList(),
+    var hasValue: Boolean = false,
+)
 
 @Composable
 internal fun MarkdownBlocks(blocks: List<MdBlock>, model: HighlightSource, modifier: Modifier = Modifier, streaming: Boolean = false) {

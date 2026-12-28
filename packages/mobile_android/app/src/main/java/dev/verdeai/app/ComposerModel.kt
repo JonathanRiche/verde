@@ -170,6 +170,8 @@ internal fun composerError(error: LocalError?): String? {
     }
 }
 
+internal const val ADDED_TO_DRAFT = "Added to your draft. Send when ready."
+
 /** [comment] appended to [draft] on a new line (client_core `diff_comment.formatDraft`'s rule). */
 internal fun appendDraftText(draft: String, comment: String): String =
     draft + (if (draft.isEmpty() || draft.endsWith('\n')) "" else "\n") + comment
@@ -288,7 +290,7 @@ internal class ComposerModel(
             val next = if (before.isBlank()) text else before + (if (before.endsWith('\n')) "\n" else "\n\n") + text
             edit(TextFieldValue(next, TextRange(next.length)))
             focusRequest++
-            notice = if (ready == null) "Couldn't reach this chat yet. Your request is in the draft." else "Added to your draft. Send when ready."
+            notice = if (ready == null) "Couldn't reach this chat yet. Your request is in the draft." else ADDED_TO_DRAFT
         }
     }
 
@@ -600,7 +602,7 @@ internal class ComposerModel(
         lock.withLock {
             if (field.text != text || editing) return
             val op = setDraft("", references())
-            if (op?.state != "failed") {
+            if (op != null && op.state != "failed") {
                 field = TextFieldValue("")
                 clearDraftMentions()
                 updateTokens(field)

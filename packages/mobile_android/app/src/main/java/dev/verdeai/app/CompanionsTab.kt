@@ -8,6 +8,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -103,15 +104,17 @@ internal fun toolRefused(output: String?): Boolean = output != null && REFUSED.c
 private val SKILL_NAME = Regex("""\\?"name\\?"\s*:\s*\\?"([a-z0-9-]{1,64})\\?"""")
 internal fun skillNameIn(output: String?): String? = output?.let { SKILL_NAME.find(it.take(1000))?.groupValues?.get(1) }
 
+private val UNDONE = setOf("running", "pending", "in_progress", "cancelled", "denied", "error", "failed")
+
 /** The R5 self tools (`update_soul`, `update_user`, `update_profile`, `finish_setup`, `set_autonomy`, `set_scope`) and skill tools as chips. */
 internal fun selfChipFrom(row: ChatRow): SelfChip? {
     val tool = row.tool ?: return null
-    if (tool.status == "failed" || tool.error != null || toolRefused(tool.output)) return null
+    // Nothing has changed before the call is done, or when it was stopped or denied.
+    if (tool.status.lowercase() in UNDONE || tool.error != null || toolRefused(tool.output)) return null
     val name = toolName(tool)
     val input = try { CoreJson.parseToJsonElement(tool.input.orEmpty()) as? kotlinx.serialization.json.JsonObject } catch (_: Exception) { null }
     fun str(key: String) = (input?.get(key) as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { it.isString }?.content?.trim()?.takeIf { it.isNotEmpty() }
-    val running = tool.status.lowercase() in setOf("running", "pending", "in_progress", "cancelled", "error")
-    fun skill(verb: String) = if (running) null else Triple((str("name") ?: skillNameIn(tool.output))?.let { "\uD83E\uDDE9 $verb skill: $it" } ?: "\uD83E\uDDE9 $verb a skill", false, true)
+    fun skill(verb: String) = Triple((str("name") ?: skillNameIn(tool.output))?.let { "\uD83E\uDDE9 $verb skill: $it" } ?: "\uD83E\uDDE9 $verb a skill", false, true)
     val text = when {
         hasTool(name, "update_soul") -> Triple("\u270f\ufe0f Updated personality", true, false)
         hasTool(name, "update_user") -> Triple("\u270f\ufe0f Updated what it knows about you", true, false)
@@ -119,9 +122,9 @@ internal fun selfChipFrom(row: ChatRow): SelfChip? {
         hasTool(name, "finish_setup") -> Triple("\u2713 Finished setting up", true, false)
         hasTool(name, "set_autonomy") -> Triple("\u270f\ufe0f Autonomy: ${str("level") ?: "changed"}", false, false)
         hasTool(name, "set_scope") -> Triple("\u270f\ufe0f Works across: ${if (str("scope") == "selected") "selected workspaces" else "all workspaces"}", false, false)
-        hasTool(name, "create_skill") -> skill("Created") ?: return null
-        hasTool(name, "update_skill") -> skill("Updated") ?: return null
-        hasTool(name, "remove_skill") -> skill("Removed") ?: return null
+        hasTool(name, "create_skill") -> skill("Created")
+        hasTool(name, "update_skill") -> skill("Updated")
+        hasTool(name, "remove_skill") -> skill("Removed")
         else -> return null
     }
     return SelfChip(row.id, text.first, text.second, row.created_at_ms, text.third)
@@ -131,6 +134,7 @@ internal fun selfChipsIn(items: List<TranscriptItem>): List<SelfChip> = items.fl
     when (item) {
         is TranscriptItem.Tool -> listOfNotNull(selfChipFrom(item.row))
         is TranscriptItem.ToolGroup -> item.rows.mapNotNull(::selfChipFrom)
+        is TranscriptItem.CrewExchange -> item.rows.mapNotNull(::selfChipFrom)
         else -> emptyList()
     }
 }
@@ -160,7 +164,7 @@ internal fun companionStartedChat(index: CompanionCrewIndexView?, workspaceId: S
     index?.crew.orEmpty().firstOrNull { it.host == null && it.thread_id == threadId && it.workspace_id == workspaceId }?.companion_id
 
 /** The tabs of the companion screen, in the mockup's order; Memory, Skills and Crew may scroll into view. */
-internal enum class CompanionTab(val label: String) { Chat("Chat"), Needs("Needs you"), Activity("Activity"), Routines("Routines"), Memory("Memory"), Skills("Skills"), Rules("Rules"), Crew("Crew") }
+internal enum class CompanionTab(val label: String) { Chat("Chat"), Needs("Needs you"), Activity("Activity"), Files("Files"), Routines("Routines"), Memory("Memory"), Skills("Skills"), Rules("Rules"), Crew("Crew") }
 
 /** Crew rows grouped by workspace label (or the other machine they run on), in first-seen order ("Crew by workspace"). */
 internal fun crewByWorkspace(crew: List<CrewRow>, label: (String) -> String): List<Pair<String, List<CrewRow>>> =
@@ -690,8 +694,9 @@ internal fun CompanionScreen(
         return
     }
     val workspaces = browse.workspaces?.items.orEmpty()
-    val isActive = state.active?.id == id
-    val crew = crewRows(index, id, if (isActive) snapshot.crew else null)
+    // While the phone switches computers, the old one's companion can have the same id.
+    val isActive = hostMatches && state.active?.id == id
+    val crew = crewRows(index.takeIf { hostMatches }, id, if (isActive) snapshot.crew else null)
     val working = crew.count { it.status.running }
     val structured = (device?.view ?: host.takeIf { hostMatches }).supportsQuestions()
     val questions = companionQuestions(device?.questions.orEmpty(), entry)
@@ -793,7 +798,7 @@ internal fun CompanionScreen(
                     DropdownMenuItem(text = { Text("Edit\u2026") }, onClick = { menu = false; onEdit() })
                     if (onNewCompanion != null) {
                         DropdownMenuItem(text = { Text("New companion") },
-                            enabled = state.canEdit && (state.companions?.size ?: 0) < MAX_COMPANIONS,
+                            enabled = addEnabled,
                             modifier = Modifier.testTag("companion-menu-new"),
                             onClick = { menu = false; onNewCompanion() })
                     }
@@ -871,6 +876,8 @@ internal fun CompanionScreen(
                 CompanionTab.Needs -> NeedsTab(companion, entry, myCards, cards, if (isActive) snapshot else null, ::label,
                     onOpenChat, questions, device?.inbox, structured)
                 CompanionTab.Activity -> ActivityTab(companion, entry, if (isActive) snapshot.activity else emptyList(), ::label, onOpenChat)
+                CompanionTab.Files -> FilesTab(companion, entry, hostId.ifEmpty { browse.hostId.orEmpty() }, online,
+                    LocalMediaPreviews.current?.devices.orEmpty()) { onCitation(entry.workspace_id, it) }
                 CompanionTab.Routines -> RoutinesTab(
                     companion = companion,
                     manage = manage,
@@ -1070,7 +1077,8 @@ private fun ActivityTab(companion: CompanionModel, entry: CompanionEntry, fallba
     when {
         mine != null && mine.loaded -> if (mine.events.isEmpty()) Note("No activity yet.") else
             LazyColumn(Modifier.fillMaxSize().testTag("companion-activity")) {
-                items(mine.events, key = { "${it.ts_ms}:${it.kind}:${it.summary.hashCode()}" }) { e ->
+                // Two events can be alike in every field, and a repeated key stops the app.
+                itemsIndexed(mine.events, key = { i, e -> "$i:${e.ts_ms}:${e.kind}" }) { _, e ->
                     val open = if (e.thread_id.isNotEmpty() && e.workspace_id.isNotEmpty()) ({ onOpenChat(e.workspace_id, e.thread_id) }) else null
                     Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).then(if (open != null) Modifier.clickable(onClickLabel = "Open chat", onClick = open) else Modifier)
                         .padding(horizontal = 16.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1379,6 +1387,7 @@ internal fun rememberedIn(items: List<TranscriptItem>): List<Remembered> = items
     when (item) {
         is TranscriptItem.Tool -> listOfNotNull(rememberedFrom(item.row))
         is TranscriptItem.ToolGroup -> item.rows.mapNotNull(::rememberedFrom)
+        is TranscriptItem.CrewExchange -> item.rows.mapNotNull(::rememberedFrom)
         else -> emptyList()
     }
 }
@@ -1544,6 +1553,7 @@ internal fun toolRowsIn(items: List<TranscriptItem>): Map<String, ChatRow> = bui
         when (item) {
             is TranscriptItem.Tool -> put(item.row.id, item.row)
             is TranscriptItem.ToolGroup -> item.rows.forEach { put(it.id, it) }
+            is TranscriptItem.CrewExchange -> item.rows.forEach { put(it.id, it) }
             else -> {}
         }
     }

@@ -16,6 +16,7 @@ const runtime = @import("runtime.zig");
 const theme = @import("theme.zig");
 const text_measure = @import("text_measure.zig");
 const companion_ui = @import("companion.zig");
+const crew_exchange = @import("crew_exchange.zig");
 const skill_use_chips = @import("skill_use_chips.zig");
 const composer_mentions = @import("../state/composer_mentions.zig");
 
@@ -28,8 +29,10 @@ const MAX_ASKED_CHIPS: usize = 3;
 /// Strip chips, the header's "↩ Back to <Name>" pill, and the buttons of a
 /// companion thread's inline transcript items (`companion_transcript`).
 /// `skill_use` is a "🧩 Using skill" chip of any chat (`skill_use_chips`).
+/// `exchange` is a folded companion ↔ crew exchange's line (`crew_exchange`);
+/// its index is the exchange's key.
 /// `change` is a Remembered chip's "🧠 Remembered" label (R10: opens what changed).
-pub const HitKind = enum { here, asked, back, crew, undo, approve, deny, open_chat, self_tool, live_status, reaction, react_add, rule, change, skill_use };
+pub const HitKind = enum { here, asked, back, crew, undo, approve, deny, open_chat, self_tool, live_status, reaction, react_add, rule, change, skill_use, exchange };
 
 pub const Hit = struct {
     rect: palette.Rect,
@@ -239,6 +242,7 @@ fn activate(state: *runtime.AppState, hit: Hit) void {
     switch (hit.kind) {
         .here, .asked, .back => companion_ui.openFullView(state, hit.index, null),
         .skill_use => skill_use_chips.activate(state, hit.index),
+        .exchange => crew_exchange.toggle(state, hit.index),
         .reaction, .react_add => @import("reaction_picker.zig").activate(state, hit.kind, hit.index, hit.rect),
         else => @import("companion_transcript.zig").activate(state, hit.kind, hit.index),
     }
@@ -274,6 +278,20 @@ fn entryStop(stops: []const Hit) Hit {
         if (visible.w > 0.0 and visible.h > 0.0) return hit;
     }
     return stops[stops.len - 1];
+}
+
+/// Tab from the header of a companion's own view, whose F6 enters there: on to
+/// the first button of the chat, or with `backwards` to the last. False
+/// without one.
+pub fn enterFromHeader(state: *runtime.AppState, backwards: bool) bool {
+    var stops_buf: [MAX_HITS]Hit = undefined;
+    const stops = stops_buf[0..liveStops(&stops_buf)];
+    if (stops.len == 0) return false;
+    const stop = if (backwards) stops[stops.len - 1] else entryStop(stops);
+    keyboard_focus = .{ .kind = stop.kind, .index = stop.index };
+    scrollIntoView(state, stop);
+    state.markDirty();
+    return true;
 }
 
 fn focusPosition(stops: []const Hit) ?usize {
@@ -328,6 +346,12 @@ pub fn handleKeyDown(state: *runtime.AppState, event: *const palette.event.KeyEv
         .escape, .f6 => leaveFocus(state, true),
         .tab, .left, .right, .up, .down => {
             const backwards = event.key == .left or event.key == .up or (event.key == .tab and event.mod.shift);
+            // A companion's own view: Tab goes on to its header, see `enterFromHeader`.
+            const past_end = if (backwards) current == 0 else current + 1 == stops.len;
+            if (event.key == .tab and past_end and companion_ui.focusMainStop(state, backwards)) {
+                keyboard_focus = null;
+                return true;
+            }
             const next = if (backwards) (current + stops.len - 1) % stops.len else (current + 1) % stops.len;
             keyboard_focus = .{ .kind = stops[next].kind, .index = stops[next].index };
             scrollIntoView(state, stops[next]);
@@ -569,6 +593,86 @@ test "Companions here chips are keyboard stops: F6 enters, Tab moves, Enter open
     renderStrip(&state, strip, false);
     state.composer_controller.focused = true;
     try testing.expect(!handleKeyDown(&state, &f6));
+}
+
+test "crew exchange: in a companion's own view Tab goes from the header to the chat's buttons and back" {
+    const storage_mod = @import("../state/storage.zig");
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try testAppState(allocator, &storage);
+    defer {
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+    defer keyboard_focus = null;
+    defer resetHits();
+    for (state.project_controller.projects.items) |*project| project.deinit(allocator);
+    state.project_controller.projects.clearRetainingCapacity();
+    try state.project_controller.projects.append(allocator, try runtime.Project.init(allocator, "verde-companions", "Companions", "/tmp/verde", 0));
+    state.project_controller.selected_index = 0;
+    state.app_config.companion_enabled = true;
+    state.companion_roster.loaded = true;
+    state.companion_roster.count = 1;
+    state.companion_roster.entries[0].name.set("Juniper");
+    const companion = &state.companion_controller;
+    // The painted header: every move into it registers its buttons from here.
+    const previous_header = companion_ui.main_header_rect;
+    defer companion_ui.main_header_rect = previous_header;
+    companion_ui.main_header_rect = .{ .x = 0, .y = 0, .w = 800, .h = 56 };
+    const clip: palette.Rect = .{ .x = 0, .y = 0, .w = 800, .h = 600 };
+    resetHits();
+    registerHit(.{ .rect = .{ .x = 0, .y = 100, .w = 800, .h = 30 }, .kind = .exchange, .index = 7, .live = true, .clip = clip });
+    registerHit(.{ .rect = .{ .x = 0, .y = 200, .w = 800, .h = 30 }, .kind = .exchange, .index = 8, .live = true, .clip = clip });
+    state.composer_controller.focused = false;
+    const tab: palette.event.KeyEvent = .{ .key = .tab };
+    const shift_tab: palette.event.KeyEvent = .{ .key = .tab, .mod = .{ .shift = true } };
+    const f6: palette.event.KeyEvent = .{ .key = .f6 };
+    // Any move into the header lists its painted buttons; start from that list.
+    companion.main_stops[0] = .{ .action = .full_more, .rect = companion_ui.main_header_rect };
+    companion.main_stop_count = 1;
+    try testing.expect(companion_ui.focusMainStop(&state, false));
+    companion.main_focus = null;
+    try testing.expectEqual(@as(usize, 2), companion.main_stop_count);
+    // F6 enters the header: the name's menu, "⋯", then the chat's first button.
+    try testing.expect(companion_ui.handleMainViewKeyDown(&state, &f6));
+    try testing.expect(companion.main_focus.?.action == .companion_menu);
+    try testing.expect(companion_ui.handleMainViewKeyDown(&state, &tab));
+    try testing.expect(companion.main_focus.?.action == .full_more);
+    try testing.expect(keyboard_focus == null);
+    try testing.expect(companion_ui.handleMainViewKeyDown(&state, &tab));
+    try testing.expect(companion.main_focus == null);
+    try testing.expectEqual(@as(usize, 7), keyboard_focus.?.index);
+    try testing.expect(!companion_ui.handleMainViewKeyDown(&state, &tab));
+    try testing.expect(handleKeyDown(&state, &tab));
+    try testing.expectEqual(@as(usize, 8), keyboard_focus.?.index);
+    // Enter works the line and keeps the keyboard on it.
+    const enter_key: palette.event.KeyEvent = .{ .key = .@"return" };
+    try testing.expect(handleKeyDown(&state, &enter_key));
+    try testing.expect(crew_exchange.isOpen(&state, 8));
+    try testing.expectEqual(@as(usize, 8), keyboard_focus.?.index);
+    try testing.expect(handleKeyDown(&state, &tab));
+    try testing.expect(keyboard_focus == null);
+    try testing.expect(companion.main_focus.?.action == .companion_menu);
+    // And backwards: the chat's last button, its first, then the header's last.
+    try testing.expect(companion_ui.handleMainViewKeyDown(&state, &shift_tab));
+    try testing.expect(companion.main_focus == null);
+    try testing.expectEqual(@as(usize, 8), keyboard_focus.?.index);
+    try testing.expect(handleKeyDown(&state, &shift_tab));
+    try testing.expectEqual(@as(usize, 7), keyboard_focus.?.index);
+    try testing.expect(handleKeyDown(&state, &shift_tab));
+    try testing.expect(keyboard_focus == null);
+    try testing.expect(companion.main_focus.?.action == .full_more);
+    try testing.expect(companion_ui.handleMainViewKeyDown(&state, &tab));
+    try testing.expectEqual(@as(usize, 7), keyboard_focus.?.index);
+    // F6 leaves the chat's buttons instead of entering the header.
+    try testing.expect(!companion_ui.handleMainViewKeyDown(&state, &f6));
+    try testing.expect(handleKeyDown(&state, &f6));
+    try testing.expect(keyboard_focus == null);
 }
 
 test "Back to <Name> pill is the first keyboard stop and Enter opens the companion" {

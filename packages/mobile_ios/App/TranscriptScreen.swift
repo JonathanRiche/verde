@@ -194,6 +194,10 @@ extension TranscriptScreen {
         if let comment = CommentHandoff.take(host: browse.hostID, workspace: workspaceID, thread: threadID) {
             model.input.appendComment(comment)
         }
+        // The share sheet already added to the core's draft; the field shows it by itself.
+        if SharedDraftHandoff.take(host: browse.hostID, workspace: workspaceID, thread: threadID) {
+            model.input.notice = ComposerModel.addedToDraft
+        }
         if let request = ApprovalHandoff.take(host: browse.hostID, workspace: workspaceID, thread: threadID) {
             Task { _ = await model.decideFromNotification(request) }
         }
@@ -586,7 +590,7 @@ private struct TranscriptList: View {
             if case .working(let running, let waiting) = item, let liveStatus {
                 let question = model.questions.cards.first { $0.open && $0.turn_id == running.turn_id }
                 CompanionLiveStatusRow(status: liveStatus, turn: running, waiting: waiting || question != nil,
-                                       details: items.filter { live.contains($0.id) }, model: model) {
+                                       details: items.filter { live.contains($0.id) }, folded: items.filter { $0.kindName == "CrewExchange" }, model: model) {
                     let approval = items.first(where: { if case .approval = $0 { return true }; return false })
                     guard let proxy, let id = approval?.id ?? question.map({ "question:" + $0.id }) else { return }
                     withAnimation(reducedMotion || AppearanceSettings.shared.reducedMotion ? nil : .default) {
@@ -1036,6 +1040,7 @@ struct TranscriptRow: View {
         case .background(let rows): BackgroundTaskCard(rows: rows, disclosure: model.disclosure)
         case .routine(let row): RoutineRow(row: row, model: model)
         case .decisionResolved(_, let resolved): DecisionResolvedRow(resolved: resolved)
+        case .crewExchange(let exchange, let rows): CrewExchangeRow(exchange: exchange, rows: rows, model: model, turnStartedAt: turnStartedAt)
         }
     }
 }
@@ -1353,6 +1358,7 @@ private func childStatusColor(_ status: ChildStatus) -> Color {
 /// Rows the human must act on start expanded. The envelope's turn id and footer stay hidden.
 private struct ChildResultRow: View {
     @Environment(\.openRoute) private var openRoute
+    @Environment(\.inCrewExchange) private var inCrewExchange
     let row: ChatRow
     /// Position within a batched delivery.
     let index: Int
@@ -1369,7 +1375,7 @@ private struct ChildResultRow: View {
         let canOpenLocal = (hostLabel?.isEmpty ?? true) || child != nil
         // Per message and child, held by the transcript model for this screen session.
         let key = "\(row.id):child:\(index)"
-        let fallback = notification.status.expandedByDefault
+        let fallback = notification.status.expandedByDefault || inCrewExchange
         let expanded = model.disclosure.flag(key, fallback)
         let reply = notification.reply.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasExpandable = !reply.isEmpty || canOpenLocal
@@ -1603,12 +1609,14 @@ private struct CompanionLiveStatusRow: View {
     let waiting: Bool
     /// The running turn's tool items, folded in here while it runs.
     let details: [TranscriptItem]
+    /// Crew exchanges: a tool running in one counts as working, though its row stays in the fold.
+    var folded: [TranscriptItem] = []
     let model: TranscriptModel
     let showApproval: () -> Void
     @State private var expanded = false
 
     var body: some View {
-        let live = companionLiveLabel(waiting: waiting, toolRunning: transcriptToolRunning(details))
+        let live = companionLiveLabel(waiting: waiting, toolRunning: transcriptToolRunning(details + folded))
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
                 CompanionAvatar(appearance: status.appearance, state: live.state, width: 22, badges: false, decorative: true)

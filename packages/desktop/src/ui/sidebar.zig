@@ -882,7 +882,10 @@ fn openKeyboardContextMenu(state: *runtime.AppState, stop: FocusStop) void {
     const cx = visible.x + @min(visible.w * 0.5, theme.scaledUi(24.0));
     const cy = visible.y + visible.h * 0.5;
     if (!handlePaletteSecondaryMouseButton(state, cx, cy, true)) return;
-    if (state.sidebar_context_menu_open) moveSidebarContextMenuKeyIndex(state, 1);
+    if (state.sidebar_context_menu_open) {
+        populateSidebarContextMenuRows(state);
+        moveSidebarContextMenuKeyIndex(state, 1);
+    }
 }
 
 /// Crisp accent ring around the keyboard-focused control, clipped to its
@@ -2225,14 +2228,7 @@ test "context menu opens below its row and flips above near the bottom" {
     try std.testing.expectEqual(@as(f32, 118), at_cursor.y);
 }
 
-fn renderSidebarContextMenu(state: *runtime.AppState, sidebar_rect: palette.Rect) void {
-    if (!state.sidebar_context_menu_open) return;
-
-    const pad = theme.scaledUi(6.0);
-    const menu_w = theme.scaledUi(248.0);
-    const menu_pad = theme.scaledUi(context_menu.PAD_UI);
-    const menu_row_h = theme.scaledUi(context_menu.ROW_HEIGHT_UI);
-
+fn populateSidebarContextMenuRows(state: *runtime.AppState) void {
     sidebar_menu_row_count = 0;
     switch (state.sidebar_context_menu_kind) {
         .none => return,
@@ -2332,6 +2328,17 @@ fn renderSidebarContextMenu(state: *runtime.AppState, sidebar_rect: palette.Rect
             appendSidebarContextMenuRow(.file_open_external, true, "Open externally");
         },
     }
+}
+
+fn renderSidebarContextMenu(state: *runtime.AppState, sidebar_rect: palette.Rect) void {
+    if (!state.sidebar_context_menu_open) return;
+
+    const pad = theme.scaledUi(6.0);
+    const menu_w = theme.scaledUi(248.0);
+    const menu_pad = theme.scaledUi(context_menu.PAD_UI);
+    const menu_row_h = theme.scaledUi(context_menu.ROW_HEIGHT_UI);
+
+    populateSidebarContextMenuRows(state);
 
     if (sidebar_menu_row_count == 0) return;
 
@@ -6717,4 +6724,52 @@ test "a tab's right-click menu starts a chat inside that tabspace; the file menu
     Helpers.frame(&state);
     try Helpers.clickRow(&state, .tab_close);
     try std.testing.expect(layout.paneById(build_pane) == null);
+}
+
+test "openKeyboardContextMenu populates menu rows and highlights first enabled item immediately" {
+    const storage_mod = @import("../state/storage.zig");
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try runtime.AppState.init(allocator, &storage, @import("../app/config.zig").AppConfig{}, .{ .gl_texture_uploads_enabled = false, .browser_textures_enabled = false });
+    defer {
+        palette_hit_count = 0;
+        sidebar_menu_row_count = 0;
+        sidebar_menu_key_index = null;
+        sidebar_menu_key_visible = false;
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+    if (state.project_controller.projects.items.len == 0) {
+        try state.project_controller.projects.append(allocator, try native_state.Project.init(allocator, "ws_kbd", "Menu", "/tmp/verde-sidebar-menu-test", 0));
+    }
+
+    const row_rect: palette.Rect = .{ .x = 12.0, .y = 60.0, .w = 200.0, .h = 28.0 };
+    const sidebar_bounds: palette.Rect = .{ .x = 0.0, .y = 0.0, .w = 240.0, .h = 600.0 };
+    palette_sidebar_rect = sidebar_bounds;
+    palette_hit_count = 1;
+    palette_hits[0] = .{
+        .rect = row_rect,
+        .kind = .activity_thread,
+        .project_index = 0,
+        .thread_index = 0,
+    };
+    sidebar_menu_row_count = 0;
+    sidebar_menu_key_index = null;
+    sidebar_menu_key_visible = false;
+    state.sidebar_context_menu_open = false;
+
+    openKeyboardContextMenu(&state, .{
+        .key = .{ .kind = .activity_thread, .project_index = 0, .thread_index = 0 },
+        .rect = row_rect,
+        .clip = sidebar_bounds,
+    });
+    try std.testing.expect(state.sidebar_context_menu_open);
+    try std.testing.expect(sidebar_menu_row_count > 0);
+    try std.testing.expectEqual(@as(?usize, 0), sidebar_menu_key_index);
+    try std.testing.expect(sidebar_menu_key_visible);
 }

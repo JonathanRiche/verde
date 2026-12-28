@@ -24,6 +24,7 @@ import { BrainFields, CompanionEdit, companionRowState, threadBrain } from './Co
 import { CompanionAvatar } from './CompanionAvatar'
 import { Icon } from './Icons'
 import { RuleChipView, RulesTab, revealRule, useCompanionRules } from './CompanionRules'
+import { FilesTab } from './CompanionFiles'
 import { SkillsTab } from './CompanionSkills'
 import { ChangeChip } from './CompanionChangeDetail'
 import { extraChangeChip } from '../lib/companion_change'
@@ -165,7 +166,7 @@ function NoCompanion() {
 
 // ---- Companion view ---------------------------------------------------------------
 
-type RailTab = 'chat' | 'needs' | 'activity' | 'crew' | 'routines' | 'memory' | 'skills' | 'rules' | 'settings'
+type RailTab = 'chat' | 'needs' | 'activity' | 'files' | 'crew' | 'routines' | 'memory' | 'skills' | 'rules' | 'settings'
 
 function CompanionView(props: { companion: Companion }) {
   // `props.companion` is the row at mount; read the live row by id.
@@ -247,6 +248,7 @@ function CompanionView(props: { companion: Companion }) {
     ...(wide() ? [] : [{ id: 'chat' as const, label: 'Chat' }]),
     { id: 'needs', label: 'Needs you', count: needsCards().length + questionCards().length },
     { id: 'activity', label: 'Activity' },
+    { id: 'files', label: 'Files' },
     { id: 'crew', label: 'Crew' },
     { id: 'routines', label: 'Routines' },
     { id: 'memory', label: 'Memory' },
@@ -294,6 +296,7 @@ function CompanionView(props: { companion: Companion }) {
                   </Show>
                 </Match>
                 <Match when={tab() === 'activity'}><ActivityTab companion={row()} /></Match>
+                <Match when={tab() === 'files'}><FilesTab companion={row()} /></Match>
                 <Match when={tab() === 'crew'}>
                   <CrewByWorkspace crew={crew()} />
                   <NextUp routine={nextUp(routineList())} companion={row()} onChanged={() => void refetchRoutines()} />

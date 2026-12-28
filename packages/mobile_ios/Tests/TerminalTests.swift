@@ -255,6 +255,25 @@ private final class TermCore: HostCore {
 }
 
 @MainActor
+final class TerminalGridViewTests: XCTestCase {
+    func testASelectionBelowAGridThatGotSmallerIsDrawnAndCopiedWithoutACrash() {
+        let view = TerminalGridView(frame: CGRect(x: 0, y: 0, width: 320, height: 200))
+        view.snapshot = K12.snapshot // 20 x 4
+        func draw() { _ = UIGraphicsImageRenderer(bounds: view.bounds).image { _ in view.draw(view.bounds) } }
+        // Made while the grid had more rows.
+        let below = GridSelection(anchorRow: 30, anchorCol: 2, row: 32, col: 5)
+        view.selection = below
+        draw()
+        XCTAssertEqual(selectedText(K12.snapshot, below), "")
+        // Partly inside, and wider than the grid is now.
+        let across = GridSelection(anchorRow: 0, anchorCol: 40, row: 12, col: 60)
+        view.selection = across
+        draw()
+        XCTAssertTrue(selectedText(K12.snapshot, across).hasPrefix("\n"), "the first row has nothing left of it")
+    }
+}
+
+@MainActor
 final class TerminalModelTests: XCTestCase {
     private var storage = MemoryStorage()
     private var hosts: HostsModel!

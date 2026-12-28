@@ -123,12 +123,18 @@ private val VIDEO_MIMES = mapOf("video/mp4" to "mp4", "video/x-m4v" to "m4v", "v
  * attachment isn't a playable video of a sent message, which keeps the plain file chip.
  */
 internal fun attachedVideoPath(row: ChatRow, a: ChatAttachment, workspaceId: String, threadId: String): String? {
-    if (row.role != "user" || row.message_id == null || workspaceId.isEmpty() || threadId.isEmpty()) return null
-    val id = a.reference?.removePrefix(ATTACHMENT_REFERENCE)?.takeIf { it != a.reference && Regex("[0-9a-f]{32}").matches(it) } ?: return null
-    val name = fileAttachmentDisplayName(a.name, a.mime).replace('/', '_')
-    val type = VIDEO_MIMES[a.mime.lowercase()]
+    if (row.role != "user" || row.message_id == null) return null
+    val id = a.reference?.removePrefix(ATTACHMENT_REFERENCE)?.takeIf { it != a.reference } ?: return null
+    return attachedVideoPath(id, a.name, a.mime, workspaceId, threadId)
+}
+
+/** The same for an attachment known by its [id], such as a companion's shared file. */
+internal fun attachedVideoPath(id: String, fileName: String, mime: String, workspaceId: String, threadId: String): String? {
+    if (workspaceId.isEmpty() || threadId.isEmpty() || !Regex("[0-9a-f]{32}").matches(id)) return null
+    val name = fileAttachmentDisplayName(fileName, mime).replace('/', '_')
+    val type = VIDEO_MIMES[mime.lowercase()]
     val titled = when {
-        type == null && !a.mime.equals("application/octet-stream", true) -> return null
+        type == null && !mime.equals("application/octet-stream", true) -> return null
         mediaKind(name) == MediaKind.Video -> name
         type != null -> "$name.$type"
         else -> return null

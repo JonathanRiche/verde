@@ -423,6 +423,76 @@ final class LiveHandoffCallsTests: XCTestCase {
         XCTAssertEqual(proto.parse(#"{"type":"response.created"}"#), [.responseStarted])
     }
 
+    /// Feeds the gate a provider's messages the way a call does.
+    private func hear(_ gate: LiveResponseGate, _ proto: RealtimeProtocol, _ message: String) {
+        for event in proto.parse(message) {
+            switch event {
+            case .responseStarted, .audio, .assistantText: gate.started()
+            case .toolCall: gate.called()
+            case .turnComplete: gate.finished()
+            default: break
+            }
+        }
+    }
+
+    private func answer(_ gate: LiveResponseGate, _ proto: RealtimeProtocol, _ id: String) {
+        gate.answered(next: Array(proto.toolResult(id: id, name: LiveToolName.companionStatus, output: "{}").dropFirst()))
+    }
+
+    func testFindingsAreSpokenAfterGeminiGoesOnInTheTurnThatCalledATool() {
+        let proto = RealtimeProtocol(protocolName: "gemini_live", provider: "gemini")
+        let call = #"{"toolCall":{"functionCalls":[{"id":"f1","name":"ask_companion","args":{}},{"id":"f2","name":"companion_status","args":{}}]}}"#
+        let speech = #"{"serverContent":{"outputTranscription":{"text":"On it."}}}"#
+        let done = #"{"serverContent":{"turnComplete":true}}"#
+        let gate = LiveResponseGate()
+        // It speaks, calls two tools, and goes on in the same turn.
+        hear(gate, proto, speech)
+        hear(gate, proto, call)
+        answer(gate, proto, "f1")
+        answer(gate, proto, "f2")
+        XCTAssertEqual(gate.takeAsk(), [], "Gemini is never asked to go on")
+        XCTAssertFalse(gate.isIdle)
+        hear(gate, proto, speech)
+        hear(gate, proto, done)
+        XCTAssertTrue(gate.isIdle, "the companion's findings would wait until the user speaks again")
+        // The turn ended with the calls: their results start one new turn.
+        hear(gate, proto, call)
+        XCTAssertFalse(gate.isIdle)
+        answer(gate, proto, "f1")
+        answer(gate, proto, "f2")
+        XCTAssertFalse(gate.isIdle)
+        hear(gate, proto, speech)
+        hear(gate, proto, done)
+        XCTAssertTrue(gate.isIdle)
+    }
+
+    func testTheModelIsAskedToGoOnOnceAfterAllItsToolCalls() {
+        let proto = RealtimeProtocol(protocolName: "openai_realtime", provider: "xai")
+        func call(_ id: String) -> String {
+            #"{"type":"response.function_call_arguments.done","call_id":"\#(id)","name":"companion_status","arguments":"{}"}"#
+        }
+        let gate = LiveResponseGate()
+        hear(gate, proto, #"{"type":"response.created"}"#)
+        hear(gate, proto, call("c1"))
+        answer(gate, proto, "c1")
+        XCTAssertEqual(gate.takeAsk(), [], "refused while the response is still open")
+        hear(gate, proto, call("c2"))
+        hear(gate, proto, #"{"type":"response.done"}"#)
+        XCTAssertEqual(gate.takeAsk(), [], "c2 has no result yet")
+        XCTAssertFalse(gate.isIdle)
+        answer(gate, proto, "c2")
+        XCTAssertEqual(gate.takeAsk().count, 1)
+        XCTAssertEqual(gate.takeAsk(), [], "asked once")
+        XCTAssertFalse(gate.isIdle)
+        hear(gate, proto, #"{"type":"response.created"}"#)
+        hear(gate, proto, #"{"type":"response.done"}"#)
+        XCTAssertTrue(gate.isIdle)
+        // A repeated call and a failed write leave nothing behind.
+        gate.called()
+        gate.dropped()
+        XCTAssertTrue(gate.isIdle)
+    }
+
     func testDelayedDuplicateAndReconnectReplayShareOneHandoffButNewFollowupRuns() async throws {
         let calls = LiveHandoffCalls()
         var starts = 0

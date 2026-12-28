@@ -1556,3 +1556,224 @@ test "New conversation doesn't start long after the tap, or before the phone kno
     _ = try f.event("timer_fired", .{ .timer_id = "unrelated", .generation = "0" });
     try expect(f.pending("companion.new_conversation") == 1);
 }
+
+// ---- Shared files ----
+
+const files_scopes: []const []const u8 = &.{ "chat:read", "chat:write", "repository:read" };
+
+fn setFilesCapability(f: *Fixture, supported: bool) !void {
+    var tx = try h.Transaction.init(&f.host);
+    defer tx.deinit();
+    tx.state.rpc.runtime_capabilities = if (supported) &.{"companion.files.v1"} else &.{};
+    std.testing.allocator.free(try tx.commit(&f.host, std.testing.allocator));
+}
+
+fn withFiles() !Fixture {
+    var f = try Fixture.init(files_scopes);
+    errdefer f.deinit();
+    try setFilesCapability(&f, true);
+    try loadedR2(&f);
+    return f;
+}
+
+/// A page of minimal rows `<prefix><from>`..`<prefix><to-1>`.
+fn filesPage(f: *Fixture, prefix: []const u8, from: usize, to: usize, cursor: ?[]const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(f.a(), "{\"files\":[");
+    for (from..to) |i| try out.appendSlice(f.a(), try std.fmt.allocPrint(f.a(), "{s}{{\"key\":\"{s}{d}\",\"kind\":\"path\",\"name\":\"{s}{d}.md\",\"state\":\"available\"}}", .{ if (i == from) "" else ",", prefix, i, prefix, i }));
+    try out.appendSlice(f.a(), "],\"next_cursor\":");
+    try out.appendSlice(f.a(), if (cursor) |text| try std.fmt.allocPrint(f.a(), "\"{s}\"}}", .{text}) else "null}");
+    return out.items;
+}
+
+fn expectFiles(f: *Fixture, keys: []const []const u8, has_more: bool) !V {
+    const view = try f.panel("companion_files");
+    const rows = p.rows(p.get(view, "files"));
+    try expect(rows.len == keys.len);
+    for (rows, keys) |row, key| try eql(key, p.s(row, "key"));
+    try expect(p.yes(p.get(view, "has_more")) == has_more);
+    return view;
+}
+
+test "files: first page, later pages, no duplicates across pages" {
+    var f = try withFiles();
+    defer f.deinit();
+    const first = try f.intent("companion_files_refresh", .{ .id = "cmp_a", .shared_by = "" });
+    try eql("pending", (try f.receipt(first)).state);
+    var params = try f.params("companion.file.list");
+    try eql("cmp_a", p.s(params, "id"));
+    try expect(p.num(p.get(params, "limit")).? == 40 and params.object.get("shared_by") == null and params.object.get("cursor") == null);
+    var view = try f.panel("companion_files");
+    try expect(p.yes(p.get(view, "loading")) and !p.yes(p.get(view, "loaded")) and !p.yes(p.get(view, "loading_more")));
+    // Asking again, or for more, while the first page is on its way sends nothing.
+    _ = try f.intent("companion_files_refresh", .{ .id = "cmp_a", .shared_by = "" });
+    _ = try f.intent("companion_files_more", .{ .id = "cmp_a" });
+    try expect(f.pending("companion.file.list") == 1);
+    _ = try f.reply("companion.file.list",
+        \\{"files":[
+        \\ {"key":"/w/a.md","kind":"path","name":"a.md","path":"/w/a.md","mime":"text/markdown","size":12,"shared_by":"companion","sender_name":"","shared_at_ms":90,"earlier":false,"workspace_id":"w","local_thread_id":"t","message_id":"m1","image_index":null,"attachment_id":"","state":"available"},
+        \\ {"key":"m0#1","kind":"image","name":"b.png","path":"","mime":"image/png","size":null,"shared_by":"other","sender_name":"Wren","shared_at_ms":null,"earlier":true,"workspace_id":"w","local_thread_id":"t0","message_id":"m0","image_index":1,"attachment_id":"","state":"missing"},
+        \\ {"key":"","name":"no key"},{"key":"nameless"}],"next_cursor":"c1"}
+    );
+    try eql("succeeded", (try f.receipt(first)).state);
+    view = try expectFiles(&f, &.{ "/w/a.md", "m0#1" }, true);
+    try expect(p.yes(p.get(view, "loaded")) and p.yes(p.get(view, "supported")) and !p.yes(p.get(view, "loading")));
+    const rows = p.rows(p.get(view, "files"));
+    try expect(p.num(p.get(rows[0], "size")).? == 12 and p.num(p.get(rows[0], "shared_at_ms")).? == 90 and p.get(rows[0], "image_index") == .null);
+    try expect(p.get(rows[1], "size") == .null and p.get(rows[1], "shared_at_ms") == .null and p.yes(p.get(rows[1], "earlier")) and p.num(p.get(rows[1], "image_index")).? == 1);
+    try eql("Wren", p.s(rows[1], "sender_name"));
+
+    _ = try f.intent("companion_files_more", .{ .id = "cmp_a" });
+    _ = try f.intent("companion_files_more", .{ .id = "cmp_a" });
+    try expect(f.pending("companion.file.list") == 1);
+    params = try f.params("companion.file.list");
+    try eql("c1", p.s(params, "cursor"));
+    view = try expectFiles(&f, &.{ "/w/a.md", "m0#1" }, true);
+    try expect(p.yes(p.get(view, "loading_more")) and !p.yes(p.get(view, "loading")));
+    _ = try f.reply("companion.file.list", "{\"files\":[{\"key\":\"/w/a.md\",\"name\":\"a.md\"},{\"key\":\"/w/c.md\",\"name\":\"c.md\"},{\"key\":\"/w/c.md\",\"name\":\"c.md\"}],\"next_cursor\":\"c2\"}");
+    view = try expectFiles(&f, &.{ "/w/a.md", "m0#1", "/w/c.md" }, true);
+    try expect(!p.yes(p.get(view, "loading_more")));
+    // A page that adds nothing still leads to the next one.
+    _ = try f.intent("companion_files_more", .{ .id = "cmp_a" });
+    _ = try f.reply("companion.file.list", "{\"files\":[],\"next_cursor\":\"c3\"}");
+    _ = try expectFiles(&f, &.{ "/w/a.md", "m0#1", "/w/c.md" }, true);
+    // The last page; asking for more then sends nothing.
+    _ = try f.intent("companion_files_more", .{ .id = "cmp_a" });
+    try eql("c3", p.s(try f.params("companion.file.list"), "cursor"));
+    _ = try f.reply("companion.file.list", "{\"files\":[],\"next_cursor\":null}");
+    _ = try expectFiles(&f, &.{ "/w/a.md", "m0#1", "/w/c.md" }, false);
+    const done = try f.intent("companion_files_more", .{ .id = "cmp_a" });
+    try eql("succeeded", (try f.receipt(done)).state);
+    // Refreshing keeps the rows until the reply; a companions change doesn't refresh.
+    try f.topic();
+    try expect(f.pending("companion.file.list") == 0);
+    _ = try f.intent("companion_files_refresh", .{ .id = "cmp_a", .shared_by = "" });
+    _ = try expectFiles(&f, &.{ "/w/a.md", "m0#1", "/w/c.md" }, false);
+    _ = try f.reply("companion.file.list", try filesPage(&f, "n", 0, 2, null));
+    _ = try expectFiles(&f, &.{ "n0", "n1" }, false);
+}
+
+test "files: a cursor that does not advance ends the list" {
+    var f = try withFiles();
+    defer f.deinit();
+    _ = try f.intent("companion_files_refresh", .{ .id = "cmp_a" });
+    _ = try f.reply("companion.file.list", try filesPage(&f, "a", 0, 1, "same"));
+    _ = try f.intent("companion_files_more", .{ .id = "cmp_a" });
+    _ = try f.reply("companion.file.list", try filesPage(&f, "a", 0, 1, "same"));
+    _ = try expectFiles(&f, &.{"a0"}, false);
+}
+
+test "files: late replies for another filter, companion or page are dropped" {
+    var f = try withFiles();
+    defer f.deinit();
+    const body = struct {
+        fn of(fx: *Fixture, call: rpc.Call, result: []const u8) ![]const u8 {
+            return std.fmt.allocPrint(fx.a(), "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{s}}}", .{ call.id, result });
+        }
+    }.of;
+    _ = try f.intent("companion_files_refresh", .{ .id = "cmp_a", .shared_by = "" });
+    _ = try f.reply("companion.file.list", try filesPage(&f, "a", 0, 2, "c1"));
+    // The filter changes while the first filter's next page loads.
+    const more = try f.intent("companion_files_more", .{ .id = "cmp_a" });
+    const late_more = try f.find("companion.file.list");
+    const user = try f.intent("companion_files_refresh", .{ .id = "cmp_a", .shared_by = "user" });
+    try eql("succeeded", (try f.receipt(more)).state);
+    var view = try expectFiles(&f, &.{}, false);
+    try eql("user", p.s(view, "shared_by"));
+    try expect(p.yes(p.get(view, "loading")) and !p.yes(p.get(view, "loading_more")) and !p.yes(p.get(view, "loaded")));
+    _ = try f.respond(late_more, try body(&f, late_more, try filesPage(&f, "late", 0, 1, "x")));
+    _ = try expectFiles(&f, &.{}, false);
+    try eql("pending", (try f.receipt(user)).state);
+    try eql("user", p.s(try f.params("companion.file.list"), "shared_by"));
+    // Then another companion is opened.
+    const late_user = try f.find("companion.file.list");
+    _ = try f.intent("companion_files_refresh", .{ .id = "cmp_b", .shared_by = "companion" });
+    _ = try f.respond(late_user, try body(&f, late_user, try filesPage(&f, "late", 0, 1, "x")));
+    view = try expectFiles(&f, &.{}, false);
+    try eql("cmp_b", p.s(view, "companion_id"));
+    try expect(p.yes(p.get(view, "loading")));
+    _ = try f.reply("companion.file.list", try filesPage(&f, "b", 0, 1, "c9"));
+    _ = try expectFiles(&f, &.{"b0"}, true);
+    // More for a companion no longer shown sends nothing.
+    _ = try f.intent("companion_files_more", .{ .id = "cmp_a" });
+    try expect(f.pending("companion.file.list") == 0);
+    // A refresh overtakes a later page of the same list.
+    _ = try f.intent("companion_files_more", .{ .id = "cmp_b" });
+    const late_page = try f.find("companion.file.list");
+    _ = try f.intent("companion_files_refresh", .{ .id = "cmp_b", .shared_by = "companion" });
+    _ = try f.respond(late_page, try body(&f, late_page, try filesPage(&f, "late", 0, 1, null)));
+    view = try expectFiles(&f, &.{"b0"}, true);
+    try expect(p.yes(p.get(view, "loading")) and !p.yes(p.get(view, "loading_more")));
+    _ = try f.reply("companion.file.list", try filesPage(&f, "new", 0, 1, null));
+    _ = try expectFiles(&f, &.{"new0"}, false);
+}
+
+test "files need the capability, the scope and a known filter" {
+    var f = try withFiles();
+    defer f.deinit();
+    try eql("invalid_params", (try f.receipt(try f.intent("companion_files_refresh", .{ .id = "cmp_a", .shared_by = "other" }))).@"error".?.code);
+    try setFilesCapability(&f, false);
+    for ([_][]const u8{ "companion_files_refresh", "companion_files_more" }) |tag| {
+        const err = (try f.receipt(try f.intent(tag, .{ .id = "cmp_a" }))).@"error".?;
+        try eql("unsupported", err.code);
+        try eql("Update Verde on this machine to see shared files.", err.message);
+    }
+    try expect(f.pending("companion.file.list") == 0);
+    try expect(!p.yes(p.get(try f.panel("companion_files"), "supported")));
+    // Companions themselves still work there.
+    try expect(p.yes(p.get(try f.view(), "supported")));
+
+    var narrow = try Fixture.init(all_scopes);
+    defer narrow.deinit();
+    try setFilesCapability(&narrow, true);
+    try loadedR2(&narrow);
+    try eql("insufficient_scope", (try narrow.receipt(try narrow.intent("companion_files_refresh", .{ .id = "cmp_a" }))).@"error".?.code);
+    try expect(narrow.pending("companion.file.list") == 0);
+    try eql("insufficient_scope", p.s(p.get(try narrow.panel("companion_files"), "error"), "code"));
+}
+
+test "files: a failed page keeps the rows and can be retried" {
+    var f = try withFiles();
+    defer f.deinit();
+    const first = try f.intent("companion_files_refresh", .{ .id = "cmp_a" });
+    _ = try f.fail("companion.file.list", "not_found");
+    try eql("failed", (try f.receipt(first)).state);
+    var view = try expectFiles(&f, &.{}, false);
+    try eql("not_found", p.s(p.get(view, "error"), "code"));
+    try expect(!p.yes(p.get(view, "loaded")) and !p.yes(p.get(view, "loading")));
+    // The error goes away as soon as the retry starts.
+    _ = try f.intent("companion_files_refresh", .{ .id = "cmp_a" });
+    try expect(p.get(try f.panel("companion_files"), "error") == .null);
+    _ = try f.reply("companion.file.list", try filesPage(&f, "a", 0, 2, "c1"));
+    _ = try f.intent("companion_files_more", .{ .id = "cmp_a" });
+    _ = try f.fail("companion.file.list", "store_busy");
+    view = try expectFiles(&f, &.{ "a0", "a1" }, true);
+    try eql("The host couldn't list shared files.", p.s(p.get(view, "error"), "message"));
+    try expect(p.yes(p.get(view, "loaded")) and !p.yes(p.get(view, "loading_more")));
+    _ = try f.intent("companion_files_more", .{ .id = "cmp_a" });
+    try eql("c1", p.s(try f.params("companion.file.list"), "cursor"));
+    _ = try f.reply("companion.file.list", try filesPage(&f, "a", 2, 3, null));
+    view = try expectFiles(&f, &.{ "a0", "a1", "a2" }, false);
+    try expect(p.get(view, "error") == .null);
+    // An unreadable reply is an error too, and says nothing about companions as a whole.
+    _ = try f.intent("companion_files_refresh", .{ .id = "cmp_a" });
+    _ = try f.reply("companion.file.list", "{}");
+    try eql("invalid_response", p.s(p.get(try f.panel("companion_files"), "error"), "code"));
+    _ = try f.intent("companion_files_refresh", .{ .id = "cmp_a" });
+    _ = try f.fail("companion.file.list", "method_not_found");
+    try expect(p.yes(p.get(try f.view(), "supported")));
+}
+
+test "files stop at 1000 rows" {
+    var f = try withFiles();
+    defer f.deinit();
+    _ = try f.intent("companion_files_refresh", .{ .id = "cmp_a" });
+    _ = try f.reply("companion.file.list", try filesPage(&f, "a", 0, 990, "c1"));
+    _ = try f.intent("companion_files_more", .{ .id = "cmp_a" });
+    _ = try f.reply("companion.file.list", try filesPage(&f, "b", 0, 40, "c2"));
+    const view = try f.panel("companion_files");
+    const rows = p.rows(p.get(view, "files"));
+    try expect(rows.len == @import("companion_panels.zig").MAX_FILES);
+    try eql("b9", p.s(rows[999], "key"));
+    try expect(!p.yes(p.get(view, "has_more")));
+}

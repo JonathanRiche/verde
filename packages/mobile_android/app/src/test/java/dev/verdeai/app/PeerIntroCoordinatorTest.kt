@@ -1,6 +1,9 @@
 package dev.verdeai.app
 
 import dev.verdeai.core.*
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.decodeFromString
 import org.junit.Assert.*
@@ -384,5 +387,49 @@ class PeerIntroCoordinatorTest {
         val summary = coordinator.links.value["sls"]?.first()
         assertEquals(PeerIntroCoordinator.STATE_HOST_AUTH_REQUIRED, summary?.state)
         assertEquals("Authorize on SharedMac to auto-link", summary?.detail)
+    }
+
+    @Test
+    fun `cancelling reconcile during requestGrant propagates cancellation without recording backoff`() = runBlocking {
+        val store = MemoryStore()
+        val sls = FakeHostNode("sls", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "SLS")
+        val richetech = FakeHostNode("richetech", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "Richetech")
+        val base = FakeClient(listOf(sls, richetech))
+        val grantStarted = CompletableDeferred<Unit>()
+        var blockGrant = true
+        val client = object : PeerIntroHostClient by base {
+            override suspend fun requestGrant(
+                hostId: String,
+                peerRuntimeId: String,
+                peerLabel: String,
+                preset: String?,
+                forceReintroduce: Boolean,
+            ): PeerIntroGrant? {
+                if (blockGrant) {
+                    grantStarted.complete(Unit)
+                    CompletableDeferred<Unit>().await()
+                }
+                return base.requestGrant(hostId, peerRuntimeId, peerLabel, preset, forceReintroduce)
+            }
+        }
+        val coordinator = PeerIntroCoordinator(store, client, nowMs = { 50_000L })
+        val candidates = listOf(
+            PeerHostCandidate("sls", "SLS", HostOwnership.OWNED, paired = true, ready = true),
+            PeerHostCandidate("richetech", "Richetech", HostOwnership.OWNED, paired = true, ready = true),
+        )
+
+        val job = launch { coordinator.reconcile(candidates) }
+        grantStarted.await()
+        job.cancelAndJoin()
+
+        assertTrue(job.isCancelled)
+        assertNull(store.get(PeerIntroCoordinator.LEDGER_KEY))
+        assertTrue(coordinator.links.value.isEmpty())
+
+        // Subsequent reconcile runs immediately instead of being delayed by a spurious backoff.
+        blockGrant = false
+        coordinator.reconcile(candidates)
+        assertEquals(PeerIntroCoordinator.STATE_PAIRED, coordinator.links.value["sls"]?.first()?.state)
+        assertEquals(PeerIntroCoordinator.STATE_PAIRED, coordinator.links.value["richetech"]?.first()?.state)
     }
 }

@@ -270,7 +270,8 @@ internal fun liveTurnSplit(items: List<TranscriptItem>): LiveTurn {
     if (items.none { it is TranscriptItem.Working }) return LiveTurn(items, emptyList())
     // A scheduled routine run or resolved-decision wake starts its turn like a message you sent.
     val lastUser = items.indexOfLast {
-        (it is TranscriptItem.Message && it.row.role == "user") || it is TranscriptItem.Routine || it is TranscriptItem.DecisionResolved
+        (it is TranscriptItem.Message && it.row.role == "user") || it is TranscriptItem.Routine || it is TranscriptItem.DecisionResolved ||
+            it is TranscriptItem.CrewExchange
     }
     val hidden = items.withIndex().filter { (i, it) -> i > lastUser && (it is TranscriptItem.Tool || it is TranscriptItem.ToolGroup) }
     if (hidden.isEmpty()) return LiveTurn(items, emptyList())
@@ -282,7 +283,8 @@ internal fun liveTurnSplit(items: List<TranscriptItem>): LiveTurn {
 internal fun liveStatusLabel(working: TranscriptItem.Working, hidden: List<TranscriptItem>): String {
     if (working.waitingApproval && !working.turn.stop_pending) return "Needs you"
     if (working.turn.stop_pending) return "Stopping\u2026"
-    val rows = hidden.flatMap { when (it) { is TranscriptItem.Tool -> listOf(it.row); is TranscriptItem.ToolGroup -> it.rows; else -> emptyList() } }
+    val rows = hidden.flatMap { when (it) { is TranscriptItem.Tool -> listOf(it.row); is TranscriptItem.ToolGroup -> it.rows
+        is TranscriptItem.CrewExchange -> it.rows; else -> emptyList() } }
     return if (rows.any { it.tool?.status in setOf("running", "pending", "in_progress") }) "Working\u2026" else "Thinking\u2026"
 }
 

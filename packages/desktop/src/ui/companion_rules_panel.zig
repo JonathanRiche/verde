@@ -811,7 +811,7 @@ pub fn truncate(state: *runtime.AppState, role: palette.FontRole, font: f32, max
     return ellipsis;
 }
 
-fn ago(state: *runtime.AppState, ts_ms: i64) []const u8 {
+pub fn ago(state: *runtime.AppState, ts_ms: i64) []const u8 {
     if (ts_ms <= 0) return "";
     const minutes = @divFloor(@max(platform_runtime.unixTimestampMs() - ts_ms, 0), std.time.ms_per_min);
     if (minutes < 1) return "just now";

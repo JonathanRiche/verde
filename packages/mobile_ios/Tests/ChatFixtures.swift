@@ -63,17 +63,25 @@ final class ChatCore: HostCore {
         new_chat: ManageNewChat(selection: ChatSelection(), catalogs: ChatCatalogs()),
         can_manage_workspaces: true, can_create_threads: true)
     var rejectDraft = false
+    /// The core has no room for more staged file bytes.
+    var rejectChunks = false
     /// Reply (`chat.reply_to.v1`): the composer projection's `can_reply` and pending `reply`
     /// (`composer_reply` saves or clears it); set them before launch.
     var canReply = false
     var reply: ChatReply?
     /// Rows appended to the recorded thread (e.g. a sent message with `reply_to`).
     var extraRows: [ChatRow] = []
+    /// The recorded thread's turn with this status instead (e.g. one that has ended).
+    var turnStatus: String? { get { locked { _turnStatus } } set { locked { _turnStatus = newValue } } }
+    private var _turnStatus: String?
     var holdSelection = false
     var rejectSelection = false
     /// The `companion_skills` view this core answers; nil answers not found.
     var companionSkills: CompanionSkillsView? { get { locked { _companionSkills } } set { locked { _companionSkills = newValue } } }
     private var _companionSkills: CompanionSkillsView?
+    /// The `companion_files` view this core answers; nil answers not found.
+    var companionFiles: CompanionFilesView? { get { locked { _companionFiles } } set { locked { _companionFiles = newValue } } }
+    private var _companionFiles: CompanionFilesView?
     /// `skill_open` (a chat's "Using skill" chip): the recorded skill's text, or the code it fails with.
     var skillText: String? { get { locked { _skillText } } set { locked { _skillText = newValue } } }
     var skillCode: String? { get { locked { _skillCode } } set { locked { _skillCode = newValue } } }
@@ -123,12 +131,13 @@ final class ChatCore: HostCore {
     func setThreadLocked(_ name: String) { _thread = name }
     func operation(_ id: String, _ state: String, _ error: LocalError? = nil) { locked { setOperation(id, state, error) } }
 
-    /// The host took the pending send.
-    func completeSend() {
+    /// The host took the pending send, or refused it.
+    func completeSend(_ state: String = "succeeded", _ error: LocalError? = nil) {
         locked {
             guard let id = draftView?.send_operation?.intent_id else { return }
-            draftView?.send_operation = CoreOperation(intent_id: id, state: "succeeded", error: nil)
-            setOperation(id, "succeeded")
+            draftView?.send_operation = CoreOperation(intent_id: id, state: state, error: error)
+            if state == "succeeded" { draftView?.draft.attachments = [] }
+            setOperation(id, state, error)
         }
     }
 
@@ -214,6 +223,8 @@ final class ChatCore: HostCore {
         case .composer_select(let e):
             if holdSelection { heldSelection = e; setOperation(e.intent_id, "pending") }
             else { try saveSelection(e) }
+        case .draft_attachment_chunk(let e):
+            if rejectChunks && !e.data_base64.isEmpty { throw CoreBridgeError.status(5) }
         case .draft_set(let e):
             if rejectDraft { setOperation(e.intent_id, "failed", LocalError(code: "resource_limit", message: "Draft is too large.")); break }
             var view = try draftView ?? JSONDecoder().decode(ComposerQuery.self, from: SharedFixtures.data("d06", "composer-idle.json")).data!
@@ -283,13 +294,17 @@ final class ChatCore: HostCore {
         case "companion_skills":
             guard let view = _companionSkills else { return Self.notFound }
             return try encoded(CompanionSkillsQuery(api_version: 1, revision: String(sequence), data: view, error: nil))
+        case "companion_files":
+            guard let view = _companionFiles else { return Self.notFound }
+            return try encoded(CompanionFilesQuery(api_version: 1, revision: String(sequence), data: view, error: nil))
         default:
             if selector.hasPrefix("thread:") {
                 guard _ensured else { return Self.notFound }
                 let recorded = SharedFixtures.data(directory, "\(_thread).json")
-                guard !extraRows.isEmpty || approvalTextRead, var thread = try JSONDecoder().decode(ThreadQuery.self, from: recorded).data else { return recorded }
+                guard !extraRows.isEmpty || approvalTextRead || _turnStatus != nil, var thread = try JSONDecoder().decode(ThreadQuery.self, from: recorded).data else { return recorded }
                 thread.rows += extraRows
                 if approvalTextRead { thread.approval?.real = _approvalText }
+                if let status = _turnStatus { thread.turn = ChatTurn(turn_id: "fixture-turn", status: status) }
                 return try encoded(ThreadQuery(api_version: 1, revision: String(sequence), data: thread, error: nil))
             }
             if selector.hasPrefix("composer:") {

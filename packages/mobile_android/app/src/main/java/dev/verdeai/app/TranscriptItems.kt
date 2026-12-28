@@ -54,6 +54,8 @@ internal sealed interface TranscriptItem {
      * consecutive finished ones as one compact list, like the desktop.
      */
     data class Background(val rows: List<ChatRow>) : TranscriptItem { override val key get() = "bg:" + rows.first().id }
+    /** A companion's exchange with another chat, folded into one line (see CrewExchange.kt). */
+    data class CrewExchange(val exchange: ChatRowCrewExchange, val rows: List<ChatRow>) : TranscriptItem { override val key get() = "crew:" + exchange.id }
     /** Pending tool approval — D-09 replaces the default renderer. */
     data class Approval(val approval: ChatApproval) : TranscriptItem { override val key get() = "approval:${approval.turn_id}:${approval.call_id}" }
     /**
@@ -94,6 +96,7 @@ internal fun mergeInlineAt(items: List<TranscriptItem>, extras: List<InlineAt>):
         is TranscriptItem.ChildNotice -> item.row.created_at_ms
         is TranscriptItem.Voice -> item.rows.lastOrNull()?.created_at_ms
         is TranscriptItem.Background -> item.rows.lastOrNull()?.created_at_ms
+        is TranscriptItem.CrewExchange -> item.rows.lastOrNull()?.created_at_ms
         else -> null
     }
     // Rows end before the trailing approval / working items.
@@ -119,6 +122,7 @@ internal fun mergeInlineAt(items: List<TranscriptItem>, extras: List<InlineAt>):
 /** Whether this item shows transcript row [id]: the target of a jump from the running-tasks bar or the Agents panel. */
 internal fun TranscriptItem.showsRow(id: String): Boolean = when (this) {
     is TranscriptItem.Background -> rows.any { it.id == id }
+    is TranscriptItem.CrewExchange -> rows.any { it.id == id }
     is TranscriptItem.ToolGroup -> rows.any { it.id == id }
     is TranscriptItem.Tool -> row.id == id
     // A reply's quote jumps to the message it quotes; resolved decisions may also anchor to
@@ -362,6 +366,7 @@ internal fun toolGroupSummary(rows: List<ChatRow>, subagent: Boolean, elapsed: S
 
 /** Pure projection from the core's thread view to renderable items (oldest first). */
 internal fun transcriptItems(view: ChatThreadView): List<TranscriptItem> {
+    if (view.rows.any { it.crew_exchange != null }) return foldCrewExchanges(view)
     val out = ArrayList<TranscriptItem>(view.rows.size + 2)
     val lastUsage = if (view.usage != null) view.rows.indexOfLast { it.role == "system" && it.author == "Usage" } else -1
     var run = ArrayList<ChatRow>()

@@ -56,6 +56,7 @@ const companion_log = @import("../daemon/companion_log.zig");
 const companion_ops = @import("../daemon/companion_ops.zig");
 const companion_memory = @import("../daemon/companion_memory.zig");
 const message_senders = @import("../daemon/message_senders.zig");
+const crew_exchange = @import("../daemon/crew_exchange.zig");
 const caller_token = @import("../daemon/caller_token.zig");
 const chat_origins = @import("../daemon/chat_origins.zig");
 const chat_private = @import("../daemon/chat_private.zig");
@@ -86,6 +87,7 @@ const connection_approvals = @import("../daemon/connection_approvals.zig");
 const connection_approval_rpc = @import("../daemon/connection_approval_rpc.zig");
 const approval_request = @import("../daemon/approval_request.zig");
 const companion_rules = @import("../daemon/companion_rules.zig");
+const companion_files = @import("../daemon/companion_files.zig");
 const companion_skills = @import("../daemon/companion_skills.zig");
 const chat_questions = @import("../daemon/chat_questions.zig");
 const decision_cards = @import("../daemon/decision_cards.zig");
@@ -454,7 +456,7 @@ const StoreReadGuard = struct {
     uses_writer_lock: bool = false,
     txn_open: bool = false,
 
-    fn store(self: *StoreReadGuard) *daemon_store.Store {
+    pub fn store(self: *StoreReadGuard) *daemon_store.Store {
         return if (self.uses_writer_lock) &self.service.store else &self.view;
     }
 
@@ -472,7 +474,7 @@ const StoreReadGuard = struct {
         self.txn_open = false;
     }
 
-    fn deinit(self: *StoreReadGuard) void {
+    pub fn deinit(self: *StoreReadGuard) void {
         if (self.txn_open) {
             self.view.conn.rollback();
             self.txn_open = false;
@@ -508,7 +510,7 @@ const StoreService = struct {
     lifetime_pins: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     draining: bool = false, // set by prepare-shutdown in S3
 
-    fn acquireReadView(self: *StoreService) StoreReadGuard {
+    pub fn acquireReadView(self: *StoreService) StoreReadGuard {
         const has_reactions = self.has_message_reactions.load(.acquire);
         if (self.read_pool.acquireSlot(self.store.path)) |acquired| {
             var view = self.store.readOnlyView(acquired.conn);
@@ -2278,6 +2280,13 @@ const ChatTurn = struct {
     prompt_taken: bool = false,
     /// Companion that provably sent this turn's prompt (contract R6); owned.
     user_sender: ?message_senders.Sender = null,
+    /// The other chat this companion turn talks to, set at acceptance; owned.
+    /// `liveCrewExchange` says whether the turn still is only that.
+    crew: ?crew_exchange.Exchange = null,
+    /// The human answered a form this turn is waiting on.
+    human_answered: bool = false,
+    /// Completed with every answer meant for another chat: no news for the human.
+    quiet: bool = false,
     /// The passage the user message replies to (`chat.reply_to.v1`); owned.
     /// Stored beside the user row and quoted to the provider, never in the body.
     user_reply_to: ?message_replies.ReplyTo = null,
@@ -2444,6 +2453,7 @@ const ChatTurn = struct {
         if (self.parent_thread_id) |v| allocator.free(v);
         if (self.orchestration_note) |v| allocator.free(v);
         if (self.user_sender) |sender| message_senders.free(allocator, sender);
+        if (self.crew) |exchange| crew_exchange.free(allocator, exchange);
         if (self.user_reply_to) |reply| message_replies.free(allocator, reply);
         message_files.freeSlice(allocator, self.user_files);
         freeStringArray(allocator, self.file_lines);
@@ -10839,6 +10849,7 @@ pub const Daemon = struct {
             record: ?store_protocol.TurnRecord = null,
             reply: ?[]u8 = null,
             remote_task: ?remote_hosts_store.RemoteTask = null,
+            crew: ?crew_exchange.Finished = null,
         };
         const durable_lookup: DurableLookup = blk: {
             var read_guard = svc.acquireReadView();
@@ -10853,7 +10864,9 @@ pub const Daemon = struct {
             };
             errdefer freeTurnRecord(self.allocator, record);
             const reply = try loadDurableTurnReply(self.allocator, read_store, record);
-            break :blk .{ .record = record, .reply = reply };
+            errdefer if (reply) |text| self.allocator.free(text);
+            const crew = crew_exchange.forFinishedTurn(read_store.conn, remote_arena.allocator(), record.workspace_id, record.local_thread_id, record.turn_id) catch null;
+            break :blk .{ .record = record, .reply = reply, .crew = crew };
         };
         if (durable_lookup.record == null) {
             if (durable_lookup.remote_task) |task| {
@@ -10867,7 +10880,7 @@ pub const Daemon = struct {
         defer if (reply) |text| self.allocator.free(text);
         if (!durableTurnRecordIsTerminal(record))
             return try errorResponseAlloc(self.allocator, id_value, "not_found", "turn not found");
-        return try durableChatTurnTailResponse(self.allocator, id_value, record, reply);
+        return try durableChatTurnTailResponse(self.allocator, id_value, record, reply, durable_lookup.crew);
     }
 
     /// A supervised chat can't say yes to more than it may do itself.
@@ -15299,6 +15312,8 @@ fn restoreTurnInput(daemon: *Daemon, conn: zqlite.Conn, arena: std.mem.Allocator
         var audit = try initSteerAudit(allocator, row.text(0), body, paths);
         errdefer audit.deinit(allocator);
         audit.state = .published;
+        if (message_senders.find(conn, arena, try steerMessageIdAlloc(arena, turn.turn_id, row.text(0))) catch null) |sender|
+            audit.sender = try message_senders.dupe(allocator, sender);
         audit.event_seq = try turn.appendEventFallible(allocator, "steer", payload);
         turn.human_steered = turn.human_steered or row.int(2) != 0;
         try prompt.writer.print("\n\nFollow-up received before restart:\n{s}", .{body});
@@ -15308,6 +15323,7 @@ fn restoreTurnInput(daemon: *Daemon, conn: zqlite.Conn, arena: std.mem.Allocator
     turn.resume_prompt = try allocator.dupe(u8, prompt.written());
     try keepResumedTurnToChat(conn, arena, turn);
     if (!turn.resume_refused) _ = try turn.appendEventFallible(allocator, "message", try std.json.Stringify.valueAlloc(arena, .{ .title = "Resumed after restart", .body = AUTO_RESUME_CONTINUATION_PROMPT }, .{}));
+    noteCrewExchange(daemon, conn, arena, turn);
     return turn;
 }
 
@@ -15549,6 +15565,47 @@ fn recordInterruptedResumeCandidates(store: *daemon_store.Store, interrupted_at_
     }
 }
 
+/// Remember which chat an accepted companion turn talks to, for its live tail.
+/// The user row and its sender must be stored. Caller holds the store mutex.
+fn noteCrewExchange(daemon: *Daemon, conn: zqlite.Conn, arena: std.mem.Allocator, turn: *ChatTurn) void {
+    const found = crew_exchange.forAcceptedTurn(conn, arena, turn.workspace_id, turn.local_thread_id, turn.turn_id) catch |err| {
+        log.warn("crew exchange not recognised turn_id={s}: {s}", .{ turn.turn_id, @errorName(err) });
+        return;
+    } orelse return;
+    const owned = crew_exchange.dupe(daemon.allocator, found) catch return;
+    lockTurn(turn);
+    defer turn.mutex.unlock();
+    if (turn.crew) |old| crew_exchange.free(daemon.allocator, old);
+    turn.crew = owned;
+}
+
+/// The exchange with another chat this turn still consists of, or null as soon
+/// as the human or a routine writes in it, it reports a blocker or it ends
+/// another way than completed. Must be called under the turn mutex.
+fn liveCrewExchange(turn: *const ChatTurn) ?crew_exchange.Exchange {
+    const exchange = turn.crew orelse return null;
+    if (turn.human_steered or turn.human_answered or turn.blocked_reason != null or turn.side_requests.items.len != 0) return null;
+    switch (chatTurnPublishedStatus(turn)) {
+        .failed, .aborted => return null,
+        .running, .waiting_approval, .completed => {},
+    }
+    for (turn.steers.items) |steer| {
+        if (!crew_exchange.steerIsAutomatic(steer.steer_id, steer.prompt, if (steer.sender) |sender| sender.kind else "")) return null;
+    }
+    return exchange;
+}
+
+fn writeCrewExchange(s: *std.json.Stringify, turn: *const ChatTurn) !void {
+    if (liveCrewExchange(turn)) |exchange| {
+        try s.objectField("crew_exchange");
+        try s.write(exchange);
+    }
+    if (turn.quiet and chatTurnPublishedStatus(turn) == .completed) {
+        try s.objectField("quiet");
+        try s.write(true);
+    }
+}
+
 /// Stage a running ledger row (+ optional user message) at turn acceptance.
 /// Store I/O only under the service mutex; never under lockDaemon.
 fn stageAcceptedChatTurn(daemon: *Daemon, turn: *ChatTurn) !AcceptanceOwnership {
@@ -15700,6 +15757,7 @@ fn stageAcceptedChatTurn(daemon: *Daemon, turn: *ChatTurn) !AcceptanceOwnership 
         message_senders.record(svc.store.conn, user_message_id, workspace_id, local_thread_id, sender, started_at_ms) catch |err|
             log.warn("message sender not recorded turn_id={s}: {s}", .{ turn_id, @errorName(err) });
     }
+    noteCrewExchange(daemon, svc.store.conn, arena, turn);
     if (turn.user_reply_to) |reply| {
         message_replies.record(svc.store.conn, user_message_id, workspace_id, local_thread_id, reply, started_at_ms) catch |err|
             log.warn("message reply not recorded turn_id={s}: {s}", .{ turn_id, @errorName(err) });
@@ -15953,7 +16011,17 @@ fn commitChatTurnDurable(daemon: *Daemon, turn: *ChatTurn) !void {
     }
 
     const final_reply = finalAssistantReply(messages, reply_text);
+    const crew_ending = if (status == .completed and blocked_reason == null)
+        crew_exchange.ending(service.store.conn, arena, workspace_id, local_thread_id, turn_id, messages) catch |err| blk: {
+            log.warn("crew exchange not judged turn_id={s}: {s}", .{ turn_id, @errorName(err) });
+            break :blk null;
+        }
+    else
+        null;
+    const crew_answer: ?[]const u8 = if (crew_ending) |end| end.answer else null;
+    const quiet = crew_ending != null and crew_answer == null;
     const write_result = try service.store.commitTurn(.{
+        .quiet = quiet,
         .crew = if (chatTurnStatusIsTerminal(status)) .{
             .delegated = turn.task_owner != null,
             .status = if (blocked_reason != null and status == .completed) "blocked" else @tagName(status),
@@ -16005,6 +16073,11 @@ fn commitChatTurnDurable(daemon: *Daemon, turn: *ChatTurn) !void {
         } else null,
         .client_id = "daemon",
     });
+    if (quiet) {
+        lockTurn(turn);
+        defer turn.mutex.unlock();
+        turn.quiet = true;
+    }
     // Keep at most the newest Codex background-task snapshot marker per thread
     // so long-lived threads (especially companions) don't accumulate hundreds
     // of redundant 56-byte snapshot rows. Replay semantics are preserved
@@ -16026,7 +16099,7 @@ fn commitChatTurnDurable(daemon: *Daemon, turn: *ChatTurn) !void {
         (std.mem.eql(u8, turn.task_owner orelse "", "remote") or
             (companions.parentForCrewChild(service.store.conn, arena, workspace_id, local_thread_id) catch null) != null or
             (companions.isCrewGrandchild(service.store.conn, workspace_id, local_thread_id) catch false));
-    if (chatTurnStatusIsTerminal(status) and blocked_reason == null and !interim_orchestration_reply and !silent_companion_reply and !suppress_crew_push) {
+    if (chatTurnStatusIsTerminal(status) and blocked_reason == null and !interim_orchestration_reply and !silent_companion_reply and !suppress_crew_push and !quiet) {
         var threaded: std.Io.Threaded = .init(daemon.allocator, .{});
         defer threaded.deinit();
         enqueueAttentionPush(service.store.conn, arena, threaded.io(), .{
@@ -16036,7 +16109,7 @@ fn commitChatTurnDurable(daemon: *Daemon, turn: *ChatTurn) !void {
             .turn_id = turn_id,
             .kind = @tagName(status),
             .title = generated_title orelse thread_title,
-            .snippet = error_message orelse pushPreviewText(arena, messages, reply_text),
+            .snippet = error_message orelse if (crew_answer) |answer| push.plainPreviewAlloc(arena, answer) catch answer else pushPreviewText(arena, messages, reply_text),
         }, nowMs()) catch |err| log.warn("attention enqueue failed: {s}", .{@errorName(err)});
         notePushOutboxEnqueued(daemon);
     }
@@ -16474,6 +16547,7 @@ fn loadThreadGetResultBounded(
     if (tail_limit != null) {
         std.mem.reverse(store_protocol.Message, messages_list.items);
     }
+    try markCrewExchanges(allocator, store, request.workspace_id, request.local_thread_id, messages_list.items);
 
     const thread_issues = try store.threadIssueLinks(allocator, request.workspace_id, request.local_thread_id);
     errdefer daemon_store.freeIssueRefs(allocator, thread_issues);
@@ -16559,6 +16633,7 @@ fn freeOwnedMessage(allocator: std.mem.Allocator, message: store_protocol.Messag
     if (message.reply_to) |reply| message_replies.free(allocator, reply);
     message_files.freeSlice(allocator, message.files);
     skill_uses.freeSlice(allocator, message.skill_uses);
+    if (message.crew_exchange) |exchange| crew_exchange.free(allocator, exchange);
 }
 
 /// Decode one owned message from the shared transcript-column projection.
@@ -17119,6 +17194,13 @@ fn boundedTranscriptTail(messages: []const store_protocol.Message, budget: usize
     return messages[start..];
 }
 
+fn markCrewExchanges(allocator: std.mem.Allocator, store: *daemon_store.Store, workspace_id: []const u8, thread_id: []const u8, messages: []store_protocol.Message) daemon_store.StoreError!void {
+    crew_exchange.annotate(allocator, store.conn, workspace_id, thread_id, messages) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.StoreUnavailable,
+    };
+}
+
 fn loadMessageListResultBudgeted(
     allocator: std.mem.Allocator,
     store: *daemon_store.Store,
@@ -17197,6 +17279,7 @@ fn loadMessageListResultBudgeted(
         messages.items.len = extra_index;
     }
     if (is_backward) std.mem.reverse(store_protocol.Message, messages.items);
+    try markCrewExchanges(allocator, store, request.workspace_id, request.local_thread_id, messages.items);
     const next_cursor = if (has_more) blk: {
         const next_index = if (is_backward)
             messages.items[0].sort_index
@@ -17593,6 +17676,7 @@ fn serializeTurnsFragment(arena: std.mem.Allocator, daemon: *Daemon, workspace_f
         if (turn.user_message_id) |value| try s.write(value) else try s.write(null);
         try s.objectField("committed_store_revision");
         if (turn.committed_store_revision) |value| try s.write(value) else try s.write(null);
+        try writeCrewExchange(&s, turn);
         try s.endObject();
     }
     try s.endArray();
@@ -17972,6 +18056,7 @@ fn loadSnapshotContents(
                     }) catch return error.OutOfMemory;
                 }
                 if (rows.err) |_| return error.StoreUnavailable;
+                try markCrewExchanges(arena, store, workspace_row.workspace.workspace_id, thread_row.thread.local_thread_id, messages.items);
             }
             thread_row.thread.messages = messages.items;
             threads.append(arena, thread_row.thread) catch return error.OutOfMemory;
@@ -19807,6 +19892,7 @@ fn writeChatTurnSummary(s: *std.json.Stringify, turn: *const ChatTurn, for_limit
     try s.write(turn.durability_pending);
     try s.objectField("queued");
     try s.write(turn.queued_start_params_json != null);
+    try writeCrewExchange(s, turn);
     try s.endObject();
 }
 
@@ -19876,6 +19962,7 @@ fn writeChatTurnTail(
         try s.objectField("user_sender");
         try s.write(sender);
     }
+    try writeCrewExchange(s, turn);
     // `chat.reply_to.v1`: the quoted passage confirms an optimistic row.
     if (turn.user_reply_to) |reply| {
         try s.objectField("user_reply_to");
@@ -19960,6 +20047,7 @@ fn durableChatTurnTailResponse(
     id_value: std.json.Value,
     record: store_protocol.TurnRecord,
     reply: ?[]const u8,
+    crew: ?crew_exchange.Finished,
 ) ![]u8 {
     var writer: std.Io.Writer.Allocating = .init(allocator);
     errdefer writer.deinit();
@@ -19989,6 +20077,14 @@ fn durableChatTurnTailResponse(
     // durable store instead.
     try s.objectField("user_message_id");
     if (record.user_message_id) |value| try s.write(value) else try s.write(null);
+    if (crew) |finished| {
+        try s.objectField("crew_exchange");
+        try s.write(finished.exchange);
+        if (finished.quiet) {
+            try s.objectField("quiet");
+            try s.write(true);
+        }
+    }
     try s.objectField("user_prompt");
     try s.write(null);
     try s.objectField("result_reply_text");
@@ -20069,6 +20165,9 @@ fn chatTailMetadataUpperBound(turn: *const ChatTurn, include_prompt: bool, inclu
     if (turn.active_turn_id) |value| total = saturatedAdd(total, jsonStringUpperBound(value));
     if (turn.user_message_id) |value| total = saturatedAdd(total, jsonStringUpperBound(value));
     if (turn.user_author) |value| total = saturatedAdd(total, jsonStringUpperBound(value));
+    if (turn.crew) |exchange| for ([_][]const u8{ exchange.id, exchange.name, exchange.thread_id }) |value| {
+        total = saturatedAdd(total, jsonStringUpperBound(value));
+    };
     if (turn.user_reply_to) |reply| {
         total = saturatedAdd(total, 128);
         for ([_][]const u8{ reply.host_id, reply.workspace_id, reply.thread_id, reply.message_id, reply.quote, reply.author }) |value|
@@ -20588,6 +20687,7 @@ fn companionResponse(daemon: *Daemon, id_value: std.json.Value, method: []const 
     if (isCompanionOpsMethod(method)) return try companionOpsResponse(daemon, id_value, method, params);
     if (isCompanionRulesMethod(method)) return try companionRulesResponse(daemon, id_value, method, params);
     if (isCompanionSkillsMethod(method)) return try companionSkillsResponse(daemon, id_value, method, params);
+    if (std.mem.eql(u8, method, companion_files.METHOD_LIST)) return try companionFilesResponse(daemon, id_value, params);
     if (isCompanionDecisionsMethod(method)) return try companionDecisionsResponse(daemon, id_value, method, params);
     if (isAnyOf(&companion_changes.READ_METHODS, method)) return try companionChangesResponse(daemon, id_value, method, params);
     const allocator = daemon.allocator;
@@ -23838,7 +23938,8 @@ fn addHiddenTurn(hidden: *chat_private.Hidden, arena: std.mem.Allocator, turn: *
 }
 
 /// The refusal for an agent that asks for a private chat of somebody else's.
-/// Also makes a search leave out what it may not find.
+/// Also makes a search leave out what it may not find, and a companion's files
+/// the chats they may not come from.
 fn privateChatRefusal(daemon: *Daemon, arena: std.mem.Allocator, id_value: std.json.Value, marks: request_caller.Marks, method: []const u8, params: *std.json.Value) !?[]u8 {
     const hidden = switch (try hiddenChats(daemon, arena, marks)) {
         .none => return null,
@@ -23850,6 +23951,8 @@ fn privateChatRefusal(daemon: *Daemon, arena: std.mem.Allocator, id_value: std.j
         const query = jsonString(params.object.get("query") orelse .null) orelse "";
         if (query.len > 0) try params.object.put(arena, chat_private.SKIP_FIELD, .{ .string = try hidden.searchSkipAlloc(arena) });
     }
+    if (std.mem.eql(u8, method, companion_files.METHOD_LIST) and params.* == .object)
+        try params.object.put(arena, chat_private.SKIP_FIELD, .{ .string = try hidden.searchSkipAlloc(arena) });
     return null;
 }
 
@@ -25501,6 +25604,15 @@ fn questionResponse(daemon: *Daemon, id: std.json.Value, method: []const u8, par
         break :blk current;
     };
     const card = entry.card;
+    if (answering and caller == null and card.answers != null) {
+        lockDaemon(daemon);
+        defer daemon.mutex.unlock();
+        if (daemon.findChatTurn(card.turn_id)) |turn| {
+            lockTurn(turn);
+            defer turn.mutex.unlock();
+            turn.human_answered = true;
+        }
+    }
     // The sweep looks after an answer whose tool never says what became of it.
     if (entry.held) noteDecisionContinuationPending(daemon);
     if (continuation_decision) |decision| {
@@ -26121,6 +26233,7 @@ fn isCompanionMethod(method: []const u8) bool {
     if (isCompanionOpsMethod(method)) return true;
     if (isCompanionRulesMethod(method)) return true;
     if (isCompanionSkillsMethod(method)) return true;
+    if (std.mem.eql(u8, method, companion_files.METHOD_LIST)) return true;
     if (isCompanionDecisionsMethod(method)) return true;
     if (isAnyOf(&companion_changes.READ_METHODS, method)) return true;
     for ([_][]const u8{ companions.METHOD_LIST, companions.METHOD_CREATE, companions.METHOD_UPDATE, companions.METHOD_DELETE, companions.METHOD_SET_ACTIVE, companions.METHOD_NEW_CONVERSATION }) |name| {
@@ -26649,6 +26762,35 @@ fn changeCompanionSkills(daemon: *Daemon, svc: *StoreService, io: std.Io, arena:
     const result = try companion_ops.changeSkills(svc.store.conn, io, arena, pref_path, companion, request, companionChangeOrigin(live_origin, companion), nowMs());
     publishCompanionsChange(daemon, svc, companion.id);
     return result;
+}
+
+// ---- files shared in a companion's chat ------------------------------------------
+
+/// `companion.file.list` (see daemon/companion_files.zig). The store is read
+/// in short views; parsing and file checks run with no lock held.
+fn companionFilesResponse(daemon: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
+    const allocator = daemon.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const service, const pref_path = blk: {
+        lockDaemon(daemon);
+        defer daemon.mutex.unlock();
+        const pref = try arena.dupe(u8, daemon.pref_path);
+        if (daemon.store_service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
+        break :blk .{ daemon.store_service, pref };
+    };
+    const svc = service orelse return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_STORE_UNAVAILABLE, "store is unavailable");
+    defer _ = svc.in_flight.fetchSub(1, .monotonic);
+
+    var threaded: std.Io.Threaded = .init(allocator, .{});
+    defer threaded.deinit();
+    const host: companion_files.Host = .{ .pref_path = pref_path, .runtime_id = daemon.runtime_id };
+    const listing = companion_files.list(svc, threaded.io(), arena, host, params) catch |err| {
+        if (err == error.PrivateChat) return try errorResponseAlloc(allocator, id_value, chat_private.REFUSAL_CODE, chat_private.REFUSAL);
+        return try companionErrorResponse(allocator, id_value, err);
+    };
+    return try okValueResponse(allocator, id_value, listing);
 }
 
 // ---- companion pending user decisions ------------------------------------------
@@ -48270,6 +48412,78 @@ test "companion skills: RPCs publish companions, link tool calls and refuse othe
     try rpc.expectPublished(juniper.id);
 }
 
+test "companion files: the RPC's shape and refusals, and a private chat's files stay with those who may read it" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    const root = std.fs.path.dirname(db_path).?;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const T = ChatsTest;
+    const t: T = try .init(&daemon, arena, root);
+    const params = try std.fmt.allocPrint(arena, "{{\"id\":\"{s}\"}}", .{t.wren.id});
+    const svc = daemon.store_service.?;
+    const home = companions.HOME_WORKSPACE_ID;
+    {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        _ = try svc.store.appendMessage(.{
+            .mutation = .{ .request_key = "shared", .client_id = "test" },
+            .workspace_id = home,
+            .thread_id = t.wren.thread_id,
+            .message = .{ .message_id = "shared", .role = "assistant", .author = "Codex", .body = "Here: `/pictures/tulip.png`" },
+        });
+    }
+    const advertised = (try testPrRpc(&daemon, arena, "core.capabilities", .{ .client = "test" })).object.get("result").?.object.get("runtime_capabilities").?.array.items;
+    try std.testing.expect(for (advertised) |name| {
+        if (std.mem.eql(u8, name.string, headless.protocol.COMPANION_FILES_CAPABILITY)) break true;
+    } else false);
+    try std.testing.expectEqualStrings("not_found", testPrErrorCode(try testPrRpc(&daemon, arena, companion_files.METHOD_LIST, .{ .id = "cmp_ghost" })));
+    try std.testing.expectEqualStrings("invalid_params", testPrErrorCode(try testPrRpc(&daemon, arena, companion_files.METHOD_LIST, .{ .id = t.wren.id, .limit = 0 })));
+
+    const shown = try t.ask(companion_files.METHOD_LIST, params, "");
+    const expected = try std.fmt.allocPrint(arena,
+        \\"result":{{"files":[{{"key":"/pictures/tulip.png","kind":"path","name":"tulip.png","path":"/pictures/tulip.png","mime":"image/png","size":null,"shared_by":"companion","sender_name":"","shared_at_ms":null,"earlier":false,"workspace_id":"{s}","local_thread_id":"{s}","message_id":"shared","image_index":null,"attachment_id":"","state":"elsewhere"}}],"next_cursor":null}}
+    , .{ home, t.wren.thread_id });
+    errdefer std.debug.print("{s}\n", .{shown});
+    try std.testing.expect(std.mem.indexOf(u8, shown, expected) != null);
+
+    const strangers = [_][]const u8{ try t.withKey(t.boss), "{\"via_agent\":true}" };
+    for (strangers) |caller| try std.testing.expectEqualStrings(shown, try t.ask(companion_files.METHOD_LIST, params, caller));
+    defer chat_private.forgetSeenForTest(.none);
+    {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        try chat_private.set(svc.store.conn, .{ .workspace_id = home, .thread_id = t.wren.thread_id }, 5);
+    }
+    // The person and the companion notice nothing; others get what a read of
+    // the chat's messages gets them.
+    for ([_][]const u8{ "", try t.withKey(t.her) }) |caller| try std.testing.expectEqualStrings(shown, try t.ask(companion_files.METHOD_LIST, params, caller));
+    for (strangers) |caller| {
+        const answer = try t.ask(companion_files.METHOD_LIST, params, caller);
+        try std.testing.expect(T.has(answer, "\"code\":\"" ++ chat_private.REFUSAL_CODE ++ "\"") and !T.has(answer, "tulip"));
+    }
+    // Once it is an earlier conversation, only its files are left out.
+    {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        _ = try companions.newConversation(&svc.store, std.testing.io, arena, root, t.wren.id, 9);
+    }
+    try std.testing.expect(T.has(try t.ask(companion_files.METHOD_LIST, params, ""), "\"earlier\":true"));
+    for (strangers) |caller| {
+        const answer = try t.ask(companion_files.METHOD_LIST, params, caller);
+        try std.testing.expect(T.has(answer, "\"files\":[]") and !T.has(answer, "tulip"));
+    }
+}
+
 test "opened skills: one chip per skill, the same live and stored, readable, and private to their companion" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
@@ -49580,8 +49794,9 @@ test "every param of a method that a limited device may use is either in the tab
         .{ "chat.thread.upsert", .{ .type = comptime S.fieldsOf(store_types.ThreadUpsertRequest, "thread") }, &.{ "thread.message_offset", "thread.messages", "thread.issues" } },
         // Only text. The rest is what an agent did, or a file by its path.
         .{ "chat.message.append", .{ .type = comptime S.fieldsOf(store_types.MessageAppendRequest, "message") }, &.{
-            "message.images", "message.image",     "message.tool_call_id", "message.tool_call_kind", "message.tool_call_status",
-            "message.sender", "message.reactions", "message.reply_to",     "message.files",          "message.skill_uses",
+            "message.images",        "message.image",     "message.tool_call_id", "message.tool_call_kind", "message.tool_call_status",
+            "message.sender",        "message.reactions", "message.reply_to",     "message.files",          "message.skill_uses",
+            "message.crew_exchange",
         } },
         .{ "chat.thread.close", .{ .type = comptime S.fieldsOf(store_types.ThreadCloseRequest, null) }, &.{} },
         .{ "chat.thread.review", .{ .type = comptime S.fieldsOf(store_types.ThreadReviewRequest, null) }, &.{} },
@@ -60255,6 +60470,149 @@ test "companion completed push is not suppressed by hidden or sibling companion 
     }
     try H.commitTurn(&daemon, allocator, root, "turn-former-crew-after-rotate", "ws-work", "active-crew", "Active Crew", .completed, "Former crew done.", null);
     try std.testing.expect((try H.outboxRow(&daemon, arena, "turn-former-crew-after-rotate:completed")) != null);
+}
+
+test "a reply to another chat folds and stays quiet, a message for the human shows and pushes" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const service = daemon.store_service.?;
+    const conn = service.store.conn;
+    const key = headless.push_seal.generateKeyPair(std.testing.io);
+    const juniper = blk: {
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        var grant = try access_store.createPairingGrant(std.testing.io, conn, .{
+            .access_protocol_version = 1,
+            .scopes = &.{ "device:read", "device:write" },
+        }, 1000);
+        defer grant.clear();
+        var device = try access_store.exchangePairingGrant(std.testing.io, conn, .{
+            .access_protocol_version = 1,
+            .grant_id = &grant.grant_id,
+            .pairing_token = .{ .bytes = &grant.pairing_token },
+            .device_label = "phone-fixture",
+        }, 2000);
+        defer device.clear();
+        var key_buf: [43]u8 = undefined;
+        try push.register(conn, allocator, std.testing.io, &device.device_id, "android", "fixture-send-token", std.base64.url_safe_no_pad.Encoder.encode(&key_buf, &key.public_key));
+        break :blk (try companions.create(&service.store, std.testing.io, arena, root, .{ .name = "Juniper", .provider = "claude", .model = "sonnet" }, 1)).companion;
+    };
+
+    const H = struct {
+        fn start(d: *Daemon, path: []const u8, thread_id: []const u8, turn_id: []const u8) !*ChatTurn {
+            const turn = try appendTestChatTurn(d, allocator, turn_id, companions.HOME_WORKSPACE_ID, path, "Juniper", "Ready to go?", .running, 5000);
+            allocator.free(turn.local_thread_id);
+            turn.local_thread_id = try allocator.dupe(u8, thread_id);
+            turn.agent_sent = true;
+            turn.daemon = d;
+            try std.testing.expectEqual(AcceptanceOwnership.owned, try stageAcceptedChatTurn(d, turn));
+            turn.appendEvent(allocator, "message", "{\"title\":\"Ran command\",\"body\":\"git status\"}");
+            return turn;
+        }
+        fn finish(d: *Daemon, turn: *ChatTurn, reply: []const u8) !void {
+            turn.status = .completed;
+            turn.finished_at_ms = 6000;
+            turn.result_reply_text = try allocator.dupe(u8, reply);
+            try commitChatTurnDurable(d, turn);
+        }
+        fn tail(d: *Daemon, a: std.mem.Allocator, turn_id: []const u8) !std.json.ObjectMap {
+            return (try testPrRpc(d, a, "chat.turn.tail", .{ .turn_id = turn_id })).object.get("result").?.object;
+        }
+        /// Every stored row of the turn as "author" or "[author]" when it folds.
+        fn rows(d: *Daemon, a: std.mem.Allocator, thread_id: []const u8, turn_id: []const u8, page: u32) ![]const u8 {
+            var out: []const u8 = "";
+            var cursor: ?[]const u8 = null;
+            while (true) {
+                const listed = try loadMessageListResult(a, &d.store_service.?.store, .{ .workspace_id = companions.HOME_WORKSPACE_ID, .local_thread_id = thread_id, .direction = "forward", .limit = page, .cursor = cursor });
+                for (listed.messages) |message| {
+                    if (std.mem.indexOf(u8, message.message_id, turn_id) == null) continue;
+                    if (message.crew_exchange) |exchange| try std.testing.expectEqualStrings(turn_id, exchange.id);
+                    out = try std.fmt.allocPrint(a, "{s}{s}{s}{s} ", .{ out, if (message.crew_exchange != null) "[" else "", message.author, if (message.crew_exchange != null) "]" else "" });
+                }
+                cursor = listed.next_cursor orelse return out;
+            }
+        }
+        /// The turn as chat.turn.list and as the snapshot's `turns` show it.
+        fn summaries(d: *Daemon, a: std.mem.Allocator, turn_id: []const u8) ![2]std.json.ObjectMap {
+            const listed = (try testPrRpc(d, a, "chat.turn.list", .{})).object.get("result").?.object.get("turns").?;
+            const snapshot = try std.json.parseFromSliceLeaky(std.json.Value, a, try serializeTurnsFragment(a, d, null), .{});
+            var found: [2]std.json.ObjectMap = undefined;
+            for ([_]std.json.Value{ listed, snapshot }, &found) |turns, *out| {
+                out.* = for (turns.array.items) |turn| {
+                    if (std.mem.eql(u8, turn.object.get("turn_id").?.string, turn_id)) break turn.object;
+                } else return error.TurnNotListed;
+            }
+            return found;
+        }
+        fn pushed(d: *Daemon, a: std.mem.Allocator, secret: [32]u8, turn_id: []const u8) !?[]const u8 {
+            var row = (try d.store_service.?.store.conn.row("select sealed_payload from device_push_outbox where dedupe_key=?", .{try std.fmt.allocPrint(a, "{s}:completed", .{turn_id})})) orelse return null;
+            defer row.deinit();
+            const opened = try headless.push_seal.open(a, secret, row.text(0));
+            return (try std.json.parseFromSliceLeaky(std.json.Value, a, opened, .{ .allocate = .alloc_always })).object.get("snippet").?.string;
+        }
+        fn unread(c: zqlite.Conn, thread_id: []const u8) !bool {
+            var row = (try c.row("select count(*) from chat_completions where local_thread_id=?", .{thread_id})).?;
+            defer row.deinit();
+            return row.int(0) != 0;
+        }
+    };
+
+    // The only answer goes to the crew.
+    const crew = try H.start(&daemon, root, juniper.thread_id, "crew-only");
+    try std.testing.expectEqualStrings("crew-only", (try H.tail(&daemon, arena, "crew-only")).get("crew_exchange").?.object.get("id").?.string);
+    const live = try H.tail(&daemon, arena, "crew-only");
+    try std.testing.expectEqualStrings("Agent", live.get("user_author").?.string);
+    try std.testing.expectEqualStrings("Ready to go?", live.get("user_prompt").?.string);
+    try std.testing.expectEqualStrings("turn:crew-only:user", live.get("user_message_id").?.string);
+    // A poll without news still says that the turn is an exchange.
+    const idle = (try testPrRpc(&daemon, arena, "chat.turn.tail", .{ .turn_id = "crew-only", .after_seq = 1, .wait_ms = 1 })).object.get("result").?.object;
+    try std.testing.expectEqual(@as(usize, 0), idle.get("events").?.array.items.len);
+    try std.testing.expect(idle.contains("crew_exchange"));
+    for (try H.summaries(&daemon, arena, "crew-only")) |turn| try std.testing.expect(turn.contains("crew_exchange") and !turn.contains("quiet"));
+    crew.appendStringEvent(allocator, "assistant_delta", "text", "Go ahead.");
+    try H.finish(&daemon, crew, "Go ahead.");
+    for ([_]u32{ 1, 50 }) |page|
+        try std.testing.expectEqualStrings("[Agent] [Ran command] [Claude] ", try H.rows(&daemon, arena, juniper.thread_id, "crew-only", page));
+    try std.testing.expect(try H.pushed(&daemon, arena, key.secret_key, "crew-only") == null);
+    try std.testing.expect(!try H.unread(conn, juniper.thread_id));
+    try std.testing.expect((try H.tail(&daemon, arena, "crew-only")).get("quiet").?.bool);
+    for (try H.summaries(&daemon, arena, "crew-only")) |turn| try std.testing.expect(turn.get("quiet").?.bool);
+
+    // After a background task the companion tells the human something.
+    const mixed = try H.start(&daemon, root, juniper.thread_id, "crew-then-human");
+    mixed.appendStringEvent(allocator, "assistant_delta", "text", "Go ahead.");
+    mixed.appendEvent(allocator, "message", "{\"title\":\"Background task completed\",\"body\":\"build\"}");
+    mixed.appendStringEvent(allocator, "assistant_delta", "text", "The build is ready.");
+    try H.finish(&daemon, mixed, "Go ahead.The build is ready.");
+    try std.testing.expectEqualStrings("[Agent] [Ran command] [Claude] Background task completed Claude ", try H.rows(&daemon, arena, juniper.thread_id, "crew-then-human", 2));
+    try std.testing.expectEqualStrings("The build is ready.", (try H.pushed(&daemon, arena, key.secret_key, "crew-then-human")).?);
+    try std.testing.expect(try H.unread(conn, juniper.thread_id));
+    try std.testing.expect(!(try H.tail(&daemon, arena, "crew-then-human")).contains("quiet"));
+    for (try H.summaries(&daemon, arena, "crew-then-human")) |turn| try std.testing.expect(!turn.contains("quiet"));
+
+    // The human wrote while the companion answered a crew: nothing folds.
+    const steered = try H.start(&daemon, root, juniper.thread_id, "human-joined");
+    var audit = try initSteerAudit(allocator, "gui-steer:1", "And what about me?", &.{});
+    audit.state = .provider_accepted;
+    try steered.steers.append(allocator, audit);
+    _ = try publishSteerAudit(allocator, steered, &steered.steers.items[0]);
+    try std.testing.expect(!(try H.tail(&daemon, arena, "human-joined")).contains("crew_exchange"));
+    steered.appendStringEvent(allocator, "assistant_delta", "text", "Both are fine.");
+    try H.finish(&daemon, steered, "Both are fine.");
+    try std.testing.expectEqualStrings("Agent Ran command Steering current turn Claude ", try H.rows(&daemon, arena, juniper.thread_id, "human-joined", 50));
+    try std.testing.expectEqualStrings("Both are fine.", (try H.pushed(&daemon, arena, key.secret_key, "human-joined")).?);
 }
 
 test "stale cross-provider session id is dropped after brain switch and self-heals poisoned threads" {

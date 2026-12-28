@@ -453,3 +453,26 @@ test "truncated preview above 512 KiB offers full-source read and safe edit up t
     try expect(!p.yes(p.get(ro_view, "can_edit")));
     try expect(!p.yes(p.get(ro_view, "can_load_full")));
 }
+
+test "signing out clears a pending file save and its content" {
+    var f = try Fixture.init(read_scopes);
+    defer f.deinit();
+    f.host.state.rpc.runtime_capabilities = write_capabilities;
+    // Without a snapshot no stored attention is read, which would hold the sign-out back.
+    f.host.state.sync.snapshot = .null;
+
+    // Overwrite save starts without listing files or opening a preview, populating only save state.
+    _ = try f.intent("workspace_file_save", .{ .workspace_id = "ws-1", .root = "home", .path = "notes.txt", .content = "pending draft\n", .overwrite = true });
+    try expect(p.yes(p.get(try f.query("workspace_file_save"), "saving")));
+    try eql("pending draft\n", f.host.state.explorer.save_content);
+    try expect(f.host.state.explorer.requests.len == 1);
+
+    _ = try f.intent("forget_host", .{ .host_id = "explore" });
+    const after = try f.query("workspace_file_save");
+    try expect(!p.yes(p.get(after, "saving")));
+    try eql("", p.s(after, "workspace_id"));
+    try eql("", p.s(after, "path"));
+    try expect(f.host.state.explorer.save_content.len == 0);
+    try expect(f.host.state.explorer.save_id == null);
+    try expect(f.host.state.explorer.requests.len == 0);
+}
