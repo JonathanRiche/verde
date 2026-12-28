@@ -605,7 +605,7 @@ fn computeLayout(state: *runtime.AppState, width: f32, height: f32) SettingsLayo
     const updates_h = package_hint_h + m.card_pad * 2.0 + m.title_h + m.inner_gap + m.label_h + m.inner_gap + m.row_h + m.inner_gap + m.row_h + m.inner_gap + updates_notes_h + m.inner_gap + m.label_h;
 
     const provider_rows_h = @as(f32, @floatFromInt(PROVIDER_ROW_COUNT)) * providerRowHeight();
-    const providers_h = m.card_pad * 2.0 + m.title_h + m.row_gap + provider_rows_h + m.label_h * 2.0 + m.row_gap + m.row_h;
+    const providers_h = m.card_pad * 2.0 + m.title_h + m.row_gap + provider_rows_h + m.row_gap + m.label_h * 2.0 + m.row_gap + m.row_h;
     const custom_agent_count = @min(state.app_config.custom_acp_agents.len, MAX_CUSTOM_AGENT_ROWS);
     const custom_agents_h = customAgentsCardHeight(custom_agent_count, content_w, m);
     const appearance_page_h = appearance_h;
@@ -7244,4 +7244,29 @@ test "a control hidden by the scrolled top band takes no clicks" {
     flushBufferedHits(&state, hit_clip, recordBandTestHit);
     try std.testing.expectEqual(@as(usize, 1), band_test_hit_count);
     try std.testing.expectEqual(visible.y, band_test_hits[0].y);
+}
+
+test "providers settings card encloses its recheck button with bottom padding" {
+    const allocator = std.testing.allocator;
+    theme.applyTheme(1.0);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try @import("../state/storage.zig").Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try runtime.AppState.init(allocator, &storage, @import("../app/config.zig").AppConfig{}, .{
+        .gl_texture_uploads_enabled = false,
+        .browser_textures_enabled = false,
+    });
+    defer {
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+    state.settings_controller.active_category = .providers;
+    const m = metrics();
+    const layout = computeLayout(&state, 1280.0, 840.0);
+    const card_bottom = layout.providers_card.y + layout.providers_card.h;
+    const button_bottom = layout.providers_recheck.y + layout.providers_recheck.h;
+    try std.testing.expectApproxEqAbs(m.card_pad, card_bottom - button_bottom, 0.01);
 }
