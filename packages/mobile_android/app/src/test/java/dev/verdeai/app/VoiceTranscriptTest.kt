@@ -196,6 +196,33 @@ class VoiceTranscriptTest {
         assertEquals(emptyList<String>(), core.sent.toList())
     }
 
+    @Test fun stoppedUtteranceCallbackDoesNotEndNewerSpeech() {
+        val tracker = UtteranceTracker()
+        val (firstId, firstStarted) = tracker.next()
+        assertTrue(firstStarted)
+        assertTrue(tracker.isSpeaking)
+
+        // Interrupting playback clears active utterances; starting a new reply gets a fresh id.
+        assertTrue(tracker.clear())
+        assertFalse(tracker.isSpeaking)
+        val (secondId, secondStarted) = tracker.next()
+        assertTrue(secondStarted)
+        assertNotEquals(firstId, secondId)
+
+        // A delayed onDone/onError for the stopped utterance must not end the new one.
+        assertFalse(tracker.finish(firstId))
+        assertTrue(tracker.isSpeaking)
+
+        // Duplicate callbacks for one utterance must not clear another queued utterance.
+        val (thirdId, thirdStarted) = tracker.next()
+        assertFalse(thirdStarted)
+        assertFalse(tracker.finish(secondId))
+        assertFalse(tracker.finish(secondId))
+        assertTrue(tracker.isSpeaking)
+        assertTrue(tracker.finish(thirdId))
+        assertFalse(tracker.isSpeaking)
+    }
+
     // ---- The text of a Live call ----
 
     /** A call that heard "check the build" and has ended. */
