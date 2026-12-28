@@ -627,6 +627,15 @@ test "only the provider wait notice can duplicate the pending card" {
     try std.testing.expect(!noticeDuplicatesPendingCard(&state, "Waiting for Claude reply...", .{ .center_x = 0.0, .bottom = 0.0, .max_w = 100.0 }));
 }
 
+fn avoidGitToastCard(slot: palette.Rect, card: palette.Rect, gap: f32) palette.Rect {
+    const overlaps_x = slot.x < card.x + card.w and slot.x + slot.w > card.x;
+    const overlaps_y = slot.y < card.y + card.h and slot.y + slot.h > card.y;
+    if (!overlaps_x or !overlaps_y) return slot;
+    var adjusted = slot;
+    adjusted.y = card.y + card.h + gap;
+    return adjusted;
+}
+
 fn renderNoticeToast(state: *runtime.AppState, stack: *ToastStack, area: palette.Rect) void {
     // Git actions (Commit, Commit & push, Push, Pull & push) draw their own
     // card in the bottom-right stack.
@@ -654,9 +663,9 @@ fn renderNoticeToast(state: *runtime.AppState, stack: *ToastStack, area: palette
     const pill_w = text_w + pad_x * 2.0;
     const pill_h = text_h * lines + pad_y * 2.0;
     var slot = noticePillRect(anchor, area, pill_w, pill_h);
-    // Stay above a git card in the bottom-right stack if they would meet.
+    // Stay clear of a top-right git card only if the pill actually overlaps it.
     if (git_toast_card) |card| {
-        if (slot.x < card.x + card.w and slot.x + slot.w > card.x and slot.y + slot.h > card.y) slot.y = card.y - theme.scaledUi(TOAST_STACK_GAP_UI) - pill_h;
+        slot = avoidGitToastCard(slot, card, theme.scaledUi(TOAST_STACK_GAP_UI));
     }
     const rise_offset = (1.0 - toast.rise) * theme.scaledUi(NOTICE_TOAST_RISE_UI);
     const pill: palette.Rect = .{ .x = slot.x, .y = slot.y + rise_offset, .w = pill_w, .h = pill_h };
@@ -1247,6 +1256,22 @@ fn prefixHelpKeyLabel(config: *const keybinds.NativeKeyboardConfig, table: []con
 }
 var prefix_help_key_buf: [32]u8 = undefined;
 
+fn prefixWhichKeyGrid(
+    workspace: palette.Rect,
+    col_w: f32,
+    line_h: f32,
+    pad: f32,
+    margin: f32,
+    col_gap: f32,
+) struct { panel_w: f32, columns: usize, max_rows: usize } {
+    const panel_w = @max(workspace.w - margin * 2.0, theme.scaledUi(320.0));
+    const inner_w = panel_w - pad * 2.0;
+    const columns: usize = @intFromFloat(@max(1.0, @floor((inner_w + col_gap) / (col_w + col_gap))));
+    const available_h = (workspace.h - prefixBarHeight()) * WHICH_KEY_MAX_HEIGHT_RATIO - pad * 2.0 - line_h * 1.5;
+    const max_rows: usize = @intFromFloat(@max(1.0, @floor(available_h / line_h)));
+    return .{ .panel_w = panel_w, .columns = columns, .max_rows = max_rows };
+}
+
 // Prefix cheat sheet: full which-key table above the status bar, only after `?`.
 // `/` filters rows by label or key; arrows move a selection that Enter runs.
 fn renderPrefixWhichKey(state: *runtime.AppState, workspace: palette.Rect) void {
@@ -1284,10 +1309,11 @@ fn renderPrefixWhichKey(state: *runtime.AppState, workspace: palette.Rect) void 
     var matches: [PREFIX_HELP_MAX_ROWS]usize = undefined;
     const match_count = prefixHelpMatchIndexes(bindings, query, &matches);
 
-    const panel_w = @max(workspace.w - margin * 2.0, theme.scaledUi(320.0));
+    const grid = prefixWhichKeyGrid(workspace, col_w, line_h, pad, margin, col_gap);
+    const panel_w = grid.panel_w;
     const inner_w = panel_w - pad * 2.0;
-    const columns: usize = @max(1, @as(usize, @intFromFloat(@floor((inner_w + col_gap) / (col_w + col_gap)))));
-    const max_rows: usize = @max(1, @as(usize, @intFromFloat(@floor(((workspace.h - prefixBarHeight()) * WHICH_KEY_MAX_HEIGHT_RATIO - pad * 2.0 - line_h * 1.5) / line_h))));
+    const columns = grid.columns;
+    const max_rows = grid.max_rows;
     // Size the grid from the unfiltered table so the panel does not jump as rows filter out.
     const wanted_rows = (bindings.len + columns - 1) / columns;
     const rows = @max(@min(wanted_rows, max_rows), 1);
@@ -3246,11 +3272,13 @@ pub fn handlePaletteKeyDown(state: *runtime.AppState, event: *const palette.even
             return moveModalCursorWithShift(state, focusedTextLen(state), shift);
         },
         .backspace => {
-            if (state.palette_modal_text_focus != .none and deleteModalSelection(state)) return true;
+            if (state.palette_modal_text_focus == .none) return true;
+            if (deleteModalSelection(state)) return true;
             return deleteModalText(state, true);
         },
         .delete => {
-            if (state.palette_modal_text_focus != .none and deleteModalSelection(state)) return true;
+            if (state.palette_modal_text_focus == .none) return true;
+            if (deleteModalSelection(state)) return true;
             return deleteModalText(state, false);
         },
         .a => {
@@ -3277,7 +3305,7 @@ pub fn handlePaletteKeyDown(state: *runtime.AppState, event: *const palette.even
                     return true;
                 }
             }
-            return false;
+            return true;
         },
         .x => {
             if (primary and state.palette_modal_text_focus != .none) {
@@ -3727,6 +3755,7 @@ fn runtimeWizardLayout(state: *const runtime.AppState, width: f32, height: f32) 
     const field_row_h = label_h + input_h + row_gap;
     const status_block_h = theme.scaledUi(60.0);
     const inventory_rows = @min(rc.connect_runtimes.items.len, WIZARD_INVENTORY_VISIBLE_ROWS);
+    const hidden_inventory = (rc.connect_runtimes.items.len - inventory_rows) + rc.connect_runtimes_truncated;
     const nearby_rows = @min(runtime_connections.nearbyMachines(rc).len, WIZARD_NEARBY_VISIBLE_ROWS);
     const nearby_row_h = theme.scaledUi(48.0);
     const nearby_h: f32 = if (nearby_rows > 0) @as(f32, @floatFromInt(nearby_rows)) * (nearby_row_h + gap) else sub_h + gap;
@@ -3739,7 +3768,7 @@ fn runtimeWizardLayout(state: *const runtime.AppState, width: f32, height: f32) 
             4.0 * field_row_h,
         .pair_grant => 3.0 * field_row_h,
         .pair_confirm => 2.0 * (label_h + identity_box_h + row_gap),
-        .connect_setup => 2.0 * field_row_h + status_block_h + @as(f32, @floatFromInt(inventory_rows)) * (inventory_row_h + gap) + (if (rc.connect_runtimes_truncated > 0) sub_h else 0.0),
+        .connect_setup => 2.0 * field_row_h + status_block_h + @as(f32, @floatFromInt(inventory_rows)) * (inventory_row_h + gap) + (if (hidden_inventory > 0) sub_h else 0.0),
         .testing => status_block_h,
     };
     const modal_h = @min(pad + heading_h + gap + sub_h + row_gap + body_h + sub_h + row_gap + button_h + pad, height - pad * 2.0);
@@ -3811,7 +3840,7 @@ fn runtimeWizardLayout(state: *const runtime.AppState, width: f32, height: f32) 
                 rect.* = .{ .x = x, .y = y, .w = content_w, .h = inventory_row_h };
                 if (index < inventory_rows) y += inventory_row_h + gap;
             }
-            if (rc.connect_runtimes_truncated > 0) y += sub_h;
+            if (hidden_inventory > 0) y += sub_h;
         },
         .method => {
             // Nearby machines first, then Verde Cloud and Pairing link, then
@@ -5221,6 +5250,89 @@ test "Connect wizard keeps the empty-inventory notice inside the modal and offer
     rc.connect_phase = .loading_inventory;
     rc.connect_failure = null;
     try std.testing.expect(!connectPrimaryEnabled(rc));
+}
+
+test "notice pill avoids overlapping top-right git toast without moving when separated" {
+    const git_card: palette.Rect = .{ .x = 800.0, .y = 68.0, .w = 340.0, .h = 70.0 };
+    // Bottom-anchored notice pill far below the top-right git card stays put.
+    const bottom_slot: palette.Rect = .{ .x = 760.0, .y = 780.0, .w = 240.0, .h = 32.0 };
+    const kept = avoidGitToastCard(bottom_slot, git_card, 8.0);
+    try std.testing.expectEqual(bottom_slot.y, kept.y);
+
+    // Overlapping notice pill in a short pane shifts below the top-right git card.
+    const overlapping: palette.Rect = .{ .x = 760.0, .y = 110.0, .w = 240.0, .h = 32.0 };
+    const shifted = avoidGitToastCard(overlapping, git_card, 8.0);
+    try std.testing.expectApproxEqAbs(git_card.y + git_card.h + 8.0, shifted.y, 0.01);
+}
+
+test "prefixWhichKeyGrid handles short windows without negative float casts" {
+    theme.applyTheme(1.0);
+    const tiny = prefixWhichKeyGrid(.{ .x = 0.0, .y = 0.0, .w = 120.0, .h = 40.0 }, 160.0, 22.0, 14.0, 12.0, 22.0);
+    try std.testing.expectEqual(@as(usize, 1), tiny.columns);
+    try std.testing.expectEqual(@as(usize, 1), tiny.max_rows);
+
+    const zero_h = prefixWhichKeyGrid(.{ .x = 0.0, .y = 0.0, .w = 800.0, .h = 0.0 }, 160.0, 22.0, 14.0, 12.0, 22.0);
+    try std.testing.expect(zero_h.columns >= 1);
+    try std.testing.expectEqual(@as(usize, 1), zero_h.max_rows);
+}
+
+test "handlePaletteKeyDown consumes backspace, delete, and c when a modal has no focused field" {
+    const storage_mod = @import("../state/storage.zig");
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try runtime.AppState.init(allocator, &storage, app_config.AppConfig{}, .{ .gl_texture_uploads_enabled = false, .browser_textures_enabled = false });
+    defer {
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+    state.settings_controller.provider_onboarding_visible = false;
+    state.settings_controller.mcp_onboarding_visible = false;
+    state.settings_controller.folder_access_onboarding_visible = false;
+    state.palette_modal_text_focus = .none;
+    state.openImageModal("preview.png");
+    try std.testing.expect(paletteModalOpen(&state));
+
+    var event: palette.event.KeyEvent = .{ .key = .unknown, .down = true };
+    for ([_]palette.event.Keycode{ .backspace, .delete, .c }) |key| {
+        event.key = key;
+        event.mod = .{};
+        try std.testing.expect(handlePaletteKeyDown(&state, &event));
+    }
+    event.key = .c;
+    event.mod = .{ .ctrl = true };
+    try std.testing.expect(handlePaletteKeyDown(&state, &event));
+}
+
+test "runtimeWizardLayout reserves space for overflow notice when 6 to 32 runtimes are listed" {
+    theme.applyTheme(1.0);
+    var state: runtime.AppState = undefined;
+    state.folder_browser = .{};
+    state.custom_agent_form = .{};
+    state.settings_controller.provider_setup = .{};
+    state.provider_controller = .{};
+    state.runtime_connections = .{};
+    const rc = &state.runtime_connections;
+    rc.wizard_step = .connect_setup;
+    rc.wizard_mode = .edit;
+    rc.connect_phase = .inventory_loaded;
+    rc.connect_runtimes_truncated = 0;
+
+    var rows: [6]runtime_connections.ConnectRuntimeRow = undefined;
+    rc.connect_runtimes = .initBuffer(&rows);
+    rc.connect_runtimes.items.len = 5;
+    const five_layout = runtimeWizardLayout(&state, 1200.0, 900.0);
+
+    rc.connect_runtimes.items.len = 6;
+    const six_layout = runtimeWizardLayout(&state, 1200.0, 900.0);
+
+    const overflow_line_y = six_layout.inventory_y + @as(f32, @floatFromInt(WIZARD_INVENTORY_VISIBLE_ROWS)) * (theme.scaledUi(44.0) + theme.scaledUi(8.0));
+    try std.testing.expect(six_layout.notice_y >= overflow_line_y + theme.scaledUi(20.0) - 0.01);
+    try std.testing.expect(six_layout.modal.h > five_layout.modal.h);
 }
 
 test "workspace settings modal owns keyboard and text input while open" {
