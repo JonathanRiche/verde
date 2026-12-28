@@ -237,7 +237,12 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
         if (!try h.boolean(event, "accept")) {
             s.blocked = true;
             s.phase = "disabled";
-            if (s.pair) |pair| operation(tx, pair.intent_id, "failed", .{ .domain = "tls", .code = "trust_denied", .message = "Host trust was denied." });
+            if (s.pair) |pair| {
+                operation(tx, pair.intent_id, "failed", .{ .domain = "tls", .code = "trust_denied", .message = "Host trust was denied." });
+            } else {
+                // Without this the paired host would probe again and repeat the question at once.
+                tx.state.host_error = .{ .domain = "tls", .code = "trust_denied", .message = "Host trust was denied.", .retryable = true };
+            }
             s.pair = null;
             s.candidate = null;
             operation(tx, id, "succeeded", null);
@@ -262,6 +267,10 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
                 try store(tx, "profile", s.candidate.?);
             } else try store(tx, "credential", s.credential.?);
         } else if (s.blocked) {
+            // After a refused identity only the person may look again; a changed identity is asked about again.
+            if (tx.state.host_error) |failure| if (eq(failure.code, "trust_denied")) {
+                tx.state.host_error = null;
+            };
             if (!canRecoverPaired(&tx.state)) return false;
             try resetForReconnect(tx);
         } else if (!s.profile_loaded and !s.credential_loaded) {

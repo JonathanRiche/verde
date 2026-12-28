@@ -785,3 +785,35 @@ test "sign out removes the credential even when another record's removal is answ
     try expect(std.mem.endsWith(u8, get(again, "key").string, "/credential"));
     try finishRemoval(&f, again);
 }
+
+test "a paired host whose changed identity was not trusted stays off until the person retries" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    _ = try f.credential(try f.exchange(true));
+    _ = try f.event("background", .{});
+    const other = &@as([64]u8, @splat('9'));
+    const identity = .{ .access_protocol_version = 1, .runtime_id = runtime_id, .instance_id = instance_id, .https_url = "https://host.example", .wss_url = "wss://host.example/ws", .capabilities = .{"access.pair.v1"} };
+    var probe = try find(try f.event("foreground", .{}), "tls_probe");
+    for (0..2) |round| {
+        const discover = try find(try f.event("tls_peer", .{ .effect_id = get(probe, "effect_id").string, .generation = get(probe, "generation").string, .origin = "https://host.example", .spki_sha256 = other, .system_trusted = true }), "http_request");
+        try no(try f.response(discover, 200, identity), "http_request");
+        const id = try f.arena.allocator().dupe(u8, f.host.state.auth.proposal.?.id);
+        const denied = try f.event("trust_decision", .{ .intent_id = if (round == 0) "deny" else "deny-again", .proposal_id = id, .accept = false });
+        try no(denied, "tls_probe");
+        try no(denied, "http_request");
+        try expect(h.eq(f.host.state.host_error.?.code, "trust_denied"));
+        try expect(h.eq(f.host.state.auth.pin.?.spki_sha256, pin) and f.host.state.auth.token == null);
+        // Coming back or changing networks is not a new decision.
+        _ = try f.event("background", .{});
+        try no(try f.event("foreground", .{}), "tls_probe");
+        try no(try f.event("network_changed", .{ .available = true, .network_id = if (round == 0) "wifi" else "cell" }), "tls_probe");
+        // The phones reconnect by themselves from "failed" or "reconnecting", not from here.
+        try expect(h.eq(f.host.state.auth.phase, "disabled") and h.eq(f.host.state.host_error.?.code, "trust_denied"));
+        probe = try find(try f.event("retry_connection", .{ .intent_id = if (round == 0) "retry" else "retry-again" }), "tls_probe");
+        try expect(f.host.state.host_error == null);
+    }
+    // With the identity it was paired with, the host connects again without a question.
+    const discover = try find(try f.event("tls_peer", .{ .effect_id = get(probe, "effect_id").string, .generation = get(probe, "generation").string, .origin = "https://host.example", .spki_sha256 = pin, .system_trusted = true }), "http_request");
+    _ = try findUrl(try f.response(discover, 200, identity), "/auth/access-token");
+    try expect(f.host.state.auth.proposal == null);
+}
