@@ -184,6 +184,12 @@ pub fn resetHitCache() void {
 }
 
 fn recordFocus(rect: palette.Rect, kind: HitKind) void {
+    for (focus_stops[0..focus_count]) |*existing| {
+        if (std.meta.eql(existing.kind, kind)) {
+            existing.rect = rect;
+            return;
+        }
+    }
     if (focus_count == focus_stops.len) return;
     focus_stops[focus_count] = .{ .rect = rect, .kind = kind };
     focus_count += 1;
@@ -1644,4 +1650,69 @@ test "changes layout toggle matches the padded diff list split threshold" {
         if (hit.kind == .layout) layout_hits += 1;
     }
     try std.testing.expectEqual(@as(usize, 2), layout_hits);
+}
+
+test "sticky file header updates focus rects in place without duplicate stops" {
+    const allocator = std.testing.allocator;
+    theme.applyTheme(1.0);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try @import("../state/storage.zig").Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try AppState.init(allocator, &storage, @import("../app/config.zig").AppConfig{}, .{ .gl_texture_uploads_enabled = false, .browser_textures_enabled = false });
+    defer {
+        state.lifecycle.clearDirty();
+        state.deinit();
+        resetHitCache();
+        max_scroll = 0.0;
+    }
+
+    const files = [_]changes.WorkspaceFile{
+        .{
+            .path = "src/a.zig",
+            .status = "modified",
+            .ownership = "unassigned",
+            .binary = true,
+        },
+        .{
+            .path = "src/b.zig",
+            .status = "modified",
+            .ownership = "unassigned",
+            .binary = false,
+        },
+    };
+    const repos = [_]changes.WorkspaceRepo{.{
+        .root = "/tmp",
+        .name = "repo",
+        .branch = "main",
+        .files = &files,
+        .too_many_files = false,
+    }};
+    const result: changes.WorkspaceResult = .{ .workspace_id = "ws-1", .repos = &repos };
+
+    changes.toggleWorkspaceChangesFile(&state, "/tmp", "src/a.zig");
+    list_rect = .{ .x = 0.0, .y = 100.0, .w = 400.0, .h = 60.0 };
+    max_scroll = 100.0;
+    state.workspace_changes.scroll_y = 32.0;
+
+    resetHitCache();
+    renderList(&state, list_rect, result, theme.scaledUi(PAD_UI));
+
+    const ref0: FileRef = .{ .repo = 0, .file = 0, .serial = state.workspace_changes.data_serial };
+    var toggle0_count: usize = 0;
+    var open0_count: usize = 0;
+    for (focus_stops[0..focus_count]) |stop| {
+        if (std.meta.eql(stop.kind, HitKind{ .toggle_file = ref0 })) {
+            toggle0_count += 1;
+            try std.testing.expectEqual(list_rect.y, stop.rect.y);
+        } else if (std.meta.eql(stop.kind, HitKind{ .open_file = ref0 })) {
+            open0_count += 1;
+            try std.testing.expect(stop.rect.y >= list_rect.y);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), toggle0_count);
+    try std.testing.expectEqual(@as(usize, 1), open0_count);
+    try std.testing.expectEqual(@as(usize, 4), focus_count);
 }
