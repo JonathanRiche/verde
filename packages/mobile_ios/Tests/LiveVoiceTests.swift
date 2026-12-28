@@ -515,4 +515,40 @@ final class LiveHandoffCallsTests: XCTestCase {
         XCTAssertEqual(starts, 2)
         calls.clear()
     }
+
+    func testLiveCallCompanionAndStopTurnsIgnoreOtherCompanionOnScreen() {
+        let moss = CompanionRow(id: "moss", name: "Moss", thread_id: "t-moss")
+        let wren = CompanionRow(id: "wren", name: "Wren", thread_id: "t-wren")
+
+        // When a call targets Moss, switching the UI's active companion to Wren keeps targeting Moss.
+        XCTAssertEqual(liveCallCompanion(companions: [moss, wren], active: wren, activeCompanionID: "moss")?.id, "moss")
+        // If the called companion disappeared, do not silently redirect to another companion.
+        XCTAssertNil(liveCallCompanion(companions: [wren], active: wren, activeCompanionID: "moss"))
+        // Without a pinned call companion, fall back to the active companion.
+        XCTAssertEqual(liveCallCompanion(companions: [moss, wren], active: wren, activeCompanionID: nil)?.id, "wren")
+
+        let wrenReq = LiveVoiceRequest(
+            intent_id: "i-wren", workspace_id: "ws", thread_id: "t-wren", turn_id: "turn-wren-req",
+            prompt: "work", status: "running", reply: "", error_code: nil
+        )
+        let mossReq = LiveVoiceRequest(
+            intent_id: "i-moss", workspace_id: "ws", thread_id: "t-moss", turn_id: "turn-moss-req",
+            prompt: "work", status: "running", reply: "", error_code: nil
+        )
+        // Stopping Moss while Wren has a running request and visible transcript must not cancel Wren's turn.
+        XCTAssertTrue(liveStopTurnIDs(
+            requests: [wrenReq], workspace: "ws", thread: "t-moss",
+            transcriptWorkspace: "ws", transcriptThread: "t-wren", transcriptTurnID: "turn-wren-visible"
+        ).isEmpty)
+        // When Moss has a running request, only Moss's turn is collected.
+        XCTAssertEqual(liveStopTurnIDs(
+            requests: [wrenReq, mossReq], workspace: "ws", thread: "t-moss",
+            transcriptWorkspace: "ws", transcriptThread: "t-wren", transcriptTurnID: "turn-wren-visible"
+        ), Set(["turn-moss-req"]))
+        // When Moss's own transcript is visible, its turn is included too.
+        XCTAssertEqual(liveStopTurnIDs(
+            requests: [mossReq], workspace: "ws", thread: "t-moss",
+            transcriptWorkspace: "ws", transcriptThread: "t-moss", transcriptTurnID: "turn-moss-visible"
+        ), Set(["turn-moss-req", "turn-moss-visible"]))
+    }
 }

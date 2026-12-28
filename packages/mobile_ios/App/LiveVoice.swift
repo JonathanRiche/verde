@@ -414,7 +414,7 @@ final class LiveVoice {
             ?? session.provider.capitalized
         label = [providerLabel, session.voice].filter { !$0.isEmpty }.joined(separator: " · ")
         if record == nil {
-            record = LiveTranscript(sessionID: UUID().uuidString, companionName: companion.active?.name ?? "Companion",
+            record = LiveTranscript(sessionID: UUID().uuidString, companionName: callCompanionName ?? "Companion",
                                     providerLabel: providerLabel)
         }
         uplink.attach(socket, proto, ready: !proto.waitsForSetup)
@@ -646,7 +646,7 @@ final class LiveVoice {
         switch name {
         case LiveToolName.askCompanion:
             guard let request = stringArgument(args["request"]) else { return toolError("missing_request") }
-            guard let conversation = await companion.ensureConversation(), current == generation else { return toolError("no_companion_chat") }
+            guard let conversation = await companion.chat(of: activeCompanionID, host: statusHostID), current == generation else { return toolError("no_companion_chat") }
             if boolArgument(args["supersedes_previous"]) == true,
                let prior = stringArgument(args["supersedes_request_id"]) ?? latestRequestID { supersededRequests.insert(prior) }
             let revision = replyRevision
@@ -658,7 +658,7 @@ final class LiveVoice {
             let client = LiveVoiceClient(browse: companion.browse)
             do {
                 let accepted = try await client.submitRequest(id: id, workspace: conversation.workspace, thread: conversation.thread, prompt: prompt)
-                note("→ Asked \(companion.active?.name ?? "the companion"): \(request)")
+                note("→ Asked \(callCompanionName ?? "the companion"): \(request)")
                 watchers.append(Task { [weak self] in
                     await self?.relayRequest(client, id: id, turn: accepted.turn_id, task: request, epoch: epoch, revision: revision)
                 })
@@ -668,14 +668,18 @@ final class LiveVoice {
                 return jsonString(["accepted": false, "request_id": id, "error": code])
             } catch { return jsonString(["accepted": NSNull(), "request_id": id, "error": "delivery_uncertain"]) }
         case LiveToolName.stopCompanion:
-            guard let conversation = await companion.ensureConversation() else { return toolError("no_companion_chat") }
+            guard let conversation = await companion.chat(of: activeCompanionID, host: statusHostID) else { return toolError("no_companion_chat") }
             let model = companionTranscript(conversation)
             let client = LiveVoiceClient(browse: companion.browse)
             let requests = await client.requests()
-            var turns = Set(requests.filter {
-                $0.workspace_id == conversation.workspace && $0.thread_id == conversation.thread && ["sending", "queued", "running", "waiting_approval", "uncertain"].contains($0.status)
-            }.map { $0.turn_id })
-            if let turn = model.state.turn { turns.insert(turn.turn_id) }
+            let turns = liveStopTurnIDs(
+                requests: requests,
+                workspace: conversation.workspace,
+                thread: conversation.thread,
+                transcriptWorkspace: model.workspaceID,
+                transcriptThread: model.threadID,
+                transcriptTurnID: model.state.turn?.turn_id
+            )
             guard !turns.isEmpty else { return jsonString(["stopped": false, "error": "not_running"]) }
             replyRevision += 1
             var unconfirmed: [String] = []
@@ -754,6 +758,10 @@ final class LiveVoice {
                            "say": (approve ? "Allowed: " : "Denied: ") + (offer.command ?? item.title)])
     }
 
+    private var callCompanionName: String? {
+        liveCallCompanion(companions: companion.companions, active: companion.active, activeCompanionID: activeCompanionID)?.name
+    }
+
     /// The companion chat, kept focused while Live runs so its replies stream in.
     private func companionTranscript(_ conversation: (workspace: String, thread: String)) -> TranscriptModel {
         if let transcript, transcript.workspaceID == conversation.workspace, transcript.threadID == conversation.thread { return transcript }
@@ -775,7 +783,7 @@ final class LiveVoice {
                 let connection = generation
                 responseGate.requested()
                 if await sendMessages(proto.inject("Request \(id), turn \(turn), task: \(String(task.prefix(2000)))\n" + companionUpdateText(body)), generation: connection) {
-                    note("← \(companion.active?.name ?? "Companion") replied")
+                    note("← \(callCompanionName ?? "Companion") replied")
                     return
                 }
                 if connection == generation { responseGate.cancelRequested() }
@@ -783,4 +791,29 @@ final class LiveVoice {
             try? await Task.sleep(for: .milliseconds(250))
         }
     }
+}
+
+/// Resolves the companion targeted by a live voice call without silently redirecting to a later UI selection.
+func liveCallCompanion(companions: [CompanionRow], active: CompanionRow?, activeCompanionID: String?) -> CompanionRow? {
+    if let activeCompanionID { return companions.first { $0.id == activeCompanionID } }
+    return active
+}
+
+/// Collects turn ids to cancel for `stop_companion`, ignoring requests and transcripts for other companions.
+func liveStopTurnIDs(
+    requests: [LiveVoiceRequest],
+    workspace: String,
+    thread: String,
+    transcriptWorkspace: String?,
+    transcriptThread: String?,
+    transcriptTurnID: String?
+) -> Set<String> {
+    var turns = Set(requests.filter {
+        $0.workspace_id == workspace && $0.thread_id == thread &&
+            ["sending", "queued", "running", "waiting_approval", "uncertain"].contains($0.status)
+    }.map { $0.turn_id })
+    if let transcriptTurnID, transcriptWorkspace == workspace, transcriptThread == thread {
+        turns.insert(transcriptTurnID)
+    }
+    return turns
 }
