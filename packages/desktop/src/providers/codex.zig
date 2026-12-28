@@ -464,7 +464,13 @@ pub const Client = struct {
         try self.ensureConnected();
 
         var threads: std.ArrayList(provider_types.ChatThreadSummary) = .empty;
-        defer threads.deinit(allocator);
+        errdefer {
+            for (threads.items) |thread| {
+                allocator.free(thread.id);
+                allocator.free(thread.title);
+            }
+            threads.deinit(allocator);
+        }
 
         var cursor: ?[]u8 = null;
         defer if (cursor) |owned_cursor| self.allocator.free(owned_cursor);
@@ -495,9 +501,13 @@ pub const Client = struct {
                     getOptionalObjectString(item, "preview") orelse
                     id;
 
+                const owned_id = try allocator.dupe(u8, id);
+                errdefer allocator.free(owned_id);
+                const owned_title = try allocator.dupe(u8, title);
+                errdefer allocator.free(owned_title);
                 try threads.append(allocator, .{
-                    .id = try allocator.dupe(u8, id),
-                    .title = try allocator.dupe(u8, title),
+                    .id = owned_id,
+                    .title = owned_title,
                 });
             }
 
@@ -5440,11 +5450,7 @@ fn writeReviewTarget(stringify: *std.json.Stringify, raw_args: []const u8) !void
     }
     if (std.mem.eql(u8, kind, "commit")) {
         const sha = parts.next() orelse args;
-        const title_start = if (std.mem.indexOf(u8, args, sha)) |sha_start|
-            @min(args.len, sha_start + sha.len)
-        else
-            args.len;
-        const title = std.mem.trim(u8, args[title_start..], " \t\r\n");
+        const title = std.mem.trim(u8, parts.rest(), " \t\r\n");
         try stringify.beginObject();
         try stringify.objectField("type");
         try stringify.write("commit");
@@ -12831,4 +12837,16 @@ test "a new Codex app-server is reached with its password at the port it names" 
     try std.testing.expect(client.socketIsLocked());
     try std.testing.expectEqual(@as(usize, 1), server.accepted.load(.acquire));
     std.testing.allocator.free(try codex.expectLaunches(1));
+}
+
+test "writeReviewTarget keeps commit title when sha is a prefix of commit" {
+    const allocator = std.testing.allocator;
+    var writer: std.Io.Writer.Allocating = .init(allocator);
+    defer writer.deinit();
+    var stringify: std.json.Stringify = .{ .writer = &writer.writer, .options = .{} };
+    try writeReviewTarget(&stringify, "commit co Fix crash on startup");
+    try std.testing.expectEqualStrings(
+        "{\"type\":\"commit\",\"sha\":\"co\",\"title\":\"Fix crash on startup\"}",
+        writer.written(),
+    );
 }
