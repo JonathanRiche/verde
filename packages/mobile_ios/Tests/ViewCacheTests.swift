@@ -58,6 +58,46 @@ final class ViewCacheTests: XCTestCase {
         XCTAssertFalse(cache.save("../escape", value))
     }
 
+    /// 40 workspaces of 50 chats each: far over the limit, as on a busy computer.
+    func testABusyComputersListIsShortenedUntilItFits() throws {
+        let cache = ViewCache(directory: directory, keys: keys)
+        var value = try views()
+        let workspace = try XCTUnwrap(value.workspaces.items.first)
+        let model = try XCTUnwrap(workspace.threads.first)
+        var pane = try XCTUnwrap(workspace.panes.first)
+        value.workspaces.items = (0..<40).map { w in
+            var copy = workspace
+            copy.workspace_id = "w\(w)"
+            copy.open = w >= 20
+            copy.recency_rank = UInt32(w)
+            copy.threads = (0..<50).map { t in
+                var thread = model
+                thread.workspace_id = "w\(w)"
+                thread.thread_id = "t\(w)-\(t)"
+                thread.title = "Long chat title number \(t) in workspace \(w) with extra description text"
+                thread.archived = t < 10
+                return thread
+            }
+            // The oldest chat is the one on screen.
+            pane.thread_id = "t\(w)-49"
+            copy.panes = [pane]
+            return copy
+        }
+        XCTAssertGreaterThan(try JSONEncoder().encode(ViewCache.bounded(value)).count, ViewCache.maxBytes)
+        XCTAssertTrue(cache.save("alpha", value))
+        let loaded = try XCTUnwrap(cache.load("alpha"))
+        XCTAssertLessThanOrEqual(try JSONEncoder().encode(loaded).count, ViewCache.maxBytes)
+        // Open workspaces lead, each with the chat on screen first, and without archived chats.
+        let first = try XCTUnwrap(loaded.workspaces.items.first)
+        XCTAssertEqual(first.workspace_id, "w20")
+        XCTAssertEqual(first.panes.count, 1)
+        XCTAssertEqual(first.threads.first?.thread_id, "t20-49")
+        XCTAssertGreaterThan(first.threads.count, 1)
+        XCTAssertTrue(loaded.workspaces.items.allSatisfy { $0.threads.allSatisfy { !$0.archived } })
+        XCTAssertTrue(loaded.workspaces.items.filter { !$0.open }.allSatisfy { $0.threads.isEmpty && $0.panes.isEmpty })
+        XCTAssertTrue(loaded.workspaces.history.items.isEmpty)
+    }
+
     func testOversizedAndCorruptEntriesAreDiscarded() throws {
         let cache = ViewCache(directory: directory, keys: keys)
         var value = try views()

@@ -21,6 +21,8 @@ struct CachedViews: Codable {
 final class ViewCache {
     static let maxBytes = 512 * 1024
     static let maxItems = 200
+    /// Workspaces and chats per workspace kept while the copy is too large; the same steps as Android.
+    static let compactSteps: [(workspaces: Int, threads: Int)] = [(200, 60), (100, 30), (50, 15), (25, 8), (12, 4)]
     static let keyName = "ios/1/view-cache-key"
     let directory: URL
     private let keys: SecureStorage
@@ -56,8 +58,7 @@ final class ViewCache {
     func save(_ hostID: String, _ views: CachedViews) -> Bool {
         guard let url = file(hostID) else { return false }
         do {
-            let plain = try JSONEncoder().encode(Self.bounded(views))
-            guard plain.count <= Self.maxBytes else { return false }
+            guard let plain = try Self.encodeFitting(views) else { return false }
             let box = try AES.GCM.seal(plain, using: key(), authenticating: Self.aad(hostID))
             guard let sealed = box.combined else { return false }
             try prepareDirectory()
@@ -73,6 +74,37 @@ final class ViewCache {
     func clear(_ hostID: String) {
         guard let url = file(hostID) else { return }
         try? FileManager.default.removeItem(at: url)
+    }
+
+    /// The newest copy that fits. A busy computer still gets its list at the next start: history and
+    /// repositories go first, then closed and older workspaces and chats; chats on screen there stay.
+    static func encodeFitting(_ views: CachedViews) throws -> Data? {
+        let whole = try JSONEncoder().encode(bounded(views))
+        if whole.count <= maxBytes { return whole }
+        let openFirst = views.workspaces.items.enumerated().sorted { a, b in
+            if a.element.open != b.element.open { return a.element.open }
+            if a.element.recency_rank != b.element.recency_rank { return a.element.recency_rank < b.element.recency_rank }
+            return a.offset < b.offset
+        }.map(\.element)
+        for step in compactSteps {
+            var copy = views
+            copy.home.items = Array(views.home.items.prefix(maxItems))
+            copy.workspaces.history.items = []
+            copy.workspaces.history.next_cursor = nil
+            copy.workspaces.items = openFirst.prefix(step.workspaces).map { workspace in
+                var kept = workspace
+                kept.repositories = []
+                guard workspace.open else { kept.panes = []; kept.threads = []; return kept }
+                let shown = Set(workspace.panes.compactMap(\.thread_id))
+                let threads = workspace.threads.filter { !$0.archived }
+                kept.panes = Array(workspace.panes.prefix(step.threads))
+                kept.threads = Array((threads.filter { shown.contains($0.thread_id) } + threads.filter { !shown.contains($0.thread_id) }).prefix(step.threads))
+                return kept
+            }
+            let data = try JSONEncoder().encode(copy)
+            if data.count <= maxBytes { return data }
+        }
+        return nil
     }
 
     static func bounded(_ views: CachedViews) -> CachedViews {
