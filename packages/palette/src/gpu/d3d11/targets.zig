@@ -156,6 +156,9 @@ pub const Swapchain = struct {
             self.waitable = s2.GetFrameLatencyWaitableObject();
             _ = s2.Release();
         }
+        errdefer if (self.waitable) |h| {
+            _ = com.CloseHandle(h);
+        };
         try self.createView();
         return self;
     }
