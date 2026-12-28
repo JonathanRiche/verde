@@ -203,8 +203,9 @@ fn walkListFiles(
             .directory => if (entry.depth() >= MAX_WALK_DEPTH or skippedDirectory(entry.basename)) walker.leave(io),
             .file => {
                 const path = std.mem.sliceTo(entry.path, 0);
-                if (!safeRelativePath(path)) continue;
-                try out.append(arena, try arena.dupe(u8, path));
+                const owned = try arena.dupe(u8, path);
+                if (!normalizeIndexedPath(owned, std.fs.path.sep)) continue;
+                try out.append(arena, owned);
             },
             else => {},
         }
@@ -336,4 +337,23 @@ test "indexed paths normalize Windows separators without accepting absolute or p
     try std.testing.expect(!normalizeIndexedPath(&parent, '\\'));
     var unc = "\\\\server\\private.txt".*;
     try std.testing.expect(!normalizeIndexedPath(&unc, '\\'));
+}
+
+test "walkListFiles lists nested files with normalized slash paths" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.createDirPath(io, "nested/dir");
+    try tmp.dir.writeFile(io, .{ .sub_path = "nested/dir/hello.txt", .data = "hi" });
+
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var out: std.ArrayList([]const u8) = .empty;
+    var truncated = false;
+    try walkListFiles(arena, root, &out, &truncated);
+    try std.testing.expect(!truncated);
+    try std.testing.expectEqual(@as(usize, 1), out.items.len);
+    try std.testing.expectEqualStrings("nested/dir/hello.txt", out.items[0]);
 }

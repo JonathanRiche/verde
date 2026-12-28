@@ -193,7 +193,7 @@ pub fn list(arena: std.mem.Allocator, io: std.Io, roots: []const proto.Root, roo
             },
             .sym_link => {
                 item.symlink = true;
-                const child_relative = try std.fs.path.join(arena, &.{ located.relative(), entry.name });
+                const child_relative = try joinRelativeSlash(arena, located.relative(), entry.name);
                 if (openBeneath(arena, io, located.base, child_relative, true)) |fd| {
                     (std.Io.Dir{ .handle = fd }).close(io);
                     item.kind = .directory;
@@ -213,13 +213,18 @@ pub fn list(arena: std.mem.Allocator, io: std.Io, roots: []const proto.Root, roo
             else => continue,
         }
         item.name = try arena.dupe(u8, entry.name);
-        item.path = if (located.path.len == 0) item.name else try std.fs.path.join(arena, &.{ located.path, entry.name });
+        item.path = try joinRelativeSlash(arena, located.path, entry.name);
         try entries.append(arena, item);
     }
     std.mem.sort(proto.Entry, entries.items, {}, lessThan);
     const absolute = if (located.path.len == 0) located.root.path else try std.fs.path.join(arena, &.{ located.root.path, located.path });
     try markIgnored(arena, absolute, entries.items);
     return .{ .roots = roots, .root = located.root.id, .path = located.path, .entries = entries.items, .truncated = truncated };
+}
+
+fn joinRelativeSlash(arena: std.mem.Allocator, base: []const u8, name: []const u8) std.mem.Allocator.Error![]u8 {
+    if (base.len == 0 or std.mem.eql(u8, base, ".")) return arena.dupe(u8, name);
+    return std.fmt.allocPrint(arena, "{s}/{s}", .{ base, name });
 }
 
 /// Marks entries matched by the repository's ignore rules with one
@@ -779,4 +784,19 @@ test "a limited device writes ordinary files below the workspace's own folder" {
     if (FOLLOWS_INNER_LINKS) try std.testing.expectError(error.NotForDevice, writeOnlyIn(f.root, a, io, roots, "home", "linked/a.txt", "after\n", &hash));
     // A workspace folder that is gone allows nothing.
     try std.testing.expectError(error.NotForDevice, writeOnlyIn("/nonexistent/verde", a, io, roots, "home", "plain.txt", text, &proto.sha256Hex("after\n")));
+}
+
+test "joinRelativeSlash always uses forward slashes for RPC and openBeneath paths" {
+    const allocator = std.testing.allocator;
+    const root_child = try joinRelativeSlash(allocator, "", "README.md");
+    defer allocator.free(root_child);
+    try std.testing.expectEqualStrings("README.md", root_child);
+
+    const dot_child = try joinRelativeSlash(allocator, ".", "sub");
+    defer allocator.free(dot_child);
+    try std.testing.expectEqualStrings("sub", dot_child);
+
+    const nested = try joinRelativeSlash(allocator, "src/daemon", "workspace_files.zig");
+    defer allocator.free(nested);
+    try std.testing.expectEqualStrings("src/daemon/workspace_files.zig", nested);
 }
