@@ -133,7 +133,7 @@ fn terminal(status: []const u8) bool {
 fn activeStatus(status: []const u8) bool {
     return eq(status, "working") or eq(status, "waiting") or eq(status, "accepted") or eq(status, "running") or eq(status, "waiting_approval");
 }
-fn active(t: *const Thread) bool {
+pub fn active(t: *const Thread) bool {
     return if (t.turn) |turn| activeStatus(turn.status) else false;
 }
 fn exists(tx: *h.Transaction, i: usize, kind: Kind) bool {
@@ -2786,7 +2786,7 @@ fn sameComposerView(a: Thread, b: Thread, before: *const h.State, before_idx: us
 pub fn scopes(tx: *h.Transaction, before: *const h.State, host_changed: bool) E![]const []const u8 {
     const equal = @import("state_clone.zig").equal;
     const after = &tx.state;
-    const thread_context_changed = @import("orchestration.zig").changed(before, after) or host_changed or before.stale != after.stale or
+    const thread_context_changed = host_changed or before.stale != after.stale or
         before.lifecycle != after.lifecycle or before.network_available != after.network_available or before.rpc.phase != after.rpc.phase;
     const composer_context_changed = host_changed or before.lifecycle != after.lifecycle or before.rpc.phase != after.rpc.phase or
         (before.rpc.bearer == null) != (after.rpc.bearer == null) or
@@ -2802,7 +2802,7 @@ pub fn scopes(tx: *h.Transaction, before: *const h.State, host_changed: bool) E!
             break;
         };
         const wall_elapsed_changed = t.focused and active(&t) and @divFloor(before.wall_time_ms, 1000) != @divFloor(after.wall_time_ms, 1000);
-        const thread_changed = thread_context_changed or previous == null or wall_elapsed_changed or !sameThreadView(previous.?, t);
+        const thread_changed = thread_context_changed or previous == null or @import("orchestration.zig").changed(before, after, t.workspace_id, t.id) or wall_elapsed_changed or !sameThreadView(previous.?, t);
         const receipt_changed = if (t.send_intent) |id| !equal(?h.Operation, sendReceipt(before, id), sendReceipt(after, id)) else false;
         const composer_changed = composer_context_changed or previous == null or receipt_changed or !sameComposerView(previous.?, t, before, before_idx, after, after_idx);
         if (thread_changed) try add([]const u8, tx.allocator(), &out, try selectorFor(tx.allocator(), "thread", t.workspace_id, t.id));

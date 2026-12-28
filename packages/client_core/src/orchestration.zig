@@ -40,13 +40,17 @@ pub fn rowLabel(a: std.mem.Allocator, state: *const h.State, ws: []const u8, id:
     return "";
 }
 
-/// Only view changes invalidate native projections; request bookkeeping stays private.
-pub fn changed(before: *const h.State, after: *const h.State) bool {
-    const equal = @import("state_clone.zig").equal;
-    if (before.chat.orchestration.len != after.chat.orchestration.len) return true;
-    for (before.chat.orchestration, after.chat.orchestration) |old, new| {
-        if (!eq(old.workspace_id, new.workspace_id) or !eq(old.thread_id, new.thread_id) or !equal(m.Orchestration, old.view, new.view)) return true;
-    }
+/// Whether this chat's own agents view changed; request bookkeeping stays private.
+pub fn changed(before: *const h.State, after: *const h.State, ws: []const u8, id: []const u8) bool {
+    return !@import("state_clone.zig").equal(m.Orchestration, view(before, ws, id), view(after, ws, id));
+}
+/// Whether the chat lists change: their rows show an agents title and count approvals, nothing else.
+pub fn rowsChanged(before: *const h.State, after: *const h.State) bool {
+    for ([_]*const h.State{ before, after }) |state| for (state.chat.orchestration) |parent| {
+        const old = view(before, parent.workspace_id, parent.thread_id);
+        const new = view(after, parent.workspace_id, parent.thread_id);
+        if (!eq(old.title, new.title) or old.waiting_count != new.waiting_count or old.approval_count != new.approval_count) return true;
+    };
     return false;
 }
 
