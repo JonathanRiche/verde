@@ -2857,8 +2857,12 @@ pub fn pump(tx: *h.Transaction) E!void {
         if (t.followup_dispatch and t.storage_id == null and t.loaded and t.saved.followup != null) {
             const f = &t.saved.followup.?;
             // A switch to Supervised goes first.
+            const turn_settled = if (t.turn) |turn|
+                eq(turn.status, "completed") or (eq(f.kind, "interrupt") and terminal(turn.status))
+            else
+                tx.state.sync.snapshot == .object and !tx.state.stale and !t.reconcile and !running(tx, t) and !(eq(f.kind, "steer") and eq(f.state, "pending"));
             const eligible = !t.saved.supervise and ((eq(f.kind, "steer") and eq(f.state, "pending") and active(t)) or
-                (!active(t) and t.turn != null and (eq(t.turn.?.status, "completed") or (eq(f.kind, "interrupt") and terminal(t.turn.?.status)))));
+                (!active(t) and turn_settled));
             if (eligible and !f.paused and eq(f.delivery, "unsent") and !eq(f.state, "not_delivered") and eq(t.saved.route, try route(tx.allocator(), t))) {
                 f.delivery = "sending";
                 f.can_pull_back = false;

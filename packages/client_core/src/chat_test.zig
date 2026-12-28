@@ -5210,3 +5210,76 @@ test "sync catalog updates archived, pinned, and reviewed fields without route c
     try std.testing.expectEqual(@as(?i64, 5678), meta.reviewed_at_ms);
     try eql("Juniper", meta.reviewed_by.?);
 }
+
+test "retrying a queued follow-up after restart dispatches when prior turn is already gone" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    try f.seedTurn();
+    try f.draft("Send after restart");
+    _ = try f.intent("followup_submit", .{ .draft_revision = try draftRevision(&f), .kind = "queue" });
+    while (f.host.state.chat.threads[0].storage_id != null) _ = try f.storage(null, false);
+    const fid = try f.a().dupe(u8, f.host.state.chat.threads[0].saved.followup.?.id);
+
+    // Simulate app restart after the prior turn finished: fresh snapshot has no active turn and chat is reconciled.
+    {
+        var tx = try h.Transaction.init(&f.host);
+        defer tx.deinit();
+        tx.state.sync.snapshot = .{ .object = .empty };
+        tx.state.stale = false;
+        tx.state.chat.threads[0].turn = null;
+        tx.state.chat.threads[0].reconcile = false;
+        tx.state.chat.threads[0].saved.followup.?.paused = true;
+        tx.state.chat.threads[0].followup_dispatch = false;
+        std.testing.allocator.free(try tx.commit(&f.host, std.testing.allocator));
+    }
+
+    _ = try f.intent("followup_retry", .{ .followup_id = fid });
+    while (f.host.state.chat.threads[0].storage_id != null) _ = try f.storage(null, false);
+    _ = try f.find("chat.turn.start");
+}
+
+test "retrying a queued follow-up after restart waits while the restored chat still has a running turn" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    try f.seedTurn();
+    try f.draft("Wait until running turn ends");
+    _ = try f.intent("followup_submit", .{ .draft_revision = try draftRevision(&f), .kind = "queue" });
+    while (f.host.state.chat.threads[0].storage_id != null) _ = try f.storage(null, false);
+    const fid = try f.a().dupe(u8, f.host.state.chat.threads[0].saved.followup.?.id);
+
+    // Restored chat has t.turn == null while still reconciling and the snapshot reports a running turn.
+    {
+        var tx = try h.Transaction.init(&f.host);
+        defer tx.deinit();
+        tx.state.sync.snapshot = try h.parse(tx.allocator(),
+            \\{"turns":[{"workspace_id":"chat-fixture-ws","local_thread_id":"chat-fixture-thread","turn_id":"still-running","status":"running"}]}
+        );
+        tx.state.stale = false;
+        tx.state.chat.threads[0].turn = null;
+        tx.state.chat.threads[0].reconcile = true;
+        tx.state.chat.threads[0].saved.followup.?.paused = true;
+        tx.state.chat.threads[0].followup_dispatch = false;
+        std.testing.allocator.free(try tx.commit(&f.host, std.testing.allocator));
+    }
+
+    _ = try f.intent("followup_retry", .{ .followup_id = fid });
+    while (f.host.state.chat.threads[0].storage_id != null) _ = try f.storage(null, false);
+    try std.testing.expectError(error.MissingRequest, f.find("chat.turn.start"));
+    try eql("unsent", f.host.state.chat.threads[0].saved.followup.?.delivery);
+
+    // Even after reconcile clears, a stale cached snapshot with no turns must not dispatch yet.
+    {
+        var tx = try h.Transaction.init(&f.host);
+        defer tx.deinit();
+        tx.state.sync.snapshot = .{ .object = .empty };
+        tx.state.stale = true;
+        tx.state.chat.threads[0].turn = null;
+        tx.state.chat.threads[0].reconcile = false;
+        std.testing.allocator.free(try tx.commit(&f.host, std.testing.allocator));
+    }
+    _ = try f.event("timer_fired", .{ .timer_id = "unrelated", .generation = "0" });
+    try std.testing.expectError(error.MissingRequest, f.find("chat.turn.start"));
+    try eql("unsent", f.host.state.chat.threads[0].saved.followup.?.delivery);
+}
