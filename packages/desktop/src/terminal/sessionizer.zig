@@ -42477,7 +42477,9 @@ test "seed raises next_terminal_generation above imported outcome generations" {
         .owner_title = "reused-session",
     }, .{});
     try std.testing.expect(tracked.generation >= 8);
-    try std.testing.expect(std.mem.indexOf(u8, tracked.process_id, ":8") != null or tracked.generation > 7);
+    const expected_id = try std.fmt.allocPrint(allocator, "term:reused-session:{d}", .{tracked.generation});
+    defer allocator.free(expected_id);
+    try std.testing.expectEqualStrings(expected_id, tracked.process_id);
 }
 
 test "store close and daemon deinit wait for a turn worker still using them" {
