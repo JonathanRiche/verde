@@ -2,17 +2,21 @@ package dev.verdeai.app
 
 import dev.verdeai.core.*
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
 import org.junit.Assert.*
 import org.junit.Test
 
 class PeerIntroCoordinatorTest {
     private class MemoryStore : SecureStore {
         val map = linkedMapOf<String, String>()
-        override suspend fun get(key: String): String? = map[key]
+        /** Runs instead of the next read. */
+        var nextRead: (suspend () -> String?)? = null
+        override suspend fun get(key: String): String? = nextRead?.let { read -> nextRead = null; read() } ?: map[key]
         override suspend fun put(key: String, value: String) { map[key] = value }
         override suspend fun delete(key: String) { map.remove(key) }
     }
@@ -305,6 +309,51 @@ class PeerIntroCoordinatorTest {
         assertTrue(richetech.lastGrantForce)
         assertTrue(sls.lastAcceptForce)
         assertEquals(PeerIntroCoordinator.STATE_PAIRED, restarted.links.value["sls"]?.first()?.state)
+    }
+
+    /** Only this phone still knows that both directions were revoked; neither host reports it. */
+    private fun revokedOnlyHere(): Triple<MemoryStore, List<FakeHostNode>, List<PeerHostCandidate>> {
+        val sls = FakeHostNode("sls", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "SLS")
+        val richetech = FakeHostNode("richetech", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "Richetech")
+        fun revoked(from: FakeHostNode, to: FakeHostNode) =
+            PeerLedgerEntry(from.runtimeId, to.runtimeId, to.label, PeerIntroCoordinator.STATE_REVOKED)
+        val store = MemoryStore()
+        store.map[PeerIntroCoordinator.LEDGER_KEY] =
+            CoreJson.encodeToString(PeerIntroLedger(entries = listOf(revoked(sls, richetech), revoked(richetech, sls))))
+        return Triple(store, listOf(sls, richetech), listOf(
+            PeerHostCandidate("sls", "SLS", HostOwnership.OWNED, paired = true, ready = true),
+            PeerHostCandidate("richetech", "Richetech", HostOwnership.OWNED, paired = true, ready = true),
+        ))
+    }
+
+    @Test
+    fun `a revoked link stays revoked when the first read of the record is interrupted`() = runBlocking {
+        val (store, nodes, bothReady) = revokedOnlyHere()
+        val coordinator = PeerIntroCoordinator(store, FakeClient(nodes), nowMs = { 200_000L })
+        val reading = CompletableDeferred<Unit>()
+        store.nextRead = { reading.complete(Unit); awaitCancellation() }
+        val interrupted = launch { coordinator.reconcile(bothReady) }
+        reading.await()
+        interrupted.cancelAndJoin()
+
+        coordinator.reconcile(bothReady)
+        assertEquals(listOf(0, 0), nodes.map { it.grantCalls })
+        assertEquals(PeerIntroCoordinator.STATE_REVOKED, coordinator.links.value["sls"]?.first()?.state)
+    }
+
+    @Test
+    fun `nothing is linked or overwritten while the record cannot be read`() = runBlocking {
+        val (store, nodes, bothReady) = revokedOnlyHere()
+        val saved = store.map.toMap()
+        val coordinator = PeerIntroCoordinator(store, FakeClient(nodes), nowMs = { 200_000L })
+        store.nextRead = { throw java.io.IOException("fixture") }
+        runCatching { coordinator.reconcile(bothReady) }
+        assertEquals(listOf(0, 0), nodes.map { it.grantCalls })
+        assertEquals(saved, store.map.toMap())
+
+        coordinator.reconcile(bothReady)
+        assertEquals(listOf(0, 0), nodes.map { it.grantCalls })
+        assertEquals(PeerIntroCoordinator.STATE_REVOKED, coordinator.links.value["sls"]?.first()?.state)
     }
 
     @Test

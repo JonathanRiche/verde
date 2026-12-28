@@ -221,13 +221,13 @@ internal class PeerIntroCoordinator(
         forceSourceHostId: String? = null,
         forceTargetKey: String? = null,
     ) = mutex.withLock {
-        ensureLoaded()
         val now = nowMs()
         val owned = hosts.filter { HostOwnership.normalize(it.ownership) == HostOwnership.OWNED && it.paired }
         if (owned.size < 2) {
             mutableLinks.value = emptyMap()
             return
         }
+        ensureLoaded()
 
         data class HostSnapshot(
             val candidate: PeerHostCandidate,
@@ -620,24 +620,18 @@ internal class PeerIntroCoordinator(
         detail = "Retry queued for $targetLabel",
     )
 
+    /**
+     * The saved record knows which links were revoked. When it can't be read this throws, so nothing is
+     * introduced and nothing is saved over it; the next run reads it again.
+     */
     private suspend fun ensureLoaded() {
         if (loaded) return
-        try {
-            val raw = store.get(LEDGER_KEY)
-            if (raw != null) {
-                val decoded = CoreJson.decodeFromString<PeerIntroLedger>(raw)
-                ledger.clear()
-                for (entry in decoded.entries) {
-                    ledger[entry.source_runtime_id to entry.target_runtime_id] = entry
-                }
-            }
-            loaded = true
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            ledger.clear()
-            loaded = true
+        val raw = store.get(LEDGER_KEY)
+        val saved = try { raw?.let { CoreJson.decodeFromString<PeerIntroLedger>(it) } } catch (_: Exception) { null }
+        for (entry in saved?.entries.orEmpty()) {
+            ledger[entry.source_runtime_id to entry.target_runtime_id] = entry
         }
+        loaded = true
     }
 
     private suspend fun persistLedger() {
