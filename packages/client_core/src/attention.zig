@@ -233,6 +233,12 @@ fn visibleKind(state: *const h.State, entry: Entry) ?Kind {
     return kind;
 }
 
+/// Whether a kept failure is shown or hidden now because its parent became known or left.
+pub fn failuresChanged(before: *const h.State, after: *const h.State) bool {
+    for (after.attention.entries) |entry| if (entry.attention == .failed and visibleKind(before, entry) != visibleKind(after, entry)) return true;
+    return false;
+}
+
 /// When the newest chat shown as failed did: on its own, or an agent whose parent isn't known yet.
 pub fn lastFailure(state: *const h.State) ?i64 {
     var last: ?i64 = null;

@@ -32,6 +32,7 @@ class CoreHostTest {
         var freed = false
         var queryStatus: Int? = null
         var authState: String? = null
+        var answer: (String) -> String? = { null }
         val selectors = mutableListOf<String>()
         private fun checkThread() {
             val current = Thread.currentThread().id
@@ -52,7 +53,7 @@ class CoreHostTest {
             queryStatus?.let { throw CoreFailure(it) }
             if (selector == "hosts" && authState != null) return CoreJson.encodeToString(
                 HostsQuery(1,"2",HostsView(listOf(HostView("test","Test",null,null,null,"disabled",Lifecycle.foreground,authState!!,"empty",emptyList(),emptyList(),null,null,false,null)),emptyList()),null)).encodeToByteArray()
-            return """{"api_version":1,"revision":"2","data":null,"error":null}""".encodeToByteArray()
+            return (answer(selector) ?: """{"api_version":1,"revision":"2","data":null,"error":null}""").encodeToByteArray()
         }
         override fun free(host: Long) { checkThread(); check(!freed); freed = true }
         suspend inline fun <reified T : Event> next(): T = withTimeout(5_000) {
@@ -109,6 +110,29 @@ class CoreHostTest {
             assertEquals(PlatformFailureCode.io, core.next<EventSecureStoreValue>().error?.code)
         } finally { host.close() }
         assertTrue(core.freed)
+    }
+
+    @Test fun anUnchangedListIsNotPublishedAgain() = runBlocking {
+        val core = FakeCore()
+        var revision = 1
+        var loading = false
+        core.answer = { selector -> if (selector != "home") null else
+            """{"api_version":1,"revision":"$revision","data":{"items":[],"loading":$loading,"stale":false,"incomplete_scopes":[],"error":null},"error":null}""" }
+        val host = CoreHost.create(config, executor(), core)
+        suspend fun announce() {
+            core.effects = listOf(EffectStateChanged("view", "1", "$revision", listOf("home")))
+            host.send { n, w -> EventForeground(now_ms = n, wall_time_ms = w) }
+        }
+        try {
+            announce()
+            val first = host.home.value!!
+            val shown = host.shared.value
+            revision = 2; announce()
+            assertSame(first, host.home.value)
+            assertSame(shown, host.shared.value)
+            revision = 3; loading = true; announce()
+            assertEquals("3", host.home.value?.revision)
+        } finally { host.close() }
     }
 
     @Test fun coreWipeRetiresCachedThreadAndComposerViews() = runBlocking {

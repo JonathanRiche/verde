@@ -396,6 +396,8 @@ class CoreHost private constructor(
                     if (wiped && (it.startsWith(THREAD) || it in KEPT_AFTER_WIPE)) return@forEach
                     queries++
                     val snapshot = if (it.startsWith(THREAD)) threadView(it) else read(it)
+                    // Unchanged rows are not decoded, drawn or cached again.
+                    if (it in LISTS && sameData(updated[it], snapshot)) return@forEach
                     if (it == "hosts") {
                         val hosts = CoreJson.decodeFromJsonElement<HostsQuery>(snapshot)
                         if (hosts.data?.items?.any { host -> host.auth_state == "signing_out" || host.auth_state == "signed_out" } == true) {
@@ -503,6 +505,11 @@ class CoreHost private constructor(
 
     companion object {
         private const val THREAD = "thread:"
+        /** The chat lists can be hundreds of rows, and every envelope carries a new revision. */
+        private val LISTS = setOf("home", "workspaces", "attention", "manage")
+        /** Whether two envelopes differ in their revision only. */
+        private fun sameData(old: JsonElement?, new: JsonElement): Boolean =
+            old is JsonObject && new is JsonObject && old - "revision" == new - "revision"
         /** Views the core still answers from what it held before a sign-out. */
         private val KEPT_AFTER_WIPE = setOf("home", "workspaces", "attention", "manage", "peer_intro")
         suspend fun create(config: Config, executor: EffectExecutor, core: CoreBridge = JniCoreBridge,

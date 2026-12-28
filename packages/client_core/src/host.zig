@@ -869,29 +869,40 @@ fn changedScopes(tx: *Transaction, before: *const State) ApiError![]const []cons
 // large projection must not sit ahead of every key/send on the platform queue.
 fn sharedViewsChanged(before: *const State, after: *const State, host_changed: bool) bool {
     if (host_changed or before.network_available != after.network_available or before.stale != after.stale or device.limited(before) != device.limited(after)) return true;
-    inline for (.{ "config", "sync", "attention", "manage" }) |name| {
+    inline for (.{ "config", "attention", "manage" }) |name| {
         if (!state_clone.equal(@TypeOf(@field(before.*, name)), @field(before.*, name), @field(after.*, name))) return true;
     }
-    if (@import("orchestration.zig").changed(before, after)) return true;
-    // Browse age buckets refresh while browsing, and again when chat loses focus.
+    // What the lists are built from; paging and cursors are bookkeeping.
+    inline for (.{ "snapshot", "catalog", "has_catalog", "loading", "error", "focus" }) |name| {
+        if (!state_clone.equal(@TypeOf(@field(before.sync, name)), @field(before.sync, name), @field(after.sync, name))) return true;
+    }
+    // What a new chat or workspace needs (manage.zig).
+    if (before.lifecycle != after.lifecycle or before.rpc.phase != after.rpc.phase or (before.rpc.bearer == null) != (after.rpc.bearer == null)) return true;
+    if (@import("orchestration.zig").rowsChanged(before, after) or attention.failuresChanged(before, after)) return true;
+    // Time alone changes nothing here: both apps date and group the rows by their own clock.
+    // A watched (companion) chat's activity time moves with every streamed page, so it counts
+    // once per second, not per event: these projections are large.
     var focused = false;
     for (after.chat.threads) |t| focused = focused or t.focused;
-    // Once per second, not per event: a watched (companion) thread's live tail would otherwise
-    // re-send every shared projection with each streamed page.
-    if (!focused and @divFloor(before.wall_time_ms, 1000) != @divFloor(after.wall_time_ms, 1000)) return true;
-    for (before.chat.threads) |t| if (t.focused and !focused) return true;
+    if (!focused and @divFloor(before.wall_time_ms, 1000) != @divFloor(after.wall_time_ms, 1000)) {
+        for (after.chat.threads) |*t| if (chat.active(t)) return true;
+    }
+    if (before.chat.history_epoch != after.chat.history_epoch or !state_clone.equal(@TypeOf(before.chat.history), before.chat.history, after.chat.history)) return true;
     if (before.terminal.rows.len != after.terminal.rows.len) return true;
     for (before.terminal.rows, after.terminal.rows) |old, new| if (old.view.attached != new.view.attached) return true;
     // The "needs you" set (attention.zig) includes the companion crew's approvals.
     if (!state_clone.equal(@TypeOf(before.companion.view.crew.links), before.companion.view.crew.links, after.companion.view.crew.links)) return true;
-    // Home and Workspaces overlay a focused chat's live turn (attention.zig), so a
-    // change in that turn's status or pending approval must re-announce them.
+    // The lists overlay a loaded chat's live turn (attention.zig), so a change in that turn or
+    // its pending approval must re-announce them, and so must its last activity once it is over.
     if (before.chat.threads.len != after.chat.threads.len) return true;
-    for (before.chat.threads, after.chat.threads) |old, new| {
-        if (!new.focused) continue;
-        const old_status = if (old.turn) |turn| turn.status else "";
-        const new_status = if (new.turn) |turn| turn.status else "";
-        if (!eq(old_status, new_status) or (old.approval == null) != (new.approval == null)) return true;
+    for (before.chat.threads, after.chat.threads) |*old, *new| {
+        const none: @import("chat_models.zig").Turn = .{ .turn_id = "", .status = "" };
+        const old_turn = old.turn orelse none;
+        const new_turn = new.turn orelse none;
+        if (!eq(old_turn.turn_id, new_turn.turn_id) or !eq(old_turn.status, new_turn.status) or old_turn.crew != new_turn.crew or (old.approval == null) != (new.approval == null)) return true;
+        // Opening a chat also hides its own unread mark.
+        if (old.focused != new.focused) return true;
+        if (!new.focused and !chat.active(new) and chat.activityMs(old) != chat.activityMs(new)) return true;
     }
     return false;
 }
@@ -900,6 +911,8 @@ fn otherViewsChanged(before: *const State, after: *const State, host_changed: bo
     inline for (.{ "config", "sync", "chat", "attention", "manage" }) |name| {
         if (!state_clone.equal(@TypeOf(@field(before.*, name)), @field(before.*, name), @field(after.*, name))) return true;
     }
+    // The "needs you" set includes the companion crew's approvals.
+    if (!state_clone.equal(@TypeOf(before.companion.view.crew.links), before.companion.view.crew.links, after.companion.view.crew.links)) return true;
     // Composer send receipts can settle without changing the saved draft.
     for (after.receipts) |receipt| {
         const id = receipt.operation.intent_id;

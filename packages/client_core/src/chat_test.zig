@@ -1272,12 +1272,14 @@ fn agentsAsked(f: *Fixture) ![]const []const u8 {
 }
 /// Answers the agents request of one chat: `links` as JSON, null fails it.
 fn answerAgents(f: *Fixture, id: []const u8, links: ?[]const u8) !void {
+    _ = try agentsAnswered(f, id, links);
+}
+fn agentsAnswered(f: *Fixture, id: []const u8, links: ?[]const u8) !V {
     for (f.host.state.rpc.calls) |call| if (h.eq(call.method, "chat.links.list")) {
         const body = try h.parse(f.a(), try @import("auth.zig").decode64(f.a(), call.body_base64));
         if (!h.eq(p.s(p.get(body, "params"), "parent_thread_id"), id)) continue;
         const answer = if (links) |v| try std.fmt.allocPrint(f.a(), "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"links\":{s}}}}}", .{ call.id, v }) else try std.fmt.allocPrint(f.a(), "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":\"internal\",\"message\":\"no\"}}}}", .{call.id});
-        _ = try f.event("http_response", .{ .effect_id = try f.a().dupe(u8, call.effect_id), .generation = try std.fmt.allocPrint(f.a(), "{d}", .{f.host.state.generation}), .status = 200, .headers = .{}, .body_base64 = try rpc.encodeBase64(f.a(), answer), .@"error" = @as(?u8, null) });
-        return;
+        return f.event("http_response", .{ .effect_id = try f.a().dupe(u8, call.effect_id), .generation = try std.fmt.allocPrint(f.a(), "{d}", .{f.host.state.generation}), .status = 200, .headers = .{}, .body_base64 = try rpc.encodeBase64(f.a(), answer), .@"error" = @as(?u8, null) });
     };
     return error.MissingRequest;
 }
@@ -1378,8 +1380,10 @@ test "a failed chat of unknown origin has every open chat asked once for its age
     try expect((try agentsAsked(&f)).len == 3);
     try answerAgents(&f, "chat-0", "[]");
     try expect(attention.lastFailure(&f.host.state) != null);
-    try answerAgents(&f, "chat-1", "[{\"link_id\":\"a\",\"local_thread_id\":\"a\",\"status\":\"failed\"}]");
+    const found = try agentsAnswered(&f, "chat-1", "[{\"link_id\":\"a\",\"local_thread_id\":\"a\",\"status\":\"failed\"}]");
     try expect(attention.lastFailure(&f.host.state) == null);
+    // It leaves the failed chats on screen at once.
+    try expect(scopeReads(found, "attention") == 1);
     try answerAgents(&f, thread, "[]");
     // Its own failure: nothing explains it, and nobody is asked twice.
     entries[0].thread_id = "chat-0";

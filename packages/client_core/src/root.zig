@@ -159,6 +159,7 @@ test {
     _ = @import("rpc_test.zig");
     _ = @import("allowlist_test.zig");
     _ = @import("sync_test.zig");
+    _ = @import("soak_test.zig");
     _ = @import("terminal_test.zig");
     _ = @import("chat_test.zig");
     _ = @import("subagent.zig");
