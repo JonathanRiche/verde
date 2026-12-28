@@ -588,6 +588,11 @@ internal fun CompanionConversation(model: TranscriptModel, active: CompanionEntr
     onOpenCrewChat: ((workspaceId: String, threadId: String) -> Unit)? = null,
     workspaceLabels: Map<String, String> = emptyMap()) {
     ChatVisibility(model, throughCalls = true)
+    // The share sheet added to this chat's unsent draft: say so, also when the conversation was on screen already.
+    val shared by SharedDraftHandoff.waiting.collectAsState()
+    LaunchedEffect(model, shared) {
+        if (SharedDraftHandoff.take(model.mediaOrigin.hostId, model.workspaceId, model.threadId)) model.composer.showNotice(ADDED_TO_DRAFT)
+    }
     // Collected here, not by the screen around it: each streamed delta recomposes only the conversation.
     val state by model.state.collectAsState()
     val rows = remember(state.thread) {

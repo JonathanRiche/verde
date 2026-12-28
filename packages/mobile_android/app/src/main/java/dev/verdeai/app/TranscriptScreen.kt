@@ -202,6 +202,8 @@ internal fun ThreadRoute(hosts: HostsModel, browse: BrowseModel, manage: ManageM
     LaunchedEffect(model) { PromptHandoff.take(targetHost, workspaceId, threadId)?.let(model.composer::ask) }
     // A Changes-view Comment arrives as draft text: appended and focused, never sent.
     LaunchedEffect(model) { CommentHandoff.take(targetHost, workspaceId, threadId)?.let(model.composer::appendComment) }
+    // The share sheet already added to the core's draft; it always opens the chat anew, with its own model.
+    LaunchedEffect(model) { if (SharedDraftHandoff.take(targetHost, workspaceId, threadId)) model.composer.showNotice(ADDED_TO_DRAFT) }
     TranscriptScreen(model, title, onBack, onHosts, { targetHost?.let(hosts::retry); browse.refresh() }, onCitation,
         onMention = onMention,
         canEditThread = manageState.view?.can_create_threads == true, onThreadAction = onThreadAction,

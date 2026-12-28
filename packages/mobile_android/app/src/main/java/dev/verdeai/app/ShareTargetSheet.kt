@@ -30,13 +30,16 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import dev.verdeai.core.*
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
 import java.util.Base64
 import java.util.UUID
@@ -74,6 +77,7 @@ internal fun ShareTargetSheet(
     var sending by remember(batch.id) { mutableStateOf(false) }
     var sendError by remember(batch.id) { mutableStateOf<String?>(null) }
     val issueBanner = remember(batch.issues) { formatShareIssues(batch.issues) }
+    val leftover = remember(batch.id) { mutableMapOf<String, String>() }
     val scope = rememberCoroutineScope()
 
     Dialog(
@@ -274,7 +278,7 @@ internal fun ShareTargetSheet(
                                 sending = true
                                 sendError = null
                                 scope.launch {
-                                    val error = sendSharedBatch(hosts, target, message.trim(), items)
+                                    val error = sendSharedBatch(hosts, target, message.trim(), items, leftover)
                                     sending = false
                                     if (error == null) {
                                         onSent(target)
@@ -486,16 +490,28 @@ private fun ShareAttachmentStrip(
     }
 }
 
+/** The draft's text, a blank line, then the shared message; just the one that isn't empty otherwise. */
+internal fun sharedDraftText(draft: String, message: String): String = when {
+    message.isEmpty() -> draft
+    draft.isBlank() -> message
+    else -> draft.trimEnd() + "\n\n" + message
+}
+
 /**
  * Sends a staged share batch to [dest] through that host's `CoreHost` using the same
  * `thread_open` -> `draft_attachment_chunk` -> `draft_set` -> `send`/`followup_submit` protocol
- * as the regular composer. Returns null on success or a user-facing error message.
+ * as the regular composer. A chat with an unsent draft gets the message and files added to that
+ * draft instead, and nothing is sent. Returns null on success or a user-facing error message.
+ *
+ * [leftover]: draft revisions, by destination, that this share left behind when it couldn't be sent.
+ * They hold its own message and files, so trying again replaces them instead of adding to them.
  */
 internal suspend fun sendSharedBatch(
     hosts: HostsModel,
     dest: ShareDestination,
     text: String,
     items: List<StagedShareItem>,
+    leftover: MutableMap<String, String> = mutableMapOf(),
 ): String? {
     val core = hosts.core(dest.hostId) ?: return "Couldn't reach ${dest.hostLabel}."
     val composerSelector = chatSelector("composer", dest.workspaceId, dest.threadId)
@@ -523,23 +539,58 @@ internal suspend fun sendSharedBatch(
         return "${dest.hostLabel} is offline. Connect and try again."
     }
 
+    fun isLeftover(view: ChatComposerView) = leftover[dest.key] == view.draft.revision
+    fun hasDraft(view: ChatComposerView) = !isLeftover(view) &&
+        (view.draft.text.isNotBlank() || view.draft.attachments.isNotEmpty() || view.reply != null)
+    // Why a draft can't be decided on yet; until the host answers, a message on its way still is the draft.
+    fun undecided(view: ChatComposerView): String? = when {
+        view.send_operation?.state == "pending" -> "${dest.title} is still sending your last message. Try again in a moment."
+        view.draft.persisted || isLeftover(view) -> null
+        else -> "Couldn't read your draft in ${dest.title}. Open that chat and try again."
+    }
+    undecided(initialComposer)?.let { return it }
+
+    // Checked before any file is handed over: over a limit, the draft and the core's files stay as they are.
+    val addingToDraft = hasDraft(initialComposer)
+    val already = initialComposer.draft.attachments.map { it.local_id }.toSet()
+    val newItems = if (addingToDraft) items.filter { it.id !in already } else items
+    if (addingToDraft && already.size + newItems.size > AttachmentSupport.MAX_ITEMS) {
+        return "Your draft in ${dest.title} already has ${already.size} of the ${AttachmentSupport.MAX_ITEMS} attachments a message can have. Remove some and try again."
+    }
+    var totalBytes = initialComposer.draft.attachments.sumOf { it.byte_size.toLongOrNull() ?: 0L }
+    val staged = mutableListOf<String>()
+    // Not added: frees the files handed over for it, unless a draft holds them after all.
+    suspend fun notAdded(message: String): String {
+        if (!addingToDraft || staged.isEmpty()) return message
+        val held = queryShareComposer(core, composerSelector)?.draft?.attachments?.map { it.local_id } ?: return message
+        for (id in staged) if (id !in held) try {
+            core.send { n, w -> EventDraftAttachmentChunk(now_ms = n, wall_time_ms = w, local_id = id, offset = 0uL, data_base64 = "") }
+        } catch (e: CancellationException) { throw e } catch (_: Exception) { }
+        return message
+    }
+
     // Stream each attachment into client_core's blob store (or inline if small) and build draft inputs.
     val inputs = mutableListOf<AttachmentInput>()
-    for (item in items) {
+    for (item in newItems) {
         val bytes = withContext(Dispatchers.IO) { item.readBytes() }
-        if (bytes.isEmpty()) return "Couldn't read ${item.name}."
+        if (bytes.isEmpty()) return notAdded("Couldn't read ${item.name}.")
         if (bytes.size.toLong() > AttachmentSupport.MAX_FILE_BYTES) {
-            return "${item.name} is over the 25 MB limit."
+            return notAdded("${item.name} is over the 25 MB limit.")
+        }
+        totalBytes += bytes.size
+        if (addingToDraft && totalBytes > AttachmentSupport.MAX_DRAFT_BYTES) {
+            return notAdded("Your draft in ${dest.title} and these files are over 100 MB together. Remove some and try again.")
         }
         val b64 = if (bytes.size <= AttachmentSupport.INLINE_THRESHOLD_BYTES) {
             withContext(Dispatchers.Default) { Base64.getEncoder().encodeToString(bytes) }
         } else {
+            staged += item.id
             try {
                 stageDraftAttachmentBytes(core, item.id, bytes)
             } catch (_: CoreInputRejected) {
-                return "${item.name} is too large to stage on the phone."
+                return notAdded("${item.name} is too large to stage on the phone.")
             } catch (_: Exception) {
-                return "Couldn't stage ${item.name}."
+                return notAdded("Couldn't stage ${item.name}.")
             }
             ""
         }
@@ -550,6 +601,36 @@ internal suspend fun sendSharedBatch(
             byte_size = bytes.size.toString(),
             bytes_base64 = b64,
         )
+    }
+
+    // Handing the files over takes a while: decide on the draft as the core has it now.
+    val composer = awaitComposerReady(core, composerSelector) ?: return notAdded("Couldn't attach files to that chat.")
+    undecided(composer)?.let { return notAdded(it) }
+    if (hasDraft(composer)) {
+        // What the draft already has goes back by reference (no bytes): the core keeps it, and the reply quote.
+        val kept = composer.draft.attachments.map {
+            AttachmentInput(local_id = it.local_id, name = it.name, mime = it.mime, byte_size = it.byte_size, bytes_base64 = "")
+        }
+        val keptIds = kept.map { it.local_id }.toSet()
+        val addedBefore = items.any { it.id in keptIds }
+        val op = dispatchAndAwait(core) { id, n, w ->
+            EventDraftSet(
+                now_ms = n,
+                wall_time_ms = w,
+                intent_id = id,
+                workspace_id = dest.workspaceId,
+                thread_id = dest.threadId,
+                text = if (addedBefore) composer.draft.text else sharedDraftText(composer.draft.text, text),
+                attachments = kept + inputs.filter { it.local_id !in keptIds },
+            )
+        }
+        if (op == null || op.state == "failed") {
+            return notAdded(if (op?.error?.code == "resource_limit" || op?.error == null)
+                "This doesn't fit in your draft in ${dest.title}, so nothing was added. Shorten the message or remove a file."
+                else composerError(op?.error) ?: "Couldn't add this to your draft in ${dest.title}.")
+        }
+        SharedDraftHandoff.put(dest.hostId, dest.workspaceId, dest.threadId)
+        return null
     }
 
     // Apply draft_set with all shared attachments and optional user message.
@@ -563,12 +644,14 @@ internal suspend fun sendSharedBatch(
             text = text,
             attachments = inputs,
         )
-    } ?: return "Couldn't attach files to that chat."
+    }
+    val updatedComposer = queryShareComposer(core, composerSelector) ?: composer
+    leftover[dest.key] = updatedComposer.draft.revision
+    if (draftOp == null) return "Couldn't attach files to that chat."
     if (draftOp.state == "failed") {
         return composerError(draftOp.error) ?: "Couldn't attach files to that chat."
     }
 
-    val updatedComposer = decodeShareComposer(core, composerSelector) ?: initialComposer
     val revision = updatedComposer.draft.revision
     val threadView = decodeShareThread(core, threadSelector)
     // A finished turn stays on the view; only a live one takes a queued follow-up.
@@ -602,26 +685,22 @@ internal suspend fun sendSharedBatch(
     return null
 }
 
+/** The core's own composer view once its draft is saved and no message is on its way; whatever it is after 6 s. */
 private suspend fun awaitComposerReady(core: CoreHost, selector: String): ChatComposerView? {
-    decodeShareComposer(core, selector)?.takeIf { it.draft.persisted }?.let { return it }
-    return try {
-        withTimeout(6_000L) {
-            core.views.filterNotNull().first { map ->
-                val raw = map[selector] ?: return@first false
-                val view = try { CoreJson.decodeFromJsonElement<ComposerQuery>(raw).data } catch (_: Exception) { null }
-                view != null && view.draft.persisted
-            }
-            decodeShareComposer(core, selector)
+    var view = queryShareComposer(core, selector)
+    withTimeoutOrNull(6_000L) {
+        while (view?.draft?.persisted != true || view?.send_operation?.state == "pending") {
+            delay(60)
+            view = queryShareComposer(core, selector)
         }
-    } catch (_: TimeoutCancellationException) {
-        decodeShareComposer(core, selector)
     }
+    return view
 }
 
-private suspend fun decodeShareComposer(core: CoreHost, selector: String): ChatComposerView? {
-    val raw = core.views.value[selector] ?: try { core.query(selector) } catch (_: Exception) { null }
-    return raw?.let { try { CoreJson.decodeFromJsonElement<ComposerQuery>(it).data } catch (_: Exception) { null } }
-}
+/** Asked of the core each time: `core.views` may still be an older one. */
+private suspend fun queryShareComposer(core: CoreHost, selector: String): ChatComposerView? = try {
+    CoreJson.decodeFromJsonElement<ComposerQuery>(core.query(selector)).data
+} catch (e: CancellationException) { throw e } catch (_: Exception) { null }
 
 private suspend fun decodeShareThread(core: CoreHost, selector: String): ChatThreadView? {
     val raw = core.views.value[selector] ?: try { core.query(selector) } catch (_: Exception) { null }

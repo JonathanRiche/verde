@@ -12,6 +12,9 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import androidx.test.core.app.ApplicationProvider
 import dev.verdeai.core.*
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
@@ -254,12 +257,13 @@ class ShareTargetTest {
         compose.onNodeWithText("PDF · 2.0 MB").assertIsDisplayed()
     }
 
-    /**
-     * A chat keeps its last turn after the reply ended: sharing there sends a message, and only a
-     * reply still going (one waiting for approval too) gets a queued follow-up.
-     */
-    @Test
-    fun sharingQueuesAFollowupOnlyWhileTheChatIsReplying() {
+    // ---- Sending ----
+
+    private val chat = ShareDestination("alpha", "Studio", WS, THREAD, "Chat", "")
+
+    /** Runs [body] with one ready host over [ShareCore]. */
+    private fun sharing(body: suspend CoroutineScope.(ShareCore, HostsModel) -> Unit) {
+        SharedDraftHandoff.clear()
         val store = object : SecureStore {
             override suspend fun get(key: String): String? = if (key == HostsModel.CATALOG_KEY)
                 CoreJson.encodeToString(HostCatalog(listOf(SavedHost("alpha", "Studio")), "alpha")) else null
@@ -276,38 +280,172 @@ class ShareTargetTest {
         })[HostsModel::class.java]
         try {
             compose.waitUntil(5000) { shadowOf(Looper.getMainLooper()).idle(); hosts.currentCoreOrNull("alpha") != null }
-            val chat = ShareDestination("alpha", "Studio", "chat-fixture-ws", "chat-fixture-thread", "Chat", "")
-            val statuses = listOf(
-                null to false, "completed" to false, "failed" to false, "aborted" to false, "interrupted" to false,
-                "working" to true, "waiting" to true, "accepted" to true, "running" to true, "waiting_approval" to true,
-            )
-            for ((status, queued) in statuses) {
-                core.turnStatus = status
-                core.submitted.clear()
-                assertNull("$status", runBlocking { sendSharedBatch(hosts, chat, "Look at this", emptyList()) })
-                val sent = core.submitted.single()
-                assertEquals("$status", queued, sent is EventFollowupSubmit && sent.kind == EventFollowupSubmitKind.queue)
-            }
+            runBlocking { body(core, hosts) }
         } finally {
             models.clear()
         }
     }
 
-    /** One ready host with the d06 chat, whose turn has [turnStatus]; every intent succeeds at once. */
+    private fun shared(vararg sizes: Int) = sizes.mapIndexed { i, size ->
+        StagedShareItem("shared-$i", "$i.pdf", "application/pdf", AttachmentKind.PDF, size.toLong(), null, ByteArray(size) { 0x25 })
+    }
+    private fun mine(count: Int) = List(count) { ChatAttachment("mine-$it", "mine-$it.pdf", "application/pdf", "3") }
+    private fun toldChat() = SharedDraftHandoff.take("alpha", WS, THREAD)
+
+    /**
+     * A chat keeps its last turn after the reply ended: sharing there sends a message, and only a
+     * reply still going (one waiting for approval too) gets a queued follow-up.
+     */
+    @Test
+    fun sharingQueuesAFollowupOnlyWhileTheChatIsReplying() = sharing { core, hosts ->
+        val statuses = listOf(
+            null to false, "completed" to false, "failed" to false, "aborted" to false, "interrupted" to false,
+            "working" to true, "waiting" to true, "accepted" to true, "running" to true, "waiting_approval" to true,
+        )
+        for ((status, queued) in statuses) {
+            core.turnStatus = status
+            core.submitted.clear()
+            assertNull("$status", sendSharedBatch(hosts, chat, "Look at this", shared(3)))
+            val sent = core.submitted.single()
+            assertEquals("$status", queued, sent is EventFollowupSubmit && sent.kind == EventFollowupSubmitKind.queue)
+            assertEquals("$status", "Look at this", core.drafts.last().text)
+            assertFalse("$status", toldChat())
+        }
+    }
+
+    @Test
+    fun sharedTextGoesBelowTheDraft() {
+        assertEquals("Mine\n\nShared", sharedDraftText("Mine", "Shared"))
+        assertEquals("Mine\n\nShared", sharedDraftText("Mine\n", "Shared"))
+        assertEquals("Mine\n", sharedDraftText("Mine\n", ""))
+        assertEquals("Shared", sharedDraftText(" \n", "Shared"))
+        assertEquals("", sharedDraftText("", ""))
+    }
+
+    @Test
+    fun sharingIntoAChatWithADraftAddsToItAndSendsNothing() {
+        for (status in listOf(null, "running")) sharing { core, hosts ->
+            core.turnStatus = status
+            core.draft = ChatDraft("7", "My unsent words", emptyList(), true)
+            assertNull(sendSharedBatch(hosts, chat, "Look at this", shared(3)))
+            assertTrue(core.submitted.isEmpty())
+            val draft = core.drafts.single()
+            assertEquals("My unsent words\n\nLook at this", draft.text)
+            assertEquals(listOf("shared-0"), draft.attachments.map { it.local_id })
+            assertTrue(toldChat())
+        }
+    }
+
+    /** The draft's own files go back by reference: the core keeps their bytes. */
+    @Test
+    fun sharingKeepsTheDraftsAttachments() = sharing { core, hosts ->
+        core.draft = ChatDraft("7", "", mine(2), true)
+        assertNull(sendSharedBatch(hosts, chat, "", shared(3)))
+        assertTrue(core.submitted.isEmpty())
+        val draft = core.drafts.single()
+        assertEquals("", draft.text)
+        assertEquals(listOf("mine-0", "mine-1", "shared-0"), draft.attachments.map { it.local_id })
+        assertEquals(listOf(true, true, false), draft.attachments.map { it.bytes_base64.isEmpty() })
+        assertTrue(toldChat())
+    }
+
+    @Test
+    fun aReplyQuoteAloneIsADraftToo() = sharing { core, hosts ->
+        core.reply = ChatReply("m1", "Done.")
+        assertNull(sendSharedBatch(hosts, chat, "Look at this", shared(3)))
+        assertTrue(core.submitted.isEmpty())
+        assertEquals("Look at this", core.drafts.single().text)
+        assertTrue(toldChat())
+    }
+
+    @Test
+    fun aShareThatDoesNotFitLeavesTheDraftAlone() = sharing { core, hosts ->
+        core.draft = ChatDraft("7", "Mine", mine(15), true)
+        val error = sendSharedBatch(hosts, chat, "Look at this", shared(3, 3))
+        assertTrue("$error", error.orEmpty().contains("15 of the 16"))
+        assertTrue(core.submitted.isEmpty())
+        assertTrue(core.drafts.isEmpty())
+        assertFalse(toldChat())
+    }
+
+    /** The core itself may refuse, for the draft or for a file's bytes: an error, and nothing changed. */
+    @Test
+    fun aRefusedShareLeavesTheDraftAlone() = sharing { core, hosts ->
+        val before = ChatDraft("7", "Mine", mine(1), true)
+        core.draft = before
+        core.refuse = true
+        assertNotNull(sendSharedBatch(hosts, chat, "Look at this", shared(AttachmentSupport.INLINE_THRESHOLD_BYTES + 1)))
+        assertTrue(sendSharedBatch(hosts, chat, "Look at this", shared(3)).orEmpty().contains("nothing was added"))
+        assertEquals(before, core.draft)
+        assertTrue(core.submitted.isEmpty())
+        assertFalse(toldChat())
+    }
+
+    /** A share that couldn't be sent stays behind as the draft; trying again sends it, not a second copy. */
+    @Test
+    fun tryingAgainAfterAFailedSendStillSends() = sharing { core, hosts ->
+        val leftover = mutableMapOf<String, String>()
+        core.failSends = true
+        assertNotNull(sendSharedBatch(hosts, chat, "Look at this", shared(3), leftover))
+        core.failSends = false
+        assertNull(sendSharedBatch(hosts, chat, "Look at this", shared(3), leftover))
+        assertEquals(2, core.submitted.size)
+        assertEquals(listOf("Look at this", "Look at this"), core.drafts.map { it.text })
+        assertEquals(listOf("shared-0"), core.drafts.last().attachments.map { it.local_id })
+    }
+
+    /** Until the host answers, the draft is the message on its way: sharing waits for it. */
+    @Test
+    fun sharingWaitsForAMessageOnItsWay() = sharing { core, hosts ->
+        core.draft = ChatDraft("7", "On its way", emptyList(), true)
+        core.sending = true
+        val share = async { sendSharedBatch(hosts, chat, "Look at this", shared(3)) }
+        delay(300)
+        assertTrue(core.drafts.isEmpty())
+        core.draft = ChatDraft("8", "", emptyList(), true)
+        core.sending = false
+        assertNull(share.await())
+        assertEquals("Look at this", core.drafts.single().text)
+        assertEquals(1, core.submitted.size)
+    }
+
+    /** One ready host with the d06 chat, whose turn has [turnStatus]. Drafts are kept and cleared by a send like the core's. */
     private class ShareCore : CoreBridge {
         @Volatile var turnStatus: String? = null
+        @Volatile var draft = ChatDraft("0", "", emptyList(), true)
+        @Volatile var reply: ChatReply? = null
+        /** An earlier message still waits for the host's answer. */
+        @Volatile var sending = false
+        @Volatile var failSends = false
+        /** No room for more: a draft or a file's bytes are refused as a whole. */
+        @Volatile var refuse = false
+        val drafts = CopyOnWriteArrayList<EventDraftSet>()
         val submitted = CopyOnWriteArrayList<Event>()
         private val operations = CopyOnWriteArrayList<Operation>()
         private var sequence = 0
         private val row = HostView("alpha", "Studio", null, "rt-alpha", null, "ready", Lifecycle.foreground, "paired", "ready",
             emptyList(), emptyList(), null, null, false, null)
 
+        private fun submit(event: Event, id: String) {
+            submitted += event
+            if (failSends) { operations += Operation(id, "failed", LocalError(code = "offline", message = "")); return }
+            draft = ChatDraft(draft.revision + "'", "", emptyList(), true)
+            reply = null
+            operations += Operation(id, "succeeded", null)
+        }
+
         override fun create(config: ByteArray) = 1L
         override fun handle(host: Long, event: ByteArray): ByteArray {
             when (val e = CoreJson.decodeFromString<Event>(event.decodeToString())) {
-                is EventDraftSet -> operations += Operation(e.intent_id, "succeeded", null)
-                is EventSend -> { submitted += e; operations += Operation(e.intent_id, "succeeded", null) }
-                is EventFollowupSubmit -> { submitted += e; operations += Operation(e.intent_id, "succeeded", null) }
+                is EventDraftAttachmentChunk -> if (refuse && e.data_base64.isNotEmpty()) throw CoreFailure(5)
+                is EventDraftSet -> {
+                    if (refuse) throw CoreFailure(5)
+                    drafts += e
+                    draft = ChatDraft(e.intent_id, e.text, e.attachments.map { ChatAttachment(it.local_id, it.name, it.mime, it.byte_size) }, true)
+                    operations += Operation(e.intent_id, "succeeded", null)
+                }
+                is EventSend -> submit(e, e.intent_id)
+                is EventFollowupSubmit -> submit(e, e.intent_id)
                 else -> Unit
             }
             return CoreJson.encodeToString(EffectBatch(1, "1", listOf(
@@ -315,17 +453,27 @@ class ShareTargetTest {
         }
         override fun query(host: Long, selector: String): ByteArray = when {
             selector == "operations" -> CoreJson.encodeToString(OperationsQuery(1, "1", OperationsView(operations.toList()), null))
-            selector.startsWith("composer:") -> fixture("composer-idle")
+            selector.startsWith("composer:") -> composer()
             selector.startsWith("thread:") -> thread()
             else -> CoreJson.encodeToString(HostsQuery(1, "1", HostsView(listOf(row), emptyList()), null))
         }.encodeToByteArray()
         override fun free(host: Long) {}
 
+        private fun composer(): String {
+            val query = CoreJson.decodeFromString<ComposerQuery>(fixture("composer-idle"))
+            return CoreJson.encodeToString(query.copy(data = query.data!!.copy(draft = draft, reply = reply,
+                send_operation = if (sending) Operation("earlier", "pending", null) else null)))
+        }
         private fun thread(): String {
             val query = CoreJson.decodeFromString<ThreadQuery>(fixture("thread-running"))
             val data = query.data!!
             return CoreJson.encodeToString(query.copy(data = data.copy(turn = turnStatus?.let { data.turn!!.copy(status = it) })))
         }
         private fun fixture(name: String) = ShareTargetTest::class.java.getResource("/fixtures/d06/$name.json")!!.readText()
+    }
+
+    private companion object {
+        const val WS = "chat-fixture-ws"
+        const val THREAD = "chat-fixture-thread"
     }
 }
