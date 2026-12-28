@@ -154,7 +154,7 @@ internal fun markdownChunks(text: String, maxBytes: Int = MARKDOWN_CHUNK_BYTES):
                 if (lines[i - 1].trim().isEmpty()) lastBlankSplit = i
                 lastOutsideFence = i
             }
-            if (chunkBytes > 0 && chunkBytes + bytes > maxBytes) {
+            if (i > chunkStart && chunkBytes + bytes > maxBytes) {
                 val safeSplit = lastHeadingSplit ?: lastBlankSplit ?: lastOutsideFence
                 if (safeSplit != null && safeSplit > chunkStart) {
                     splitAt = safeSplit
