@@ -2185,17 +2185,27 @@ fn receiveTail(tx: *h.Transaction, i: usize, result: V) E!void {
         }
         // Coalesce consecutive `assistant_delta` chunks into one event so long streaming turns
         // stay O(bursts) instead of O(tokens) across `state_clone` and `transcript_apply`.
+        // Cap coalesced chunks well below `h.MAX_HTTP_INPUT` so large replies never drop prior text.
         if (eq(kind, "assistant_delta")) {
             if (p.get(decoded, "text") == .string) {
                 const chunk = decoded.object.get("text").?.string;
+                const max_coalesced_bytes: usize = 3 * 1024 * 1024;
                 if (chunk.len > 0) {
                     if (!has_pending_delta and events_list.items.len > 0 and eq(events_list.items[events_list.items.len - 1].kind, "assistant_delta")) {
-                        const prev = events_list.pop().?;
-                        if (h.parseLimit(tx.allocator(), prev.payload_json, h.MAX_HTTP_INPUT)) |prev_decoded| {
-                            if (p.get(prev_decoded, "text") == .string) {
-                                try pending_delta.appendSlice(tx.allocator(), prev_decoded.object.get("text").?.string);
-                            }
-                        } else |e| if (e == error.OutOfMemory) return e;
+                        const prev = events_list.items[events_list.items.len - 1];
+                        if (prev.payload_json.len <= h.MAX_HTTP_INPUT and prev.payload_json.len +| chunk.len <= max_coalesced_bytes) {
+                            if (h.parseLimit(tx.allocator(), prev.payload_json, h.MAX_HTTP_INPUT)) |prev_decoded| {
+                                if (p.get(prev_decoded, "text") == .string) {
+                                    _ = events_list.pop();
+                                    try pending_delta.appendSlice(tx.allocator(), prev_decoded.object.get("text").?.string);
+                                }
+                            } else |e| if (e == error.OutOfMemory) return e;
+                        }
+                    }
+                    if (has_pending_delta and pending_delta.items.len +| chunk.len > max_coalesced_bytes) {
+                        try events_list.append(tx.allocator(), .{ .kind = "assistant_delta", .payload_json = try h.encode(tx.allocator(), .{ .text = pending_delta.items }) });
+                        pending_delta.clearRetainingCapacity();
+                        has_pending_delta = false;
                     }
                     try pending_delta.appendSlice(tx.allocator(), chunk);
                     has_pending_delta = true;
@@ -2206,18 +2216,18 @@ fn receiveTail(tx: *h.Transaction, i: usize, result: V) E!void {
             continue;
         }
         if (has_pending_delta) {
-            events_list.appendAssumeCapacity(.{ .kind = "assistant_delta", .payload_json = try h.encode(tx.allocator(), .{ .text = pending_delta.items }) });
+            try events_list.append(tx.allocator(), .{ .kind = "assistant_delta", .payload_json = try h.encode(tx.allocator(), .{ .text = pending_delta.items }) });
             pending_delta.clearRetainingCapacity();
             has_pending_delta = false;
         }
         // Keep unknown provider events readable rather than silently dropping them.
         const known = eq(kind, "message") or eq(kind, "steer") or eq(kind, "tool_call") or eq(kind, "diff");
-        events_list.appendAssumeCapacity(.{ .kind = if (known) kind else "message", .payload_json = if (known) payload else try h.encode(tx.allocator(), .{ .title = kind, .body = if (p.s(decoded, "text").len > 0) p.s(decoded, "text") else payload }) });
+        try events_list.append(tx.allocator(), .{ .kind = if (known) kind else "message", .payload_json = if (known) payload else try h.encode(tx.allocator(), .{ .title = kind, .body = if (p.s(decoded, "text").len > 0) p.s(decoded, "text") else payload }) });
         events_mutated = true;
         t.after_seq = seq;
     }
     if (has_pending_delta) {
-        events_list.appendAssumeCapacity(.{ .kind = "assistant_delta", .payload_json = try h.encode(tx.allocator(), .{ .text = pending_delta.items }) });
+        try events_list.append(tx.allocator(), .{ .kind = "assistant_delta", .payload_json = try h.encode(tx.allocator(), .{ .text = pending_delta.items }) });
     }
     t.events = events_list.items;
     t.retry_count = 0;

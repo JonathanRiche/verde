@@ -5144,3 +5144,40 @@ test "dismissing or cancelling a follow-up drops unreferenced draft attachment b
     while (f.host.state.chat.threads[0].storage_id != null) _ = try f.storage(null, false);
     try expect(f.host.blobs.get("draft:followup-blob") == null);
 }
+
+test "receiveTail preserves oversized prior assistant_delta instead of dropping it" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    try f.seedTurn();
+
+    // Exceeds `h.MAX_HTTP_INPUT` so the old code's pop + `parseLimit` dropped all prior text.
+    const big_len: usize = h.MAX_HTTP_INPUT + 64;
+    const big_text = try f.a().alloc(u8, big_len);
+    @memset(big_text, 'x');
+    const big_payload = try h.encode(f.a(), .{ .text = big_text });
+    {
+        var tx = try h.Transaction.init(&f.host);
+        defer tx.deinit();
+        tx.state.chat.threads[0].events = &.{.{ .kind = "assistant_delta", .payload_json = big_payload }};
+        tx.state.chat.threads[0].after_seq = 1;
+        std.testing.allocator.free(try tx.commit(&f.host, std.testing.allocator));
+    }
+
+    try f.tail(.{
+        .status = "running",
+        .user_message_id = "u1",
+        .user_prompt = "hi",
+        .events = .{.{ .seq = 2, .kind = "assistant_delta", .payload_json = "{\"text\":\"tail\"}" }},
+        .has_more_events = false,
+    });
+    try expect(f.host.state.chat.threads[0].events.len == 2);
+    var found_assistant = false;
+    for (f.host.state.chat.threads[0].overlay) |row| if (h.eq(row.role, "assistant")) {
+        try expect(row.body.len == big_len + 4);
+        try expect(row.body[0] == 'x');
+        try expect(std.mem.endsWith(u8, row.body, "tail"));
+        found_assistant = true;
+    };
+    try expect(found_assistant);
+}
