@@ -51,6 +51,7 @@ import dev.verdeai.core.ChatLinkedAgent
 import dev.verdeai.core.CompanionAvatarRing
 import dev.verdeai.core.CompanionLinkHost
 import dev.verdeai.core.FileCitation
+import dev.verdeai.core.JniCoreBridge
 import dev.verdeai.core.MentionRef
 import dev.verdeai.core.MentionRefKind
 import dev.verdeai.core.Pane
@@ -356,7 +357,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
     }?.let { a ->
         val thHost = targetCompanionHost!!
         viewModel<TranscriptModel>(key = "companion:$thHost:${a.workspace_id}:${a.thread_id}",
-            factory = viewModelFactory { initializer { TranscriptModel(hosts, browse.state, a.workspace_id, a.thread_id, targetHostId = thHost) } })
+            factory = viewModelFactory { initializer { TranscriptModel(hosts, browse.state, a.workspace_id, a.thread_id, targetHostId = thHost, directRender = JniCoreBridge::renderQuery) } })
     }
     // Flush any unsent draft immediately when switching companions or hosts so each home stays isolated.
     DisposableEffect(companionTranscript) {

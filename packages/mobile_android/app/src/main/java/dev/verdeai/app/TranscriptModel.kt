@@ -157,6 +157,8 @@ internal class TranscriptModel(
     val threadId: String,
     private val unfocusDelayMs: Long = UNFOCUS_DELAY_MS,
     private val targetHostId: String? = null,
+    /** Renders while no host is connected; the app passes the core's stateless query. */
+    private val directRender: ((String) -> ByteArray)? = null,
 ) : ViewModel(), MarkdownSource {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     val threadSelector = chatSelector("thread", workspaceId, threadId)
@@ -569,39 +571,44 @@ internal class TranscriptModel(
     override fun cachedMarkdown(text: String): RenderResult<List<MarkdownNode>>? = renders.markdown[text]
     override suspend fun markdown(text: String): RenderResult<List<MarkdownNode>> = renders.markdown[text] ?: run {
         val result = utility<MarkdownQuery, List<MarkdownNode>>(buildJsonObject { put("utility", "markdown"); put("text", text) }.toString()) { it.data?.nodes }
-        result.also { renders.markdown[text] = it }
+        if (result != null) renders.markdown[text] = result
+        result ?: RenderResult(null)
     }
 
     /** Streaming tail render: uses `streaming: true` (stable hold + optimistic inline styles) and skips LRU cache insertion. */
     override suspend fun markdownStreaming(text: String): RenderResult<List<MarkdownNode>> =
-        renders.markdown[text] ?: utility<MarkdownQuery, List<MarkdownNode>>(
+        renders.markdown[text] ?: (utility<MarkdownQuery, List<MarkdownNode>>(
             buildJsonObject { put("utility", "markdown"); put("text", text); put("streaming", true) }.toString(),
-        ) { it.data?.nodes }
+        ) { it.data?.nodes } ?: RenderResult(null))
 
     override fun cachedHighlight(code: String, language: String): RenderResult<List<RenderSpan>>? = renders.highlight[language + "\u0000" + code]
     override suspend fun highlight(code: String, language: String): RenderResult<List<RenderSpan>> = renders.highlight[language + "\u0000" + code] ?: run {
         val result = utility<HighlightQuery, List<RenderSpan>>(buildJsonObject { put("utility", "highlight"); put("text", code); put("language", language) }.toString()) { it.data?.spans }
-        result.also { renders.highlight[language + "\u0000" + code] = it }
+        if (result != null) renders.highlight[language + "\u0000" + code] = result
+        result ?: RenderResult(null)
     }
 
     /** Streaming code-block highlight: skips LRU insertion so ephemeral code prefixes never evict settled blocks. */
     override suspend fun highlightStreaming(code: String, language: String): RenderResult<List<RenderSpan>> =
         renders.highlight[language + "\u0000" + code]
-            ?: utility<HighlightQuery, List<RenderSpan>>(
+            ?: (utility<HighlightQuery, List<RenderSpan>>(
                 buildJsonObject { put("utility", "highlight"); put("text", code); put("language", language) }.toString(),
-            ) { it.data?.spans }
+            ) { it.data?.spans } ?: RenderResult(null))
 
     fun cachedDiff(text: String): RenderResult<DiffView>? = renders.diff[text]
     suspend fun diff(text: String): RenderResult<DiffView> = renders.diff[text] ?: run {
         val result = utility<DiffQuery, DiffView>(buildJsonObject { put("utility", "diff"); put("text", text) }.toString()) { it.data }
-        result.also { renders.diff[text] = it }
+        if (result != null) renders.diff[text] = result
+        result ?: RenderResult(null)
     }
 
     /** D-07: locates each file record of a (possibly large) VERDE_DIFF_V2 body so files render one at a time. */
     fun cachedDiffIndex(text: String): RenderResult<DiffIndexView>? = renders.diffIndex[text]
     suspend fun diffIndex(text: String): RenderResult<DiffIndexView> = renders.diffIndex[text] ?: run {
         val selector = buildJsonObject { put("utility", "diff_index"); put("text", text) }.toString()
-        utility<DiffIndexQuery, DiffIndexView>(selector, MAX_INDEX_SELECTOR) { it.data }.also { renders.diffIndex[text] = it }
+        val result = utility<DiffIndexQuery, DiffIndexView>(selector, MAX_INDEX_SELECTOR) { it.data }
+        if (result != null) renders.diffIndex[text] = result
+        result ?: RenderResult(null)
     }
 
     /** Stateless `client_core` utility query (e.g. `mention_search`, `mention_expand`, `mention_parse`). */
@@ -611,9 +618,11 @@ internal class TranscriptModel(
         return try {
             if (host != null) {
                 host.renderQuery(selector)
+            } else if (directRender == null) {
+                null
             } else {
                 withContext(Dispatchers.Default) {
-                    CoreJson.parseToJsonElement(JniCoreBridge.renderQuery(selector).decodeToString())
+                    CoreJson.parseToJsonElement(directRender(selector).decodeToString())
                 }
             }
         } catch (e: CancellationException) {
@@ -623,13 +632,21 @@ internal class TranscriptModel(
         }
     }
 
-    private suspend inline fun <reified Q, T> utility(selector: String, limit: Int = MAX_RENDER_SELECTOR, crossinline data: (Q) -> T?): RenderResult<T> {
+    private suspend inline fun <reified Q, T> utility(selector: String, limit: Int = MAX_RENDER_SELECTOR, crossinline data: (Q) -> T?): RenderResult<T>? {
         if (selector.length > limit) return RenderResult(null)
-        val host = core ?: return RenderResult(null)
+        val host = core
         return try {
-            val response = host.renderQuery(selector)
+            val response = if (host != null) {
+                host.renderQuery(selector)
+            } else if (directRender == null) {
+                return null
+            } else {
+                withContext(Dispatchers.Default) {
+                    CoreJson.parseToJsonElement(directRender(selector).decodeToString())
+                }
+            }
             withContext(Dispatchers.Default) { RenderResult(data(CoreJson.decodeFromJsonElement<Q>(response))) }
-        } catch (e: CancellationException) { throw e } catch (_: Exception) { RenderResult(null) }
+        } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
     }
 
     override fun onCleared() {

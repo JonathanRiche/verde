@@ -16,6 +16,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import dev.verdeai.core.*
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -223,6 +224,37 @@ class ComposerMentionsTest {
         }
         compose.waitForIdle()
         compose.onNodeWithText("Ask @Moss today").assertIsDisplayed()
+    }
+
+    @Test fun markdownFallsBackToDirectRenderWhenCoreIsNullAndDoesNotCacheErrors() {
+        lateinit var model: TranscriptModel
+        var failNext = true
+        val nodes = listOf(
+            MarkdownNode("paragraph", 0uL, 7uL, children = listOf(MarkdownNode("text", 0uL, 7uL, text = "offline"))),
+        )
+        compose.runOnUiThread {
+            fun <T : ViewModel> factory(make: () -> T) = object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST") override fun <V : ViewModel> create(modelClass: Class<V>): V = make() as V
+            }
+            val hosts = ViewModelProvider(models, factory { HostsModel(store) { error("No host is opened") } })[HostsModel::class.java]
+            model = ViewModelProvider(models, factory {
+                TranscriptModel(hosts, MutableStateFlow(BrowseState(hostId = null)), WS, THREAD, directRender = {
+                    if (failNext) throw IllegalStateException("transient")
+                    CoreJson.encodeToString(MarkdownQuery(1, "1", MarkdownView(nodes), null)).encodeToByteArray()
+                })
+            })[TranscriptModel::class.java]
+        }
+
+        // A transient render error must not poison the LRU cache with RenderResult(null).
+        val failed = runBlocking { model.markdown("offline") }
+        assertNull(failed.value)
+        assertNull(model.cachedMarkdown("offline"))
+
+        // With core == null, directRender still parses Markdown and caches the successful AST.
+        failNext = false
+        val rendered = runBlocking { model.markdown("offline") }
+        assertEquals(nodes, rendered.value)
+        assertEquals(nodes, model.cachedMarkdown("offline")?.value)
     }
 
     // ---- ComposerModel & ChatComposer picker, chips, and submit expansion ----

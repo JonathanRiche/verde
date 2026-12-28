@@ -187,7 +187,7 @@ internal fun ThreadRoute(hosts: HostsModel, browse: BrowseModel, manage: ManageM
         }
     }
     val model: TranscriptModel = viewModel(key = "transcript:${targetHost}:$workspaceId:$threadId",
-        factory = viewModelFactory { initializer { TranscriptModel(hosts, browse.state, workspaceId, threadId, targetHostId = hostId?.takeIf { it.isNotEmpty() }) } })
+        factory = viewModelFactory { initializer { TranscriptModel(hosts, browse.state, workspaceId, threadId, targetHostId = hostId?.takeIf { it.isNotEmpty() }, directRender = JniCoreBridge::renderQuery) } })
     val workspaces = if (browseState.hostId == targetHost) browseState.workspaces?.items.orEmpty() else emptyList()
     val threads = workspaces.find { it.workspace_id == workspaceId }?.threads.orEmpty()
     // Child chats may live in another workspace; this workspace's threads win the lookup.
