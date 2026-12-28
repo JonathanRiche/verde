@@ -4626,7 +4626,10 @@ fn renderScheduleDetail(state: *runtime.AppState, detail: palette.Rect, clip: pa
     const s = companionScale();
     const chrome = theme.companionChrome();
     const stroke = snappedStroke(1.0 * s);
-    queueRect(state, .{ .x = detail.x + 10.0 * s, .y = @round(detail.y), .w = @max(detail.w - 20.0 * s, 0.0), .h = stroke }, color(hairline()));
+    const divider: palette.Rect = .{ .x = detail.x + 10.0 * s, .y = @round(detail.y), .w = @max(detail.w - 20.0 * s, 0.0), .h = stroke };
+    if (intersectRects(divider, clip)) |visible_divider| {
+        queueRect(state, visible_divider, color(hairline()));
+    }
     const blocks = expandedScheduleBlocks(state);
     const layout = scheduleDetailLayout(&blocks, detail.x, detail.y, detail.w);
     for (0..layout.count) |index| {
@@ -11682,4 +11685,28 @@ test "files tab opens rows from the keyboard, asks for more at the end, and repo
     _ = daemon_features.publish(.{ .known = true, .store = true });
     frame(&state);
     try expectSkillsText(&state, "Update Verde on this machine to see shared files.");
+}
+
+test "expanded schedule detail divider stays clipped to the list viewport" {
+    const allocator = std.testing.allocator;
+    theme.applyTheme(1.0);
+    var state: runtime.AppState = undefined;
+    try testState(allocator, &state);
+    defer deinitTestState(allocator, &state);
+
+    const clip: palette.Rect = .{ .x = 20.0, .y = 100.0, .w = 300.0, .h = 200.0 };
+    const scrolled_above: palette.Rect = .{ .x = 20.0, .y = 70.0, .w = 300.0, .h = 80.0 };
+    state.palette_overlay_batch.clear();
+    renderScheduleDetail(&state, scrolled_above, clip);
+    for (state.palette_overlay_batch.commands.items) |command| {
+        try std.testing.expect(command.rect.y >= clip.y);
+        try std.testing.expect(command.rect.y + command.rect.h <= clip.y + clip.h);
+    }
+
+    const inside: palette.Rect = .{ .x = 20.0, .y = 140.0, .w = 300.0, .h = 80.0 };
+    state.palette_overlay_batch.clear();
+    renderScheduleDetail(&state, inside, clip);
+    try std.testing.expect(state.palette_overlay_batch.commands.items.len >= 1);
+    const divider = state.palette_overlay_batch.commands.items[0].rect;
+    try std.testing.expect(divider.y >= clip.y and divider.y + divider.h <= clip.y + clip.h);
 }
