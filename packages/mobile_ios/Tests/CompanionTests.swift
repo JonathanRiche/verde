@@ -310,4 +310,25 @@ final class CompanionLookTests: XCTestCase {
         let list = CompanionList(companions: [CompanionRow(id: "x", name: "Juniper")])
         XCTAssertEqual(suggestCompanionName(taken: list, pick: { $0.first }), "Otto")
     }
+
+    func testCreatePreviewCaptionReflectsChosenWorkspaceScope() {
+        let appearance = CompanionAppearance(look: .cubby, shape: .hexagon, color: .auto)
+        let prefix = companionAppearanceCaption(appearance, matchTheme: true)
+        XCTAssertEqual(
+            companionCreatePreviewCaption(appearance, matchTheme: true, scope: .all, selectedWorkspaces: 0),
+            "\(prefix) · works across all your workspaces"
+        )
+        XCTAssertEqual(
+            companionCreatePreviewCaption(appearance, matchTheme: true, scope: .selected, selectedWorkspaces: 0),
+            "\(prefix) · pick at least one workspace"
+        )
+        XCTAssertEqual(
+            companionCreatePreviewCaption(appearance, matchTheme: true, scope: .selected, selectedWorkspaces: 1),
+            "\(prefix) · works in 1 selected workspace"
+        )
+        XCTAssertEqual(
+            companionCreatePreviewCaption(appearance, matchTheme: true, scope: .selected, selectedWorkspaces: 3),
+            "\(prefix) · works in 3 selected workspaces"
+        )
+    }
 }
