@@ -469,7 +469,9 @@ decision continuation once. An answer that a supervised chat saves with
 `resolve_decision` isn't routed: the result has `continuation_outcome:
 "not_sent"` and a `note` with the chat to send it to, and the supervised chat
 sends it with `send_chat_message`. View details uses the companion conversation
-and `context_message_id`. Unlinking or replacing a task retires its request.
+and `context_message_id`. A request stays open when the crew's turn ends or
+another one starts, until it is answered, dismissed or retired. Unlinking the
+chat retires it.
 
 For actions advertised by a card, submit `{id, answers: [], action}`.
 `snooze` hides the card for two hours. `dismiss` ends a request without

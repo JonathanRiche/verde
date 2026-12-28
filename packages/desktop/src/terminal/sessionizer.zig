@@ -16211,9 +16211,6 @@ fn commitChatTurnDurable(daemon: *Daemon, turn: *ChatTurn) !void {
     if (status == .completed and blocked_reason == null) {
         autoReviewConsumedChildren(service, arena, turn_id, nowMs(), &auto_reviewed);
     }
-    if (turn.task_owner != null and status == .completed and blocked_reason == null) {
-        _ = companion_decisions.retireCompletedCrewDecisions(service.store.conn, workspace_id, local_thread_id, finished_at_ms) catch {};
-    }
     if (chatTurnStatusIsTerminal(status) and status != .aborted) {
         if (chat_questions.promoteUnclaimedResolvedForTurn(service.store.conn, turn_id, finished_at_ms) catch false) {
             noteDecisionContinuationPending(daemon);
@@ -46855,6 +46852,83 @@ test "companion decisions end-to-end: Needs you dedupe, restart persistence, sno
         try std.testing.expect(std.mem.indexOf(u8, note_after.text, "Cut Alpha Play internal build") == null);
         try std.testing.expect(std.mem.indexOf(u8, note_after.text, "Pick Beta cache backend") != null);
     }
+}
+
+test "a decision outlives the crew turn it came from, and its answer still reaches that chat" {
+    const allocator = std.testing.allocator;
+    const c_env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    if (c_env.setenv(SESSION_DAEMON_CHAT_STUB_ENV_NAME, "1", 1) != 0) return error.SetEnvFailed;
+    defer _ = c_env.unsetenv(SESSION_DAEMON_CHAT_STUB_ENV_NAME);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const svc = daemon.store_service.?;
+    _ = try svc.store.upsertWorkspace(.{
+        .mutation = .{ .request_key = "ws", .client_id = "test" },
+        .workspace = .{ .workspace_id = "ws", .label = "Garden", .path = root },
+    });
+    _ = try svc.store.upsertThread(.{
+        .mutation = .{ .request_key = "crew", .client_id = "test" },
+        .workspace_id = "ws",
+        .thread = .{ .local_thread_id = "local-thread", .title = "Tulips", .provider = "claude", .harness = "local_cli" },
+    });
+    const juniper = (try companions.create(&svc.store, std.testing.io, arena, root, .{ .name = "Juniper", .provider = "codex", .model = "gpt-5" }, 10)).companion;
+    try chat_links.linkAcross(svc.store.conn, allocator, companions.HOME_WORKSPACE_ID, juniper.thread_id, "ws", "local-thread");
+
+    const turn = try appendTestChatTurn(&daemon, allocator, "crew-turn", "ws", root, "Tulips", "plant them", .running, nowMs());
+    turn.task_owner = try allocator.dupe(u8, "mcp");
+    turn.daemon = &daemon;
+    _ = try stageAcceptedChatTurn(&daemon, turn);
+    const token = try caller_token.mintAlloc(arena, companions.HOME_WORKSPACE_ID, juniper.thread_id);
+    const created = try testPrRpc(&daemon, arena, companion_decisions.METHOD_CREATE, .{
+        .caller_token = token,
+        .title = "Pick a colour",
+        .ask = "Red or yellow tulips?",
+        .why = "The bulbs are ordered today.",
+        .origin_kind = "crew",
+        .workspace_id = "ws",
+        .thread_id = "local-thread",
+        .turn_id = "crew-turn",
+    });
+    try std.testing.expectEqualStrings("", testPrErrorCode(created));
+    const id = created.object.get("result").?.object.get("decision").?.object.get("id").?.string;
+
+    // The crew's turn ends as usual, without a report that it is blocked.
+    lockTurn(turn);
+    turn.status = .completed;
+    turn.mutex.unlock();
+    publishChatTurnDurable(&daemon, turn, true);
+
+    const inbox = (try testPrRpc(&daemon, arena, "chat.question.list", .{})).object.get("result").?.object.get("items").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), inbox.len);
+    try std.testing.expectEqualStrings(id, inbox[0].object.get("id").?.string);
+    const answered = try testPrRpc(&daemon, arena, "chat.question.answer", .{ .id = id, .answers = .{.{ .id = "answer", .text = "Yellow" }} });
+    try std.testing.expectEqualStrings("", testPrErrorCode(answered));
+    dispatchDecisionContinuationsForTest(&daemon);
+
+    lockStoreService(svc);
+    defer svc.mutex.unlock();
+    const saved = (try companion_decisions.findDecision(svc.store.conn, arena, juniper.id, null, id)).?;
+    try std.testing.expectEqualStrings("resolved", saved.status);
+    try std.testing.expectEqualStrings("dispatched", saved.continuation_state);
+    var sent = (try svc.store.conn.row("select local_thread_id from chat_turns where turn_id=?", .{try arena.print("decision:{s}", .{id})})) orelse return error.AnswerNotSent;
+    defer sent.deinit();
+    try std.testing.expectEqualStrings("local-thread", sent.text(0));
 }
 
 test "companion decisions local continuation crash recovery: claim-before-delivery gap, retry after deferral, and post-commit crash dedupe" {
