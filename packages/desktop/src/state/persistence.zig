@@ -2033,7 +2033,8 @@ pub fn applyPersistedTerminalDocksJson(self: anytype, project: *Project, json: [
     if (parsed.value != .array) return;
     for (parsed.value.array.items) |entry_value| {
         if (entry_value != .object) continue;
-        const dock_id: u32 = @intCast(appJsonInt(entry_value.object.get("id") orelse .null) orelse continue);
+        const raw_id = appJsonInt(entry_value.object.get("id") orelse .null) orelse continue;
+        const dock_id = std.math.cast(u32, raw_id) orelse continue;
         if (dock_id == 0) continue;
         var entry = project.terminalDockEntryById(dock_id);
         if (entry == null) {
@@ -2050,7 +2051,7 @@ pub fn applyPersistedTerminalDocksJson(self: anytype, project: *Project, json: [
                 };
             }
         }
-        if (project.next_terminal_dock_id <= dock_id) project.next_terminal_dock_id = dock_id + 1;
+        if (project.next_terminal_dock_id <= dock_id) project.next_terminal_dock_id = dock_id +| 1;
     }
 }
 
@@ -2064,7 +2065,7 @@ pub fn appJsonString(value: std.json.Value) ?[]const u8 {
 pub fn appJsonInt(value: std.json.Value) ?i64 {
     return switch (value) {
         .integer => |i| i,
-        .float => |f| @intFromFloat(f),
+        .float => |f| if (!std.math.isFinite(f) or f < -9223372036854775808.0 or f >= 9223372036854775808.0) null else @intFromFloat(f),
         else => null,
     };
 }

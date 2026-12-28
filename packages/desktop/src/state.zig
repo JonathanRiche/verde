@@ -24915,3 +24915,24 @@ test "resolveProjectPath frees resolved path when target is not a directory" {
     state.allocator = allocator;
     try std.testing.expectError(error.NotDir, state.resolveProjectPath(file_path));
 }
+
+test "applyPersistedTerminalDocksJson ignores out-of-range dock ids without panicking" {
+    const allocator = std.testing.allocator;
+    var project = try Project.init(allocator, "ws-docks", "Docks", "/tmp/ws-docks", 0);
+    defer project.deinit(allocator);
+
+    var state: AppState = undefined;
+    state.allocator = allocator;
+    state.app_config = .{};
+
+    try std.testing.expectEqual(@as(?i64, null), persistence.appJsonInt(.{ .float = 1e30 }));
+    try std.testing.expectEqual(@as(?i64, null), persistence.appJsonInt(.{ .float = -1e30 }));
+    try std.testing.expectEqual(@as(?i64, 7), persistence.appJsonInt(.{ .float = 7.0 }));
+
+    try state.applyPersistedTerminalDocksJson(&project,
+        \\[{"id":-1},{"id":5000000000},{"id":1e30},{"id":0},{"id":3}]
+    );
+    try std.testing.expectEqual(@as(usize, 1), project.terminal_docks.items.len);
+    try std.testing.expectEqual(@as(u32, 3), project.terminal_docks.items[0].id);
+    try std.testing.expectEqual(@as(u32, 4), project.next_terminal_dock_id);
+}
