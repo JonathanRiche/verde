@@ -130,12 +130,73 @@ final class BrowseTests: XCTestCase {
         try XCTUnwrap(hosts.session("alpha")).store.apply([selector: answer("t\(revision)", data)])
     }
 
+    /// What the chat list draws, read the way it reads it.
+    private func row(_ thread: String) -> (entry: ChatListEntry, needs: Bool, running: Bool)? {
+        let list = mergeChatList(deviceSlices(browse), filter: ChatListFilter(), recentLimit: .max)
+        if let entry = list.needs.first(where: { $0.thread.thread_id == thread }) { return (entry, true, false) }
+        if let entry = list.running.first(where: { $0.thread.thread_id == thread }) { return (entry, false, true) }
+        return list.recent.first { $0.thread.thread_id == thread }.map { ($0, false, false) }
+    }
+
     /// The list also reads the saved copy, which goes with the first sync, not again with every update.
     func testTheSavedCopyIsDroppedOnce() async throws {
         try launch()
         try await waitUntil("live list") { browse.state.hasSynced && browse.state.savedAtMs == nil }
         XCTAssertFalse(try redraws({ _ = browse.cached }) { try publish("manage", ["fixture": true]) })
         XCTAssertNil(browse.cached)
+    }
+
+    func testAChecksOperationDoesNotDrawTheChatListAgain() async throws {
+        try launch()
+        try await waitUntil("live list") { browse.state.hasSynced && browse.state.savedAtMs == nil }
+        let list = { _ = deviceSlices(self.browse) }
+        XCTAssertFalse(try redraws(list) {
+            try publish("operations", OperationsView(items: [CoreOperation(intent_id: "check", state: "succeeded", error: nil)]))
+        })
+        XCTAssertFalse(try redraws(list) { try publish("manage", ["fixture": false]) })
+    }
+
+    func testTheChatListFollowsItsChats() async throws {
+        try launch()
+        try await waitUntil("live list") { browse.state.hasSynced && browse.state.savedAtMs == nil }
+        let list = { _ = deviceSlices(self.browse) }
+        var workspaces = try XCTUnwrap(K09.workspacesLive.data)
+        let space = try XCTUnwrap(workspaces.items.first), chat = try XCTUnwrap(space.threads.first { listed($0) })
+        let index = try XCTUnwrap(space.threads.firstIndex { $0.thread_id == chat.thread_id })
+        func attention(needs: Bool = false, running: Bool = false) -> AttentionView {
+            let item = AttentionChat(workspace_id: chat.workspace_id, thread_id: chat.thread_id, title: chat.title, deep_link: "",
+                                     state: running ? .running : .unread, status: running ? "running" : "completed", last_activity_at_ms: NOW)
+            return AttentionView(items: [], count: needs ? 1 : 0, loading: false,
+                needs: needs ? [AttentionNeed(workspace_id: chat.workspace_id, thread_id: chat.thread_id, kind: .needs_approval,
+                                              title: chat.title, deep_link: "")] : [],
+                needs_you: needs ? 1 : 0, running: running ? [item] : [], running_count: running ? 1 : 0,
+                recent: needs || running ? [] : [item])
+        }
+
+        XCTAssertTrue(try redraws(list) { try publish("attention", attention(running: true)) }, "a chat starts working")
+        XCTAssertEqual(row(chat.thread_id)?.running, true)
+        // A new message: its time (and here its title) moves on.
+        workspaces.items[0].threads[index].title = "The new message's title"
+        workspaces.items[0].threads[index].last_activity_at_ms = NOW + 60_000
+        XCTAssertTrue(try redraws(list) { try publish("workspaces", workspaces) }, "a new message")
+        XCTAssertEqual(row(chat.thread_id)?.entry.thread.title, "The new message's title")
+        XCTAssertTrue(try redraws(list) { try publish("attention", attention(needs: true)) }, "an approval")
+        XCTAssertEqual(row(chat.thread_id)?.needs, true)
+        XCTAssertTrue(try redraws(list) { try publish("attention", attention()) }, "a finished chat")
+        XCTAssertEqual(row(chat.thread_id)?.needs, false)
+        XCTAssertEqual(row(chat.thread_id)?.running, false)
+        // A companion's own chat leaves the list.
+        let companion = Data(#"{"api_version":1,"revision":"9","data":{"supported":true,"companions":[{"id":"juniper","name":"Juniper","thread_id":"\#(chat.thread_id)"}]},"error":null}"#.utf8)
+        let store = try XCTUnwrap(hosts.session("alpha")).store
+        XCTAssertTrue(redraws(list) { store.apply(["companion": companion]) }, "a companion")
+        XCTAssertNil(row(chat.thread_id))
+        // The computer goes offline.
+        XCTAssertEqual(deviceSlices(browse).map { deviceStatus($0.state) }, [.online])
+        var view = hostView("alpha", "Studio", phase: "reconnecting", lifecycle: .foreground, sync: "stale")
+        view.connection = "offline"
+        view.connection_notice = true
+        XCTAssertTrue(try redraws(list) { try publish("hosts", HostsView(items: [view], operations: [])) }, "an offline computer")
+        XCTAssertEqual(deviceSlices(browse).map { deviceStatus($0.state) }, [.offline])
     }
 
     func testSignOutClearsCachedAndShownViews() async throws {

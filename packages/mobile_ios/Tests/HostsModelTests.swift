@@ -315,6 +315,28 @@ final class HostsModelTests: XCTestCase {
                        + "You can pair again any time.")
     }
 
+    /// A row shows the receipt of its own last action. The receipts of other work, which come with
+    /// every check, must not draw the lists that show the row.
+    func testARowFollowsOnlyItsOwnActionsReceipt() async throws {
+        try seed()
+        offline = true
+        let model = try await launch()
+        model.signOut("alpha")
+        try await waitUntil("sign-out answered") { model.row("alpha")?.operation?.state == "uncertain" && model.row("alpha")?.busy == false }
+        let own = try XCTUnwrap(model.row("alpha")?.operation)
+        let store = try XCTUnwrap(model.session("alpha")).store
+        func operations(_ items: [CoreOperation]) throws -> [String: Data] {
+            ["operations": try encoded(OperationsQuery(api_version: 1, revision: UUID().uuidString, data: OperationsView(items: items), error: nil))]
+        }
+        let check = CoreOperation(intent_id: "check", state: "succeeded", error: nil)
+        XCTAssertFalse(try redraws({ _ = model.rows }, after: { store.apply(try operations([own, check])) }))
+        let failed = CoreOperation(intent_id: own.intent_id, state: "failed", error: LocalError(domain: "auth", code: "sign_out_unconfirmed", message: "", retryable: true))
+        XCTAssertTrue(try redraws({ _ = model.rows }, after: { store.apply(try operations([check, failed])) }))
+        XCTAssertEqual(model.row("alpha")?.operation?.state, "failed")
+        XCTAssertTrue(try redraws({ _ = model.rows }, after: { store.apply(try operations([check])) }))
+        XCTAssertNil(model.row("alpha")?.operation)
+    }
+
     func testDeleteFailureRetriesThroughCoreWithoutRepeatingRevoke() async throws {
         try seed()
         let model = try await launch()

@@ -57,6 +57,9 @@ final class HostsModel {
     private(set) var pairing: String?
     private(set) var sessions: [String: PairingModel] = [:]
     private var intents: [String: String] = [:]
+    /// The core's receipt for each host's last action here. Rows read this instead of the store's
+    /// operations: those change with every check, and each list draws the rows.
+    private var receipts: [String: Operation] = [:]
     private var acting: Set<String> = []
     private var cleared: Set<String> = []
     private var lastAutoReopen: [String: Date] = [:]
@@ -136,7 +139,7 @@ final class HostsModel {
         let session = sessions[saved.id]
         let intent = intents[saved.id]
         return HostRow(saved: saved, view: session?.row,
-                       operation: intent.flatMap { id in session?.store.operations?.data?.items.first { $0.intent_id == id } },
+                       operation: receipts[saved.id].flatMap { $0.intent_id == intent ? $0 : nil },
                        busy: acting.contains(saved.id), fatal: session?.fatal ?? false)
     }
 
@@ -429,6 +432,11 @@ final class HostsModel {
 
     private func storeChanged(_ id: String) {
         guard let session = sessions[id] else { return }
+        let receipt = intents[id].flatMap { intent in session.store.operations?.data?.items.first { $0.intent_id == intent } }
+        let known = receipts[id]
+        if receipt?.intent_id != known?.intent_id || receipt?.state != known?.state || receipt?.error?.code != known?.error?.code {
+            receipts[id] = receipt
+        }
         if let state = session.row?.auth_state {
             // Local removal or a missing credential retires this host's warm-start cache.
             if Self.wiped.contains(state) {

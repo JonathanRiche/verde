@@ -148,6 +148,24 @@ final class CoreHostTests: XCTestCase {
         XCTAssertFalse(try redraws({ _ = store.synced }, after: { store.apply(try ready("2")) }))
     }
 
+    /// A reader hears of the selectors it reads, also of the first answer and of a sign-out.
+    @MainActor
+    func testAnAnswerWakesTheReadersOfItsSelectorOnly() throws {
+        let store = CoreViewStore()
+        let answer = Data(#"{"api_version":1,"revision":"1","data":null,"error":null}"#.utf8)
+        let companion = { _ = store.snapshots["companion"] }
+        XCTAssertFalse(redraws(companion, after: { store.apply(["operations": answer]) }))
+        XCTAssertEqual(store.snapshots["operations"], answer)
+        XCTAssertTrue(redraws(companion, after: { store.apply(["companion": answer]) }))
+        XCTAssertEqual(store.snapshots["companion"], answer)
+        let signedOut = try encoded(HostsQuery(api_version: 1, revision: "2",
+            data: HostsView(items: [hostView("alpha", "Studio", auth: "signed_out")], operations: []), error: nil))
+        XCTAssertTrue(redraws(companion, after: { store.apply(["hosts": signedOut]) }))
+        XCTAssertNil(store.snapshots["companion"])
+        XCTAssertEqual(store.snapshots["hosts"], signedOut)
+        XCTAssertEqual(store.snapshots["operations"], answer)
+    }
+
     /// D-12 `file_fetch` (no iOS viewer until I-09) and effect tags newer than this build
     /// are handled without failing the host: the fetch is refused with a bodiless transport
     /// failure so the core settles its intent, and the unknown effect is dropped.

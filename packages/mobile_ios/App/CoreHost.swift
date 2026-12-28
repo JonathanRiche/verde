@@ -73,6 +73,32 @@ final class NativeHostCore: HostCore {
     deinit { close() }
 }
 
+/// The core's answers by selector. A reader depends on the selectors it reads only: every check
+/// publishes its operation, and that must not draw the chat lists again.
+@MainActor
+final class CoreSnapshots {
+    @MainActor @Observable
+    fileprivate final class Slot { var data: Data? }
+    private var slots: [String: Slot] = [:]
+
+    fileprivate(set) subscript(selector: String) -> Data? {
+        get { slot(selector).data }
+        set { slot(selector).data = newValue }
+    }
+
+    /// Also made for a selector that has no answer yet, so its reader hears of the first one.
+    private func slot(_ selector: String) -> Slot {
+        if let slot = slots[selector] { return slot }
+        let slot = Slot()
+        slots[selector] = slot
+        return slot
+    }
+
+    fileprivate func clear(except kept: Set<String>) {
+        for (selector, slot) in slots where slot.data != nil && !kept.contains(selector) { slot.data = nil }
+    }
+}
+
 @MainActor @Observable
 final class CoreViewStore {
     private(set) var hosts: HostsQuery?
@@ -87,7 +113,7 @@ final class CoreViewStore {
     private(set) var downloads: DownloadsView?
     // Native envelopes; thread envelopes may contain only live rows. Read threadViews for the
     // complete typed transcript, reconstructed without re-encoding saved rows.
-    private(set) var snapshots: [String: Data] = [:]
+    let snapshots = CoreSnapshots()
     private(set) var threadViews: [String: ThreadSnapshot] = [:]
     private(set) var failed = false
     /// Set once this handle's core has reported a completed sync; its projections
@@ -167,7 +193,7 @@ final class CoreViewStore {
                     downloads = nil
                     synced = false
                     threadViews.removeAll()
-                    snapshots = snapshots.filter { $0.key == "hosts" || $0.key == "operations" }
+                    snapshots.clear(except: ["hosts", "operations"])
                 } else if row.sync_state == "ready", !synced { synced = true } // Writing it again would draw the lists again.
             }
         } catch { failed = true }

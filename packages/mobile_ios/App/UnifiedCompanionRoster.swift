@@ -272,12 +272,12 @@ func remoteCrewChatOwner(_ browse: BrowseModel, workspace: String, thread: Strin
     let machine = Data(runtimeID.utf8)
     let sources = ordered.compactMap { row -> CrewChatSource? in
         let session = browse.hosts.session(row.saved.id)
-        let snapshots = session?.store.snapshots ?? [:]
+        let snapshots = session?.store.snapshots
         // Most hosts started nothing here; don't decode their views on every render.
-        guard ["companion", "companion_crew_index"].contains(where: { snapshots[$0]?.range(of: machine) != nil }) else { return nil }
+        guard ["companion", "companion_crew_index"].contains(where: { snapshots?[$0]?.range(of: machine) != nil }) else { return nil }
         return CrewChatSource(
             hostID: row.saved.id,
-            view: decodeCompanionView(snapshots["companion"]),
+            view: decodeCompanionView(snapshots?["companion"]),
             crew: decodeCompanionPanel(session, "companion_crew_index", CompanionCrewIndexView.self)?.crew ?? []
         )
     }
