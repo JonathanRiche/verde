@@ -714,3 +714,48 @@ test "live chat.thread agent review change updates workspaces and open chat view
     try std.testing.expectEqual(@as(?i64, 1700000500000), tx.state.chat.threads[0].metadata.reviewed_at_ms);
     try std.testing.expectEqualStrings("Juniper", tx.state.chat.threads[0].metadata.reviewed_by.?);
 }
+
+test "dirty scoped delta catalog completion clears active delta work before full refresh" {
+    var h = try init();
+    defer h.deinit();
+    var tx = try host.Transaction.init(&h);
+    defer tx.deinit();
+    const socket = try deltaSeeded(&tx);
+    try storeDone(&tx, false);
+    // Trigger a scoped delta refresh that includes catalog loading (active_cursor != null).
+    try wsMessage(&tx, socket, d_change);
+    try expectScopes(&tx, &.{ "workspaces", "config" });
+    try expect(tx.state.sync.delta.active_cursor != null);
+    try respond(&tx, d_scoped);
+    // Now page_id is in flight; mark sync dirty as retry_connection would.
+    try sync.refresh(&tx);
+    try expect(tx.state.sync.dirty);
+    try respond(&tx, d_threads);
+    // The follow-up full refresh must not carry stale scoped delta state.
+    try expect(tx.state.sync.delta.active_cursor == null);
+    try expect(tx.state.sync.delta.active_scopes.len == 0);
+    try expectScopes(&tx, &sync.scopes);
+}
+
+test "delta checkpoint restore preserves local workspace focus timestamps" {
+    var h = try init();
+    defer h.deinit();
+    var tx = try host.Transaction.init(&h);
+    defer tx.deinit();
+    const socket = try deltaSeeded(&tx);
+    try storeDone(&tx, false);
+    try deltaChanged(&tx, socket);
+    var stored: []const u8 = "";
+    for (tx.effects.items) |effect| {
+        if (host.eq(p.s(effect, "type"), "secure_store_put") and std.mem.endsWith(u8, p.s(effect, "key"), "/sync")) stored = p.s(effect, "value_base64");
+    }
+
+    var cold = try host.Transaction.init(&h);
+    defer cold.deinit();
+    cold.state.sync = .{ .focus = &.{.{ .workspace_id = "ws-focus", .at_ms = 42_000 }} };
+    try deltaReady(&cold, true);
+    try storeValue(&cold, stored);
+    try expect(cold.state.sync.focus.len == 1);
+    try eql("ws-focus", cold.state.sync.focus[0].workspace_id);
+    try expect(cold.state.sync.focus[0].at_ms == 42_000);
+}

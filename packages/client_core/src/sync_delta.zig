@@ -422,7 +422,8 @@ fn restore(tx: *h.Transaction, encoded: []const u8) E!void {
         if (p.s(row, "workspace_id").len == 0 or p.s(row, "local_thread_id").len == 0) return;
     }
     const d = s.delta;
-    s.* = .{ .delta = d };
+    const focus = s.focus;
+    s.* = .{ .delta = d, .focus = focus };
     s.snapshot = saved.snapshot;
     s.catalog = saved.catalog;
     s.catalog_revision = saved.catalog_revision;

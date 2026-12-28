@@ -266,7 +266,10 @@ fn receivePage(tx: *host.Transaction, value: V) host.ApiError!void {
     s.cursor = s.delta.active_cursor orelse p.uint(p.get(s.snapshot, "change_cursor"));
     tx.state.stale = s.dirty;
     tx.changed = true;
-    if (s.dirty) try refresh(tx) else try delta.finish(tx);
+    if (s.dirty) {
+        delta.clearWork(&s.delta);
+        try refresh(tx);
+    } else try delta.finish(tx);
 }
 /// Drain only owned result IDs; other feature engines retain their outcomes.
 pub fn pump(tx: *host.Transaction) host.ApiError!void {
