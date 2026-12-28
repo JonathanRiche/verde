@@ -692,7 +692,10 @@ pub const Client = struct {
         var parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, line, .{ .allocate = .alloc_always });
         errdefer parsed.deinit();
 
-        const kind = getOptionalObjectString(parsed.value, "type") orelse return;
+        const kind = getOptionalObjectString(parsed.value, "type") orelse {
+            parsed.deinit();
+            return;
+        };
         if (std.mem.eql(u8, kind, "error")) {
             response.replaceError(self.allocator, getOptionalObjectString(parsed.value, "message") orelse "Claude provider request failed.") catch {};
             parsed.deinit();
@@ -1548,4 +1551,15 @@ test "only a user's Stop interrupts Claude, and an unanswered interrupt still en
         try std.testing.expectEqual(case.interrupts, stop.interrupts.load(.monotonic));
         try std.testing.expectEqual(case.terminations, stop.terminations.load(.monotonic));
     }
+}
+
+test "handleBridgeLine frees parsed JSON when type is missing" {
+    var client = try Client.init(std.testing.allocator, .{});
+    defer client.deinit();
+    var child: platform_process.OwnedChild = undefined;
+    var response: BridgeResponse = .{};
+    defer response.deinit(std.testing.allocator);
+    try client.handleBridgeLine("{\"payload\":\"ignored\"}", null, null, &child, &response);
+    try std.testing.expect(response.result == null);
+    try std.testing.expect(response.error_message == null);
 }
