@@ -4688,7 +4688,7 @@ fn stackConfigErrorMessage(state: *app_state.AppState, project_index: usize, err
 
 fn threadHasPendingApproval(thread: *const app_state.ChatThread) bool {
     const send_state = thread.send_state;
-    if (!send_state.mutex.tryLock()) return true;
+    send_state.mutex.lock();
     defer send_state.mutex.unlock();
     return send_state.status == .pending and send_state.pending_approval != null;
 }
@@ -6018,4 +6018,31 @@ test "waiting messages: an agent's follow-up does not wait among the person's" {
     defer allocator.free(taken);
     try std.testing.expectEqual(@as(usize, 1), send_state.pending_followups.items.len);
     try std.testing.expectEqualStrings("message A", send_state.pending_followups.items[0].prompt);
+}
+
+test "threadHasPendingApproval waits for mutex instead of reporting contention as pending approval" {
+    const allocator = std.testing.allocator;
+    var thread = try app_state.ChatThread.init(allocator, "Streaming");
+    defer thread.deinit(allocator);
+    thread.send_state.status = .pending;
+    thread.send_state.pending_approval = null;
+
+    const Holder = struct {
+        send_state: *chat_types.SendState,
+        locked: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            self.send_state.mutex.lock();
+            self.locked.store(true, .release);
+            platform_runtime.sleepMillis(15);
+            self.send_state.mutex.unlock();
+        }
+    };
+
+    var holder: Holder = .{ .send_state = thread.send_state };
+    const worker = try std.Thread.spawn(.{}, Holder.run, .{&holder});
+    while (!holder.locked.load(.acquire)) platform_runtime.sleepMillis(1);
+    const has_approval = threadHasPendingApproval(&thread);
+    worker.join();
+    try std.testing.expect(!has_approval);
 }
