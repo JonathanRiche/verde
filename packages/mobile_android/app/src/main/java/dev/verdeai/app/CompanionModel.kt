@@ -152,6 +152,20 @@ internal fun companionsStatusText(status: CompanionsStatus): String? = when (sta
     CompanionsStatus.Failed -> "Couldn't load companions. Tap to retry."
 }
 
+/** Settling predicate and error message for `createOnHost` when waiting on a secondary host's companion list. */
+internal fun companionHostReadySettled(view: CompanionView?): Boolean = when (companionsStatus(view)) {
+    CompanionsStatus.Ready, CompanionsStatus.Unsupported -> true
+    CompanionsStatus.Failed -> view?.loading == false
+    CompanionsStatus.Loading -> false
+}
+
+internal fun companionHostUnavailableMessage(view: CompanionView?): String? = when (companionsStatus(view)) {
+    CompanionsStatus.Ready -> null
+    CompanionsStatus.Unsupported -> COMPANIONS_UPDATE_TEXT
+    CompanionsStatus.Failed -> view?.error?.let(::companionError) ?: "The selected home machine is not ready yet."
+    CompanionsStatus.Loading -> "The selected home machine is not ready yet."
+}
+
 /**
  * The Companions row shows whenever the pref is on and a host is selected, even before (or
  * without) a loaded list, so the feature is always findable. Home's card needs a loaded, empty list.
@@ -961,10 +975,11 @@ internal class CompanionModel(
             try {
                 val targetSession = CompanionSession(HostCompanionCore(targetCore), tempScope)
                 val loaded = withTimeoutOrNull(CompanionSession.REREAD_TIMEOUT_MS) {
-                    targetSession.view.first { it?.loaded == true }
+                    targetSession.view.first(::companionHostReadySettled)
                 }
-                if (loaded == null || !loaded.supported) {
-                    mutableState.update { it.copy(saving = false, saveError = "The selected home machine is not ready yet.") }
+                val unavailable = companionHostUnavailableMessage(loaded)
+                if (unavailable != null) {
+                    mutableState.update { it.copy(saving = false, saveError = unavailable) }
                     return@launch
                 }
                 val created = targetSession.createScoped(draft, scopeIds)

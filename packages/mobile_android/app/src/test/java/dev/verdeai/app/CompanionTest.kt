@@ -268,4 +268,25 @@ class CompanionTest {
         assertEquals(listOf("a", "z"), session.view.value?.companions?.map { it.id })
         assertEquals(7L, session.view.value?.revision)
     }
+
+    @Test fun createOnHostWaitSettlesImmediatelyWhenHostIsUnsupportedOrFailed() {
+        assertFalse(companionHostReadySettled(null))
+        assertFalse(companionHostReadySettled(CompanionView(loaded = false, supported = true, error = null, crew = CompanionCrew())))
+
+        val unsupported = CompanionView(loaded = false, supported = false, error = LocalError(code = "unsupported", message = ""), crew = CompanionCrew())
+        assertTrue(companionHostReadySettled(unsupported))
+        assertEquals(COMPANIONS_UPDATE_TEXT, companionHostUnavailableMessage(unsupported))
+
+        // A stale error from an earlier read must keep waiting while a fresh read is still loading.
+        val reloadingAfterError = CompanionView(loaded = false, loading = true, supported = true, error = LocalError(code = "offline", message = ""), crew = CompanionCrew())
+        assertFalse(companionHostReadySettled(reloadingAfterError))
+
+        val failed = CompanionView(loaded = false, loading = false, supported = true, error = LocalError(code = "offline", message = ""), crew = CompanionCrew())
+        assertTrue(companionHostReadySettled(failed))
+        assertEquals(companionError(failed.error), companionHostUnavailableMessage(failed))
+
+        val ready = CompanionView(loaded = true, supported = true, crew = CompanionCrew())
+        assertTrue(companionHostReadySettled(ready))
+        assertNull(companionHostUnavailableMessage(ready))
+    }
 }
