@@ -32,6 +32,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
 
 /** Home/Workspaces over a fake core that serves real K-09 core projections (see fixtures/k09). */
 @RunWith(RobolectricTestRunner::class)
@@ -194,6 +195,24 @@ class BrowseTest {
         await { browse.state.value.home?.items.isNullOrEmpty() }
     }
 
+    @Test fun unchangedListsAreNotSavedAgain() {
+        launch()
+        await { runBlocking { cache.load("alpha") } != null }
+        fun refreshed() {
+            val rounds = core.events.count { it is EventRetryConnection }
+            compose.runOnIdle { browse.refresh() }
+            await { core.events.count { it is EventRetryConnection } > rounds && !browse.state.value.refreshing &&
+                browse.state.value.home?.loading == false }
+        }
+        cacheStore.puts.set(0)
+        repeat(3) { refreshed() }
+        // A changed list is saved, and only that one.
+        core.home = core.home.copy(data = core.home.data!!.copy(items = emptyList()))
+        refreshed()
+        await { runBlocking { cache.load("alpha") }?.home?.items?.isEmpty() == true }
+        assertEquals(1, cacheStore.puts.get())
+    }
+
     @Test fun cacheIsBoundedAndSkipsDisallowedWrites() = runBlocking {
         val views=CachedViews(saved_at_ms=1, home=K09.homeLive.data!!, workspaces=K09.workspacesLive.data!!.let { ws ->
             // Exercise the item limit independently of the encoded byte limit.
@@ -226,8 +245,9 @@ class BrowseTest {
 
     private class Store : SecureStore {
         val values=ConcurrentHashMap<String,String>()
+        val puts=AtomicInteger()
         override suspend fun get(key: String): String? = values[key]
-        override suspend fun put(key: String, value: String) { values[key]=value }
+        override suspend fun put(key: String, value: String) { values[key]=value; puts.incrementAndGet() }
         override suspend fun delete(key: String) { values.remove(key) }
     }
 

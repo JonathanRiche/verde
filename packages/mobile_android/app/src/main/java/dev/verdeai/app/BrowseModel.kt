@@ -51,6 +51,7 @@ internal class BrowseModel(
     private val pendingDiskSaves = mutableMapOf<String, CachedViews>()
     private val saveJobs = mutableMapOf<String, Job>()
     private val lastDiskSaveNs = mutableMapOf<String, Long>()
+    private val lastDiskViews = mutableMapOf<String, CachedViews>()
     private var switchGeneration = 0L
     private var observeJob: Job? = null
     private var refreshJob: Job? = null
@@ -88,6 +89,7 @@ internal class BrowseModel(
         syncedHosts.remove(id)
         pendingDiskSaves.remove(id)
         lastDiskSaveNs.remove(id)
+        lastDiskViews.remove(id)
         saveJobs.remove(id)?.cancel()
     }
 
@@ -309,7 +311,15 @@ internal class BrowseModel(
                 // Pick up any fresher snapshot that arrived during the throttle delay.
                 val latest = pendingDiskSaves.remove(id) ?: next
                 if (!paired()) break
-                if (store.save(id, latest) { paired() }) lastDiskSaveNs[id] = System.nanoTime()
+                // The same rows again only keep "saved data from …" honest.
+                val saved = lastDiskViews[id]
+                val savedNs = lastDiskSaveNs[id]
+                if (saved != null && savedNs != null && saved.home == latest.home && saved.workspaces == latest.workspaces &&
+                    (System.nanoTime() - savedNs) / 1_000_000L < RESAVE_INTERVAL_MS) continue
+                // A copy that is refused (too large) is as expensive to make: it waits as well.
+                lastDiskViews[id] = latest
+                lastDiskSaveNs[id] = System.nanoTime()
+                store.save(id, latest) { paired() }
             }
             saveJobs.remove(id)
         }
@@ -354,6 +364,7 @@ internal class BrowseModel(
 
     companion object {
         const val REFRESH_TIMEOUT_MS = 15_000L
+        private const val RESAVE_INTERVAL_MS = 300_000L
         private val TERMINAL_HOST_ERRORS = setOf(
             "repair_required", "trust_denied", "exchange_uncertain",
             "stored_profile_invalid", "stored_credential_invalid",
