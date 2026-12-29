@@ -1739,3 +1739,45 @@ test "the app stays the app when an update has replaced its file, and only then"
         try testing.expectEqual(is_app, (System{}).isApp(@intCast(program.id.?)));
     }
 }
+
+test "a request doesn't wait for the file of OpenCode's service" {
+    if (comptime !peer_process.supported) return error.SkipZigTest;
+    const c = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    };
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const folder = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    try tmp.dir.createDirPath(testing.io, "opencode");
+    const pipe = try arena.dupeSentinel(u8, try std.fs.path.join(arena, &.{ folder, "opencode/service.json" }), 0);
+    try testing.expectEqual(0, c.mkfifo(pipe.ptr, 0o600));
+    const before = if (std.c.getenv("XDG_STATE_HOME")) |value| try arena.dupeSentinel(u8, std.mem.sliceTo(value, 0), 0) else null;
+    _ = c.setenv("XDG_STATE_HOME", (try arena.dupeSentinel(u8, folder, 0)).ptr, 1);
+    defer _ = if (before) |value| c.setenv("XDG_STATE_HOME", value.ptr, 1) else c.unsetenv("XDG_STATE_HOME");
+    var child = try std.process.spawn(testing.io, .{ .argv = &.{ "sleep", "60" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    defer child.kill(testing.io);
+    const Asks = struct {
+        var done: std.atomic.Value(bool) = .init(false);
+        fn main(pid: u32) void {
+            begin(.{ .pid = pid, .accepted = std.math.maxInt(u64) });
+            end();
+            done.store(true, .release);
+        }
+    };
+    const thread = try std.Thread.spawn(.{}, Asks.main, .{@as(u32, @intCast(child.id.?))});
+    defer thread.join();
+    for (0..100) |_| {
+        if (Asks.done.load(.acquire)) return;
+        try testing.io.sleep(.fromMilliseconds(50), .awake);
+    }
+    // Lets it go on.
+    const fd = std.c.open(pipe.ptr, .{ .ACCMODE = .RDWR });
+    _ = std.c.write(fd, "{}", 2);
+    _ = std.c.close(fd);
+    return error.TestWaited;
+}

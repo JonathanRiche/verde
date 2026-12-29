@@ -1518,14 +1518,34 @@ fn readServiceRegistrationAlloc(allocator: std.mem.Allocator) !?ServiceRegistrat
     const path = try serviceRegistrationPathAlloc(allocator);
     defer allocator.free(path);
 
-    var threaded = std.Io.Threaded.init_single_threaded;
-    const contents = std.Io.Dir.cwd().readFileAlloc(threaded.io(), path, allocator, .limited(MAX_SERVICE_FILE_BYTES)) catch |err| switch (err) {
+    const contents = readServiceFileAlloc(allocator, path) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => return err,
     };
     defer allocator.free(contents);
 
     return try parseServiceRegistrationAlloc(allocator, contents);
+}
+
+/// Every request reads this, so it never waits, as it would for a pipe.
+fn readServiceFileAlloc(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    var threaded = std.Io.Threaded.init_single_threaded;
+    const io = threaded.io();
+    const file: std.Io.File = if (@import("builtin").os.tag == .windows)
+        try std.Io.Dir.cwd().openFile(io, path, .{})
+    else
+        .{
+            .handle = try std.posix.openat(std.posix.AT.FDCWD, path, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .NOCTTY = true, .CLOEXEC = true }, 0),
+            .flags = .{ .nonblocking = true },
+        };
+    defer file.close(io);
+    const stat = try file.stat(io);
+    if (stat.kind != .file) return error.NotAFile;
+    if (stat.size > MAX_SERVICE_FILE_BYTES) return error.StreamTooLong;
+    const contents = try allocator.alloc(u8, @intCast(stat.size));
+    errdefer allocator.free(contents);
+    // One that is being written is shorter or longer: the next request sees it.
+    return if (try file.readPositionalAll(io, contents, 0) == contents.len) contents else error.EndOfStream;
 }
 
 fn parseServiceRegistrationAlloc(allocator: std.mem.Allocator, contents: []const u8) !?ServiceRegistration {
