@@ -65,6 +65,7 @@ const chat_starters = @import("../daemon/chat_starters.zig");
 const kept_open = @import("../daemon/kept_open.zig");
 const request_caller = @import("../daemon/request_caller.zig");
 const caller_check = @import("../daemon/caller_check.zig");
+const desktop_app = @import("../daemon/desktop_app.zig");
 const opencode_provider = @import("../providers/opencode.zig");
 const action_gate = @import("../daemon/action_gate.zig");
 const page_yes = @import("../daemon/page_yes.zig");
@@ -4189,6 +4190,8 @@ pub const Daemon = struct {
         var params = parsed.value.object.get("params") orelse .null;
         defer eraseAccessSecretParams(method, params);
         defer eraseConnectSecretParams(method, params);
+        caller_check.hearApp(parsed.value);
+        if (std.mem.eql(u8, method, access_protocol.METHOD_APP_HELLO)) return try appHelloResponse(self, parsed.arena.allocator(), id_value, parsed.value);
         // Before target handling: naming a target is already a reason to refuse.
         if (connection_approval_rpc.isMethod(method)) return try connectionApprovalResponse(self, id_value, parsed.value);
         if (try self.requestTargetRejection(id_value, parsed.value.object.get("target"))) |response| {
@@ -25408,6 +25411,18 @@ fn gatewayHereResponse(daemon: *Daemon, arena: std.mem.Allocator, id_value: std.
     defer daemon.mutex.unlock();
     daemon.gateways.note(here, monotonicNowMs());
     return try okValueResponse(daemon.allocator, id_value, .{ .accepted = true });
+}
+
+/// `METHOD_APP_HELLO`. Take no lock before calling.
+fn appHelloResponse(daemon: *Daemon, arena: std.mem.Allocator, id_value: std.json.Value, envelope: std.json.Value) ![]u8 {
+    const address = try platform_live_endpoint.alloc(arena, daemon.pref_path);
+    var hello = caller_check.hello(envelope, address);
+    defer if (hello) |*known| if (known.key) |*key| std.crypto.secureZero(u8, key);
+    return try okValueResponse(daemon.allocator, id_value, access_protocol.AppHello{
+        .known = hello != null,
+        .key = if (hello) |*known| if (known.key) |*key| key else null else null,
+        .instance = daemon.registry.instance_nonce,
+    });
 }
 
 fn collectAddresses(arena: std.mem.Allocator, value: std.json.Value, pages: *std.ArrayList([]const u8)) error{OutOfMemory}!void {
@@ -53467,6 +53482,40 @@ test "keys and conversations name the chat where the process serves several, and
     // A sub-agent counts for its chat, at the level it ran at.
     try codex_conversations.noteOpencode("ses_kid", "ses_open", .supervised);
     try H.is(daemon, arena, SERVICE, "{\"via_agent\":true,\"agent_conversations\":\"ses_kid \"}", H.agent("open", .supervised));
+}
+
+test "the app says hello and shows its key before anything asks who called" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var daemon = Daemon.init(std.testing.allocator);
+    defer daemon.deinit();
+    defer caller_check.end();
+    desktop_app.forgetForTest();
+    defer desktop_app.forgetForTest();
+    const process: peer_process.Process = .{ .pid = 5, .started = 50 };
+    const key = (try desktop_app.register(process, true)).?;
+    const app: caller_check.Found = .{ .caller = .app, .of_verde = process };
+    const own = try arena.print(",\"app\":{{\"key\":\"{s}\",\"by_hand\":true}}", .{&key});
+    for ([_]struct { caller_check.Found, []const u8, caller_check.Caller }{
+        .{ app, own, .person },
+        .{ app, "", .app },
+        .{ app, try arena.print("{s},\"caller\":{{\"via_agent\":true}}", .{own}), .{ .unclear = .not_registered } },
+        .{ .{ .caller = .program }, own, .program },
+        .{ .{ .caller = .{ .unclear = .not_registered }, .of_verde = process }, own, .{ .unclear = .not_registered } },
+    }) |case| for ([_][]const u8{ "status", "chat.turn.list", "connection.approval.list" }) |method| {
+        errdefer std.debug.print("{s} {s}\n", .{ method, case[1] });
+        caller_check.beginForTest(case[0]);
+        daemon.allocator.free(try daemon.handleRequest(try arena.print("{{\"id\":1,\"method\":\"{s}\",\"params\":{{}}{s}}}", .{ method, case[1] })));
+        try std.testing.expectEqualDeep(case[2], caller_check.current());
+    };
+    // Whoever isn't the app gets an answer, and no key.
+    for ([_]caller_check.Found{ .{ .caller = .program }, app }) |found| {
+        caller_check.beginForTest(found);
+        const reply = try testIssueResult(try testPrRpc(&daemon, arena, access_protocol.METHOD_APP_HELLO, .{}));
+        try std.testing.expect(!reply.get("known").?.bool and reply.get("key").? == .null);
+        try std.testing.expectEqualStrings(daemon.registry.instance_nonce, reply.get("instance").?.string);
+    }
 }
 
 test "what an agent may do follows from the process that asks" {

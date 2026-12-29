@@ -3571,7 +3571,8 @@ fn blockedRpcMethod(method: []const u8) bool {
         std.mem.eql(u8, method, headless.access_protocol.METHOD_DAEMON_PAIRING_REQUEST_POLL) or
         std.mem.eql(u8, method, headless.access_protocol.METHOD_DAEMON_PAIRING_REQUEST_LIST) or
         std.mem.eql(u8, method, headless.access_protocol.METHOD_DAEMON_PAIRING_REQUEST_DECIDE) or
-        std.mem.eql(u8, method, headless.access_protocol.METHOD_DAEMON_GATEWAY_HERE);
+        std.mem.eql(u8, method, headless.access_protocol.METHOD_DAEMON_GATEWAY_HERE) or
+        std.mem.eql(u8, method, headless.access_protocol.METHOD_APP_HELLO);
 }
 
 const SplitTarget = struct { path: []const u8, query: []const u8 };
@@ -4945,6 +4946,7 @@ test "approval pairing is reachable only through Tailscale Serve with a user ide
     try std.testing.expect(blockedRpcMethod(headless.access_protocol.METHOD_DAEMON_PAIRING_REQUEST_LIST));
     try std.testing.expect(blockedRpcMethod(headless.access_protocol.METHOD_DAEMON_PAIRING_REQUEST_DECIDE));
     try std.testing.expect(blockedRpcMethod(headless.access_protocol.METHOD_DAEMON_GATEWAY_HERE));
+    try std.testing.expect(blockedRpcMethod(headless.access_protocol.METHOD_APP_HELLO));
     const mapped = pairRequestSubmitError("too_many_pairing_requests");
     try std.testing.expectEqual(std.http.Status.too_many_requests, mapped.status);
     try std.testing.expectEqual(std.http.Status.service_unavailable, pairRequestSubmitError("pairing_request_queue_full").status);

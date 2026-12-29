@@ -66,6 +66,20 @@ pub fn ofProcess(pid: u32) Peer {
     return .{ .pid = pid, .accepted = now(), .handle = if (std.os.linux.errno(handle) == .SUCCESS) @intCast(handle) else -1 };
 }
 
+/// The process that listens at a Unix address, by connecting to it. Never waits.
+/// Unknown when nobody listens there, or can take no more connections.
+pub fn ofListener(path: []const u8) Peer {
+    if (comptime !supported) return .{};
+    var address: std.posix.sockaddr.un = .{ .path = @splat(0) };
+    if (path.len == 0 or path.len >= address.path.len) return .{};
+    @memcpy(address.path[0..path.len], path);
+    const socket = std.c.socket(std.posix.AF.UNIX, std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC, 0);
+    if (socket < 0) return .{};
+    defer _ = std.c.close(socket);
+    if (std.c.connect(socket, @ptrCast(&address), @sizeOf(std.posix.sockaddr.un)) != 0) return .{};
+    return ofConnection(socket);
+}
+
 /// Every process there is. Empty when the system doesn't say.
 pub fn everyAlloc(allocator: std.mem.Allocator) error{OutOfMemory}![]const u32 {
     if (comptime !supported) return &.{};

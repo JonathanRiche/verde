@@ -96,9 +96,22 @@ pub const METHOD_DAEMON_PAIRING_REQUEST_POLL: []const u8 = "daemon.access.pairin
 /// `GATEWAY_HERE_EVERY_MS`: `GatewayHere`.
 pub const METHOD_DAEMON_GATEWAY_HERE: []const u8 = "daemon.gateway.here";
 pub const GATEWAY_HERE_EVERY_MS = 30_000;
+/// The desktop app makes itself known to the daemon on its own computer, at its
+/// start and to each new daemon: `AppHello`. Never through a gateway.
+pub const METHOD_APP_HELLO: []const u8 = "app.hello";
 // Owner-only approval RPCs used by the desktop on the runtime machine.
 pub const METHOD_DAEMON_PAIRING_REQUEST_LIST: []const u8 = "daemon.access.pairing.request.list";
 pub const METHOD_DAEMON_PAIRING_REQUEST_DECIDE: []const u8 = "daemon.access.pairing.request.decide";
+
+pub const AppHello = struct {
+    /// Whether the daemon takes the caller for the app here.
+    known: bool = false,
+    /// Shows that a request is the app's own. Not for logs or files. Null when
+    /// it isn't the person's app.
+    key: ?[]const u8 = null,
+    /// Which daemon answers. Another one knows nothing of the app yet.
+    instance: []const u8 = "",
+};
 
 pub const GatewayHere = struct {
     /// On this computer.
@@ -1565,6 +1578,7 @@ test "approval pairing DTOs parse strictly and validate identities" {
     try std.testing.expectEqualStrings("j.riche64@", requesterLoginShort("j.riche64@gmail.com"));
     try std.testing.expectEqualStrings("tagged-device", requesterLoginShort("tagged-device"));
     try std.testing.expect(requiredScopeMaskForRpc(METHOD_DAEMON_PAIRING_REQUEST_DECIDE) == null);
+    try std.testing.expect(requiredScopeMaskForRpc(METHOD_APP_HELLO) == null);
     try std.testing.expect(requiredScopeMaskForRpc(METHOD_DAEMON_PAIRING_REQUEST_POLL) == null);
 }
 

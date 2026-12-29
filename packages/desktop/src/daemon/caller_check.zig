@@ -12,19 +12,24 @@
 //!
 //! What the request says of itself comes after that (`settle`). A key proves a
 //! chat, and a conversation names one where a process serves several; whatever
-//! else is said can only lower the level. Nothing of it makes a person, and none
-//! of it moves a process to another chat than the one that started it.
+//! else is said can only lower the level. None of it moves a process to another
+//! chat than the one that started it, and only the desktop app's own key makes a
+//! person of it.
+//!
+//! The desktop app says hello when it starts and to each new daemon (`hello`).
+//! It is known by its program file and by holding the address for live control,
+//! and gets a key if no agent started it. A request with that key, from that
+//! process, for the person's own click is the person's (`hearApp`).
 //!
 //! A tool call comes over the network address, and the daemon then asks itself.
 //! `Ticket` carries what was found about the program over to that request.
 //!
 //! There is no error and no optional here, so nothing can be caught or unwrapped
-//! into "the person": whatever goes wrong ends in `unclear`. Ask one of the four
+//! into "the person": whatever goes wrong ends in `unclear`. Ask one of the five
 //! functions of `Caller`. Whoever has to switch lists every case.
 //!
-//! Linux only so far; elsewhere every caller is `unclear`. The desktop app and
-//! the gateway don't identify themselves yet, so `app`, `device` and `person`
-//! never come out.
+//! Linux only so far; elsewhere every caller is `unclear`. The gateway doesn't
+//! identify itself yet, so `device` never comes out.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -36,6 +41,8 @@ const own_scope = @import("../platform/own_scope.zig");
 const peer_process = @import("../platform/peer_process.zig");
 const codex_peer = @import("../providers/codex_peer.zig");
 const opencode = @import("../providers/opencode.zig");
+const desktop_app = @import("desktop_app.zig");
+const request_caller = @import("request_caller.zig");
 const Mutex = @import("../platform/fair_mutex.zig").Mutex;
 
 const Process = peer_process.Process;
@@ -76,6 +83,8 @@ pub const Found = struct {
     by: enum { process, words } = .process,
     /// It came to the network address.
     over_network: bool = false,
+    /// The process itself, when its program is Verde's app or gateway.
+    of_verde: ?Process = null,
     /// The conversations that the shells on the way to it belong to.
     conversations: []const []const u8 = &.{},
     /// OpenCode's service, when it is on the way.
@@ -224,6 +233,77 @@ fn join(before: Found, said: Said) Found {
     return joined;
 }
 
+/// Beside `params`: what the desktop app says of itself, its `key` and whether
+/// the person's own click or key press asked for this (`by_hand`).
+pub const APP = "app";
+
+/// Reads that. Call it with every request, before anything asks who called.
+pub fn hearApp(envelope: std.json.Value) void {
+    const request = if (answering) |*request| request else return;
+    if (request.found.caller != .app) return;
+    // What the app passes on for an agent is the agent's.
+    if (envelope != .object or request_caller.marks(envelope) != null) {
+        request.found.caller = .{ .unclear = .not_registered };
+        return;
+    }
+    const app = envelope.object.get(APP) orelse return;
+    if (app != .object) return;
+    const by_hand = app.object.get("by_hand") orelse return;
+    const key = app.object.get("key") orelse return;
+    if (by_hand != .bool or !by_hand.bool or key != .string) return;
+    if (desktop_app.proves(request.found.of_verde orelse return, key.string)) request.found.caller = .person;
+}
+
+pub const Hello = struct {
+    /// Null when the person didn't start the app: it is known as the app, and
+    /// nothing it sends is ever the person's.
+    key: ?desktop_app.Key,
+};
+
+/// Makes the caller known as Verde's desktop app, if it is that. `address` is
+/// the one for live control. Null when it isn't, or can't be told now.
+pub fn hello(envelope: std.json.Value, address: []const u8) ?Hello {
+    if (comptime !peer_process.supported) return null;
+    return helloOn(System{}, envelope, address);
+}
+
+fn helloOn(system: anytype, envelope: std.json.Value, address: []const u8) ?Hello {
+    const request = if (answering) |*request| request else return null;
+    if (envelope != .object or request_caller.marks(envelope) != null) return null;
+    const app = request.found.of_verde orelse return null;
+    if (request.found.over_network or !system.isApp(app.pid)) return null;
+    // One process at a time can hold it, so another app is only taken for the
+    // one here when the one before has let go of it.
+    if (!system.listensAt(app, address)) return null;
+    const starter = startedBy(system, request.memory.allocator(), app) catch return null;
+    const by_person = switch (starter) {
+        .program => true,
+        .agent, .own_agent => false,
+        .unclear, .device, .app, .person => return null,
+    };
+    // Whoever has the number by now need not be who asked.
+    if (!system.isStill(request.peer, app.started)) return null;
+    return .{ .key = desktop_app.register(app, by_person) catch return null };
+}
+
+/// `program` when nothing shows an agent behind the app.
+fn startedBy(system: anytype, arena: std.mem.Allocator, app: Process) error{ OutOfMemory, Moved, Ended, NoAnswer }!Caller {
+    var way: Way = .{};
+    try climb(system, app.pid, &way);
+    if (!std.meta.eql(way.steps[0], app)) return error.Moved;
+    // One from before the daemon may even have started it, and is no work of
+    // its agents.
+    const older = switch (system.stat(system.ownId())) {
+        .stat => |daemon| app.started < daemon.started,
+        .ended, .unknown => return error.NoAnswer,
+    };
+    const placed = try place(system, arena, &way, older);
+    const found = try withEnvironment(system, arena, &way, null, placed);
+    // It has an agent's marks, or comes from the shell of a conversation.
+    if (placed.caller == .program and (found.caller != .program or found.conversations.len > 0)) return .own_agent;
+    return found.caller;
+}
+
 /// While Verde does something of its own within a request, nobody asked for it.
 pub fn setAside() Aside {
     const kept = answering;
@@ -239,7 +319,7 @@ pub const Aside = struct {
     }
 };
 
-const Answering = struct { found: Found, memory: std.heap.ArenaAllocator };
+const Answering = struct { found: Found, memory: std.heap.ArenaAllocator, peer: peer_process.Peer = .{} };
 threadlocal var answering: ?Answering = null;
 
 pub const Why = enum {
@@ -255,7 +335,7 @@ pub const Why = enum {
     own_daemon,
     /// It came over the network address, and nobody was found behind it.
     network,
-    /// Verde's app or gateway, which don't identify themselves yet.
+    /// Verde's gateway, or an app that hasn't said hello.
     not_registered,
     /// A program that carries somebody else's marks.
     passed_on,
@@ -312,6 +392,16 @@ pub const Caller = union(enum) {
         };
     }
 
+    /// For refusing a connection card, and nothing else: a phone with full
+    /// rights may do that also when it isn't allowed to answer yes.
+    pub fn mayRefuseConnectionCard(self: Caller) bool {
+        return switch (self) {
+            .person => true,
+            .device => |device| device.id != null and device.is_phone and !device.limited and !device.by_agent,
+            .unclear, .agent, .own_agent, .program, .app => false,
+        };
+    }
+
     /// For "Allow the rest of this turn", and nothing else.
     pub fn mayAllowRestOfTurn(self: Caller) bool {
         return switch (self) {
@@ -332,15 +422,20 @@ pub const Caller = union(enum) {
 };
 
 /// Finds out who is at the other end, for the request that this thread answers
-/// next. Every connection brings one request. Pair with `end`.
+/// next. Every connection brings one request. Pair with `end`, and close `peer`
+/// after that.
 pub fn begin(peer: peer_process.Peer) void {
+    beginOn(System{}, peer);
+}
+
+fn beginOn(system: anytype, peer: peer_process.Peer) void {
     end();
     var memory: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
     const found = if (comptime peer_process.supported)
-        find(System{}, memory.allocator(), peer) catch Found.unclear(.no_answer)
+        find(system, memory.allocator(), peer) catch Found.unclear(.no_answer)
     else
         Found.unclear(.no_answer);
-    answering = .{ .found = found, .memory = memory };
+    answering = .{ .found = found, .memory = memory, .peer = peer };
 }
 
 /// As if this had been found out.
@@ -371,6 +466,8 @@ pub const Ticket = struct {
         var memory: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
         var found = behindConnection(memory.allocator(), from, port) catch Found.unclear(.no_answer);
         found.over_network = true;
+        // The app itself asks the daemon directly.
+        if (found.caller == .app) found.caller = .{ .unclear = .not_registered };
         return issue(&memory, found) orelse {
             memory.deinit();
             return null;
@@ -443,6 +540,9 @@ const UNIT_BYTES = 4096;
 
 /// What the operating system says. Tests put a made-up one in its place.
 const System = struct {
+    /// The app's program file, beside the daemon's.
+    app: []const u8 = "verde-gui",
+
     fn ownId(_: System) u32 {
         return peer_process.ownId();
     }
@@ -458,8 +558,19 @@ const System = struct {
     fn isAgentCli(_: System, pid: u32) bool {
         return agent_origin.isAgentCli(pid);
     }
-    fn passesOn(_: System, pid: u32) bool {
-        return isAppOrGateway(pid);
+    fn passesOn(self: System, pid: u32) bool {
+        return self.isApp(pid) or isBesideDaemon(pid, &.{ "verde-web", "verde-server" });
+    }
+    fn isApp(self: System, pid: u32) bool {
+        return isBesideDaemon(pid, &.{self.app});
+    }
+    fn isRegistered(_: System, process: Process) bool {
+        return desktop_app.is(process);
+    }
+    fn listensAt(_: System, process: Process, address: []const u8) bool {
+        var listener = peer_process.ofListener(address);
+        defer listener.close();
+        return listener.pid == process.pid and listener.isStill(process.started);
     }
     fn whoseIs(_: System, process: Process) ?agent_runs.Whose {
         return agent_runs.whoseIs(process);
@@ -559,7 +670,17 @@ fn climb(system: anytype, first: u32, way: *Way) error{ Moved, Ended, NoAnswer }
 
 fn judge(system: anytype, arena: std.mem.Allocator, way: *const Way) error{OutOfMemory}!Found {
     const caller = way.steps[0];
-    if (system.passesOn(caller.pid)) return .unclear(.not_registered);
+    if (system.passesOn(caller.pid)) return .{
+        .caller = if (system.isApp(caller.pid) and system.isRegistered(caller)) .app else .{ .unclear = .not_registered },
+        .of_verde = caller,
+    };
+    return place(system, arena, way, false);
+}
+
+/// By what is above it. `elsewhere`: it is known to be no agent's of this
+/// daemon, unless a run or a scope shows one.
+fn place(system: anytype, arena: std.mem.Allocator, way: *const Way, elsewhere: bool) error{OutOfMemory}!Found {
+    const caller = way.steps[0];
     if (way.whose) |whose| return ofStart(arena, whose, way);
     // What the daemon started for itself, or what was left to it when its
     // parent ended.
@@ -580,7 +701,7 @@ fn judge(system: anytype, arena: std.mem.Allocator, way: *const Way) error{OutOf
         };
         if (system.givesScopes()) return outsideVerde(way);
     };
-    return if (startedElsewhere(system, way)) outsideVerde(way) else .unclear(.detached);
+    return if (elsewhere or startedElsewhere(system, way)) outsideVerde(way) else .unclear(.detached);
 }
 
 const SUPERVISED: Caller = .{ .agent = .{ .chat = null, .level = .supervised } };
@@ -728,15 +849,15 @@ fn startedElsewhere(system: anytype, way: *const Way) bool {
     return true;
 }
 
-/// By the file it runs and not by its name: the ones beside the daemon's own.
-fn isAppOrGateway(pid: u32) bool {
+/// By the file it runs and not by its name: one beside the daemon's own.
+fn isBesideDaemon(pid: u32, files: []const []const u8) bool {
     if (comptime !peer_process.supported) return false;
     var own_buffer: [std.posix.PATH_MAX]u8 = undefined;
     var buffer: [std.posix.PATH_MAX]u8 = undefined;
     const own = executable(peer_process.ownId(), &own_buffer) orelse return false;
     const other = executable(pid, &buffer) orelse return false;
     if (!std.mem.eql(u8, std.fs.path.dirname(own) orelse return false, std.fs.path.dirname(other) orelse return false)) return false;
-    for ([_][]const u8{ "verde-gui", "verde-web", "verde-server" }) |name| if (std.mem.eql(u8, std.fs.path.basename(other), name)) return true;
+    for (files) |name| if (std.mem.eql(u8, std.fs.path.basename(other), name)) return true;
     return false;
 }
 
@@ -756,13 +877,13 @@ const testing = std.testing;
 /// A made-up computer. The daemon is 100, started at 1000 by the app below the
 /// user's systemd.
 const Computer = struct {
-    const Row = struct { pid: u32, parent: u32, started: u64, unit: ?[]const u8 = null, cli: bool = false, passes_on: bool = false, environ: []const u8 = "" };
+    const Row = struct { pid: u32, parent: u32, started: u64, unit: ?[]const u8 = null, cli: bool = false, passes_on: bool = false, app: bool = false, environ: []const u8 = "" };
     const DAEMON = 100;
     const DESKTOP = [_]Row{
         .{ .pid = 1, .parent = 0, .started = 0 },
         .{ .pid = 10, .parent = 1, .started = 10 },
         .{ .pid = 20, .parent = 10, .started = 20 },
-        .{ .pid = 90, .parent = 10, .started = 900, .passes_on = true },
+        .{ .pid = 90, .parent = 10, .started = 900, .passes_on = true, .app = true },
         .{ .pid = DAEMON, .parent = 90, .started = 1000, .unit = "verde-daemon-100.scope" },
     };
 
@@ -773,6 +894,8 @@ const Computer = struct {
     by_agent: bool = false,
     still: bool = true,
     service: ?u32 = null,
+    /// Who holds the address for live control.
+    listener: u32 = 90,
 
     fn row(self: Computer, pid: u32) ?Row {
         for ([_][]const Row{ self.more, self.rows }) |rows| for (rows) |found| if (found.pid == pid) return found;
@@ -798,6 +921,15 @@ const Computer = struct {
     }
     fn passesOn(self: Computer, pid: u32) bool {
         return (self.row(pid) orelse return false).passes_on;
+    }
+    fn isApp(self: Computer, pid: u32) bool {
+        return (self.row(pid) orelse return false).app;
+    }
+    fn isRegistered(_: Computer, process: Process) bool {
+        return desktop_app.is(process);
+    }
+    fn listensAt(self: Computer, process: Process, _: []const u8) bool {
+        return self.listener == process.pid;
     }
     fn whoseIs(self: Computer, process: Process) ?agent_runs.Whose {
         const found = self.row(process.pid) orelse return null;
@@ -825,6 +957,22 @@ const Computer = struct {
         defer arena_state.deinit();
         return (self.look(arena_state.allocator(), pid) catch unreachable).caller;
     }
+    /// Null where the daemon doesn't take it for the app here.
+    fn hello(self: Computer, pid: u32) ?Hello {
+        beginOn(self, .{ .pid = pid });
+        defer end();
+        return helloOn(self, .{ .object = .empty }, "");
+    }
+    /// What a request comes out as, with this beside its params.
+    fn sends(self: Computer, pid: u32, beside: []const u8) Caller {
+        var buffer: [512]u8 = undefined;
+        var parsed = std.json.parseFromSlice(std.json.Value, testing.allocator, std.fmt.bufPrint(&buffer, "{{\"params\":{{}}{s}}}", .{beside}) catch unreachable, .{}) catch unreachable;
+        defer parsed.deinit();
+        beginOn(self, .{ .pid = pid });
+        defer end();
+        hearApp(parsed.value);
+        return current();
+    }
     fn look(self: Computer, arena: std.mem.Allocator, pid: ?u32) !Found {
         return find(self, arena, .{ .pid = pid });
     }
@@ -833,7 +981,7 @@ const Computer = struct {
 test "only a click is the person, and only a phone with the right may stand in" {
     const chat: chat_keys.Chat = .{ .workspace_id = "w", .thread_id = "t" };
     const phone: Device = .{ .id = "d", .by_agent = false, .answers_cards = true, .is_phone = true, .limited = false };
-    const Case = struct { who: Caller, person: bool = false, card: bool = false, rest: bool = false, level: access_level.Level = .full_access };
+    const Case = struct { who: Caller, person: bool = false, card: bool = false, refuse: bool = false, rest: bool = false, level: access_level.Level = .full_access };
     var asked = phone;
     asked.by_agent = true;
     var limited = phone;
@@ -845,9 +993,9 @@ test "only a click is the person, and only a phone with the right may stand in" 
     var nameless = phone;
     nameless.id = null;
     for ([_]Case{
-        .{ .who = .person, .person = true, .card = true, .rest = true },
-        .{ .who = .{ .device = phone }, .card = true, .rest = true },
-        .{ .who = .{ .device = not_allowed }, .rest = true },
+        .{ .who = .person, .person = true, .card = true, .refuse = true, .rest = true },
+        .{ .who = .{ .device = phone }, .card = true, .refuse = true, .rest = true },
+        .{ .who = .{ .device = not_allowed }, .refuse = true, .rest = true },
         .{ .who = .{ .device = asked } },
         .{ .who = .{ .device = limited } },
         .{ .who = .{ .device = browser } },
@@ -862,6 +1010,7 @@ test "only a click is the person, and only a phone with the right may stand in" 
     }) |case| {
         try testing.expectEqual(case.person, case.who.isPersonHere());
         try testing.expectEqual(case.card, case.who.mayAnswerConnectionCard());
+        try testing.expectEqual(case.refuse, case.who.mayRefuseConnectionCard());
         try testing.expectEqual(case.rest, case.who.mayAllowRestOfTurn());
         try testing.expectEqual(case.level, case.who.highestLevel());
     }
@@ -871,8 +1020,173 @@ test "whoever asks lists every caller" {
     const source = @embedFile("caller_check.zig");
     const start = std.mem.indexOf(u8, source, "pub const Caller = union").?;
     const functions = source[start..std.mem.indexOfPos(u8, source, start, "\n};\n").?];
-    try testing.expectEqual(4, std.mem.count(u8, functions, "switch (self)"));
+    try testing.expectEqual(5, std.mem.count(u8, functions, "switch (self)"));
     try testing.expect(std.mem.indexOf(u8, functions, "else" ++ " =>") == null);
+}
+
+fn click(buffer: []u8, key: []const u8) []const u8 {
+    return std.fmt.bufPrint(buffer, ",\"app\":{{\"key\":\"{s}\",\"by_hand\":true}}", .{key}) catch unreachable;
+}
+
+test "only the app's own click is the person, and what else it does is the app" {
+    desktop_app.forgetForTest();
+    defer desktop_app.forgetForTest();
+    const NOBODY: Caller = .{ .unclear = .not_registered };
+    const computer: Computer = .{ .scopes = true, .more = &.{
+        .{ .pid = 200, .parent = 20, .started = 2000 },
+        .{ .pid = 210, .parent = 100, .started = 2100, .passes_on = true },
+    } };
+    var buffer: [256]u8 = undefined;
+    // An app that never says hello, like one from before there was a key.
+    try testing.expectEqual(NOBODY, computer.sends(90, ""));
+    try testing.expectEqual(NOBODY, computer.sends(90, click(&buffer, &@as(desktop_app.Key, @splat('0')))));
+
+    const key = computer.hello(90).?.key.?;
+    const real = click(&buffer, &key);
+    try testing.expectEqual(Caller.person, computer.sends(90, real));
+    // Work in the background, live control and voice say nothing.
+    try testing.expectEqual(Caller.app, computer.sends(90, ""));
+    var other: [256]u8 = undefined;
+    for ([_][]const u8{
+        std.fmt.bufPrint(&other, ",\"app\":{{\"key\":\"{s}\",\"by_hand\":false}}", .{&key}) catch unreachable,
+        std.fmt.bufPrint(other[128..], ",\"app\":{{\"key\":\"{s}\"}}", .{&key}) catch unreachable,
+        ",\"app\":{\"by_hand\":true}",
+        ",\"app\":{\"key\":\"\",\"by_hand\":true}",
+        ",\"app\":{\"key\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"by_hand\":true}",
+        ",\"app\":{\"key\":null,\"by_hand\":true}",
+        ",\"app\":{\"key\":true,\"by_hand\":\"true\"}",
+        ",\"app\":true",
+        ",\"app\":null",
+    }) |beside| {
+        errdefer std.debug.print("{s}\n", .{beside});
+        try testing.expectEqual(Caller.app, computer.sends(90, beside));
+    }
+    // The key says nothing from another process, also not from the gateway.
+    try testing.expectEqual(Caller.program, computer.sends(200, real));
+    try testing.expectEqual(NOBODY, computer.sends(210, real));
+    // An agent's marks beside it make the call an agent's.
+    for ([_][]const u8{ "{}", "true", "{\"via_agent\":true}", "{\"chat_key\":\"k\"}", "{\"agent_run\":\"r\"}" }) |mark| for ([_][]const u8{ "", real }) |beside| {
+        var marked: [400]u8 = undefined;
+        try testing.expectEqual(NOBODY, computer.sends(90, std.fmt.bufPrint(&marked, "{s},\"caller\":{s}", .{ beside, mark }) catch unreachable));
+    };
+}
+
+test "the app here is Verde's program and holds the address for live control" {
+    desktop_app.forgetForTest();
+    defer desktop_app.forgetForTest();
+    var computer: Computer = .{
+        .scopes = true,
+        .more = &.{
+            // Named like it, and another program of Verde's.
+            .{ .pid = 200, .parent = 20, .started = 2000 },
+            .{ .pid = 210, .parent = 20, .started = 2100, .passes_on = true },
+            // A second copy.
+            .{ .pid = 220, .parent = 20, .started = 2200, .passes_on = true, .app = true },
+        },
+    };
+    for ([_]u32{ 200, 210 }) |pid| {
+        computer.listener = pid;
+        try testing.expect(computer.hello(pid) == null);
+    }
+    computer.listener = 90;
+    const first = computer.hello(90).?.key.?;
+    try testing.expect(computer.hello(220) == null);
+    var buffer: [256]u8 = undefined;
+    try testing.expectEqual(Caller.person, computer.sends(90, click(&buffer, &first)));
+    try testing.expectEqual(Caller{ .unclear = .not_registered }, computer.sends(220, click(&buffer, &first)));
+    // The first one has let go.
+    computer.listener = 220;
+    const second = computer.hello(220).?.key.?;
+    try testing.expectEqual(Caller.person, computer.sends(220, click(&buffer, &second)));
+    try testing.expectEqual(Caller{ .unclear = .not_registered }, computer.sends(90, click(&buffer, &first)));
+
+    // Its number, used again by the same program.
+    const reused: Computer = .{ .more = &.{.{ .pid = 220, .parent = 20, .started = 2300, .passes_on = true, .app = true }} };
+    try testing.expectEqual(Caller{ .unclear = .not_registered }, reused.sends(220, click(&buffer, &second)));
+    // Whoever asked has ended since.
+    beginOn(computer, .{ .pid = 220 });
+    defer end();
+    computer.still = false;
+    try testing.expect(helloOn(computer, .{ .object = .empty }, "") == null);
+    computer.still = true;
+    try testing.expect(helloOn(computer, .{ .object = .empty }, "") != null);
+}
+
+test "an app that an agent started is known, and nothing it sends is the person's" {
+    agent_runs.forgetAllForTest();
+    defer agent_runs.forgetAllForTest();
+    defer desktop_app.forgetForTest();
+    const chat: chat_keys.Chat = .{ .workspace_id = "w", .thread_id = "t" };
+    const run = agent_runs.idOf(&agent_runs.beginFor(chat, .{ .supervised = false }).?);
+    const App = struct {
+        fn row(pid: u32, parent: u32, unit: ?[]const u8, environ: []const u8) Computer.Row {
+            return .{ .pid = pid, .parent = parent, .started = 7000 + pid, .unit = unit, .environ = environ, .passes_on = true, .app = true };
+        }
+    };
+    var computer: Computer = .{
+        .scopes = true,
+        .starts = &.{ .{ 700, .{ .run = run } }, .{ 710, .person } },
+        .more = &.{
+            .{ .pid = 700, .parent = 100, .started = 7000 },
+            .{ .pid = 710, .parent = 100, .started = 7000 },
+            .{ .pid = 720, .parent = 20, .started = 7000, .cli = true },
+            App.row(701, 700, null, ""),
+            // What started it has ended, or was an agent of another daemon.
+            App.row(702, 10, "verde-agent-700.scope", ""),
+            App.row(703, 10, "verde-agent-444.scope", ""),
+            App.row(704, 10, "app-verde.scope", agent_origin.ENV_NAME ++ "=1\x00"),
+            App.row(705, 10, "app-verde.scope", "CODEX_THREAD_ID=c-1\x00"),
+            // Of an agent in somebody's terminal.
+            App.row(706, 720, null, ""),
+            // The person's: from a terminal here, and from the desktop.
+            App.row(711, 710, null, ""),
+            App.row(712, 10, "app-verde.scope", ""),
+            // Nothing shows whose it is.
+            App.row(713, 10, "verde-build-5.scope", ""),
+            App.row(714, 100, null, ""),
+        },
+    };
+    var buffer: [256]u8 = undefined;
+    for (701..707) |pid| {
+        errdefer std.debug.print("{d}\n", .{pid});
+        desktop_app.forgetForTest();
+        computer.listener = @intCast(pid);
+        try testing.expect(computer.hello(@intCast(pid)).?.key == null);
+        for ([_][]const u8{ "", click(&buffer, "") }) |beside| try testing.expectEqual(Caller.app, computer.sends(@intCast(pid), beside));
+    }
+    // Also where an agent started the daemon.
+    computer.by_agent = true;
+    computer.listener = 704;
+    try testing.expect(computer.hello(704).?.key == null);
+    computer.by_agent = false;
+    for ([_]u32{ 711, 712 }) |pid| {
+        desktop_app.forgetForTest();
+        computer.listener = pid;
+        const key = computer.hello(pid).?.key.?;
+        try testing.expectEqual(Caller.person, computer.sends(pid, click(&buffer, &key)));
+    }
+    for ([_]u32{ 713, 714 }) |pid| {
+        desktop_app.forgetForTest();
+        computer.listener = pid;
+        try testing.expect(computer.hello(pid) == null);
+        try testing.expectEqual(Caller{ .unclear = .not_registered }, computer.sends(pid, ""));
+    }
+}
+
+test "a new daemon knows the app once it has said hello again" {
+    desktop_app.forgetForTest();
+    defer desktop_app.forgetForTest();
+    // The app is above the daemon that it has started, also without scopes.
+    for ([_]bool{ false, true }) |scopes| {
+        const computer: Computer = .{ .scopes = scopes, .more = &.{} };
+        var buffer: [256]u8 = undefined;
+        const before = computer.hello(90).?.key.?;
+        desktop_app.forgetForTest();
+        try testing.expectEqual(Caller{ .unclear = .not_registered }, computer.sends(90, click(&buffer, &before)));
+        const after = computer.hello(90).?.key.?;
+        try testing.expectEqual(Caller.app, computer.sends(90, click(&buffer, &before)));
+        try testing.expectEqual(Caller.person, computer.sends(90, click(&buffer, &after)));
+    }
 }
 
 test "a program is somebody's own when it can't come from an agent here" {
@@ -1217,6 +1531,80 @@ test "a connection from this process, a child and one that is gone" {
     child.kill(testing.io);
     begin(.{ .pid = pid, .accepted = started });
     try testing.expectEqual(Caller{ .unclear = .gone }, current());
+}
+
+test "the app is known by its program file, and by the system's word for who listens" {
+    if (comptime !peer_process.supported) return error.SkipZigTest;
+    const io = testing.io;
+    agent_runs.forgetAllForTest();
+    defer agent_runs.forgetAllForTest();
+    desktop_app.forgetForTest();
+    defer desktop_app.forgetForTest();
+    defer end();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        // Another program under the app's name.
+        try std.Io.Dir.cwd().copyFile("/bin/sh", tmp.dir, "verde-gui", io, .{});
+        var named = try std.process.spawn(io, .{ .argv = &.{ "./verde-gui", "-c", "read x" }, .cwd = .{ .dir = tmp.dir }, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore });
+        defer named.kill(io);
+        agent_runs.noteStart(@intCast(named.id.?), .person);
+        try testing.expect(!(System{}).isApp(@intCast(named.id.?)));
+        begin(.{ .pid = @intCast(named.id.?), .accepted = std.math.maxInt(u64) });
+        try testing.expectEqual(Caller.program, current());
+        try testing.expect(hello(.{ .object = .empty }, "") == null);
+    }
+
+    // The tests' own program stands for the app: a child of theirs that listens.
+    var address_buffer: [64]u8 = undefined;
+    var random: [6]u8 = undefined;
+    io.random(&random);
+    const address = try std.fmt.bufPrintSentinel(&address_buffer, "/tmp/verde-hello-{x}", .{std.fmt.bytesToHex(random, .lower)}, 0);
+    defer _ = std.c.unlink(address.ptr);
+    var own_buffer: [std.posix.PATH_MAX]u8 = undefined;
+    const system: System = .{ .app = std.fs.path.basename(executable(peer_process.ownId(), &own_buffer).?) };
+    var ready: [2]std.c.fd_t = undefined;
+    try testing.expectEqual(0, std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &ready));
+    defer for (ready) |fd| {
+        _ = std.c.close(fd);
+    };
+    const child = std.c.fork();
+    if (child == 0) {
+        var name: std.posix.sockaddr.un = .{ .path = @splat(0) };
+        @memcpy(name.path[0..address.len], address);
+        const listener = std.c.socket(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0);
+        const failed = std.c.bind(listener, @ptrCast(&name), @sizeOf(std.posix.sockaddr.un)) != 0 or std.c.listen(listener, 8) != 0;
+        _ = std.c.write(ready[1], if (failed) "0" else "1", 1);
+        var none: [0]std.posix.pollfd = .{};
+        while (true) _ = std.c.poll(&none, 0, -1);
+    }
+    try testing.expect(child > 0);
+    const pid: u32 = @intCast(child);
+    defer {
+        _ = std.c.kill(child, .KILL);
+        _ = std.c.waitpid(child, null, 0);
+    }
+    var said: [1]u8 = undefined;
+    try testing.expectEqual(1, std.c.read(ready[0], &said, 1));
+    try testing.expectEqualStrings("1", &said);
+
+    var peer = peer_process.ofProcess(pid);
+    defer peer.close();
+    // Nothing shows who started it, then that the person did.
+    beginOn(system, peer);
+    try testing.expect(helloOn(system, .{ .object = .empty }, address) == null);
+    agent_runs.noteStart(pid, .person);
+    beginOn(system, peer);
+    try testing.expectEqual(Caller{ .unclear = .not_registered }, current());
+    try testing.expect(helloOn(system, .{ .object = .empty }, "/tmp/verde-nobody-listens") == null);
+    const key = helloOn(system, .{ .object = .empty }, address).?.key.?;
+    beginOn(system, peer);
+    try testing.expectEqual(Caller.app, current());
+    var buffer: [256]u8 = undefined;
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, try std.fmt.bufPrint(&buffer, "{{\"app\":{{\"key\":\"{s}\",\"by_hand\":true}}}}", .{&key}), .{});
+    defer parsed.deinit();
+    hearApp(parsed.value);
+    try testing.expectEqual(Caller.person, current());
 }
 
 test "what an agent of a chat starts is known by its process" {

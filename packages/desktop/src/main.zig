@@ -13,6 +13,7 @@ const browser_runtime = @import("browser/mod.zig");
 const browser_texture = @import("browser/texture.zig");
 const chat_threads = @import("chat/threads.zig");
 const live_ipc = @import("ipc/server.zig");
+const app_hello = @import("state/app_hello.zig");
 const loop_wakeup = @import("loop_wakeup");
 const keybinds = @import("app/keybinds.zig");
 const platform_runtime = @import("platform_runtime");
@@ -441,6 +442,8 @@ fn mainInner(init: std.process.Init) !void {
         };
     }
     defer if (live_server) |*server| server.deinit();
+    if (live_server != null) app_hello.start(storage.pref_path);
+    defer app_hello.stop();
     var keyboard = try keybinds.NativeKeyboardConfig.load(allocator);
     defer keyboard.deinit();
     // Reloads swap the config in place through this same pointer, so the

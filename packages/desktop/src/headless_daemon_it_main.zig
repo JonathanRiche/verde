@@ -43,6 +43,7 @@ const own_scope = @import("platform/own_scope.zig");
 const chat_controller = @import("state/chat_controller.zig");
 const chat_types = @import("state/chat_types.zig");
 const live_endpoint = @import("platform/live_endpoint.zig");
+const app_hello = @import("state/app_hello.zig");
 // M5-P4: the REAL desktop cursor/session plumbing (Storage.noteChangesResult /
 // noteCompositeSnapshotSeed / snapshot-fallback invalidation) exercised against
 // a genuine daemon over the wire. Safe to import here: the IT binary links the
@@ -215,6 +216,7 @@ pub fn main(init: std.process.Init) !void {
             try sessionizer.runDaemon(allocator, pref_path);
             return;
         }
+        if (std.mem.eql(u8, arg, "--app-hello")) return runAsApp(allocator, io, iterator.next() orelse return error.MissingAppHelloDir, iterator.next() != null);
         if (std.mem.eql(u8, arg, "--mcp")) {
             // M4-P5 fix (MAJOR-4): serve the REAL MCP loop (cli/main.zig
             // handleMcp) over this child's stdin/stdout. The inherited
@@ -291,6 +293,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     };
     if (scenario) |value| if (std.mem.eql(u8, value, "codex_leftover")) return runCodexLeftoverScenario(allocator, io);
+    if (scenario) |value| if (std.mem.eql(u8, value, "app_hello")) return runAppHelloScenario(allocator, io);
     if (scenario) |value| if (std.mem.eql(u8, value, "chat_keys")) return runChatKeyScenario(allocator, io);
     if (scenario) |value| if (std.mem.eql(u8, value, "remote_hosts")) {
         try runRemoteHostsScenario(allocator, io);
@@ -12690,6 +12693,79 @@ const FAKE_CODEX =
 
 /// However the daemon ends, its Codex ends too, but not in the middle of a
 /// turn; and neither of them holds a lock of whatever started the daemon.
+fn runAppHelloScenario(allocator: std.mem.Allocator, io: std.Io) !void {
+    if (comptime builtin.os.tag != .linux) return;
+    for ([_]bool{ false, true }) |by_agent| {
+        const pref = try makePrefPath(allocator, "hello");
+        defer allocator.free(pref);
+        defer std.Io.Dir.cwd().deleteTree(io, pref) catch {};
+        var arena_state: std.heap.ArenaAllocator = .init(allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        try std.Io.Dir.cwd().createDirPath(io, try std.fs.path.join(arena, &.{ pref, "bin" }));
+        const exe = try std.process.executablePathAlloc(io, arena);
+        for ([_][]const u8{ "bin/verde-daemon", "bin/verde-gui" }) |name| try std.Io.Dir.cwd().copyFile(exe, .cwd(), try std.fs.path.join(arena, &.{ pref, name }), io, .{});
+        var env_map = try std.process.Environ.createMap(currentEnviron(), arena);
+        try env_map.put(live_endpoint.ENDPOINT_ENV, try std.fs.path.join(arena, &.{ pref, "live.sock" }));
+        try env_map.put(sessionizer.SESSIONIZER_SOCKET_ENV_NAME, try isolationEndpoint(arena, pref));
+        if (by_agent) try env_map.put("VERDE_AGENT_PROCESS", "1");
+        const gui = try std.fs.path.join(arena, &.{ pref, "bin/verde-gui" });
+        const argv: []const []const u8 = &.{ gui, "--app-hello", pref, "agent" };
+        var app = try std.process.spawn(io, .{
+            .argv = if (by_agent) argv else argv[0..3],
+            .stdin = .ignore,
+            .environ_map = &env_map,
+        });
+        errdefer app.kill(io);
+        const ended = try app.wait(io);
+        if (ended != .exited or ended.exited != 0) return error.AppHelloFailed;
+    }
+    std.debug.print("headless-daemon-it: app hello ok\n", .{});
+}
+
+/// Stands for the desktop app: listens for live control, starts daemons below
+/// itself and says hello to each.
+fn runAsApp(allocator: std.mem.Allocator, io: std.Io, pref_path: []const u8, by_agent: bool) !void {
+    if (comptime builtin.os.tag != .linux) return;
+    const Live = struct {
+        fn goesOn(_: *anyopaque) bool {
+            return false;
+        }
+        fn answer(_: *anyopaque, _: []u8) anyerror![]u8 {
+            return error.NothingToSay;
+        }
+        fn main(address: []const u8) void {
+            var nothing: u8 = 0;
+            platform_ipc.serve(std.heap.page_allocator, address, .{ .context = &nothing, .should_stop = goesOn, .handle_request = answer }, .{}) catch {};
+        }
+    };
+    const address = try live_endpoint.alloc(allocator, pref_path);
+    (try std.Thread.spawn(.{}, Live.main, .{address})).detach();
+    const own = try std.process.executablePathAlloc(io, allocator);
+    const daemon_exe = try std.fs.path.join(allocator, &.{ std.fs.path.dirname(own).?, "verde-daemon" });
+    var before: [64]u8 = @splat(0);
+    for ([_][]const u8{ "first", "second" }, 0..) |daemon_name, round| {
+        errdefer std.debug.print("app hello: {s} daemon, by an agent: {}\n", .{ daemon_name, by_agent });
+        var daemon = try spawnIsolatedDaemon(allocator, io, daemon_exe, pref_path);
+        defer daemon.kill(io);
+        if (round == 0) app_hello.start(pref_path) else app_hello.met(daemon_name);
+        const deadline = sessionizer.nowMs() + @as(i64, if (by_agent) 2_000 else 15_000);
+        while (app_hello.key() == null and sessionizer.nowMs() < deadline) try io.sleep(.fromMilliseconds(20), .awake);
+        if (by_agent) {
+            if (app_hello.key() != null) return error.AgentsAppGotKey;
+            const reply = try sessionizer.requestAlloc(allocator, pref_path, "app.hello", .{}, 1);
+            defer allocator.free(reply);
+            if (std.mem.indexOf(u8, reply, "\"known\":true,\"key\":null") == null) return error.AgentsAppNotKnown;
+            continue;
+        }
+        const key = app_hello.key() orelse return error.AppGotNoKey;
+        if (std.mem.eql(u8, key, &before)) return error.SameKeyAgain;
+        @memcpy(&before, key);
+    }
+    app_hello.stop();
+    std.process.exit(0);
+}
+
 fn runCodexLeftoverScenario(allocator: std.mem.Allocator, io: std.Io) !void {
     if (comptime !posix_pty_supported) return;
     const Case = struct {

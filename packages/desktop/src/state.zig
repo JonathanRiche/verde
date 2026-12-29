@@ -32,6 +32,7 @@ const stack_config = @import("workspace/stack.zig");
 const stb_image = @import("media/stb_image.zig");
 const daemon_client = @import("daemon/client.zig");
 const daemon_recovery = @import("state/daemon_recovery.zig");
+const app_hello = @import("state/app_hello.zig");
 const headless = @import("headless");
 const provider_types = headless.provider_types;
 const providers_protocol = headless.providers_protocol;
@@ -495,6 +496,8 @@ fn fetchOwnedProjectionSnapshot(
         failure_reason.* = "core.snapshot incomplete (missing scopes, envelope, or cursor)";
         return null;
     }
+    // Every seed passes here, so another daemon is noticed at once.
+    app_hello.met(refresh.result.envelope.?.instance_nonce);
     if (include_durable) {
         var durable = LoadedPersistedState.init(storage.allocator);
         failure_reason.* = "durable projection conversion failed";
