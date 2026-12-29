@@ -291,10 +291,10 @@ fn startedBy(system: anytype, arena: std.mem.Allocator, app: Process) error{ Out
     var way: Way = .{};
     try climb(system, app.pid, &way);
     if (!std.meta.eql(way.steps[0], app)) return error.Moved;
-    // One from before the daemon may even have started it, and is no work of
-    // its agents.
+    // One from before the daemon is no work of its agents, nor is the one that
+    // has started it, which may be in the same hundredth of a second.
     const older = switch (system.stat(system.ownId())) {
-        .stat => |daemon| app.started < daemon.started,
+        .stat => |daemon| app.started < daemon.started or app.pid == daemon.parent,
         .ended, .unknown => return error.NoAnswer,
     };
     const placed = try place(system, arena, &way, older);
@@ -1177,8 +1177,8 @@ test "a new daemon knows the app once it has said hello again" {
     desktop_app.forgetForTest();
     defer desktop_app.forgetForTest();
     // The app is above the daemon that it has started, also without scopes.
-    for ([_]bool{ false, true }) |scopes| {
-        const computer: Computer = .{ .scopes = scopes, .more = &.{} };
+    for ([_]bool{ false, true, false }, [_]u64{ 900, 900, 1000 }) |scopes, started| {
+        const computer: Computer = .{ .scopes = scopes, .more = &.{.{ .pid = 90, .parent = 10, .started = started, .passes_on = true, .app = true }} };
         var buffer: [256]u8 = undefined;
         const before = computer.hello(90).?.key.?;
         desktop_app.forgetForTest();
