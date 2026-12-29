@@ -122,7 +122,7 @@ pub fn clientSocket(from: u16, port: u16) ?u64 {
     var rows = linux.Rows.open() orelse return null;
     defer rows.close();
     while (rows.next()) |row| {
-        if (row.state != linux.TCP_ESTABLISHED or row.local_port != from or row.remote_port != port) continue;
+        if (!linux.isOpen(row.state) or row.local_port != from or row.remote_port != port) continue;
         if (row.local_address == linux.LOOPBACK and row.remote_address == linux.LOOPBACK) return if (row.inode == 0) null else row.inode;
     }
     return null;
@@ -147,7 +147,15 @@ const system = switch (builtin.os.tag) {
 
 const linux = struct {
     const TCP_ESTABLISHED = 0x01;
+    const TCP_FIN_WAIT1 = 0x04;
+    const TCP_FIN_WAIT2 = 0x05;
     const TCP_LISTEN = 0x0A;
+
+    /// Also when this side has nothing more to send and waits for the answer.
+    fn isOpen(state: u8) bool {
+        return state == TCP_ESTABLISHED or state == TCP_FIN_WAIT1 or state == TCP_FIN_WAIT2;
+    }
+
     const LOOPBACK: u32 = @bitCast([4]u8{ 127, 0, 0, 1 });
 
     const Row = struct {
@@ -664,6 +672,23 @@ test "only the process that accepted a connection is its holder" {
     try testing.expect(portIsTaken(other, listener.port()));
     // The same number, but not the same process.
     try testing.expectEqual(Holder.other, connectionHolder(.{ .pid = own.pid, .started = own.started + 1 }, local_port, listener.port(), .after(5_000)));
+}
+
+test "whoever waits for an answer still holds its connection" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var listener = try TestListener.init(false);
+    defer listener.server.deinit(testing.io);
+    const address = try std.Io.net.IpAddress.parse("127.0.0.1", listener.port());
+    const stream = try address.connect(testing.io, .{ .mode = .stream });
+    defer stream.close(testing.io);
+    const from = stream.socket.address.getPort();
+    const accepted = try listener.server.accept(testing.io);
+    defer accepted.close(testing.io);
+    const socket = clientSocket(from, listener.port()).?;
+    try testing.expect(holdsSocket(@intCast(std.c.getpid()), socket));
+    // It has said all it has to say.
+    try testing.expectEqual(0, std.c.shutdown(stream.socket.handle, std.posix.SHUT.WR));
+    try testing.expectEqual(socket, clientSocket(from, listener.port()).?);
 }
 
 /// Leaves this process without a free file handle until it is put back.
