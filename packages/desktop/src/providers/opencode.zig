@@ -1433,7 +1433,10 @@ pub const Conversation = union(enum) {
 
 /// The process of the service, as its file names it. It needn't run any more.
 pub fn serviceProcess(arena: std.mem.Allocator) ?u32 {
-    const registration = (readServiceRegistrationAlloc(arena) catch return null) orelse return null;
+    const registration = (readServiceRegistrationAlloc(arena) catch |err| {
+        peer_process.noteError(err);
+        return null;
+    }) orelse return null;
     return registration.pid;
 }
 

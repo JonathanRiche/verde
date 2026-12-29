@@ -17,6 +17,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const codex_launch = @import("codex_launch.zig");
 const codex_orphans = @import("codex_orphans.zig");
+const peer_process = @import("../platform/peer_process.zig");
 const platform_process = @import("../platform/process.zig");
 const platform_runtime = @import("platform_runtime");
 
@@ -128,10 +129,20 @@ pub fn clientSocket(from: u16, port: u16) ?u64 {
     return null;
 }
 
-/// Whether a process holds this socket. False also when it can't be looked at.
-pub fn holdsSocket(pid: u32, socket: u64) bool {
-    if (comptime builtin.os.tag != .linux) return false;
-    return linux.holds(pid, socket) catch false;
+pub const Holds = enum {
+    yes,
+    no,
+    /// The process doesn't let its open files be seen.
+    hidden,
+};
+
+/// Whether a process holds this socket. `no` also for one that has ended.
+pub fn holdsSocket(pid: u32, socket: u64) Holds {
+    if (comptime builtin.os.tag != .linux) return .no;
+    return if (linux.holds(pid, socket) catch |err| {
+        peer_process.noteError(err);
+        return if (err == error.AccessDenied or err == error.PermissionDenied) .hidden else .no;
+    }) .yes else .no;
 }
 
 const system = switch (builtin.os.tag) {
@@ -291,8 +302,7 @@ const linux = struct {
         end: usize = 0,
 
         fn open() ?Rows {
-            const fd = std.c.open("/proc/net/tcp", .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
-            return if (fd < 0) null else .{ .fd = fd };
+            return .{ .fd = peer_process.openAt("/proc/net/tcp", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }) orelse return null };
         }
 
         fn close(self: *Rows) void {
@@ -685,7 +695,7 @@ test "whoever waits for an answer still holds its connection" {
     const accepted = try listener.server.accept(testing.io);
     defer accepted.close(testing.io);
     const socket = clientSocket(from, listener.port()).?;
-    try testing.expect(holdsSocket(@intCast(std.c.getpid()), socket));
+    try testing.expectEqual(Holds.yes, holdsSocket(@intCast(std.c.getpid()), socket));
     // It has said all it has to say.
     try testing.expectEqual(0, std.c.shutdown(stream.socket.handle, std.posix.SHUT.WR));
     try testing.expectEqual(socket, clientSocket(from, listener.port()).?);

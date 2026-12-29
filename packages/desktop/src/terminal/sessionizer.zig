@@ -1243,7 +1243,7 @@ fn noteTerminal(pid: u32) void {
         .unclear => |why| switch (why) {
             // The app opens the person's own, and so does Verde at its start.
             .not_registered, .no_request, .no_answer => .person,
-            .unreadable, .gone, .too_deep, .detached, .other_system, .own_daemon, .network, .passed_on => return,
+            .unreadable, .hidden, .unconfirmed, .gone, .too_deep, .detached, .other_system, .own_daemon, .network, .passed_on => return,
         },
     });
 }
@@ -53477,7 +53477,7 @@ test "keys and conversations name the chat where the process serves several, and
         .{ SHARED, by_shell, H.agent("low", .supervised) },
         .{ SHARED, "{\"via_agent\":true,\"agent_conversations\":\"c-new \"}", H.agent(null, .supervised) },
         // A version of Codex that doesn't name the chat of a sub-agent.
-        .{ SHARED, "{\"via_agent\":true,\"via_mcp\":true,\"codex_call\":\"c-new \"}", .{ .unclear = .unreadable } },
+        .{ SHARED, "{\"via_agent\":true,\"via_mcp\":true,\"codex_call\":\"c-new \"}", .{ .unclear = .unconfirmed } },
         .{ SHARED, "{\"via_agent\":true,\"via_mcp\":true,\"codex_call\":\"c-kid c-low\"}", H.agent("low", .supervised) },
         .{ by_open, null, H.agent("open", .full_access) },
         .{ SERVICE, "{\"via_agent\":true,\"via_mcp\":true,\"opencode_session\":\"ses_open\"}", H.agent("open", .full_access) },
@@ -53625,8 +53625,8 @@ test "what an agent may do follows from the process that asks" {
         try H.opens(daemon, arena, found, G.no_key, .supervised);
     }
 
-    // One that can't be looked at any more may be any agent. A key still counts.
-    for ([_]caller_check.Why{ .gone, .too_deep }) |why| {
+    // One that can't be looked at may be any agent. A key still counts.
+    for ([_]caller_check.Why{ .gone, .too_deep, .hidden, .unreadable }) |why| {
         const away: Found = .{ .caller = .{ .unclear = why } };
         for ([_]?[]const u8{ null, G.command, G.no_key, G.no_run }) |marks| try H.opens(daemon, arena, away, marks, .supervised);
         try H.opens(daemon, arena, away, full_key, .full_access);
@@ -53694,7 +53694,7 @@ test "a terminal is the person's only when no other process asked for it" {
         const by_person = switch (why) {
             // Verde itself, its app, and a system that never says who asks.
             .no_request, .not_registered, .no_answer => true,
-            .unreadable, .gone, .too_deep, .detached, .other_system, .own_daemon, .network, .passed_on => false,
+            .unreadable, .hidden, .unconfirmed, .gone, .too_deep, .detached, .other_system, .own_daemon, .network, .passed_on => false,
         };
         errdefer std.debug.print("{t}\n", .{why});
         try std.testing.expectEqual(@as(?agent_runs.Whose, if (by_person) .person else null), agent_runs.whoseIs(process));
@@ -53715,7 +53715,7 @@ test "a card is not answered by an agent that says nothing of itself" {
     defer GateTest.ends(turn);
     turn.status = .waiting_approval;
     const answer = .{ .turn_id = turn.turn_id, .call_id = try arena.dupe(u8, turn.pending_approval.?.call_id), .decision = "approve" };
-    for ([_]caller_check.Caller{ .own_agent, .{ .unclear = .gone }, .{ .unclear = .too_deep }, .{ .agent = .{ .chat = chat, .level = .supervised } }, .{ .agent = .{ .chat = null, .level = .supervised } } }) |caller| {
+    for ([_]caller_check.Caller{ .own_agent, .{ .unclear = .gone }, .{ .unclear = .too_deep }, .{ .unclear = .hidden }, .{ .unclear = .unreadable }, .{ .agent = .{ .chat = chat, .level = .supervised } }, .{ .agent = .{ .chat = null, .level = .supervised } } }) |caller| {
         caller_check.beginForTest(.{ .caller = caller });
         try std.testing.expect((try testPrRpc(daemon, arena, "chat.turn.approve", answer)).object.get("error") != null);
         try std.testing.expect(turn.pending_approval != null);

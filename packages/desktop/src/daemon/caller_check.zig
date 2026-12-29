@@ -70,11 +70,21 @@ pub fn provesChat() bool {
     return if (answering) |request| request.found.proves and request.found.by == .process else false;
 }
 
-/// Whether nothing is known of the caller because of what it did itself: it has
-/// ended by now, or is below more programs than anybody starts. That counts as
-/// an agent nobody knows. Whoever waits for the answer hasn't ended.
+/// Whether there is a caller that can't be looked at. That counts as an agent
+/// nobody knows.
 pub fn isOutOfSight() bool {
-    return hasEnded() or std.meta.eql(current(), .{ .unclear = .too_deep });
+    return outOfSight(current());
+}
+
+fn outOfSight(caller: Caller) bool {
+    return switch (caller) {
+        .unclear => |why| switch (why) {
+            // Whoever waits for the answer hasn't ended.
+            .gone, .too_deep, .hidden, .unreadable => true,
+            .no_answer, .unconfirmed, .detached, .other_system, .own_daemon, .network, .not_registered, .passed_on, .no_request => false,
+        },
+        .agent, .own_agent, .program, .device, .app, .person => false,
+    };
 }
 
 /// Whether nothing is known of the caller because it had ended already.
@@ -95,6 +105,8 @@ pub const Found = struct {
     by: enum { process, words } = .process,
     /// It came to the network address.
     over_network: bool = false,
+    /// Nobody was found, and an agent's program doesn't let itself be looked at.
+    agent_hides: bool = false,
     /// The process itself, when its program is Verde's app or gateway.
     of_verde: ?Process = null,
     /// The conversations that the shells on the way to it belong to.
@@ -213,7 +225,7 @@ fn join(before: Found, said: Said) Found {
                     return joined;
                 },
                 .no_answer => {
-                    joined.caller = .{ .unclear = .unreadable };
+                    joined.caller = .{ .unclear = .unconfirmed };
                     return joined;
                 },
             }
@@ -236,7 +248,7 @@ fn join(before: Found, said: Said) Found {
                     return joined;
                 },
                 .no_answer => {
-                    joined.caller = .{ .unclear = .unreadable };
+                    joined.caller = .{ .unclear = .unconfirmed };
                     return joined;
                 },
                 .none, .own => {},
@@ -292,7 +304,9 @@ fn helloOn(system: anytype, envelope: std.json.Value, address: []const u8) ?Hell
     // One process at a time can hold it, so another app is only taken for the
     // one here when the one before has let go of it.
     if (!system.listensAt(app, address)) return null;
+    _ = peer_process.lackedHandle();
     const starter = startedBy(system, request.memory.allocator(), app) catch return null;
+    if (peer_process.lackedHandle()) return null;
     const by_person = switch (starter) {
         .program => true,
         .agent, .own_agent => false,
@@ -346,8 +360,13 @@ pub const Why = enum {
     too_deep,
     /// The system didn't say which process asks, or can't on this computer.
     no_answer,
-    /// There is a process, but the system or whoever knows it didn't say.
+    /// There is a process, and the system didn't say more about it.
     unreadable,
+    /// Nobody was found at the other end, and a supervised agent's program is
+    /// there that doesn't let its open files be seen.
+    hidden,
+    /// Whoever knows the conversation that it names didn't say.
+    unconfirmed,
     /// Nothing shows whose it is any more: what started it has ended.
     detached,
     /// It is outside the part of the system that the daemon can see.
@@ -452,10 +471,12 @@ pub fn begin(peer: peer_process.Peer) void {
 fn beginOn(system: anytype, peer: peer_process.Peer) void {
     end();
     var memory: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
-    const found = if (comptime peer_process.supported)
+    _ = peer_process.lackedHandle();
+    var found = if (comptime peer_process.supported)
         find(system, memory.allocator(), peer) catch Found.unclear(.unreadable)
     else
         Found.unclear(.no_answer);
+    if (peer_process.lackedHandle()) found = .unclear(.unreadable);
     answering = .{ .found = found, .memory = memory, .peer = peer };
 }
 
@@ -485,7 +506,9 @@ pub const Ticket = struct {
     /// there is none to be had; the request then says that the daemon asks.
     pub fn forClient(from: u16, port: u16) ?Ticket {
         var memory: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+        _ = peer_process.lackedHandle();
         var found = behindConnection(memory.allocator(), from, port) catch Found.unclear(.unreadable);
+        if (peer_process.lackedHandle()) found = .unclear(.unreadable);
         found.over_network = true;
         // The app itself asks the daemon directly.
         if (found.caller == .app) found.caller = .{ .unclear = .not_registered };
@@ -536,7 +559,7 @@ pub const Ticket = struct {
 
 /// Only a process that is found holding the other end counts. Verde's own agents
 /// come first, since they are fewer. Not finding any is no answer: a socket can
-/// change hands while one looks.
+/// change hands while one looks, or its holder doesn't let itself be looked at.
 fn behindConnection(arena: std.mem.Allocator, from: u16, port: u16) error{OutOfMemory}!Found {
     if (comptime !peer_process.supported) return .unclear(.no_answer);
     const socket = codex_peer.clientSocket(from, port) orelse return .unclear(.network);
@@ -546,13 +569,28 @@ fn behindConnection(arena: std.mem.Allocator, from: u16, port: u16) error{OutOfM
         var buffer: [UNIT_BYTES]u8 = undefined;
         is_own.* = own_scope.parseUnit(peer_process.unit(pid, &buffer) orelse "") != null;
     }
+    var hidden: std.ArrayList(u32) = .empty;
     for ([_]bool{ true, false }) |owns| for (own, every) |is_own, pid| {
         if (is_own != owns or pid == peer_process.ownId()) continue;
         var peer = peer_process.ofProcess(pid);
         defer peer.close();
-        if (codex_peer.holdsSocket(pid, socket)) return find(System{}, arena, peer);
+        switch (codex_peer.holdsSocket(pid, socket)) {
+            .yes => return find(System{}, arena, peer),
+            .no => {},
+            // Where agents have scopes, one outside them is none.
+            .hidden => if (is_own or !own_scope.childrenGetScopes()) try hidden.append(arena, pid),
+        }
     };
-    return .unclear(.network);
+    var found: Found = .unclear(.network);
+    for (hidden.items) |pid| {
+        var peer = peer_process.ofProcess(pid);
+        defer peer.close();
+        const whose = (try find(System{}, arena, peer)).caller;
+        if (whose != .agent) continue;
+        found.agent_hides = true;
+        if (whose.agent.level == .supervised) found.caller = .{ .unclear = .hidden };
+    }
+    return found;
 }
 
 /// Deeper than any chain of programs a person or an agent starts.
@@ -905,8 +943,7 @@ fn executable(pid: u32, buffer: []u8) ?[]const u8 {
     var link_buffer: [32]u8 = undefined;
     const program = std.fmt.bufPrintSentinel(&link_buffer, "/proc/{d}/exe", .{pid}, 0) catch return null;
     // Held on to, so that both answers are about the same file.
-    const file = std.c.open(program.ptr, .{ .PATH = true, .CLOEXEC = true });
-    if (file < 0) return null;
+    const file = peer_process.openAt(program.ptr, .{ .PATH = true, .CLOEXEC = true }) orelse return null;
     defer _ = std.c.close(file);
     var about: linux.Statx = undefined;
     if (linux.errno(linux.statx(file, "", linux.AT.EMPTY_PATH, .{ .NLINK = true }, &about)) != .SUCCESS) return null;
@@ -1515,7 +1552,7 @@ test "what a request says never gives it more than its process does" {
         .{ agent(null, .supervised), .{ .lowers = true, .conversation = .{ .chat = .{ .chat = other, .level = .full_access } } }, agent(other, .supervised) },
         .{ agent(null, .supervised), .{ .marked = true }, agent(null, .supervised) },
         .{ agent(null, .supervised), .{ .conversation = .own }, agent(null, .supervised) },
-        .{ agent(null, .supervised), .{ .conversation = .no_answer }, .{ .unclear = .unreadable } },
+        .{ agent(null, .supervised), .{ .conversation = .no_answer }, .{ .unclear = .unconfirmed } },
         // A person's own.
         .{ .own_agent, .{ .marked = true }, .own_agent },
         .{ .own_agent, .{ .marked = true, .lowers = true }, PASSED },
@@ -1970,4 +2007,93 @@ test "a request doesn't wait for the file of OpenCode's service" {
     _ = std.c.write(fd, "{}", 2);
     _ = std.c.close(fd);
     return error.TestWaited;
+}
+
+/// A program that has called over the network address and waits. `hides`: it
+/// doesn't let its open files be seen.
+const Calling = struct {
+    pid: u32,
+    stream: std.Io.net.Stream,
+
+    fn start(listener: *std.Io.net.Server, hides: bool) !Calling {
+        const port = listener.socket.address.getPort();
+        const child = std.c.fork();
+        if (child == 0) {
+            if (hides) _ = std.os.linux.prctl(@backingInt(std.os.linux.PR.SET_DUMPABLE), 0, 0, 0, 0);
+            const socket = std.c.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
+            const to: std.posix.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, port), .addr = std.mem.nativeToBig(u32, 0x7f000001) };
+            _ = std.c.connect(socket, @ptrCast(&to), @sizeOf(std.posix.sockaddr.in));
+            var none: [0]std.posix.pollfd = .{};
+            while (true) _ = std.c.poll(&none, 0, -1);
+        }
+        return .{ .pid = @intCast(child), .stream = try listener.accept(testing.io) };
+    }
+    fn stop(self: Calling) void {
+        self.stream.close(testing.io);
+        _ = std.c.kill(@intCast(self.pid), .KILL);
+        _ = std.c.waitpid(@intCast(self.pid), null, 0);
+    }
+    fn ask(self: Calling, port: u16) !Caller {
+        var ticket = Ticket.forClient(self.stream.socket.address.getPort(), port).?;
+        defer ticket.end();
+        begin(.{ .pid = peer_process.ownId(), .accepted = std.math.maxInt(u64) });
+        Ticket.use(ticket.text());
+        return current();
+    }
+};
+
+test "a supervised agent's program that doesn't let itself be looked at counts as an unknown agent" {
+    // Root sees everything, and where agents have scopes a process of the test has none.
+    if (comptime !peer_process.supported) return error.SkipZigTest;
+    if (std.c.geteuid() == 0 or own_scope.childrenGetScopes()) return error.SkipZigTest;
+    defer agent_runs.forgetAllForTest();
+    defer end();
+    const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = try address.listen(testing.io, .{});
+    defer listener.deinit(testing.io);
+    const calling: Calling = try .start(&listener, true);
+    defer calling.stop();
+    for ([_]?bool{ null, false, true }) |supervised| {
+        agent_runs.forgetAllForTest();
+        if (supervised) |low| agent_runs.noteStart(calling.pid, .{ .run = agent_runs.idOf(&agent_runs.beginFor(Working.chat, .{ .supervised = low }).?) });
+        errdefer std.debug.print("supervised: {any}: {any}\n", .{ supervised, current() });
+        try testing.expectEqualDeep(Caller{ .unclear = if (supervised orelse false) .hidden else .network }, try calling.ask(listener.socket.address.getPort()));
+        try testing.expectEqual(supervised orelse false, isOutOfSight());
+        try testing.expectEqual(supervised != null, unsettled().?.agent_hides);
+    }
+}
+
+test "without a free file handle nobody becomes somebody else" {
+    if (comptime !peer_process.supported) return error.SkipZigTest;
+    agent_runs.forgetAllForTest();
+    defer agent_runs.forgetAllForTest();
+    defer end();
+    const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = try address.listen(testing.io, .{});
+    defer listener.deinit(testing.io);
+    const port = listener.socket.address.getPort();
+    const calling: Calling = try .start(&listener, false);
+    defer calling.stop();
+    const peer: peer_process.Peer = .{ .pid = calling.pid, .accepted = std.math.maxInt(u64) };
+    const LACKS: Caller = .{ .unclear = .unreadable };
+    const usual = try std.posix.getrlimit(.NOFILE);
+    defer std.posix.setrlimit(.NOFILE, usual) catch {};
+    for ([_]bool{ false, true }) |of_agent| {
+        if (of_agent) agent_runs.noteStart(calling.pid, .{ .run = agent_runs.idOf(&agent_runs.beginFor(Working.chat, .{ .supervised = true }).?) });
+        begin(peer);
+        // The strings of an answer live as long as its request.
+        const known: Caller = if (of_agent) Working.its_agent else current();
+        for (0..6) |free| {
+            const next = std.c.open("/dev/null", .{ .ACCMODE = .RDONLY });
+            _ = std.c.close(next);
+            try std.posix.setrlimit(.NOFILE, .{ .cur = @intCast(@as(usize, @intCast(next)) + free), .max = usual.max });
+            defer std.posix.setrlimit(.NOFILE, usual) catch {};
+            for ([_]bool{ false, true }) |by_tool| {
+                errdefer std.debug.print("of an agent: {}, by a tool: {}, {d} free: {any}\n", .{ of_agent, by_tool, free, current() });
+                if (by_tool) _ = try calling.ask(port) else begin(peer);
+                if (free == 0) try testing.expect(isOutOfSight());
+                if (!std.meta.eql(current(), LACKS)) try testing.expectEqualDeep(known, current());
+            }
+        }
+    }
 }

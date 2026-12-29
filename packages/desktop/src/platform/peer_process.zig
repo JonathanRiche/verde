@@ -30,6 +30,33 @@ pub const Answer = union(enum) {
 const Descriptor = if (builtin.os.tag == .windows) void else std.posix.fd_t;
 const NO_DESCRIPTOR: Descriptor = if (builtin.os.tag == .windows) {} else -1;
 
+/// This thread couldn't read something because no file handle was free.
+threadlocal var lacked_handle = false;
+
+/// Whether that has happened since this was last asked. What was read since then
+/// may be only half of it.
+pub fn lackedHandle() bool {
+    defer lacked_handle = false;
+    return lacked_handle;
+}
+
+/// Call it with every error of opening something about a process.
+pub fn noteError(err: anyerror) void {
+    if (err == error.ProcessFdQuotaExceeded or err == error.SystemFdQuotaExceeded) lacked_handle = true;
+}
+
+fn noteErrno(reason: std.posix.E) void {
+    if (reason == .MFILE or reason == .NFILE) lacked_handle = true;
+}
+
+/// Opens a file only to read it. Null when that isn't possible.
+pub fn openAt(path: [*:0]const u8, flags: std.c.O) ?std.c.fd_t {
+    const file = std.c.open(path, flags);
+    if (file >= 0) return file;
+    noteErrno(std.posix.errno(file));
+    return null;
+}
+
 /// The process that opened a connection, as the system noted it then.
 pub const Peer = struct {
     /// Null when the system didn't say. Zero for a process outside the part of
@@ -63,6 +90,7 @@ pub const Peer = struct {
 pub fn ofProcess(pid: u32) Peer {
     if (comptime !supported) return .{};
     const handle = std.os.linux.pidfd_open(@intCast(pid), 0);
+    noteErrno(std.os.linux.errno(handle));
     return .{ .pid = pid, .accepted = now(), .handle = if (std.os.linux.errno(handle) == .SUCCESS) @intCast(handle) else -1 };
 }
 
@@ -85,7 +113,10 @@ pub fn everyAlloc(allocator: std.mem.Allocator) error{OutOfMemory}![]const u32 {
     if (comptime !supported) return &.{};
     var threaded = std.Io.Threaded.init_single_threaded;
     const io = threaded.io();
-    var folder = std.Io.Dir.openDirAbsolute(io, "/proc", .{ .iterate = true }) catch return &.{};
+    var folder = std.Io.Dir.openDirAbsolute(io, "/proc", .{ .iterate = true }) catch |err| {
+        noteError(err);
+        return &.{};
+    };
     defer folder.close(io);
     var pids: std.ArrayList(u32) = .empty;
     var entries = folder.iterate();
@@ -99,8 +130,7 @@ pub fn environAlloc(allocator: std.mem.Allocator, pid: u32) error{OutOfMemory}!?
     if (comptime !supported) return null;
     var path_buffer: [48]u8 = undefined;
     const path = std.fmt.bufPrintSentinel(&path_buffer, "/proc/{d}/environ", .{pid}, 0) catch return null;
-    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
-    if (fd < 0) return null;
+    const fd = openAt(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }) orelse return null;
     defer _ = std.c.close(fd);
     var text: std.ArrayList(u8) = .empty;
     while (text.items.len < MAX_ENVIRON_BYTES) {
@@ -193,7 +223,9 @@ fn read(pid: u32, file: []const u8, buffer: []u8) error{ Ended, Unknown }![]cons
 }
 
 fn unanswered(result: anytype) error{ Ended, Unknown } {
-    return switch (std.posix.errno(result)) {
+    const reason = std.posix.errno(result);
+    noteErrno(reason);
+    return switch (reason) {
         .NOENT, .SRCH => error.Ended,
         else => error.Unknown,
     };
