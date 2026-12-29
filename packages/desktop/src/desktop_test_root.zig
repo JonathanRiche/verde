@@ -7,6 +7,7 @@ pub const test_backend = @import("state/test_backend.zig");
 
 test {
     _ = @import("main.zig");
+    _ = @import("state.zig");
     _ = @import("utils.zig");
     _ = @import("cli/main.zig");
     _ = @import("cli/bug_report.zig");

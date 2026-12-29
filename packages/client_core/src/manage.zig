@@ -471,7 +471,7 @@ fn createThread(tx: *h.Transaction, base: Job, event: V) E!void {
         .reasoning_effort = if (variant) null else selection.effort,
         .reasoning_variant = if (variant) selection.effort else null,
         .fast_mode = selection.speed,
-        .access_mode = if (h.device.limited(&tx.state)) "supervised" else selection.access orelse "full_access",
+        .access_mode = if (h.device.limited(&tx.state)) "supervised" else selection.access orelse if (unsupervisedOnlyProvider(provider)) "full_access" else defaultAccess(&tx.state),
         .provider = provider,
         .harness = "local_cli",
         // The daemon rejects a partial route: profile and repository travel together.
@@ -524,6 +524,9 @@ fn select(tx: *h.Transaction, id: []const u8, event: V) E!void {
         seeded = try seed(tx.allocator(), &tx.state, &selection, dynamic);
         seed_pending = seeded != null and (reload or s.models_id != null);
     }
+    if (selection.access == null) {
+        selection.access = if (unsupervisedOnlyProvider(provider)) "full_access" else defaultAccess(&tx.state);
+    }
     const catalogs = try offered(tx.allocator(), selection, dynamic, seeded);
     if (!c.contains(catalogs.models, selection.model) or !c.contains(catalogs.efforts, selection.effort) or !c.contains(catalogs.access, selection.access) or !c.contains(catalogs.speeds, selection.speed)) {
         return receipt(tx, id, "failed", failure("invalid_selection", "That model setting is not available."));
@@ -545,6 +548,14 @@ fn select(tx: *h.Transaction, id: []const u8, event: V) E!void {
 
 fn chatConfig(state: *const h.State) V {
     return p.get(p.get(state.sync.snapshot, "config"), "chat");
+}
+
+fn unsupervisedOnlyProvider(provider: []const u8) bool {
+    return eq(provider, "pi") or eq(provider, "custom_acp");
+}
+
+fn defaultAccess(state: *const h.State) []const u8 {
+    return if (eq(p.s(chatConfig(state), "new_chat_access"), "supervised")) "supervised" else "full_access";
 }
 
 /// Applies the desktop's starting model, effort and speed for the selected

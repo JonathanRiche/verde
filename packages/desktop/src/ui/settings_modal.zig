@@ -72,6 +72,8 @@ pub const Control = enum(u8) {
     new_chat_provider_dropdown,
     new_chat_model_dropdown,
     new_chat_reasoning_dropdown,
+    new_chat_access_supervised,
+    new_chat_access_full_access,
     commit_provider_dropdown,
     commit_model_dropdown,
     commit_action_commit,
@@ -289,6 +291,8 @@ const SettingsLayout = struct {
     new_chat_provider_dropdown: palette.Rect,
     new_chat_model_dropdown: palette.Rect,
     new_chat_reasoning_dropdown: palette.Rect,
+    new_chat_access_supervised: palette.Rect,
+    new_chat_access_full_access: palette.Rect,
     new_chat_defaults_hint_y: f32,
     commit_card: palette.Rect,
     commit_provider_dropdown: palette.Rect,
@@ -547,6 +551,7 @@ fn computeLayout(state: *runtime.AppState, width: f32, height: f32) SettingsLayo
     const chat_h = m.card_pad * 2.0 + m.title_h + m.row_gap + m.row_h +
         (if (auto_titles) m.row_gap + labeled else 0.0) +
         (m.row_gap + m.row_h) * 2.0 +
+        m.row_gap + labeled +
         m.row_gap + labeled;
     const commit_h = m.card_pad * 2.0 + m.title_h + m.row_gap + labeled + m.row_gap + labeled;
     const terminal_h = m.card_pad * 2.0 + m.title_h + (m.row_gap + m.row_h) * 2.0;
@@ -802,7 +807,21 @@ fn computeLayout(state: *runtime.AppState, width: f32, height: f32) SettingsLayo
         .w = default_reasoning_w,
         .h = m.row_h,
     };
-    const new_chat_defaults_hint_y = new_chat_defaults_y + m.row_h;
+    const new_chat_access_y = new_chat_defaults_y + m.row_h + m.row_gap + m.label_h + m.inner_gap;
+    const new_chat_access_w = new_chat_defaults_w * 0.5;
+    const new_chat_access_supervised: palette.Rect = .{
+        .x = chat_card.x + m.card_pad,
+        .y = new_chat_access_y,
+        .w = new_chat_access_w,
+        .h = m.row_h,
+    };
+    const new_chat_access_full_access: palette.Rect = .{
+        .x = new_chat_access_supervised.x + new_chat_access_w,
+        .y = new_chat_access_y,
+        .w = new_chat_access_w,
+        .h = m.row_h,
+    };
+    const new_chat_defaults_hint_y = new_chat_access_y + m.row_h;
 
     // "Commit messages" card follows the Chat card (title generation lives there).
     y = if (category == .chat) chat_card.y + chat_card.h + m.card_gap else offscreen_y;
@@ -1097,6 +1116,8 @@ fn computeLayout(state: *runtime.AppState, width: f32, height: f32) SettingsLayo
         .new_chat_provider_dropdown = new_chat_provider_dropdown,
         .new_chat_model_dropdown = new_chat_model_dropdown,
         .new_chat_reasoning_dropdown = new_chat_reasoning_dropdown,
+        .new_chat_access_supervised = new_chat_access_supervised,
+        .new_chat_access_full_access = new_chat_access_full_access,
         .new_chat_defaults_hint_y = new_chat_defaults_hint_y,
         .commit_card = commit_card,
         .commit_provider_dropdown = commit_provider_dropdown,
@@ -1721,6 +1742,8 @@ pub fn registerHits(state: *runtime.AppState, width: f32, height: f32, sink_queu
         queueControlHit(state, layout.new_chat_provider_dropdown, layout.body_clip, .new_chat_provider_dropdown, queue_hit);
         queueControlHit(state, layout.new_chat_model_dropdown, layout.body_clip, .new_chat_model_dropdown, queue_hit);
         queueControlHit(state, layout.new_chat_reasoning_dropdown, layout.body_clip, .new_chat_reasoning_dropdown, queue_hit);
+        queueControlHit(state, layout.new_chat_access_supervised, layout.body_clip, .new_chat_access_supervised, queue_hit);
+        queueControlHit(state, layout.new_chat_access_full_access, layout.body_clip, .new_chat_access_full_access, queue_hit);
         queueControlHit(state, layout.commit_provider_dropdown, layout.body_clip, .commit_provider_dropdown, queue_hit);
         queueControlHit(state, layout.commit_model_dropdown, layout.body_clip, .commit_model_dropdown, queue_hit);
         queueControlHit(state, layout.commit_action_commit, layout.body_clip, .commit_action_commit, queue_hit);
@@ -2032,6 +2055,8 @@ pub fn render(state: *runtime.AppState, width: f32, height: f32) void {
         drawChatTitleDropdown(state, layout.new_chat_provider_dropdown, state.settingsNewChatProviderLabel(state.settingsNewChatProviderSelectedIndex()), .new_chat_provider_dropdown, state.settings_controller.new_chat_provider_dropdown_open, layout.body_clip);
         drawChatTitleDropdown(state, layout.new_chat_model_dropdown, state.settingsNewChatModelSelectedLabel(), .new_chat_model_dropdown, state.settings_controller.new_chat_model_dropdown_open, layout.body_clip);
         drawChatTitleDropdown(state, layout.new_chat_reasoning_dropdown, state.settingsNewChatReasoningSelectedLabel(), .new_chat_reasoning_dropdown, state.settings_controller.new_chat_reasoning_dropdown_open, layout.body_clip);
+        queueText(state, .{ .x = layout.new_chat_access_supervised.x, .y = layout.new_chat_access_supervised.y - m.inner_gap - m.label_h, .w = layout.new_chat_access_supervised.w + layout.new_chat_access_full_access.w, .h = m.label_h }, "New chats", paletteColor(textLabel()), theme.scaledUi(12.5), layout.body_clip);
+        drawSegmentedPair(state, layout.new_chat_access_supervised, layout.new_chat_access_full_access, "Supervised", "Full access", state.settings_controller.draft.default_chat_access == .supervised, isControlHovered(state, .new_chat_access_supervised), isControlHovered(state, .new_chat_access_full_access), layout.body_clip);
         drawCommitCard(state, layout, m);
     } else if (category == .terminal) {
         drawCard(state, layout.terminal_card, layout.body_clip);
@@ -2631,6 +2656,8 @@ pub fn applyControl(state: *runtime.AppState, control_index: usize) void {
             state.settings_controller.new_chat_reasoning_dropdown_open = !state.settings_controller.new_chat_reasoning_dropdown_open;
             state.settings_controller.new_chat_menu_hover_index = if (state.settings_controller.new_chat_reasoning_dropdown_open) state.settingsNewChatReasoningSelectedIndex() else null;
         },
+        .new_chat_access_supervised => state.settings_controller.draft.default_chat_access = .supervised,
+        .new_chat_access_full_access => state.settings_controller.draft.default_chat_access = .full_access,
         .new_chat_new_pane => state.settings_controller.draft.new_chat_pane_behavior = .new_pane,
         .new_chat_replace_pane => state.settings_controller.draft.new_chat_pane_behavior = .replace_pane,
         .open_folder => state.settings_controller.draft.open_action = .folder,

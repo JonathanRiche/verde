@@ -196,6 +196,7 @@ pub const Draft = struct {
     /// Indexed by `app_config.ChatProvider`, like `AppConfig.disabled_providers`.
     disabled_providers: [@typeInfo(app_config.ChatProvider).@"enum".field_names.len]bool = @splat(false),
     new_chat_reasoning: app_config.ChatReasoning = .provider_default,
+    default_chat_access: app_config.ChatAccess = .full_access,
     new_chat_pane_behavior: app_config.NewChatPaneBehavior = .new_pane,
     check_for_updates_automatically: bool = true,
     notifications_enabled: bool = true,
@@ -495,6 +496,7 @@ pub fn syncSettingsDraftFromConfig(self: anytype) void {
         .new_chat_provider = self.app_config.new_chat_provider,
         .disabled_providers = self.app_config.disabled_providers,
         .new_chat_reasoning = self.app_config.new_chat_reasoning,
+        .default_chat_access = self.app_config.defaultChatAccess(),
         .new_chat_pane_behavior = self.app_config.new_chat_pane_behavior,
         .check_for_updates_automatically = self.app_config.check_for_updates_automatically,
         .notifications_enabled = self.app_config.notifications_enabled,
@@ -543,6 +545,7 @@ pub fn isSettingsDraftDirty(self: anytype) bool {
     if (draft.new_chat_provider != self.app_config.new_chat_provider) return true;
     if (!std.mem.eql(bool, &draft.disabled_providers, &self.app_config.disabled_providers)) return true;
     if (draft.new_chat_reasoning != self.app_config.new_chat_reasoning) return true;
+    if (draft.default_chat_access != self.app_config.defaultChatAccess()) return true;
     const configured_new_chat_model = self.app_config.new_chat_model orelse defaultNewChatModelRef(self, self.app_config.new_chat_provider);
     if (!std.mem.eql(u8, self.settingsNewChatModelRef(), configured_new_chat_model)) return true;
     if (draft.new_chat_pane_behavior != self.app_config.new_chat_pane_behavior) return true;
@@ -757,6 +760,9 @@ fn applySettingsDraftToConfig(self: anytype) !void {
     self.app_config.new_chat_provider = self.settings_controller.draft.new_chat_provider;
     self.app_config.disabled_providers = self.settings_controller.draft.disabled_providers;
     self.app_config.new_chat_reasoning = self.settings_controller.draft.new_chat_reasoning;
+    if (self.settings_controller.draft.default_chat_access != self.app_config.defaultChatAccess()) {
+        self.app_config.default_chat_access = self.settings_controller.draft.default_chat_access;
+    }
     self.app_config.new_chat_pane_behavior = self.settings_controller.draft.new_chat_pane_behavior;
     try self.app_config.setChatTitleModel(self.allocator, self.settingsChatTitleModelRef());
     try self.app_config.setNewChatModel(self.allocator, self.settingsNewChatModelRef());

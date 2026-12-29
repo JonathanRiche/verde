@@ -399,6 +399,29 @@ export function newChatSettings(config: unknown, provider: string, live: ModelOp
   }
 }
 
+/// Default access mode for a new or imported web chat from the host's
+/// `config.chat.new_chat_access`. Providers that cannot ask (`pi`,
+/// `custom_acp`) stay on full access, and older daemons without the field
+/// keep full access.
+export function newChatAccess(config: unknown, provider: string): 'supervised' | 'full_access' {
+  if (provider === 'pi' || provider === 'custom_acp') return 'full_access'
+  const configured = (config as { chat?: { new_chat_access?: unknown } } | null)?.chat?.new_chat_access
+  return configured === 'supervised' ? 'supervised' : 'full_access'
+}
+
+/// Preserves an existing chat's access mode across sparse snapshots or partial
+/// updates so a missing field never raises a Supervised chat to full access.
+export function preservedChatAccess(
+  explicit: string | null | undefined,
+  threadAccess: string | null | undefined,
+  paneAccess: string | null | undefined,
+): 'supervised' | 'full_access' {
+  for (const candidate of [explicit, threadAccess, paneAccess]) {
+    if (candidate === 'supervised' || candidate === 'full_access') return candidate
+  }
+  return 'full_access'
+}
+
 export function modelSupportsFast(provider: string | null | undefined, option: ModelOption | undefined): boolean {
   return provider === 'codex' || ((provider === 'cursor' || provider === 'fx') && option?.fast_supported === true)
 }

@@ -5793,7 +5793,12 @@ fn renderTranscriptContent(state: *app_state.AppState, rect: palette.Rect, lane:
             return false;
         }
         queueText(state, .{ .x = column.x, .y = column.y, .w = column.w, .h = theme.scaledUi(30.0) }, "No messages yet", paletteColor(theme.COLOR_WHITE), theme.scaledUi(20.0), clip);
-        queueText(state, .{ .x = column.x, .y = column.y + theme.scaledUi(32.0), .w = column.w, .h = theme.scaledUi(26.0) }, "Choose a provider, type a prompt below, and start the first chat for this directory.", paletteColor(theme.COLOR_TEXT_MUTED), theme.scaledUi(15.0), clip);
+        const subtitle = switch (thread.provider) {
+            .pi => "Pi can't ask before it acts. It can change files and run commands on its own.",
+            .custom_acp => "Custom agents may not ask before they act. They can change files and run commands on their own.",
+            else => "Choose a provider, type a prompt below, and start the first chat for this directory.",
+        };
+        queueText(state, .{ .x = column.x, .y = column.y + theme.scaledUi(32.0), .w = column.w, .h = theme.scaledUi(26.0) }, subtitle, paletteColor(theme.COLOR_TEXT_MUTED), theme.scaledUi(15.0), clip);
         if (active_geometry and chat_find.isOpenForChatPane(pane_id, state.currentProject().id, thread.local_thread_id)) {
             chat_find.renderBar(state, clip, clip);
         }

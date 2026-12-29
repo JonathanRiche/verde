@@ -29,6 +29,17 @@ pub const DEFAULT_CHAT_TITLE_MODEL = "gpt-6-luna";
 /// Fast, cheap Claude model for background titles and commit messages.
 pub const DEFAULT_CLAUDE_FAST_MODEL = "sonnet";
 
+pub const ChatAccess = enum {
+    supervised,
+    full_access,
+
+    pub fn parse(value: []const u8) ?ChatAccess {
+        if (std.mem.eql(u8, value, "supervised")) return .supervised;
+        if (std.mem.eql(u8, value, "full_access")) return .full_access;
+        return null;
+    }
+};
+
 pub const ChatProvider = enum {
     codex,
     claude,
@@ -451,6 +462,14 @@ pub const AppConfig = struct {
     new_chat_provider: ChatProvider = .codex,
     new_chat_model: ?[]u8 = null,
     new_chat_reasoning: ChatReasoning = .provider_default,
+    /// Access level for new chats. Null means unset (existing installs keep
+    /// `.full_access`); decided once at startup on a clean new install and
+    /// configurable in Settings > Chat ("New chats").
+    default_chat_access: ?ChatAccess = null,
+    /// Runtime-only: set when `loadAppConfig` failed to read or parse an
+    /// existing `verde.json`. Never persisted; prevents a broken config from
+    /// flipping an existing user into a new install or overwriting the file.
+    config_load_failed: bool = false,
     last_chat_provider: ?ChatProvider = null,
     /// Providers hidden from the model picker and new-chat defaults; indexed by ChatProvider.
     disabled_providers: [@typeInfo(ChatProvider).@"enum".field_names.len]bool = @splat(false),
@@ -525,6 +544,36 @@ pub const AppConfig = struct {
 
     pub fn isProviderEnabled(self: AppConfig, provider: ChatProvider) bool {
         return !self.disabled_providers[@backingInt(provider)];
+    }
+
+    /// Access level a new GUI, web, or phone chat starts on. Unset (missing or
+    /// unreadable config) stays `.full_access` so existing installs keep their
+    /// behaviour across updates.
+    pub fn defaultChatAccess(self: AppConfig) ChatAccess {
+        return self.default_chat_access orelse .full_access;
+    }
+
+    /// True only when every sign indicates a brand-new install that has never
+    /// had a workspace, chat, or saved preference. If anything is unclear
+    /// (e.g. `config_load_failed`), treats the install as existing.
+    pub fn isNewInstallForDefaultAccess(self: AppConfig, has_any_workspace: bool) bool {
+        return !has_any_workspace and
+            self.default_chat_access == null and
+            !self.config_load_failed and
+            self.last_chat_provider == null and
+            !self.mcp_onboarding_completed;
+    }
+
+    /// Decides `default_chat_access` once at startup (after workspaces are
+    /// loaded) when unset and config loaded cleanly. Returns true when a value
+    /// was newly decided.
+    pub fn resolveInitialDefaultChatAccess(self: *AppConfig, has_any_workspace: bool) bool {
+        if (self.default_chat_access != null or self.config_load_failed) return false;
+        self.default_chat_access = if (self.isNewInstallForDefaultAccess(has_any_workspace))
+            .supervised
+        else
+            .full_access;
+        return true;
     }
 
     /// Record an explicit GUI choice, including the provider for the next chat.
@@ -1003,6 +1052,11 @@ fn writeChatSection(allocator: std.mem.Allocator, object: *std.json.ObjectMap, c
         _ = chat_object.swapRemove("default_model");
     }
     try chat_object.put(allocator, "default_reasoning", .{ .string = config.new_chat_reasoning.configValue() });
+    if (config.default_chat_access) |access| {
+        try chat_object.put(allocator, "default_access", .{ .string = @tagName(access) });
+    } else {
+        _ = chat_object.swapRemove("default_access");
+    }
     if (config.last_chat_provider) |provider| {
         try chat_object.put(allocator, "last_provider", .{ .string = @tagName(provider) });
     } else {
@@ -1201,6 +1255,17 @@ fn applyChatOverrides(allocator: std.mem.Allocator, config: *AppConfig, chat_val
     }
     if (chat_value.object.get("last_provider")) |provider| {
         if (provider == .string) config.last_chat_provider = ChatProvider.parse(provider.string);
+    }
+    if (chat_value.object.get("default_access")) |access| {
+        if (access == .string) {
+            if (ChatAccess.parse(access.string)) |parsed| {
+                config.default_chat_access = parsed;
+            } else {
+                log.warn("ignoring unknown chat.default_access '{s}'", .{access.string});
+            }
+        } else {
+            log.warn("chat.default_access must be a string when provided", .{});
+        }
     }
     if (chat_value.object.get(custom_acp_agents.CONFIG_KEY)) |agents_value| {
         if (custom_acp_agents.parseListAlloc(allocator, agents_value)) |agents| {
@@ -2368,4 +2433,68 @@ test "parseTerminalLaunchProfile frees partial allocations when a command entry 
         defer parsed.deinit();
         try std.testing.expect(parseTerminalLaunchProfile(gpa, parsed.value) == null);
     }
+}
+
+test "chat.default_access defaults to full_access when unset or unknown and resolves once at startup" {
+    const gpa = std.testing.allocator;
+    try std.testing.expectEqual(@as(?ChatAccess, null), (AppConfig{}).default_chat_access);
+    try std.testing.expectEqual(ChatAccess.full_access, (AppConfig{}).defaultChatAccess());
+
+    // Missing or unknown value never turns an existing install into Supervised.
+    for ([_][]const u8{
+        "{}",
+        "{\"chat\":{}}",
+        "{\"chat\":{\"default_access\":\"bogus\"}}",
+        "{\"chat\":{\"default_access\":42}}",
+    }) |raw| {
+        var parsed = try parseTestRoot(raw);
+        defer parsed.deinit();
+        var loaded: AppConfig = .{};
+        defer loaded.deinit(gpa);
+        applyAppOverrides(gpa, &loaded, parsed.value);
+        try std.testing.expectEqual(@as(?ChatAccess, null), loaded.default_chat_access);
+        try std.testing.expectEqual(ChatAccess.full_access, loaded.defaultChatAccess());
+    }
+
+    // Explicit choices round-trip cleanly.
+    for ([_]ChatAccess{ .supervised, .full_access }) |access| {
+        var root = try parseTestRoot("{\"chat\":{}}");
+        defer root.deinit();
+        var config: AppConfig = .{ .default_chat_access = access };
+        try writeChatSection(root.arena.allocator(), &root.value.object, &config);
+        const encoded = try std.json.Stringify.valueAlloc(gpa, root.value, .{});
+        defer gpa.free(encoded);
+        var saved = try parseTestRoot(encoded);
+        defer saved.deinit();
+        var loaded: AppConfig = .{};
+        defer loaded.deinit(gpa);
+        applyAppOverrides(gpa, &loaded, saved.value);
+        try std.testing.expectEqual(@as(?ChatAccess, access), loaded.default_chat_access);
+        try std.testing.expectEqual(access, loaded.defaultChatAccess());
+    }
+
+    // Startup decision: brand-new install -> supervised; existing or unclear -> full_access / unchanged.
+    var fresh: AppConfig = .{};
+    try std.testing.expect(fresh.resolveInitialDefaultChatAccess(false));
+    try std.testing.expectEqual(@as(?ChatAccess, .supervised), fresh.default_chat_access);
+    // Already decided: calling again does not change it even after workspaces exist.
+    try std.testing.expect(!fresh.resolveInitialDefaultChatAccess(true));
+    try std.testing.expectEqual(@as(?ChatAccess, .supervised), fresh.default_chat_access);
+
+    var existing_ws: AppConfig = .{};
+    try std.testing.expect(existing_ws.resolveInitialDefaultChatAccess(true));
+    try std.testing.expectEqual(@as(?ChatAccess, .full_access), existing_ws.default_chat_access);
+
+    var existing_provider: AppConfig = .{ .last_chat_provider = .claude };
+    try std.testing.expect(existing_provider.resolveInitialDefaultChatAccess(false));
+    try std.testing.expectEqual(@as(?ChatAccess, .full_access), existing_provider.default_chat_access);
+
+    var existing_mcp: AppConfig = .{ .mcp_onboarding_completed = true };
+    try std.testing.expect(existing_mcp.resolveInitialDefaultChatAccess(false));
+    try std.testing.expectEqual(@as(?ChatAccess, .full_access), existing_mcp.default_chat_access);
+
+    var broken: AppConfig = .{ .config_load_failed = true };
+    try std.testing.expect(!broken.resolveInitialDefaultChatAccess(false));
+    try std.testing.expectEqual(@as(?ChatAccess, null), broken.default_chat_access);
+    try std.testing.expectEqual(ChatAccess.full_access, broken.defaultChatAccess());
 }

@@ -808,8 +808,16 @@ pub const Project = struct {
     }
 
     pub fn normalize(self: *Project, allocator: std.mem.Allocator, default_terminal_font_size: f32) !void {
+        return self.normalizeWithAccess(allocator, default_terminal_font_size, .full_access);
+    }
+
+    pub fn normalizeWithAccess(self: *Project, allocator: std.mem.Allocator, default_terminal_font_size: f32, default_access: chat_types.AccessMode) !void {
         if (!self.archived and self.threads.items.len == 0) {
-            _ = try self.addThread(allocator);
+            const thread_index = try self.addThread(allocator);
+            const thread = &self.threads.items[thread_index];
+            if (default_access == .supervised and ChatThread.providerSupportsSupervised(thread.provider)) {
+                thread.access_mode = .supervised;
+            }
         }
         if (self.threads.items.len == 0) {
             self.selected_thread_index = 0;

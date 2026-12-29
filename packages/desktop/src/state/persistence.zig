@@ -1310,7 +1310,9 @@ pub fn applyPersistedReusing(
                 thread_owned = false;
             }
             if (!loaded.archived and loaded.threads.items.len == 0) {
-                _ = try loaded.addThread(self.allocator);
+                const thread_index = try loaded.addThread(self.allocator);
+                const thread = &loaded.threads.items[thread_index];
+                thread.access_mode = self.defaultAccessForProvider(thread.provider);
             }
             if (loaded.threads.items.len == 0) {
                 loaded.selected_thread_index = 0;
@@ -1378,7 +1380,7 @@ pub fn applyPersistedReusing(
         }
 
         cleaned_legacy_companion = loaded.cleanupPristineLegacyCompanion(self.allocator) or cleaned_legacy_companion;
-        try loaded.normalize(self.allocator, self.app_config.terminal_font_size);
+        try loaded.normalizeWithAccess(self.allocator, self.app_config.terminal_font_size, self.defaultChatAccessMode());
         loaded.selectFocusedPaneChat();
 
         if (loaded.archived) {

@@ -716,3 +716,40 @@ test "signing out clears the listed folder, the new-chat choice and the device i
     try expect(f.host.state.manage.chat_workspace == null);
     try expect(f.host.state.peer_intro.status == null);
 }
+
+test "a new chat from the phone follows the host's new_chat_access default" {
+    // Host advertises supervised default: Claude starts supervised, Pi stays full_access.
+    {
+        var f = try Fixture.initWith(all_scopes, &.{},
+            \\{"store_revision":5,"config":{"chat":{"new_chat_provider":"claude","new_chat_access":"supervised"}},"snapshot":{"workspaces":[{"workspace_id":"ws-1","label":"One","path":"/one","archived":false,"threads":[]}]}}
+        );
+        defer f.deinit();
+
+        _ = try f.intent("new_chat_select", .{ .workspace_id = "ws-1" });
+        try eql("supervised", f.host.state.manage.selection.access.?);
+        _ = try f.intent("thread_create", .{ .workspace_id = "ws-1", .provider = "claude" });
+        try f.reply("daemon.client.register", .{ .client_id = "client-1" });
+        try eql("supervised", p.s(p.get(try f.params("chat.thread.upsert"), "thread"), "access_mode"));
+        try f.reply("chat.thread.upsert", .{ .store_revision = 6, .applied = true });
+
+        // Explicit user switch to full_access on the phone is honoured.
+        _ = try f.intent("thread_create", .{ .workspace_id = "ws-1", .provider = "claude", .access = "full_access" });
+        try eql("full_access", p.s(p.get(try f.params("chat.thread.upsert"), "thread"), "access_mode"));
+        try f.reply("chat.thread.upsert", .{ .store_revision = 7, .applied = true });
+
+        // Pi cannot ask first, so it never starts supervised.
+        _ = try f.intent("new_chat_select", .{ .workspace_id = "ws-1", .provider = "pi" });
+        try eql("full_access", f.host.state.manage.selection.access.?);
+        _ = try f.intent("thread_create", .{ .workspace_id = "ws-1", .provider = "pi" });
+        try eql("full_access", p.s(p.get(try f.params("chat.thread.upsert"), "thread"), "access_mode"));
+        try f.reply("chat.thread.upsert", .{ .store_revision = 8, .applied = true });
+    }
+
+    // Older host without new_chat_access keeps full_access.
+    {
+        var f = try Fixture.init(all_scopes, &.{});
+        defer f.deinit();
+        _ = try f.intent("new_chat_select", .{ .workspace_id = "ws-1", .provider = "claude" });
+        try eql("full_access", f.host.state.manage.selection.access.?);
+    }
+}
