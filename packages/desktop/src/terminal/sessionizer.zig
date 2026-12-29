@@ -82,6 +82,7 @@ const codex_reviewer = @import("../providers/codex_reviewer.zig");
 const secret_text = @import("../daemon/secret_text.zig");
 const approval_policy = @import("../daemon/approval_policy.zig");
 const access_level = @import("../daemon/access_level.zig");
+const app_sender = @import("../daemon/app_sender.zig");
 const agent_origin = @import("../platform/agent_origin.zig");
 const agent_runs = @import("../platform/agent_runs.zig");
 const peer_process = @import("../platform/peer_process.zig");
@@ -4206,7 +4207,7 @@ pub const Daemon = struct {
             .second = if (marks.second) |second| try second.clone(parsed.arena.allocator()) else null,
         } else null;
         try settleCaller(self, parsed.arena.allocator(), said);
-        const agent = agentMarks(said, method);
+        const agent = if (said == null and try agentsAppSaves(self, parsed.arena.allocator(), method, params)) null else agentMarks(said, method);
         // Only what is found out here says that a yes was used up.
         if (params == .object) _ = params.object.orderedRemove(tool_yes.TAKEN);
         if (agent != null and std.mem.eql(u8, method, store_protocol.METHOD_STATE_SNAPSHOT_REPLACE))
@@ -20275,7 +20276,7 @@ fn errorResponseAllocWithData(
     try s.objectField("code");
     try s.write(code);
     try s.objectField("message");
-    try s.write(message);
+    try s.write(agentsAppText(code) orelse message);
     if (data) |payload| {
         try s.objectField("data");
         try s.write(payload);
@@ -25502,6 +25503,37 @@ fn appHelloResponse(daemon: *Daemon, arena: std.mem.Allocator, id_value: std.jso
         .key = if (hello) |*known| if (known.key) |*key| key else null else null,
         .instance = daemon.registry.instance_nonce,
     });
+}
+
+/// Why the app is refused something, when a supervised chat's agent opened it:
+/// whoever sits before it can't know that.
+fn agentsAppText(code: []const u8) ?[]const u8 {
+    return if (std.mem.eql(u8, code, access_level.REFUSAL_CODE) and caller_check.isAgentsApp()) app_sender.AGENTS_APP else null;
+}
+
+/// Whether this is such an app saving its state, which it may. No chat gets a
+/// higher level by that: `params` then has none that is higher than the saved
+/// one, and a new chat is supervised. Take no lock before calling.
+fn agentsAppSaves(daemon: *Daemon, arena: std.mem.Allocator, method: []const u8, params: std.json.Value) error{OutOfMemory}!bool {
+    if (!caller_check.isAgentsApp() or !std.mem.eql(u8, method, store_protocol.METHOD_STATE_SNAPSHOT_REPLACE)) return false;
+    const snapshot = jsonField(params, "snapshot");
+    const workspaces = jsonField(snapshot, "workspaces");
+    if (workspaces != .array) return true;
+    for (workspaces.array.items) |workspace| {
+        const workspace_id = jsonString(jsonField(workspace, "workspace_id")) orelse continue;
+        const threads = jsonField(workspace, "threads");
+        if (threads != .array) continue;
+        for (threads.array.items) |*thread| {
+            const thread_id = jsonString(jsonField(thread.*, "local_thread_id")) orelse continue;
+            if (savedLevel(daemon, arena, .{ .workspace_id = workspace_id, .thread_id = thread_id }) != .full_access)
+                try thread.object.put(arena, "access_mode", .{ .string = "supervised" });
+        }
+    }
+    return true;
+}
+
+fn jsonField(value: std.json.Value, name: []const u8) std.json.Value {
+    return if (value == .object) value.object.get(name) orelse .null else .null;
 }
 
 fn collectAddresses(arena: std.mem.Allocator, value: std.json.Value, pages: *std.ArrayList([]const u8)) error{OutOfMemory}!void {
@@ -53752,7 +53784,7 @@ test "the app says hello and shows its key before anything asks who called" {
     desktop_app.forgetForTest();
     defer desktop_app.forgetForTest();
     const process: peer_process.Process = .{ .pid = 5, .started = 50 };
-    const key = (try desktop_app.register(process, true)).?;
+    const key = (try desktop_app.register(process, .person)).?;
     const app: caller_check.Found = .{ .caller = .app, .of_verde = process };
     const own = try arena.print(",\"app\":{{\"key\":\"{s}\",\"by_hand\":true}}", .{&key});
     for ([_]struct { caller_check.Found, []const u8, caller_check.Caller }{
@@ -53961,6 +53993,81 @@ test "a card is not answered by an agent that says nothing of itself" {
     // A command that the person types, as before.
     caller_check.beginForTest(.{ .caller = .program });
     _ = try testIssueResult(try testPrRpc(daemon, arena, "chat.turn.approve", answer));
+}
+
+test "an app that a supervised chat started does no more than its agent" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: SwitchTest = undefined;
+    try t.start();
+    defer t.stop();
+    const daemon = &t.daemon;
+    const A = AccessTest;
+    const G = GateTest;
+    defer caller_check.end();
+    const chat: chat_keys.Chat = .{ .workspace_id = "ws", .thread_id = "low" };
+    const turn = try A.running(daemon, "ws", "low", .claude, .supervised);
+    defer G.ends(turn);
+    turn.status = .waiting_approval;
+    for ([_][2][]const u8{ .{ "was-low", "supervised" }, .{ "was-full", "full_access" } }) |saved|
+        _ = try testIssueResult(try A.open(daemon, arena, saved[0], "codex", saved[1], .{}));
+    const apps: caller_check.Found = .{ .caller = .{ .agent = .{ .chat = chat, .level = .supervised } }, .agents_app = true };
+
+    // What the person clicks there is refused, and says why.
+    const Try = struct { []const u8, std.json.Value };
+    for ([_]Try{
+        .{ "chat.turn.approve", try testJson(arena, .{ .turn_id = turn.turn_id, .call_id = turn.pending_approval.?.call_id, .decision = "approve" }) },
+        .{ "session.write", try testJson(arena, .{ .id = "none", .text = "ls" }) },
+        .{ "process.stop", try testJson(arena, .{ .process_id = "p" }) },
+        .{ store_protocol.METHOD_CHAT_THREAD_UPSERT, try testJson(arena, .{
+            .mutation = .{ .request_key = "new", .client_id = A.client[0..A.client_len] },
+            .workspace_id = "ws",
+            .thread = .{ .local_thread_id = "new", .title = "New Chat", .provider = "codex", .harness = "local_cli", .access_mode = "full_access" },
+        }) },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        caller_check.beginForTest(apps);
+        const reply = try testPrRpc(daemon, arena, case[0], case[1]);
+        try std.testing.expectEqualStrings(app_sender.AGENTS_APP, G.says(reply));
+        try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(reply));
+    }
+    try std.testing.expect(turn.pending_approval != null);
+    caller_check.beginForTest(apps);
+    _ = try testIssueResult(try testPrRpc(daemon, arena, "chat.turn.list", .{}));
+
+    // It saves its state, and no chat has more after that.
+    const Thread = struct { local_thread_id: []const u8, title: []const u8, provider: []const u8 = "codex", harness: []const u8 = "local_cli", access_mode: ?[]const u8 };
+    for ([_]bool{ false, true }) |through_fast_path| {
+        const revision = blk: {
+            const svc = daemon.store_service.?;
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            break :blk try svc.store.storeRevision();
+        };
+        const request = try std.json.Stringify.valueAlloc(arena, .{ .id = 1, .method = store_protocol.METHOD_STATE_SNAPSHOT_REPLACE, .params = .{
+            .mutation = .{ .request_key = if (through_fast_path) "app-2" else "app-1", .client_id = A.client[0..A.client_len], .expected_store_revision = revision },
+            .snapshot = .{ .store_revision = revision, .workspaces = &[_]struct { workspace_id: []const u8, label: []const u8, path: []const u8, threads: []const Thread }{.{ .workspace_id = "ws", .label = "ws", .path = daemon.pref_path, .threads = &.{
+                .{ .local_thread_id = "was-low", .title = "saved here", .access_mode = "full_access" },
+                .{ .local_thread_id = "was-full", .title = "saved here", .access_mode = "full_access" },
+                .{ .local_thread_id = "unset", .title = "saved here", .access_mode = null },
+            } }} },
+        } }, .{ .emit_null_optional_fields = false });
+        caller_check.beginForTest(apps);
+        const response = if (through_fast_path) try daemon.handleSnapshotReplaceRequest(request) else try daemon.handleRequest(request);
+        defer daemon.allocator.free(response);
+        _ = try testIssueResult(try std.json.parseFromSliceLeaky(std.json.Value, arena, response, .{ .allocate = .alloc_always }));
+        try std.testing.expectEqualStrings("supervised", try A.saved(daemon, arena, "was-low"));
+        try std.testing.expectEqualStrings("full_access", try A.saved(daemon, arena, "was-full"));
+        try std.testing.expectEqualStrings("supervised", try A.saved(daemon, arena, "unset"));
+    }
+    // An agent that says it is one doesn't get that from there.
+    caller_check.beginForTest(apps);
+    try std.testing.expect((try G.asks(daemon, arena, store_protocol.METHOD_STATE_SNAPSHOT_REPLACE, .{ .mutation = .{ .request_key = "x", .client_id = "x" }, .snapshot = .{} }, G.command)).object.get("error") != null);
+}
+
+fn testJson(arena: std.mem.Allocator, value: anytype) !std.json.Value {
+    return std.json.parseFromSliceLeaky(std.json.Value, arena, try std.json.Stringify.valueAlloc(arena, value, .{ .emit_null_optional_fields = false }), .{});
 }
 
 test "after a restart a conversation still says which level its agent has" {

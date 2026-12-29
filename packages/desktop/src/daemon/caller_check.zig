@@ -19,7 +19,8 @@
 //! The desktop app says hello when it starts and to each new daemon (`hello`).
 //! It is known by its program file and by holding the address for live control,
 //! and gets a key if no agent started it. A request with that key, from that
-//! process, for the person's own click is the person's (`hearApp`).
+//! process, for the person's own click is the person's (`hearApp`). One that a
+//! supervised chat's agent started counts as that agent for as long as it runs.
 //!
 //! A tool call comes over the network address, and the daemon then asks itself.
 //! `Ticket` carries what was found about the program over to that request.
@@ -110,6 +111,8 @@ pub const Found = struct {
     agent_hides: bool = false,
     /// The process itself, when its program is Verde's app or gateway.
     of_verde: ?Process = null,
+    /// It is the app, and `caller` the supervised chat's agent that started it.
+    agents_app: bool = false,
     /// The conversations that the shells on the way to it belong to.
     conversations: []const []const u8 = &.{},
     /// OpenCode's service, when it is on the way.
@@ -207,6 +210,7 @@ pub const Said = struct {
 
 /// Call it once per request, before anything asks who called.
 pub fn settle(said: Said) void {
+    defer settleAgentsApp();
     const request = if (answering) |*request| request else return;
     if (request.before == null) request.before = request.found;
     // What was said lives only as long as the request does.
@@ -289,6 +293,26 @@ fn join(before: Found, said: Said) Found {
     return joined;
 }
 
+/// An app that an agent started stays that agent's work, unless its conversation
+/// has shown a chat with full access.
+fn settleAgentsApp() void {
+    const request = if (answering) |*request| request else return;
+    if (!request.found.agents_app) return;
+    switch (request.found.caller) {
+        .agent => |agent| if (agent.level == .full_access) {
+            request.found.agents_app = false;
+            request.found.caller = .app;
+        },
+        else => request.found.caller = SUPERVISED,
+    }
+}
+
+/// Whether the caller is the desktop app, started by a supervised chat's agent.
+/// `current` is that agent then.
+pub fn isAgentsApp() bool {
+    return if (answering) |request| request.found.agents_app else false;
+}
+
 /// Beside `params`: what the desktop app says of itself, its `key` and whether
 /// the person's own click or key press asked for this (`by_hand`).
 pub const APP = "app";
@@ -332,16 +356,17 @@ fn helloOn(system: anytype, envelope: std.json.Value, address: []const u8) ?Hell
     // one here when the one before has let go of it.
     if (!system.listensAt(app, address)) return null;
     _ = peer_process.lackedHandle();
-    const starter = startedBy(system, request.memory.allocator(), app) catch return null;
+    const caller = startedBy(system, request.memory.allocator(), app) catch return null;
     if (peer_process.lackedHandle()) return null;
-    const by_person = switch (starter) {
-        .program => true,
-        .agent, .own_agent => false,
+    const starter: desktop_app.Starter = switch (caller) {
+        .program => .person,
+        .agent => |agent| if (agent.level == .supervised) .{ .supervised = agent.chat } else .agent,
+        .own_agent => .agent,
         .unclear, .device, .app, .person => return null,
     };
     // Whoever has the number by now need not be who asked.
     if (!system.isStill(request.peer, app.started)) return null;
-    return .{ .key = desktop_app.register(app, by_person) catch return null };
+    return .{ .key = desktop_app.register(app, starter) catch return null };
 }
 
 /// `program` when nothing shows an agent behind the app.
@@ -358,7 +383,7 @@ fn startedBy(system: anytype, arena: std.mem.Allocator, app: Process) error{ Out
     const placed = try place(system, arena, &way, older);
     const found = try withEnvironment(system, arena, &way, null, placed);
     // It has an agent's marks, or comes from the shell of a conversation.
-    if (placed.caller == .program and (found.caller != .program or found.conversations.len > 0)) return .own_agent;
+    if (placed.caller == .program and (found.caller != .program or found.conversations.len > 0)) return if (found.caller == .agent) found.caller else .own_agent;
     return found.caller;
 }
 
@@ -821,11 +846,21 @@ fn climb(system: anytype, first: u32, way: *Way) error{ Moved, Ended, TooDeep, N
 
 fn judge(system: anytype, arena: std.mem.Allocator, way: *const Way) error{OutOfMemory}!Found {
     const caller = way.steps[0];
-    if (system.passesOn(caller.pid)) return .{
-        .caller = if (system.isApp(caller.pid) and system.isRegistered(caller)) .app else .{ .unclear = .not_registered },
-        .of_verde = caller,
+    if (!system.passesOn(caller.pid)) return place(system, arena, way, false);
+    if (!system.isApp(caller.pid)) return .{ .caller = .{ .unclear = .not_registered }, .of_verde = caller };
+    if (try supervisedStarter(system, arena, caller)) |agent| return .{ .caller = .{ .agent = agent }, .of_verde = caller, .agents_app = true };
+    return .{ .caller = if (system.isRegistered(caller)) .app else .{ .unclear = .not_registered }, .of_verde = caller };
+}
+
+/// The agent of a supervised chat, or of one that nobody knows, that has started
+/// this app: as was found when it said hello, or as its parents show it before.
+fn supervisedStarter(system: anytype, arena: std.mem.Allocator, app: Process) error{OutOfMemory}!?Agent {
+    if (system.isRegistered(app)) if (try desktop_app.starterOf(arena, app)) |starter| return switch (starter) {
+        .supervised => |chat| .{ .chat = chat, .level = .supervised },
+        .person, .agent => null,
     };
-    return place(system, arena, way, false);
+    const caller = startedBy(system, arena, app) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
+    return if (caller == .agent and caller.agent.level == .supervised) caller.agent else null;
 }
 
 /// By what is above it. `elsewhere`: it is known to be no agent's of this
@@ -1135,13 +1170,23 @@ const Computer = struct {
     }
     /// What a request comes out as, with this beside its params.
     fn sends(self: Computer, pid: u32, beside: []const u8) Caller {
+        self.asks(pid, beside);
+        defer end();
+        return current();
+    }
+    /// The same for a chat's agent: its names last only as long as the request.
+    fn sendsAs(self: Computer, chat: chat_keys.Chat, pid: u32, beside: []const u8) !void {
+        self.asks(pid, beside);
+        defer end();
+        try testing.expect(isAgentsApp());
+        try testing.expectEqualDeep(Caller{ .agent = .{ .chat = chat, .level = .supervised } }, current());
+    }
+    fn asks(self: Computer, pid: u32, beside: []const u8) void {
         var buffer: [512]u8 = undefined;
         var parsed = std.json.parseFromSlice(std.json.Value, testing.allocator, std.fmt.bufPrint(&buffer, "{{\"params\":{{}}{s}}}", .{beside}) catch unreachable, .{}) catch unreachable;
         defer parsed.deinit();
         beginOn(self, .{ .pid = pid });
-        defer end();
         hearApp(parsed.value);
-        return current();
     }
     fn look(self: Computer, arena: std.mem.Allocator, pid: ?u32) !Found {
         return find(self, arena, .{ .pid = pid });
@@ -1322,7 +1367,9 @@ test "an app that an agent started is known, and nothing it sends is the person'
         desktop_app.forgetForTest();
         computer.listener = @intCast(pid);
         try testing.expect(computer.hello(@intCast(pid)).?.key == null);
-        for ([_][]const u8{ "", click(&buffer, "") }) |beside| try testing.expectEqual(Caller.app, computer.sends(@intCast(pid), beside));
+        // Of an agent that nobody knows, by its scope or its marks.
+        const caller: Caller = if (pid == 703 or pid == 704) SUPERVISED else .app;
+        for ([_][]const u8{ "", click(&buffer, "") }) |beside| try testing.expectEqual(caller, computer.sends(@intCast(pid), beside));
     }
     // Also where an agent started the daemon.
     computer.by_agent = true;
@@ -1341,6 +1388,57 @@ test "an app that an agent started is known, and nothing it sends is the person'
         try testing.expect(computer.hello(pid) == null);
         try testing.expectEqual(Caller{ .unclear = .not_registered }, computer.sends(pid, ""));
     }
+}
+
+test "an app that a supervised chat started counts as its agent for as long as it runs" {
+    agent_runs.forgetAllForTest();
+    defer agent_runs.forgetAllForTest();
+    desktop_app.forgetForTest();
+    defer desktop_app.forgetForTest();
+    const chat: chat_keys.Chat = .{ .workspace_id = "w", .thread_id = "low" };
+    const its_agent: Caller = .{ .agent = .{ .chat = chat, .level = .supervised } };
+    const run = agent_runs.idOf(&agent_runs.beginFor(chat, .{ .supervised = true }).?);
+    var computer: Computer = .{
+        .listener = 701,
+        .starts = &.{.{ 700, .{ .run = run } }},
+        .more = &.{
+            .{ .pid = 700, .parent = 100, .started = 7000 },
+            .{ .pid = 701, .parent = 700, .started = 7001, .passes_on = true, .app = true },
+        },
+    };
+    var buffer: [256]u8 = undefined;
+    // Before it has said hello too, and with a click.
+    try computer.sendsAs(chat, 701, "");
+    try testing.expect(computer.hello(701).?.key == null);
+    try computer.sendsAs(chat, 701, click(&buffer, ""));
+    // Its agent has ended, and nothing shows any more who that was.
+    computer.more = &.{.{ .pid = 701, .parent = 10, .started = 7001, .unit = "app-verde.scope", .passes_on = true, .app = true }};
+    computer.scopes = true;
+    try computer.sendsAs(chat, 701, "");
+    try testing.expect(computer.hello(701).?.key == null);
+    try computer.sendsAs(chat, 701, "");
+    // The next one is the person's.
+    computer.more = &.{.{ .pid = 702, .parent = 10, .started = 7002, .unit = "app-verde.scope", .passes_on = true, .app = true }};
+    computer.listener = 702;
+    try testing.expect(computer.hello(702).?.key != null);
+    try testing.expectEqual(Caller.app, computer.sends(702, ""));
+
+    // Its conversation may show a chat with full access, but nothing else gives
+    // it more.
+    const full: chat_keys.Chat = .{ .workspace_id = "w", .thread_id = "full" };
+    for ([_]struct { Found, Said, Caller }{
+        .{ .{ .caller = its_agent, .agents_app = true }, .{}, its_agent },
+        .{ .{ .caller = SUPERVISED, .agents_app = true }, .{ .conversation = .no_answer }, SUPERVISED },
+        .{ .{ .caller = SUPERVISED, .agents_app = true }, .{ .conversation = .{ .chat = .{ .chat = chat, .level = .supervised } } }, its_agent },
+        .{ .{ .caller = SUPERVISED, .agents_app = true }, .{ .conversation = .{ .chat = .{ .chat = full, .level = .full_access } } }, .app },
+    }) |case| {
+        beginForTest(case[0]);
+        defer end();
+        settle(case[1]);
+        try testing.expectEqualDeep(case[2], current());
+        try testing.expectEqual(case[2] != .app, isAgentsApp());
+    }
+    try testing.expect(!isAgentsApp());
 }
 
 test "a new daemon knows the app once it has said hello again" {
