@@ -1149,7 +1149,12 @@ pub fn applyPersistedReusing(
         var loaded = try Project.init(self.allocator, project_id, project.label, project.path, project.unread_count);
         loaded.projection_content_hash = content_hash;
         var loaded_owned = true;
-        errdefer if (loaded_owned) loaded.deinit(self.allocator);
+        errdefer if (loaded_owned) {
+            if (reuse_project) |live_project| {
+                restoreBorrowedProjectThreads(live_project, &loaded);
+            }
+            loaded.deinit(self.allocator);
+        };
         if (project.companion_thread_local_id) |local_id| {
             loaded.companion_thread_local_id = try self.allocator.dupeSentinel(u8, local_id, 0);
         }
@@ -1409,6 +1414,18 @@ pub fn clearBorrowedProjectionFlags(controller: *project_controller.State) void 
     }
 }
 
+fn restoreBorrowedProjectThreads(live_project: *Project, staged_project: *Project) void {
+    const thread_lists = .{ &staged_project.threads, &staged_project.archived_threads };
+    inline for (thread_lists) |threads| {
+        for (threads.items) |*thread| {
+            if (!thread.projection_borrowed) continue;
+            const thread_slot = liveThreadById(live_project, thread.local_thread_id) orelse continue;
+            thread_slot.* = thread.*;
+            thread_slot.projection_borrowed = false;
+        }
+    }
+}
+
 /// Failure step for `applyPersistedReusing`: hand each borrowed copy back to
 /// its live slot. The staged copy carries the up-to-date container headers
 /// (registry/lease lists may have grown during staging), so the copy, not
@@ -1425,15 +1442,7 @@ pub fn restoreBorrowedProjects(live: *project_controller.State, staged: *project
                 continue;
             }
             // Rebuilt project: hand back only its borrowed threads.
-            const thread_lists = .{ &project.threads, &project.archived_threads };
-            inline for (thread_lists) |threads| {
-                for (threads.items) |*thread| {
-                    if (!thread.projection_borrowed) continue;
-                    const thread_slot = liveThreadById(slot, thread.local_thread_id) orelse continue;
-                    thread_slot.* = thread.*;
-                    thread_slot.projection_borrowed = false;
-                }
-            }
+            restoreBorrowedProjectThreads(slot, project);
         }
     }
 }

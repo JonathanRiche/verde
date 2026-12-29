@@ -24964,3 +24964,80 @@ test "applyPersistedTerminalDocksJson ignores out-of-range dock ids without pani
     try std.testing.expectEqual(@as(u32, 3), project.terminal_docks.items[0].id);
     try std.testing.expectEqual(@as(u32, 4), project.next_terminal_dock_id);
 }
+
+test "applyPersistedReusing restores borrowed threads when a later thread fails route validation" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+
+    var state = try AppState.init(allocator, &storage, app_config.AppConfig{}, .{
+        .gl_texture_uploads_enabled = false,
+        .browser_textures_enabled = false,
+    });
+    defer {
+        state.lifecycle.dirty = false;
+        state.deinit();
+    }
+
+    const initial_threads = [_]PersistedThread{
+        .{ .title = "Keep", .local_thread_id = "thread-keep", .committed = true },
+        .{ .title = "Archived keep", .local_thread_id = "thread-archived-keep", .archived = true, .committed = true },
+        .{ .title = "Change", .local_thread_id = "thread-bad", .committed = true },
+    };
+    const initial_projects = [_]PersistedProject{.{
+        .id = "ws-reuse-fail",
+        .label = "Reuse Fail",
+        .path = "/tmp/ws-reuse-fail",
+        .threads = &initial_threads,
+    }};
+    try state.applyPersisted(.{ .projects = &initial_projects });
+    const live_project = &state.project_controller.projects.items[0];
+    try std.testing.expectEqual(@as(usize, 2), live_project.threads.items.len);
+    try std.testing.expectEqualStrings("thread-keep", live_project.threads.items[0].local_thread_id);
+    try std.testing.expectEqual(@as(usize, 1), live_project.archived_threads.items.len);
+    try std.testing.expectEqualStrings("thread-archived-keep", live_project.archived_threads.items[0].local_thread_id);
+    try std.testing.expect(!live_project.threads.items[0].projection_borrowed);
+    try std.testing.expect(!live_project.archived_threads.items[0].projection_borrowed);
+
+    var staged = state;
+    staged.project_controller = .{};
+    staged.surface_controller = .{};
+    staged.chat_controller.pending_send_count = 0;
+    defer {
+        persistence.restoreBorrowedProjects(&state.project_controller, &staged.project_controller);
+        for (staged.project_controller.projects.items) |*project| if (!project.projection_borrowed) project.deinit(allocator);
+        staged.project_controller.projects.deinit(allocator);
+        for (staged.project_controller.archived_projects.items) |*project| if (!project.projection_borrowed) project.deinit(allocator);
+        staged.project_controller.archived_projects.deinit(allocator);
+        for (staged.surface_controller.surfaces.items) |*surface| surface.deinit(allocator);
+        staged.surface_controller.surfaces.deinit(allocator);
+    }
+
+    const updated_threads = [_]PersistedThread{
+        initial_threads[0],
+        initial_threads[1],
+        .{
+            .title = "Change",
+            .local_thread_id = "thread-bad",
+            .committed = true,
+            .profile_id = "remote-box",
+            .repository_id = null,
+        },
+    };
+    const updated_projects = [_]PersistedProject{.{
+        .id = "ws-reuse-fail",
+        .label = "Reuse Fail",
+        .path = "/tmp/ws-reuse-fail",
+        .threads = &updated_threads,
+    }};
+    try std.testing.expectError(
+        error.InvalidPersistedThreadRoute,
+        staged.applyPersistedReusing(.{ .projects = &updated_projects }, &state.project_controller),
+    );
+    try std.testing.expect(!live_project.threads.items[0].projection_borrowed);
+    try std.testing.expect(!live_project.archived_threads.items[0].projection_borrowed);
+}
