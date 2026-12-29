@@ -240,13 +240,22 @@ pub fn configuredEditorIsNeovim() bool {
 pub fn configuredEditorTerminalCommandAlloc(allocator: std.mem.Allocator) !?[]u8 {
     const editor = preferredEditorEnv() orelse return null;
     if (!std.ascii.eqlIgnoreCase(commandExecutableName(editor.value), "nvim")) return null;
-    return try std.fmt.allocPrint(allocator, "exec ${s}\n", .{editor.name});
+    return try std.fmt.allocPrint(allocator, "exec {s}\n", .{paneEditorInvocation(editor)});
 }
 
 /// True when a terminal pane can run Neovim: `$VISUAL`/`$EDITOR` names it,
 /// or `nvim` is on `PATH`.
 pub fn neovimAvailable() bool {
     return configuredEditorIsNeovim() or commandExists("nvim");
+}
+
+/// The editor for a line typed into the user's own shell. `sh` reads the
+/// variable, because not every shell knows `:?`.
+fn paneEditorInvocation(editor: PreferredEditorEnv) []const u8 {
+    return if (std.mem.eql(u8, editor.name, "VISUAL"))
+        "sh -c 'exec ${VISUAL:?} \"$@\"' sh"
+    else
+        "sh -c 'exec ${EDITOR:?} \"$@\"' sh";
 }
 
 /// Shell line that replaces a terminal pane's shell with Neovim on
@@ -260,7 +269,7 @@ pub fn neovimFileCommandAlloc(
     const invocation: []const u8 = blk: {
         if (preferredEditorEnv()) |editor| {
             if (std.ascii.eqlIgnoreCase(commandExecutableName(editor.value), "nvim")) {
-                break :blk if (std.mem.eql(u8, editor.name, "VISUAL")) "$VISUAL" else "$EDITOR";
+                break :blk paneEditorInvocation(editor);
             }
         }
         if (!commandExists("nvim")) return null;
@@ -767,13 +776,33 @@ fn openConfiguredEditor(
     if (builtin.os.tag == .windows) {
         return openConfiguredEditorWindows(allocator, editor.value, project_path, project_path, isTerminalEditorCommand(editor.value), null);
     }
-    const script = try std.fmt.allocPrint(allocator, "exec ${s} \"$1\"", .{editor.name});
+    const script = try editorArgumentScriptAlloc(allocator, editor);
     defer allocator.free(script);
 
     if (isTerminalEditorCommand(editor.value)) {
         return launchConfiguredEditorInTerminal(allocator, project_path, script);
     }
     return spawnDetached(allocator, &.{ "sh", "-lc", script, "verde-open-editor", project_path }, project_path);
+}
+
+/// A login shell can have no editor set although Verde has one. `:?` stops
+/// there; without it, `exec` would run the file itself.
+fn editorArgumentScriptAlloc(allocator: std.mem.Allocator, editor: PreferredEditorEnv) std.mem.Allocator.Error![]u8 {
+    return std.fmt.allocPrint(allocator, "exec ${{{s}:?}} \"$1\"", .{editor.name});
+}
+
+fn editorFileScriptAlloc(
+    allocator: std.mem.Allocator,
+    editor: PreferredEditorEnv,
+    path: []const u8,
+    location_arg: ?[]const u8,
+) std.mem.Allocator.Error![]u8 {
+    const escaped_path = try shellSingleQuoteEscape(allocator, path);
+    defer allocator.free(escaped_path);
+    return if (location_arg) |arg|
+        std.fmt.allocPrint(allocator, "exec ${{{s}:?}} '{s}' -- '{s}'", .{ editor.name, arg, escaped_path })
+    else
+        std.fmt.allocPrint(allocator, "exec ${{{s}:?}} -- '{s}'", .{ editor.name, escaped_path });
 }
 
 fn openConfiguredEditorPath(
@@ -801,16 +830,11 @@ fn openConfiguredEditorPath(
         return openConfiguredEditorWindows(allocator, editor.value, working_dir, path, isTerminalEditorCommand(editor.value), location_arg);
     }
 
-    const script = try std.fmt.allocPrint(allocator, "exec ${s} \"$1\"", .{editor.name});
+    const script = try editorArgumentScriptAlloc(allocator, editor);
     defer allocator.free(script);
 
     if (isTerminalEditorCommand(editor.value)) {
-        const escaped_path = try shellSingleQuoteEscape(allocator, path);
-        defer allocator.free(escaped_path);
-        const terminal_script = if (location_arg) |arg|
-            try std.fmt.allocPrint(allocator, "exec ${s} '{s}' -- '{s}'", .{ editor.name, arg, escaped_path })
-        else
-            try std.fmt.allocPrint(allocator, "exec ${s} -- '{s}'", .{ editor.name, escaped_path });
+        const terminal_script = try editorFileScriptAlloc(allocator, editor, path, location_arg);
         defer allocator.free(terminal_script);
         return launchConfiguredEditorInTerminal(allocator, working_dir, terminal_script);
     }
@@ -2952,4 +2976,52 @@ test "clipboard temp path generator produces distinct paths" {
     const second = try clipboardTempBaseAlloc(allocator, "/tmp/test");
     defer allocator.free(second);
     try std.testing.expect(!std.mem.eql(u8, first, second));
+}
+
+test "without an editor in the shell, opening an executable file doesn't run it" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    const path = try std.fmt.allocPrint(allocator, "{s}/it's a script", .{dir});
+    defer allocator.free(path);
+    const made = try std.process.run(allocator, io, .{ .argv = &.{ "sh", "-c", "printf '#!/bin/sh\\necho RAN\\n' > \"$1\" && chmod +x \"$1\" && \"$1\"", "sh", path } });
+    defer allocator.free(made.stdout);
+    defer allocator.free(made.stderr);
+    try std.testing.expectEqualStrings("RAN\n", made.stdout);
+
+    for ([_][]const u8{ "VISUAL", "EDITOR" }) |name| {
+        const editor: PreferredEditorEnv = .{ .name = name, .value = "nvim" };
+        const argument = try editorArgumentScriptAlloc(allocator, editor);
+        defer allocator.free(argument);
+        const file = try editorFileScriptAlloc(allocator, editor, path, null);
+        defer allocator.free(file);
+        const pane = try neovimFileCommandForInvocationAlloc(allocator, paneEditorInvocation(editor), path, .{});
+        defer allocator.free(pane);
+        const unset = try std.fmt.allocPrint(allocator, "unset {s}; exec sh -c \"$0\" sh \"$1\"", .{name});
+        defer allocator.free(unset);
+        const empty = try std.fmt.allocPrint(allocator, "export {s}=; exec sh -c \"$0\" sh \"$1\"", .{name});
+        defer allocator.free(empty);
+        const args = try std.fmt.allocPrint(allocator, "export {s}='printf <%s>'; exec sh -c \"$0\" sh \"$1\"", .{name});
+        defer allocator.free(args);
+        for ([_][]const u8{ argument, file, pane }, 0..) |script, index| {
+            for ([_][]const u8{ unset, empty }) |shell| {
+                const result = try std.process.run(allocator, io, .{ .argv = &.{ "sh", "-c", shell, script, path } });
+                defer allocator.free(result.stdout);
+                defer allocator.free(result.stderr);
+                try std.testing.expectEqualStrings("", result.stdout);
+                try std.testing.expect(std.mem.indexOf(u8, result.stderr, name) != null);
+            }
+            // An editor with arguments still gets the file as one argument.
+            const opened = try std.process.run(allocator, io, .{ .argv = &.{ "sh", "-c", args, script, path } });
+            defer allocator.free(opened.stdout);
+            defer allocator.free(opened.stderr);
+            const expected = try std.fmt.allocPrint(allocator, "{s}<{s}>", .{ if (index == 0) "" else "<-->", path });
+            defer allocator.free(expected);
+            try std.testing.expectEqualStrings(expected, opened.stdout);
+        }
+    }
 }
