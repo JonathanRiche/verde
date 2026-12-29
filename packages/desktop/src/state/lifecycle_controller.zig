@@ -1079,6 +1079,14 @@ fn flushDirtyBlockingResult(self: anytype) !void {
         };
         var persisted_owned = true;
         defer if (persisted_owned) persisted.deinit();
+        persisted.value.closed_threads = persistence.cloneClosedThreads(
+            persisted.allocator(),
+            self.lifecycle.pending_thread_closes.items,
+        ) catch |err| {
+            log.err("failed to attach pending thread closes: {s}", .{@errorName(err)});
+            return spoolDirtyState(self, "shutdown thread close allocation failed");
+        };
+        self.lifecycle.flush_close_count = self.lifecycle.pending_thread_closes.items.len;
         // Same baseline-relative wire payload as the flush worker; even
         // without a matching baseline, hydrated durable rows stay off the wire.
         const baseline_current = self.lifecycle.projection_baseline != null and
@@ -1137,6 +1145,7 @@ fn flushDirtyBlockingResult(self: anytype) !void {
         self.storage.clearPendingStateSpoolBestEffort();
         acknowledgeDraftMutations(self, self.lifecycle.dirty_generation, acknowledged_revision);
         acknowledgeLocalMessageTruncations(self, self.lifecycle.dirty_generation);
+        _ = self.lifecycle.dropAcknowledgedThreadCloses(self.storage.allocator);
         self.lifecycle.clearDirty();
         self.lifecycle.next_flush_attempt_ms = 0;
         clearCloseDurabilityNoticeAfterSuccess(self);
@@ -1345,6 +1354,56 @@ test "shutdown blocking flush repairs conflict or terminal adoption before savin
     try std.testing.expect(!state.unresolved_adoption);
     try std.testing.expect(state.lifecycle.rebase_snapshot == null);
     try std.testing.expectEqual(@as(usize, 0), state.spools);
+}
+
+test "a blocking save closes the chats that were closed here" {
+    const FakeStorage = struct {
+        allocator: std.mem.Allocator,
+        saves: usize = 0,
+
+        fn currentProjectionObservedRevision(_: *const @This()) u64 {
+            return 9;
+        }
+        fn saveCaptured(self: *@This(), payload: db_types.PersistedState, _: u64) !void {
+            self.saves += 1;
+            const expected: usize = if (self.saves == 1) 1 else 0;
+            try std.testing.expectEqual(expected, payload.closed_threads.len);
+            if (expected == 1) {
+                try std.testing.expectEqualStrings("ws", payload.closed_threads[0].workspace_id);
+                try std.testing.expectEqualStrings("closed", payload.closed_threads[0].local_thread_id);
+            }
+        }
+        fn markPersistenceUnavailable(_: *@This()) void {}
+        fn clearPendingStateSpoolBestEffort(_: *@This()) void {}
+    };
+    const FakeState = struct {
+        lifecycle: State = .{},
+        storage: *FakeStorage,
+
+        fn hasUnresolvedAdoptionRows(_: *@This()) bool {
+            return false;
+        }
+        fn completePendingProjectionRepairBlocking(_: *@This()) !void {}
+        fn buildPersistedState(_: *@This(), allocator: std.mem.Allocator) !LoadedPersistedState {
+            return LoadedPersistedState.init(allocator);
+        }
+        fn spoolPendingStateForShutdown(_: *@This()) !void {
+            return error.UnexpectedSpool;
+        }
+    };
+
+    var storage: FakeStorage = .{ .allocator = std.testing.allocator };
+    var state: FakeState = .{ .storage = &storage };
+    defer state.lifecycle.deinitWithAllocator(std.testing.allocator);
+    try state.lifecycle.queueThreadClose(std.testing.allocator, "ws", "closed");
+    // The next save doesn't close the chat again.
+    for (0..2) |_| {
+        state.lifecycle.dirty = true;
+        try handoffDirtyStateForShutdown(&state);
+        try std.testing.expect(!state.lifecycle.dirty);
+        try std.testing.expectEqual(@as(usize, 0), state.lifecycle.pending_thread_closes.items.len);
+    }
+    try std.testing.expectEqual(@as(usize, 2), storage.saves);
 }
 
 test "shutdown repair failure and repeated conflicts transfer dirty ownership to spool" {

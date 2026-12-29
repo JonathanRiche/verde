@@ -20761,6 +20761,7 @@ pub const AppState = struct {
     pub fn spoolPendingStateForShutdown(self: *AppState) !void {
         var current = try self.buildPersistedState(self.allocator);
         defer current.deinit();
+        current.value.closed_threads = try persistence.cloneClosedThreads(current.allocator(), self.lifecycle.pending_thread_closes.items);
         const capture_revision = self.storage.currentProjectionObservedRevision();
         const baseline: ?PersistedState = if (self.lifecycle.rebase_baseline) |*captured| blk: {
             if (self.lifecycle.rebase_baseline_revision == self.lifecycle.rebase_capture_revision and
@@ -24009,6 +24010,33 @@ test "projection continuity keeps live rows past a lagging tail but not past a r
     try std.testing.expectEqual(@as(usize, 3), rewound.messages.items.len);
     try std.testing.expectEqual(@as(usize, 0), rewound.persisted_message_offset);
     try std.testing.expectEqualStrings("rewind-1-a:note", rewound.messages.items[2].message_id.?);
+}
+
+test "a chat closed while the daemon can't save stays closed after a restart" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    for (0..2) |start| {
+        var state = try AppState.init(allocator, &storage, app_config.AppConfig{}, .{
+            .gl_texture_uploads_enabled = false,
+            .browser_textures_enabled = false,
+        });
+        defer {
+            state.lifecycle.dirty = false;
+            state.deinit();
+        }
+        if (start == 0) {
+            try state.lifecycle.queueThreadClose(allocator, "ws", "closed");
+            try state.spoolPendingStateForShutdown();
+        }
+        const closes = state.lifecycle.pending_thread_closes.items;
+        try std.testing.expectEqual(@as(usize, 1), closes.len);
+        try std.testing.expectEqualStrings("closed", closes[0].local_thread_id);
+    }
 }
 
 test "close spool load adoption keeps an unsent draft independent of pending completion" {
