@@ -130,6 +130,9 @@ pub const Found = struct {
     /// OpenCode's service. One of them is the shell, and only the service knows
     /// whose. Empty when it comes from no such shell.
     shells: []const u32 = &.{},
+    /// A shell of Verde's OpenCode service has left it running: it is in the
+    /// scope of the service, and no longer below it.
+    left_by_shell: bool = false,
     /// A program that Verde's Codex app-server runs for one of its conversations.
     codex: union(enum) {
         no,
@@ -823,13 +826,20 @@ fn find(system: anytype, arena: std.mem.Allocator, peer: peer_process.Peer) erro
         // A process in the scope that the service has from Verde. Another service
         // in it was started from one of the conversations there.
         if (way.whose == null and found.caller == .agent and found.if_own != null and found.if_own.? == .own_agent) {
-            if (service != null) found.if_own = SUPERVISED else if (registered) |other| switch (system.stat(other)) {
-                .stat => |stat| if (system.whoseIs(.{ .pid = other, .started = stat.started })) |whose| {
-                    if (whose == .opencode_service) found.service = other;
-                },
-                .ended, .unknown => {},
-            };
+            if (service != null) found.if_own = SUPERVISED else {
+                found.left_by_shell = true;
+                if (registered) |other| switch (system.stat(other)) {
+                    .stat => |stat| if (system.whoseIs(.{ .pid = other, .started = stat.started })) |whose| {
+                        if (whose == .opencode_service) found.service = other;
+                    },
+                    .ended, .unknown => {},
+                };
+            }
         }
+        // The service of an earlier daemon goes on, so its shells are also of now.
+        if (found.earlier and service == null) if (registered) |other| {
+            if (inSameUnit(system, pid, other)) found = .{ .caller = SUPERVISED, .service = other, .left_by_shell = true };
+        };
         found = throughService(&way, service, try withEnvironment(system, arena, &way, service, found));
         // Another server of OpenCode's has a helper of its own, and the service
         // knows nothing of the shells there.
@@ -847,6 +857,12 @@ fn find(system: anytype, arena: std.mem.Allocator, peer: peer_process.Peer) erro
         return if (system.isStill(peer, way.steps[0].started)) found else .unclear(.gone);
     }
     return .unclear(.gone);
+}
+
+fn inSameUnit(system: anytype, pid: u32, other: u32) bool {
+    var buffers: [2][UNIT_BYTES]u8 = undefined;
+    const unit = system.unit(pid, &buffers[0]) orelse return false;
+    return std.mem.eql(u8, unit, system.unit(other, &buffers[1]) orelse return false);
 }
 
 /// Whether an app-server that this daemon started for all chats is above it, or
@@ -2047,7 +2063,7 @@ test "a conversation says whose a call through OpenCode's service is" {
         const found = try computer.look(arena, 801);
         try testing.expectEqualDeep(case.caller, found.caller);
         // The service itself says whose its shells are.
-        try testing.expect(!found.earlier);
+        try testing.expect(!found.earlier and !found.left_by_shell);
         try testing.expectEqualDeep(case.own, join(found, .{ .starter = case.starter, .conversation = .own }).caller);
         try testing.expectEqualDeep(case.caller, join(found, .{ .starter = case.starter }).caller);
         try testing.expectEqualDeep(@as([]const []const u8, &.{"ses_1"}), found.conversations);
@@ -2074,8 +2090,21 @@ test "a conversation says whose a call through OpenCode's service is" {
         const left = try (Computer{ .scopes = true, .service = 800, .starts = starts, .more = &rows }).look(arena, 900);
         try testing.expectEqualDeep(SUPERVISED, left.caller);
         try testing.expectEqual(service, left.service);
+        try testing.expect(left.left_by_shell);
         try testing.expectEqualDeep(@as([]const []const u8, &.{"ses_1"}), left.conversations);
         try testing.expectEqual(Caller.own_agent, join(left, .{ .conversation = .own }).caller);
+    }
+    // The service of an earlier daemon is in its scope, or another one is there.
+    for ([_][]const u8{ "verde-agent-500-0a1b2c3d.scope", "app.scope" }) |unit| {
+        const left = try (Computer{ .scopes = true, .service = 800, .more = &.{
+            .{ .pid = 800, .parent = 1, .started = 8000, .unit = unit },
+            .{ .pid = 900, .parent = 1, .started = 9000, .unit = "verde-agent-500-0a1b2c3d.scope", .environ = "OPENCODE_SESSION_ID=ses_1\x00" },
+        } }).look(arena, 900);
+        const by_shell = unit[0] == 'v';
+        try testing.expectEqualDeep(SUPERVISED, left.caller);
+        try testing.expect(left.left_by_shell == by_shell and left.earlier == !by_shell);
+        try testing.expectEqual(@as(?u32, if (by_shell) 800 else null), left.service);
+        try testing.expectEqualDeep(if (by_shell) from_full else SUPERVISED, join(left, if (left.earlier) .{} else .{ .conversation = full_codex }).caller);
     }
 }
 

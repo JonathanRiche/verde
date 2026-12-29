@@ -24352,6 +24352,14 @@ fn mayHaveSupervisedShells(daemon: *Daemon, pid: ?u32) bool {
     return row != null;
 }
 
+/// Whether a shell of OpenCode's left it running, and that may have been one of a
+/// supervised chat's. Take no lock before. A service that has ended since was one
+/// of this daemon's.
+fn leftBesideSupervised(daemon: *Daemon, found: caller_check.Found) bool {
+    if (!found.left_by_shell) return false;
+    return if (found.service) |service| mayHaveSupervisedShells(daemon, service) else opencode_provider.ran_supervised.load(.acquire);
+}
+
 /// Whose the conversations are that a call names, and the shells it comes from,
 /// where its process doesn't say that. Take no lock before calling.
 fn callerConversation(daemon: *Daemon, arena: std.mem.Allocator, agent: ?request_caller.Marks, found: caller_check.Found) error{OutOfMemory}!caller_check.Said.Conversation {
@@ -24379,6 +24387,8 @@ fn callerConversation(daemon: *Daemon, arena: std.mem.Allocator, agent: ?request
         const whose = try whoseConversations(daemon, arena, &.{own}, if (shared) found.service orelse 0 else null);
         return if (whose == .no_answer) SUPERVISED_SHELL else whose;
     }
+    // One that a shell there left running has no shell above it any more.
+    if (leftBesideSupervised(daemon, found)) return SUPERVISED_SHELL;
     // And which one a command of Codex's belongs to, the time of its start says.
     var of: []const []const u8 = ids.items;
     if (ids.items.len > 0 or agent == null) switch (found.codex) {
@@ -24815,7 +24825,7 @@ fn keyFitsProcess(daemon: *Daemon, arena: std.mem.Allocator, marks: request_call
     };
     if (found.caller == .agent) if (found.caller.agent.chat) |own| return own.eql(chat);
     // A shell is its conversation's, whichever one the request names.
-    const by_shell = found.conversations.len > 0 or found.shells.len > 0 or switch (found.codex) {
+    const by_shell = found.conversations.len > 0 or found.shells.len > 0 or leftBesideSupervised(daemon, found) or switch (found.codex) {
         .no => false,
         .command => |process| codex_commands.mayBeSupervised(process),
         .left_behind => |process| codex_commands.mayBeLeftBySupervised(process),
@@ -53689,11 +53699,26 @@ test "keys and conversations name the chat where the process serves several, and
             .{ "update threads set last_activity_at=1000,access_mode=null where local_thread_id='careful'", .full_access },
         }) |case| {
             try conn.execNoArgs(try arena.dupeSentinel(u8, case[0], 0));
-            try H.is(daemon, arena, by_shell_there, null, H.agent(if (case[1] == .full_access) "open" else null, case[1]));
+            var left_there = by_shell_there;
+            left_there.shells = &.{};
+            left_there.left_by_shell = true;
+            for ([_]caller_check.Found{ by_shell_there, left_there }) |found|
+                try H.is(daemon, arena, found, null, H.agent(if (case[1] == .full_access) "open" else null, case[1]));
         }
         opencode_provider.ran_supervised.store(true, .release);
         try H.is(daemon, arena, by_shell_there, null, H.agent(null, .supervised));
     }
+
+    // What a shell there left running, also when the service has ended since: it
+    // names a conversation, and next to a supervised chat that isn't enough.
+    for ([_]?u32{ if (peer_process.supported) peer_process.ownId() else null, null }) |service| for ([_]bool{ false, true }) |beside_supervised| {
+        opencode_provider.ran_supervised.store(beside_supervised, .release);
+        const left: caller_check.Found = .{ .caller = SERVICE.caller, .service = service, .if_own = .own_agent, .left_by_shell = true, .conversations = &.{"ses_open"} };
+        const whose = H.agent(if (beside_supervised) null else "open", if (beside_supervised) .supervised else .full_access);
+        try H.is(daemon, arena, left, null, whose);
+        try H.is(daemon, arena, left, "{\"via_agent\":true,\"via_mcp\":true,\"opencode_session\":\"ses_open\"}", whose);
+        try H.is(daemon, arena, left, full_key, H.agent("full", .full_access));
+    };
 
     // A sub-agent counts for its chat, at the level it ran at.
     try codex_conversations.noteOpencode("ses_kid", "ses_open", .supervised);
@@ -53827,6 +53852,7 @@ test "a key fits the processes of its chat, and none of another one" {
         .{ .{ .caller = .own_agent, .conversations = &.{"ses_open"} }, false },
         .{ .{ .caller = .own_agent, .conversations = &.{"c-low"} }, true },
         .{ .{ .caller = no_chat, .service = 7, .if_own = .own_agent, .shells = &.{9} }, false },
+        .{ .{ .caller = no_chat, .if_own = .own_agent, .left_by_shell = true }, true },
         .{ .{ .caller = no_chat, .earlier = true, .conversations = &.{"c-full"} }, false },
         // The person's own, and where nothing can be told.
         .{ .{ .caller = .own_agent }, true },
