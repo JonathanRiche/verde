@@ -443,7 +443,8 @@ pub fn ensureProviderSlashCatalog(self: anytype) bool {
 
     catalog.mutex.lock();
     defer catalog.mutex.unlock();
-    if (catalog.status == .pending) return false;
+    // A list that arrived since the poll above is taken over by the next one.
+    if (catalog.status != .idle) return false;
     const allocator = std.heap.page_allocator;
     const request = allocator.create(ProviderSlashCatalogRequest) catch return false;
     request.* = .{
