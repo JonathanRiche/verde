@@ -40,6 +40,8 @@ pub const FIELD = "access_mode";
 pub const NOTE_FIELD = "access_note";
 
 pub const REFUSAL_CODE = "access_denied";
+/// Instead of the reason when the sender can't be known for that.
+pub const SENDER_ENDED = "Nothing was done: the program that sent this had already ended, so Verde can't tell whose it was. Send it again and wait for the answer.";
 pub const INVALID = "access_mode must be supervised or full_access";
 /// An agent can lower a chat's level, never raise it.
 pub const RAISE_REFUSAL = "This chat is supervised, and only the user can give it full access. Nothing changed.";

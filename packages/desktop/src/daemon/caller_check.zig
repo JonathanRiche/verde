@@ -74,10 +74,12 @@ pub fn provesChat() bool {
 /// ended by now, or is below more programs than anybody starts. That counts as
 /// an agent nobody knows. Whoever waits for the answer hasn't ended.
 pub fn isOutOfSight() bool {
-    return switch (current()) {
-        .unclear => |why| why == .gone or why == .too_deep,
-        .agent, .own_agent, .program, .device, .app, .person => false,
-    };
+    return hasEnded() or std.meta.eql(current(), .{ .unclear = .too_deep });
+}
+
+/// Whether nothing is known of the caller because it had ended already.
+pub fn hasEnded() bool {
+    return std.meta.eql(current(), .{ .unclear = .gone });
 }
 
 /// What was found out, before `settle`: null when this thread answers no request.

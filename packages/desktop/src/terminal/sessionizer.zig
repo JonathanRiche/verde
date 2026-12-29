@@ -20250,7 +20250,8 @@ fn okValueResponseWithCapacity(
 }
 
 fn errorResponseAlloc(allocator: std.mem.Allocator, id_value: std.json.Value, code: []const u8, message: []const u8) ![]u8 {
-    return errorResponseAllocWithData(allocator, id_value, code, message, null);
+    const refused_unseen = std.mem.eql(u8, code, access_level.REFUSAL_CODE) and caller_check.hasEnded();
+    return errorResponseAllocWithData(allocator, id_value, code, if (refused_unseen) access_level.SENDER_ENDED else message, null);
 }
 
 fn errorResponseAllocWithData(
@@ -53612,7 +53613,7 @@ test "what an agent may do follows from the process that asks" {
         const away: Found = .{ .caller = .{ .unclear = why } };
         for ([_]?[]const u8{ null, G.command, G.no_key, G.no_run }) |marks| try H.opens(daemon, arena, away, marks, .supervised);
         try H.opens(daemon, arena, away, full_key, .full_access);
-        try std.testing.expectEqualStrings(action_gate.WHOLE_STATE, G.says(try H.asks(daemon, arena, away, store_protocol.METHOD_STATE_SNAPSHOT_REPLACE, .{ .mutation = .{ .request_key = "whole", .client_id = "daemon" }, .snapshot = .{} }, null)));
+        try std.testing.expectEqualStrings(if (why == .gone) access_level.SENDER_ENDED else action_gate.WHOLE_STATE, G.says(try H.asks(daemon, arena, away, store_protocol.METHOD_STATE_SNAPSHOT_REPLACE, .{ .mutation = .{ .request_key = "whole", .client_id = "daemon" }, .snapshot = .{} }, null)));
     }
 
     // Tools: nothing is asked for full access, and for another one the person is
