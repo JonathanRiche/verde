@@ -340,6 +340,11 @@ pub const State = struct {
     package_update_synced_status: update_installer.PackageUpdateProbe.Status = .idle,
     package_update_command: ?[]const u8 = null,
     package_update_check_failed: bool = false,
+    update_eligibility: update_installer.InstallEligibility = .unknown,
+    update_relaunch_pending: bool = false,
+    update_waiting_for_user_restart: bool = false,
+    self_update_last_phase: update_installer.Phase = .idle,
+    self_update_last_bytes: u64 = 0,
     update_installer_terminal: ?UpdateInstallerTerminal = null,
     provider_install_terminal: ?ProviderInstallTerminal = null,
     /// Inline sign-in / install terminal of the provider dialog.
@@ -1794,6 +1799,17 @@ pub fn startUpdateCheck(self: anytype) void {
 }
 
 pub fn startAutomaticUpdateCheck(self: anytype) void {
+    // Finish or roll back any interrupted self-update before starting checks.
+    update_installer.recoverPendingUpdateForCurrentExecutable(self.allocator);
+    // Surface any saved Windows swap failure from the previous launch.
+    if (@import("builtin").os.tag == .windows and update_installer.ENABLE_WINDOWS_SELF_UPDATE) {
+        if (update_installer.consumeSavedUpdateErrorAlloc(self.allocator, null)) |saved_err| {
+            defer self.allocator.free(saved_err);
+            self.settings_controller.update.self_update.setSavedStartupFailure(saved_err);
+            self.setSidebarNotice(saved_err);
+            self.markDirty();
+        }
+    }
     // Remote access version sync runs on its own worker; startup never waits.
     self.settings_controller.remote_access.startStartup(self.storage.pref_path);
     self.settings_controller.package_update_probe.start();
@@ -1818,6 +1834,193 @@ pub fn pollUpdateCheck(self: anytype) void {
     self.settings_controller.update.poll();
     if (self.settings_controller.update.status != previous) self.markDirty();
     if (syncPackageUpdateProbe(self)) self.markDirty();
+
+    const finished = self.settings_controller.update.self_update.poll();
+    const snap = self.settings_controller.update.self_update.snapshot();
+    if (finished or snap.phase != self.settings_controller.self_update_last_phase or snap.bytes_done != self.settings_controller.self_update_last_bytes) {
+        self.settings_controller.self_update_last_phase = snap.phase;
+        self.settings_controller.self_update_last_bytes = snap.bytes_done;
+        self.markDirty();
+    }
+    if (snap.phase == .ready_to_restart and !self.settings_controller.update_exit_requested and !self.settings_controller.update_waiting_for_user_restart) {
+        if (hasActiveWorkBlockingAutoRestart(self)) {
+            self.settings_controller.update_waiting_for_user_restart = true;
+            self.markDirty();
+        } else {
+            self.settings_controller.update_relaunch_pending = true;
+            self.settings_controller.update_exit_requested = true;
+            self.markDirty();
+        }
+    }
+}
+
+/// Returns true when active in-window work (an answering chat, live voice,
+/// or an in-progress provider setup/install) would be interrupted by an
+/// automatic restart. When true, the update finishes installing on disk and
+/// waits on "Restart to update" so the user decides when to restart.
+pub fn hasActiveWorkBlockingAutoRestart(self: anytype) bool {
+    for (self.project_controller.projects.items) |*project| {
+        for (project.threads.items) |*thread| {
+            const send = thread.send_state;
+            if (send.status == .pending or
+                send.active_turn_id != null or
+                send.daemon_turn_id != null or
+                send.acceptance_pending)
+            {
+                return true;
+            }
+        }
+    }
+    if (self.live_voice.engine != null) return true;
+    const setup = &self.settings_controller.provider_setup;
+    if (setup.status == .running) return true;
+    if (setup.engine_active and !provider_setup.isTerminalPhase(setup.engine_snapshot.phase)) return true;
+    if (self.settings_controller.provider_install_terminal != null) return true;
+    return false;
+}
+
+/// Explicitly restarts into an already-installed update (used when auto-restart
+/// waited for the user because active work was running).
+pub fn restartForInstalledUpdate(self: anytype) void {
+    const snap = self.settings_controller.update.self_update.snapshot();
+    if (snap.phase != .ready_to_restart) return;
+    self.settings_controller.update_waiting_for_user_restart = false;
+    self.settings_controller.update_relaunch_pending = true;
+    self.settings_controller.update_exit_requested = true;
+    self.markDirty();
+}
+
+/// Quiet shell update notice state rendered in the top workspace strip.
+pub const UpdateShellNoticeKind = enum {
+    hidden,
+    ready,
+    running,
+    ready_to_restart,
+    failed,
+};
+
+pub const UpdateShellNotice = struct {
+    kind: UpdateShellNoticeKind = .hidden,
+    version: []const u8 = "",
+    bytes_done: u64 = 0,
+    bytes_total: ?u64 = null,
+    can_cancel: bool = false,
+    exchanging: bool = false,
+    failure_text: []const u8 = "",
+};
+
+pub fn updateShellNotice(self: anytype) UpdateShellNotice {
+    const snap = self.settings_controller.update.self_update.snapshot();
+    if (snap.phase.isRunning()) {
+        return .{
+            .kind = .running,
+            .version = snap.target_version,
+            .bytes_done = snap.bytes_done,
+            .bytes_total = snap.bytes_total,
+            .can_cancel = snap.phase.canCancel(),
+            .exchanging = snap.phase == .exchanging,
+        };
+    }
+    if (snap.phase == .ready_to_restart) {
+        if (self.settings_controller.update_waiting_for_user_restart) {
+            return .{
+                .kind = .ready_to_restart,
+                .version = snap.target_version,
+                .can_cancel = false,
+                .exchanging = false,
+            };
+        }
+        return .{
+            .kind = .running,
+            .version = snap.target_version,
+            .can_cancel = false,
+            .exchanging = true,
+        };
+    }
+    if (snap.phase == .failed) {
+        return .{
+            .kind = .failed,
+            .version = snap.target_version,
+            .failure_text = if (snap.saved_error.len > 0)
+                snap.saved_error
+            else if (snap.failure) |f|
+                f.plainSentence()
+            else
+                update_installer.Failure.install_failed.plainSentence(),
+        };
+    }
+    if (self.settings_controller.update.status != .update_available) return .{};
+    const release = self.settings_controller.update.release orelse return .{};
+    if (self.app_config.dismissed_update_version) |dismissed| {
+        if (std.mem.eql(u8, dismissed, release.version)) return .{};
+    }
+    // Only show the quiet one-button notice when one-click self-update is eligible.
+    const elig = self.settings_controller.update_eligibility;
+    if (elig != .self_updatable) return .{};
+    if (release.asset_name == null or release.asset_url == null or release.checksums_url == null) return .{};
+    return .{
+        .kind = .ready,
+        .version = release.version,
+    };
+}
+
+/// Dismisses the quiet update notice until a newer version is announced.
+pub fn dismissUpdateNotice(self: anytype) void {
+    const snap = self.settings_controller.update.self_update.snapshot();
+    if (snap.phase == .failed or snap.phase == .cancelled) {
+        self.settings_controller.update.self_update.resetIdle();
+        self.settings_controller.self_update_last_phase = .idle;
+    }
+    if (self.settings_controller.update.release) |release| {
+        if (self.app_config.dismissed_update_version) |old| self.allocator.free(old);
+        self.app_config.dismissed_update_version = self.allocator.dupe(u8, release.version) catch null;
+        if (self.settings_controller.persist_to_disk) {
+            if (app_config.saveAppConfig(self.allocator, &self.app_config)) |_| {
+                self.app_config_file_mtime = app_config.configFileMtime(self.allocator) catch self.app_config_file_mtime;
+            } else |err| {
+                log.warn("failed to persist dismissed update version: {s}", .{@errorName(err)});
+            }
+        }
+    }
+    self.markDirty();
+}
+
+/// Cancels an active in-process self-update if it has not entered `.exchanging`.
+pub fn cancelSelfUpdate(self: anytype) void {
+    self.settings_controller.update.self_update.cancel();
+    self.markDirty();
+}
+
+/// Spawns the newly installed Verde (or the small Windows swap helper) right
+/// before the exiting process shuts down. Returns false if the new process
+/// could not be started so the caller keeps the old Verde open instead of
+/// closing into nothing.
+pub fn spawnRelaunchIfRequested(self: anytype) bool {
+    if (!self.settings_controller.update_relaunch_pending) return true;
+    self.settings_controller.update_relaunch_pending = false;
+    if (@import("builtin").os.tag == .windows and update_installer.ENABLE_WINDOWS_SELF_UPDATE) {
+        if (self.settings_controller.update.self_update.windowsSwapPlan()) |plan| {
+            update_installer.spawnWindowsSwapHelper(self.allocator, plan) catch |err| {
+                log.warn("failed to launch Windows update swap helper: {s}", .{@errorName(err)});
+                const msg = "The update could not be started. Your current version is still open.";
+                self.settings_controller.update.self_update.setSavedStartupFailure(msg);
+                self.setSidebarNotice(msg);
+                self.markDirty();
+                return false;
+            };
+            return true;
+        }
+    }
+    const path = self.settings_controller.update.self_update.relaunchPath();
+    update_installer.spawnRelaunch(self.allocator, path) catch |err| {
+        log.warn("failed to relaunch updated Verde: {s}", .{@errorName(err)});
+        const msg = "The update was installed, but Verde couldn't restart automatically. Please reopen Verde.";
+        self.settings_controller.update.self_update.setSavedStartupFailure(msg);
+        self.setSidebarNotice(msg);
+        self.markDirty();
+        return false;
+    };
+    return true;
 }
 
 /// Copies finished Remote access work and points phone pairing at its origin.
@@ -1839,6 +2042,7 @@ fn syncPackageUpdateProbe(self: anytype) bool {
     controller.package_update_synced_status = status;
     controller.package_update_check_failed = status == .failed;
     controller.package_update_command = if (status == .done) controller.package_update_probe.command else null;
+    controller.update_eligibility = if (status == .done) controller.package_update_probe.eligibility() else .unknown;
     return true;
 }
 
@@ -1850,18 +2054,92 @@ fn packageUpdatePending(self: anytype) bool {
 }
 
 pub fn installAvailableUpdate(self: anytype) void {
+    const snap = self.settings_controller.update.self_update.snapshot();
+    if (snap.phase == .failed and snap.failure == .mixed_install_needs_reinstall) {
+        self.setSidebarNotice(if (self.setClipboardText(update_installer.REINSTALL_COMMAND))
+            "Install command copied. Run it in your terminal, then reopen Verde."
+        else
+            "Could not copy the install command.");
+        self.markDirty();
+        return;
+    }
+    if (snap.phase == .ready_to_restart and self.settings_controller.update_waiting_for_user_restart) {
+        restartForInstalledUpdate(self);
+        return;
+    }
+    if (snap.phase.canCancel()) {
+        cancelSelfUpdate(self);
+        return;
+    }
+    if (snap.phase.isRunning() or snap.phase == .ready_to_restart) return;
+
     if (self.settings_controller.update_installer_started) {
         _ = focusUpdateInstallerTerminal(self);
         return;
     }
-    // Until ownership is known, the curl installer could clobber a package install.
+    // Until ownership is known, the updater could clobber a package install.
     if (packageUpdatePending(self)) return;
     if (self.settings_controller.package_update_check_failed) return;
     if (self.settings_controller.package_update_command) |command| {
+        const copied_msg = if (std.mem.startsWith(u8, command, "npm ") or std.mem.startsWith(u8, command, "brew "))
+            "Update command copied. Run it in your terminal."
+        else
+            "Update command copied. Run it in your terminal; AUR packages require yay or paru.";
         self.setSidebarNotice(if (self.setClipboardText(command))
-            "Update command copied. Run it in your terminal; AUR packages require yay or paru."
+            copied_msg
         else
             "Could not copy the update command.");
+        return;
+    }
+    const use_self_update = update_installer.isSelfUpdateEnabledForOs(@import("builtin").os.tag);
+    if (use_self_update) {
+        switch (self.settings_controller.update_eligibility) {
+            .read_only => {
+                self.setSidebarNotice(update_installer.Failure.permission_denied.plainSentence());
+                self.markDirty();
+                return;
+            },
+            .build_folder => {
+                self.setSidebarNotice("This copy is running from a build folder. Rebuild it to update.");
+                self.markDirty();
+                return;
+            },
+            .unsupported => {
+                self.setSidebarNotice("This copy was not installed by Verde's installer. Update it the way you installed it.");
+                self.markDirty();
+                return;
+            },
+            else => {},
+        }
+        const release = self.settings_controller.update.release orelse return;
+        const asset_name = release.asset_name orelse {
+            self.setSidebarNotice("This release does not include an installer for this system.");
+            self.markDirty();
+            return;
+        };
+        const asset_url = release.asset_url orelse {
+            self.setSidebarNotice("This release does not include a download link for this system.");
+            self.markDirty();
+            return;
+        };
+        const checksums_url = release.checksums_url orelse {
+            self.setSidebarNotice("This release is missing its checksum file. Your current version was not changed.");
+            self.markDirty();
+            return;
+        };
+        self.settings_controller.update_waiting_for_user_restart = false;
+        self.settings_controller.update.self_update.start(self.allocator, .{
+            .current_version = updater.State.installedVersion(),
+            .target_version = release.version,
+            .asset_name = asset_name,
+            .asset_url = asset_url,
+            .checksums_url = checksums_url,
+            .allow_loopback_http = updater.loopbackApiOverride() != null,
+        }) catch |err| {
+            log.warn("failed to start in-process self-update: {s}", .{@errorName(err)});
+            self.setSidebarNotice(update_installer.Failure.install_failed.plainSentence());
+        };
+        self.markDirty();
         return;
     }
     if (@import("builtin").os.tag == .linux or @import("builtin").os.tag == .macos) {
@@ -1892,17 +2170,58 @@ pub fn installAvailableUpdate(self: anytype) void {
 }
 
 pub fn updateInstallerButtonEnabled(self: anytype) bool {
+    const snap = self.settings_controller.update.self_update.snapshot();
+    if (snap.phase.canCancel()) return true;
+    if (snap.phase == .ready_to_restart) return self.settings_controller.update_waiting_for_user_restart;
+    if (snap.phase == .exchanging) return false;
+    if (snap.phase == .failed) {
+        if (snap.failure == .mixed_install_needs_reinstall) return true;
+        return self.settings_controller.update.release != null;
+    }
+
     if (packageUpdatePending(self)) return false;
     if (self.settings_controller.package_update_check_failed) return false;
     if (self.settings_controller.package_update_command != null) return true;
+    const use_self_update = update_installer.isSelfUpdateEnabledForOs(@import("builtin").os.tag);
+    if (use_self_update) {
+        switch (self.settings_controller.update_eligibility) {
+            .read_only, .build_folder, .unsupported => return false,
+            else => {},
+        }
+    }
     if (self.settings_controller.update.status != .update_available) return false;
     return !self.settings_controller.update_installer_started or self.settings_controller.update_installer_terminal != null;
 }
 
 pub fn updateInstallerButtonLabel(self: anytype) []const u8 {
+    const snap = self.settings_controller.update.self_update.snapshot();
+    if (snap.phase.canCancel()) return "Cancel";
+    if (snap.phase == .exchanging) return "Installing…";
+    if (snap.phase == .ready_to_restart) {
+        return if (self.settings_controller.update_waiting_for_user_restart)
+            "Restart to update"
+        else
+            "Restarting…";
+    }
+    if (snap.phase == .failed) {
+        return if (snap.failure == .mixed_install_needs_reinstall)
+            "Copy install command"
+        else
+            "Try again";
+    }
+
     if (packageUpdatePending(self)) return "Checking install…";
     if (self.settings_controller.package_update_check_failed) return "Install check failed";
     if (self.settings_controller.package_update_command != null) return "Copy update command";
+    const use_self_update = update_installer.isSelfUpdateEnabledForOs(@import("builtin").os.tag);
+    if (use_self_update) {
+        switch (self.settings_controller.update_eligibility) {
+            .read_only => return "Admin update required",
+            .build_folder => return "Rebuild to update",
+            .unsupported => return "Manual update required",
+            else => {},
+        }
+    }
     if (self.settings_controller.update_installer_terminal) |update_terminal| {
         return switch (update_terminal.status) {
             .running => "Updating — view terminal",
@@ -1911,7 +2230,9 @@ pub fn updateInstallerButtonLabel(self: anytype) []const u8 {
         };
     }
     if (self.settings_controller.update_installer_started) return "Installer started";
-    if (self.settings_controller.update.status == .update_available) return "Install update";
+    if (self.settings_controller.update.status == .update_available) {
+        return if (use_self_update) "Restart to update" else "Install update";
+    }
     return "No update available";
 }
 

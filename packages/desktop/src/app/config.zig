@@ -460,6 +460,9 @@ pub const AppConfig = struct {
     custom_acp_agents: []custom_acp_agents.Agent = &.{},
     new_chat_pane_behavior: NewChatPaneBehavior = .new_pane,
     check_for_updates_automatically: bool = true,
+    /// Release version whose shell "Update ready" notice the user dismissed.
+    /// Cleared automatically once a newer version is announced.
+    dismissed_update_version: ?[]u8 = null,
     // User-scoped provider registration is opt-in because it updates each
     // detected agent's global configuration outside Verde's own config dir.
     mcp_integration_enabled: bool = false,
@@ -476,6 +479,7 @@ pub const AppConfig = struct {
         if (self.chat_title_model) |model| allocator.free(model);
         if (self.commit_message_model) |model| allocator.free(model);
         if (self.new_chat_model) |model| allocator.free(model);
+        if (self.dismissed_update_version) |ver| allocator.free(ver);
         for (&self.remembered_models) |*entry| if (entry.*) |*value| value.deinit(allocator);
         for (self.favorite_models) |*favorite| favorite.deinit(allocator);
         allocator.free(self.favorite_models);
@@ -1039,6 +1043,11 @@ fn writeChatSection(allocator: std.mem.Allocator, object: *std.json.ObjectMap, c
 fn writeUpdatesSection(allocator: std.mem.Allocator, object: *std.json.ObjectMap, config: *const AppConfig) !void {
     const updates_object = try objectSection(allocator, object, "updates");
     try updates_object.put(allocator, "check_automatically", .{ .bool = config.check_for_updates_automatically });
+    if (config.dismissed_update_version) |ver| {
+        try updates_object.put(allocator, "dismissed_version", .{ .string = ver });
+    } else {
+        _ = updates_object.swapRemove("dismissed_version");
+    }
 }
 
 fn writeNotificationsSection(allocator: std.mem.Allocator, object: *std.json.ObjectMap, config: *const AppConfig) !void {
@@ -1390,6 +1399,18 @@ fn applyUpdatesOverrides(config: *AppConfig, updates_value: std.json.Value) void
             config.check_for_updates_automatically = enabled_value.bool;
         } else {
             log.warn("updates.check_automatically must be a boolean when provided", .{});
+        }
+    }
+    if (updates_value.object.get("dismissed_version")) |dismissed_value| {
+        if (dismissed_value == .string) {
+            const trimmed = std.mem.trim(u8, dismissed_value.string, &std.ascii.whitespace);
+            if (trimmed.len > 0 and trimmed.len <= 64) {
+                const copy = std.heap.page_allocator.dupe(u8, trimmed) catch null;
+                if (copy) |owned| {
+                    if (config.dismissed_update_version) |old| std.heap.page_allocator.free(old);
+                    config.dismissed_update_version = owned;
+                }
+            }
         }
     }
 }

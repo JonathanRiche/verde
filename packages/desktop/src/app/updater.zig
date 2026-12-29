@@ -1,8 +1,10 @@
-//! Asynchronous GitHub release discovery for the desktop Settings UI.
+//! Asynchronous GitHub release discovery for the desktop Settings UI and
+//! app-shell update notice.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
+const update_installer = @import("update_installer.zig");
 
 const log = std.log.scoped(.native_updater);
 const RELEASE_API_URL = "https://api.github.com/repos/JonathanRiche/verde/releases/latest";
@@ -31,18 +33,24 @@ pub const Status = enum {
 };
 
 pub const Release = struct {
+    tag: []u8,
     version: []u8,
     name: []u8,
     notes: []u8,
     page_url: []u8,
+    asset_name: ?[]u8,
     asset_url: ?[]u8,
+    checksums_url: ?[]u8,
 
     pub fn deinit(self: *Release, allocator: std.mem.Allocator) void {
+        allocator.free(self.tag);
         allocator.free(self.version);
         allocator.free(self.name);
         allocator.free(self.notes);
         allocator.free(self.page_url);
+        if (self.asset_name) |n| allocator.free(n);
         if (self.asset_url) |url| allocator.free(url);
+        if (self.checksums_url) |url| allocator.free(url);
     }
 };
 
@@ -57,6 +65,9 @@ pub const State = struct {
     worker: ?std.Thread = null,
     worker_result: ?WorkerResult = null,
     release: ?Release = null,
+    /// In-process self-updater owned here so `AppState.deinit` tears it down
+    /// automatically through `settings_controller.update.deinit()`.
+    self_update: update_installer.SelfUpdate = .{},
 
     pub fn start(self: *State) void {
         self.poll();
@@ -92,7 +103,8 @@ pub const State = struct {
         switch (result.?) {
             .release => |release| {
                 self.release = release;
-                self.status = if (compareVersions(build_options.version, release.version)) |order|
+                const effective_current = effectiveInstalledVersion();
+                self.status = if (compareVersions(effective_current, release.version)) |order|
                     if (order == .lt) .update_available else .up_to_date
                 else
                     .failed;
@@ -102,6 +114,7 @@ pub const State = struct {
     }
 
     pub fn deinit(self: *State) void {
+        self.self_update.deinit();
         self.finishWorker();
         if (self.worker_result) |*result| switch (result.*) {
             .release => |*release| release.deinit(std.heap.page_allocator),
@@ -120,6 +133,10 @@ pub const State = struct {
         return RELEASES_URL;
     }
 
+    pub fn installedVersion() []const u8 {
+        return effectiveInstalledVersion();
+    }
+
     fn finishWorker(self: *State) void {
         if (self.worker) |worker| {
             worker.join();
@@ -128,8 +145,45 @@ pub const State = struct {
     }
 };
 
+/// Returns the installed version, allowing `VERDE_UPDATE_TEST_VERSION` ONLY in
+/// test or dev builds when `VERDE_UPDATE_API_URL` points strictly to loopback.
+fn effectiveInstalledVersion() []const u8 {
+    if (loopbackApiOverride() != null) {
+        if (std.c.getenv("VERDE_UPDATE_TEST_VERSION")) |v| {
+            const slice = std.mem.sliceTo(v, 0);
+            if (slice.len > 0) return slice;
+        }
+    }
+    return build_options.version;
+}
+
+/// Validates that `url` is a strict loopback HTTP URL with no embedded userinfo
+/// (rejecting tricks like `http://127.0.0.1:80@evil.example/`).
+pub fn isStrictLoopbackHttpUrl(url: []const u8) bool {
+    const uri = std.Uri.parse(url) catch return false;
+    if (!std.ascii.eqlIgnoreCase(uri.scheme, "http")) return false;
+    if (uri.user != null or uri.password != null) return false;
+    const host_comp = uri.host orelse return false;
+    var host_buf: [128]u8 = undefined;
+    const host = host_comp.toRaw(&host_buf) catch return false;
+    return std.mem.eql(u8, host, "127.0.0.1") or
+        std.mem.eql(u8, host, "::1") or
+        std.mem.eql(u8, host, "[::1]");
+}
+
+/// Optional loopback-only release API URL for sealed-lab tests and dev builds.
+/// Disabled completely in release builds (`!builtin.is_test and !build_options.dev_trace`).
+pub fn loopbackApiOverride() ?[]const u8 {
+    if (!builtin.is_test and !build_options.dev_trace) return null;
+    if (builtin.os.tag == .windows) return null;
+    const raw = std.c.getenv("VERDE_UPDATE_API_URL") orelse return null;
+    const url = std.mem.sliceTo(raw, 0);
+    return if (isStrictLoopbackHttpUrl(url)) url else null;
+}
+
 fn checkWorker(state: *State) void {
-    const result: WorkerResult = if (fetchLatestRelease(std.heap.page_allocator)) |release|
+    const api_url = loopbackApiOverride() orelse RELEASE_API_URL;
+    const result: WorkerResult = if (fetchLatestReleaseFrom(std.heap.page_allocator, api_url)) |release|
         .{ .release = release }
     else |err| blk: {
         log.warn("update check failed: {s}", .{@errorName(err)});
@@ -141,7 +195,7 @@ fn checkWorker(state: *State) void {
     state.worker_result = result;
 }
 
-fn fetchLatestRelease(allocator: std.mem.Allocator) !Release {
+pub fn fetchLatestReleaseFrom(allocator: std.mem.Allocator, api_url: []const u8) !Release {
     const response_buffer = try allocator.alloc(u8, MAX_RELEASE_RESPONSE_BYTES);
     defer allocator.free(response_buffer);
     var response_writer = std.Io.Writer.fixed(response_buffer);
@@ -152,7 +206,7 @@ fn fetchLatestRelease(allocator: std.mem.Allocator) !Release {
     defer client.deinit();
 
     const fetch_options: std.http.Client.FetchOptions = .{
-        .location = .{ .url = RELEASE_API_URL },
+        .location = .{ .url = api_url },
         .response_writer = &response_writer,
         .extra_headers = &.{
             .{ .name = "accept", .value = "application/vnd.github+json" },
@@ -200,6 +254,8 @@ fn fetchLatestRelease(allocator: std.mem.Allocator) !Release {
     const notes = jsonString(object, "body") orelse "No release notes were provided.";
     const page_url = jsonString(object, "html_url") orelse RELEASES_URL;
 
+    const owned_tag = try allocator.dupe(u8, tag);
+    errdefer allocator.free(owned_tag);
     const owned_version = try allocator.dupe(u8, version);
     errdefer allocator.free(owned_version);
     const owned_name = try allocator.dupe(u8, name);
@@ -208,15 +264,23 @@ fn fetchLatestRelease(allocator: std.mem.Allocator) !Release {
     errdefer allocator.free(owned_notes);
     const owned_page_url = try allocator.dupe(u8, page_url);
     errdefer allocator.free(owned_page_url);
-    const asset_url = try selectAssetUrl(allocator, object);
-    errdefer if (asset_url) |url| allocator.free(url);
+
+    const selected_asset = try selectInstallAsset(allocator, object);
+    errdefer {
+        if (selected_asset.name) |n| allocator.free(n);
+        if (selected_asset.url) |u| allocator.free(u);
+        if (selected_asset.checksums_url) |u| allocator.free(u);
+    }
 
     return .{
+        .tag = owned_tag,
         .version = owned_version,
         .name = owned_name,
         .notes = owned_notes,
         .page_url = owned_page_url,
-        .asset_url = asset_url,
+        .asset_name = selected_asset.name,
+        .asset_url = selected_asset.url,
+        .checksums_url = selected_asset.checksums_url,
     };
 }
 
@@ -225,18 +289,35 @@ fn jsonString(object: std.json.ObjectMap, key: []const u8) ?[]const u8 {
     return if (value == .string) value.string else null;
 }
 
-fn selectAssetUrl(allocator: std.mem.Allocator, object: std.json.ObjectMap) !?[]u8 {
-    const assets = object.get("assets") orelse return null;
-    if (assets != .array) return null;
+const SelectedAsset = struct {
+    name: ?[]u8 = null,
+    url: ?[]u8 = null,
+    checksums_url: ?[]u8 = null,
+};
+
+fn selectInstallAsset(allocator: std.mem.Allocator, object: std.json.ObjectMap) !SelectedAsset {
+    const assets = object.get("assets") orelse return .{};
+    if (assets != .array) return .{};
+
+    var out: SelectedAsset = .{};
+    errdefer {
+        if (out.name) |n| allocator.free(n);
+        if (out.url) |u| allocator.free(u);
+        if (out.checksums_url) |u| allocator.free(u);
+    }
 
     for (assets.array.items) |asset| {
         if (asset != .object) continue;
         const name = jsonString(asset.object, "name") orelse continue;
-        if (!isInstallAssetForCurrentPlatform(name)) continue;
         const url = jsonString(asset.object, "browser_download_url") orelse continue;
-        return try allocator.dupe(u8, url);
+        if (std.mem.eql(u8, name, "SHA256SUMS.txt") and out.checksums_url == null) {
+            out.checksums_url = try allocator.dupe(u8, url);
+        } else if (out.url == null and isInstallAssetForCurrentPlatform(name)) {
+            out.name = try allocator.dupe(u8, name);
+            out.url = try allocator.dupe(u8, url);
+        }
     }
-    return null;
+    return out;
 }
 
 fn isInstallAssetForCurrentPlatform(name: []const u8) bool {
@@ -249,7 +330,9 @@ fn isInstallAssetForCurrentPlatform(name: []const u8) bool {
 
     return switch (builtin.os.tag) {
         .linux => std.mem.indexOf(u8, name, "-linux-") != null and std.mem.endsWith(u8, name, ".tar.gz"),
-        .macos => std.mem.indexOf(u8, name, "-macos-") != null and std.mem.endsWith(u8, name, ".dmg"),
+        // Self-updater unpacks the macOS .zip app bundle directly; with it off, keep the released .dmg asset.
+        .macos => std.mem.indexOf(u8, name, "-macos-") != null and
+            std.mem.endsWith(u8, name, if (update_installer.ENABLE_MACOS_SELF_UPDATE) ".zip" else ".dmg"),
         .windows => std.mem.indexOf(u8, name, "-windows-") != null and std.mem.endsWith(u8, name, ".zip"),
         else => false,
     };
@@ -271,4 +354,8 @@ test "version comparison accepts release tag prefixes" {
     try std.testing.expectEqual(std.math.Order.eq, compareVersions("0.5.0", "v0.5.0").?);
     try std.testing.expectEqual(std.math.Order.gt, compareVersions("0.6.0", "v0.5.0").?);
     try std.testing.expect(compareVersions("development", "v0.5.0") == null);
+    try std.testing.expect(isStrictLoopbackHttpUrl("http://127.0.0.1:8080/releases/latest"));
+    try std.testing.expect(isStrictLoopbackHttpUrl("http://[::1]:8080/releases/latest"));
+    try std.testing.expect(!isStrictLoopbackHttpUrl("http://127.0.0.1:80@evil.example/latest"));
+    try std.testing.expect(!isStrictLoopbackHttpUrl("http://evil.example/latest"));
 }

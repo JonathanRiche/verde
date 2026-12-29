@@ -17,6 +17,7 @@ const sidebar = @import("sidebar.zig");
 const chat_panel = @import("chat_panel.zig");
 const companion_ui = @import("companion.zig");
 const companion_roster = @import("../state/companion_roster.zig");
+const settings_controller = @import("../state/settings_controller.zig");
 const workspace_panes = @import("workspace_panes.zig");
 const profiler = @import("../runtime/profiler.zig");
 
@@ -96,6 +97,8 @@ pub const HitKind = enum {
     add_tab,
     add_terminal,
     search,
+    update_pill,
+    update_dismiss,
     settings,
     side_panel_toggle,
     close_tab,
@@ -507,10 +510,26 @@ pub fn renderBesideSidebar(state: *runtime.AppState, strip: palette.Rect, sideba
         break :blk theme.clampf(theme.scaledUi(10.0) + icon_slot + theme.scaledUi(6.0) + label_w + badge_extra + theme.scaledUi(10.0), theme.scaledUi(86.0), theme.scaledUi(160.0));
     } else btn_w;
 
+    const update_notice = settings_controller.updateShellNotice(state);
+    const show_update_pill = update_notice.kind != .hidden and strip.w >= theme.scaledUi(640.0);
+    var update_label_buf: [48]u8 = undefined;
+    const update_label = updatePillLabel(&update_label_buf, update_notice);
+    const update_has_dismiss = show_update_pill and switch (update_notice.kind) {
+        .ready, .failed => true,
+        .running => update_notice.can_cancel,
+        .ready_to_restart, .hidden => false,
+    };
+    const update_dismiss_w: f32 = if (update_has_dismiss) theme.scaledUi(CLOSE_SIZE_UI) + theme.scaledUi(4.0) else 0.0;
+    const update_pill_w: f32 = if (show_update_pill)
+        @round(theme.scaledUi(10.0) + runtime.paletteUiTextPrefixWidth(update_label, font_size, update_label.len) + update_dismiss_w + theme.scaledUi(10.0))
+    else
+        0.0;
+
     var right_cluster_w: f32 = btn_w; // side_panel_toggle
     if (show_settings_btn) right_cluster_w += btn_w + gap;
     if (show_companion_btn) right_cluster_w += comp_btn_w + gap;
     right_cluster_w += btn_w + gap; // search button
+    if (show_update_pill) right_cluster_w += update_pill_w + gap;
     const right_cluster_left = strip.x + strip.w - strip_pad - right_cluster_w;
     const right_sep_x = right_cluster_left - sep_gap - sep_w;
 
@@ -686,9 +705,14 @@ pub fn renderBesideSidebar(state: *runtime.AppState, strip: palette.Rect, sideba
         drop_project_index = project_index;
     }
 
-    // ---- 4. Right cluster: | [🔍] [Companion (N)] [⚙] [◨] -----------------
+    // ---- 4. Right cluster: | [Update] [🔍] [Companion (N)] [⚙] [◨] --------
     queueVerticalDivider(state, right_sep_x, strip);
     var rx = right_cluster_left;
+    if (show_update_pill) {
+        const pill_rect = tabRect(strip, rx, update_pill_w);
+        renderUpdatePill(state, pill_rect, strip, update_notice, update_label, update_has_dismiss, project_index);
+        rx += update_pill_w + gap;
+    }
     const search_rect = tabRect(strip, rx, btn_w);
     const search_hovered = hovered_hit == strip_hit_count;
     renderIconChip(state, search_rect, strip, NF_COD_SEARCH, true, search_hovered, false);
@@ -815,6 +839,111 @@ fn selectedCompanion(state: *runtime.AppState) SelectedCompanion {
 /// the renderer callback rather than the legacy GL path, so either counts.
 fn avatarTexturesAvailable(state: *const runtime.AppState) bool {
     return state.gl_texture_uploads_enabled or state.texture_upload_fn != null;
+}
+
+fn updatePillLabel(buf: *[48]u8, notice: settings_controller.UpdateShellNotice) []const u8 {
+    return switch (notice.kind) {
+        .hidden => "",
+        .ready, .ready_to_restart => "Restart to update",
+        .running => blk: {
+            if (notice.exchanging) break :blk "Installing…";
+            if (notice.bytes_total) |total| {
+                if (total > 0) {
+                    const pct = @min(@as(u64, 100), (notice.bytes_done * 100) / total);
+                    break :blk std.fmt.bufPrint(buf, "Updating {d}%", .{pct}) catch "Updating…";
+                }
+            }
+            break :blk "Updating…";
+        },
+        .failed => "Update failed · Try again",
+    };
+}
+
+fn renderUpdatePill(
+    state: *runtime.AppState,
+    rect: palette.Rect,
+    strip: palette.Rect,
+    notice: settings_controller.UpdateShellNotice,
+    label: []const u8,
+    has_dismiss: bool,
+    project_index: usize,
+) void {
+    const snapped = theme.ui.snapEdges(rect);
+    const radius = theme.scaledUi(TAB_RADIUS_UI);
+    const dismiss_slot = strip_hit_count;
+    const pill_slot = if (has_dismiss) strip_hit_count + 1 else strip_hit_count;
+    const dismiss_hovered = has_dismiss and hovered_hit == dismiss_slot;
+    const pill_hovered = hovered_hit == pill_slot;
+
+    const fill = if (notice.kind == .failed)
+        theme.withAlpha(theme.danger(), 40)
+    else if (pill_hovered)
+        theme.ui.surfaceControlHover()
+    else
+        theme.ui.surfaceControl();
+    const border = if (notice.kind == .failed)
+        theme.withAlpha(theme.danger(), 150)
+    else if (pill_hovered)
+        theme.ui.borderControlHover()
+    else
+        theme.withAlpha(theme.accent(), 140);
+    state.palette_overlay_batch.panel(state.allocator, snapped, paletteColor(fill), paletteColor(border), radius, theme.ui.hairlineWidth()) catch {};
+
+    const font_size = theme.scaledUi(LABEL_FONT_UI);
+    const pad_x = theme.scaledUi(10.0);
+    const dismiss_size = @min(theme.scaledUi(CLOSE_SIZE_UI), snapped.h);
+    const text_right = if (has_dismiss)
+        snapped.x + snapped.w - dismiss_size - theme.scaledUi(6.0)
+    else
+        snapped.x + snapped.w - pad_x;
+    const text_x = snapped.x + pad_x;
+    const line_h = font_size * LINE_HEIGHT_FACTOR;
+    const text_color = if (notice.kind == .failed)
+        theme.COLOR_WHITE
+    else if (pill_hovered)
+        theme.COLOR_WHITE
+    else
+        theme.COLOR_TEXT_MUTED;
+    queueText(state, .{
+        .x = text_x,
+        .y = snapped.y + @max((snapped.h - line_h) * 0.5, 0.0),
+        .w = @max(text_right - text_x, 0.0),
+        .h = line_h,
+    }, label, paletteColor(text_color), font_size, strip);
+
+    if (has_dismiss) {
+        const dismiss_rect: palette.Rect = .{
+            .x = snapped.x + snapped.w - dismiss_size - theme.scaledUi(4.0),
+            .y = snapped.y + @max((snapped.h - dismiss_size) * 0.5, 0.0),
+            .w = dismiss_size,
+            .h = dismiss_size,
+        };
+        if (dismiss_hovered) {
+            queueRoundedRectClipped(state, dismiss_rect, paletteColor(theme.ui.surfaceControlHover()), theme.scaledUi(KEY_TIP_RADIUS_UI), strip);
+        }
+        const glyph_size = theme.scaledUi(CLOSE_GLYPH_UI);
+        const glyph_w = text_measure.textWidth(.icon, glyph_size, NF_COD_CLOSE);
+        state.palette_overlay_batch.roleText(state.allocator, .{
+            .x = dismiss_rect.x + (dismiss_rect.w - glyph_w) * 0.5,
+            .y = dismiss_rect.y + (dismiss_rect.h - glyph_size * 1.3) * 0.5,
+            .w = glyph_w,
+            .h = glyph_size * 1.3,
+        }, NF_COD_CLOSE, paletteColor(if (dismiss_hovered) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED), glyph_size, .icon, null, strip) catch {};
+        const dismiss_tip = if (notice.kind == .running) "Cancel update" else "Dismiss until next version";
+        addTabHit(dismiss_rect, .update_dismiss, project_index, 0, 0, dismiss_tip);
+        offerStripTooltip(state, dismiss_rect, dismiss_tip);
+    }
+
+    const arena = state.palette_frame_text_arena.allocator();
+    const pill_tip = switch (notice.kind) {
+        .ready => std.fmt.allocPrint(arena, "Verde {s} is ready · Click to update and restart", .{notice.version}) catch "Click to update and restart",
+        .ready_to_restart => std.fmt.allocPrint(arena, "Verde {s} is installed · Click to restart Verde", .{notice.version}) catch "Click to restart Verde",
+        .running => if (notice.exchanging) "Installing update…" else "Updating Verde… Click to view details",
+        .failed => notice.failure_text,
+        .hidden => "",
+    };
+    addTabHit(snapped, .update_pill, project_index, 0, 0, pill_tip);
+    if (pill_tip.len > 0) offerStripTooltip(state, snapped, pill_tip);
 }
 
 fn renderCompanionButton(state: *runtime.AppState, rect: palette.Rect, strip: palette.Rect, comp: SelectedCompanion, labeled: bool, active: bool, hovered: bool, needs_total: usize) void {
@@ -1006,7 +1135,9 @@ pub fn handleKeyboardFocusKeyDown(state: *runtime.AppState, event: *const palett
     while (pair_i + 1 < count) : (pair_i += 1) {
         const a = strip_hits[focusable[pair_i]];
         const b = strip_hits[focusable[pair_i + 1]];
-        if (a.kind == .close_tab and b.kind == .tab and a.pane_id == b.pane_id) {
+        if ((a.kind == .close_tab and b.kind == .tab and a.pane_id == b.pane_id) or
+            (a.kind == .update_dismiss and b.kind == .update_pill))
+        {
             const tmp = focusable[pair_i];
             focusable[pair_i] = focusable[pair_i + 1];
             focusable[pair_i + 1] = tmp;
@@ -1652,6 +1783,23 @@ pub fn activateHit(state: *runtime.AppState, hit: StripHit) void {
             }
         },
         .search => state.openCommandPalette(null),
+        .update_pill => {
+            const notice = settings_controller.updateShellNotice(state);
+            switch (notice.kind) {
+                .ready, .failed => settings_controller.installAvailableUpdate(state),
+                .ready_to_restart => settings_controller.restartForInstalledUpdate(state),
+                .running => settings_controller.openSettingsToCategory(state, .app),
+                .hidden => {},
+            }
+        },
+        .update_dismiss => {
+            const notice = settings_controller.updateShellNotice(state);
+            if (notice.kind == .running) {
+                if (notice.can_cancel) settings_controller.cancelSelfUpdate(state);
+            } else {
+                settings_controller.dismissUpdateNotice(state);
+            }
+        },
         .settings => state.openSettingsModal(),
         .side_panel_toggle => state.toggleSidePanel(),
         .close_tab => {
@@ -2494,4 +2642,161 @@ test "top-bar workspace switcher pill shows All workspaces when open sidebar is 
     render(&state, strip);
     try std.testing.expect(switcherHasText(&state, "Beta"));
     try std.testing.expect(!switcherHasText(&state, "All workspaces"));
+}
+
+test "quiet update pill dismisses until next version and hides cancel during exchange" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try fullTestState(allocator, &storage);
+    defer {
+        clearKeyboardFocus(&state);
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+    state.settings_controller.persist_to_disk = false;
+    state.settings_controller.update_eligibility = .self_updatable;
+    state.settings_controller.update.status = .update_available;
+    state.settings_controller.update.release = .{
+        .tag = try std.heap.page_allocator.dupe(u8, "v9.9.0"),
+        .version = try std.heap.page_allocator.dupe(u8, "9.9.0"),
+        .name = try std.heap.page_allocator.dupe(u8, "v9.9.0"),
+        .notes = try std.heap.page_allocator.dupe(u8, "Test"),
+        .page_url = try std.heap.page_allocator.dupe(u8, "https://example.com"),
+        .asset_name = try std.heap.page_allocator.dupe(u8, "verde-v9.9.0-linux-x86_64.tar.gz"),
+        .asset_url = try std.heap.page_allocator.dupe(u8, "https://example.com/a.tar.gz"),
+        .checksums_url = try std.heap.page_allocator.dupe(u8, "https://example.com/SHA256SUMS.txt"),
+    };
+
+    const strip: palette.Rect = .{ .x = 0.0, .y = 0.0, .w = 1280.0, .h = height() };
+    render(&state, strip);
+
+    var saw_pill = false;
+    var saw_dismiss = false;
+    for (strip_hits[0..strip_hit_count]) |hit| {
+        if (hit.kind == .update_pill) {
+            saw_pill = true;
+            try std.testing.expectEqual(@as(?palette.platform.CursorShape, .pointer), systemCursorAt(hit.rect.x + hit.rect.w * 0.5, hit.rect.y + hit.rect.h * 0.5));
+        }
+        if (hit.kind == .update_dismiss) saw_dismiss = true;
+    }
+    try std.testing.expect(saw_pill and saw_dismiss);
+    try std.testing.expect(!hasKeyboardFocus());
+
+    // Dismissing keeps it hidden for 9.9.0.
+    settings_controller.dismissUpdateNotice(&state);
+    render(&state, strip);
+    for (strip_hits[0..strip_hit_count]) |hit| {
+        try std.testing.expect(hit.kind != .update_pill and hit.kind != .update_dismiss);
+    }
+
+    // A newer version (9.10.0) re-shows the quiet pill.
+    std.heap.page_allocator.free(state.settings_controller.update.release.?.version);
+    state.settings_controller.update.release.?.version = try std.heap.page_allocator.dupe(u8, "9.10.0");
+    render(&state, strip);
+    saw_pill = false;
+    for (strip_hits[0..strip_hit_count]) |hit| {
+        if (hit.kind == .update_pill) saw_pill = true;
+    }
+    try std.testing.expect(saw_pill);
+
+    // During `.exchanging`, Cancel/dismiss disappears.
+    state.settings_controller.update.self_update.phase = .exchanging;
+    render(&state, strip);
+    saw_pill = false;
+    saw_dismiss = false;
+    for (strip_hits[0..strip_hit_count]) |hit| {
+        if (hit.kind == .update_pill) saw_pill = true;
+        if (hit.kind == .update_dismiss) saw_dismiss = true;
+    }
+    try std.testing.expect(saw_pill and !saw_dismiss);
+
+    // When active work defers auto-restart, the pill stays "Restart to update" without dismiss.
+    var label_buf: [48]u8 = undefined;
+    try std.testing.expectEqualStrings("Restart to update", updatePillLabel(&label_buf, .{ .kind = .ready, .version = "9.10.0" }));
+    state.settings_controller.update.self_update.phase = .ready_to_restart;
+    try std.testing.expect(!settings_controller.hasActiveWorkBlockingAutoRestart(&state));
+    if (state.project_controller.projects.items.len > 0 and state.project_controller.projects.items[0].threads.items.len > 0) {
+        state.project_controller.projects.items[0].threads.items[0].send_state.status = .pending;
+        try std.testing.expect(settings_controller.hasActiveWorkBlockingAutoRestart(&state));
+        settings_controller.pollUpdateCheck(&state);
+        try std.testing.expect(state.settings_controller.update_waiting_for_user_restart);
+        try std.testing.expect(!state.settings_controller.update_exit_requested);
+        state.project_controller.projects.items[0].threads.items[0].send_state.status = .idle;
+    } else {
+        state.settings_controller.update_waiting_for_user_restart = true;
+    }
+    render(&state, strip);
+    saw_pill = false;
+    saw_dismiss = false;
+    for (strip_hits[0..strip_hit_count]) |hit| {
+        if (hit.kind == .update_pill) saw_pill = true;
+        if (hit.kind == .update_dismiss) saw_dismiss = true;
+    }
+    try std.testing.expect(saw_pill and !saw_dismiss);
+    try std.testing.expectEqualStrings("Restart to update", updatePillLabel(&label_buf, settings_controller.updateShellNotice(&state)));
+    // Clicking "Restart to update" explicitly requests exit + relaunch.
+    settings_controller.restartForInstalledUpdate(&state);
+    try std.testing.expect(!state.settings_controller.update_waiting_for_user_restart);
+    try std.testing.expect(state.settings_controller.update_relaunch_pending);
+    try std.testing.expect(state.settings_controller.update_exit_requested);
+    state.settings_controller.update_relaunch_pending = false;
+    state.settings_controller.update_exit_requested = false;
+    state.settings_controller.update.self_update.phase = .idle;
+
+    // Saved startup failure surfaces its exact message.
+    state.settings_controller.update.self_update.setSavedStartupFailure("The update could not be installed. Your previous version was restored.");
+    const failed_notice = settings_controller.updateShellNotice(&state);
+    try std.testing.expectEqual(settings_controller.UpdateShellNoticeKind.failed, failed_notice.kind);
+    try std.testing.expectEqualStrings("The update could not be installed. Your previous version was restored.", failed_notice.failure_text);
+    state.settings_controller.update.self_update.resetIdle();
+
+    // If the new Verde executable cannot be started, spawnRelaunchIfRequested returns false
+    // so main.zig keeps the old Verde window open instead of exiting into nothing.
+    if (@import("builtin").os.tag == .linux) {
+        state.settings_controller.update_relaunch_pending = true;
+        const missing_bin = "/nonexistent-verde-relaunch-path/verde";
+        @memcpy(state.settings_controller.update.self_update.relaunch_path_buf[0..missing_bin.len], missing_bin);
+        state.settings_controller.update.self_update.relaunch_path_len = missing_bin.len;
+        try std.testing.expect(!settings_controller.spawnRelaunchIfRequested(&state));
+        try std.testing.expectEqual(@import("../app/update_installer.zig").Phase.failed, state.settings_controller.update.self_update.snapshot().phase);
+        state.settings_controller.update.self_update.resetIdle();
+    }
+}
+
+test "R4: update restart waits for active provider setup engine" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try fullTestState(allocator, &storage);
+    defer {
+        clearKeyboardFocus(&state);
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+    state.settings_controller.persist_to_disk = false;
+    state.settings_controller.update.self_update.phase = .ready_to_restart;
+
+    // Non-terminal provider setup engine must block auto-restart.
+    state.settings_controller.provider_setup.engine_active = true;
+    state.settings_controller.provider_setup.engine_snapshot.phase = .installing;
+    try std.testing.expect(settings_controller.hasActiveWorkBlockingAutoRestart(&state));
+    settings_controller.pollUpdateCheck(&state);
+    try std.testing.expect(state.settings_controller.update_waiting_for_user_restart);
+    try std.testing.expect(!state.settings_controller.update_exit_requested);
+
+    // Once the engine reaches a terminal phase, it no longer blocks.
+    state.settings_controller.provider_setup.engine_snapshot.phase = .ready;
+    try std.testing.expect(!settings_controller.hasActiveWorkBlockingAutoRestart(&state));
+    state.settings_controller.provider_setup.engine_active = false;
+    state.settings_controller.update.self_update.phase = .idle;
+    state.settings_controller.update_waiting_for_user_restart = false;
 }

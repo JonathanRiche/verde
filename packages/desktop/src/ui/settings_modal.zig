@@ -601,8 +601,26 @@ fn computeLayout(state: *runtime.AppState, width: f32, height: f32) SettingsLayo
     const notifications_h = m.card_pad * 2.0 + m.title_h + m.row_gap + m.row_h;
     const updates_notes_w = @max(content_w - m.card_pad * 2.0, theme.scaledUi(80.0));
     const updates_notes_h = notesBlockHeight(state, updates_notes_w, m);
-    const package_hint_h = if (state.settings_controller.package_update_command != null) wrappedNotesRows(PACKAGE_UPDATE_HINT, updates_notes_w) * notesLineHeight() + m.label_h + m.inner_gap else 0.0;
-    const updates_h = package_hint_h + m.card_pad * 2.0 + m.title_h + m.inner_gap + m.label_h + m.inner_gap + m.row_h + m.inner_gap + m.row_h + m.inner_gap + updates_notes_h + m.inner_gap + m.label_h;
+    const self_update_snap = state.settings_controller.update.self_update.snapshot();
+    const self_update_extra_h: f32 = if (self_update_snap.phase.isRunning() or self_update_snap.phase == .ready_to_restart)
+        m.label_h + m.inner_gap + theme.scaledUi(8.0) + m.inner_gap
+    else if (self_update_snap.phase == .failed) blk: {
+        const msg = if (self_update_snap.saved_error.len > 0)
+            self_update_snap.saved_error
+        else if (self_update_snap.failure) |f|
+            f.plainSentence()
+        else
+            "The update could not be installed. Your current version was not changed.";
+        break :blk wrappedNotesRows(msg, updates_notes_w) * notesLineHeight() + m.inner_gap;
+    } else if (updateEligibilityHint(state)) |hint|
+        wrappedNotesRows(hint, updates_notes_w) * notesLineHeight() + m.inner_gap
+    else
+        0.0;
+    const package_hint_h = if (state.settings_controller.package_update_command) |cmd|
+        wrappedNotesRows(packageUpdateHintForCommand(cmd), updates_notes_w) * notesLineHeight() + m.label_h + m.inner_gap
+    else
+        0.0;
+    const updates_h = self_update_extra_h + package_hint_h + m.card_pad * 2.0 + m.title_h + m.inner_gap + m.label_h + m.inner_gap + m.row_h + m.inner_gap + m.row_h + m.inner_gap + updates_notes_h + m.inner_gap + m.label_h;
 
     const provider_rows_h = @as(f32, @floatFromInt(PROVIDER_ROW_COUNT)) * providerRowHeight();
     const providers_h = m.card_pad * 2.0 + m.title_h + m.row_gap + provider_rows_h + m.row_gap + m.label_h * 2.0 + m.row_gap + m.row_h;
@@ -1003,7 +1021,7 @@ fn computeLayout(state: *runtime.AppState, width: f32, height: f32) SettingsLayo
     const update_action_w = (content_w - m.card_pad * 2.0 - m.inner_gap) * 0.5;
     const updates_check: palette.Rect = .{ .x = updates_card.x + m.card_pad, .y = updates_actions_y, .w = update_action_w, .h = m.row_h };
     const updates_download: palette.Rect = .{ .x = updates_check.x + update_action_w + m.inner_gap, .y = updates_actions_y, .w = update_action_w, .h = m.row_h };
-    const updates_automatic: palette.Rect = .{ .x = updates_check.x, .y = updates_actions_y + m.row_h + m.inner_gap, .w = content_w - m.card_pad * 2.0, .h = m.row_h };
+    const updates_automatic: palette.Rect = .{ .x = updates_check.x, .y = updates_actions_y + m.row_h + m.inner_gap + self_update_extra_h, .w = content_w - m.card_pad * 2.0, .h = m.row_h };
     const updates_notes_y = updates_automatic.y + m.row_h + m.inner_gap + package_hint_h;
     const updates_links_y = updates_notes_y + updates_notes_h + m.inner_gap;
     var updates_notes_toggle: ?palette.Rect = null;
@@ -1757,10 +1775,13 @@ pub fn registerHits(state: *runtime.AppState, width: f32, height: f32, sink_queu
         queueControlHit(state, layout.hooks_pi, layout.body_clip, .hooks_pi, queue_hit);
     }
     if (category == .app) {
-        if (state.settings_controller.update.status != .checking) {
+        const self_snap_hits = state.settings_controller.update.self_update.snapshot();
+        if (state.settings_controller.update.status != .checking and !self_snap_hits.phase.isRunning() and self_snap_hits.phase != .ready_to_restart) {
             queueControlHit(state, layout.updates_check, layout.body_clip, .updates_check, queue_hit);
         }
-        if (state.updateInstallerButtonEnabled()) {
+        const hide_download_for_restart = self_snap_hits.phase == .exchanging or
+            (self_snap_hits.phase == .ready_to_restart and !state.settings_controller.update_waiting_for_user_restart);
+        if (state.updateInstallerButtonEnabled() and !hide_download_for_restart) {
             queueControlHit(state, layout.updates_download, layout.body_clip, .updates_download, queue_hit);
         }
         queueControlHit(state, layout.updates_automatic, layout.body_clip, .updates_automatic, queue_hit);
@@ -2093,16 +2114,18 @@ pub fn render(state: *runtime.AppState, width: f32, height: f32) void {
     } else if (category == .app) {
         drawCard(state, layout.updates_card, layout.body_clip);
         drawCardTitle(state, layout.updates_card, "Updates", layout.body_clip);
+        const self_snap = state.settings_controller.update.self_update.snapshot();
+        const installed_ver = updater.State.installedVersion();
         var version_buf: [96]u8 = undefined;
         const update_status = switch (state.settings_controller.update.status) {
-            .idle => std.fmt.bufPrint(&version_buf, "Installed {s}", .{build_options.version}) catch "Installed version unavailable",
-            .checking => std.fmt.bufPrint(&version_buf, "Installed {s} · Checking…", .{build_options.version}) catch "Checking for updates…",
-            .up_to_date => std.fmt.bufPrint(&version_buf, "Installed {s} · Up to date", .{build_options.version}) catch "Verde is up to date",
+            .idle => std.fmt.bufPrint(&version_buf, "Installed {s}", .{installed_ver}) catch "Installed version unavailable",
+            .checking => std.fmt.bufPrint(&version_buf, "Installed {s} · Checking…", .{installed_ver}) catch "Checking for updates…",
+            .up_to_date => std.fmt.bufPrint(&version_buf, "Installed {s} · Up to date", .{installed_ver}) catch "Verde is up to date",
             .update_available => if (state.settings_controller.update.release) |release|
-                std.fmt.bufPrint(&version_buf, "Installed {s} · {s} available", .{ build_options.version, release.version }) catch "Update available"
+                std.fmt.bufPrint(&version_buf, "Installed {s} · {s} available", .{ installed_ver, release.version }) catch "Update available"
             else
                 "Update available",
-            .failed => std.fmt.bufPrint(&version_buf, "Installed {s} · Check failed", .{build_options.version}) catch "Update check failed",
+            .failed => std.fmt.bufPrint(&version_buf, "Installed {s} · Check failed", .{installed_ver}) catch "Update check failed",
         };
         queueText(state, .{
             .x = layout.updates_card.x + m.card_pad,
@@ -2110,27 +2133,90 @@ pub fn render(state: *runtime.AppState, width: f32, height: f32) void {
             .w = layout.updates_card.w - m.card_pad * 2.0,
             .h = m.label_h,
         }, update_status, paletteColor(textLabel()), theme.scaledUi(12.5), layout.body_clip);
-        const check_style: ButtonStyle = if (state.settings_controller.update.status == .checking) .disabled else .secondary;
+        const check_disabled = state.settings_controller.update.status == .checking or self_snap.phase.isRunning() or self_snap.phase == .ready_to_restart;
+        const check_style: ButtonStyle = if (check_disabled) .disabled else .secondary;
         drawActionButton(state, layout.updates_check, if (state.settings_controller.update.status == .checking) "Checking…" else "Check now", check_style, isControlHovered(state, .updates_check), layout.body_clip);
-        const update_button_enabled = state.updateInstallerButtonEnabled();
-        const update_button_style: ButtonStyle = if (!update_button_enabled)
-            .disabled
-        else if (state.settings_controller.update_installer_started)
-            .secondary
-        else
-            .primary;
-        drawActionButton(state, layout.updates_download, state.updateInstallerButtonLabel(), update_button_style, isControlHovered(state, .updates_download), layout.body_clip);
+        // Cancel disappears once the atomic exchange begins.
+        const hide_download_btn = self_snap.phase == .exchanging or
+            (self_snap.phase == .ready_to_restart and !state.settings_controller.update_waiting_for_user_restart);
+        if (!hide_download_btn) {
+            const update_button_enabled = state.updateInstallerButtonEnabled();
+            const update_button_style: ButtonStyle = if (!update_button_enabled)
+                .disabled
+            else if (self_snap.phase.canCancel() or state.settings_controller.update_installer_started)
+                .secondary
+            else
+                .primary;
+            drawActionButton(state, layout.updates_download, state.updateInstallerButtonLabel(), update_button_style, isControlHovered(state, .updates_download), layout.body_clip);
+        }
+        const extra_x = layout.updates_card.x + m.card_pad;
+        const extra_w = layout.updates_card.w - m.card_pad * 2.0;
+        const extra_y = layout.updates_check.y + m.row_h + m.inner_gap;
+        if (self_snap.phase.isRunning() or self_snap.phase == .ready_to_restart) {
+            var phase_buf: [96]u8 = undefined;
+            const phase_label = switch (self_snap.phase) {
+                .downloading => blk: {
+                    if (self_snap.bytes_total) |total| {
+                        if (total > 0) {
+                            const pct = @min(@as(u64, 100), (self_snap.bytes_done * 100) / total);
+                            break :blk std.fmt.bufPrint(&phase_buf, "Downloading {s}… {d}%", .{ self_snap.target_version, pct }) catch "Downloading update…";
+                        }
+                    }
+                    break :blk std.fmt.bufPrint(&phase_buf, "Downloading {s}…", .{self_snap.target_version}) catch "Downloading update…";
+                },
+                .verifying => std.fmt.bufPrint(&phase_buf, "Verifying {s}…", .{self_snap.target_version}) catch "Verifying update…",
+                .staging => std.fmt.bufPrint(&phase_buf, "Preparing {s}…", .{self_snap.target_version}) catch "Preparing update…",
+                .exchanging => std.fmt.bufPrint(&phase_buf, "Installing {s}…", .{self_snap.target_version}) catch "Installing update…",
+                .ready_to_restart => if (state.settings_controller.update_waiting_for_user_restart)
+                    "Update downloaded. Click Restart to update when you're ready."
+                else
+                    "Restarting Verde…",
+                else => "",
+            };
+            queueText(state, .{ .x = extra_x, .y = extra_y, .w = extra_w, .h = m.label_h }, phase_label, paletteColor(textLabel()), theme.scaledUi(12.0), layout.body_clip);
+            const bar_y = extra_y + m.label_h + m.inner_gap * 0.5;
+            const bar_h = theme.scaledUi(6.0);
+            const track: palette.Rect = .{ .x = extra_x, .y = bar_y, .w = extra_w, .h = bar_h };
+            const frac: f32 = switch (self_snap.phase) {
+                .downloading => if (self_snap.bytes_total) |total|
+                    if (total > 0) theme.clampf(@as(f32, @floatFromInt(self_snap.bytes_done)) / @as(f32, @floatFromInt(total)), 0.05, 0.85) else 0.25
+                else
+                    0.25,
+                .verifying => 0.88,
+                .staging => 0.92,
+                .exchanging, .ready_to_restart => 1.0,
+                else => 0.0,
+            };
+            if (intersectRect(track, layout.body_clip)) |clip| {
+                state.palette_overlay_batch.roundedRectClipped(state.allocator, track, paletteColor(controlSurface()), bar_h * 0.5, clip) catch {};
+                const fill_rect: palette.Rect = .{ .x = track.x, .y = track.y, .w = @max(track.w * frac, bar_h), .h = bar_h };
+                state.palette_overlay_batch.roundedRectClipped(state.allocator, fill_rect, paletteColor(theme.accent()), bar_h * 0.5, clip) catch {};
+            }
+        } else if (self_snap.phase == .failed) {
+            const msg = if (self_snap.saved_error.len > 0)
+                self_snap.saved_error
+            else if (self_snap.failure) |f|
+                f.plainSentence()
+            else
+                "The update could not be installed. Your current version was not changed.";
+            const msg_h = wrappedNotesRows(msg, extra_w) * notesLineHeight();
+            queueWrappedText(state, .{ .x = extra_x, .y = extra_y, .w = extra_w, .h = msg_h }, msg, paletteColor(theme.danger()), theme.scaledUi(NOTES_FONT_SIZE), layout.body_clip);
+        } else if (updateEligibilityHint(state)) |hint| {
+            const msg_h = wrappedNotesRows(hint, extra_w) * notesLineHeight();
+            queueWrappedText(state, .{ .x = extra_x, .y = extra_y, .w = extra_w, .h = msg_h }, hint, paletteColor(textHint()), theme.scaledUi(NOTES_FONT_SIZE), layout.body_clip);
+        }
         drawSwitchRow(state, layout.updates_automatic, "Check automatically", state.settings_controller.draft.check_for_updates_automatically, isControlHovered(state, .updates_automatic), layout.body_clip);
         if (state.settings_controller.package_update_command) |command| {
+            const pkg_hint = packageUpdateHintForCommand(command);
             const hint_y = layout.updates_automatic.y + m.row_h + m.inner_gap;
             const hint_w = layout.updates_card.w - m.card_pad * 2.0;
-            const hint_h = wrappedNotesRows(PACKAGE_UPDATE_HINT, hint_w) * notesLineHeight();
+            const hint_h = wrappedNotesRows(pkg_hint, hint_w) * notesLineHeight();
             queueWrappedText(state, .{
                 .x = layout.updates_card.x + m.card_pad,
                 .y = hint_y,
                 .w = hint_w,
                 .h = hint_h,
-            }, PACKAGE_UPDATE_HINT, paletteColor(textHint()), theme.scaledUi(NOTES_FONT_SIZE), layout.body_clip);
+            }, pkg_hint, paletteColor(textHint()), theme.scaledUi(NOTES_FONT_SIZE), layout.body_clip);
             queueText(state, .{
                 .x = layout.updates_card.x + m.card_pad,
                 .y = hint_y + hint_h,
@@ -3218,6 +3304,29 @@ const NOTES_FONT_SIZE = 12.0;
 const NOTES_LINK_FONT_SIZE = 12.5;
 const RELEASE_PAGE_LABEL = "Open release page";
 const PACKAGE_UPDATE_HINT = "Update with your package manager. AUR packages need yay or paru.";
+const NPM_UPDATE_HINT = "This copy was installed with npm. Update it with:";
+const BREW_UPDATE_HINT = "This copy was installed with Homebrew. Update it with:";
+const READ_ONLY_UPDATE_HINT = "Verde doesn't have permission to update this folder.";
+const BUILD_FOLDER_UPDATE_HINT = "This copy is running from a build folder. Rebuild it to update.";
+const UNOWNED_INSTALL_UPDATE_HINT = "This copy was not installed by Verde's installer. Update it the way you installed it.";
+
+fn packageUpdateHintForCommand(command: []const u8) []const u8 {
+    if (std.mem.startsWith(u8, command, "npm ")) return NPM_UPDATE_HINT;
+    if (std.mem.startsWith(u8, command, "brew ")) return BREW_UPDATE_HINT;
+    return PACKAGE_UPDATE_HINT;
+}
+
+fn updateEligibilityHint(state: *const runtime.AppState) ?[]const u8 {
+    if (!@import("../app/update_installer.zig").isSelfUpdateEnabledForOs(@import("builtin").os.tag)) {
+        return null;
+    }
+    return switch (state.settings_controller.update_eligibility) {
+        .read_only => READ_ONLY_UPDATE_HINT,
+        .build_folder => BUILD_FOLDER_UPDATE_HINT,
+        .unsupported => UNOWNED_INSTALL_UPDATE_HINT,
+        else => null,
+    };
+}
 // Keeps a pathological release body from producing an unbounded card; the
 // release-page link below the notes covers the tail.
 const MAX_EXPANDED_NOTES_LINES: usize = 60;

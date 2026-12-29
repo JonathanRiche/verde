@@ -137,31 +137,54 @@ test('explains a GitHub API failure instead of exiting silently', async () => {
 })
 
 /** Stubs uname/ldconfig/curl so the installer "downloads" a v9.9.9 package whose install-local.sh only writes bin/verde. */
-async function linuxReleaseFixture(root: string, pingStub = 'exit 0') {
+async function linuxReleaseFixture(
+  root: string,
+  pingStub = 'exit 0',
+  opts: { includeSums?: boolean; sumsOverride?: string } = {},
+) {
   const pkg = join(root, 'pkg', 'verde-v9.9.9-linux-x86_64')
   await mkdir(pkg, { recursive: true })
   await writeFile(join(pkg, 'install-local.sh'), 'mkdir -p "$1/bin" && printf "#!/bin/sh\\n" > "$1/bin/verde" && chmod 755 "$1/bin/verde"\n')
   const tarball = join(root, 'verde.tar.gz')
   expect(Bun.spawnSync(['tar', '-czf', tarball, '-C', join(root, 'pkg'), 'verde-v9.9.9-linux-x86_64']).exitCode).toBe(0)
+  const hasher = new Bun.CryptoHasher('sha256')
+  hasher.update(await readFile(tarball))
+  const digest = hasher.digest('hex')
+  const sumsFile = join(root, 'SHA256SUMS.txt')
+  await writeFile(sumsFile, opts.sumsOverride ?? `${digest}  verde-v9.9.9-linux-x86_64.tar.gz\n`)
+
+  const assets = [{ browser_download_url: 'https://example.invalid/verde-v9.9.9-linux-x86_64.tar.gz' }]
+  if (opts.includeSums !== false) {
+    assets.push({ browser_download_url: 'https://example.invalid/SHA256SUMS.txt' })
+  }
   const json = join(root, 'latest.json')
   await writeFile(json, JSON.stringify({
     tag_name: 'v9.9.9',
-    assets: [{ browser_download_url: 'https://example.invalid/verde-v9.9.9-linux-x86_64.tar.gz' }],
+    assets,
   }))
   return stubBin(root, {
     uname: '[ "$1" = -m ] && echo x86_64 || echo Linux',
     ldconfig: allWpeLibs,
     'gst-inspect-1.0': gstAutoaudiosinkPresent,
     curl: `out=""
+url=""
 while [ $# -gt 0 ]; do
   case "$1" in
     -o) out="$2"; shift 2 ;;
     --data) printf '%s\\n' "$2" >>"${join(root, 'pings')}"; ${pingStub} ;;
     -H|--retry|--retry-delay) shift 2 ;;
+    http://*|https://*) url="$1"; shift ;;
     *) shift ;;
   esac
 done
-if [ -n "$out" ]; then cp "${tarball}" "$out"; else cat "${json}"; fi`,
+if [ -n "$out" ]; then
+  case "$url" in
+    *SHA256SUMS.txt) cp "${sumsFile}" "$out" ;;
+    *) cp "${tarball}" "$out" ;;
+  esac
+else
+  cat "${json}"
+fi`,
   })
 }
 
@@ -296,4 +319,126 @@ test('a hanging or failing ping never delays or fails the install', async () => 
   expect(result.stderr.toString()).toBe('')
   expect(Date.now() - started).toBeLessThan(4_000)
   await waitForPings(root, 1)
+})
+
+test('refuses to unpack when SHA256SUMS.txt is missing, malformed, or mismatched', async () => {
+  for (const [label, opts, errNeedle] of [
+    ['missing SHA256SUMS.txt', { includeSums: false }, 'missing SHA256SUMS.txt'],
+    ['malformed digest', { sumsOverride: 'not-a-hex-digest  verde-v9.9.9-linux-x86_64.tar.gz\n' }, 'missing or malformed SHA-256 checksum'],
+    ['wrong digest', { sumsOverride: `${'0'.repeat(64)}  verde-v9.9.9-linux-x86_64.tar.gz\n` }, 'checksum mismatch'],
+  ] as const) {
+    const root = await tempDir()
+    const prefix = join(root, 'p')
+    const bin = await linuxReleaseFixture(root, 'exit 0', opts)
+    const result = Bun.spawnSync(['sh', '-c', installScript], {
+      env: { PATH: `${bin}:/usr/bin:/bin`, HOME: root, VERDE_INSTALL_PREFIX: prefix },
+      timeout: 20_000,
+    })
+    expect(result.exitCode, label).toBe(1)
+    expect(result.stderr.toString(), label).toContain(errNeedle)
+    // Nothing was unpacked or installed into prefix.
+    expect(await readFile(join(prefix, 'bin', 'verde'), 'utf8').catch(() => null)).toBeNull()
+  }
+})
+
+test('macOS stages new Verde.app in place before removing the old one and verifies SHA256SUMS.txt', async () => {
+  const root = await tempDir()
+  const appDir = join(root, 'Apps')
+  const oldApp = join(appDir, 'Verde.app')
+  await mkdir(join(oldApp, 'Contents', 'MacOS'), { recursive: true })
+  await writeFile(join(oldApp, 'Contents', 'marker'), 'old-version\n')
+
+  const srcApp = join(root, 'src', 'Verde.app')
+  await mkdir(join(srcApp, 'Contents', 'MacOS'), { recursive: true })
+  await mkdir(join(srcApp, 'Contents', 'Resources'), { recursive: true })
+  await writeFile(join(srcApp, 'Contents', 'MacOS', 'verde'), '#!/bin/sh\n')
+  await chmod(join(srcApp, 'Contents', 'MacOS', 'verde'), 0o755)
+  await writeFile(join(srcApp, 'Contents', 'Resources', 'provider_bridge.mjs'), '// ok\n')
+  await writeFile(join(srcApp, 'Contents', 'marker'), 'new-version\n')
+
+  const zipPath = join(root, 'verde-v9.9.9-macos-arm64.zip')
+  expect(Bun.spawnSync(['python3', '-c', `
+import os, zipfile
+with zipfile.ZipFile(${JSON.stringify(zipPath)}, "w") as z:
+    for r, _, files in os.walk(${JSON.stringify(join(root, 'src'))}):
+        for f in files:
+            p = os.path.join(r, f)
+            z.write(p, os.path.relpath(p, ${JSON.stringify(join(root, 'src'))}))
+`]).exitCode).toBe(0)
+
+  const hasher = new Bun.CryptoHasher('sha256')
+  hasher.update(await readFile(zipPath))
+  const digest = hasher.digest('hex')
+  const sumsFile = join(root, 'SHA256SUMS.txt')
+  await writeFile(sumsFile, `${digest}  verde-v9.9.9-macos-arm64.zip\n`)
+  const json = join(root, 'latest.json')
+  await writeFile(json, JSON.stringify({
+    tag_name: 'v9.9.9',
+    assets: [
+      { browser_download_url: 'https://example.invalid/verde-v9.9.9-macos-arm64.zip' },
+      { browser_download_url: 'https://example.invalid/SHA256SUMS.txt' },
+    ],
+  }))
+
+  // 1. Failing cp -R leaves old Verde.app untouched.
+  const failBin = await stubBin(root, {
+    uname: '[ "$1" = -m ] && echo arm64 || echo Darwin',
+    cp: 'for a in "$@"; do case "$a" in *.Verde.app.new.*) exit 1 ;; esac; done; exec /bin/cp "$@"',
+    curl: `out=""
+url=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    --data) exit 0 ;;
+    -H|--retry|--retry-delay) shift 2 ;;
+    http://*|https://*) url="$1"; shift ;;
+    *) shift ;;
+  esac
+done
+if [ -n "$out" ]; then
+  case "$url" in
+    *SHA256SUMS.txt) cp "${sumsFile}" "$out" ;;
+    *) cp "${zipPath}" "$out" ;;
+  esac
+else
+  cat "${json}"
+fi`,
+  })
+  const failed = Bun.spawnSync(['sh', '-c', installScript], {
+    env: { PATH: `${failBin}:/usr/bin:/bin`, HOME: root, VERDE_MACOS_APP_DIR: appDir, VERDE_NO_TELEMETRY: '1' },
+    timeout: 20_000,
+  })
+  expect(failed.exitCode).toBe(1)
+  expect((await readFile(join(oldApp, 'Contents', 'marker'), 'utf8')).trim()).toBe('old-version')
+
+  // 2. Normal macOS install replaces Verde.app cleanly and leaves no temp backups behind.
+  const okBin = await stubBin(join(root, 'ok'), {
+    uname: '[ "$1" = -m ] && echo arm64 || echo Darwin',
+    curl: `out=""
+url=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    --data) exit 0 ;;
+    -H|--retry|--retry-delay) shift 2 ;;
+    http://*|https://*) url="$1"; shift ;;
+    *) shift ;;
+  esac
+done
+if [ -n "$out" ]; then
+  case "$url" in
+    *SHA256SUMS.txt) cp "${sumsFile}" "$out" ;;
+    *) cp "${zipPath}" "$out" ;;
+  esac
+else
+  cat "${json}"
+fi`,
+  })
+  const ok = Bun.spawnSync(['sh', '-c', installScript], {
+    env: { PATH: `${okBin}:/usr/bin:/bin`, HOME: root, VERDE_MACOS_APP_DIR: appDir, VERDE_NO_TELEMETRY: '1' },
+    timeout: 20_000,
+  })
+  expect(ok.stderr.toString()).toBe('')
+  expect(ok.exitCode).toBe(0)
+  expect((await readFile(join(oldApp, 'Contents', 'marker'), 'utf8')).trim()).toBe('new-version')
 })

@@ -28,6 +28,64 @@ need_cmd() {
   command -v "$1" >/dev/null 2>&1 || fail "missing required command: $1"
 }
 
+sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print tolower($1)}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print tolower($1)}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$1" | awk '{print tolower($NF)}'
+  else
+    fail "missing required command: sha256sum, shasum, or openssl"
+  fi
+}
+
+checksum_for_asset() {
+  sums_file="$1"
+  asset_name="$2"
+  awk -v target="$asset_name" '
+    {
+      sub(/\r$/, "")
+      if (NF < 2) next
+      digest = tolower($1)
+      name = $2
+      sub(/^\*/, "", name)
+      sub(/^\.\//, "", name)
+      if (name == target) {
+        if (digest !~ /^[0-9a-f]{64}$/) { bad = 1; exit 2 }
+        if (found && digest != found) { bad = 1; exit 3 }
+        found = digest
+      }
+    }
+    END {
+      if (bad || !found) exit 1
+      print found
+    }
+  ' "$sums_file"
+}
+
+verify_archive_checksum() {
+  archive_path="$1"
+  asset_url="$2"
+  asset_name="${'${'}asset_url##*/}"
+  asset_name="${'${'}asset_name%%\?*}"
+
+  sums_url="$(asset_url_for "/SHA256SUMS[.]txt$")"
+  [ -n "$sums_url" ] || fail "release is missing SHA256SUMS.txt; refusing to install unverified archive"
+
+  sums_file="$work_dir/SHA256SUMS.txt"
+  download "$sums_url" "$sums_file" || fail "could not download $sums_url"
+
+  expected_sha="$(checksum_for_asset "$sums_file" "$asset_name" || true)"
+  case "$expected_sha" in
+    [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+    *) fail "missing or malformed SHA-256 checksum for $asset_name" ;;
+  esac
+
+  actual_sha="$(sha256_file "$archive_path")"
+  [ "$actual_sha" = "$expected_sha" ] || fail "checksum mismatch for $asset_name (expected $expected_sha, got $actual_sha)"
+}
+
 # The second package provides GStreamer's autoaudiosink: without it WPE WebKit
 # crashes the page's web process on any audio or video.
 linux_wpe_runtime_packages() {
@@ -456,6 +514,8 @@ if [ "$platform" = "linux" ]; then
   archive="$work_dir/verde-linux-$arch.tar.gz"
   say "Downloading Verde for Linux $arch..."
   download "$asset_url" "$archive" || fail "could not download $asset_url"
+  say "Verifying download checksum..."
+  verify_archive_checksum "$archive" "$asset_url"
 
   tar -xzf "$archive" -C "$work_dir" || fail "could not extract $archive"
   package_dir="$(find "$work_dir" -maxdepth 1 -type d -name 'verde-*-linux-*' | head -n 1)"
@@ -483,14 +543,29 @@ else
   archive="$work_dir/verde-macos-$arch.zip"
   say "Downloading Verde for macOS $arch..."
   download "$asset_url" "$archive" || fail "could not download $asset_url"
+  say "Verifying download checksum..."
+  verify_archive_checksum "$archive" "$asset_url"
 
   unzip -q "$archive" -d "$work_dir/unpacked"
   app_path="$(find "$work_dir/unpacked" -maxdepth 2 -type d -name 'Verde.app' | head -n 1)"
   [ -n "$app_path" ] || fail "release archive did not contain Verde.app"
 
   mkdir -p "$MACOS_APP_DIR"
-  rm -rf "$MACOS_APP_DIR/Verde.app"
-  cp -R "$app_path" "$MACOS_APP_DIR/Verde.app"
+  staged_app="$MACOS_APP_DIR/.Verde.app.new.$$"
+  backup_app="$MACOS_APP_DIR/.Verde.app.old.$$"
+  rm -rf "$staged_app" "$backup_app"
+  cp -R "$app_path" "$staged_app" || { rm -rf "$staged_app"; fail "could not stage Verde.app into $MACOS_APP_DIR"; }
+  if [ -d "$MACOS_APP_DIR/Verde.app" ]; then
+    mv "$MACOS_APP_DIR/Verde.app" "$backup_app" || { rm -rf "$staged_app"; fail "could not back up existing Verde.app"; }
+    if ! mv "$staged_app" "$MACOS_APP_DIR/Verde.app"; then
+      mv "$backup_app" "$MACOS_APP_DIR/Verde.app" 2>/dev/null || true
+      rm -rf "$staged_app"
+      fail "could not move new Verde.app into place"
+    fi
+    rm -rf "$backup_app"
+  else
+    mv "$staged_app" "$MACOS_APP_DIR/Verde.app" || { rm -rf "$staged_app"; fail "could not move new Verde.app into place"; }
+  fi
   say "Done. Installed Verde.app into $MACOS_APP_DIR"
   macos_install_cli
 fi

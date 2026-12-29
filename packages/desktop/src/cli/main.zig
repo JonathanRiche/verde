@@ -51,6 +51,7 @@ const mcp_http = @import("../mcp/http_server.zig");
 const mcp_telemetry = @import("../mcp/telemetry.zig");
 const mcp_waiting = @import("../mcp/waiting.zig");
 const theme_package = @import("../theme/package.zig");
+const updater = @import("../app/updater.zig");
 const update_installer = @import("../app/update_installer.zig");
 const ui_theme = @import("../ui/theme.zig");
 
@@ -408,8 +409,96 @@ fn handleUpdate(allocator: std.mem.Allocator, out: output.Output, argv: []const 
                 .ok = true,
                 .result = .{ .status = "package_manager_required", .command = command },
             });
+        } else if (std.mem.startsWith(u8, command, "npm ")) {
+            try out.stdout("This copy of Verde was installed with npm. Update it with: {s}\n", .{command});
+        } else if (std.mem.startsWith(u8, command, "brew ")) {
+            try out.stdout("This copy of Verde was installed with Homebrew. Update it with: {s}\n", .{command});
         } else {
             try out.stdout("Update this installation with your package manager: {s}\nAUR packages require yay or paru.\n", .{command});
+        }
+        return;
+    }
+    if ((builtin.os.tag == .linux or builtin.os.tag == .macos) and update_installer.isSelfUpdateEnabledForOs(builtin.os.tag)) {
+        const ownership = update_installer.probeCurrentInstall(allocator) catch |err| {
+            try reportUpdateError(allocator, out, json, @errorName(err));
+            std.process.exit(1);
+        };
+        switch (ownership.eligibility) {
+            .self_updatable => {},
+            .build_folder => {
+                try reportUpdateError(allocator, out, json, "This copy is running from a build folder. Rebuild it to update.");
+                std.process.exit(1);
+            },
+            .read_only => {
+                try reportUpdateError(allocator, out, json, update_installer.Failure.permission_denied.plainSentence());
+                std.process.exit(1);
+            },
+            .package_managed, .unsupported, .unknown => {
+                try reportUpdateError(allocator, out, json, "This copy was not installed by Verde's installer. Update it the way you installed it.");
+                std.process.exit(1);
+            },
+        }
+        // Recover any interrupted update before checking/applying the new release.
+        update_installer.recoverPendingUpdateForCurrentExecutable(allocator);
+        const api_url = updater.loopbackApiOverride() orelse "https://api.github.com/repos/JonathanRiche/verde/releases/latest";
+        var release = updater.fetchLatestReleaseFrom(allocator, api_url) catch |err| {
+            try reportUpdateError(allocator, out, json, @errorName(err));
+            std.process.exit(1);
+        };
+        defer release.deinit(allocator);
+
+        const installed = updater.State.installedVersion();
+        if (!update_installer.isStrictUpgrade(installed, release.version)) {
+            if (json) {
+                try out.jsonValue(allocator, .{
+                    .ok = true,
+                    .result = .{ .status = "up_to_date", .version = installed, .restart_required = false, .app_exit_required = false },
+                });
+            } else {
+                try out.stdout("Verde {s} is already up to date.\n", .{installed});
+            }
+            return;
+        }
+        const asset_name = release.asset_name orelse {
+            try reportUpdateError(allocator, out, json, "This release does not include an installer for this system.");
+            std.process.exit(1);
+        };
+        const asset_url = release.asset_url orelse {
+            try reportUpdateError(allocator, out, json, "This release does not include a download link for this system.");
+            std.process.exit(1);
+        };
+        const checksums_url = release.checksums_url orelse {
+            try reportUpdateError(allocator, out, json, "This release is missing its checksum file.");
+            std.process.exit(1);
+        };
+
+        var self_update: update_installer.SelfUpdate = .{};
+        defer self_update.deinit();
+        self_update.start(allocator, .{
+            .current_version = installed,
+            .target_version = release.version,
+            .asset_name = asset_name,
+            .asset_url = asset_url,
+            .checksums_url = checksums_url,
+            .allow_loopback_http = updater.loopbackApiOverride() != null,
+        }) catch |err| {
+            try reportUpdateError(allocator, out, json, @errorName(err));
+            std.process.exit(1);
+        };
+        self_update.waitForCompletion();
+        const snap = self_update.snapshot();
+        if (snap.phase != .ready_to_restart) {
+            const msg = if (snap.failure) |f| f.plainSentence() else "The update could not be installed.";
+            try reportUpdateError(allocator, out, json, msg);
+            std.process.exit(1);
+        }
+        if (json) {
+            try out.jsonValue(allocator, .{
+                .ok = true,
+                .result = .{ .status = "installed", .version = release.version, .restart_required = true, .app_exit_required = false },
+            });
+        } else {
+            try out.stdout("Updated Verde to {s}. Restart Verde to use the installed version.\n", .{release.version});
         }
         return;
     }

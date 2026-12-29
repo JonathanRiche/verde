@@ -553,8 +553,10 @@ fn mainInner(init: std.process.Init) !void {
         const runtime_needs_render = state.questions.poll(&state, runtime_now_ms) or runtime_changed;
         if (state.settings_controller.update_exit_requested and closePreflightPassed(&state)) {
             _ = state.consumeUpdateExitRequest();
-            running = false;
-            continue;
+            if (@import("state/settings_controller.zig").spawnRelaunchIfRequested(&state)) {
+                running = false;
+                continue;
+            }
         }
         var send_needs_render = false;
         recordSpan(&frame_sample, .poll_send, struct {
