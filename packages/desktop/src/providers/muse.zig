@@ -7,6 +7,7 @@ const mcp = @import("mcp.zig");
 const acp = @import("acp.zig");
 const chat_temp = @import("chat_temp.zig");
 const platform_process = @import("../platform/process.zig");
+const agent_runs = @import("../platform/agent_runs.zig");
 const process_env = @import("../platform/env.zig");
 const provider_types = @import("types.zig");
 const tool_request = @import("tool_request.zig");
@@ -2005,6 +2006,10 @@ fn writeMcpConfig(json: *std.json.Stringify, connection: ?mcp.HttpConnection, ca
         try json.objectField(mcp.CHAT_KEY_HEADER);
         try json.write(key);
     }
+    if (agent_runs.current) |*number| {
+        try json.objectField(agent_runs.HEADER);
+        try json.write(number);
+    }
     if (call_policy) {
         try json.objectField(mcp.TOOL_TIMEOUT_HEADER);
         try json.write(std.fmt.comptimePrint("{d}", .{mcp.PERSON_WAIT_SECONDS}));
@@ -2610,6 +2615,12 @@ test "Muse session start and resume carry enabled Verde MCP configuration" {
         defer a.free(without);
         try std.testing.expectEqualStrings(plain, without);
     }
+    const number: agent_runs.Number = (agent_runs.PREFIX ++ "0123456789abcdef0123456789abcdef").*;
+    agent_runs.current = number;
+    defer agent_runs.current = null;
+    const numbered = try makeSessionStartRequestAlloc(a, 1, "cmd", "/tmp/fixture", null, null, endpoint, false);
+    defer a.free(numbered);
+    try std.testing.expect(std.mem.indexOf(u8, numbered, "\"X-Verde-Agent-Run\":\"" ++ agent_runs.PREFIX ++ "0123456789abcdef0123456789abcdef\"") != null);
     const disabled = try makeSessionResumeRequestAlloc(a, 3, "cmd", "session", false, null, true);
     defer a.free(disabled);
     const parsed = try std.json.parseFromSlice(std.json.Value, a, disabled, .{});

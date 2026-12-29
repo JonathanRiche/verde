@@ -20,6 +20,7 @@ const platform_runtime = @import("platform_runtime");
 const own_scope = @import("../platform/own_scope.zig");
 const fair_mutex = @import("../platform/fair_mutex.zig");
 const agent_origin = @import("../platform/agent_origin.zig");
+const agent_runs = @import("../platform/agent_runs.zig");
 const request_caller = @import("../daemon/request_caller.zig");
 const chat_private = @import("../daemon/chat_private.zig");
 const process_env = @import("../platform/env.zig");
@@ -4066,10 +4067,14 @@ threadlocal var shell_conversations: [512]u8 = undefined;
 fn shellAgent(token: ?[]const u8) request_caller.Agent {
     var ids: std.Io.Writer = .fixed(&shell_conversations);
     for (agent_origin.CONVERSATION_ENV) |name| ids.print("{s} ", .{getenvSlice(name) orelse continue}) catch break;
+    const number = getenvSlice(agent_runs.ENV_NAME) orelse "";
     return .{
         .caller_token = token,
         .agent_access = getenvSlice(agent_origin.ACCESS_ENV),
         .agent_conversations = if (ids.end > 0) ids.buffered() else null,
+        // Without the mark it is an agent that a person started, or one whose
+        // settings pass nothing on.
+        .agent_run = if (number.len > 0) number else if (getenvSlice(agent_origin.ENV_NAME) != null) agent_runs.MARKED else null,
     };
 }
 
@@ -4096,6 +4101,12 @@ test "an agent's command says what its shell knows of the turn" {
     const shell = shellAgent(null);
     try std.testing.expectEqualStrings("supervised", shell.agent_access.?);
     try std.testing.expectEqualStrings("kid chat ", shell.agent_conversations.?);
+    // The number of its run, or that it has none although Verde started it.
+    try std.testing.expect(shell.agent_run == null);
+    _ = c.setenv(agent_origin.ENV_NAME, "1", 1);
+    try std.testing.expectEqualStrings(agent_runs.MARKED, shellAgent(null).agent_run.?);
+    _ = c.setenv(agent_runs.ENV_NAME, "vrn1_x", 1);
+    try std.testing.expectEqualStrings("vrn1_x", shellAgent(null).agent_run.?);
 }
 
 const CliApprovalCaller = struct { via_agent: bool, token: ?[]const u8 };
@@ -6258,7 +6269,7 @@ pub fn handleMcpHttpRequest(
     defer mcp_transport_chat_key = null;
     mcp_transport_client = context.client_name;
     defer mcp_transport_client = null;
-    request_caller.current = .{ .caller_token = context.caller_token, .chat_key = context.chat_key, .over_mcp = true };
+    request_caller.current = .{ .caller_token = context.caller_token, .chat_key = context.chat_key, .agent_run = context.agent_run, .over_mcp = true };
     defer request_caller.current = null;
     mcp_wait = context.wait;
     defer mcp_wait = null;

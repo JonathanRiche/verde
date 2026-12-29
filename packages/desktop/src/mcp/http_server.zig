@@ -7,6 +7,7 @@ const endpoint_mod = @import("endpoint.zig");
 const telemetry = @import("telemetry.zig");
 const waiting = @import("waiting.zig");
 const chat_keys = @import("../daemon/chat_keys.zig");
+const agent_runs = @import("../platform/agent_runs.zig");
 const loopback_listener = @import("../platform/loopback_listener.zig");
 
 const log = std.log.scoped(.mcp_http);
@@ -33,6 +34,9 @@ pub const RequestContext = struct {
     /// `X-Verde-Chat-Key` (daemon/chat_keys.zig): the calling turn's key,
     /// which the daemon looks up. Unverified until then.
     chat_key: ?[]const u8 = null,
+    /// What the agent's entry says of the run it belongs to
+    /// (platform/agent_runs.zig). Null when it says nothing.
+    agent_run: ?[]const u8 = null,
     /// For a tool that waits for a person.
     wait: ?*waiting.Wait = null,
 };
@@ -294,6 +298,9 @@ const RequestHeaders = struct {
     caller_len: usize = 0,
     chat_key: [chat_keys.KEY_LEN]u8 = undefined,
     chat_key_state: enum { absent, usable, malformed } = .absent,
+    run: agent_runs.Number = undefined,
+    run_state: enum { absent, empty, usable, malformed } = .absent,
+    passes_run: bool = false,
 
     fn authorizationValue(self: *const RequestHeaders) []const u8 {
         return self.authorization[0..self.authorization_len];
@@ -322,6 +329,17 @@ const RequestHeaders = struct {
             .absent => null,
             .usable => &self.chat_key,
             .malformed => "",
+        };
+    }
+
+    /// The number, `NONE` from an entry that would have passed one on, or a
+    /// text that is no number for one that can't be right.
+    fn agentRunValue(self: *const RequestHeaders) ?[]const u8 {
+        return switch (self.run_state) {
+            .usable => &self.run,
+            .malformed => "",
+            .empty => agent_runs.NONE,
+            .absent => if (self.passes_run) agent_runs.NONE else null,
         };
     }
 
@@ -526,6 +544,7 @@ fn handleRequest(state: *State, io: std.Io, request: *std.http.Server.Request, s
         .owner = owner,
         .caller_token = caller_token,
         .chat_key = headers.chatKeyValue(),
+        .agent_run = headers.agentRunValue(),
         .wait = &call.wait,
     }) catch |err| {
         recordHttpFailure(state, io, &headers, method, tool_name, -32603, @errorName(err), started_ns);
@@ -717,8 +736,25 @@ fn collectHeaders(request: *const std.http.Server.Request, out: *RequestHeaders)
                 @memcpy(&out.chat_key, header.value);
                 out.chat_key_state = .usable;
             } else out.chat_key_state = .malformed;
+        } else if (std.ascii.eqlIgnoreCase(header.name, agent_runs.HEADER)) {
+            // An agent that can't fill the placeholder in sends it as it is.
+            if (isPlaceholder(header.value)) continue;
+            if (out.run_state != .absent) {
+                out.run_state = .malformed;
+            } else if (header.value.len == 0) {
+                out.run_state = .empty;
+            } else if (agent_runs.isNumber(header.value)) {
+                @memcpy(&out.run, header.value);
+                out.run_state = .usable;
+            } else out.run_state = .malformed;
+        } else if (std.ascii.eqlIgnoreCase(header.name, agent_runs.PASSES_HEADER)) {
+            out.passes_run = header.value.len > 0 and !isPlaceholder(header.value);
         }
     }
+}
+
+fn isPlaceholder(value: []const u8) bool {
+    return std.mem.startsWith(u8, value, "${") or std.mem.startsWith(u8, value, "{env:");
 }
 
 fn copyHeader(buffer: []u8, value: []const u8) usize {
@@ -954,6 +990,41 @@ test "the chat key header is passed on whole, once, or as a key that proves noth
             try std.testing.expectEqualStrings(expected, headers.chatKeyValue().?)
         else
             try std.testing.expect(headers.chatKeyValue() == null);
+    }
+}
+
+test "an entry says which run the agent belongs to, that there is none, or nothing" {
+    const number = agent_runs.PREFIX ++ comptime @as([32]u8, @splat('a'));
+    const run = "x-verde-agent-run: ";
+    const passes = "x-verde-passes-agent-run: ";
+    for ([_]struct { []const u8, ?[]const u8 }{
+        .{ "", null },
+        .{ run ++ number ++ "\r\n", number },
+        .{ run ++ "\r\n", agent_runs.NONE },
+        .{ passes ++ "1\r\n", agent_runs.NONE },
+        .{ passes ++ "1\r\n" ++ run ++ number ++ "\r\n", number },
+        // Not filled in: only the second header can say why.
+        .{ run ++ "${VERDE_AGENT_RUN:-}\r\n", null },
+        .{ run ++ "{env:VERDE_AGENT_RUN}\r\n", null },
+        .{ passes ++ "${HOME}\r\n" ++ run ++ "${VERDE_AGENT_RUN}\r\n", null },
+        .{ passes ++ "/home/me\r\n" ++ run ++ "${VERDE_AGENT_RUN}\r\n", agent_runs.NONE },
+        // Something else, or two.
+        .{ run ++ "1\r\n", "" },
+        .{ run ++ number ++ "a\r\n", "" },
+        .{ run ++ number ++ "\r\n" ++ run ++ number ++ "\r\n", "" },
+        .{ run ++ "\r\n" ++ run ++ "\r\n", "" },
+    }) |case| {
+        const raw = try std.mem.concat(std.testing.allocator, u8, &.{ "POST /mcp HTTP/1.1\r\nHost: x\r\n", case[0], "\r\n" });
+        defer std.testing.allocator.free(raw);
+        var reader: std.Io.Reader = .fixed(raw);
+        var buffer: [64]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&buffer);
+        var server: std.http.Server = .init(&reader, &writer);
+        const request = try server.receiveHead();
+        var headers: RequestHeaders = .{};
+        collectHeaders(&request, &headers);
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try std.testing.expectEqualDeep(case[1], headers.agentRunValue());
     }
 }
 

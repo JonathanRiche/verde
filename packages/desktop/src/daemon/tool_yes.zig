@@ -230,7 +230,7 @@ pub fn fieldOf(name: []const u8) ?Field {
         // Which message and chat, the text and the name.
         .{ .plain, &.{ "turn_id", "steer_id", "message_id", "mutation", "workspace_id", "local_thread_id", "host", "prompt", "text", "append", "thread_title", "rename_to", "title" } },
         // Who sends it and hears of it, which Verde checks itself.
-        .{ .plain, &.{ "task_owner", "parent_thread_id", "parent_local_thread_id", "parent_workspace_id", "link", "caller_token", "chat_key", "via_agent", "via_mcp", "codex_call", "opencode_session", "agent_access", "agent_conversations", "on_behalf_of" } },
+        .{ .plain, &.{ "task_owner", "parent_thread_id", "parent_local_thread_id", "parent_workspace_id", "link", "caller_token", "chat_key", "via_agent", "via_mcp", "codex_call", "opencode_session", "agent_access", "agent_conversations", "agent_run", "on_behalf_of" } },
         // How it is delivered. The chat's own level counts, whatever is named.
         .{ .plain, &.{ "access_mode", "harness", "reasoning_changed", "require_provider_ready", "followup_if_queued", "_from_agent", "_held_to_supervised" } },
         .{ .shown, &.{ "image_paths", "images", "attachments", "files", "reply_to", "issue", "cursor_model_params_json" } },

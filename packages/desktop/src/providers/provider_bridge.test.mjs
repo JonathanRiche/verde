@@ -1347,6 +1347,13 @@ test('the chat key rides on a copy of the user\'s own verde server', { timeout: 
   }
 });
 
+test('an entry that passes the run number on gets the key instead', { timeout: 2000 }, async () => {
+  const passes = { ...verdeServer, headers: { ...verdeServer.headers, 'X-Verde-Agent-Run': '${VERDE_AGENT_RUN:-}' } };
+  const { options, events } = await claudeOptionsWith({ files: { '/home/u/.claude.json': { mcpServers: { verde: passes } } } });
+  assert.deepEqual(plain(options.mcpServers), { verde: { ...verdeServer, headers: { ...verdeServer.headers, 'X-Verde-Chat-Key': CHAT_KEY } } });
+  assert.ok(!events.some(e => e.type === 'chat_key_withheld'));
+});
+
 test('Claude Code gets the key only from the version that takes it over stdin', { timeout: 2000 }, async () => {
   for (const version of ['2.1.326 (Claude Code)', '2.2.0', '3.0.0 (Claude Code)'])
     assert.ok((await claudeOptionsWith({ version })).options.mcpServers, version);

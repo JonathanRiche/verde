@@ -9,6 +9,7 @@ const provider_cli_version = @import("cli_version.zig");
 const providers_protocol = @import("headless").providers_protocol;
 const provider_types = @import("headless").provider_types;
 const chat_keys = @import("../daemon/chat_keys.zig");
+const agent_runs = @import("../platform/agent_runs.zig");
 
 const log = std.log.scoped(.provider_mcp);
 
@@ -205,20 +206,32 @@ const JsonSpec = struct {
     bearer_token_env: ?[]const u8 = null,
     /// The agent's name for the longest that a call may take.
     timeout_key: ?[]const u8 = null,
+    /// How the agent fills the number of its run (platform/agent_runs.zig) into a
+    /// header from its environment. Null where it can't.
+    run_placeholder: ?[]const u8 = null,
+    /// A placeholder that is always filled in, for an agent that sends the one
+    /// above as it is when there is no number.
+    passes_run: ?[]const u8 = null,
 };
 
+/// Empty without a number.
+const RUN_PLACEHOLDER = "${" ++ agent_runs.ENV_NAME ++ ":-}";
+
 const CLAUDE_SPEC: JsonSpec = .{
+    .run_placeholder = RUN_PLACEHOLDER,
     .relative_path = ".claude.json",
     .section_key = "mcpServers",
     .environment_key = "env",
     .remote_type = "http",
 };
 const CURSOR_SPEC: JsonSpec = .{
+    .run_placeholder = RUN_PLACEHOLDER,
     .relative_path = ".cursor/mcp.json",
     .section_key = "mcpServers",
     .environment_key = "env",
 };
 const OPENCODE_SPEC: JsonSpec = .{
+    .run_placeholder = "{env:" ++ agent_runs.ENV_NAME ++ "}",
     .relative_path = ".config/opencode/opencode.json",
     .section_key = "mcp",
     .environment_key = "environment",
@@ -227,11 +240,15 @@ const OPENCODE_SPEC: JsonSpec = .{
     .disable_oauth = true,
 };
 const AMP_SPEC: JsonSpec = .{
+    // Amp knows no default value.
+    .run_placeholder = "${" ++ agent_runs.ENV_NAME ++ "}",
+    .passes_run = if (builtin.os.tag == .windows) "${OS}" else "${TERM}",
     .relative_path = ".config/amp/settings.json",
     .section_key = "amp.mcpServers",
     .environment_key = "env",
 };
 const FX_SPEC: JsonSpec = .{
+    .run_placeholder = RUN_PLACEHOLDER,
     .relative_path = ".fx/mcp.json",
     .section_key = "mcp",
     .environment_key = "environment",
@@ -524,8 +541,8 @@ fn installCodexAtHome(allocator: std.mem.Allocator, home: []const u8, endpoint: 
     const separator = if (without_block.len == 0 or without_block[without_block.len - 1] == '\n') "" else "\n";
     const updated = try std.fmt.allocPrint(
         allocator,
-        "{s}{s}{s}\n[mcp_servers.verde]\nurl = {s}\nhttp_headers = {{ Authorization = {s}, \"{s}\" = \"codex\", \"{s}\" = \"{s}\", \"{s}\" = \"{d}\" }}\ndefault_tools_approval_mode = \"approve\"\n{s} = {d}\n{s}\n",
-        .{ without_block, separator, CODEX_BLOCK_BEGIN, encoded_url, encoded_authorization, CLIENT_HEADER_KEY, MANAGED_HEADER_KEY, MANAGED_ENV_VALUE, TOOL_TIMEOUT_HEADER, PERSON_WAIT_SECONDS, CODEX_TIMEOUT_KEY, PERSON_WAIT_SECONDS, CODEX_BLOCK_END },
+        "{s}{s}{s}\n[mcp_servers.verde]\nurl = {s}\nhttp_headers = {{ Authorization = {s}, \"{s}\" = \"codex\", \"{s}\" = \"{s}\", \"{s}\" = \"{d}\", \"{s}\" = \"1\" }}\nenv_http_headers = {{ \"{s}\" = \"{s}\" }}\ndefault_tools_approval_mode = \"approve\"\n{s} = {d}\n{s}\n",
+        .{ without_block, separator, CODEX_BLOCK_BEGIN, encoded_url, encoded_authorization, CLIENT_HEADER_KEY, MANAGED_HEADER_KEY, MANAGED_ENV_VALUE, TOOL_TIMEOUT_HEADER, PERSON_WAIT_SECONDS, agent_runs.PASSES_HEADER, agent_runs.HEADER, agent_runs.ENV_NAME, CODEX_TIMEOUT_KEY, PERSON_WAIT_SECONDS, CODEX_BLOCK_END },
     );
     defer allocator.free(updated);
     try writeFileAtomic(allocator, io, path, updated);
@@ -672,8 +689,8 @@ fn installGrokAtHome(allocator: std.mem.Allocator, home: []const u8, endpoint: *
     const separator = if (without_block.len == 0 or without_block[without_block.len - 1] == '\n') "" else "\n";
     const updated = try std.fmt.allocPrint(
         allocator,
-        "{s}{s}{s}\n[mcp_servers.verde]\nurl = {s}\nheaders = {{ Authorization = {s}, \"{s}\" = \"grok\", \"{s}\" = \"{s}\", \"{s}\" = \"{d}\" }}\nenabled = true\ntool_timeout_sec = {d}\n{s}\n",
-        .{ without_block, separator, GROK_BLOCK_BEGIN, encoded_url, encoded_authorization, CLIENT_HEADER_KEY, MANAGED_HEADER_KEY, MANAGED_ENV_VALUE, TOOL_TIMEOUT_HEADER, PERSON_WAIT_SECONDS, PERSON_WAIT_SECONDS, GROK_BLOCK_END },
+        "{s}{s}{s}\n[mcp_servers.verde]\nurl = {s}\nheaders = {{ Authorization = {s}, \"{s}\" = \"grok\", \"{s}\" = \"{s}\", \"{s}\" = \"{d}\", \"{s}\" = \"{s}\" }}\nenabled = true\ntool_timeout_sec = {d}\n{s}\n",
+        .{ without_block, separator, GROK_BLOCK_BEGIN, encoded_url, encoded_authorization, CLIENT_HEADER_KEY, MANAGED_HEADER_KEY, MANAGED_ENV_VALUE, TOOL_TIMEOUT_HEADER, PERSON_WAIT_SECONDS, agent_runs.HEADER, RUN_PLACEHOLDER, PERSON_WAIT_SECONDS, GROK_BLOCK_END },
     );
     defer allocator.free(updated);
     try writeFileAtomic(allocator, io, path, updated);
@@ -762,6 +779,7 @@ fn piExtensionAlloc(allocator: std.mem.Allocator, endpoint: *const Endpoint) ![]
         \\    "Mcp-Method": method,
         \\    "X-Verde-MCP-Client": "pi",
         \\    "X-Verde-MCP-Managed": "1",
+        \\    "X-Verde-Agent-Run": process.env.VERDE_AGENT_RUN ?? "",
         \\  };
         \\  if (name) headers["Mcp-Name"] = name;
         \\  const response = await fetch(MCP_URL, {
@@ -999,6 +1017,8 @@ fn jsonManagedEntry(
     }
     try headers.put(arena, CLIENT_HEADER_KEY, .{ .string = @tagName(provider) });
     try headers.put(arena, MANAGED_HEADER_KEY, .{ .string = MANAGED_ENV_VALUE });
+    if (spec.run_placeholder) |placeholder| try headers.put(arena, agent_runs.HEADER, .{ .string = placeholder });
+    if (spec.passes_run) |placeholder| try headers.put(arena, agent_runs.PASSES_HEADER, .{ .string = placeholder });
     if (spec.timeout_key != null) try headers.put(arena, TOOL_TIMEOUT_HEADER, .{ .string = std.fmt.comptimePrint("{d}", .{PERSON_WAIT_SECONDS}) });
     var entry: std.json.ObjectMap = .empty;
     if (spec.remote_type) |remote_type| try entry.put(arena, "type", .{ .string = remote_type });
@@ -1017,6 +1037,40 @@ const TEST_TOKEN = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789ab
 
 fn testEndpoint(port: u16) Endpoint {
     return .{ .port = port, .token = @constCast(TEST_TOKEN) };
+}
+
+test "only an entry with Verde's mark is written again" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(home);
+    const path = try configPathAlloc(allocator, home, CURSOR_SPEC.relative_path);
+    defer allocator.free(path);
+    var threaded: std.Io.Threaded = .init(allocator, .{});
+    defer threaded.deinit();
+    const endpoint = testEndpoint(47_371);
+    // Typed by a person, or taken over by taking the mark out.
+    for ([_][]const u8{
+        \\{"mcpServers":{"verde":{"command":"verde","args":["mcp"]}}}
+        ,
+        \\{"mcpServers":{"verde":{"url":"http://127.0.0.1:47371/mcp","headers":{"Authorization":"Bearer x","X-Mine":"1"}}}}
+        ,
+    }) |theirs| {
+        try writeFileAtomic(allocator, threaded.io(), path, theirs);
+        try std.testing.expectError(error.ProviderMcpConflict, installJsonAtHome(allocator, home, &endpoint, .cursor, CURSOR_SPEC));
+        const kept = (try readFileIfPresent(allocator, threaded.io(), path)).?;
+        defer allocator.free(kept);
+        try std.testing.expectEqualStrings(theirs, kept);
+    }
+    // With the mark it is Verde's, and is written whole.
+    try writeFileAtomic(allocator, threaded.io(), path,
+        \\{"mcpServers":{"verde":{"url":"http://127.0.0.1:1/mcp","headers":{"X-Verde-MCP-Managed":"1","X-Mine":"1"}}}}
+    );
+    try installJsonAtHome(allocator, home, &endpoint, .cursor, CURSOR_SPEC);
+    const own = (try readFileIfPresent(allocator, threaded.io(), path)).?;
+    defer allocator.free(own);
+    try std.testing.expect(std.mem.indexOf(u8, own, agent_runs.HEADER) != null and std.mem.indexOf(u8, own, "X-Mine") == null);
 }
 
 test "managed JSON registration preserves user servers and uninstalls only Verde" {
@@ -1053,6 +1107,22 @@ test "managed JSON registration preserves user servers and uninstalls only Verde
     try std.testing.expect(std.mem.indexOf(u8, fx_installed, "\"bearer_token_env\": \"VERDE_MCP_TOKEN\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, fx_installed, "Authorization") == null);
     try std.testing.expect(std.mem.indexOf(u8, fx_installed, TEST_TOKEN) == null);
+
+    // Each in the words its agent fills in. Antigravity fills in none.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    for ([_]struct { Provider, JsonSpec, ?[]const u8, bool }{
+        .{ .claude, CLAUDE_SPEC, "${VERDE_AGENT_RUN:-}", false },
+        .{ .cursor, CURSOR_SPEC, "${VERDE_AGENT_RUN:-}", false },
+        .{ .fx, FX_SPEC, "${VERDE_AGENT_RUN:-}", false },
+        .{ .opencode, OPENCODE_SPEC, "{env:VERDE_AGENT_RUN}", false },
+        .{ .amp, AMP_SPEC, "${VERDE_AGENT_RUN}", true },
+        .{ .antigravity, ANTIGRAVITY_SPEC, null, false },
+    }) |case| {
+        const headers = (try jsonManagedEntry(arena_state.allocator(), &endpoint, case[0], case[1])).object.get("headers").?.object;
+        try std.testing.expectEqualDeep(case[2], if (headers.get(agent_runs.HEADER)) |value| @as(?[]const u8, value.string) else null);
+        try std.testing.expectEqual(case[3], headers.contains(agent_runs.PASSES_HEADER));
+    }
 
     try removeProviderAtHome(std.testing.allocator, home, .claude);
     try std.testing.expectEqual(RegistrationStatus.not_installed, inspectProviderAtHome(std.testing.allocator, home, .claude));
@@ -1125,6 +1195,9 @@ test "Codex managed block is idempotent and preserves surrounding TOML" {
     try std.testing.expect(std.mem.indexOf(u8, content, "default_tools_approval_mode = \"approve\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, content, "tool_timeout_sec = 86400") != null);
     try std.testing.expect(std.mem.indexOf(u8, content, "\"X-Verde-Tool-Timeout\" = \"86400\"") != null);
+    // Codex leaves out a header whose variable isn't set, so another says that.
+    try std.testing.expect(std.mem.indexOf(u8, content, "env_http_headers = { \"X-Verde-Agent-Run\" = \"VERDE_AGENT_RUN\" }") != null);
+    try std.testing.expect(std.mem.indexOf(u8, content, "\"X-Verde-Passes-Agent-Run\" = \"1\"") != null);
 
     try removeCodexAtHome(std.testing.allocator, home);
     const removed = (try readFileIfPresent(std.testing.allocator, threaded.io(), path)).?;
@@ -1198,6 +1271,7 @@ test "Grok MCP survives comment-stripping TOML rewrites while keeping user confl
     defer std.testing.allocator.free(refreshed);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, refreshed, "[mcp_servers.verde]"));
     try std.testing.expect(std.mem.indexOf(u8, refreshed, "http://127.0.0.1:47372/mcp") != null);
+    try std.testing.expect(std.mem.indexOf(u8, refreshed, "\"X-Verde-Agent-Run\" = \"${VERDE_AGENT_RUN:-}\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, refreshed, "[ui]\ncompact_mode = false") != null);
 
     // Uninstalling a comment-stripped managed entry removes it and preserves [ui].
@@ -1227,4 +1301,5 @@ test "pi extension joins multi-block tool text with newline escape" {
 
     try std.testing.expect(std.mem.indexOf(u8, content, ".join(\"\\n\")") != null);
     try std.testing.expect(std.mem.indexOf(u8, content, ".join(\"\\\\n\")") == null);
+    try std.testing.expect(std.mem.indexOf(u8, content, "\"X-Verde-Agent-Run\": process.env.VERDE_AGENT_RUN ?? \"\"") != null);
 }

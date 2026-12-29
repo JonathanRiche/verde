@@ -1813,6 +1813,8 @@ function claudeUserVerdeServer(url, cwd) {
   const config = readJsonFile(join(process.env.CLAUDE_CONFIG_DIR || homedir(), ".claude.json"), CLAUDE_CONFIG_MAX);
   const server = config?.mcpServers?.verde;
   if (server?.type !== "http" || server.url !== url || server.headers?.["X-Verde-MCP-Managed"] !== "1") return null;
+  // It has the chat's key instead of the run's number (platform/agent_runs.zig).
+  delete server.headers["X-Verde-Agent-Run"];
   // Claude Code fills in variables; whether it would here too is not known.
   if (JSON.stringify(server).includes("${")) return null;
 

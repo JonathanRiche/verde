@@ -5,8 +5,8 @@
 //! may read a private chat (chat_private.zig), who proved a link
 //! (chat_origins.zig), and what Codex says of its call
 //! (providers/codex_conversations.zig) and a command's shell of its turn
-//! (platform/agent_origin.zig). Older daemons ignore it, and it is never
-//! stored: it can hold the turn's chat key.
+//! (platform/agent_origin.zig, platform/agent_runs.zig). Older daemons ignore
+//! it, and it is never stored: it can hold the turn's chat key.
 
 const std = @import("std");
 const approval_policy = @import("approval_policy.zig");
@@ -54,13 +54,17 @@ pub const Agent = struct {
     agent_access: ?[]const u8 = null,
     /// The conversations that shell belongs to, separated by spaces.
     agent_conversations: ?[]const u8 = null,
+    /// The number of the run it belongs to, or why it has none
+    /// (platform/agent_runs.zig).
+    agent_run: ?[]const u8 = null,
 };
 
 pub const OPENCODE_SESSION = "opencode_session";
 pub const ACCESS_FIELD = "agent_access";
 pub const CONVERSATIONS_FIELD = "agent_conversations";
+pub const RUN_FIELD = "agent_run";
 /// What an agent says of itself without proving it.
-pub const SAID_FIELDS = [_][]const u8{ "codex_call", OPENCODE_SESSION, ACCESS_FIELD, CONVERSATIONS_FIELD };
+pub const SAID_FIELDS = [_][]const u8{ "codex_call", OPENCODE_SESSION, ACCESS_FIELD, CONVERSATIONS_FIELD, RUN_FIELD };
 
 /// The agent this thread is working for: the MCP bridge, and the CLI when an
 /// agent runs it. Null for a person.
@@ -98,6 +102,7 @@ pub fn markAlloc(allocator: std.mem.Allocator, request_json: []const u8, agent: 
         .codex_call = agent.codex_call,
         .agent_access = agent.agent_access,
         .agent_conversations = agent.agent_conversations,
+        .agent_run = agent.agent_run,
     }, .{ .emit_null_optional_fields = false }, &out.writer);
     try out.writer.writeAll(request_json[end..]);
     return out.toOwnedSlice();

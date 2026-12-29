@@ -14,6 +14,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const provider_diagnostics = @import("diagnostics.zig");
 const platform_process = @import("../platform/process.zig");
+const agent_runs = @import("../platform/agent_runs.zig");
 const platform_runtime = @import("platform_runtime");
 const provider_types = @import("types.zig");
 const image_type = @import("../chat/image_type.zig");
@@ -2729,6 +2730,7 @@ fn makeSessionSetupRequestAlloc(
                 try stringify.beginArray();
                 try writeAcpNameValue(&stringify, "VERDE_MCP_MANAGED", "1");
                 if (@import("mcp.zig").turnCallerToken()) |token| try writeAcpNameValue(&stringify, @import("mcp.zig").CALLER_ENV, token);
+                if (agent_runs.current) |*number| try writeAcpNameValue(&stringify, agent_runs.ENV_NAME, number);
                 try stringify.endArray();
             },
             .http => |http| {
@@ -2743,6 +2745,7 @@ fn makeSessionSetupRequestAlloc(
                 try writeAcpNameValue(&stringify, "X-Verde-MCP-Managed", "1");
                 if (@import("mcp.zig").turnCallerToken()) |token| try writeAcpNameValue(&stringify, @import("mcp.zig").CALLER_HEADER, token);
                 if (http.chat_key) |key| try writeAcpNameValue(&stringify, @import("mcp.zig").CHAT_KEY_HEADER, key);
+                if (agent_runs.current) |*number| try writeAcpNameValue(&stringify, agent_runs.HEADER, number);
                 try stringify.endArray();
             },
         }
@@ -3997,6 +4000,13 @@ test "the running turn's key is one more header, only where the provider set it"
         defer allocator.free(without);
         try std.testing.expectEqualStrings(before, without);
     }
+    // The number of the run is there without a key too.
+    const number: agent_runs.Number = (agent_runs.PREFIX ++ "0123456789abcdef0123456789abcdef").*;
+    agent_runs.current = number;
+    defer agent_runs.current = null;
+    const numbered = try makeSessionNewRequestWithHttpMcpAlloc(allocator, 1, "/tmp", server);
+    defer allocator.free(numbered);
+    try std.testing.expect(std.mem.indexOf(u8, numbered, "{\"name\":\"X-Verde-Agent-Run\",\"value\":\"" ++ agent_runs.PREFIX ++ "0123456789abcdef0123456789abcdef\"}") != null);
 }
 
 test "an announced edit counts as a change only once its call completed" {
