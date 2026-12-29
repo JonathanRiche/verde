@@ -4129,7 +4129,7 @@ pub const Daemon = struct {
         const guarded: ?request_caller.Marks = if (request_caller.answersNoChat(method) or request_caller.isDaemonStatus(method)) null else agent;
         if (guarded) |marks| if (try privateChatRefusal(self, parsed.arena.allocator(), id_value, marks, method, &params)) |refusal| return refusal;
         if (agent) |marks| if (try deviceWorkRefusal(self, parsed.arena.allocator(), id_value, marks, method, &params)) |refusal| return refusal;
-        if (agent != null and action_gate.isPersonsAnswer(method)) return try errorResponseAlloc(self.allocator, id_value, access_level.REFUSAL_CODE, action_gate.PERSONS_ANSWER);
+        if (agent != null) if (action_gate.agentRefusal(method)) |text| return try errorResponseAlloc(self.allocator, id_value, access_level.REFUSAL_CODE, text);
         // Before the person is asked about anything.
         if (agent) |marks| if (try parentRefusal(self, parsed.arena.allocator(), marks, method, params)) |text| return try errorResponseAlloc(self.allocator, id_value, access_level.REFUSAL_CODE, text);
         if (agent) |marks| if (try renameRefusal(self, parsed.arena.allocator(), marks, method, params)) |text| return try errorResponseAlloc(self.allocator, id_value, access_level.REFUSAL_CODE, text);
@@ -45862,6 +45862,123 @@ test "only the person answers what Verde asks them, and no request with an agent
             try std.testing.expect(!std.mem.eql(u8, before, try T.stands(daemon, arena)));
         }
     }
+}
+
+test "a supervised chat changes nothing about which devices get in, and no agent pairs as one" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: SwitchTest = undefined;
+    try t.start();
+    defer t.stop();
+    const daemon = &t.daemon;
+    const G = GateTest;
+    const P = access_protocol;
+    const T = struct {
+        fn stands(d: *Daemon, a: std.mem.Allocator) ![]const u8 {
+            const service = d.store_service.?;
+            var out: std.Io.Writer.Allocating = .init(a);
+            {
+                lockStoreService(service);
+                defer service.mutex.unlock();
+                for ([_][:0]const u8{
+                    "select grant_id||' used '||(consumed_at_ms is not null)||' ended '||(revoked_at_ms is not null) from runtime_pairing_grants order by grant_id",
+                    "select device_id||' ended '||(revoked_at_ms is not null) from runtime_devices order by device_id",
+                    "select 'introduces '||device_id from peer_intro_authorizations order by device_id",
+                }) |query| {
+                    var rows = try service.store.conn.rows(query, .{});
+                    defer rows.deinit();
+                    while (rows.next()) |row| try out.writer.print("{s}\n", .{row.text(0)});
+                    if (rows.err) |err| return err;
+                }
+            }
+            const waiting = try testIssueResult(try testPrRpc(d, a, P.METHOD_DAEMON_PAIRING_REQUEST_LIST, .{ .access_protocol_version = 1 }));
+            for (waiting.get("requests").?.array.items) |item| try out.writer.print("{s} waits\n", .{item.object.get("request_id").?.string});
+            return out.written();
+        }
+        fn code(d: *Daemon, a: std.mem.Allocator) !std.json.ObjectMap {
+            return testIssueResult(try testPrRpc(d, a, P.METHOD_DAEMON_PAIRING_GRANT_CREATE, .{ .access_protocol_version = 1 }));
+        }
+    };
+    const own = try t.works(arena, "own", .claude, .full_access, "full_access");
+    defer G.ends(own);
+    const work = try t.works(arena, "work", .claude, .supervised, "supervised");
+    defer G.ends(work);
+    const own_key = try G.keyed(daemon, arena, own);
+    const work_key = try G.keyed(daemon, arena, work);
+
+    // The person, and an agent of a chat with full access, as ever.
+    for ([_][]const u8{ "null", own_key }, 0..) |allowed, round| {
+        const grant = (try T.code(daemon, arena)).get("grant_id").?.string;
+        const phones = [_][]const u8{ try AccessTest.device(daemon, arena, null), try AccessTest.device(daemon, arena, null), try AccessTest.device(daemon, arena, null), try AccessTest.device(daemon, arena, null) };
+        const raw = struct {
+            fn raw(a: std.mem.Allocator, params: anytype) !std.json.Value {
+                return std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, params, .{ .emit_null_optional_fields = false }), .{});
+            }
+        }.raw;
+        for ([_]struct { []const u8, std.json.Value }{
+            .{ P.METHOD_DAEMON_PAIRING_GRANT_CREATE, try raw(arena, .{ .access_protocol_version = 1, .preset = "full" }) },
+            .{ P.METHOD_DAEMON_PAIRING_GRANT_REVOKE, try raw(arena, .{ .access_protocol_version = 1, .grant_id = grant }) },
+            .{ P.METHOD_DAEMON_PAIRING_REQUEST_SUBMIT, try raw(arena, .{
+                .access_protocol_version = 1,
+                .request_id = try arena.print("{d}123456789abcdef0123456789abcdef", .{round}),
+                .device_label = "lightning",
+                .requester_login = "someone@example.com",
+                .requester_name = "Someone",
+                .requester_address = "100.64.0.7",
+            }) },
+            .{ P.METHOD_DAEMON_PEER_INTRO_AUTHORIZE, try raw(arena, .{ .device_id = phones[3], .authorized = true }) },
+            .{ P.METHOD_DAEMON_DEVICE_REVOKE, try raw(arena, .{ .access_protocol_version = 1, .device_id = phones[0] }) },
+            .{ P.METHOD_DEVICE_REVOKE, try raw(arena, .{ .access_protocol_version = 1, .device_id = phones[1] }) },
+            .{ P.METHOD_DEVICE_SELF_REVOKE, try raw(arena, .{ .access_protocol_version = 1, .device_id = phones[2] }) },
+        }) |call| {
+            errdefer std.debug.print("{s}, {s}\n", .{ call[0], allowed });
+            const before = try T.stands(daemon, arena);
+            for ([_][]const u8{ work_key, G.command }) |caller| {
+                const reply = try G.asks(daemon, arena, call[0], call[1], caller);
+                try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(reply));
+                try std.testing.expect(std.mem.indexOf(u8, G.says(reply), "othing was done") != null);
+                try std.testing.expectEqualStrings(before, try T.stands(daemon, arena));
+            }
+            _ = try testIssueResult(try G.asks(daemon, arena, call[0], call[1], allowed));
+            try std.testing.expect(!std.mem.eql(u8, before, try T.stands(daemon, arena)));
+        }
+    }
+    // What needs an account or another computer: refused before anything is read.
+    for ([_][]const u8{
+        P.METHOD_PEER_INTRODUCE_GRANT, P.METHOD_PEER_INTRODUCE_ACCEPT, connect_protocol.METHOD_LOGIN,
+        connect_protocol.METHOD_LINK,  connect_protocol.METHOD_UNLINK, connect_protocol.METHOD_LOGOUT,
+    }) |method| {
+        errdefer std.debug.print("{s}\n", .{method});
+        for ([_][]const u8{ work_key, G.command }) |caller|
+            try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(try G.asks(daemon, arena, method, .{ .nothing = true }, caller)));
+        for ([_][]const u8{ "null", own_key }) |caller|
+            try std.testing.expectEqualStrings(headless.protocol.ERR_INVALID_PARAMS, testPrErrorCode(try G.asks(daemon, arena, method, .{ .nothing = true }, caller)));
+    }
+    // Looking stays.
+    for ([_][]const u8{ P.METHOD_DAEMON_PAIRING_GRANT_LIST, P.METHOD_DAEMON_DEVICE_LIST, P.METHOD_DEVICE_LIST, P.METHOD_DAEMON_PAIRING_REQUEST_LIST }) |method|
+        _ = try testIssueResult(try G.asks(daemon, arena, method, .{ .access_protocol_version = 1 }, work_key));
+
+    // The code is for the device. The gateway passes it on without a mark.
+    const code = try T.code(daemon, arena);
+    const exchange = .{
+        .access_protocol_version = 1,
+        .grant_id = code.get("grant_id").?.string,
+        .pairing_token = code.get("pairing_token").?.string,
+        .device_label = "Phone",
+    };
+    const before = try T.stands(daemon, arena);
+    for ([_][]const u8{ own_key, work_key, G.no_key, G.command, "{}" }) |caller| {
+        errdefer std.debug.print("{s}\n", .{caller});
+        for ([_][]const u8{ P.METHOD_DAEMON_PAIRING_EXCHANGE, P.METHOD_DAEMON_PAIRING_REQUEST_POLL, connect_protocol.METHOD_BOOTSTRAP_CONSUME }) |method| {
+            const reply = try G.asks(daemon, arena, method, exchange, caller);
+            try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(reply));
+            try std.testing.expectEqualStrings(action_gate.DEVICES_OWN, G.says(reply));
+        }
+        try std.testing.expectEqualStrings(before, try T.stands(daemon, arena));
+    }
+    const paired = try testIssueResult(try testPrRpc(daemon, arena, P.METHOD_DAEMON_PAIRING_EXCHANGE, exchange));
+    try std.testing.expect(std.mem.indexOf(u8, try T.stands(daemon, arena), paired.get("device_id").?.string) != null);
 }
 
 test "issue intake end to end: list, view, link, the stored message carries the block, and gh failures" {

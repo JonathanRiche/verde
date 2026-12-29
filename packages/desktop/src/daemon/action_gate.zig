@@ -114,6 +114,7 @@ const Act = enum {
     write_chat,
     answer,
     app,
+    access,
     unknown,
 
     fn text(self: Act) struct { []const u8, []const u8 } {
@@ -128,6 +129,7 @@ const Act = enum {
             .write_chat => .{ "writing into a chat that has full access", "send the message there themselves" },
             .answer => .{ "answering for the user", "answer themselves" },
             .app => .{ "changing something in the Verde app", "do that themselves" },
+            .access => .{ "changing which devices can reach this computer", "do that in Verde themselves" },
             .unknown => .{ "this tool", "do this themselves" },
         };
     }
@@ -299,6 +301,14 @@ const COMMANDS = [_]Command{
     .{ "schedule.create", .schedule, "create_schedule" },           .{ "schedule.update", .schedule, "update_schedule" },
     .{ "schedule.run", .schedule, "run_schedule" },                 .{ "schedule.delete", .schedule, "delete_schedule" },
     .{ "companion.ask", .write_chat, null },                        .{ "chat.tasks.resume", .write_chat, null },
+    // Which devices get in, and which don't any more.
+    .{ "daemon.access.pairing.create", .access, null },             .{ "daemon.access.pairing.revoke", .access, null },
+    .{ "daemon.access.pairing.request.submit", .access, null },     .{ "daemon.access.peer_intro.authorize", .access, null },
+    .{ "peer.introduce.grant", .access, null },                     .{ "peer.introduce.accept", .access, null },
+    .{ "daemon.access.device.revoke", .access, null },              .{ "device.revoke", .access, null },
+    .{ "device.self.revoke", .access, null },                       .{ "daemon.connect.login", .access, null },
+    .{ "daemon.connect.link", .access, null },                      .{ "daemon.connect.unlink", .access, null },
+    .{ "daemon.connect.logout", .access, null },
 };
 
 /// What the desktop app only shows, or a command needs for itself. Anything it
@@ -392,9 +402,16 @@ const PERSONS_ANSWERS = [_][]const u8{
     "companion.self_change.resolve", "daemon.access.pairing.request.decide",
 };
 
-pub fn isPersonsAnswer(method: []const u8) bool {
-    for (PERSONS_ANSWERS) |name| if (std.mem.eql(u8, name, method)) return true;
-    return false;
+/// To what a new device does to get in, which Verde's gateway passes on.
+pub const DEVICES_OWN = "Only the device that is being paired can do this, through Verde's gateway. Nothing was done.";
+
+const DEVICES_CALLS = [_][]const u8{ "daemon.access.pairing.exchange", "daemon.access.pairing.request.poll", "daemon.connect.bootstrap.consume" };
+
+/// Why no agent does this, whatever access its chat has. Null when one may.
+pub fn agentRefusal(method: []const u8) ?[]const u8 {
+    for (PERSONS_ANSWERS) |name| if (std.mem.eql(u8, name, method)) return PERSONS_ANSWER;
+    for (DEVICES_CALLS) |name| if (std.mem.eql(u8, name, method)) return DEVICES_OWN;
+    return null;
 }
 
 pub const POINTER = "Clicking at a position isn't available in a supervised chat, because nobody could tell what it would hit. Name the element instead: find it with inspect_browser_page, then use click_browser_element.";

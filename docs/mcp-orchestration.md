@@ -125,6 +125,10 @@ result's `access_mode` says what the chat got, and `access_note` why.
   proposes, access to a workspace, more independence. The same goes for a new
   device that asks to be paired. No agent can answer these, with full access
   either.
+- A supervised chat can't make or withdraw a pairing code, remove a device or change
+  this computer's Connect sign-in. It can still list codes and devices. A chat with
+  full access can do these. Only the device itself uses a code, through Verde's
+  gateway.
 - While something supervised is running, an agent can't do these things with the
   `verde` command unless the command belongs to a run with full access (see
   below). The same goes for a tool call that says neither its chat nor its run,
