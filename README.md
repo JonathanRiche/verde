@@ -195,7 +195,7 @@ Verde does **not** ship a model. Install and sign in to at least one provider CL
 | **Pi** | [pi](https://pi.dev) on `PATH` |
 | **FX** | [fx](https://fx.sh) → `fx login` |
 | **Grok Build** | [Grok Build](https://docs.x.ai/build/overview#install) → `grok login` |
-| **Antigravity** | [Antigravity CLI](https://antigravity.google/docs/getting-started?tab=cli) → `agy acp --login` |
+| **Antigravity** | [Antigravity CLI](https://antigravity.google/docs/getting-started?tab=cli) → `agy login` |
 | **Muse Code** | [Muse Code](https://dev.meta.ai) (`curl -fsSL https://dev.meta.ai/install.sh \| sh`) → `muse login` (or `META_API_KEY`) |
 | **Amp** | [Amp](https://ampcode.com) on `PATH` (terminal TUI) |
 | **Custom ACP agent** | **Settings → Providers → Add custom agent**, then enter the command that starts its ACP server |

@@ -1439,21 +1439,6 @@ fn installedWelcomeProviders(state: *runtime.AppState) WelcomeProviders {
     return result;
 }
 
-fn welcomeProviderName(provider: runtime.Provider) []const u8 {
-    return switch (provider) {
-        .codex => "Codex",
-        .opencode => "OpenCode",
-        .claude => "Claude Code",
-        .cursor => "Cursor",
-        .pi => "Pi",
-        .fx => "FX",
-        .antigravity => "Antigravity",
-        .grok => "Grok",
-        .muse => "Muse",
-        .custom_acp => "Custom ACP agent",
-    };
-}
-
 // Small caps section label with an optional right-aligned link to the provider dialog.
 fn renderWelcomeSectionHeader(state: *runtime.AppState, rect: palette.Rect, label: []const u8, link: ?[]const u8) void {
     const size = theme.scaledUi(11.0);
@@ -1512,7 +1497,7 @@ fn renderWelcomeProviders(state: *runtime.AppState, rect: palette.Rect, provider
     const font_size = theme.scaledUi(13.0);
     const status_size = theme.scaledUi(11.5);
     if (providers.count == 0) {
-        const message = if (providers.checking) "Checking installed coding agents..." else "No coding agents found. Install one, then check again.";
+        const message = if (providers.checking) "Checking installed coding agents..." else "No AI set up yet.";
         const message_w = runtime.paletteUiTextPrefixWidth(message, font_size, message.len);
         queueText(state, .{ .x = rect.x + theme.scaledUi(14.0), .y = rect.y + (rect.h - font_size * 1.25) * 0.5, .w = @min(message_w, rect.w - theme.scaledUi(28.0)), .h = font_size * 1.25 }, message, paletteColor(theme.COLOR_TEXT_MUTED), font_size, rect);
         return;
@@ -1535,7 +1520,7 @@ fn renderWelcomeProviders(state: *runtime.AppState, rect: palette.Rect, provider
             .ready => "Ready",
             // An unconfirmed login has the same next step as a missing one.
             .signed_out, .unavailable => "Sign-in needed",
-            .missing => "CLI not found",
+            .missing => "Not set up",
             .checking => "Checking...",
         };
         const dot = theme.scaledUi(7.0);
@@ -1543,7 +1528,7 @@ fn renderWelcomeProviders(state: *runtime.AppState, rect: palette.Rect, provider
         const status_w = runtime.paletteUiTextPrefixWidth(status, status_size, status.len);
         const status_x = cell.x + cell.w - theme.scaledUi(10.0) - status_w;
         queueText(state, .{ .x = status_x, .y = cell.y + (cell.h - status_size * 1.25) * 0.5, .w = status_w, .h = status_size * 1.25 }, status, paletteColor(status_color), status_size, rect);
-        const name = welcomeProviderName(providers.items[index]);
+        const name = runtime.provider_setup.setupListName(providers.items[index]);
         const name_x = cell.x + theme.scaledUi(22.0);
         queueText(state, .{ .x = name_x, .y = cell.y + (cell.h - font_size * 1.25) * 0.5, .w = @max(0.0, status_x - theme.scaledUi(8.0) - name_x), .h = font_size * 1.25 }, name, paletteColor(theme.COLOR_WHITE), font_size, rect);
     }

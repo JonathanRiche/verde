@@ -19,8 +19,8 @@ pub fn installShell(provider: provider_types.Provider) []const u8 {
         .opencode => "curl -fsSL https://opencode.ai/v2/install | bash",
         .pi => "curl -fsSL https://pi.dev/install.sh | sh",
         .fx => "curl -fsSL https://fx.sh/setup.sh | bash",
-        .grok => "curl -fsSL https://x.ai/cli/install.sh | bash",
-        .muse => "curl -fsSL https://dev.meta.ai/install.sh | sh",
+        .grok => "curl -fsSL https://x.ai/cli/unified/install.sh | bash",
+        .muse => "curl -fsSL https://dev.meta.ai/install.sh | bash",
         .antigravity => "curl -fsSL https://antigravity.google/cli/install.sh | bash",
         // User-defined agents bring their own command; nothing to install.
         .custom_acp => "echo " ++ CUSTOM_ACP_HINT,
@@ -37,9 +37,10 @@ pub fn installShellWindows(provider: provider_types.Provider) ?[]const u8 {
         .cursor => "irm 'https://cursor.com/install?win32=true' | iex",
         .opencode => "npm install -g opencode-ai",
         .pi => "irm https://pi.dev/install.ps1 | iex",
-        .grok => "irm https://x.ai/cli/install.ps1 | iex",
+        .grok => "irm https://x.ai/cli/unified/install.ps1 | iex",
+        .muse => "irm https://dev.meta.ai/install.ps1 | iex",
         .antigravity => "irm https://antigravity.google/cli/install.ps1 | iex",
-        .fx, .muse, .custom_acp => null,
+        .fx, .custom_acp => null,
     };
 }
 
@@ -61,8 +62,9 @@ pub fn installArgv(provider: provider_types.Provider) []const []const u8 {
     };
 }
 
-/// Interactive command that signs this provider's CLI in. Pi has no login
-/// subcommand; its TUI owns `/login`. Cursor uses `cursor-agent` because
+/// Interactive command that signs this provider's CLI in. Pi's `pi auth login`
+/// requires a provider name, so launching `pi` opens its TUI `/login` picker
+/// when no account has been chosen yet. Cursor uses `cursor-agent` because
 /// Grok also installs an `agent` binary that can shadow Cursor's on PATH.
 pub fn loginArgv(provider: provider_types.Provider) []const []const u8 {
     return switch (provider) {
@@ -74,8 +76,8 @@ pub fn loginArgv(provider: provider_types.Provider) []const []const u8 {
         .fx => comptime &.{ "fx", "login" },
         .grok => comptime &.{ "grok", "login" },
         .muse => comptime &.{ "muse", "login" },
-        // Interactive Google sign-in that exits once credentials are cached.
-        .antigravity => comptime &.{ "agy", "acp", "--login" },
+        // Top-level browser OAuth (falls back to paste-code on headless Linux).
+        .antigravity => comptime &.{ "agy", "login" },
         .custom_acp => comptime &.{ "echo", CUSTOM_ACP_HINT },
     };
 }
@@ -91,7 +93,17 @@ pub fn loginShell(provider: provider_types.Provider) []const u8 {
         .fx => "fx login",
         .grok => "grok login",
         .muse => "muse login",
-        .antigravity => "agy acp --login",
+        .antigravity => "agy login",
         .custom_acp => "echo " ++ CUSTOM_ACP_HINT,
     };
+}
+
+test "provider installer commands match upstream routes" {
+    const std = @import("std");
+    try std.testing.expectEqualStrings("curl -fsSL https://dev.meta.ai/install.sh | bash", installShell(.muse));
+    try std.testing.expectEqualStrings("irm https://dev.meta.ai/install.ps1 | iex", installShellWindows(.muse).?);
+    try std.testing.expectEqualStrings("curl -fsSL https://x.ai/cli/unified/install.sh | bash", installShell(.grok));
+    try std.testing.expectEqualStrings("irm https://x.ai/cli/unified/install.ps1 | iex", installShellWindows(.grok).?);
+    try std.testing.expectEqualStrings("agy login", loginShell(.antigravity));
+    try std.testing.expectEqual(@as(?[]const u8, null), installShellWindows(.fx));
 }

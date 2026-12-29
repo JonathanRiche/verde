@@ -274,8 +274,8 @@ Install Google's Antigravity CLI with its
 [official installer](https://antigravity.google/docs/getting-started?tab=cli)
 (`curl -fsSL https://antigravity.google/cli/install.sh | bash`; it places `agy`
 in `~/.local/bin`), then sign in once: run **Sign In to Antigravity** from
-`Ctrl+Shift+P` (it runs `agy acp --login` in Verde's provider setup terminal),
-use the provider's **Sign in** action in Settings, or run `agy acp --login`
+`Ctrl+Shift+P` (it runs `agy login` in Verde's provider setup terminal),
+use the provider's **Sign in** action in Settings, or run `agy login`
 yourself. Verde drives Antigravity through its Agent Client Protocol server
 (`agy acp`), starting one process per turn and resuming the same conversation
 for follow-up turns. ACP session ids are Antigravity conversation ids, so
@@ -515,7 +515,7 @@ stack schema and the [CLI reference](/docs/cli) for the full command surface.
 If prompt sending fails, check in this order:
 
 1. **Is the provider installed?** `which codex`, `which opencode`, `which agent`, `which pi`, `which fx`, `which grok`, `which agy`, `which muse`, etc. (for a custom ACP agent, its configured `command`), from the shell Verde was launched in. GUI launches on some platforms inherit a different `PATH` than a terminal — relaunch Verde from a terminal if you suspect this.
-2. **Is the provider authenticated?** Re-run the provider's login command (`codex login`, `agent login`, `fx login`, `grok login`, `agy acp --login`, `muse login`, `pi login`, etc.) and confirm credentials are still valid.
+2. **Is the provider authenticated?** Re-run the provider's login command (`codex login`, `agent login`, `fx login`, `grok login`, `agy login`, `muse login`, `pi login`, etc.) and confirm credentials are still valid.
 3. **Is the project imported?** Verde runs the provider against the imported project directory. A provider CLI in a different working directory will not see the same files.
 4. **Check the logs.** Provider helper stderr is written to the runtime log alongside Zig panics. On Linux:
    ```bash

@@ -11,6 +11,8 @@ const headless = @import("headless");
 const platform_paths = @import("platform_paths");
 const app_config = @import("../app/config.zig");
 const keybinds = @import("../app/keybinds.zig");
+const engine_mod = @import("../app/provider_setup_engine.zig");
+const provider_recipes = @import("../app/provider_recipes.zig");
 const palette = @import("palette");
 const platform_runtime = @import("platform_runtime");
 const terminal = @import("../terminal/terminal.zig");
@@ -56,10 +58,9 @@ pub const SETUP_DIR_NAME = "provider-setup";
 
 /// Where "Get Node.js" points; the LTS installers and package-manager notes.
 pub const NODE_DOWNLOAD_URL = "https://nodejs.org/en/download";
-/// One wording for a CLI that is installed but lacks Node.js, shared by the
-/// provider dialog (row, setup view) and Settings > Providers.
-pub const NEEDS_NODE_STATUS = "Needs Node.js";
-pub const NEEDS_NODE_GUIDANCE = "Installed, but Verde runs it with Node.js 18+. Get Node.js (nodejs.org or your package manager), then Check again.";
+/// Plain-language status for a provider that still needs setup before it can run.
+pub const NEEDS_NODE_STATUS = "Not set up";
+pub const NEEDS_NODE_GUIDANCE = "Needs setup before it can run. Choose Set up to finish.";
 
 pub const Status = enum { idle, running, succeeded, failed };
 
@@ -110,7 +111,121 @@ pub const Tool = enum {
     }
 };
 
-/// Dialog names, shared by its rows, its notices, and the welcome screen.
+pub const EnginePhase = engine_mod.Phase;
+pub const EngineFailure = engine_mod.Failure;
+pub const EngineChoice = engine_mod.Choice;
+pub const EngineCodePrompt = engine_mod.CodePrompt;
+pub const EngineSnapshot = engine_mod.Snapshot;
+
+/// Interface to the setup engine (real `provider_setup_engine.Engine` in
+/// production, or a deterministic fake engine in unit tests).
+pub const EngineVTable = struct {
+    start: *const fn (ctx: *anyopaque, provider: Provider) void,
+    snapshot: *const fn (ctx: *anyopaque, arena: std.mem.Allocator) anyerror!EngineSnapshot,
+    choose: *const fn (ctx: *anyopaque, id: []const u8) void,
+    submit_code: *const fn (ctx: *anyopaque, code: []const u8) void,
+    reopen_page: *const fn (ctx: *anyopaque) void,
+    cancel: *const fn (ctx: *anyopaque) void,
+    details: *const fn (ctx: *anyopaque, arena: std.mem.Allocator) anyerror![]const u8,
+    deinit: ?*const fn (ctx: *anyopaque, allocator: std.mem.Allocator) void = null,
+};
+
+pub const EngineHandle = struct {
+    ctx: *anyopaque,
+    vtable: *const EngineVTable,
+
+    pub fn start(self: EngineHandle, provider: Provider) void {
+        self.vtable.start(self.ctx, provider);
+    }
+
+    pub fn snapshot(self: EngineHandle, arena: std.mem.Allocator) !EngineSnapshot {
+        return self.vtable.snapshot(self.ctx, arena);
+    }
+
+    pub fn choose(self: EngineHandle, id: []const u8) void {
+        self.vtable.choose(self.ctx, id);
+    }
+
+    pub fn submitCode(self: EngineHandle, code: []const u8) void {
+        self.vtable.submit_code(self.ctx, code);
+    }
+
+    pub fn reopenPage(self: EngineHandle) void {
+        self.vtable.reopen_page(self.ctx);
+    }
+
+    pub fn cancel(self: EngineHandle) void {
+        self.vtable.cancel(self.ctx);
+    }
+
+    pub fn details(self: EngineHandle, arena: std.mem.Allocator) ![]const u8 {
+        return self.vtable.details(self.ctx, arena);
+    }
+
+    pub fn deinit(self: EngineHandle, allocator: std.mem.Allocator) void {
+        if (self.vtable.deinit) |destroy| destroy(self.ctx, allocator);
+    }
+};
+
+const real_engine_vtable: EngineVTable = .{
+    .start = struct {
+        fn call(ctx: *anyopaque, provider: Provider) void {
+            const eng: *engine_mod.Engine = @ptrCast(@alignCast(ctx));
+            eng.start(provider);
+        }
+    }.call,
+    .snapshot = struct {
+        fn call(ctx: *anyopaque, arena: std.mem.Allocator) anyerror!EngineSnapshot {
+            const eng: *engine_mod.Engine = @ptrCast(@alignCast(ctx));
+            return eng.snapshot(arena);
+        }
+    }.call,
+    .choose = struct {
+        fn call(ctx: *anyopaque, id: []const u8) void {
+            const eng: *engine_mod.Engine = @ptrCast(@alignCast(ctx));
+            eng.choose(id);
+        }
+    }.call,
+    .submit_code = struct {
+        fn call(ctx: *anyopaque, code: []const u8) void {
+            const eng: *engine_mod.Engine = @ptrCast(@alignCast(ctx));
+            eng.submitCode(code);
+        }
+    }.call,
+    .reopen_page = struct {
+        fn call(ctx: *anyopaque) void {
+            const eng: *engine_mod.Engine = @ptrCast(@alignCast(ctx));
+            eng.reopenPage();
+        }
+    }.call,
+    .cancel = struct {
+        fn call(ctx: *anyopaque) void {
+            const eng: *engine_mod.Engine = @ptrCast(@alignCast(ctx));
+            eng.cancel();
+        }
+    }.call,
+    .details = struct {
+        fn call(ctx: *anyopaque, arena: std.mem.Allocator) anyerror![]const u8 {
+            const eng: *engine_mod.Engine = @ptrCast(@alignCast(ctx));
+            return eng.details(arena);
+        }
+    }.call,
+    .deinit = struct {
+        fn call(ctx: *anyopaque, allocator: std.mem.Allocator) void {
+            const eng: *engine_mod.Engine = @ptrCast(@alignCast(ctx));
+            eng.deinit();
+            allocator.destroy(eng);
+        }
+    }.call,
+};
+
+fn createRealEngineHandle(allocator: std.mem.Allocator) !EngineHandle {
+    const eng = try allocator.create(engine_mod.Engine);
+    eng.* = engine_mod.Engine.init(allocator);
+    return .{ .ctx = eng, .vtable = &real_engine_vtable };
+}
+
+/// Dialog names, shared by Settings, notices, and the welcome screen.
 pub fn displayName(provider: Provider) []const u8 {
     return switch (provider) {
         .codex => "Codex",
@@ -124,6 +239,127 @@ pub fn displayName(provider: Provider) []const u8 {
         .muse => "Muse",
         .custom_acp => "Custom ACP agents",
     };
+}
+
+/// Provider name shown wherever people choose, install, or sign in to a
+/// provider (setup dialog, welcome screen, and Settings > Providers).
+/// Titles, chat lists, model names, and message authors keep `displayName`.
+pub fn setupListName(provider: Provider) []const u8 {
+    return switch (provider) {
+        .codex => "Codex (ChatGPT)",
+        .antigravity => "Antigravity (Gemini)",
+        else => displayName(provider),
+    };
+}
+
+/// Whether the setup engine supports installing/setting up `provider` on the
+/// current OS/architecture. Driven purely by the recipe table.
+pub fn isSupportedOnCurrentSystem(provider: Provider) bool {
+    const platform = provider_recipes.Platform.current() orelse return false;
+    return provider_recipes.lookup(provider, platform).isSupported();
+}
+
+/// Whether an engine phase has settled (no active download or sign-in running).
+pub fn isTerminalPhase(phase: EnginePhase) bool {
+    return switch (phase) {
+        .ready, .failed, .cancelled => true,
+        else => false,
+    };
+}
+
+/// Whether the current engine snapshot offers a "Try again" button.
+pub fn canRetryEngine(snap: EngineSnapshot) bool {
+    return switch (snap.phase) {
+        .cancelled => true,
+        .failed => snap.failure != .unsupported,
+        else => false,
+    };
+}
+
+/// Normalized progress fraction `[0, 1]` for the single progress bar.
+pub fn progressFraction(snap: EngineSnapshot) f32 {
+    return switch (snap.phase) {
+        .preparing => 0.10,
+        .downloading => blk: {
+            if (snap.bytes_total) |total| {
+                if (total > 0) {
+                    const ratio: f32 = @as(f32, @floatFromInt(@min(snap.bytes_done, total))) / @as(f32, @floatFromInt(total));
+                    break :blk 0.15 + 0.50 * ratio;
+                }
+            }
+            break :blk 0.35;
+        },
+        .verifying => 0.70,
+        .installing => 0.80,
+        .choosing => 0.82,
+        .opening_sign_in => 0.86,
+        .waiting_for_sign_in => 0.90,
+        .checking => 0.95,
+        .ready => 1.0,
+        .failed, .cancelled => 0.0,
+    };
+}
+
+/// One plain sentence for each failure reason. No jargon ("CLI", "PATH",
+/// "runtime", "MCP", "gateway", "host").
+pub fn failureMessage(failure: ?EngineFailure) []const u8 {
+    return switch (failure orelse .install_failed) {
+        .offline => "No internet connection. Check your connection and try again.",
+        .interrupted => "The download was interrupted before it finished. Try again.",
+        .disk_full => "Not enough free disk space to finish setting up.",
+        .checksum_mismatch => "The downloaded file did not pass verification and was removed.",
+        .install_failed => "Installation did not finish. Open Details to see what happened.",
+        .unsupported => "Not available on this system yet.",
+        .sign_in_cancelled => "Sign-in was cancelled.",
+        .sign_in_timed_out => "Sign-in timed out before it finished.",
+        .sign_in_failed => "Sign-in did not finish. Open Details to see what happened.",
+    };
+}
+
+/// One plain status line for the active setup screen.
+pub fn phaseMessage(name: []const u8, snap: EngineSnapshot, buf: []u8) []const u8 {
+    return switch (snap.phase) {
+        .preparing => "Getting ready\u{2026}",
+        .downloading => blk: {
+            if (snap.bytes_total) |total| {
+                if (total > 0) {
+                    const done_clamped = @min(snap.bytes_done, total);
+                    const pct: u64 = @min((done_clamped * 100) / total, 100);
+                    var done_buf: [32]u8 = undefined;
+                    var total_buf: [32]u8 = undefined;
+                    const done_str = formatBytes(&done_buf, done_clamped);
+                    const total_str = formatBytes(&total_buf, total);
+                    break :blk std.fmt.bufPrint(buf, "Downloading {s}\u{2026} {s} of {s} ({d}%)", .{ name, done_str, total_str, pct }) catch "Downloading\u{2026}";
+                }
+            }
+            if (snap.bytes_done > 0) {
+                var done_buf: [32]u8 = undefined;
+                const done_str = formatBytes(&done_buf, snap.bytes_done);
+                break :blk std.fmt.bufPrint(buf, "Downloading {s}\u{2026} {s}", .{ name, done_str }) catch "Downloading\u{2026}";
+            }
+            break :blk std.fmt.bufPrint(buf, "Downloading {s}\u{2026}", .{name}) catch "Downloading\u{2026}";
+        },
+        .verifying => "Checking the download\u{2026}",
+        .installing => std.fmt.bufPrint(buf, "Installing {s}\u{2026}", .{name}) catch "Installing\u{2026}",
+        .choosing => "Choose how you want to sign in.",
+        .opening_sign_in => "Opening the sign-in page\u{2026}",
+        .waiting_for_sign_in => "Sign in on the page we just opened.",
+        .checking => "Finishing up\u{2026}",
+        .ready => std.fmt.bufPrint(buf, "{s} is ready.", .{name}) catch "Ready.",
+        .cancelled => "Setup was cancelled.",
+        .failed => failureMessage(snap.failure),
+    };
+}
+
+fn formatBytes(buf: []u8, bytes: u64) []const u8 {
+    if (bytes >= 1024 * 1024) {
+        const tenths = (bytes * 10) / (1024 * 1024);
+        return std.fmt.bufPrint(buf, "{d}.{d} MB", .{ tenths / 10, tenths % 10 }) catch "MB";
+    }
+    if (bytes >= 1024) {
+        return std.fmt.bufPrint(buf, "{d} KB", .{bytes / 1024}) catch "KB";
+    }
+    return std.fmt.bufPrint(buf, "{d} B", .{bytes}) catch "B";
 }
 
 pub const Setup = struct {
@@ -185,9 +421,55 @@ pub const Setup = struct {
     device_code_len: usize = 0,
     /// The one Enter that lets a waiting gh go on to poll was sent.
     enter_sent: bool = false,
+    /// Unified setup engine handle (real engine in production, fake in tests).
+    engine: ?EngineHandle = null,
+    /// True while the unified engine-driven setup view is showing.
+    engine_active: bool = false,
+    /// Provider currently being set up by the engine.
+    engine_provider: Provider = .codex,
+    /// Arena holding the latest polled engine snapshot and details copy.
+    engine_arena: ?std.heap.ArenaAllocator = null,
+    engine_snapshot: EngineSnapshot = .{ .provider = .codex, .phase = .preparing },
+    engine_details: []const u8 = "",
+    /// Whether the user expanded the "Details" output panel.
+    details_open: bool = false,
+    /// When the "Copied" feedback on a short sign-in code clears; 0 when idle.
+    user_code_copied_until_ms: i64 = 0,
+    /// Ensures `.ready` triggers completion handling exactly once per run.
+    ready_handled: bool = false,
+    /// Whether the "More" providers section is expanded in the list view.
+    more_expanded: bool = false,
+    /// Test-only home directory override for first-workspace creation (never
+    /// touches the real `$HOME` during tests).
+    first_chat_home_override: ?[]const u8 = null,
+    /// Test-only guard preventing unit tests from spawning real provider
+    /// readiness or model-discovery workers.
+    skip_background_probes_for_test: bool = false,
+    /// Set when onboarding creates the first chat for a provider so the first
+    /// live model catalog response can swap in a model that works for this
+    /// account if the built-in default isn't listed.
+    first_chat_pending_model_provider: ?Provider = null,
 
     pub fn visible(self: *const Setup) bool {
-        return self.dock != null;
+        return self.engine_active or self.dock != null;
+    }
+
+    pub fn setEngineForTesting(self: *Setup, allocator: std.mem.Allocator, handle: EngineHandle) void {
+        if (self.engine) |existing| existing.deinit(allocator);
+        self.engine = handle;
+    }
+
+    fn clearEngineArena(self: *Setup) void {
+        if (self.engine_snapshot.user_code) |code| {
+            // Best-effort zero of arena-owned copy before reset.
+            std.crypto.secureZero(u8, @constCast(code));
+            self.engine_snapshot.user_code = null;
+        }
+        self.engine_snapshot.choices = &.{};
+        self.engine_details = "";
+        if (self.engine_arena) |*arena| {
+            _ = arena.reset(.retain_capacity);
+        }
     }
 
     pub fn note(self: *const Setup, provider: Provider) RowNote {
@@ -252,6 +534,11 @@ pub const Setup = struct {
         for (self.github_probes.items) |entry| allocator.free(entry.profile_id);
         self.github_probes.deinit(allocator);
         self.wipeSignInOutput(allocator);
+        if (self.engine) |handle| handle.deinit(allocator);
+        self.engine = null;
+        self.clearEngineArena();
+        if (self.engine_arena) |*arena| arena.deinit();
+        self.engine_arena = null;
     }
 };
 
@@ -284,16 +571,409 @@ fn protocolProvider(provider: Provider) headless.provider_types.Provider {
     };
 }
 
-/// Opens the setup terminal for `provider` inside the dialog, in Verde's
-/// setup folder (`setupDirAlloc`), running its install or sign-in command.
+/// Starts setting up `provider`. Local providers run through the unified
+/// setup engine; remote targets keep using the remote setup terminal.
 pub fn start(self: anytype, provider: Provider) void {
+    const setup = &self.settings_controller.provider_setup;
+    if (setup.target_profile_id == null) {
+        startEngine(self, provider);
+        return;
+    }
     const missing = readinessSnapshot(self).forProvider(provider) == .missing;
     const shell = commandFor(self, provider, missing) orelse {
-        self.setSidebarNotice("This provider has no installer for this system yet. See the setup guide.");
+        self.setSidebarNotice("Not available on this system yet.");
         self.markDirty();
         return;
     };
     startCommand(self, provider, if (missing) .install else .sign_in, shell);
+}
+
+/// Starts the unified engine-driven setup flow for `provider` on this computer.
+pub fn startEngine(self: anytype, provider: Provider) void {
+    const setup = &self.settings_controller.provider_setup;
+    closeDockOnly(self);
+    if (setup.engine == null) {
+        setup.engine = createRealEngineHandle(self.allocator) catch {
+            self.setSidebarNotice("Could not start setup.");
+            self.markDirty();
+            return;
+        };
+    }
+    if (setup.engine_arena == null) {
+        setup.engine_arena = std.heap.ArenaAllocator.init(self.allocator);
+    }
+    setup.clearEngineArena();
+    setup.engine_active = true;
+    setup.engine_provider = provider;
+    setup.provider = provider;
+    setup.tool = null;
+    setup.details_open = false;
+    setup.user_code_copied_until_ms = 0;
+    setup.ready_handled = false;
+    setup.engine_snapshot = .{ .provider = provider, .phase = .preparing };
+    setup.engine.?.start(provider);
+    _ = refreshEngineSnapshot(setup);
+    self.palette_modal_text_focus = .none;
+    self.markDirty();
+}
+
+/// Re-runs setup for the current engine provider (after a failure or cancel).
+pub fn retryEngine(self: anytype) void {
+    const setup = &self.settings_controller.provider_setup;
+    if (!setup.engine_active) return;
+    const origin = setup.origin_settings;
+    startEngine(self, setup.engine_provider);
+    setup.origin_settings = origin;
+}
+
+/// Selects one of the account/login choices offered during `.choosing`.
+pub fn chooseEngineOption(self: anytype, id: []const u8) void {
+    const setup = &self.settings_controller.provider_setup;
+    if (!setup.engine_active) return;
+    const handle = setup.engine orelse return;
+    handle.choose(id);
+    _ = refreshEngineSnapshot(setup);
+    self.markDirty();
+}
+
+/// Hands a user-pasted code to the active sign-in flow. Never logged.
+pub fn submitEngineCode(self: anytype, code: []const u8) void {
+    const setup = &self.settings_controller.provider_setup;
+    if (!setup.engine_active) return;
+    const trimmed = std.mem.trim(u8, code, &std.ascii.whitespace);
+    if (trimmed.len == 0) return;
+    const handle = setup.engine orelse return;
+    handle.submitCode(trimmed);
+    _ = refreshEngineSnapshot(setup);
+    self.markDirty();
+}
+
+/// Re-opens the active sign-in page in the default browser.
+pub fn reopenEnginePage(self: anytype) void {
+    const setup = &self.settings_controller.provider_setup;
+    if (!setup.engine_active) return;
+    const handle = setup.engine orelse return;
+    handle.reopenPage();
+}
+
+/// Copies the active short user code to the clipboard without logging it.
+pub fn copyEngineUserCode(self: anytype) void {
+    const setup = &self.settings_controller.provider_setup;
+    if (!setup.engine_active) return;
+    const code = setup.engine_snapshot.user_code orelse return;
+    if (self.setClipboardText(code)) {
+        setup.user_code_copied_until_ms = platform_runtime.unixTimestampMs() + COPIED_FEEDBACK_MS;
+    }
+    self.markDirty();
+}
+
+/// Toggles the technical "Details" output view.
+pub fn toggleDetails(self: anytype) void {
+    const setup = &self.settings_controller.provider_setup;
+    if (!setup.engine_active) return;
+    setup.details_open = !setup.details_open;
+    _ = refreshEngineSnapshot(setup);
+    self.markDirty();
+}
+
+/// Cancels an in-progress engine setup, leaving the screen in the cancelled
+/// state so the user can choose "Try again" or "Back".
+pub fn cancelEngine(self: anytype) void {
+    const setup = &self.settings_controller.provider_setup;
+    if (!setup.engine_active) return;
+    if (setup.engine) |handle| handle.cancel();
+    _ = refreshEngineSnapshot(setup);
+    self.markDirty();
+}
+
+/// Closes the engine setup screen and returns to the provider list (or
+/// Settings > Providers if launched from there).
+pub fn exitEngineView(self: anytype) void {
+    const setup = &self.settings_controller.provider_setup;
+    if (!setup.engine_active) return;
+    if (!isTerminalPhase(setup.engine_snapshot.phase)) {
+        if (setup.engine) |handle| handle.cancel();
+    }
+    const origin_settings = setup.origin_settings;
+    setup.engine_active = false;
+    setup.details_open = false;
+    setup.ready_handled = false;
+    setup.origin_settings = false;
+    setup.user_code_copied_until_ms = 0;
+    setup.clearEngineArena();
+    if (origin_settings) {
+        self.dismissProviderOnboarding();
+        self.openSettingsToCategory(.providers);
+    }
+    self.markDirty();
+}
+
+fn refreshEngineSnapshot(setup: *Setup) bool {
+    const handle = setup.engine orelse return false;
+    if (setup.engine_arena == null) return false;
+    const prev_phase = setup.engine_snapshot.phase;
+    const prev_failure = setup.engine_snapshot.failure;
+    const prev_done = setup.engine_snapshot.bytes_done;
+    const prev_total = setup.engine_snapshot.bytes_total;
+    const prev_choices = setup.engine_snapshot.choices.len;
+    const prev_reopen = setup.engine_snapshot.can_reopen_page;
+    const prev_code_prompt = setup.engine_snapshot.code_prompt;
+    const prev_expects_pasted_code = setup.engine_snapshot.expects_pasted_code;
+    const prev_has_user_code = setup.engine_snapshot.user_code != null;
+    const prev_details_len = setup.engine_details.len;
+
+    setup.clearEngineArena();
+    const arena = setup.engine_arena.?.allocator();
+    const snap = handle.snapshot(arena) catch return false;
+    setup.engine_snapshot = snap;
+    if (setup.details_open) {
+        setup.engine_details = handle.details(arena) catch "";
+    }
+
+    return snap.phase != prev_phase or
+        snap.failure != prev_failure or
+        snap.bytes_done != prev_done or
+        snap.bytes_total != prev_total or
+        snap.choices.len != prev_choices or
+        snap.can_reopen_page != prev_reopen or
+        snap.code_prompt != prev_code_prompt or
+        snap.expects_pasted_code != prev_expects_pasted_code or
+        (snap.user_code != null) != prev_has_user_code or
+        setup.engine_details.len != prev_details_len;
+}
+
+pub const FIRST_WORKSPACE_NAME = "Verde";
+
+/// Creates or reuses the first workspace folder inside `home_dir`.
+///
+/// Reuses an existing `Verde` folder (matched case-insensitively so macOS
+/// `verde` and `Verde` are treated as the same folder) only if it is an empty
+/// real directory (not a file, symlink, or non-empty directory) and not already
+/// open. Otherwise creates the next free `Verde-2`, `Verde-3`, ... folder.
+pub fn ensureFirstWorkspaceDirAlloc(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    home_dir: []const u8,
+    existing_project_paths: []const []const u8,
+) ![]u8 {
+    const clean_home = trimTrailingSeparators(home_dir);
+    if (clean_home.len == 0) return error.FileNotFound;
+    var home = try std.Io.Dir.openDirAbsolute(io, clean_home, .{ .iterate = true });
+    defer home.close(io);
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var existing_names: std.ArrayList([]const u8) = .empty;
+    var it = home.iterate();
+    while (try it.next(io)) |entry| {
+        try existing_names.append(arena, try arena.dupe(u8, entry.name));
+    }
+
+    // Suffix 1: "Verde" — reuse ONLY when a single case-insensitive match is an
+    // empty real directory (never a file, symlink, or non-empty folder).
+    var base_matches: std.ArrayList([]const u8) = .empty;
+    for (existing_names.items) |name| {
+        if (std.ascii.eqlIgnoreCase(name, FIRST_WORKSPACE_NAME)) {
+            try base_matches.append(arena, name);
+        }
+    }
+    if (base_matches.items.len == 0) {
+        const candidate_path = try std.fs.path.join(arena, &.{ clean_home, FIRST_WORKSPACE_NAME });
+        if (!pathTakenByProject(existing_project_paths, candidate_path)) {
+            if (home.createDir(io, FIRST_WORKSPACE_NAME, .default_dir)) |_| {
+                return try realPathChildDupeAlloc(allocator, io, home, FIRST_WORKSPACE_NAME);
+            } else |err| switch (err) {
+                error.PathAlreadyExists => {},
+                else => return err,
+            }
+        }
+    } else if (base_matches.items.len == 1) {
+        const matched = base_matches.items[0];
+        if (isEmptyRealDir(io, home, matched)) {
+            const resolved = try realPathChildDupeAlloc(allocator, io, home, matched);
+            errdefer allocator.free(resolved);
+            if (!pathTakenByProject(existing_project_paths, resolved)) return resolved;
+            allocator.free(resolved);
+        }
+    }
+
+    // Suffix 2..99: pick the first free "Verde-N" (case-insensitive check).
+    var suffix: usize = 2;
+    while (suffix < 100) : (suffix += 1) {
+        var name_buf: [32]u8 = undefined;
+        const candidate_name = std.fmt.bufPrint(&name_buf, "{s}-{d}", .{ FIRST_WORKSPACE_NAME, suffix }) catch continue;
+        const name_exists = for (existing_names.items) |name| {
+            if (std.ascii.eqlIgnoreCase(name, candidate_name)) break true;
+        } else false;
+        if (name_exists) continue;
+
+        const candidate_path = try std.fs.path.join(arena, &.{ clean_home, candidate_name });
+        if (pathTakenByProject(existing_project_paths, candidate_path)) continue;
+
+        home.createDir(io, candidate_name, .default_dir) catch |err| switch (err) {
+            error.PathAlreadyExists => continue,
+            else => return err,
+        };
+        return try realPathChildDupeAlloc(allocator, io, home, candidate_name);
+    }
+    return error.PathAlreadyExists;
+}
+
+fn realPathChildDupeAlloc(allocator: std.mem.Allocator, io: std.Io, parent: std.Io.Dir, name: []const u8) ![]u8 {
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try parent.realPathFile(io, name, &buf);
+    return try allocator.dupe(u8, buf[0..len]);
+}
+
+fn trimTrailingSeparators(path: []const u8) []const u8 {
+    if (path.len <= 1) return path;
+    const trimmed = std.mem.trimEnd(u8, path, "/\\");
+    return if (trimmed.len == 0) path[0..1] else trimmed;
+}
+
+fn pathTakenByProject(existing_project_paths: []const []const u8, candidate: []const u8) bool {
+    const clean_candidate = trimTrailingSeparators(candidate);
+    for (existing_project_paths) |existing| {
+        const clean_existing = trimTrailingSeparators(existing);
+        if (std.ascii.eqlIgnoreCase(clean_existing, clean_candidate)) return true;
+    }
+    return false;
+}
+
+fn isEmptyRealDir(io: std.Io, parent: std.Io.Dir, name: []const u8) bool {
+    var sub = parent.openDir(io, name, .{ .iterate = true, .follow_symlinks = false }) catch return false;
+    defer sub.close(io);
+    var sub_it = sub.iterate();
+    const first = sub_it.next(io) catch return false;
+    return first == null;
+}
+
+fn setReadyNotice(self: anytype, provider: Provider) void {
+    var notice_buf: [96]u8 = undefined;
+    const notice = std.fmt.bufPrint(&notice_buf, "{s} is ready.", .{displayName(provider)}) catch "Ready.";
+    self.setSidebarNotice(notice);
+}
+
+fn configureFirstChatThread(self: anytype, thread: anytype, provider: Provider) void {
+    if (thread.model_ref) |previous| self.allocator.free(previous);
+    if (thread.provider_thread_id) |previous| self.allocator.free(previous);
+    if (thread.opencode_reasoning_variant) |previous| self.allocator.free(previous);
+    thread.provider = provider;
+    thread.provider_thread_id = null;
+    thread.model_ref = self.allocator.dupeSentinel(u8, self.cachedDefaultModelRefForProvider(provider), 0) catch null;
+    thread.reasoning_effort = null;
+    thread.opencode_reasoning_variant = null;
+    thread.fast_mode = .off;
+    self.settings_controller.provider_setup.first_chat_pending_model_provider = provider;
+    if (@hasField(@TypeOf(self.*), "app_config")) {
+        const ChatProvider = @TypeOf(self.app_config.new_chat_provider);
+        self.app_config.last_chat_provider = std.meta.stringToEnum(ChatProvider, @tagName(provider));
+    }
+    if (@hasField(@TypeOf(self.*), "composer_controller")) {
+        self.composer_controller.model_picker.invalidateItems();
+    }
+    if (self.settings_controller.provider_setup.skip_background_probes_for_test) return;
+    switch (provider) {
+        .claude => self.startClaudeModelOptionsRefresh(),
+        .codex => self.startCodexModelOptionsRefresh(),
+        .cursor => self.startCursorModelOptionsRefresh(),
+        .opencode => self.startOpencodeModelOptionsRefresh(),
+        .pi => self.startPiModelOptionsRefresh(),
+        .fx => self.startFxModelOptionsRefresh(),
+        .antigravity => self.startAntigravityModelOptionsRefresh(),
+        .grok => self.startGrokModelOptionsRefresh(),
+        .muse => self.startMuseModelOptionsRefresh(),
+        .custom_acp => {},
+    }
+}
+
+fn openFirstWorkspaceAfterSetup(self: anytype, provider: Provider) void {
+    const setup = &self.settings_controller.provider_setup;
+    const owned_home: ?[]u8 = if (setup.first_chat_home_override == null)
+        platform_paths.userHome(self.allocator) catch null
+    else
+        null;
+    defer if (owned_home) |path| self.allocator.free(path);
+
+    const home_dir = setup.first_chat_home_override orelse owned_home orelse {
+        self.setSidebarNotice("Could not create a Verde folder in your home folder. Choose a folder to start chatting.");
+        self.markDirty();
+        return;
+    };
+
+    var threaded: std.Io.Threaded = .init(self.allocator, .{});
+    defer threaded.deinit();
+    const folder_path = ensureFirstWorkspaceDirAlloc(self.allocator, threaded.io(), home_dir, &.{}) catch |err| {
+        log.warn("failed to create first workspace folder: {s}", .{@errorName(err)});
+        self.setSidebarNotice("Could not create a Verde folder in your home folder. Choose a folder to start chatting.");
+        self.markDirty();
+        return;
+    };
+    defer self.allocator.free(folder_path);
+
+    const created = self.createProjectFromPath(folder_path) catch |err| {
+        log.warn("failed to open first workspace: {s}", .{@errorName(err)});
+        self.setSidebarNotice("Could not open your Verde folder. Choose a folder to start chatting.");
+        self.markDirty();
+        return;
+    };
+    if (created.index < self.project_controller.projects.items.len) {
+        const project = &self.project_controller.projects.items[created.index];
+        if (project.threads.items.len > 0) {
+            configureFirstChatThread(self, &project.threads.items[0], provider);
+        }
+    }
+    self.requestComposerFocus();
+    setReadyNotice(self, provider);
+    self.markDirty();
+}
+
+fn pollEngine(self: anytype, now_ms: i64) void {
+    const setup = &self.settings_controller.provider_setup;
+    if (setup.user_code_copied_until_ms != 0 and now_ms >= setup.user_code_copied_until_ms) {
+        setup.user_code_copied_until_ms = 0;
+        self.markDirty();
+    }
+    if (!setup.engine_active) return;
+    if (refreshEngineSnapshot(setup)) self.markDirty();
+
+    if (setup.engine_snapshot.phase == .ready and !setup.ready_handled) {
+        setup.ready_handled = true;
+        const provider = setup.engine_provider;
+        const origin_settings = setup.origin_settings;
+        setup.engine_active = false;
+        setup.details_open = false;
+        setup.origin_settings = false;
+        setup.user_code_copied_until_ms = 0;
+        setup.clearEngineArena();
+
+        if (@hasField(@TypeOf(self.*), "provider_controller")) {
+            self.provider_controller.readiness.mutex.lock();
+            self.provider_controller.readiness.snapshot.setForProvider(provider, .ready);
+            self.provider_controller.readiness.mutex.unlock();
+            if (provider == .opencode) {
+                self.provider_controller.refreshOpencodeFreeModel(self.allocator);
+            }
+        }
+        if (!setup.skip_background_probes_for_test) {
+            _ = self.requestFreshProviderReadinessCheck();
+        }
+        self.dismissProviderOnboarding();
+        if (origin_settings) {
+            self.openSettingsToCategory(.providers);
+            setReadyNotice(self, provider);
+            self.markDirty();
+            return;
+        }
+        if (@hasField(@TypeOf(self.*), "project_controller") and self.project_controller.projects.items.len == 0) {
+            openFirstWorkspaceAfterSetup(self, provider);
+            return;
+        }
+        setReadyNotice(self, provider);
+        self.markDirty();
+    }
 }
 
 /// Runs `shell` for `provider` in the dialog's setup terminal. Settings uses
@@ -363,8 +1043,25 @@ fn setupDirAlloc(allocator: std.mem.Allocator, pref_path: []const u8) ![]u8 {
     return platform_paths.userHome(allocator) catch allocator.dupe(u8, "/");
 }
 
-/// Returns to the provider list. A command still running is stopped.
+/// Returns to the provider list. Any running setup or command is stopped.
 pub fn close(self: anytype) void {
+    const setup = &self.settings_controller.provider_setup;
+    if (setup.engine_active) {
+        if (!isTerminalPhase(setup.engine_snapshot.phase)) {
+            if (setup.engine) |handle| handle.cancel();
+        }
+        setup.engine_active = false;
+        setup.details_open = false;
+        setup.ready_handled = false;
+        setup.origin_settings = false;
+        setup.user_code_copied_until_ms = 0;
+        setup.clearEngineArena();
+        self.markDirty();
+    }
+    closeDockOnly(self);
+}
+
+fn closeDockOnly(self: anytype) void {
     const setup = &self.settings_controller.provider_setup;
     const dock = setup.dock orelse return;
     setup.dock = null;
@@ -429,6 +1126,7 @@ pub fn poll(self: anytype, now_ms: i64) void {
         self.markDirty();
     }
     syncTarget(self);
+    pollEngine(self, now_ms);
     pollChain(self);
     pollRemoteCommand(self, now_ms);
     pollSignInOutput(setup);
@@ -672,9 +1370,16 @@ pub fn openGithubForRuntime(self: anytype, profile_id: []const u8, missing: bool
     self.markDirty();
 }
 
-/// Back / Not now / Escape from the setup view: returns to where the flow
-/// started, Settings > Machines or the provider list.
+/// Back / Cancel / Escape from the setup view: if the user cancels an active
+/// engine setup, cancel the engine and go straight back to the provider list
+/// (or Settings > Providers). The cancelled state with "Try again" is only
+/// shown when setup stops on its own without the user clicking Cancel.
 pub fn back(self: anytype) void {
+    const setup = &self.settings_controller.provider_setup;
+    if (setup.engine_active) {
+        exitEngineView(self);
+        return;
+    }
     finishFlow(self);
 }
 
@@ -832,8 +1537,9 @@ fn syncTarget(self: anytype) void {
     const sc = &self.settings_controller;
     const setup = &sc.provider_setup;
     // A command keeps the machine it started on.
-    if (setup.dock != null) return;
+    if (setup.visible()) return;
     if (!sc.provider_onboarding_visible) {
+        setup.more_expanded = false;
         if (setup.pin != .auto) setPin(self, .auto, null);
         setTarget(self, null);
         return;
@@ -1625,4 +2331,336 @@ test "setup rank prefers ready, then installed, then missing" {
     // Still-checking providers are neither ranked down nor counted installed.
     try std.testing.expectEqual(@as(u8, 0), snapshot.setupRank(.opencode));
     try std.testing.expect(!snapshot.installedForProvider(.opencode));
+}
+
+test "engine phase and failure messages use plain language without jargon" {
+    const forbidden = [_][]const u8{ "CLI", "PATH", "runtime", "MCP", "gateway", "host" };
+    for (std.enums.values(EngineFailure)) |failure| {
+        const msg = failureMessage(failure);
+        try std.testing.expect(msg.len > 0);
+        for (forbidden) |word| {
+            try std.testing.expect(std.mem.indexOf(u8, msg, word) == null);
+        }
+    }
+    var buf: [160]u8 = undefined;
+    for (std.enums.values(EnginePhase)) |phase| {
+        const snap: EngineSnapshot = .{
+            .provider = .claude,
+            .phase = phase,
+            .failure = if (phase == .failed) .offline else null,
+            .bytes_done = 5 * 1024 * 1024,
+            .bytes_total = 20 * 1024 * 1024,
+        };
+        const msg = phaseMessage("Claude", snap, &buf);
+        try std.testing.expect(msg.len > 0);
+        for (forbidden) |word| {
+            try std.testing.expect(std.mem.indexOf(u8, msg, word) == null);
+        }
+    }
+    try std.testing.expect(canRetryEngine(.{ .provider = .claude, .phase = .failed, .failure = .offline }));
+    try std.testing.expect(canRetryEngine(.{ .provider = .claude, .phase = .cancelled }));
+    try std.testing.expect(!canRetryEngine(.{ .provider = .claude, .phase = .failed, .failure = .unsupported }));
+    try std.testing.expect(progressFraction(.{ .provider = .claude, .phase = .downloading, .bytes_done = 10, .bytes_total = 20 }) > progressFraction(.{ .provider = .claude, .phase = .preparing }));
+}
+
+test "shared setup flow drives every phase through the engine interface" {
+    const FakeEngine = struct {
+        const Self = @This();
+        snap: EngineSnapshot = .{ .provider = .opencode, .phase = .preparing },
+        details_text: []const u8 = "step 1 ok\nstep 2 ok",
+        starts: usize = 0,
+        last_provider: ?Provider = null,
+        last_choice: ?[]const u8 = null,
+        last_code_len: usize = 0,
+        reopens: usize = 0,
+        cancels: usize = 0,
+
+        fn handle(self: *Self) EngineHandle {
+            return .{
+                .ctx = self,
+                .vtable = &.{
+                    .start = struct {
+                        fn f(raw: *anyopaque, provider: Provider) void {
+                            const s: *Self = @ptrCast(@alignCast(raw));
+                            s.starts += 1;
+                            s.last_provider = provider;
+                            s.snap = .{ .provider = provider, .phase = .preparing };
+                        }
+                    }.f,
+                    .snapshot = struct {
+                        fn f(raw: *anyopaque, arena: std.mem.Allocator) anyerror!EngineSnapshot {
+                            const s: *Self = @ptrCast(@alignCast(raw));
+                            var out = s.snap;
+                            if (s.snap.choices.len > 0) {
+                                const copied = try arena.alloc(EngineChoice, s.snap.choices.len);
+                                for (s.snap.choices, copied) |c, *dst| {
+                                    dst.* = .{ .id = try arena.dupe(u8, c.id), .label = try arena.dupe(u8, c.label) };
+                                }
+                                out.choices = copied;
+                            }
+                            if (s.snap.user_code) |code| out.user_code = try arena.dupe(u8, code);
+                            return out;
+                        }
+                    }.f,
+                    .choose = struct {
+                        fn f(raw: *anyopaque, id: []const u8) void {
+                            const s: *Self = @ptrCast(@alignCast(raw));
+                            s.last_choice = id;
+                            s.snap.phase = .opening_sign_in;
+                            s.snap.choices = &.{};
+                        }
+                    }.f,
+                    .submit_code = struct {
+                        fn f(raw: *anyopaque, code: []const u8) void {
+                            const s: *Self = @ptrCast(@alignCast(raw));
+                            s.last_code_len = code.len;
+                            s.snap.code_prompt = .never;
+                            s.snap.phase = .checking;
+                        }
+                    }.f,
+                    .reopen_page = struct {
+                        fn f(raw: *anyopaque) void {
+                            const s: *Self = @ptrCast(@alignCast(raw));
+                            s.reopens += 1;
+                        }
+                    }.f,
+                    .cancel = struct {
+                        fn f(raw: *anyopaque) void {
+                            const s: *Self = @ptrCast(@alignCast(raw));
+                            s.cancels += 1;
+                            s.snap.phase = .cancelled;
+                            s.snap.failure = null;
+                        }
+                    }.f,
+                    .details = struct {
+                        fn f(raw: *anyopaque, arena: std.mem.Allocator) anyerror![]const u8 {
+                            const s: *Self = @ptrCast(@alignCast(raw));
+                            return arena.dupe(u8, s.details_text);
+                        }
+                    }.f,
+                },
+            };
+        }
+    };
+
+    const FakeApp = struct {
+        allocator: std.mem.Allocator = std.testing.allocator,
+        settings_controller: struct {
+            provider_setup: Setup = .{},
+            provider_onboarding_visible: bool = true,
+            modal_visible: bool = false,
+        } = .{},
+        palette_modal_text_focus: enum { none } = .none,
+        runtime_service: ?*NoLane = null,
+        dismissed: usize = 0,
+        readiness_requests: usize = 0,
+        dirty: usize = 0,
+        clipboard_copied: usize = 0,
+        last_notice: [128]u8 = @splat(0),
+        last_notice_len: usize = 0,
+
+        pub fn markDirty(self: *@This()) void {
+            self.dirty += 1;
+        }
+        pub fn dismissProviderOnboarding(self: *@This()) void {
+            self.dismissed += 1;
+            self.settings_controller.provider_onboarding_visible = false;
+        }
+        pub fn openSettingsToCategory(_: *@This(), _: anytype) void {}
+        pub fn requestFreshProviderReadinessCheck(self: *@This()) u32 {
+            self.readiness_requests += 1;
+            return @intCast(self.readiness_requests);
+        }
+        pub fn setSidebarNotice(self: *@This(), text: []const u8) void {
+            const n = @min(text.len, self.last_notice.len);
+            @memcpy(self.last_notice[0..n], text[0..n]);
+            self.last_notice_len = n;
+        }
+        pub fn setClipboardText(self: *@This(), _: []const u8) bool {
+            self.clipboard_copied += 1;
+            return true;
+        }
+    };
+
+    var fake_engine: FakeEngine = .{};
+    var app: FakeApp = .{};
+    defer app.settings_controller.provider_setup.deinit(std.testing.allocator);
+    app.settings_controller.provider_setup.setEngineForTesting(std.testing.allocator, fake_engine.handle());
+
+    // Start setup for a provider via the generic flow.
+    startEngine(&app, .opencode);
+    try std.testing.expectEqual(@as(usize, 1), fake_engine.starts);
+    try std.testing.expectEqual(Provider.opencode, fake_engine.last_provider.?);
+    try std.testing.expect(app.settings_controller.provider_setup.visible());
+    try std.testing.expect(app.settings_controller.provider_setup.engine_active);
+
+    // Download progress updates snapshot.
+    fake_engine.snap = .{ .provider = .opencode, .phase = .downloading, .bytes_done = 512 * 1024, .bytes_total = 2 * 1024 * 1024 };
+    pollEngine(&app, 100);
+    try std.testing.expectEqual(EnginePhase.downloading, app.settings_controller.provider_setup.engine_snapshot.phase);
+    try std.testing.expectEqual(@as(u64, 512 * 1024), app.settings_controller.provider_setup.engine_snapshot.bytes_done);
+
+    // Choosing phase passes user choice back to engine.
+    const choices = [_]EngineChoice{
+        .{ .id = "anthropic", .label = "Claude (Anthropic)" },
+        .{ .id = "openai", .label = "ChatGPT / OpenAI" },
+    };
+    fake_engine.snap = .{ .provider = .opencode, .phase = .choosing, .choices = &choices };
+    pollEngine(&app, 200);
+    try std.testing.expectEqual(@as(usize, 2), app.settings_controller.provider_setup.engine_snapshot.choices.len);
+    chooseEngineOption(&app, "anthropic");
+    try std.testing.expectEqualStrings("anthropic", fake_engine.last_choice.?);
+
+    // Sign-in extras: reopen page, copy user code, submit pasted code, toggle details.
+    fake_engine.snap = .{
+        .provider = .opencode,
+        .phase = .waiting_for_sign_in,
+        .can_reopen_page = true,
+        .user_code = "ABCD-1234",
+        .code_prompt = .sometimes,
+    };
+    pollEngine(&app, 300);
+    reopenEnginePage(&app);
+    try std.testing.expectEqual(@as(usize, 1), fake_engine.reopens);
+    copyEngineUserCode(&app);
+    try std.testing.expectEqual(@as(usize, 1), app.clipboard_copied);
+    toggleDetails(&app);
+    try std.testing.expectEqualStrings("step 1 ok\nstep 2 ok", app.settings_controller.provider_setup.engine_details);
+    submitEngineCode(&app, "  sample-code  ");
+    try std.testing.expectEqual(@as(usize, "sample-code".len), fake_engine.last_code_len);
+
+    // If setup stops on its own without the user clicking Cancel, stay on screen with Try again.
+    fake_engine.snap.phase = .cancelled;
+    pollEngine(&app, 400);
+    try std.testing.expect(app.settings_controller.provider_setup.engine_active);
+    try std.testing.expectEqual(EnginePhase.cancelled, app.settings_controller.provider_setup.engine_snapshot.phase);
+
+    // Retry restarts setup; user pressing Cancel/Back goes straight back to the list.
+    retryEngine(&app);
+    try std.testing.expectEqual(@as(usize, 2), fake_engine.starts);
+    back(&app);
+    try std.testing.expectEqual(@as(usize, 1), fake_engine.cancels);
+    try std.testing.expect(!app.settings_controller.provider_setup.engine_active);
+
+    // Restarting and reaching `.ready` closes onboarding and refreshes readiness.
+    startEngine(&app, .opencode);
+    try std.testing.expectEqual(@as(usize, 3), fake_engine.starts);
+    fake_engine.snap = .{ .provider = .opencode, .phase = .ready };
+    pollEngine(&app, 500);
+    try std.testing.expect(!app.settings_controller.provider_setup.engine_active);
+    try std.testing.expectEqual(@as(usize, 1), app.dismissed);
+    try std.testing.expectEqual(@as(usize, 1), app.readiness_requests);
+    try std.testing.expectEqualStrings("OpenCode is ready.", app.last_notice[0..app.last_notice_len]);
+}
+
+test "ensureFirstWorkspaceDirAlloc creates Verde, reuses only empty Verde, and avoids collisions" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Fresh temp home -> creates <home>/Verde.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const home = buf[0..try tmp.dir.realPath(io, &buf)];
+
+        const created = try ensureFirstWorkspaceDirAlloc(allocator, io, home, &.{});
+        defer allocator.free(created);
+        try std.testing.expectEqualStrings("Verde", std.fs.path.basename(created));
+        try std.testing.expect(std.mem.startsWith(u8, created, home));
+    }
+
+    // 2. Existing empty Verde -> reuses <home>/Verde without creating Verde-2.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDir(io, "Verde", .default_dir);
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const home = buf[0..try tmp.dir.realPath(io, &buf)];
+
+        const reused = try ensureFirstWorkspaceDirAlloc(allocator, io, home, &.{});
+        defer allocator.free(reused);
+        try std.testing.expectEqualStrings("Verde", std.fs.path.basename(reused));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "Verde-2", .{}));
+    }
+
+    // 3. Existing non-empty Verde -> picks Verde-2 and leaves Verde untouched.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDir(io, "Verde", .default_dir);
+        try tmp.dir.writeFile(io, .{ .sub_path = "Verde/notes.txt", .data = "user files" });
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const home = buf[0..try tmp.dir.realPath(io, &buf)];
+
+        const created = try ensureFirstWorkspaceDirAlloc(allocator, io, home, &.{});
+        defer allocator.free(created);
+        try std.testing.expectEqualStrings("Verde-2", std.fs.path.basename(created));
+        try tmp.dir.access(io, "Verde/notes.txt", .{});
+    }
+
+    // 4. Existing file named Verde -> picks Verde-2.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(io, .{ .sub_path = "Verde", .data = "not a folder" });
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const home = buf[0..try tmp.dir.realPath(io, &buf)];
+
+        const created = try ensureFirstWorkspaceDirAlloc(allocator, io, home, &.{});
+        defer allocator.free(created);
+        try std.testing.expectEqualStrings("Verde-2", std.fs.path.basename(created));
+    }
+
+    // 5. Case-insensitive collision (macOS `verde` with files) -> picks Verde-2;
+    //    and skips existing `verde-2` too -> picks Verde-3.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDir(io, "verde", .default_dir);
+        try tmp.dir.writeFile(io, .{ .sub_path = "verde/project.txt", .data = "mine" });
+        try tmp.dir.createDir(io, "verde-2", .default_dir);
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const home = buf[0..try tmp.dir.realPath(io, &buf)];
+
+        const created = try ensureFirstWorkspaceDirAlloc(allocator, io, home, &.{});
+        defer allocator.free(created);
+        try std.testing.expectEqualStrings("Verde-3", std.fs.path.basename(created));
+    }
+
+    // 6. Symlink named Verde -> never followed or reused, picks Verde-2.
+    if (builtin.os.tag != .windows) {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDir(io, "other-empty", .default_dir);
+        try tmp.dir.symLink(io, "other-empty", "Verde", .{ .is_directory = true });
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const home = buf[0..try tmp.dir.realPath(io, &buf)];
+
+        const created = try ensureFirstWorkspaceDirAlloc(allocator, io, home, &.{});
+        defer allocator.free(created);
+        try std.testing.expectEqualStrings("Verde-2", std.fs.path.basename(created));
+    }
+
+    // 7. Uncreatable home path -> returns error cleanly.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(io, .{ .sub_path = "not-a-dir", .data = "x" });
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const root = buf[0..try tmp.dir.realPath(io, &buf)];
+        const bad_home = try std.fs.path.join(allocator, &.{ root, "not-a-dir" });
+        defer allocator.free(bad_home);
+
+        try std.testing.expectError(error.NotDir, ensureFirstWorkspaceDirAlloc(allocator, io, bad_home, &.{}));
+    }
+}
+
+test "setupListName pairs Codex and Antigravity with consumer brands while displayName stays short" {
+    try std.testing.expectEqualStrings("Codex (ChatGPT)", setupListName(.codex));
+    try std.testing.expectEqualStrings("Antigravity (Gemini)", setupListName(.antigravity));
+    try std.testing.expectEqualStrings("Claude Code", setupListName(.claude));
+    try std.testing.expectEqualStrings("Cursor", setupListName(.cursor));
+    try std.testing.expectEqualStrings("Codex", displayName(.codex));
+    try std.testing.expectEqualStrings("Antigravity", displayName(.antigravity));
 }

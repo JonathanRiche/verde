@@ -3076,6 +3076,7 @@ fn syncWindowTextInput(window: *palette.platform.Window, state: *AppState) void 
         state.composer_controller.runtime_picker.isOpen() or
         state.browser_controller.address_focused or
         state.palette_modal_text_focus != .none or
+        onboarding_ui.wantsTextInput(state) or
         side_panel_ui.wantsTextInput(state) or
         @import("ui/needs_you_view.zig").wantsTextInput() or
         agent_prompt_popover_ui.wantsTextInput() or

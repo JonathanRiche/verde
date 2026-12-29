@@ -111,6 +111,25 @@ pub fn shouldOffer(platform_supported: bool, completed: bool, snoozed: bool, oth
     return platform_supported and !completed and !snoozed and !other_dialog_visible and !settings_open and startup_settled;
 }
 
+/// True when `path` is one of macOS's protected home folders (`~/Documents`,
+/// `~/Desktop`, `~/Downloads`) or lives inside one. Matching is
+/// case-insensitive because macOS home volumes usually are.
+pub fn pathNeedsFolderAccess(home: []const u8, path: []const u8) bool {
+    const clean_home = std.mem.trimEnd(u8, home, "/\\");
+    const clean_path = std.mem.trimEnd(u8, path, "/\\");
+    if (clean_home.len == 0 or clean_path.len <= clean_home.len) return false;
+    if (!std.ascii.eqlIgnoreCase(clean_path[0..clean_home.len], clean_home)) return false;
+    const sep = clean_path[clean_home.len];
+    if (sep != '/' and sep != '\\') return false;
+    const rest = clean_path[clean_home.len + 1 ..];
+    const seg_end = std.mem.indexOfAny(u8, rest, "/\\") orelse rest.len;
+    const segment = rest[0..seg_end];
+    for (FOLDERS) |folder| {
+        if (std.ascii.eqlIgnoreCase(segment, folder.homeSubpath())) return true;
+    }
+    return false;
+}
+
 /// Opens and lists `home/<folder>`: the access macOS gates behind the
 /// prompt. Blocks while the prompt is up.
 pub fn probe(io: std.Io, home: []const u8, folder: Folder) Status {
@@ -220,4 +239,18 @@ test "queued folders are taken lowest first and only once" {
     try std.testing.expectEqual(@as(?Folder, .documents), takePending());
     try std.testing.expectEqual(@as(?Folder, .downloads), takePending());
     try std.testing.expectEqual(@as(?Folder, null), takePending());
+}
+
+test "pathNeedsFolderAccess matches only protected home folders and their descendants" {
+    const home = "/Users/alex";
+    try std.testing.expect(pathNeedsFolderAccess(home, "/Users/alex/Documents"));
+    try std.testing.expect(pathNeedsFolderAccess(home, "/Users/alex/Documents/my-app"));
+    try std.testing.expect(pathNeedsFolderAccess(home, "/users/alex/documents/sub"));
+    try std.testing.expect(pathNeedsFolderAccess(home, "/Users/alex/Desktop"));
+    try std.testing.expect(pathNeedsFolderAccess(home, "/Users/alex/Downloads/archive"));
+    try std.testing.expect(!pathNeedsFolderAccess(home, "/Users/alex/Verde"));
+    try std.testing.expect(!pathNeedsFolderAccess(home, "/Users/alex/Documents-backup"));
+    try std.testing.expect(!pathNeedsFolderAccess(home, "/Users/alex"));
+    try std.testing.expect(!pathNeedsFolderAccess(home, "/tmp/Documents"));
+    try std.testing.expect(!pathNeedsFolderAccess("", "/Documents"));
 }

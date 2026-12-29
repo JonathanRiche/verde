@@ -5,12 +5,16 @@
 
 const std = @import("std");
 const zqlite = @import("zqlite");
+const platform_paths = @import("platform_paths");
 const process_env = @import("../platform/env.zig");
+const provider_recipes = @import("../app/provider_recipes.zig");
 
 const PROBE_DEADLINE_MS: i64 = 3_000;
 const OUTPUT_LIMIT: usize = 4096;
 const MAX_AUTH_FILE_BYTES: usize = 1024 * 1024;
+const MAX_FREE_MARKER_BYTES: usize = 256;
 const OPENCODE_DB_BUSY_TIMEOUT_MS: c_int = 500;
+pub const OPENCODE_FREE_MARKER_FILENAME = "opencode-free-accepted";
 
 pub const State = enum { signed_in, signed_out, unknown };
 
@@ -50,16 +54,63 @@ fn codexStatusFromOutput(code: u8, stdout: []const u8, stderr: []const u8) State
     return .unknown;
 }
 
+/// Path to Verde's user opt-in marker for OpenCode's keyless free start
+/// (`<Verde data dir>/opencode-free-accepted`), written only when the user
+/// explicitly picks "Start free, no account" in onboarding.
+pub fn opencodeFreeMarkerPathAlloc(allocator: std.mem.Allocator) ![]u8 {
+    const data_dir = try platform_paths.localDataDir(allocator, "verde", "Native");
+    defer allocator.free(data_dir);
+    return std.fs.path.join(allocator, &.{ data_dir, OPENCODE_FREE_MARKER_FILENAME });
+}
+
+/// Reads the recorded free model ID (e.g. `opencode/deepseek-v4.1-flash-free`)
+/// from `marker_path`. Returns `null` when missing, empty, or malformed.
+pub fn readOpencodeFreeModelAtAlloc(allocator: std.mem.Allocator, marker_path: []const u8) ?[]u8 {
+    if (marker_path.len == 0) return null;
+    var threaded = std.Io.Threaded.init_single_threaded;
+    const raw = std.Io.Dir.cwd().readFileAlloc(threaded.io(), marker_path, allocator, .limited(MAX_FREE_MARKER_BYTES)) catch return null;
+    defer allocator.free(raw);
+    const model = parseOpencodeFreeModel(raw) orelse return null;
+    return allocator.dupe(u8, model) catch null;
+}
+
+/// Reads the recorded free model ID from Verde's default marker location.
+pub fn readOpencodeFreeModelAlloc(allocator: std.mem.Allocator) ?[]u8 {
+    const path = opencodeFreeMarkerPathAlloc(allocator) catch return null;
+    defer allocator.free(path);
+    return readOpencodeFreeModelAtAlloc(allocator, path);
+}
+
+fn parseOpencodeFreeModel(raw: []const u8) ?[]const u8 {
+    return provider_recipes.parseOpencodeFreeMarkerStrict(raw);
+}
+
+/// Checks ONLY real OpenCode credentials (`auth.json` and `opencode.db`),
+/// ignoring the keyless free-start marker.
+pub fn opencodeRealAuth(allocator: std.mem.Allocator) State {
+    var env_map = process_env.buildAugmentedEnvMap(allocator) catch return .unknown;
+    defer env_map.deinit();
+    const data_dir = opencodeDataDirAlloc(allocator, &env_map) catch return .unknown;
+    defer allocator.free(data_dir);
+    return opencodeAt(allocator, data_dir, null);
+}
+
 /// OpenCode 1.x stores provider logins in `$XDG_DATA_HOME/opencode/auth.json`
 /// (default `~/.local/share`); 2.x keeps them in the `credential` table of
-/// `opencode.db` beside it and ignores `auth.json`. Either holding a login
-/// counts. Like the live check, OpenCode's keyless free tier does not.
+/// `opencode.db` beside it and ignores `auth.json`. Either holding a real login
+/// always wins. Without a real login, OpenCode's keyless free tier counts only
+/// when the user explicitly chose it (recorded in `opencode-free-accepted`).
 pub fn opencode(allocator: std.mem.Allocator) State {
     var env_map = process_env.buildAugmentedEnvMap(allocator) catch return .unknown;
     defer env_map.deinit();
     const data_dir = opencodeDataDirAlloc(allocator, &env_map) catch return .unknown;
     defer allocator.free(data_dir);
+    const marker_path = opencodeFreeMarkerPathAlloc(allocator) catch null;
+    defer if (marker_path) |p| allocator.free(p);
+    return opencodeAt(allocator, data_dir, marker_path);
+}
 
+fn opencodeAt(allocator: std.mem.Allocator, data_dir: []const u8, free_marker_path: ?[]const u8) State {
     const auth_path = std.fs.path.join(allocator, &.{ data_dir, "auth.json" }) catch return .unknown;
     defer allocator.free(auth_path);
     var threaded = std.Io.Threaded.init_single_threaded;
@@ -74,14 +125,26 @@ pub fn opencode(allocator: std.mem.Allocator) State {
 
     const db_path = std.fs.path.joinZ(allocator, &.{ data_dir, "opencode.db" }) catch return .unknown;
     defer allocator.free(db_path);
-    std.Io.Dir.cwd().access(threaded.io(), db_path, .{}) catch |err| return switch (err) {
-        error.FileNotFound => legacy,
-        else => .unknown,
+    const real_state: State = blk: {
+        std.Io.Dir.cwd().access(threaded.io(), db_path, .{}) catch |err| break :blk switch (err) {
+            error.FileNotFound => legacy,
+            else => .unknown,
+        };
+        break :blk switch (opencodeCredentialCount(db_path) orelse return .unknown) {
+            0 => legacy,
+            else => .signed_in,
+        };
     };
-    return switch (opencodeCredentialCount(db_path) orelse return .unknown) {
-        0 => legacy,
-        else => .signed_in,
-    };
+    if (real_state == .signed_in) return .signed_in;
+    if (real_state == .signed_out) {
+        if (free_marker_path) |marker| {
+            if (readOpencodeFreeModelAtAlloc(allocator, marker)) |model| {
+                allocator.free(model);
+                return .signed_in;
+            }
+        }
+    }
+    return real_state;
 }
 
 fn opencodeDataDirAlloc(allocator: std.mem.Allocator, env_map: *const std.process.Environ.Map) ![]u8 {
@@ -132,4 +195,48 @@ test "OpenCode 2.x credential store decides offline sign-in" {
     try std.testing.expectEqual(@as(?i64, 1), opencodeCredentialCount(db_path));
     try std.testing.expect(opencodeStatusFromAuthJson(allocator, "{}") == .signed_out);
     try std.testing.expect(opencodeStatusFromAuthJson(allocator, "{\"anthropic\":{\"type\":\"api\"}}") == .signed_in);
+}
+
+test "OpenCode free-start marker counts only when valid and real sign-in always wins" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const allocator = std.testing.allocator;
+    var threaded = std.Io.Threaded.init_single_threaded;
+    const io = threaded.io();
+
+    const data_dir = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/opencode", .{tmp.sub_path});
+    defer allocator.free(data_dir);
+    try std.Io.Dir.cwd().createDirPath(io, data_dir);
+
+    const marker_path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/opencode-free-accepted", .{tmp.sub_path});
+    defer allocator.free(marker_path);
+
+    // No credentials and no marker -> signed out.
+    try std.testing.expectEqual(State.signed_out, opencodeAt(allocator, data_dir, marker_path));
+
+    // Malformed, multi-line, or Big Pickle (training) marker -> still signed out.
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = marker_path, .data = "not-a-valid-model\n" });
+    try std.testing.expectEqual(State.signed_out, opencodeAt(allocator, data_dir, marker_path));
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = marker_path, .data = "opencode/big-pickle\n" });
+    try std.testing.expectEqual(State.signed_out, opencodeAt(allocator, data_dir, marker_path));
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = marker_path, .data = "opencode/deepseek-v4.1-flash-free\njunk\n" });
+    try std.testing.expectEqual(State.signed_out, opencodeAt(allocator, data_dir, marker_path));
+
+    // Valid marker recording the chosen non-training free model -> signed in.
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = marker_path, .data = "opencode/deepseek-v4.1-flash-free\n" });
+    try std.testing.expectEqual(State.signed_in, opencodeAt(allocator, data_dir, marker_path));
+    const parsed_model = readOpencodeFreeModelAtAlloc(allocator, marker_path) orelse return error.TestUnexpectedResult;
+    defer allocator.free(parsed_model);
+    try std.testing.expectEqualStrings("opencode/deepseek-v4.1-flash-free", parsed_model);
+
+    // Real credential in opencode.db wins even when marker is absent.
+    const db_path = try std.fmt.allocPrintSentinel(allocator, "{s}/opencode.db", .{data_dir}, 0);
+    defer allocator.free(db_path);
+    {
+        const conn = try zqlite.open(db_path, zqlite.OpenFlags.Create | zqlite.OpenFlags.ReadWrite | zqlite.OpenFlags.EXResCode);
+        defer conn.close();
+        try conn.exec("create table credential (id text primary key, integration_id text, label text not null, value text not null)", .{});
+        try conn.exec("insert into credential values ('cred_1', 'openai', 'ChatGPT', 'secret')", .{});
+    }
+    try std.testing.expectEqual(State.signed_in, opencodeAt(allocator, data_dir, null));
 }

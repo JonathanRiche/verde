@@ -17,6 +17,7 @@ const access_level = @import("../daemon/access_level.zig");
 const image_type = @import("../chat/image_type.zig");
 const tool_json = @import("tool_json.zig");
 const opencode_approval = @import("opencode_approval.zig");
+const offline_auth = @import("offline_auth.zig");
 
 const log = std.log.scoped(.native_opencode);
 
@@ -57,6 +58,7 @@ const MAX_CHILD_SESSION_PAGES: usize = 50;
 /// Keep in sync with OPENCODE_SIGN_IN_REQUIRED_MESSAGE in desktop/src/utils.zig,
 /// which renders this exact text as a sign-in card.
 const SIGN_IN_REQUIRED_MESSAGE = "OpenCode is not signed in. Sign in, then send your message again.";
+const FREE_MODEL_UNAVAILABLE_MESSAGE = "This free model isn't available any more. Choose another model or sign in.";
 
 fn sleepMs(ms: u64) void {
     platform_runtime.sleepMillis(ms);
@@ -143,6 +145,9 @@ pub const Client = struct {
     config: Config,
     endpoint: Endpoint,
     poll_interval_ms: u64 = POLL_INTERVAL_MS,
+    /// Optional test override for `<Verde data dir>/opencode-free-accepted`.
+    /// `null` reads the default user marker path; `""` disables marker lookup.
+    free_marker_path_override: ?[]const u8 = null,
 
     pub fn init(allocator: std.mem.Allocator, config: Config) !Client {
         const endpoint = try resolveEndpoint(allocator, config);
@@ -173,7 +178,9 @@ pub const Client = struct {
         return error.UnsupportedOperation;
     }
 
-    pub fn authState(self: *Client) !provider_types.AuthState {
+    /// Auth state from real user credentials only (ignoring the built-in
+    /// `"public"` free provider and any free-start opt-in marker).
+    fn realAuthState(self: *Client) !provider_types.AuthState {
         const path = try self.apiPathAlloc("/provider", .{}, null);
         defer self.allocator.free(path);
         const response = try self.requestJson(.GET, path, null);
@@ -186,6 +193,66 @@ pub const Client = struct {
 
         const providers = getObjectField(parsed.value, "data") orelse return .unknown;
         return authStateFromProviders(providers);
+    }
+
+    fn readFreeModelAlloc(self: *const Client, allocator: std.mem.Allocator) ?[]u8 {
+        if (self.free_marker_path_override) |override| {
+            return offline_auth.readOpencodeFreeModelAtAlloc(allocator, override);
+        }
+        return offline_auth.readOpencodeFreeModelAlloc(allocator);
+    }
+
+    pub fn authState(self: *Client) !provider_types.AuthState {
+        const real = try self.realAuthState();
+        if (real == .signed_in) return .signed_in;
+        if (real == .signed_out) {
+            if (self.readFreeModelAlloc(self.allocator)) |model| {
+                self.allocator.free(model);
+                return .signed_in;
+            }
+        }
+        return real;
+    }
+
+    /// Resolves the recorded free-start model when no real OpenCode credential
+    /// is present. A real sign-in always wins over the marker. Also checks when
+    /// the chat explicitly passed the recorded free-start model (which every new
+    /// chat does) and reports one plain sentence if that model is gone from
+    /// OpenCode's catalog, without silently switching to a training model.
+    fn resolveEffectiveFreeModelAlloc(
+        self: *Client,
+        allocator: std.mem.Allocator,
+        request: provider_types.SendPromptRequest,
+    ) !?[]u8 {
+        if ((self.realAuthState() catch .unknown) == .signed_in) return null;
+
+        const recorded = self.readFreeModelAlloc(allocator) orelse return null;
+        errdefer allocator.free(recorded);
+
+        // If the user explicitly chose a different model in the picker, respect it.
+        if (request.model) |explicit| {
+            if (!std.mem.eql(u8, explicit, recorded)) {
+                allocator.free(recorded);
+                return null;
+            }
+        }
+
+        if (self.listModelsOnce(allocator)) |models| {
+            defer {
+                for (models) |model| model.deinit(allocator);
+                allocator.free(models);
+            }
+            if (models.len > 0 and !modelCatalogContains(models, recorded)) {
+                log.info("OpenCode free-start model is no longer offered: {s}", .{recorded});
+                reportPromptFailure(self.allocator, request, "{s}", .{FREE_MODEL_UNAVAILABLE_MESSAGE});
+                return error.OpencodeModelUnavailable;
+            }
+        } else |_| {}
+
+        return if (request.model == null) recorded else blk: {
+            allocator.free(recorded);
+            break :blk null;
+        };
     }
 
     pub fn listThreads(self: *Client, allocator: std.mem.Allocator) ![]provider_types.ChatThreadSummary {
@@ -301,37 +368,42 @@ pub const Client = struct {
         allocator: std.mem.Allocator,
         request: provider_types.SendPromptRequest,
     ) !provider_types.SendPromptResult {
+        const free_model = try self.resolveEffectiveFreeModelAlloc(self.allocator, request);
+        defer if (free_model) |m| self.allocator.free(m);
+        var effective_request = request;
+        if (free_model) |m| effective_request.model = m;
+
         var rules_arena: std.heap.ArenaAllocator = .init(self.allocator);
         defer rules_arena.deinit();
-        const rules = self.accessRules(rules_arena.allocator(), request) catch |err| return refuseUnconfirmedRules(self.allocator, request, err);
+        const rules = self.accessRules(rules_arena.allocator(), effective_request) catch |err| return refuseUnconfirmedRules(self.allocator, effective_request, err);
 
-        const session_id = if (request.thread_id) |existing|
+        const session_id = if (effective_request.thread_id) |existing|
             try allocator.dupe(u8, existing)
         else
-            try self.createSession(allocator, request, rules);
+            try self.createSession(allocator, effective_request, rules);
         errdefer allocator.free(session_id);
 
-        if (request.on_thread_id) |on_thread_id| {
-            on_thread_id(request.stream_context, session_id);
+        if (effective_request.on_thread_id) |on_thread_id| {
+            on_thread_id(effective_request.stream_context, session_id);
         }
 
         // Every turn: the chat may have been switched since the last one, and
         // the user's own OpenCode settings may have changed.
         self.applyAccessRules(rules_arena.allocator(), session_id, rules) catch |err| {
-            if (rules != null) return refuseUnconfirmedRules(self.allocator, request, asUnconfirmed(err));
+            if (rules != null) return refuseUnconfirmedRules(self.allocator, effective_request, asUnconfirmed(err));
             // What still asks is answered with yes in a full-access chat.
             log.warn("failed to lift OpenCode permission rules: {s}", .{@errorName(err)});
         };
 
-        if (request.thread_id != null) {
-            if (request.thread_title) |thread_title| {
+        if (effective_request.thread_id != null) {
+            if (effective_request.thread_title) |thread_title| {
                 self.ensureSessionTitle(session_id, thread_title) catch |err| {
                     log.warn("failed to set OpenCode session title: {s}", .{@errorName(err)});
                 };
             }
             // The model lives on the session in v2, so re-apply the request's
             // selection before each turn on an existing thread.
-            self.applySessionModel(session_id, request) catch |err| {
+            self.applySessionModel(session_id, effective_request) catch |err| {
                 log.warn("failed to apply OpenCode session model: {s}", .{@errorName(err)});
             };
         }
@@ -339,13 +411,13 @@ pub const Client = struct {
         const baseline_diff_payload = try self.fetchWorkingDiffPayloadAlloc();
         defer self.allocator.free(baseline_diff_payload);
 
-        const event_stream = startEventStream(self, allocator, session_id, request) catch |err| blk: {
+        const event_stream = startEventStream(self, allocator, session_id, effective_request) catch |err| blk: {
             log.warn("failed to start OpenCode event stream: {s}", .{@errorName(err)});
             break :blk null;
         };
         defer if (event_stream) |handle| signalEventStreamStop(handle);
 
-        const user_message_id = try self.submitPrompt(session_id, request);
+        const user_message_id = try self.submitPrompt(session_id, effective_request);
         defer if (user_message_id) |id| self.allocator.free(id);
 
         const reply_text = try self.waitForPromptResult(
@@ -353,7 +425,7 @@ pub const Client = struct {
             session_id,
             user_message_id,
             baseline_diff_payload,
-            request,
+            effective_request,
             if (event_stream) |handle| handle.context else null,
         );
         errdefer allocator.free(reply_text);
@@ -732,10 +804,19 @@ pub const Client = struct {
             const reason = if (final_snapshot.idle_reason != .other) final_snapshot.idle_reason else stream_reason;
             // OpenCode reports a model it does not offer the same way whether or
             // not the user is signed in; only its providers tell them apart.
-            if (reason == .model_unavailable and (self.authState() catch .unknown) == .signed_in) {
-                log.info("OpenCode does not offer the model: {s}", .{detail});
-                reportPromptFailure(self.allocator, request, "OpenCode doesn't offer {s} to your account. Choose another model, or sign in to its provider, then send your message again.", .{request.model orelse "this model"});
-                return error.OpencodeModelUnavailable;
+            if (reason == .model_unavailable) {
+                const real_auth = self.realAuthState() catch .unknown;
+                if (real_auth == .signed_in) {
+                    log.info("OpenCode does not offer the model: {s}", .{detail});
+                    reportPromptFailure(self.allocator, request, "OpenCode doesn't offer {s} to your account. Choose another model, or sign in to its provider, then send your message again.", .{request.model orelse "this model"});
+                    return error.OpencodeModelUnavailable;
+                }
+                if (self.readFreeModelAlloc(self.allocator)) |recorded| {
+                    defer self.allocator.free(recorded);
+                    log.info("OpenCode free-start model unavailable ({s}): {s}", .{ request.model orelse recorded, detail });
+                    reportPromptFailure(self.allocator, request, "{s}", .{FREE_MODEL_UNAVAILABLE_MESSAGE});
+                    return error.OpencodeModelUnavailable;
+                }
             }
             if (reason != .other) {
                 // Same actionable card as a signed-out Claude; the raw detail
@@ -1965,6 +2046,15 @@ fn authStateFromProviders(providers: std.json.Value) provider_types.AuthState {
         return .signed_in;
     }
     return .signed_out;
+}
+
+fn modelCatalogContains(models: []const provider_types.ModelInfo, full_id: []const u8) bool {
+    const provider_id, const model_id = parseModelRef(full_id);
+    for (models) |entry| {
+        if (std.mem.eql(u8, entry.provider_id, provider_id) and
+            std.mem.eql(u8, entry.model_id, model_id)) return true;
+    }
+    return false;
 }
 
 fn parseModelsAlloc(allocator: std.mem.Allocator, root: std.json.Value, providers_root: ?std.json.Value) ![]provider_types.ModelInfo {
@@ -3899,6 +3989,7 @@ fn fakeOpenCodeClient(service: *const FakeOpenCodeService) !Client {
         .config = .{ .allocator = allocator },
         .endpoint = try Endpoint.init(allocator, base_url, null),
         .poll_interval_ms = 0,
+        .free_marker_path_override = "",
     };
 }
 
@@ -4245,6 +4336,84 @@ test "OpenCode's public built-in provider alone is not a sign-in" {
         defer parsed.deinit();
         try std.testing.expectEqual(case.expected, authStateFromProviders(parsed.value));
     }
+}
+
+test "OpenCode free-start marker enables authState, yields to real sign-in, and refuses silent fallback" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var threaded = std.Io.Threaded.init_single_threaded;
+    const io = threaded.io();
+
+    const marker_path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/opencode-free-accepted", .{tmp.sub_path});
+    defer allocator.free(marker_path);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = marker_path, .data = "opencode/deepseek-v4.1-flash-free\n" });
+
+    var service: FakeOpenCodeService = .{
+        .threaded = .init(allocator, .{}),
+        .providers_body =
+        \\{"data":[{"id":"opencode","settings":{"apiKey":"public","baseURL":"https://opencode.ai/inference/openai/v1"}}]}
+        ,
+        .models_body =
+        \\{"data":[{"providerID":"opencode","modelID":"big-pickle","name":"Big Pickle","enabled":true},{"providerID":"opencode","modelID":"deepseek-v4.1-flash-free","name":"DeepSeek V4.1 Flash Free","enabled":true}]}
+        ,
+    };
+    try service.start();
+    defer service.stop();
+
+    var client = try fakeOpenCodeClient(&service);
+    defer client.deinit();
+
+    // Without the marker, public-only OpenCode is still signed out.
+    try std.testing.expectEqual(provider_types.AuthState.signed_out, try client.authState());
+
+    // With the marker, public-only OpenCode counts as signed in and selects the recorded free model.
+    client.free_marker_path_override = marker_path;
+    try std.testing.expectEqual(provider_types.AuthState.signed_in, try client.authState());
+
+    const resolved = (try client.resolveEffectiveFreeModelAlloc(allocator, .{ .prompt = "hi" })) orelse return error.TestUnexpectedResult;
+    defer allocator.free(resolved);
+    try std.testing.expectEqualStrings("opencode/deepseek-v4.1-flash-free", resolved);
+
+    // If the recorded free model disappears from the catalog, show one plain sentence
+    // with a choice and never silently switch to Big Pickle.
+    service.models_body =
+        \\{"data":[{"providerID":"opencode","modelID":"big-pickle","name":"Big Pickle","enabled":true}]}
+    ;
+    var sink: FakeOpenCodeSink = .{};
+    const missing_req: provider_types.SendPromptRequest = .{
+        .prompt = "hi",
+        .stream_context = &sink,
+        .on_failure = FakeOpenCodeSink.onFailure,
+    };
+    try std.testing.expectError(
+        error.OpencodeModelUnavailable,
+        client.resolveEffectiveFreeModelAlloc(allocator, missing_req),
+    );
+    try std.testing.expectEqualStrings(FREE_MODEL_UNAVAILABLE_MESSAGE, sink.failure());
+    try std.testing.expect(std.mem.indexOf(u8, sink.failure(), "deepseek") == null);
+    try std.testing.expect(std.mem.indexOf(u8, sink.failure(), "big-pickle") == null);
+
+    // Also when the chat explicitly names the recorded free model (new chats always name a model).
+    var sink_named: FakeOpenCodeSink = .{};
+    const named_missing_req: provider_types.SendPromptRequest = .{
+        .prompt = "hi",
+        .model = "opencode/deepseek-v4.1-flash-free",
+        .stream_context = &sink_named,
+        .on_failure = FakeOpenCodeSink.onFailure,
+    };
+    try std.testing.expectError(
+        error.OpencodeModelUnavailable,
+        client.resolveEffectiveFreeModelAlloc(allocator, named_missing_req),
+    );
+    try std.testing.expectEqualStrings(FREE_MODEL_UNAVAILABLE_MESSAGE, sink_named.failure());
+
+    // A real sign-in always wins over the marker (does not substitute the free model).
+    service.providers_body =
+        \\{"data":[{"id":"openai","settings":{"apiKey":"sk-real"}},{"id":"opencode","settings":{"apiKey":"public"}}]}
+    ;
+    try std.testing.expectEqual(provider_types.AuthState.signed_in, try client.authState());
+    try std.testing.expectEqual(@as(?[]u8, null), try client.resolveEffectiveFreeModelAlloc(allocator, .{ .prompt = "hi" }));
 }
 
 test "OpenCode event stream signals failure when worker fails before spawn" {

@@ -60,7 +60,7 @@ const MAX_CLI_JSON_BYTES: usize = 2 * 1024 * 1024;
 const ACCOUNT_INELIGIBLE_MESSAGE =
     \\**Antigravity account not eligible**
     \\
-    \\Antigravity refused this turn because the signed-in Google account has no valid Antigravity license. Sign in with an eligible account (run `agy acp --login`, or start `agy` and use `/login`), then try again.
+    \\Antigravity refused this turn because the signed-in Google account has no valid Antigravity license. Sign in with an eligible account (run `agy login`, or start `agy` and use `/login`), then try again.
     \\
     \\Technical details: `PERMISSION_DENIED (#3501)`
 ;
@@ -1039,7 +1039,7 @@ pub fn shutdownOwnedServer() void {
 }
 
 /// Maps provider-neutral ACP errors to Antigravity error names so user-facing
-/// messaging can address agy specifically (e.g. suggest `agy acp --login`).
+/// messaging can address agy specifically (e.g. suggest `agy login`).
 fn mapAcpError(err: anyerror) anyerror {
     return switch (err) {
         error.AcpFailed => error.AntigravityAcpFailed,
@@ -1668,7 +1668,7 @@ fn resolveAgyExecutableAlloc(
         }
     }
 
-    runtime_log.diagnostic("agy CLI not found; install it with `curl -fsSL https://antigravity.google/cli/install.sh | bash`, ensure `agy` is on PATH, then run `agy acp --login`.", .{});
+    runtime_log.diagnostic("agy CLI not found; install it with `curl -fsSL https://antigravity.google/cli/install.sh | bash`, ensure `agy` is on PATH, then run `agy login`.", .{});
     return error.FileNotFound;
 }
 

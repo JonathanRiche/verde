@@ -2655,9 +2655,8 @@ pub fn applyControl(state: *runtime.AppState, control_index: usize) void {
             const provider = settings_controller.settingsProviderForRow(row);
             const provider_snapshot = state.providerReadinessSnapshot();
             switch (providerAction(&provider_snapshot, provider)) {
-                .install, .update => state.installSettingsProvider(row),
+                .install, .update, .get_node => state.installSettingsProvider(row),
                 .sign_in => state.loginSettingsProvider(row),
-                .get_node => state.openNodeDownloadPage(),
                 .latest, .pending, .none => {},
             }
             return;
@@ -3428,7 +3427,7 @@ fn drawHeaderBar(state: *runtime.AppState, layout: SettingsLayout) void {
 const PROVIDERS_RECHECK_LABEL = "Check again";
 /// Matches the onboarding dialog's wording for an installed CLI that lacks Node.js.
 const PROVIDER_NEEDS_NODE_BADGE = runtime.provider_setup.NEEDS_NODE_STATUS;
-const PROVIDER_GET_NODE_LABEL = "Get Node.js";
+const PROVIDER_GET_NODE_LABEL = "Set up";
 const PROVIDERS_UPDATE_HINT = "Update uses the tool that installed that copy, such as mise.";
 /// Enable switch plus its margins at a provider row's right edge.
 const PROVIDER_SWITCH_RESERVE_UI: f32 = 40.0 + 20.0;
@@ -3442,8 +3441,8 @@ const ProviderAction = enum { install, sign_in, update, latest, pending, get_nod
 fn providerAction(snapshot: *const runtime.ProviderReadinessSnapshot, provider: runtime.Provider) ProviderAction {
     const readiness = snapshot.forProvider(provider);
     const release = snapshot.releaseForProvider(provider);
-    // The CLI is installed but Verde also needs Node.js; reinstalling the CLI
-    // would not help, so the action points at Node.js itself.
+    // The CLI is installed, but Verde also needs Node.js; unified setup brings
+    // Verde's private Node.js along, so the action starts setup directly.
     if (readiness == .missing and snapshot.requirementForProvider(provider) == .node) return .get_node;
     if (readiness == .missing) return .install;
     // Installed but not authenticated (or auth could not be confirmed): sign-in
@@ -3454,6 +3453,14 @@ fn providerAction(snapshot: *const runtime.ProviderReadinessSnapshot, provider: 
         .current => .latest,
         .unknown => if (readiness == .checking) .pending else .none,
     };
+}
+
+test "missing Node.js provider action uses Set up label" {
+    var snapshot = runtime.ProviderReadinessSnapshot{};
+    snapshot.setForProvider(.claude, .missing);
+    snapshot.requirements[@backingInt(runtime.Provider.claude)] = .node;
+    try std.testing.expectEqual(ProviderAction.get_node, providerAction(&snapshot, .claude));
+    try std.testing.expectEqualStrings("Set up", PROVIDER_GET_NODE_LABEL);
 }
 
 fn providerReadinessColor(readiness: runtime.ProviderReadiness) [4]f32 {
@@ -3488,28 +3495,16 @@ fn providerBlockedTooltip(readiness: runtime.ProviderReadiness) []const u8 {
 fn providerReadinessBadge(readiness: runtime.ProviderReadiness) []const u8 {
     return switch (readiness) {
         .checking => "Checking…",
-        .missing => "CLI not found",
+        .missing => "Not set up",
         .signed_out => "Sign-in needed",
         .ready => "Ready",
         .unavailable => "Could not verify",
     };
 }
 
-/// Provider names as the onboarding dialog shows them
-/// (layout.zig `providerOnboardingName`).
+/// Shared provider chooser name (onboarding dialog, welcome screen, Settings).
 fn providerDisplayName(provider: runtime.Provider) []const u8 {
-    return switch (provider) {
-        .codex => "Codex",
-        .opencode => "OpenCode",
-        .claude => "Claude Code",
-        .cursor => "Cursor",
-        .pi => "Pi",
-        .fx => "FX",
-        .antigravity => "Antigravity",
-        .grok => "Grok",
-        .muse => "Muse",
-        .custom_acp => "Custom ACP agents",
-    };
+    return runtime.provider_setup.setupListName(provider);
 }
 
 /// Codex's Verde MCP entry is written with `default_tools_approval_mode =

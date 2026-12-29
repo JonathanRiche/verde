@@ -8,10 +8,12 @@ const loop_wakeup = @import("loop_wakeup");
 const utils = @import("../utils.zig");
 const chat_types = @import("chat_types.zig");
 const provider_cli_version = @import("../providers/cli_version.zig");
+const provider_recipes = @import("../app/provider_recipes.zig");
 const provider_models = @import("provider_models.zig");
 const state_sync = @import("sync.zig");
 const provider_setup = @import("provider_setup.zig");
 const folder_access = @import("folder_access.zig");
+const platform_paths = @import("platform_paths");
 const platform_runtime = @import("platform_runtime");
 const runtime_log = @import("../runtime/log.zig");
 
@@ -458,6 +460,41 @@ pub const State = struct {
     update_toast: UpdateToastState = .{},
     thread_operation: ProviderThreadOperationState = .{},
     mcp_sync: McpSyncState = .{},
+    /// Cached safe model read from `opencode-free-accepted` (empty when absent).
+    /// Refreshed on startup, readiness completion, OpenCode catalog refresh, and
+    /// OpenCode setup completion so render-time lookups never touch disk.
+    opencode_free_model_buf: [128]u8 = @splat(0),
+    opencode_free_model_len: usize = 0,
+    opencode_free_model_loaded: bool = false,
+    /// Test-only path override for `opencode-free-accepted` (never touches real `$HOME`).
+    opencode_free_marker_override: ?[]const u8 = null,
+
+    pub fn opencodeFreeModel(self: *const State) ?[]const u8 {
+        return if (self.opencode_free_model_len > 0) self.opencode_free_model_buf[0..self.opencode_free_model_len] else null;
+    }
+
+    pub fn setOpencodeFreeModel(self: *State, model: ?[]const u8) void {
+        self.opencode_free_model_loaded = true;
+        const value = model orelse {
+            self.opencode_free_model_len = 0;
+            return;
+        };
+        if (value.len == 0 or value.len > self.opencode_free_model_buf.len) {
+            self.opencode_free_model_len = 0;
+            return;
+        }
+        @memcpy(self.opencode_free_model_buf[0..value.len], value);
+        self.opencode_free_model_len = value.len;
+    }
+
+    pub fn refreshOpencodeFreeModel(self: *State, allocator: std.mem.Allocator) void {
+        const read = if (self.opencode_free_marker_override) |override|
+            provider_recipes.readOpencodeFreeMarkerAtAlloc(allocator, override)
+        else
+            provider_recipes.readOpencodeFreeMarkerAlloc(allocator);
+        defer if (read) |value| allocator.free(value);
+        self.setOpencodeFreeModel(read);
+    }
 };
 
 const ModelCacheWorkerRequest = struct {
@@ -1029,19 +1066,94 @@ pub fn cachedDefaultModelRefForProvider(self: anytype, provider: Provider) [:0]c
             self.provider_controller.custom_acp_model_options.items[0].value orelse "default"
         else
             "default",
-        .opencode => defaultOpencodeModelRef(self.opencodeModelOptionsSnapshot()),
+        .opencode => defaultOpencodeModelRefForState(self),
     };
 }
 
-/// Verde's preferred model among those OpenCode offers, else the first offered.
-fn defaultOpencodeModelRef(options: []const ModelOption) [:0]const u8 {
-    for (OPENCODE_MODEL_OPTIONS) |preset| {
-        for (options) |option| if (option.value) |value| {
-            if (std.mem.eql(u8, value, preset.value.?)) return value;
-        };
+const OPENCODE_PRESET_REFS: [OPENCODE_MODEL_OPTIONS.len][:0]const u8 = blk: {
+    var refs: [OPENCODE_MODEL_OPTIONS.len][:0]const u8 = undefined;
+    for (OPENCODE_MODEL_OPTIONS, 0..) |preset, i| refs[i] = preset.value.?;
+    break :blk refs;
+};
+
+fn defaultOpencodeModelRefForState(self: anytype) [:0]const u8 {
+    const T = switch (@typeInfo(@TypeOf(self))) {
+        .pointer => |p| p.child,
+        else => @TypeOf(self),
+    };
+    const live_options: []const ModelOption = if (@hasField(T, "opencode_model_options"))
+        self.opencode_model_options.items
+    else
+        &.{};
+    if (@hasField(T, "provider_controller")) {
+        const PcT = @TypeOf(self.provider_controller);
+        if (@hasField(PcT, "opencode_free_model_loaded")) {
+            return defaultOpencodeModelRefWithFreeModel(
+                live_options,
+                self.provider_controller.opencodeFreeModel(),
+                self.provider_controller.opencode_free_model_loaded,
+            );
+        }
     }
-    for (options) |option| if (option.value) |value| return value;
-    return DEFAULT_OPENCODE_MODEL;
+    return defaultOpencodeModelRefWithFreeModel(live_options, null, false);
+}
+
+fn defaultOpencodeModelRefWithFreeModel(
+    options: []const ModelOption,
+    recorded_free_model: ?[]const u8,
+    marker_loaded: bool,
+) [:0]const u8 {
+    var stack_buf: [512][:0]const u8 = undefined;
+    var heap_buf: ?[][:0]const u8 = null;
+    defer if (heap_buf) |slice| std.heap.page_allocator.free(slice);
+
+    const live: []const [:0]const u8 = blk: {
+        if (options.len <= stack_buf.len) {
+            var count: usize = 0;
+            for (options) |opt| {
+                if (opt.value) |v| {
+                    stack_buf[count] = v;
+                    count += 1;
+                }
+            }
+            break :blk stack_buf[0..count];
+        }
+        const allocated = std.heap.page_allocator.alloc([:0]const u8, options.len) catch {
+            var count: usize = 0;
+            for (options[0..stack_buf.len]) |opt| {
+                if (opt.value) |v| {
+                    stack_buf[count] = v;
+                    count += 1;
+                }
+            }
+            break :blk stack_buf[0..count];
+        };
+        heap_buf = allocated;
+        var count: usize = 0;
+        for (options) |opt| {
+            if (opt.value) |v| {
+                allocated[count] = v;
+                count += 1;
+            }
+        }
+        break :blk allocated[0..count];
+    };
+
+    if (!marker_loaded) {
+        return provider_recipes.defaultOpencodeModelForNewChat(std.heap.page_allocator, live, &OPENCODE_PRESET_REFS);
+    }
+    var has_real_sign_in = provider_recipes.liveModelsIndicateRealSignIn(live);
+    if (!has_real_sign_in and live.len == 0 and recorded_free_model == null) {
+        has_real_sign_in = true;
+    }
+    return provider_recipes.selectDefaultOpencodeModel(live, &OPENCODE_PRESET_REFS, has_real_sign_in, recorded_free_model);
+}
+
+/// Verde's preferred model among those OpenCode offers, delegating to
+/// `provider_recipes.selectDefaultOpencodeModel` so keyless free catalogs never
+/// preselect a training-enabled model such as Big Pickle.
+fn defaultOpencodeModelRef(options: []const ModelOption) [:0]const u8 {
+    return defaultOpencodeModelRefWithFreeModel(options, null, true);
 }
 
 pub fn startOpencodeModelOptionsRefresh(self: anytype) void {
@@ -1081,6 +1193,7 @@ pub fn startCodexModelOptionsRefresh(self: anytype) void {
 }
 
 pub fn startProviderReadinessCheck(self: anytype) void {
+    self.provider_controller.refreshOpencodeFreeModel(self.allocator);
     self.pollProviderReadiness();
     spawnProviderReadinessCheck(self);
 }
@@ -1219,8 +1332,38 @@ pub fn openPrivacySettings(self: anytype, full_disk_access: bool) void {
     };
 }
 
-/// Shows the folder dialog once the startup provider check settled and the
-/// provider and MCP dialogs are out of the way; redraws on probe results.
+/// True once any workspace (open or closed) has a chat with a sent or
+/// persisted message. Onboarding dialogs that aren't needed before the first
+/// message wait until after this point.
+pub fn hasSentFirstMessage(self: anytype) bool {
+    inline for (.{ &self.project_controller.projects, &self.project_controller.archived_projects }) |projects| {
+        for (projects.items) |*project| {
+            for (project.threads.items) |*thread| {
+                if (thread.committed or thread.messages.items.len > 0 or thread.persisted_message_offset > 0 or thread.provider_thread_id != null) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+/// True when any open workspace lies in one of macOS's protected home folders
+/// (Documents, Desktop, Downloads).
+fn anyWorkspaceNeedsFolderAccess(self: anytype) bool {
+    if (self.project_controller.projects.items.len == 0) return false;
+    const override = self.settings_controller.provider_setup.first_chat_home_override;
+    const home = override orelse (platform_paths.userHome(self.allocator) catch return false);
+    defer if (override == null) self.allocator.free(home);
+    for (self.project_controller.projects.items) |*project| {
+        if (folder_access.pathNeedsFolderAccess(home, project.path)) return true;
+    }
+    return false;
+}
+
+/// Shows the folder dialog only after the first message and when an open
+/// workspace lives inside a macOS-protected folder (Documents, Desktop,
+/// Downloads); redraws on probe results.
 fn pollFolderAccessOnboarding(self: anytype) void {
     const revision = folder_access.currentRevision();
     if (revision != self.settings_controller.folder_access_seen_revision) {
@@ -1236,7 +1379,7 @@ fn pollFolderAccessOnboarding(self: anytype) void {
         sc.provider_onboarding_visible or sc.mcp_onboarding_visible,
         sc.modal_visible,
         self.provider_controller.readiness.startup_defaults_applied,
-    )) {
+    ) and hasSentFirstMessage(self) and anyWorkspaceNeedsFolderAccess(self)) {
         sc.folder_access_onboarding_visible = true;
         self.blurPaletteComposer();
         self.markDirty();
@@ -1407,6 +1550,7 @@ pub fn pollProviderReadiness(self: anytype) void {
     // `finishProviderReadinessThread` is for shutdown: it also tells every later
     // check to give up. `.completed` is the worker's last step, so this is quick.
     if (finished_worker) |worker| worker.join();
+    self.provider_controller.refreshOpencodeFreeModel(self.allocator);
     if (!readiness.startup_defaults_applied) {
         readiness.startup_defaults_applied = true;
         self.reapplyDefaultsToUnstartedChats();
@@ -1422,16 +1566,15 @@ pub fn pollProviderReadiness(self: anytype) void {
     }
     syncMcpForNewProviders(self, snapshot);
 
-    // Sign-in/install from the dialog worked: close the whole dialog and say
-    // so, rather than leaving the user to click Back and then Not now. An
-    // update starts from a ready CLI, so it waits for its command to exit.
+    // Sign-in/install from the legacy terminal dock worked: close the whole
+    // dialog and say so. Engine-driven setups handle `.ready` in `pollEngine`.
     const updating = setup.mode == .update and setup.status == .running;
     // A remote target closes from its own status (`provider_setup`).
-    if (self.settings_controller.provider_onboarding_visible and setup.visible() and !updating and setup.target_profile_id == null and snapshot.forProvider(setup.provider) == .ready) {
+    if (self.settings_controller.provider_onboarding_visible and setup.dock != null and !setup.engine_active and !updating and setup.target_profile_id == null and snapshot.forProvider(setup.provider) == .ready) {
         const provider = setup.provider;
         self.dismissProviderOnboarding();
         var notice_buf: [128]u8 = undefined;
-        const notice = std.fmt.bufPrint(&notice_buf, "{s} is ready. Pick it from the model menu in any chat.", .{providerDisplayName(provider)}) catch "Provider is ready.";
+        const notice = std.fmt.bufPrint(&notice_buf, "{s} is ready.", .{provider_setup.displayName(provider)}) catch "Provider is ready.";
         self.setSidebarNotice(notice);
     }
     // Never surface a dialog underneath Settings; keys would reach the hidden
@@ -1446,12 +1589,13 @@ pub fn pollProviderReadiness(self: anytype) void {
     } else if (!self.settings_controller.provider_onboarding_dismissed and !settings_open) {
         self.settings_controller.provider_onboarding_visible = true;
     }
-    // MCP registration needs an installed provider to write to; until one
-    // exists the dialog could only fail. Re-evaluated on every check so it
-    // appears after the first install.
+    // MCP registration waits until after the person's first message (and never
+    // marks the choice answered beforehand). Re-evaluated on every check so it
+    // stays out of the way of first-run setup.
     if (!settings_open) {
         self.settings_controller.mcp_onboarding_visible = !self.app_config.mcp_onboarding_completed and
             !self.settings_controller.mcp_onboarding_snoozed and
+            hasSentFirstMessage(self) and
             snapshot.hasMcpCapableProviderInstalled();
         if (self.settings_controller.mcp_onboarding_visible) self.blurPaletteComposer();
     }
@@ -1497,11 +1641,13 @@ pub fn showProviderSetupFor(self: anytype, provider: Provider) void {
     recheckProviderReadiness(self);
 }
 
-/// Settings > Providers Install / Sign in / Update: runs the command in the
-/// dialog's own setup terminal, so it works before any workspace exists.
+/// Settings > Providers Install / Sign in / Update: Install and Sign in run
+/// through the unified setup engine; Updates keep using the setup terminal
+/// because their command may come from a package manager (mise, Homebrew).
 pub fn openProviderSetupCommand(self: anytype, provider: Provider, mode: provider_setup.Mode, shell: []const u8) void {
     // The dialog draws below Settings; close Settings so it is on top.
-    if (self.settings_controller.modal_visible) self.cancelSettingsModal();
+    const from_settings = self.settings_controller.modal_visible;
+    if (from_settings) self.cancelSettingsModal();
     self.settings_controller.provider_onboarding_highlight = provider;
     self.settings_controller.provider_onboarding_scroll_to_highlight = true;
     self.settings_controller.provider_onboarding_pinned = true;
@@ -1509,10 +1655,15 @@ pub fn openProviderSetupCommand(self: anytype, provider: Provider, mode: provide
     self.settings_controller.provider_onboarding_dismissed = false;
     // These are this computer's CLIs, whatever runtime the active chat uses.
     provider_setup.pinLocal(self);
-    provider_setup.startCommand(self, provider, mode, shell);
-    if (!self.settings_controller.provider_setup.visible()) {
-        // The terminal failed to start; the list still offers Copy.
-        self.settings_controller.provider_setup.notes[@backingInt(provider)] = .failed;
+    if (mode == .install or mode == .sign_in) {
+        provider_setup.startEngine(self, provider);
+        self.settings_controller.provider_setup.origin_settings = from_settings and self.settings_controller.provider_setup.visible();
+    } else {
+        provider_setup.startCommand(self, provider, mode, shell);
+        if (!self.settings_controller.provider_setup.visible()) {
+            // The terminal failed to start; the list still offers Copy.
+            self.settings_controller.provider_setup.notes[@backingInt(provider)] = .failed;
+        }
     }
     self.markDirty();
 }
@@ -2067,7 +2218,7 @@ pub fn normalizeCurrentOpencodeThreadModel(self: anytype) void {
         return;
     }
 
-    thread.model_ref = self.allocator.dupeSentinel(u8, defaultOpencodeModelRef(self.opencode_model_options.items), 0) catch null;
+    thread.model_ref = self.allocator.dupeSentinel(u8, defaultOpencodeModelRefForState(self), 0) catch null;
     self.normalizeOpencodeReasoningVariant(thread);
     self.markDirty();
 }
@@ -2713,6 +2864,7 @@ pub fn pollOpencodeModelOptionsCache(self: anytype) void {
         .completed => {
             const models = poll.models orelse return;
             defer provider_types.freeModelInfos(std.heap.page_allocator, models);
+            self.provider_controller.refreshOpencodeFreeModel(self.allocator);
             self.clearOpencodeModelOptions();
             if (models.len == 0) return;
             self.populateOpencodeModelOptions(models) catch |err| {
@@ -2721,6 +2873,7 @@ pub fn pollOpencodeModelOptionsCache(self: anytype) void {
                 return;
             };
             self.normalizeCurrentOpencodeThreadModel();
+            normalizeFirstChatModelFromLiveCatalog(self, .opencode);
         },
         .failed => {
             log.warn("failed to refresh OpenCode model cache", .{});
@@ -2749,6 +2902,7 @@ pub fn pollCursorModelOptionsCache(self: anytype) void {
             self.saveCursorModelOptionsDiskCache() catch |err| {
                 log.warn("failed to save Cursor model cache: {s}", .{@errorName(err)});
             };
+            normalizeFirstChatModelFromLiveCatalog(self, .cursor);
         },
         .failed => {
             log.warn("failed to refresh Cursor model cache", .{});
@@ -2774,6 +2928,7 @@ pub fn pollPiModelOptionsCache(self: anytype) void {
                 self.clearDynamicPiModelOptions();
                 return;
             };
+            normalizeFirstChatModelFromLiveCatalog(self, .pi);
         },
         .failed => {
             log.warn("failed to refresh pi model cache", .{});
@@ -2799,6 +2954,7 @@ pub fn pollFxModelOptionsCache(self: anytype) void {
                 self.clearDynamicFxModelOptions();
                 return;
             };
+            normalizeFirstChatModelFromLiveCatalog(self, .fx);
         },
         .failed => {
             log.warn("failed to refresh fx model cache", .{});
@@ -2824,6 +2980,7 @@ pub fn pollAntigravityModelOptionsCache(self: anytype) void {
                 self.clearDynamicAntigravityModelOptions();
                 return;
             };
+            normalizeFirstChatModelFromLiveCatalog(self, .antigravity);
         },
         .failed => {
             log.warn("failed to refresh antigravity model cache", .{});
@@ -2849,6 +3006,7 @@ pub fn pollGrokModelOptionsCache(self: anytype) void {
                 self.clearDynamicGrokModelOptions();
                 return;
             };
+            normalizeFirstChatModelFromLiveCatalog(self, .grok);
         },
         .failed => {
             log.warn("failed to refresh grok model cache", .{});
@@ -2874,6 +3032,7 @@ pub fn pollMuseModelOptionsCache(self: anytype) void {
                 self.clearDynamicMuseModelOptions();
                 return;
             };
+            normalizeFirstChatModelFromLiveCatalog(self, .muse);
         },
         .failed => {
             log.warn("failed to refresh muse model cache", .{});
@@ -2899,6 +3058,7 @@ pub fn pollCodexModelOptionsCache(self: anytype) void {
                 self.clearDynamicCodexModelOptions();
                 return;
             };
+            normalizeFirstChatModelFromLiveCatalog(self, .codex);
         },
         .failed => {
             log.warn("failed to refresh codex model cache", .{});
@@ -2924,12 +3084,60 @@ pub fn pollClaudeModelOptionsCache(self: anytype) void {
                 self.clearDynamicClaudeModelOptions();
                 return;
             };
+            normalizeFirstChatModelFromLiveCatalog(self, .claude);
         },
         .failed => {
             log.warn("failed to refresh Claude model cache", .{});
         },
         else => {},
     }
+}
+
+/// If onboarding just created a first chat for `provider` and the live model
+/// catalog for this account doesn't include the initial built-in default,
+/// switch the unstarted chat to a model that the account actually offers.
+pub fn normalizeFirstChatModelFromLiveCatalog(self: anytype, provider: Provider) void {
+    const setup = &self.settings_controller.provider_setup;
+    if (setup.first_chat_pending_model_provider != provider) return;
+    setup.first_chat_pending_model_provider = null;
+    if (self.project_controller.projects.items.len == 0) return;
+
+    const thread = self.currentThreadMutable();
+    if (thread.provider != provider) return;
+    if (thread.committed or thread.messages.items.len != 0 or thread.persisted_message_offset != 0 or thread.provider_thread_id != null) return;
+
+    const current: []const u8 = thread.model_ref orelse "";
+    if (std.mem.eql(u8, current, "default") or std.mem.eql(u8, current, "auto")) return;
+
+    const live: []const ModelOption = switch (provider) {
+        .claude => self.claude_model_options.items,
+        .codex => self.codex_model_options.items,
+        .cursor => self.cursor_model_options.items,
+        .opencode => self.opencode_model_options.items,
+        .pi => self.pi_model_options.items,
+        .fx => self.fx_model_options.items,
+        .antigravity => self.antigravity_model_options.items,
+        .grok => self.grok_model_options.items,
+        .muse => self.muse_model_options.items,
+        .custom_acp => return,
+    };
+    if (live.len == 0) return;
+    if (findModelOptionByValue(live, current) != null) return;
+
+    const chosen: [:0]const u8 = switch (provider) {
+        .opencode => defaultOpencodeModelRefForState(self),
+        else => blk: {
+            for (live) |opt| {
+                if (opt.value) |value| break :blk value;
+            }
+            return;
+        },
+    };
+    const owned = self.allocator.dupeSentinel(u8, chosen, 0) catch return;
+    if (thread.model_ref) |previous| self.allocator.free(previous);
+    thread.model_ref = owned;
+    self.composer_controller.model_picker.invalidateItems();
+    self.markDirty();
 }
 
 test "MCP dialog waits for an installed MCP-capable provider" {
@@ -3018,6 +3226,106 @@ test "OpenCode models are only those it lists, and the default is one of them" {
     try std.testing.expectEqualStrings("opencode/gpt-5.4", defaultOpencodeModelRef(stub.opencode_model_options.items));
     try std.testing.expectEqualStrings("opencode/a-free-model", defaultOpencodeModelRef(stub.opencode_model_options.items[0..1]));
     try std.testing.expectEqualStrings("opencode/gpt-5.5", defaultOpencodeModelRef(&OPENCODE_MODEL_OPTIONS));
+
+    // S6: free-start marker + local ollama model keeps safe non-training free model first.
+    const local_and_free = [_]ModelOption{
+        .{ .label = "Big Pickle", .value = "opencode/big-pickle" },
+        .{ .label = "Muse Ember Free", .value = "opencode/muse-ember-1.1-free" },
+        .{ .label = "Ollama Llama3", .value = "ollama/llama3.2" },
+        .{ .label = "DeepSeek Free", .value = provider_recipes.OPENCODE_FREE_MODEL },
+    };
+    try std.testing.expectEqualStrings(
+        provider_recipes.OPENCODE_FREE_MODEL,
+        defaultOpencodeModelRefWithFreeModel(&local_and_free, provider_recipes.OPENCODE_FREE_MODEL, true),
+    );
+}
+
+test "OpenCode free start defaults to safe model even when Big Pickle is first or safe model is missing" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "opencode-free-accepted",
+        .data = provider_recipes.OPENCODE_FREE_MODEL ++ "\n",
+    });
+    var dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &dir_buf);
+    const marker_path = try std.fs.path.join(allocator, &.{ dir_buf[0..dir_len], "opencode-free-accepted" });
+    defer allocator.free(marker_path);
+
+    const Stub = struct {
+        allocator: std.mem.Allocator,
+        opencode_model_options: std.ArrayList(ModelOption) = .empty,
+        provider_controller: State = .{},
+        pub fn codexModelOptionsSnapshot(_: *const @This()) []const ModelOption {
+            return &.{};
+        }
+    };
+    var stub: Stub = .{ .allocator = allocator };
+    defer {
+        for (stub.opencode_model_options.items) |opt| {
+            allocator.free(opt.label);
+            if (opt.value) |v| allocator.free(v);
+        }
+        stub.opencode_model_options.deinit(allocator);
+    }
+    stub.provider_controller.opencode_free_marker_override = marker_path;
+    stub.provider_controller.refreshOpencodeFreeModel(allocator);
+    try std.testing.expectEqualStrings(provider_recipes.OPENCODE_FREE_MODEL, stub.provider_controller.opencodeFreeModel().?);
+
+    // 1. Before live catalog arrives (first chat right after "Start free, no account"):
+    //    picks the recorded safe model, never paid presets or Big Pickle.
+    try std.testing.expectEqualStrings(
+        provider_recipes.OPENCODE_FREE_MODEL,
+        cachedDefaultModelRefForProvider(&stub, .opencode),
+    );
+
+    // 2. Live catalog arrives sorted with Big Pickle first, followed by DeepSeek Free:
+    //    every new chat still picks the recorded safe model.
+    const free_with_big_pickle_first = [_]provider_types.ModelInfo{
+        .{ .provider_id = "opencode", .provider_name = "OpenCode", .model_id = "big-pickle", .model_name = "Big Pickle" },
+        .{ .provider_id = "opencode", .provider_name = "OpenCode", .model_id = "deepseek-v4.1-flash-free", .model_name = "DeepSeek V4.1 Flash Free" },
+    };
+    try populateOpencodeModelOptions(&stub, &free_with_big_pickle_first);
+    try std.testing.expectEqualStrings("opencode/big-pickle", stub.opencode_model_options.items[0].value.?);
+    try std.testing.expectEqualStrings(
+        provider_recipes.OPENCODE_FREE_MODEL,
+        cachedDefaultModelRefForProvider(&stub, .opencode),
+    );
+
+    // 3. Safe model is no longer in the catalog (only Big Pickle and another free model):
+    //    still keeps the recorded safe model and NEVER switches to Big Pickle by itself.
+    for (stub.opencode_model_options.items) |opt| {
+        allocator.free(opt.label);
+        if (opt.value) |v| allocator.free(v);
+    }
+    stub.opencode_model_options.clearRetainingCapacity();
+    const big_pickle_only = [_]provider_types.ModelInfo{
+        .{ .provider_id = "opencode", .provider_name = "OpenCode", .model_id = "big-pickle", .model_name = "Big Pickle" },
+        .{ .provider_id = "opencode", .provider_name = "OpenCode", .model_id = "other-free", .model_name = "Other Free" },
+    };
+    try populateOpencodeModelOptions(&stub, &big_pickle_only);
+    try std.testing.expectEqualStrings(
+        provider_recipes.OPENCODE_FREE_MODEL,
+        cachedDefaultModelRefForProvider(&stub, .opencode),
+    );
+
+    // 4. Real OpenCode sign-in (catalog includes paid/provider models alongside Big Pickle):
+    //    prefers Verde's normal paid preset as before.
+    for (stub.opencode_model_options.items) |opt| {
+        allocator.free(opt.label);
+        if (opt.value) |v| allocator.free(v);
+    }
+    stub.opencode_model_options.clearRetainingCapacity();
+    stub.provider_controller.setOpencodeFreeModel(null);
+    const signed_in_catalog = [_]provider_types.ModelInfo{
+        .{ .provider_id = "opencode", .provider_name = "OpenCode", .model_id = "big-pickle", .model_name = "Big Pickle" },
+        .{ .provider_id = "opencode", .provider_name = "OpenCode", .model_id = "gpt-5.4", .model_name = "GPT-5.4" },
+        .{ .provider_id = "opencode", .provider_name = "OpenCode", .model_id = "deepseek-v4.1-flash-free", .model_name = "DeepSeek V4.1 Flash Free" },
+    };
+    try populateOpencodeModelOptions(&stub, &signed_in_catalog);
+    try std.testing.expectEqualStrings("opencode/gpt-5.4", cachedDefaultModelRefForProvider(&stub, .opencode));
 }
 
 const modelOptionForRef = opencodeModelOptionForRef;

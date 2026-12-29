@@ -2079,7 +2079,7 @@ fn runAntigravitySetup(state: *runtime.AppState) void {
     state.openAntigravitySetupGuide();
 }
 
-/// Runs `agy acp --login` in the provider dialog's setup terminal; agy owns
+/// Runs `agy login` in the provider dialog's setup terminal; agy owns
 /// the Google sign-in and the dialog rechecks readiness when it exits.
 fn runAntigravitySignIn(state: *runtime.AppState) void {
     state.loginProvider(.antigravity);

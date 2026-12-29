@@ -83,6 +83,9 @@ test {
     _ = @import("chat/quiet_markers.zig");
     _ = @import("app/update_installer.zig");
     _ = @import("app/updater.zig");
+    _ = @import("app/provider_setup_engine.zig");
+    _ = @import("app/provider_recipes.zig");
+    _ = @import("app/provider_sign_in.zig");
     _ = @import("ui/command_palette.zig");
     _ = @import("ui/font_faces.zig");
     _ = @import("ui/fuzzy_match.zig");

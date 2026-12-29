@@ -5548,8 +5548,11 @@ fn renderTranscriptContent(state: *app_state.AppState, rect: palette.Rect, lane:
     const send = thread.send_state;
     send.mutex.lock();
     const running_chat = send.status == .pending and !send.local_command;
+    const waiting_ok = running_chat and
+        ((send.pending_approval != null and send.approval_decision == null) or
+            threadHasOpenQuestion(state, thread.local_thread_id));
     send.mutex.unlock();
-    const dock_status = running_chat and !agents_bar_owns_turn_status and companionLiveStatus(state, thread) == null;
+    const dock_status = running_chat and (waiting_ok or !agents_bar_owns_turn_status) and companionLiveStatus(state, thread) == null;
     const strip_h = if (dock_status) @round(theme.scaledUi(STICKY_TURN_STRIP_CSS)) else 0.0;
     var clip = rect;
     clip.h = @max(rect.h - strip_h, 0.0);
@@ -7019,10 +7022,25 @@ fn isPendingToolEvent(event: *const chat_types.PendingTimelineEvent) bool {
 
 pub const LiveStatusLabel = enum { working, thinking, needs_you };
 
-/// "Needs you" while an approval waits, "Working…" while a tool runs, else
-/// "Thinking…". Caller holds the send-state lock.
+const NEEDS_YOUR_OK_LABEL = "Needs your OK";
+
+/// True when `thread_id` has an open inline question waiting for an answer.
+/// Reuses `state.questions` (same check as `needs_you_view.renderInline`).
+fn threadHasOpenQuestion(state: *const app_state.AppState, thread_id: []const u8) bool {
+    for (state.questions.open()) |card| {
+        if (std.mem.eql(u8, card.contextThread(), thread_id)) return true;
+    }
+    return false;
+}
+
+/// "Needs your OK" while an approval or question waits, "Working…" while a tool
+/// runs, else "Thinking…". Caller holds the send-state lock.
 fn liveStatusLabel(send_state: anytype) LiveStatusLabel {
-    if (send_state.pending_approval != null and send_state.approval_decision == null) return .needs_you;
+    return liveStatusLabelFor(send_state, false);
+}
+
+fn liveStatusLabelFor(send_state: anytype, waiting_question: bool) LiveStatusLabel {
+    if (waiting_question or (send_state.pending_approval != null and send_state.approval_decision == null)) return .needs_you;
     for (send_state.pending_events.items) |event| {
         const status = event.tool_call_status orelse continue;
         if (status == .pending or status == .in_progress) return .working;
@@ -7032,7 +7050,7 @@ fn liveStatusLabel(send_state: anytype) LiveStatusLabel {
 
 /// `exchange_folded`: the running tools are behind the exchange's line, so this
 /// row has no details of its own to show.
-fn renderCompanionLiveStatus(state: *app_state.AppState, send_state: anytype, status: CompanionLiveStatus, exchange_folded: bool, rect: palette.Rect, clip: palette.Rect) void {
+fn renderCompanionLiveStatus(state: *app_state.AppState, send_state: anytype, status: CompanionLiveStatus, exchange_folded: bool, waiting_question: bool, rect: palette.Rect, clip: palette.Rect) void {
     var tools: usize = 0;
     for (send_state.pending_events.items) |*event| {
         if (isPendingToolEvent(event)) tools += 1;
@@ -7040,7 +7058,7 @@ fn renderCompanionLiveStatus(state: *app_state.AppState, send_state: anytype, st
     const row = snapRect(rect);
     if (!exchange_folded) companion_chat_bits.registerHit(.{ .rect = row, .kind = .live_status, .index = 0, .live = true, .clip = clip });
     if (row.y + row.h < clip.y or row.y > clip.y + clip.h) return;
-    const label = liveStatusLabel(send_state);
+    const label = liveStatusLabelFor(send_state, waiting_question);
     const tone = if (label == .needs_you) theme.warning() else theme.accent();
     const hovered = !exchange_folded and rectContains(intersectRect(row, clip), state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y);
     queueRoundedShellClipped(state, row, paletteColor(theme.mix(theme.background(), tone, if (hovered) 0.14 else 0.08)), paletteColor(theme.mix(theme.background(), tone, 0.4)), row.h * 0.5, clip);
@@ -7049,7 +7067,7 @@ fn renderCompanionLiveStatus(state: *app_state.AppState, send_state: anytype, st
     const text = switch (label) {
         .working => "Working\u{2026}",
         .thinking => if (quiet_markers.stripAssistantQuietMarker(send_state.streamRevealedText(), true).len > 0) "Replying\u{2026}" else "Thinking\u{2026}",
-        .needs_you => "Needs you",
+        .needs_you => NEEDS_YOUR_OK_LABEL,
     };
     const font = theme.scaledUi(13.5);
     const text_x = row.x + theme.scaledUi(14.0) + avatar;
@@ -7080,22 +7098,25 @@ fn renderPendingTranscriptStream(state: *app_state.AppState, thread: *const app_
     const activity = AgentActivity.summarize(agents[0..agent_count]);
     // Silent provider plus running agents: the turn is waiting, not writing.
     const waiting_on_agents = activity.waiting() and streamQuietLocked(send_state, monotonicMs());
+    const waiting_approval = send_state.pending_approval != null and send_state.approval_decision == null;
+    const waiting_question = threadHasOpenQuestion(state, thread.local_thread_id);
+    const waiting_ok = waiting_approval or waiting_question;
     const thinking = thinkingLabelShown(send_state.thinking, send_state.thinking_cleared_at_ms, monotonicMs());
     const stream_text: []const u8 = quiet_markers.stripAssistantQuietMarker(send_state.streamRevealedText(), true);
     // A2: while the tail tool group runs and no reply text has streamed, the
     // group header carries the verb + timer and the Working card is dropped
     // (mirrors `transcriptPendingStreamHeight`).
     const lead: ToolGroupLead = .{
-        .text = pendingTurnVerb(send_state.local_command, thinking),
-        .color = if (activity.attention > 0) agentActivityColor(activity) else theme.statusRunning(),
+        .text = if (waiting_ok) NEEDS_YOUR_OK_LABEL else pendingTurnVerb(send_state.local_command, thinking),
+        .color = if (waiting_ok) theme.warning() else if (activity.attention > 0) agentActivityColor(activity) else theme.statusRunning(),
     };
     var folded = false;
-    const pinned = strip_clip.h > 0 or agents_bar_owns_turn_status;
+    const pinned = strip_clip.h > 0 or (agents_bar_owns_turn_status and !waiting_ok);
     const live = companionLiveStatus(state, thread);
     const exchange_folded = liveExchangeFolded(state, thread);
     if (live) |status| {
         const row_h = theme.scaledUi(LIVE_STATUS_H_CSS);
-        renderCompanionLiveStatus(state, send_state, status, exchange_folded, .{ .x = column.x, .y = y, .w = column.w, .h = row_h }, clip);
+        renderCompanionLiveStatus(state, send_state, status, exchange_folded, waiting_question, .{ .x = column.x, .y = y, .w = column.w, .h = row_h }, clip);
         y += row_h + theme.scaledUi(12.0);
     }
 
@@ -7145,7 +7166,7 @@ fn renderPendingTranscriptStream(state: *app_state.AppState, thread: *const app_
                     clip,
                     group_end == pending_count,
                     // A1: the banner owns the timer and running mark.
-                    if (pinned) null else send_state.started_at_ms,
+                    if (pinned or waiting_ok) null else send_state.started_at_ms,
                     if (folded and !waiting_on_agents and !pinned) lead else null,
                     pinned,
                 );
@@ -7173,7 +7194,10 @@ fn renderPendingTranscriptStream(state: *app_state.AppState, thread: *const app_
             var row_lead_buf: [80]u8 = undefined;
             var row_elapsed_buf: [32]u8 = undefined;
             const row_lead: ToolGroupLead = .{
-                .text = std.fmt.bufPrint(&row_lead_buf, "{s} \u{00B7} {s}", .{ lead.text, formatElapsedDuration(&row_elapsed_buf, send_state.started_at_ms) }) catch lead.text,
+                .text = if (waiting_ok)
+                    lead.text
+                else
+                    std.fmt.bufPrint(&row_lead_buf, "{s} \u{00B7} {s}", .{ lead.text, formatElapsedDuration(&row_elapsed_buf, send_state.started_at_ms) }) catch lead.text,
                 .color = lead.color,
             };
             const is_backgrounded = chat_types.ChatThread.isBackgroundCommandEvent(event.author);
@@ -7234,12 +7258,9 @@ fn renderPendingTranscriptStream(state: *app_state.AppState, thread: *const app_
     }
 
     var status_buf: [64]u8 = undefined;
-    const working_label = if (send_state.local_command)
-        formatPendingCommandLabel(&status_buf, send_state.started_at_ms)
-    else
-        // A1: a wait on agents is told once, by the agents banner above the
-        // composer; the turn's own label stays "Working".
-        formatPendingWorkingLabel(&status_buf, send_state.started_at_ms, thinking);
+    // A1: a wait on agents is told once, by the agents banner above the
+    // composer; the turn's own label stays "Working" unless waiting on the user.
+    const working_label = formatPendingTurnStatusLabel(&status_buf, send_state.local_command, thinking, waiting_ok, send_state.started_at_ms);
     if (exchange_folded or folded or (!send_state.local_command and stream_text.len == 0)) {
         renderTurnFinishLines(state, column, y, clip, agents[0..agent_count]);
     } else {
@@ -7262,7 +7283,7 @@ fn renderPendingTranscriptStream(state: *app_state.AppState, thread: *const app_
         }
         renderTurnFinishLines(state, column, y + assistant_h + theme.scaledUi(12.0), clip, agents[0..agent_count]);
     }
-    if (strip_clip.h > 0) renderStickyTurnStatus(state, strip_clip, working_label, activity);
+    if (strip_clip.h > 0) renderStickyTurnStatus(state, strip_clip, working_label, activity, waiting_ok);
 }
 
 /// A2: true when the pending group [start, end) is the turn's running tail
@@ -7446,7 +7467,7 @@ test "transcript hits are clipped to the visible content" {
     try std.testing.expectEqual(@as(u32, 4), hits.items[2].key);
 }
 
-fn renderStickyTurnStatus(state: *app_state.AppState, clip: palette.Rect, label: []const u8, activity: AgentActivity) void {
+fn renderStickyTurnStatus(state: *app_state.AppState, clip: palette.Rect, label: []const u8, activity: AgentActivity, waiting_ok: bool) void {
     const font = theme.scaledUi(12.0);
     const pad_x = theme.scaledUi(12.0);
     const dot_slot = theme.scaledUi(16.0);
@@ -7455,7 +7476,8 @@ fn renderStickyTurnStatus(state: *app_state.AppState, clip: palette.Rect, label:
     const w = @min(pad_x * 2.0 + dot_slot + text_w, clip.w - theme.scaledUi(16.0));
     if (w <= dot_slot + pad_x * 2.0) return;
     const pill = snapRect(.{ .x = clip.x + (clip.w - w) * 0.5, .y = clip.y + theme.scaledUi(8.0), .w = w, .h = h });
-    const tone = if (activity.attention > 0) agentActivityColor(activity) else theme.statusRunning();
+    const needs_attention = waiting_ok or activity.attention > 0;
+    const tone = if (waiting_ok) theme.warning() else if (activity.attention > 0) agentActivityColor(activity) else theme.statusRunning();
     // Soft drop shadow (two stacked scrims, as context menus use) so the
     // pinned pill lifts off the transcript text it floats over.
     const shadow_layers = [_]struct { spread: f32, drop: f32, alpha: f32 }{
@@ -7472,11 +7494,12 @@ fn renderStickyTurnStatus(state: *app_state.AppState, clip: palette.Rect, label:
         }), paletteColor(theme.scrim(layer.alpha)), h * 0.5 + spread, clip);
     }
     queuePanel(state, pill, paletteColor(theme.mix(theme.background(), tone, 0.10)), paletteColor(theme.withAlpha(tone, 120)), h * 0.5, @max(@round(theme.scaledUi(1.0)), 1.0));
-    const status: linked_chats.Status = if (activity.attention > 0) .waiting_approval else .running;
+    const status: linked_chats.Status = if (needs_attention) .waiting_approval else .running;
     queueLinkedChatStatusDot(state, pill.x + pad_x - theme.scaledUi(2.0), pill.y + h * 0.5, status, pill);
     var trunc_buf: [96]u8 = undefined;
     const shown = truncateUiLabel(&trunc_buf, label, w - pad_x * 2.0 - dot_slot, font);
-    queueChromeLabel(state, .{ .x = pill.x + pad_x + dot_slot, .y = pill.y + (h - font * 1.4) * 0.5, .w = w - pad_x * 2.0 - dot_slot, .h = font * 1.4 }, shown, paletteColor(theme.COLOR_WHITE), font, pill);
+    const label_color = if (waiting_ok) theme.warning() else theme.COLOR_WHITE;
+    queueChromeLabel(state, .{ .x = pill.x + pad_x + dot_slot, .y = pill.y + (h - font * 1.4) * 0.5, .w = w - pad_x * 2.0 - dot_slot, .h = font * 1.4 }, shown, paletteColor(label_color), font, pill);
 }
 
 fn unixTimestampMs() i64 {
@@ -7496,6 +7519,12 @@ fn thinkingLabelShown(thinking: bool, cleared_at_ms: i64, now_ms: i64) bool {
 
 fn monotonicMs() i64 {
     return @intCast(@divTrunc(profiler.nowNs(), std.time.ns_per_ms));
+}
+
+fn formatPendingTurnStatusLabel(buf: []u8, local_command: bool, thinking: bool, waiting_ok: bool, started_at_ms: i64) []const u8 {
+    if (waiting_ok) return NEEDS_YOUR_OK_LABEL;
+    if (local_command) return formatPendingCommandLabel(buf, started_at_ms);
+    return formatPendingWorkingLabel(buf, started_at_ms, thinking);
 }
 
 fn formatPendingWorkingLabel(buf: []u8, started_at_ms: i64, thinking: bool) []const u8 {
@@ -16408,6 +16437,25 @@ test "R8 compact live status: Needs you, Working while a tool runs, else Thinkin
     try std.testing.expectEqual(LiveStatusLabel.thinking, liveStatusLabel(&FakeState{ .pending_events = .{ .items = &done } }));
     try std.testing.expectEqual(LiveStatusLabel.needs_you, liveStatusLabel(&FakeState{ .pending_approval = 1, .pending_events = .{ .items = &running } }));
     try std.testing.expectEqual(LiveStatusLabel.working, liveStatusLabel(&FakeState{ .pending_approval = 1, .approval_decision = 1, .pending_events = .{ .items = &running } }));
+    try std.testing.expectEqual(LiveStatusLabel.needs_you, liveStatusLabelFor(&FakeState{ .pending_events = .{ .items = &running } }, true));
+}
+
+test "pending turn pill says Needs your OK without a running timer when waiting on user" {
+    var buf: [64]u8 = undefined;
+    const started = unixTimestampMs() - 9_000;
+
+    const waiting_regular = formatPendingTurnStatusLabel(&buf, false, false, true, started);
+    try std.testing.expectEqualStrings("Needs your OK", waiting_regular);
+    try std.testing.expect(std.mem.indexOf(u8, waiting_regular, "\u{00B7}") == null);
+
+    const waiting_thinking = formatPendingTurnStatusLabel(&buf, false, true, true, started);
+    try std.testing.expectEqualStrings("Needs your OK", waiting_thinking);
+
+    const working = formatPendingTurnStatusLabel(&buf, false, false, false, started);
+    try std.testing.expect(std.mem.startsWith(u8, working, "Working \u{00B7} "));
+
+    const thinking = formatPendingTurnStatusLabel(&buf, false, true, false, started);
+    try std.testing.expect(std.mem.startsWith(u8, thinking, "Thinking \u{00B7} "));
 }
 
 test "transcriptLinkKind classifies companion and chat mentions separately from local files and web links" {
@@ -17079,4 +17127,57 @@ test "composerDraftImageChipLayout uses full width for single-column narrow comp
     const wide = composerDraftImageChipLayout(800.0, 10.0);
     try std.testing.expectEqual(@as(usize, 2), wide.per_row);
     try std.testing.expectApproxEqAbs(@as(f32, 330.0), wide.preview_w, 0.01);
+}
+
+test "live turn pill switches from Working to Needs your OK for open approvals and questions" {
+    const allocator = std.testing.allocator;
+    const T = SkillChipTest;
+    const questions = @import("../state/questions.zig");
+    var fixture = try CursorBenchFixture.init(allocator, 0, 0);
+    defer fixture.deinit(allocator);
+    const state = fixture.state;
+    const thread = state.currentThreadMutable();
+    thread.send_state.status = .pending;
+    thread.send_state.started_at_ms = unixTimestampMs() - 9_000;
+    const rect: palette.Rect = .{ .x = 0.0, .y = 0.0, .w = 900.0, .h = 900.0 };
+
+    // 1. Running turn with no approval or question: shows Working · <elapsed>.
+    T.frame(state, rect);
+    try std.testing.expect(T.textY(state, "Working \u{00B7}") != null);
+    try std.testing.expect(T.textY(state, "Needs your OK") == null);
+
+    // 2. Open approval on the turn: switches to "Needs your OK" with no timer.
+    var call_id_buf = "call_1".*;
+    var title_buf = "Claude wants to run a command".*;
+    var body_buf = "echo hi".*;
+    thread.send_state.pending_approval = .{
+        .call_id = &call_id_buf,
+        .title = &title_buf,
+        .body = &body_buf,
+    };
+    T.frame(state, rect);
+    try std.testing.expect(T.textY(state, "Needs your OK") != null);
+    try std.testing.expect(T.textY(state, "Working \u{00B7}") == null);
+    try std.testing.expect(T.textY(state, "Needs your OK \u{00B7}") == null);
+    thread.send_state.pending_approval = null;
+
+    // 3. Open question on the thread (no approval): also "Needs your OK", no timer.
+    const card_json = try std.fmt.allocPrint(
+        allocator,
+        "{{\"items\":[{{\"id\":\"q1\",\"thread_id\":\"{s}\",\"workspace_id\":\"ws\",\"turn_id\":\"t1\",\"title\":\"Pick\",\"status\":\"open\",\"questions\":[{{\"id\":\"go\",\"question\":\"Continue?\",\"kind\":\"yes_no\",\"options\":[{{\"id\":\"yes\",\"label\":\"Yes\"}}]}}]}}]}}",
+        .{thread.local_thread_id},
+    );
+    defer allocator.free(card_json);
+    const CardList = struct { items: []const questions.Card };
+    const parsed = try std.json.parseFromSlice(CardList, allocator, card_json, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    try state.questions.installTestCards(thread.local_thread_id, parsed.value.items);
+    defer {
+        state.questions.deinit(allocator);
+        state.questions = .{};
+    }
+    T.frame(state, rect);
+    try std.testing.expect(T.textY(state, "Needs your OK") != null);
+    try std.testing.expect(T.textY(state, "Working \u{00B7}") == null);
+    try std.testing.expect(T.textY(state, "Needs your OK \u{00B7}") == null);
 }

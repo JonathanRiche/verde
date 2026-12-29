@@ -3,6 +3,10 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const agent_origin = @import("agent_origin.zig");
+const Mutex = @import("fair_mutex.zig").Mutex;
+
+const log = std.log.scoped(.env);
+
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 
 const PATH_SEPARATOR: u8 = if (builtin.os.tag == .windows) ';' else ':';
@@ -17,18 +21,33 @@ const SYSTEM_PATH_DIRS = [_][]const u8{
     "/usr/sbin",
     "/sbin",
 };
-/// Includes the default bin directories of the provider CLIs' official
-/// installers (Claude, Codex, Cursor, FX, Muse, and Antigravity use `.local/bin`), which a
-/// GUI launched before the install never sees on its inherited PATH.
+/// Includes the default bin directories of all nine provider CLIs' official
+/// installers (Claude, Codex, Cursor, OpenCode, Pi, FX, Grok, Muse, and
+/// Antigravity), which a GUI launched before the install never sees on its
+/// inherited PATH.
 const HOME_PATH_SUFFIXES = [_][]const u8{
     ".local/bin",
     ".bun/bin",
     ".cargo/bin",
     ".local/share/mise/shims",
+    ".npm-global/bin",
+    ".volta/bin",
     ".opencode/bin",
     ".grok/bin",
     ".pi/agent/bin",
+    ".pi/bin",
+    ".fx/bin",
+    ".muse/bin",
+    ".antigravity/bin",
+    ".codex/packages/standalone/current/bin",
 };
+
+/// Minimum Node.js major version Verde's provider bridge requires. An older
+/// `node` earlier on PATH is skipped so Verde's private Node.js at the end of
+/// PATH can still be found.
+pub const MIN_NODE_MAJOR_VERSION: u32 = 18;
+const NODE_VERSION_PROBE_TIMEOUT_MS: i64 = 500;
+const NODE_VERSION_OUTPUT_LIMIT: usize = 64;
 
 /// Builds an environment map with a PATH that works for packaged GUI launches.
 /// An agent may have started this Verde; what it starts is not the agent's.
@@ -48,19 +67,20 @@ pub fn buildAugmentedEnvMap(allocator: std.mem.Allocator) !std.process.Environ.M
     if (builtin.os.tag == .windows) {
         try appendWindowsUserPathDirs(allocator, &path_builder, &env_map);
     } else {
-        if (std.c.getenv("HOME")) |home_z| {
-            const home = std.mem.sliceTo(home_z, 0);
-            for (HOME_PATH_SUFFIXES) |suffix| {
-                const dir = try std.fs.path.join(allocator, &.{ home, suffix });
-                defer allocator.free(dir);
-                try appendUniquePathDir(allocator, &path_builder, dir);
-            }
+        const home_opt: ?[]const u8 = env_map.get("HOME") orelse if (std.c.getenv("HOME")) |home_z| std.mem.sliceTo(home_z, 0) else null;
+        if (home_opt) |home| {
+            try appendPosixHomePathDirs(allocator, &path_builder, home);
         }
 
         for (SYSTEM_PATH_DIRS) |dir| {
             try appendUniquePathDir(allocator, &path_builder, dir);
         }
     }
+
+    // Verde's own managed tools (such as private Node.js under
+    // `<Verde data dir>/tools/node-<version>/`) always go at the END of PATH
+    // so the user's own usable installation wins.
+    appendVerdeToolsPathDirs(allocator, &path_builder, &env_map, builtin.os.tag) catch {};
 
     if (path_builder.items.len > 0) {
         try env_map.put("PATH", path_builder.items);
@@ -69,12 +89,169 @@ pub fn buildAugmentedEnvMap(allocator: std.mem.Allocator) !std.process.Environ.M
     return env_map;
 }
 
+fn appendPosixHomePathDirs(
+    allocator: std.mem.Allocator,
+    path_builder: *std.ArrayList(u8),
+    home: []const u8,
+) !void {
+    if (home.len == 0) return;
+    for (HOME_PATH_SUFFIXES) |suffix| {
+        const dir = try std.fs.path.join(allocator, &.{ home, suffix });
+        defer allocator.free(dir);
+        try appendUniquePathDirForOs(allocator, path_builder, .linux, dir);
+    }
+}
+
+/// Appends any ready tool directories inside `<Verde data dir>/tools/` to
+/// `path_builder`, skipping hidden or `.tmp` staging directories.
+fn appendVerdeToolsPathDirs(
+    allocator: std.mem.Allocator,
+    path_builder: *std.ArrayList(u8),
+    env_map: *const std.process.Environ.Map,
+    comptime os_tag: std.Target.Os.Tag,
+) !void {
+    var data_dirs_buf: [2]?[]u8 = .{ null, null };
+    defer for (data_dirs_buf) |maybe_dir| if (maybe_dir) |dir| allocator.free(dir);
+
+    const count = collectVerdeDataDirs(allocator, env_map, os_tag, &data_dirs_buf);
+    for (data_dirs_buf[0..count]) |maybe_dir| {
+        const data_dir = maybe_dir orelse continue;
+        const tools_dir = try joinPathForOs(allocator, os_tag, &.{ data_dir, "tools" });
+        defer allocator.free(tools_dir);
+        try appendToolSubdirs(allocator, path_builder, os_tag, tools_dir);
+    }
+}
+
+fn collectVerdeDataDirs(
+    allocator: std.mem.Allocator,
+    env_map: *const std.process.Environ.Map,
+    comptime os_tag: std.Target.Os.Tag,
+    out: *[2]?[]u8,
+) usize {
+    var n: usize = 0;
+    switch (os_tag) {
+        .windows => {
+            if (nonEmptyEnv(env_map, "LOCALAPPDATA")) |base| {
+                if (joinPathForOs(allocator, .windows, &.{ base, "verde", "Native" })) |dir| {
+                    out[n] = dir;
+                    n += 1;
+                } else |_| {}
+            }
+            if (nonEmptyEnv(env_map, "APPDATA")) |base| {
+                if (joinPathForOs(allocator, .windows, &.{ base, "verde", "Native" })) |dir| {
+                    out[n] = dir;
+                    n += 1;
+                } else |_| {}
+            }
+            if (n == 0) {
+                if (nonEmptyEnv(env_map, "USERPROFILE")) |home| {
+                    if (joinPathForOs(allocator, .windows, &.{ home, "AppData", "Local", "verde", "Native" })) |dir| {
+                        out[n] = dir;
+                        n += 1;
+                    } else |_| {}
+                }
+            }
+        },
+        .macos => {
+            if (nonEmptyEnv(env_map, "HOME")) |home| {
+                if (joinPathForOs(allocator, .macos, &.{ home, "Library", "Application Support", "verde", "Native" })) |dir| {
+                    out[n] = dir;
+                    n += 1;
+                } else |_| {}
+            }
+        },
+        else => {
+            if (nonEmptyEnv(env_map, "XDG_DATA_HOME")) |base| {
+                if (joinPathForOs(allocator, os_tag, &.{ base, "verde", "Native" })) |dir| {
+                    out[n] = dir;
+                    n += 1;
+                } else |_| {}
+            } else if (nonEmptyEnv(env_map, "HOME")) |home| {
+                if (joinPathForOs(allocator, os_tag, &.{ home, ".local", "share", "verde", "Native" })) |dir| {
+                    out[n] = dir;
+                    n += 1;
+                } else |_| {}
+            }
+        },
+    }
+    return n;
+}
+
+fn nonEmptyEnv(env_map: *const std.process.Environ.Map, key: []const u8) ?[]const u8 {
+    const raw = env_map.get(key) orelse return null;
+    const trimmed = std.mem.trim(u8, raw, &std.ascii.whitespace);
+    return if (trimmed.len > 0) trimmed else null;
+}
+
+fn appendToolSubdirs(
+    allocator: std.mem.Allocator,
+    path_builder: *std.ArrayList(u8),
+    comptime os_tag: std.Target.Os.Tag,
+    tools_dir: []const u8,
+) !void {
+    var threaded: std.Io.Threaded = .init(allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var dir = std.Io.Dir.openDirAbsolute(io, tools_dir, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+
+    var names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (names.items) |name| allocator.free(name);
+        names.deinit(allocator);
+    }
+
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind != .directory and entry.kind != .sym_link) continue;
+        if (!isReadyToolDirName(entry.name)) continue;
+        const owned = try allocator.dupe(u8, entry.name);
+        names.append(allocator, owned) catch {
+            allocator.free(owned);
+            return;
+        };
+    }
+
+    // Descending lexicographical order so a newer `node-vX.Y.Z` takes precedence
+    // over an older private copy if two coexist.
+    std.mem.sort([]u8, names.items, {}, struct {
+        fn lessThan(_: void, a: []u8, b: []u8) bool {
+            return std.mem.order(u8, a, b) == .gt;
+        }
+    }.lessThan);
+
+    for (names.items) |name| {
+        const sub = try joinPathForOs(allocator, os_tag, &.{ tools_dir, name });
+        defer allocator.free(sub);
+        const bin = try joinPathForOs(allocator, os_tag, &.{ sub, "bin" });
+        defer allocator.free(bin);
+        if (dir.access(io, name, .{})) |_| {
+            const rel_bin = try std.fs.path.join(allocator, &.{ name, "bin" });
+            defer allocator.free(rel_bin);
+            if (dir.access(io, rel_bin, .{})) |_| {
+                try appendUniquePathDirForOs(allocator, path_builder, os_tag, bin);
+            } else |_| {}
+            try appendUniquePathDirForOs(allocator, path_builder, os_tag, sub);
+        } else |_| {}
+    }
+}
+
+fn isReadyToolDirName(name: []const u8) bool {
+    if (name.len == 0 or name[0] == '.') return false;
+    if (std.mem.endsWith(u8, name, ".tmp")) return false;
+    if (std.mem.startsWith(u8, name, "tmp-") or std.mem.startsWith(u8, name, "tmp_")) return false;
+    return true;
+}
+
 fn currentEnviron() std.process.Environ {
     if (builtin.os.tag == .windows) return .{ .block = .global };
     return .{ .block = .{ .slice = std.mem.span(std.c.environ) } };
 }
 
 /// Resolves an executable against the provided environment map.
+/// When resolving bare `node`, any copy older than Node.js 18 is skipped so
+/// Verde's private Node.js at the end of PATH can still be found.
 pub fn resolveExecutableInEnvMapAlloc(
     allocator: std.mem.Allocator,
     env_map: *const std.process.Environ.Map,
@@ -85,17 +262,285 @@ pub fn resolveExecutableInEnvMapAlloc(
         return error.FileNotFound;
     }
 
+    // If Verde's setup installed a provider into Verde's private fallback bin
+    // directory (because the user has a different program on PATH with the same
+    // name) AND recorded that exact copy in `managed-providers.json`, resolve
+    // it here so readiness checks and daemon chat starts launch the same binary.
+    if (resolveRecordedManagedProviderAlloc(allocator, env_map, executable)) |managed| {
+        return managed;
+    }
+
     const path_env = env_map.get("PATH") orelse return error.FileNotFound;
+    const check_node_version = isBareNodeName(executable);
+    var unversioned_fallback: ?[]u8 = null;
+    defer if (unversioned_fallback) |path| allocator.free(path);
+
     var parts = std.mem.splitScalar(u8, path_env, PATH_SEPARATOR);
     while (parts.next()) |part| {
         if (part.len == 0) continue;
 
         const candidate = try joinPathForOs(allocator, builtin.os.tag, &.{ part, executable });
         defer allocator.free(candidate);
-        if (try resolveExecutableCandidateAlloc(allocator, env_map, candidate)) |resolved| return resolved;
+        if (try resolveExecutableCandidateAlloc(allocator, env_map, candidate)) |resolved| {
+            if (!check_node_version) return resolved;
+            switch (probeNodeCompatibility(allocator, resolved)) {
+                .usable => return resolved,
+                .too_old => allocator.free(resolved),
+                .unparseable_ok => {
+                    if (unversioned_fallback == null) {
+                        unversioned_fallback = resolved;
+                    } else {
+                        allocator.free(resolved);
+                    }
+                },
+            }
+        }
     }
 
+    if (unversioned_fallback) |fallback| {
+        unversioned_fallback = null;
+        return fallback;
+    }
     return error.FileNotFound;
+}
+
+const NodeProbeOutcome = enum { usable, too_old, unparseable_ok };
+
+fn isBareNodeName(executable: []const u8) bool {
+    if (builtin.os.tag == .windows) {
+        return std.ascii.eqlIgnoreCase(executable, "node") or std.ascii.eqlIgnoreCase(executable, "node.exe");
+    }
+    return std.mem.eql(u8, executable, "node");
+}
+
+fn providerNameForExecutable(executable: []const u8) ?[]const u8 {
+    const trimmed = if (builtin.os.tag == .windows) blk: {
+        if (std.ascii.endsWithIgnoreCase(executable, ".exe") or std.ascii.endsWithIgnoreCase(executable, ".cmd")) {
+            break :blk executable[0 .. executable.len - 4];
+        }
+        break :blk executable;
+    } else executable;
+
+    const entries = [_]struct { exe: []const u8, prov: []const u8 }{
+        .{ .exe = "claude", .prov = "claude" },
+        .{ .exe = "codex", .prov = "codex" },
+        .{ .exe = "cursor-agent", .prov = "cursor" },
+        .{ .exe = "opencode", .prov = "opencode" },
+        .{ .exe = "pi", .prov = "pi" },
+        .{ .exe = "fx", .prov = "fx" },
+        .{ .exe = "grok", .prov = "grok" },
+        .{ .exe = "muse", .prov = "muse" },
+        .{ .exe = "agy", .prov = "antigravity" },
+    };
+    for (entries) |e| {
+        const matched = if (builtin.os.tag == .windows)
+            std.ascii.eqlIgnoreCase(trimmed, e.exe)
+        else
+            std.mem.eql(u8, trimmed, e.exe);
+        if (matched) return e.prov;
+    }
+    return null;
+}
+
+fn collectVerdeRootDirs(
+    allocator: std.mem.Allocator,
+    env_map: *const std.process.Environ.Map,
+    comptime os_tag: std.Target.Os.Tag,
+    out: *[2]?[]u8,
+) usize {
+    var n: usize = 0;
+    switch (os_tag) {
+        .windows => {
+            if (nonEmptyEnv(env_map, "LOCALAPPDATA")) |base| {
+                if (joinPathForOs(allocator, .windows, &.{ base, "verde" })) |dir| {
+                    out[n] = dir;
+                    n += 1;
+                } else |_| {}
+            }
+            if (n == 0) {
+                if (nonEmptyEnv(env_map, "USERPROFILE")) |home| {
+                    if (joinPathForOs(allocator, .windows, &.{ home, "AppData", "Local", "verde" })) |dir| {
+                        out[n] = dir;
+                        n += 1;
+                    } else |_| {}
+                }
+            }
+        },
+        .macos => {
+            if (nonEmptyEnv(env_map, "HOME")) |home| {
+                if (joinPathForOs(allocator, .macos, &.{ home, "Library", "Application Support", "verde" })) |dir| {
+                    out[n] = dir;
+                    n += 1;
+                } else |_| {}
+            }
+        },
+        else => {
+            if (nonEmptyEnv(env_map, "XDG_DATA_HOME")) |base| {
+                if (joinPathForOs(allocator, os_tag, &.{ base, "verde" })) |dir| {
+                    out[n] = dir;
+                    n += 1;
+                } else |_| {}
+            } else if (nonEmptyEnv(env_map, "HOME")) |home| {
+                if (joinPathForOs(allocator, os_tag, &.{ home, ".local", "share", "verde" })) |dir| {
+                    out[n] = dir;
+                    n += 1;
+                } else |_| {}
+            }
+        },
+    }
+    return n;
+}
+
+/// Checksums of the programs Verde installed, so that a program of hundreds of
+/// megabytes is read again only when it has changed.
+const ManagedDigests = struct {
+    const Known = struct {
+        path_hash: u64,
+        inode: std.Io.File.INode,
+        size: u64,
+        mtime: i96,
+        ctime: i96,
+        digest: [32]u8,
+    };
+
+    mutex: Mutex = .{},
+    known: [16]?Known = @splat(null),
+    next: usize = 0,
+    /// How often a program was read in full.
+    reads: usize = 0,
+
+    /// Null when the file can't be read to its end.
+    fn of(self: *ManagedDigests, io: std.Io, file: std.Io.File, path: []const u8) ?[32]u8 {
+        const stat = file.stat(io) catch return null;
+        var now: Known = .{
+            .path_hash = std.hash.Wyhash.hash(0, path),
+            .inode = stat.inode,
+            .size = stat.size,
+            .mtime = stat.mtime.nanoseconds,
+            .ctime = stat.ctime.nanoseconds,
+            .digest = @splat(0),
+        };
+        {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            for (self.known) |slot| {
+                const known = slot orelse continue;
+                now.digest = known.digest;
+                if (std.meta.eql(known, now)) return known.digest;
+            }
+        }
+        var sha = std.crypto.hash.sha2.Sha256.init(.{});
+        var fbuf: [16 * 1024]u8 = undefined;
+        var reader = file.reader(io, &fbuf);
+        var chunk: [8192]u8 = undefined;
+        while (true) {
+            const n = reader.interface.readSliceShort(&chunk) catch return null;
+            if (n == 0) break;
+            sha.update(chunk[0..n]);
+        }
+        sha.final(&now.digest);
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.reads += 1;
+        self.known[self.next % self.known.len] = now;
+        self.next += 1;
+        return now.digest;
+    }
+};
+var managed_digests: ManagedDigests = .{};
+var told_of_changed_copy: std.atomic.Value(bool) = .init(false);
+
+fn resolveRecordedManagedProviderAlloc(
+    allocator: std.mem.Allocator,
+    env_map: *const std.process.Environ.Map,
+    executable: []const u8,
+) ?[]u8 {
+    const provider = providerNameForExecutable(executable) orelse return null;
+
+    var roots: [2]?[]u8 = .{ null, null };
+    defer for (roots) |r| if (r) |p| allocator.free(p);
+    const root_count = collectVerdeRootDirs(allocator, env_map, builtin.os.tag, &roots);
+
+    var threaded = std.Io.Threaded.init_single_threaded;
+    const io = threaded.io();
+
+    for (roots[0..root_count]) |maybe_root| {
+        const root = maybe_root orelse continue;
+        // Fast check: only override PATH when Verde actually installed a private
+        // copy for this exact provider under `<verde>/providers/<provider>/bin/<exe>`.
+        const priv_candidate = joinPathForOs(allocator, builtin.os.tag, &.{ root, "providers", provider, "bin", executable }) catch continue;
+        defer allocator.free(priv_candidate);
+        const resolved_priv = (resolveExecutableCandidateAlloc(allocator, env_map, priv_candidate) catch null) orelse continue;
+        defer allocator.free(resolved_priv);
+
+        const reg_path = joinPathForOs(allocator, builtin.os.tag, &.{ root, "managed-providers.json" }) catch continue;
+        defer allocator.free(reg_path);
+        const raw = std.Io.Dir.cwd().readFileAlloc(io, reg_path, allocator, .limited(256 * 1024)) catch continue;
+        defer allocator.free(raw);
+
+        const EntryWire = struct {
+            provider: []const u8,
+            path: []const u8,
+            sha256: []const u8,
+        };
+        const RegWire = struct {
+            entries: []const EntryWire = &.{},
+        };
+        var parsed = std.json.parseFromSlice(RegWire, allocator, raw, .{ .ignore_unknown_fields = true }) catch continue;
+        defer parsed.deinit();
+
+        var real_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const canon_len = std.Io.Dir.cwd().realPathFile(io, resolved_priv, &real_buf) catch continue;
+        const canon_priv = real_buf[0..canon_len];
+
+        for (parsed.value.entries) |entry| {
+            if (!std.mem.eql(u8, entry.provider, provider)) continue;
+            if (!std.mem.eql(u8, entry.path, canon_priv)) continue;
+            // Verify file SHA-256 matches the exact copy Verde recorded.
+            const file = std.Io.Dir.cwd().openFile(io, canon_priv, .{}) catch break;
+            defer file.close(io);
+            const digest = managed_digests.of(io, file, canon_priv) orelse break;
+            const hex = std.fmt.bytesToHex(digest, .lower);
+            if (!std.mem.eql(u8, &hex, entry.sha256)) {
+                if (!told_of_changed_copy.swap(true, .monotonic)) log.warn("Verde's own copy of {s} has changed since it was installed; using the one on PATH", .{provider});
+                break;
+            }
+            return allocator.dupe(u8, resolved_priv) catch null;
+        }
+    }
+    return null;
+}
+
+/// Parses the major version number from `node -v` output (e.g. `"v22.14.0\n"` -> `22`).
+pub fn parseNodeMajorVersion(output: []const u8) ?u32 {
+    const trimmed = std.mem.trim(u8, output, &std.ascii.whitespace);
+    if (trimmed.len == 0) return null;
+    const body = if (trimmed[0] == 'v' or trimmed[0] == 'V') trimmed[1..] else trimmed;
+    const dot = std.mem.indexOfScalar(u8, body, '.') orelse return null;
+    if (dot == 0) return null;
+    return std.fmt.parseInt(u32, body[0..dot], 10) catch null;
+}
+
+fn probeNodeCompatibility(allocator: std.mem.Allocator, executable_path: []const u8) NodeProbeOutcome {
+    var threaded: std.Io.Threaded = .init(allocator, .{});
+    defer threaded.deinit();
+    const result = std.process.run(allocator, threaded.io(), .{
+        .argv = &.{ executable_path, "-v" },
+        .stdout_limit = .limited(NODE_VERSION_OUTPUT_LIMIT),
+        .stderr_limit = .limited(NODE_VERSION_OUTPUT_LIMIT),
+        .timeout = .{ .duration = .{
+            .raw = .fromMilliseconds(NODE_VERSION_PROBE_TIMEOUT_MS),
+            .clock = .awake,
+        } },
+    }) catch return .too_old;
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+    switch (result.term) {
+        .exited => |code| if (code != 0) return .too_old,
+        else => return .too_old,
+    }
+    const major = parseNodeMajorVersion(result.stdout) orelse parseNodeMajorVersion(result.stderr) orelse return .unparseable_ok;
+    return if (major >= MIN_NODE_MAJOR_VERSION) .usable else .too_old;
 }
 
 fn resolveExecutableCandidateAlloc(
@@ -347,6 +792,10 @@ fn appendWindowsUserPathDirsForOs(
         try appendJoinedPathDirForOs(allocator, path_builder, os_tag, &.{ user_profile, ".opencode", "bin" });
         try appendJoinedPathDirForOs(allocator, path_builder, os_tag, &.{ user_profile, ".grok", "bin" });
         try appendJoinedPathDirForOs(allocator, path_builder, os_tag, &.{ user_profile, ".pi", "agent", "bin" });
+        try appendJoinedPathDirForOs(allocator, path_builder, os_tag, &.{ user_profile, ".pi", "bin" });
+        try appendJoinedPathDirForOs(allocator, path_builder, os_tag, &.{ user_profile, ".fx", "bin" });
+        try appendJoinedPathDirForOs(allocator, path_builder, os_tag, &.{ user_profile, ".muse", "bin" });
+        try appendJoinedPathDirForOs(allocator, path_builder, os_tag, &.{ user_profile, ".antigravity", "bin" });
     }
 }
 
@@ -436,4 +885,264 @@ fn hasWindowsExecutableExtension(path: []const u8) bool {
 pub fn isWindowsCommandScript(path: []const u8) bool {
     const extension = std.fs.path.extension(path);
     return std.ascii.eqlIgnoreCase(extension, ".cmd") or std.ascii.eqlIgnoreCase(extension, ".bat");
+}
+
+test "parseNodeMajorVersion extracts major version across formats" {
+    try std.testing.expectEqual(@as(?u32, 22), parseNodeMajorVersion("v22.14.0\n"));
+    try std.testing.expectEqual(@as(?u32, 26), parseNodeMajorVersion("v26.15.1\r\n"));
+    try std.testing.expectEqual(@as(?u32, 16), parseNodeMajorVersion("v16.20.2"));
+    try std.testing.expectEqual(@as(?u32, 18), parseNodeMajorVersion("18.0.0"));
+    try std.testing.expectEqual(@as(?u32, null), parseNodeMajorVersion(""));
+    try std.testing.expectEqual(@as(?u32, null), parseNodeMajorVersion("not-a-version"));
+}
+
+test "augmented PATH includes all nine providers' install dirs on POSIX and Windows" {
+    const allocator = std.testing.allocator;
+
+    var posix_path: std.ArrayList(u8) = .empty;
+    defer posix_path.deinit(allocator);
+    try appendPosixHomePathDirs(allocator, &posix_path, "/home/tester");
+    for ([_][]const u8{
+        "/home/tester/.local/bin",
+        "/home/tester/.opencode/bin",
+        "/home/tester/.grok/bin",
+        "/home/tester/.pi/agent/bin",
+        "/home/tester/.pi/bin",
+        "/home/tester/.fx/bin",
+        "/home/tester/.muse/bin",
+        "/home/tester/.antigravity/bin",
+        "/home/tester/.codex/packages/standalone/current/bin",
+    }) |expected| {
+        try std.testing.expect(pathContainsDirForOs(posix_path.items, .linux, expected));
+    }
+
+    var win_env: std.process.Environ.Map = .init(allocator);
+    defer win_env.deinit();
+    try win_env.put("APPDATA", "C:\\Users\\t\\AppData\\Roaming");
+    try win_env.put("LOCALAPPDATA", "C:\\Users\\t\\AppData\\Local");
+    try win_env.put("USERPROFILE", "C:\\Users\\t");
+    var win_path: std.ArrayList(u8) = .empty;
+    defer win_path.deinit(allocator);
+    try appendWindowsUserPathDirsForOs(allocator, &win_path, &win_env, .windows);
+    for ([_][]const u8{
+        "C:\\Users\\t\\AppData\\Roaming\\npm",
+        "C:\\Users\\t\\AppData\\Local\\Programs\\OpenAI\\Codex\\bin",
+        "C:\\Users\\t\\AppData\\Local\\cursor-agent",
+        "C:\\Users\\t\\AppData\\Local\\agy\\bin",
+        "C:\\Users\\t\\.local\\bin",
+        "C:\\Users\\t\\.opencode\\bin",
+        "C:\\Users\\t\\.grok\\bin",
+        "C:\\Users\\t\\.pi\\agent\\bin",
+        "C:\\Users\\t\\.pi\\bin",
+        "C:\\Users\\t\\.fx\\bin",
+        "C:\\Users\\t\\.muse\\bin",
+        "C:\\Users\\t\\.antigravity\\bin",
+    }) |expected| {
+        try std.testing.expect(pathContainsDirForOs(win_path.items, .windows, expected));
+    }
+}
+
+test "Verde tools folder is appended at the end of PATH and skips staging dirs" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var tmp_path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp_len = try tmp.dir.realPath(std.testing.io, &tmp_path_buf);
+    const root = tmp_path_buf[0..tmp_len];
+
+    try tmp.dir.createDirPath(std.testing.io, "verde/Native/tools/node-v26.15.1/bin");
+    try tmp.dir.createDirPath(std.testing.io, "verde/Native/tools/.staging.tmp/bin");
+    try tmp.dir.createDirPath(std.testing.io, "verde/Native/tools/node-v22.0.0.tmp");
+
+    var env_map: std.process.Environ.Map = .init(allocator);
+    defer env_map.deinit();
+    try env_map.put("XDG_DATA_HOME", root);
+
+    var path_builder: std.ArrayList(u8) = .empty;
+    defer path_builder.deinit(allocator);
+    try path_builder.appendSlice(allocator, "/user/custom/bin:/usr/bin");
+    try appendVerdeToolsPathDirs(allocator, &path_builder, &env_map, .linux);
+
+    const expected_bin = try std.fs.path.join(allocator, &.{ root, "verde", "Native", "tools", "node-v26.15.1", "bin" });
+    defer allocator.free(expected_bin);
+    const user_idx = std.mem.indexOf(u8, path_builder.items, "/user/custom/bin").?;
+    const tool_idx = std.mem.indexOf(u8, path_builder.items, expected_bin).?;
+    try std.testing.expect(tool_idx > user_idx);
+    try std.testing.expect(std.mem.indexOf(u8, path_builder.items, ".staging.tmp") == null);
+    try std.testing.expect(std.mem.indexOf(u8, path_builder.items, "node-v22.0.0.tmp") == null);
+}
+
+test "resolveExecutableInEnvMapAlloc skips Node.js older than 18 and prefers user Node.js 18+" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var tmp_path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp_len = try tmp.dir.realPath(std.testing.io, &tmp_path_buf);
+    const root = tmp_path_buf[0..tmp_len];
+
+    try tmp.dir.createDirPath(std.testing.io, "old");
+    try tmp.dir.createDirPath(std.testing.io, "good");
+    try tmp.dir.createDirPath(std.testing.io, "private");
+
+    const writeFakeNode = struct {
+        fn write(dir: std.Io.Dir, sub_path: []const u8, ver: []const u8) !void {
+            var file = try dir.createFile(std.testing.io, sub_path, .{ .permissions = .fromMode(0o755) });
+            defer file.close(std.testing.io);
+            var buf: [64]u8 = undefined;
+            const script = try std.fmt.bufPrint(&buf, "#!/bin/sh\necho {s}\n", .{ver});
+            try file.writeStreamingAll(std.testing.io, script);
+        }
+    }.write;
+
+    try writeFakeNode(tmp.dir, "old/node", "v16.20.2");
+    try writeFakeNode(tmp.dir, "good/node", "v20.11.0");
+    try writeFakeNode(tmp.dir, "private/node", "v26.15.1");
+
+    const old_dir = try std.fs.path.join(allocator, &.{ root, "old" });
+    defer allocator.free(old_dir);
+    const good_dir = try std.fs.path.join(allocator, &.{ root, "good" });
+    defer allocator.free(good_dir);
+    const private_dir = try std.fs.path.join(allocator, &.{ root, "private" });
+    defer allocator.free(private_dir);
+
+    // 1. Old Node.js first + Verde private Node.js last -> resolves private Node.js.
+    {
+        var env_map: std.process.Environ.Map = .init(allocator);
+        defer env_map.deinit();
+        const path = try std.fmt.allocPrint(allocator, "{s}:{s}", .{ old_dir, private_dir });
+        defer allocator.free(path);
+        try env_map.put("PATH", path);
+        const resolved = try resolveExecutableInEnvMapAlloc(allocator, &env_map, "node");
+        defer allocator.free(resolved);
+        const expected = try std.fs.path.join(allocator, &.{ private_dir, "node" });
+        defer allocator.free(expected);
+        try std.testing.expectEqualStrings(expected, resolved);
+    }
+
+    // 2. User Node.js 20 first + Verde private Node.js last -> user's Node.js wins.
+    {
+        var env_map: std.process.Environ.Map = .init(allocator);
+        defer env_map.deinit();
+        const path = try std.fmt.allocPrint(allocator, "{s}:{s}", .{ good_dir, private_dir });
+        defer allocator.free(path);
+        try env_map.put("PATH", path);
+        const resolved = try resolveExecutableInEnvMapAlloc(allocator, &env_map, "node");
+        defer allocator.free(resolved);
+        const expected = try std.fs.path.join(allocator, &.{ good_dir, "node" });
+        defer allocator.free(expected);
+        try std.testing.expectEqualStrings(expected, resolved);
+    }
+
+    // 3. Only Node.js 16 on PATH -> rejected as FileNotFound.
+    {
+        var env_map: std.process.Environ.Map = .init(allocator);
+        defer env_map.deinit();
+        try env_map.put("PATH", old_dir);
+        try std.testing.expectError(error.FileNotFound, resolveExecutableInEnvMapAlloc(allocator, &env_map, "node"));
+    }
+}
+
+test "resolveExecutableInEnvMapAlloc uses Verde private provider copy ONLY when recorded in managed-providers.json" {
+    if (builtin.os.tag == .windows) return;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var root_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buf);
+    const root = root_buf[0..root_len];
+
+    try tmp.dir.createDirPath(std.testing.io, "user_bin");
+    try tmp.dir.createDirPath(std.testing.io, "xdg/verde/providers/claude/bin");
+    try tmp.dir.createDirPath(std.testing.io, "xdg/verde/providers/codex/bin");
+
+    // User's own unrelated `claude` and `codex` on PATH.
+    {
+        var f = try tmp.dir.createFile(std.testing.io, "user_bin/claude", .{ .permissions = .fromMode(0o755) });
+        defer f.close(std.testing.io);
+        try f.writeStreamingAll(std.testing.io, "#!/bin/sh\necho FOREIGN_CLAUDE\n");
+    }
+    {
+        var f = try tmp.dir.createFile(std.testing.io, "user_bin/codex", .{ .permissions = .fromMode(0o755) });
+        defer f.close(std.testing.io);
+        try f.writeStreamingAll(std.testing.io, "#!/bin/sh\necho USER_CODEX\n");
+    }
+    // Verde's private copy of `claude` (and an unrecorded private `codex`).
+    const priv_claude_body = "#!/bin/sh\necho VERDE_CLAUDE\n";
+    {
+        var f = try tmp.dir.createFile(std.testing.io, "xdg/verde/providers/claude/bin/claude", .{ .permissions = .fromMode(0o755) });
+        defer f.close(std.testing.io);
+        try f.writeStreamingAll(std.testing.io, priv_claude_body);
+    }
+    {
+        var f = try tmp.dir.createFile(std.testing.io, "xdg/verde/providers/codex/bin/codex", .{ .permissions = .fromMode(0o755) });
+        defer f.close(std.testing.io);
+        try f.writeStreamingAll(std.testing.io, "#!/bin/sh\necho UNRECORDED_CODEX\n");
+    }
+
+    const user_bin = try std.fs.path.join(allocator, &.{ root, "user_bin" });
+    defer allocator.free(user_bin);
+    const xdg_dir = try std.fs.path.join(allocator, &.{ root, "xdg" });
+    defer allocator.free(xdg_dir);
+    const priv_claude = try std.fs.path.join(allocator, &.{ root, "xdg", "verde", "providers", "claude", "bin", "claude" });
+    defer allocator.free(priv_claude);
+    const user_claude = try std.fs.path.join(allocator, &.{ user_bin, "claude" });
+    defer allocator.free(user_claude);
+    const user_codex = try std.fs.path.join(allocator, &.{ user_bin, "codex" });
+    defer allocator.free(user_codex);
+
+    var env_map: std.process.Environ.Map = .init(allocator);
+    defer env_map.deinit();
+    try env_map.put("PATH", user_bin);
+    try env_map.put("XDG_DATA_HOME", xdg_dir);
+    try env_map.put("HOME", root);
+
+    // 1. Before managed-providers.json exists, PATH wins even though private bin exists.
+    {
+        const got = try resolveExecutableInEnvMapAlloc(allocator, &env_map, "claude");
+        defer allocator.free(got);
+        try std.testing.expectEqualStrings(user_claude, got);
+    }
+
+    // 2. Record `claude` in managed-providers.json with its exact SHA-256 -> `claude` resolves to Verde's private copy,
+    //    while `codex` (not recorded) STILL resolves to user's `codex`!
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(priv_claude_body, &digest, .{});
+    const sha_hex = std.fmt.bytesToHex(digest, .lower);
+    const reg_json = try std.fmt.allocPrint(allocator, "{{\"schema_version\":1,\"entries\":[{{\"provider\":\"claude\",\"path\":\"{s}\",\"sha256\":\"{s}\"}}]}}", .{ priv_claude, sha_hex });
+    defer allocator.free(reg_json);
+    {
+        var rf = try tmp.dir.createFile(std.testing.io, "xdg/verde/managed-providers.json", .{ .truncate = true });
+        defer rf.close(std.testing.io);
+        try rf.writeStreamingAll(std.testing.io, reg_json);
+    }
+    {
+        const got_claude = try resolveExecutableInEnvMapAlloc(allocator, &env_map, "claude");
+        defer allocator.free(got_claude);
+        try std.testing.expectEqualStrings(priv_claude, got_claude);
+
+        // An unchanged program isn't read again.
+        const reads = managed_digests.reads;
+        const again = try resolveExecutableInEnvMapAlloc(allocator, &env_map, "claude");
+        defer allocator.free(again);
+        try std.testing.expectEqualStrings(priv_claude, again);
+        try std.testing.expectEqual(reads, managed_digests.reads);
+
+        const got_codex = try resolveExecutableInEnvMapAlloc(allocator, &env_map, "codex");
+        defer allocator.free(got_codex);
+        try std.testing.expectEqualStrings(user_codex, got_codex);
+    }
+
+    // 3. Tampering with the private binary breaks SHA-256 -> falls back to PATH.
+    {
+        var f = try tmp.dir.createFile(std.testing.io, "xdg/verde/providers/claude/bin/claude", .{ .truncate = true, .permissions = .fromMode(0o755) });
+        defer f.close(std.testing.io);
+        try f.writeStreamingAll(std.testing.io, "#!/bin/sh\necho TAMPERED\n");
+    }
+    {
+        const got = try resolveExecutableInEnvMapAlloc(allocator, &env_map, "claude");
+        defer allocator.free(got);
+        try std.testing.expectEqualStrings(user_claude, got);
+    }
 }

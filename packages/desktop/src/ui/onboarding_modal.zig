@@ -13,6 +13,7 @@ const palette = @import("palette");
 const runtime = @import("runtime.zig");
 const theme = @import("theme.zig");
 const text_measure = @import("text_measure.zig");
+const text_edit = @import("text_edit.zig");
 const context_menu = @import("context_menu.zig");
 const terminal_panel = @import("terminal_panel.zig");
 
@@ -26,31 +27,83 @@ const folder_access = @import("../state/folder_access.zig");
 
 pub const QueueHit = *const fn (*runtime.AppState, palette.Rect, Action, usize) void;
 
-/// Provider dialog rows in display order: every provider with an installer
-/// and sign-in command (the welcome screen lists the same set).
-pub const PROVIDERS = [_]Provider{ .codex, .opencode, .claude, .cursor, .pi, .fx, .grok, .antigravity, .muse };
+/// Top four well-known AI providers shown first on "Which AI do you use?".
+pub const PRIMARY_PROVIDERS = [_]Provider{ .claude, .codex, .antigravity, .cursor };
+/// Additional providers revealed under "More".
+pub const MORE_PROVIDERS = [_]Provider{ .opencode, .grok, .muse, .pi, .fx };
+/// Every installable provider in onboarding display order.
+pub const PROVIDERS = PRIMARY_PROVIDERS ++ MORE_PROVIDERS;
+
+/// Secondary action indices routed through `.provider_onboarding_open_guide`.
+const SUB_MORE_TOGGLE: usize = 0;
+const SUB_DETAILS_TOGGLE: usize = 1;
+const SUB_REOPEN_PAGE: usize = 2;
+const SUB_SUBMIT_CODE: usize = 3;
+const SUB_CODE_FIELD: usize = 4;
+const SUB_COPY_USER_CODE: usize = 5;
+const SUB_EXIT_ENGINE: usize = 6;
+const SUB_REVEAL_CODE_FIELD: usize = 7;
+const SUB_CHOICE_BASE: usize = 100;
 
 /// Providers disabled in Settings are hidden from the model picker and new
-/// chats, so the dialog leaves their rows out too. Action indices stay
-/// `PROVIDERS` indices; only the row position skips hidden providers.
+/// chats, so the dialog leaves their rows out too.
 fn rowShown(state: *runtime.AppState, provider: Provider) bool {
     return state.chatProviderEnabled(provider);
 }
 
-fn shownRowCount(state: *runtime.AppState) usize {
+fn isMoreProvider(provider: Provider) bool {
+    for (MORE_PROVIDERS) |item| {
+        if (item == provider) return true;
+    }
+    return false;
+}
+
+fn anyMoreEnabled(state: *runtime.AppState) bool {
+    for (MORE_PROVIDERS) |provider| {
+        if (rowShown(state, provider)) return true;
+    }
+    return false;
+}
+
+fn moreExpanded(state: *runtime.AppState) bool {
+    if (state.settings_controller.provider_setup.more_expanded) return true;
+    if (state.settings_controller.provider_onboarding_highlight) |provider| {
+        if (isMoreProvider(provider)) return true;
+    }
+    return false;
+}
+
+fn rowVisibleInList(state: *runtime.AppState, index: usize) bool {
+    if (index >= PROVIDERS.len) return false;
+    const provider = PROVIDERS[index];
+    if (!rowShown(state, provider)) return false;
+    if (isMoreProvider(provider) and !moreExpanded(state)) return false;
+    return true;
+}
+
+fn shownPrimaryCount(state: *runtime.AppState) usize {
     var count: usize = 0;
-    for (PROVIDERS) |provider| {
+    for (PRIMARY_PROVIDERS) |provider| {
         if (rowShown(state, provider)) count += 1;
     }
     return count;
 }
 
-/// Visual position of `PROVIDERS[index]` among the shown rows; null when hidden.
+fn shownRowCount(state: *runtime.AppState) usize {
+    var count: usize = 0;
+    for (PROVIDERS, 0..) |_, index| {
+        if (rowVisibleInList(state, index)) count += 1;
+    }
+    return count;
+}
+
+/// Visual position of `PROVIDERS[index]` among the currently visible rows;
+/// null when hidden or collapsed under "More".
 fn rowSlot(state: *runtime.AppState, index: usize) ?usize {
-    if (index >= PROVIDERS.len or !rowShown(state, PROVIDERS[index])) return null;
+    if (!rowVisibleInList(state, index)) return null;
     var slot: usize = 0;
-    for (PROVIDERS[0..index]) |provider| {
-        if (rowShown(state, provider)) slot += 1;
+    for (0..index) |i| {
+        if (rowVisibleInList(state, i)) slot += 1;
     }
     return slot;
 }
@@ -95,28 +148,32 @@ const PAD_UI: f32 = 22.0;
 const BUTTON_H_UI: f32 = 36.0;
 const BUTTON_GAP_UI: f32 = 10.0;
 const CLOSE_W_UI: f32 = 104.0;
-const GUIDE_W_UI: f32 = 156.0;
 const CHECK_W_UI: f32 = 126.0;
 const BACK_W_UI: f32 = 104.0;
-const ROW_H_UI: f32 = 82.0;
+const ROW_H_UI: f32 = 58.0;
 const ROW_GAP_UI: f32 = 8.0;
+const MORE_ROW_H_UI: f32 = 34.0;
 const ROW_RADIUS_UI: f32 = 9.0;
 const TEXT_INSET_UI: f32 = 34.0;
-const COMMAND_SIZE_UI: f32 = 11.5;
-const COPY_W_UI: f32 = 60.0;
-const ACTION_W_UI: f32 = 92.0;
+const ACTION_W_UI: f32 = 88.0;
 const ACTION_H_UI: f32 = 30.0;
+const CHOICE_H_UI: f32 = 40.0;
+const CHOICE_GAP_UI: f32 = 8.0;
+const CODE_FIELD_H_UI: f32 = 36.0;
+const PROGRESS_H_UI: f32 = 8.0;
+const DETAILS_BOX_H_UI: f32 = 156.0;
 /// Dialog text face: the prose-bold face v0.1.127 drew this dialog with (the
 /// renderer's default for role-less text, as in the rest of the app's
 /// modals). The `.ui` role is the Cal Sans display face, whose tight
-/// tracking collapses spaces at these small sizes ("CLInot found").
+/// tracking collapses spaces at these small sizes.
 const TEXT_ROLE: palette.FontRole = .prose_bold;
-/// Setup view: title line, then up to two status lines, then the terminal.
+/// Legacy setup terminal view: title line, up to two status lines, then terminal.
 const SETUP_TERMINAL_TOP_UI: f32 = 62.0;
 
-fn providerRect(width: f32, height: f32) palette.Rect {
-    const modal_w = theme.clampf(width * 0.54, theme.scaledUi(540.0), theme.scaledUi(720.0));
-    const modal_h = theme.clampf(height * 0.78, theme.scaledUi(500.0), theme.scaledUi(620.0));
+fn providerRect(width: f32, height: f32, expanded: bool) palette.Rect {
+    const modal_w = theme.clampf(width * 0.48, theme.scaledUi(480.0), theme.scaledUi(620.0));
+    const want_h = if (expanded) theme.scaledUi(580.0) else theme.scaledUi(476.0);
+    const modal_h = theme.clampf(want_h, theme.scaledUi(400.0), @max(height - theme.scaledUi(36.0), theme.scaledUi(400.0)));
     return .{ .x = (width - modal_w) * 0.5, .y = (height - modal_h) * 0.5, .w = modal_w, .h = modal_h };
 }
 
@@ -126,16 +183,16 @@ const ProviderLayout = struct {
     list: palette.Rect,
     row_h: f32,
     row_gap: f32,
+    more_h: f32,
+    primary_count: usize,
+    has_more_toggle: bool,
     max_scroll_y: f32,
     button_y: f32,
     button_h: f32,
 };
 
-// Fixed-height rows in a clipped, scrollable band between the intro and the
-// buttons, so a short window never draws rows behind them.
-/// While the setup terminal shows, the dialog grows to most of the window so
-/// the command's output (device codes, QR codes) is readable; it never
-/// exceeds the window less a margin.
+/// While the legacy setup terminal shows (Settings updates or remote machines),
+/// the dialog grows to most of the window so terminal output is readable.
 fn setupRect(width: f32, height: f32) palette.Rect {
     const margin = theme.scaledUi(16.0);
     const max_w = @max(width - margin * 2.0, 0.0);
@@ -145,51 +202,257 @@ fn setupRect(width: f32, height: f32) palette.Rect {
     return .{ .x = (width - modal_w) * 0.5, .y = (height - modal_h) * 0.5, .w = modal_w, .h = modal_h };
 }
 
-/// The provider dialog's layout for its current view (list or setup).
+/// The provider dialog's layout for its list or legacy terminal setup view.
 fn providerLayoutFor(state: *runtime.AppState, width: f32, height: f32) ProviderLayout {
     const row_count = shownRowCount(state);
-    if (state.settings_controller.provider_setup.visible()) return providerLayoutIn(setupRect(width, height), row_count);
-    return providerLayout(width, height, row_count);
+    const primary_count = shownPrimaryCount(state);
+    const expanded = moreExpanded(state);
+    // "More" appears only while collapsed; once expanded the whole list shows
+    // in one uninterrupted piece with no "Fewer" button in the middle.
+    const has_more = anyMoreEnabled(state) and !expanded;
+    if (state.settings_controller.provider_setup.dock != null and !state.settings_controller.provider_setup.engine_active) {
+        return providerLayoutIn(setupRect(width, height), row_count, primary_count, false);
+    }
+    return providerLayoutIn(providerRect(width, height, expanded), row_count, primary_count, has_more);
 }
 
 fn providerLayout(width: f32, height: f32, row_count: usize) ProviderLayout {
-    return providerLayoutIn(providerRect(width, height), row_count);
+    return providerLayoutIn(providerRect(width, height, row_count > PRIMARY_PROVIDERS.len), row_count, @min(row_count, PRIMARY_PROVIDERS.len), true);
 }
 
-fn providerLayoutIn(modal: palette.Rect, row_count: usize) ProviderLayout {
+fn providerLayoutIn(modal: palette.Rect, row_count: usize, primary_count: usize, has_more_toggle: bool) ProviderLayout {
     const pad = theme.scaledUi(PAD_UI);
     const button_h = theme.scaledUi(BUTTON_H_UI);
     const button_y = modal.y + modal.h - pad - button_h;
-    const list_top = modal.y + pad + theme.scaledUi(34.0) + theme.scaledUi(52.0);
+    const list_top = modal.y + pad + theme.scaledUi(34.0) + theme.scaledUi(30.0);
     const list_bottom = button_y - theme.scaledUi(14.0);
     const row_h = theme.scaledUi(ROW_H_UI);
     const row_gap = theme.scaledUi(ROW_GAP_UI);
+    const more_h = if (has_more_toggle) theme.scaledUi(MORE_ROW_H_UI) else 0.0;
     const count: f32 = @floatFromInt(row_count);
-    const content_h = @max(row_h * count + row_gap * (count - 1.0), 0.0);
+    var content_h = if (row_count > 0) row_h * count + row_gap * (count - 1.0) else 0.0;
+    if (has_more_toggle) {
+        content_h += more_h + (if (row_count > 0) row_gap else 0.0);
+    }
     const list: palette.Rect = .{ .x = modal.x + pad, .y = list_top, .w = modal.w - pad * 2.0, .h = @max(list_bottom - list_top, 0.0) };
     return .{
         .modal = modal,
         .list = list,
         .row_h = row_h,
         .row_gap = row_gap,
+        .more_h = more_h,
+        .primary_count = primary_count,
+        .has_more_toggle = has_more_toggle,
         .max_scroll_y = @max(content_h - list.h, 0.0),
         .button_y = button_y,
         .button_h = button_h,
     };
 }
 
+/// Visual rect of the `slot`-th visible provider row. Rows after the primary
+/// set sit below the "More" / "Fewer" toggle bar.
 fn rowRect(layout: ProviderLayout, slot: usize, scroll_y: f32) palette.Rect {
-    const offset = @as(f32, @floatFromInt(slot)) * (layout.row_h + layout.row_gap);
-    return .{ .x = layout.list.x, .y = layout.list.y - scroll_y + offset, .w = layout.list.w, .h = layout.row_h };
+    var y = layout.list.y - scroll_y + @as(f32, @floatFromInt(slot)) * (layout.row_h + layout.row_gap);
+    if (layout.has_more_toggle and slot >= layout.primary_count) {
+        y += layout.more_h + layout.row_gap;
+    }
+    return .{ .x = layout.list.x, .y = y, .w = layout.list.w, .h = layout.row_h };
+}
+
+fn moreToggleRect(layout: ProviderLayout, scroll_y: f32) palette.Rect {
+    const y = layout.list.y - scroll_y + @as(f32, @floatFromInt(layout.primary_count)) * (layout.row_h + layout.row_gap);
+    return .{ .x = layout.list.x, .y = y, .w = layout.list.w, .h = layout.more_h };
+}
+
+/// Geometry of the unified engine setup screen ("Setting up <name>").
+const EngineSetupLayout = struct {
+    modal: palette.Rect,
+    title_y: f32,
+    progress_bar: ?palette.Rect = null,
+    status_y: f32,
+    choices_top: f32 = 0.0,
+    choice_count: usize = 0,
+    user_code_card: ?palette.Rect = null,
+    user_code_copy: ?palette.Rect = null,
+    code_field: ?palette.Rect = null,
+    code_submit: ?palette.Rect = null,
+    reopen_btn: ?palette.Rect = null,
+    have_code_btn: ?palette.Rect = null,
+    details_box: ?palette.Rect = null,
+    details_toggle: palette.Rect,
+    secondary_btn: ?palette.Rect = null,
+    primary_btn: ?palette.Rect = null,
+};
+
+const PASTE_CODE_HINT = "The page shows a code. Paste it here.";
+
+fn expectsPastedCodeNow(snap: provider_setup.EngineSnapshot) bool {
+    return snap.expects_pasted_code or snap.code_prompt == .always;
+}
+
+fn codeFieldVisible(snap: provider_setup.EngineSnapshot) bool {
+    if (expectsPastedCodeNow(snap)) return true;
+    return snap.code_prompt == .sometimes and code_field_revealed;
+}
+
+fn haveCodeButtonVisible(snap: provider_setup.EngineSnapshot) bool {
+    return !expectsPastedCodeNow(snap) and snap.code_prompt == .sometimes and !code_field_revealed;
+}
+fn engineSetupLayout(state: *const runtime.AppState, width: f32, height: f32) EngineSetupLayout {
+    const setup = &state.settings_controller.provider_setup;
+    const snap = setup.engine_snapshot;
+    const active = !provider_setup.isTerminalPhase(snap.phase);
+    const pad = theme.scaledUi(PAD_UI);
+    const modal_w = theme.clampf(width * 0.48, theme.scaledUi(480.0), theme.scaledUi(620.0));
+    const content_w = modal_w - pad * 2.0;
+
+    // Measure stacked height top-to-bottom so the card fits tightly without
+    // dead space, then clamp to window height.
+    var h: f32 = pad;
+    h += theme.scaledUi(36.0); // Title
+    const has_progress = active and snap.phase != .choosing;
+    if (has_progress) h += theme.scaledUi(PROGRESS_H_UI) + theme.scaledUi(14.0);
+    h += theme.scaledUi(44.0); // Status / error line (up to 2 wrapped lines)
+
+    const choice_count: usize = if (snap.phase == .choosing) snap.choices.len else 0;
+    const choice_h = theme.scaledUi(CHOICE_H_UI);
+    const choice_gap = theme.scaledUi(CHOICE_GAP_UI);
+    if (choice_count > 0) {
+        h += theme.scaledUi(6.0);
+        h += choice_h * @as(f32, @floatFromInt(choice_count)) + choice_gap * @as(f32, @floatFromInt(choice_count - 1));
+        h += theme.scaledUi(12.0);
+    }
+
+    const has_user_code = active and snap.user_code != null;
+    if (has_user_code) h += theme.scaledUi(48.0) + theme.scaledUi(12.0);
+
+    const has_code_field = active and codeFieldVisible(snap);
+    const has_have_code = active and haveCodeButtonVisible(snap);
+    if (has_code_field) h += theme.scaledUi(CODE_FIELD_H_UI) + theme.scaledUi(12.0);
+
+    const has_reopen = active and snap.can_reopen_page;
+    const has_action_row = has_reopen or has_have_code;
+    if (has_action_row) h += theme.scaledUi(ACTION_H_UI + 4.0) + theme.scaledUi(12.0);
+
+    const has_details = setup.details_open;
+    const details_h = theme.scaledUi(DETAILS_BOX_H_UI);
+    if (has_details) h += details_h + theme.scaledUi(14.0);
+
+    const button_h = theme.scaledUi(BUTTON_H_UI);
+    h += theme.scaledUi(10.0) + button_h + pad;
+
+    const max_h = @max(height - theme.scaledUi(36.0), theme.scaledUi(240.0));
+    const modal_h = @min(h, max_h);
+    const modal: palette.Rect = .{
+        .x = (width - modal_w) * 0.5,
+        .y = (height - modal_h) * 0.5,
+        .w = modal_w,
+        .h = modal_h,
+    };
+
+    var y = modal.y + pad;
+    const title_y = y;
+    y += theme.scaledUi(36.0);
+
+    var out: EngineSetupLayout = .{
+        .modal = modal,
+        .title_y = title_y,
+        .status_y = y,
+        .details_toggle = .{},
+    };
+
+    if (has_progress) {
+        out.progress_bar = .{ .x = modal.x + pad, .y = y, .w = content_w, .h = theme.scaledUi(PROGRESS_H_UI) };
+        y += theme.scaledUi(PROGRESS_H_UI) + theme.scaledUi(14.0);
+    }
+
+    out.status_y = y;
+    y += theme.scaledUi(44.0);
+
+    if (choice_count > 0) {
+        y += theme.scaledUi(6.0);
+        out.choices_top = y;
+        out.choice_count = choice_count;
+        y += choice_h * @as(f32, @floatFromInt(choice_count)) + choice_gap * @as(f32, @floatFromInt(choice_count - 1)) + theme.scaledUi(12.0);
+    }
+
+    if (has_user_code) {
+        const card_h = theme.scaledUi(48.0);
+        const card: palette.Rect = .{ .x = modal.x + pad, .y = y, .w = content_w, .h = card_h };
+        const copy_w = theme.scaledUi(104.0);
+        const copy_h = theme.scaledUi(ACTION_H_UI);
+        out.user_code_card = card;
+        out.user_code_copy = .{ .x = card.x + card.w - copy_w - theme.scaledUi(10.0), .y = card.y + (card.h - copy_h) * 0.5, .w = copy_w, .h = copy_h };
+        y += card_h + theme.scaledUi(12.0);
+    }
+
+    if (has_code_field) {
+        const field_h = theme.scaledUi(CODE_FIELD_H_UI);
+        const submit_w = theme.scaledUi(104.0);
+        const gap = theme.scaledUi(8.0);
+        out.code_field = .{ .x = modal.x + pad, .y = y, .w = @max(content_w - submit_w - gap, theme.scaledUi(120.0)), .h = field_h };
+        out.code_submit = .{ .x = modal.x + pad + content_w - submit_w, .y = y, .w = submit_w, .h = field_h };
+        y += field_h + theme.scaledUi(12.0);
+    }
+
+    if (has_action_row) {
+        const row_h = theme.scaledUi(ACTION_H_UI + 4.0);
+        var btn_x = modal.x + pad;
+        if (has_reopen) {
+            const reopen_w = theme.scaledUi(178.0);
+            out.reopen_btn = .{ .x = btn_x, .y = y, .w = reopen_w, .h = row_h };
+            btn_x += reopen_w + theme.scaledUi(10.0);
+        }
+        if (has_have_code) {
+            const code_w = theme.scaledUi(126.0);
+            out.have_code_btn = .{ .x = btn_x, .y = y, .w = code_w, .h = row_h };
+        }
+        y += row_h + theme.scaledUi(12.0);
+    }
+
+    const button_y = modal.y + modal.h - pad - button_h;
+    if (has_details) {
+        const avail_h = @max(button_y - theme.scaledUi(14.0) - y, theme.scaledUi(64.0));
+        out.details_box = .{ .x = modal.x + pad, .y = y, .w = content_w, .h = @min(details_h, avail_h) };
+    }
+
+    const details_w = if (setup.details_open) theme.scaledUi(112.0) else theme.scaledUi(86.0);
+    out.details_toggle = .{ .x = modal.x + pad, .y = button_y, .w = details_w, .h = button_h };
+
+    const gap = theme.scaledUi(BUTTON_GAP_UI);
+    const right = modal.x + modal.w - pad;
+    if (active) {
+        const cancel_w = theme.scaledUi(104.0);
+        out.secondary_btn = .{ .x = right - cancel_w, .y = button_y, .w = cancel_w, .h = button_h };
+    } else if (provider_setup.canRetryEngine(snap)) {
+        const retry_w = theme.scaledUi(116.0);
+        const back_w = theme.scaledUi(96.0);
+        out.primary_btn = .{ .x = right - retry_w, .y = button_y, .w = retry_w, .h = button_h };
+        out.secondary_btn = .{ .x = right - retry_w - gap - back_w, .y = button_y, .w = back_w, .h = button_h };
+    } else {
+        const back_w = theme.scaledUi(96.0);
+        out.secondary_btn = .{ .x = right - back_w, .y = button_y, .w = back_w, .h = button_h };
+    }
+
+    return out;
+}
+
+fn engineChoiceRect(layout: EngineSetupLayout, index: usize) palette.Rect {
+    const pad = theme.scaledUi(PAD_UI);
+    const choice_h = theme.scaledUi(CHOICE_H_UI);
+    const gap = theme.scaledUi(CHOICE_GAP_UI);
+    return .{
+        .x = layout.modal.x + pad,
+        .y = layout.choices_top + @as(f32, @floatFromInt(index)) * (choice_h + gap),
+        .w = layout.modal.w - pad * 2.0,
+        .h = choice_h,
+    };
 }
 
 const Footer = struct {
     close: palette.Rect,
-    guide: palette.Rect,
     check: palette.Rect,
-    /// Setup view only. Right-aligned beside Check again, never where Not
-    /// now was, so a double-click on Sign in cannot land on it and the
-    /// next one dismiss the dialog.
+    /// Legacy setup view only. Right-aligned beside the primary button.
     back: palette.Rect,
 };
 
@@ -198,18 +461,16 @@ fn providerFooter(layout: ProviderLayout) Footer {
     const gap = theme.scaledUi(BUTTON_GAP_UI);
     const check_w = theme.scaledUi(CHECK_W_UI);
     const check: palette.Rect = .{ .x = layout.modal.x + layout.modal.w - pad - check_w, .y = layout.button_y, .w = check_w, .h = layout.button_h };
-    const guide_w = theme.scaledUi(GUIDE_W_UI);
     const back_w = theme.scaledUi(BACK_W_UI);
     return .{
         .close = .{ .x = layout.modal.x + pad, .y = layout.button_y, .w = theme.scaledUi(CLOSE_W_UI), .h = layout.button_h },
-        .guide = .{ .x = check.x - gap - guide_w, .y = layout.button_y, .w = guide_w, .h = layout.button_h },
         .check = check,
         .back = .{ .x = check.x - gap - back_w, .y = layout.button_y, .w = back_w, .h = layout.button_h },
     };
 }
 
-/// Setup-view footer: the primary sized to its label (it can read "Sign in
-/// to Claude Code"), the secondary right beside it.
+/// Legacy setup-view footer: the primary sized to its label, the secondary
+/// right beside it.
 fn setupFooter(layout: ProviderLayout, primary_label: ?[]const u8) Footer {
     var footer = providerFooter(layout);
     const label = primary_label orelse {
@@ -228,7 +489,7 @@ fn setupFooter(layout: ProviderLayout, primary_label: ?[]const u8) Footer {
     return footer;
 }
 
-/// Label for the setup view's primary action; null when it has none.
+/// Label for the legacy setup view's primary action; null when it has none.
 fn setupPrimaryLabel(state: *runtime.AppState, buf: []u8) ?[]const u8 {
     const setup = &state.settings_controller.provider_setup;
     return switch (provider_setup.primaryAction(state)) {
@@ -249,53 +510,19 @@ fn setupTerminalRect(layout: ProviderLayout) palette.Rect {
     return .{ .x = layout.list.x, .y = top, .w = layout.list.w, .h = @max(layout.list.y + layout.list.h - top, theme.scaledUi(80.0)) };
 }
 
-fn commandPrefixWidth(size: f32) f32 {
-    return text_measure.textWidth(.mono, size, "$ ");
-}
-
-/// Pill holding a row's setup command; sized to the measured command and
-/// capped short of the action button so Copy sits right after the text.
-fn commandRect(row: palette.Rect, command: []const u8) palette.Rect {
-    const action = actionRect(row);
-    const size = theme.scaledUi(COMMAND_SIZE_UI);
-    const text_w = commandPrefixWidth(size) + text_measure.textWidth(.mono, size, command);
-    const x = row.x + theme.scaledUi(TEXT_INSET_UI);
-    const want_w = theme.scaledUi(10.0) + text_w + theme.scaledUi(12.0) + theme.scaledUi(COPY_W_UI) + theme.scaledUi(3.0);
-    const max_w = @max(action.x - theme.scaledUi(12.0) - x, theme.scaledUi(80.0));
-    return .{ .x = x, .y = row.y + theme.scaledUi(50.0), .w = @min(want_w, max_w), .h = theme.scaledUi(24.0) };
-}
-
-/// Copy control inset at the right end of the command pill.
-fn copyRect(row: palette.Rect, command: []const u8) palette.Rect {
-    const pill = commandRect(row, command);
-    const inset = theme.scaledUi(3.0);
-    const w = theme.scaledUi(COPY_W_UI);
-    return .{ .x = pill.x + pill.w - inset - w, .y = pill.y + inset, .w = w, .h = pill.h - inset * 2.0 };
-}
-
 fn actionRect(row: palette.Rect) palette.Rect {
     const w = theme.scaledUi(ACTION_W_UI);
     const h = theme.scaledUi(ACTION_H_UI);
     return .{ .x = row.x + row.w - w - theme.scaledUi(12.0), .y = row.y + (row.h - h) * 0.5, .w = w, .h = h };
 }
 
-/// Same verbs as Settings > Providers: a missing CLI installs, an installed
-/// but signed-out (or unverifiable) one signs in. A CLI that only lacks a
-/// runtime (Node.js) gets a link to that runtime's download page instead.
-fn actionLabel(readiness: Readiness, requirement: ?MissingRequirement) ?[]const u8 {
-    if (requirement) |missing| return switch (missing) {
-        .node => "Get Node.js",
-    };
-    return switch (readiness) {
-        .missing => "Install",
-        .signed_out, .unavailable => "Sign in",
-        .ready, .checking => null,
-    };
-}
-
-fn rowCommand(state: *runtime.AppState, provider: Provider, readiness: Readiness, requirement: ?MissingRequirement) ?[]const u8 {
-    if (requirement != null or actionLabel(readiness, requirement) == null) return null;
-    return provider_setup.commandFor(state, provider, readiness == .missing);
+/// Row button label on "Which AI do you use?": one "Set up" button for every
+/// provider that is supported on this system and not already ready.
+fn rowActionLabel(state: *runtime.AppState, provider: Provider, readiness: Readiness) ?[]const u8 {
+    if (readiness == .ready) return null;
+    if (provider_setup.remoteRowState(state, provider) == .signed_in_this_session) return null;
+    if (state.settings_controller.provider_setup.target_profile_id == null and !provider_setup.isSupportedOnCurrentSystem(provider)) return null;
+    return "Set up";
 }
 
 /// Codex registers Verde's tools as auto-approved (providers/mcp.zig); the
@@ -437,7 +664,12 @@ fn layoutPass(state: *runtime.AppState, width: f32, height: f32, queue_hit: Queu
     focus_stop_count = 0;
     frame_w = width;
     frame_h = height;
-    if (!state.settings_controller.provider_setup.visible()) terminal_panel.resetStandaloneInput();
+    code_field_rect = .{};
+    const setup = &state.settings_controller.provider_setup;
+    if (setup.dock == null) terminal_panel.resetStandaloneInput();
+    if (!setup.engine_active or (!expectsPastedCodeNow(setup.engine_snapshot) and setup.engine_snapshot.code_prompt == .never) or provider_setup.isTerminalPhase(setup.engine_snapshot.phase)) {
+        wipeCodeField(state.allocator);
+    }
     if (providerVisible(state)) {
         registerProviderHits(state, width, height, queue_hit);
     } else if (mcpVisible(state)) {
@@ -459,17 +691,87 @@ fn registerChromeHits(state: *runtime.AppState, width: f32, height: f32, modal: 
     queue_hit(state, modal, .modal_block, 0);
 }
 
+fn registerEngineSetupHits(state: *runtime.AppState, width: f32, height: f32, queue_hit: QueueHit) void {
+    const setup = &state.settings_controller.provider_setup;
+    const snap = setup.engine_snapshot;
+    const active = !provider_setup.isTerminalPhase(snap.phase);
+    const layout = engineSetupLayout(state, width, height);
+    active_modal = layout.modal;
+    // Never dismiss by stray outside click while an install or sign-in runs.
+    registerChromeHits(state, width, height, layout.modal, !active, queue_hit);
+
+    if (layout.choice_count > 0) {
+        for (0..layout.choice_count) |index| {
+            const rect = engineChoiceRect(layout, index);
+            queue_hit(state, rect, .provider_onboarding_open_guide, SUB_CHOICE_BASE + index);
+            recordStop(.provider_onboarding_open_guide, SUB_CHOICE_BASE + index, rect, layout.modal);
+        }
+    }
+    if (layout.user_code_copy) |rect| {
+        queue_hit(state, rect, .provider_onboarding_open_guide, SUB_COPY_USER_CODE);
+        recordStop(.provider_onboarding_open_guide, SUB_COPY_USER_CODE, rect, null);
+    }
+    if (active and expectsPastedCodeNow(snap)) {
+        if (!code_field_auto_focused) {
+            code_field_auto_focused = true;
+            code_field_focused = true;
+        }
+    } else {
+        code_field_auto_focused = false;
+        if (!active or !codeFieldVisible(snap)) code_field_focused = false;
+    }
+
+    if (layout.code_field) |rect| {
+        code_field_rect = rect;
+        queue_hit(state, rect, .provider_onboarding_open_guide, SUB_CODE_FIELD);
+        recordStop(.provider_onboarding_open_guide, SUB_CODE_FIELD, rect, null);
+    }
+    if (layout.code_submit) |rect| {
+        queue_hit(state, rect, .provider_onboarding_open_guide, SUB_SUBMIT_CODE);
+        recordStop(.provider_onboarding_open_guide, SUB_SUBMIT_CODE, rect, null);
+    }
+    if (layout.reopen_btn) |rect| {
+        queue_hit(state, rect, .provider_onboarding_open_guide, SUB_REOPEN_PAGE);
+        recordStop(.provider_onboarding_open_guide, SUB_REOPEN_PAGE, rect, null);
+    }
+    if (layout.have_code_btn) |rect| {
+        queue_hit(state, rect, .provider_onboarding_open_guide, SUB_REVEAL_CODE_FIELD);
+        recordStop(.provider_onboarding_open_guide, SUB_REVEAL_CODE_FIELD, rect, null);
+    }
+
+    queue_hit(state, layout.details_toggle, .provider_onboarding_open_guide, SUB_DETAILS_TOGGLE);
+    recordStop(.provider_onboarding_open_guide, SUB_DETAILS_TOGGLE, layout.details_toggle, null);
+
+    if (layout.secondary_btn) |rect| {
+        if (active) {
+            queue_hit(state, rect, .provider_setup_back, 0);
+            recordStop(.provider_setup_back, 0, rect, null);
+        } else {
+            queue_hit(state, rect, .provider_onboarding_open_guide, SUB_EXIT_ENGINE);
+            recordStop(.provider_onboarding_open_guide, SUB_EXIT_ENGINE, rect, null);
+        }
+    }
+    if (layout.primary_btn) |rect| {
+        queue_hit(state, rect, .provider_onboarding_recheck, 0);
+        recordStop(.provider_onboarding_recheck, 0, rect, null);
+    }
+}
+
 fn registerProviderHits(state: *runtime.AppState, width: f32, height: f32, queue_hit: QueueHit) void {
     const sc = &state.settings_controller;
     const setup = &sc.provider_setup;
+    if (setup.engine_active) {
+        registerEngineSetupHits(state, width, height, queue_hit);
+        return;
+    }
     const layout = providerLayoutFor(state, width, height);
     active_modal = layout.modal;
-    // Clicking outside closes the dialog, except while a sign-in/install
+    // Clicking outside closes the dialog, except while a legacy terminal
     // command runs, where a stray click would kill the login midway.
-    const running = setup.visible() and setup.status == .running;
+    const running = setup.dock != null and setup.status == .running;
     registerChromeHits(state, width, height, layout.modal, !running, queue_hit);
     const footer = providerFooter(layout);
-    if (setup.visible()) {
+    if (setup.dock != null) {
         var label_buf: [96]u8 = undefined;
         const setup_footer = setupFooter(layout, setupPrimaryLabel(state, &label_buf));
         queue_hit(state, setup_footer.back, .provider_setup_back, 0);
@@ -487,32 +789,37 @@ fn registerProviderHits(state: *runtime.AppState, width: f32, height: f32, queue
     sc.provider_onboarding_max_scroll_y = layout.max_scroll_y;
     const snapshot = provider_setup.readinessSnapshot(state);
     queue_hit(state, footer.close, .provider_onboarding_close, 0);
-    for (PROVIDERS, 0..) |provider, index| {
+
+    // Visual order: primary rows, "More"/"Fewer" toggle, secondary rows (when expanded), then "Not now".
+    for (0..PRIMARY_PROVIDERS.len) |index| {
         const slot = rowSlot(state, index) orelse continue;
+        const provider = PROVIDERS[index];
         const row = rowRect(layout, slot, scroll_y);
-        const readiness = snapshot.forProvider(provider);
-        const requirement = snapshot.requirementForProvider(provider);
-        // Hits are clipped to the list band so a half-hidden control can't
-        // be clicked through the intro or the footer; Tab stops keep the
-        // full rect so focus can scroll them into view.
-        if (rowCommand(state, provider, readiness, requirement)) |command| {
-            const copy = copyRect(row, command);
-            const visible = rectIntersection(copy, layout.list);
-            if (visible.h > 0.0) queue_hit(state, visible, .provider_onboarding_copy, index);
-            recordStop(.provider_onboarding_copy, index, copy, layout.list);
-        }
-        if (actionLabel(readiness, requirement) != null) {
+        if (rowActionLabel(state, provider, snapshot.forProvider(provider)) != null) {
             const action = actionRect(row);
             const visible = rectIntersection(action, layout.list);
             if (visible.h > 0.0) queue_hit(state, visible, .provider_onboarding_action, index);
             recordStop(.provider_onboarding_action, index, action, layout.list);
         }
     }
-    queue_hit(state, footer.check, .provider_onboarding_recheck, 0);
-    queue_hit(state, footer.guide, .provider_onboarding_open_guide, 0);
+    if (layout.has_more_toggle) {
+        const toggle = moreToggleRect(layout, scroll_y);
+        const visible = rectIntersection(toggle, layout.list);
+        if (visible.h > 0.0) queue_hit(state, visible, .provider_onboarding_open_guide, SUB_MORE_TOGGLE);
+        recordStop(.provider_onboarding_open_guide, SUB_MORE_TOGGLE, toggle, layout.list);
+    }
+    for (PRIMARY_PROVIDERS.len..PROVIDERS.len) |index| {
+        const slot = rowSlot(state, index) orelse continue;
+        const provider = PROVIDERS[index];
+        const row = rowRect(layout, slot, scroll_y);
+        if (rowActionLabel(state, provider, snapshot.forProvider(provider)) != null) {
+            const action = actionRect(row);
+            const visible = rectIntersection(action, layout.list);
+            if (visible.h > 0.0) queue_hit(state, visible, .provider_onboarding_action, index);
+            recordStop(.provider_onboarding_action, index, action, layout.list);
+        }
+    }
     recordStop(.provider_onboarding_close, 0, footer.close, null);
-    recordStop(.provider_onboarding_open_guide, 0, footer.guide, null);
-    recordStop(.provider_onboarding_recheck, 0, footer.check, null);
 }
 
 fn registerMcpHits(state: *runtime.AppState, width: f32, height: f32, queue_hit: QueueHit) void {
@@ -593,6 +900,7 @@ pub fn clickHit(state: *runtime.AppState, action: Action, index: usize) void {
 }
 
 fn activate(state: *runtime.AppState, action: Action, index: usize) void {
+    const setup = &state.settings_controller.provider_setup;
     switch (action) {
         .mcp_onboarding_not_now => state.completeMcpOnboarding(false),
         .mcp_onboarding_enable => state.completeMcpOnboarding(true),
@@ -608,7 +916,12 @@ fn activate(state: *runtime.AppState, action: Action, index: usize) void {
         },
         .folder_access_full_disk => state.openPrivacySettings(true),
         .provider_onboarding_close => state.dismissProviderOnboarding(),
-        .provider_onboarding_recheck => if (!state.settings_controller.provider_setup.visible()) state.recheckProviderReadiness() else switch (provider_setup.primaryAction(state)) {
+        .provider_onboarding_recheck => if (setup.engine_active) {
+            if (provider_setup.canRetryEngine(setup.engine_snapshot)) {
+                wipeCodeField(state.allocator);
+                provider_setup.retryEngine(state);
+            }
+        } else if (setup.dock != null) switch (provider_setup.primaryAction(state)) {
             .none => {},
             .done => provider_setup.finishFlow(state),
             .sign_in_next => provider_setup.signInNext(state),
@@ -618,20 +931,55 @@ fn activate(state: *runtime.AppState, action: Action, index: usize) void {
                 state.recheckProviderReadiness();
             },
         },
-        .provider_onboarding_open_guide => state.openProviderSetupGuide(),
+        .provider_onboarding_open_guide => switch (index) {
+            SUB_MORE_TOGGLE => {
+                setup.more_expanded = !setup.more_expanded;
+            },
+            SUB_DETAILS_TOGGLE => {
+                details_scroll_y = 0.0;
+                provider_setup.toggleDetails(state);
+            },
+            SUB_REOPEN_PAGE => provider_setup.reopenEnginePage(state),
+            SUB_SUBMIT_CODE => submitPastedCode(state),
+            SUB_CODE_FIELD => {
+                code_field_focused = true;
+            },
+            SUB_COPY_USER_CODE => provider_setup.copyEngineUserCode(state),
+            SUB_EXIT_ENGINE => {
+                wipeCodeField(state.allocator);
+                provider_setup.exitEngineView(state);
+            },
+            SUB_REVEAL_CODE_FIELD => {
+                code_field_revealed = true;
+                code_field_focused = true;
+                keyboard_focus = .{ .action = .provider_onboarding_open_guide, .index = SUB_CODE_FIELD };
+            },
+            else => if (index >= SUB_CHOICE_BASE and setup.engine_active) {
+                const choice_index = index - SUB_CHOICE_BASE;
+                if (choice_index < setup.engine_snapshot.choices.len) {
+                    provider_setup.chooseEngineOption(state, setup.engine_snapshot.choices[choice_index].id);
+                }
+            },
+        },
         .provider_onboarding_action => if (index < PROVIDERS.len) {
-            const provider = PROVIDERS[index];
-            if (provider_setup.readinessSnapshot(state).requirementForProvider(provider) != null) {
-                state.openNodeDownloadPage();
-            } else {
-                state.runProviderOnboardingAction(provider);
-            }
+            wipeCodeField(state.allocator);
+            provider_setup.start(state, PROVIDERS[index]);
         },
         .provider_onboarding_copy => if (index < PROVIDERS.len) provider_setup.copyCommand(state, PROVIDERS[index]),
-        .provider_setup_back => provider_setup.back(state),
+        .provider_setup_back => {
+            wipeCodeField(state.allocator);
+            provider_setup.back(state);
+        },
         else => {},
     }
     state.markDirty();
+}
+
+fn submitPastedCode(state: *runtime.AppState) void {
+    const trimmed = std.mem.trim(u8, code_field.value(), &std.ascii.whitespace);
+    if (trimmed.len == 0) return;
+    provider_setup.submitEngineCode(state, trimmed);
+    wipeCodeField(state.allocator);
 }
 
 /// The folder dialog's primary button (and Enter with nothing focused):
@@ -662,12 +1010,68 @@ const FocusStop = struct {
 
 const FocusRef = struct { action: Action, index: usize };
 
-const MAX_FOCUS_STOPS: usize = PROVIDERS.len * 2 + 4;
+const MAX_FOCUS_STOPS: usize = PROVIDERS.len * 2 + 16;
 
 var focus_stops: [MAX_FOCUS_STOPS]FocusStop = undefined;
 var focus_stop_count: usize = 0;
 var keyboard_focus: ?FocusRef = null;
 var focus_ring_visible: bool = false;
+
+/// Single-line input used only when the setup engine requests a pasted code.
+/// Hidden behind "I have a code" until revealed (unless always required).
+/// Wiped with `secureZero` on submit, cancel, or leaving the screen.
+var code_field: text_edit.Field = .{ .max_bytes = 512 };
+var code_field_revealed: bool = false;
+var code_field_auto_focused: bool = false;
+var code_field_focused: bool = false;
+var code_field_dragging: bool = false;
+var code_field_rect: palette.Rect = .{};
+var code_field_text_x: f32 = 0.0;
+var details_scroll_y: f32 = 0.0;
+var details_max_scroll_y: f32 = 0.0;
+var last_details_rect: ?palette.Rect = null;
+
+/// True when the sign-in pasted-code field is active and focused, so the host
+/// window should keep platform text input enabled.
+pub fn wantsTextInput(state: *const runtime.AppState) bool {
+    const setup = &state.settings_controller.provider_setup;
+    return providerVisible(state) and
+        setup.engine_active and
+        codeFieldVisible(setup.engine_snapshot) and
+        !provider_setup.isTerminalPhase(setup.engine_snapshot.phase) and
+        code_field_focused;
+}
+
+fn wipeCodeField(allocator: std.mem.Allocator) void {
+    if (code_field.text.items.len > 0) {
+        std.crypto.secureZero(u8, code_field.text.items);
+    }
+    code_field.deinit(allocator);
+    code_field_revealed = false;
+    code_field_auto_focused = false;
+    code_field_focused = false;
+    code_field_dragging = false;
+}
+
+fn clearCodeFieldNoFree() void {
+    if (code_field.text.items.len > 0) {
+        std.crypto.secureZero(u8, code_field.text.items);
+    }
+    code_field.clear();
+    code_field_revealed = false;
+    code_field_auto_focused = false;
+    code_field_focused = false;
+    code_field_dragging = false;
+}
+
+fn codeFieldMeasurePrefix(font: f32, text: []const u8, end: usize) f32 {
+    return text_measure.textPrefixWidth(.mono, text, font, end);
+}
+
+fn codeFieldOffsetAtX(x: f32) usize {
+    const font = theme.scaledUi(13.5);
+    return text_edit.offsetAtX(code_field.value(), x - code_field_text_x, font, codeFieldMeasurePrefix);
+}
 
 fn recordStop(action: Action, index: usize, rect: palette.Rect, clip: ?palette.Rect) void {
     if (focus_stop_count >= MAX_FOCUS_STOPS) return;
@@ -691,14 +1095,17 @@ fn setFocus(state: *runtime.AppState, stop_index: usize) void {
     const stop = focus_stops[stop_index];
     keyboard_focus = .{ .action = stop.action, .index = stop.index };
     focus_ring_visible = true;
+    code_field_focused = stop.action == .provider_onboarding_open_guide and stop.index == SUB_CODE_FIELD;
     if (stop.clip) |clip| {
         // Scroll just enough to reveal the control plus a small margin.
         const sc = &state.settings_controller;
-        const margin = theme.scaledUi(12.0);
-        if (stop.rect.y < clip.y) {
-            sc.provider_onboarding_scroll_y = @max(0.0, sc.provider_onboarding_scroll_y - (clip.y - stop.rect.y + margin));
-        } else if (stop.rect.y + stop.rect.h > clip.y + clip.h) {
-            sc.provider_onboarding_scroll_y = @min(sc.provider_onboarding_max_scroll_y, sc.provider_onboarding_scroll_y + stop.rect.y + stop.rect.h - (clip.y + clip.h) + margin);
+        if (!sc.provider_setup.visible()) {
+            const margin = theme.scaledUi(12.0);
+            if (stop.rect.y < clip.y) {
+                sc.provider_onboarding_scroll_y = @max(0.0, sc.provider_onboarding_scroll_y - (clip.y - stop.rect.y + margin));
+            } else if (stop.rect.y + stop.rect.h > clip.y + clip.h) {
+                sc.provider_onboarding_scroll_y = @min(sc.provider_onboarding_max_scroll_y, sc.provider_onboarding_scroll_y + stop.rect.y + stop.rect.h - (clip.y + clip.h) + margin);
+            }
         }
     }
     state.markDirty();
@@ -749,9 +1156,18 @@ fn handleFocusKeyDown(state: *runtime.AppState, event: *const palette.event.KeyE
                 return true;
             }
             if (event.key == .space) return false;
-            // Nothing focused: Enter runs the dialog's primary action.
+            // Nothing focused: Enter runs the dialog's primary action when one exists.
             if (providerVisible(state)) {
-                activate(state, .provider_onboarding_recheck, 0);
+                const setup = &state.settings_controller.provider_setup;
+                if (setup.engine_active) {
+                    if (provider_setup.canRetryEngine(setup.engine_snapshot)) {
+                        activate(state, .provider_onboarding_recheck, 0);
+                    } else if (provider_setup.isTerminalPhase(setup.engine_snapshot.phase)) {
+                        activate(state, .provider_onboarding_open_guide, SUB_EXIT_ENGINE);
+                    }
+                } else if (setup.dock != null) {
+                    activate(state, .provider_onboarding_recheck, 0);
+                }
             } else if (mcpVisible(state)) {
                 state.completeMcpOnboarding(true);
             } else {
@@ -795,22 +1211,49 @@ fn handleScrollKeyDown(state: *runtime.AppState, event: *const palette.event.Key
     return true;
 }
 
-/// Keys for the topmost onboarding dialog. While a setup command runs its
-/// terminal gets them (Escape and Tab included; sign-in TUIs use both).
-/// Otherwise every key is consumed so nothing types into the obscured
-/// composer or terminal.
+/// Keys for the topmost onboarding dialog. While a legacy setup terminal runs
+/// its terminal gets them; while the pasted-code field is focused it owns
+/// editing keys; otherwise dialog keyboard navigation owns every key.
 pub fn handleKeyDown(state: *runtime.AppState, event: *const palette.event.KeyEvent) bool {
     if (!onTop(state)) return false;
     const setup = &state.settings_controller.provider_setup;
     const primary = event.mod.primary();
-    // Dialog text selection outranks the terminal: Ctrl+C must copy it, not
-    // interrupt the sign-in.
-    if (primary and event.key == .c and selectionRange() != null) {
+    // Dialog text selection outranks the terminal: Ctrl+C must copy it.
+    if (primary and event.key == .c and selectionRange() != null and !code_field_focused) {
         copySelection(state);
         return true;
     }
-    if (providerVisible(state) and setup.visible() and setup.status == .running) {
+    if (providerVisible(state) and setup.dock != null and !setup.engine_active and setup.status == .running) {
         return provider_setup.handleKeyDown(state, state.command_controller.keyboard_config, event);
+    }
+    if (wantsTextInput(state)) {
+        if (event.key == .tab) {
+            if (keyboard_focus == null) {
+                keyboard_focus = .{ .action = .provider_onboarding_open_guide, .index = SUB_CODE_FIELD };
+            }
+            code_field_focused = false;
+            closeTextMenu();
+            moveFocus(state, !event.mod.shift);
+            return true;
+        }
+        const result = code_field.handleKeyWithClipboard(state, event.key, event.mod) catch .unhandled;
+        switch (result) {
+            .changed, .moved => {
+                state.markDirty();
+                return true;
+            },
+            .submit => {
+                submitPastedCode(state);
+                state.markDirty();
+                return true;
+            },
+            .cancel => {
+                code_field_focused = false;
+                state.markDirty();
+                return true;
+            },
+            .unhandled => return true,
+        }
     }
     if (primary) {
         if (event.key == .a and text_surface_clicked) selectAllText(state);
@@ -823,6 +1266,7 @@ pub fn handleKeyDown(state: *runtime.AppState, event: *const palette.event.KeyEv
             } else if (selectionRange() != null) {
                 clearTextSelection();
             } else if (providerVisible(state) and setup.visible()) {
+                wipeCodeField(state.allocator);
                 provider_setup.back(state);
             } else if (providerVisible(state)) {
                 state.dismissProviderOnboarding();
@@ -846,11 +1290,16 @@ pub fn handleKeyDown(state: *runtime.AppState, event: *const palette.event.KeyEv
     return true;
 }
 
-/// Text typed while a dialog is on top: the running setup command gets it;
-/// otherwise it is swallowed.
+/// Text typed while a dialog is on top: routed to the pasted-code field or
+/// running legacy terminal; otherwise swallowed.
 pub fn handleTextInput(state: *runtime.AppState, text: []const u8) bool {
     if (!onTop(state)) return false;
-    if (providerVisible(state) and state.settings_controller.provider_setup.visible()) {
+    if (wantsTextInput(state)) {
+        if (code_field.insert(state.allocator, text) catch false) state.markDirty();
+        return true;
+    }
+    const setup = &state.settings_controller.provider_setup;
+    if (providerVisible(state) and setup.dock != null and !setup.engine_active) {
         return provider_setup.handleTextInput(state, text);
     }
     return true;
@@ -876,11 +1325,11 @@ fn drawFocusRing(state: *runtime.AppState) void {
     }
 }
 
-/// True for the buttons `drawButton` fills with the accent: the primary footer
-/// actions and a row's Sign in (an Install button is muted).
+/// True for the buttons `drawButton` fills with the accent.
 fn stopIsAccentFilled(state: *runtime.AppState, stop: FocusStop) bool {
     return switch (stop.action) {
         .provider_onboarding_recheck, .mcp_onboarding_enable, .folder_access_primary => true,
+        .provider_onboarding_open_guide => stop.index == SUB_SUBMIT_CODE,
         .folder_access_row => stop.index < folder_access.FOLDERS.len and folder_access.status(folder_access.FOLDERS[stop.index]) == .unknown,
         .provider_onboarding_action => stop.index < PROVIDERS.len and actionAccented(provider_setup.readinessSnapshot(state), PROVIDERS[stop.index]),
         else => false,
@@ -889,17 +1338,17 @@ fn stopIsAccentFilled(state: *runtime.AppState, stop: FocusStop) bool {
 
 // ---- selectable text ------------------------------------------------------
 //
-// Descriptions, row notes, commands, and setup status are content: drag,
-// double-click word, triple-click block, Ctrl+C, Ctrl+A, right-click Copy /
-// Select all, Escape to clear. Every drawn line is recorded with its
-// position so hit-testing, highlight, and copy read the same layout.
+// Descriptions, row notes, setup status/errors, user codes, and Details lines
+// are content: drag, double-click word, triple-click block, Ctrl+C, Ctrl+A,
+// right-click Copy / Select all, Escape to clear.
 
 const TextBlock = enum(u8) {
     intro = 1,
     setup_title,
     setup_status,
+    setup_user_code,
+    setup_details,
     row_step,
-    row_command,
     mcp_description,
     mcp_benefit_title,
     mcp_benefit_detail,
@@ -913,7 +1362,7 @@ fn blockId(kind: TextBlock, index: usize) u32 {
     return (@as(u32, @backingInt(kind)) << 8) | @as(u32, @intCast(index & 0xff));
 }
 
-const MAX_TEXT_LINES: usize = 48;
+const MAX_TEXT_LINES: usize = 128;
 const MAX_LINE_BYTES: usize = 224;
 const MAX_WRAP_LINES: usize = 3;
 
@@ -959,6 +1408,10 @@ var last_list_rect: ?palette.Rect = null;
 
 fn resetInput() void {
     clearTextSelection();
+    clearCodeFieldNoFree();
+    details_scroll_y = 0.0;
+    details_max_scroll_y = 0.0;
+    last_details_rect = null;
     text_surface_clicked = false;
     text_menu = null;
     keyboard_focus = null;
@@ -1314,10 +1767,37 @@ pub fn handleMouseButton(state: *runtime.AppState, x: f32, y: f32, button: u8, d
         return true;
     }
     const setup = &state.settings_controller.provider_setup;
-    if (providerVisible(state) and setup.visible() and terminal_panel.handleStandaloneMouseButton(state, x, y, button, down)) {
+    if (providerVisible(state) and setup.dock != null and !setup.engine_active and terminal_panel.handleStandaloneMouseButton(state, x, y, button, down)) {
         if (down) clearTextSelection();
         state.markDirty();
         return true;
+    }
+    if (providerVisible(state) and setup.engine_active and code_field_rect.w > 0.0 and button == 1) {
+        if (!down and code_field_dragging) {
+            code_field_dragging = false;
+            code_field.moveTo(codeFieldOffsetAtX(x), true);
+            state.markDirty();
+            return true;
+        }
+        if (down and pointInRect(x, y, code_field_rect)) {
+            clearTextSelection();
+            code_field_focused = true;
+            focus_ring_visible = false;
+            keyboard_focus = .{ .action = .provider_onboarding_open_guide, .index = SUB_CODE_FIELD };
+            const offset = codeFieldOffsetAtX(x);
+            if (clicks >= 3) {
+                code_field.selectLineAt(offset);
+            } else if (clicks == 2) {
+                code_field.selectWordAt(offset);
+            } else {
+                code_field.moveTo(offset, false);
+                code_field_dragging = true;
+            }
+            state.markDirty();
+            return true;
+        } else if (down and code_field_focused) {
+            code_field_focused = false;
+        }
     }
     switch (button) {
         1 => {
@@ -1358,6 +1838,15 @@ pub fn handleMouseButton(state: *runtime.AppState, x: f32, y: f32, button: u8, d
 /// edges) and the setup terminal (mouse-aware TUIs, its own drag select).
 pub fn handleMouseMotion(state: *runtime.AppState, x: f32, y: f32, buttons: palette.event.ButtonState) bool {
     if (!onTop(state)) return false;
+    if (code_field_dragging) {
+        if (!buttons.left) {
+            code_field_dragging = false;
+            return false;
+        }
+        code_field.moveTo(codeFieldOffsetAtX(x), true);
+        state.markDirty();
+        return true;
+    }
     if (sel_dragging) {
         if (!buttons.left) {
             sel_dragging = false;
@@ -1376,19 +1865,29 @@ pub fn handleMouseMotion(state: *runtime.AppState, x: f32, y: f32, buttons: pale
         state.markDirty();
         return true;
     }
-    if (providerVisible(state) and state.settings_controller.provider_setup.visible() and terminal_panel.handleStandaloneMouseMotion(state, x, y, buttons)) {
+    const setup = &state.settings_controller.provider_setup;
+    if (providerVisible(state) and setup.dock != null and !setup.engine_active and terminal_panel.handleStandaloneMouseMotion(state, x, y, buttons)) {
         state.markDirty();
         return true;
     }
     return false;
 }
 
-/// Wheel: the setup terminal's scrollback under the pointer, else the
-/// provider list. The dialog swallows the wheel everywhere.
+/// Wheel: Details panel, legacy setup terminal, or the provider list.
 pub fn handleWheel(state: *runtime.AppState, width: f32, height: f32, x: f32, y: f32, wheel_y: f32) bool {
     if (!providerVisible(state) or coveredByHigherModal(state)) return false;
     closeTextMenu();
-    if (state.settings_controller.provider_setup.visible()) {
+    const setup = &state.settings_controller.provider_setup;
+    if (setup.engine_active) {
+        if (last_details_rect) |box| {
+            if (pointInRect(x, y, box) and details_max_scroll_y > 0.0) {
+                details_scroll_y = theme.clampf(details_scroll_y - wheel_y * theme.scaledUi(36.0), 0.0, details_max_scroll_y);
+                state.markDirty();
+            }
+        }
+        return true;
+    }
+    if (setup.dock != null) {
         if (terminal_panel.handleStandaloneWheel(state, x, y, wheel_y)) state.markDirty();
         return true;
     }
@@ -1405,12 +1904,16 @@ pub fn handleWheel(state: *runtime.AppState, width: f32, height: f32, x: f32, y:
 /// OS cursor over the topmost onboarding dialog; null when none is on top.
 pub fn systemCursorAt(state: *runtime.AppState, x: f32, y: f32) ?palette.platform.CursorShape {
     if (!onTop(state)) return null;
-    if (sel_dragging) return .text;
+    if (sel_dragging or code_field_dragging) return .text;
     if (text_menu) |origin| {
         const layout = textMenuLayout(origin);
         if (pointInRect(x, y, layout.menu)) return if (pointInRect(x, y, layout.rows[0]) and selectionRange() == null) .default else .pointer;
     }
-    if (providerVisible(state) and state.settings_controller.provider_setup.visible()) {
+    const setup = &state.settings_controller.provider_setup;
+    if (providerVisible(state) and setup.engine_active and code_field_rect.w > 0.0 and pointInRect(x, y, code_field_rect)) {
+        return .text;
+    }
+    if (providerVisible(state) and setup.dock != null and !setup.engine_active) {
         if (terminal_panel.standaloneCursorAt(state, x, y)) |cursor| return cursor;
     }
     if (controlAt(state, x, y)) return .pointer;
@@ -1426,6 +1929,7 @@ pub fn systemCursorAt(state: *runtime.AppState, x: f32, y: f32) ?palette.platfor
 pub fn render(state: *runtime.AppState, width: f32, height: f32) void {
     text_line_count = 0;
     last_list_rect = null;
+    last_details_rect = null;
     if (!providerVisible(state) and !mcpVisible(state) and !folderVisible(state)) return;
     layoutPass(state, width, height, noQueue);
     if (providerVisible(state)) {
@@ -1440,9 +1944,15 @@ pub fn render(state: *runtime.AppState, width: f32, height: f32) void {
     drawTextMenu(state);
 }
 
-// Renders the provider checklist (or its setup terminal view).
+// Renders "Which AI do you use?", the unified engine setup screen, or the
+// legacy setup terminal view (Settings updates / remote machines).
 fn renderProvider(state: *runtime.AppState, width: f32, height: f32) void {
     const sc = &state.settings_controller;
+    if (sc.provider_setup.engine_active) {
+        renderEngineSetup(state, width, height);
+        return;
+    }
+
     const layout = providerLayoutFor(state, width, height);
     const modal = layout.modal;
     drawChrome(state, width, height, modal);
@@ -1450,36 +1960,29 @@ fn renderProvider(state: *runtime.AppState, width: f32, height: f32) void {
     const content_w = modal.w - pad * 2.0;
     var y = modal.y + pad;
 
-    // A remote target says where the rows and commands apply.
     const runtime_label = provider_setup.targetLabel(state);
-    const tool = if (sc.provider_setup.visible()) sc.provider_setup.tool else null;
+    const tool = if (sc.provider_setup.dock != null) sc.provider_setup.tool else null;
     var heading_buf: [160]u8 = undefined;
     const heading = if (tool) |value|
-        std.fmt.bufPrint(&heading_buf, "Connect {s} on {s}", .{ value.displayName(), runtime_label orelse "the runtime" }) catch "Connect a tool on the runtime"
-    else if (runtime_label) |label| std.fmt.bufPrint(&heading_buf, "Connect an AI provider on {s}", .{label}) catch "Connect an AI provider on the runtime" else "Connect an AI provider";
+        std.fmt.bufPrint(&heading_buf, "Connect {s} on {s}", .{ value.displayName(), runtime_label orelse "the other computer" }) catch "Connect a tool"
+    else if (runtime_label) |label|
+        std.fmt.bufPrint(&heading_buf, "Which AI do you use on {s}?", .{label}) catch "Which AI do you use?"
+    else
+        "Which AI do you use?";
     queueRoleText(state, .{ .x = modal.x + pad, .y = y, .w = content_w, .h = theme.scaledUi(28.0) }, heading, theme.COLOR_WHITE, theme.scaledUi(22.0), TEXT_ROLE, modal);
-    if (tool == null and runtime_label == null) {
-        drawStepBadge(state, modal, 1);
-    }
     y += theme.scaledUi(34.0);
     const intro_size = theme.scaledUi(13.5);
     var intro_buf: [200]u8 = undefined;
-    const intro = if (runtime_label) |label| std.fmt.bufPrint(&intro_buf, "These checks and commands run on {s}, not this computer.", .{label}) catch "These checks and commands run on the remote runtime." else "Verde uses coding-agent accounts already installed on this computer.";
-    _ = drawSelectable(state, .intro, 0, .{ .x = modal.x + pad, .y = y, .w = content_w, .h = 0.0 }, intro, theme.COLOR_TEXT_SUBTLE, intro_size, TEXT_ROLE, modal, 1);
-    const intro_second: []const u8 = if (tool != null)
-        "Agents on this runtime use the GitHub CLI (gh) and git to push branches and open pull requests."
+    const intro = if (tool != null)
+        "Sign in so your agents can push branches and open pull requests."
+    else if (runtime_label) |label|
+        std.fmt.bufPrint(&intro_buf, "Set up on {s}, not this computer.", .{label}) catch "Set up on the remote machine."
     else
-        "Set up any one provider to start chatting. No Verde subscription needed.";
-    _ = drawSelectable(state, .intro, 1, .{ .x = modal.x + pad, .y = y + theme.scaledUi(20.0), .w = content_w, .h = 0.0 }, intro_second, theme.COLOR_TEXT_SUBTLE, intro_size, TEXT_ROLE, modal, 1);
+        "Pick one to set up and start chatting. You can add others anytime.";
+    _ = drawSelectable(state, .intro, 0, .{ .x = modal.x + pad, .y = y, .w = content_w, .h = 0.0 }, intro, theme.COLOR_TEXT_SUBTLE, intro_size, TEXT_ROLE, modal, 1);
 
-    const snapshot = provider_setup.readinessSnapshot(state);
-    const footer = providerFooter(layout);
-    const checking = sc.provider_recheck_generation != 0 or sc.provider_setup.checking_until_ms != 0 or allChecking(state, snapshot);
-    const check_label: []const u8 = if (checking) "Checking\u{2026}" else "Check again";
-    if (sc.provider_setup.visible()) {
+    if (sc.provider_setup.dock != null) {
         renderSetup(state, layout);
-        // After an install the primary continues to sign-in; after success
-        // it is Done (a confirmed sign-in also returns on its own shortly).
         var label_buf: [96]u8 = undefined;
         const primary_label = setupPrimaryLabel(state, &label_buf);
         const setup_footer = setupFooter(layout, primary_label);
@@ -1487,29 +1990,254 @@ fn renderProvider(state: *runtime.AppState, width: f32, height: f32) void {
         if (primary_label) |label| drawButton(state, setup_footer.check, label, theme.accent(), null);
         return;
     }
+
+    const snapshot = provider_setup.readinessSnapshot(state);
+    const footer = providerFooter(layout);
     const scroll_y = theme.clampf(sc.provider_onboarding_scroll_y, 0.0, layout.max_scroll_y);
     last_list_rect = layout.list;
-    for (PROVIDERS, 0..) |provider, index| {
+
+    for (0..PRIMARY_PROVIDERS.len) |index| {
         const slot = rowSlot(state, index) orelse continue;
         const row = rowRect(layout, slot, scroll_y);
         if (row.y + row.h <= layout.list.y or row.y >= layout.list.y + layout.list.h) continue;
-        renderRow(state, row, index, provider, snapshot, layout.list);
+        renderRow(state, row, index, PROVIDERS[index], snapshot, layout.list);
+    }
+    if (layout.has_more_toggle) {
+        const toggle = moreToggleRect(layout, scroll_y);
+        if (toggle.y + toggle.h > layout.list.y and toggle.y < layout.list.y + layout.list.h) {
+            renderMoreToggle(state, toggle, layout.list);
+        }
+    }
+    for (PRIMARY_PROVIDERS.len..PROVIDERS.len) |index| {
+        const slot = rowSlot(state, index) orelse continue;
+        const row = rowRect(layout, slot, scroll_y);
+        if (row.y + row.h <= layout.list.y or row.y >= layout.list.y + layout.list.h) continue;
+        renderRow(state, row, index, PROVIDERS[index], snapshot, layout.list);
     }
     if (layout.max_scroll_y > 0.0) renderScrollbar(state, layout, scroll_y);
 
     drawButton(state, footer.close, "Not now", theme.COLOR_PANEL_ALT, null);
-    drawButton(state, footer.guide, "Open setup guide", theme.COLOR_PANEL_MUTED, null);
-    drawButton(state, footer.check, check_label, theme.accent(), null);
 }
 
-fn allChecking(state: *runtime.AppState, snapshot: Snapshot) bool {
-    var any_shown = false;
-    for (PROVIDERS) |provider| {
-        if (!rowShown(state, provider)) continue;
-        any_shown = true;
-        if (snapshot.forProvider(provider) != .checking) return false;
+// Renders the shared engine-driven setup view: title, progress bar, plain line,
+// optional choice buttons, optional sign-in extras (short code, pasted code
+// field, reopen page), expandable Details panel, and footer controls.
+fn renderEngineSetup(state: *runtime.AppState, width: f32, height: f32) void {
+    const setup = &state.settings_controller.provider_setup;
+    const snap = setup.engine_snapshot;
+    const active = !provider_setup.isTerminalPhase(snap.phase);
+    const layout = engineSetupLayout(state, width, height);
+    const modal = layout.modal;
+    drawChrome(state, width, height, modal);
+
+    const pad = theme.scaledUi(PAD_UI);
+    const content_w = modal.w - pad * 2.0;
+    const name = provider_setup.displayName(setup.engine_provider);
+
+    var title_buf: [96]u8 = undefined;
+    const title = std.fmt.bufPrint(&title_buf, "Setting up {s}", .{name}) catch "Setting up";
+    _ = drawSelectable(state, .setup_title, 0, .{ .x = modal.x + pad, .y = layout.title_y, .w = content_w, .h = 0.0 }, title, theme.COLOR_WHITE, theme.scaledUi(22.0), TEXT_ROLE, modal, 1);
+
+    if (layout.progress_bar) |bar| {
+        const radius = bar.h * 0.5;
+        state.palette_overlay_batch.panel(
+            state.allocator,
+            snapRect(bar),
+            paletteColor(theme.sink(theme.COLOR_PANEL_ALT, 0.08)),
+            paletteColor(theme.withAlpha(theme.COLOR_PANEL_MUTED, 140)),
+            radius,
+            crispStroke(1.0),
+        ) catch {};
+        const frac = theme.clampf(provider_setup.progressFraction(snap), 0.04, 1.0);
+        const fill_w = @max(bar.w * frac, bar.h);
+        state.palette_overlay_batch.roundedRect(
+            state.allocator,
+            .{ .x = bar.x, .y = bar.y, .w = @min(fill_w, bar.w), .h = bar.h },
+            paletteColor(theme.accent()),
+            radius,
+        ) catch {};
     }
-    return any_shown;
+
+    var status_buf: [240]u8 = undefined;
+    const status_line = if (active and expectsPastedCodeNow(snap))
+        PASTE_CODE_HINT
+    else
+        provider_setup.phaseMessage(name, snap, &status_buf);
+    const status_color = switch (snap.phase) {
+        .ready => theme.success(),
+        .failed => theme.COLOR_YELLOW,
+        .cancelled => theme.COLOR_TEXT_MUTED,
+        else => theme.COLOR_TEXT_SUBTLE,
+    };
+    _ = drawSelectable(state, .setup_status, 0, .{ .x = modal.x + pad, .y = layout.status_y, .w = content_w, .h = 0.0 }, status_line, status_color, theme.scaledUi(14.0), TEXT_ROLE, modal, 2);
+
+    if (layout.choice_count > 0) {
+        for (snap.choices[0..layout.choice_count], 0..) |choice, index| {
+            renderEngineChoice(state, engineChoiceRect(layout, index), choice.label);
+        }
+    }
+
+    if (layout.user_code_card) |card| {
+        if (snap.user_code) |code| {
+            state.palette_overlay_batch.panel(
+                state.allocator,
+                snapRect(card),
+                paletteColor(theme.sink(theme.COLOR_PANEL_ALT, 0.05)),
+                paletteColor(theme.withAlpha(theme.COLOR_PANEL_MUTED, 190)),
+                theme.scaledUi(8.0),
+                crispStroke(1.0),
+            ) catch {};
+            const code_font = theme.scaledUi(16.0);
+            const code_h = code_font * 1.25;
+            const label_x = card.x + theme.scaledUi(14.0);
+            const label_y = card.y + (card.h - code_h) * 0.5;
+            const right_x = if (layout.user_code_copy) |copy| copy.x - theme.scaledUi(12.0) else card.x + card.w - theme.scaledUi(14.0);
+            _ = drawSelectable(state, .setup_user_code, 0, .{ .x = label_x, .y = label_y, .w = @max(right_x - label_x, 0.0), .h = 0.0 }, code, theme.COLOR_WHITE, code_font, .mono, card, 1);
+            if (layout.user_code_copy) |copy_rect| {
+                const copied = setup.user_code_copied_until_ms != 0;
+                drawButton(state, copy_rect, if (copied) "Copied" else "Copy code", if (copied) theme.accent() else theme.COLOR_PANEL_MUTED, null);
+            }
+        }
+    }
+
+    if (layout.code_field) |field_rect| {
+        renderCodeField(state, field_rect);
+    }
+    if (layout.code_submit) |submit_rect| {
+        drawButton(state, submit_rect, "Continue", theme.accent(), null);
+    }
+
+    if (layout.reopen_btn) |reopen_rect| {
+        drawButton(state, reopen_rect, "Open the page again", theme.COLOR_PANEL_MUTED, null);
+    }
+    if (layout.have_code_btn) |code_btn_rect| {
+        drawButton(state, code_btn_rect, "I have a code", theme.COLOR_PANEL_ALT, null);
+    }
+
+    if (layout.details_box) |box| {
+        renderDetailsBox(state, box, setup.engine_details);
+    }
+
+    drawButton(state, layout.details_toggle, if (setup.details_open) "Hide details" else "Details", theme.COLOR_PANEL_ALT, null);
+    if (layout.secondary_btn) |rect| {
+        drawButton(state, rect, if (active) "Cancel" else "Back", theme.COLOR_PANEL_ALT, null);
+    }
+    if (layout.primary_btn) |rect| {
+        drawButton(state, rect, "Try again", theme.accent(), null);
+    }
+}
+
+fn renderEngineChoice(state: *runtime.AppState, rect: palette.Rect, label: []const u8) void {
+    const hovered = pointInRect(state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y, rect);
+    const fill = if (hovered) theme.raise(theme.COLOR_PANEL_ALT, 0.08) else theme.sink(theme.COLOR_PANEL_ALT, 0.02);
+    const border = if (hovered) theme.accent() else theme.withAlpha(theme.COLOR_PANEL_MUTED, 190);
+    state.palette_overlay_batch.panel(state.allocator, snapRect(rect), paletteColor(fill), paletteColor(border), theme.scaledUi(8.0), crispStroke(1.0)) catch {};
+    const font = theme.scaledUi(14.0);
+    const line_h = font * 1.25;
+    queueRoleText(state, .{
+        .x = rect.x + theme.scaledUi(14.0),
+        .y = rect.y + (rect.h - line_h) * 0.5,
+        .w = @max(rect.w - theme.scaledUi(28.0), 0.0),
+        .h = line_h,
+    }, label, theme.COLOR_WHITE, font, TEXT_ROLE, rect);
+}
+
+fn renderCodeField(state: *runtime.AppState, rect: palette.Rect) void {
+    const hovered = pointInRect(state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y, rect);
+    const border = if (code_field_focused) theme.accent() else if (hovered) theme.raise(theme.COLOR_PANEL_MUTED, 0.12) else theme.COLOR_PANEL_MUTED;
+    state.palette_overlay_batch.panel(state.allocator, snapRect(rect), paletteColor(theme.sink(theme.COLOR_PANEL_ALT, 0.08)), paletteColor(border), theme.scaledUi(7.0), crispStroke(1.0)) catch {};
+
+    const pad_x = theme.scaledUi(10.0);
+    const font = theme.scaledUi(13.5);
+    const line_h = font * 1.25;
+    const text_x = rect.x + pad_x;
+    const text_y = rect.y + (rect.h - line_h) * 0.5;
+    const inner_w = @max(rect.w - pad_x * 2.0, 1.0);
+    code_field_text_x = text_x;
+    const clip: palette.Rect = .{ .x = text_x, .y = rect.y + theme.scaledUi(2.0), .w = inner_w, .h = @max(rect.h - theme.scaledUi(4.0), 1.0) };
+
+    const value = code_field.value();
+    if (value.len == 0) {
+        queueRoleText(state, .{ .x = text_x, .y = text_y, .w = inner_w, .h = line_h }, "Paste code here", theme.COLOR_TEXT_MUTED, font, TEXT_ROLE, clip);
+    } else {
+        if (code_field.selection()) |sel| {
+            const x0 = text_x + text_measure.textPrefixWidth(.mono, value, font, sel.start);
+            const x1 = text_x + text_measure.textPrefixWidth(.mono, value, font, sel.end);
+            if (x1 > x0) {
+                state.palette_overlay_batch.roundedRectClipped(state.allocator, .{ .x = x0, .y = text_y, .w = x1 - x0, .h = line_h }, paletteColor(theme.withAlpha(theme.selection(), 100)), theme.scaledUi(2.0), clip) catch {};
+            }
+        }
+        queueRoleText(state, .{ .x = text_x, .y = text_y, .w = inner_w, .h = line_h }, value, theme.COLOR_WHITE, font, .mono, clip);
+    }
+
+    if (code_field_focused) {
+        const caret_x = @round(text_x + text_measure.textPrefixWidth(.mono, value, font, code_field.cursor));
+        const caret_w = crispStroke(1.5);
+        state.palette_overlay_batch.roundedRectClipped(state.allocator, .{ .x = caret_x, .y = text_y, .w = caret_w, .h = line_h }, paletteColor(theme.COLOR_WHITE), 0.0, clip) catch {};
+    }
+}
+
+fn renderDetailsBox(state: *runtime.AppState, box: palette.Rect, text: []const u8) void {
+    last_details_rect = box;
+    state.palette_overlay_batch.panel(
+        state.allocator,
+        snapRect(box),
+        paletteColor(theme.sink(theme.COLOR_PANEL_ALT, 0.09)),
+        paletteColor(theme.withAlpha(theme.COLOR_PANEL_MUTED, 160)),
+        theme.scaledUi(8.0),
+        crispStroke(1.0),
+    ) catch {};
+
+    const pad = theme.scaledUi(10.0);
+    const clip: palette.Rect = .{
+        .x = box.x + pad,
+        .y = box.y + pad,
+        .w = @max(box.w - pad * 2.0, 1.0),
+        .h = @max(box.h - pad * 2.0, 1.0),
+    };
+    const font = theme.scaledUi(11.5);
+    const line_h = font * 1.3;
+    const body = if (text.len > 0) text else "No details yet.";
+
+    // First pass: measure total line count for clamping scroll offset.
+    var line_count: usize = 0;
+    var count_it = std.mem.splitScalar(u8, body, '\n');
+    while (count_it.next()) |_| line_count += 1;
+    const content_h = @as(f32, @floatFromInt(line_count)) * line_h;
+    details_max_scroll_y = @max(content_h - clip.h, 0.0);
+    details_scroll_y = theme.clampf(details_scroll_y, 0.0, details_max_scroll_y);
+
+    var y = clip.y - details_scroll_y;
+    var idx: usize = 0;
+    var it = std.mem.splitScalar(u8, body, '\n');
+    while (it.next()) |raw_line| : (idx += 1) {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (y + line_h > clip.y and y < clip.y + clip.h) {
+            if (line.len > 0) {
+                _ = drawSelectable(state, .setup_details, idx, .{ .x = clip.x, .y = y, .w = clip.w, .h = 0.0 }, line, theme.COLOR_TEXT_MUTED, font, .mono, clip, 1);
+            }
+        }
+        y += line_h;
+    }
+}
+
+fn renderMoreToggle(state: *runtime.AppState, rect: palette.Rect, clip: palette.Rect) void {
+    const visible = rectIntersection(rect, clip);
+    if (visible.w <= 0.0 or visible.h <= 0.0) return;
+    const hovered = pointInRect(state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y, visible);
+    const fill = if (hovered) theme.raise(theme.COLOR_PANEL_ALT, 0.05) else theme.COLOR_PANEL;
+    const border = if (hovered) theme.withAlpha(theme.COLOR_PANEL_MUTED, 220) else theme.withAlpha(theme.COLOR_PANEL_MUTED, 120);
+    state.palette_overlay_batch.panelClipped(state.allocator, snapRect(rect), paletteColor(fill), paletteColor(border), theme.scaledUi(7.0), crispStroke(1.0), clip) catch {};
+    const label: []const u8 = "More";
+    const font = theme.scaledUi(13.0);
+    const line_h = font * 1.25;
+    const label_w = text_measure.textWidth(TEXT_ROLE, font, label);
+    queueRoleText(state, .{
+        .x = rect.x + (rect.w - label_w) * 0.5,
+        .y = rect.y + (rect.h - line_h) * 0.5,
+        .w = label_w + theme.scaledUi(2.0),
+        .h = line_h,
+    }, label, if (hovered) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED, font, TEXT_ROLE, visible);
 }
 
 // Inline sign-in / install terminal shown in place of the provider list.
@@ -1597,134 +2325,74 @@ fn noteColor(row_note: provider_setup.RowNote) [4]f32 {
     return if (noteWarns(row_note)) theme.COLOR_YELLOW else theme.COLOR_TEXT_MUTED;
 }
 
-/// Status words shared with the welcome screen; Settings uses its own.
-fn statusText(readiness: Readiness, requirement: ?MissingRequirement) []const u8 {
-    if (requirement) |missing| return switch (missing) {
-        .node => provider_setup.NEEDS_NODE_STATUS,
-    };
-    return switch (readiness) {
-        .checking => "Checking...",
-        .missing => "CLI not found",
-        .signed_out => "Sign-in needed",
-        .ready => "Ready",
-        .unavailable => "Could not verify",
-    };
-}
-
-fn readinessStep(readiness: Readiness, requirement: ?MissingRequirement) []const u8 {
-    if (requirement) |missing| return switch (missing) {
-        .node => provider_setup.NEEDS_NODE_GUIDANCE,
-    };
-    return switch (readiness) {
-        .ready => "Installed and signed in. Pick it from the model menu in any chat.",
-        .checking => "Checking the local CLI and account session...",
-        .missing => "Not installed. Install runs the official installer below.",
-        .signed_out => "Installed, not signed in. Sign in opens the login right here.",
-        .unavailable => "Installed, but sign-in could not be confirmed. Sign in to fix it.",
-    };
-}
-
-// One provider row: status, next step, and its command. Everything is
-// clipped to the scrolling list band, so a partly scrolled row keeps its
-// card and only loses the part outside the band.
+// One provider row on "Which AI do you use?": calm name, optional status line,
+// and one "Set up" button when supported and not yet ready. No shell commands
+// and no red warnings for providers that simply aren't installed yet.
 fn renderRow(state: *runtime.AppState, rect: palette.Rect, index: usize, provider: Provider, snapshot: Snapshot, clip: palette.Rect) void {
     const readiness = snapshot.forProvider(provider);
-    const requirement = snapshot.requirementForProvider(provider);
+    const remote_state = provider_setup.remoteRowState(state, provider);
+    const local_target = state.settings_controller.provider_setup.target_profile_id == null;
+    const supported = !local_target or provider_setup.isSupportedOnCurrentSystem(provider);
     const highlighted = state.settings_controller.provider_onboarding_highlight == provider;
     const stroke = crispStroke(1.0);
     const border = if (highlighted) theme.accent() else theme.withAlpha(theme.COLOR_PANEL_MUTED, 190);
     state.palette_overlay_batch.panelClipped(state.allocator, snapRect(rect), paletteColor(theme.sink(theme.COLOR_PANEL_ALT, 0.025)), paletteColor(border), theme.scaledUi(ROW_RADIUS_UI), stroke, clip) catch {};
 
-    // A runtime that cannot verify accounts is not a warning: installed
-    // rows read neutral, and a sign-in that exited 0 here reads signed in.
-    const remote_state = provider_setup.remoteRowState(state, provider);
-    const status_color = if (requirement != null) theme.COLOR_YELLOW else switch (remote_state) {
-        .signed_in_this_session => theme.success(),
-        .unverified => theme.COLOR_TEXT_MUTED,
-        .none => switch (readiness) {
-            .ready => theme.success(),
-            .signed_out, .unavailable => theme.COLOR_YELLOW,
-            .missing => theme.COLOR_DIFF_REMOVE,
-            .checking => theme.COLOR_TEXT_MUTED,
-        },
-    };
-    const row_note = state.settings_controller.provider_setup.note(provider);
-    // Ready and checking rows say so; otherwise the latest setup outcome
-    // (resolved from the post-command check) replaces the generic step.
-    const shown_note: provider_setup.RowNote = if (readiness == .ready or readiness == .checking) .none else row_note;
-    var remote_step_buf: [200]u8 = undefined;
-    const remote_step: ?[]const u8 = switch (remote_state) {
-        .none => null,
-        .unverified => std.fmt.bufPrint(&remote_step_buf, "Installed on {s}, which can't report sign-in. Sign in runs the login there.", .{provider_setup.targetLabel(state) orelse "the runtime"}) catch "Installed. This runtime can't report sign-in.",
-        .signed_in_this_session => std.fmt.bufPrint(&remote_step_buf, "Signed in on {s} this session. The runtime can't confirm accounts.", .{provider_setup.targetLabel(state) orelse "the runtime"}) catch "Signed in this session.",
-    };
-    const step = noteText(shown_note, false) orelse remote_step orelse readinessStep(readiness, requirement);
-    const step_color = if (noteWarns(shown_note)) theme.COLOR_YELLOW else if (shown_note == .signed_in_unverified) theme.success() else theme.COLOR_TEXT_SUBTLE;
-    const command = rowCommand(state, provider, readiness, requirement);
-    // Rows without a command line give the step two lines (the Node.js
-    // guidance needs them) and center the text block vertically.
-    const step_lines: usize = if (command != null) 1 else 2;
-    const step_size = theme.scaledUi(12.0);
-    const text_h = theme.scaledUi(21.0) + step_size * 1.25 * @as(f32, @floatFromInt(step_lines));
-    const top = if (command != null) theme.scaledUi(10.0) else (rect.h - text_h) * 0.5;
+    const ready = readiness == .ready or remote_state == .signed_in_this_session;
+    const dot_color = if (ready) theme.success() else theme.withAlpha(theme.COLOR_TEXT_MUTED, 150);
+
+    const subtitle: ?[]const u8 = if (ready)
+        null
+    else if (!supported)
+        "Not available on this system yet."
+    else if (readiness == .signed_out)
+        "Sign in to finish setting up."
+    else
+        null;
+
+    const title_size = theme.scaledUi(15.0);
+    const title_h = title_size * 1.25;
+    const sub_size = theme.scaledUi(12.0);
+    const sub_h = sub_size * 1.25;
+    const block_h = if (subtitle != null) title_h + theme.scaledUi(2.0) + sub_h else title_h;
+    const top = (rect.h - block_h) * 0.5;
 
     const dot = theme.scaledUi(8.0);
-    const dot_rect: palette.Rect = .{ .x = rect.x + theme.scaledUi(14.0), .y = rect.y + top + (theme.scaledUi(20.0) - dot) * 0.5, .w = dot, .h = dot };
-    state.palette_overlay_batch.roundedRectClipped(state.allocator, dot_rect, paletteColor(status_color), dot * 0.5, clip) catch {};
+    const dot_rect: palette.Rect = .{ .x = rect.x + theme.scaledUi(14.0), .y = rect.y + top + (title_h - dot) * 0.5, .w = dot, .h = dot };
+    state.palette_overlay_batch.roundedRectClipped(state.allocator, dot_rect, paletteColor(dot_color), dot * 0.5, clip) catch {};
 
     const text_x = rect.x + theme.scaledUi(TEXT_INSET_UI);
-    const label = actionLabel(readiness, requirement);
+    const label = rowActionLabel(state, provider, readiness);
     const action_rect = actionRect(rect);
-    // Text stops short of the action button when one shows.
-    const right_edge = if (label != null) action_rect.x - theme.scaledUi(12.0) else rect.x + rect.w - theme.scaledUi(12.0);
+    const right_edge = if (label != null) action_rect.x - theme.scaledUi(12.0) else rect.x + rect.w - theme.scaledUi(14.0);
     const text_clip = rectIntersection(.{ .x = text_x, .y = rect.y, .w = @max(right_edge - text_x, 0.0), .h = rect.h }, clip);
-    // Status sits right after the title so every row reads "Name · status".
-    const title = provider_setup.displayName(provider);
-    const title_size = theme.scaledUi(14.5);
+
+    const title = provider_setup.setupListName(provider);
     const title_w = text_measure.textWidth(TEXT_ROLE, title_size, title);
-    queueRoleText(state, .{ .x = text_x, .y = rect.y + top, .w = title_w + theme.scaledUi(2.0), .h = title_size * 1.25 }, title, theme.COLOR_WHITE, title_size, TEXT_ROLE, text_clip);
-    const status = switch (remote_state) {
-        .none => statusText(readiness, requirement),
-        .unverified => "Installed",
-        .signed_in_this_session => "Signed in",
-    };
-    const status_size = theme.scaledUi(12.0);
-    const status_x = text_x + title_w + theme.scaledUi(10.0);
-    queueRoleText(state, .{ .x = status_x, .y = rect.y + top + theme.scaledUi(1.5), .w = @max(right_edge - status_x, 0.0), .h = status_size * 1.25 }, status, status_color, status_size, TEXT_ROLE, text_clip);
-    _ = drawSelectable(state, .row_step, index, .{ .x = text_x, .y = rect.y + top + theme.scaledUi(21.0), .w = @max(right_edge - text_x, 0.0), .h = 0.0 }, step, step_color, step_size, TEXT_ROLE, clip, step_lines);
+    queueRoleText(state, .{ .x = text_x, .y = rect.y + top, .w = title_w + theme.scaledUi(2.0), .h = title_h }, title, theme.COLOR_WHITE, title_size, TEXT_ROLE, text_clip);
 
-    // The exact command in a pill with an inline Copy control, so it can be
-    // run anywhere.
-    if (command) |cmd| {
-        const pill = commandRect(rect, cmd);
-        const copy_rect = copyRect(rect, cmd);
-        state.palette_overlay_batch.panelClipped(state.allocator, snapRect(pill), paletteColor(theme.sink(theme.COLOR_PANEL_ALT, 0.06)), paletteColor(theme.withAlpha(theme.COLOR_PANEL_MUTED, 160)), theme.scaledUi(6.0), stroke, clip) catch {};
-        const size = theme.scaledUi(COMMAND_SIZE_UI);
-        const line_h = size * 1.25;
-        const text_rect: palette.Rect = .{ .x = pill.x + theme.scaledUi(10.0), .y = pill.y + (pill.h - line_h) * 0.5, .w = @max(copy_rect.x - theme.scaledUi(8.0) - pill.x - theme.scaledUi(10.0), 0.0), .h = line_h };
-        const command_clip = rectIntersection(text_rect, clip);
-        queueRoleText(state, text_rect, "$ ", theme.COLOR_TEXT_SUBTLE, size, .mono, command_clip);
-        const prefix_w = commandPrefixWidth(size);
-        _ = drawSelectable(state, .row_command, index, .{ .x = text_rect.x + prefix_w, .y = text_rect.y, .w = @max(text_rect.w - prefix_w, 0.0), .h = 0.0 }, cmd, theme.COLOR_TEXT_MUTED, size, .mono, command_clip, 1);
-
-        const hovered = pointInRect(state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y, rectIntersection(copy_rect, clip));
-        // The copied row's control turns accent so it's obvious which
-        // command is on the clipboard.
-        const copied = row_note == .copied;
-        const fill = if (copied) theme.withAlpha(theme.accent(), 60) else theme.raise(theme.COLOR_PANEL_ALT, if (hovered) 0.12 else 0.05);
-        const copy_border = if (copied) theme.accent() else theme.COLOR_PANEL_MUTED;
-        state.palette_overlay_batch.panelClipped(state.allocator, snapRect(copy_rect), paletteColor(fill), paletteColor(copy_border), theme.scaledUi(4.0), stroke, clip) catch {};
-        const copy_label: []const u8 = if (copied) "✓ Copied" else "Copy";
-        const copy_w = text_measure.textWidth(TEXT_ROLE, size, copy_label);
-        const copy_color = if (copied) theme.accent() else if (hovered) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED;
-        queueRoleText(state, .{ .x = copy_rect.x + (copy_rect.w - copy_w) * 0.5, .y = copy_rect.y + (copy_rect.h - line_h) * 0.5, .w = copy_w + theme.scaledUi(2.0), .h = line_h }, copy_label, copy_color, size, TEXT_ROLE, rectIntersection(copy_rect, clip));
+    if (ready) {
+        const ready_label = "Ready";
+        const ready_size = theme.scaledUi(12.5);
+        const ready_w = text_measure.textWidth(TEXT_ROLE, ready_size, ready_label);
+        queueRoleText(state, .{
+            .x = rect.x + rect.w - theme.scaledUi(16.0) - ready_w,
+            .y = rect.y + (rect.h - ready_size * 1.25) * 0.5,
+            .w = ready_w + theme.scaledUi(2.0),
+            .h = ready_size * 1.25,
+        }, ready_label, theme.success(), ready_size, TEXT_ROLE, clip);
     }
+
+    if (subtitle) |sub| {
+        _ = drawSelectable(state, .row_step, index, .{ .x = text_x, .y = rect.y + top + title_h + theme.scaledUi(2.0), .w = @max(right_edge - text_x, 0.0), .h = 0.0 }, sub, theme.COLOR_TEXT_SUBTLE, sub_size, TEXT_ROLE, clip, 1);
+    }
+
     if (label) |text| drawButton(state, action_rect, text, if (actionAccented(snapshot, provider)) theme.accent() else theme.COLOR_PANEL_MUTED, clip);
 }
 
-/// Sign in and Get Node.js are a row's next step (accent fill); Install is muted.
+/// Accent fill when installed and only waiting for sign-in; calm muted fill otherwise.
 fn actionAccented(snapshot: Snapshot, provider: Provider) bool {
-    return snapshot.forProvider(provider) != .missing or snapshot.requirementForProvider(provider) != null;
+    return snapshot.forProvider(provider) == .signed_out;
 }
 
 // Thin thumb on the list's right edge so it reads as scrollable.
@@ -2055,4 +2723,669 @@ test "Enter with no focus after provider setup finishes runs setup primary actio
     try std.testing.expect(handleFocusKeyDown(&state, &enter));
     // Primary action `.done` finishes the setup flow (closing the setup sub-view).
     try std.testing.expect(!state.settings_controller.provider_setup.visible());
+}
+
+test "onboarding provider list shows top four then More, without Check again or setup guide" {
+    const storage_mod = @import("../state/storage.zig");
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try runtime.AppState.init(allocator, &storage, @import("../app/config.zig").AppConfig{}, .{ .gl_texture_uploads_enabled = false, .browser_textures_enabled = false });
+    defer {
+        resetInput();
+        focus_stop_count = 0;
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+
+    // Exact order required by the spec.
+    try std.testing.expectEqualSlices(Provider, &.{ .claude, .codex, .antigravity, .cursor }, &PRIMARY_PROVIDERS);
+    try std.testing.expectEqualSlices(Provider, &.{ .opencode, .grok, .muse, .pi, .fx }, &MORE_PROVIDERS);
+
+    theme.applyTheme(1.0);
+    resetInput();
+    state.settings_controller.provider_onboarding_visible = true;
+    for (PROVIDERS) |provider| state.provider_controller.readiness.snapshot.setForProvider(provider, .missing);
+
+    // Collapsed by default: 4 primary rows + More toggle + Not now = 6 focus stops,
+    // and no scrollbar needed at standard window height.
+    layoutPass(&state, 1280.0, 900.0, noQueue);
+    try std.testing.expectEqual(@as(f32, 0.0), state.settings_controller.provider_onboarding_max_scroll_y);
+    try std.testing.expectEqual(@as(usize, 6), focus_stop_count);
+    for (focus_stops[0..focus_stop_count]) |stop| {
+        try std.testing.expect(stop.action != .provider_onboarding_copy);
+        try std.testing.expect(stop.action != .provider_onboarding_recheck);
+    }
+
+    // Expanding More reveals all 9 rows in one piece (no "Fewer" button) + Not now = 10 focus stops.
+    clickHit(&state, .provider_onboarding_open_guide, SUB_MORE_TOGGLE);
+    layoutPass(&state, 1280.0, 900.0, noQueue);
+    try std.testing.expect(state.settings_controller.provider_setup.more_expanded);
+    try std.testing.expectEqual(@as(usize, 10), focus_stop_count);
+    try std.testing.expect(stopIndexFor(.provider_onboarding_open_guide, SUB_MORE_TOGGLE) == null);
+}
+
+test "onboarding screens drive choosing, sign-in extras, code field, details, cancel, and retry via fake engine" {
+    const storage_mod = @import("../state/storage.zig");
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try runtime.AppState.init(allocator, &storage, @import("../app/config.zig").AppConfig{}, .{ .gl_texture_uploads_enabled = false, .browser_textures_enabled = false });
+    defer {
+        wipeCodeField(allocator);
+        resetInput();
+        focus_stop_count = 0;
+        text_line_count = 0;
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+
+    const FakeEngine = struct {
+        const Self = @This();
+        snap: provider_setup.EngineSnapshot = .{ .provider = .pi, .phase = .preparing },
+        details_text: []const u8 = "line one\nline two",
+        chosen: ?[]const u8 = null,
+        submitted_len: usize = 0,
+        reopens: usize = 0,
+        cancels: usize = 0,
+        starts: usize = 0,
+
+        fn handle(self: *Self) provider_setup.EngineHandle {
+            return .{
+                .ctx = self,
+                .vtable = &.{
+                    .start = struct {
+                        fn f(raw: *anyopaque, provider: Provider) void {
+                            const s: *Self = @ptrCast(@alignCast(raw));
+                            s.starts += 1;
+                            s.snap = .{ .provider = provider, .phase = .preparing };
+                        }
+                    }.f,
+                    .snapshot = struct {
+                        fn f(raw: *anyopaque, arena: std.mem.Allocator) anyerror!provider_setup.EngineSnapshot {
+                            const s: *Self = @ptrCast(@alignCast(raw));
+                            var out = s.snap;
+                            if (s.snap.choices.len > 0) {
+                                const copied = try arena.alloc(provider_setup.EngineChoice, s.snap.choices.len);
+                                for (s.snap.choices, copied) |c, *dst| {
+                                    dst.* = .{ .id = try arena.dupe(u8, c.id), .label = try arena.dupe(u8, c.label) };
+                                }
+                                out.choices = copied;
+                            }
+                            if (s.snap.user_code) |code| out.user_code = try arena.dupe(u8, code);
+                            return out;
+                        }
+                    }.f,
+                    .choose = struct {
+                        fn f(raw: *anyopaque, id: []const u8) void {
+                            const s: *Self = @ptrCast(@alignCast(raw));
+                            s.chosen = id;
+                            s.snap.phase = .waiting_for_sign_in;
+                            s.snap.choices = &.{};
+                            s.snap.can_reopen_page = true;
+                            s.snap.code_prompt = .sometimes;
+                            s.snap.user_code = "WXYZ-9876";
+                        }
+                    }.f,
+                    .submit_code = struct {
+                        fn f(raw: *anyopaque, code: []const u8) void {
+                            const s: *Self = @ptrCast(@alignCast(raw));
+                            s.submitted_len = code.len;
+                            s.snap.code_prompt = .never;
+                            s.snap.phase = .checking;
+                        }
+                    }.f,
+                    .reopen_page = struct {
+                        fn f(raw: *anyopaque) void {
+                            const s: *Self = @ptrCast(@alignCast(raw));
+                            s.reopens += 1;
+                        }
+                    }.f,
+                    .cancel = struct {
+                        fn f(raw: *anyopaque) void {
+                            const s: *Self = @ptrCast(@alignCast(raw));
+                            s.cancels += 1;
+                            s.snap.phase = .cancelled;
+                        }
+                    }.f,
+                    .details = struct {
+                        fn f(raw: *anyopaque, arena: std.mem.Allocator) anyerror![]const u8 {
+                            const s: *Self = @ptrCast(@alignCast(raw));
+                            return arena.dupe(u8, s.details_text);
+                        }
+                    }.f,
+                },
+            };
+        }
+    };
+
+    theme.applyTheme(1.0);
+    resetInput();
+    var fake: FakeEngine = .{};
+    state.settings_controller.provider_setup.setEngineForTesting(allocator, fake.handle());
+    state.settings_controller.provider_onboarding_visible = true;
+
+    // Clicking "Set up" on any row starts the shared engine flow.
+    clickHit(&state, .provider_onboarding_action, 0);
+    try std.testing.expectEqual(@as(usize, 1), fake.starts);
+    try std.testing.expect(state.settings_controller.provider_setup.engine_active);
+
+    // Choosing screen renders choice stops and clicking picks the choice.
+    const choices = [_]provider_setup.EngineChoice{
+        .{ .id = "first", .label = "Account A" },
+        .{ .id = "second", .label = "Account B" },
+    };
+    fake.snap = .{ .provider = .claude, .phase = .choosing, .choices = &choices };
+    provider_setup.poll(&state, 100);
+    render(&state, 1280.0, 900.0);
+    try std.testing.expect(stopIndexFor(.provider_onboarding_open_guide, SUB_CHOICE_BASE) != null);
+    try std.testing.expect(stopIndexFor(.provider_onboarding_open_guide, SUB_CHOICE_BASE + 1) != null);
+    clickHit(&state, .provider_onboarding_open_guide, SUB_CHOICE_BASE + 1);
+    try std.testing.expectEqualStrings("second", fake.chosen.?);
+
+    // `.never` hides both the button and the paste field.
+    fake.snap.code_prompt = .never;
+    provider_setup.poll(&state, 150);
+    render(&state, 1280.0, 900.0);
+    try std.testing.expect(stopIndexFor(.provider_onboarding_open_guide, SUB_REVEAL_CODE_FIELD) == null);
+    try std.testing.expect(stopIndexFor(.provider_onboarding_open_guide, SUB_CODE_FIELD) == null);
+
+    // `.always` shows the paste field immediately without an extra button.
+    fake.snap.code_prompt = .always;
+    provider_setup.poll(&state, 160);
+    render(&state, 1280.0, 900.0);
+    try std.testing.expect(stopIndexFor(.provider_onboarding_open_guide, SUB_REVEAL_CODE_FIELD) == null);
+    try std.testing.expect(stopIndexFor(.provider_onboarding_open_guide, SUB_CODE_FIELD) != null);
+    try std.testing.expect(stopIndexFor(.provider_onboarding_open_guide, SUB_SUBMIT_CODE) != null);
+
+    // `.sometimes` hides the code input behind "I have a code" until clicked.
+    fake.snap.code_prompt = .sometimes;
+    provider_setup.poll(&state, 170);
+    render(&state, 1280.0, 900.0);
+    try std.testing.expect(stopIndexFor(.provider_onboarding_open_guide, SUB_REOPEN_PAGE) != null);
+    try std.testing.expect(stopIndexFor(.provider_onboarding_open_guide, SUB_COPY_USER_CODE) != null);
+    try std.testing.expect(stopIndexFor(.provider_onboarding_open_guide, SUB_REVEAL_CODE_FIELD) != null);
+    try std.testing.expect(stopIndexFor(.provider_onboarding_open_guide, SUB_CODE_FIELD) == null);
+
+    // Clicking "I have a code" reveals and focuses the input with I-beam cursor.
+    clickHit(&state, .provider_onboarding_open_guide, SUB_REVEAL_CODE_FIELD);
+    render(&state, 1280.0, 900.0);
+    try std.testing.expect(stopIndexFor(.provider_onboarding_open_guide, SUB_CODE_FIELD) != null);
+    try std.testing.expect(stopIndexFor(.provider_onboarding_open_guide, SUB_SUBMIT_CODE) != null);
+    try std.testing.expect(wantsTextInput(&state));
+    try std.testing.expectEqual(
+        @as(?palette.platform.CursorShape, .text),
+        systemCursorAt(&state, code_field_rect.x + 10.0, code_field_rect.y + 10.0),
+    );
+
+    // Reopen page works; typing into code field and pressing Enter submits and wipes field.
+    clickHit(&state, .provider_onboarding_open_guide, SUB_REOPEN_PAGE);
+    try std.testing.expectEqual(@as(usize, 1), fake.reopens);
+    clickHit(&state, .provider_onboarding_open_guide, SUB_CODE_FIELD);
+    try std.testing.expect(handleTextInput(&state, "demo-auth-code"));
+    try std.testing.expectEqualStrings("demo-auth-code", code_field.value());
+    const enter: palette.event.KeyEvent = .{ .key = .@"return" };
+    try std.testing.expect(handleKeyDown(&state, &enter));
+    try std.testing.expectEqual(@as(usize, "demo-auth-code".len), fake.submitted_len);
+    try std.testing.expectEqual(@as(usize, 0), code_field.value().len);
+
+    // Details toggle exposes selectable technical output.
+    clickHit(&state, .provider_onboarding_open_guide, SUB_DETAILS_TOGGLE);
+    render(&state, 1280.0, 900.0);
+    try std.testing.expect(state.settings_controller.provider_setup.details_open);
+    try std.testing.expect(text_line_count >= 3);
+
+    // If setup stops on its own without the user clicking Cancel, stay on screen with Try again + Back.
+    fake.snap.phase = .cancelled;
+    provider_setup.poll(&state, 200);
+    try std.testing.expect(state.settings_controller.provider_setup.engine_active);
+    render(&state, 1280.0, 900.0);
+    try std.testing.expect(stopIndexFor(.provider_onboarding_recheck, 0) != null);
+    try std.testing.expect(stopIndexFor(.provider_onboarding_open_guide, SUB_EXIT_ENGINE) != null);
+
+    // Try again restarts; Escape/Cancel initiated by the user goes straight back to the list.
+    clickHit(&state, .provider_onboarding_recheck, 0);
+    try std.testing.expectEqual(@as(usize, 2), fake.starts);
+    const esc: palette.event.KeyEvent = .{ .key = .escape };
+    try std.testing.expect(handleKeyDown(&state, &esc));
+    try std.testing.expectEqual(@as(usize, 1), fake.cancels);
+    try std.testing.expect(!state.settings_controller.provider_setup.engine_active);
+}
+
+test "straight to first chat: new person, existing workspace, empty/non-empty folder, creation failure, and Not now" {
+    const storage_mod = @import("../state/storage.zig");
+    const provider_controller = @import("../state/provider_controller.zig");
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const ReadyEngine = struct {
+        const Self = @This();
+        snap: provider_setup.EngineSnapshot = .{ .provider = .claude, .phase = .preparing },
+
+        fn handle(self: *Self) provider_setup.EngineHandle {
+            return .{
+                .ctx = self,
+                .vtable = &.{
+                    .deinit = struct {
+                        fn f(_: *anyopaque, _: std.mem.Allocator) void {}
+                    }.f,
+                    .start = struct {
+                        fn f(raw: *anyopaque, provider: Provider) void {
+                            const s: *Self = @ptrCast(@alignCast(raw));
+                            s.snap = .{ .provider = provider, .phase = .preparing };
+                        }
+                    }.f,
+                    .snapshot = struct {
+                        fn f(raw: *anyopaque, _: std.mem.Allocator) anyerror!provider_setup.EngineSnapshot {
+                            const s: *Self = @ptrCast(@alignCast(raw));
+                            return s.snap;
+                        }
+                    }.f,
+                    .choose = struct {
+                        fn f(_: *anyopaque, _: []const u8) void {}
+                    }.f,
+                    .submit_code = struct {
+                        fn f(_: *anyopaque, _: []const u8) void {}
+                    }.f,
+                    .reopen_page = struct {
+                        fn f(_: *anyopaque) void {}
+                    }.f,
+                    .cancel = struct {
+                        fn f(raw: *anyopaque) void {
+                            const s: *Self = @ptrCast(@alignCast(raw));
+                            s.snap.phase = .cancelled;
+                        }
+                    }.f,
+                    .details = struct {
+                        fn f(_: *anyopaque, _: std.mem.Allocator) anyerror![]const u8 {
+                            return "";
+                        }
+                    }.f,
+                },
+            };
+        }
+    };
+
+    const Harness = struct {
+        tmp_pref: std.testing.TmpDir,
+        tmp_home: std.testing.TmpDir,
+        // `AppState.resolveProjectPath` currently returns `realPathFileAbsoluteAlloc`
+        // (`[:0]u8`) coerced to `[]u8`, which trips `SafeAllocator`'s exact-size
+        // free check in `createProjectFromPath`. Back the app with an arena on
+        // top of `testing.allocator` while `ensureFirstWorkspaceDirAlloc` itself
+        // is verified directly under `testing.allocator`.
+        arena: std.heap.ArenaAllocator = undefined,
+        pref_buf: [std.Io.Dir.max_path_bytes]u8 = undefined,
+        home_buf: [std.Io.Dir.max_path_bytes]u8 = undefined,
+        home_len: usize = 0,
+        storage: storage_mod.Storage = undefined,
+        state: runtime.AppState = undefined,
+        engine: ReadyEngine = .{},
+
+        fn init(self: *@This()) !void {
+            self.tmp_pref = std.testing.tmpDir(.{});
+            errdefer self.tmp_pref.cleanup();
+            self.tmp_home = std.testing.tmpDir(.{});
+            errdefer self.tmp_home.cleanup();
+            self.arena = std.heap.ArenaAllocator.init(allocator);
+            errdefer self.arena.deinit();
+            const app_alloc = self.arena.allocator();
+            const pref_len = try self.tmp_pref.dir.realPath(io, &self.pref_buf);
+            self.home_len = try self.tmp_home.dir.realPath(io, &self.home_buf);
+            self.storage = try storage_mod.Storage.initWithPrefPath(app_alloc, self.pref_buf[0..pref_len]);
+            errdefer self.storage.deinit();
+            self.state = try runtime.AppState.init(app_alloc, &self.storage, @import("../app/config.zig").AppConfig{}, .{
+                .gl_texture_uploads_enabled = false,
+                .browser_textures_enabled = false,
+            });
+            self.state.settings_controller.provider_setup.first_chat_home_override = self.home();
+            self.state.settings_controller.provider_setup.skip_background_probes_for_test = true;
+            self.state.settings_controller.provider_setup.setEngineForTesting(app_alloc, self.engine.handle());
+            self.state.settings_controller.provider_onboarding_visible = true;
+        }
+
+        fn home(self: *const @This()) []const u8 {
+            return self.home_buf[0..self.home_len];
+        }
+
+        fn deinit(self: *@This()) void {
+            resetInput();
+            focus_stop_count = 0;
+            self.state.lifecycle.clearDirty();
+            self.state.deinit();
+            self.storage.deinit();
+            self.arena.deinit();
+            self.tmp_home.cleanup();
+            self.tmp_pref.cleanup();
+        }
+    };
+
+    // 1. New person: creates <home>/Verde, opens workspace with the set-up provider
+    //    and a working model, focuses the message box, and shows no extra dialogs.
+    {
+        var h: Harness = undefined;
+        try h.init();
+        defer h.deinit();
+
+        provider_setup.startEngine(&h.state, .claude);
+        h.engine.snap = .{ .provider = .claude, .phase = .ready };
+        provider_setup.poll(&h.state, 100);
+
+        try std.testing.expect(!h.state.settings_controller.provider_onboarding_visible);
+        try std.testing.expectEqual(@as(usize, 1), h.state.project_controller.projects.items.len);
+        const project = &h.state.project_controller.projects.items[0];
+        try std.testing.expectEqualStrings("Verde", std.fs.path.basename(project.path));
+        try std.testing.expect(std.mem.startsWith(u8, project.path, h.home()));
+        try std.testing.expectEqual(@as(usize, 1), project.threads.items.len);
+        try std.testing.expectEqual(Provider.claude, project.threads.items[0].provider);
+        try std.testing.expectEqualStrings("opus", project.threads.items[0].model_ref.?);
+        try std.testing.expect(h.state.composer_controller.composer.focused);
+        try std.testing.expect(h.state.composer_controller.focused);
+
+        // If the account's live model list doesn't include "opus", the unstarted
+        // first chat switches onto a model the account actually supports.
+        const account_models = [_]@import("headless").provider_types.ModelInfo{
+            .{ .provider_id = "claude", .provider_name = "Claude", .model_id = "sonnet", .model_name = "Sonnet" },
+        };
+        try h.state.populateClaudeModelOptions(&account_models);
+        provider_controller.normalizeFirstChatModelFromLiveCatalog(&h.state, .claude);
+        try std.testing.expectEqualStrings("sonnet", project.threads.items[0].model_ref.?);
+
+        // Simulate a completed readiness check before the first message:
+        // MCP and folder-access dialogs stay hidden, and MCP stays unanswered.
+        h.state.provider_controller.readiness.status = .completed;
+        h.state.provider_controller.readiness.snapshot.claude = .ready;
+        h.state.pollProviderReadiness();
+        try std.testing.expect(!h.state.settings_controller.mcp_onboarding_visible);
+        try std.testing.expect(!h.state.app_config.mcp_onboarding_completed);
+        try std.testing.expect(!h.state.settings_controller.folder_access_onboarding_visible);
+        try std.testing.expect(!h.state.app_config.folder_access_onboarding_completed);
+        try std.testing.expect(!provider_controller.hasSentFirstMessage(&h.state));
+        // Startup default re-application keeps the just-set-up provider.
+        try std.testing.expectEqual(Provider.claude, project.threads.items[0].provider);
+    }
+
+    // 2. Person who already has a workspace: closes dialog and changes nothing.
+    {
+        var h: Harness = undefined;
+        try h.init();
+        defer h.deinit();
+
+        try h.tmp_home.dir.createDir(io, "existing-project", .default_dir);
+        const existing_path = try std.fs.path.join(allocator, &.{ h.home(), "existing-project" });
+        defer allocator.free(existing_path);
+        _ = try h.state.createProjectFromPath(existing_path);
+        const thread = &h.state.project_controller.projects.items[0].threads.items[0];
+        thread.provider = .codex;
+        if (thread.model_ref) |old| h.state.allocator.free(old);
+        thread.model_ref = try h.state.allocator.dupeSentinel(u8, "gpt-5.5", 0);
+
+        provider_setup.startEngine(&h.state, .claude);
+        h.engine.snap = .{ .provider = .claude, .phase = .ready };
+        provider_setup.poll(&h.state, 100);
+
+        try std.testing.expect(!h.state.settings_controller.provider_onboarding_visible);
+        try std.testing.expectEqual(@as(usize, 1), h.state.project_controller.projects.items.len);
+        try std.testing.expectEqualStrings("existing-project", std.fs.path.basename(h.state.project_controller.projects.items[0].path));
+        try std.testing.expectEqual(Provider.codex, h.state.project_controller.projects.items[0].threads.items[0].provider);
+        try std.testing.expectEqualStrings("gpt-5.5", h.state.project_controller.projects.items[0].threads.items[0].model_ref.?);
+        try std.testing.expectError(error.FileNotFound, h.tmp_home.dir.access(io, "Verde", .{}));
+    }
+
+    // 3. Existing empty Verde folder: reuses it.
+    {
+        var h: Harness = undefined;
+        try h.init();
+        defer h.deinit();
+
+        try h.tmp_home.dir.createDir(io, "Verde", .default_dir);
+        provider_setup.startEngine(&h.state, .codex);
+        h.engine.snap = .{ .provider = .codex, .phase = .ready };
+        provider_setup.poll(&h.state, 100);
+
+        try std.testing.expectEqual(@as(usize, 1), h.state.project_controller.projects.items.len);
+        try std.testing.expectEqualStrings("Verde", std.fs.path.basename(h.state.project_controller.projects.items[0].path));
+        try std.testing.expectEqual(Provider.codex, h.state.project_controller.projects.items[0].threads.items[0].provider);
+        try std.testing.expectError(error.FileNotFound, h.tmp_home.dir.access(io, "Verde-2", .{}));
+    }
+
+    // 4. Existing Verde folder with files in it (and macOS case-insensitive `verde`):
+    //    picks Verde-2 so the user's folder is untouched.
+    {
+        var h: Harness = undefined;
+        try h.init();
+        defer h.deinit();
+
+        try h.tmp_home.dir.createDir(io, "verde", .default_dir);
+        try h.tmp_home.dir.writeFile(io, .{ .sub_path = "verde/README.md", .data = "user repo" });
+        provider_setup.startEngine(&h.state, .cursor);
+        h.engine.snap = .{ .provider = .cursor, .phase = .ready };
+        provider_setup.poll(&h.state, 100);
+
+        try std.testing.expectEqual(@as(usize, 1), h.state.project_controller.projects.items.len);
+        try std.testing.expectEqualStrings("Verde-2", std.fs.path.basename(h.state.project_controller.projects.items[0].path));
+        try std.testing.expectEqual(Provider.cursor, h.state.project_controller.projects.items[0].threads.items[0].provider);
+        try h.tmp_home.dir.access(io, "verde/README.md", .{});
+    }
+
+    // 5. Folder cannot be created: keeps welcome screen with one plain sentence.
+    {
+        var h: Harness = undefined;
+        try h.init();
+        defer h.deinit();
+
+        try h.tmp_home.dir.writeFile(io, .{ .sub_path = "blocked-home", .data = "file" });
+        const bad_home = try std.fs.path.join(allocator, &.{ h.home(), "blocked-home" });
+        defer allocator.free(bad_home);
+        h.state.settings_controller.provider_setup.first_chat_home_override = bad_home;
+
+        provider_setup.startEngine(&h.state, .claude);
+        h.engine.snap = .{ .provider = .claude, .phase = .ready };
+        provider_setup.poll(&h.state, 100);
+
+        try std.testing.expect(!h.state.settings_controller.provider_onboarding_visible);
+        try std.testing.expectEqual(@as(usize, 0), h.state.project_controller.projects.items.len);
+        try std.testing.expect(std.mem.indexOf(u8, h.state.sidebarNotice(), "Could not create a Verde folder") != null);
+    }
+
+    // 6. "Not now": closes dialog without creating a folder, opening a workspace,
+    //    or marking MCP answered.
+    {
+        var h: Harness = undefined;
+        try h.init();
+        defer h.deinit();
+
+        h.state.dismissProviderOnboarding();
+        try std.testing.expect(!h.state.settings_controller.provider_onboarding_visible);
+        try std.testing.expectEqual(@as(usize, 0), h.state.project_controller.projects.items.len);
+        try std.testing.expectError(error.FileNotFound, h.tmp_home.dir.access(io, "Verde", .{}));
+        try std.testing.expect(!h.state.settings_controller.mcp_onboarding_visible);
+        try std.testing.expect(!h.state.app_config.mcp_onboarding_completed);
+    }
+
+    // 7. OpenCode "Start free, no account": first chat and subsequent new chats
+    //    start with the recorded safe model even when Big Pickle is first or the
+    //    safe model is no longer listed; an explicit user choice of Big Pickle is kept.
+    {
+        const provider_recipes = @import("../app/provider_recipes.zig");
+        var h: Harness = undefined;
+        try h.init();
+        defer h.deinit();
+
+        try h.tmp_pref.dir.writeFile(io, .{
+            .sub_path = "opencode-free-accepted",
+            .data = provider_recipes.OPENCODE_FREE_MODEL ++ "\n",
+        });
+        var pref_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const pref_len = try h.tmp_pref.dir.realPath(io, &pref_buf);
+        const marker_path = try std.fs.path.join(h.arena.allocator(), &.{ pref_buf[0..pref_len], "opencode-free-accepted" });
+        h.state.provider_controller.opencode_free_marker_override = marker_path;
+
+        provider_setup.startEngine(&h.state, .opencode);
+        h.engine.snap = .{ .provider = .opencode, .phase = .ready };
+        provider_setup.poll(&h.state, 100);
+
+        try std.testing.expectEqual(@as(usize, 1), h.state.project_controller.projects.items.len);
+        const project = &h.state.project_controller.projects.items[0];
+        try std.testing.expectEqual(Provider.opencode, project.threads.items[0].provider);
+        try std.testing.expectEqualStrings(provider_recipes.OPENCODE_FREE_MODEL, project.threads.items[0].model_ref.?);
+
+        // Live catalog arrives with Big Pickle first; first chat and a newly created
+        // second chat both stay on the recorded safe model.
+        const big_pickle_first = [_]@import("headless").provider_types.ModelInfo{
+            .{ .provider_id = "opencode", .provider_name = "OpenCode", .model_id = "big-pickle", .model_name = "Big Pickle" },
+            .{ .provider_id = "opencode", .provider_name = "OpenCode", .model_id = "deepseek-v4.1-flash-free", .model_name = "DeepSeek V4.1 Flash Free" },
+        };
+        try h.state.populateOpencodeModelOptions(&big_pickle_first);
+        h.state.normalizeCurrentOpencodeThreadModel();
+        provider_controller.normalizeFirstChatModelFromLiveCatalog(&h.state, .opencode);
+        try std.testing.expectEqualStrings(provider_recipes.OPENCODE_FREE_MODEL, project.threads.items[0].model_ref.?);
+
+        const second_idx = try project.addThread(h.state.allocator);
+        try h.state.applyNewChatDefaults(0, second_idx);
+        try std.testing.expectEqual(Provider.opencode, project.threads.items[second_idx].provider);
+        try std.testing.expectEqualStrings(provider_recipes.OPENCODE_FREE_MODEL, project.threads.items[second_idx].model_ref.?);
+
+        // Safe model disappears (only Big Pickle left): Verde still never switches
+        // to Big Pickle on its own.
+        h.state.clearOpencodeModelOptions();
+        const big_pickle_only = [_]@import("headless").provider_types.ModelInfo{
+            .{ .provider_id = "opencode", .provider_name = "OpenCode", .model_id = "big-pickle", .model_name = "Big Pickle" },
+        };
+        try h.state.populateOpencodeModelOptions(&big_pickle_only);
+        h.state.settings_controller.provider_setup.first_chat_pending_model_provider = .opencode;
+        provider_controller.normalizeFirstChatModelFromLiveCatalog(&h.state, .opencode);
+        try std.testing.expectEqualStrings(provider_recipes.OPENCODE_FREE_MODEL, project.threads.items[0].model_ref.?);
+
+        // If the user explicitly chooses Big Pickle themselves, Verde preserves it.
+        if (project.threads.items[0].model_ref) |old| h.state.allocator.free(old);
+        project.threads.items[0].model_ref = try h.state.allocator.dupeSentinel(u8, "opencode/big-pickle", 0);
+        h.state.normalizeCurrentOpencodeThreadModel();
+        try std.testing.expectEqualStrings("opencode/big-pickle", project.threads.items[0].model_ref.?);
+    }
+}
+
+test "pasted-code layout: hidden behind I have a code when browser returns, visible and focused when expected" {
+    const storage_mod = @import("../state/storage.zig");
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try runtime.AppState.init(allocator, &storage, @import("../app/config.zig").AppConfig{}, .{ .gl_texture_uploads_enabled = false, .browser_textures_enabled = false });
+    defer {
+        wipeCodeField(allocator);
+        resetInput();
+        focus_stop_count = 0;
+        text_line_count = 0;
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+
+    const Fake = struct {
+        const Self = @This();
+        snap: provider_setup.EngineSnapshot = .{
+            .provider = .claude,
+            .phase = .waiting_for_sign_in,
+            .can_reopen_page = true,
+            .code_prompt = .sometimes,
+            .expects_pasted_code = false,
+        },
+        fn handle(self: *Self) provider_setup.EngineHandle {
+            return .{
+                .ctx = self,
+                .vtable = &.{
+                    .start = struct {
+                        fn run(c: *anyopaque, provider: Provider) void {
+                            const s: *Self = @ptrCast(@alignCast(c));
+                            s.snap.provider = provider;
+                        }
+                    }.run,
+                    .snapshot = struct {
+                        fn run(c: *anyopaque, _: std.mem.Allocator) anyerror!provider_setup.EngineSnapshot {
+                            return @as(*Self, @ptrCast(@alignCast(c))).snap;
+                        }
+                    }.run,
+                    .details = struct {
+                        fn run(_: *anyopaque, _: std.mem.Allocator) anyerror![]const u8 {
+                            return "";
+                        }
+                    }.run,
+                    .choose = struct {
+                        fn run(_: *anyopaque, _: []const u8) void {}
+                    }.run,
+                    .submit_code = struct {
+                        fn run(_: *anyopaque, _: []const u8) void {}
+                    }.run,
+                    .reopen_page = struct {
+                        fn run(_: *anyopaque) void {}
+                    }.run,
+                    .cancel = struct {
+                        fn run(_: *anyopaque) void {}
+                    }.run,
+                },
+            };
+        }
+    };
+    const hasStatusText = struct {
+        fn check(needle: []const u8) bool {
+            for (text_lines[0..text_line_count]) |*line| {
+                if (std.mem.indexOf(u8, line.text(), needle) != null) return true;
+            }
+            return false;
+        }
+    }.check;
+
+    theme.applyTheme(1.0);
+    resetInput();
+    var fake: Fake = .{};
+    state.settings_controller.provider_setup.setEngineForTesting(allocator, fake.handle());
+    state.settings_controller.provider_onboarding_visible = true;
+    provider_setup.startEngine(&state, .claude);
+
+    // Case 1: browser normally returns on its own -> "I have a code" button, field hidden & unfocused.
+    provider_setup.poll(&state, 100);
+    const layout_browser = engineSetupLayout(&state, 1280.0, 900.0);
+    try std.testing.expect(layout_browser.have_code_btn != null);
+    try std.testing.expect(layout_browser.code_field == null);
+    try std.testing.expect(layout_browser.code_submit == null);
+    try std.testing.expect(layout_browser.reopen_btn != null);
+    render(&state, 1280.0, 900.0);
+    try std.testing.expect(hasStatusText("Sign in on the page we just opened."));
+    try std.testing.expect(!hasStatusText(PASTE_CODE_HINT));
+    try std.testing.expect(!code_field_focused);
+    try std.testing.expect(!wantsTextInput(&state));
+
+    // Case 2: fallback link expects a pasted code -> field visible & focused at once,
+    // no "I have a code" button, plain hint shown, and typing works without clicking first.
+    fake.snap.expects_pasted_code = true;
+    provider_setup.poll(&state, 200);
+    const layout_paste = engineSetupLayout(&state, 1280.0, 900.0);
+    try std.testing.expect(layout_paste.code_field != null);
+    try std.testing.expect(layout_paste.code_submit != null);
+    try std.testing.expect(layout_paste.have_code_btn == null);
+    try std.testing.expect(layout_paste.reopen_btn != null);
+    render(&state, 1280.0, 900.0);
+    try std.testing.expect(hasStatusText(PASTE_CODE_HINT));
+    try std.testing.expect(code_field_focused);
+    try std.testing.expect(wantsTextInput(&state));
+    try std.testing.expect(handleTextInput(&state, "abc123"));
+    try std.testing.expectEqualStrings("abc123", code_field.value());
+
+    // Keyboard navigation can still move focus off the field without render stealing it back.
+    const tab: palette.event.KeyEvent = .{ .key = .tab };
+    try std.testing.expect(handleKeyDown(&state, &tab));
+    try std.testing.expect(!code_field_focused);
+    render(&state, 1280.0, 900.0);
+    try std.testing.expect(!code_field_focused);
 }
