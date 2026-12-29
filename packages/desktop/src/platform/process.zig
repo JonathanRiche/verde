@@ -315,7 +315,7 @@ pub fn spawn(
         null;
     defer if (agent_env) |*env_map| env_map.deinit();
     if (agent_env) |*env_map| {
-        try env_map.put(agent_origin.ENV_NAME, "1");
+        try env_map.put(agent_origin.ENV_NAME, agent_origin.mark());
         if (!options.for_all_chats) {
             if (agent_origin.turn_is_supervised) try env_map.put(agent_origin.ACCESS_ENV, "supervised");
             if (agent_runs.current) |*number| try env_map.put(agent_runs.ENV_NAME, number);

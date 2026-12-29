@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const agent_origin = @import("agent_origin.zig");
 
 /// Bounds the D-Bus call. It normally takes a few milliseconds.
 const CALL_TIMEOUT_MS: i64 = 1_000;
@@ -206,7 +207,7 @@ pub fn moveToOwnScope(allocator: std.mem.Allocator, pid: std.posix.pid_t, kind: 
     var pid_buffer: [16]u8 = undefined;
     const pid_text = try std.fmt.bufPrint(&pid_buffer, "{d}", .{pid});
     var unit_buffer: [48]u8 = undefined;
-    const unit = try std.fmt.bufPrint(&unit_buffer, "verde-{s}-{d}.scope", .{ @tagName(kind), pid });
+    const unit = try unitName(&unit_buffer, kind, pid_text, if (std.c.getenv(agent_origin.ENV_NAME)) |mark| std.mem.span(mark) else "");
 
     // systemd before 253 has no OOMPolicy for scopes and refuses the call.
     if (!try startScope(allocator, io, address, unit, pid_text, kind, before, .full) and
@@ -220,6 +221,13 @@ pub fn moveToOwnScope(allocator: std.mem.Allocator, pid: std.posix.pid_t, kind: 
         std.Io.sleep(io, .fromMilliseconds(MOVE_POLL_MS), .awake) catch {};
     }
     return error.ScopeNotEntered;
+}
+
+/// An agent's also says which Verde it is from, by the `mark` in its environment
+/// (agent_origin.zig).
+fn unitName(buffer: []u8, kind: Kind, pid: []const u8, mark: []const u8) ![]const u8 {
+    if (kind == .agent and agent_origin.isVerde(mark)) return std.fmt.bufPrint(buffer, "verde-agent-{s}-{s}.scope", .{ pid, mark });
+    return std.fmt.bufPrint(buffer, "verde-{s}-{s}.scope", .{ @tagName(kind), pid });
 }
 
 /// Asks the user manager for the scope. Returns false when it refuses.
@@ -311,14 +319,16 @@ pub fn childrenGetScopes() bool {
     return children_enabled;
 }
 
-/// Which of Verde's scopes a unit is, and the process it was made for. Another
-/// Verde of this user gives its scopes the same names.
-pub fn parseUnit(unit: []const u8) ?struct { kind: Kind, pid: u32 } {
+/// Which of Verde's scopes a unit is, and the process it was made for. `verde`
+/// says which Verde made it (agent_origin.zig), and is empty where the name
+/// doesn't. Another Verde of this user names its scopes in the same way.
+pub fn parseUnit(unit: []const u8) ?struct { kind: Kind, pid: u32, verde: []const u8 } {
     if (!std.mem.startsWith(u8, unit, "verde-") or !std.mem.endsWith(u8, unit, ".scope")) return null;
     var parts = std.mem.splitScalar(u8, unit["verde-".len .. unit.len - ".scope".len], '-');
     const kind = std.meta.stringToEnum(Kind, parts.first()) orelse return null;
     const pid = std.fmt.parseInt(u32, parts.next() orelse return null, 10) catch return null;
-    return if (parts.next() == null) .{ .kind = kind, .pid = pid } else null;
+    const verde = parts.next() orelse return .{ .kind = kind, .pid = pid, .verde = "" };
+    return if (agent_origin.isVerde(verde) and parts.next() == null) .{ .kind = kind, .pid = pid, .verde = verde } else null;
 }
 
 /// Whether the process sits in a unit that takes it down when it ends. A
@@ -343,9 +353,23 @@ fn launcherOwnsLifetime(cgroup: []const u8) bool {
 
 test "a unit says which of Verde's scopes it is" {
     const agent = parseUnit("verde-agent-4711.scope").?;
-    try std.testing.expect(agent.kind == .agent and agent.pid == 4711);
+    try std.testing.expect(agent.kind == .agent and agent.pid == 4711 and agent.verde.len == 0);
+    // An agent's also says of which Verde.
+    var buffer: [48]u8 = undefined;
+    for ([_]struct { Kind, []const u8, []const u8 }{
+        .{ .agent, "0a1b2c3d", "verde-agent-4194304-0a1b2c3d.scope" },
+        .{ .agent, "1", "verde-agent-4194304.scope" },
+        .{ .agent, "", "verde-agent-4194304.scope" },
+        .{ .terminal, "0a1b2c3d", "verde-terminal-4194304.scope" },
+    }) |case| {
+        const name = try unitName(&buffer, case[0], "4194304", case[1]);
+        try std.testing.expectEqualStrings(case[2], name);
+        const read = parseUnit(name).?;
+        try std.testing.expect(read.kind == case[0] and read.pid == 4194304);
+        try std.testing.expectEqualStrings(if (name.len > 30) case[1] else "", read.verde);
+    }
     try std.testing.expect(parseUnit("verde-terminal-8.scope").?.kind == .terminal);
-    for ([_][]const u8{ "", "verde-agent-.scope", "verde-agent-1-2.scope", "verde-agent-1.service", "verde-phone-1.scope", "verde.scope", "x-verde-agent-1.scope", "session-3.scope" }) |unit|
+    for ([_][]const u8{ "", "verde-agent-.scope", "verde-agent-1-2.scope", "verde-agent-1-0a1b2c3d-1.scope", "verde-agent-1-.scope", "verde-agent-1.service", "verde-phone-1.scope", "verde.scope", "x-verde-agent-1.scope", "session-3.scope" }) |unit|
         try std.testing.expect(parseUnit(unit) == null);
 }
 

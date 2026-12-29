@@ -30,6 +30,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const agent_runs = @import("agent_runs.zig");
 
+/// Its value says which Verde started the agent (`mark`).
 pub const ENV_NAME = "VERDE_AGENT_PROCESS";
 /// "supervised" on the process of a supervised turn, and never set otherwise.
 /// What the turn leaves running keeps it, so its `verde` commands get no more
@@ -43,6 +44,34 @@ pub const CONVERSATION_ENV = [_][:0]const u8{ "CODEX_THREAD_ID", "CODEX_SESSION_
 /// MCP bridge was given (providers/mcp.zig `CALLER_ENV`), and what tells its
 /// level (`ACCESS_ENV` and the number of its run, agent_runs.zig).
 pub const AGENT_ENV = [_][:0]const u8{ ENV_NAME, "VERDE_CALLER_TOKEN", ACCESS_ENV, agent_runs.ENV_NAME } ++ CONVERSATION_ENV;
+
+/// Stands for one Verde: made from its data folder, so a later daemon there has
+/// the same.
+const Verde = [8]u8;
+var this_verde: ?Verde = null;
+
+/// Call it before the daemon starts anything. `data_dir` is its canonical path.
+pub fn setVerde(data_dir: []const u8) void {
+    var hash: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(data_dir, &hash, .{});
+    this_verde = std.fmt.bytesToHex(hash[0..4].*, .lower);
+}
+
+/// What `ENV_NAME` is set to. "1", as from older versions, says nothing.
+pub fn mark() []const u8 {
+    return if (this_verde) |*verde| verde else "1";
+}
+
+/// Whether `text` stands for a Verde.
+pub fn isVerde(text: []const u8) bool {
+    if (text.len != @typeInfo(Verde).array.len) return false;
+    for (text) |byte| if (!std.ascii.isDigit(byte) and (byte < 'a' or byte > 'f')) return false;
+    return true;
+}
+
+pub fn isThisVerde(text: []const u8) bool {
+    return if (this_verde) |*verde| std.mem.eql(u8, verde, text) else false;
+}
 
 /// Whether this thread runs the agent of a supervised turn, or one beside the
 /// turns that is supervised. Set by the daemon for as long as that agent runs.
@@ -399,6 +428,22 @@ pub fn ownEnvironmentForTest() void {
         extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
     };
     if (c.setenv("VERDE_TEST_OWN_ENVIRONMENT", "1", 1) != 0) @panic("OOM");
+}
+
+test "a mark says which Verde it is from" {
+    const before = this_verde;
+    defer this_verde = before;
+    this_verde = null;
+    try std.testing.expectEqualStrings("1", mark());
+    try std.testing.expect(!isVerde("1") and !isThisVerde("1"));
+    setVerde("/home/one/verde");
+    const one = this_verde.?;
+    try std.testing.expect(isVerde(mark()) and isThisVerde(&one) and !isThisVerde("1"));
+    setVerde("/home/other/verde");
+    try std.testing.expect(!isThisVerde(&one));
+    setVerde("/home/one/verde");
+    try std.testing.expectEqualStrings(&one, mark());
+    for ([_][]const u8{ "", "0a1b2c3", "0a1b2c3d4", "0A1B2C3D", "0a1b2c3g" }) |text| try std.testing.expect(!isVerde(text));
 }
 
 test "only the agents Verde starts carry the mark" {

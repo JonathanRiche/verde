@@ -8,6 +8,7 @@ const headless = @import("headless");
 const daemon_guard = @import("platform/daemon_guard.zig");
 const inherited_files = @import("platform/inherited_files.zig");
 const own_scope = @import("platform/own_scope.zig");
+const agent_origin = @import("platform/agent_origin.zig");
 const platform_ipc = @import("platform/ipc.zig");
 const platform_paths = @import("platform_paths");
 const platform_runtime = @import("platform_runtime");
@@ -439,6 +440,7 @@ fn execute(
     switch (options.command) {
         .session_daemon_compat, .serve => {
             inherited_files.handle(.close);
+            agent_origin.setVerde(data_dir);
             own_scope.enableForChildren(allocator);
             daemon_guard.enableForChildren();
             try handleServe(allocator, io, data_dir, options.command);

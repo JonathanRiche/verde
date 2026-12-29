@@ -24355,6 +24355,7 @@ fn mayHaveSupervisedShells(daemon: *Daemon, pid: ?u32) bool {
 /// Whose the conversations are that a call names, and the shells it comes from,
 /// where its process doesn't say that. Take no lock before calling.
 fn callerConversation(daemon: *Daemon, arena: std.mem.Allocator, agent: ?request_caller.Marks, found: caller_check.Found) error{OutOfMemory}!caller_check.Said.Conversation {
+    if (found.earlier) return .none;
     // A server of all chats is behind it, and not only words.
     const shared = switch (found.caller) {
         .agent => |known| if (known.chat == null) true else return .none,
@@ -53650,6 +53651,10 @@ test "keys and conversations name the chat where the process serves several, and
         .{ by_open, null, H.agent("open", .full_access) },
         .{ SERVICE, "{\"via_agent\":true,\"via_mcp\":true,\"opencode_session\":\"ses_open\"}", H.agent("open", .full_access) },
         .{ SERVICE, null, H.agent(null, .supervised) },
+        // What an earlier daemon's agent left running names nobody.
+        .{ .{ .caller = SHARED.caller, .earlier = true, .conversations = &.{"ses_open"} }, null, H.agent(null, .supervised) },
+        .{ .{ .caller = SHARED.caller, .earlier = true }, by_shell, H.agent(null, .supervised) },
+        .{ .{ .caller = SHARED.caller, .earlier = true }, full_key, H.agent("full", .full_access) },
         // From a shell there, which the service doesn't confirm.
         .{ .{ .caller = SERVICE.caller, .service = 7, .if_own = .own_agent, .shells = &.{9}, .conversations = &.{"ses_open"} }, null, H.agent(null, .supervised) },
         .{ .{ .caller = SERVICE.caller, .service = 7, .if_own = .own_agent, .shells = &.{9} }, "{\"via_agent\":true,\"via_mcp\":true,\"opencode_session\":\"ses_open\"}", H.agent(null, .supervised) },
@@ -53822,6 +53827,7 @@ test "a key fits the processes of its chat, and none of another one" {
         .{ .{ .caller = .own_agent, .conversations = &.{"ses_open"} }, false },
         .{ .{ .caller = .own_agent, .conversations = &.{"c-low"} }, true },
         .{ .{ .caller = no_chat, .service = 7, .if_own = .own_agent, .shells = &.{9} }, false },
+        .{ .{ .caller = no_chat, .earlier = true, .conversations = &.{"c-full"} }, false },
         // The person's own, and where nothing can be told.
         .{ .{ .caller = .own_agent }, true },
         .{ .{ .caller = .program }, true },

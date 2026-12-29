@@ -119,6 +119,9 @@ pub const Found = struct {
     /// one, or the mark that such an agent's programs carry, also one of an
     /// earlier daemon's.
     by_supervised: bool = false,
+    /// An agent of an earlier daemon of this Verde has started it. Then no
+    /// conversation that it names says whose it is.
+    earlier: bool = false,
     /// The conversations that the shells on the way to it belong to.
     conversations: []const []const u8 = &.{},
     /// OpenCode's service, when it is on the way.
@@ -771,6 +774,10 @@ const System = struct {
     fn givesScopes(_: System) bool {
         return own_scope.childrenGetScopes();
     }
+    /// By the mark of an agent or the name of its scope.
+    fn isThisVerde(_: System, text: []const u8) bool {
+        return agent_origin.isThisVerde(text);
+    }
     /// Then agents of another Verde are at work around this one.
     fn startedByAgent(_: System) bool {
         return std.c.getenv(agent_origin.ENV_NAME) != null;
@@ -938,7 +945,8 @@ fn place(system: anytype, arena: std.mem.Allocator, way: *const Way, elsewhere: 
         if (own_scope.parseUnit(unit)) |scope| switch (scope.kind) {
             .agent, .terminal => {
                 if (system.whoseWas(scope.pid)) |whose| return ofStart(arena, whose, way);
-                // Of a daemon before this one, or of another one.
+                if (system.isThisVerde(scope.verde) and !isBelowApp(system, way)) return EARLIER_AGENT;
+                // Of another Verde, or of a daemon before this one.
                 return if (scope.kind == .agent and !system.startedByAgent()) UNKNOWN_AGENT else .unclear(.detached);
             },
             // `verde lease run` takes a command out of its agent's scope.
@@ -951,8 +959,16 @@ fn place(system: anytype, arena: std.mem.Allocator, way: *const Way, elsewhere: 
 
 const SUPERVISED: Caller = .{ .agent = .{ .chat = null, .level = .supervised } };
 const UNKNOWN_AGENT: Found = .{ .caller = SUPERVISED };
+const EARLIER_AGENT: Found = .{ .caller = SUPERVISED, .earlier = true };
 /// This daemon has started it, and doesn't know for which chat.
 const UNKNOWN_START: Found = .{ .caller = SUPERVISED, .if_own = SUPERVISED };
+
+/// Whether the desktop app has started it, or what did: that app may come from an
+/// agent of an earlier daemon, as after an update, and the person uses it.
+fn isBelowApp(system: anytype, way: *const Way) bool {
+    for (way.all()[1..]) |step| if (system.isRegistered(step)) return true;
+    return false;
+}
 
 fn ofStart(arena: std.mem.Allocator, whose: agent_runs.Whose, way: *const Way) error{OutOfMemory}!Found {
     const id = switch (whose) {
@@ -989,6 +1005,7 @@ fn withEnvironment(system: anytype, arena: std.mem.Allocator, way: *const Way, s
     var supervised = false;
     var run: ?agent_runs.Id = null;
     var several = false;
+    var of_this_verde = false;
     for (way.all(), 0..) |step, index| {
         var entries = std.mem.splitScalar(u8, try system.environ(arena, step.pid) orelse continue, 0);
         while (entries.next()) |entry| {
@@ -1005,6 +1022,7 @@ fn withEnvironment(system: anytype, arena: std.mem.Allocator, way: *const Way, s
                     if (std.mem.eql(u8, id, value)) break;
                 } else try list.append(arena, value);
             };
+            if (std.mem.eql(u8, name, agent_origin.ENV_NAME) and system.isThisVerde(value)) of_this_verde = true;
             const numbered = std.mem.eql(u8, name, agent_runs.ENV_NAME);
             if (numbered) {
                 const id = agent_runs.idOf(value);
@@ -1042,8 +1060,12 @@ fn withEnvironment(system: anytype, arena: std.mem.Allocator, way: *const Way, s
         } };
         return joined;
     };
-    // Of a daemon before this one, or of another one.
-    joined.caller = if (system.startedByAgent()) .{ .unclear = .detached } else UNKNOWN_AGENT.caller;
+    // What the daemon starts for itself may have the marks that the daemon has.
+    if (way.to_daemon or isBelowApp(system, way)) of_this_verde = false;
+    // A command of Codex's has no number, also one of this daemon's.
+    joined.earlier = of_this_verde and run != null;
+    // Of another Verde, or of a daemon before this one.
+    joined.caller = if (system.startedByAgent() and !of_this_verde) .{ .unclear = .detached } else UNKNOWN_AGENT.caller;
     return joined;
 }
 
@@ -1064,6 +1086,7 @@ fn throughService(way: *const Way, service: ?usize, found: Found) Found {
         .unclear, .device, .app, .person => return found,
     }
     shared.caller = SUPERVISED;
+    shared.earlier = false;
     shared.service = way.steps[index].pid;
     shared.run = null;
     shared.proves = false;
@@ -1220,6 +1243,9 @@ const Computer = struct {
     }
     fn givesScopes(self: Computer) bool {
         return self.scopes;
+    }
+    fn isThisVerde(_: Computer, text: []const u8) bool {
+        return std.mem.eql(u8, "0a1b2c3d", text);
     }
     fn startedByAgent(self: Computer) bool {
         return self.by_agent;
@@ -1831,6 +1857,91 @@ test "marks in the environment place what nothing else does" {
     try testing.expectEqual(Caller{ .unclear = .detached }, computer.ask(703));
 }
 
+test "what an earlier daemon's agents left running is known by which Verde it is from" {
+    agent_runs.forgetAllForTest();
+    defer agent_runs.forgetAllForTest();
+    desktop_app.forgetForTest();
+    defer desktop_app.forgetForTest();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const HERE = agent_origin.ENV_NAME ++ "=0a1b2c3d\x00";
+    const OTHER = agent_origin.ENV_NAME ++ "=99999999\x00";
+    const RUN = agent_runs.ENV_NAME ++ "=7777\x00";
+    const NAMES = "CODEX_THREAD_ID=c-1\x00";
+    const DETACHED: Caller = .{ .unclear = .detached };
+    const full: Agent = .{ .chat = .{ .workspace_id = "w", .thread_id = "full" }, .level = .full_access };
+    for ([_]bool{ false, true }) |by_agent| {
+        desktop_app.forgetForTest();
+        const as_before: Caller = if (by_agent) DETACHED else SUPERVISED;
+        // By their scopes.
+        var computer: Computer = .{
+            .scopes = true,
+            .by_agent = by_agent,
+            .more = &.{
+                .{ .pid = 701, .parent = 10, .started = 7000, .unit = "verde-agent-444-0a1b2c3d.scope" },
+                .{ .pid = 702, .parent = 10, .started = 7000, .unit = "verde-agent-444-0a1b2c3d.scope", .environ = NAMES },
+                // Of another Verde around this one or beside it, and of an older version.
+                .{ .pid = 703, .parent = 10, .started = 7000, .unit = "verde-agent-444-99999999.scope", .environ = OTHER ++ RUN ++ NAMES },
+                .{ .pid = 704, .parent = 10, .started = 7000, .unit = "verde-agent-444.scope", .environ = agent_origin.ENV_NAME ++ "=1\x00" ++ RUN ++ NAMES },
+                // The app, started from such an agent's shell, and what the person starts there.
+                .{ .pid = 710, .parent = 10, .started = 7100, .unit = "verde-agent-444-0a1b2c3d.scope", .environ = HERE ++ RUN, .passes_on = true, .app = true },
+                .{ .pid = 711, .parent = 710, .started = 7101, .unit = "verde-agent-444-0a1b2c3d.scope" },
+                .{ .pid = 720, .parent = 10, .started = 7200, .unit = "run-r1.scope", .environ = HERE ++ RUN },
+            },
+        };
+        // And without any, by their marks.
+        const unscoped: Computer = .{
+            .by_agent = by_agent,
+            .more = &.{
+                .{ .pid = 701, .parent = 1, .started = 7000, .environ = HERE ++ RUN },
+                .{ .pid = 702, .parent = 1, .started = 7000, .environ = HERE ++ RUN ++ NAMES },
+                .{ .pid = 703, .parent = 1, .started = 7000, .environ = OTHER ++ RUN ++ NAMES },
+                .{ .pid = 704, .parent = 1, .started = 7000, .environ = agent_origin.ENV_NAME ++ "=1\x00" ++ RUN ++ NAMES },
+                // It has no number of a run, so it may be a command of Codex's from now.
+                .{ .pid = 705, .parent = 1, .started = 7000, .environ = HERE ++ NAMES },
+                // The daemon's own, with what the daemon has from whoever started it.
+                .{ .pid = 706, .parent = 100, .started = 7000, .environ = HERE ++ RUN },
+            },
+        };
+        for ([_]Computer{ computer, unscoped }) |on| {
+            errdefer std.debug.print("scopes: {}, the daemon by an agent: {}\n", .{ on.scopes, by_agent });
+            for ([_]u32{ 701, 702 }) |pid| {
+                const found = try (try on.look(arena, pid)).copy(arena);
+                try testing.expectEqualDeep(SUPERVISED, found.caller);
+                try testing.expect(found.earlier);
+            }
+            for ([_]u32{ 703, 704 }) |pid| {
+                const found = try on.look(arena, pid);
+                try testing.expectEqualDeep(as_before, found.caller);
+                try testing.expect(!found.earlier);
+                try testing.expectEqualDeep(Caller{ .agent = full }, join(found, .{ .conversation = .{ .chat = full } }).caller);
+            }
+        }
+        const command = try unscoped.look(arena, 705);
+        try testing.expectEqualDeep(SUPERVISED, command.caller);
+        try testing.expect(!command.earlier);
+        try testing.expectEqual(as_before, unscoped.ask(706));
+        try testing.expect(!(try unscoped.look(arena, 706)).earlier);
+
+        // The app is known, without a key, and nothing the person starts there
+        // gets less through it.
+        try testing.expectEqualDeep(SUPERVISED, computer.ask(711));
+        for ([_]u32{ 710, 720 }) |pid| {
+            if (pid == 720) computer.more = &.{
+                .{ .pid = 720, .parent = 10, .started = 7200, .unit = "run-r1.scope", .environ = HERE ++ RUN, .passes_on = true, .app = true },
+                .{ .pid = 721, .parent = 720, .started = 7201, .unit = "run-r1.scope" },
+            };
+            computer.listener = pid;
+            try testing.expect(computer.hello(pid).?.key == null);
+            try testing.expectEqual(Caller.app, computer.sends(pid, ""));
+            const found = try computer.look(arena, pid + 1);
+            try testing.expectEqualDeep(as_before, found.caller);
+            try testing.expect(!found.earlier);
+        }
+    }
+}
+
 test "a command of Codex's is known by the child of the app-server it comes from" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -1900,6 +2011,7 @@ test "a conversation says whose a call through OpenCode's service is" {
         .{ .unit = "verde-agent-500.scope", .starts = &.{ .{ 500, .opencode_service }, .{ 800, .opencode_service } }, .starter = low_codex, .own = .own_agent },
         .{ .starts = &.{.{ 800, .opencode_service }}, .own = .own_agent },
         .{ .unit = "verde-agent-500.scope", .own = DETACHED },
+        .{ .unit = "verde-agent-500-0a1b2c3d.scope", .own = DETACHED },
         // By an agent from its shell: nobody gets more there than it has.
         .{ .unit = "verde-agent-500.scope", .starts = &.{.{ 500, full_run }}, .own = from_full },
         .{ .unit = "verde-agent-500.scope", .starts = &.{.{ 500, low_run }}, .own = from_low, .most = .supervised },
@@ -1934,6 +2046,8 @@ test "a conversation says whose a call through OpenCode's service is" {
         };
         const found = try computer.look(arena, 801);
         try testing.expectEqualDeep(case.caller, found.caller);
+        // The service itself says whose its shells are.
+        try testing.expect(!found.earlier);
         try testing.expectEqualDeep(case.own, join(found, .{ .starter = case.starter, .conversation = .own }).caller);
         try testing.expectEqualDeep(case.caller, join(found, .{ .starter = case.starter }).caller);
         try testing.expectEqualDeep(@as([]const []const u8, &.{"ses_1"}), found.conversations);
