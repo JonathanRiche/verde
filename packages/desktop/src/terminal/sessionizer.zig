@@ -24818,7 +24818,8 @@ fn keyAgent(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.Mar
 /// Call it after `settleCaller` and while the caller waits. Take no lock before.
 fn keyFitsProcess(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.Marks, chat: chat_keys.Chat) error{OutOfMemory}!bool {
     const found = caller_check.shownAlone();
-    if (found.isOutOfSight()) return false;
+    // Keys end with the daemon that gave them.
+    if (found.isOutOfSight() or found.earlier) return false;
     if (found.caller == .unclear) switch (found.caller.unclear) {
         .detached, .network => return false,
         else => {},
@@ -53854,6 +53855,7 @@ test "a key fits the processes of its chat, and none of another one" {
         .{ .{ .caller = no_chat, .service = 7, .if_own = .own_agent, .shells = &.{9} }, false },
         .{ .{ .caller = no_chat, .if_own = .own_agent, .left_by_shell = true }, true },
         .{ .{ .caller = no_chat, .earlier = true, .conversations = &.{"c-full"} }, false },
+        .{ .{ .caller = no_chat, .earlier = true }, false },
         // The person's own, and where nothing can be told.
         .{ .{ .caller = .own_agent }, true },
         .{ .{ .caller = .program }, true },
