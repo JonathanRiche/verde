@@ -24050,6 +24050,16 @@ const ALLOW_REST_ENABLED_ON_PLATFORM = builtin.os.tag != .windows;
 /// check can replace this body directly.
 fn mayAllowRest(daemon: *Daemon, arena: std.mem.Allocator, params: std.json.ObjectMap) error{OutOfMemory}!bool {
     if (!ALLOW_REST_ENABLED_ON_PLATFORM) return false;
+    // Whatever the request says. The app without its key and the gateway are
+    // `not_registered`, and everybody is `no_answer` where the system can't say.
+    switch (caller_check.current()) {
+        .agent, .own_agent, .program => return false,
+        .unclear => |why| switch (why) {
+            .gone, .too_deep, .unreadable, .hidden, .unconfirmed, .detached => return false,
+            .no_answer, .other_system, .own_daemon, .network, .not_registered, .passed_on, .no_request => {},
+        },
+        .device, .app, .person => {},
+    }
     if (caller_beside != null) return false;
     if (try approvalCaller(daemon, arena, params) != .person) return false;
     if (hasRunNumberOrAgentField(params)) return false;
@@ -66611,6 +66621,144 @@ test "allow_rest: caller marks (alone and garbled), limited devices, phones vs b
     try std.testing.expectEqual(true, lim_tail_after.object.get("result").?.object.get("not_asking").?.bool);
     _ = try testIssueResult(try A.from(&daemon, arena, limited_phone, "chat.turn.ask_again", .{ .turn_id = "turn-m" }));
     try std.testing.expect(turn.rest_yes == null);
+}
+
+/// One covered request of a supervised chat, seen and pressed by whoever the
+/// caller check says it is.
+const RestPressTest = struct {
+    t: SwitchTest = undefined,
+    turn: *ChatTurn = undefined,
+    call_id: []const u8 = "",
+    cards: usize = 0,
+
+    fn start(self: *@This(), arena: std.mem.Allocator) !void {
+        try self.t.start();
+        errdefer self.t.stop();
+        self.t.daemon.rest_guard_ms = 0;
+        self.turn = try self.t.works(arena, "rest", .claude, .supervised, "supervised");
+        try self.asks(arena);
+    }
+    fn stop(self: *@This()) void {
+        caller_check.end();
+        GateTest.ends(self.turn);
+        self.t.stop();
+    }
+    /// A new card, with nothing allowed before it.
+    fn asks(self: *@This(), arena: std.mem.Allocator) !void {
+        lockTurn(self.turn);
+        self.turn.dropApprovals();
+        self.turn.mutex.unlock();
+        self.cards += 1;
+        self.call_id = try requestApprovalWithTurnYes(self.turn, arena, .{
+            .call_id = try arena.print("card-{d}", .{self.cards}),
+            .details = .{ .agent = "Claude", .kind = .command, .command = "npm test" },
+        }, null, null, .{ .covered = true });
+    }
+    fn sends(self: *@This(), arena: std.mem.Allocator, found: caller_check.Found, device: ?[]const u8, method: []const u8, params: anytype) !std.json.Value {
+        caller_check.beginForTest(found);
+        defer caller_check.end();
+        const d = &self.t.daemon;
+        return if (device) |id| AccessTest.from(d, arena, id, method, params) else testPrRpc(d, arena, method, params);
+    }
+    /// The offer that a look at the turn shows, if any.
+    fn offered(self: *@This(), arena: std.mem.Allocator, found: caller_check.Found, device: ?[]const u8) !?[]const u8 {
+        const seen = try testIssueResult(try self.sends(arena, found, device, "chat.turn.tail", .{ .turn_id = self.turn.turn_id, .wants_rest = true }));
+        const card = seen.get("pending_approval").?.object;
+        try std.testing.expectEqualStrings(self.call_id, card.get("call_id").?.string);
+        return (card.get("request").?.object.get("rest") orelse return null).object.get("offer").?.string;
+    }
+    fn press(self: *@This(), arena: std.mem.Allocator, found: caller_check.Found, device: ?[]const u8) ![]const u8 {
+        const offer = try arena.dupe(u8, self.turn.pending_approval.?.offer.?);
+        return testPrErrorCode(try self.sends(arena, found, device, "chat.turn.allow_rest", .{ .turn_id = self.turn.turn_id, .call_id = self.call_id, .offer = offer }));
+    }
+    fn waits(self: *@This()) !void {
+        try std.testing.expect(self.turn.pending_approval.?.decision == null);
+        try std.testing.expect(self.turn.rest_yes == null);
+    }
+};
+
+test "allow_rest: a caller that is an agent or some program gets no offer and can't press" {
+    if (!ALLOW_REST_ENABLED_ON_PLATFORM) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var r: RestPressTest = .{};
+    try r.start(arena);
+    defer r.stop();
+    const phone = try AccessTest.device(&r.t.daemon, arena, null);
+    {
+        const svc = r.t.daemon.store_service.?;
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        try device_client_info.record(svc.store.conn, std.testing.allocator, phone, .{ .platform = .android, .app_version = "1.0.0", .build = "1" }, nowMs());
+    }
+    const own: chat_keys.Chat = .{ .workspace_id = "ws", .thread_id = "rest" };
+    const other: chat_keys.Chat = .{ .workspace_id = "ws", .thread_id = "other" };
+    // None of them says anything of itself, or it names the person's phone.
+    for ([_]caller_check.Caller{
+        .own_agent,
+        .program,
+        .{ .agent = .{ .chat = own, .level = .supervised } },
+        .{ .agent = .{ .chat = other, .level = .full_access } },
+        .{ .agent = .{ .chat = null, .level = .supervised } },
+        .{ .unclear = .detached },
+        .{ .unclear = .gone },
+    }) |caller| for ([_]?[]const u8{ null, phone }) |device| {
+        errdefer std.debug.print("{any}, names a phone: {}\n", .{ caller, device != null });
+        try std.testing.expect(try r.offered(arena, .{ .caller = caller }, device) == null);
+        try std.testing.expectEqualStrings(approval_policy.REFUSAL_CODE, try r.press(arena, .{ .caller = caller }, device));
+        try r.waits();
+    };
+    // The card is still the person's to answer.
+    try std.testing.expectEqualStrings("", try r.press(arena, .{ .caller = .person }, null));
+    try std.testing.expect(r.turn.rest_yes != null);
+}
+
+test "allow_rest: a caller that is the app or a full phone sees the offer and can press" {
+    if (!ALLOW_REST_ENABLED_ON_PLATFORM) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var r: RestPressTest = .{};
+    try r.start(arena);
+    defer r.stop();
+    const daemon = &r.t.daemon;
+    const phone = try AccessTest.device(daemon, arena, null);
+    const limited = try AccessTest.device(daemon, arena, .supervised);
+    const browser = try AccessTest.device(daemon, arena, null);
+    {
+        const svc = daemon.store_service.?;
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        for ([_][]const u8{ phone, limited }) |id| try device_client_info.record(svc.store.conn, std.testing.allocator, id, .{ .platform = .android, .app_version = "1.0.0", .build = "1" }, nowMs());
+    }
+    // The gateway, and an app without its key, where the system says which
+    // process it is; and both where it doesn't.
+    const not_registered: caller_check.Caller = .{ .unclear = .not_registered };
+    const no_answer: caller_check.Caller = .{ .unclear = .no_answer };
+    for ([_]struct { caller_check.Caller, ?[]const u8 }{
+        .{ .person, null },
+        .{ .app, null },
+        .{ not_registered, null },
+        .{ no_answer, null },
+        .{ not_registered, phone },
+        .{ no_answer, phone },
+    }) |case| {
+        errdefer std.debug.print("{any}, on a phone: {}\n", .{ case[0], case[1] != null });
+        try r.asks(arena);
+        try std.testing.expectEqualStrings(r.turn.pending_approval.?.offer.?, (try r.offered(arena, .{ .caller = case[0] }, case[1])).?);
+        try std.testing.expectEqualStrings("", try r.press(arena, .{ .caller = case[0] }, case[1]));
+        try std.testing.expect(r.turn.rest_yes != null);
+        // Asking again works from there too.
+        try std.testing.expectEqualStrings("", testPrErrorCode(try r.sends(arena, .{ .caller = case[0] }, case[1], "chat.turn.ask_again", .{ .turn_id = r.turn.turn_id })));
+        try std.testing.expect(r.turn.rest_yes == null);
+    }
+    try r.asks(arena);
+    for ([_][]const u8{ limited, browser }) |device| {
+        try std.testing.expect(try r.offered(arena, .{ .caller = not_registered }, device) == null);
+        try std.testing.expectEqualStrings(approval_policy.REFUSAL_CODE, try r.press(arena, .{ .caller = not_registered }, device));
+        try r.waits();
+    }
 }
 
 test "allow_rest: queued access change ends yes, behind-card press refused, offer stays out of lists, real symlinks caught" {
