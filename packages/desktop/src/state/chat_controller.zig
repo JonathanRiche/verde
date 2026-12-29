@@ -7129,6 +7129,58 @@ pub fn applyDaemonChatTurnTailValue(self: anytype, thread: *ChatThread, root: st
     return changed;
 }
 
+fn applyDaemonMessageEventLocked(
+    allocator: std.mem.Allocator,
+    send_state: *SendState,
+    payload_json: []const u8,
+) !void {
+    flushPendingAssistantTextLocked(send_state, allocator);
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, payload_json, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidDaemonResponse;
+    const object = parsed.value.object;
+    const title = jsonValueString(object.get("title") orelse .null) orelse "System";
+    const body = jsonValueString(object.get("body") orelse .null) orelse "";
+    var event_owned = false;
+    const owned_author = try allocator.dupe(u8, title);
+    errdefer if (!event_owned) allocator.free(owned_author);
+    const owned_body = try allocator.dupe(u8, body);
+    errdefer if (!event_owned) allocator.free(owned_body);
+    // M4-P4 fix: honor a payload identity when the daemon event carries
+    // one (transcript_apply keys the committed row by the same value), so
+    // the projection row lands id-carrying without waiting for terminal
+    // adoption.
+    const payload_message_id = if (jsonValueString(object.get("message_id") orelse .null)) |value|
+        try allocator.dupe(u8, value)
+    else
+        null;
+    errdefer if (!event_owned) if (payload_message_id) |value| allocator.free(value);
+    // R6: a companion's steer or message names its sender.
+    if (payload_message_id) |value| message_senders.noteJson(value, object.get("sender"));
+    message_senders.noteRoutineJson(object.get("sender"), body);
+    const side_role = jsonValueString(object.get("mid_task_role") orelse .null) orelse "";
+    var event: PendingTimelineEvent = .{
+        .role = if (std.mem.eql(u8, side_role, "user")) .user else if (std.mem.eql(u8, side_role, "assistant")) .assistant else .system,
+        .author = owned_author,
+        .body = owned_body,
+        .updated_at_ms = unixTimestampMs(),
+        .message_id = payload_message_id,
+    };
+    event_owned = true;
+    errdefer event.deinit(allocator);
+    if (object.get("images")) |images| if (images == .array) {
+        try event.images.ensureTotalCapacity(allocator, images.array.items.len);
+        for (images.array.items) |image| {
+            if (image != .object) return error.InvalidDaemonResponse;
+            const path = jsonValueString(image.object.get("path") orelse .null) orelse return error.InvalidDaemonResponse;
+            const mime = jsonValueString(image.object.get("mime") orelse .null) orelse "";
+            const byte_size = jsonValueU64(image.object.get("byte_size") orelse .null) orelse 0;
+            event.images.appendAssumeCapacity(try ChatImageAttachment.init(allocator, path, mime, byte_size));
+        }
+    };
+    try send_state.pending_events.append(allocator, event);
+}
+
 pub fn applyDaemonChatEventLocked(self: anytype, send_state: *SendState, kind: []const u8, payload_json: []const u8) !void {
     _ = self;
     if (std.mem.eql(u8, kind, "assistant_delta")) {
@@ -7136,49 +7188,7 @@ pub fn applyDaemonChatEventLocked(self: anytype, send_state: *SendState, kind: [
         defer std.heap.page_allocator.free(text);
         try send_state.partial_text.appendSlice(std.heap.page_allocator, text);
     } else if (std.mem.eql(u8, kind, "message") or std.mem.eql(u8, kind, "steer")) {
-        flushPendingAssistantTextLocked(send_state, std.heap.page_allocator);
-        var parsed = try std.json.parseFromSlice(std.json.Value, std.heap.page_allocator, payload_json, .{});
-        defer parsed.deinit();
-        if (parsed.value != .object) return error.InvalidDaemonResponse;
-        const object = parsed.value.object;
-        const title = jsonValueString(object.get("title") orelse .null) orelse "System";
-        const body = jsonValueString(object.get("body") orelse .null) orelse "";
-        const owned_author = try std.heap.page_allocator.dupe(u8, title);
-        errdefer std.heap.page_allocator.free(owned_author);
-        const owned_body = try std.heap.page_allocator.dupe(u8, body);
-        errdefer std.heap.page_allocator.free(owned_body);
-        // M4-P4 fix: honor a payload identity when the daemon event carries
-        // one (transcript_apply keys the committed row by the same value), so
-        // the projection row lands id-carrying without waiting for terminal
-        // adoption.
-        const payload_message_id = if (jsonValueString(object.get("message_id") orelse .null)) |value|
-            try std.heap.page_allocator.dupe(u8, value)
-        else
-            null;
-        errdefer if (payload_message_id) |value| std.heap.page_allocator.free(value);
-        // R6: a companion's steer or message names its sender.
-        if (payload_message_id) |value| message_senders.noteJson(value, object.get("sender"));
-        message_senders.noteRoutineJson(object.get("sender"), body);
-        const side_role = jsonValueString(object.get("mid_task_role") orelse .null) orelse "";
-        var event: PendingTimelineEvent = .{
-            .role = if (std.mem.eql(u8, side_role, "user")) .user else if (std.mem.eql(u8, side_role, "assistant")) .assistant else .system,
-            .author = owned_author,
-            .body = owned_body,
-            .updated_at_ms = unixTimestampMs(),
-            .message_id = payload_message_id,
-        };
-        errdefer event.deinit(std.heap.page_allocator);
-        if (object.get("images")) |images| if (images == .array) {
-            try event.images.ensureTotalCapacity(std.heap.page_allocator, images.array.items.len);
-            for (images.array.items) |image| {
-                if (image != .object) return error.InvalidDaemonResponse;
-                const path = jsonValueString(image.object.get("path") orelse .null) orelse return error.InvalidDaemonResponse;
-                const mime = jsonValueString(image.object.get("mime") orelse .null) orelse "";
-                const byte_size = jsonValueU64(image.object.get("byte_size") orelse .null) orelse 0;
-                event.images.appendAssumeCapacity(try ChatImageAttachment.init(std.heap.page_allocator, path, mime, byte_size));
-            }
-        };
-        try send_state.pending_events.append(std.heap.page_allocator, event);
+        try applyDaemonMessageEventLocked(std.heap.page_allocator, send_state, payload_json);
     } else if (std.mem.eql(u8, kind, "reaction")) {
         // R8: a message's reactions changed (any device, or a companion).
         var parsed = try std.json.parseFromSlice(std.json.Value, std.heap.page_allocator, payload_json, .{});
@@ -8604,6 +8614,26 @@ test "mid-task messages render inline without consuming the main turn reply" {
     try std.testing.expectEqual(@as(usize, 2), rows.len);
     try std.testing.expect(rows[0].role == .user and rows[1].role == .assistant);
     try std.testing.expect(!pendingTimelineEventsContainAssistant(rows));
+}
+
+test "applyDaemonMessageEventLocked does not double-free on malformed images entry" {
+    const allocator = std.testing.allocator;
+    var send: SendState = .{ .provider = .claude, .status = .pending };
+    defer freePendingTimelineEventsLocked(allocator, &send.pending_events);
+
+    try std.testing.expectError(
+        error.InvalidDaemonResponse,
+        applyDaemonMessageEventLocked(allocator, &send,
+            \\{"title":"You","body":"Attached screenshot","message_id":"turn:img:1","images":[{"path":"/tmp/a.png","mime":"image/png","byte_size":4},{}]}
+        ),
+    );
+    try std.testing.expectError(
+        error.InvalidDaemonResponse,
+        applyDaemonMessageEventLocked(allocator, &send,
+            \\{"title":"You","body":"Bad entry","message_id":"turn:img:2","images":[123]}
+        ),
+    );
+    try std.testing.expectEqual(@as(usize, 0), send.pending_events.items.len);
 }
 
 test "daemon tail splits assistant text at terminal think like the durable reducer" {
