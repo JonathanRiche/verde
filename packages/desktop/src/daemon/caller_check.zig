@@ -875,14 +875,23 @@ fn isBesideDaemon(pid: u32, files: []const []const u8) bool {
 }
 
 fn executable(pid: u32, buffer: []u8) ?[]const u8 {
-    var path_buffer: [32]u8 = undefined;
-    const link = std.fmt.bufPrintSentinel(&path_buffer, "/proc/{d}/exe", .{pid}, 0) catch return null;
+    if (comptime !peer_process.supported) return null;
+    const linux = std.os.linux;
+    var link_buffer: [32]u8 = undefined;
+    const program = std.fmt.bufPrintSentinel(&link_buffer, "/proc/{d}/exe", .{pid}, 0) catch return null;
+    // Held on to, so that both answers are about the same file.
+    const file = std.c.open(program.ptr, .{ .PATH = true, .CLOEXEC = true });
+    if (file < 0) return null;
+    defer _ = std.c.close(file);
+    var about: linux.Statx = undefined;
+    if (linux.errno(linux.statx(file, "", linux.AT.EMPTY_PATH, .{ .NLINK = true }, &about)) != .SUCCESS) return null;
+    const link = std.fmt.bufPrintSentinel(&link_buffer, "/proc/self/fd/{d}", .{file}, 0) catch return null;
     const len = std.c.readlink(link.ptr, buffer.ptr, buffer.len);
     if (len <= 0) return null;
     const path = buffer[0..@intCast(len)];
-    // An update has replaced the file since.
-    const replaced = " (deleted)";
-    return if (std.mem.endsWith(u8, path, replaced)) path[0 .. path.len - replaced.len] else path;
+    // Linux adds that once the file has no name any more: an update has replaced it.
+    const added = " (deleted)";
+    return if (about.nlink == 0 and std.mem.endsWith(u8, path, added)) path[0 .. path.len - added.len] else path;
 }
 
 const testing = std.testing;
@@ -1699,4 +1708,34 @@ test "a tool call is known by whoever holds the other end" {
     defer none.end();
     Ticket.use(none.text());
     try testing.expectEqual(Caller{ .unclear = .network }, current());
+}
+
+test "the app stays the app when an update has replaced its file, and only then" {
+    if (comptime !peer_process.supported) return error.SkipZigTest;
+    const io = testing.io;
+    var buffer: [std.posix.PATH_MAX]u8 = undefined;
+    const folder = std.fs.path.dirname(executable(peer_process.ownId(), &buffer).?).?;
+    const files = std.Io.Dir.cwd();
+    for ([_]struct { []const u8, bool, bool }{
+        .{ "verde-other", false, false },
+        .{ "verde-gui", false, true },
+        .{ "verde-gui", true, true },
+        // That is its name, and the file is still there or not.
+        .{ "verde-gui (deleted)", false, false },
+        .{ "verde-gui (deleted)", true, false },
+    }) |case| {
+        const name, const replaced, const is_app = case;
+        var file_buffer: [std.posix.PATH_MAX]u8 = undefined;
+        const file = try std.fmt.bufPrint(&file_buffer, "{s}/{s}", .{ folder, name });
+        try files.copyFile("/bin/bash", files, file, io, .{});
+        defer files.deleteFile(io, file) catch {};
+        var program = try std.process.spawn(io, .{ .argv = &.{ file, "-c", "read x" }, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore });
+        defer program.kill(io);
+        if (replaced) {
+            try files.deleteFile(io, file);
+            try files.writeFile(io, .{ .sub_path = file, .data = "the next version" });
+        }
+        errdefer std.debug.print("\"{s}\", replaced: {}\n", .{ name, replaced });
+        try testing.expectEqual(is_app, (System{}).isApp(@intCast(program.id.?)));
+    }
 }
