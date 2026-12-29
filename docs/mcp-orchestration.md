@@ -118,11 +118,11 @@ result's `access_mode` says what the chat got, and `access_note` why.
 - Only you approve tool requests for the chats that a supervised chat started. It
   can deny one or stop that chat. A chat with full access can still approve.
 - While something supervised is running, an agent can't do these things with the
-  `verde` command, whichever chat runs it: a command can't prove which chat it
-  comes from, and a tool call can. The same goes for a tool call that says
-  neither its chat nor its run (see below), while something supervised runs that
-  it could come from. Besides chats that is a commit message, pull request text
-  or title that Verde has written, and a slash command.
+  `verde` command unless the command belongs to a run with full access (see
+  below). The same goes for a tool call that says neither its chat nor its run,
+  while something supervised runs that it could come from. Besides chats that is
+  a commit message, pull request text or title that Verde has written, and a
+  slash command.
 - This holds back agents that use what Verde gives them. It doesn't cover:
   - `verde-daemon pair create`. It is a program of its own that doesn't tell
     agents from you, so an agent with a shell outside its sandbox can pair a new
@@ -140,9 +140,10 @@ result's `access_mode` says what the chat got, and `access_note` why.
   process and have none; they name the conversation.
   - A number this daemon doesn't know gives supervised, for example one from
     before Verde restarted. So does a `verde` command of an agent that Verde
-    started without a number and without a conversation Verde knows.
-  - For the `verde` command every running chat on this machine counts as well, in
-    any workspace and with any agent, so prefer the tools.
+    started without a number, unless it names a conversation of OpenCode's or
+    one of Codex's that Verde knows.
+  - For a `verde` command without a number every running chat on this machine
+    counts, in any workspace and with any agent, so prefer the tools.
   - An agent you started yourself has no number, and Verde's own entry says so. It
     gets the lowest level of the running chats whose agent has no key (see below),
     and full access if none of them is supervised.

@@ -23694,9 +23694,8 @@ fn openerLimitOf(daemon: *Daemon, arena: std.mem.Allocator, marks: request_calle
     const from: Daemon.Opener = switch (try callPlace(daemon, arena, marks)) {
         .any_of => |agents| agents,
         .unknown => return .{ .level = .supervised, .reason = .unknown_key },
-        // Its run has full access: `saidAccess` settled the others. A command
-        // still counts for every running chat.
-        .run => if (overMcp(marks)) return .{ .level = .full_access, .reason = .opener } else .any,
+        // Its run has full access: `saidAccess` settled the others.
+        .run => return .{ .level = .full_access, .reason = .opener },
     };
     return .{ .level = daemon.lowestAccess(from) orelse .full_access, .reason = .unproven, .not_said = overMcp(marks) and from == .any };
 }
@@ -23726,7 +23725,8 @@ const NOTHING_SAYS_WHY: Daemon.Opener = .any;
 /// Take no lock before calling.
 fn callPlace(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.Marks) error{OutOfMemory}!Place {
     const over_mcp = overMcp(marks);
-    // Only tools carry keys, so a command could come from any running chat.
+    // Only tools carry keys, so a command without a number could come from any
+    // running chat.
     const anyone: Place = .{ .any_of = if (over_mcp) .any_without_key else .any };
     const said = marks.text(request_caller.RUN_FIELD) orelse "";
     if (agent_runs.known(said)) |run| return .{ .run = run };
@@ -23736,8 +23736,17 @@ fn callPlace(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.Ma
     if (!marks.says(request_caller.RUN_FIELD)) return if (over_mcp and !names_conversation) .{ .any_of = NOTHING_SAYS_WHY } else anyone;
     if (std.mem.eql(u8, said, agent_runs.NONE)) return anyone;
     // Codex and OpenCode have no number: the conversation says whose it is.
-    if (std.mem.eql(u8, said, agent_runs.MARKED) and (names_conversation or try namesKnownConversation(daemon, arena, marks))) return anyone;
+    // OpenCode's service has the person's own conversations as well.
+    if (std.mem.eql(u8, said, agent_runs.MARKED) and (names_conversation or onlyOpencode(marks) or try namesKnownConversation(daemon, arena, marks))) return anyone;
     return .unknown;
+}
+
+/// Whether a call's shell names conversations of OpenCode's and no others.
+fn onlyOpencode(marks: request_caller.Marks) bool {
+    var shell = std.mem.tokenizeScalar(u8, marks.text(request_caller.CONVERSATIONS_FIELD) orelse "", ' ');
+    var any = false;
+    while (shell.next()) |id| : (any = true) if (!std.mem.startsWith(u8, id, "ses_")) return false;
+    return any;
 }
 
 /// Whether a call or its shell names a conversation of a chat of Verde's, or of
@@ -24259,7 +24268,7 @@ fn deviceWorkText(daemon: *Daemon, arena: std.mem.Allocator, marks: request_call
     const from: Daemon.Opener = switch (try callPlace(daemon, arena, marks)) {
         .any_of => |agents| agents,
         .unknown => return limited_device.AGENT_UNCLEAR,
-        .run => if (overMcp(marks)) return null else .any,
+        .run => return null,
     };
     return if (daemon.mayWorkForDevice(from, false)) limited_device.AGENT_UNCLEAR else null;
 }
@@ -24323,7 +24332,7 @@ fn toolCaller(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.M
         .unknown => return if (daemon.lowestAccess(.any) == .supervised) nowhere else over,
         .run => |run| blk: {
             if (run.supervised and run.ended) return over;
-            if (!run.supervised and over_mcp) return try leftRunning(daemon, arena, marks, .{});
+            if (!run.supervised) return try leftRunning(daemon, arena, marks, .{});
             break :blk if (over_mcp) .any_without_key else .any;
         },
     };
@@ -51682,8 +51691,7 @@ test "a call without proof gets the level of the run it says it belongs to" {
 
     for (full) |number| {
         try R.expect(daemon, arena, by_hand, .{ .via_mcp = true, .agent_run = number }, null);
-        // It only ever lowers a command.
-        try R.expect(daemon, arena, by_hand, .{ .agent_run = number }, R.COMMAND);
+        try R.expect(daemon, arena, by_hand, .{ .agent_run = number }, null);
     }
     for ([_]struct { R.Says, ?[]const u8 }{
         // Nothing says why it has none.
@@ -51701,7 +51709,10 @@ test "a call without proof gets the level of the run it says it belongs to" {
         // What it says of itself besides may lower it.
         .{ .{ .via_mcp = true, .agent_run = full[0], .agent_access = "supervised" }, R.OVER },
         .{ .{ .via_mcp = true, .agent_run = full[0], .codex_call = "c-low c-low" }, R.OVER },
+        .{ .{ .agent_run = full[0], .agent_access = "supervised" }, R.OVER },
+        .{ .{ .agent_run = full[0], .agent_conversations = "c-low " }, R.OVER },
         .{ .{}, R.COMMAND },
+        .{ .{ .agent_run = agent_runs.MARKED, .agent_conversations = "ses_new " }, R.COMMAND },
         .{ .{ .agent_run = low_number }, R.COMMAND },
         .{ .{ .agent_run = R.STRANGER }, R.COMMAND },
         .{ .{ .agent_run = agent_runs.MARKED }, R.COMMAND },
@@ -51727,6 +51738,10 @@ test "a call without proof gets the level of the run it says it belongs to" {
         .{ .{ .agent_run = agent_runs.MARKED, .agent_conversations = "c-low " }, R.OVER },
         .{ .{ .agent_run = agent_runs.MARKED, .agent_conversations = "c-new c-full " }, null },
         .{ .{ .agent_run = agent_runs.MARKED, .agent_conversations = "s-full " }, null },
+        // OpenCode's service has the person's own conversations too.
+        .{ .{ .agent_run = agent_runs.MARKED, .agent_conversations = "ses_new " }, null },
+        .{ .{ .via_mcp = true, .agent_run = agent_runs.MARKED, .agent_conversations = "ses_new " }, null },
+        .{ .{ .agent_run = agent_runs.MARKED, .agent_conversations = "c-new ses_new " }, R.OVER },
     }) |case| try R.expect(daemon, arena, by_hand, case[0], case[1]);
 
     // A paired computer's agents have the numbers of that computer.
@@ -51783,6 +51798,7 @@ test "a run that works for a limited device is known by its number, also when it
         // Another's says that it isn't that one.
         for ([_][]const u8{ own_number, agent_runs.NONE }) |other|
             try std.testing.expect(!std.mem.eql(u8, limited_device.AGENT_UNCLEAR, try stops(daemon, arena, .{ .via_mcp = true, .agent_run = other })));
+        try std.testing.expect(!std.mem.eql(u8, limited_device.AGENT_UNCLEAR, try stops(daemon, arena, .{ .agent_run = own_number })));
     }
     // One that already worked for it when it began.
     const next = try t.works(arena, "next", .cursor, .supervised, "supervised");
