@@ -23777,7 +23777,7 @@ fn callPlace(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.Ma
     // Only tools carry keys, so a command without a number could come from any
     // running chat.
     const anyone: Place = .{ .any_of = if (over_mcp) .any_without_key else .any };
-    const said = marks.text(request_caller.RUN_FIELD) orelse "";
+    const said = saidRun(marks);
     if (agent_runs.known(said)) |run| return .{ .run = run };
     // A paired computer gives its agents numbers of its own.
     if (marks.says("_gateway_actor")) return anyone;
@@ -23788,6 +23788,15 @@ fn callPlace(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.Ma
     // OpenCode's service has the person's own conversations as well.
     if (std.mem.eql(u8, said, agent_runs.MARKED) and (names_conversation or onlyOpencode(marks) or try namesKnownConversation(daemon, arena, marks))) return anyone;
     return .unknown;
+}
+
+/// The number of the run a call says it belongs to, or why it has none. One
+/// OpenCode service runs everybody's conversations, with the environment of
+/// whoever started it, so a number there says nothing about this one.
+fn saidRun(marks: request_caller.Marks) []const u8 {
+    const said = marks.text(request_caller.RUN_FIELD) orelse return "";
+    if (marks.says(request_caller.OPENCODE_SESSION)) return agent_runs.NONE;
+    return if (onlyOpencode(marks)) agent_runs.MARKED else said;
 }
 
 /// Whether a call's shell names conversations of OpenCode's and no others.
@@ -23838,7 +23847,7 @@ fn saidAccess(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.M
         }
         return .over;
     }
-    if (agent_runs.known(marks.text(request_caller.RUN_FIELD) orelse "")) |run| if (run.supervised) return if (run.ended) .over else .supervised;
+    if (agent_runs.known(saidRun(marks))) |run| if (run.supervised) return if (run.ended) .over else .supervised;
     if (marks.says(request_caller.ACCESS_FIELD)) return .supervised;
     return if (!known and marks.says(codex_conversations.Call.FIELD) and call.mayBeSupervised()) .unclear else .nothing;
 }
@@ -24306,7 +24315,7 @@ fn fromLimitedDevice(daemon: *Daemon, params: std.json.Value) !bool {
 /// or it proves nothing while such a chat may be the one that calls. Take no
 /// lock before calling.
 fn deviceWorkText(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.Marks) error{OutOfMemory}!?[]const u8 {
-    const run = agent_runs.known(marks.text(request_caller.RUN_FIELD) orelse "");
+    const run = agent_runs.known(saidRun(marks));
     const run_limited = run != null and run.?.limited;
     if (!run_limited and !daemon.mayWorkForDevice(.any, true)) return null;
     if (try provenAgent(daemon, arena, marks)) |chat|
@@ -24832,8 +24841,9 @@ fn mayUseCompanion(daemon: *Daemon, arena: std.mem.Allocator, marks: request_cal
     };
 }
 
-/// Whether the agent of this companion's chat makes the call: it shows her token
-/// or her chat's key, or nothing speaks against a turn of hers that runs.
+/// Whether the agent of this companion's chat makes the call: it shows her token,
+/// her chat's key or the number of her run, or nothing speaks against a turn of
+/// hers that runs.
 fn comesFromCompanion(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.Marks, hers: chat_keys.Chat) !bool {
     var others = false;
     for ([_]?std.json.ObjectMap{ marks.first, marks.second }) |said| {
@@ -24849,13 +24859,20 @@ fn comesFromCompanion(daemon: *Daemon, arena: std.mem.Allocator, marks: request_
         if (!named.chat.eql(hers)) return false;
         if (codex_chat_keys.isOwnCall(shown.key, shown.codex_thread, shown.codex_session)) return true;
     }
+    const said = saidRun(marks);
     var turns: std.ArrayList([]const u8) = .empty;
     {
         lockDaemon(daemon);
         defer daemon.mutex.unlock();
         for (daemon.chat_turns.items) |turn| {
             if (!hers.eql(.{ .workspace_id = turn.workspace_id, .thread_id = turn.local_thread_id })) continue;
-            if (turn.agentMayRun()) try turns.append(arena, try arena.dupe(u8, turn.turn_id));
+            if (!turn.agentMayRun()) continue;
+            // An agent without a key shows the number of its run.
+            lockTurn(turn);
+            const own_run = turn.run;
+            turn.mutex.unlock();
+            if (own_run) |run| if (agent_runs.isNumber(said) and std.mem.eql(u8, &run, &agent_runs.idOf(said))) return true;
+            try turns.append(arena, try arena.dupe(u8, turn.turn_id));
         }
     }
     for (turns.items) |turn_id| if (try reportsForOwnChat(daemon, arena, marks, turn_id)) return true;
@@ -46444,6 +46461,19 @@ test "a companion's own tools work for her with any agent, and for no other chat
         try tools.none(&others);
         try tools.all(.{ "", G.no_key });
     }
+    // Pi has only the number of its run, also beside a supervised one.
+    her_turn.request.provider = .pi;
+    const N = struct {
+        fn numbered(d: *Daemon, a: std.mem.Allocator, turn: *ChatTurn) !CompanionCallTest.Marks {
+            return .{ "", try a.print("{{\"via_agent\":true,\"via_mcp\":true,\"agent_run\":\"{s}\"}}", .{try RunTest.number(d, a, turn)}) };
+        }
+    };
+    const low = try c.t.works(arena, "low", .pi, .supervised, "supervised");
+    const by_pi = try N.numbered(daemon, arena, her_turn);
+    try tools.none(&others);
+    try tools.none(&.{ try N.numbered(daemon, arena, low), .{ "", G.no_run }, .{ "", G.no_key } });
+    try tools.all(by_pi);
+    G.ends(low);
     // Codex goes on between the turns, with the chat's key.
     her_turn.request.provider = .codex;
     const codex_key = try G.codexKey(daemon, arena, her_turn);
@@ -46452,7 +46482,7 @@ test "a companion's own tools work for her with any agent, and for no other chat
     G.ends(her_turn);
     try tools.none(&others);
     try tools.none(&unplaced);
-    try tools.none(&.{.{ "", hers }});
+    try tools.none(&.{ .{ "", hers }, by_pi });
     try tools.all(.{ "", codex_key });
     try tools.all(.{ her_token, G.no_key });
     try tools.all(CompanionCallTest.person);
@@ -52190,27 +52220,38 @@ test "a supervised chat uses no tool that needs a yes without one, and nobody el
         if (turn.provider_thread_id) |old| daemon.allocator.free(old);
         turn.provider_thread_id = try daemon.allocator.dupe(u8, id);
     }
-    for ([_]struct { []const u8, bool, ?[]const u8 }{ .{ "ses_low", true, "open" }, .{ "ses_full", false, null }, .{ "ses_of_a_sub_agent", true, null } }) |case| {
-        const answer = try G.check(daemon, arena, .{ .tool = "browser_status" }, try arena.print("{{\"via_agent\":true,\"via_mcp\":true,\"opencode_session\":\"{s}\"}}", .{case[0]}));
+    // Their service may have been started by any agent, and has its number then.
+    const low_run = agent_runs.begin(.{ .supervised = true, .limited = true }).?;
+    const full_run = agent_runs.begin(.{ .supervised = false }).?;
+    const started_by = [_][]const u8{ "", try arena.print(",\"agent_run\":\"{s}\"", .{&low_run}), try arena.print(",\"agent_run\":\"{s}\"", .{&full_run}), ",\"agent_run\":\"" ++ RunTest.STRANGER ++ "\"" };
+    for ([_]struct { []const u8, bool, ?[]const u8 }{ .{ "ses_low", true, "open" }, .{ "ses_full", false, null }, .{ "ses_of_a_sub_agent", true, null } }) |case| for (started_by) |run| {
+        errdefer std.debug.print("{s}{s}\n", .{ case[0], run });
+        const answer = try G.check(daemon, arena, .{ .tool = "browser_status" }, try arena.print("{{\"via_agent\":true,\"via_mcp\":true,\"opencode_session\":\"{s}\"{s}}}", .{ case[0], run }));
         try std.testing.expectEqual(case[1], answer.supervised);
         try std.testing.expectEqualDeep(case[2], answer.chat);
-    }
+    };
     // One that no turn knows may be a command beside them, if there is one.
     G.ends(open);
-    const unknown = "{\"via_agent\":true,\"via_mcp\":true,\"opencode_session\":\"ses_of_a_command\"}";
-    try std.testing.expectEqualDeep(action_gate.Answer{}, try G.check(daemon, arena, start, unknown));
-    for ([_]?harness.Provider{ .opencode, null, .claude }) |provider| {
+    for (started_by) |run| for ([_]?harness.Provider{ .opencode, null, .claude }) |provider| {
+        errdefer std.debug.print("{?t}{s}\n", .{ provider, run });
+        const unknown = try arena.print("{{\"via_agent\":true,\"via_mcp\":true,\"opencode_session\":\"ses_of_a_command\"{s}}}", .{run});
+        try std.testing.expectEqualDeep(action_gate.Answer{}, try G.check(daemon, arena, start, unknown));
         var side: SideRun = .{ .provider = provider };
         side.begin(daemon);
         defer side.end(daemon);
         const answer = try G.check(daemon, arena, start, unknown);
         try std.testing.expectEqual(provider != .claude, answer.supervised);
         if (answer.supervised) try G.starts(answer.refusal.?, "Verde can't tell which program asks");
-        try std.testing.expectEqualDeep(action_gate.Answer{}, try G.check(daemon, arena, start, "{\"via_agent\":true,\"via_mcp\":true,\"opencode_session\":\"ses_full\"}"));
-    }
+        try std.testing.expectEqualDeep(action_gate.Answer{}, try G.check(daemon, arena, start, try arena.print("{{\"via_agent\":true,\"via_mcp\":true,\"opencode_session\":\"ses_full\"{s}}}", .{run})));
+    };
 
     // What is left over from a turn has nobody it could ask.
     G.ends(codex);
+    // The same for a command from the shell of an OpenCode conversation.
+    for (started_by) |run| {
+        errdefer std.debug.print("command{s}\n", .{run});
+        try std.testing.expectEqualDeep(action_gate.Answer{}, try G.check(daemon, arena, by_command, try arena.print("{{\"via_agent\":true,\"agent_conversations\":\"ses_full \"{s}}}", .{run})));
+    }
     try G.starts((try G.check(daemon, arena, start, codex_key)).refusal.?, "The turn that this call belongs to is over");
     try G.starts((try G.check(daemon, arena, start, claude_key)).refusal.?, "The turn that this call belongs to is over");
     // Codex works towards a goal by itself, with what the chat has.
