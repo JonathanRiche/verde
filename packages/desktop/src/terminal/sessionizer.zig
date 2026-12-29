@@ -47564,6 +47564,9 @@ test "companion decisions remote crew continuation end-to-end: offline retry, dr
     // Phase 1: resolve remote decision #1 while B is OFFLINE, and remote decision #2 while B DROPS the response.
     {
         var daemon = Daemon.initWithPrefPath(allocator, root);
+        // The news from the crew chat starts a turn of the companion here, which
+        // must not reach the Codex of whoever runs the tests.
+        daemon.test_force_chat_stub = true;
         defer daemon.deinit();
         saved_runtime_id = try arena.dupe(u8, daemon.runtime_id);
         saved_instance_id = try arena.dupe(u8, daemon.instance_id);
@@ -47658,6 +47661,7 @@ test "companion decisions remote crew continuation end-to-end: offline retry, dr
     // Phase 2: daemon A restarts from durable SQLite DB while B is online!
     {
         var daemon = Daemon.initWithPrefPath(allocator, root);
+        daemon.test_force_chat_stub = true;
         defer daemon.deinit();
         allocator.free(daemon.runtime_id);
         daemon.runtime_id = try allocator.dupe(u8, saved_runtime_id);
@@ -53670,6 +53674,9 @@ test "what a chat's earlier Codex conversations still run ends before it goes on
     try attachTestRuntimeStoreService(&daemon, db_path);
     const home = companions.HOME_WORKSPACE_ID;
     const T = struct {
+        /// No Codex that runs while the tests do ever has this number.
+        const ENDED_SERVER = std.math.maxInt(u64);
+
         /// What a turn with full access in this conversation leaves behind.
         fn ran(d: *Daemon, workspace_id: []const u8, chat: []const u8, conversation: []const u8) !void {
             const turn = try appendTestChatTurn(d, std.testing.allocator, "t", workspace_id, "/a", "t", "hi", .running, 1);
@@ -53680,7 +53687,7 @@ test "what a chat's earlier Codex conversations still run ends before it goes on
             // A chat that had the conversation before Verde started, too.
             turn.provider_thread_id = try std.testing.allocator.dupe(u8, conversation);
             var use: codex_full_access.Use = .{};
-            _ = try codex_full_access.take(1, conversation, &use, .message, true);
+            _ = try codex_full_access.take(ENDED_SERVER, conversation, &use, .message, true);
             use.sent = true;
             chatSinkThreadId(turn, conversation);
             use.release();
