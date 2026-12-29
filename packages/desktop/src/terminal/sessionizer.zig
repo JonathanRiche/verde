@@ -73,8 +73,9 @@ const tool_yes = @import("../daemon/tool_yes.zig");
 const turn_yes = @import("../daemon/turn_yes.zig");
 const chat_keys = @import("../daemon/chat_keys.zig");
 const codex_chat_keys = @import("../providers/codex_chat_keys.zig");
+const codex_commands = @import("../providers/codex_commands.zig");
 const codex_conversations = @import("../providers/codex_conversations.zig");
-const codex_commands = @import("../daemon/codex_commands.zig");
+const codex_command_chats = @import("../daemon/codex_commands.zig");
 const codex_orphans = @import("../providers/codex_orphans.zig");
 const codex_provider = @import("../providers/codex.zig");
 const codex_reviewer = @import("../providers/codex_reviewer.zig");
@@ -24317,7 +24318,8 @@ fn endedKey(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.Mar
     return .{ .chat = named.chat, .full_access = !named.supervised and savedLevel(daemon, arena, named.chat) == .full_access };
 }
 
-/// A shell of OpenCode's, of nobody knows which conversation.
+/// A shell of OpenCode's or a command of Codex's, of nobody knows which
+/// conversation.
 const SUPERVISED_SHELL: caller_check.Said.Conversation = .{ .chat = .{ .chat = null, .level = .supervised } };
 
 /// Whether a supervised chat has worked in OpenCode's service `pid` since that
@@ -24364,7 +24366,18 @@ fn callerConversation(daemon: *Daemon, arena: std.mem.Allocator, agent: ?request
         const whose = try whoseConversations(daemon, arena, &.{own}, if (shared) found.service orelse 0 else null);
         return if (whose == .no_answer) SUPERVISED_SHELL else whose;
     }
-    const whose = try whoseConversations(daemon, arena, ids.items, if (shared) found.service orelse 0 else null);
+    // And which one a command of Codex's belongs to, the time of its start says.
+    var of: []const []const u8 = ids.items;
+    if (ids.items.len > 0 or agent == null) switch (found.codex) {
+        .no => {},
+        .command => |process| switch (try codex_commands.whose(arena, process, ids.items)) {
+            .any => {},
+            .of => |own| of = own,
+            .unknown => return SUPERVISED_SHELL,
+        },
+        .left_behind => |process| if (codex_commands.mayBeLeftBySupervised(process)) return SUPERVISED_SHELL,
+    };
+    const whose = try whoseConversations(daemon, arena, of, if (shared) found.service orelse 0 else null);
     if (whose == .chat) return whose;
     // Older versions of Codex don't say whose sub-agent calls.
     if (shared and found.service == null) if (agent) |marks| if (overMcp(marks) and marks.says(codex_conversations.Call.FIELD) and
@@ -24784,7 +24797,11 @@ fn keyFitsProcess(daemon: *Daemon, arena: std.mem.Allocator, marks: request_call
     if (found.isOutOfSight()) return false;
     if (found.caller == .agent) if (found.caller.agent.chat) |own| return own.eql(chat);
     // A shell is its conversation's, whichever one the request names.
-    const by_shell = found.conversations.len > 0 or found.shells.len > 0;
+    const by_shell = found.conversations.len > 0 or found.shells.len > 0 or switch (found.codex) {
+        .no => false,
+        .command => |process| codex_commands.mayBeSupervised(process),
+        .left_behind => |process| codex_commands.mayBeLeftBySupervised(process),
+    };
     return switch (try callerConversation(daemon, arena, if (by_shell) null else marks, found)) {
         .chat => |agent| if (agent.chat) |own| own.eql(chat) else !by_shell,
         .own => true,
@@ -36444,7 +36461,7 @@ fn mayHaveUsedCodex(daemon: *Daemon, chat: codex_full_access.Owner) bool {
     lockStoreService(service);
     defer service.mutex.unlock();
     const all_of_workspace = std.mem.eql(u8, chat.workspace_id, companions.HOME_WORKSPACE_ID);
-    if (codex_commands.ran(service.store.conn, chat.workspace_id, chat.thread_id, all_of_workspace) catch return true) return true;
+    if (codex_command_chats.ran(service.store.conn, chat.workspace_id, chat.thread_id, all_of_workspace) catch return true) return true;
     // The turn that asks is in there too, without a conversation if it is new.
     const row = (service.store.conn.row(
         "select 1 from chat_turns where workspace_id=?1 and (local_thread_id=?2 or ?3) and provider='codex' and (provider_thread_id is not null or status not in ('accepted','running','waiting_approval')) limit 1",
@@ -36461,7 +36478,7 @@ fn rememberCodexCommand(daemon: *Daemon, chat: chat_keys.Chat) !void {
     defer _ = service.in_flight.fetchSub(1, .monotonic);
     lockStoreService(service);
     defer service.mutex.unlock();
-    try codex_commands.remember(service.store.conn, chat.workspace_id, chat.thread_id);
+    try codex_command_chats.remember(service.store.conn, chat.workspace_id, chat.thread_id);
 }
 
 /// After Codex couldn't be reached. Nothing outlasts a Codex that ended, but one
@@ -53563,6 +53580,90 @@ test "keys and conversations name the chat where the process serves several, and
     // A sub-agent counts for its chat, at the level it ran at.
     try codex_conversations.noteOpencode("ses_kid", "ses_open", .supervised);
     try H.is(daemon, arena, SERVICE, "{\"via_agent\":true,\"agent_conversations\":\"ses_kid \"}", H.agent("open", .supervised));
+}
+
+test "a command of Codex's counts for the conversation that started it" {
+    if (comptime !peer_process.supported) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: SwitchTest = undefined;
+    try t.start();
+    defer t.stop();
+    const daemon = &t.daemon;
+    const G = GateTest;
+    agent_runs.forgetAllForTest();
+    defer agent_runs.forgetAllForTest();
+    codex_conversations.forgetAll();
+    defer codex_conversations.forgetAll();
+    codex_commands.forgetAllForTest();
+    defer codex_commands.forgetAllForTest();
+    defer caller_check.end();
+    const full = try t.works(arena, "full", .codex, .full_access, "full_access");
+    defer G.ends(full);
+    full.provider_thread_id = try daemon.allocator.dupe(u8, "c-full");
+    try codex_conversations.note("c-full", .full_access);
+    const low = try t.works(arena, "low", .codex, .supervised, "supervised");
+    defer G.ends(low);
+    low.provider_thread_id = try daemon.allocator.dupe(u8, "c-low");
+    try codex_conversations.note("c-low", .supervised);
+
+    const full_chat: chat_keys.Chat = .{ .workspace_id = "ws", .thread_id = "full" };
+    const FULL: caller_check.Caller = .{ .agent = .{ .chat = full_chat, .level = .full_access } };
+    const LOW: caller_check.Caller = .{ .agent = .{ .chat = .{ .workspace_id = "ws", .thread_id = "low" }, .level = .supervised } };
+    const NOBODY: caller_check.Caller = .{ .agent = .{ .chat = null, .level = .supervised } };
+    const by_full = "sleep 60; true";
+    const renamed = "exec env CODEX_THREAD_ID=c-full CODEX_SESSION_ID=c-full sleep 60";
+    // The app-server as Verde starts it, with the shell of a command below it.
+    for ([_]struct { env: []const u8, command: []const u8, beside_supervised: bool, reports: ?[]const u8, caller: caller_check.Caller, fits: bool }{
+        .{ .env = "c-full", .command = by_full, .beside_supervised = false, .reports = null, .caller = FULL, .fits = true },
+        .{ .env = "c-full", .command = by_full, .beside_supervised = true, .reports = "c-full", .caller = FULL, .fits = true },
+        .{ .env = "c-low", .command = by_full, .beside_supervised = true, .reports = "c-low", .caller = LOW, .fits = false },
+        .{ .env = "c-low", .command = renamed, .beside_supervised = true, .reports = "c-low", .caller = LOW, .fits = false },
+        .{ .env = "c-low", .command = renamed, .beside_supervised = true, .reports = null, .caller = NOBODY, .fits = false },
+    }) |case| {
+        errdefer std.debug.print("{any}\n", .{case});
+        codex_commands.forgetAllForTest();
+        if (case.beside_supervised) codex_commands.noteSupervised();
+        var server = try @import("../platform/process.zig").spawn(std.testing.allocator, std.testing.io, .{
+            .argv = &.{ "/bin/sh", "-c", "export CODEX_THREAD_ID=$1 CODEX_SESSION_ID=$1; /bin/sh -c \"$2\" & echo $!; wait", "x", case.env, case.command },
+            .stdin = .ignore,
+            .stdout = .pipe,
+            .stderr = .ignore,
+            .scope = .agent,
+            .for_all_chats = true,
+        });
+        defer server.kill(std.testing.io);
+        var line: [16]u8 = undefined;
+        const len = std.c.read(server.child.stdout.?.handle, &line, line.len);
+        const pid = try std.fmt.parseInt(u32, std.mem.trimEnd(u8, line[0..@intCast(len)], "\n"), 10);
+        codex_commands.noteServer(peer_process.identify(server.processId().?).?);
+        platform_runtime.sleepMillis(170);
+        if (case.reports) |id| codex_commands.hear(try arena.print("{{\"method\":\"item/started\",\"params\":{{\"threadId\":\"{s}\",\"startedAtMs\":{d},\"item\":{{\"type\":\"commandExecution\",\"id\":\"a\"}}}}}}", .{ id, platform_runtime.unixTimestampMs() }));
+        // It says what its own environment does.
+        const named = if (case.command.ptr == by_full.ptr) case.env else "c-full";
+        const request = try std.json.parseFromSliceLeaky(std.json.Value, arena, try arena.print("{{\"id\":1,\"method\":\"chat.turn.list\",\"caller\":{{\"via_agent\":true,\"agent_run\":\"marked\",\"agent_conversations\":\"{s} \"}}}}", .{named}), .{});
+        caller_check.begin(.{ .pid = pid, .accepted = std.math.maxInt(u64) });
+        try settleCaller(daemon, arena, request_caller.marks(request));
+        try std.testing.expectEqualDeep(case.caller, caller_check.current());
+        try std.testing.expectEqual(case.fits, try keyFitsProcess(daemon, arena, request_caller.marks(request).?, full_chat));
+    }
+
+    // One whose way up to the app-server is broken.
+    const left: caller_check.Found = .{ .caller = NOBODY, .conversations = &.{"c-full"}, .codex = .{ .left_behind = peer_process.identify(peer_process.ownId()).? } };
+    for ([_]bool{ false, true }) |beside_supervised| {
+        codex_commands.forgetAllForTest();
+        // This process is older than that.
+        if (beside_supervised) codex_commands.noteSupervised();
+        caller_check.beginForTest(left);
+        try settleCaller(daemon, arena, null);
+        try std.testing.expectEqualDeep(FULL, caller_check.current());
+    }
+    var later = left;
+    later.codex.left_behind.started += 1000 * peer_process.TICKS;
+    caller_check.beginForTest(later);
+    try settleCaller(daemon, arena, null);
+    try std.testing.expectEqualDeep(NOBODY, caller_check.current());
 }
 
 test "a key fits the processes of its chat, and none of another one" {

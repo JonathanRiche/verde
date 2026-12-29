@@ -39,6 +39,7 @@ const agent_origin = @import("../platform/agent_origin.zig");
 const agent_runs = @import("../platform/agent_runs.zig");
 const own_scope = @import("../platform/own_scope.zig");
 const peer_process = @import("../platform/peer_process.zig");
+const codex_commands = @import("../providers/codex_commands.zig");
 const codex_peer = @import("../providers/codex_peer.zig");
 const opencode = @import("../providers/opencode.zig");
 const desktop_app = @import("desktop_app.zig");
@@ -117,6 +118,14 @@ pub const Found = struct {
     /// OpenCode's service. One of them is the shell, and only the service knows
     /// whose. Empty when it comes from no such shell.
     shells: []const u32 = &.{},
+    /// A program that Verde's Codex app-server runs for one of its conversations.
+    codex: union(enum) {
+        no,
+        /// The child of the app-server that it comes from, or is.
+        command: Process,
+        /// It is no longer below the app-server.
+        left_behind: Process,
+    } = .no,
     /// The conversations that the service itself was started from.
     started_from: []const []const u8 = &.{},
     /// Who it is if the conversation turns out to be none of Verde's. Null: it
@@ -686,6 +695,9 @@ const System = struct {
     fn whoseWas(_: System, pid: u32) ?agent_runs.Whose {
         return agent_runs.whoseWas(pid);
     }
+    fn codexServer(_: System) ?Process {
+        return codex_commands.serverProcess();
+    }
     fn opencodeService(_: System, arena: std.mem.Allocator) ?u32 {
         return opencode.serviceProcess(arena);
     }
@@ -756,10 +768,25 @@ fn find(system: anytype, arena: std.mem.Allocator, peer: peer_process.Peer) erro
         if (service) |index| if (index > 0 and system.opensShells(way.steps[index - 1].pid)) {
             found.shells = try belowAlloc(arena, &way, index - 1);
         };
+        if (found.service == null and found.caller == .agent) if (isOfCodex(system, &way)) {
+            if (way.whose == null)
+                found.codex = .{ .left_behind = way.steps[0] }
+            else if (system.codexServer()) |server| for (way.all(), 0..) |step, at| {
+                if (at > 0 and std.meta.eql(step, server)) found.codex = .{ .command = way.steps[at - 1] };
+            };
+        };
         // Whoever has the number by now need not be who connected.
         return if (system.isStill(peer, way.steps[0].started)) found else .unclear(.gone);
     }
     return .unclear(.gone);
+}
+
+/// Whether an app-server that this daemon started for all chats is above it, or
+/// has given it its scope.
+fn isOfCodex(system: anytype, way: *const Way) bool {
+    var buffer: [UNIT_BYTES]u8 = undefined;
+    const whose = way.whose orelse system.whoseWas((own_scope.parseUnit(system.unit(way.steps[0].pid, &buffer) orelse return false) orelse return false).pid) orelse return false;
+    return whose == .all_chats;
 }
 
 fn belowAlloc(arena: std.mem.Allocator, way: *const Way, index: usize) error{OutOfMemory}![]const u32 {
@@ -1026,6 +1053,7 @@ const Computer = struct {
     by_agent: bool = false,
     still: bool = true,
     service: ?u32 = null,
+    codex: ?u32 = null,
     /// Who holds the address for live control.
     listener: u32 = 90,
     /// Nothing can be read about it.
@@ -1076,6 +1104,10 @@ const Computer = struct {
     fn whoseWas(self: Computer, pid: u32) ?agent_runs.Whose {
         for (self.starts) |start| if (start[0] == pid) return start[1];
         return null;
+    }
+    fn codexServer(self: Computer) ?Process {
+        const found = self.row(self.codex orelse return null) orelse return null;
+        return .{ .pid = found.pid, .started = found.started };
     }
     fn opencodeService(self: Computer, _: std.mem.Allocator) ?u32 {
         return self.service;
@@ -1480,6 +1512,52 @@ test "marks in the environment place what nothing else does" {
     try testing.expectEqualDeep(@as([]const []const u8, &.{"c-1"}), shared.conversations);
     computer.by_agent = true;
     try testing.expectEqual(Caller{ .unclear = .detached }, computer.ask(703));
+}
+
+test "a command of Codex's is known by the child of the app-server it comes from" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const SCOPE = "verde-agent-500.scope";
+    var computer: Computer = .{
+        .scopes = true,
+        .codex = 501,
+        .starts = &.{ .{ 500, .all_chats }, .{ 600, .opencode_service } },
+        .more = &.{
+            // A launcher, and Codex below it.
+            .{ .pid = 500, .parent = 100, .started = 5000, .unit = SCOPE },
+            .{ .pid = 501, .parent = 500, .started = 5001, .unit = SCOPE },
+            .{ .pid = 510, .parent = 501, .started = 5100, .unit = SCOPE },
+            .{ .pid = 511, .parent = 510, .started = 5110, .unit = SCOPE },
+            .{ .pid = 512, .parent = 511, .started = 5120, .unit = SCOPE },
+            .{ .pid = 520, .parent = 10, .started = 5200, .unit = SCOPE },
+            .{ .pid = 521, .parent = 520, .started = 5210, .unit = SCOPE },
+            .{ .pid = 610, .parent = 10, .started = 6100, .unit = "verde-agent-600.scope" },
+            .{ .pid = 710, .parent = 10, .started = 7100, .unit = "verde-agent-700.scope" },
+        },
+    };
+    const command: @FieldType(Found, "codex") = .{ .command = .{ .pid = 510, .started = 5100 } };
+    for ([_]struct { u32, @FieldType(Found, "codex") }{
+        .{ 510, command },
+        .{ 511, command },
+        .{ 512, command },
+        // Codex itself, and what started it.
+        .{ 501, .no },
+        .{ 500, .no },
+        .{ 520, .{ .left_behind = .{ .pid = 520, .started = 5200 } } },
+        .{ 521, .{ .left_behind = .{ .pid = 521, .started = 5210 } } },
+        // Another service's, and one of a daemon before this one.
+        .{ 610, .no },
+        .{ 710, .no },
+    }) |case| {
+        errdefer std.debug.print("{d}\n", .{case[0]});
+        const found = try computer.look(arena, case[0]);
+        try testing.expectEqualDeep(SUPERVISED, found.caller);
+        try testing.expectEqualDeep(case[1], found.codex);
+    }
+    // Its process isn't known.
+    computer.codex = null;
+    try testing.expectEqualDeep(@FieldType(Found, "codex").no, (try computer.look(arena, 511)).codex);
 }
 
 test "a conversation says whose a call through OpenCode's service is" {

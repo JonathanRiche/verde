@@ -167,7 +167,7 @@ pub fn ownId() u32 {
 }
 
 /// Linux counts starts in hundredths of a second for every program.
-const TICKS = 100;
+pub const TICKS = 100;
 
 /// The present, counted like `Process.started`.
 fn now() u64 {

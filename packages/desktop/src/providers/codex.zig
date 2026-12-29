@@ -6,6 +6,7 @@ const provider_diagnostics = @import("diagnostics.zig");
 const chat_temp = @import("chat_temp.zig");
 const codex_agents = @import("codex_agents.zig");
 const codex_chat_keys = @import("codex_chat_keys.zig");
+const codex_commands = @import("codex_commands.zig");
 const codex_conversations = @import("codex_conversations.zig");
 const codex_full_access = @import("codex_full_access.zig");
 const codex_launch = @import("codex_launch.zig");
@@ -1578,6 +1579,7 @@ pub const Client = struct {
                     break :listening;
                 }
                 shared_server_state.server_process = server;
+                codex_commands.noteServer(.{ .pid = server.pid, .started = server.started });
                 shared_server_state.holder_unknown.store(false, .release);
                 const url = try std.fmt.bufPrint(&shared_server_state.url_bytes, "ws://127.0.0.1:{d}", .{port});
                 shared_server_state.url_len = url.len;
@@ -3173,6 +3175,9 @@ pub const Client = struct {
         request: provider_types.SendPromptRequest,
     ) ![]u8 {
         const level = conversationLevel(request);
+        // What else runs supervised here, such as a title, gets no yes to
+        // anything, and its sandbox lets nothing call.
+        if (level == .supervised and chatKeyTurn(request) != null) codex_commands.noteSupervised();
         try noteConversation(thread_id, level);
         // A title has no sub-agents. Whether a chat has a key was settled when
         // it was loaded.
@@ -3757,6 +3762,7 @@ pub const Client = struct {
     ) !struct { text: []u8, refused: bool } {
         try noteConversation(thread_id, if (request.supervised) .supervised else .full_access);
         if (request.supervised) codex_conversations.noteSupervisedWithoutKey();
+        if (request.supervised) codex_commands.noteSupervised();
         const id = try self.sendReviewStartRequest(thread_id, request.args);
         // Codex waits for an answer to what it asks, which older versions do
         // here. A command can't show a card.
@@ -4127,7 +4133,10 @@ pub const Client = struct {
                     allocator.free(frame.payload);
                     return error.ConnectionClosed;
                 },
-                .text => return frame.payload,
+                .text => {
+                    codex_commands.hear(frame.payload);
+                    return frame.payload;
+                },
                 else => {
                     allocator.free(frame.payload);
                     return error.UnexpectedWebSocketFrame;
@@ -4161,7 +4170,10 @@ pub const Client = struct {
                     allocator.free(frame.payload);
                     return error.ConnectionClosed;
                 },
-                .text => return frame.payload,
+                .text => {
+                    codex_commands.hear(frame.payload);
+                    return frame.payload;
+                },
                 else => {
                     allocator.free(frame.payload);
                     return error.UnexpectedWebSocketFrame;
@@ -4554,6 +4566,7 @@ fn ownedServerAccess(
 fn forgetSocketTokenLocked() void {
     codex_chat_keys.forgetAll();
     codex_conversations.forgetAll();
+    codex_commands.forgetAll();
     std.crypto.secureZero(u8, &shared_server_state.socket_token);
     shared_server_state.socket_locked = false;
     shared_server_state.server_process = null;
@@ -7287,6 +7300,7 @@ fn handleApprovalRequest(self: *Client, sort: ApprovalSort, root: std.json.Value
         break :blk try askPerson(self, request_id, request, details, if (sort == .permissions) null else row);
     } else .deny;
 
+    if (decision == .approve and sort != .file_change) if (getOptionalObjectString(params, "threadId")) |conversation| codex_commands.noteAnswer(conversation);
     // Codex takes any other answer to this one as a no.
     if (sort == .permissions) return respondToServerRequest(request_id, self, codex_approval.grant(params, decision));
     try respondToServerRequest(request_id, self, .{
@@ -12094,6 +12108,9 @@ test "Verde remembers what level a Codex chat ran at, and whether without a key"
         var t: ChatKeyTest = .{ .codex = .{ .version = if (keyed) "0.146.0" else "0.145.9" } };
         try t.start(true);
         defer t.stop();
+        codex_commands.forgetAllForTest();
+        defer codex_commands.forgetAllForTest();
+        const later: codex_commands.Process = .{ .pid = 1, .started = std.math.maxInt(u32) };
         const stranger: codex_conversations.Call = .{ .thread = "somebody" };
         const run = struct {
             fn run(test_: *ChatKeyTest, thread_id: ?[]const u8, mode: provider_types.SandboxMode) !void {
@@ -12113,12 +12130,17 @@ test "Verde remembers what level a Codex chat ran at, and whether without a key"
         std.testing.allocator.free(title.thread_id);
         std.testing.allocator.free(title.reply_text);
         try std.testing.expect((codex_conversations.Call{ .thread = "c-1" }).level() == .supervised and !stranger.mayBeSupervised());
+        // Nor can it make a command of another one unclear.
+        try std.testing.expect(!codex_commands.mayBeSupervised(later) and !codex_commands.mayBeLeftBySupervised(later));
         try run(&t, "c-0", .workspace_write);
+        try std.testing.expectEqual(builtin.os.tag == .linux, codex_commands.mayBeSupervised(later));
         try std.testing.expect(boss.level() == .supervised);
         try std.testing.expectEqual(!keyed, stranger.mayBeSupervised());
         // All of it is over with the app-server.
         try adoptOwnedServerForTest(t.server.url, &t.token);
         try std.testing.expect(boss.level() == null and !stranger.mayBeSupervised());
+        try std.testing.expect(!codex_commands.mayBeSupervised(later));
+        try std.testing.expectEqual(builtin.os.tag == .linux, codex_commands.mayBeLeftBySupervised(later));
     }
 }
 
