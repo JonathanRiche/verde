@@ -1074,7 +1074,7 @@ pub const Client = struct {
         // What it does after the turn gets no more than the turn had. One that a
         // supervised turn left at work gets no more from being seen, only from
         // new work (`linkChildSubagent`).
-        if (descends and sessions.level == .supervised) try codex_conversations.noteOpencode(session_id, sessions.session_id, .supervised);
+        if (descends) try if (sessions.level == .supervised) codex_conversations.noteOpencode(session_id, sessions.session_id, .supervised) else codex_conversations.noteSeen(session_id);
         const owned_id = try sessions.allocator.dupe(u8, session_id);
         errdefer sessions.allocator.free(owned_id);
         try sessions.descends.put(sessions.allocator, owned_id, descends);

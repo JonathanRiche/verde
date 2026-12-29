@@ -34,6 +34,9 @@ const Entry = struct {
 var mutex: Mutex = .{};
 var entries: std.ArrayList(Entry) = .empty;
 const allocator = std.heap.page_allocator;
+/// Hashes of OpenCode's sub-agents that work for a chat with full access. Never
+/// freed: a number for each.
+var full_access_subagents: std.AutoHashMapUnmanaged(u64, void) = .empty;
 /// Whether a supervised chat has run here without a key.
 var supervised_without_key = false;
 
@@ -55,7 +58,7 @@ pub fn note(id: []const u8, level: Level) error{ OutOfMemory, InvalidId }!void {
 /// is the conversation of that turn.
 pub fn noteOpencode(id: []const u8, chat: []const u8, level: Level) error{OutOfMemory}!void {
     // One Verde doesn't know is none of a supervised chat's.
-    if (level == .full_access and (Call{ .thread = id }).level() == null) return;
+    if (level == .full_access and (Call{ .thread = id }).level() == null) return noteSeen(id);
     note(id, level) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory;
     mutex.lock();
     defer mutex.unlock();
@@ -63,6 +66,22 @@ pub fn noteOpencode(id: []const u8, chat: []const u8, level: Level) error{OutOfM
     // OpenCode's ids always fit. Part of one names no chat, so it gives less.
     entry.chat_len = @intCast(@min(chat.len, MAX_ID_LEN));
     @memcpy(entry.chat_buffer[0..entry.chat_len], chat[0..entry.chat_len]);
+}
+
+/// Call when a sub-agent of a chat with full access is seen. It says nothing
+/// about its level, only that Verde knows whose it is.
+pub fn noteSeen(id: []const u8) error{OutOfMemory}!void {
+    mutex.lock();
+    defer mutex.unlock();
+    try full_access_subagents.put(allocator, std.hash.Wyhash.hash(0, id), {});
+}
+
+/// Whether Verde knows whose conversation this is, but for the chats in its store.
+pub fn knows(id: []const u8) bool {
+    if ((Call{ .thread = id }).level() != null) return true;
+    mutex.lock();
+    defer mutex.unlock();
+    return full_access_subagents.contains(std.hash.Wyhash.hash(0, id));
 }
 
 /// The conversation of the chat that OpenCode's sub-agent `id` belongs to, in
@@ -219,6 +238,7 @@ test "a Codex call has the level of the conversation it names" {
     var buffer: [MAX_ID_LEN]u8 = undefined;
     try std.testing.expectEqualStrings("ses_chat", opencodeChat("ses_kid", &buffer).?);
     try std.testing.expect(opencodeChat("ses_other", &buffer) == null);
+    try std.testing.expect(knows("ses_other") and knows("ses_kid") and !knows("ses_nobody"));
     forgetOpencodeForTest();
 
     // The last turn decides.

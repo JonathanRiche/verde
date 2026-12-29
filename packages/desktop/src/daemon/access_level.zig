@@ -6,9 +6,12 @@
 //! - A chat proven to be the caller (chat_keys.zig, caller_token.zig) gives the
 //!   level its running turn has, which may be lower than the one saved with it.
 //! - A key that proves nothing (any more) gives supervised.
-//! - An agent that has no key to show could be any running chat without one,
-//!   so it gives the lowest level among those, and full access when there is
-//!   none. For a command an agent runs that is every running chat.
+//! - An agent that has no key to show says which run it belongs to
+//!   (platform/agent_runs.zig) and gives the level of that. A run nobody knows
+//!   gives supervised. For a command, the running chats count as well.
+//! - One that Verde didn't start gives the lowest level among the running chats
+//!   without a key, and full access when there is none. A tool call that doesn't
+//!   say whether Verde started it gives the lowest among all of them.
 //! - An agent may ask for less, never for more.
 //! - Verde can't make every provider's agent ask before it acts. A chat that
 //!   would have to be supervised is not opened with one of the others.
@@ -108,6 +111,13 @@ pub const Reason = enum {
 pub const Limit = struct {
     level: Level,
     reason: Reason,
+    /// Verde's own `verde` entry would have said which run the call belongs to.
+    not_said: bool = false,
+
+    /// Ends a text about a level that is only a guess: how to be told apart.
+    fn hint(self: Limit) []const u8 {
+        return if (self.level == .supervised and self.not_said) " So that Verde can tell, use the `verde` entry that Verde installs (Settings) in this agent's configuration." else "";
+    }
 
     /// Begins the way out in a refusal: a level that is only a guess passes.
     fn retry(self: Limit) []const u8 {
@@ -124,6 +134,9 @@ pub const Grant = struct {
     /// Whether the level has to be written down: a chat without one has full
     /// access, and stays without one unless somebody named it.
     named: bool,
+    /// Supervised only because Verde can't tell who opens it: the person has to
+    /// hear of that.
+    unclear: bool = false,
 
     pub fn stored(self: Grant) ?[]const u8 {
         return if (self.named) @tagName(self.level) else null;
@@ -141,15 +154,15 @@ pub fn decide(arena: std.mem.Allocator, limit: Limit, asked: ?Level, provider: [
     const why = limit.reason.sentence(limit.level);
     if (asked == .full_access and limit.level == .supervised) return .{ .refused = try std.fmt.allocPrint(
         arena,
-        "No chat was opened: it can't have full access, {s}. Leave access_mode out for a supervised chat, {s}or ask the user to open this one.",
-        .{ why, limit.retry() },
+        "No chat was opened: it can't have full access, {s}. Leave access_mode out for a supervised chat, {s}or ask the user to open this one.{s}",
+        .{ why, limit.retry(), limit.hint() },
     ) };
     const level = asked orelse limit.level;
     if (level == .supervised and !asksFirstNamed(provider)) return .{ .refused = try std.fmt.allocPrint(
         arena,
         "No chat was opened: it would have to be supervised, {s}, and Verde can't make {s} ask before it acts. " ++
-            "Use " ++ ASKING_PROVIDERS ++ ", {s}or ask the user to open this one.",
-        .{ if (limit.level == .supervised) why else "as you asked", provider, limit.retry() },
+            "Use " ++ ASKING_PROVIDERS ++ ", {s}or ask the user to open this one.{s}",
+        .{ if (limit.level == .supervised) why else "as you asked", provider, limit.retry(), limit.hint() },
     ) };
     return .{ .granted = .{
         .level = level,
@@ -157,11 +170,12 @@ pub fn decide(arena: std.mem.Allocator, limit: Limit, asked: ?Level, provider: [
             "Supervised, as you asked."
         else switch (level) {
             .full_access => try std.fmt.allocPrint(arena, "Full access, {s}.", .{why}),
-            .supervised => try std.fmt.allocPrint(arena, "Supervised, {s}.{s}", .{
-                why, if (limit.reason == .unproven) " The user can change this chat's access." else "",
+            .supervised => try std.fmt.allocPrint(arena, "Supervised, {s}.{s}{s}", .{
+                why, if (limit.reason != .opener) " The user can change this chat's access." else "", limit.hint(),
             }),
         },
         .named = asked != null or level == .supervised,
+        .unclear = asked == null and level == .supervised and limit.reason != .opener,
     } };
 }
 
@@ -236,8 +250,13 @@ test "an agent's chat gets its opener's level or less, never more" {
         try testing.expectEqualStrings("supervised", (try decide(arena, full, .supervised, "claude")).granted.stored().?);
 
         const supervised: Limit = .{ .level = .supervised, .reason = reason };
-        for ([_]?Level{ null, .supervised }) |asked|
-            try testing.expectEqualStrings("supervised", (try decide(arena, supervised, asked, "codex")).granted.stored().?);
+        for ([_]?Level{ null, .supervised }) |asked| {
+            const grant = (try decide(arena, supervised, asked, "codex")).granted;
+            try testing.expectEqualStrings("supervised", grant.stored().?);
+            // Nobody named it, and nobody is known to have it.
+            try testing.expectEqual(asked == null and reason != .opener, grant.unclear);
+        }
+        try testing.expect(!same.unclear);
         try expectRefused(try decide(arena, supervised, .full_access, "claude"), "can't have full access");
     }
 }

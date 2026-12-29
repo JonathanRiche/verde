@@ -118,11 +118,11 @@ result's `access_mode` says what the chat got, and `access_note` why.
 - Only you approve tool requests for the chats that a supervised chat started. It
   can deny one or stop that chat. A chat with full access can still approve.
 - While something supervised is running, an agent can't do these things with the
-  `verde` command, whichever chat runs it: a command can't say which chat it
-  comes from, and a tool call can. The same goes for a tool call that doesn't say
-  it, while something supervised runs that it could come from. Besides chats that
-  is a commit message, pull request text or title that Verde has written, and a
-  slash command.
+  `verde` command, whichever chat runs it: a command can't prove which chat it
+  comes from, and a tool call can. The same goes for a tool call that says
+  neither its chat nor its run (see below), while something supervised runs that
+  it could come from. Besides chats that is a commit message, pull request text
+  or title that Verde has written, and a slash command.
 - This holds back agents that use what Verde gives them. It doesn't cover:
   - `verde-daemon pair create`. It is a program of its own that doesn't tell
     agents from you, so an agent with a shell outside its sandbox can pair a new
@@ -131,13 +131,34 @@ result's `access_mode` says what the chat got, and `access_note` why.
 - Verde can't make Pi and custom agents ask before they act. Where a chat would
   have to be supervised, these are refused rather than opened as supervised in
   name only. OpenCode is refused there as well.
-- An agent whose chat Verde can't tell gets the lowest level of the running
-  chats it could be. Over MCP these are the chats whose agent has no key (see
-  below). For the `verde` command, which never carries one, it is every running
-  chat on this machine, in any workspace and with any agent, so prefer the
-  tools. A chat counts until its agent has ended, also after Stop. If none of
-  them is supervised, the new chat has full access. A key of a turn that is over
-  gives supervised.
+- Every agent that Verde starts gets a random number for its run in the
+  environment variable `VERDE_AGENT_RUN`, and everything it starts inherits it.
+  The `verde` entries that Verde installs pass the number on, and so do
+  `verde mcp` and the `verde` command. An agent whose chat Verde can't tell gets
+  the level of its run, also when that has ended. The number says nothing about
+  which chat it is, and approves nothing. Codex and OpenCode run all chats in one
+  process and have none; they name the conversation.
+  - A number this daemon doesn't know gives supervised, for example one from
+    before Verde restarted. So does a `verde` command of an agent that Verde
+    started without a number and without a conversation Verde knows.
+  - For the `verde` command every running chat on this machine counts as well, in
+    any workspace and with any agent, so prefer the tools.
+  - An agent you started yourself has no number, and Verde's own entry says so. It
+    gets the lowest level of the running chats whose agent has no key (see below),
+    and full access if none of them is supervised.
+  - A tool call through an entry you wrote yourself, which passes on no number,
+    gets the lowest level of all running chats, and full access if none is
+    supervised. Use the entry Verde installs (Settings), or add the header
+    `X-Verde-Agent-Run` with the variable's value and the header
+    `X-Verde-Passes-Agent-Run: 1`. A `verde mcp` entry passes the number on by
+    itself where the agent hands its environment on.
+  - Antigravity can't put a variable into a header. With an entry of its own, and
+    without the chat's key, it counts like an entry you wrote.
+  - A chat counts until its agent has ended, also after Stop. A key of a turn that
+    is over gives supervised.
+- If a new chat is supervised only because Verde can't tell who opened it, the
+  `access_note` says so, and the chat says it to you once, in its first turn. You
+  can change the level in the chat's access menu.
 - The new chats of a schedule or routine keep the level its maker had. They
   become supervised for good when a supervised agent changes what the schedule
   does: its prompt, workspace, provider or model. Its name, its time and whether
@@ -189,7 +210,8 @@ poses as the user (`daemon/approval_policy.zig`) or one started in a terminal.
 
 What a supervised chat leaves running keeps its level when the turn has ended,
 for Verde's tools and for the `verde` command. An agent's process says what its
-turn had. So does one beside the turns, such as for a title or a slash command.
+turn had, and the number of its run stands for it. So does one beside the turns,
+such as for a title or a slash command. Verde keeps the numbers in memory.
 Codex and OpenCode run all chats in one process, so there Verde goes by
 the conversation they name in a call and in each shell. A tool call that a
 command makes through `verde mcp` counts like a command. This only ever gives an
