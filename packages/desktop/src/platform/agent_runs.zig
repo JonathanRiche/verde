@@ -13,10 +13,17 @@
 //! Codex and OpenCode run the agents of all chats in one process, which gets no
 //! number: their calls name the conversation instead.
 //!
-//! Only hashes are kept, in memory, so a restarted daemon knows none.
+//! Next to it the daemon keeps which processes it started and for whom, so that
+//! it can tell from a process itself which run it belongs to
+//! (daemon/caller_check.zig). That does name the chat.
+//!
+//! Only hashes of the numbers are kept, in memory, so a restarted daemon knows
+//! none.
 
 const std = @import("std");
 const Mutex = @import("fair_mutex.zig").Mutex;
+const peer_process = @import("peer_process.zig");
+const Chat = @import("../daemon/caller_token.zig").Caller;
 const secret_pieces = @import("../daemon/secret_pieces.zig");
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -52,6 +59,8 @@ const MAX_RUNS = 4096;
 const Entry = struct {
     id: Id,
     run: Run,
+    /// Null when it isn't known. The strings are its own.
+    chat: ?Chat = null,
     probes: secret_pieces.Probes(SECRET_BYTES * 2),
 };
 
@@ -69,21 +78,31 @@ pub threadlocal var current: ?Number = null;
 /// had: what that agent calls then counts as from an unknown one. Pair with
 /// `end`.
 pub fn begin(run: Run) ?Number {
+    return beginFor(null, run);
+}
+
+/// The same with the chat that the agent works for.
+pub fn beginFor(chat: ?Chat, run: Run) ?Number {
     var secret: [SECRET_BYTES]u8 = undefined;
     defer std.crypto.secureZero(u8, &secret);
     std.Io.Threaded.global_single_threaded.io().randomSecure(&secret) catch return null;
     const number: Number = (PREFIX ++ std.fmt.bytesToHex(secret, .lower)).*;
+    const own_chat: ?Chat = if (chat) |named| copy(allocator, named) catch return null else null;
     mutex.lock();
     defer mutex.unlock();
-    entries.ensureUnusedCapacity(allocator, 1) catch return null;
+    entries.ensureUnusedCapacity(allocator, 1) catch {
+        if (own_chat) |named| free(named);
+        return null;
+    };
     if (entries.items.len >= MAX_RUNS) {
         const index = for (entries.items, 0..) |entry, index| {
             if (entry.run.ended) break index;
         } else 0;
         const forgotten = entries.orderedRemove(index);
         secret_pieces.forget(&forgotten.probes);
+        if (forgotten.chat) |named| free(named);
     }
-    entries.appendAssumeCapacity(.{ .id = idOf(&number), .run = run, .probes = secret_pieces.remember(SECRET_BYTES * 2, number[PREFIX.len..]) });
+    entries.appendAssumeCapacity(.{ .id = idOf(&number), .run = run, .chat = own_chat, .probes = secret_pieces.remember(SECRET_BYTES * 2, number[PREFIX.len..]) });
     return number;
 }
 
@@ -110,6 +129,79 @@ pub fn known(text: []const u8) ?Run {
     return if (findLocked(idOf(text))) |entry| entry.run else null;
 }
 
+/// A run with its chat, in `arena`. Null for one that isn't known (any more).
+pub fn ofId(arena: std.mem.Allocator, id: Id) error{OutOfMemory}!?struct { run: Run, chat: ?Chat } {
+    mutex.lock();
+    defer mutex.unlock();
+    const entry = findLocked(id) orelse return null;
+    return .{ .run = entry.run, .chat = if (entry.chat) |chat| try copy(arena, chat) else null };
+}
+
+fn copy(into: std.mem.Allocator, chat: Chat) error{OutOfMemory}!Chat {
+    const workspace_id = try into.dupe(u8, chat.workspace_id);
+    errdefer into.free(workspace_id);
+    return .{ .workspace_id = workspace_id, .thread_id = try into.dupe(u8, chat.thread_id) };
+}
+
+fn free(chat: Chat) void {
+    allocator.free(chat.workspace_id);
+    allocator.free(chat.thread_id);
+}
+
+/// Whose work a process does that this daemon started.
+pub const Whose = union(enum) {
+    /// An agent's. Null when its run has no number.
+    run: ?Id,
+    /// A server that runs the agents of all chats.
+    all_chats,
+    /// A terminal or a command of the person's.
+    person,
+};
+
+const Start = struct { process: peer_process.Process, whose: Whose };
+
+/// Oldest first, under `mutex`.
+var starts: std.ArrayList(Start) = .empty;
+
+/// This daemon has just started `pid`, its own child. Best effort: one that
+/// isn't noted is nobody's.
+pub fn noteStart(pid: u32, whose: Whose) void {
+    const process = peer_process.identify(pid) orelse return;
+    mutex.lock();
+    defer mutex.unlock();
+    if (starts.items.len >= MAX_RUNS) {
+        // What one of them left running still leads to it, so those that run
+        // stay, and then the later ones.
+        const index = for (starts.items, 0..) |start, index| {
+            const now = peer_process.identify(start.process.pid);
+            if (now == null or now.?.started != start.process.started) break index;
+        } else 0;
+        _ = starts.orderedRemove(index);
+    }
+    starts.append(allocator, .{ .process = process, .whose = whose }) catch {};
+}
+
+/// Null for a process that this daemon didn't start itself.
+pub fn whoseIs(process: peer_process.Process) ?Whose {
+    mutex.lock();
+    defer mutex.unlock();
+    for (starts.items) |start| if (std.meta.eql(start.process, process)) return start.whose;
+    return null;
+}
+
+/// By the number alone, for a scope that is named after it and outlives it.
+/// Null also when several processes had that number.
+pub fn whoseWas(pid: u32) ?Whose {
+    mutex.lock();
+    defer mutex.unlock();
+    var found: ?Whose = null;
+    for (starts.items) |start| if (start.process.pid == pid) {
+        if (found != null) return null;
+        found = start.whose;
+    };
+    return found;
+}
+
 pub fn idOf(text: []const u8) Id {
     var id: Id = undefined;
     Sha256.hash(text, &id, .{});
@@ -131,8 +223,12 @@ fn findLocked(id: Id) ?*Entry {
 pub fn forgetAllForTest() void {
     mutex.lock();
     defer mutex.unlock();
-    for (entries.items) |entry| secret_pieces.forget(&entry.probes);
+    for (entries.items) |entry| {
+        secret_pieces.forget(&entry.probes);
+        if (entry.chat) |chat| free(chat);
+    }
     entries.clearRetainingCapacity();
+    starts.clearRetainingCapacity();
 }
 
 const testing = std.testing;
@@ -172,4 +268,39 @@ test "without room the oldest that has ended goes first" {
     _ = begin(.{ .supervised = false }).?;
     try testing.expect(known(&first) == null);
     try testing.expectEqual(MAX_RUNS, entries.items.len);
+}
+
+test "a run keeps the chat it was begun for" {
+    forgetAllForTest();
+    defer forgetAllForTest();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var thread = "thread-1".*;
+    const chat: Chat = .{ .workspace_id = "ws", .thread_id = &thread };
+    const one = beginFor(chat, .{ .supervised = false }).?;
+    const other = begin(.{ .supervised = true }).?;
+    @memset(&thread, 'x');
+    const found = (try ofId(arena, idOf(&one))).?;
+    try testing.expect(!found.run.supervised and found.chat.?.eql(.{ .workspace_id = "ws", .thread_id = "thread-1" }));
+    try testing.expect((try ofId(arena, idOf(&other))).?.chat == null);
+    try testing.expect(try ofId(arena, idOf("unknown")) == null);
+}
+
+test "a process that was started here is known by number and start" {
+    if (comptime !peer_process.supported) return error.SkipZigTest;
+    forgetAllForTest();
+    defer forgetAllForTest();
+    const own = peer_process.identify(peer_process.ownId()).?;
+    try testing.expect(whoseIs(own) == null and whoseWas(own.pid) == null);
+    noteStart(own.pid, .all_chats);
+    try testing.expectEqual(Whose.all_chats, whoseIs(own).?);
+    try testing.expectEqual(Whose.all_chats, whoseWas(own.pid).?);
+    // Somebody else has the number by now.
+    try testing.expect(whoseIs(.{ .pid = own.pid, .started = own.started + 1 }) == null);
+    noteStart(own.pid, .person);
+    try testing.expect(whoseWas(own.pid) == null);
+    // There is no such process.
+    noteStart(std.math.maxInt(i32), .person);
+    try testing.expect(whoseWas(std.math.maxInt(i32)) == null);
 }

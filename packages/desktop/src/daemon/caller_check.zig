@@ -5,7 +5,10 @@
 //! up through its parents until it is clear whose it is, at most to the daemon:
 //! the desktop app often starts the daemon, so what is above it says nothing
 //! about an agent below. Only processes known by their number and start time
-//! settle anything. A name never does, since any program can have it.
+//! settle anything (platform/agent_runs.zig keeps those that the daemon has
+//! started). A name never does, since any program can have it. An agent has a
+//! systemd scope of its own where there is one, and what it leaves behind stays
+//! in that.
 //!
 //! There is no error and no optional here, so nothing can be caught or unwrapped
 //! into "the person": whatever goes wrong ends in `unclear`. Ask one of the four
@@ -20,6 +23,7 @@ const builtin = @import("builtin");
 const access_level = @import("access_level.zig");
 const chat_keys = @import("chat_keys.zig");
 const agent_origin = @import("../platform/agent_origin.zig");
+const agent_runs = @import("../platform/agent_runs.zig");
 const own_scope = @import("../platform/own_scope.zig");
 const peer_process = @import("../platform/peer_process.zig");
 
@@ -28,10 +32,24 @@ const Process = peer_process.Process;
 /// Who sent the request this thread answers. Found once, when it came in.
 /// Strings live as long as the request.
 pub fn current() Caller {
-    return answering orelse .{ .unclear = .no_request };
+    return if (answering) |request| request.found.caller else .{ .unclear = .no_request };
 }
 
-threadlocal var answering: ?Caller = null;
+/// The run of the agent that sent it (platform/agent_runs.zig), if it has one.
+pub fn currentRun() ?agent_runs.Id {
+    return if (answering) |request| request.found.run else null;
+}
+
+const Found = struct {
+    caller: Caller,
+    run: ?agent_runs.Id = null,
+
+    fn unclear(why: Why) Found {
+        return .{ .caller = .{ .unclear = why } };
+    }
+};
+
+threadlocal var answering: ?struct { found: Found, memory: std.heap.ArenaAllocator } = null;
 
 pub const Why = enum {
     /// It ended before it could be looked at.
@@ -46,7 +64,9 @@ pub const Why = enum {
     own_daemon,
     /// It came over the network address, and nobody was found behind it.
     network,
-    /// Verde's app or gateway, or a program with somebody else's marks.
+    /// Verde's app or gateway, which don't identify themselves yet.
+    not_registered,
+    /// A program that carries somebody else's marks.
     passed_on,
     /// This thread answers no request.
     no_request,
@@ -123,11 +143,17 @@ pub const Caller = union(enum) {
 /// Finds out who is at the other end, for the request that this thread answers
 /// next. Every connection brings one request. Pair with `end`.
 pub fn begin(peer: peer_process.Peer) void {
-    answering = null;
-    answering = if (comptime peer_process.supported) find(System{}, peer) else .{ .unclear = .no_answer };
+    end();
+    var memory: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    const found = if (comptime peer_process.supported)
+        find(System{}, memory.allocator(), peer) catch Found.unclear(.no_answer)
+    else
+        Found.unclear(.no_answer);
+    answering = .{ .found = found, .memory = memory };
 }
 
 pub fn end() void {
+    if (answering) |request| request.memory.deinit();
     answering = null;
 }
 
@@ -155,6 +181,13 @@ const System = struct {
     fn passesOn(_: System, pid: u32) bool {
         return isAppOrGateway(pid);
     }
+    fn whoseIs(_: System, process: Process) ?agent_runs.Whose {
+        return agent_runs.whoseIs(process);
+    }
+    /// By the number in the name of a scope.
+    fn whoseWas(_: System, pid: u32) ?agent_runs.Whose {
+        return agent_runs.whoseWas(pid);
+    }
     fn givesScopes(_: System) bool {
         return own_scope.childrenGetScopes();
     }
@@ -170,6 +203,8 @@ const Way = struct {
     len: usize = 0,
     /// It ended at the daemon.
     to_daemon: bool = false,
+    /// It ended at a process that the daemon has started for somebody.
+    whose: ?agent_runs.Whose = null,
     /// An agent CLI is on it.
     past_agent_cli: bool = false,
 
@@ -178,26 +213,23 @@ const Way = struct {
     }
 };
 
-fn find(system: anytype, peer: peer_process.Peer) Caller {
-    const pid = peer.pid orelse return .{ .unclear = .no_answer };
-    if (pid == 0) return .{ .unclear = .other_system };
-    if (pid == system.ownId()) return .{ .unclear = .own_daemon };
+fn find(system: anytype, arena: std.mem.Allocator, peer: peer_process.Peer) error{OutOfMemory}!Found {
+    const pid = peer.pid orelse return .unclear(.no_answer);
+    if (pid == 0) return .unclear(.other_system);
+    if (pid == system.ownId()) return .unclear(.own_daemon);
     // Again if a parent ended on the way: then its children have another one.
-    const found: Caller = for (0..3) |_| {
+    for (0..3) |_| {
         var way: Way = .{};
         climb(system, pid, &way) catch |err| switch (err) {
             error.Moved => continue,
-            error.Ended => break .{ .unclear = .gone },
-            error.NoAnswer => break .{ .unclear = .no_answer },
+            error.Ended => return .unclear(.gone),
+            error.NoAnswer => return .unclear(.no_answer),
         };
+        const found = try judge(system, arena, &way);
         // Whoever has the number by now need not be who connected.
-        if (!system.isStill(peer, way.steps[0].started)) break .{ .unclear = .gone };
-        const whose = judge(system, &way);
-        // The scope was read by number too.
-        if (!system.isStill(peer, way.steps[0].started)) break .{ .unclear = .gone };
-        break whose;
-    } else .{ .unclear = .gone };
-    return found;
+        return if (system.isStill(peer, way.steps[0].started)) found else .unclear(.gone);
+    }
+    return .unclear(.gone);
 }
 
 fn climb(system: anytype, first: u32, way: *Way) error{ Moved, Ended, NoAnswer }!void {
@@ -218,32 +250,55 @@ fn climb(system: anytype, first: u32, way: *Way) error{ Moved, Ended, NoAnswer }
         way.steps[way.len] = .{ .pid = pid, .started = stat.started };
         way.len += 1;
         if (system.isAgentCli(pid)) way.past_agent_cli = true;
+        way.whose = system.whoseIs(way.steps[way.len - 1]);
+        if (way.whose != null) return;
         pid = stat.parent;
     }
 }
 
-fn judge(system: anytype, way: *const Way) Caller {
+fn judge(system: anytype, arena: std.mem.Allocator, way: *const Way) error{OutOfMemory}!Found {
     const caller = way.steps[0];
-    if (system.passesOn(caller.pid)) return .{ .unclear = .passed_on };
-    // What the daemon started, or what was left to it when its parent ended.
-    if (way.to_daemon) return .{ .unclear = .detached };
+    if (system.passesOn(caller.pid)) return .unclear(.not_registered);
+    if (way.whose) |whose| return ofStart(arena, whose, way);
+    // What the daemon started for itself, or what was left to it when its
+    // parent ended.
+    if (way.to_daemon) return .unclear(.detached);
     // The scope stays with a process whatever becomes of its parents.
     var unit_buffer: [UNIT_BYTES]u8 = undefined;
     var own_buffer: [UNIT_BYTES]u8 = undefined;
     const own_unit = system.unit(system.ownId(), &own_buffer) orelse "";
     if (system.unit(caller.pid, &unit_buffer)) |unit| if (!std.mem.eql(u8, unit, own_unit)) {
-        if (own_scope.parseUnit(unit)) |scope| return switch (scope.kind) {
-            .agent => if (system.startedByAgent()) .{ .unclear = .detached } else .{ .agent = .{ .chat = null, .level = .supervised } },
+        if (own_scope.parseUnit(unit)) |scope| switch (scope.kind) {
+            .agent, .terminal => {
+                if (system.whoseWas(scope.pid)) |whose| return ofStart(arena, whose, way);
+                // Of a daemon before this one, or of another one.
+                return if (scope.kind == .agent and !system.startedByAgent()) UNKNOWN_AGENT else .unclear(.detached);
+            },
             // `verde lease run` takes a command out of its agent's scope.
-            .build, .terminal, .daemon => .{ .unclear = .detached },
+            .build, .daemon => return .unclear(.detached),
         };
         if (system.givesScopes()) return outsideVerde(way);
     };
-    return if (startedElsewhere(system, way)) outsideVerde(way) else .{ .unclear = .detached };
+    return if (startedElsewhere(system, way)) outsideVerde(way) else .unclear(.detached);
 }
 
-fn outsideVerde(way: *const Way) Caller {
-    return if (way.past_agent_cli) .own_agent else .program;
+const UNKNOWN_AGENT: Found = .{ .caller = .{ .agent = .{ .chat = null, .level = .supervised } } };
+
+fn ofStart(arena: std.mem.Allocator, whose: agent_runs.Whose, way: *const Way) error{OutOfMemory}!Found {
+    const id = switch (whose) {
+        .person => return outsideVerde(way),
+        .all_chats => return UNKNOWN_AGENT,
+        .run => |id| id orelse return UNKNOWN_AGENT,
+    };
+    const known = (try agent_runs.ofId(arena, id)) orelse return UNKNOWN_AGENT;
+    return .{ .run = id, .caller = .{ .agent = .{
+        .chat = known.chat,
+        .level = if (known.run.supervised or known.chat == null) .supervised else .full_access,
+    } } };
+}
+
+fn outsideVerde(way: *const Way) Found {
+    return .{ .caller = if (way.past_agent_cli) .own_agent else .program };
 }
 
 /// Whether the parents alone show that no agent of this daemon is behind it.
@@ -308,6 +363,7 @@ const Computer = struct {
 
     rows: []const Row = &DESKTOP,
     more: []const Row,
+    starts: []const struct { u32, agent_runs.Whose } = &.{},
     scopes: bool = false,
     by_agent: bool = false,
     still: bool = true,
@@ -337,6 +393,14 @@ const Computer = struct {
     fn passesOn(self: Computer, pid: u32) bool {
         return (self.row(pid) orelse return false).passes_on;
     }
+    fn whoseIs(self: Computer, process: Process) ?agent_runs.Whose {
+        const found = self.row(process.pid) orelse return null;
+        return if (found.started == process.started) self.whoseWas(process.pid) else null;
+    }
+    fn whoseWas(self: Computer, pid: u32) ?agent_runs.Whose {
+        for (self.starts) |start| if (start[0] == pid) return start[1];
+        return null;
+    }
     fn givesScopes(self: Computer) bool {
         return self.scopes;
     }
@@ -345,11 +409,14 @@ const Computer = struct {
     }
 
     fn ask(self: Computer, pid: ?u32) Caller {
-        return find(self, .{ .pid = pid });
+        return (self.look(testing.failing_allocator, pid) catch unreachable).caller;
+    }
+    fn look(self: Computer, arena: std.mem.Allocator, pid: ?u32) !Found {
+        return find(self, arena, .{ .pid = pid });
     }
 };
 
-const SUPERVISED: Caller = .{ .agent = .{ .chat = null, .level = .supervised } };
+const SUPERVISED = UNKNOWN_AGENT.caller;
 
 test "only a click is the person, and only a phone with the right may stand in" {
     const chat: chat_keys.Chat = .{ .workspace_id = "w", .thread_id = "t" };
@@ -448,7 +515,62 @@ test "what is above the daemon says nothing about what is below it" {
     for ([_]u32{ 600, 601 }) |pid| try testing.expectEqual(Caller{ .unclear = .detached }, computer.ask(pid));
     // Below the app: that one may have taken over what the daemon left.
     try testing.expectEqual(Caller{ .unclear = .detached }, computer.ask(602));
-    try testing.expectEqual(Caller{ .unclear = .passed_on }, computer.ask(90));
+    try testing.expectEqual(Caller{ .unclear = .not_registered }, computer.ask(90));
+}
+
+test "whatever an agent started is that agent, with its chat and level" {
+    agent_runs.forgetAllForTest();
+    defer agent_runs.forgetAllForTest();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const low: chat_keys.Chat = .{ .workspace_id = "w", .thread_id = "low" };
+    const full: chat_keys.Chat = .{ .workspace_id = "w", .thread_id = "full" };
+    const low_run = agent_runs.idOf(&agent_runs.beginFor(low, .{ .supervised = true }).?);
+    const full_run = agent_runs.idOf(&agent_runs.beginFor(full, .{ .supervised = false }).?);
+    const nameless = agent_runs.idOf(&agent_runs.begin(.{ .supervised = false }).?);
+    const computer: Computer = .{
+        .scopes = true,
+        .starts = &.{
+            .{ 610, .{ .run = low_run } },
+            .{ 620, .{ .run = full_run } },
+            .{ 630, .{ .run = nameless } },
+            .{ 640, .{ .run = null } },
+            .{ 650, .{ .run = agent_runs.idOf("forgotten") } },
+            .{ 660, .all_chats },
+            .{ 670, .person },
+            .{ 680, .{ .run = low_run } },
+        },
+        .more = &.{
+            .{ .pid = 610, .parent = 100, .started = 6100, .cli = true },
+            // An agent of the same name that this one started is its work.
+            .{ .pid = 611, .parent = 610, .started = 6110, .cli = true },
+            .{ .pid = 612, .parent = 611, .started = 6120 },
+            .{ .pid = 613, .parent = 10, .started = 6130, .unit = "verde-agent-610.scope" },
+            .{ .pid = 620, .parent = 100, .started = 6200 },
+            .{ .pid = 621, .parent = 10, .started = 6210, .unit = "verde-agent-620.scope" },
+            .{ .pid = 630, .parent = 100, .started = 6300 },
+            .{ .pid = 640, .parent = 100, .started = 6400 },
+            .{ .pid = 650, .parent = 100, .started = 6500 },
+            .{ .pid = 660, .parent = 100, .started = 6600 },
+            .{ .pid = 670, .parent = 100, .started = 6700 },
+            .{ .pid = 671, .parent = 670, .started = 6710, .cli = true },
+            .{ .pid = 672, .parent = 10, .started = 6720, .unit = "verde-terminal-670.scope" },
+            // A terminal that a supervised chat had opened.
+            .{ .pid = 680, .parent = 100, .started = 6800 },
+            .{ .pid = 681, .parent = 680, .started = 6810, .cli = true },
+            .{ .pid = 682, .parent = 10, .started = 6820, .unit = "verde-terminal-680.scope" },
+        },
+    };
+    for ([_]u32{ 610, 611, 612, 613, 680, 681, 682 }) |pid| {
+        const found = try computer.look(arena, pid);
+        try testing.expectEqualDeep(Caller{ .agent = .{ .chat = low, .level = .supervised } }, found.caller);
+        try testing.expectEqual(low_run, found.run.?);
+    }
+    for ([_]u32{ 620, 621 }) |pid| try testing.expectEqualDeep(Caller{ .agent = .{ .chat = full, .level = .full_access } }, (try computer.look(arena, pid)).caller);
+    for ([_]u32{ 630, 640, 650, 660 }) |pid| try testing.expectEqualDeep(SUPERVISED, (try computer.look(arena, pid)).caller);
+    for ([_]u32{ 670, 672 }) |pid| try testing.expectEqual(Caller.program, computer.ask(pid));
+    try testing.expectEqual(Caller.own_agent, computer.ask(671));
 }
 
 test "whatever goes wrong is unclear" {
@@ -493,9 +615,47 @@ test "a connection from this process, a child and one that is gone" {
     begin(.{ .pid = pid, .accepted = started });
     // Below the tests, which stand for the daemon.
     try testing.expectEqual(Caller{ .unclear = .detached }, current());
+    agent_runs.forgetAllForTest();
+    defer agent_runs.forgetAllForTest();
+    agent_runs.noteStart(pid, .person);
+    begin(.{ .pid = pid, .accepted = started });
+    try testing.expectEqual(Caller.program, current());
     begin(.{ .pid = pid, .accepted = started - 1 });
     try testing.expectEqual(Caller{ .unclear = .gone }, current());
     child.kill(testing.io);
     begin(.{ .pid = pid, .accepted = started });
     try testing.expectEqual(Caller{ .unclear = .gone }, current());
+}
+
+test "what an agent of a chat starts is known by its process" {
+    if (comptime !peer_process.supported) return error.SkipZigTest;
+    agent_runs.forgetAllForTest();
+    defer agent_runs.forgetAllForTest();
+    defer end();
+    const platform_process = @import("../platform/process.zig");
+    const chat: chat_keys.Chat = .{ .workspace_id = "w", .thread_id = "t" };
+    for ([_]access_level.Level{ .supervised, .full_access }) |level| {
+        agent_runs.current = agent_runs.beginFor(chat, .{ .supervised = level == .supervised });
+        defer agent_runs.current = null;
+        for ([_]bool{ false, true }, [_]bool{ false, true }) |shared, typed| {
+            var agent = try platform_process.spawn(testing.allocator, testing.io, .{
+                .argv = &.{ "/bin/sh", "-c", "sleep 60 & echo $!; wait" },
+                .stdin = .ignore,
+                .stdout = .pipe,
+                .stderr = .ignore,
+                .scope = .agent,
+                .for_all_chats = shared,
+                .typed_by_person = typed,
+            });
+            defer agent.kill(testing.io);
+            var line: [16]u8 = undefined;
+            const len = std.c.read(agent.child.stdout.?.handle, &line, line.len);
+            const below = try std.fmt.parseInt(u32, std.mem.trimEnd(u8, line[0..@intCast(len)], "\n"), 10);
+            for ([_]u32{ agent.processId().?, below }) |pid| {
+                begin(.{ .pid = pid, .accepted = peer_process.identify(pid).?.started });
+                try testing.expectEqualDeep(if (typed) Caller.program else Caller{ .agent = .{ .chat = chat, .level = level } }, current());
+                try testing.expectEqual(!typed, currentRun() != null);
+            }
+        }
+    }
 }

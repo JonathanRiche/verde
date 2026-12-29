@@ -373,12 +373,19 @@ pub fn spawn(
         child.id
     else
         null;
-    return .{
+    const owned: OwnedChild = .{
         .child = child,
         .job = job,
         .process_group_id = process_group_id,
         .owns_tree = options.own_process_tree,
     };
+    if (options.scope == .agent) if (owned.processId()) |pid| agent_runs.noteStart(pid, if (options.typed_by_person)
+        .person
+    else if (options.for_all_chats)
+        .all_chats
+    else
+        .{ .run = if (agent_runs.current) |*number| agent_runs.idOf(number) else null });
+    return owned;
 }
 
 /// Classifies shims whose final Windows launch is delegated to Zig's secure

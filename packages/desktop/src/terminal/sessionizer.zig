@@ -1229,6 +1229,23 @@ const ChildIdentity = struct {
     }
 };
 
+/// What runs in a terminal is the work of whoever had it opened, by the request
+/// that this thread answers.
+fn noteTerminal(pid: u32) void {
+    agent_runs.noteStart(pid, switch (caller_check.current()) {
+        .agent => |agent| .{ .run = caller_check.currentRun() orelse run: {
+            const number = agent_runs.beginFor(agent.chat, .{ .supervised = agent.level == .supervised }) orelse break :run null;
+            break :run agent_runs.idOf(&number);
+        } },
+        .own_agent, .program, .device, .app, .person => .person,
+        .unclear => |why| switch (why) {
+            // The app opens the person's own, and so does Verde at its start.
+            .not_registered, .no_request, .no_answer => .person,
+            .gone, .detached, .other_system, .own_daemon, .network, .passed_on => return,
+        },
+    });
+}
+
 const PosixPtyBackend = if (builtin.os.tag == .windows) struct {} else struct {
     const Self = @This();
 
@@ -1275,6 +1292,7 @@ const PosixPtyBackend = if (builtin.os.tag == .windows) struct {} else struct {
         // An agent that inherited it could use this terminal, and its shell
         // would outlive a killed daemon for as long as that agent runs.
         _ = std.c.fcntl(owned_master, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
+        noteTerminal(@intCast(fork_result));
         return .{
             .master_fd = owned_master,
             .child_pid = @intCast(fork_result),
@@ -2061,7 +2079,7 @@ const SideRun = struct {
     fn begin(self: *SideRun, daemon: *Daemon) void {
         self.was_supervised = agent_origin.turn_is_supervised;
         self.number_before = agent_runs.current;
-        agent_runs.current = agent_runs.begin(.{ .supervised = self.supervised, .limited = self.limited });
+        agent_runs.current = agent_runs.beginFor(if (self.chat.thread_id.len > 0) self.chat else null, .{ .supervised = self.supervised, .limited = self.limited });
         if (!self.supervised) return;
         agent_origin.turn_is_supervised = true;
         lockDaemon(daemon);
@@ -36264,7 +36282,10 @@ fn beginTurnChatKey(daemon: *Daemon, turn: *ChatTurn) void {
     if (!for_all_chats) {
         lockTurn(turn);
         defer turn.mutex.unlock();
-        agent_runs.current = agent_runs.begin(.{ .supervised = turn.request.access_mode == .supervised, .limited = turn.from_limited_device });
+        agent_runs.current = agent_runs.beginFor(
+            .{ .workspace_id = turn.workspace_id, .thread_id = turn.local_thread_id },
+            .{ .supervised = turn.request.access_mode == .supervised, .limited = turn.from_limited_device },
+        );
         turn.run = if (agent_runs.current) |*number| agent_runs.idOf(number) else null;
     }
     // One Codex process serves all chats and outlives their turns, so each
