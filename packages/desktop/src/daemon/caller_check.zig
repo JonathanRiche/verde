@@ -70,6 +70,16 @@ pub fn provesChat() bool {
     return if (answering) |request| request.found.proves and request.found.by == .process else false;
 }
 
+/// Whether nothing is known of the caller because of what it did itself: it has
+/// ended by now, or is below more programs than anybody starts. That counts as
+/// an agent nobody knows. Whoever waits for the answer hasn't ended.
+pub fn isOutOfSight() bool {
+    return switch (current()) {
+        .unclear => |why| why == .gone or why == .too_deep,
+        .agent, .own_agent, .program, .device, .app, .person => false,
+    };
+}
+
 /// What was found out, before `settle`: null when this thread answers no request.
 pub fn unsettled() ?Found {
     return if (answering) |request| request.found else null;
@@ -287,7 +297,7 @@ fn helloOn(system: anytype, envelope: std.json.Value, address: []const u8) ?Hell
 }
 
 /// `program` when nothing shows an agent behind the app.
-fn startedBy(system: anytype, arena: std.mem.Allocator, app: Process) error{ OutOfMemory, Moved, Ended, NoAnswer }!Caller {
+fn startedBy(system: anytype, arena: std.mem.Allocator, app: Process) error{ OutOfMemory, Moved, Ended, TooDeep, NoAnswer }!Caller {
     var way: Way = .{};
     try climb(system, app.pid, &way);
     if (!std.meta.eql(way.steps[0], app)) return error.Moved;
@@ -325,6 +335,8 @@ threadlocal var answering: ?Answering = null;
 pub const Why = enum {
     /// It ended before it could be looked at.
     gone,
+    /// It is below more programs than are looked at.
+    too_deep,
     /// The system didn't say, or can't on this computer.
     no_answer,
     /// Nothing shows whose it is any more: what started it has ended.
@@ -535,7 +547,7 @@ fn behindConnection(arena: std.mem.Allocator, from: u16, port: u16) error{OutOfM
 }
 
 /// Deeper than any chain of programs a person or an agent starts.
-const MAX_DEPTH = 64;
+const MAX_DEPTH = 256;
 const UNIT_BYTES = 4096;
 
 /// What the operating system says. Tests put a made-up one in its place.
@@ -615,11 +627,12 @@ fn find(system: anytype, arena: std.mem.Allocator, peer: peer_process.Peer) erro
     if (pid == 0) return .unclear(.other_system);
     if (pid == system.ownId()) return .unclear(.own_daemon);
     // Again if a parent ended on the way: then its children have another one.
-    for (0..3) |_| {
+    for (0..10) |_| {
         var way: Way = .{};
         climb(system, pid, &way) catch |err| switch (err) {
             error.Moved => continue,
             error.Ended => return .unclear(.gone),
+            error.TooDeep => return .unclear(.too_deep),
             error.NoAnswer => return .unclear(.no_answer),
         };
         const registered = system.opencodeService(arena);
@@ -644,7 +657,7 @@ fn find(system: anytype, arena: std.mem.Allocator, peer: peer_process.Peer) erro
     return .unclear(.gone);
 }
 
-fn climb(system: anytype, first: u32, way: *Way) error{ Moved, Ended, NoAnswer }!void {
+fn climb(system: anytype, first: u32, way: *Way) error{ Moved, Ended, TooDeep, NoAnswer }!void {
     var pid = first;
     while (pid != 0) {
         if (pid == system.ownId()) {
@@ -658,7 +671,7 @@ fn climb(system: anytype, first: u32, way: *Way) error{ Moved, Ended, NoAnswer }
         };
         // Its number is used again: a parent is never younger.
         if (way.len > 0 and stat.started > way.steps[way.len - 1].started) return error.Moved;
-        if (way.len == MAX_DEPTH) return error.NoAnswer;
+        if (way.len == MAX_DEPTH) return error.TooDeep;
         way.steps[way.len] = .{ .pid = pid, .started = stat.started };
         way.len += 1;
         if (system.isAgentCli(pid)) way.past_agent_cli = true;
@@ -1484,7 +1497,7 @@ test "whatever goes wrong is unclear" {
     for (&chain, 0..) |*row, index| row.* = .{ .pid = @intCast(700 + index), .parent = @intCast(if (index == 0) 20 else 699 + index), .started = 7000 };
     const deep: Computer = .{ .more = &chain };
     try testing.expectEqual(Caller.program, deep.ask(700));
-    try testing.expectEqual(Caller{ .unclear = .no_answer }, deep.ask(700 + MAX_DEPTH));
+    try testing.expectEqual(Caller{ .unclear = .too_deep }, deep.ask(700 + MAX_DEPTH));
     try testing.expectEqual(Caller{ .unclear = .no_answer }, deep.ask(null));
     try testing.expectEqual(Caller{ .unclear = .other_system }, deep.ask(0));
     try testing.expectEqual(Caller{ .unclear = .own_daemon }, deep.ask(Computer.DAEMON));

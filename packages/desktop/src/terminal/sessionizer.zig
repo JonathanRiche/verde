@@ -1243,7 +1243,7 @@ fn noteTerminal(pid: u32) void {
         .unclear => |why| switch (why) {
             // The app opens the person's own, and so does Verde at its start.
             .not_registered, .no_request, .no_answer => .person,
-            .gone, .detached, .other_system, .own_daemon, .network, .passed_on => return,
+            .gone, .too_deep, .detached, .other_system, .own_daemon, .network, .passed_on => return,
         },
     });
 }
@@ -24265,6 +24265,7 @@ fn savedConversation(daemon: *Daemon, arena: std.mem.Allocator, id: []const u8) 
 /// What the process behind the request shows of it. Its words count only where
 /// that is unknown, or where a key says which of several chats it is.
 fn byProcess() union(enum) { agent: caller_check.Agent, outside, unknown } {
+    if (caller_check.isOutOfSight()) return .{ .agent = .{ .chat = null, .level = .supervised } };
     if (!caller_check.shownByProcess()) return .unknown;
     return switch (caller_check.current()) {
         .agent => |agent| .{ .agent = agent },
@@ -24278,6 +24279,7 @@ fn byProcess() union(enum) { agent: caller_check.Agent, outside, unknown } {
 /// that a person started is one only where cards are answered.
 fn agentMarks(said: ?request_caller.Marks, method: []const u8) ?request_caller.Marks {
     if (said) |marks| return marks;
+    if (caller_check.isOutOfSight()) return .{ .first = .empty };
     return switch (caller_check.current()) {
         .agent => .{ .first = .empty },
         .own_agent => if (std.mem.eql(u8, method, "chat.turn.approve")) .{ .first = .empty } else null,
@@ -53605,6 +53607,14 @@ test "what an agent may do follows from the process that asks" {
         try H.opens(daemon, arena, found, G.no_key, .supervised);
     }
 
+    // One that can't be looked at any more may be any agent. A key still counts.
+    for ([_]caller_check.Why{ .gone, .too_deep }) |why| {
+        const away: Found = .{ .caller = .{ .unclear = why } };
+        for ([_]?[]const u8{ null, G.command, G.no_key, G.no_run }) |marks| try H.opens(daemon, arena, away, marks, .supervised);
+        try H.opens(daemon, arena, away, full_key, .full_access);
+        try std.testing.expectEqualStrings(action_gate.WHOLE_STATE, G.says(try H.asks(daemon, arena, away, store_protocol.METHOD_STATE_SNAPSHOT_REPLACE, .{ .mutation = .{ .request_key = "whole", .client_id = "daemon" }, .snapshot = .{} }, null)));
+    }
+
     // Tools: nothing is asked for full access, and for another one the person is
     // asked in its own chat.
     for ([_]Found{ own, by_full }) |found| for ([_][]const u8{ G.no_key, G.no_run }) |marks|
@@ -53665,7 +53675,7 @@ test "a card is not answered by an agent that says nothing of itself" {
     defer GateTest.ends(turn);
     turn.status = .waiting_approval;
     const answer = .{ .turn_id = turn.turn_id, .call_id = try arena.dupe(u8, turn.pending_approval.?.call_id), .decision = "approve" };
-    for ([_]caller_check.Caller{ .own_agent, .{ .agent = .{ .chat = chat, .level = .supervised } }, .{ .agent = .{ .chat = null, .level = .supervised } } }) |caller| {
+    for ([_]caller_check.Caller{ .own_agent, .{ .unclear = .gone }, .{ .unclear = .too_deep }, .{ .agent = .{ .chat = chat, .level = .supervised } }, .{ .agent = .{ .chat = null, .level = .supervised } } }) |caller| {
         caller_check.beginForTest(.{ .caller = caller });
         try std.testing.expect((try testPrRpc(daemon, arena, "chat.turn.approve", answer)).object.get("error") != null);
         try std.testing.expect(turn.pending_approval != null);
