@@ -131,6 +131,18 @@ result's `access_mode` says what the chat got, and `access_note` why.
   notes and skills with her own tools, and no other chat can use those for her.
 - Agents write to a running turn and stop it with Verde's chat tools, never past
   Verde at the provider.
+- On Linux the desktop app asks Verde's background service who sent it a command
+  before it does anything, whether that was `verde live` or another program.
+  - A supervised chat's agent can have the app show things there. What changes
+    something goes through Verde's tools, which ask you. No agent answers a
+    request or queues a message there, with full access either.
+  - Your own terminal, scripts and agents do there what they always could.
+  - While the background service is away, the app waits up to 3 seconds for it.
+    Then it still shows things, without texts, and changes nothing.
+  - An app that a supervised chat's agent opened only does what that agent may,
+    also when you click in it. Close it and open Verde yourself.
+  - A `verde mcp` that has been running since before an update may have to be
+    started again with its agent before these tools work.
 - A supervised chat can't make or withdraw a pairing code, remove a device or change
   this computer's Connect sign-in. It can still list codes and devices. A chat with
   full access can do these. Only the device itself uses a code, through Verde's

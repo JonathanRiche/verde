@@ -313,6 +313,37 @@ pub fn isAgentsApp() bool {
     return if (answering) |request| request.found.agents_app else false;
 }
 
+/// Whether the caller is the process that listens at `address`, the one for live
+/// control, whatever its program is.
+pub fn listensForCommands(address: []const u8) bool {
+    if (comptime !peer_process.supported) return false;
+    return listensOn(System{}, address);
+}
+
+fn listensOn(system: anytype, address: []const u8) bool {
+    const request = if (answering) |*request| request else return false;
+    const pid = request.peer.pid orelse return false;
+    if (request.found.over_network) return false;
+    const caller: Process = switch (system.stat(pid)) {
+        .stat => |stat| .{ .pid = pid, .started = stat.started },
+        .ended, .unknown => return false,
+    };
+    // The app was found there when it said hello.
+    if (!system.isRegistered(caller) and !system.listensAt(caller, address)) return false;
+    return system.isStill(request.peer, caller.started);
+}
+
+/// Whether this process is Verde's command, running as the MCP server of one
+/// agent.
+pub fn isBridge(pid: u32) bool {
+    if (comptime !peer_process.supported) return false;
+    if (!isBesideDaemon(pid, &.{"verde"})) return false;
+    var buffer: [std.posix.PATH_MAX + 64]u8 = undefined;
+    var arguments = std.mem.splitScalar(u8, peer_process.commandLine(pid, &buffer) orelse return false, 0);
+    _ = arguments.next();
+    return std.mem.eql(u8, arguments.next() orelse "", "mcp");
+}
+
 /// Beside `params`: what the desktop app says of itself, its `key` and whether
 /// the person's own click or key press asked for this (`by_hand`).
 pub const APP = "app";
@@ -1439,6 +1470,70 @@ test "an app that a supervised chat started counts as its agent for as long as i
         try testing.expectEqual(case[2] != .app, isAgentsApp());
     }
     try testing.expect(!isAgentsApp());
+}
+
+test "only the process that listens for commands may ask about a sender" {
+    desktop_app.forgetForTest();
+    defer desktop_app.forgetForTest();
+    var computer: Computer = .{
+        .more = &.{
+            // An app that was built here, and another program.
+            .{ .pid = 200, .parent = 20, .started = 2000 },
+            .{ .pid = 210, .parent = 20, .started = 2100 },
+        },
+    };
+    const asks = struct {
+        fn asks(on: Computer, pid: ?u32) bool {
+            beginOn(on, .{ .pid = pid });
+            defer end();
+            return listensOn(on, "");
+        }
+    }.asks;
+    try testing.expect(asks(computer, 90) and !asks(computer, 200) and !asks(computer, 210));
+    computer.listener = 200;
+    try testing.expect(asks(computer, 200));
+    // It gets no more than that.
+    try testing.expect(computer.hello(200) == null);
+    try testing.expectEqual(Caller.program, computer.sends(200, ""));
+    for ([_]?u32{ 90, 210, 999, null }) |other| try testing.expect(!asks(computer, other));
+    computer.still = false;
+    try testing.expect(!asks(computer, 200));
+    computer.still = true;
+    // One that has said hello was found there.
+    computer.listener = 90;
+    _ = computer.hello(90).?;
+    computer.listener = 0;
+    try testing.expect(asks(computer, 90) and !asks(computer, 200));
+    // Not over the network address.
+    beginOn(computer, .{ .pid = 90 });
+    defer end();
+    answering.?.found.over_network = true;
+    try testing.expect(!listensOn(computer, ""));
+}
+
+test "Verde's command is a bridge when it runs as one" {
+    if (comptime !peer_process.supported) return error.SkipZigTest;
+    const io = testing.io;
+    var buffer: [std.posix.PATH_MAX]u8 = undefined;
+    const folder = std.fs.path.dirname(executable(peer_process.ownId(), &buffer).?).?;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "mcp", "live" }) |name| try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "read x" });
+    const files = std.Io.Dir.cwd();
+    for ([_]struct { []const u8, []const u8, bool }{
+        .{ "verde", "mcp", true },
+        .{ "verde", "live", false },
+        .{ "verde-other", "mcp", false },
+    }) |case| {
+        var file_buffer: [std.posix.PATH_MAX]u8 = undefined;
+        const file = try std.fmt.bufPrint(&file_buffer, "{s}/{s}", .{ folder, case[0] });
+        try files.copyFile("/bin/bash", files, file, io, .{});
+        defer files.deleteFile(io, file) catch {};
+        var program = try std.process.spawn(io, .{ .argv = &.{ file, case[1] }, .cwd = .{ .dir = tmp.dir }, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore });
+        defer program.kill(io);
+        errdefer std.debug.print("{s} {s}\n", .{ case[0], case[1] });
+        try testing.expectEqual(case[2], isBridge(@intCast(program.id.?)));
+    }
 }
 
 test "a new daemon knows the app once it has said hello again" {

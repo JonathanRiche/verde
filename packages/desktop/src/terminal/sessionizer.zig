@@ -4194,6 +4194,7 @@ pub const Daemon = struct {
         defer eraseConnectSecretParams(method, params);
         caller_check.hearApp(parsed.value);
         if (std.mem.eql(u8, method, access_protocol.METHOD_APP_HELLO)) return try appHelloResponse(self, parsed.arena.allocator(), id_value, parsed.value);
+        if (std.mem.eql(u8, method, app_sender.METHOD)) return try appSenderResponse(self, parsed.arena.allocator(), id_value, parsed.value);
         // Before target handling: naming a target is already a reason to refuse.
         if (connection_approval_rpc.isMethod(method)) return try connectionApprovalResponse(self, id_value, parsed.value);
         if (try self.requestTargetRejection(id_value, parsed.value.object.get("target"))) |response| {
@@ -25505,6 +25506,64 @@ fn appHelloResponse(daemon: *Daemon, arena: std.mem.Allocator, id_value: std.jso
     });
 }
 
+/// `app_sender.METHOD`: looks up the process that sent the app a command, and
+/// answers what would go for it here. Take no lock before calling.
+fn appSenderResponse(daemon: *Daemon, arena: std.mem.Allocator, id_value: std.json.Value, envelope: std.json.Value) ![]u8 {
+    const asked = std.json.parseFromValueLeaky(app_sender.Asked, arena, envelope.object.get("params") orelse .null, .{ .ignore_unknown_fields = true }) catch
+        return try errorResponseAlloc(daemon.allocator, id_value, "invalid_params", "this doesn't say which command the app was sent");
+    if (request_caller.marks(envelope) != null or !caller_check.listensForCommands(try platform_live_endpoint.alloc(arena, daemon.pref_path)))
+        return try okValueResponse(daemon.allocator, id_value, app_sender.Answer{ .known = false, .agent = false, .pages = .state, .private = false });
+    try settleCaller(daemon, arena, null);
+    const in_agents_app = switch (byProcess()) {
+        .agent => |agent| agent.level == .supervised,
+        .outside, .unknown => false,
+    };
+    // From here on the sender is the caller.
+    const aside = caller_check.setAside();
+    defer aside.end();
+    var peer: peer_process.Peer = if (asked.process) |process| peer_process.ofProcess(process.pid) else .{};
+    defer peer.close();
+    const ended = if (asked.process) |process| !std.meta.eql(peer_process.identify(process.pid), process) else false;
+    caller_check.begin(if (ended) .{} else peer);
+    defer caller_check.end();
+    var answer = try answerSender(daemon, arena, asked, ended, in_agents_app);
+    answer.known = true;
+    return try okValueResponse(daemon.allocator, id_value, answer);
+}
+
+/// The same for the caller that is being looked at. `ended`: it can't be any
+/// more.
+fn answerSender(daemon: *Daemon, arena: std.mem.Allocator, asked: app_sender.Asked, ended: bool, in_agents_app: bool) !app_sender.Answer {
+    var words: std.json.ObjectMap = .empty;
+    if (asked.said) |said| try words.put(arena, request_caller.FIELD, said);
+    const said = request_caller.marks(.{ .object = words });
+    try settleCaller(daemon, arena, said);
+    // One that can't be looked at may be any agent.
+    const unseen = ended or caller_check.isOutOfSight();
+    const answers_card = std.mem.eql(u8, asked.method, "chat.approve");
+    const marks = said orelse if (unseen) request_caller.Marks{ .first = .empty } else agentMarks(null, if (answers_card) "chat.turn.approve" else asked.method);
+    var sender: app_sender.Sender = .{ .agent = marks != null, .in_agents_app = in_agents_app };
+    if (marks) |agent| {
+        // The person's own agent does what the person's programs do, but answers
+        // no card.
+        if (byProcess() == .outside and !answers_card) sender.agent = false;
+        sender.caller = if (unseen) .{ .supervised = true, .who = .command } else try toolCaller(daemon, arena, agent);
+        sender.for_device = try deviceWorkText(daemon, arena, agent) != null;
+        if (asked.said == null and !unseen) if (asked.process) |process| {
+            sender.older_bridge = caller_check.isBridge(process.pid);
+        };
+    }
+    const hidden: HiddenChats = if (marks) |agent| try hiddenChats(daemon, arena, agent) else .none;
+    return .{
+        .known = true,
+        .agent = sender.agent,
+        .pages = app_sender.pages(sender),
+        .private = hidden != .none,
+        .refusal = try app_sender.refusal(arena, sender, asked.method),
+        .response = if (asked.response) |text| try withoutHiddenAlloc(arena, hidden, text) else null,
+    };
+}
+
 /// Why the app is refused something, when a supervised chat's agent opened it:
 /// whoever sits before it can't know that.
 fn agentsAppText(code: []const u8) ?[]const u8 {
@@ -26222,18 +26281,23 @@ fn slowRegistryResponse(daemon: *Daemon, request: []const u8) ![]u8 {
     return hidden;
 }
 
-/// `request_caller.METHOD_FILTER`.
-fn privateFilterResponse(daemon: *Daemon, arena: std.mem.Allocator, id_value: std.json.Value, agent: ?request_caller.Marks, params: std.json.Value) ![]u8 {
-    const hidden: HiddenChats = if (agent) |marks| try hiddenChats(daemon, arena, marks) else .none;
-    const answer = if (params == .object) jsonString(params.object.get("response") orelse .null) else null;
-    const blanked: ?[]const u8 = if (answer) |text| switch (hidden) {
+/// What the app answered, without the chats that its reader may not see.
+fn withoutHiddenAlloc(arena: std.mem.Allocator, hidden: HiddenChats, text: []const u8) error{OutOfMemory}![]const u8 {
+    return switch (hidden) {
         .none => text,
         .chats => |chats| chats.blankAlloc(arena, arena, text) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => try chat_private.withoutTextAlloc(arena, arena, text, chat_private.UNCHECKED),
         },
         .unchecked => try chat_private.withoutTextAlloc(arena, arena, text, chat_private.UNCHECKED),
-    } else null;
+    };
+}
+
+/// `request_caller.METHOD_FILTER`.
+fn privateFilterResponse(daemon: *Daemon, arena: std.mem.Allocator, id_value: std.json.Value, agent: ?request_caller.Marks, params: std.json.Value) ![]u8 {
+    const hidden: HiddenChats = if (agent) |marks| try hiddenChats(daemon, arena, marks) else .none;
+    const answer = if (params == .object) jsonString(params.object.get("response") orelse .null) else null;
+    const blanked: ?[]const u8 = if (answer) |text| try withoutHiddenAlloc(arena, hidden, text) else null;
     const refusal = if (agent) |marks| try deviceWorkText(daemon, arena, marks) else null;
     const caller: ?chat_starters.Chat = if (agent) |marks| try provenAgent(daemon, arena, marks) else null;
     return try okValueResponse(daemon.allocator, id_value, .{ .active = hidden != .none, .response = blanked, .refusal = refusal, .caller = caller });
@@ -53993,6 +54057,126 @@ test "a card is not answered by an agent that says nothing of itself" {
     // A command that the person types, as before.
     caller_check.beginForTest(.{ .caller = .program });
     _ = try testIssueResult(try testPrRpc(daemon, arena, "chat.turn.approve", answer));
+}
+
+test "the app does for a sender what the daemon would do for it" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: SwitchTest = undefined;
+    try t.start();
+    defer t.stop();
+    const daemon = &t.daemon;
+    const G = GateTest;
+    const Found = caller_check.Found;
+    agent_runs.forgetAllForTest();
+    defer agent_runs.forgetAllForTest();
+    defer caller_check.end();
+    const full = try t.works(arena, "full", .claude, .full_access, "full_access");
+    defer G.ends(full);
+    const low = try t.works(arena, "low", .claude, .supervised, "supervised");
+    defer G.ends(low);
+    const Sent = struct { found: Found = .{ .caller = .program }, said: ?[]const u8 = null, ended: bool = false, in_agents_app: bool = false };
+    const H = struct {
+        fn agent(chat: ?[]const u8, level: access_level.Level) Found {
+            return .{ .proves = chat != null, .caller = .{ .agent = .{ .chat = if (chat) |name| .{ .workspace_id = "ws", .thread_id = name } else null, .level = level } } };
+        }
+        fn sends(d: *Daemon, a: std.mem.Allocator, sent: Sent, method: []const u8, response: ?[]const u8) !app_sender.Answer {
+            caller_check.beginForTest(sent.found);
+            const said: ?std.json.Value = if (sent.said) |text| try std.json.parseFromSliceLeaky(std.json.Value, a, text, .{}) else null;
+            return answerSender(d, a, .{ .method = method, .said = said, .response = response }, sent.ended, sent.in_agents_app);
+        }
+        fn has(text: ?[]const u8, part: []const u8) bool {
+            return std.mem.indexOf(u8, text orelse return false, part) != null;
+        }
+    };
+    const by_low = H.agent("low", .supervised);
+    const by_full = H.agent("full", .full_access);
+    const own: Found = .{ .caller = .own_agent };
+
+    // Who may do everything. Only an agent doesn't answer for the person.
+    for ([_]struct { Sent, bool, bool }{
+        .{ .{}, false, false },
+        .{ .{ .found = own }, false, true },
+        .{ .{ .found = own, .said = G.no_key }, false, true },
+        .{ .{ .found = by_full }, true, true },
+        .{ .{ .found = by_full, .said = G.command }, true, true },
+        // Where nothing shows whose it is, it counts as before.
+        .{ .{ .found = .{ .caller = .{ .unclear = .detached } } }, false, false },
+        .{ .{ .found = .{ .caller = .{ .unclear = .no_answer } } }, false, false },
+    }) |case| {
+        const sent, const is_agent, const answers_no_card = case;
+        errdefer std.debug.print("{t}, {s}\n", .{ sent.found.caller, sent.said orelse "says nothing" });
+        for ([_][]const u8{ "terminal.write", "palette.run", "browser.eval", "chat.stop", "panes" }) |method| {
+            const answer = try H.sends(daemon, arena, sent, method, null);
+            try std.testing.expectEqualDeep(app_sender.Answer{ .known = true, .agent = is_agent, .pages = .all, .private = false }, answer);
+        }
+        const card = try H.sends(daemon, arena, sent, "chat.approve", null);
+        try std.testing.expectEqual(answers_no_card, H.has(card.refusal, "approve_chat_turn"));
+        try std.testing.expectEqual(answers_no_card, card.refusal != null);
+        try std.testing.expectEqual(is_agent, H.has((try H.sends(daemon, arena, sent, "chat.followup", null)).refusal, "queue_chat_followup"));
+    }
+    // Who only gets shown things.
+    for ([_]Sent{
+        .{ .found = by_low },
+        .{ .found = by_low, .said = G.command },
+        .{ .found = by_low, .said = G.no_key },
+        // Its own words can't give it another level.
+        .{ .found = by_low, .said = "{\"via_agent\":true,\"agent_access\":\"full_access\",\"agent_run\":\"none\"}" },
+        .{ .found = H.agent(null, .supervised) },
+        .{ .found = .{ .caller = .{ .unclear = .detached } }, .said = G.command },
+        // It has ended: nobody can say any more which agent it was.
+        .{ .ended = true },
+        .{ .ended = true, .said = G.command },
+        .{ .found = .{ .caller = .{ .unclear = .gone } } },
+        // In an app that a supervised chat's agent has started, whoever it is.
+        .{ .in_agents_app = true },
+        .{ .found = by_full, .in_agents_app = true },
+    }) |sent| {
+        errdefer std.debug.print("{t}, {s}, ended: {}\n", .{ sent.found.caller, sent.said orelse "says nothing", sent.ended });
+        for ([_][]const u8{ "terminal.write", "palette.run", "browser.eval", "workspace.create" }) |method| {
+            const answer = try H.sends(daemon, arena, sent, method, null);
+            try std.testing.expect(answer.known and answer.pages == .state);
+            try std.testing.expect(answer.refusal != null);
+            try std.testing.expectEqual(sent.in_agents_app, std.mem.eql(u8, answer.refusal.?, app_sender.AGENTS_APP));
+        }
+        for ([_][]const u8{ "panes", "chat.stop", "tab.add" }) |method|
+            try std.testing.expectEqual(null, (try H.sends(daemon, arena, sent, method, null)).refusal);
+    }
+    try std.testing.expect(H.has((try H.sends(daemon, arena, .{ .found = by_low }, "terminal.write", null)).refusal, "write_surface_text"));
+
+    // Work for a limited device.
+    low.from_limited_device = true;
+    try std.testing.expectEqual(.nothing, (try H.sends(daemon, arena, .{ .found = by_low }, "browser.status", null)).pages);
+    low.from_limited_device = false;
+
+    // Private chats, as for a direct request.
+    defer chat_private.forgetSeenForTest(.unknown);
+    const shown = "{\"ok\":true,\"result\":{\"threads\":[{\"local_thread_id\":\"secret\",\"title\":\"tulip\"},{\"local_thread_id\":\"low\",\"title\":\"rose\"}]}}";
+    try std.testing.expectEqualStrings(shown, (try H.sends(daemon, arena, .{ .found = by_low }, "threads", shown)).response.?);
+    {
+        const svc = daemon.store_service.?;
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        try chat_private.set(svc.store.conn, .{ .workspace_id = "ws", .thread_id = "secret" }, 1);
+    }
+    for ([_]Sent{ .{ .found = by_low }, .{ .found = by_full }, .{ .ended = true }, .{ .found = own, .said = G.no_key } }) |sent| {
+        const answer = try H.sends(daemon, arena, sent, "threads", shown);
+        try std.testing.expect(answer.private and !H.has(answer.response, "tulip") and H.has(answer.response, "rose") and H.has(answer.response, chat_private.TITLE));
+    }
+    for ([_]Sent{ .{}, .{ .found = own }, .{ .found = H.agent("secret", .full_access) } }) |sent| {
+        const answer = try H.sends(daemon, arena, sent, "threads", shown);
+        try std.testing.expect(!answer.private);
+        try std.testing.expectEqualStrings(shown, answer.response.?);
+    }
+
+    // Nobody but the app that listens gets such an answer.
+    for ([_]Found{ .{ .caller = .program }, by_low, .{ .caller = .app, .of_verde = .{ .pid = 5, .started = 50 } } }) |found| {
+        caller_check.beginForTest(found);
+        const reply = try testIssueResult(try testPrRpc(daemon, arena, app_sender.METHOD, .{ .method = "panes" }));
+        try std.testing.expect(!reply.get("known").?.bool);
+        try std.testing.expectEqualDeep(found.caller, caller_check.current());
+    }
 }
 
 test "an app that a supervised chat started does no more than its agent" {

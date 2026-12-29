@@ -142,6 +142,13 @@ pub fn environAlloc(allocator: std.mem.Allocator, pid: u32) error{OutOfMemory}!?
     return text.items;
 }
 
+/// The program and its arguments, with a zero after each, as far as `buffer`
+/// holds them. Null when it can't be read.
+pub fn commandLine(pid: u32, buffer: []u8) ?[]const u8 {
+    if (comptime !supported) return null;
+    return read(pid, "cmdline", buffer) catch null;
+}
+
 /// Linux gives a program's arguments and environment no more than this by default.
 const MAX_ENVIRON_BYTES = 6 * 1024 * 1024;
 
