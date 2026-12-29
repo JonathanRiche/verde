@@ -4372,12 +4372,21 @@ pub const Store = struct {
             \\    sort_index = (select coalesce(max(sort_index), -1) + 1 from threads other where other.workspace_id = ?1)
             \\where id = ?3
         , .{ target_row_id, request.cwd, thread_row_id });
-        const text_keyed = [_][:0]const u8{
+        const local_thread_keyed = [_][:0]const u8{
             "update chat_turns set workspace_id = ?1 where workspace_id = ?2 and local_thread_id = ?3",
             "update or replace chat_completions set workspace_id = ?1 where workspace_id = ?2 and local_thread_id = ?3",
             "update chat_tasks set workspace_id = ?1 where workspace_id = ?2 and local_thread_id = ?3",
+            "update or replace thread_descriptions set workspace_id = ?1 where workspace_id = ?2 and local_thread_id = ?3",
+            "update or replace thread_issue_links set workspace_id = ?1 where workspace_id = ?2 and local_thread_id = ?3",
         };
-        for (text_keyed) |sql| try self.conn.exec(sql, .{ request.target_workspace_id, request.workspace_id, request.local_thread_id });
+        for (local_thread_keyed) |sql| try self.conn.exec(sql, .{ request.target_workspace_id, request.workspace_id, request.local_thread_id });
+        const thread_keyed = [_][:0]const u8{
+            "update message_skill_uses set workspace_id = ?1 where workspace_id = ?2 and thread_id = ?3",
+            "update message_files set workspace_id = ?1 where workspace_id = ?2 and thread_id = ?3",
+            "update remote_message_actors set workspace_id = ?1 where workspace_id = ?2 and thread_id = ?3",
+            "update companion_decisions set workspace_id = ?1 where runtime_id is null and origin_kind = 'question' and workspace_id = ?2 and thread_id = ?3",
+        };
+        for (thread_keyed) |sql| try self.conn.exec(sql, .{ request.target_workspace_id, request.workspace_id, request.local_thread_id });
         try self.conn.exec(
             "delete from chat_links where (workspace_id = ?1 and local_thread_id = ?2) or (coalesce(parent_workspace_id, workspace_id) = ?1 and parent_thread_id = ?2)",
             .{ request.workspace_id, request.local_thread_id },
@@ -7925,6 +7934,75 @@ test "thread move reassigns the row, rekeys turn records, and detaches links" {
         .local_thread_id = "b",
         .target_workspace_id = "src",
     }));
+}
+
+test "thread move rekeys thread descriptions, issue links, message files, skill uses, actors, and chat questions" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try testDbPath(&tmp);
+    defer allocator.free(db_path);
+    var store = try Store.init(allocator, db_path);
+    defer store.deinit();
+
+    var source = testWorkspace("src", "Source");
+    source.threads = &.{ testThread("a", "A"), testThread("b", "B") };
+    var target = testWorkspace("dst", "Target");
+    target.threads = &.{testThread("x", "X")};
+    const bootstrap = try store.replaceSnapshot(testSnapshotRequest("boot", null, true, testSnapshot(&.{ source, target })));
+
+    try store.conn.execNoArgs(
+        \\insert into thread_descriptions(workspace_id, local_thread_id, description, updated_at_ms)
+        \\values ('src', 'a', 'Stays in src', 1), ('src', 'b', 'Moves to dst', 1);
+        \\insert into thread_issue_links(workspace_id, local_thread_id, tracker, host, repository, key, kind, title, url, linked_at_ms)
+        \\values ('src', 'b', 'github', 'github.com', 'org/repo', '42', 'issue', 'Fix move', 'https://github.com/org/repo/issues/42', 1);
+        \\insert into interrupted_turn_resumes(turn_id, workspace_id, local_thread_id, user_message_id, interrupted_at_ms, attempt_count, state)
+        \\values ('turn-int', 'src', 'b', 'msg-1', 100, 0, 'pending');
+        \\insert into message_skill_uses(message_id, idx, workspace_id, thread_id, tool_call_id, name, path, companion_id, open, created_at_ms)
+        \\values ('msg-1', 0, 'src', 'b', 'tc-1', 'zig-fmt', '/skills/zig', '', 'none', 100);
+        \\insert into message_files(message_id, idx, workspace_id, thread_id, path, name, mime, byte_size, created_at_ms)
+        \\values ('msg-1', 0, 'src', 'b', '/tmp/spec.pdf', 'spec.pdf', 'application/pdf', 12, 100);
+        \\insert into remote_message_actors(message_id, workspace_id, thread_id, turn_id, device_id, created_at_ms)
+        \\values ('msg-1', 'src', 'b', 'turn-1', 'dev-phone', 100);
+        \\insert into companion_decisions(id, companion_id, status, title, question, origin_kind, runtime_id, workspace_id, thread_id, created_at_ms, updated_at_ms)
+        \\values
+        \\  ('q-local', '', 'open', 'Pick one', '[]', 'question', null, 'src', 'b', 100, 100),
+        \\  ('q-remote', '', 'open', 'Remote', '[]', 'question', 'host-2', 'src', 'b', 100, 100);
+    );
+
+    const moved = try store.moveThread(.{
+        .mutation = testHeader("move-b-side-tables", bootstrap.store_revision),
+        .workspace_id = "src",
+        .local_thread_id = "b",
+        .target_workspace_id = "dst",
+    });
+    try std.testing.expect(moved.applied);
+
+    const old_links = try store.threadIssueLinks(allocator, "src", "b");
+    defer freeIssueRefs(allocator, old_links);
+    try std.testing.expectEqual(@as(usize, 0), old_links.len);
+
+    const new_links = try store.threadIssueLinks(allocator, "dst", "b");
+    defer freeIssueRefs(allocator, new_links);
+    try std.testing.expectEqual(@as(usize, 1), new_links.len);
+    try std.testing.expectEqualStrings("42", new_links[0].key);
+
+    // An interrupted turn doesn't start by itself in another workspace.
+    const checks = [_]struct { sql: [:0]const u8, expected: []const u8 }{
+        .{ .sql = "select workspace_id from thread_descriptions where local_thread_id = 'b'", .expected = "dst" },
+        .{ .sql = "select workspace_id from thread_descriptions where local_thread_id = 'a'", .expected = "src" },
+        .{ .sql = "select workspace_id from interrupted_turn_resumes where turn_id = 'turn-int'", .expected = "src" },
+        .{ .sql = "select workspace_id from message_skill_uses where message_id = 'msg-1' and idx = 0", .expected = "dst" },
+        .{ .sql = "select workspace_id from message_files where message_id = 'msg-1' and idx = 0", .expected = "dst" },
+        .{ .sql = "select workspace_id from remote_message_actors where message_id = 'msg-1'", .expected = "dst" },
+        .{ .sql = "select workspace_id from companion_decisions where id = 'q-local'", .expected = "dst" },
+        .{ .sql = "select workspace_id from companion_decisions where id = 'q-remote'", .expected = "src" },
+    };
+    for (checks) |check| {
+        const row = (try store.conn.row(check.sql, .{})).?;
+        defer row.deinit();
+        try std.testing.expectEqualStrings(check.expected, row.text(0));
+    }
 }
 
 fn expectThreadOpenState(store: *Store, local_thread_id: []const u8, sort_index: i64, open: bool) !void {
