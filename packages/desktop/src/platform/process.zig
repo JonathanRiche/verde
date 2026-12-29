@@ -6,6 +6,7 @@ const process_env = @import("../platform/env.zig");
 const own_scope = @import("own_scope.zig");
 const daemon_guard = @import("daemon_guard.zig");
 const agent_origin = @import("agent_origin.zig");
+const agent_runs = @import("agent_runs.zig");
 
 const windows = std.os.windows;
 
@@ -21,7 +22,7 @@ pub const SpawnOptions = struct {
     own_process_tree: bool = true,
     hide_window: bool = true,
     /// For a server that runs the agents of all chats: it isn't told the level
-    /// of the one it is started for.
+    /// of the one it is started for, and gets no number (agent_runs.zig).
     for_all_chats: bool = false,
     /// Gives the child a systemd scope of its own where the daemon has one, so
     /// running out of memory ends it alone. For agents and what they run; a
@@ -315,7 +316,10 @@ pub fn spawn(
     defer if (agent_env) |*env_map| env_map.deinit();
     if (agent_env) |*env_map| {
         try env_map.put(agent_origin.ENV_NAME, "1");
-        if (agent_origin.turn_is_supervised and !options.for_all_chats) try env_map.put(agent_origin.ACCESS_ENV, "supervised");
+        if (!options.for_all_chats) {
+            if (agent_origin.turn_is_supervised) try env_map.put(agent_origin.ACCESS_ENV, "supervised");
+            if (agent_runs.current) |*number| try env_map.put(agent_runs.ENV_NAME, number);
+        }
     }
     const env_map = if (agent_env) |*marked| marked else base_env;
 

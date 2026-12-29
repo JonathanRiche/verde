@@ -77,6 +77,7 @@ const secret_text = @import("../daemon/secret_text.zig");
 const approval_policy = @import("../daemon/approval_policy.zig");
 const access_level = @import("../daemon/access_level.zig");
 const agent_origin = @import("../platform/agent_origin.zig");
+const agent_runs = @import("../platform/agent_runs.zig");
 const limited_device = @import("../daemon/limited_device.zig");
 const mid_task = @import("../daemon/mid_task.zig");
 const agent_prompt_queue = @import("../daemon/agent_prompt_queue.zig");
@@ -2020,9 +2021,9 @@ fn joinSideWorker(turn: *ChatTurn) void {
     if (worker) |thread| thread.join();
 }
 
-/// An agent that runs beside the turns, supervised: a command, or one that
-/// writes a text. It has Verde's tools like a turn's but asks nobody. None shows
-/// a key, so a call that proves nothing may be from this one.
+/// An agent that runs beside the turns: a command, or one that writes a text.
+/// It has Verde's tools like a turn's but asks nobody. None shows a key, so a
+/// call that proves nothing may be from a supervised one.
 const SideRun = struct {
     node: std.DoublyLinkedList.Node = .{},
     /// Empty when it isn't known.
@@ -2034,17 +2035,25 @@ const SideRun = struct {
     provider: ?harness.Provider = null,
     /// What this thread's agent was before.
     was_supervised: bool = false,
+    number_before: ?agent_runs.Number = null,
+    supervised: bool = true,
 
     /// Call `begin` and `end` on the thread that runs the agent. Take no lock
     /// before calling.
     fn begin(self: *SideRun, daemon: *Daemon) void {
         self.was_supervised = agent_origin.turn_is_supervised;
+        self.number_before = agent_runs.current;
+        agent_runs.current = agent_runs.begin(.{ .supervised = self.supervised, .limited = self.limited });
+        if (!self.supervised) return;
         agent_origin.turn_is_supervised = true;
         lockDaemon(daemon);
         defer daemon.mutex.unlock();
         daemon.side_runs.append(&self.node);
     }
     fn end(self: *SideRun, daemon: *Daemon) void {
+        agent_runs.end(agent_runs.current);
+        agent_runs.current = self.number_before;
+        if (!self.supervised) return;
         agent_origin.turn_is_supervised = self.was_supervised;
         lockDaemon(daemon);
         defer daemon.mutex.unlock();
@@ -2092,8 +2101,9 @@ fn sideAnswer(daemon: *Daemon, turn: *ChatTurn, arena: std.mem.Allocator, reques
     }, .{});
     var run: SideRun = .{ .chat = .{ .workspace_id = turn.workspace_id, .thread_id = turn.local_thread_id }, .limited = request.limited, .provider = req.provider };
     const supervised = request.limited or req.access_mode == .supervised;
-    if (supervised) run.begin(daemon);
-    defer if (supervised) run.end(daemon);
+    run.supervised = supervised;
+    run.begin(daemon);
+    defer run.end(daemon);
     if (daemon.test_agent_run) |hook| try hook(daemon);
     if (turn.use_stub) return mid_task.parse(arena, turn.side_stub orelse
         \\{"label":"status","reply":"The task is still running."}
@@ -2334,6 +2344,8 @@ const ChatTurn = struct {
     /// The other providers with keys: this turn's agent should have one, but did
     /// not get it.
     key_withheld: std.atomic.Value(bool) = .init(false),
+    /// Of its agent's number. Turn mutex.
+    run: ?agent_runs.Id = null,
     events: std.ArrayList(ChatEvent) = .empty,
     /// Skills this turn's calls opened (`chat.skill_uses.v1`), one per skill;
     /// `chat.skill.read` finds them here until the turn commits. Owned.
@@ -12964,8 +12976,9 @@ pub const Daemon = struct {
         if (spares and reads_chat) if (try fullAccessRefusal(self, .{ .workspace_id = chat.workspace_id, .thread_id = chat.thread_id }, request.thread_id)) |refusal|
             return try errorResponseAlloc(self.allocator, id_value, access_level.REFUSAL_CODE, refusal);
         const supervised = limited or chat.supervised;
-        if (supervised) run.begin(self);
-        defer if (supervised) run.end(self);
+        run.supervised = supervised;
+        run.begin(self);
+        defer run.end(self);
         if (self.test_agent_run) |hook| {
             try hook(self);
             return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_PROVIDER_UNAVAILABLE, "test");
@@ -13133,8 +13146,9 @@ pub const Daemon = struct {
         var arena_state = std.heap.ArenaAllocator.init(self.allocator);
         defer arena_state.deinit();
         const supervised = limited or savedLevel(self, arena_state.allocator(), chat) != .full_access;
-        if (supervised) run.begin(self);
-        defer if (supervised) run.end(self);
+        run.supervised = supervised;
+        run.begin(self);
+        defer run.end(self);
         if (self.test_agent_run) |hook| {
             try hook(self);
             return try providerTitleFailureResponse(self.allocator, id_value, "test");
@@ -23736,6 +23750,7 @@ fn joinTurnForDevice(daemon: *Daemon, turn_id: []const u8) !bool {
         if (!turn.takesTextFromDevice()) return false;
         if (turn.status != .running and turn.status != .waiting_approval) return true;
         turn.from_limited_device = true;
+        if (turn.run) |run| agent_runs.limit(run);
     }
     if (service) |svc| {
         lockStoreService(svc);
@@ -35037,8 +35052,9 @@ fn generateAutomaticChatTurnTitle(
     const supervised = limited or turn.request.access_mode == .supervised;
     turn.mutex.unlock();
     var run: SideRun = .{ .chat = .{ .workspace_id = turn.workspace_id, .thread_id = turn.local_thread_id }, .limited = limited };
-    if (supervised) run.begin(daemon);
-    defer if (supervised) run.end(daemon);
+    run.supervised = supervised;
+    run.begin(daemon);
+    defer run.end(daemon);
     if (daemon.test_agent_run) |hook| {
         hook(daemon) catch {};
         return null;
@@ -35586,7 +35602,16 @@ fn goesOnElsewhere(conn: zqlite.Conn, chat: codex_full_access.Owner, conversatio
 fn beginTurnChatKey(daemon: *Daemon, turn: *ChatTurn) void {
     // Codex and OpenCode run all chats in one process, which must not carry the
     // level of the chat that happened to start it.
-    agent_origin.turn_is_supervised = turn.request.access_mode == .supervised and turn.request.provider != .codex and turn.request.provider != .opencode;
+    const for_all_chats = turn.request.provider == .codex or turn.request.provider == .opencode;
+    agent_origin.turn_is_supervised = turn.request.access_mode == .supervised and !for_all_chats;
+    agent_runs.end(agent_runs.current);
+    agent_runs.current = null;
+    if (!for_all_chats) {
+        lockTurn(turn);
+        defer turn.mutex.unlock();
+        agent_runs.current = agent_runs.begin(.{ .supervised = turn.request.access_mode == .supervised, .limited = turn.from_limited_device });
+        turn.run = if (agent_runs.current) |*number| agent_runs.idOf(number) else null;
+    }
     // One Codex process serves all chats and outlives their turns, so each
     // chat has a stable key there, given out where Codex loads the chat.
     const chat: chat_keys.Chat = .{ .workspace_id = turn.workspace_id, .thread_id = turn.local_thread_id };
@@ -35626,6 +35651,8 @@ fn endTurnChatKey(daemon: *Daemon, turn: *ChatTurn) void {
 /// From here on this thread does not run the chat's own agent any more.
 fn leaveTurnChatKey() void {
     agent_origin.turn_is_supervised = false;
+    agent_runs.end(agent_runs.current);
+    agent_runs.current = null;
     provider_mcp.setTurnChatKey(null);
     codex_chat_keys.setTurn(null);
 }

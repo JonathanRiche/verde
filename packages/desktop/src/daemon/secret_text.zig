@@ -19,22 +19,25 @@ const std = @import("std");
 const caller_token = @import("caller_token.zig");
 const chat_keys = @import("chat_keys.zig");
 const secret_pieces = @import("secret_pieces.zig");
+const agent_runs = @import("../platform/agent_runs.zig");
 
 const Kind = enum {
     token,
     key,
+    run,
 
     fn prefix(self: Kind) []const u8 {
         return switch (self) {
             .token => caller_token.PREFIX,
             .key => chat_keys.PREFIX,
+            .run => agent_runs.PREFIX,
         };
     }
 
     fn has(self: Kind, byte: u8) bool {
         return switch (self) {
             .token => std.ascii.isAlphanumeric(byte) or byte == '.' or byte == '_' or byte == '-',
-            .key => std.ascii.isHex(byte),
+            .key, .run => std.ascii.isHex(byte),
         };
     }
 };
@@ -44,7 +47,7 @@ const Kind = enum {
 const MIN_SECRET = 8;
 /// The longest text that can still turn out to be nothing.
 const MAX_UNDECIDED = LONGEST_PREFIX + MIN_SECRET - 1;
-const LONGEST_PREFIX: usize = @max(caller_token.PREFIX.len, chat_keys.PREFIX.len);
+const LONGEST_PREFIX: usize = @max(caller_token.PREFIX.len, chat_keys.PREFIX.len, agent_runs.PREFIX.len);
 
 /// Hides whole and cut secrets in text Verde takes in.
 pub fn hide(text: []u8) void {
@@ -198,6 +201,10 @@ test "secrets are hidden whole and cut, and nothing else changes" {
     const again = try arena.dupe(u8, text);
     hide(again);
     try testing.expectEqualStrings(text, again);
+
+    const env = try arena.dupe(u8, agent_runs.ENV_NAME ++ "=" ++ agent_runs.PREFIX ++ "0123456789abcdef0123456789abcdef\n");
+    hide(env);
+    try testing.expectEqualStrings(agent_runs.ENV_NAME ++ "=" ++ agent_runs.PREFIX ++ "********************************\n", env);
 
     // A tail whose beginning was cut off, in several lengths.
     var keys: chat_keys.Registry = .{};

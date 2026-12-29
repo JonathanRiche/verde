@@ -28,6 +28,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const agent_runs = @import("agent_runs.zig");
 
 pub const ENV_NAME = "VERDE_AGENT_PROCESS";
 /// "supervised" on the process of a supervised turn, and never set otherwise.
@@ -40,8 +41,8 @@ pub const CONVERSATION_ENV = [_][:0]const u8{ "CODEX_THREAD_ID", "CODEX_SESSION_
 /// What an agent's process carries and nothing else Verde starts may inherit,
 /// even when an agent's process started Verde: the mark, the caller token its
 /// MCP bridge was given (providers/mcp.zig `CALLER_ENV`), and what tells its
-/// level.
-pub const AGENT_ENV = [_][:0]const u8{ ENV_NAME, "VERDE_CALLER_TOKEN", ACCESS_ENV } ++ CONVERSATION_ENV;
+/// level (`ACCESS_ENV` and the number of its run, agent_runs.zig).
+pub const AGENT_ENV = [_][:0]const u8{ ENV_NAME, "VERDE_CALLER_TOKEN", ACCESS_ENV, agent_runs.ENV_NAME } ++ CONVERSATION_ENV;
 
 /// Whether this thread runs the agent of a supervised turn, or one beside the
 /// turns that is supervised. Set by the daemon for as long as that agent runs.
@@ -408,6 +409,9 @@ test "only the agents Verde starts carry the mark" {
     defer env.deinit();
     for (AGENT_ENV) |name| try std.testing.expect(env.get(name) == null);
     defer turn_is_supervised = false;
+    const number: agent_runs.Number = (agent_runs.PREFIX ++ "0123456789abcdef0123456789abcdef").*;
+    agent_runs.current = number;
+    defer agent_runs.current = null;
     for ([_]struct { typed_by_person: bool, scope: ?@import("own_scope.zig").Kind, supervised: bool = false, for_all_chats: bool = false, marked: bool }{
         .{ .typed_by_person = false, .scope = .agent, .marked = true },
         .{ .typed_by_person = false, .scope = .agent, .supervised = true, .marked = true },
@@ -417,16 +421,21 @@ test "only the agents Verde starts carry the mark" {
     }) |case| {
         turn_is_supervised = case.supervised;
         var child = try process.spawn(allocator, std.testing.io, .{
-            .argv = &.{ "/bin/sh", "-c", if (case.marked and case.supervised and !case.for_all_chats)
-                "test \"$" ++ ENV_NAME ++ "$" ++ ACCESS_ENV ++ "\" = 1supervised"
+            // `mark:level:number`, the last at both levels.
+            .argv = &.{ "/bin/sh", "-c", "test \"$" ++ ENV_NAME ++ ":$" ++ ACCESS_ENV ++ ":$" ++ agent_runs.ENV_NAME ++ "\" = \"$1\"", "sh", if (!case.marked)
+                "::"
+            else if (case.for_all_chats)
+                "1::"
+            else if (case.supervised)
+                "1:supervised:" ++ number
             else
-                "test -n \"$" ++ ENV_NAME ++ "\" && test -z \"${" ++ ACCESS_ENV ++ "+x}\"" },
+                "1::" ++ number },
             .environ_map = &env,
             .for_all_chats = case.for_all_chats,
             .scope = case.scope,
             .typed_by_person = case.typed_by_person,
         });
         const term = try child.wait(std.testing.io);
-        try std.testing.expectEqual(@as(u8, if (case.marked) 0 else 1), term.exited);
+        try std.testing.expectEqual(@as(u8, 0), term.exited);
     }
 }
