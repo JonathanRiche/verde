@@ -25136,6 +25136,8 @@ fn toolCheckResponse(daemon: *Daemon, arena: std.mem.Allocator, id_value: std.js
         if (in_page) answer.page_guard = try action_gate.pageGuardAlloc(arena, facts);
         answer.page_yes = action_gate.needsPageYes(name);
         answer.asks = action_gate.needsToolYes(name) and !facts.own_pane;
+        // The app would take the call for the agent's own, and refuse it.
+        answer.hand_over = peer_process.supported and action_gate.actsInApp(name);
     } else answer.refusal = action_gate.UNCHECKED;
     return try okValueResponse(daemon.allocator, id_value, answer);
 }
@@ -54252,6 +54254,32 @@ test "an app that a supervised chat started does no more than its agent" {
 
 fn testJson(arena: std.mem.Allocator, value: anytype) !std.json.Value {
     return std.json.parseFromSliceLeaky(std.json.Value, arena, try std.json.Stringify.valueAlloc(arena, value, .{ .emit_null_optional_fields = false }), .{});
+}
+
+test "a supervised chat's call that acts in the app is made here" {
+    if (comptime !peer_process.supported) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: SwitchTest = undefined;
+    try t.start();
+    defer t.stop();
+    const daemon = &t.daemon;
+    const G = GateTest;
+    defer caller_check.end();
+    const full = try t.works(arena, "full", .claude, .full_access, "full_access");
+    defer G.ends(full);
+    const low = try t.works(arena, "low", .claude, .supervised, "supervised");
+    defer G.ends(low);
+    const low_key = try G.keyed(daemon, arena, low);
+    const full_key = try G.keyed(daemon, arena, full);
+    for ([_][]const u8{ "browser_status", "close_pane", "start_process", "write_surface_text", "publish_link", "list_panes" }) |tool| {
+        const call = .{ .tool = tool, .arguments = .{ .workspace = "ws", .pane_id = 1, .name = "web" } };
+        const supervised = try G.check(daemon, arena, call, low_key);
+        try std.testing.expect(supervised.supervised);
+        try std.testing.expectEqual(action_gate.actsInApp(tool), supervised.hand_over);
+        try std.testing.expect(!(try G.check(daemon, arena, call, full_key)).hand_over);
+    }
 }
 
 test "after a restart a conversation still says which level its agent has" {
