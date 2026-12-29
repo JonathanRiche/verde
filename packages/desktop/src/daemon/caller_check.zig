@@ -128,6 +128,11 @@ pub const Found = struct {
         return .{ .caller = .{ .unclear = why } };
     }
 
+    /// Whether it can't be looked at, by its own doing or an agent's.
+    pub fn isOutOfSight(self: Found) bool {
+        return self.agent_hides or outOfSight(self.caller);
+    }
+
     /// Whether an agent may have started the service, and only `started_from`
     /// can say which.
     pub fn asksForStarter(self: Found) bool {
@@ -194,8 +199,21 @@ pub const Said = struct {
 /// Call it once per request, before anything asks who called.
 pub fn settle(said: Said) void {
     const request = if (answering) |*request| request else return;
+    if (request.before == null) request.before = request.found;
     // What was said lives only as long as the request does.
     request.found = join(request.found, said).copy(request.memory.allocator()) catch .unclear(.unreadable);
+}
+
+/// What the process behind the request shows, whatever the request says of
+/// itself. For a tool call with a key it is only looked for now, so ask while the
+/// caller waits.
+pub fn shownAlone() Found {
+    const request = if (answering) |*request| request else return .unclear(.no_request);
+    if (request.connection) |connection| {
+        request.connection = null;
+        request.before = connection.look(request.memory.allocator());
+    }
+    return request.before orelse request.found;
 }
 
 fn join(before: Found, said: Said) Found {
@@ -350,7 +368,15 @@ pub const Aside = struct {
     }
 };
 
-const Answering = struct { found: Found, memory: std.heap.ArenaAllocator, peer: peer_process.Peer = .{} };
+const Answering = struct {
+    found: Found,
+    memory: std.heap.ArenaAllocator,
+    peer: peer_process.Peer = .{},
+    /// Without what the request says of itself. Null until that is added.
+    before: ?Found = null,
+    /// Whose request this is, when nobody has looked yet.
+    connection: ?Connection = null,
+};
 threadlocal var answering: ?Answering = null;
 
 pub const Why = enum {
@@ -491,6 +517,23 @@ pub fn end() void {
     answering = null;
 }
 
+/// From 127.0.0.1:`from` to 127.0.0.1:`port`.
+const Connection = struct {
+    from: u16,
+    port: u16,
+
+    /// Who has called over it.
+    fn look(self: Connection, arena: std.mem.Allocator) Found {
+        _ = peer_process.lackedHandle();
+        var found = behindConnection(arena, self.from, self.port) catch Found.unclear(.unreadable);
+        if (peer_process.lackedHandle()) found = .unclear(.unreadable);
+        found.over_network = true;
+        // The app itself asks the daemon directly.
+        if (found.caller == .app) found.caller = .{ .unclear = .not_registered };
+        return found;
+    }
+};
+
 /// What was found out about the program behind a tool call, for the requests
 /// that the daemon makes to itself for it. Whoever is to use it has to be the
 /// daemon itself.
@@ -498,7 +541,7 @@ pub const Ticket = struct {
     number: [32]u8,
     memory: std.heap.ArenaAllocator,
 
-    const Open = struct { number: [32]u8, found: Found };
+    const Open = struct { number: [32]u8, who: union(enum) { found: Found, not_looked: Connection } };
     var mutex: Mutex = .{};
     var open: std.ArrayList(Open) = .empty;
 
@@ -506,25 +549,27 @@ pub const Ticket = struct {
     /// there is none to be had; the request then says that the daemon asks.
     pub fn forClient(from: u16, port: u16) ?Ticket {
         var memory: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
-        _ = peer_process.lackedHandle();
-        var found = behindConnection(memory.allocator(), from, port) catch Found.unclear(.unreadable);
-        if (peer_process.lackedHandle()) found = .unclear(.unreadable);
-        found.over_network = true;
-        // The app itself asks the daemon directly.
-        if (found.caller == .app) found.caller = .{ .unclear = .not_registered };
-        return issue(&memory, found) orelse {
+        const found = (Connection{ .from = from, .port = port }).look(memory.allocator());
+        return issue(&memory, .{ .found = found }) orelse {
             memory.deinit();
             return null;
         };
     }
 
-    fn issue(memory: *std.heap.ArenaAllocator, found: Found) ?Ticket {
+    /// The same without looking: a key says which chat calls, and only
+    /// `shownAlone` wants to know more.
+    pub fn forKeyed(from: u16, port: u16) ?Ticket {
+        var memory: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+        return issue(&memory, .{ .not_looked = .{ .from = from, .port = port } });
+    }
+
+    fn issue(memory: *std.heap.ArenaAllocator, who: @FieldType(Open, "who")) ?Ticket {
         var random: [16]u8 = undefined;
         std.Io.Threaded.global_single_threaded.io().randomSecure(&random) catch return null;
         const ticket: Ticket = .{ .number = std.fmt.bytesToHex(random, .lower), .memory = memory.* };
         mutex.lock();
         defer mutex.unlock();
-        open.append(std.heap.page_allocator, .{ .number = ticket.number, .found = found }) catch return null;
+        open.append(std.heap.page_allocator, .{ .number = ticket.number, .who = who }) catch return null;
         return ticket;
     }
 
@@ -551,7 +596,10 @@ pub const Ticket = struct {
         mutex.lock();
         defer mutex.unlock();
         for (open.items) |entry| if (std.mem.eql(u8, &entry.number, number)) {
-            request.found = entry.found.copy(request.memory.allocator()) catch .unclear(.unreadable);
+            switch (entry.who) {
+                .found => |found| request.found = found.copy(request.memory.allocator()) catch .unclear(.unreadable),
+                .not_looked => |connection| request.connection = connection,
+            }
             return;
         };
     }
@@ -2096,4 +2144,29 @@ test "without a free file handle nobody becomes somebody else" {
             }
         }
     }
+}
+
+test "behind a tool call with a key nobody is looked for until somebody asks" {
+    if (comptime !peer_process.supported) return error.SkipZigTest;
+    const run = Working.start();
+    defer agent_runs.forgetAllForTest();
+    defer end();
+    const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = try address.listen(testing.io, .{});
+    defer listener.deinit(testing.io);
+    const calling: Calling = try .start(&listener, false);
+    defer calling.stop();
+    agent_runs.noteStart(calling.pid, .{ .run = run });
+    var ticket = Ticket.forKeyed(calling.stream.socket.address.getPort(), listener.socket.address.getPort()).?;
+    defer ticket.end();
+    begin(.{ .pid = peer_process.ownId(), .accepted = std.math.maxInt(u64) });
+    Ticket.use(ticket.text());
+    try testing.expectEqual(Caller{ .unclear = .own_daemon }, current());
+    const shown: Agent = .{ .chat = .{ .workspace_id = "w", .thread_id = "other" }, .level = .full_access };
+    settle(.{ .proven = shown });
+    try testing.expectEqualDeep(Caller{ .agent = shown }, current());
+    try testing.expectEqualDeep(Working.its_agent, shownAlone().caller);
+    // That changes nothing for the request itself, and holds from then on.
+    try testing.expectEqualDeep(Caller{ .agent = shown }, current());
+    try testing.expectEqualDeep(Working.its_agent, shownAlone().caller);
 }

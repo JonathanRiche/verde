@@ -24756,6 +24756,23 @@ fn keyAgent(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.Mar
     return if (marks.second) |second| try provenCaller(daemon, arena, second) else null;
 }
 
+/// Whether the program behind this request may show the key of `chat`. False when
+/// the system shows that it belongs to another chat, or that it can't be looked
+/// at. True when nothing can be told, and for a program that the person started.
+/// Call it after `settleCaller` and while the caller waits. Take no lock before.
+fn keyFitsProcess(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.Marks, chat: chat_keys.Chat) error{OutOfMemory}!bool {
+    const found = caller_check.shownAlone();
+    if (found.isOutOfSight()) return false;
+    if (found.caller == .agent) if (found.caller.agent.chat) |own| return own.eql(chat);
+    // A shell is its conversation's, whichever one the request names.
+    const by_shell = found.conversations.len > 0 or found.shells.len > 0;
+    return switch (try callerConversation(daemon, arena, if (by_shell) null else marks, found)) {
+        .chat => |agent| if (agent.chat) |own| own.eql(chat) else !by_shell,
+        .own => true,
+        .none, .no_answer => !by_shell or found.caller != .agent,
+    };
+}
+
 const REPORT_REFUSAL = "This turn_id is not of your chat, or Verde can't tell which chat you are. Use the turn_id Verde gave you with the current message. If that is the one you used, say it in your reply instead: Verde passes your final reply on by itself.";
 
 /// Where a method that speaks for a running turn names it: its text goes to
@@ -53502,6 +53519,72 @@ test "keys and conversations name the chat where the process serves several, and
     // A sub-agent counts for its chat, at the level it ran at.
     try codex_conversations.noteOpencode("ses_kid", "ses_open", .supervised);
     try H.is(daemon, arena, SERVICE, "{\"via_agent\":true,\"agent_conversations\":\"ses_kid \"}", H.agent("open", .supervised));
+}
+
+test "a key fits the processes of its chat, and none of another one" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: SwitchTest = undefined;
+    try t.start();
+    defer t.stop();
+    const daemon = &t.daemon;
+    const G = GateTest;
+    agent_runs.forgetAllForTest();
+    defer agent_runs.forgetAllForTest();
+    codex_conversations.forgetAll();
+    defer codex_conversations.forgetAll();
+    defer codex_conversations.forgetOpencodeForTest();
+    defer caller_check.end();
+    const low = try t.works(arena, "low", .codex, .supervised, "supervised");
+    defer G.ends(low);
+    low.provider_thread_id = try daemon.allocator.dupe(u8, "c-low");
+    try codex_conversations.note("c-low", .supervised);
+    const full = try t.works(arena, "full", .codex, .full_access, "full_access");
+    defer G.ends(full);
+    full.provider_thread_id = try daemon.allocator.dupe(u8, "c-full");
+    try codex_conversations.note("c-full", .full_access);
+    const open = try t.works(arena, "open", .opencode, .full_access, "full_access");
+    defer G.ends(open);
+    open.provider_thread_id = try daemon.allocator.dupe(u8, "ses_open");
+    const chat: chat_keys.Chat = .{ .workspace_id = "ws", .thread_id = "full" };
+    const other: caller_check.Caller = .{ .agent = .{ .chat = .{ .workspace_id = "ws", .thread_id = "low" }, .level = .supervised } };
+    const no_chat: caller_check.Caller = .{ .agent = .{ .chat = null, .level = .supervised } };
+    const key = try G.codexKey(daemon, arena, full);
+    for ([_]struct { caller_check.Found, bool }{
+        .{ .{ .caller = .{ .agent = .{ .chat = chat, .level = .full_access } } }, true },
+        .{ .{ .caller = other }, false },
+        // A server of all chats, itself and from the shell of a conversation.
+        .{ .{ .caller = no_chat }, true },
+        .{ .{ .caller = no_chat, .conversations = &.{"c-full"} }, true },
+        .{ .{ .caller = no_chat, .conversations = &.{"c-low"} }, false },
+        .{ .{ .caller = no_chat, .conversations = &.{"c-new"} }, false },
+        .{ .{ .caller = no_chat, .service = 7, .if_own = .own_agent, .conversations = &.{"ses_open"} }, false },
+        .{ .{ .caller = no_chat, .conversations = &.{ "c-low", "c-full" } }, false },
+        .{ .{ .caller = .own_agent, .conversations = &.{"ses_open"} }, false },
+        .{ .{ .caller = .own_agent, .conversations = &.{"c-low"} }, true },
+        .{ .{ .caller = no_chat, .service = 7, .if_own = .own_agent, .shells = &.{9} }, false },
+        // The person's own, and where nothing can be told.
+        .{ .{ .caller = .own_agent }, true },
+        .{ .{ .caller = .program }, true },
+        .{ .{ .caller = .{ .unclear = .no_answer } }, true },
+        .{ .{ .caller = .{ .unclear = .detached } }, true },
+        .{ .{ .caller = .{ .unclear = .network } }, true },
+        .{ .{ .caller = .{ .unclear = .not_registered } }, true },
+        // Whoever can't be looked at.
+        .{ .{ .caller = .{ .unclear = .gone } }, false },
+        .{ .{ .caller = .{ .unclear = .too_deep } }, false },
+        .{ .{ .caller = .{ .unclear = .hidden } }, false },
+        .{ .{ .caller = .{ .unclear = .unreadable } }, false },
+        .{ .{ .caller = .{ .unclear = .network }, .agent_hides = true }, false },
+    }) |case| {
+        errdefer std.debug.print("{any}\n", .{case[0]});
+        caller_check.beginForTest(case[0]);
+        const request = try std.json.parseFromSliceLeaky(std.json.Value, arena, try arena.print("{{\"id\":1,\"method\":\"chat.turn.list\",\"caller\":{s}}}", .{key}), .{});
+        const marks = request_caller.marks(request);
+        try settleCaller(daemon, arena, marks);
+        try std.testing.expectEqual(case[1], try keyFitsProcess(daemon, arena, marks.?, chat));
+    }
 }
 
 test "the app says hello and shows its key before anything asks who called" {

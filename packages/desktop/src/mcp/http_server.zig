@@ -514,13 +514,16 @@ fn handleRequest(state: *State, io: std.Io, request: *std.http.Server.Request, s
     const client_name = sanitizeClientName(&headers, &client_buffer);
     var owner_buffer: [96]u8 = undefined;
     const owner = try std.fmt.bufPrint(&owner_buffer, OWNER_PREFIX ++ "{s}", .{client_name});
-    // A key says which chat calls. Without one the system has to say it, which
-    // takes a moment, so only for what asks the daemon.
+    // A key says which chat calls, and the daemon looks at the caller only if it
+    // wants to. Without one the system has to say who it is, which takes a
+    // moment, so only for what asks the daemon.
     var ticket: ?caller_check.Ticket = null;
     defer if (ticket) |*open| open.end();
-    if (headers.chatKeyValue() == null) for ([_][]const u8{ "tools/call", "tasks/", "subscriptions/" }) |asking| {
+    if (headers.chatKeyValue() != null) {
+        if (std.mem.eql(u8, method, "tools/call")) ticket = .forKeyed(clientPort(stream.socket), state.endpoint.port);
+    } else for ([_][]const u8{ "tools/call", "tasks/", "subscriptions/" }) |asking| {
         if (std.mem.startsWith(u8, method, asking)) ticket = .forClient(clientPort(stream.socket), state.endpoint.port);
-    };
+    }
     const ticket_number: ?[]const u8 = if (ticket) |*open| open.text() else null;
     if (std.mem.eql(u8, method, "subscriptions/listen")) return taskSubscription(state, io, request, id_value, params, .{
         .protocol_version = protocol_version,
