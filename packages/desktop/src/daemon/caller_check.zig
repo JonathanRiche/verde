@@ -1718,6 +1718,156 @@ test "a tool call is known by whoever holds the other end" {
     try testing.expectEqual(Caller{ .unclear = .network }, current());
 }
 
+/// A supervised chat at work, for the real processes below.
+const Working = struct {
+    const chat: chat_keys.Chat = .{ .workspace_id = "w", .thread_id = "low" };
+    const its_agent: Caller = .{ .agent = .{ .chat = chat, .level = .supervised } };
+
+    fn start() agent_runs.Id {
+        agent_runs.forgetAllForTest();
+        return agent_runs.idOf(&agent_runs.beginFor(chat, .{ .supervised = true }).?);
+    }
+};
+
+test "a program many shells down is still its agent's" {
+    if (comptime !peer_process.supported) return error.SkipZigTest;
+    const run = Working.start();
+    defer agent_runs.forgetAllForTest();
+    defer end();
+    for ([_]u32{ 10, 70 }) |depth| {
+        errdefer std.debug.print("{d} shells down: {any}\n", .{ depth, current() });
+        var number: [8]u8 = undefined;
+        var agent = try std.process.spawn(testing.io, .{
+            .argv = &.{ "/bin/bash", "-c", "f() { if [ $1 = 0 ]; then echo $BASHPID; exec sleep 60; fi; ( f $(($1 - 1)); true ); }; f $1; true", "x", try std.fmt.bufPrint(&number, "{d}", .{depth}) },
+            .stdin = .ignore,
+            .stdout = .pipe,
+            .stderr = .ignore,
+        });
+        defer agent.kill(testing.io);
+        agent_runs.noteStart(@intCast(agent.id.?), .{ .run = run });
+        var line: [16]u8 = undefined;
+        const len = std.c.read(agent.stdout.?.handle, &line, line.len);
+        const deepest = try std.fmt.parseInt(u32, std.mem.trimEnd(u8, line[0..@intCast(len)], "\n"), 10);
+        defer _ = std.c.kill(@intCast(deepest), .KILL);
+        begin(.{ .pid = deepest, .accepted = std.math.maxInt(u64) });
+        try testing.expectEqualDeep(Working.its_agent, current());
+    }
+}
+
+test "a tool call whose sender only listens by now is still its agent's" {
+    if (comptime !peer_process.supported) return error.SkipZigTest;
+    const run = Working.start();
+    defer agent_runs.forgetAllForTest();
+    defer end();
+    const io = testing.io;
+    const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+    for ([_]bool{ false, true }) |only_listens| {
+        errdefer std.debug.print("only listens: {}: {any}\n", .{ only_listens, current() });
+        const child = std.c.fork();
+        if (child == 0) {
+            const socket = std.c.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
+            const to: std.posix.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, port), .addr = std.mem.nativeToBig(u32, 0x7f000001) };
+            _ = std.c.connect(socket, @ptrCast(&to), @sizeOf(std.posix.sockaddr.in));
+            _ = std.c.write(socket, "x", 1);
+            if (only_listens) _ = std.c.shutdown(socket, 1);
+            var none: [0]std.posix.pollfd = .{};
+            while (true) _ = std.c.poll(&none, 0, -1);
+        }
+        defer {
+            _ = std.c.kill(child, .KILL);
+            _ = std.c.waitpid(child, null, 0);
+        }
+        agent_runs.noteStart(@intCast(child), .{ .run = run });
+        const stream = try listener.accept(io);
+        defer stream.close(io);
+        try io.sleep(.fromMilliseconds(200), .awake);
+        var ticket = Ticket.forClient(stream.socket.address.getPort(), port).?;
+        defer ticket.end();
+        begin(.{ .pid = peer_process.ownId(), .accepted = std.math.maxInt(u64) });
+        Ticket.use(ticket.text());
+        try testing.expectEqualDeep(Working.its_agent, current());
+    }
+}
+
+test "one that has ended before its request is read counts as an unknown agent" {
+    if (comptime !peer_process.supported) return error.SkipZigTest;
+    const ipc = @import("../platform/ipc.zig");
+    const run = Working.start();
+    defer agent_runs.forgetAllForTest();
+    const Server = struct {
+        var stopping: std.atomic.Value(bool) = .init(false);
+        var answered: std.atomic.Value(u32) = .init(0);
+        var who: Caller = .person;
+        var out_of_sight = false;
+
+        fn shouldStop(_: *anyopaque) bool {
+            return stopping.load(.acquire);
+        }
+        fn peer(_: *anyopaque, from: peer_process.Peer) void {
+            begin(from);
+        }
+        fn handle(_: *anyopaque, request: []u8) anyerror![]u8 {
+            defer std.heap.page_allocator.free(request);
+            who = current();
+            out_of_sight = isOutOfSight();
+            _ = answered.fetchAdd(1, .release);
+            return std.heap.page_allocator.dupe(u8, "ok");
+        }
+        fn main(path: []const u8) void {
+            var nothing: u8 = 0;
+            ipc.serve(std.heap.page_allocator, path, .{ .context = &nothing, .should_stop = shouldStop, .handle_request = handle, .on_peer = peer }, .{}) catch |err| std.debug.print("no server: {t}\n", .{err});
+        }
+    };
+    var random: [6]u8 = undefined;
+    testing.io.random(&random);
+    var path_buffer: [64]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buffer, "/tmp/verde-ended-{x}", .{std.fmt.bytesToHex(random, .lower)});
+    var name: std.posix.sockaddr.un = .{ .path = @splat(0) };
+    @memcpy(name.path[0..path.len], path);
+    const thread = try std.Thread.spawn(.{}, Server.main, .{path});
+    defer thread.join();
+    defer {
+        Server.stopping.store(true, .release);
+        ipc.wake(testing.allocator, path, .{});
+    }
+    try testing.io.sleep(.fromMilliseconds(300), .awake);
+    // One connection that says nothing for each thread that answers.
+    var silent: [ipc.TRANSPORT_WORKER_COUNT]std.c.fd_t = undefined;
+    for (&silent) |*socket| {
+        socket.* = std.c.socket(std.posix.AF.UNIX, std.posix.SOCK.STREAM | std.posix.SOCK.CLOEXEC, 0);
+        try testing.expectEqual(0, std.c.connect(socket.*, @ptrCast(&name), @sizeOf(std.posix.sockaddr.un)));
+    }
+    try testing.io.sleep(.fromMilliseconds(300), .awake);
+    var go: [2]std.c.fd_t = undefined;
+    try testing.expectEqual(0, std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &go));
+    defer for (go) |fd| {
+        _ = std.c.close(fd);
+    };
+    const child = std.c.fork();
+    if (child == 0) {
+        var byte: [1]u8 = undefined;
+        _ = std.c.read(go[1], &byte, 1);
+        const socket = std.c.socket(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0);
+        _ = std.c.connect(socket, @ptrCast(&name), @sizeOf(std.posix.sockaddr.un));
+        _ = std.c.write(socket, "{\"id\":1}\n", 9);
+        std.c._exit(0);
+    }
+    agent_runs.noteStart(@intCast(child), .{ .run = run });
+    _ = std.c.write(go[0], "g", 1);
+    _ = std.c.waitpid(child, null, 0);
+    for (silent) |socket| _ = std.c.close(socket);
+    for (0..100) |_| {
+        if (Server.answered.load(.acquire) > 0) break;
+        try testing.io.sleep(.fromMilliseconds(50), .awake);
+    }
+    try testing.expectEqual(1, Server.answered.load(.acquire));
+    errdefer std.debug.print("ended: {any}\n", .{Server.who});
+    try testing.expect(Server.out_of_sight);
+}
+
 test "the app stays the app when an update has replaced its file, and only then" {
     if (comptime !peer_process.supported) return error.SkipZigTest;
     const io = testing.io;
