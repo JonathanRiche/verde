@@ -3393,6 +3393,8 @@ pub const Daemon = struct {
     test_slow_io_delay_ms: u64 = 0,
     /// Test-only: force stub chat turns without setting process-wide env vars.
     test_force_chat_stub: bool = false,
+    /// Test-only: fail worker spawn in `chatTurnStartResponseUnruled`.
+    test_fail_turn_spawn: bool = false,
     /// This computer's gateways. lockDaemon.
     gateways: action_gate.Gateways = .{},
     /// `SideRun`s under way. lockDaemon.
@@ -10463,7 +10465,8 @@ pub const Daemon = struct {
             error.InvalidParams => return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "invalid chat turn params"),
             else => return err,
         };
-        errdefer turn.deinit(self.allocator);
+        var turn_owned = true;
+        errdefer if (turn_owned) turn.deinit(self.allocator);
         turn.supervised_saves = supervised_saves;
         if (turn_access) |decision| turn.request.access_mode = decision.granted.level;
         // A message that names no level runs at its chat's and leaves that as it is.
@@ -10517,6 +10520,7 @@ pub const Daemon = struct {
         if (self.findChatTurn(turn_id)) |existing| {
             defer self.mutex.unlock();
             const response = try okValueResponse(self.allocator, id_value, .{ .turn_id = existing.turn_id, .created = false });
+            turn_owned = false;
             turn.deinit(self.allocator);
             return response;
         }
@@ -10534,6 +10538,7 @@ pub const Daemon = struct {
         };
         if (ended_before_admission) {
             const response = try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_INVALID_STATE, "turn id is already consumed; retry with a new turn id");
+            turn_owned = false;
             turn.deinit(self.allocator);
             return response;
         }
@@ -10548,6 +10553,7 @@ pub const Daemon = struct {
                 headless.protocol.ERR_WORKSPACE_ARCHIVED,
                 "workspace is archived; reopen it before starting chats",
             );
+            turn_owned = false;
             turn.deinit(self.allocator);
             return response;
         }
@@ -10559,6 +10565,7 @@ pub const Daemon = struct {
         };
         if (moved_away) {
             const response = try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_CONFLICT, "this chat was moved to another workspace; send the message there");
+            turn_owned = false;
             turn.deinit(self.allocator);
             return response;
         }
@@ -10574,6 +10581,7 @@ pub const Daemon = struct {
                 (if (head) |queued| queued.retry_at_ms <= nowMs() and !queued.yield_to_automatic else false))
             {
                 const response = try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_CONFLICT, "automatic wakeup must wait for its idle slot");
+                turn_owned = false;
                 turn.deinit(self.allocator);
                 return response;
             }
@@ -10582,6 +10590,7 @@ pub const Daemon = struct {
         const queued_delivery = jsonBool(params.object.get("queued_delivery") orelse .null) orelse false;
         var accepted_queued = false;
         if (try self.queueAgentTurnIfThreadBusy(id_value, turn, queued_delivery, turn_access != null or turn.agent_sent, params, claimed_ptr, &accepted_queued)) |response| {
+            turn_owned = false;
             // Accepted queue entries own their uploads; refusals still roll back.
             turn_launched = accepted_queued;
             return response;
@@ -10614,17 +10623,20 @@ pub const Daemon = struct {
         if (self.findChatTurn(turn_id)) |existing| {
             const response = try okValueResponse(self.allocator, id_value, .{ .turn_id = existing.turn_id, .created = false });
             self.mutex.unlock();
+            turn_owned = false;
             turn.deinit(self.allocator);
             return response;
         }
         // A rewind of this chat is rewriting its transcript and files.
         if (rewindLockedLocked(self, turn.workspace_id, turn.local_thread_id)) {
             self.mutex.unlock();
+            turn_owned = false;
             turn.deinit(self.allocator);
             return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_CONFLICT, "a rewind of this chat is in progress");
         }
         if (!self.accepting_mutations) {
             self.mutex.unlock();
+            turn_owned = false;
             turn.deinit(self.allocator);
             return try errorResponseAlloc(
                 self.allocator,
@@ -10641,14 +10653,18 @@ pub const Daemon = struct {
             return err;
         };
         // Staging runs on the worker thread: store I/O never under lockDaemon.
-        // On spawn failure, drop the turn and release lockDaemon before return.
-        const thread = std.Thread.spawn(.{}, chatTurnThread, .{ self, turn }) catch |err| {
+        // On spawn failure, pop the turn and release lockDaemon; `errdefer`
+        // frees `turn` once.
+        const thread = (if (builtin.is_test and self.test_fail_turn_spawn)
+            @as(std.Thread.SpawnError!std.Thread, error.ThreadQuotaExceeded)
+        else
+            std.Thread.spawn(.{}, chatTurnThread, .{ self, turn })) catch |err| {
             _ = self.chat_turns.pop();
-            turn.deinit(self.allocator);
             self.mutex.unlock();
             return err;
         };
         turn.worker_thread = thread;
+        turn_owned = false;
         turn_launched = true;
         if (automatic_child_delivery) {
             if (queuedAgentPromptHeadLocked(self, turn.workspace_id, turn.local_thread_id)) |head| head.yield_to_automatic = false;
@@ -63017,4 +63033,35 @@ test "json unsigned integer helpers reject negative and out-of-range values" {
 
     try std.testing.expectEqual(@as(?usize, null), jsonUsize(.{ .integer = -1 }));
     try std.testing.expectEqual(@as(?usize, 42), jsonUsize(.{ .integer = 42 }));
+}
+
+test "chat turn start frees the turn once when worker spawn fails" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buffer);
+    const root = root_buffer[0..root_len];
+
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    daemon.test_force_chat_stub = true;
+    daemon.test_fail_turn_spawn = true;
+
+    const raw = try std.json.Stringify.valueAlloc(allocator, .{
+        .turn_id = "turn-spawn-fail",
+        .workspace_id = "ws-spawn-fail",
+        .local_thread_id = "local-thread",
+        .project_path = root,
+        .thread_title = "Spawn fail",
+        .prompt = "hello",
+        .provider = "claude",
+        .model_ref = "claude:sonnet",
+    }, .{});
+    defer allocator.free(raw);
+    const params = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
+    defer params.deinit();
+
+    try std.testing.expectError(error.ThreadQuotaExceeded, daemon.chatTurnStartResponse(.{ .integer = 1 }, params.value));
+    try std.testing.expectEqual(@as(usize, 0), daemon.chat_turns.items.len);
 }
