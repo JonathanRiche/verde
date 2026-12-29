@@ -25541,7 +25541,7 @@ fn answerSender(daemon: *Daemon, arena: std.mem.Allocator, asked: app_sender.Ask
     const said = request_caller.marks(.{ .object = words });
     try settleCaller(daemon, arena, said);
     // One that can't be looked at may be any agent.
-    const unseen = ended or caller_check.isOutOfSight();
+    const unseen = ended or (asked.unreadable orelse false) or caller_check.isOutOfSight();
     const answers_card = std.mem.eql(u8, asked.method, "chat.approve");
     const marks = said orelse if (unseen) request_caller.Marks{ .first = .empty } else agentMarks(null, if (answers_card) "chat.turn.approve" else asked.method);
     var sender: app_sender.Sender = .{ .agent = marks != null, .in_agents_app = in_agents_app };
@@ -54078,7 +54078,7 @@ test "the app does for a sender what the daemon would do for it" {
     defer G.ends(full);
     const low = try t.works(arena, "low", .claude, .supervised, "supervised");
     defer G.ends(low);
-    const Sent = struct { found: Found = .{ .caller = .program }, said: ?[]const u8 = null, ended: bool = false, in_agents_app: bool = false };
+    const Sent = struct { found: Found = .{ .caller = .program }, said: ?[]const u8 = null, ended: bool = false, unreadable: ?bool = null, in_agents_app: bool = false };
     const H = struct {
         fn agent(chat: ?[]const u8, level: access_level.Level) Found {
             return .{ .proves = chat != null, .caller = .{ .agent = .{ .chat = if (chat) |name| .{ .workspace_id = "ws", .thread_id = name } else null, .level = level } } };
@@ -54086,7 +54086,7 @@ test "the app does for a sender what the daemon would do for it" {
         fn sends(d: *Daemon, a: std.mem.Allocator, sent: Sent, method: []const u8, response: ?[]const u8) !app_sender.Answer {
             caller_check.beginForTest(sent.found);
             const said: ?std.json.Value = if (sent.said) |text| try std.json.parseFromSliceLeaky(std.json.Value, a, text, .{}) else null;
-            return answerSender(d, a, .{ .method = method, .said = said, .response = response }, sent.ended, sent.in_agents_app);
+            return answerSender(d, a, .{ .unreadable = sent.unreadable, .method = method, .said = said, .response = response }, sent.ended, sent.in_agents_app);
         }
         fn has(text: ?[]const u8, part: []const u8) bool {
             return std.mem.indexOf(u8, text orelse return false, part) != null;
@@ -54131,6 +54131,7 @@ test "the app does for a sender what the daemon would do for it" {
         .{ .ended = true },
         .{ .ended = true, .said = G.command },
         .{ .found = .{ .caller = .{ .unclear = .gone } } },
+        .{ .found = .{ .caller = .{ .unclear = .no_answer } }, .unreadable = true },
         // In an app that a supervised chat's agent has started, whoever it is.
         .{ .in_agents_app = true },
         .{ .found = by_full, .in_agents_app = true },

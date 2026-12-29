@@ -45,6 +45,8 @@ pub const For = struct {
     pages: action_gate.Pages = .all,
     chats: enum { all, not_private, unchecked } = .all,
     process: ?Process = null,
+    /// `app_sender.Asked.unreadable`
+    unreadable: ?bool = null,
 };
 
 pub const Check = struct {
@@ -60,14 +62,15 @@ pub const Check = struct {
     pub fn sender(self: *const Check, arena: std.mem.Allocator, peer: peer_process.Peer, method: []const u8, said: ?std.json.Value) Verdict {
         if (comptime !peer_process.supported) return .{ .allowed = .{} };
         var process: ?Process = null;
+        var unreadable: ?bool = null;
         // Zero is a process that this one can't see.
         if (peer.pid) |pid| if (pid != 0) switch (peer_process.stat(pid)) {
             .stat => |known| process = .{ .pid = pid, .started = known.started },
             .ended => return .{ .refused = .{ .text = ENDED } },
-            .unknown => {},
+            .unknown => unreadable = true,
         };
         const of_daemon = if (process) |known| self.is_daemon(self.pref_path, known) else false;
-        const answer = if (of_daemon) null else switch (self.ask(self, arena, .{ .process = process, .method = method, .said = said })) {
+        const answer = if (of_daemon) null else switch (self.ask(self, arena, .{ .process = process, .unreadable = unreadable, .method = method, .said = said })) {
             .older => return .{ .allowed = .{} },
             .away => return if (action_gate.appCommand(method) == null)
                 .{ .allowed = .{ .pages = .state, .chats = .unchecked } }
@@ -79,7 +82,7 @@ pub const Check = struct {
         if (process) |known| if (!peer.isStill(known.started)) return .{ .refused = .{ .text = ENDED } };
         const found = answer orelse return .{ .allowed = .{} };
         if (found.refusal) |text| return .{ .refused = .{ .text = text } };
-        return .{ .allowed = .{ .agent = found.agent, .pages = found.pages, .chats = if (found.private) .not_private else .all, .process = process } };
+        return .{ .allowed = .{ .agent = found.agent, .pages = found.pages, .chats = if (found.private) .not_private else .all, .process = process, .unreadable = unreadable } };
     }
 
     /// What the app answered, without what its sender may not see. What the app
@@ -105,7 +108,7 @@ pub const Check = struct {
         const blanked = blanked: {
             if (!unchecked) {
                 if (whom.chats == .all) return answer;
-                switch (self.ask(self, arena, .{ .process = whom.process, .method = method, .said = said, .response = answer })) {
+                switch (self.ask(self, arena, .{ .process = whom.process, .unreadable = whom.unreadable, .method = method, .said = said, .response = answer })) {
                     .answer => |found| if (found.response) |text| break :blanked try allocator.dupe(u8, text),
                     .older, .away => {},
                 }
@@ -227,6 +230,33 @@ test "the app does for a sender what the daemon says of its process" {
     Said.daemons = true;
     try testing.expect(!check.sender(arena, peer, "terminal.write", null).allowed.agent);
     try testing.expectEqual(0, Said.asked);
+}
+
+test "the app says that it couldn't look at a sender" {
+    if (comptime !peer_process.supported) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const check = Said.check();
+    Said.answer = .{ .answer = .{ .known = true, .agent = true, .pages = .state, .private = true } };
+    const peer: peer_process.Peer = .{ .pid = peer_process.ownId() };
+    // Without a free file handle nothing can be read about it.
+    const usual = try std.posix.getrlimit(.NOFILE);
+    const next = std.c.open("/dev/null", .{ .ACCMODE = .RDONLY });
+    _ = std.c.close(next);
+    try std.posix.setrlimit(.NOFILE, .{ .cur = @intCast(next), .max = usual.max });
+    const verdict = check.sender(arena, peer, "threads", null);
+    try std.posix.setrlimit(.NOFILE, usual);
+    try testing.expect(Said.last.process == null and Said.last.unreadable orelse false);
+    // Also when it asks about the answer.
+    Said.last = .{ .method = "" };
+    testing.allocator.free(try check.answerAlloc(testing.allocator, verdict.allowed, "threads", null, try testing.allocator.dupe(u8, "{\"id\":1,\"result\":{}}")));
+    try testing.expect(Said.last.process == null and Said.last.unreadable orelse false);
+    // Whom it can read, and whom the system doesn't name, it says nothing of.
+    for ([_]?u32{ peer_process.ownId(), 0, null }) |pid| {
+        try testing.expect(check.sender(arena, .{ .pid = pid, .accepted = std.math.maxInt(u64) }, "threads", null).allowed.unreadable == null);
+        try testing.expect(Said.last.unreadable == null);
+    }
 }
 
 test "a sender that has ended, or whose number is another's by now, gets nothing done" {

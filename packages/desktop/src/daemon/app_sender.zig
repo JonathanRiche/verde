@@ -17,6 +17,8 @@ pub const METHOD = access_protocol.METHOD_APP_SENDER;
 pub const Asked = struct {
     /// Null when the system didn't say.
     process: ?peer_process.Process = null,
+    /// There is one, and the app couldn't look at it.
+    unreadable: ?bool = null,
     /// The command.
     method: []const u8,
     /// What the command says of its sender (`request_caller.FIELD`). It can only
