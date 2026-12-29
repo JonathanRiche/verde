@@ -115,6 +115,25 @@ pub fn portIsTaken(server: Process, port: u16) bool {
     return !server.isRunning() or system.portIsTaken(server.pid, port);
 }
 
+/// The socket of whoever connected from 127.0.0.1:`from` to 127.0.0.1:`port`,
+/// as the system counts it. Null when the system does not say. Linux only.
+pub fn clientSocket(from: u16, port: u16) ?u64 {
+    if (comptime builtin.os.tag != .linux) return null;
+    var rows = linux.Rows.open() orelse return null;
+    defer rows.close();
+    while (rows.next()) |row| {
+        if (row.state != linux.TCP_ESTABLISHED or row.local_port != from or row.remote_port != port) continue;
+        if (row.local_address == linux.LOOPBACK and row.remote_address == linux.LOOPBACK) return if (row.inode == 0) null else row.inode;
+    }
+    return null;
+}
+
+/// Whether a process holds this socket. False also when it can't be looked at.
+pub fn holdsSocket(pid: u32, socket: u64) bool {
+    if (comptime builtin.os.tag != .linux) return false;
+    return linux.holds(pid, socket) catch false;
+}
+
 const system = switch (builtin.os.tag) {
     .linux => linux,
     .macos => macos,

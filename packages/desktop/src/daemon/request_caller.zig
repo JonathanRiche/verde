@@ -57,12 +57,16 @@ pub const Agent = struct {
     /// The number of the run it belongs to, or why it has none
     /// (platform/agent_runs.zig).
     agent_run: ?[]const u8 = null,
+    /// Stands for what the daemon found out about the program behind a tool
+    /// call, when it then asks itself (`caller_check.Ticket`).
+    ticket: ?[]const u8 = null,
 };
 
 pub const OPENCODE_SESSION = "opencode_session";
 pub const ACCESS_FIELD = "agent_access";
 pub const CONVERSATIONS_FIELD = "agent_conversations";
 pub const RUN_FIELD = "agent_run";
+pub const TICKET_FIELD = "ticket";
 /// What an agent says of itself without proving it.
 pub const SAID_FIELDS = [_][]const u8{ "codex_call", OPENCODE_SESSION, ACCESS_FIELD, CONVERSATIONS_FIELD, RUN_FIELD };
 
@@ -103,6 +107,7 @@ pub fn markAlloc(allocator: std.mem.Allocator, request_json: []const u8, agent: 
         .agent_access = agent.agent_access,
         .agent_conversations = agent.agent_conversations,
         .agent_run = agent.agent_run,
+        .ticket = agent.ticket,
     }, .{ .emit_null_optional_fields = false }, &out.writer);
     try out.writer.writeAll(request_json[end..]);
     return out.toOwnedSlice();

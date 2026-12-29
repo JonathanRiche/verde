@@ -154,6 +154,9 @@ pub const Whose = union(enum) {
     run: ?Id,
     /// A server that runs the agents of all chats.
     all_chats,
+    /// OpenCode's service, as Verde has started it, or what started that. It has
+    /// the person's own conversations as well.
+    opencode_service,
     /// A terminal or a command of the person's.
     person,
 };
@@ -163,12 +166,16 @@ const Start = struct { process: peer_process.Process, whose: Whose };
 /// Oldest first, under `mutex`.
 var starts: std.ArrayList(Start) = .empty;
 
-/// This daemon has just started `pid`, its own child. Best effort: one that
-/// isn't noted is nobody's.
+/// This daemon has just started `pid`, its own child. The last word counts. Best
+/// effort: one that isn't noted is nobody's.
 pub fn noteStart(pid: u32, whose: Whose) void {
     const process = peer_process.identify(pid) orelse return;
     mutex.lock();
     defer mutex.unlock();
+    for (starts.items) |*start| if (std.meta.eql(start.process, process)) {
+        start.whose = whose;
+        return;
+    };
     if (starts.items.len >= MAX_RUNS) {
         // What one of them left running still leads to it, so those that run
         // stay, and then the later ones.
@@ -297,9 +304,13 @@ test "a process that was started here is known by number and start" {
     try testing.expectEqual(Whose.all_chats, whoseIs(own).?);
     try testing.expectEqual(Whose.all_chats, whoseWas(own.pid).?);
     // Somebody else has the number by now.
-    try testing.expect(whoseIs(.{ .pid = own.pid, .started = own.started + 1 }) == null);
-    noteStart(own.pid, .person);
+    const next: peer_process.Process = .{ .pid = own.pid, .started = own.started + 1 };
+    try testing.expect(whoseIs(next) == null);
+    try starts.append(allocator, .{ .process = next, .whose = .person });
     try testing.expect(whoseWas(own.pid) == null);
+    // What is known better later replaces what was noted.
+    noteStart(own.pid, .opencode_service);
+    try testing.expectEqual(Whose.opencode_service, whoseIs(own).?);
     // There is no such process.
     noteStart(std.math.maxInt(i32), .person);
     try testing.expect(whoseWas(std.math.maxInt(i32)) == null);

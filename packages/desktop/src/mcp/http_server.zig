@@ -6,6 +6,7 @@ const headless = @import("headless");
 const endpoint_mod = @import("endpoint.zig");
 const telemetry = @import("telemetry.zig");
 const waiting = @import("waiting.zig");
+const caller_check = @import("../daemon/caller_check.zig");
 const chat_keys = @import("../daemon/chat_keys.zig");
 const agent_runs = @import("../platform/agent_runs.zig");
 const loopback_listener = @import("../platform/loopback_listener.zig");
@@ -40,6 +41,8 @@ pub const RequestContext = struct {
     /// What the agent's entry says of the run it belongs to
     /// (platform/agent_runs.zig). Null when it says nothing.
     agent_run: ?[]const u8 = null,
+    /// `caller_check.Ticket`, for a call without a key.
+    ticket: ?[]const u8 = null,
     /// For a tool that waits for a person.
     wait: ?*waiting.Wait = null,
 };
@@ -511,10 +514,19 @@ fn handleRequest(state: *State, io: std.Io, request: *std.http.Server.Request, s
     const client_name = sanitizeClientName(&headers, &client_buffer);
     var owner_buffer: [96]u8 = undefined;
     const owner = try std.fmt.bufPrint(&owner_buffer, OWNER_PREFIX ++ "{s}", .{client_name});
+    // A key says which chat calls. Without one the system has to say it, which
+    // takes a moment, so only for what asks the daemon.
+    var ticket: ?caller_check.Ticket = null;
+    defer if (ticket) |*open| open.end();
+    if (headers.chatKeyValue() == null) for ([_][]const u8{ "tools/call", "tasks/", "subscriptions/" }) |asking| {
+        if (std.mem.startsWith(u8, method, asking)) ticket = .forClient(clientPort(stream.socket), state.endpoint.port);
+    };
+    const ticket_number: ?[]const u8 = if (ticket) |*open| open.text() else null;
     if (std.mem.eql(u8, method, "subscriptions/listen")) return taskSubscription(state, io, request, id_value, params, .{
         .protocol_version = protocol_version,
         .client_name = client_name,
         .owner = owner,
+        .ticket = ticket_number,
     });
     const caller_token: ?[]const u8 = if (headers.caller_len == 0) null else headers.caller[0..headers.caller_len];
     const caller = headers.chatKeyValue() orelse caller_token orelse "";
@@ -548,6 +560,7 @@ fn handleRequest(state: *State, io: std.Io, request: *std.http.Server.Request, s
         .caller_token = caller_token,
         .chat_key = headers.chatKeyValue(),
         .agent_run = headers.agentRunValue(),
+        .ticket = ticket_number,
         .wait = &call.wait,
     }) catch |err| {
         recordHttpFailure(state, io, &headers, method, tool_name, -32603, @errorName(err), started_ns);
@@ -569,6 +582,15 @@ fn handleRequest(state: *State, io: std.Io, request: *std.http.Server.Request, s
         return if (gone) {} else sent;
     }
     return request.respond("", .{ .status = .accepted, .keep_alive = false });
+}
+
+/// The port that the client connected from. Zero when the system doesn't say.
+fn clientPort(socket: std.Io.net.Socket) u16 {
+    if (comptime builtin.os.tag == .windows) return 0;
+    var address: std.posix.sockaddr.in = undefined;
+    var len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
+    if (std.c.getpeername(socket.handle, @ptrCast(&address), &len) != 0 or address.family != std.posix.AF.INET) return 0;
+    return std.mem.bigToNative(u16, address.port);
 }
 
 /// An id is a text or a number. Anything else is not repeated.

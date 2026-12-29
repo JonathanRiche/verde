@@ -58,6 +58,49 @@ pub const Peer = struct {
     }
 };
 
+/// A process by its number, for a connection of another kind. Whether it is the
+/// one behind that has to be asked afterwards.
+pub fn ofProcess(pid: u32) Peer {
+    if (comptime !supported) return .{};
+    const handle = std.os.linux.pidfd_open(@intCast(pid), 0);
+    return .{ .pid = pid, .accepted = now(), .handle = if (std.os.linux.errno(handle) == .SUCCESS) @intCast(handle) else -1 };
+}
+
+/// Every process there is. Empty when the system doesn't say.
+pub fn everyAlloc(allocator: std.mem.Allocator) error{OutOfMemory}![]const u32 {
+    if (comptime !supported) return &.{};
+    var threaded = std.Io.Threaded.init_single_threaded;
+    const io = threaded.io();
+    var folder = std.Io.Dir.openDirAbsolute(io, "/proc", .{ .iterate = true }) catch return &.{};
+    defer folder.close(io);
+    var pids: std.ArrayList(u32) = .empty;
+    var entries = folder.iterate();
+    while (entries.next(io) catch null) |entry| try pids.append(allocator, std.fmt.parseInt(u32, entry.name, 10) catch continue);
+    return pids.items;
+}
+
+/// What a process was started with, `NAME=value` with a zero after each. Null
+/// when it can't be read, as for another user's.
+pub fn environAlloc(allocator: std.mem.Allocator, pid: u32) error{OutOfMemory}!?[]const u8 {
+    if (comptime !supported) return null;
+    var path_buffer: [48]u8 = undefined;
+    const path = std.fmt.bufPrintSentinel(&path_buffer, "/proc/{d}/environ", .{pid}, 0) catch return null;
+    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    if (fd < 0) return null;
+    defer _ = std.c.close(fd);
+    var text: std.ArrayList(u8) = .empty;
+    while (text.items.len < MAX_ENVIRON_BYTES) {
+        const room = try text.addManyAsSlice(allocator, 16 * 1024);
+        const len = std.c.read(fd, room.ptr, room.len);
+        text.items.len -= room.len - @as(usize, @intCast(@max(0, len)));
+        if (len <= 0) break;
+    }
+    return text.items;
+}
+
+/// Linux gives a program's arguments and environment no more than this by default.
+const MAX_ENVIRON_BYTES = 6 * 1024 * 1024;
+
 /// Call it right after the connection was accepted.
 pub fn ofConnection(socket: Descriptor) Peer {
     if (comptime !supported) return .{};
@@ -171,6 +214,16 @@ test "a connection says which process opened it, also when that has ended" {
     // Without a handle only a process from before the connection can be it.
     try testing.expect(!(Peer{ .pid = 5, .accepted = 100 }).isStill(101));
     try testing.expect((Peer{ .pid = 5, .accepted = 100 }).isStill(100));
+
+    var again = ofProcess(ownId());
+    defer again.close();
+    try testing.expect(again.isStill(stat(ownId()).stat.started));
+    // One that has ended meanwhile is no process to hold on to.
+    try testing.expectEqual(NO_DESCRIPTOR, ofProcess(std.math.maxInt(i32)).handle);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    try testing.expect(std.mem.indexOfScalar(u32, try everyAlloc(arena_state.allocator()), ownId()) != null);
+    try testing.expect(try environAlloc(arena_state.allocator(), std.math.maxInt(i32)) == null);
 
     var none = ofConnection(-1);
     defer none.close();

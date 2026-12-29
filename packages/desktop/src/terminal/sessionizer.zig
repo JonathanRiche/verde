@@ -65,6 +65,7 @@ const chat_starters = @import("../daemon/chat_starters.zig");
 const kept_open = @import("../daemon/kept_open.zig");
 const request_caller = @import("../daemon/request_caller.zig");
 const caller_check = @import("../daemon/caller_check.zig");
+const opencode_provider = @import("../providers/opencode.zig");
 const action_gate = @import("../daemon/action_gate.zig");
 const page_yes = @import("../daemon/page_yes.zig");
 const tool_yes = @import("../daemon/tool_yes.zig");
@@ -4198,6 +4199,7 @@ pub const Daemon = struct {
             .first = try marks.first.clone(parsed.arena.allocator()),
             .second = if (marks.second) |second| try second.clone(parsed.arena.allocator()) else null,
         } else null;
+        try settleCaller(self, parsed.arena.allocator(), agent);
         // Only what is found out here says that a yes was used up.
         if (params == .object) _ = params.object.orderedRemove(tool_yes.TAKEN);
         if (agent != null and std.mem.eql(u8, method, store_protocol.METHOD_STATE_SNAPSHOT_REPLACE))
@@ -13930,6 +13932,23 @@ pub const Daemon = struct {
         defer self.mutex.unlock();
         for (self.chat_turns.items) |turn| if (turn.request.access_mode == .supervised and turn.hasConversation(id) and turn.agentMayRun()) return true;
         return false;
+    }
+
+    /// The chat of a turn here whose agent has this conversation.
+    fn conversing(self: *Daemon, arena: std.mem.Allocator, id: []const u8) error{OutOfMemory}!?caller_check.Agent {
+        lockDaemon(self);
+        defer self.mutex.unlock();
+        var index = self.chat_turns.items.len;
+        while (index > 0) {
+            index -= 1;
+            const turn = self.chat_turns.items[index];
+            if (!turn.hasConversation(id)) continue;
+            return .{
+                .chat = .{ .workspace_id = try arena.dupe(u8, turn.workspace_id), .thread_id = try arena.dupe(u8, turn.local_thread_id) },
+                .level = turn.request.access_mode,
+            };
+        }
+        return null;
     }
 
     /// Whether the agent of any turn here has this conversation.
@@ -24189,26 +24208,126 @@ fn saidConversations(arena: std.mem.Allocator, marks: request_caller.Marks) erro
 /// The lowest level of the chats whose agent has this conversation: of the
 /// running turn, or the saved one. Null when Verde knows none.
 fn conversationAccess(daemon: *Daemon, arena: std.mem.Allocator, id: []const u8) error{OutOfMemory}!?access_level.Level {
-    const Saved = struct { chat: chat_keys.Chat, level: access_level.Level };
-    var found: std.ArrayList(Saved) = .empty;
+    var lowest: ?access_level.Level = null;
+    for (try savedConversation(daemon, arena, id)) |saved| lowest = access_level.lower(lowest orelse .full_access, saved.level);
+    return lowest;
+}
+
+/// The saved chats whose agent has this conversation, each at the level of its
+/// running turn, or else the saved one. Take no lock before calling.
+fn savedConversation(daemon: *Daemon, arena: std.mem.Allocator, id: []const u8) error{OutOfMemory}![]const caller_check.Agent {
+    var found: std.ArrayList(caller_check.Agent) = .empty;
     {
-        const service = pinStoreService(daemon) orelse return null;
+        const service = pinStoreService(daemon) orelse return &.{};
         defer _ = service.lifetime_pins.fetchSub(1, .monotonic);
         lockStoreService(service);
         defer service.mutex.unlock();
         var rows = service.store.conn.rows(
             "select w.workspace_id,t.local_thread_id,t.access_mode from threads t join workspaces w on w.id=t.workspace_id where t.provider_thread_id=?",
             .{id},
-        ) catch return null;
+        ) catch return &.{};
         defer rows.deinit();
         while (rows.next()) |row| try found.append(arena, .{
             .chat = .{ .workspace_id = try arena.dupe(u8, row.text(0)), .thread_id = try arena.dupe(u8, row.text(1)) },
             .level = if (row.nullableInt(2)) |code| parseAccessMode(accessModeNameFromCode(code)) else .full_access,
         });
     }
-    var lowest: ?access_level.Level = null;
-    for (found.items) |saved| lowest = access_level.lower(lowest orelse .full_access, daemon.lowestAccess(.{ .chat = saved.chat }) orelse saved.level);
-    return lowest;
+    for (found.items) |*saved| saved.level = daemon.lowestAccess(.{ .chat = saved.chat.? }) orelse saved.level;
+    return found.items;
+}
+
+/// Adds what the request says of its caller to what its process shows
+/// (daemon/caller_check.zig). Take no lock before calling.
+fn settleCaller(daemon: *Daemon, arena: std.mem.Allocator, agent: ?request_caller.Marks) error{OutOfMemory}!void {
+    if (agent) |marks| if (marks.text(request_caller.TICKET_FIELD)) |number| caller_check.Ticket.use(number);
+    const found = caller_check.unsettled() orelse return;
+    var said: caller_check.Said = .{ .marked = agent != null };
+    if (agent) |marks| {
+        if (try provenAgent(daemon, arena, marks)) |chat|
+            said.proven = .{ .chat = chat, .level = daemon.lowestAccess(.{ .chat = chat }) orelse .supervised }
+        else if (marks.says(chat_keys.FIELD))
+            said.bad_key = !(try endedKey(daemon, arena, marks)).full_access;
+        said.lowers = switch (try saidAccess(daemon, arena, marks)) {
+            .supervised, .over => true,
+            .nothing, .unclear => false,
+        };
+    }
+    if (said.proven == null) said.conversation = try callerConversation(daemon, arena, agent, found);
+    if (found.asksForStarter()) said.starter = try whoseConversations(daemon, arena, found.started_from, null);
+    caller_check.settle(said);
+}
+
+/// What the key of a turn that has ended still says: its chat, and whether that
+/// ran with full access and has it now.
+fn endedKey(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.Marks) error{OutOfMemory}!struct { chat: ?chat_keys.Chat = null, full_access: bool = false } {
+    const shown = codex_chat_keys.Shown.parse(marks.text(chat_keys.FIELD) orelse "");
+    const named = (try daemon.chat_keys.named(arena, shown.key)) orelse return .{};
+    return .{ .chat = named.chat, .full_access = !named.supervised and savedLevel(daemon, arena, named.chat) == .full_access };
+}
+
+/// Whose the conversations are that a call names, and the shells it comes from,
+/// where its process doesn't say that. Take no lock before calling.
+fn callerConversation(daemon: *Daemon, arena: std.mem.Allocator, agent: ?request_caller.Marks, found: caller_check.Found) error{OutOfMemory}!caller_check.Said.Conversation {
+    // A server of all chats is behind it, and not only words.
+    const shared = switch (found.caller) {
+        .agent => |known| if (known.chat == null) true else return .none,
+        .own_agent, .program => false,
+        .unclear => |why| if (why == .detached) false else return .none,
+        .device, .app, .person => return .none,
+    };
+    var ids: std.ArrayList([]const u8) = .empty;
+    for ([_][]const []const u8{ found.conversations, if (agent) |marks| try saidConversations(arena, marks) else &.{} }) |some| for (some) |id| {
+        // Codex' own conversations are in the app-server that Verde started.
+        if (std.mem.startsWith(u8, id, "ses_") or shared and found.service == null) try ids.append(arena, id);
+    };
+    const whose = try whoseConversations(daemon, arena, ids.items, if (shared) found.service orelse 0 else null);
+    if (whose == .chat) return whose;
+    // Older versions of Codex don't say whose sub-agent calls.
+    if (shared and found.service == null) if (agent) |marks| if (overMcp(marks) and marks.says(codex_conversations.Call.FIELD) and
+        codex_conversations.Call.parse(marks.text(codex_conversations.Call.FIELD) orelse "").session == null) return .no_answer;
+    return whose;
+}
+
+/// The chat of these conversations, with the lowest level of them. The person's
+/// own counts only in OpenCode's service `in`, or in any when that is null.
+fn whoseConversations(daemon: *Daemon, arena: std.mem.Allocator, ids: []const []const u8, in: ?u32) error{OutOfMemory}!caller_check.Said.Conversation {
+    var whose: ?caller_check.Agent = null;
+    var unknown: caller_check.Said.Conversation = .none;
+    for (ids) |id| {
+        var known = try conversationAgent(daemon, arena, id);
+        if (known == null and std.mem.startsWith(u8, id, "ses_")) switch (opencode_provider.askConversation(arena, id)) {
+            .there => |there| {
+                for (there.ids) |above| if (try conversationAgent(daemon, arena, above)) |one| {
+                    known = one;
+                    break;
+                };
+                if (known == null and unknown == .none and (in == null or there.service == in.?)) unknown = .own;
+            },
+            .not_there => {},
+            .no_answer => unknown = .no_answer,
+        };
+        const one = known orelse continue;
+        whose = if (whose) |other| .{
+            .chat = if (other.chat != null and one.chat != null and other.chat.?.eql(one.chat.?)) one.chat else if (other.chat == null) one.chat else if (one.chat == null) other.chat else null,
+            .level = access_level.lower(other.level, one.level),
+        } else one;
+    }
+    const known = whose orelse return unknown;
+    return if (known.chat == null and known.level == .full_access) .no_answer else .{ .chat = known };
+}
+
+/// The chat whose agent has this conversation, or its sub-agent, at the level it
+/// ran at last. Null when Verde knows none; without a chat when it is several's.
+fn conversationAgent(daemon: *Daemon, arena: std.mem.Allocator, id: []const u8) error{OutOfMemory}!?caller_check.Agent {
+    var buffer: [codex_conversations.MAX_ID_LEN]u8 = undefined;
+    const of_chat = codex_conversations.opencodeChat(id, &buffer) orelse id;
+    var whose: ?caller_check.Agent = try daemon.conversing(arena, of_chat);
+    for (try savedConversation(daemon, arena, of_chat)) |saved| whose = if (whose) |other| .{
+        .chat = if (other.chat != null and other.chat.?.eql(saved.chat.?)) other.chat else null,
+        .level = access_level.lower(other.level, saved.level),
+    } else saved;
+    const level = (codex_conversations.Call{ .thread = id }).level() orelse return whose;
+    return .{ .chat = if (whose) |known| known.chat else null, .level = level };
 }
 
 /// What an app names may not be saved yet, or what it knows may be old, so
@@ -24740,10 +24859,10 @@ fn toolCaller(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.M
     if (has_key) {
         // Codex works towards a goal between the turns too, with what its last
         // turn had: that may be less than the chat has.
-        const named = (try daemon.chat_keys.named(arena, codex_chat_keys.Shown.parse(marks.text(chat_keys.FIELD) orelse "").key)) orelse return over;
-        if (!named.supervised and savedLevel(daemon, arena, named.chat) == .full_access) return .{};
+        const ended = try endedKey(daemon, arena, marks);
+        if (ended.full_access) return .{};
         var caller = over;
-        caller.chat = named.chat;
+        caller.chat = ended.chat;
         return caller;
     }
     const place = try callPlace(daemon, arena, marks);
@@ -25866,6 +25985,7 @@ fn slowRegistryResponse(daemon: *Daemon, request: []const u8) ![]u8 {
     const method = jsonString(parsed.value.object.get("method") orelse .null) orelse "";
     var params = parsed.value.object.get("params") orelse .null;
     const agent = request_caller.marks(parsed.value);
+    try settleCaller(daemon, parsed.arena.allocator(), agent);
     if (agent) |marks| if (try deviceWorkRefusal(daemon, parsed.arena.allocator(), parsed.value.object.get("id") orelse .null, marks, method, &params)) |refusal| return refusal;
     if (agent) |marks| if (try supervisedWorkRefusal(daemon, parsed.arena.allocator(), parsed.value.object.get("id") orelse .null, marks, method, &params)) |refusal| return refusal;
     const response = try daemon.handleSlowRegistryRequest(daemon.allocator, request);
@@ -53170,6 +53290,84 @@ test "a call without proof gets the level of the run it says it belongs to" {
     try R.expect(daemon, arena, by_hand, .{ .agent_run = full[0] }, R.OVER);
     const by_person = try testIssueResult(try R.schedule(daemon, arena, schedules.METHOD_RUN, by_hand, null));
     try std.testing.expectEqual(access_level.Level.full_access, (try A.settled(daemon, by_person.get("turn_id").?.string)).request.access_mode);
+}
+
+test "keys and conversations name the chat where the process serves several, and no other one" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: SwitchTest = undefined;
+    try t.start();
+    defer t.stop();
+    const daemon = &t.daemon;
+    const G = GateTest;
+    agent_runs.forgetAllForTest();
+    defer agent_runs.forgetAllForTest();
+    codex_conversations.forgetAll();
+    defer codex_conversations.forgetAll();
+    defer codex_conversations.forgetOpencodeForTest();
+    defer caller_check.end();
+    const Caller = caller_check.Caller;
+    const H = struct {
+        fn agent(chat: ?[]const u8, level: access_level.Level) Caller {
+            return .{ .agent = .{ .chat = if (chat) |name| .{ .workspace_id = "ws", .thread_id = name } else null, .level = level } };
+        }
+        fn is(d: *Daemon, a: std.mem.Allocator, found: caller_check.Found, marks: ?[]const u8, who: Caller) !void {
+            errdefer std.debug.print("{s}\n", .{marks orelse "no marks"});
+            caller_check.beginForTest(found);
+            const request = if (marks) |own| try a.print("{{\"id\":1,\"method\":\"chat.turn.list\",\"caller\":{s}}}", .{own}) else "{\"id\":1,\"method\":\"chat.turn.list\"}";
+            d.allocator.free(try d.handleRequest(request));
+            try std.testing.expectEqualDeep(who, caller_check.current());
+        }
+    };
+    const full = try t.works(arena, "full", .claude, .full_access, "full_access");
+    defer G.ends(full);
+    const low = try t.works(arena, "low", .codex, .supervised, "supervised");
+    defer G.ends(low);
+    low.provider_thread_id = try daemon.allocator.dupe(u8, "c-low");
+    try codex_conversations.note("c-low", .supervised);
+    const open = try t.works(arena, "open", .opencode, .full_access, "full_access");
+    defer G.ends(open);
+    open.provider_thread_id = try daemon.allocator.dupe(u8, "ses_open");
+    const full_key = try G.keyed(daemon, arena, full);
+    const low_key = try G.codexKey(daemon, arena, low);
+    const by_shell = "{\"via_agent\":true,\"agent_conversations\":\"c-low \"}";
+
+    const SHARED: caller_check.Found = .{ .caller = H.agent(null, .supervised) };
+    const SERVICE: caller_check.Found = .{ .caller = H.agent(null, .supervised), .service = 7, .if_own = .own_agent };
+    const OWN: caller_check.Found = .{ .caller = .own_agent };
+    const by_open: caller_check.Found = .{ .caller = SERVICE.caller, .service = 7, .if_own = .own_agent, .conversations = &.{"ses_open"} };
+    for ([_]struct { caller_check.Found, ?[]const u8, Caller }{
+        // Another chat's key doesn't change whose process it is.
+        .{ .{ .caller = H.agent("low", .supervised) }, full_key, H.agent("low", .supervised) },
+        .{ .{ .caller = H.agent("full", .full_access) }, low_key, H.agent("full", .supervised) },
+        .{ .{ .caller = H.agent("full", .full_access) }, full_key, H.agent("full", .full_access) },
+        .{ SHARED, null, H.agent(null, .supervised) },
+        .{ SHARED, low_key, H.agent("low", .supervised) },
+        .{ SHARED, by_shell, H.agent("low", .supervised) },
+        .{ SHARED, "{\"via_agent\":true,\"agent_conversations\":\"c-new \"}", H.agent(null, .supervised) },
+        // A version of Codex that doesn't name the chat of a sub-agent.
+        .{ SHARED, "{\"via_agent\":true,\"via_mcp\":true,\"codex_call\":\"c-new \"}", .{ .unclear = .no_answer } },
+        .{ SHARED, "{\"via_agent\":true,\"via_mcp\":true,\"codex_call\":\"c-kid c-low\"}", H.agent("low", .supervised) },
+        .{ by_open, null, H.agent("open", .full_access) },
+        .{ SERVICE, "{\"via_agent\":true,\"via_mcp\":true,\"opencode_session\":\"ses_open\"}", H.agent("open", .full_access) },
+        .{ SERVICE, null, H.agent(null, .supervised) },
+        // A service that an agent started from its shell.
+        .{ .{ .caller = SERVICE.caller, .service = 7, .if_own = H.agent("low", .supervised), .conversations = &.{"ses_open"} }, null, H.agent("open", .supervised) },
+        .{ .{ .caller = SERVICE.caller, .service = 7, .if_own = H.agent("full", .full_access), .conversations = &.{"ses_open"} }, null, H.agent("open", .full_access) },
+        .{ .{ .caller = SERVICE.caller, .service = 7, .if_own = SERVICE.caller, .started_from = &.{"c-low"}, .conversations = &.{"ses_open"} }, null, H.agent("open", .supervised) },
+        .{ .{ .caller = SERVICE.caller, .service = 7, .if_own = SERVICE.caller, .started_from = &.{"ses_open"}, .conversations = &.{"ses_open"} }, null, H.agent("open", .full_access) },
+        .{ .{ .caller = SERVICE.caller, .service = 7, .if_own = SERVICE.caller, .conversations = &.{"ses_open"} }, full_key, H.agent("full", .supervised) },
+        .{ OWN, null, .own_agent },
+        .{ OWN, "{\"via_agent\":true}", .own_agent },
+        .{ OWN, by_shell, .{ .unclear = .passed_on } },
+        .{ OWN, "{\"via_agent\":true,\"chat_key\":\"gone\"}", .{ .unclear = .passed_on } },
+        .{ .{ .caller = .program }, low_key, H.agent("low", .supervised) },
+    }) |case| try H.is(daemon, arena, case[0], case[1], case[2]);
+
+    // A sub-agent counts for its chat, at the level it ran at.
+    try codex_conversations.noteOpencode("ses_kid", "ses_open", .supervised);
+    try H.is(daemon, arena, SERVICE, "{\"via_agent\":true,\"agent_conversations\":\"ses_kid \"}", H.agent("open", .supervised));
 }
 
 test "after a restart a conversation still says which level its agent has" {

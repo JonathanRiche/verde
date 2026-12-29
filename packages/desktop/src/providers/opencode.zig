@@ -14,6 +14,9 @@ const process_env = @import("../platform/env.zig");
 const provider_types = @import("types.zig");
 const codex_conversations = @import("codex_conversations.zig");
 const access_level = @import("../daemon/access_level.zig");
+const agent_runs = @import("../platform/agent_runs.zig");
+const own_scope = @import("../platform/own_scope.zig");
+const peer_process = @import("../platform/peer_process.zig");
 const image_type = @import("../chat/image_type.zig");
 const tool_json = @import("tool_json.zig");
 const opencode_approval = @import("opencode_approval.zig");
@@ -1293,6 +1296,7 @@ pub const Client = struct {
 const ServiceRegistration = struct {
     url: []u8,
     password: ?[]u8,
+    pid: ?u32 = null,
 
     fn deinit(self: *ServiceRegistration, allocator: std.mem.Allocator) void {
         allocator.free(self.url);
@@ -1310,19 +1314,32 @@ fn resolveEndpoint(allocator: std.mem.Allocator, config: Config) !Endpoint {
         return endpoint;
     }
 
-    if (try discoverHealthyService(allocator, config)) |endpoint| return endpoint;
+    if (try discoverHealthyService(allocator, config)) |endpoint| {
+        // Whoever starts it at this moment notes it.
+        if (service_launch_mutex.inner.tryLock()) {
+            defer service_launch_mutex.unlock();
+            noteOwnService(allocator);
+        }
+        return endpoint;
+    }
     if (!config.launch_if_missing) return error.OpencodeServerUnavailable;
 
     service_launch_mutex.lock();
     defer service_launch_mutex.unlock();
 
-    if (try discoverHealthyService(allocator, config)) |endpoint| return endpoint;
+    if (try discoverHealthyService(allocator, config)) |endpoint| {
+        noteOwnService(allocator);
+        return endpoint;
+    }
 
     try startBackgroundService(allocator, config);
 
     var attempt: usize = 0;
     while (attempt < MAX_HEALTH_WAIT_ATTEMPTS) : (attempt += 1) {
-        if (try discoverHealthyService(allocator, config)) |endpoint| return endpoint;
+        if (try discoverHealthyService(allocator, config)) |endpoint| {
+            noteOwnService(allocator);
+            return endpoint;
+        }
         sleepMs(200);
     }
     return error.OpencodeServerUnavailable;
@@ -1368,6 +1385,10 @@ fn startBackgroundService(allocator: std.mem.Allocator, config: Config) !void {
         // The service must outlive Verde; keep it out of any Verde-owned tree.
         .own_process_tree = false,
     });
+    if (child.processId()) |pid| {
+        agent_runs.noteStart(pid, .opencode_service);
+        service_starter = peer_process.identify(pid);
+    }
     const term = try child.wait(threaded_spawn.io());
     switch (term) {
         .exited => |code| if (code != 0) {
@@ -1375,6 +1396,109 @@ fn startBackgroundService(allocator: std.mem.Allocator, config: Config) !void {
         },
         else => log.warn("opencode service start ended abnormally", .{}),
     }
+}
+
+/// What has started a service whose own process isn't noted yet. Guarded by
+/// `service_launch_mutex`.
+var service_starter: ?peer_process.Process = null;
+
+/// Notes the process of the service that Verde has started, once it is there:
+/// daemon/caller_check.zig tells it from one that an agent starts.
+fn noteOwnService(allocator: std.mem.Allocator) void {
+    const starter = service_starter orelse return;
+    const registration = (readServiceRegistrationAlloc(allocator) catch return) orelse return;
+    defer {
+        var read = registration;
+        read.deinit(allocator);
+    }
+    const service = peer_process.identify(registration.pid orelse return) orelse return;
+    service_starter = null;
+    // Somebody else's: from before, or from within another agent.
+    if (service.started < starter.started) return;
+    var buffer: [4096]u8 = undefined;
+    if (own_scope.parseUnit(peer_process.unit(service.pid, &buffer) orelse "")) |scope|
+        if (scope.kind != .daemon and (scope.kind != .agent or scope.pid != starter.pid)) return;
+    agent_runs.noteStart(service.pid, .opencode_service);
+}
+
+/// What the OpenCode service on this computer knows of a conversation. The
+/// person's own `opencode` uses the same service as Verde's chats.
+pub const Conversation = union(enum) {
+    /// The conversation, and whose sub-agent it is, up to the first.
+    there: struct { ids: []const []const u8, service: u32 },
+    not_there,
+    /// It doesn't run, or didn't say in time.
+    no_answer,
+};
+
+/// The process of the service, as its file names it. It needn't run any more.
+pub fn serviceProcess(arena: std.mem.Allocator) ?u32 {
+    const registration = (readServiceRegistrationAlloc(arena) catch return null) orelse return null;
+    return registration.pid;
+}
+
+const CONVERSATION_TIMEOUT_MS: u64 = 1_500;
+
+/// Strings live in `arena`. Never starts the service, and takes no longer than
+/// a request may wait.
+pub fn askConversation(arena: std.mem.Allocator, id: []const u8) Conversation {
+    if (id.len == 0) return .no_answer;
+    for (id) |byte| if (!std.ascii.isAlphanumeric(byte) and byte != '_' and byte != '-') return .not_there;
+    var endpoint = (discoverHealthyService(arena, .{ .allocator = arena }) catch return .no_answer) orelse return .no_answer;
+    defer endpoint.deinit(arena);
+    return askConversationAt(arena, .{ .allocator = arena, .base_url = endpoint.base_url, .password = endpoint.password }, endpoint, id) catch .no_answer;
+}
+
+fn askConversationAt(arena: std.mem.Allocator, config: Config, endpoint: Endpoint, id: []const u8) !Conversation {
+    const Event = union(enum) { answer: anyerror!Conversation, timeout: std.Io.Cancelable!void };
+    var threaded: std.Io.Threaded = .init(std.heap.page_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var results: [2]Event = undefined;
+    var select = std.Io.Select(Event).init(io, &results);
+    defer select.cancelDiscard();
+    try select.concurrent(.answer, followConversation, .{ arena, io, config, endpoint, id });
+    try select.concurrent(.timeout, std.Io.sleep, .{ io, std.Io.Duration.fromMilliseconds(CONVERSATION_TIMEOUT_MS), std.Io.Clock.awake });
+    return switch (try select.await()) {
+        .answer => |answer| try answer,
+        .timeout => .no_answer,
+    };
+}
+
+fn followConversation(arena: std.mem.Allocator, io: std.Io, config: Config, endpoint: Endpoint, id: []const u8) anyerror!Conversation {
+    const info = (try fetchData(arena, io, config, endpoint, "/api/info")) orelse return .no_answer;
+    const service = info.object.get("pid") orelse return .no_answer;
+    if (service != .integer) return .no_answer;
+    var ids: std.ArrayList([]const u8) = .empty;
+    var next = id;
+    while (ids.items.len < MAX_SUBAGENT_DEPTH) {
+        const answer = (try fetchData(arena, io, config, endpoint, try std.fmt.allocPrint(arena, "/api/session/{s}", .{next}))) orelse
+            return if (ids.items.len == 0) .not_there else .no_answer;
+        const session = getObjectField(answer, "data") orelse return .no_answer;
+        if (!std.mem.eql(u8, getOptionalObjectString(session, "id") orelse "", next)) return .no_answer;
+        try ids.append(arena, next);
+        next = getOptionalObjectString(session, "parentID") orelse
+            return .{ .there = .{ .ids = ids.items, .service = std.math.cast(u32, service.integer) orelse return .no_answer } };
+    }
+    return .no_answer;
+}
+
+/// Null when there is no such thing.
+fn fetchData(arena: std.mem.Allocator, io: std.Io, config: Config, endpoint: Endpoint, path: []const u8) !?std.json.Value {
+    var body: std.Io.Writer.Allocating = .init(arena);
+    const header = try makeAuthorizationHeaderAlloc(arena, config.username, endpoint.password);
+    var client: std.http.Client = .{ .allocator = arena, .io = io };
+    defer client.deinit();
+    const result = try client.fetch(.{
+        .location = .{ .url = try std.mem.concat(arena, u8, &.{ endpoint.base_url, path }) },
+        .keep_alive = false,
+        .response_writer = &body.writer,
+        .extra_headers = if (header) |*one| @as(*const [1]std.http.Header, one) else &.{},
+    });
+    if (result.status == .not_found) return null;
+    if (result.status != .ok) return error.OpencodeRequestFailed;
+    const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, body.written(), .{});
+    return if (value == .object) value else error.OpencodeRequestFailed;
 }
 
 fn serviceRegistrationPathAlloc(allocator: std.mem.Allocator) ![]u8 {
@@ -1416,6 +1540,7 @@ fn parseServiceRegistrationAlloc(allocator: std.mem.Allocator, contents: []const
     return .{
         .url = owned_url,
         .password = if (password) |value| try allocator.dupe(u8, value) else null,
+        .pid = if (jsonInteger(getObjectField(parsed.value, "pid"))) |pid| std.math.cast(u32, pid) else null,
     };
 }
 
@@ -3731,6 +3856,107 @@ test "workspace directory approval checks real roots and never grants other tool
     }
 }
 
+test "Verde's own service serves every chat its level, and one from an agent's shell no more than that agent's" {
+    if (comptime !peer_process.supported) return error.SkipZigTest;
+    const caller_check = @import("../daemon/caller_check.zig");
+    const c = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    var answers: FakeOpenCodeService = .{ .threaded = .init(std.testing.allocator, .{}) };
+    try answers.start();
+    defer answers.stop();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const folder = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.createDirPath(io, "opencode");
+
+    // `service start` leaves the service behind and ends. A shell runs below it.
+    const executable = try std.fs.path.join(arena, &.{ folder, "service.sh" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "service.sh", .flags = .{ .permissions = .fromMode(0o755) }, .data = try std.fmt.allocPrint(arena,
+        \\#!/bin/sh
+        \\rm -f {0s}/shell
+        \\setsid /bin/sh -c 'sleep 60 & echo $! > {0s}/shell; wait' > /dev/null 2>&1 &
+        \\while [ ! -s {0s}/shell ]; do sleep 0.02; done
+        \\echo "{{\"url\":\"http://127.0.0.1:{1d}\",\"pid\":$!}}" > {0s}/opencode/service.json
+        \\
+    , .{ folder, answers.port }) });
+    const before = std.c.getenv("XDG_STATE_HOME");
+    const kept = if (before) |value| try arena.dupeSentinel(u8, std.mem.sliceTo(value, 0), 0) else null;
+    _ = c.setenv("XDG_STATE_HOME", (try arena.dupeSentinel(u8, folder, 0)).ptr, 1);
+    defer _ = if (kept) |value| c.setenv("XDG_STATE_HOME", value.ptr, 1) else c.unsetenv("XDG_STATE_HOME");
+    agent_runs.forgetAllForTest();
+    defer agent_runs.forgetAllForTest();
+    defer service_starter = null;
+    defer caller_check.end();
+    const H = struct {
+        /// With its shell: `setsid` made it a group.
+        fn stop(pid: u32) void {
+            _ = std.c.kill(-@as(std.c.pid_t, @intCast(pid)), .KILL);
+        }
+        /// Who a call from the service's shell comes from, in a conversation of
+        /// a chat with full access.
+        fn asks(a: std.mem.Allocator, dir: std.Io.Dir, conversation: caller_check.Said.Conversation) !caller_check.Caller {
+            const text = try dir.readFileAlloc(std.testing.io, "shell", a, .limited(32));
+            const shell = try std.fmt.parseInt(u32, std.mem.trimEnd(u8, text, "\n"), 10);
+            caller_check.begin(.{ .pid = shell, .accepted = std.math.maxInt(u64) });
+            caller_check.settle(.{ .conversation = conversation });
+            return caller_check.current();
+        }
+    };
+    const low: caller_check.Agent = .{ .chat = .{ .workspace_id = "w", .thread_id = "low" }, .level = .supervised };
+    const full: caller_check.Agent = .{ .chat = .{ .workspace_id = "w", .thread_id = "full" }, .level = .full_access };
+
+    // The supervised chat's turn needs the service first.
+    agent_runs.current = agent_runs.beginFor(low.chat, .{ .supervised = true });
+    defer agent_runs.current = null;
+    var endpoint = try resolveEndpoint(std.testing.allocator, .{ .allocator = std.testing.allocator, .executable = executable, .launch_if_missing = true });
+    endpoint.deinit(std.testing.allocator);
+    const own = serviceProcess(arena).?;
+    defer H.stop(own);
+    try std.testing.expectEqual(agent_runs.Whose.opencode_service, agent_runs.whoseIs(peer_process.identify(own).?).?);
+    try std.testing.expectEqualDeep(caller_check.Caller{ .agent = full }, try H.asks(arena, tmp.dir, .{ .chat = full }));
+    try std.testing.expectEqualDeep(caller_check.Caller{ .agent = low }, try H.asks(arena, tmp.dir, .{ .chat = low }));
+    try std.testing.expectEqualDeep(caller_check.Caller.own_agent, try H.asks(arena, tmp.dir, .own));
+    try std.testing.expectEqual(access_level.Level.supervised, (try H.asks(arena, tmp.dir, .none)).highestLevel());
+
+    // Its agent starts another one from its shell.
+    var agent = try platform_process.spawn(std.testing.allocator, io, .{ .argv = &.{ executable, "service", "start" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore, .scope = .agent });
+    _ = try agent.wait(io);
+    const other = serviceProcess(arena).?;
+    defer H.stop(other);
+    try std.testing.expect(other != own);
+    endpoint = try resolveEndpoint(std.testing.allocator, .{ .allocator = std.testing.allocator, .executable = executable, .launch_if_missing = true });
+    endpoint.deinit(std.testing.allocator);
+    try std.testing.expect(agent_runs.whoseIs(peer_process.identify(other).?) == null);
+    try std.testing.expectEqualDeep(caller_check.Caller{ .agent = .{ .chat = full.chat, .level = .supervised } }, try H.asks(arena, tmp.dir, .{ .chat = full }));
+    try std.testing.expectEqualDeep(caller_check.Caller{ .agent = low }, try H.asks(arena, tmp.dir, .own));
+}
+
+test "the service says whose sub-agent a conversation is" {
+    var service: FakeOpenCodeService = .{ .threaded = .init(std.testing.allocator, .{}), .subagent = .{} };
+    try service.start();
+    defer service.stop();
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const endpoint: Endpoint = .{ .base_url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{service.port}), .password = null };
+    const config: Config = .{ .allocator = arena };
+
+    const child = (try askConversationAt(arena, config, endpoint, "ses_grandchild")).there;
+    try std.testing.expectEqual(77, child.service);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "ses_grandchild", "ses_child", "ses_1" }), child.ids);
+    try std.testing.expectEqual(1, (try askConversationAt(arena, config, endpoint, "ses_other")).there.ids.len);
+    try std.testing.expectEqual(Conversation.not_there, try askConversationAt(arena, config, endpoint, "ses_nothere"));
+    // Answers with something else, and an id that is no part of a path.
+    try std.testing.expectEqual(Conversation.no_answer, try askConversationAt(arena, config, endpoint, "ses_odd"));
+    try std.testing.expectEqual(Conversation.not_there, askConversation(arena, "ses_1/../x"));
+}
+
 /// A sub-agent of the sub-agent `ses_child` of the chat `ses_1`. It runs until
 /// its permission request is answered or it is stopped; the chat then takes
 /// one more round. A session of another chat runs next to them all the time.
@@ -3756,6 +3982,8 @@ const FakeSubagent = struct {
         }
         if (std.mem.eql(u8, path, "/api/session/ses_grandchild")) return "{\"data\":{\"id\":\"ses_grandchild\",\"parentID\":\"ses_child\"}}";
         if (std.mem.eql(u8, path, "/api/session/ses_child")) return "{\"data\":{\"id\":\"ses_child\",\"parentID\":\"ses_1\"}}";
+        if (std.mem.eql(u8, path, "/api/session/ses_1")) return "{\"data\":{\"id\":\"ses_1\"}}";
+        if (std.mem.eql(u8, path, "/api/info")) return "{\"version\":\"2.5.1\",\"pid\":77}";
         if (std.mem.eql(u8, path, "/api/session/ses_other")) return "{\"data\":{\"id\":\"ses_other\"}}";
         if (std.mem.eql(u8, path, "/api/session/ses_grandchild/permission")) {
             if (self.ended) return "{\"data\":[]}";
@@ -3935,6 +4163,7 @@ const FakeOpenCodeService = struct {
             break :blk "{\"data\":[]}";
         } else "{}";
         try request.respond(body, .{
+            .status = if (std.mem.eql(u8, path, "/api/session/ses_nothere")) .not_found else .ok,
             .keep_alive = false,
             .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
         });

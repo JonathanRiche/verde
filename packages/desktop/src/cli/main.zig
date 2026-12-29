@@ -6308,7 +6308,7 @@ pub fn handleMcpHttpRequest(
     defer mcp_transport_chat_key = null;
     mcp_transport_client = context.client_name;
     defer mcp_transport_client = null;
-    request_caller.current = .{ .caller_token = context.caller_token, .chat_key = context.chat_key, .agent_run = context.agent_run, .over_mcp = true };
+    request_caller.current = .{ .caller_token = context.caller_token, .chat_key = context.chat_key, .agent_run = context.agent_run, .ticket = context.ticket, .over_mcp = true };
     defer request_caller.current = null;
     mcp_wait = context.wait;
     defer mcp_wait = null;
