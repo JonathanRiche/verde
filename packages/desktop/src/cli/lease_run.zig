@@ -21,6 +21,7 @@ const platform_ipc = @import("../platform/ipc.zig");
 const live_endpoint = @import("../platform/live_endpoint.zig");
 const daemon_client = @import("../daemon/client.zig");
 const git_changes = @import("../daemon/git_changes.zig");
+const request_caller = @import("../daemon/request_caller.zig");
 const own_scope = @import("../platform/own_scope.zig");
 const platform_paths = @import("platform_paths");
 const platform_runtime = @import("platform_runtime");
@@ -526,7 +527,8 @@ const Live = struct {
         const endpoint = live_endpoint.alloc(arena, self.pref_path) catch return null;
         const request = std.json.Stringify.valueAlloc(arena, .{ .id = self.next_id, .method = method, .params = params }, .{}) catch return null;
         self.next_id += 1;
-        const response = platform_ipc.requestAlloc(arena, endpoint, request, .{ .timeout_ms = LIVE_TIMEOUT_MS }) catch return null;
+        const marked = request_caller.markedForAppAlloc(arena, request) catch return null;
+        const response = platform_ipc.requestAlloc(arena, endpoint, marked orelse request, .{ .timeout_ms = LIVE_TIMEOUT_MS }) catch return null;
         return std.json.parseFromSliceLeaky(std.json.Value, arena, response, .{ .allocate = .alloc_always }) catch null;
     }
 

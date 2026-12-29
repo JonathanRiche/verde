@@ -43,9 +43,25 @@ pub const RequestContext = struct {
     agent_run: ?[]const u8 = null,
     /// `caller_check.Ticket`, for a call without a key.
     ticket: ?[]const u8 = null,
+    said: ?Said = null,
     /// For a tool that waits for a person.
     wait: ?*waiting.Wait = null,
 };
+
+/// What `verde mcp` knows of its caller when it hands a call over
+/// (hand_over.zig): the same as it says to the daemon itself
+/// (`request_caller.Agent`). None of it proves anything, and the daemon only ever
+/// gives less for it, so it doesn't matter who sends this.
+pub const Said = struct {
+    agent_access: ?[]const u8 = null,
+    agent_conversations: ?[]const u8 = null,
+    agent_run: ?[]const u8 = null,
+
+    /// One that can't be read says the least there is.
+    const UNREADABLE: Said = .{ .agent_access = "" };
+};
+/// `Said` as JSON.
+pub const SAID_HEADER = "X-Verde-Agent-Said";
 
 /// A null response means the JSON-RPC message was a notification.
 pub const Handler = *const fn (
@@ -307,6 +323,9 @@ const RequestHeaders = struct {
     run: agent_runs.Number = undefined,
     run_state: enum { absent, empty, usable, malformed } = .absent,
     passes_run: bool = false,
+    said: [2048]u8 = undefined,
+    said_len: usize = 0,
+    said_state: enum { absent, usable, malformed } = .absent,
 
     fn authorizationValue(self: *const RequestHeaders) []const u8 {
         return self.authorization[0..self.authorization_len];
@@ -346,6 +365,14 @@ const RequestHeaders = struct {
             .malformed => "",
             .empty => agent_runs.NONE,
             .absent => if (self.passes_run) agent_runs.NONE else null,
+        };
+    }
+
+    fn saidValue(self: *const RequestHeaders, arena: std.mem.Allocator) ?Said {
+        return switch (self.said_state) {
+            .absent => null,
+            .malformed => Said.UNREADABLE,
+            .usable => std.json.parseFromSliceLeaky(Said, arena, self.said[0..self.said_len], .{ .ignore_unknown_fields = true }) catch Said.UNREADABLE,
         };
     }
 
@@ -556,6 +583,8 @@ fn handleRequest(state: *State, io: std.Io, request: *std.http.Server.Request, s
     };
     defer call.wait.end();
     defer call.wait.settle(false);
+    var said_arena = std.heap.ArenaAllocator.init(state.allocator);
+    defer said_arena.deinit();
     const response = state.handler(state.allocator, io, body, .{
         .protocol_version = protocol_version,
         .client_name = client_name,
@@ -564,6 +593,7 @@ fn handleRequest(state: *State, io: std.Io, request: *std.http.Server.Request, s
         .chat_key = headers.chatKeyValue(),
         .agent_run = headers.agentRunValue(),
         .ticket = ticket_number,
+        .said = headers.saidValue(said_arena.allocator()),
         .wait = &call.wait,
     }) catch |err| {
         recordHttpFailure(state, io, &headers, method, tool_name, -32603, @errorName(err), started_ns);
@@ -777,6 +807,10 @@ fn collectHeaders(request: *const std.http.Server.Request, out: *RequestHeaders)
             } else out.run_state = .malformed;
         } else if (std.ascii.eqlIgnoreCase(header.name, agent_runs.PASSES_HEADER)) {
             out.passes_run = header.value.len > 0 and !isPlaceholder(header.value);
+        } else if (std.ascii.eqlIgnoreCase(header.name, SAID_HEADER)) {
+            const whole = out.said_state == .absent and header.value.len <= out.said.len;
+            out.said_len = copyHeader(&out.said, header.value);
+            out.said_state = if (whole) .usable else .malformed;
         }
     }
 }
@@ -1053,6 +1087,33 @@ test "an entry says which run the agent belongs to, that there is none, or nothi
         collectHeaders(&request, &headers);
         errdefer std.debug.print("{s}\n", .{case[0]});
         try std.testing.expectEqualDeep(case[1], headers.agentRunValue());
+    }
+}
+
+test "what a bridge says of its caller is read whole, or says the least there is" {
+    const said = "X-Verde-Agent-Said: ";
+    const least: Said = .{ .agent_access = "" };
+    for ([_]struct { []const u8, ?Said }{
+        .{ "", null },
+        .{ said ++ "{}\r\n", .{} },
+        .{ said ++ "{\"agent_access\":\"supervised\",\"agent_conversations\":\"a b \",\"agent_run\":\"none\",\"later\":1}\r\n", .{ .agent_access = "supervised", .agent_conversations = "a b ", .agent_run = "none" } },
+        .{ said ++ "\r\n", least },
+        .{ said ++ "{\"agent_conversations\":7}\r\n", least },
+        .{ said ++ "{}\r\n" ++ said ++ "{}\r\n", least },
+        .{ said ++ "{\"agent_run\":\"" ++ @as([2048]u8, @splat('a')) ++ "\"}\r\n", least },
+    }) |case| {
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var reader: std.Io.Reader = .fixed(try std.mem.concat(arena, u8, &.{ "POST /mcp HTTP/1.1\r\nHost: x\r\n", case[0], "\r\n" }));
+        var buffer: [64]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&buffer);
+        var server: std.http.Server = .init(&reader, &writer);
+        const request = try server.receiveHead();
+        var headers: RequestHeaders = .{};
+        collectHeaders(&request, &headers);
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try std.testing.expectEqualDeep(case[1], headers.saidValue(arena));
     }
 }
 

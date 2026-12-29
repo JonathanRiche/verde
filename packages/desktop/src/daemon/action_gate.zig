@@ -73,6 +73,9 @@ pub const Answer = struct {
     /// The same for what isn't about a page (daemon/tool_yes.zig). False for
     /// something of its own; an older daemon doesn't say.
     asks: ?bool = null,
+    /// The daemon makes this call itself when `verde mcp` hands it over
+    /// (mcp/hand_over.zig). An older one doesn't say.
+    hand_over: bool = false,
     /// For a command: it could come from work for a limited device.
     for_device: bool = false,
 
@@ -548,6 +551,18 @@ pub fn pageRefusal(arena: std.mem.Allocator, caller: Caller, reads: bool) error{
 pub fn needsToolYes(tool: []const u8) bool {
     const use = toolUse(tool) orelse return false;
     return use == .ask and !isPageAct(use.ask);
+}
+
+/// Whether the desktop app does the work of this tool and does it only for the
+/// daemon when a supervised chat asks (`appCommand`).
+pub fn actsInApp(tool: []const u8) bool {
+    if (needsPageYes(tool)) return true;
+    for ([_][]const u8{ "browser_status", "pair_runtime" }) |name| if (std.mem.eql(u8, name, tool)) return true;
+    const use = toolUse(tool) orelse return false;
+    return use == .ask and switch (use.ask) {
+        .type_text, .process, .close_pane => true,
+        else => false,
+    };
 }
 
 /// Why there is nobody to ask about such a tool.

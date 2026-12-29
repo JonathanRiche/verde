@@ -60,6 +60,16 @@ pub const Agent = struct {
     /// Stands for what the daemon found out about the program behind a tool
     /// call, when it then asks itself (`caller_check.Ticket`).
     ticket: ?[]const u8 = null,
+
+    /// What the desktop app gets to know and passes on to the daemon
+    /// (daemon/app_sender.zig). The chat is shown by the process there.
+    pub fn withoutProof(self: Agent) Agent {
+        var said = self;
+        said.caller_token = null;
+        said.chat_key = null;
+        said.ticket = null;
+        return said;
+    }
 };
 
 pub const OPENCODE_SESSION = "opencode_session";
@@ -79,6 +89,11 @@ pub threadlocal var current: ?Agent = null;
 /// with `freeMarked`.
 pub fn markedAlloc(allocator: std.mem.Allocator, request_json: []const u8) !?[]u8 {
     return if (current) |agent| try markAlloc(allocator, request_json, agent) else null;
+}
+
+/// The same for a command to the desktop app.
+pub fn markedForAppAlloc(allocator: std.mem.Allocator, request_json: []const u8) !?[]u8 {
+    return if (current) |agent| try markAlloc(allocator, request_json, agent.withoutProof()) else null;
 }
 
 pub fn freeMarked(allocator: std.mem.Allocator, marked: ?[]u8) void {
@@ -160,6 +175,15 @@ test "a request says whether an agent makes it" {
     try std.testing.expectEqualStrings("}", request.object.get("params").?.object.get("a").?.string);
     try std.testing.expectEqualStrings("k", marks(request).?.first.get(chat_keys.FIELD).?.string);
     try std.testing.expect(marks(request).?.first.get("caller_token") == null);
+
+    // The app gets no key.
+    current = .{ .chat_key = "k", .caller_token = "t", .ticket = "n", .over_mcp = true, .agent_access = "supervised", .agent_run = "none" };
+    defer current = null;
+    const to_app = (try markedForAppAlloc(allocator, "{}")).?;
+    defer freeMarked(allocator, to_app);
+    try std.testing.expectEqualStrings("{,\"caller\":{\"via_agent\":true,\"via_mcp\":true,\"agent_access\":\"supervised\",\"agent_run\":\"none\"}}", to_app);
+    current = null;
+    try std.testing.expect(try markedForAppAlloc(allocator, "{}") == null);
 
     // The marks other calls carry in their params count too, and so does a garbled field.
     try std.testing.expect(marks(try parse(arena, "{\"params\":{\"via_mcp\":true}}")) != null);

@@ -49,6 +49,8 @@ const provider_models = @import("../state/provider_models.zig");
 const chat_threads = @import("../chat/threads.zig");
 const mcp_http = @import("../mcp/http_server.zig");
 const mcp_telemetry = @import("../mcp/telemetry.zig");
+const mcp_hand_over = @import("../mcp/hand_over.zig");
+const mcp_endpoint = @import("../mcp/endpoint.zig");
 const mcp_waiting = @import("../mcp/waiting.zig");
 const theme_package = @import("../theme/package.zig");
 const updater = @import("../app/updater.zig");
@@ -4915,7 +4917,9 @@ fn sendLiveRequestAllocWithTimeout(allocator: std.mem.Allocator, method: []const
     try s.endObject();
     const request_json = try request_writer.toOwnedSlice();
     defer allocator.free(request_json);
-    const response = try platform_ipc.requestAlloc(allocator, endpoint, request_json, .{
+    const marked = try request_caller.markedForAppAlloc(allocator, request_json);
+    defer request_caller.freeMarked(allocator, marked);
+    const response = try platform_ipc.requestAlloc(allocator, endpoint, marked orelse request_json, .{
         .timeout_ms = timeout_ms,
     });
     return forAgentAlloc(allocator, pref_path, method, response);
@@ -6308,7 +6312,16 @@ pub fn handleMcpHttpRequest(
     defer mcp_transport_chat_key = null;
     mcp_transport_client = context.client_name;
     defer mcp_transport_client = null;
-    request_caller.current = .{ .caller_token = context.caller_token, .chat_key = context.chat_key, .agent_run = context.agent_run, .ticket = context.ticket, .over_mcp = true };
+    const said = context.said orelse mcp_http.Said{};
+    request_caller.current = .{
+        .caller_token = context.caller_token,
+        .chat_key = context.chat_key,
+        .agent_access = said.agent_access,
+        .agent_conversations = said.agent_conversations,
+        .agent_run = context.agent_run orelse said.agent_run,
+        .ticket = context.ticket,
+        .over_mcp = true,
+    };
     defer request_caller.current = null;
     mcp_wait = context.wait;
     defer mcp_wait = null;
@@ -7979,10 +7992,16 @@ const McpBrowserCaller = union(enum) {
     }
 };
 
+/// Whether this process is `verde mcp`, and not the daemon. By address: over
+/// HTTP anybody can send this word as a key.
+fn mcpOverStdio() bool {
+    const wait = mcp_wait orelse return false;
+    return wait.caller.ptr == MCP_STDIO_CLIENT.ptr;
+}
+
 fn mcpBrowserCaller(arena: std.mem.Allocator) !McpBrowserCaller {
     const caller = if (mcp_wait) |wait| wait.caller else "";
-    // By address: over HTTP anybody can send this word as a key.
-    if (caller.ptr == MCP_STDIO_CLIENT.ptr) return .stdio;
+    if (mcpOverStdio()) return .stdio;
     if (caller.len == 0) return .unknown;
     const answer = daemon_client.requestAllocWithTimeout(arena, try prefPath(arena), request_caller.METHOD_FILTER, .{}, 1, PRIVATE_FILTER_ASK_MS);
     const result = privateFilterResult(arena, answer) orelse return .unknown;
@@ -10063,6 +10082,64 @@ fn mcpPageUseScriptAlloc(arena: std.mem.Allocator, nonce: []const u8, shown: []c
     return std.fmt.allocPrint(arena, "{s}return targeting.use({f},{f},{f},target,{f},{f});", .{ try mcpBrowserTargetScriptAlloc(arena, target), std.json.fmt(nonce, .{}), std.json.fmt(shown, .{}), std.json.fmt(address, .{}), std.json.fmt(text, .{}), std.json.fmt(submit, .{}) });
 }
 
+/// Tests only: where the daemon takes tool calls.
+threadlocal var test_mcp_endpoint: ?mcp_endpoint.Endpoint = null;
+
+const HAND_OVER_LOST = "Verde's background service stopped answering, so this may have been done or not. Look before you try again.";
+
+/// Has the daemon make this call (mcp/hand_over.zig). It knows neither the
+/// workspace that this process stands in nor the chat whose browser the call
+/// before used, so both go along.
+fn mcpHandOver(
+    allocator: std.mem.Allocator,
+    out: output.Output,
+    io: std.Io,
+    id_value: std.json.Value,
+    params: std.json.Value,
+    tool: []const u8,
+    arguments: std.json.Value,
+    workspace: ?[]const u8,
+) !void {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const in_browser = browser_arguments.fields(tool) != null;
+    var whole: std.json.ObjectMap = if (arguments == .object) try arguments.object.clone(arena) else .empty;
+    const names_one = mcpArgString(arguments, "workspace") != null or mcpArgString(arguments, "project") != null or
+        in_browser and mcpArgString(arguments, "workspace_id") != null;
+    if (!names_one) if (workspace) |name| try whole.put(arena, "workspace", .{ .string = name });
+    if (in_browser) if (mcpBrowserThreadForCall(arguments, workspace orelse "")) |thread_id| try whole.put(arena, "thread_id", .{ .string = thread_id });
+    // `verde mcp` answers its client in the form that the client speaks.
+    var meta: std.json.ObjectMap = .empty;
+    if (params.object.get("_meta")) |given| if (given == .object) {
+        meta = try given.object.clone(arena);
+        _ = meta.orderedRemove("io.modelcontextprotocol/protocolVersion");
+        // This process tells the client that the call goes on.
+        _ = meta.orderedRemove("progressToken");
+    };
+    const request = try std.json.Stringify.valueAlloc(arena, .{
+        .jsonrpc = "2.0",
+        .id = id_value,
+        .method = "tools/call",
+        .params = .{ .name = tool, .arguments = std.json.Value{ .object = whole }, ._meta = std.json.Value{ .object = meta } },
+    }, .{});
+    const endpoint = test_mcp_endpoint orelse (mcp_endpoint.load(arena, io, try prefPath(arena)) catch null) orelse return mcpError(allocator, out, id_value, -32000, action_gate.UNCHECKED);
+    const agent = request_caller.current orelse request_caller.Agent{};
+    const answer = mcp_hand_over.sendAlloc(allocator, io, .{
+        .endpoint = endpoint,
+        .caller_token = agent.caller_token,
+        .said = .{ .agent_access = agent.agent_access, .agent_conversations = agent.agent_conversations, .agent_run = agent.agent_run },
+        .request = request,
+        .wait = mcp_wait,
+    }) catch |err| return switch (err) {
+        error.NotReached => mcpError(allocator, out, id_value, -32000, action_gate.UNCHECKED),
+        error.Lost => mcpError(allocator, out, id_value, -32000, HAND_OVER_LOST),
+        error.CallerGone, error.OutOfMemory => err,
+    };
+    defer allocator.free(answer);
+    try out.stdout("{s}\n", .{answer});
+}
+
 fn mcpToolsCall(
     allocator: std.mem.Allocator,
     out: output.Output,
@@ -10106,6 +10183,7 @@ fn mcpToolsCall(
         }
     else
         mcpArgString(arguments, "workspace") orelse mcpArgString(arguments, "project") orelse default_workspace;
+    if (gate.hand_over and mcpOverStdio()) return mcpHandOver(allocator, out, io, id_value, params, tool_name, arguments, workspace);
     defer mcp_browser_call_thread_id = null;
     defer mcp_browser_call_pane_id = null;
     defer mcp_browser_call_owner = null;
@@ -15021,6 +15099,13 @@ test "a tool call says that it is one, over stdio as over HTTP" {
     const response = (try handleMcpHttpRequest(allocator, std.testing.io, call, .{ .protocol_version = "2025-06-18", .client_name = "test", .owner = "test-owner" })).?;
     defer allocator.free(response);
     try std.testing.expect(T.caller.?.over_mcp);
+    try std.testing.expect(T.caller.?.agent_access == null and T.caller.?.agent_run == null);
+    // What `verde mcp` says of its caller when it hands a call over.
+    const handed = (try handleMcpHttpRequest(allocator, std.testing.io, call, .{ .protocol_version = "2025-06-18", .client_name = "stdio", .owner = "test-owner", .said = .{ .agent_access = "supervised", .agent_conversations = "kid chat ", .agent_run = "none" } })).?;
+    defer allocator.free(handed);
+    try std.testing.expectEqualStrings("supervised", T.caller.?.agent_access.?);
+    try std.testing.expectEqualStrings("kid chat ", T.caller.?.agent_conversations.?);
+    try std.testing.expectEqualStrings("none", T.caller.?.agent_run.?);
 }
 
 test "a tool call says what Codex says of it, with a key or without" {
@@ -15051,6 +15136,107 @@ test "a tool call says what Codex says of it, with a key or without" {
         try std.testing.expectEqualDeep(case[2], said);
     }
     try std.testing.expect(mcp_transport_client == null and request_caller.current == null);
+}
+
+test "`verde mcp` has the daemon make a supervised chat's calls in the app, and the client notices nothing" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const T = struct {
+        threadlocal var hands_over: bool = true;
+        var seen: [4096]u8 = undefined;
+        var seen_len: usize = 0;
+        var said: [16]u8 = undefined;
+        var said_len: usize = 0;
+
+        fn says(_: std.mem.Allocator, _: []const u8, _: std.json.Value) error{OutOfMemory}![]const u8 {
+            return if (hands_over) "{\"ok\":true,\"result\":{\"supervised\":true,\"page_yes\":true,\"page_guard\":\"\",\"asks\":true,\"hand_over\":true}}" else "{\"ok\":true,\"result\":{\"refusal\":\"asked here\"}}";
+        }
+        fn daemon(allocator: std.mem.Allocator, _: std.Io, body: []const u8, context: mcp_http.RequestContext) anyerror!?[]u8 {
+            seen_len = body.len;
+            @memcpy(seen[0..body.len], body);
+            const access = context.said.?.agent_access orelse "";
+            said_len = access.len;
+            @memcpy(said[0..access.len], access);
+            return try allocator.dupe(u8, "{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}}\n");
+        }
+    };
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = buffer[0..try tmp.dir.realPath(io, &buffer)];
+    // Verde itself may be running here.
+    var probe = try @import("../platform/loopback_listener.zig").listen(io, .{ .ip4 = .loopback(0) }, .{});
+    const port = probe.socket.address.getPort();
+    probe.deinit(io);
+    var kept = try mcp_endpoint.loadOrCreateForPort(allocator, io, root, port);
+    kept.deinit(allocator);
+    var daemon = try mcp_http.start(allocator, root, T.daemon);
+    defer daemon.deinit();
+    test_mcp_endpoint = daemon.endpoint();
+    defer test_mcp_endpoint = null;
+    test_tool_check = T.says;
+    defer test_tool_check = null;
+    mcp_browser_sticky_thread_len = 0;
+    defer mcp_browser_sticky_thread_len = 0;
+    const c = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    agent_origin.ownEnvironmentForTest();
+    _ = c.setenv(agent_origin.ACCESS_ENV, "supervised", 1);
+    defer _ = c.unsetenv(agent_origin.ACCESS_ENV);
+
+    var writer: std.Io.Writer.Allocating = .init(allocator);
+    defer writer.deinit();
+    var server: McpStdio = .{ .allocator = allocator, .io = io, .out = .{ .io = io, .stdout_writer = &writer.writer }, .default_workspace = "here", .default_owner = "test-owner" };
+    const modern = ",\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"" ++ mcp_http.MODERN_PROTOCOL_VERSION ++ "\",\"io.modelcontextprotocol/clientCapabilities\":{},\"progressToken\":3,\"ai.opencode/sessionID\":\"ses_1\"}";
+    for ([_]struct { []const u8, []const u8, []const u8, []const u8 }{
+        .{ "write_surface_text", "{\"pane_id\":3,\"text\":\"ls\"}", "", "\"params\":{\"name\":\"write_surface_text\",\"arguments\":{\"pane_id\":3,\"text\":\"ls\",\"workspace\":\"here\"},\"_meta\":{}}" },
+        .{ "start_process", "{\"project\":\"p\",\"name\":\"web\"}", "", "\"arguments\":{\"project\":\"p\",\"name\":\"web\"}" },
+        // The browser of the call before.
+        .{ "navigate_browser", "{\"workspace_id\":\"w\",\"thread_id\":\"t\",\"url\":\"https://a.example\"}", "", "\"arguments\":{\"workspace_id\":\"w\",\"thread_id\":\"t\",\"url\":\"https://a.example\"}" },
+        .{ "inspect_browser_page", "{\"workspace\":\"w\"}", "", "\"arguments\":{\"workspace\":\"w\",\"thread_id\":\"t\"}" },
+        .{ "browser_status", "{}", modern, "\"arguments\":{\"workspace\":\"here\"},\"_meta\":{\"io.modelcontextprotocol/clientCapabilities\":{},\"ai.opencode/sessionID\":\"ses_1\"}" },
+        .{ "pair_runtime", "{}", "", "\"name\":\"pair_runtime\"" },
+    }) |case| {
+        const tool, const arguments, const meta, const expected = case;
+        errdefer std.debug.print("{s}: {s}\n", .{ tool, T.seen[0..T.seen_len] });
+        writer.clearRetainingCapacity();
+        const line = try std.fmt.allocPrint(allocator, "{{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"method\":\"tools/call\",\"params\":{{\"name\":\"{s}\",\"arguments\":{s}{s}}}}}", .{ tool, arguments, meta });
+        defer allocator.free(line);
+        try server.answer(line, null);
+        try std.testing.expect(std.mem.indexOf(u8, T.seen[0..T.seen_len], expected) != null);
+        try std.testing.expect(std.mem.indexOf(u8, T.seen[0..T.seen_len], "\"id\":\"x\"") != null);
+        try std.testing.expectEqualStrings("supervised", T.said[0..T.said_len]);
+        // One line, in the client's form.
+        try std.testing.expectEqual(1, std.mem.count(u8, writer.written(), "\n"));
+        try std.testing.expect(std.mem.indexOf(u8, writer.written(), "\"text\":\"done\"") != null);
+        try std.testing.expectEqual(meta.len > 0, std.mem.indexOf(u8, writer.written(), "resultType") != null);
+    }
+
+    // What the daemon doesn't take, and a call that is the daemon's already.
+    T.seen_len = 0;
+    T.hands_over = false;
+    writer.clearRetainingCapacity();
+    const call = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"navigate_browser\",\"arguments\":{\"workspace\":\"w\",\"nonsense\":1}}}";
+    try server.answer(call, null);
+    try std.testing.expect(std.mem.indexOf(u8, writer.written(), "asked here") != null);
+    T.hands_over = true;
+    const own = (try handleMcpHttpRequest(allocator, io, call, .{ .protocol_version = "2025-06-18", .client_name = "stdio", .owner = "test-owner" })).?;
+    defer allocator.free(own);
+    try std.testing.expectEqual(0, T.seen_len);
+}
+
+test "every tool of the browser goes the way of those that act in the app" {
+    var count: usize = 0;
+    for (action_gate.toolNames()) |tool| if (browser_arguments.fields(tool) != null) {
+        count += 1;
+        try std.testing.expect(action_gate.actsInApp(tool) and action_gate.needsCheck(tool));
+    };
+    try std.testing.expectEqual(12, count);
+    for ([_][]const u8{ "write_surface_text", "send_terminal_key", "start_process", "stop_process", "restart_process", "close_pane", "pair_runtime" }) |tool| try std.testing.expect(action_gate.actsInApp(tool));
+    for ([_][]const u8{ "publish_link", "run_schedule", "send_chat_message", "list_panes", "not_a_tool" }) |tool| try std.testing.expect(!action_gate.actsInApp(tool));
 }
 
 test "a tool runs only after the daemon let it, and OpenCode says which chat calls" {

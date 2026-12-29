@@ -51,6 +51,7 @@ test {
     _ = @import("state/app_hello.zig");
     _ = @import("daemon/app_sender.zig");
     _ = @import("ipc/sender_check.zig");
+    _ = @import("mcp/hand_over.zig");
     _ = @import("state/sidebar_reviews.zig");
     _ = @import("state/side_panel_controller.zig");
     _ = @import("state/muse_tui.zig");
