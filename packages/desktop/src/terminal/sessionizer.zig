@@ -4132,6 +4132,7 @@ pub const Daemon = struct {
         if (guarded) |marks| if (try privateChatRefusal(self, parsed.arena.allocator(), id_value, marks, method, &params)) |refusal| return refusal;
         if (agent) |marks| if (try deviceWorkRefusal(self, parsed.arena.allocator(), id_value, marks, method, &params)) |refusal| return refusal;
         if (agent != null) if (action_gate.agentRefusal(method)) |text| return try errorResponseAlloc(self.allocator, id_value, access_level.REFUSAL_CODE, text);
+        if (agent) |marks| if (!try mayUseCompanion(self, parsed.arena.allocator(), marks, method, params)) return try errorResponseAlloc(self.allocator, id_value, access_level.REFUSAL_CODE, action_gate.COMPANIONS_OWN);
         // Before the person is asked about anything.
         if (agent) |marks| if (try parentRefusal(self, parsed.arena.allocator(), marks, method, params)) |text| return try errorResponseAlloc(self.allocator, id_value, access_level.REFUSAL_CODE, text);
         if (agent) |marks| if (try renameRefusal(self, parsed.arena.allocator(), marks, method, params)) |text| return try errorResponseAlloc(self.allocator, id_value, access_level.REFUSAL_CODE, text);
@@ -12824,6 +12825,14 @@ pub const Daemon = struct {
         return try providerThreadControlResponse(self.allocator, id_value, .accepted);
     }
 
+    /// Whether a turn of Verde's hasn't ended yet in this conversation.
+    fn runsConversation(self: *Daemon, id: []const u8) bool {
+        lockDaemon(self);
+        defer self.mutex.unlock();
+        for (self.chat_turns.items) |turn| if (turn.hasConversation(id) and turn.agentMayRun()) return true;
+        return false;
+    }
+
     // Legacy provider-native steering used while an older desktop turn is not
     // yet represented by the daemon turn ledger. Attachments remain ordered.
     fn providerThreadSteerResponse(self: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
@@ -12834,6 +12843,8 @@ pub const Daemon = struct {
         if (request.thread_id.len == 0 or request.turn_id.len == 0) {
             return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "thread_id and turn_id must not be empty");
         }
+        if (self.runsConversation(request.thread_id))
+            return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_INVALID_STATE, "a turn of Verde's runs in this conversation, so nothing was sent; use chat.turn.steer");
         var provider_client = send_runner.connectProvider(self.allocator, request.provider, request.project_path, false) catch |err|
             return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_PROVIDER_UNAVAILABLE, @errorName(err));
         defer provider_client.deinit();
@@ -24800,6 +24811,55 @@ fn collectAddresses(arena: std.mem.Allocator, value: std.json.Value, pages: *std
         .object => |object| for (object.values()) |item| try collectAddresses(arena, item, pages),
         else => {},
     }
+}
+
+/// Whether the agent behind `marks` may use this method of a companion's: what
+/// is hers needs her token, or comes from her chat. The rest has its own checks
+/// (`action_gate.COMPANION_METHODS`). Take no lock before calling.
+fn mayUseCompanion(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.Marks, method: []const u8, params: std.json.Value) !bool {
+    const use = action_gate.companionUse(method) orelse return true;
+    // Without what they need these are the method's to refuse, in its own words.
+    if (params != .object) return true;
+    const token = std.mem.trim(u8, jsonString(params.object.get("caller_token") orelse .null) orelse "", " \t\r\n");
+    return switch (use) {
+        .read, .by_level, .answer, .app => true,
+        // The method verifies it.
+        .by_token => token.len > 0,
+        .by_chat => comesFromCompanion(daemon, arena, marks, .{
+            .workspace_id = companions.HOME_WORKSPACE_ID,
+            .thread_id = jsonString(params.object.get("thread_id") orelse .null) orelse return true,
+        }),
+    };
+}
+
+/// Whether the agent of this companion's chat makes the call: it shows her token
+/// or her chat's key, or nothing speaks against a turn of hers that runs.
+fn comesFromCompanion(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.Marks, hers: chat_keys.Chat) !bool {
+    var others = false;
+    for ([_]?std.json.ObjectMap{ marks.first, marks.second }) |said| {
+        const token = jsonString((said orelse continue).get("caller_token") orelse .null) orelse continue;
+        const named = (try caller_token.verifyAlloc(arena, token)) orelse continue;
+        if (named.eql(hers)) return true;
+        others = true;
+    }
+    if (others) return false;
+    // Codex works between the turns too, with the key of its chat.
+    const shown = codex_chat_keys.Shown.parse(marks.text(chat_keys.FIELD) orelse "");
+    if (try daemon.chat_keys.named(arena, shown.key)) |named| {
+        if (!named.chat.eql(hers)) return false;
+        if (codex_chat_keys.isOwnCall(shown.key, shown.codex_thread, shown.codex_session)) return true;
+    }
+    var turns: std.ArrayList([]const u8) = .empty;
+    {
+        lockDaemon(daemon);
+        defer daemon.mutex.unlock();
+        for (daemon.chat_turns.items) |turn| {
+            if (!hers.eql(.{ .workspace_id = turn.workspace_id, .thread_id = turn.local_thread_id })) continue;
+            if (turn.agentMayRun()) try turns.append(arena, try arena.dupe(u8, turn.turn_id));
+        }
+    }
+    for (turns.items) |turn_id| if (try reportsForOwnChat(daemon, arena, marks, turn_id)) return true;
+    return false;
 }
 
 /// What a supervised agent doesn't get done by a request to the daemon itself:
@@ -46055,6 +46115,403 @@ test "a device has the rights its code or the person's decision gave it, and the
     }
 }
 
+/// Requests about a companion as the app, she herself and other agents send
+/// them, and what they change.
+const CompanionCallTest = struct {
+    const HOME = companions.HOME_WORKSPACE_ID;
+    /// Fields added to `params`, and what stands beside them.
+    const Marks = [2][]const u8;
+    const person: Marks = .{ "", "null" };
+
+    t: SwitchTest,
+    arena: std.mem.Allocator,
+    juniper: companions.Companion,
+
+    fn start(self: *@This(), arena: std.mem.Allocator) !void {
+        self.arena = arena;
+        try self.t.start();
+        errdefer self.t.stop();
+        const svc = self.t.daemon.store_service.?;
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        _ = try svc.store.upsertWorkspace(.{ .mutation = .{ .request_key = "ws-2", .client_id = "daemon" }, .workspace = .{ .workspace_id = "ws-2", .label = "Second", .path = self.t.daemon.pref_path } });
+        self.juniper = (try companions.create(&svc.store, std.testing.io, arena, self.t.daemon.pref_path, .{ .name = "Juniper", .provider = "claude", .model = "opus" }, 1)).companion;
+    }
+    fn token(self: *@This(), workspace_id: []const u8, thread_id: []const u8) ![]const u8 {
+        return self.arena.print(",\"caller_token\":\"{s}\"", .{try caller_token.mintAlloc(self.arena, workspace_id, thread_id)});
+    }
+    /// `params` is a JSON object.
+    fn sends(self: *@This(), method: []const u8, params: []const u8, marks: Marks) !std.json.Value {
+        const more = if (std.mem.eql(u8, params, "{}") and marks[0].len > 0) marks[0][1..] else marks[0];
+        const response = try handleSessionizerRequestBytes(&self.t.daemon, try self.arena.print("{{\"id\":1,\"method\":\"{s}\",\"params\":{s}{s}}},\"caller\":{s}}}", .{ method, params[0 .. params.len - 1], more, marks[1] }));
+        defer self.t.daemon.allocator.free(response);
+        return std.json.parseFromSliceLeaky(std.json.Value, self.arena, response, .{ .allocate = .alloc_always });
+    }
+    /// All that is saved about the companions.
+    fn stands(self: *@This()) ![]const u8 {
+        var out: std.Io.Writer.Allocating = .init(self.arena);
+        const id = try self.arena.print("{{\"id\":\"{s}\"}}", .{self.juniper.id});
+        for ([_][2][]const u8{
+            .{ companions.METHOD_LIST, "{}" },                .{ companion_ops.METHOD_MEMORY_READ, id },
+            .{ companion_skills.METHOD_LIST, id },            .{ companion_decisions.METHOD_LIST, id },
+            .{ companion_decisions.METHOD_SETTINGS_GET, id }, .{ companion_rules.METHOD_RULE_LIST, id },
+            .{ companion_rules.METHOD_COMMITMENT_LIST, id },  .{ companion_rules.METHOD_SNAPSHOT_GET, id },
+        }) |read| try std.json.Stringify.value(try self.sends(read[0], read[1], person), .{}, &out.writer);
+        const svc = self.t.daemon.store_service.?;
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        for ([_][:0]const u8{
+            "select id||' '||enabled from schedules order by id",
+            "select id||' '||status from companion_access_requests order by id",
+            "select id||' '||status||' '||change||' '||value from companion_self_changes order by id",
+        }) |query| {
+            var rows = try svc.store.conn.rows(query, .{});
+            defer rows.deinit();
+            while (rows.next()) |row| try out.writer.print("\n{s}", .{row.text(0)});
+            if (rows.err) |err| return err;
+        }
+        return out.written();
+    }
+    fn refuses(self: *@This(), method: []const u8, params: []const u8, marks: Marks) !void {
+        errdefer std.debug.print("{s} {s}, with {s} and {s}\n", .{ method, params, marks[0], marks[1] });
+        const before = try self.stands();
+        const reply = try self.sends(method, params, marks);
+        try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(reply));
+        try std.testing.expect(std.mem.indexOf(u8, GateTest.says(reply), "othing was ") != null);
+        try std.testing.expectEqualStrings(before, try self.stands());
+    }
+    /// Its result. It has to change something.
+    fn changes(self: *@This(), method: []const u8, params: []const u8, marks: Marks) !std.json.ObjectMap {
+        errdefer std.debug.print("{s} {s}, with {s} and {s}\n", .{ method, params, marks[0], marks[1] });
+        const before = try self.stands();
+        const result = try testIssueResult(try self.sends(method, params, marks));
+        try std.testing.expect(!std.mem.eql(u8, before, try self.stands()));
+        return result;
+    }
+};
+
+test "every companion method is sorted by who may call it" {
+    @setEvalBranchQuota(50_000);
+    const T = struct {
+        fn sorted(method: []const u8) usize {
+            var found: usize = 0;
+            for (action_gate.COMPANION_METHODS) |entry| {
+                if (std.mem.eql(u8, entry[0], method)) found += 1;
+            }
+            if (found != 1) std.debug.print("{s} is {d} times in `COMPANION_METHODS` (daemon/action_gate.zig)\n", .{ method, found });
+            return found;
+        }
+    };
+    var wrong = false;
+    var seen: usize = 0;
+    // Where the methods are named, what the gateway lets through, and what the
+    // daemon and the tools write out.
+    inline for (.{ companions, companion_ops, companion_rules, companion_decisions, companion_skills, companion_changes, companion_files }) |module|
+        inline for (comptime std.meta.declarations(module)) |name| if (comptime std.mem.startsWith(u8, name, "METHOD_")) {
+            seen += 1;
+            if (T.sorted(@field(module, name)) != 1) wrong = true;
+        };
+    try std.testing.expect(seen > 40);
+    for (access_protocol.PAIRED_RPC_METHODS) |entry| if (std.mem.startsWith(u8, entry.method, "companion.")) {
+        if (T.sorted(entry.method) != 1) wrong = true;
+    };
+    for ([_][]const u8{ @embedFile("sessionizer.zig"), @embedFile("../cli/main.zig") }) |source| {
+        var rest = std.mem.splitSequence(u8, source, "\"companion.");
+        _ = rest.next();
+        while (rest.next()) |after| {
+            const name = after[0 .. std.mem.indexOfScalar(u8, after, '"') orelse continue];
+            // Neither a file nor the beginning that all of them share.
+            if (name.len == 0 or std.mem.eql(u8, name, "zig") or std.mem.indexOfAny(u8, name, " \\\n{") != null) continue;
+            var buffer: [128]u8 = undefined;
+            if (T.sorted(try std.fmt.bufPrint(&buffer, "companion.{s}", .{name})) != 1) wrong = true;
+        }
+    }
+    // Reading is what changes nothing.
+    for (action_gate.COMPANION_METHODS) |entry| if ((entry[1] == .read) == headless.isMutatingMethod(entry[0])) {
+        std.debug.print("{s}: {t}\n", .{ entry[0], entry[1] });
+        wrong = true;
+    };
+    try std.testing.expect(!wrong);
+    // One that nobody has sorted is the app's.
+    try std.testing.expectEqualStrings(action_gate.ONLY_APP, action_gate.agentRefusal("companion" ++ ".of_tomorrow").?);
+    try std.testing.expect(action_gate.agentRefusal(companions.METHOD_LIST) == null);
+}
+
+test "what the user decides about a companion changes only in the app" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var c: CompanionCallTest = undefined;
+    try c.start(arena);
+    defer c.t.stop();
+    const daemon = &c.t.daemon;
+    const G = GateTest;
+    const own = try c.t.works(arena, "own", .claude, .full_access, "full_access");
+    defer G.ends(own);
+    const work = try c.t.works(arena, "work", .claude, .supervised, "supervised");
+    defer G.ends(work);
+    const her_turn = try AccessTest.running(daemon, CompanionCallTest.HOME, c.juniper.thread_id, .claude, .full_access);
+    const her_key = try G.keyed(daemon, arena, her_turn);
+    const her_token = try c.token(CompanionCallTest.HOME, c.juniper.thread_id);
+    const marks = [_]CompanionCallTest.Marks{
+        .{ "", try G.keyed(daemon, arena, own) },
+        .{ "", try G.keyed(daemon, arena, work) },
+        .{ "", G.no_key },
+        .{ "", G.command },
+        .{ "", "{}" },
+        .{ ",\"via_mcp\":true", "null" },
+        .{ "", her_key },
+        .{ her_token, her_key },
+        .{ her_token, "null" },
+    };
+    const id = c.juniper.id;
+    const otto = (try c.changes(companions.METHOD_CREATE, "{\"name\":\"Otto\",\"provider\":\"claude\",\"model\":\"opus\"}", CompanionCallTest.person)).get("companion").?.object.get("id").?.string;
+    const kept = (try c.changes(companion_ops.METHOD_MEMORY_REMEMBER, try arena.print("{{\"thread_id\":\"{s}\",\"text\":\"The user likes tea\"}}", .{c.juniper.thread_id}), CompanionCallTest.person)).get("memory_id").?.string;
+    const skill = "---\\nname: notes\\ndescription: Take notes\\n---\\n\\nWrite.\\n";
+    _ = try c.changes(companion_skills.METHOD_SELF_CREATE, "{\"name\":\"notes\",\"description\":\"Take notes\",\"instructions\":\"Write\"}", .{ her_token, her_key });
+    for ([_][2][]const u8{
+        .{ companions.METHOD_CREATE, "{\"name\":\"Ada\",\"provider\":\"claude\",\"model\":\"opus\"}" },
+        .{ companions.METHOD_UPDATE, try arena.print("{{\"id\":\"{s}\",\"autonomy\":\"autonomous\",\"routines_freely\":true}}", .{id}) },
+        .{ companions.METHOD_UPDATE, try arena.print("{{\"id\":\"{s}\",\"scope\":\"all\"}}", .{id}) },
+        .{ companions.METHOD_SET_ACTIVE, try arena.print("{{\"id\":\"{s}\"}}", .{otto}) },
+        .{ companion_ops.METHOD_MEMORY_WRITE, try arena.print("{{\"id\":\"{s}\",\"file\":\"user\",\"body\":\"Likes coffee.\"}}", .{id}) },
+        .{ companion_ops.METHOD_MEMORY_UNDO, try arena.print("{{\"id\":\"{s}\",\"memory_id\":\"{s}\"}}", .{ id, kept }) },
+        .{ companion_decisions.METHOD_SETTINGS_SET, try arena.print("{{\"companion_id\":\"{s}\",\"reminders_enabled\":false}}", .{id}) },
+        .{ companion_skills.METHOD_WRITE, try arena.print("{{\"id\":\"{s}\",\"name\":\"notes\",\"content\":\"{s}\"}}", .{ id, skill }) },
+        .{ companion_skills.METHOD_REMOVE, try arena.print("{{\"id\":\"{s}\",\"name\":\"notes\"}}", .{id}) },
+        .{ "companion.brain.switch", try arena.print("{{\"companion_id\":\"{s}\",\"provider\":\"claude\",\"model\":\"sonnet\",\"brief\":false}}", .{otto}) },
+        .{ companions.METHOD_NEW_CONVERSATION, try arena.print("{{\"id\":\"{s}\"}}", .{otto}) },
+        .{ companions.METHOD_DELETE, try arena.print("{{\"id\":\"{s}\"}}", .{otto}) },
+    }) |call| {
+        for (marks) |with| try c.refuses(call[0], call[1], with);
+        // The app, the web and the phones send none.
+        _ = try c.changes(call[0], call[1], CompanionCallTest.person);
+    }
+    G.ends(her_turn);
+
+    // Reading stays, for everybody.
+    for (action_gate.COMPANION_METHODS) |entry| if (entry[1] == .read) for (marks) |with| {
+        const reply = try c.sends(entry[0], try arena.print("{{\"id\":\"{s}\"}}", .{id}), with);
+        try std.testing.expect(!std.mem.eql(u8, access_level.REFUSAL_CODE, testPrErrorCode(reply)));
+    };
+    // And so does asking her.
+    const asks = try arena.print("{{\"id\":\"{s}\",\"text\":\"Hello\"}}", .{id});
+    try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(try c.sends(companion_ops.METHOD_ASK, asks, marks[1])));
+    for ([_]CompanionCallTest.Marks{ marks[0], CompanionCallTest.person }) |with|
+        _ = try AccessTest.settled(daemon, (try testIssueResult(try c.sends(companion_ops.METHOD_ASK, asks, with))).get("turn_id").?.string);
+}
+
+test "what a companion keeps for herself changes with her token or in the app" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var c: CompanionCallTest = undefined;
+    try c.start(arena);
+    defer c.t.stop();
+    const daemon = &c.t.daemon;
+    const G = GateTest;
+    const own = try c.t.works(arena, "own", .claude, .full_access, "full_access");
+    defer G.ends(own);
+    const work = try c.t.works(arena, "work", .claude, .supervised, "supervised");
+    defer G.ends(work);
+    const her_turn = try AccessTest.running(daemon, CompanionCallTest.HOME, c.juniper.thread_id, .claude, .full_access);
+    defer G.ends(her_turn);
+    const own_key = try G.keyed(daemon, arena, own);
+    const her_key = try G.keyed(daemon, arena, her_turn);
+    const her_token = try c.token(CompanionCallTest.HOME, c.juniper.thread_id);
+    // Her id is known to everybody.
+    const by_id = [_]CompanionCallTest.Marks{
+        .{ "", own_key },                       .{ "", try G.keyed(daemon, arena, work) },
+        .{ "", G.no_key },                      .{ "", G.command },
+        .{ "", "{}" },                          .{ ",\"via_mcp\":true", "null" },
+        .{ "", her_key },                       .{ ",\"caller_token\":\"\"", own_key },
+        .{ ",\"caller_token\":\" \"", "null" },
+    };
+    const Step = struct {
+        c: *CompanionCallTest,
+        by_id: []const CompanionCallTest.Marks,
+        marks: CompanionCallTest.Marks,
+
+        fn does(self: @This(), method: []const u8, comptime format: []const u8, args: anytype) !std.json.ObjectMap {
+            const params = try self.c.arena.print(format, args);
+            const named = try self.c.arena.print(",\"companion_id\":\"{s}\"", .{self.c.juniper.id});
+            for (self.by_id) |with| try self.c.refuses(method, params, .{ try std.mem.concat(self.c.arena, u8, &.{ named, with[0] }), with[1] });
+            const legitimate: CompanionCallTest.Marks = if (self.marks[0].len == 0) .{ named, self.marks[1] } else self.marks;
+            return self.c.changes(method, params, legitimate);
+        }
+    };
+    for ([_]struct { CompanionCallTest.Marks, []const u8 }{
+        .{ CompanionCallTest.person, "user" },
+        .{ .{ her_token, her_key }, "companion" },
+        .{ .{ her_token, G.no_key }, "companion" },
+        .{ .{ her_token, "null" }, "companion" },
+    }, 0..) |who, round| {
+        const step: Step = .{ .c = &c, .by_id = &by_id, .marks = who[0] };
+        const rule = (try step.does(companion_rules.METHOD_RULE_UPSERT, "{{\"text\":\"Ask first {d}\"}}", .{round})).get("rule").?.object;
+        try std.testing.expectEqualStrings(who[1], rule.get("created_by").?.string);
+        _ = try step.does(companion_rules.METHOD_RULE_DELETE, "{{\"id\":\"{s}\"}}", .{rule.get("id").?.string});
+        const promise = (try step.does(companion_rules.METHOD_COMMITMENT_CREATE, "{{\"text\":\"Look at CI {d}\"}}", .{round})).get("commitment").?.object.get("id").?.string;
+        _ = try step.does(companion_rules.METHOD_COMMITMENT_UPDATE, "{{\"id\":\"{s}\",\"status\":\"done\"}}", .{promise});
+        _ = try step.does(companion_rules.METHOD_SNAPSHOT_SET, "{{\"task\":\"CI {d}\",\"verified_state\":\"green\"}}", .{round});
+        const decision = (try step.does(companion_decisions.METHOD_CREATE, "{{\"title\":\"Release {d}\",\"question\":\"Release it?\"}}", .{round})).get("decision").?.object.get("id").?.string;
+        _ = try step.does(companion_decisions.METHOD_UPDATE, "{{\"id\":\"{s}\",\"action\":\"snooze\",\"snooze_ms\":3600000}}", .{decision});
+        _ = try step.does(companion_decisions.METHOD_RESOLVE, "{{\"id\":\"{s}\",\"answer\":\"Yes\"}}", .{decision});
+    }
+    // Another chat's token isn't hers.
+    const before = try c.stands();
+    const others = try c.sends(companion_rules.METHOD_RULE_UPSERT, try arena.print("{{\"companion_id\":\"{s}\",\"text\":\"Ask nobody\"}}", .{c.juniper.id}), .{ try c.token("ws", "own"), own_key });
+    try std.testing.expectEqualStrings("not_companion_thread", testPrErrorCode(others));
+    try std.testing.expectEqualStrings(before, try c.stands());
+}
+
+test "a companion's own tools work for her with any agent, and for no other chat" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var c: CompanionCallTest = undefined;
+    try c.start(arena);
+    defer c.t.stop();
+    const daemon = &c.t.daemon;
+    const G = GateTest;
+    const own = try c.t.works(arena, "own", .claude, .full_access, "full_access");
+    defer G.ends(own);
+    const work = try c.t.works(arena, "work", .claude, .supervised, "supervised");
+    defer G.ends(work);
+    const other = try c.t.works(arena, "other", .opencode, .full_access, "full_access");
+    defer G.ends(other);
+    other.provider_thread_id = try daemon.allocator.dupe(u8, "ses_other");
+    const her_turn = try AccessTest.running(daemon, CompanionCallTest.HOME, c.juniper.thread_id, .claude, .full_access);
+    her_turn.provider_thread_id = try daemon.allocator.dupe(u8, "ses_hers");
+    const her_key = try G.keyed(daemon, arena, her_turn);
+    const her_token = try c.token(CompanionCallTest.HOME, c.juniper.thread_id);
+    const others = [_]CompanionCallTest.Marks{
+        .{ "", try G.keyed(daemon, arena, own) },
+        .{ "", try G.keyed(daemon, arena, work) },
+        .{ try c.token("ws", "own"), "null" },
+        .{ "", "{\"via_agent\":true,\"via_mcp\":true,\"chat_key\":\"vck1_nope\"}" },
+        .{ "", "{\"via_agent\":true,\"via_mcp\":true,\"opencode_session\":\"ses_other\"}" },
+    };
+    const unplaced = [_]CompanionCallTest.Marks{ .{ "", G.no_key }, .{ "", G.command }, .{ "", "{}" }, .{ ",\"via_mcp\":true", "null" } };
+    const hers = "{\"via_agent\":true,\"via_mcp\":true,\"opencode_session\":\"ses_hers\"}";
+    const T = struct {
+        c: *CompanionCallTest,
+        round: usize = 0,
+
+        fn calls(self: *@This()) ![11][2][]const u8 {
+            self.round += 1;
+            const a = self.c.arena;
+            const thread = self.c.juniper.thread_id;
+            return .{
+                .{ companion_ops.METHOD_MEMORY_REMEMBER, try a.print("{{\"thread_id\":\"{s}\",\"text\":\"Tea {d}\"}}", .{ thread, self.round }) },
+                .{ companion_ops.METHOD_MEMORY_FORGET, try a.print("{{\"thread_id\":\"{s}\",\"text\":\"Tea {d}\"}}", .{ thread, self.round }) },
+                .{ companion_ops.METHOD_JOURNAL_APPEND, try a.print("{{\"thread_id\":\"{s}\",\"text\":\"Day {d}\"}}", .{ thread, self.round }) },
+                .{ companion_ops.METHOD_ROUTINE_PROPOSE, try a.print("{{\"thread_id\":\"{s}\",\"title\":\"CI {d}\",\"schedule\":\"0 9 * * *\",\"prompt\":\"check CI {d}\"}}", .{ thread, self.round, self.round }) },
+                .{ companion_ops.METHOD_ACCESS_REQUEST, try a.print("{{\"thread_id\":\"{s}\",\"workspace_id\":\"ws-2\",\"reason\":\"to look\"}}", .{thread}) },
+                .{ companion_ops.METHOD_SELF_UPDATE_SOUL, try a.print("{{\"thread_id\":\"{s}\",\"append\":\"Calm {d}\"}}", .{ thread, self.round }) },
+                .{ companion_ops.METHOD_SELF_UPDATE_USER, try a.print("{{\"thread_id\":\"{s}\",\"append\":\"Likes tea {d}\"}}", .{ thread, self.round }) },
+                .{ companion_ops.METHOD_SELF_UPDATE_PROFILE, try a.print("{{\"thread_id\":\"{s}\",\"orders\":\"Be brief {d}\"}}", .{ thread, self.round }) },
+                .{ companion_ops.METHOD_SELF_SET_AUTONOMY, try a.print("{{\"thread_id\":\"{s}\",\"level\":\"autonomous\"}}", .{thread}) },
+                .{ companion_ops.METHOD_SELF_SET_SCOPE, try a.print("{{\"thread_id\":\"{s}\",\"scope\":\"all\"}}", .{thread}) },
+                .{ companion_ops.METHOD_SELF_FINISH_SETUP, try a.print("{{\"thread_id\":\"{s}\"}}", .{thread}) },
+            };
+        }
+        fn all(self: *@This(), marks: CompanionCallTest.Marks) !void {
+            for (try self.calls()) |call| {
+                errdefer std.debug.print("{s} {s}, with {s} and {s}\n", .{ call[0], call[1], marks[0], marks[1] });
+                _ = try testIssueResult(try self.c.sends(call[0], call[1], marks));
+            }
+        }
+        fn none(self: *@This(), callers: []const CompanionCallTest.Marks) !void {
+            for (try self.calls()) |call| for (callers) |marks| try self.c.refuses(call[0], call[1], marks);
+        }
+    };
+    var tools: T = .{ .c = &c };
+
+    // Claude shows a key, so a call without one isn't hers.
+    try tools.none(&others);
+    try tools.none(&unplaced);
+    try tools.all(.{ "", her_key });
+    try tools.all(.{ her_token, G.no_key });
+    try tools.all(.{ her_token, "null" });
+    try tools.all(CompanionCallTest.person);
+    // OpenCode has no key, but says which conversation calls.
+    her_turn.request.provider = .opencode;
+    try tools.none(&others);
+    try tools.all(.{ "", hers });
+    // A Codex too old for keys, and Cursor with a `verde` of the user's own.
+    for ([_]harness.Provider{ .codex, .cursor }) |provider| {
+        her_turn.request.provider = provider;
+        try tools.none(&others);
+        try tools.all(.{ "", G.no_key });
+    }
+    // Codex goes on between the turns, with the chat's key.
+    her_turn.request.provider = .codex;
+    const codex_key = try G.codexKey(daemon, arena, her_turn);
+    try tools.none(&unplaced);
+    try tools.all(.{ "", codex_key });
+    G.ends(her_turn);
+    try tools.none(&others);
+    try tools.none(&unplaced);
+    try tools.none(&.{.{ "", hers }});
+    try tools.all(.{ "", codex_key });
+    try tools.all(.{ her_token, G.no_key });
+    try tools.all(CompanionCallTest.person);
+}
+
+test "no agent works past Verde on a provider's conversation or its settings" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: SwitchTest = undefined;
+    try t.start();
+    defer t.stop();
+    const daemon = &t.daemon;
+    const G = GateTest;
+    const P = headless.providers_protocol;
+    const own = try t.works(arena, "own", .claude, .full_access, "full_access");
+    const own_key = try G.keyed(daemon, arena, own);
+    own.provider_thread_id = try daemon.allocator.dupe(u8, "talk");
+    const work = try t.works(arena, "work", .claude, .supervised, "supervised");
+    defer G.ends(work);
+    const marks = [_][]const u8{ own_key, try G.keyed(daemon, arena, work), G.no_key, G.command, "{}" };
+
+    // What Claude runs itself, outside Verde's turns, is all it could reach.
+    const T = struct {
+        fn steer(folder: []const u8, conversation: []const u8) P.ThreadSteerRequest {
+            return .{ .provider = .claude, .project_path = folder, .thread_id = conversation, .turn_id = "t", .prompt = "more" };
+        }
+    };
+    const steer = T.steer(daemon.pref_path, "earlier");
+    const stop = .{ .provider = "claude", .project_path = daemon.pref_path, .thread_id = "earlier" };
+    for (marks) |caller| {
+        errdefer std.debug.print("{s}\n", .{caller});
+        for ([_]std.json.Value{
+            try G.asks(daemon, arena, P.METHOD_PROVIDER_THREAD_STEER, steer, caller),
+            try G.asks(daemon, arena, P.METHOD_PROVIDER_THREAD_INTERRUPT, stop, caller),
+            // Refused before the request is read.
+            try G.asks(daemon, arena, P.METHOD_PROVIDER_CODEX_BACKGROUND_TERMINATE, .{ .nothing = true }, caller),
+            try G.asks(daemon, arena, P.METHOD_PROVIDER_HOOKS_SET, .{ .nothing = true }, caller),
+            try G.asks(daemon, arena, P.METHOD_PROVIDER_MCP_SET, .{ .nothing = true }, caller),
+        }) |reply| {
+            try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(reply));
+            try std.testing.expect(std.mem.indexOf(u8, G.says(reply), "othing was ") != null);
+        }
+    }
+    // The app still reaches a turn that Verde doesn't run. None is there.
+    try std.testing.expectEqualStrings("SteerNotDelivered", G.says(try G.asks(daemon, arena, P.METHOD_PROVIDER_THREAD_STEER, steer, "null")));
+    _ = try testIssueResult(try G.asks(daemon, arena, P.METHOD_PROVIDER_THREAD_INTERRUPT, stop, "null"));
+    for ([_][]const u8{ P.METHOD_PROVIDER_CODEX_BACKGROUND_TERMINATE, P.METHOD_PROVIDER_HOOKS_SET, P.METHOD_PROVIDER_MCP_SET }) |method|
+        try std.testing.expectEqualStrings(headless.protocol.ERR_INVALID_PARAMS, testPrErrorCode(try G.asks(daemon, arena, method, .{ .nothing = true }, "null")));
+
+    // While a turn of Verde's runs there, words go in through that turn.
+    const into = T.steer(daemon.pref_path, "talk");
+    const reply = try G.asks(daemon, arena, P.METHOD_PROVIDER_THREAD_STEER, into, "null");
+    try std.testing.expectEqualStrings(headless.protocol.ERR_INVALID_STATE, testPrErrorCode(reply));
+    try std.testing.expect(std.mem.indexOf(u8, G.says(reply), "chat.turn.steer") != null);
+    G.ends(own);
+    try std.testing.expectEqualStrings("SteerNotDelivered", G.says(try G.asks(daemon, arena, P.METHOD_PROVIDER_THREAD_STEER, into, "null")));
+}
+
 test "issue intake end to end: list, view, link, the stored message carries the block, and gh failures" {
     const allocator = std.testing.allocator;
     var repo = (try repo_origin.TestOriginRepo.init("git@github.com:cli/cli.git")) orelse return error.SkipZigTest;
@@ -55855,8 +56312,8 @@ test "the chats of a schedule belong to whoever is proven to decide what it does
     _ = try companions.update(t.conn(), arena, .{ .id = juniper.id, .scope = "all" }, 3);
     const token = try caller_token.mintAlloc(arena, HOME, juniper.thread_id);
     const hers: Marks = .{ .chat_key = try t.atWork(juniper.thread_id, "work-1"), .caller_token = token };
-    var routines: [3][]const u8 = undefined;
-    for ([_]Marks{ hers, .{ .caller_token = token }, boss }, &routines) |marks, *routine| {
+    var routines: [2][]const u8 = undefined;
+    for ([_]Marks{ hers, .{ .caller_token = token } }, &routines) |marks, *routine| {
         const proposed = try s.call(companion_ops.METHOD_ROUTINE_PROPOSE, .{
             .thread_id = juniper.thread_id,
             .title = "Check CI",
@@ -55868,6 +56325,15 @@ test "the chats of a schedule belong to whoever is proven to decide what it does
         routine.* = proposed.get("schedule_id").?.string;
         _ = try s.call(companion_ops.METHOD_ROUTINE_RESOLVE, .{ .id = juniper.id, .schedule_id = routine.*, .approve = true }, null);
     }
+    // Nobody proposes one in her name.
+    try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(try testPrRpc(&t.daemon, arena, companion_ops.METHOD_ROUTINE_PROPOSE, .{
+        .thread_id = juniper.thread_id,
+        .title = "Check CI",
+        .schedule = "0 9 * * *",
+        .prompt = "check CI",
+        .workspace_id = "ws",
+        .chat_key = boss.chat_key,
+    })));
     const own = try s.create(hers);
     const earlier = try s.run(routines[0], null);
     try std.testing.expectEqualStrings(juniper.id, try s.starter(earlier.thread_id));
@@ -56584,10 +57050,13 @@ test "an answer from a supervised chat is saved and sent by that chat, and every
             works.codex_key.store(if (who == .by_token) .cannot else .given, .release);
             const hers = .{ .caller_token = token, .id = id, .answer = "Yes." };
             const persons = .{ .companion_id = juniper.id, .id = id, .answer = "Yes." };
+            // Only her token says that it is her.
+            for ([_][]const u8{ key, GateTest.no_key, GateTest.command }) |caller|
+                try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(try GateTest.asks(daemon, arena, companion_decisions.METHOD_RESOLVE, persons, caller)));
             const said = try testIssueResult(switch (who) {
                 .by_key => try GateTest.asks(daemon, arena, companion_decisions.METHOD_RESOLVE, hers, key),
                 .by_token => try GateTest.asks(daemon, arena, companion_decisions.METHOD_RESOLVE, hers, GateTest.no_key),
-                .by_command => try GateTest.asks(daemon, arena, companion_decisions.METHOD_RESOLVE, persons, GateTest.command),
+                .by_command => try GateTest.asks(daemon, arena, companion_decisions.METHOD_RESOLVE, hers, GateTest.command),
                 .desktop => try testPrRpc(daemon, arena, companion_decisions.METHOD_RESOLVE, persons),
                 .phone => try AccessTest.from(daemon, arena, phone, companion_decisions.METHOD_RESOLVE, persons),
                 .card => try testPrRpc(daemon, arena, "chat.question.answer", .{ .id = id, .answers = .{.{ .id = "answer", .selected = .{}, .text = "Yes." }} }),

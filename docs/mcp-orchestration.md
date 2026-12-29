@@ -125,6 +125,12 @@ result's `access_mode` says what the chat got, and `access_note` why.
   proposes, access to a workspace, more independence. The same goes for a new
   device that asks to be paired. No agent can answer these, with full access
   either.
+- What you decide about a companion changes only in Verde itself: her settings, who
+  she is, which agent and model she runs on, her skills and memory as you edit
+  them. No agent changes these. She keeps her own rules, promises, decisions,
+  notes and skills with her own tools, and no other chat can use those for her.
+- Agents write to a running turn and stop it with Verde's chat tools, never past
+  Verde at the provider.
 - A supervised chat can't make or withdraw a pairing code, remove a device or change
   this computer's Connect sign-in. It can still list codes and devices. A chat with
   full access can do these. Only the device itself uses a code, through Verde's

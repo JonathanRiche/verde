@@ -397,21 +397,89 @@ pub const PERSONS_ANSWER = "Only the user can answer this, in Verde itself, so n
 
 /// Answers that the app, the web and the phones give for the user. No tool and
 /// no command does.
-const PERSONS_ANSWERS = [_][]const u8{
-    "companion.routine.resolve",     "companion.access.resolve",
-    "companion.self_change.resolve", "daemon.access.pairing.request.decide",
-};
+const PERSONS_ANSWERS = [_][]const u8{"daemon.access.pairing.request.decide"};
 
 /// To what a new device does to get in, which Verde's gateway passes on.
 pub const DEVICES_OWN = "Only the device that is being paired can do this, through Verde's gateway. Nothing was done.";
 
 const DEVICES_CALLS = [_][]const u8{ "daemon.access.pairing.exchange", "daemon.access.pairing.request.poll", "daemon.connect.bootstrap.consume" };
 
+/// To what the user changes in the app, on the web or on a phone.
+pub const ONLY_APP = "Only the user can change this, in Verde itself, so nothing was changed. Tell them what you would change and why.";
+/// To a companion's own tools, from anybody else.
+pub const COMPANIONS_OWN = "Only the companion herself can do this, and Verde can't tell that it is her who calls. Nothing was changed. If you are her, pass your caller_token.";
+
+pub const CompanionUse = enum {
+    /// Changes nothing. For everybody.
+    read,
+    /// Hers. Her token says that it is her. For the app her id does.
+    by_token,
+    /// Hers too, named by her chat, which has to be the one that calls.
+    by_chat,
+    /// `daemonCommand` says who may.
+    by_level,
+    /// The user's answer to what she asks for.
+    answer,
+    /// No tool and no command does it.
+    app,
+};
+
+/// Every companion method. One that isn't here is the app's until it is added.
+pub const COMPANION_METHODS = [_]struct { []const u8, CompanionUse }{
+    .{ "companion.list", .read },                  .{ "companion.activity.list", .read },
+    .{ "companion.memory.read", .read },           .{ "companion.crew.list", .read },
+    .{ "companion.needs_you.list", .read },        .{ "companion.rule.list", .read },
+    .{ "companion.commitment.list", .read },       .{ "companion.snapshot.get", .read },
+    .{ "companion.decision.list", .read },         .{ "companion.decision.settings.get", .read },
+    .{ "companion.skill.list", .read },            .{ "companion.skill.read", .read },
+    .{ "companion.change.get", .read },            .{ "companion.change.for_tool", .read },
+    .{ "companion.file.list", .read },             .{ "companion.rule.upsert", .by_token },
+    .{ "companion.rule.delete", .by_token },       .{ "companion.commitment.create", .by_token },
+    .{ "companion.commitment.update", .by_token }, .{ "companion.snapshot.set", .by_token },
+    .{ "companion.decision.create", .by_token },   .{ "companion.decision.update", .by_token },
+    .{ "companion.decision.resolve", .by_token },  .{ "companion.self.create_skill", .by_token },
+    .{ "companion.self.update_skill", .by_token }, .{ "companion.self.remove_skill", .by_token },
+    .{ "companion.memory.remember", .by_chat },    .{ "companion.memory.forget", .by_chat },
+    .{ "companion.journal.append", .by_chat },     .{ "companion.routine.propose", .by_chat },
+    .{ "companion.access.request", .by_chat },     .{ "companion.self.update_soul", .by_chat },
+    .{ "companion.self.update_user", .by_chat },   .{ "companion.self.update_profile", .by_chat },
+    .{ "companion.self.set_autonomy", .by_chat },  .{ "companion.self.set_scope", .by_chat },
+    .{ "companion.self.finish_setup", .by_chat },  .{ "companion.ask", .by_level },
+    .{ "companion.routine.resolve", .answer },     .{ "companion.access.resolve", .answer },
+    .{ "companion.self_change.resolve", .answer }, .{ "companion.create", .app },
+    .{ "companion.update", .app },                 .{ "companion.delete", .app },
+    .{ "companion.set_active", .app },             .{ "companion.new_conversation", .app },
+    .{ "companion.memory.write", .app },           .{ "companion.memory.undo", .app },
+    .{ "companion.skill.write", .app },            .{ "companion.skill.remove", .app },
+    .{ "companion.decision.settings.set", .app },  .{ "companion.brain.switch", .app },
+};
+
+/// Null for a method that isn't a companion's.
+pub fn companionUse(method: []const u8) ?CompanionUse {
+    if (!std.mem.startsWith(u8, method, "companion.")) return null;
+    for (COMPANION_METHODS) |entry| if (std.mem.eql(u8, entry[0], method)) return entry[1];
+    return .app;
+}
+
+/// To what goes to a provider's conversation past Verde's turns.
+pub const VERDES_TURNS = "Only Verde itself can do this, so nothing was done. To write to a chat use send_chat_message, and to stop its turn stop_chat_turn.";
+
+const PAST_TURNS = [_][]const u8{ "provider.thread.steer", "provider.thread.interrupt" };
+
+/// What the user sets about the providers, and ends for them.
+const PROVIDER_SETTINGS = [_][]const u8{ "provider.hooks.set", "provider.mcp.set", "provider.codex.background.terminate" };
+
 /// Why no agent does this, whatever access its chat has. Null when one may.
 pub fn agentRefusal(method: []const u8) ?[]const u8 {
     for (PERSONS_ANSWERS) |name| if (std.mem.eql(u8, name, method)) return PERSONS_ANSWER;
     for (DEVICES_CALLS) |name| if (std.mem.eql(u8, name, method)) return DEVICES_OWN;
-    return null;
+    for (PAST_TURNS) |name| if (std.mem.eql(u8, name, method)) return VERDES_TURNS;
+    for (PROVIDER_SETTINGS) |name| if (std.mem.eql(u8, name, method)) return ONLY_APP;
+    return switch (companionUse(method) orelse return null) {
+        .app => ONLY_APP,
+        .answer => PERSONS_ANSWER,
+        .read, .by_token, .by_chat, .by_level => null,
+    };
 }
 
 pub const POINTER = "Clicking at a position isn't available in a supervised chat, because nobody could tell what it would hit. Name the element instead: find it with inspect_browser_page, then use click_browser_element.";
