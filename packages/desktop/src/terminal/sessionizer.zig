@@ -45981,6 +45981,78 @@ test "a supervised chat changes nothing about which devices get in, and no agent
     try std.testing.expect(std.mem.indexOf(u8, try T.stands(daemon, arena), paired.get("device_id").?.string) != null);
 }
 
+test "a device has the rights its code or the person's decision gave it, and they stay" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: SwitchTest = undefined;
+    try t.start();
+    defer t.stop();
+    const daemon = &t.daemon;
+    const G = GateTest;
+    const P = access_protocol;
+    const T = struct {
+        fn rights(d: *Daemon, a: std.mem.Allocator, device_id: []const u8) ![]const u8 {
+            const service = d.store_service.?;
+            lockStoreService(service);
+            defer service.mutex.unlock();
+            var row = (try service.store.conn.row("select scopes||' '||coalesce(preset,'custom')||' '||coalesce(max_access_mode,'any') from runtime_devices where device_id=?1", .{device_id})).?;
+            defer row.deinit();
+            return a.dupe(u8, row.text(0));
+        }
+        fn expected(a: std.mem.Allocator, preset: P.PairingPreset) ![]const u8 {
+            return a.print("{d} {s} {s}", .{ try P.scopeMask(preset.scopes()), @tagName(preset), if (preset.maxAccessMode()) |cap| @tagName(cap) else "any" });
+        }
+        /// The device asks for more than it was given, then as it should.
+        fn pairs(d: *Daemon, a: std.mem.Allocator, code: std.json.ObjectMap) ![]const u8 {
+            const grant = code.get("grant_id").?.string;
+            const token = code.get("pairing_token").?.string;
+            const more = .{ .access_protocol_version = 1, .grant_id = grant, .pairing_token = token, .device_label = "Phone", .preset = "full" };
+            try std.testing.expectEqualStrings(headless.protocol.ERR_INVALID_PARAMS, testPrErrorCode(try testPrRpc(d, a, P.METHOD_DAEMON_PAIRING_EXCHANGE, more)));
+            const paired = try testIssueResult(try testPrRpc(d, a, P.METHOD_DAEMON_PAIRING_EXCHANGE, .{ .access_protocol_version = 1, .grant_id = grant, .pairing_token = token, .device_label = "Phone" }));
+            return paired.get("device_id").?.string;
+        }
+    };
+    const own = try t.works(arena, "own", .claude, .full_access, "full_access");
+    defer G.ends(own);
+    const work = try t.works(arena, "work", .claude, .supervised, "supervised");
+    defer G.ends(work);
+    const own_key = try G.keyed(daemon, arena, own);
+    const work_key = try G.keyed(daemon, arena, work);
+
+    for (P.PAIRING_PRESETS, 0..) |preset, round| {
+        errdefer std.debug.print("{s}\n", .{@tagName(preset)});
+        const wanted = try T.expected(arena, preset);
+        const by_code = try T.pairs(daemon, arena, try testIssueResult(try testPrRpc(daemon, arena, P.METHOD_DAEMON_PAIRING_GRANT_CREATE, .{ .access_protocol_version = 1, .preset = preset })));
+        try std.testing.expectEqualStrings(wanted, try T.rights(daemon, arena, by_code));
+
+        // A device that asks to be let in names no rights, and only the person's
+        // answer does.
+        const request_id = try arena.print("{d}123456789abcdef0123456789abcdef", .{round});
+        const asks = .{ .access_protocol_version = 1, .request_id = request_id, .device_label = "lightning", .requester_login = "someone@example.com", .requester_address = "100.64.0.7" };
+        const asks_more = .{ .access_protocol_version = 1, .request_id = request_id, .device_label = "lightning", .requester_login = "someone@example.com", .requester_address = "100.64.0.7", .preset = "full" };
+        try std.testing.expectEqualStrings(headless.protocol.ERR_INVALID_PARAMS, testPrErrorCode(try testPrRpc(daemon, arena, P.METHOD_DAEMON_PAIRING_REQUEST_SUBMIT, asks_more)));
+        _ = try testIssueResult(try testPrRpc(daemon, arena, P.METHOD_DAEMON_PAIRING_REQUEST_SUBMIT, asks));
+        for ([_][]const u8{ own_key, work_key, G.command }) |caller|
+            try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(try G.asks(daemon, arena, P.METHOD_DAEMON_PAIRING_REQUEST_DECIDE, .{ .access_protocol_version = 1, .request_id = request_id, .allow = true, .preset = "full" }, caller)));
+        _ = try testIssueResult(try testPrRpc(daemon, arena, P.METHOD_DAEMON_PAIRING_REQUEST_DECIDE, .{ .access_protocol_version = 1, .request_id = request_id, .allow = true, .preset = preset }));
+        const by_answer = try T.pairs(daemon, arena, try testIssueResult(try testPrRpc(daemon, arena, P.METHOD_DAEMON_PAIRING_REQUEST_POLL, .{ .access_protocol_version = 1, .request_id = request_id, .requester_login = "someone@example.com", .requester_address = "100.64.0.7" })));
+        try std.testing.expectEqualStrings(wanted, try T.rights(daemon, arena, by_answer));
+
+        // Whether it may introduce other computers is kept beside its rights.
+        for ([_][]const u8{ by_code, by_answer }) |device_id| {
+            const may = .{ .device_id = device_id, .authorized = true };
+            try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(try G.asks(daemon, arena, P.METHOD_DAEMON_PEER_INTRO_AUTHORIZE, may, work_key)));
+            const reply = try testPrRpc(daemon, arena, P.METHOD_DAEMON_PEER_INTRO_AUTHORIZE, may);
+            if (preset == .chat) try std.testing.expectEqualStrings("forbidden", testPrErrorCode(reply)) else _ = try testIssueResult(reply);
+            // Only a device with everything can use it.
+            const introduces = testPrErrorCode(try testPrRpc(daemon, arena, P.METHOD_PEER_INTRODUCE_GRANT, .{ .device_id = device_id }));
+            try std.testing.expectEqualStrings(if (preset == .full) headless.protocol.ERR_INVALID_PARAMS else "forbidden", introduces);
+            try std.testing.expectEqualStrings(wanted, try T.rights(daemon, arena, device_id));
+        }
+    }
+}
+
 test "issue intake end to end: list, view, link, the stored message carries the block, and gh failures" {
     const allocator = std.testing.allocator;
     var repo = (try repo_origin.TestOriginRepo.init("git@github.com:cli/cli.git")) orelse return error.SkipZigTest;
