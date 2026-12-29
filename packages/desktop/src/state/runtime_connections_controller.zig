@@ -1484,7 +1484,7 @@ fn setApprovalNotice(rc: *State, phase: nearby_pairing.ApprovalPhase) void {
         .expired => std.fmt.bufPrint(&buffer, "No one approved the request on {s} in time. Try again.", .{name}) catch "",
         .rate_limited => std.fmt.bufPrint(&buffer, "{s} is limiting pairing requests. Wait a few minutes, then try again.", .{name}) catch "",
         .refused => std.fmt.bufPrint(&buffer, "{s} can't take requests from this computer. Sign both into the same Tailscale account, or use a pairing link.", .{name}) catch "",
-        .failed => std.fmt.bufPrint(&buffer, "Couldn't reach {s}. Check that it is online with Remote access on, then try again.", .{name}) catch "",
+        .failed => std.fmt.bufPrint(&buffer, "Couldn't reach {s}. Check that it is online with Remote connection on, then try again.", .{name}) catch "",
     };
     setNotice(&rc.wizard_notice_storage, text);
 }

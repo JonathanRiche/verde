@@ -67,6 +67,7 @@ test {
     _ = @import("state/provider_controller.zig");
     _ = @import("state/provider_setup.zig");
     _ = @import("state/remote_access.zig");
+    _ = @import("state/phone_pairing.zig");
     _ = @import("state/provider_usage.zig");
     _ = @import("state/remote_setup_terminal.zig");
     _ = @import("state/remote_auth_probe.zig");

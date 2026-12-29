@@ -20,6 +20,9 @@ pub const PLIST = LAUNCHD_LABEL ++ ".plist";
 /// The documented bundled-SPA gateway port, distinct from the standalone
 /// runtime gateway (7420) so the two can coexist.
 pub const DEFAULT_GATEWAY_PORT: u16 = 6783;
+/// Maximum consecutive ports probed when the preferred gateway port is taken
+/// by another program.
+pub const MAX_PORT_PROBES: u16 = 64;
 /// `verde-web`'s own default when a unit omits `--port`.
 const WEB_DEFAULT_PORT: u16 = 7420;
 pub const STATE_FILE = "desktop-gateway.json";
@@ -62,6 +65,132 @@ fn flagValue(argv: []const []const u8, index: *usize, arg: []const u8, comptime 
     }
     if (std.mem.startsWith(u8, arg, flag ++ "=")) return arg[flag.len + 1 ..];
     return null;
+}
+
+/// Extracts `verde-web` flags from a launchd plist's `ProgramArguments` array.
+/// Handles XML entity unescaping so macOS paths with spaces or special chars
+/// round-trip cleanly.
+pub fn parseLaunchdPlistArgs(allocator: std.mem.Allocator, plist_xml: []const u8) !?WebArgs {
+    const key_marker = "<key>ProgramArguments</key>";
+    const key_pos = std.mem.indexOf(u8, plist_xml, key_marker) orelse return null;
+    const array_start = std.mem.indexOfPos(u8, plist_xml, key_pos + key_marker.len, "<array>") orelse return null;
+    const array_end = std.mem.indexOfPos(u8, plist_xml, array_start + "<array>".len, "</array>") orelse return null;
+    const slice = plist_xml[array_start + "<array>".len .. array_end];
+
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(allocator);
+    var cursor: usize = 0;
+    while (std.mem.indexOfPos(u8, slice, cursor, "<string>")) |open_pos| {
+        const value_start = open_pos + "<string>".len;
+        const close_pos = std.mem.indexOfPos(u8, slice, value_start, "</string>") orelse break;
+        const decoded = try unescapeXmlAlloc(allocator, slice[value_start..close_pos]);
+        try argv.append(allocator, decoded);
+        cursor = close_pos + "</string>".len;
+    }
+    return parseWebArgs(argv.items);
+}
+
+fn unescapeXmlAlloc(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var i: usize = 0;
+    while (i < text.len) {
+        if (text[i] == '&') {
+            if (std.mem.startsWith(u8, text[i..], "&amp;")) {
+                try out.append(allocator, '&');
+                i += 5;
+                continue;
+            }
+            if (std.mem.startsWith(u8, text[i..], "&lt;")) {
+                try out.append(allocator, '<');
+                i += 4;
+                continue;
+            }
+            if (std.mem.startsWith(u8, text[i..], "&gt;")) {
+                try out.append(allocator, '>');
+                i += 4;
+                continue;
+            }
+            if (std.mem.startsWith(u8, text[i..], "&quot;")) {
+                try out.append(allocator, '"');
+                i += 6;
+                continue;
+            }
+            if (std.mem.startsWith(u8, text[i..], "&apos;")) {
+                try out.append(allocator, '\'');
+                i += 6;
+                continue;
+            }
+        }
+        try out.append(allocator, text[i]);
+        i += 1;
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+/// Returns a deterministic 16-hex suffix for isolating a non-default data
+/// folder's systemd unit, launchd label, and state directory from the main Verde.
+fn dataDirHashHex(data_dir: []const u8) [16]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(std.mem.trimEnd(u8, data_dir, "/"), &digest, .{});
+    return std.fmt.bytesToHex(digest[0..8], .lower);
+}
+
+pub fn isDefaultDataDir(data_dir: []const u8, default_data_dir: []const u8) bool {
+    return std.mem.eql(u8, std.mem.trimEnd(u8, data_dir, "/"), std.mem.trimEnd(u8, default_data_dir, "/"));
+}
+
+pub fn scopedUnitNameAlloc(allocator: std.mem.Allocator, data_dir: []const u8, default_data_dir: []const u8) ![]u8 {
+    if (isDefaultDataDir(data_dir, default_data_dir)) return allocator.dupe(u8, DEFAULT_UNIT);
+    const hex = dataDirHashHex(data_dir);
+    return std.fmt.allocPrint(allocator, "verde-web-desktop-{s}.service", .{hex});
+}
+
+pub fn scopedLaunchdLabelAlloc(allocator: std.mem.Allocator, data_dir: []const u8, default_data_dir: []const u8) ![]u8 {
+    if (isDefaultDataDir(data_dir, default_data_dir)) return allocator.dupe(u8, LAUNCHD_LABEL);
+    const hex = dataDirHashHex(data_dir);
+    return std.fmt.allocPrint(allocator, "{s}.{s}", .{ LAUNCHD_LABEL, hex });
+}
+
+pub fn scopedPlistNameAlloc(allocator: std.mem.Allocator, data_dir: []const u8, default_data_dir: []const u8) ![]u8 {
+    const label = try scopedLaunchdLabelAlloc(allocator, data_dir, default_data_dir);
+    defer allocator.free(label);
+    return std.fmt.allocPrint(allocator, "{s}.plist", .{label});
+}
+
+pub fn scopedStateDirAlloc(allocator: std.mem.Allocator, base_state_dir: []const u8, data_dir: []const u8, default_data_dir: []const u8) ![]u8 {
+    if (isDefaultDataDir(data_dir, default_data_dir)) return allocator.dupe(u8, base_state_dir);
+    const hex = dataDirHashHex(data_dir);
+    return std.fs.path.join(allocator, &.{ base_state_dir, "profiles", &hex });
+}
+
+/// Reads the desktop launchd agent plist if present and returns its parsed
+/// `verde-web` flags (port, pref_path, token_file).
+pub fn readLaunchdUnit(io: std.Io, allocator: std.mem.Allocator, unit_dir: []const u8) !?WebArgs {
+    return readLaunchdUnitNamed(io, allocator, unit_dir, PLIST);
+}
+
+pub fn readLaunchdUnitNamed(io: std.Io, allocator: std.mem.Allocator, unit_dir: []const u8, plist_name: []const u8) !?WebArgs {
+    var dir = std.Io.Dir.openDirAbsolute(io, unit_dir, .{}) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer dir.close(io);
+    const xml = dir.readFileAlloc(io, plist_name, allocator, .limited(MAX_UNIT_BYTES)) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    return parseLaunchdPlistArgs(allocator, xml);
+}
+
+/// Picks the preferred gateway port to probe first on both Linux and macOS:
+/// existing installed service port > recorded state port > remembered
+/// `--gateway-port` (ignoring standalone default 7420) > desktop default 6783.
+pub fn selectPreferredPort(adopted_unit_port: ?u16, previous_state_port: ?u16, cli_gateway_port: u16) u16 {
+    if (adopted_unit_port) |p| if (p != 0) return p;
+    if (previous_state_port) |p| if (p != 0) return p;
+    if (cli_gateway_port != 0 and cli_gateway_port != WEB_DEFAULT_PORT) return cli_gateway_port;
+    return DEFAULT_GATEWAY_PORT;
 }
 
 /// Splits the last `ExecStart=` of a unit (later lines override earlier
@@ -128,14 +257,18 @@ pub const Selection = struct {
 };
 
 /// Keeps the existing gateway service for this data dir (its unit name, port
-/// and token) when there is one, preferring Verde's own unit name.
+/// and token) when there is one, preferring Verde's own scoped unit name so a
+/// second data folder never shares or overwrites the main Verde's service.
 pub fn selectUnit(allocator: std.mem.Allocator, data_dir: []const u8, default_data_dir: []const u8, candidates: []const Candidate) !Selection {
+    const is_default = isDefaultDataDir(data_dir, default_data_dir);
+    const preferred_unit: []const u8 = if (is_default) DEFAULT_UNIT else try scopedUnitNameAlloc(allocator, data_dir, default_data_dir);
     var chosen: ?Candidate = null;
     for (candidates) |candidate| {
         if (!servesDataDir(candidate.args, data_dir, default_data_dir)) continue;
-        if (chosen == null or std.mem.eql(u8, candidate.unit, DEFAULT_UNIT)) chosen = candidate;
+        if (chosen == null or std.mem.eql(u8, candidate.unit, preferred_unit)) chosen = candidate;
     }
-    const keep = chosen orelse return .{};
+    const keep = chosen orelse return .{ .unit = preferred_unit };
+    if (!is_default) allocator.free(preferred_unit);
     var retire: std.ArrayList([]const u8) = .empty;
     errdefer retire.deinit(allocator);
     for (candidates) |candidate| {
@@ -190,6 +323,91 @@ pub fn listenerVerdict(data_dir: []const u8, default_data_dir: []const u8, liste
     if (!servesDataDir(args, data_dir, default_data_dir)) return .{ .blocked = .{ .code = .gateway_port_in_use, .process = process.name } };
     const unit = process.unit orelse return .{ .blocked = .{ .code = .gateway_unmanaged, .process = process.name } };
     return .{ .adopt = unit };
+}
+
+pub const PortResolution = union(enum) {
+    /// Port free: install or update the unit to bind this port.
+    free: u16,
+    /// Our gateway already listens on this port under `unit`; restart in place.
+    adopt: struct { unit: []const u8, port: u16 },
+    /// Either a hand-started Verde gateway already serves this data dir, or
+    /// every probed port is occupied by another program.
+    blocked: struct { code: BlockCode, port: u16, process: ?[]const u8 },
+};
+
+pub const ListenerProbe = struct {
+    context: ?*anyopaque,
+    probe_fn: *const fn (?*anyopaque, u16) anyerror!?Listener,
+
+    pub fn probe(self: ListenerProbe, port: u16) !?Listener {
+        return self.probe_fn(self.context, port);
+    }
+};
+
+/// Resolves a loopback gateway port without ever doubling our gateway:
+/// 1. Check `preferred_port` first so remembered or adopted ports stay stable.
+/// 2. If `preferred_port` holds our own managed service, adopt it in place.
+/// 3. If it holds a hand-started Verde gateway for this data dir, stop.
+/// 4. If another program occupies it (or another data dir's gateway does),
+///    advance through `DEFAULT_GATEWAY_PORT..DEFAULT_GATEWAY_PORT+MAX_PORT_PROBES`
+///    until a free port (or our own already-running gateway) is found.
+pub fn resolvePort(
+    data_dir: []const u8,
+    default_data_dir: []const u8,
+    preferred_port: u16,
+    macos_adopt_preferred: bool,
+    probe: ListenerProbe,
+) !PortResolution {
+    const FirstBlocker = struct { port: u16, process: ?[]const u8 };
+    const start_port = if (preferred_port != 0) preferred_port else DEFAULT_GATEWAY_PORT;
+    var first_blocker: ?FirstBlocker = null;
+
+    switch (try evaluatePort(data_dir, default_data_dir, start_port, macos_adopt_preferred, probe)) {
+        .resolved => |resolved| return resolved,
+        .blocked => |blocked| {
+            if (blocked.code == .gateway_unmanaged) {
+                return .{ .blocked = .{ .code = .gateway_unmanaged, .port = start_port, .process = blocked.process } };
+            }
+            first_blocker = .{ .port = start_port, .process = blocked.process };
+        },
+    }
+
+    var offset: u16 = 0;
+    while (offset < MAX_PORT_PROBES) : (offset += 1) {
+        const candidate: u16 = DEFAULT_GATEWAY_PORT + offset;
+        if (candidate == start_port) continue;
+        switch (try evaluatePort(data_dir, default_data_dir, candidate, false, probe)) {
+            .resolved => |resolved| return resolved,
+            .blocked => |blocked| {
+                if (blocked.code == .gateway_unmanaged) {
+                    return .{ .blocked = .{ .code = .gateway_unmanaged, .port = candidate, .process = blocked.process } };
+                }
+                if (first_blocker == null) first_blocker = .{ .port = candidate, .process = blocked.process };
+            },
+        }
+    }
+
+    const report = first_blocker orelse FirstBlocker{ .port = start_port, .process = null };
+    return .{ .blocked = .{ .code = .gateway_port_in_use, .port = report.port, .process = report.process } };
+}
+
+const BlockedPort = struct { code: BlockCode, process: ?[]const u8 };
+
+fn evaluatePort(
+    data_dir: []const u8,
+    default_data_dir: []const u8,
+    port: u16,
+    macos_adopt: bool,
+    probe: ListenerProbe,
+) anyerror!union(enum) { resolved: PortResolution, blocked: BlockedPort } {
+    const listener = try probe.probe(port);
+    var verdict = listenerVerdict(data_dir, default_data_dir, listener);
+    if (macos_adopt and verdict == .blocked) verdict = .{ .adopt = LAUNCHD_LABEL };
+    return switch (verdict) {
+        .free => .{ .resolved = .{ .free = port } },
+        .adopt => |unit| .{ .resolved = .{ .adopt = .{ .unit = unit, .port = port } } },
+        .blocked => |blocked| .{ .blocked = .{ .code = blocked.code, .process = blocked.process } },
+    };
 }
 
 /// `Restart=always`: a clean SIGTERM (`pkill verde` also matches
@@ -272,6 +490,27 @@ pub fn scanUnits(io: std.Io, allocator: std.mem.Allocator, unit_dir: []const u8)
     return candidates.toOwnedSlice(allocator);
 }
 
+/// Reads a `/proc` virtual file to EOF without trusting `stat().size` (procfs
+/// reports size 0, causing size-driven `readFileAlloc` to return 0 bytes).
+pub fn readProcFileAlloc(io: std.Io, allocator: std.mem.Allocator, path: []const u8, max_bytes: usize) ![]u8 {
+    var file = try std.Io.Dir.openFileAbsolute(io, path, .{});
+    defer file.close(io);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var chunk: [4096]u8 = undefined;
+    while (out.items.len < max_bytes) {
+        const remaining = max_bytes - out.items.len;
+        const slice = chunk[0..@min(chunk.len, remaining)];
+        const n = file.readStreaming(io, &.{slice}) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return err,
+        };
+        if (n == 0) break;
+        try out.appendSlice(allocator, slice[0..n]);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
 /// Identifies the process listening on 127.0.0.1:`port`, or null when the
 /// port is free. Linux uses `ss` plus `/proc`; elsewhere an occupied port is
 /// reported without an owner (never adopted).
@@ -286,14 +525,15 @@ pub fn probeListener(io: std.Io, allocator: std.mem.Allocator, runner: tailscale
     var process: Listener.Process = .{ .name = try allocator.dupe(u8, owner.name) };
     var path_buffer: [64]u8 = undefined;
     const cmdline_path = try std.fmt.bufPrint(&path_buffer, "/proc/{d}/cmdline", .{owner.pid});
-    if (std.Io.Dir.cwd().readFileAlloc(io, cmdline_path, allocator, .limited(64 * 1024))) |cmdline| {
+    if (readProcFileAlloc(io, allocator, cmdline_path, 64 * 1024)) |cmdline| {
         var argv: std.ArrayList([]const u8) = .empty;
         var parts = std.mem.splitScalar(u8, std.mem.trimEnd(u8, cmdline, "\x00"), 0);
         while (parts.next()) |part| try argv.append(allocator, part);
         process.args = parseWebArgs(argv.items);
     } else |_| {}
     const cgroup_path = try std.fmt.bufPrint(&path_buffer, "/proc/{d}/cgroup", .{owner.pid});
-    if (std.Io.Dir.cwd().readFileAlloc(io, cgroup_path, allocator, .limited(16 * 1024))) |cgroup| {
+    if (readProcFileAlloc(io, allocator, cgroup_path, 16 * 1024)) |cgroup| {
+        defer allocator.free(cgroup);
         if (unitFromCgroup(cgroup)) |unit| process.unit = try allocator.dupe(u8, unit);
     } else |_| {}
     return .{ .process = process };
@@ -407,6 +647,86 @@ test "the gateway port is shared with nothing but our own service" {
     try std.testing.expect(unknown.blocked.process == null);
 }
 
+test "resolvePort picks the next free port, remembers prior port, and still adopts ours" {
+    const native = "/home/u/.local/share/verde/Native";
+    const FakeProbe = struct {
+        listeners: []const struct { port: u16, listener: Listener },
+
+        fn probe(ctx: ?*anyopaque, port: u16) anyerror!?Listener {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            for (self.listeners) |entry| if (entry.port == port) return entry.listener;
+            return null;
+        }
+    };
+
+    // 6783 taken by Vite/node -> automatically moves to 6784.
+    var busy_default: FakeProbe = .{ .listeners = &.{
+        .{ .port = 6783, .listener = .{ .process = .{ .name = "node" } } },
+    } };
+    const next_free = try resolvePort(native, native, DEFAULT_GATEWAY_PORT, false, .{ .context = &busy_default, .probe_fn = FakeProbe.probe });
+    try std.testing.expectEqual(PortResolution{ .free = 6784 }, next_free);
+
+    // Remembered port 6785 is kept on later starts even when 6783 is free.
+    var empty: FakeProbe = .{ .listeners = &.{} };
+    const remembered = try resolvePort(native, native, 6785, false, .{ .context = &empty, .probe_fn = FakeProbe.probe });
+    try std.testing.expectEqual(PortResolution{ .free = 6785 }, remembered);
+
+    // Existing Verde gateway for this data dir is adopted rather than doubled.
+    var ours_running: FakeProbe = .{ .listeners = &.{
+        .{ .port = 6783, .listener = .{ .process = .{ .name = "node" } } },
+        .{ .port = 6784, .listener = .{ .process = .{ .name = "verde-web", .args = .{ .port = 6784, .pref_path = native }, .unit = "verde-web-desktop.service" } } },
+    } };
+    const adopted = try resolvePort(native, native, DEFAULT_GATEWAY_PORT, false, .{ .context = &ours_running, .probe_fn = FakeProbe.probe });
+    try std.testing.expectEqual(@as(u16, 6784), adopted.adopt.port);
+    try std.testing.expectEqualStrings("verde-web-desktop.service", adopted.adopt.unit);
+
+    // Hand-started Verde gateway for this data dir still blocks so we never run two.
+    var unmanaged: FakeProbe = .{ .listeners = &.{
+        .{ .port = 6783, .listener = .{ .process = .{ .name = "verde-web", .args = .{ .port = 6783, .pref_path = native } } } },
+    } };
+    const blocked = try resolvePort(native, native, DEFAULT_GATEWAY_PORT, false, .{ .context = &unmanaged, .probe_fn = FakeProbe.probe });
+    try std.testing.expectEqual(BlockCode.gateway_unmanaged, blocked.blocked.code);
+
+    // Another Verde gateway for a different data dir is skipped to the next free port.
+    var other_runtime: FakeProbe = .{ .listeners = &.{
+        .{ .port = 6783, .listener = .{ .process = .{ .name = "verde-web", .args = .{ .port = 6783, .pref_path = "/srv/runtime" }, .unit = "verde-web.service" } } },
+    } };
+    const skipped = try resolvePort(native, native, DEFAULT_GATEWAY_PORT, false, .{ .context = &other_runtime, .probe_fn = FakeProbe.probe });
+    try std.testing.expectEqual(PortResolution{ .free = 6784 }, skipped);
+}
+
+test "launchd plist parser and preferred port selection keep remembered macOS ports" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const plist = try service.launchdPlistAlloc(a, LAUNCHD_LABEL, &.{
+        "/Applications/Verde.app/Contents/MacOS/verde-web",
+        "--static",
+        "/Applications/Verde.app/Contents/Resources/web",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "6784",
+        "--token-file",
+        "/Users/alice/Library/Application Support/verde/web/token",
+        "--pref-path",
+        "/Users/alice/Library/Application Support/verde/Native",
+        "--trusted-proxy-origin",
+        "https://mac.tail1.ts.net",
+    });
+    const parsed = (try parseLaunchdPlistArgs(a, plist)).?;
+    try std.testing.expectEqual(@as(u16, 6784), parsed.port);
+    try std.testing.expectEqualStrings("/Users/alice/Library/Application Support/verde/Native", parsed.pref_path.?);
+    try std.testing.expectEqualStrings("/Users/alice/Library/Application Support/verde/web/token", parsed.token_file.?);
+
+    // Off -> On on macOS (plist & desktop-gateway.json deleted, remote-access.json passes --gateway-port 6784).
+    try std.testing.expectEqual(@as(u16, 6784), selectPreferredPort(null, null, 6784));
+    // Default standalone 7420 is ignored in favor of desktop default 6783.
+    try std.testing.expectEqual(DEFAULT_GATEWAY_PORT, selectPreferredPort(null, null, 7420));
+    // Existing launchd plist port wins over default and state.
+    try std.testing.expectEqual(@as(u16, 6785), selectPreferredPort(6785, 6784, 6783));
+}
+
 test "desktop gateway unit serves the desktop data dir without a daemon unit" {
     const unit = try unitAlloc(std.testing.allocator, .{
         .server = "/opt/verde/bin/verde-server",
@@ -434,4 +754,45 @@ test "desktop gateway unit serves the desktop data dir without a daemon unit" {
     const mac_token = try defaultTokenFileAlloc(std.testing.allocator, mac_dir);
     defer std.testing.allocator.free(mac_token);
     try std.testing.expectEqualStrings("/Users/alice/Library/Application Support/verde/web/token", mac_token);
+}
+
+test "readProcFileAlloc reads Linux /proc cmdline and cgroup to EOF instead of trusting size 0" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const cmdline = try readProcFileAlloc(std.testing.io, std.testing.allocator, "/proc/self/cmdline", 64 * 1024);
+    defer std.testing.allocator.free(cmdline);
+    try std.testing.expect(cmdline.len > 0);
+
+    const cgroup = try readProcFileAlloc(std.testing.io, std.testing.allocator, "/proc/self/cgroup", 16 * 1024);
+    defer std.testing.allocator.free(cgroup);
+    try std.testing.expect(cgroup.len > 0);
+    try std.testing.expect(std.mem.indexOfScalar(u8, cgroup, ':') != null);
+}
+
+test "a second data folder gets isolated unit, launchd label, and state dir without touching main Verde" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const main_dir = "/home/u/.local/share/verde/Native";
+    const second_dir = "/tmp/verde-second-profile";
+
+    try std.testing.expectEqualStrings(DEFAULT_UNIT, try scopedUnitNameAlloc(a, main_dir, main_dir));
+    try std.testing.expectEqualStrings(LAUNCHD_LABEL, try scopedLaunchdLabelAlloc(a, main_dir, main_dir));
+    try std.testing.expectEqualStrings("/home/u/.local/state/verde-server", try scopedStateDirAlloc(a, "/home/u/.local/state/verde-server", main_dir, main_dir));
+
+    const second_unit = try scopedUnitNameAlloc(a, second_dir, main_dir);
+    try std.testing.expect(!std.mem.eql(u8, DEFAULT_UNIT, second_unit));
+    try std.testing.expect(std.mem.startsWith(u8, second_unit, "verde-web-desktop-"));
+    try std.testing.expect(std.mem.endsWith(u8, second_unit, ".service"));
+
+    const second_label = try scopedLaunchdLabelAlloc(a, second_dir, main_dir);
+    try std.testing.expect(!std.mem.eql(u8, LAUNCHD_LABEL, second_label));
+    try std.testing.expect(std.mem.startsWith(u8, second_label, LAUNCHD_LABEL ++ "."));
+
+    const second_state = try scopedStateDirAlloc(a, "/home/u/.local/state/verde-server", second_dir, main_dir);
+    try std.testing.expect(std.mem.startsWith(u8, second_state, "/home/u/.local/state/verde-server/profiles/"));
+
+    const main_candidate = Candidate{ .unit = DEFAULT_UNIT, .args = .{ .port = 6783, .pref_path = main_dir } };
+    const sel = try selectUnit(a, second_dir, main_dir, &.{main_candidate});
+    try std.testing.expect(!sel.adopted);
+    try std.testing.expectEqualStrings(second_unit, sel.unit);
 }

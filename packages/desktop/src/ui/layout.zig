@@ -4264,7 +4264,7 @@ fn renderWizardNearbySection(state: *runtime.AppState, layout: WizardLayout) voi
     if (visible == 0) {
         const status: []const u8 = switch (rc.nearby.phase) {
             .idle, .scanning => "Looking for Verde on your tailnet…",
-            .done => "No other Verde machines on your tailnet. Turn on Remote access on the other computer.",
+            .done => "No other Verde machines on your tailnet. Turn on Remote connection on the other computer.",
             .no_tailscale => "Tailscale isn't running here. Use Verde Cloud or a pairing link below.",
             .tailscale_stopped => "Tailscale is signed out or stopped. Open Tailscale, or use Verde Cloud below.",
             .failed => "Couldn't list your tailnet machines. Use Verde Cloud or a pairing link below.",

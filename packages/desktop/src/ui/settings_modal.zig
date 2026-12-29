@@ -6529,16 +6529,11 @@ fn paletteColor(value: [4]f32) palette.Color {
     return .{ .r = value[0], .g = value[1], .b = value[2], .a = value[3] * current_fade_alpha };
 }
 
-const PHONE_PRESET_ACTION: usize = 5;
-comptime {
-    std.debug.assert(PHONE_PRESET_ACTION + phone_pairing.PAIRING_PRESETS.len <= 16);
-}
-
 const PHONE_HOVER_BIT: usize = 1 << (@bitSizeOf(usize) - 1);
 /// "Details" disclosure of paired device `i`: `DEVICE_DETAILS_ACTION + i`,
 /// above every revoke action (16 + 2 per device).
 const DEVICE_DETAILS_ACTION: usize = 1 << 19;
-/// Remote access controls share the phone card's action space above every
+/// Remote connection controls share the phone card's action space above every
 /// device index.
 const REMOTE_SWITCH_ACTION: usize = 1 << 20;
 const REMOTE_BLOCKER_ACTION: usize = REMOTE_SWITCH_ACTION + 1;
@@ -6548,11 +6543,8 @@ const RUNTIME_DETAILS_ACTION: usize = 1 << 21;
 /// Selectable text blocks in the Machines page (settings_text_selection).
 const REMOTE_STATUS_BLOCK: u32 = 1;
 const REMOTE_BLOCKER_BLOCK: u32 = 2;
-const REMOTE_DETAIL_BLOCK: u32 = 3;
 const PHONE_NOTICE_BLOCK: u32 = 4;
 const PHONE_HOST_BLOCK: u32 = 5;
-const PHONE_LINK_BLOCK: u32 = 6;
-const REMOTE_NOTICE_BLOCK: u32 = 7;
 const RUNTIME_NOTICE_BLOCK: u32 = 8;
 /// `+ row * 64 + line`; see `runtimeTextBlock`.
 const RUNTIME_TEXT_BLOCK_BASE: u32 = 0x1000;
@@ -6564,7 +6556,7 @@ comptime {
     std.debug.assert(MAX_DETAIL_LINES <= 64);
 }
 
-const REMOTE_ACCESS_HELPER = "Reach this computer's chats from your phone or your other computers over Tailscale. It keeps running after Verde quits.";
+const REMOTE_ACCESS_HELPER = "Use Verde on your phone or your other computers. Keeps running after Verde closes.";
 
 test "connections text wraps at words and splits only overlong words" {
     const font = theme.scaledUi(NOTES_FONT_SIZE);
@@ -6590,25 +6582,44 @@ test "connections text wraps at words and splits only overlong words" {
     try std.testing.expectEqualStrings(expected.items, actual.items);
 }
 
-/// Settings → Remote access: a title with its switch, one status line, and
-/// exactly one action for the current blocker. Work runs in
-/// `state/remote_access.zig`.
+/// Settings → Machines → Remote connection: one switch (the user's on/off
+/// choice) and one truthful live state (Off, Starting…, Checking…, Ready, or
+/// Not working with one plain sentence and one button).
 fn remoteAccessSection(card: *ConnPass) void {
     const state = card.state;
     const remote = &state.settings_controller.remote_access;
+    const phone = &state.settings_controller.phone;
+    if (card.draw and phone.takePageOpenedCheck()) {
+        remote.checkNow(state.storage.pref_path);
+    }
+    if (card.draw) {
+        var open_url_buf: [256]u8 = undefined;
+        if (remote.takePendingOpenUrl(&open_url_buf)) |url| {
+            utils.openUrlInDefaultBrowser(state.allocator, url) catch {
+                state.setSidebarNotice("Couldn't open Tailscale sign-in.");
+            };
+        }
+        if (remote.takePendingOpenTailscaleApp()) {
+            if (@import("builtin").os.tag == .macos) {
+                utils.openPathWithSystemHandler(state.allocator, "/Applications/Tailscale.app") catch {
+                    state.setSidebarNotice("Couldn't open Tailscale.");
+                };
+            }
+        }
+    }
     const m = metrics();
     const cm = ConnMetrics.init();
     const font = cm.status_font;
     const indent = cm.dot + cm.dot_gap;
-    const enabled = remote_access.supported and !remote.busy();
+    const switch_enabled = !remote.switchLocked();
     const track_w = theme.scaledUi(40.0);
     const track_h = theme.scaledUi(22.0);
     const track: palette.Rect = .{ .x = card.x + card.w - track_w, .y = card.y + (m.title_h - track_h) * 0.5, .w = track_w, .h = track_h };
     if (card.draw) {
-        queueFittedText(state, .{ .x = card.x, .y = card.y, .w = @max(track.x - m.row_gap - card.x, 0.0), .h = m.title_h }, "Remote access", paletteColor(theme.COLOR_WHITE), theme.scaledUi(15.0), card.clip);
-        drawSwitchTrack(state, track, remote.switchOn(), enabled and state.settings_controller.hover_runtime_action == (REMOTE_SWITCH_ACTION | PHONE_HOVER_BIT), card.clip);
+        queueFittedText(state, .{ .x = card.x, .y = card.y, .w = @max(track.x - m.row_gap - card.x, 0.0), .h = m.title_h }, "Remote connection", paletteColor(theme.COLOR_WHITE), theme.scaledUi(15.0), card.clip);
+        drawSwitchTrack(state, track, remote.switchOn(), switch_enabled and state.settings_controller.hover_runtime_action == (REMOTE_SWITCH_ACTION | PHONE_HOVER_BIT), card.clip);
     }
-    if (enabled) if (card.queue_hit) |queue| {
+    if (switch_enabled) if (card.queue_hit) |queue| {
         recordFocusStop(.settings_phone_action, REMOTE_SWITCH_ACTION, track, card.clip);
         if (intersectRect(track, card.clip)) |visible| queue(state, visible, .settings_phone_action, REMOTE_SWITCH_ACTION);
     };
@@ -6617,47 +6628,72 @@ fn remoteAccessSection(card: *ConnPass) void {
     card.y += m.row_gap;
 
     var buf: [400]u8 = undefined;
-    const reachable = remote.phase == .on and remote.origin() != null;
-    const status: []const u8 = if (!remote_access.supported)
-        remote_access.blockerSummary(.unsupported_os)
-    else switch (remote.phase) {
-        .loading => "Checking Remote access\u{2026}",
-        .enabling => "Turning on Remote access\u{2026}",
-        .disabling => "Turning off Remote access\u{2026}",
-        .syncing => "Updating Remote access to match this version of Verde\u{2026}",
-        .on => if (remote.origin()) |origin| std.fmt.bufPrint(&buf, "On \u{00B7} reachable at {s}", .{origin}) catch origin else "On",
-        .off => "Off \u{00B7} other devices can't reach this computer",
+    const status_label: []const u8 = if (!remote_access.supported)
+        "Not working"
+    else switch (remote.status) {
+        .off => "Off",
+        .starting => if (remote.disabling) "Turning off\u{2026}" else "Starting\u{2026}",
+        .checking => "Checking\u{2026}",
+        .ready => if (remote.saved.origin.len > 0)
+            std.fmt.bufPrint(&buf, "Ready \u{00B7} {s}", .{remote.saved.origin.slice()}) catch "Ready"
+        else
+            "Ready",
+        .not_working => "Not working",
     };
-    const tone: ConnTone = if (!remote_access.supported) .warning else if (reachable) .good else .neutral;
-    card.status(tone, status, textLabel(), font, REMOTE_STATUS_BLOCK);
-    if (remote.notice().len > 0) {
-        card.y += theme.scaledUi(2.0);
-        card.textAt(card.x + indent, card.w - indent, remote.notice(), textLabel(), font, REMOTE_NOTICE_BLOCK);
-    }
-    if (remote.blocker == null and reachable) {
-        // Pairing by approval finds machines on the ports Add connection probes.
+    const tone: ConnTone = if (!remote_access.supported)
+        .warning
+    else switch (remote.status) {
+        .ready => .good,
+        .not_working => if (remote.reason) |r| switch (r) {
+            .exposed_to_internet, .external_publish_remains, .transport_permission_failed, .disable_failed, .disable_transport_stopped, .disable_transport_signed_out, .disable_transport_missing, .service_not_starting, .service_unmanaged, .endpoint_unreachable, .failed => .danger,
+            else => .warning,
+        } else .warning,
+        .off, .starting, .checking => .neutral,
+    };
+    card.status(tone, status_label, textLabel(), font, REMOTE_STATUS_BLOCK);
+    if (remote_access.supported and remote.status == .ready) {
         card.textAt(card.x + indent, card.w - indent, if (remote_access.discoverableNearby(remote.saved.https_port))
             "Your other computers can find this one under Add connection \u{2192} Nearby machines."
         else
             "Add connection \u{2192} Nearby machines can't find this port; pair other computers with a pairing link.", textHint(), font, null);
+        return;
     }
-    const blocker = remote.blocker orelse return;
-    card.y += m.inner_gap;
-    card.status(.warning, remote_access.blockerSummary(blocker), textLabel(), font, REMOTE_BLOCKER_BLOCK);
-    if (remote.message.len > 0) card.textAt(card.x + indent, card.w - indent, remote.message.slice(), textHint(), font, REMOTE_DETAIL_BLOCK);
-    var label_buf: [48]u8 = undefined;
-    const label: ?[]const u8 = switch (remote_access.blockerAction(blocker)) {
-        .none => null,
-        .get_tailscale => "Get Tailscale",
-        .open_tailscale => "Open Tailscale",
-        .use_suggested_port => std.fmt.bufPrint(&label_buf, "Use port {d} instead", .{remote.suggested_port}) catch "Use another port",
-        .retry => "Try again",
-    };
-    const value = label orelse return;
+    const reason: ?remote_access.Reason = if (!remote_access.supported)
+        .unsupported_os
+    else if (remote.status == .not_working)
+        remote.reason
+    else
+        null;
+    const active_reason = reason orelse return;
+    card.y += theme.scaledUi(4.0);
+    card.textAt(card.x + indent, card.w - indent, remote_access.reasonSummary(remote.saved.transport, active_reason), textLabel(), font, REMOTE_BLOCKER_BLOCK);
+    if (active_reason == .transport_permission_manual or active_reason == .external_publish_remains) {
+        if (remote.manualCommand()) |cmd| {
+            card.y += theme.scaledUi(4.0);
+            card.textAt(card.x + indent, card.w - indent, cmd, textHint(), font, REMOTE_BLOCKER_BLOCK + 1);
+            card.y += m.inner_gap;
+            card.buttonRowAt(card.x + indent, card.w - indent, &.{
+                .{
+                    .label = "Copy command",
+                    .style = .primary,
+                    .action = .settings_phone_action,
+                    .index = REMOTE_BLOCKER_ACTION + 1,
+                },
+                .{
+                    .label = "Check again",
+                    .style = if (remote.switchLocked()) .disabled else .secondary,
+                    .action = .settings_phone_action,
+                    .index = REMOTE_BLOCKER_ACTION,
+                },
+            });
+            return;
+        }
+    }
+    const label = remote_access.actionLabel(remote.saved.transport, active_reason) orelse return;
     card.y += m.inner_gap;
     card.buttonRowAt(card.x + indent, card.w - indent, &.{.{
-        .label = value,
-        .style = if (remote.busy()) .disabled else .primary,
+        .label = label,
+        .style = if (remote.switchLocked()) .disabled else .primary,
         .action = .settings_phone_action,
         .index = REMOTE_BLOCKER_ACTION,
     }});
@@ -6665,48 +6701,108 @@ fn remoteAccessSection(card: *ConnPass) void {
 
 fn applyRemoteAccessAction(state: *runtime.AppState, action: usize) void {
     const remote = &state.settings_controller.remote_access;
-    if (remote.busy()) return;
-    const pref_path = state.storage.pref_path;
-    if (action == REMOTE_SWITCH_ACTION) {
-        if (remote.switchOn()) remote.disable(pref_path) else remote.enable(pref_path, remote.saved.https_port);
+    if (action == REMOTE_BLOCKER_ACTION + 1) {
+        if (remote.manualCommand()) |cmd| {
+            if (state.setClipboardText(cmd)) {
+                remote.noteManualCommandCopied(state.storage.pref_path);
+                state.setSidebarNotice("Command copied.");
+            } else {
+                state.setSidebarNotice("Couldn't copy the command.");
+            }
+        }
         return;
     }
-    if (action != REMOTE_BLOCKER_ACTION) return;
-    const blocker = remote.blocker orelse return;
-    switch (remote_access.blockerAction(blocker)) {
+    if (remote.switchLocked()) return;
+    const pref_path = state.storage.pref_path;
+    if (action == REMOTE_SWITCH_ACTION) {
+        if (remote.switchOn()) {
+            remote.disable(pref_path);
+            state.settings_controller.phone.close();
+            remote.cancelPairWait();
+        } else {
+            remote.enable(pref_path, remote.saved.https_port);
+        }
+        return;
+    }
+    if (action == REMOTE_BLOCKER_ACTION) applyRemoteAccessFix(state);
+}
+
+fn applyRemoteAccessFix(state: *runtime.AppState) void {
+    const remote = &state.settings_controller.remote_access;
+    if (remote.switchLocked()) return;
+    const pref_path = state.storage.pref_path;
+    const reason = remote.reason orelse return;
+    switch (remote_access.reasonAction(reason)) {
         .none => {},
-        .get_tailscale => utils.openUrlInDefaultBrowser(state.allocator, remote_access.TAILSCALE_DOWNLOAD_URL) catch {
-            state.setSidebarNotice("Could not open the Tailscale download page.");
+        .install_transport => {
+            remote.beginExternalFixWatch(pref_path);
+            utils.openUrlInDefaultBrowser(state.allocator, remote_access.TAILSCALE_DOWNLOAD_URL) catch {
+                state.setSidebarNotice("Couldn't open the Tailscale download page.");
+            };
         },
-        .open_tailscale => {
-            // macOS ships a Tailscale app; on Linux the admin console is the
-            // closest thing to "open", and the status text names the sign-in.
-            const opened = if (@import("builtin").os.tag == .macos)
-                utils.openPathWithSystemHandler(state.allocator, "/Applications/Tailscale.app")
-            else
-                utils.openUrlInDefaultBrowser(state.allocator, remote_access.TAILSCALE_LOGIN_URL);
-            opened catch state.setSidebarNotice("Could not open Tailscale.");
+        .start_transport => remote.fix(pref_path),
+        .sign_in_transport => {
+            if (remote.authUrl()) |url| {
+                remote.beginExternalFixWatch(pref_path);
+                utils.openUrlInDefaultBrowser(state.allocator, url) catch {
+                    state.setSidebarNotice("Couldn't open Tailscale sign-in.");
+                };
+            } else {
+                remote.signIn(pref_path);
+            }
         },
-        .use_suggested_port, .retry => remote.retry(pref_path),
+        .enable_https => {
+            remote.beginExternalFixWatch(pref_path);
+            utils.openUrlInDefaultBrowser(state.allocator, remote_access.TAILSCALE_DNS_URL) catch {
+                state.setSidebarNotice("Couldn't open the Tailscale settings page.");
+            };
+        },
+        .turn_off => {
+            remote.disable(pref_path);
+            state.settings_controller.phone.close();
+            remote.cancelPairWait();
+        },
+        .grant_transport_permission, .retry_admin_permission, .check_permission, .check_off, .retry_disable, .repair, .retry => remote.fix(pref_path),
     }
 }
 
-/// Settings → Paired devices: Refresh and Pair a phone in the header, the
-/// pairing flow in an inset panel while open, then one compact row per
-/// device.
+/// Settings → Paired devices: Pair a phone in the header (the list updates
+/// itself on page open, focus return, and after pairing or revoke), the
+/// pairing flow in an inset panel while starting/checking/ready, then one
+/// compact row per device.
 fn pairedDevicesSection(card: *ConnPass) void {
     const state = card.state;
     const phone = &state.settings_controller.phone;
+    const remote = &state.settings_controller.remote_access;
     const m = metrics();
     const cm = ConnMetrics.init();
     const idle = phone.pending == null;
-    card.header("Paired devices", "", &.{
-        .{ .label = "Refresh", .style = if (idle) .secondary else .disabled, .action = .settings_phone_action, .index = 4 },
-        .{ .label = if (phone.opened) "Close pairing" else "Pair a phone", .style = if (phone.opened) .secondary else .primary, .action = .settings_phone_action, .index = 0 },
-    });
+    const pair_disabled = remote.disabling;
+    var header_buttons: [2]ConnButton = undefined;
+    var header_count: usize = 0;
+    if (phone.list_failed) {
+        header_buttons[header_count] = .{ .label = "Try again", .style = if (idle) .secondary else .disabled, .action = .settings_phone_action, .index = 4 };
+        header_count += 1;
+    }
+    header_buttons[header_count] = .{
+        .label = if (phone.opened) "Close pairing" else "Pair a phone",
+        .style = if (pair_disabled) .disabled else if (phone.opened) .secondary else .primary,
+        .action = .settings_phone_action,
+        .index = 0,
+    };
+    header_count += 1;
+    card.header("Paired devices", "", header_buttons[0..header_count]);
     card.y += theme.scaledUi(4.0);
-    card.text(phone.notice, textHint(), cm.status_font, PHONE_NOTICE_BLOCK);
-    if (phone.opened) {
+    // When the user asked to pair while Remote connection is Not working,
+    // keep the reason and fix button strictly in the Remote connection card
+    // above and quietly remember the pairing intent until it becomes Ready.
+    const waiting_for_remote_fix = phone.opened and (!remote_access.supported or remote.status == .not_working);
+    const notice_text: []const u8 = if (waiting_for_remote_fix)
+        "The pairing code will appear here once Remote connection is ready."
+    else
+        phone.notice;
+    card.text(notice_text, textHint(), cm.status_font, PHONE_NOTICE_BLOCK);
+    if (phone.opened and !waiting_for_remote_fix) {
         card.y += m.row_gap;
         pairingPanel(card);
     }
@@ -6719,9 +6815,8 @@ fn pairedDevicesSection(card: *ConnPass) void {
     for (devices, 0..) |device, index| pairedDeviceRow(card, device, index, idle);
 }
 
-/// The pairing flow in an inset panel: host, permission preset, then the
-/// link and QR code once created. Measured first so the panel is drawn
-/// beneath its contents.
+/// The pairing flow in an inset panel: shows Starting… / Checking… while
+/// Remote connection prepares, then the QR code once verified Ready.
 fn pairingPanel(card: *ConnPass) void {
     const pad = theme.scaledUi(14.0);
     var measure = card.*;
@@ -6742,50 +6837,39 @@ fn pairingPanel(card: *ConnPass) void {
 }
 
 fn pairingPanelContents(card: *ConnPass) void {
-    // Pairing is local-owner management; remote connection credentials never enter this card.
     const state = card.state;
     const phone = &state.settings_controller.phone;
+    const remote = &state.settings_controller.remote_access;
     const m = metrics();
     const cm = ConnMetrics.init();
     const font = cm.status_font;
-    const idle = phone.pending == null;
-    switch (phone.hostSource()) {
-        .remote_access => {
-            var host_buf: [2100]u8 = undefined;
-            card.status(.good, std.fmt.bufPrint(&host_buf, "Phones connect through Remote access at {s}", .{phone.activeHost().?}) catch phone.activeHost().?, textLabel(), font, PHONE_HOST_BLOCK);
-        },
-        .pasted, .none => {
-            card.text("Turn on Remote access above so phones can reach this computer.", textLabel(), font, null);
-            // Advanced fallback for a gateway Verde does not manage.
-            card.text("Advanced: paste another HTTPS gateway URL, such as https://your-host.ts.net.", textHint(), font, null);
-            card.y += m.inner_gap;
-            card.buttonRow(&.{.{ .label = "Paste host URL", .style = if (idle) .secondary else .disabled, .action = .settings_phone_action, .index = 1 }});
-            if (phone.host_len > 0) {
-                card.y += m.inner_gap;
-                card.status(.neutral, phone.host[0..phone.host_len], textLabel(), font, PHONE_HOST_BLOCK);
-            }
-        },
+
+    if (remote.status == .starting) {
+        card.status(.neutral, "Starting\u{2026}", textLabel(), font, PHONE_HOST_BLOCK);
+        return;
     }
-    card.y += m.row_gap;
-    card.text("Permissions", textLabel(), theme.scaledUi(12.5), null);
-    card.y += theme.scaledUi(6.0);
-    const can_choose = idle and phone.grant == null;
-    var presets: [phone_pairing.PAIRING_PRESETS.len]ConnButton = undefined;
-    for (phone_pairing.PAIRING_PRESETS, 0..) |preset, index| presets[index] = .{
-        .label = phone_pairing.presetLabel(preset),
-        .style = if (phone.preset == preset) .primary else if (can_choose) .secondary else .disabled,
-        .action = .settings_phone_action,
-        .index = PHONE_PRESET_ACTION + index,
-        .enabled = can_choose,
+    // Keep an already-visible QR code on screen during a single transient
+    // background re-check miss (`phone.grant != null and !remote.verifying_for_pair`).
+    const checking_for_qr = (remote.status == .checking and (phone.grant == null or remote.verifying_for_pair)) or
+        (phone.pending != null and phone.pending.?.operation == .create) or
+        (phone.awaiting_ready and remote.status == .ready);
+    if (checking_for_qr) {
+        card.status(.neutral, "Checking\u{2026}", textLabel(), font, PHONE_HOST_BLOCK);
+        return;
+    }
+    const grant = phone.grant orelse {
+        card.text("Couldn't show a pairing code right now.", textLabel(), font, PHONE_HOST_BLOCK);
+        card.y += m.inner_gap;
+        card.buttonRow(&.{.{ .label = "Try again", .style = .primary, .action = .settings_phone_action, .index = 2 }});
+        return;
     };
-    card.buttonRow(&presets);
-    card.y += theme.scaledUi(6.0);
-    card.text(phone_pairing.presetDescription(phone.preset), textHint(), font, null);
-    if (phone.grant != null) card.text("Close pairing to choose permissions for a new link.", textHint(), font, null);
-    card.y += m.row_gap;
-    const can_create = idle and phone.activeHost() != null and phone.grant == null;
-    card.buttonRow(&.{.{ .label = "Create pairing link", .style = if (can_create) .primary else .disabled, .action = .settings_phone_action, .index = 2 }});
-    const grant = phone.grant orelse return;
+    // Flip `PAIR_WEB_PAGE_PUBLISHED` to `true` once `https://verdeai.dev/pair`
+    // is online; never check over the network and keep store links out of the app.
+    const PAIR_WEB_PAGE_PUBLISHED = false;
+    const PAIR_QR_INSTRUCTION_IN_APP = "On your phone, open Verde, tap Pair a device, then Scan QR code.";
+    const PAIR_QR_INSTRUCTION_CAMERA = "Scan this with your phone's camera.";
+    const pair_instruction = if (PAIR_WEB_PAGE_PUBLISHED) PAIR_QR_INSTRUCTION_CAMERA else PAIR_QR_INSTRUCTION_IN_APP;
+    card.text(pair_instruction, textLabel(), font, PHONE_HOST_BLOCK);
     card.y += m.row_gap;
     if (grant.qr) |*qr| {
         // Integer modules and a four-module white quiet zone keep the local symbol scannable.
@@ -6808,13 +6892,13 @@ fn pairingPanelContents(card: *ConnPass) void {
     }
     var buf: [80]u8 = undefined;
     const seconds = @divFloor(@max(grant.expires_at_ms - @import("platform_runtime").unixTimestampMs(), 0) + 999, 1000);
-    card.status(if (seconds > 0) .good else .neutral, std.fmt.bufPrint(&buf, "Link expires in {d}:{d:0>2}", .{ @divFloor(seconds, 60), @mod(seconds, 60) }) catch "", textLabel(), font, null);
-    if (grant.link) |link| {
-        card.y += theme.scaledUi(4.0);
-        card.text(link, textHint(), font, PHONE_LINK_BLOCK);
-    }
+    card.status(if (seconds > 0) .good else .neutral, std.fmt.bufPrint(&buf, "Expires in {d}:{d:0>2}", .{ @divFloor(seconds, 60), @mod(seconds, 60) }) catch "", textLabel(), font, null);
     card.y += m.inner_gap;
-    card.buttonRow(&.{.{ .label = "Copy link", .style = if (seconds > 0) .secondary else .disabled, .action = .settings_phone_action, .index = 3 }});
+    if (seconds > 0) {
+        card.buttonRow(&.{.{ .label = "Copy link", .style = .secondary, .action = .settings_phone_action, .index = 3 }});
+    } else {
+        card.buttonRow(&.{.{ .label = "New QR code", .style = .primary, .action = .settings_phone_action, .index = 2 }});
+    }
 }
 
 /// One paired device: name over "Full access · Last seen 10 h ago", with
@@ -7155,38 +7239,28 @@ pub fn applyPhoneAction(state: *runtime.AppState, action: usize) void {
         state.markDirty();
         return;
     }
-    if (action >= PHONE_PRESET_ACTION and action < PHONE_PRESET_ACTION + phone_pairing.PAIRING_PRESETS.len) {
-        phone.selectPreset(action - PHONE_PRESET_ACTION);
-        state.markDirty();
-        return;
-    }
+    const remote = &state.settings_controller.remote_access;
     switch (action) {
         0 => if (phone.opened) {
             phone.close();
-        } else {
-            phone.opened = true;
-        },
-        1 => {
-            const text = (host.getClipboardText(state.allocator) catch null) orelse {
-                phone.notice = "Could not read the clipboard.";
-                state.markDirty();
-                return;
-            };
-            defer {
-                std.crypto.secureZero(u8, text);
-                state.allocator.free(text);
+            remote.cancelPairWait();
+        } else if (!remote.disabling) {
+            phone.openForPairing(state.storage.pref_path);
+            if (!remote.switchOn()) {
+                remote.enable(state.storage.pref_path, remote.saved.https_port);
+            } else if (remote.status == .not_working) {
+                if (remote.canAutoFix()) remote.fix(state.storage.pref_path);
+            } else {
+                remote.checkBeforePair(state.storage.pref_path);
             }
-            phone.setHost(text) catch {
-                phone.notice = "Paste an HTTPS host URL without credentials, a path, query, or fragment.";
-                state.markDirty();
-                return;
-            };
-            phone.notice = "Host set. Create a link when ready to scan.";
         },
-        2 => phone.start(state.storage.pref_path, .create, null),
+        2 => if (!remote.disabling) {
+            phone.openForPairing(state.storage.pref_path);
+            remote.checkBeforePair(state.storage.pref_path);
+        },
         3 => if (phone.grant) |grant| {
             if (grant.expires_at_ms > @import("platform_runtime").unixTimestampMs()) if (grant.link) |link| {
-                phone.notice = if (state.setClipboardText(link)) "Pairing link copied." else "Could not copy the link.";
+                phone.notice = if (state.setClipboardText(link)) "Pairing link copied." else "Couldn't copy the link.";
             };
         },
         4 => phone.start(state.storage.pref_path, .list, null),

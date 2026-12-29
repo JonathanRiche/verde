@@ -63,8 +63,13 @@ fn run(init: std.process.Init) !void {
     defer resolved.deinit();
     dispatch(init, resolved, options) catch |err| {
         // The desktop Remote access switch reads one stable JSON line; the
-        // collision path already printed its own diagnostic object.
-        if (options.json and jsonFailureCommand(options) and err != error.TailscaleServeConflict and err != error.DesktopGatewayBlocked) {
+        // collision, gateway-blocked, and permission-denied paths already
+        // printed their own structured diagnostic objects.
+        if (options.json and jsonFailureCommand(options) and
+            err != error.TailscaleServeConflict and
+            err != error.DesktopGatewayBlocked and
+            err != error.TailscalePermissionDeniedHandled)
+        {
             emitJsonFailure(init.io, init.gpa, err) catch {};
         }
         return err;
@@ -88,7 +93,7 @@ fn dispatch(init: std.process.Init, resolved: Resolved, options: config.Options)
         .service_status => try serviceStatus(init.io, init.gpa, resolved, options.json),
         .service_update => try serviceUpdate(init.io, init.gpa, resolved),
         .service_uninstall => if (options.desktop)
-            try desktopUninstall(init.io, init.gpa, resolved, options.json)
+            try desktopUninstall(init.io, init.gpa, init.environ_map, resolved, options)
         else
             try serviceUninstall(init.io, init.gpa, resolved, options.json),
         .version, .help => unreachable,
@@ -135,7 +140,13 @@ fn resolve(allocator: std.mem.Allocator, io: std.Io, env: *const std.process.Env
     else
         try std.fs.path.join(allocator, &.{ config_home, "systemd", "user" });
     errdefer allocator.free(unit_dir);
-    const state_dir = try std.fs.path.join(allocator, &.{ state_home, "verde-server" });
+    const base_state_dir = try std.fs.path.join(allocator, &.{ state_home, "verde-server" });
+    defer allocator.free(base_state_dir);
+    const state_dir = if (options.desktop) blk: {
+        const default_desktop_dir = try desktop_gateway.defaultDataDirAlloc(allocator, env);
+        defer allocator.free(default_desktop_dir);
+        break :blk try desktop_gateway.scopedStateDirAlloc(allocator, base_state_dir, data_dir, default_desktop_dir);
+    } else try allocator.dupe(u8, base_state_dir);
     errdefer allocator.free(state_dir);
 
     return .{
@@ -240,7 +251,9 @@ fn runTailscaleServe(io: std.Io, allocator: std.mem.Allocator, resolved: Resolve
     try service.install(io, allocator, managed.artifacts, managed.runtime, VERSION);
     try activateServices(io, allocator, managed.runtime.unit_dir, false);
     try waitForGateway(io, managed.runtime.gateway_port);
-    try waitForPublicRuntime(io, allocator, prepared.origin);
+    const expected_runtime_id = localDaemonRuntimeIdAlloc(io, allocator, managed.artifacts.daemon, managed.runtime.data_dir);
+    defer if (expected_runtime_id) |id| allocator.free(id);
+    try waitForPublicRuntime(io, allocator, prepared.origin, expected_runtime_id);
     service_ready = true;
     // JSON callers (the desktop Remote access switch) need the origin and the
     // installed release, not a one-time grant they would never consume.
@@ -480,7 +493,12 @@ fn waitForGateway(io: std.Io, port: u16) !void {
     return error.GatewayStartupTimedOut;
 }
 
-fn waitForPublicRuntime(io: std.Io, allocator: std.mem.Allocator, origin: []const u8) !void {
+fn waitForPublicRuntime(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    origin: []const u8,
+    expected_runtime_id: ?[]const u8,
+) !void {
     const metadata_url = try std.fmt.allocPrint(allocator, "{s}/.well-known/verde-runtime", .{origin});
     defer allocator.free(metadata_url);
     var attempts: usize = 0;
@@ -489,14 +507,43 @@ fn waitForPublicRuntime(io: std.Io, allocator: std.mem.Allocator, origin: []cons
         if (http.transport().send(allocator, .GET, metadata_url, null)) |response_value| {
             var response = response_value;
             defer response.deinit(allocator);
-            if (response.status == .ok and runtimeMetadataMatches(allocator, response.body, origin)) return;
+            if (response.status == .ok and runtimeMetadataMatches(allocator, response.body, origin, expected_runtime_id)) return;
         } else |_| {}
         try std.Io.sleep(io, .fromMilliseconds(200), .awake);
     }
     return error.PublicGatewayStartupTimedOut;
 }
 
-fn runtimeMetadataMatches(allocator: std.mem.Allocator, encoded: []const u8, origin: []const u8) bool {
+fn localDaemonRuntimeIdAlloc(io: std.Io, allocator: std.mem.Allocator, daemon_path: []const u8, data_dir: []const u8) ?[]u8 {
+    const result = std.process.run(allocator, io, .{
+        .argv = &.{ daemon_path, "status", "--data-dir", data_dir, "--json" },
+        .stdout_limit = .limited(256 * 1024),
+        .stderr_limit = .limited(64 * 1024),
+        .timeout = .{ .deadline = .fromNow(io, .{ .raw = .fromMilliseconds(5_000), .clock = .awake }) },
+    }) catch return null;
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+    if (termExitCode(result.term) != 0) return null;
+    const StatusWire = struct {
+        ok: bool = false,
+        runtime: ?struct { runtime_id: []const u8 = "" } = null,
+    };
+    var parsed = std.json.parseFromSlice(StatusWire, allocator, std.mem.trim(u8, result.stdout, &std.ascii.whitespace), .{
+        .ignore_unknown_fields = true,
+    }) catch return null;
+    defer parsed.deinit();
+    if (!parsed.value.ok) return null;
+    const runtime = parsed.value.runtime orelse return null;
+    validateLowerHex(runtime.runtime_id, 32) catch return null;
+    return allocator.dupe(u8, runtime.runtime_id) catch null;
+}
+
+fn runtimeMetadataMatches(
+    allocator: std.mem.Allocator,
+    encoded: []const u8,
+    origin: []const u8,
+    expected_runtime_id: ?[]const u8,
+) bool {
     const Metadata = struct {
         access_protocol_version: u32,
         runtime_id: []const u8,
@@ -519,6 +566,9 @@ fn runtimeMetadataMatches(allocator: std.mem.Allocator, encoded: []const u8, ori
         !std.mem.eql(u8, parsed.value.https_url, origin) or !pairs) return false;
     validateLowerHex(parsed.value.runtime_id, 32) catch return false;
     validateLowerHex(parsed.value.instance_id, 32) catch return false;
+    if (expected_runtime_id) |expected| {
+        if (!std.mem.eql(u8, parsed.value.runtime_id, expected)) return false;
+    }
     if (!std.mem.startsWith(u8, origin, "https://")) return false;
     const expected_wss = std.fmt.allocPrint(allocator, "wss://{s}/ws", .{origin["https://".len..]}) catch return false;
     defer allocator.free(expected_wss);
@@ -809,7 +859,7 @@ fn writeConnectIntent(io: std.Io, allocator: std.mem.Allocator, state_dir: []con
     defer allocator.free(encoded);
     const path = try std.fs.path.join(allocator, &.{ state_dir, "connect-intent.json" });
     defer allocator.free(path);
-    var file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true, .permissions = @enumFromInt(0o600) });
+    var file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true, .permissions = @fromBackingInt(@intCast(0o600)) });
     defer file.close(io);
     try file.writeStreamingAll(io, encoded);
 }
@@ -877,7 +927,7 @@ fn generateRuntimeDescriptor(io: std.Io, allocator: std.mem.Allocator, resolved:
     errdefer allocator.free(path);
     var file = try std.Io.Dir.cwd().createFile(io, path, .{
         .exclusive = true,
-        .permissions = @enumFromInt(0o600),
+        .permissions = @fromBackingInt(@intCast(0o600)),
     });
     defer file.close(io);
     try file.writeStreamingAll(io, encoded);
@@ -1153,6 +1203,19 @@ const DesktopGatewayBlocked = struct {
     message: []const u8,
 };
 
+const PermissionDeniedResult = struct {
+    schema_version: u32 = 1,
+    ok: bool = false,
+    code: []const u8 = "tailscale_permission_denied",
+    @"error": []const u8 = "TailscalePermissionDenied",
+    message: []const u8,
+    https_port: u16,
+    gateway_port: u16 = 0,
+    prior_gateway_port: u16 = 0,
+    state_dir: []const u8 = "",
+    admin_action: []const u8,
+};
+
 /// `serve --tailscale --desktop`: Tailscale Serve in front of one loopback
 /// `verde-web` service for the desktop app's own data dir. An existing
 /// gateway service for that dir is replaced in place; anything else on the
@@ -1178,31 +1241,69 @@ fn runDesktopServe(
     const candidates = if (builtin.os.tag == .linux) try desktop_gateway.scanUnits(io, a, resolved.runtime.unit_dir) else &[_]desktop_gateway.Candidate{};
     var selection = try desktop_gateway.selectUnit(a, data_dir, default_data_dir, candidates);
     const previous: ?desktop_gateway.State = if (desktop_gateway.readState(io, a, resolved.runtime.state_dir)) |parsed| parsed.value else |_| null;
+    const macos_label = try desktop_gateway.scopedLaunchdLabelAlloc(a, data_dir, default_data_dir);
+    const macos_plist = try desktop_gateway.scopedPlistNameAlloc(a, data_dir, default_data_dir);
+    var macos_has_existing = false;
     if (builtin.os.tag == .macos) {
-        selection.unit = desktop_gateway.LAUNCHD_LABEL;
-        if (previous) |state| {
-            selection.port = state.gateway_port;
-            selection.token_file = state.token_file;
-            selection.adopted = true;
+        selection.unit = macos_label;
+        const plist_args = try desktop_gateway.readLaunchdUnitNamed(io, a, resolved.runtime.unit_dir, macos_plist);
+        const plist_matches = if (plist_args) |args| desktop_gateway.servesDataDir(args, data_dir, default_data_dir) else false;
+        const adopted_port: ?u16 = if (plist_matches) plist_args.?.port else null;
+        const previous_port: ?u16 = if (previous) |state| state.gateway_port else null;
+        selection.port = desktop_gateway.selectPreferredPort(adopted_port, previous_port, options.gateway_port);
+        if (plist_matches and plist_args.?.token_file != null) {
+            selection.token_file = plist_args.?.token_file;
+        } else if (previous) |state| {
+            if (state.token_file.len > 0) selection.token_file = state.token_file;
+        }
+        macos_has_existing = plist_matches or previous != null;
+        selection.adopted = macos_has_existing;
+    } else {
+        const adopted_port: ?u16 = if (selection.adopted) selection.port else null;
+        const previous_port: ?u16 = if (previous) |state| state.gateway_port else null;
+        selection.port = desktop_gateway.selectPreferredPort(adopted_port, previous_port, options.gateway_port);
+        if (!selection.adopted) {
+            if (previous) |state| {
+                if (state.token_file.len > 0) selection.token_file = state.token_file;
+            }
         }
     }
-    const listener = try desktop_gateway.probeListener(io, a, runner, selection.port);
-    var verdict = desktop_gateway.listenerVerdict(data_dir, default_data_dir, listener);
-    // macOS cannot name a listener's owner; our own loaded agent on the
-    // recorded port is the only gateway it may replace.
-    if (builtin.os.tag == .macos and verdict == .blocked and previous != null and
-        try serviceActive(io, a, desktop_gateway.DEFAULT_UNIT, desktop_gateway.LAUNCHD_LABEL)) verdict = .{ .adopt = desktop_gateway.LAUNCHD_LABEL };
-    switch (verdict) {
-        .free => {},
-        .adopt => |unit| if (builtin.os.tag == .linux and !std.mem.eql(u8, unit, selection.unit)) {
-            // The running gateway's unit wins; the unit file found by the scan
-            // (if any) is a second gateway for this dir and is retired.
-            var retire: std.ArrayList([]const u8) = .empty;
-            try retire.appendSlice(a, selection.retire);
-            if (selection.adopted) try retire.append(a, selection.unit);
-            selection.retire = try retire.toOwnedSlice(a);
-            selection.unit = unit;
-            selection.adopted = true;
+    // macOS cannot name a listener's owner without root/lsof; our own loaded
+    // launchd agent on the recorded/plist port is the only gateway it may adopt.
+    const macos_adopt_preferred = builtin.os.tag == .macos and macos_has_existing and
+        try serviceActive(io, a, desktop_gateway.DEFAULT_UNIT, macos_label);
+    const ProbeContext = struct {
+        io: std.Io,
+        allocator: std.mem.Allocator,
+        runner: tailscale.Runner,
+
+        fn probe(ctx: ?*anyopaque, port: u16) anyerror!?desktop_gateway.Listener {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            return desktop_gateway.probeListener(self.io, self.allocator, self.runner, port);
+        }
+    };
+    var probe_ctx: ProbeContext = .{ .io = io, .allocator = a, .runner = runner };
+    const resolution = try desktop_gateway.resolvePort(
+        data_dir,
+        default_data_dir,
+        selection.port,
+        macos_adopt_preferred,
+        .{ .context = &probe_ctx, .probe_fn = ProbeContext.probe },
+    );
+    switch (resolution) {
+        .free => |port| selection.port = port,
+        .adopt => |adopted| {
+            selection.port = adopted.port;
+            if (builtin.os.tag == .linux and !std.mem.eql(u8, adopted.unit, selection.unit)) {
+                // The running gateway's unit wins; the unit file found by the scan
+                // (if any) is a second gateway for this dir and is retired.
+                var retire: std.ArrayList([]const u8) = .empty;
+                try retire.appendSlice(a, selection.retire);
+                if (selection.adopted) try retire.append(a, selection.unit);
+                selection.retire = try retire.toOwnedSlice(a);
+                selection.unit = adopted.unit;
+                selection.adopted = true;
+            }
         },
         .blocked => |blocked| {
             const message: []const u8 = switch (blocked.code) {
@@ -1212,42 +1313,160 @@ fn runDesktopServe(
             if (options.json) {
                 const encoded = try std.json.Stringify.valueAlloc(a, DesktopGatewayBlocked{
                     .code = blocked.code,
-                    .gateway_port = selection.port,
+                    .gateway_port = blocked.port,
                     .process = blocked.process,
                     .message = message,
                 }, .{});
                 try writeStdout(io, "{s}\n", .{encoded});
             } else {
-                try writeStderr(io, "verde-server: port {d}: {s}\n", .{ selection.port, message });
+                try writeStderr(io, "verde-server: port {d}: {s}\n", .{ blocked.port, message });
             }
             return error.DesktopGatewayBlocked;
         },
     }
 
-    var prepared = try tailscale.prepare(allocator, runner, selection.port, options.tailscale_https_port);
-    defer prepared.deinit();
-    if (prepared.state == .collision) {
-        try emitTailscaleDiagnostic(io, allocator, prepared, options.json);
-        return error.TailscaleServeConflict;
-    }
+    var saved_desktop = readDesktopSwitchIntent(io, allocator, resolved.runtime.state_dir, previous, data_dir);
+    defer if (saved_desktop) |*item| item.parsed.deinit();
+    const owned_prior: ?tailscale.OwnedPrior = if (saved_desktop) |item|
+        if (item.parsed.value.verde_owned) .{
+            .origin = item.parsed.value.origin,
+            .target = item.parsed.value.target,
+            .https_port = item.parsed.value.https_port,
+            .owned_etag = item.parsed.value.owned_etag,
+            .previous = item.parsed.value.previous,
+        } else null
+    else
+        null;
+
+    const preferred_https_port = if (options.tailscale_https_port != tailscale.DEFAULT_HTTPS_PORT)
+        options.tailscale_https_port
+    else if (owned_prior) |prior|
+        prior.https_port
+    else
+        tailscale.DEFAULT_HTTPS_PORT;
+
+    const had_existing_unit = selection.adopted or previous != null;
+    var prepared: ?tailscale.Prepared = null;
+    defer if (prepared) |*p| p.deinit();
     var service_ready = false;
     var mutation_cleanup_armed = false;
-    errdefer if (mutation_cleanup_armed and !service_ready) {
-        protectFailedTailscaleMutation(io, allocator, runner, resolved.runtime.state_dir, prepared);
+    var unit_installed = false;
+    errdefer if (!service_ready) {
+        if (unit_installed and !had_existing_unit) {
+            if (builtin.os.tag == .linux) {
+                var stopped = runner.run(a, &.{ "systemctl", "--user", "disable", "--now", selection.unit }) catch null;
+                if (stopped) |*result| result.deinit(a);
+                service.deleteIfExists(io, resolved.runtime.unit_dir, selection.unit) catch {};
+                var reloaded = runner.run(a, &.{ "systemctl", "--user", "daemon-reload" }) catch null;
+                if (reloaded) |*result| result.deinit(a);
+            } else if (builtin.os.tag == .macos) {
+                deactivateMacosDesktopGatewayNamed(io, a, runner, std.c.geteuid(), resolved.runtime.unit_dir, macos_label, macos_plist) catch {};
+            }
+        }
+        if (mutation_cleanup_armed) {
+            if (prepared) |p| protectFailedTailscaleMutationFile(io, allocator, runner, resolved.runtime.state_dir, tailscale.DESKTOP_STATE_FILE, p);
+        }
     };
-    if (prepared.state == .available) {
-        _ = try tailscale.writePendingIntent(io, allocator, resolved.runtime.state_dir, prepared);
-        mutation_cleanup_armed = true;
-    }
-    tailscale.apply(allocator, runner, &prepared) catch |err| switch (err) {
-        error.TailscaleServeChanged => {
-            mutation_cleanup_armed = false;
-            return err;
-        },
-        else => return err,
-    };
-    try tailscale.writeIntent(io, allocator, resolved.runtime.state_dir, prepared);
 
+    var cas_attempt: usize = 0;
+    while (true) : (cas_attempt += 1) {
+        if (prepared) |*p| {
+            p.deinit();
+            prepared = null;
+        }
+        prepared = try tailscale.prepareAutoPort(allocator, runner, selection.port, preferred_https_port, owned_prior);
+        if (prepared.?.state == .collision) {
+            try emitTailscaleDiagnostic(io, allocator, prepared.?, options.json);
+            return error.TailscaleServeConflict;
+        }
+        // If the current hostname already has Verde's exact entry AND we were
+        // called after narrow admin setup (`--tailscale-owned`), accept it
+        // without running CAS (keeping any old renamed entry as `previous`).
+        if (options.tailscale_owned and prepared.?.current_already_matches) {
+            tailscale.acceptMatchingCurrentKeepPrior(&prepared.?);
+        }
+        var pending_state: ?tailscale.PendingIntentState = null;
+        if (prepared.?.state == .available) {
+            pending_state = try tailscale.writeDesktopPendingIntent(io, allocator, resolved.runtime.state_dir, prepared.?);
+            mutation_cleanup_armed = true;
+        }
+        tailscale.apply(allocator, runner, &prepared.?) catch |err| switch (err) {
+            error.TailscaleServeChanged => {
+                mutation_cleanup_armed = false;
+                if (cas_attempt + 1 < tailscale.MAX_CAS_RETRIES) continue;
+                if (owned_prior) |prior| {
+                    tailscale.restoreDesktopPriorIntent(io, allocator, resolved.runtime.state_dir, prior) catch {};
+                } else if (pending_state == .created) {
+                    tailscale.removeDesktopIntent(io, resolved.runtime.state_dir) catch {};
+                }
+                return err;
+            },
+            // Definite pre-mutation rejections: Tailscale did not modify Serve.
+            error.TailscalePermissionDenied => {
+                mutation_cleanup_armed = false;
+                // If the current hostname ALREADY matches our exact entry (for
+                // example after a Tailscale computer rename where the user ran
+                // the narrow serve command for the new hostname), accept it and
+                // keep the old renamed entry noted in `previous` instead of
+                // asking for the password endlessly.
+                if (prepared.?.current_already_matches) {
+                    tailscale.acceptMatchingCurrentKeepPrior(&prepared.?);
+                    try tailscale.writeDesktopIntent(io, allocator, resolved.runtime.state_dir, prepared.?);
+                    break;
+                }
+                // Keep the note about the entry as "asked for" (`requested = true`,
+                // `verde_owned = true`) in the switch's own note file so turning
+                // off, closing Verde during the password step, or clicking
+                // "Try again" never forgets it or misclassifies it as foreign.
+                tailscale.writeRequestedIntent(io, allocator, resolved.runtime.state_dir, prepared.?, owned_prior) catch {};
+                const prior_gw_port: u16 = if (owned_prior) |prior|
+                    tailscale.loopbackTargetPort(prior.target) orelse 0
+                else
+                    0;
+                if (options.json) {
+                    const encoded = try std.json.Stringify.valueAlloc(a, PermissionDeniedResult{
+                        .message = errorMessage(error.TailscalePermissionDenied),
+                        .https_port = prepared.?.https_port,
+                        .gateway_port = selection.port,
+                        .prior_gateway_port = prior_gw_port,
+                        .state_dir = resolved.runtime.state_dir,
+                        .admin_action = "add",
+                    }, .{});
+                    try writeStdout(io, "{s}\n", .{encoded});
+                    return error.TailscalePermissionDeniedHandled;
+                }
+                return error.TailscalePermissionDenied;
+            },
+            error.TailscaleHttpsDisabled, error.TailscaleServeCasUnavailable => {
+                mutation_cleanup_armed = false;
+                if (owned_prior) |prior| {
+                    tailscale.restoreDesktopPriorIntent(io, allocator, resolved.runtime.state_dir, prior) catch {};
+                } else if (pending_state == .created) {
+                    tailscale.removeDesktopIntent(io, resolved.runtime.state_dir) catch {};
+                }
+                return err;
+            },
+            // Ambiguous errors (timeout, postwrite unverified, dropped socket):
+            // Tailscale may already have applied the entry, so keep
+            // `desktop-tailscale-serve.json` (`verde_owned = true`) and let
+            // rollback or a later turn-off remove it cleanly.
+            else => return err,
+        };
+        if (options.tailscale_owned) prepared.?.claim_owned = true;
+        try tailscale.writeDesktopIntent(io, allocator, resolved.runtime.state_dir, prepared.?);
+        // When a verified legacy v0.1.140 desktop note was migrated into
+        // `desktop-tailscale-serve.json`, retire the stale legacy file so only
+        // our dedicated switch note remains. Standalone `verde-server` notes
+        // never reach this branch (`saved_desktop` is null).
+        if (saved_desktop) |item| {
+            if (std.mem.eql(u8, item.file_name, tailscale.STATE_FILE)) {
+                tailscale.removeIntent(io, resolved.runtime.state_dir) catch {};
+            }
+        }
+        break;
+    }
+
+    const active_prepared = prepared.?;
     const token_file = selection.token_file orelse try desktop_gateway.defaultTokenFileAlloc(a, data_dir);
     try service.validateSafeAbsolutePath(data_dir);
     try service.validateSafeAbsolutePath(token_file);
@@ -1262,32 +1481,33 @@ fn runDesktopServe(
             if (stopped) |*result| result.deinit(a);
             try service.deleteIfExists(io, resolved.runtime.unit_dir, unit);
         }
-        const unit_text = try desktop_gateway.unitAlloc(a, resolved.artifacts, data_dir, token_file, selection.port, prepared.origin);
+        const unit_text = try desktop_gateway.unitAlloc(a, resolved.artifacts, data_dir, token_file, selection.port, active_prepared.origin);
         try service.writeAtomic(io, resolved.runtime.unit_dir, selection.unit, unit_text, 0o600);
+        unit_installed = true;
         try runChecked(a, runner, &.{ "systemctl", "--user", "daemon-reload" });
         try runChecked(a, runner, &.{ "systemctl", "--user", "enable", selection.unit });
         // Restart replaces an adopted gateway in place: one listener, never two.
         try runChecked(a, runner, &.{ "systemctl", "--user", "restart", selection.unit });
     } else {
-        var port_buffer: [8]u8 = undefined;
-        const plist = try service.launchdPlistAlloc(a, desktop_gateway.LAUNCHD_LABEL, &.{
-            resolved.artifacts.web,                                       "--static",     resolved.artifacts.static_dir,
-            "--host",                                                     "127.0.0.1",    "--port",
-            try std.fmt.bufPrint(&port_buffer, "{d}", .{selection.port}), "--token-file", token_file,
-            "--pref-path",                                                data_dir,       "--trusted-proxy-origin",
-            prepared.origin,
-        });
-        try service.writeAtomic(io, resolved.runtime.unit_dir, desktop_gateway.PLIST, plist, 0o600);
-        const domain = try std.fmt.allocPrint(a, "gui/{d}", .{std.c.geteuid()});
-        const plist_path = try std.fs.path.join(a, &.{ resolved.runtime.unit_dir, desktop_gateway.PLIST });
-        var booted_out = runner.run(a, &.{ "launchctl", "bootout", domain, plist_path }) catch null;
-        if (booted_out) |*result| result.deinit(a);
-        var booted = try runner.run(a, &.{ "launchctl", "bootstrap", domain, plist_path });
-        defer booted.deinit(a);
-        if (booted.code != 0) return error.LaunchctlFailed;
+        unit_installed = true;
+        try activateMacosDesktopGatewayNamed(
+            io,
+            a,
+            runner,
+            std.c.geteuid(),
+            resolved.runtime.unit_dir,
+            macos_label,
+            macos_plist,
+            resolved.artifacts,
+            data_dir,
+            token_file,
+            selection.port,
+            active_prepared.origin,
+        );
     }
     try waitForGateway(io, selection.port);
-    try waitForPublicRuntime(io, allocator, prepared.origin);
+    const expected_runtime_id = localDaemonRuntimeIdAlloc(io, a, resolved.artifacts.daemon, data_dir);
+    try waitForPublicRuntime(io, allocator, active_prepared.origin, expected_runtime_id);
     service_ready = true;
 
     const root = std.fs.path.dirname(std.fs.path.dirname(resolved.artifacts.server) orelse return error.InvalidArtifactLayout) orelse
@@ -1301,12 +1521,12 @@ fn runDesktopServe(
         .active_root = root,
     });
     if (!options.json) {
-        return writeStdout(io, "Verde desktop Remote access: {s} serves {s} through {s} (port {d}).\n", .{ prepared.origin, data_dir, selection.unit, selection.port });
+        return writeStdout(io, "Verde desktop Remote access: {s} serves {s} through {s} (port {d}).\n", .{ active_prepared.origin, data_dir, selection.unit, selection.port });
     }
     const release_file = try std.fs.path.join(a, &.{ resolved.runtime.state_dir, desktop_gateway.STATE_FILE });
     const encoded = try std.json.Stringify.valueAlloc(a, ServeResult{
-        .origin = prepared.origin,
-        .https_port = prepared.https_port,
+        .origin = active_prepared.origin,
+        .https_port = active_prepared.https_port,
         .version = VERSION,
         .root = root,
         .data_dir = data_dir,
@@ -1319,45 +1539,409 @@ fn runDesktopServe(
     try writeStdout(io, "{s}\n", .{encoded});
 }
 
-/// Turns desktop Remote access off: stops and removes only the recorded
-/// gateway service (never the desktop daemon) and only Verde's own Serve
-/// mapping.
-fn desktopUninstall(io: std.Io, allocator: std.mem.Allocator, resolved: Resolved, json: bool) !void {
+/// Turns desktop Remote access off and verifies all three conditions before
+/// reporting Off:
+/// 1. The gateway service is no longer running.
+/// 2. The gateway service will not start at login.
+/// 3. Nothing in Tailscale Serve still points at this profile's gateway port.
+/// Never touches another data folder's service or Tailscale entries.
+fn desktopUninstall(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    env: *const std.process.Environ.Map,
+    resolved: Resolved,
+    options: config.Options,
+) !void {
     var lifecycle_lock = try tailscale.LifecycleLock.acquire(io, resolved.runtime.state_dir);
     defer lifecycle_lock.deinit(io);
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    const default_data_dir = try desktop_gateway.defaultDataDirAlloc(a, env);
     var system_runner: tailscale.SystemRunner = .{ .io = io };
     const runner = system_runner.runner();
-    const recorded: ?desktop_gateway.State = if (desktop_gateway.readState(io, a, resolved.runtime.state_dir)) |parsed| parsed.value else |_| null;
-    if (builtin.os.tag == .linux) {
-        const unit = if (recorded) |state| state.unit else desktop_gateway.DEFAULT_UNIT;
-        var stopped = runner.run(a, &.{ "systemctl", "--user", "disable", "--now", unit }) catch null;
-        if (stopped) |*result| result.deinit(a);
-        try service.deleteIfExists(io, resolved.runtime.unit_dir, unit);
-        try runChecked(a, runner, &.{ "systemctl", "--user", "daemon-reload" });
-    } else if (builtin.os.tag == .macos) {
-        const target = try std.fmt.allocPrint(a, "gui/{d}/{s}", .{ std.c.geteuid(), desktop_gateway.LAUNCHD_LABEL });
-        var booted_out = runner.run(a, &.{ "launchctl", "bootout", target }) catch null;
-        if (booted_out) |*result| result.deinit(a);
-        try service.deleteIfExists(io, resolved.runtime.unit_dir, desktop_gateway.PLIST);
-    } else return error.UnsupportedPlatform;
-    const cleanup = tailscale.cleanupSaved(io, allocator, runner, resolved.runtime.state_dir) catch |err| {
-        try writeStderr(io, "error: preserved Tailscale ownership intent because cleanup failed: {s}\n", .{@errorName(err)});
+    var failed_https_port: u16 = 0;
+    var failed_gateway_port: u16 = 0;
+    const fallback_port: u16 = if (options.gateway_port != 7420) options.gateway_port else 0;
+    const cleanup = desktopUninstallWithRunnerDetailed(
+        io,
+        allocator,
+        a,
+        runner,
+        resolved.runtime.data_dir,
+        default_data_dir,
+        resolved.runtime.unit_dir,
+        resolved.runtime.state_dir,
+        fallback_port,
+        null,
+        &failed_https_port,
+        &failed_gateway_port,
+    ) catch |err| {
+        if (err == error.TailscalePermissionDenied and options.json) {
+            const encoded = try std.json.Stringify.valueAlloc(a, PermissionDeniedResult{
+                .message = errorMessage(error.TailscalePermissionDenied),
+                .https_port = if (failed_https_port != 0) failed_https_port else tailscale.DEFAULT_HTTPS_PORT,
+                .gateway_port = if (failed_gateway_port != 0) failed_gateway_port else fallback_port,
+                .state_dir = resolved.runtime.state_dir,
+                .admin_action = "remove",
+            }, .{});
+            try writeStdout(io, "{s}\n", .{encoded});
+            return error.TailscalePermissionDeniedHandled;
+        }
         return err;
     };
-    switch (cleanup) {
-        .removed, .missing => try tailscale.removeIntent(io, resolved.runtime.state_dir),
-        .preserved_changed => return error.TailscaleServeCleanupPreserved,
-        .not_owned => {},
-    }
-    try service.deleteIfExists(io, resolved.runtime.state_dir, desktop_gateway.STATE_FILE);
-    if (json) {
+    if (options.json) {
         const encoded = try std.json.Stringify.valueAlloc(a, UninstallResult{ .tailscale_cleanup = cleanup }, .{});
         return writeStdout(io, "{s}\n", .{encoded});
     }
     try writeStdout(io, "Removed the Verde desktop gateway service. The desktop app and its data are unchanged.\n", .{});
+}
+
+fn appendUniquePort(a: std.mem.Allocator, ports: *std.ArrayList(u16), port: u16) !void {
+    if (port == 0) return;
+    for (ports.items) |existing| if (existing == port) return;
+    try ports.append(a, port);
+}
+
+fn desktopUninstallWithRunner(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    a: std.mem.Allocator,
+    runner: tailscale.Runner,
+    raw_data_dir: []const u8,
+    default_data_dir: []const u8,
+    unit_dir: []const u8,
+    state_dir: []const u8,
+    fallback_gateway_port: u16,
+    listener_probe: ?desktop_gateway.ListenerProbe,
+    failed_https_port: ?*u16,
+) !tailscale.Cleanup {
+    return desktopUninstallWithRunnerDetailed(
+        io,
+        allocator,
+        a,
+        runner,
+        raw_data_dir,
+        default_data_dir,
+        unit_dir,
+        state_dir,
+        fallback_gateway_port,
+        listener_probe,
+        failed_https_port,
+        null,
+    );
+}
+
+const DesktopSwitchIntent = struct {
+    parsed: std.json.Parsed(tailscale.Intent),
+    file_name: []const u8,
+};
+
+/// Reads the Tailscale Serve ownership note belonging to the desktop Remote
+/// connection switch. Prefers the switch's dedicated `desktop-tailscale-serve.json`;
+/// treats a legacy shared `tailscale-serve.json` as ours ONLY when it carries
+/// our switch owner/requested marker OR matches this desktop's own
+/// `desktop-gateway.json` port (upgrade from v0.1.140). A standalone
+/// `verde-server service install --tailscale` note is never adopted.
+fn readDesktopSwitchIntent(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    state_dir: []const u8,
+    recorded: ?desktop_gateway.State,
+    data_dir: []const u8,
+) ?DesktopSwitchIntent {
+    if (tailscale.readDesktopSavedIntent(io, allocator, state_dir) catch null) |parsed| {
+        return .{ .parsed = parsed, .file_name = tailscale.DESKTOP_STATE_FILE };
+    }
+    var legacy = (tailscale.readSavedIntent(io, allocator, state_dir) catch null) orelse return null;
+    const owner_is_switch = if (legacy.value.owner) |owner| std.mem.eql(u8, owner, tailscale.DESKTOP_OWNER) else false;
+    if (owner_is_switch or legacy.value.requested) {
+        return .{ .parsed = legacy, .file_name = tailscale.STATE_FILE };
+    }
+    if (recorded) |state| {
+        if (state.gateway_port != 0 and desktop_gateway.isDefaultDataDir(state.data_dir, data_dir)) {
+            if (tailscale.loopbackTargetPort(legacy.value.target)) |target_port| {
+                if (target_port == state.gateway_port) {
+                    return .{ .parsed = legacy, .file_name = tailscale.STATE_FILE };
+                }
+            }
+        }
+    }
+    legacy.deinit();
+    return null;
+}
+
+fn desktopUninstallWithRunnerDetailed(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    a: std.mem.Allocator,
+    runner: tailscale.Runner,
+    raw_data_dir: []const u8,
+    default_data_dir: []const u8,
+    unit_dir: []const u8,
+    state_dir: []const u8,
+    fallback_gateway_port: u16,
+    listener_probe: ?desktop_gateway.ListenerProbe,
+    failed_https_port: ?*u16,
+    failed_gateway_port: ?*u16,
+) !tailscale.Cleanup {
+    const data_dir = std.mem.trimEnd(u8, raw_data_dir, "/");
+    const recorded: ?desktop_gateway.State = if (desktop_gateway.readState(io, a, state_dir)) |parsed| parsed.value else |_| null;
+    var saved_desktop = readDesktopSwitchIntent(io, allocator, state_dir, recorded, data_dir);
+    defer if (saved_desktop) |*item| item.parsed.deinit();
+
+    var owned_ports: std.ArrayList(u16) = .empty;
+    if (fallback_gateway_port != 0) {
+        try appendUniquePort(a, &owned_ports, fallback_gateway_port);
+    }
+    if (recorded) |state| {
+        if (desktop_gateway.isDefaultDataDir(state.data_dir, data_dir)) {
+            try appendUniquePort(a, &owned_ports, state.gateway_port);
+        }
+    }
+    if (saved_desktop) |item| {
+        if (tailscale.loopbackTargetPort(item.parsed.value.target)) |p| try appendUniquePort(a, &owned_ports, p);
+        if (item.parsed.value.previous) |prev| {
+            if (tailscale.loopbackTargetPort(prev.target)) |p| try appendUniquePort(a, &owned_ports, p);
+        }
+    }
+
+    if (builtin.os.tag == .linux) {
+        var units: std.ArrayList([]const u8) = .empty;
+        if (recorded) |state| {
+            if (state.unit.len > 0 and desktop_gateway.isDefaultDataDir(state.data_dir, data_dir)) {
+                try units.append(a, state.unit);
+            }
+        }
+        // Only collect unit files whose ExecStart serves THIS data_dir, so
+        // turning off in a second data folder never touches the main Verde's unit.
+        if (desktop_gateway.scanUnits(io, a, unit_dir)) |scanned| {
+            for (scanned) |cand| {
+                if (!desktop_gateway.servesDataDir(cand.args, data_dir, default_data_dir)) continue;
+                try appendUniquePort(a, &owned_ports, cand.args.port);
+                var seen = false;
+                for (units.items) |u| if (std.mem.eql(u8, u, cand.unit)) {
+                    seen = true;
+                };
+                if (!seen) try units.append(a, cand.unit);
+            }
+        } else |_| {}
+
+        var removed_any_unit = false;
+        for (units.items) |unit| {
+            const unit_path = try std.fs.path.join(a, &.{ unit_dir, unit });
+            const existed = if (std.Io.Dir.cwd().statFile(io, unit_path, .{})) |_| true else |_| false;
+            var stopped = runner.run(a, &.{ "systemctl", "--user", "disable", "--now", unit }) catch null;
+            if (stopped) |*result| result.deinit(a);
+            try service.deleteIfExists(io, unit_dir, unit);
+            if (existed) removed_any_unit = true;
+        }
+        if (removed_any_unit or recorded != null) {
+            try runChecked(a, runner, &.{ "systemctl", "--user", "daemon-reload" });
+        } else if (units.items.len > 0) {
+            var reloaded = runner.run(a, &.{ "systemctl", "--user", "daemon-reload" }) catch null;
+            if (reloaded) |*result| result.deinit(a);
+        }
+
+        // Verify the service is neither running nor enabled to start at login.
+        for (units.items) |unit| {
+            const unit_path = try std.fs.path.join(a, &.{ unit_dir, unit });
+            if (std.Io.Dir.cwd().statFile(io, unit_path, .{})) |_| {
+                return error.ServiceStillRunning;
+            } else |_| {}
+            var active = runner.run(a, &.{ "systemctl", "--user", "is-active", "--quiet", unit }) catch null;
+            if (active) |*result| {
+                const is_active = result.code == 0;
+                result.deinit(a);
+                if (is_active) return error.ServiceStillRunning;
+            }
+            var enabled = runner.run(a, &.{ "systemctl", "--user", "is-enabled", "--quiet", unit }) catch null;
+            if (enabled) |*result| {
+                const is_enabled = result.code == 0;
+                result.deinit(a);
+                if (is_enabled) return error.ServiceStillRunning;
+            }
+        }
+    } else if (builtin.os.tag == .macos) {
+        const macos_label = try desktop_gateway.scopedLaunchdLabelAlloc(a, data_dir, default_data_dir);
+        const macos_plist = try desktop_gateway.scopedPlistNameAlloc(a, data_dir, default_data_dir);
+        if (try desktop_gateway.readLaunchdUnitNamed(io, a, unit_dir, macos_plist)) |plist_args| {
+            if (desktop_gateway.servesDataDir(plist_args, data_dir, default_data_dir)) {
+                try appendUniquePort(a, &owned_ports, plist_args.port);
+            }
+        }
+        try deactivateMacosDesktopGatewayNamed(io, a, runner, std.c.geteuid(), unit_dir, macos_label, macos_plist);
+        const plist_path = try std.fs.path.join(a, &.{ unit_dir, macos_plist });
+        if (std.Io.Dir.cwd().statFile(io, plist_path, .{})) |_| return error.ServiceStillRunning else |_| {}
+        const target = try std.fmt.allocPrint(a, "gui/{d}/{s}", .{ std.c.geteuid(), macos_label });
+        var loaded = runner.run(a, &.{ "launchctl", "print", target }) catch null;
+        if (loaded) |*result| {
+            const still_loaded = result.code == 0;
+            result.deinit(a);
+            if (still_loaded) return error.ServiceStillRunning;
+        }
+    } else return error.UnsupportedPlatform;
+
+    // Verify no Verde gateway for THIS data_dir is still listening on our port(s).
+    const ProbeCtx = struct {
+        io: std.Io,
+        allocator: std.mem.Allocator,
+        runner: tailscale.Runner,
+        fn probe(ctx: ?*anyopaque, port: u16) anyerror!?desktop_gateway.Listener {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            return desktop_gateway.probeListener(self.io, self.allocator, self.runner, port);
+        }
+    };
+    var default_probe_ctx: ProbeCtx = .{ .io = io, .allocator = a, .runner = runner };
+    const effective_probe = listener_probe orelse desktop_gateway.ListenerProbe{
+        .context = &default_probe_ctx,
+        .probe_fn = ProbeCtx.probe,
+    };
+    for (owned_ports.items) |port| {
+        if (effective_probe.probe(port) catch null) |listener| {
+            if (listener.process) |proc| {
+                if (proc.args) |args| {
+                    if (desktop_gateway.servesDataDir(args, data_dir, default_data_dir)) {
+                        return error.ServiceStillRunning;
+                    }
+                }
+            }
+        }
+    }
+
+    const cleanup: tailscale.Cleanup = if (saved_desktop) |item|
+        tailscale.cleanupSavedFileDetailedWithPort(io, allocator, runner, state_dir, item.file_name, failed_https_port, failed_gateway_port) catch |err| {
+            try writeStderr(io, "error: preserved Tailscale ownership intent because cleanup failed: {s}\n", .{@errorName(err)});
+            return err;
+        }
+    else
+        .missing;
+    if (cleanup == .preserved_changed) return error.TailscaleExternalPublishRemains;
+
+    // Verify nothing in Tailscale Serve still points at Verde's gateway port(s)
+    // (catches hand-made entries, extra Tailscale fields, mixed paths, TCPForward,
+    // Foreground entries, or entries added via manual command when no note exists).
+    // "Off" is only shown when Verde actually verified nothing is reachable; if
+    // Tailscale can't be checked while we have a known port or note, say so.
+    if (owned_ports.items.len > 0) {
+        const still_published = try tailscale.checkServeTargetsPorts(a, runner, owned_ports.items);
+        if (still_published) return error.TailscaleExternalPublishRemains;
+    }
+
+    // All three checks passed: service stopped, login start disabled, and
+    // nothing in Tailscale still publishes Verde's port. Remove ONLY our
+    // switch's own intent note (never a standalone `verde-server` note).
+    if (saved_desktop) |item| {
+        try tailscale.removeIntentFile(io, state_dir, item.file_name);
+    }
+    try service.deleteIfExists(io, state_dir, desktop_gateway.STATE_FILE);
+    return cleanup;
+}
+
+/// Installs or updates the macOS launchd user agent for the chosen gateway
+/// port, tears down any prior loaded job cleanly before bootstrapping so
+/// `bootstrap` does not race teardown, and clears any disabled override.
+fn activateMacosDesktopGateway(
+    io: std.Io,
+    a: std.mem.Allocator,
+    runner: tailscale.Runner,
+    uid: u32,
+    unit_dir: []const u8,
+    artifacts: service.ArtifactPaths,
+    data_dir: []const u8,
+    token_file: []const u8,
+    port: u16,
+    origin: []const u8,
+) !void {
+    return activateMacosDesktopGatewayNamed(
+        io,
+        a,
+        runner,
+        uid,
+        unit_dir,
+        desktop_gateway.LAUNCHD_LABEL,
+        desktop_gateway.PLIST,
+        artifacts,
+        data_dir,
+        token_file,
+        port,
+        origin,
+    );
+}
+
+fn activateMacosDesktopGatewayNamed(
+    io: std.Io,
+    a: std.mem.Allocator,
+    runner: tailscale.Runner,
+    uid: u32,
+    unit_dir: []const u8,
+    label: []const u8,
+    plist_name: []const u8,
+    artifacts: service.ArtifactPaths,
+    data_dir: []const u8,
+    token_file: []const u8,
+    port: u16,
+    origin: []const u8,
+) !void {
+    var port_buffer: [8]u8 = undefined;
+    const plist = try service.launchdPlistAlloc(a, label, &.{
+        artifacts.web,                                      "--static",     artifacts.static_dir,
+        "--host",                                           "127.0.0.1",    "--port",
+        try std.fmt.bufPrint(&port_buffer, "{d}", .{port}), "--token-file", token_file,
+        "--pref-path",                                      data_dir,       "--trusted-proxy-origin",
+        origin,
+    });
+    try service.writeAtomic(io, unit_dir, plist_name, plist, 0o600);
+    const domain = try std.fmt.allocPrint(a, "gui/{d}", .{uid});
+    const target = try std.fmt.allocPrint(a, "gui/{d}/{s}", .{ uid, label });
+    const plist_path = try std.fs.path.join(a, &.{ unit_dir, plist_name });
+    var booted_out = runner.run(a, &.{ "launchctl", "bootout", target }) catch null;
+    if (booted_out) |*result| {
+        const had_existing = result.code == 0;
+        result.deinit(a);
+        if (had_existing) {
+            // Wait briefly for launchd teardown before bootstrap so the old
+            // gateway process releases the port and launchd doesn't return EIO.
+            var attempts: usize = 0;
+            while (attempts < 20) : (attempts += 1) {
+                var check = runner.run(a, &.{ "launchctl", "print", target }) catch break;
+                const still_loaded = check.code == 0;
+                check.deinit(a);
+                if (!still_loaded) break;
+                std.Io.sleep(io, .fromMilliseconds(100), .awake) catch break;
+            }
+        }
+    }
+    var enabled = runner.run(a, &.{ "launchctl", "enable", target }) catch null;
+    if (enabled) |*result| result.deinit(a);
+    var booted = try runner.run(a, &.{ "launchctl", "bootstrap", domain, plist_path });
+    defer booted.deinit(a);
+    if (booted.code != 0) return error.LaunchctlFailed;
+}
+
+fn deactivateMacosDesktopGateway(
+    io: std.Io,
+    a: std.mem.Allocator,
+    runner: tailscale.Runner,
+    uid: u32,
+    unit_dir: []const u8,
+) !void {
+    return deactivateMacosDesktopGatewayNamed(io, a, runner, uid, unit_dir, desktop_gateway.LAUNCHD_LABEL, desktop_gateway.PLIST);
+}
+
+fn deactivateMacosDesktopGatewayNamed(
+    io: std.Io,
+    a: std.mem.Allocator,
+    runner: tailscale.Runner,
+    uid: u32,
+    unit_dir: []const u8,
+    label: []const u8,
+    plist_name: []const u8,
+) !void {
+    const target = try std.fmt.allocPrint(a, "gui/{d}/{s}", .{ uid, label });
+    var booted_out = runner.run(a, &.{ "launchctl", "bootout", target }) catch null;
+    if (booted_out) |*result| result.deinit(a);
+    try service.deleteIfExists(io, unit_dir, plist_name);
 }
 
 fn jsonFailureCommand(options: config.Options) bool {
@@ -1371,9 +1955,17 @@ fn failureCode(err: anyerror) []const u8 {
         error.TailscaleCliMissing, error.TailscaleCliUnavailable => "tailscale_missing",
         error.TailscaleNotRunning => "tailscale_not_running",
         error.TailscaleNotLoggedIn => "tailscale_not_logged_in",
+        error.TailscaleHttpsDisabled => "tailscale_https_disabled",
+        error.TailscalePermissionDenied => "tailscale_permission_denied",
+        error.TailscaleFunnelEnabled => "tailscale_funnel_enabled",
+        error.TailscaleExternalPublishRemains => "tailscale_external_publish_remains",
+        error.TailscaleTimedOut => "tailscale_timeout",
+        error.NoInternet => "no_internet",
         error.UnsupportedPlatform => "unsupported_platform",
         error.TailscaleLifecycleLockFailed => "busy",
-        error.GatewayStartupTimedOut, error.PublicGatewayStartupTimedOut => "gateway_timeout",
+        error.GatewayStartupTimedOut => "gateway_timeout",
+        error.PublicGatewayStartupTimedOut => "public_endpoint_unreachable",
+        error.SystemctlFailed, error.LaunchctlFailed, error.ServiceStillRunning => "gateway_failed",
         else => "failed",
     };
 }
@@ -1395,6 +1987,17 @@ fn protectFailedTailscaleMutation(
     state_dir: []const u8,
     prepared: tailscale.Prepared,
 ) void {
+    protectFailedTailscaleMutationFile(io, allocator, runner, state_dir, tailscale.STATE_FILE, prepared);
+}
+
+fn protectFailedTailscaleMutationFile(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    runner: tailscale.Runner,
+    state_dir: []const u8,
+    file_name: []const u8,
+    prepared: tailscale.Prepared,
+) void {
     const cleanup = tailscale.rollbackExact(
         allocator,
         runner,
@@ -1411,7 +2014,7 @@ fn protectFailedTailscaleMutation(
     };
     switch (cleanup) {
         .removed, .missing => {
-            tailscale.removeIntent(io, state_dir) catch |err| {
+            tailscale.removeIntentFile(io, state_dir, file_name) catch |err| {
                 std.log.err("preserved Tailscale intent because local cleanup failed: {s}", .{@errorName(err)});
                 return;
             };
@@ -1563,6 +2166,13 @@ fn errorMessage(err: anyerror) []const u8 {
         error.Unhealthy => "one or more runtime components are unhealthy",
         error.TailscaleCliMissing, error.TailscaleCliUnavailable => "the `tailscale` CLI is required and must be executable",
         error.TailscaleNotRunning, error.TailscaleNotLoggedIn => "Tailscale must be running and logged in on this device",
+        error.TailscaleHttpsDisabled => "Tailscale HTTPS certificates are not enabled for this tailnet",
+        error.TailscalePermissionDenied => "Tailscale only lets an administrator change this Serve configuration",
+        error.TailscaleExternalPublishRemains => "something else on this computer still publishes Verde's address in Tailscale",
+        error.ServiceStillRunning => "Verde's gateway service is still running or enabled at login",
+        error.TailscaleFunnelEnabled => "Tailscale Funnel is exposing Verde's port to the public internet",
+        error.TailscaleTimedOut => "Tailscale did not respond before the deadline",
+        error.NoInternet => "this computer is offline and cannot reach Tailscale",
         error.TailscaleServeConflict => "the requested Tailscale Serve listener is occupied; Verde made no change (see the diagnostic above)",
         error.TailscaleServeChanged => "Tailscale Serve changed concurrently; Verde's compare-and-set made no change",
         error.TailscaleServeCasUnavailable => "Tailscale's local compare-and-set API is unavailable; Verde refused to mutate Serve configuration",
@@ -1678,6 +2288,14 @@ test "JSON failures map setup blockers to stable codes" {
     try std.testing.expectEqualStrings("tailscale_missing", failureCode(error.TailscaleCliMissing));
     try std.testing.expectEqualStrings("tailscale_not_logged_in", failureCode(error.TailscaleNotLoggedIn));
     try std.testing.expectEqualStrings("tailscale_not_running", failureCode(error.TailscaleNotRunning));
+    try std.testing.expectEqualStrings("tailscale_https_disabled", failureCode(error.TailscaleHttpsDisabled));
+    try std.testing.expectEqualStrings("tailscale_permission_denied", failureCode(error.TailscalePermissionDenied));
+    try std.testing.expectEqualStrings("tailscale_funnel_enabled", failureCode(error.TailscaleFunnelEnabled));
+    try std.testing.expectEqualStrings("tailscale_timeout", failureCode(error.TailscaleTimedOut));
+    try std.testing.expectEqualStrings("no_internet", failureCode(error.NoInternet));
+    try std.testing.expectEqualStrings("gateway_failed", failureCode(error.SystemctlFailed));
+    try std.testing.expectEqualStrings("gateway_timeout", failureCode(error.GatewayStartupTimedOut));
+    try std.testing.expectEqualStrings("public_endpoint_unreachable", failureCode(error.PublicGatewayStartupTimedOut));
     try std.testing.expectEqualStrings("unsupported_platform", failureCode(error.UnsupportedPlatform));
     try std.testing.expectEqualStrings("failed", failureCode(error.OutOfMemory));
     const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, UninstallResult{ .tailscale_cleanup = .not_owned }, .{});
@@ -1687,20 +2305,310 @@ test "JSON failures map setup blockers to stable codes" {
     , encoded);
 }
 
-test "public readiness requires the frozen runtime metadata" {
+test "public readiness requires the frozen runtime metadata and matching runtime ID" {
     const origin = "https://runtime.tail.ts.net";
+    const expected_id = "0123456789abcdef0123456789abcdef";
     const valid =
         \\{"access_protocol_version":1,"runtime_id":"0123456789abcdef0123456789abcdef","instance_id":"00112233445566778899aabbccddeeff","https_url":"https://runtime.tail.ts.net","wss_url":"wss://runtime.tail.ts.net/ws","capabilities":["access.pair.v1"]}
     ;
-    try std.testing.expect(runtimeMetadataMatches(std.testing.allocator, valid, origin));
-    try std.testing.expect(!runtimeMetadataMatches(std.testing.allocator, valid, "https://other.tail.ts.net"));
+    try std.testing.expect(runtimeMetadataMatches(std.testing.allocator, valid, origin, expected_id));
+    try std.testing.expect(!runtimeMetadataMatches(std.testing.allocator, valid, origin, "fedcba9876543210fedcba9876543210"));
+    try std.testing.expect(!runtimeMetadataMatches(std.testing.allocator, valid, "https://other.tail.ts.net", expected_id));
     try std.testing.expect(!runtimeMetadataMatches(std.testing.allocator,
         \\{"access_protocol_version":1,"runtime_id":"0123456789abcdef0123456789abcdef","instance_id":"00112233445566778899aabbccddeeff","https_url":"https://runtime.tail.ts.net","wss_url":"wss://runtime.tail.ts.net/ws","capabilities":[]}
-    , origin));
+    , origin, expected_id));
     // Current gateways also advertise idempotent exchange and approval pairing.
     try std.testing.expect(runtimeMetadataMatches(std.testing.allocator,
         \\{"access_protocol_version":1,"runtime_id":"0123456789abcdef0123456789abcdef","instance_id":"00112233445566778899aabbccddeeff","https_url":"https://runtime.tail.ts.net","wss_url":"wss://runtime.tail.ts.net/ws","capabilities":["access.pair.v1","access.pair.idempotent.v1","access.pair.request.v1"]}
-    , origin));
+    , origin, expected_id));
+}
+
+test "macOS launchd lifecycle writes chosen port into plist, enables/bootstraps, and uninstalls cleanly" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const unit_dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(unit_dir);
+
+    const FakeLaunchctl = struct {
+        calls: [8][64]u8 = undefined,
+        call_lens: [8]usize = @splat(0),
+        count: usize = 0,
+        bootout_code: u8 = 3, // ESRCH when not previously loaded
+
+        fn run(ctx: *anyopaque, a: std.mem.Allocator, argv: []const []const u8) !tailscale.CommandResult {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const joined = try std.mem.join(a, " ", argv);
+            defer a.free(joined);
+            if (self.count < self.calls.len) {
+                const n = @min(joined.len, self.calls[self.count].len);
+                @memcpy(self.calls[self.count][0..n], joined[0..n]);
+                self.call_lens[self.count] = n;
+                self.count += 1;
+            }
+            const code: u8 = if (argv.len >= 2 and std.mem.eql(u8, argv[1], "bootout"))
+                self.bootout_code
+            else if (argv.len >= 2 and std.mem.eql(u8, argv[1], "print"))
+                1
+            else
+                0;
+            return .{ .code = code, .stdout = try a.dupe(u8, ""), .stderr = try a.dupe(u8, "") };
+        }
+    };
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fake: FakeLaunchctl = .{};
+    const runner: tailscale.Runner = .{ .context = &fake, .run_fn = FakeLaunchctl.run };
+    const artifacts: service.ArtifactPaths = .{
+        .server = "/Applications/Verde.app/Contents/MacOS/verde-server",
+        .daemon = "/Applications/Verde.app/Contents/MacOS/verde-daemon",
+        .web = "/Applications/Verde.app/Contents/MacOS/verde-web",
+        .static_dir = "/Applications/Verde.app/Contents/Resources/web",
+        .provider_bridge = "/Applications/Verde.app/Contents/Resources/provider_bridge.mjs",
+    };
+
+    // Turn on with a non-default free port (6784) when 6783 was taken.
+    try activateMacosDesktopGateway(
+        std.testing.io,
+        a,
+        runner,
+        501,
+        unit_dir,
+        artifacts,
+        "/Users/alice/Library/Application Support/verde/Native",
+        "/Users/alice/Library/Application Support/verde/web/token",
+        6784,
+        "https://mac.tail1.ts.net",
+    );
+    try std.testing.expectEqual(@as(usize, 3), fake.count);
+    try std.testing.expectEqualStrings("launchctl bootout gui/501/dev.verde.desktop.web", fake.calls[0][0..fake.call_lens[0]]);
+    try std.testing.expectEqualStrings("launchctl enable gui/501/dev.verde.desktop.web", fake.calls[1][0..fake.call_lens[1]]);
+    try std.testing.expect(std.mem.startsWith(u8, fake.calls[2][0..fake.call_lens[2]], "launchctl bootstrap gui/501 "));
+
+    // Plist persists RunAtLoad, KeepAlive, and the chosen port 6784 across reboots.
+    const plist_bytes = try tmp.dir.readFileAlloc(std.testing.io, desktop_gateway.PLIST, a, .limited(64 * 1024));
+    try std.testing.expect(std.mem.indexOf(u8, plist_bytes, "<key>RunAtLoad</key><true/>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plist_bytes, "<key>KeepAlive</key><true/>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plist_bytes, "<string>--port</string>\n<string>6784</string>") != null);
+    const parsed = (try desktop_gateway.readLaunchdUnit(std.testing.io, a, unit_dir)).?;
+    try std.testing.expectEqual(@as(u16, 6784), parsed.port);
+
+    // Turning off boots out the agent and deletes the plist.
+    fake.count = 0;
+    fake.bootout_code = 0;
+    try deactivateMacosDesktopGateway(std.testing.io, a, runner, 501, unit_dir);
+    try std.testing.expectEqual(@as(usize, 1), fake.count);
+    try std.testing.expectEqualStrings("launchctl bootout gui/501/dev.verde.desktop.web", fake.calls[0][0..fake.call_lens[0]]);
+    try std.testing.expect((try desktop_gateway.readLaunchdUnit(std.testing.io, a, unit_dir)) == null);
+}
+
+test "desktopUninstall verifies service stopped, not enabled at login, nothing in Tailscale points at port, and isolates second data folder" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const FakeOffRunner = struct {
+        serve_json: []const u8 = "{}",
+        service_still_active: bool = false,
+        service_still_enabled: bool = false,
+        touched_main_unit: bool = false,
+
+        fn run(ctx: *anyopaque, alloc: std.mem.Allocator, argv: []const []const u8) !tailscale.CommandResult {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (argv.len >= 3 and std.mem.eql(u8, argv[0], "systemctl")) {
+                const sub = argv[2];
+                const unit = if (argv.len >= 4) argv[argv.len - 1] else "";
+                if (std.mem.eql(u8, unit, desktop_gateway.DEFAULT_UNIT) and !std.mem.eql(u8, sub, "daemon-reload")) {
+                    self.touched_main_unit = true;
+                }
+                if (std.mem.eql(u8, sub, "is-active")) {
+                    return .{ .code = if (self.service_still_active) 0 else 3, .stdout = try alloc.dupe(u8, ""), .stderr = try alloc.dupe(u8, "") };
+                }
+                if (std.mem.eql(u8, sub, "is-enabled")) {
+                    return .{ .code = if (self.service_still_enabled) 0 else 1, .stdout = try alloc.dupe(u8, ""), .stderr = try alloc.dupe(u8, "") };
+                }
+                return .{ .code = 0, .stdout = try alloc.dupe(u8, ""), .stderr = try alloc.dupe(u8, "") };
+            }
+            if (argv.len >= 2 and std.mem.eql(u8, argv[0], "tailscale") and std.mem.eql(u8, argv[1], "status")) {
+                return .{
+                    .code = 0,
+                    .stdout = try alloc.dupe(u8, "{\"BackendState\":\"Running\",\"Self\":{\"DNSName\":\"box.ts.net.\",\"Online\":true}}"),
+                    .stderr = try alloc.dupe(u8, ""),
+                };
+            }
+            if (argv.len >= 5 and std.mem.eql(u8, argv[0], "tailscale") and std.mem.eql(u8, argv[4], "serve-config")) {
+                const resp = try std.fmt.allocPrint(alloc, "HTTP/1.1 200 OK\r\nEtag: \"e1\"\r\nContent-Length: {d}\r\n\r\n{s}", .{ self.serve_json.len, self.serve_json });
+                return .{ .code = 0, .stdout = resp, .stderr = try alloc.dupe(u8, "") };
+            }
+            return .{ .code = 0, .stdout = try alloc.dupe(u8, ""), .stderr = try alloc.dupe(u8, "") };
+        }
+    };
+
+    const NoListener = struct {
+        fn probe(_: ?*anyopaque, _: u16) anyerror!?desktop_gateway.Listener {
+            return null;
+        }
+    };
+    var dummy: u8 = 0;
+    const no_listener: desktop_gateway.ListenerProbe = .{ .context = &dummy, .probe_fn = NoListener.probe };
+
+    // Case 1: Service manager refuses to stop the service (still active) -> refuses to say Off.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+        const unit_dir = try std.fs.path.join(a, &.{ root, "units" });
+        const state_dir = try std.fs.path.join(a, &.{ root, "state" });
+        const data_dir = try std.fs.path.join(a, &.{ root, "data" });
+        try std.Io.Dir.cwd().createDirPath(std.testing.io, unit_dir);
+        try std.Io.Dir.cwd().createDirPath(std.testing.io, state_dir);
+        try desktop_gateway.writeState(std.testing.io, a, state_dir, .{
+            .unit = desktop_gateway.DEFAULT_UNIT,
+            .gateway_port = 6783,
+            .data_dir = data_dir,
+            .token_file = "/tmp/t",
+            .active_version = "1",
+            .active_root = "/opt/v",
+        });
+        var fake: FakeOffRunner = .{ .service_still_active = true };
+        try std.testing.expectError(error.ServiceStillRunning, desktopUninstallWithRunner(
+            std.testing.io,
+            std.testing.allocator,
+            a,
+            .{ .context = &fake, .run_fn = FakeOffRunner.run },
+            data_dir,
+            data_dir,
+            unit_dir,
+            state_dir,
+            0,
+            no_listener,
+            null,
+        ));
+    }
+
+    // Case 2: Hand-made Tailscale entry (verde_owned = false) still points at Verde's port -> refuses Off with TailscaleExternalPublishRemains.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+        const unit_dir = try std.fs.path.join(a, &.{ root, "units" });
+        const state_dir = try std.fs.path.join(a, &.{ root, "state" });
+        const data_dir = try std.fs.path.join(a, &.{ root, "data" });
+        try std.Io.Dir.cwd().createDirPath(std.testing.io, unit_dir);
+        try std.Io.Dir.cwd().createDirPath(std.testing.io, state_dir);
+        try desktop_gateway.writeState(std.testing.io, a, state_dir, .{
+            .unit = desktop_gateway.DEFAULT_UNIT,
+            .gateway_port = 6783,
+            .data_dir = data_dir,
+            .token_file = "/tmp/t",
+            .active_version = "1",
+            .active_root = "/opt/v",
+        });
+        var fake: FakeOffRunner = .{
+            .serve_json = "{\"TCP\":{\"443\":{\"HTTPS\":true}},\"Web\":{\"box.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:6783\"}}}}}",
+        };
+        try std.testing.expectError(error.TailscaleExternalPublishRemains, desktopUninstallWithRunner(
+            std.testing.io,
+            std.testing.allocator,
+            a,
+            .{ .context = &fake, .run_fn = FakeOffRunner.run },
+            data_dir,
+            data_dir,
+            unit_dir,
+            state_dir,
+            0,
+            no_listener,
+            null,
+        ));
+        // Once the hand-made entry is removed, Check again succeeds and says Off!
+        fake.serve_json = "{}";
+        const res = try desktopUninstallWithRunner(
+            std.testing.io,
+            std.testing.allocator,
+            a,
+            .{ .context = &fake, .run_fn = FakeOffRunner.run },
+            data_dir,
+            data_dir,
+            unit_dir,
+            state_dir,
+            0,
+            no_listener,
+            null,
+        );
+        try std.testing.expectEqual(tailscale.Cleanup.missing, res);
+    }
+
+    // Case 2b: No tailscale-serve.json and no desktop-gateway.json, ONLY saved fallback_gateway_port -> STILL checks Tailscale and refuses false Off!
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+        const unit_dir = try std.fs.path.join(a, &.{ root, "units" });
+        const state_dir = try std.fs.path.join(a, &.{ root, "state" });
+        const data_dir = try std.fs.path.join(a, &.{ root, "data" });
+        try std.Io.Dir.cwd().createDirPath(std.testing.io, unit_dir);
+        try std.Io.Dir.cwd().createDirPath(std.testing.io, state_dir);
+        var fake: FakeOffRunner = .{
+            .serve_json = "{\"TCP\":{\"443\":{\"HTTPS\":true}},\"Web\":{\"box.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:6783\"}}}}}",
+        };
+        try std.testing.expectError(error.TailscaleExternalPublishRemains, desktopUninstallWithRunner(
+            std.testing.io,
+            std.testing.allocator,
+            a,
+            .{ .context = &fake, .run_fn = FakeOffRunner.run },
+            data_dir,
+            data_dir,
+            unit_dir,
+            state_dir,
+            6783,
+            no_listener,
+            null,
+        ));
+    }
+
+    // Case 3: Turning off in a second data folder NEVER touches main Verde's unit file or Tailscale entry!
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+        const unit_dir = try std.fs.path.join(a, &.{ root, "units" });
+        const main_data = try std.fs.path.join(a, &.{ root, "main" });
+        const second_data = try std.fs.path.join(a, &.{ root, "second" });
+        const second_state = try std.fs.path.join(a, &.{ root, "state-second" });
+        try std.Io.Dir.cwd().createDirPath(std.testing.io, unit_dir);
+        try std.Io.Dir.cwd().createDirPath(std.testing.io, second_state);
+        const main_unit_text = try desktop_gateway.unitAlloc(a, .{
+            .server = "/opt/v/bin/verde-server",
+            .daemon = "/opt/v/bin/verde-daemon",
+            .web = "/opt/v/bin/verde-web",
+            .static_dir = "/opt/v/share/verde/web",
+            .provider_bridge = "/opt/v/share/verde/provider_bridge.mjs",
+        }, main_data, "/tmp/main-tok", 6783, "https://box.ts.net");
+        try service.writeAtomic(std.testing.io, unit_dir, desktop_gateway.DEFAULT_UNIT, main_unit_text, 0o600);
+
+        var fake: FakeOffRunner = .{
+            .serve_json = "{\"TCP\":{\"443\":{\"HTTPS\":true}},\"Web\":{\"box.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:6783\"}}}}}",
+        };
+        _ = try desktopUninstallWithRunner(
+            std.testing.io,
+            std.testing.allocator,
+            a,
+            .{ .context = &fake, .run_fn = FakeOffRunner.run },
+            second_data,
+            main_data,
+            unit_dir,
+            second_state,
+            0,
+            no_listener,
+            null,
+        );
+        // Main Verde's unit file was never touched and still exists!
+        try std.testing.expect(!fake.touched_main_unit);
+        const main_unit_path = try std.fs.path.join(a, &.{ unit_dir, desktop_gateway.DEFAULT_UNIT });
+        _ = try std.Io.Dir.cwd().statFile(std.testing.io, main_unit_path, .{});
+    }
 }
 
 /// Comptime replacement for the `**` string repetition removed in Zig 0.17.
@@ -1712,4 +2620,373 @@ fn repeatString(comptime s: []const u8, comptime n: usize) *const [s.len * n:0]u
         break :blk buf;
     };
     return &repeated;
+}
+
+const RcWorld = struct {
+    serve: []const u8,
+    dns: []const u8 = "box.ts.net",
+    fn run(ctx: *anyopaque, alloc: std.mem.Allocator, argv: []const []const u8) !tailscale.CommandResult {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        const e = try alloc.dupe(u8, "");
+        if (std.mem.eql(u8, argv[0], "systemctl")) return .{ .code = if (argv.len > 2 and std.mem.startsWith(u8, argv[2], "is-")) 3 else 0, .stdout = try alloc.dupe(u8, ""), .stderr = e };
+        if (std.mem.eql(u8, argv[1], "version")) return .{ .code = 0, .stdout = try alloc.dupe(u8, "1.92.0"), .stderr = e };
+        if (std.mem.eql(u8, argv[1], "status")) return .{ .code = 0, .stdout = try std.fmt.allocPrint(alloc, "{{\"BackendState\":\"Running\",\"Self\":{{\"DNSName\":\"{s}.\",\"Online\":true}},\"CertDomains\":[\"{s}\"]}}", .{ self.dns, self.dns }), .stderr = e };
+        return .{ .code = 0, .stdout = try std.fmt.allocPrint(alloc, "HTTP/1.1 200 OK\r\nEtag: \"e1\"\r\nContent-Length: {d}\r\n\r\n{s}", .{ self.serve.len, self.serve }), .stderr = e };
+    }
+    fn denied(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8) anyerror![]u8 {
+        return error.TailscalePermissionDenied;
+    }
+    fn none(_: ?*anyopaque, _: u16) anyerror!?desktop_gateway.Listener {
+        return null;
+    }
+    fn offDetailed(self: *RcWorld, a: std.mem.Allocator, dir: []const u8, port: u16, failed_https: *u16, failed_gw: *u16) !tailscale.Cleanup {
+        var d: u8 = 0;
+        return desktopUninstallWithRunnerDetailed(std.testing.io, std.testing.allocator, a, .{ .context = self, .run_fn = RcWorld.run, .cas_fn = RcWorld.denied }, "/d", "/d", dir, dir, port, .{ .context = &d, .probe_fn = none }, failed_https, failed_gw);
+    }
+};
+
+test "desktopUninstall reports actual old entry gateway port on permission denied after port change" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    const ours = "{\"TCP\":{\"443\":{\"HTTPS\":true}},\"Web\":{\"box.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:6783\"}}}}}";
+    var w: RcWorld = .{ .serve = ours };
+    const r: tailscale.Runner = .{ .context = &w, .run_fn = RcWorld.run, .cas_fn = RcWorld.denied };
+
+    // G1: 6783 was taken, Verde wants 6784, change is refused; note records 6784 with previous 6783.
+    const prior: tailscale.OwnedPrior = .{ .origin = "https://box.ts.net", .target = "http://127.0.0.1:6783", .https_port = 443 };
+    var p = try tailscale.prepareAutoPort(std.testing.allocator, r, 6784, 443, prior);
+    defer p.deinit();
+    try std.testing.expectError(error.TailscalePermissionDenied, tailscale.apply(std.testing.allocator, r, &p));
+    try std.testing.expect(!p.current_already_matches);
+    try tailscale.writeRequestedIntent(std.testing.io, std.testing.allocator, dir, p, prior);
+
+    var failed_https: u16 = 0;
+    var failed_gw: u16 = 0;
+    try std.testing.expectError(error.TailscalePermissionDenied, w.offDetailed(a, dir, 6784, &failed_https, &failed_gw));
+    try std.testing.expectEqual(@as(u16, 443), failed_https);
+    try std.testing.expectEqual(@as(u16, 6783), failed_gw);
+
+    // G2: administrator removed it -> Off is honest.
+    w.serve = "{}";
+    try std.testing.expectEqual(tailscale.Cleanup.missing, try w.offDetailed(a, dir, 6784, &failed_https, &failed_gw));
+
+    // G3: renamed computer with closed TCP port & dead old entry -> Off succeeds; open TCP port -> refuses false Off.
+    w.dns = "new.ts.net";
+    w.serve = "{\"Web\":{\"box.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:6783\"}}}}}";
+    _ = try w.offDetailed(a, dir, 6783, &failed_https, &failed_gw);
+    w.serve = ours;
+    try std.testing.expectError(error.TailscaleExternalPublishRemains, w.offDetailed(a, dir, 6783, &failed_https, &failed_gw));
+
+    // G4: another app's path + Funnel on 443 -> server automatically chooses 8443.
+    w.dns = "box.ts.net";
+    w.serve = "{\"TCP\":{\"443\":{\"HTTPS\":true}},\"Web\":{\"box.ts.net:443\":{\"Handlers\":{\"/notes\":{\"Proxy\":\"http://127.0.0.1:3000\"}}}},\"AllowFunnel\":{\"box.ts.net:443\":true}}";
+    var q = try tailscale.prepareAutoPort(std.testing.allocator, r, 6783, 443, null);
+    defer q.deinit();
+    try std.testing.expectEqual(@as(u16, 8443), q.https_port);
+}
+
+test "desktop Off leaves standalone verde-server entry alone and handles legacy v0.1.140 upgrades safely" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const CasWorld = struct {
+        serve: []const u8,
+        changed: usize = 0,
+        fn run(ctx: *anyopaque, alloc: std.mem.Allocator, argv: []const []const u8) !tailscale.CommandResult {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            var w: RcWorld = .{ .serve = self.serve };
+            return RcWorld.run(&w, alloc, argv);
+        }
+        fn cas(ctx: *anyopaque, alloc: std.mem.Allocator, _: []const u8, _: []const u8) anyerror![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.changed += 1;
+            self.serve = "{}";
+            return alloc.dupe(u8, "e2");
+        }
+    };
+
+    // 1. H2: standalone `verde-server service install --tailscale` (port 7420)
+    //    writes `tailscale-serve.json` with no desktop owner and no desktop-gateway.json.
+    //    Desktop Off must NOT change Tailscale or delete that note.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+        const theirs = "{\"TCP\":{\"443\":{\"HTTPS\":true}},\"Web\":{\"box.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:7420\"}}}}}";
+        var w: CasWorld = .{ .serve = "{}" };
+        const r: tailscale.Runner = .{ .context = &w, .run_fn = CasWorld.run, .cas_fn = CasWorld.cas };
+        var p = try tailscale.prepare(std.testing.allocator, r, 7420, 443);
+        defer p.deinit();
+        _ = try tailscale.writePendingIntent(std.testing.io, std.testing.allocator, dir, p);
+        try tailscale.apply(std.testing.allocator, r, &p);
+        try tailscale.writeIntent(std.testing.io, std.testing.allocator, dir, p);
+        w.serve = theirs;
+        w.changed = 0;
+        var d: u8 = 0;
+        const res = try desktopUninstallWithRunnerDetailed(
+            std.testing.io,
+            std.testing.allocator,
+            a,
+            r,
+            "/home/u/.local/share/verde/Native",
+            "/home/u/.local/share/verde/Native",
+            dir,
+            dir,
+            0,
+            .{ .context = &d, .probe_fn = RcWorld.none },
+            null,
+            null,
+        );
+        try std.testing.expectEqual(tailscale.Cleanup.missing, res);
+        try std.testing.expectEqual(@as(usize, 0), w.changed);
+        // Standalone `tailscale-serve.json` is still intact on disk.
+        var still = (try tailscale.readSavedIntent(std.testing.io, std.testing.allocator, dir)).?;
+        defer still.deinit();
+        try std.testing.expectEqualStrings("http://127.0.0.1:7420", still.value.target);
+    }
+
+    // 2. Legacy v0.1.140 upgrade (CERTAIN): matching `desktop-gateway.json`
+    //    for this data_dir + legacy `tailscale-serve.json` pointing to 6783 ->
+    //    desktop Off cleans it up cleanly.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+        try desktop_gateway.writeState(std.testing.io, a, dir, .{
+            .active_version = "0.1.140",
+            .active_root = "/opt/verde",
+            .data_dir = "/home/u/.local/share/verde/Native",
+            .unit = "verde-web-desktop.service",
+            .gateway_port = 6783,
+            .token_file = "/tmp/tok",
+        });
+        var w: CasWorld = .{ .serve = "{}" };
+        const r: tailscale.Runner = .{ .context = &w, .run_fn = CasWorld.run, .cas_fn = CasWorld.cas };
+        var p = try tailscale.prepare(std.testing.allocator, r, 6783, 443);
+        defer p.deinit();
+        try tailscale.apply(std.testing.allocator, r, &p);
+        try tailscale.writeIntent(std.testing.io, std.testing.allocator, dir, p);
+        w.serve = "{\"TCP\":{\"443\":{\"HTTPS\":true}},\"Web\":{\"box.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:6783\"}}}}}";
+        w.changed = 0;
+        var d: u8 = 0;
+        const res = try desktopUninstallWithRunnerDetailed(
+            std.testing.io,
+            std.testing.allocator,
+            a,
+            r,
+            "/home/u/.local/share/verde/Native",
+            "/home/u/.local/share/verde/Native",
+            dir,
+            dir,
+            6783,
+            .{ .context = &d, .probe_fn = RcWorld.none },
+            null,
+            null,
+        );
+        try std.testing.expectEqual(tailscale.Cleanup.removed, res);
+        try std.testing.expectEqual(@as(usize, 1), w.changed);
+        try std.testing.expect((try tailscale.readSavedIntent(std.testing.io, std.testing.allocator, dir)) == null);
+    }
+
+    // 3. Legacy v0.1.140 upgrade (UNCERTAIN): no `desktop-gateway.json`, only
+    //    unowned `tailscale-serve.json` + saved fallback port 6783 -> touch
+    //    nothing in Tailscale or the shared note, and report ExternalPublishRemains!
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+        var w: CasWorld = .{ .serve = "{}" };
+        const r: tailscale.Runner = .{ .context = &w, .run_fn = CasWorld.run, .cas_fn = CasWorld.cas };
+        var p = try tailscale.prepare(std.testing.allocator, r, 6783, 443);
+        defer p.deinit();
+        try tailscale.apply(std.testing.allocator, r, &p);
+        try tailscale.writeIntent(std.testing.io, std.testing.allocator, dir, p);
+        w.serve = "{\"TCP\":{\"443\":{\"HTTPS\":true}},\"Web\":{\"box.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:6783\"}}}}}";
+        w.changed = 0;
+        var d: u8 = 0;
+        try std.testing.expectError(error.TailscaleExternalPublishRemains, desktopUninstallWithRunnerDetailed(
+            std.testing.io,
+            std.testing.allocator,
+            a,
+            r,
+            "/home/u/.local/share/verde/Native",
+            "/home/u/.local/share/verde/Native",
+            dir,
+            dir,
+            6783,
+            .{ .context = &d, .probe_fn = RcWorld.none },
+            null,
+            null,
+        ));
+        try std.testing.expectEqual(@as(usize, 0), w.changed);
+        var still = (try tailscale.readSavedIntent(std.testing.io, std.testing.allocator, dir)).?;
+        defer still.deinit();
+    }
+}
+
+test "upgrading from v0.1.140 carries desktop switch ownership across start and leaves standalone server untouched" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const CasWorld = struct {
+        serve: []const u8,
+        changed: usize = 0,
+        last_written: []const u8 = "",
+        fn run(ctx: *anyopaque, alloc: std.mem.Allocator, argv: []const []const u8) !tailscale.CommandResult {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            var w: RcWorld = .{ .serve = self.serve };
+            return RcWorld.run(&w, alloc, argv);
+        }
+        fn cas(ctx: *anyopaque, alloc: std.mem.Allocator, _: []const u8, config_json: []const u8) anyerror![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.changed += 1;
+            self.last_written = config_json;
+            self.serve = "{}";
+            return alloc.dupe(u8, "e2");
+        }
+    };
+
+    // Case A: Switch was On in v0.1.140 -> legacy `tailscale-serve.json` + matching `desktop-gateway.json`.
+    // Update starts (`prepareAutoPort` returns `.matching` with `claim_owned = true`) ->
+    // writes `desktop-tailscale-serve.json` with `verde_owned = true` -> Off really removes it!
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+        const data_dir = "/home/u/.local/share/verde/Native";
+        try desktop_gateway.writeState(std.testing.io, a, dir, .{
+            .active_version = "0.1.140",
+            .active_root = "/opt/verde",
+            .data_dir = data_dir,
+            .unit = "verde-web-desktop.service",
+            .gateway_port = 6783,
+            .token_file = "/tmp/tok",
+        });
+        var w: CasWorld = .{ .serve = "{}" };
+        const r: tailscale.Runner = .{ .context = &w, .run_fn = CasWorld.run, .cas_fn = CasWorld.cas };
+        // Legacy v0.1.140 wrote `tailscale-serve.json` (no `desktop-tailscale-serve.json`).
+        var orig = try tailscale.prepare(std.testing.allocator, r, 6783, 443);
+        defer orig.deinit();
+        try tailscale.apply(std.testing.allocator, r, &orig);
+        try tailscale.writeIntent(std.testing.io, std.testing.allocator, dir, orig);
+        w.serve = "{\"TCP\":{\"443\":{\"HTTPS\":true}},\"Web\":{\"box.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:6783\"}}}}}";
+        w.changed = 0;
+
+        // First post-update start (`prepareAutoPort` carries ownership automatically):
+        const prev_gw = (try desktop_gateway.readState(std.testing.io, a, dir)).value;
+        var saved_desktop = readDesktopSwitchIntent(std.testing.io, std.testing.allocator, dir, prev_gw, data_dir);
+        defer if (saved_desktop) |*item| item.parsed.deinit();
+        try std.testing.expect(saved_desktop != null);
+        const owned_prior: ?tailscale.OwnedPrior = .{
+            .origin = saved_desktop.?.parsed.value.origin,
+            .target = saved_desktop.?.parsed.value.target,
+            .https_port = saved_desktop.?.parsed.value.https_port,
+            .owned_etag = saved_desktop.?.parsed.value.owned_etag,
+            .previous = saved_desktop.?.parsed.value.previous,
+        };
+        var p = try tailscale.prepareAutoPort(std.testing.allocator, r, 6783, 443, owned_prior);
+        defer p.deinit();
+        try std.testing.expectEqual(tailscale.ListenerState.matching, p.state);
+        try std.testing.expect(p.claim_owned);
+        try tailscale.apply(std.testing.allocator, r, &p);
+        try tailscale.writeDesktopIntent(std.testing.io, std.testing.allocator, dir, p);
+        try tailscale.removeIntent(std.testing.io, dir);
+
+        // Verify `desktop-tailscale-serve.json` now records `verde_owned = true`!
+        var migrated = (try tailscale.readDesktopSavedIntent(std.testing.io, std.testing.allocator, dir)).?;
+        defer migrated.deinit();
+        try std.testing.expect(migrated.value.verde_owned);
+        try std.testing.expectEqualStrings(tailscale.DESKTOP_OWNER, migrated.value.owner.?);
+
+        // Now user switches Off -> really removes the Tailscale entry!
+        var d: u8 = 0;
+        const res = try desktopUninstallWithRunnerDetailed(
+            std.testing.io,
+            std.testing.allocator,
+            a,
+            r,
+            data_dir,
+            data_dir,
+            dir,
+            dir,
+            6783,
+            .{ .context = &d, .probe_fn = RcWorld.none },
+            null,
+            null,
+        );
+        try std.testing.expectEqual(tailscale.Cleanup.removed, res);
+        try std.testing.expectEqual(@as(usize, 1), w.changed);
+        try std.testing.expect((try tailscale.readDesktopSavedIntent(std.testing.io, std.testing.allocator, dir)) == null);
+    }
+
+    // Case B: Separate `verde-server` (port 7420) owns `tailscale-serve.json`
+    // while desktop gateway is on 6783 -> ownership is NOT certain, so
+    // `prepareAutoPort(..., null)` leaves `claim_owned = false`, `writeDesktopIntent`
+    // writes `verde_owned = false`, and Off leaves BOTH entries and the separate
+    // `verde-server` note untouched while reporting `TailscaleExternalPublishRemains`!
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+        const data_dir = "/home/u/.local/share/verde/Native";
+        try desktop_gateway.writeState(std.testing.io, a, dir, .{
+            .active_version = "0.1.140",
+            .active_root = "/opt/verde",
+            .data_dir = data_dir,
+            .unit = "verde-web-desktop.service",
+            .gateway_port = 6783,
+            .token_file = "/tmp/tok",
+        });
+        var w: CasWorld = .{ .serve = "{}" };
+        const r: tailscale.Runner = .{ .context = &w, .run_fn = CasWorld.run, .cas_fn = CasWorld.cas };
+        var standalone = try tailscale.prepare(std.testing.allocator, r, 7420, 443);
+        defer standalone.deinit();
+        try tailscale.apply(std.testing.allocator, r, &standalone);
+        try tailscale.writeIntent(std.testing.io, std.testing.allocator, dir, standalone);
+        w.serve = "{\"TCP\":{\"443\":{\"HTTPS\":true},\"8443\":{\"HTTPS\":true}},\"Web\":{\"box.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:7420\"}}},\"box.ts.net:8443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:6783\"}}}}}";
+        w.changed = 0;
+
+        const prev_gw = (try desktop_gateway.readState(std.testing.io, a, dir)).value;
+        var saved_desktop = readDesktopSwitchIntent(std.testing.io, std.testing.allocator, dir, prev_gw, data_dir);
+        defer if (saved_desktop) |*item| item.parsed.deinit();
+        try std.testing.expect(saved_desktop == null);
+
+        var p = try tailscale.prepareAutoPort(std.testing.allocator, r, 6783, 8443, null);
+        defer p.deinit();
+        try std.testing.expectEqual(tailscale.ListenerState.matching, p.state);
+        try std.testing.expect(!p.claim_owned);
+        try tailscale.writeDesktopIntent(std.testing.io, std.testing.allocator, dir, p);
+
+        var desk_note = (try tailscale.readDesktopSavedIntent(std.testing.io, std.testing.allocator, dir)).?;
+        defer desk_note.deinit();
+        try std.testing.expect(!desk_note.value.verde_owned);
+
+        var d: u8 = 0;
+        try std.testing.expectError(error.TailscaleExternalPublishRemains, desktopUninstallWithRunnerDetailed(
+            std.testing.io,
+            std.testing.allocator,
+            a,
+            r,
+            data_dir,
+            data_dir,
+            dir,
+            dir,
+            6783,
+            .{ .context = &d, .probe_fn = RcWorld.none },
+            null,
+            null,
+        ));
+        try std.testing.expectEqual(@as(usize, 0), w.changed);
+        var still_standalone = (try tailscale.readSavedIntent(std.testing.io, std.testing.allocator, dir)).?;
+        defer still_standalone.deinit();
+        try std.testing.expectEqualStrings("http://127.0.0.1:7420", still_standalone.value.target);
+    }
 }

@@ -41,6 +41,10 @@ pub const Options = struct {
     /// Remote access for the desktop app's own data dir: a gateway service
     /// only (the app owns the daemon). See desktop_gateway.zig.
     desktop: bool = false,
+    /// Passed by the desktop app only right after a narrow elevated
+    /// `tailscale serve --bg` added Verde's own entry so `tailscale-serve.json`
+    /// records `verde_owned = true`.
+    tailscale_owned: bool = false,
     headless: bool = false,
     install_service: bool = false,
     control_plane_url: ?[]const u8 = null,
@@ -69,6 +73,8 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !Options {
             options.tailscale = true;
         } else if (std.mem.eql(u8, arg, "--desktop") and (command == .serve or command == .service_uninstall)) {
             options.desktop = true;
+        } else if (std.mem.eql(u8, arg, "--tailscale-owned") and command == .serve) {
+            options.tailscale_owned = true;
         } else if (std.mem.eql(u8, arg, "--headless") and isConnectAuth(command)) {
             options.headless = true;
         } else if (std.mem.eql(u8, arg, "--install-service") and command == .connect) {

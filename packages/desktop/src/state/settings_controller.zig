@@ -270,6 +270,9 @@ pub fn hookSuccessNotice(kind: HookKind, installed: bool) []const u8 {
 pub const State = struct {
     phone: @import("phone_pairing.zig").State = .{},
     remote_access: @import("remote_access.zig").State = .{},
+    /// Tracks window focus edge so returning from Tailscale/browser triggers an
+    /// immediate re-check without modifying main.zig.
+    last_window_focused: bool = true,
     /// Settings > Usage: plan limits from the local daemon's `providers.usage`.
     usage: @import("provider_usage.zig").State = .{},
     mcp_onboarding_visible: bool = false,
@@ -614,7 +617,12 @@ pub fn selectSettingsCategory(self: anytype, category: Category) void {
         // Install/sign-in state changes outside Verde; refresh it when the page opens.
         if (category == .providers) self.startProviderReadinessCheck();
     }
-    if (category == .connections) self.settings_controller.phone.start(self.storage.pref_path, .list, null) else self.settings_controller.phone.close();
+    if (category == .connections) {
+        self.settings_controller.phone.start(self.storage.pref_path, .list, null);
+    } else {
+        self.settings_controller.phone.close();
+        self.settings_controller.remote_access.cancelPairWait();
+    }
     // The daemon caches for a minute, so reopening the page is cheap.
     if (category == .usage) self.settings_controller.usage.start(self.storage.pref_path, false);
     closeSettingsDropdowns(self);
@@ -698,6 +706,7 @@ pub fn cancelSettingsModal(self: anytype) void {
 
 pub fn closeSettingsPanel(self: anytype) void {
     self.settings_controller.phone.close();
+    self.settings_controller.remote_access.cancelPairWait();
     if (self.settings_controller.modal_closing) return;
     if (self.runtime_connections.wizard_open) self.cancelRuntimeConnectionWizard();
     beginSettingsModalClose(self);
@@ -1792,9 +1801,18 @@ pub fn startAutomaticUpdateCheck(self: anytype) void {
 }
 
 pub fn pollUpdateCheck(self: anytype) void {
-    if (self.settings_controller.phone.poll(@import("platform_runtime").unixTimestampMs())) self.markDirty();
+    const now_ms = @import("platform_runtime").unixTimestampMs();
+    const machines_visible = self.settings_controller.modal_visible and self.settings_controller.active_category == .connections;
+    const focused = self.window_input_focus;
+    const gained_focus = focused and !self.settings_controller.last_window_focused;
+    self.settings_controller.last_window_focused = focused;
+    if (gained_focus) {
+        if (self.settings_controller.remote_access.onWindowFocusGained(self.storage.pref_path)) self.markDirty();
+        self.settings_controller.phone.onWindowFocusGained(self.storage.pref_path, machines_visible, now_ms);
+    }
+    if (self.settings_controller.phone.poll(now_ms, machines_visible)) self.markDirty();
     const usage_visible = self.settings_controller.modal_visible and self.settings_controller.active_category == .usage;
-    if (self.settings_controller.usage.poll(@import("platform_runtime").unixTimestampMs(), usage_visible)) self.markDirty();
+    if (self.settings_controller.usage.poll(now_ms, usage_visible)) self.markDirty();
     pollRemoteAccess(self);
     const previous = self.settings_controller.update.status;
     self.settings_controller.update.poll();
@@ -1807,8 +1825,9 @@ fn pollRemoteAccess(self: anytype) void {
     const controller = &self.settings_controller;
     if (controller.remote_access.poll()) self.markDirty();
     // The gateway serves this desktop's own daemon, so paired devices stay
-    // listed; only the origin phones are given changes.
-    if (controller.phone.useRemoteAccess(controller.remote_access.origin())) self.markDirty();
+    // listed; only the origin phones are given changes. Keeping the active QR
+    // across a single missed check prevents transient blips from wiping it.
+    if (controller.phone.useRemoteAccessState(controller.remote_access.origin(), controller.remote_access.originKeepingRecheck())) self.markDirty();
 }
 
 /// Copies a finished package-ownership probe into the settings fields.
