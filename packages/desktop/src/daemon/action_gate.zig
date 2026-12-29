@@ -462,6 +462,13 @@ pub fn commandRefusal(arena: std.mem.Allocator, caller: Caller, command: Command
     return try askRefusal(arena, caller, command.act, command.tool);
 }
 
+/// Why a tool call that reached the daemon isn't done: it has no yes left there.
+pub fn unansweredRefusal(arena: std.mem.Allocator, caller: Caller, command: Commanded) error{OutOfMemory}![]const u8 {
+    const tool = command.tool orelse return askRefusal(arena, caller, command.act, null);
+    if (!canBeAsked(caller)) return askRefusal(arena, caller, command.act, null);
+    return std.fmt.allocPrint(arena, "The user hasn't said yes to exactly this, so nothing was done. Use Verde's tool {s}: Verde then asks the user, and each yes counts for one call.", .{tool});
+}
+
 /// Why a supervised agent's words don't go into a chat with full access.
 pub fn writeRefusal(arena: std.mem.Allocator, caller: Caller) error{OutOfMemory}![]const u8 {
     return askRefusal(arena, caller, .write_chat, if (caller.who == .command) "send_chat_message" else null);

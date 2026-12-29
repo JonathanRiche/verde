@@ -67,6 +67,10 @@ result's `access_mode` says what the chat got, and `access_note` why.
     the command, the files, the message. An Enter right after an approved text
     belongs to it. If the command of a process changes while you are asked,
     Verde asks again.
+  - The background service remembers your yes with the turn. A schedule, a
+    message or text for one of its terminals goes through only as the request
+    showed it, and uses that yes up. The same call once more asks again, and what
+    is left ends with the turn.
   - For a message, the request also names a new name for the chat, another folder
     and other settings than the chat's own. If it has a field that Verde can't
     explain, you can only say no. The chat has the name you know there: a name

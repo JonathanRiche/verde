@@ -1911,16 +1911,17 @@ const PendingApproval = struct {
 const Gives = union(enum) {
     /// What a yes about a page covers from then on.
     page: PageQuestion,
-    /// The very message that was shown, once.
-    message: tool_yes.Digest,
-    /// One Enter in this terminal, for the text before it.
-    enter: []const u8,
+    /// The very request that was shown, once.
+    request: tool_yes.Digest,
+    /// A text in this terminal, and one Enter after it. `request` is null where
+    /// the app types it.
+    text: struct { terminal: []const u8, request: ?tool_yes.Digest },
 
     fn dupe(self: Gives, arena: std.mem.Allocator) error{OutOfMemory}!Gives {
         return switch (self) {
             .page => |page| .{ .page = .{ .whole = page.whole, .yes = try page.yes.dupe(arena) } },
-            .message => self,
-            .enter => |terminal| .{ .enter = try arena.dupe(u8, terminal) },
+            .request => self,
+            .text => |text| .{ .text = .{ .terminal = try arena.dupe(u8, text.terminal), .request = text.request } },
         };
     }
 };
@@ -2433,9 +2434,11 @@ const ChatTurn = struct {
     /// The sites the person said yes to. Ends with the turn, and with every
     /// message from somebody else that joins it.
     page_yes: page_yes.Given = .{},
-    /// Messages the person said yes to that weren't sent yet.
-    messages_yes: std.ArrayList(tool_yes.Digest) = .empty,
-    enter_yes: ?struct { terminal: []u8, at_ms: i64 } = null,
+    /// Requests the person said yes to that haven't come yet. Each is there once
+    /// for every yes.
+    requests_yes: std.ArrayList(struct { digest: tool_yes.Digest, at_ms: i64 }) = .empty,
+    /// `here`: the card said which of the daemon's own terminals it is.
+    enter_yes: ?struct { terminal: []u8, here: bool, at_ms: i64 } = null,
     /// Ids of questions that such a yes answered before they were shown, until
     /// their calls look.
     answered_by_site: std.ArrayList([]u8) = .empty,
@@ -2518,7 +2521,7 @@ const ChatTurn = struct {
         for (self.later_approvals.items) |*approval| approval.deinit(allocator);
         self.later_approvals.deinit(allocator);
         self.page_yes.deinit(allocator);
-        self.messages_yes.deinit(allocator);
+        self.requests_yes.deinit(allocator);
         self.dropEnter();
         for (self.answered_by_site.items) |id| allocator.free(id);
         self.answered_by_site.deinit(allocator);
@@ -2608,7 +2611,7 @@ const ChatTurn = struct {
         for (self.answered_by_site.items) |id| self.allocator.free(id);
         self.answered_by_site.clearRetainingCapacity();
         self.page_yes.clear(self.allocator);
-        self.messages_yes.clearRetainingCapacity();
+        self.requests_yes.clearRetainingCapacity();
         self.dropEnter();
     }
 
@@ -2616,27 +2619,38 @@ const ChatTurn = struct {
     fn rememberYes(self: *ChatTurn, gives: Gives) void {
         switch (gives) {
             .page => |page| self.rememberPageYes(page),
-            .message => |digest| self.messages_yes.append(self.allocator, digest) catch {},
-            .enter => |terminal| {
+            .request => |digest| self.requests_yes.append(self.allocator, .{ .digest = digest, .at_ms = monotonicNowMs() }) catch {},
+            .text => |text| {
+                if (text.request) |digest| self.rememberYes(.{ .request = digest });
                 self.dropEnter();
-                self.enter_yes = .{ .terminal = self.allocator.dupe(u8, terminal) catch return, .at_ms = monotonicNowMs() };
+                self.enter_yes = .{ .terminal = self.allocator.dupe(u8, text.terminal) catch return, .here = text.request != null, .at_ms = monotonicNowMs() };
             },
         }
     }
 
-    fn takeMessageYes(self: *ChatTurn, digest: tool_yes.Digest) bool {
-        for (self.messages_yes.items, 0..) |known, index| if (std.mem.eql(u8, &known, &digest)) {
-            _ = self.messages_yes.swapRemove(index);
-            return true;
-        };
+    /// Uses up one yes to this request.
+    fn takeRequestYes(self: *ChatTurn, digest: tool_yes.Digest) bool {
+        const now = monotonicNowMs();
+        var index: usize = 0;
+        while (index < self.requests_yes.items.len) {
+            const known = self.requests_yes.items[index];
+            const late = now - known.at_ms >= tool_yes.REQUEST_MS;
+            if (!late and !std.mem.eql(u8, &known.digest, &digest)) {
+                index += 1;
+                continue;
+            }
+            _ = self.requests_yes.orderedRemove(index);
+            if (!late) return true;
+        }
         return false;
     }
 
-    /// Whatever goes into a terminal ends it, used or not.
-    fn takeEnterYes(self: *ChatTurn, terminal: []const u8) bool {
+    /// Whatever goes into a terminal ends it, used or not. `here`: the daemon
+    /// itself is to press it.
+    fn takeEnterYes(self: *ChatTurn, terminal: []const u8, here: bool) bool {
         defer self.dropEnter();
         const known = self.enter_yes orelse return false;
-        return std.mem.eql(u8, known.terminal, terminal) and monotonicNowMs() - known.at_ms < tool_yes.ENTER_MS;
+        return (known.here or !here) and std.mem.eql(u8, known.terminal, terminal) and monotonicNowMs() - known.at_ms < tool_yes.ENTER_MS;
     }
 
     fn dropEnter(self: *ChatTurn) void {
@@ -4099,6 +4113,8 @@ pub const Daemon = struct {
             .first = try marks.first.clone(parsed.arena.allocator()),
             .second = if (marks.second) |second| try second.clone(parsed.arena.allocator()) else null,
         } else null;
+        // Only what is found out here says that a yes was used up.
+        if (params == .object) _ = params.object.orderedRemove(tool_yes.TAKEN);
         if (agent != null and std.mem.eql(u8, method, store_protocol.METHOD_STATE_SNAPSHOT_REPLACE))
             return try errorResponseAlloc(self.allocator, id_value, access_level.REFUSAL_CODE, action_gate.WHOLE_STATE);
         // `openerLimit` reads this with the marks of a call that may open something.
@@ -24512,19 +24528,20 @@ fn toolYes(daemon: *Daemon, arena: std.mem.Allocator, agent: ?request_caller.Mar
             else => action_gate.UNCHECKED,
         } };
         const details = try tool_yes.scheduleCard(arena, found.schedule, whoAsks(arena, caller));
-        const call_id = (try askInTurn(daemon, arena, turn_id, .{ .call_id = if (found.schedule.stops) tool_yes.STOP_ID else tool_yes.CALL_ID, .details = details }, null)) orelse return .{ .text = page_yes.GONE };
+        const gives: Gives = .{ .request = (try tool_yes.askedRequest(arena, asked, found.shown)).? };
+        const call_id = (try askInTurn(daemon, arena, turn_id, .{ .call_id = if (found.schedule.stops) tool_yes.STOP_ID else tool_yes.CALL_ID, .details = details }, gives)) orelse return .{ .text = page_yes.GONE };
         return .{ .state = .waits, .exact = true, .turn_id = turn_id, .call_id = call_id, .shown = found.shown };
     }
     var ask = asked;
     if (!try findPlace(daemon, arena, &ask)) return .{ .text = tool_yes.NOT_THERE };
-    var gives: ?Gives = null;
+    const request = try tool_yes.askedRequest(arena, ask, "");
+    var gives: ?Gives = if (request) |digest| .{ .request = digest } else null;
     const types = std.mem.eql(u8, ask.tool, "write_surface_text");
     if (types or std.mem.eql(u8, ask.tool, "send_terminal_key")) {
-        const known = takesEnterYes(daemon, turn_id, ask.at.id);
-        if (known and !types and tool_yes.isEnter(ask.arguments)) return given;
+        if (takesEnterYes(daemon, turn_id, ask.at.id, !types and tool_yes.isEnter(ask.arguments), request)) return given;
         const text = if (types and ask.arguments == .object) jsonString(ask.arguments.object.get("text") orelse .null) else null;
         if (text) |typed| if (tool_yes.leavesEnter(typed)) {
-            gives = .{ .enter = ask.at.id };
+            gives = .{ .text = .{ .terminal = ask.at.id, .request = request } };
         };
     }
     const details = (try tool_yes.card(arena, ask, whoAsks(arena, caller))) orelse return .{ .text = action_gate.UNCHECKED };
@@ -24648,13 +24665,17 @@ fn nobodyToAsk(caller: action_gate.Caller) action_gate.Caller {
     return over;
 }
 
-fn takesEnterYes(daemon: *Daemon, turn_id: []const u8, terminal: []const u8) bool {
+/// Whether this is the Enter after a text the person said yes to. Then the
+/// daemon lets `request`, which presses it, through once.
+fn takesEnterYes(daemon: *Daemon, turn_id: []const u8, terminal: []const u8, is_enter: bool, request: ?tool_yes.Digest) bool {
     lockDaemon(daemon);
     defer daemon.mutex.unlock();
     const turn = daemon.findChatTurn(turn_id) orelse return false;
     lockTurn(turn);
     defer turn.mutex.unlock();
-    return !turn.approvalsOver() and turn.takeEnterYes(terminal);
+    if (turn.approvalsOver() or !turn.takeEnterYes(terminal, request != null) or !is_enter) return false;
+    if (request) |digest| turn.rememberYes(.{ .request = digest });
+    return true;
 }
 
 /// Adds what the daemon knows of the terminal or workspace. False when
@@ -24663,6 +24684,8 @@ fn findPlace(daemon: *Daemon, arena: std.mem.Allocator, ask: *tool_yes.Ask) !boo
     const at = &ask.at;
     for ([_][]const u8{ "write_surface_text", "send_terminal_key" }) |name| if (std.mem.eql(u8, name, ask.tool)) {
         if (at.id.len == 0) return false;
+        // Where the daemon types itself, it says itself which terminal that is.
+        if (tool_yes.sessionOf(ask.arguments)) |session| at.* = .{ .id = session, .kind = "terminal" };
         lockDaemon(daemon);
         defer daemon.mutex.unlock();
         // The app may show one that isn't the daemon's.
@@ -24789,11 +24812,21 @@ fn supervisedWorkRefusal(daemon: *Daemon, arena: std.mem.Allocator, id_value: st
     if (params.* == .object) for ([_][]const u8{ "chat.turn.steer", "chat.followup" }) |name| {
         if (std.mem.eql(u8, name, method)) try params.object.put(arena, action_gate.FROM_AGENT, .{ .bool = true });
     };
-    // For a tool the bridge has asked.
-    if (!marks.says("via_mcp")) if (action_gate.daemonCommand(method)) |commanded| {
+    if (action_gate.daemonCommand(method)) |commanded| if (!marks.says("via_mcp")) {
         var caller = try toolCaller(daemon, arena, marks);
         if (caller.who != .over) caller.who = .command;
         return if (try action_gate.commandRefusal(arena, caller, commanded)) |text| try refuse(daemon, id_value, text) else null;
+    } else if (!action_gate.writesIntoChat(method)) {
+        // The bridge asks for a tool (`toolYes`), and the turn knows the answer.
+        const caller = try toolCaller(daemon, arena, marks);
+        if (!caller.supervised) return null;
+        const turn_id = (try askedTurnAlloc(daemon, arena, caller)) orelse
+            return try refuse(daemon, id_value, try action_gate.unansweredRefusal(arena, nobodyToAsk(caller), commanded));
+        const request = (try tool_yes.sentRequest(arena, method, params.*)) orelse
+            return try refuse(daemon, id_value, try action_gate.unansweredRefusal(arena, caller, commanded));
+        if (!takesRequestYes(daemon, turn_id, request)) return try refuse(daemon, id_value, try action_gate.unansweredRefusal(arena, caller, commanded));
+        try params.object.put(arena, tool_yes.TAKEN, .{ .bool = true });
+        return null;
     };
     // Verde passes an answer on as the user's, at the level of the chat that
     // waits. A supervised chat sends it as a message of its own instead.
@@ -24824,7 +24857,7 @@ fn supervisedWorkRefusal(daemon: *Daemon, arena: std.mem.Allocator, id_value: st
     const turn_id = if (for_device) null else try askedTurnAlloc(daemon, arena, caller);
     const remote = std.mem.eql(u8, method, action_gate.REMOTE);
     const question: ?MessageQuestion = if (turn_id) |id| .{ .turn_id = id, .digest = try tool_yes.digest(arena, method, params.*), .agent = action_gate.agentName(caller.provider), .unproven = caller.who != .chat } else null;
-    if (question) |asked| if (takesMessageYes(daemon, asked)) {
+    if (question) |asked| if (takesRequestYes(daemon, asked.turn_id, asked.digest)) {
         // Other things were saved while the person thought about it. That
         // changes nothing about what they said yes to.
         if (params.object.getPtr("mutation")) |mutation| if (mutation.* == .object) {
@@ -25101,7 +25134,7 @@ const MessageQuestion = struct {
     /// the yes. Take no lock before calling.
     fn ask(self: MessageQuestion, daemon: *Daemon, arena: std.mem.Allocator, id_value: std.json.Value, message: tool_yes.Message) ![]u8 {
         const details = try tool_yes.messageCard(arena, message, .{ .agent = self.agent, .unproven = self.unproven });
-        const call_id = (try askInTurn(daemon, arena, self.turn_id, .{ .call_id = tool_yes.CALL_ID, .details = details }, .{ .message = self.digest })) orelse
+        const call_id = (try askInTurn(daemon, arena, self.turn_id, .{ .call_id = tool_yes.CALL_ID, .details = details }, .{ .request = self.digest })) orelse
             return errorResponseAlloc(daemon.allocator, id_value, access_level.REFUSAL_CODE, page_yes.GONE);
         var data: std.json.ObjectMap = .empty;
         try data.put(arena, "turn_id", .{ .string = self.turn_id });
@@ -25110,13 +25143,13 @@ const MessageQuestion = struct {
     }
 };
 
-fn takesMessageYes(daemon: *Daemon, asked: MessageQuestion) bool {
+fn takesRequestYes(daemon: *Daemon, turn_id: []const u8, request: tool_yes.Digest) bool {
     lockDaemon(daemon);
     defer daemon.mutex.unlock();
-    const turn = daemon.findChatTurn(asked.turn_id) orelse return false;
+    const turn = daemon.findChatTurn(turn_id) orelse return false;
     lockTurn(turn);
     defer turn.mutex.unlock();
-    return !turn.approvalsOver() and turn.takeMessageYes(asked.digest);
+    return !turn.approvalsOver() and turn.takeRequestYes(request);
 }
 
 /// What the card says of a message into `chat`, from a turn that began at `since`.
@@ -27685,8 +27718,9 @@ fn scheduleResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u
     if (kind == .create or kind == .update or kind == .run) {
         if (scheduleRule(daemon, arena, method, params)) |hit| return try ruleBlockedResponse(allocator, id_value, hit);
     }
-    // What the person said yes to. Compared under the lock that the call then
-    // works under.
+    // Whether this call has used up the person's yes, and what that was for.
+    // Compared under the lock that the call then works under.
+    const answered = tool_yes.isTaken(params);
     const shown = if (params == .object) jsonString(params.object.get("shown") orelse .null) else null;
     const asked_limit = if (shown != null) try openerLimit(daemon, arena, params.object) else null;
     daemon.schedule_mutex.lock();
@@ -27732,7 +27766,7 @@ fn scheduleResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u
                         conn.rollback();
                         return try scheduleErrorResponse(allocator, id_value, err, &diag);
                     };
-                    if (needsYes(shown, limit)) try schedules.rememberYes(conn, arena, made.id, made, try placeOf(daemon, conn, arena, made.target), .yes);
+                    if (answered) try schedules.rememberYes(conn, arena, made.id, made, try placeOf(daemon, conn, arena, made.target), .yes);
                     try conn.commit();
                     break :blk made;
                 }
@@ -27753,9 +27787,8 @@ fn scheduleResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u
                     return try scheduleErrorResponse(allocator, id_value, err, &diag);
                 };
                 // Pausing it says nothing about how it is.
-                const asked = needsYes(shown, limit);
                 const paused = if (before) |known| known.onlyPausedBy(after) else false;
-                if (!paused and (asked or after.enabled)) try schedules.rememberYes(conn, arena, id, after, try placeOf(daemon, conn, arena, after.target), if (asked)
+                if (!paused and (answered or after.enabled)) try schedules.rememberYes(conn, arena, id, after, try placeOf(daemon, conn, arena, after.target), if (answered)
                     .yes
                 else if (if (before) |known| !known.target.eql(after.target) or (limit == null and !known.enabled) else false)
                     .person
@@ -27817,7 +27850,7 @@ fn scheduleResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u
                     return try scheduleErrorResponse(allocator, id_value, err, &diag);
                 };
                 // It may have to wait for its chat.
-                try schedules.rememberYes(conn, arena, claimed.pending_run_id.?, claimed, try placeOf(daemon, conn, arena, claimed.target), if (needsYes(shown, limit)) .yes else .person);
+                try schedules.rememberYes(conn, arena, claimed.pending_run_id.?, claimed, try placeOf(daemon, conn, arena, claimed.target), if (answered) .yes else .person);
                 try conn.commit();
                 break :blk claimed;
             };
@@ -27857,11 +27890,6 @@ fn scheduleResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u
             return writer.toOwnedSlice();
         },
     }
-}
-
-/// Whether the person was asked, or had to be.
-fn needsYes(shown: ?[]const u8, limit: ?access_level.Limit) bool {
-    return shown != null or if (limit) |most| most.level == .supervised else false;
 }
 
 /// The answer when the schedule isn't what the person said yes to. Null when it
@@ -51573,19 +51601,16 @@ test "what a supervised chat left running opens, schedules and does no more than
             try G.starts(G.says(written), text);
         } else try std.testing.expect(answer.refusal == null);
 
-        // The bridge asks the person about its tools; nobody could be asked
-        // about a command.
-        if (refusal != null and said.via_mcp == null) {
+        // There is nobody who could be asked, so no schedule is touched.
+        if (refusal != null) {
             for ([_][]const u8{ schedules.METHOD_RUN, schedules.METHOD_CREATE, schedules.METHOD_UPDATE }) |method|
                 try G.starts(G.says(try s.sends(method, if (std.mem.eql(u8, method, schedules.METHOD_CREATE)) null else by_hand.id, said)), refusal.?);
             continue;
         }
-        // A schedule keeps no level that is a guess, so that one is refused.
         try std.testing.expectEqualStrings(@tagName(level), (try s.schedule(schedules.METHOD_RUN, by_hand.id, said)).level);
-        if (std.mem.eql(u8, said.codex_call orelse "", "c-new ")) continue;
         try std.testing.expectEqualStrings(@tagName(level), (try s.schedule(schedules.METHOD_CREATE, null, said)).level);
         const changed = try s.schedule(schedules.METHOD_CREATE, null, null);
-        try std.testing.expectEqualStrings(if (level == .supervised) "supervised" else "unset", (try s.schedule(schedules.METHOD_UPDATE, changed.id, said)).level);
+        try std.testing.expectEqualStrings("unset", (try s.schedule(schedules.METHOD_UPDATE, changed.id, said)).level);
     }
     try std.testing.expectEqualStrings("full_access", (try s.schedule(schedules.METHOD_RUN, by_hand.id, null)).level);
     // Whoever proves its chat gets what that has.
@@ -52127,7 +52152,8 @@ test "a supervised agent puts no chat under somebody else's chat with full acces
             try std.testing.expectEqual(refused, std.mem.eql(u8, try A.saved(d, a, child), "missing"));
             if (refused) _ = try testIssueResult(try A.open(d, a, child, "claude", "supervised", .{}));
             try std.testing.expectEqualStrings(if (refused) action_gate.PARENT else "", G.says(try G.asks(d, a, "chat.links.create", .{ .workspace_id = "ws", .parent_thread_id = parent, .local_thread_id = child }, caller)));
-            const routine = try G.asks(d, a, "schedule.create", .{ .prompt = "Check CI", .target = .{ .kind = "thread", .workspace_id = "ws", .thread_id = child }, .repeat = .{ .kind = "daily", .time = "23:00" }, .parent_thread_id = parent }, caller);
+            const plan = .{ .prompt = "Check CI", .target = .{ .kind = "thread", .workspace_id = "ws", .thread_id = child }, .repeat = .{ .kind = "daily", .time = "23:00" }, .parent_thread_id = parent };
+            const routine = if (refused or !by_agent) try G.asks(d, a, "schedule.create", plan, caller) else try ToolTest.allowed(d, a, "schedule.create", plan, caller);
             try std.testing.expectEqualStrings(if (refused) action_gate.PARENT else "", G.says(routine));
             const started = try G.asks(d, a, "chat.turn.start", .{ .turn_id = try a.print("turn-{s}", .{child}), .workspace_id = "ws", .local_thread_id = child, .parent_thread_id = parent, .task_owner = "mcp", .project_path = d.pref_path, .prompt = "work", .provider = "claude", .harness = "local_cli", .thread_title = "t" }, caller);
             try std.testing.expectEqualStrings(if (refused) action_gate.PARENT else "", G.says(started));
@@ -52141,6 +52167,7 @@ test "a supervised agent puts no chat under somebody else's chat with full acces
         }
     };
     daemon.delivering.store(true, .release);
+    for ([_]*ChatTurn{ low, raised, quiet }) |turn| turn.daemon = daemon;
     const by_low = try G.keyed(daemon, arena, low);
     const by_raised = try G.keyed(daemon, arena, raised);
     // Under itself, whatever its chat has by now, and under a supervised one.
@@ -55116,17 +55143,21 @@ test "the chats of a schedule get the level of the agent that made, changed or r
     try A.addWorkspace(&daemon, root);
     const boss_key = try A.key(&daemon, arena, try A.running(&daemon, "ws", "boss", .claude, .full_access));
     const careful_turn = try A.running(&daemon, "ws", "careful", .claude, .supervised);
+    ToolTest.hasNoCard(&daemon, careful_turn);
     const careful_key = try A.key(&daemon, arena, careful_turn);
     const P = struct {
         fn create(d: *Daemon, a: std.mem.Allocator, provider: []const u8, asked: ?[]const u8, key: ?[]const u8) !std.json.Value {
-            return try testPrRpc(d, a, schedules.METHOD_CREATE, .{
+            return try ToolTest.allowed(d, a, schedules.METHOD_CREATE, .{
                 .prompt = "Check CI",
                 .target = .{ .kind = "new_chat", .workspace_id = "ws", .provider = provider },
                 .repeat = .{ .kind = "interval", .every_minutes = 60 },
                 .access_mode = asked,
                 .chat_key = key,
                 .via_mcp = tool(key),
-            });
+            }, try beside(a, key));
+        }
+        fn beside(a: std.mem.Allocator, key: ?[]const u8) !?[]const u8 {
+            return if (key) |own| try a.print("{{\"via_mcp\":true,\"chat_key\":\"{s}\"}}", .{own}) else null;
         }
         /// Only a tool call has a key.
         fn tool(key: ?[]const u8) ?bool {
@@ -55140,7 +55171,7 @@ test "the chats of a schedule get the level of the agent that made, changed or r
         }
         /// The level of the chat a run opens, and of the turn in it.
         fn runs(d: *Daemon, a: std.mem.Allocator, id: []const u8, key: ?[]const u8) ![]const u8 {
-            const result = try testIssueResult(try testPrRpc(d, a, schedules.METHOD_RUN, .{ .id = id, .chat_key = key, .via_mcp = tool(key) }));
+            const result = try testIssueResult(try ToolTest.allowed(d, a, schedules.METHOD_RUN, .{ .id = id, .chat_key = key, .via_mcp = tool(key) }, try beside(a, key)));
             const turn = try A.settled(d, result.get("turn_id").?.string);
             const chat = try A.saved(d, a, result.get("thread_id").?.string);
             try std.testing.expectEqual(!std.mem.eql(u8, chat, "supervised"), turn.request.access_mode == .full_access);
@@ -55177,7 +55208,7 @@ test "the chats of a schedule get the level of the agent that made, changed or r
     // Pausing changes no level, and nobody but a supervised agent does.
     const U = struct {
         fn update(d: *Daemon, a: std.mem.Allocator, id: []const u8, enabled: ?bool, prompt: ?[]const u8, key: ?[]const u8) !std.json.Value {
-            return try testPrRpc(d, a, schedules.METHOD_UPDATE, .{ .id = id, .enabled = enabled, .prompt = prompt, .chat_key = key, .via_mcp = P.tool(key) });
+            return try ToolTest.allowed(d, a, schedules.METHOD_UPDATE, .{ .id = id, .enabled = enabled, .prompt = prompt, .chat_key = key, .via_mcp = P.tool(key) }, try P.beside(a, key));
         }
     };
     try std.testing.expectEqualStrings("full_access", P.level(try P.made(try U.update(&daemon, arena, boss_id, false, null, careful_key))));
@@ -55213,10 +55244,12 @@ test "an agent that could be a supervised chat changes, uses up and hides nothin
     try A.addWorkspace(&daemon, root);
     // A full-access orchestrator without a key, one with a key, and a
     // supervised chat that has nothing to do with either.
-    _ = try A.running(&daemon, "ws", "boss", .codex, .full_access);
+    const boss = try A.running(&daemon, "ws", "boss", .codex, .full_access);
     const boss_key = try A.key(&daemon, arena, try A.running(&daemon, "ws", "keyed", .claude, .full_access));
     const phone = try A.running(&daemon, "ws", "phone", .codex, .supervised);
-    const careful_key = try A.key(&daemon, arena, try A.running(&daemon, "ws", "careful", .claude, .supervised));
+    const careful_turn = try A.running(&daemon, "ws", "careful", .claude, .supervised);
+    for ([_]*ChatTurn{ phone, careful_turn }) |turn| ToolTest.hasNoCard(&daemon, turn);
+    const careful_key = try A.key(&daemon, arena, careful_turn);
     const P = struct {
         const Marks = struct { via_mcp: ?bool = null, via_agent: ?bool = null, chat_key: ?[]const u8 = null, agent_run: ?[]const u8 = null };
         const Edit = struct { name: ?[]const u8 = null, prompt: ?[]const u8 = null, enabled: ?bool = null, provider: ?[]const u8 = null, minutes: ?i64 = null, access_mode: ?[]const u8 = null };
@@ -55236,7 +55269,9 @@ test "an agent that could be a supervised chat changes, uses up and hides nothin
                 .chat_key = marks.chat_key,
                 .agent_run = marks.agent_run,
             }, .{ .emit_null_optional_fields = false });
-            return try testPrRpc(d, a, method, try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{}));
+            const params = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
+            if (marks.via_mcp == null) return try testPrRpc(d, a, method, params);
+            return try ToolTest.allowed(d, a, method, params, try std.json.Stringify.valueAlloc(a, marks, .{ .emit_null_optional_fields = false }));
         }
         fn value(a: std.mem.Allocator, from: anytype) !std.json.Value {
             return try std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, from, .{}), .{});
@@ -55292,7 +55327,20 @@ test "an agent that could be a supervised chat changes, uses up and hides nothin
     const careful: P.Marks = .{ .via_mcp = true, .chat_key = careful_key };
 
     const nightly = try P.idOf(try P.create(&daemon, arena, "codex", false, null, .{}));
-    // Its name, its time and whether it is on.
+    // While it could be either of two, nobody is asked and nothing is done.
+    {
+        const kept = try P.stored(&daemon, arena, nightly);
+        const schedules_before = try P.count(&daemon, arena);
+        for (guesses) |marks| for ([_]std.json.Value{
+            try P.update(&daemon, arena, nightly, .{ .name = "CI" }, marks),
+            try P.run(&daemon, arena, nightly, marks),
+            try P.create(&daemon, arena, "codex", false, "supervised", marks),
+        }) |reply| try P.refused(reply, "Verde can't tell which program asks");
+        try std.testing.expectEqualDeep(kept, try P.stored(&daemon, arena, nightly));
+        try std.testing.expectEqual(schedules_before, try P.count(&daemon, arena));
+        GateTest.ends(boss);
+    }
+    // Its name, its time and whether it is on, each with the person's yes.
     for (guesses) |marks| for ([_]P.Edit{ .{ .name = "CI" }, .{ .enabled = false }, .{ .enabled = true }, .{ .minutes = 90 } }) |edit| {
         try P.told(try P.update(&daemon, arena, nightly, edit, marks), "full_access", "keep full access");
         try std.testing.expect((try P.stored(&daemon, arena, nightly)).access_mode == null);
@@ -60250,6 +60298,34 @@ const ToolTest = struct {
         try std.testing.expectEqual(comes, (try P.says(d, a, P.next(asked, .look), caller)).state);
         try std.testing.expectEqual(.gone, (try P.says(d, a, P.next(asked, .look), caller)).state);
     }
+    /// For a turn from `AccessTest.running`: nothing waits in it yet.
+    fn hasNoCard(d: *Daemon, turn: *ChatTurn) void {
+        turn.pending_approval.?.deinit(d.allocator);
+        turn.pending_approval = null;
+        turn.daemon = d;
+    }
+    /// A tool call about a schedule as the bridge makes it, with the person's
+    /// yes where Verde asks for one. `caller` null is a person.
+    fn allowed(d: *Daemon, a: std.mem.Allocator, method: []const u8, params: anytype, caller: ?[]const u8) !std.json.Value {
+        const marks = caller orelse return testPrRpc(d, a, method, params);
+        var with = (try std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, params, .{ .emit_null_optional_fields = false }), .{})).object;
+        const tool = try a.print("{s}_schedule", .{method["schedule.".len..]});
+        const asked = try says(d, a, .{ .tool = tool, .arguments = .{ .object = with } }, marks);
+        switch (asked.state) {
+            .yes => try std.testing.expect(asked.given),
+            .waits => {
+                try settles(d, a, asked, marks, "approve", .yes);
+                try with.put(a, "shown", .{ .string = asked.shown });
+            },
+            // The tool says why. Past it, nothing is done either.
+            else => {
+                const reply = try G.asks(d, a, method, std.json.Value{ .object = with }, marks);
+                try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(reply));
+                return std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, .{ .@"error" = .{ .code = access_level.REFUSAL_CODE, .message = asked.text } }, .{}), .{});
+            },
+        }
+        return G.asks(d, a, method, std.json.Value{ .object = with }, marks);
+    }
 };
 
 test "before a tool acts with the person's rights Verde asks them, whichever agent it is" {
@@ -60571,7 +60647,12 @@ test "a schedule's card says where, how often and with which access it works, an
     try G.raises(daemon, "calm", .full_access);
     try T.isChanged(try c.does("schedule.update", more, third[1]));
     try G.raises(daemon, "calm", .supervised);
-    _ = try testIssueResult(try c.does("schedule.update", more, third[1]));
+    // That yes is used up, also where all is as it was again.
+    try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(try c.does("schedule.update", more, third[1])));
+    try std.testing.expectEqualStrings("Water", (try c.saved(id)).?.name);
+    const anew = try c.asks("update_schedule", more, "approve");
+    try std.testing.expectEqualStrings(third[1], anew[1]);
+    _ = try testIssueResult(try c.does("schedule.update", more, anew[1]));
 
     const now = try c.asks("run_schedule", only, "approve");
     const ran = try testIssueResult(try c.does("schedule.run", only, now[1]));
@@ -60591,6 +60672,333 @@ test "a schedule's card says where, how often and with which access it works, an
     const last = try c.asks("delete_schedule", only, "approve");
     _ = try testIssueResult(try c.does("schedule.delete", only, last[1]));
     try std.testing.expect((try c.saved(id)) == null);
+}
+
+test "a supervised chat's text reaches a terminal once for each yes to exactly that" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: SwitchTest = undefined;
+    try t.start();
+    defer t.stop();
+    const daemon = &t.daemon;
+    const root = daemon.pref_path;
+    const G = GateTest;
+    const P = PageTest;
+    const Y = ToolTest;
+    const NO = access_level.REFUSAL_CODE;
+    const low = try t.works(arena, "low", .codex, .supervised, "supervised");
+    low.daemon = daemon;
+    const key = try G.codexKey(daemon, arena, low);
+    const wide = try t.works(arena, "wide", .claude, .full_access, "full_access");
+    defer G.ends(wide);
+    const wide_key = try G.keyed(daemon, arena, wide);
+    var stop: std.atomic.Value(bool) = .init(false);
+    const drain = try std.Thread.spawn(.{}, drainSessionsThread, .{DrainThreadContext{ .daemon = daemon, .endpoint = "", .stop_requested = &stop }});
+    defer {
+        stop.store(true, .release);
+        daemon.signalBackgroundThreads();
+        drain.join();
+        for (daemon.sessions.items) |session| {
+            _ = session.forceTerminate();
+            _ = daemon.waitForManagedSessionStopped(session.session_id, 2000);
+        }
+    }
+    const T = struct {
+        d: *Daemon,
+        a: std.mem.Allocator,
+        key: []const u8,
+
+        /// The code of the refusal, or "". `caller` null is the person.
+        fn does(self: @This(), method: []const u8, params: anytype, caller: ?[]const u8) ![]const u8 {
+            return testPrErrorCode(if (caller) |marks| try G.asks(self.d, self.a, method, params, marks) else blk: {
+                const request = try std.json.Stringify.valueAlloc(self.a, .{ .id = 1, .method = method, .params = params }, .{});
+                const response = try handleSessionizerRequestBytes(self.d, request);
+                defer self.d.allocator.free(response);
+                break :blk try std.json.parseFromSliceLeaky(std.json.Value, self.a, response, .{ .allocate = .alloc_always });
+            });
+        }
+        fn writes(self: @This(), terminal: []const u8, text: []const u8) ![]const u8 {
+            return self.does("session.write", .{ .id = terminal, .text = text }, self.key);
+        }
+        fn ask(self: @This(), tool: []const u8, arguments: anytype) !tool_yes.Ask {
+            const text = try std.json.Stringify.valueAlloc(self.a, arguments, .{});
+            return .{ .tool = tool, .arguments = try std.json.parseFromSliceLeaky(std.json.Value, self.a, text, .{}), .at = .{ .id = "one", .kind = "terminal" } };
+        }
+        fn settles(self: @This(), asks: tool_yes.Ask, decision: []const u8) !void {
+            try Y.settles(self.d, self.a, try Y.waits(self.d, self.a, asks, self.key), self.key, decision, if (decision[0] == 'a') .yes else .no);
+        }
+        fn types(self: @This(), text: []const u8, decision: []const u8) !void {
+            try self.settles(try self.ask("write_surface_text", .{ .session_id = "one", .text = text }), decision);
+        }
+        fn screen(self: @This(), terminal: []const u8) ![]const u8 {
+            const tail = try testIssueResult(try testPrRpc(self.d, self.a, "session.tail", .{ .id = terminal }));
+            return std.json.Stringify.valueAlloc(self.a, std.json.Value{ .object = tail }, .{});
+        }
+        /// Each line is there twice: as it was typed, and from the program.
+        fn shows(self: @This(), word: []const u8, lines: usize) !void {
+            const from = monotonicNowMs();
+            while (std.mem.count(u8, try self.screen("one"), word) < 2 * lines and monotonicNowMs() - from < 10_000) sleepMs(5);
+            errdefer std.debug.print("{s}: {s}\n", .{ word, self.screen("one") catch "" });
+            try std.testing.expectEqual(2 * lines, std.mem.count(u8, try self.screen("one"), word));
+        }
+        fn at_once(self: @This(), done: *std.atomic.Value(u32), failed: *std.atomic.Value(u32)) void {
+            var own = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer own.deinit();
+            const alone: @This() = .{ .d = self.d, .a = own.allocator(), .key = self.key };
+            const code = alone.writes("one", "at-once\n") catch return;
+            _ = (if (code.len == 0) done else failed).fetchAdd(1, .monotonic);
+        }
+    };
+    const c: T = .{ .d = daemon, .a = arena, .key = key };
+    const Session = struct { id: []const u8, cwd: []const u8, project_path: []const u8, pref_path: []const u8, command: []const []const u8 = &.{ "/bin/sh", "-c", "exec cat" } };
+    for ([_][]const u8{ "one", "two" }) |id| try std.testing.expectEqualStrings("", try c.does("session.create", Session{ .id = id, .cwd = root, .project_path = root, .pref_path = root }, null));
+
+    // Without an answer and after a no nothing is typed.
+    try std.testing.expectEqualStrings(NO, try c.writes("one", "never-a\n"));
+    const open = try Y.waits(daemon, arena, try c.ask("write_surface_text", .{ .session_id = "one", .text = "never-b\n" }), key);
+    try std.testing.expectEqualStrings(NO, try c.writes("one", "never-b\n"));
+    try Y.settles(daemon, arena, open, key, "deny", .no);
+    try std.testing.expectEqualStrings(NO, try c.writes("one", "never-b\n"));
+    // The person's own text and that of a chat with full access need none.
+    try std.testing.expectEqualStrings("", try c.does("session.write", .{ .id = "one", .text = "by-hand\n" }, null));
+    try std.testing.expectEqualStrings("", try c.does("session.write", .{ .id = "one", .text = "by-full\n" }, wide_key));
+    try std.testing.expect(low.pending_approval == null and wide.pending_approval == null);
+
+    // For this text in this terminal, and once.
+    try c.types("word-1\n", "approve");
+    try std.testing.expectEqualStrings(NO, try c.writes("one", "never-c\n"));
+    try std.testing.expectEqualStrings(NO, try c.writes("two", "word-1\n"));
+    try std.testing.expectEqualStrings("", try c.writes("one", "word-1\n"));
+    try std.testing.expectEqualStrings(NO, try c.writes("one", "word-1\n"));
+    // Twice after two.
+    for (0..2) |_| try c.types("word-2\n", "approve");
+    for (0..2) |_| try std.testing.expectEqualStrings("", try c.writes("one", "word-2\n"));
+    try std.testing.expectEqualStrings(NO, try c.writes("one", "word-2\n"));
+    // Four at the same time still have one.
+    try c.types("at-once\n", "approve");
+    {
+        var done: std.atomic.Value(u32) = .init(0);
+        var failed: std.atomic.Value(u32) = .init(0);
+        var threads: [4]std.Thread = undefined;
+        for (&threads) |*thread| thread.* = try std.Thread.spawn(.{}, T.at_once, .{ c, &done, &failed });
+        for (threads) |thread| thread.join();
+        try std.testing.expectEqual(@as(u32, 1), done.load(.monotonic));
+        try std.testing.expectEqual(@as(u32, 3), failed.load(.monotonic));
+    }
+    // The call gave up before it had the yes.
+    const late = try Y.waits(daemon, arena, try c.ask("write_surface_text", .{ .session_id = "one", .text = "never-d\n" }), key);
+    try P.answers(daemon, arena, late, "approve");
+    _ = try P.says(daemon, arena, P.next(late, .withdraw), key);
+    try std.testing.expectEqualStrings(NO, try c.writes("one", "never-d\n"));
+
+    // A key is what it sends.
+    try c.settles(try c.ask("send_terminal_key", .{ .session_id = "one", .key = "a", .ctrl = true }), "approve");
+    try std.testing.expectEqualStrings(NO, try c.writes("one", "\x02"));
+    try std.testing.expectEqualStrings("", try c.writes("one", "\x01"));
+    try std.testing.expectEqualStrings(NO, try c.writes("one", "\x01"));
+    try c.settles(try c.ask("send_terminal_key", .{ .session_id = "one", .chord = "enter" }), "approve");
+    try std.testing.expectEqualStrings("", try c.writes("one", "\r"));
+    // The Enter after a text is a part of its yes, and one is.
+    const enter = try c.ask("send_terminal_key", .{ .session_id = "one", .key = "enter" });
+    try c.types("word-3", "approve");
+    try std.testing.expectEqualStrings("", try c.writes("one", "word-3"));
+    try std.testing.expect((try Y.says(daemon, arena, enter, key)).given);
+    try std.testing.expectEqualStrings(NO, try c.writes("two", "\r"));
+    try std.testing.expectEqualStrings("", try c.writes("one", "\r"));
+    try std.testing.expectEqualStrings(NO, try c.writes("one", "\r"));
+    try c.settles(enter, "deny");
+    try std.testing.expectEqualStrings(NO, try c.writes("one", "\r"));
+
+    // What the app types into its pane leaves nothing for here.
+    var in_pane = try c.ask("write_surface_text", .{ .pane_id = 3, .text = "never-e\n" });
+    in_pane.at.title = "zsh";
+    try c.settles(in_pane, "approve");
+    try std.testing.expectEqualStrings(NO, try c.writes("one", "never-e\n"));
+    // Which terminal it is, the daemon says and not the call.
+    var called = try c.ask("write_surface_text", .{ .session_id = "one", .text = "never-f\n" });
+    called.at.title = "Another name";
+    called.at.workspace_name = "Another place";
+    const named = try Y.waits(daemon, arena, called, key);
+    const body = (try P.card(daemon, arena, low.turn_id)).get("body").?.string;
+    try std.testing.expect(std.mem.indexOf(u8, body, "Another") == null and std.mem.indexOf(u8, body, "never-f") != null);
+    try Y.settles(daemon, arena, named, key, "deny", .no);
+
+    // What Verde has no tool for is never asked about, and not done.
+    for ([_][]const u8{ "session.kill", "session.cleanup", "process.start", "process.stop", "process.restart", "companion.ask", "chat.tasks.resume" }) |method| {
+        errdefer std.debug.print("{s}\n", .{method});
+        try std.testing.expectEqualStrings(NO, try c.does(method, .{ .id = "two", .process_id = "two", .task_id = "two" }, key));
+    }
+    try std.testing.expectEqualStrings(NO, try c.does("session.create", Session{ .id = "mine", .cwd = root, .project_path = root, .pref_path = root }, key));
+    try std.testing.expectEqualStrings(NO, try c.does("chat.shell.run", .{ .workspace_id = "ws", .local_thread_id = "low", .command = "true", .project_path = root }, key));
+    try std.testing.expect(low.pending_approval == null);
+    {
+        lockDaemon(daemon);
+        defer daemon.mutex.unlock();
+        try std.testing.expect(daemon.find("mine") == null and daemon.find("two").?.running);
+    }
+    try std.testing.expectEqualStrings("", try c.does("session.create", Session{ .id = "own", .cwd = root, .project_path = root, .pref_path = root }, wide_key));
+    for ([_][]const u8{ "session.kill", "session.cleanup" }) |method| try std.testing.expectEqualStrings("", try c.does(method, .{ .id = "own" }, wide_key));
+
+    // A yes ends with its turn.
+    try c.types("never-g\n", "approve");
+    G.ends(low);
+    try std.testing.expectEqualStrings(NO, try c.writes("one", "never-g\n"));
+    const next = try t.works(arena, "low", .codex, .supervised, "supervised");
+    defer G.ends(next);
+    daemon.allocator.free(next.turn_id);
+    next.turn_id = "";
+    next.turn_id = try daemon.allocator.dupe(u8, "works-low-again");
+    next.daemon = daemon;
+    // Codex has one key for all turns of a chat.
+    next.codex_key.store(.given, .release);
+    try std.testing.expectEqualStrings(NO, try c.writes("one", "never-g\n"));
+    try c.types("word-4\n", "approve");
+    try std.testing.expectEqualStrings("", try c.writes("one", "word-4\n"));
+
+    for ([_]struct { []const u8, usize }{ .{ "word-4", 1 }, .{ "word-3", 1 }, .{ "word-2", 2 }, .{ "word-1", 1 }, .{ "at-once", 1 }, .{ "by-hand", 1 }, .{ "by-full", 1 } }) |line| try c.shows(line[0], line[1]);
+    for ([_][]const u8{ "one", "two" }) |id| try std.testing.expect(std.mem.indexOf(u8, try c.screen(id), "never-") == null);
+    try std.testing.expect(std.mem.indexOf(u8, try c.screen("two"), "word-") == null);
+}
+
+test "a supervised chat's schedules change once for each yes to exactly that" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: SwitchTest = undefined;
+    try t.start();
+    defer t.stop();
+    const daemon = &t.daemon;
+    const G = GateTest;
+    const Y = ToolTest;
+    const NO = access_level.REFUSAL_CODE;
+    const low = try t.works(arena, "low", .codex, .supervised, "supervised");
+    low.daemon = daemon;
+    const key = try G.codexKey(daemon, arena, low);
+    const wide = try t.works(arena, "wide", .claude, .full_access, "full_access");
+    defer G.ends(wide);
+    const wide_key = try G.keyed(daemon, arena, wide);
+    _ = try testIssueResult(try AccessTest.open(daemon, arena, "calm", "codex", "supervised", .{}));
+    const T = struct {
+        d: *Daemon,
+        a: std.mem.Allocator,
+        key: []const u8,
+
+        fn json(self: @This(), comptime text: []const u8, args: anytype) !std.json.Value {
+            return std.json.parseFromSliceLeaky(std.json.Value, self.a, try self.a.print(text, args), .{});
+        }
+        /// What the answered card stands for.
+        fn asks(self: @This(), act: []const u8, params: std.json.Value, decision: []const u8) ![]const u8 {
+            const asked = try Y.waits(self.d, self.a, .{ .tool = try self.a.print("{s}_schedule", .{act}), .arguments = params }, self.key);
+            try Y.settles(self.d, self.a, asked, self.key, decision, if (decision[0] == 'a') .yes else .no);
+            return asked.shown;
+        }
+        fn does(self: @This(), act: []const u8, params: std.json.Value, shown: ?[]const u8, caller: ?[]const u8) !std.json.Value {
+            var with = try params.object.clone(self.a);
+            if (shown) |text| try with.put(self.a, "shown", .{ .string = text });
+            const method = try self.a.print("schedule.{s}", .{act});
+            return if (caller) |marks| G.asks(self.d, self.a, method, std.json.Value{ .object = with }, marks) else testPrRpc(self.d, self.a, method, std.json.Value{ .object = with });
+        }
+        /// The code of the refusal, or "".
+        fn code(self: @This(), act: []const u8, params: std.json.Value, shown: ?[]const u8) ![]const u8 {
+            return testPrErrorCode(try self.does(act, params, shown, self.key));
+        }
+        fn id(reply: std.json.Value) ![]const u8 {
+            return (try testIssueResult(reply)).get("schedule").?.object.get("id").?.string;
+        }
+        fn number(self: @This(), sql: []const u8, args: anytype) !i64 {
+            const service = self.d.store_service.?;
+            lockStoreService(service);
+            defer service.mutex.unlock();
+            const row = (try service.store.conn.row(sql, args)).?;
+            defer row.deinit();
+            return row.int(0);
+        }
+        fn count(self: @This()) !i64 {
+            return self.number("select count(*) from schedules", .{});
+        }
+        /// How many are kept as the person's answer to an agent.
+        fn answered(self: @This()) !i64 {
+            return self.number("select count(*) from schedule_yes", .{});
+        }
+    };
+    const c: T = .{ .d = daemon, .a = arena, .key = key };
+    const work = "\"target\":{{\"kind\":\"thread\",\"workspace_id\":\"ws\",\"thread_id\":\"calm\"}},\"repeat\":{{\"kind\":\"interval\",\"every_minutes\":60}}}}";
+
+    const water = try c.json("{{\"name\":\"Water\",\"prompt\":\"water them\"," ++ work, .{});
+    try std.testing.expectEqualStrings(NO, try c.code("create", water, null));
+    const refused = try c.asks("create", water, "deny");
+    try std.testing.expectEqualStrings(NO, try c.code("create", water, refused));
+    try std.testing.expectEqual(0, try c.count());
+    // Another name, prompt, time or chat to report to isn't what was shown.
+    const shown = try c.asks("create", water, "approve");
+    for ([_]std.json.Value{
+        try c.json("{{\"name\":\"Wine\",\"prompt\":\"water them\"," ++ work, .{}),
+        try c.json("{{\"name\":\"Water\",\"prompt\":\"dig them up\"," ++ work, .{}),
+        try c.json("{{\"name\":\"Water\",\"prompt\":\"water them\",\"enabled\":false," ++ work, .{}),
+        try c.json("{{\"name\":\"Water\",\"prompt\":\"water them\",\"parent_thread_id\":\"low\"," ++ work, .{}),
+    }) |other| {
+        errdefer std.debug.print("{f}\n", .{std.json.fmt(other, .{})});
+        try std.testing.expectEqualStrings(NO, try c.code("create", other, shown));
+    }
+    try std.testing.expectEqualStrings(NO, try c.code("create", water, null));
+    const id = try T.id(try c.does("create", water, shown, key));
+    try std.testing.expectEqualStrings(NO, try c.code("create", water, shown));
+    try std.testing.expectEqual(1, try c.count());
+    try std.testing.expectEqual(1, try c.answered());
+
+    // The person's own, which every one of these acts would hit too.
+    const own = try T.id(try c.does("create", try c.json("{{\"prompt\":\"prune\"," ++ work, .{}), null, null));
+    const mine = try c.json("{{\"id\":\"{s}\"}}", .{id});
+    const theirs = try c.json("{{\"id\":\"{s}\"}}", .{own});
+    for ([_][]const u8{ "update", "run", "delete" }) |act| {
+        errdefer std.debug.print("{s}\n", .{act});
+        const updates = act[0] == 'u';
+        const what = if (updates) try c.json("{{\"id\":\"{s}\",\"prompt\":\"sweep\"}}", .{id}) else mine;
+        const other = if (updates) try c.json("{{\"id\":\"{s}\",\"prompt\":\"sweep\"}}", .{own}) else theirs;
+        try std.testing.expectEqualStrings(NO, try c.code(act, what, null));
+        try std.testing.expectEqualStrings(NO, try c.code(act, what, try c.asks(act, what, "deny")));
+        const given = try c.asks(act, what, "approve");
+        try std.testing.expectEqualStrings(NO, try c.code(act, other, given));
+        for ([_][]const u8{ "update", "run", "delete" }) |another| if (!std.mem.eql(u8, act, another))
+            try std.testing.expectEqualStrings(NO, try c.code(another, if (another[0] == 'u') try c.json("{{\"id\":\"{s}\",\"prompt\":\"sweep\"}}", .{id}) else mine, given));
+        const reply = try testIssueResult(try c.does(act, what, given, key));
+        if (reply.get("turn_id")) |turn_id| _ = try AccessTest.settled(daemon, turn_id.string);
+        try std.testing.expectEqualStrings(NO, try c.code(act, what, given));
+        try std.testing.expectEqual(0, try c.number("select run_count from schedules where id=? and prompt='prune'", .{own}));
+        if (act[0] == 'r') try std.testing.expectEqual(1, try c.number("select run_count from schedules where id=?", .{id}));
+    }
+    try std.testing.expectEqual(1, try c.count());
+
+    // Nobody asks the person or a chat with full access, and nothing is kept as
+    // an answer that nobody gave.
+    const sweep = try c.json("{{\"id\":\"{s}\",\"prompt\":\"sweep\"}}", .{own});
+    const seen = try c.asks("update", sweep, "deny");
+    _ = try testIssueResult(try c.does("update", sweep, seen, wide_key));
+    const full = try T.id(try c.does("create", water, null, wide_key));
+    const ran = try testIssueResult(try c.does("run", try c.json("{{\"id\":\"{s}\"}}", .{full}), null, wide_key));
+    _ = try AccessTest.settled(daemon, ran.get("turn_id").?.string);
+    _ = try testIssueResult(try c.does("delete", try c.json("{{\"id\":\"{s}\"}}", .{full}), null, wide_key));
+    try std.testing.expectEqual(0, try c.answered());
+    try std.testing.expect(wide.pending_approval == null and low.pending_approval == null);
+
+    // A yes ends with its turn.
+    const last = try c.asks("delete", theirs, "approve");
+    G.ends(low);
+    try std.testing.expectEqualStrings(NO, try c.code("delete", theirs, last));
+    const next = try t.works(arena, "low", .codex, .supervised, "supervised");
+    defer G.ends(next);
+    daemon.allocator.free(next.turn_id);
+    next.turn_id = "";
+    next.turn_id = try daemon.allocator.dupe(u8, "works-low-again");
+    next.daemon = daemon;
+    // Codex has one key for all turns of a chat.
+    next.codex_key.store(.given, .release);
+    try std.testing.expectEqualStrings(NO, try c.code("delete", theirs, last));
+    try std.testing.expectEqual(1, try c.count());
+    _ = try testIssueResult(try c.does("delete", theirs, try c.asks("delete", theirs, "approve"), key));
+    try std.testing.expectEqual(0, try c.count());
 }
 
 test "an Enter right after an approved text needs no yes of its own, and nothing else does" {

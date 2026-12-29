@@ -7,8 +7,10 @@
 //! - Each yes counts for one call. An Enter right after an approved text for the
 //!   same terminal belongs to that text.
 //! - The bridge (cli/main.zig) looks up what a call would hit, asks here, and
-//!   looks again before it goes on. A message is held in the daemon itself, and
-//!   only the very request that was shown goes through (`digest`).
+//!   looks again before it goes on.
+//! - What the daemon does itself needs more than the bridge's word: the turn
+//!   remembers the yes, and only the very request that was shown uses it up
+//!   (`askedRequest`, `sentRequest`, and `digest` for a message).
 //! - A schedule has one yes, for every run it makes (`Schedule.covers`). The
 //!   daemon looks it up for the card and compares it again before it acts.
 
@@ -17,6 +19,7 @@ const access_level = @import("access_level.zig");
 const page_yes = @import("page_yes.zig");
 const schedules = @import("schedules.zig");
 const provider_types = @import("../providers/types.zig");
+const terminal_keys = @import("../terminal/key_chord.zig");
 
 /// `Ask` in, `page_yes.Reply` out. For the bridge only, which then looks for the
 /// answer and withdraws with `page_yes.METHOD`.
@@ -87,6 +90,15 @@ pub const SCHEDULE_CHANGED = "The schedule, or the access of its chat, changed a
 
 /// An Enter that late isn't taken for a part of the text any more.
 pub const ENTER_MS = 60_000;
+/// A call goes on as soon as it has its yes. After that long it won't come.
+pub const REQUEST_MS = 60_000;
+
+/// The daemon puts this into the params of a call that has used up a yes.
+pub const TAKEN = "_yes";
+
+pub fn isTaken(params: std.json.Value) bool {
+    return params == .object and (params.object.get(TAKEN) orelse .null) != .null;
+}
 
 /// Whether the key is an Enter and nothing else.
 pub fn isEnter(arguments: std.json.Value) bool {
@@ -117,6 +129,65 @@ pub fn digest(arena: std.mem.Allocator, method: []const u8, params: std.json.Val
     hash.update("\x00");
     hash.update(text);
     return hash.finalResult();
+}
+
+/// The request to the daemon that a yes to `ask` lets through, once. Null where
+/// the app does it. `shown` stands for the schedule on the card.
+pub fn askedRequest(arena: std.mem.Allocator, ask: Ask, shown: []const u8) error{OutOfMemory}!?Digest {
+    if (scheduleAct(ask.tool)) |act| return try scheduleRequest(arena, act, ask.arguments, shown);
+    const session = sessionOf(ask.arguments) orelse return null;
+    if (std.mem.eql(u8, ask.tool, "write_surface_text")) return try terminalRequest(arena, session, textOf(ask.arguments, "text") orelse return null);
+    if (!std.mem.eql(u8, ask.tool, "send_terminal_key")) return null;
+    const keys = terminal_keys.encodeNamedKeyAlloc(arena, textOf(ask.arguments, "key"), textOf(ask.arguments, "chord"), .{
+        .ctrl = holds(ask.arguments, "ctrl"),
+        .alt = holds(ask.arguments, "alt"),
+        .shift = holds(ask.arguments, "shift"),
+        .super = holds(ask.arguments, "super"),
+    }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
+    return try terminalRequest(arena, session, keys);
+}
+
+/// The same for a request that has come. Null for one that no card is about.
+pub fn sentRequest(arena: std.mem.Allocator, method: []const u8, params: std.json.Value) error{OutOfMemory}!?Digest {
+    if (std.mem.eql(u8, method, "session.write")) return try terminalRequest(arena, textOf(params, "id") orelse return null, textOf(params, "text") orelse return null);
+    const family = "schedule.";
+    const act = if (std.mem.startsWith(u8, method, family)) std.meta.stringToEnum(schedules.Act, method[family.len..]) else null;
+    return try scheduleRequest(arena, act orelse return null, params, textOf(params, "shown") orelse return null);
+}
+
+/// The daemon's terminal that a call names. Null for one in a pane, which the
+/// app writes into.
+pub fn sessionOf(arguments: std.json.Value) ?[]const u8 {
+    return textOf(arguments, "session_id") orelse textOf(arguments, "session");
+}
+
+fn terminalRequest(arena: std.mem.Allocator, session: []const u8, text: []const u8) error{OutOfMemory}!Digest {
+    var params: std.json.ObjectMap = .empty;
+    try params.put(arena, "id", .{ .string = session });
+    try params.put(arena, "text", .{ .string = text });
+    return digest(arena, "session.write", .{ .object = params });
+}
+
+/// `shown` stands for what the schedule does. The rest is what else the bridge
+/// passes on.
+fn scheduleRequest(arena: std.mem.Allocator, act: schedules.Act, arguments: std.json.Value, shown: []const u8) error{OutOfMemory}!Digest {
+    const names: []const []const u8 = switch (act) {
+        .create, .update => &.{ "id", "name", "prompt", "target", "repeat", "enabled", "parent_thread_id", "parent_workspace_id", access_level.FIELD },
+        .run, .delete => &.{"id"},
+    };
+    var params: std.json.ObjectMap = .empty;
+    try params.put(arena, "shown", .{ .string = shown });
+    if (arguments == .object) for (names) |name| {
+        const value = arguments.object.get(name) orelse continue;
+        if (value != .null) try params.put(arena, name, value);
+    };
+    return digest(arena, @tagName(act), .{ .object = params });
+}
+
+fn holds(arguments: std.json.Value, name: []const u8) bool {
+    if (arguments != .object) return false;
+    const held = arguments.object.get(name) orelse return false;
+    return held == .bool and held.bool;
 }
 
 /// What the card says. Null for a tool this isn't about, and for schedules
@@ -407,6 +478,48 @@ test "an Enter is only an Enter, and only what it is about makes two calls the s
         now.command = case[0];
         now.folder = case[1];
         try std.testing.expectEqual(case[2], process.same(now));
+    }
+}
+
+test "a yes lets one request through: the one its card showed" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const T = struct {
+        fn json(a: std.mem.Allocator, text: []const u8) !std.json.Value {
+            return std.json.parseFromSliceLeaky(std.json.Value, a, text, .{});
+        }
+        fn same(a: std.mem.Allocator, tool: []const u8, arguments: []const u8, shown: []const u8, method: []const u8, params: []const u8) !bool {
+            const asked = (try askedRequest(a, .{ .tool = tool, .arguments = try json(a, arguments) }, shown)) orelse return false;
+            const sent = (try sentRequest(a, method, try json(a, params))) orelse return false;
+            return std.mem.eql(u8, &asked, &sent);
+        }
+    };
+    const text = "{\"session_id\":\"s\",\"text\":\"ls\"}";
+    const water = "{\"name\":\"Water\",\"prompt\":\"p\",\"repeat\":{\"every_minutes\":60}}";
+    for ([_]struct { []const u8, []const u8, []const u8, []const u8, bool }{
+        // The marks beside it change nothing.
+        .{ "write_surface_text", text, "session.write", "{\"text\":\"ls\",\"id\":\"s\",\"via_mcp\":true}", true },
+        .{ "write_surface_text", "{\"session\":\"s\",\"text\":\"ls\"}", "session.write", "{\"id\":\"s\",\"text\":\"ls\"}", true },
+        .{ "write_surface_text", text, "session.write", "{\"id\":\"s\",\"text\":\"ls\\n\"}", false },
+        .{ "write_surface_text", text, "session.write", "{\"id\":\"t\",\"text\":\"ls\"}", false },
+        .{ "write_surface_text", text, "session.create", "{\"id\":\"s\",\"text\":\"ls\"}", false },
+        .{ "write_surface_text", "{\"pane_id\":3,\"text\":\"ls\"}", "session.write", "{\"id\":\"s\",\"text\":\"ls\"}", false },
+        .{ "send_terminal_key", "{\"session_id\":\"s\",\"key\":\"up\"}", "session.write", "{\"id\":\"s\",\"text\":\"\\u001b[A\"}", true },
+        .{ "send_terminal_key", "{\"session_id\":\"s\",\"chord\":\"ctrl+c\"}", "session.write", "{\"id\":\"s\",\"text\":\"\\u0003\"}", true },
+        .{ "send_terminal_key", "{\"session_id\":\"s\",\"key\":\"c\"}", "session.write", "{\"id\":\"s\",\"text\":\"\\u0003\"}", false },
+        .{ "send_terminal_key", "{\"session_id\":\"s\",\"key\":\"no key\"}", "session.write", "{\"id\":\"s\",\"text\":\"no key\"}", false },
+        .{ "create_schedule", water, "schedule.create", "{\"name\":\"Water\",\"prompt\":\"p\",\"repeat\":{\"every_minutes\":60},\"enabled\":null,\"created_by\":\"mcp\",\"shown\":\"as shown\"}", true },
+        .{ "create_schedule", water, "schedule.create", "{\"name\":\"Wine\",\"prompt\":\"p\",\"repeat\":{\"every_minutes\":60},\"shown\":\"as shown\"}", false },
+        .{ "create_schedule", water, "schedule.create", "{\"name\":\"Water\",\"prompt\":\"p\",\"repeat\":{\"every_minutes\":60}}", false },
+        .{ "delete_schedule", "{\"id\":\"a\"}", "schedule.delete", "{\"id\":\"a\",\"shown\":\"as shown\"}", true },
+        .{ "delete_schedule", "{\"id\":\"a\"}", "schedule.run", "{\"id\":\"a\",\"shown\":\"as shown\"}", false },
+        .{ "delete_schedule", "{\"id\":\"a\"}", "schedule.delete", "{\"id\":\"b\",\"shown\":\"as shown\"}", false },
+        .{ "delete_schedule", "{\"id\":\"a\"}", "schedule.delete", "{\"id\":\"a\",\"shown\":\"otherwise\"}", false },
+        .{ "start_process", "{\"name\":\"web\"}", "process.start", "{\"process_id\":\"web\"}", false },
+    }) |case| {
+        errdefer std.debug.print("{s} {s}, {s} {s}\n", .{ case[0], case[1], case[2], case[3] });
+        try std.testing.expectEqual(case[4], try T.same(arena, case[0], case[1], "as shown", case[2], case[3]));
     }
 }
 

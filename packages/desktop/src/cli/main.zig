@@ -9054,6 +9054,9 @@ const FakeWork = struct {
     given: bool = false,
     waits: bool = false,
     needs: []const u8 = "",
+    /// What a yes to the question lets through, and what one has.
+    about: ?tool_yes.Digest = null,
+    answered: ?tool_yes.Digest = null,
 
     fn answer(self: *FakeWork, page: *FakePage, arena: std.mem.Allocator, method: []const u8, params: std.json.Value) !?[]const u8 {
         const is = struct {
@@ -9067,6 +9070,8 @@ const FakeWork = struct {
             const at = ask.at;
             try page.asked.append(arena, try std.fmt.allocPrint(arena, "{s} {s}", .{ ask.tool, at.command orelse if (at.files.len > 0) try std.mem.join(arena, ", ", at.files) else at.id }));
             self.waits = !self.given;
+            self.about = try tool_yes.askedRequest(arena, ask, "as shown");
+            if (self.given) self.answered = self.about;
             page.looks = 0;
             return try json(arena, .{ .jsonrpc = "2.0", .id = 1, .result = page_yes.Reply{ .state = if (self.given) .yes else .waits, .given = self.given, .turn_id = "turn-1", .call_id = tool_yes.CALL_ID ++ "#1", .shown = if (tool_yes.scheduleAct(ask.tool) != null) "as shown" else "" } }, .{});
         }
@@ -9082,6 +9087,7 @@ const FakeWork = struct {
                 if (state != .waits) {
                     self.waits = false;
                     if (state == .yes) self.needs = "";
+                    if (state == .yes) self.answered = self.about;
                     if (self.moves_to) |folder| self.folder = folder;
                     self.moves_to = null;
                     if (self.moves.len > 0) {
@@ -9131,6 +9137,17 @@ const FakeWork = struct {
             .chat_turn_count = 0,
             .capabilities = .{},
         } }, .{});
+        // As `supervisedWorkRefusal` in terminal/sessionizer.zig: the very
+        // request that was asked about, once.
+        if (try tool_yes.sentRequest(arena, method, params)) |sent| {
+            const answered = self.answered orelse return error.TestNobodySaidYes;
+            self.answered = null;
+            try std.testing.expectEqualSlices(u8, &answered, &sent);
+        }
+        if (is(method, "session.write")) {
+            try page.done.append(arena, try std.fmt.allocPrint(arena, "{s} {s} {f}", .{ method, mcpArgString(params, "id").?, std.json.fmt(mcpArgString(params, "text").?, .{}) }));
+            return try json(arena, .{ .jsonrpc = "2.0", .id = page.id, .result = .{ .is = "done" } }, .{});
+        }
         if (std.mem.startsWith(u8, method, "schedule.")) {
             // The daemon compares it.
             try page.done.append(arena, try std.fmt.allocPrint(arena, "{s} {s}", .{ method, mcpArgString(params, "shown") orelse "" }));
@@ -9162,8 +9179,11 @@ test "a supervised chat's tools outside the browser do nothing before the person
         .{ "restart_process", web, "restart_process npm run dev", "process.restart web" },
         .{ "stop_process", web, "stop_process npm run dev", "process.stop web" },
         .{ "close_pane", "{\"workspace\":\"ws-1\",\"pane_id\":4}", "close_pane full", "pane.close " },
-        .{ "create_schedule", "{\"prompt\":\"sweep\"}", "create_schedule ", "schedule.create as shown" },
-        .{ "update_schedule", "{\"id\":\"sch\"}", "update_schedule ", "schedule.update as shown" },
+        .{ "write_surface_text", "{\"session_id\":\"s-9\",\"text\":\"make\\n\"}", "write_surface_text s-9", "session.write s-9 \"make\\n\"" },
+        .{ "send_terminal_key", "{\"session_id\":\"s-9\",\"key\":\"up\"}", "send_terminal_key s-9", "session.write s-9 \"\\u001b[A\"" },
+        .{ "send_terminal_key", "{\"session\":\"s-9\",\"chord\":\"ctrl+c\"}", "send_terminal_key s-9", "session.write s-9 \"\\u0003\"" },
+        .{ "create_schedule", "{\"name\":\"Tidy\",\"prompt\":\"sweep\",\"target\":{\"kind\":\"thread\",\"workspace_id\":\"ws\",\"thread_id\":\"t\"},\"repeat\":{\"kind\":\"interval\",\"every_minutes\":60},\"enabled\":true,\"parent_thread_id\":\"t\"}", "create_schedule ", "schedule.create as shown" },
+        .{ "update_schedule", "{\"id\":\"sch\",\"name\":\"Tidy\",\"prompt\":\"sweep\",\"enabled\":false}", "update_schedule ", "schedule.update as shown" },
         .{ "run_schedule", "{\"id\":\"sch\"}", "run_schedule ", "schedule.run as shown" },
         .{ "delete_schedule", "{\"id\":\"sch\"}", "delete_schedule ", "schedule.delete as shown" },
     };
@@ -9209,6 +9229,8 @@ test "a supervised chat's tools outside the browser do nothing before the person
     work = .{ .given = true };
     try page.expect("send_terminal_key", cases[1][1], "done", false);
     try page.since(&.{cases[1][2]}, &.{cases[1][3]});
+    try page.expect("send_terminal_key", "{\"session_id\":\"s-9\",\"key\":\"enter\"}", "done", false);
+    try page.since(&.{"send_terminal_key s-9"}, &.{"session.write s-9 \"\\r\""});
     // What isn't there is no question.
     for ([_][3][]const u8{
         .{ "write_surface_text", "{\"pane_id\":9,\"text\":\"make\"}", tool_yes.NOT_THERE },
@@ -10991,15 +11013,12 @@ fn mcpToolsCall(
                 {
                     return try mcpError(allocator, out, id_value, -32602, "send_terminal_key modifiers must be booleans");
                 }
-                const encoded = mcpEncodeTerminalKeyAlloc(
-                    allocator,
-                    key,
-                    chord,
-                    ctrl orelse false,
-                    alt orelse false,
-                    shift orelse false,
-                    super orelse false,
-                ) catch |err| switch (err) {
+                const encoded = terminal.encodeNamedKeyAlloc(allocator, key, chord, .{
+                    .ctrl = ctrl orelse false,
+                    .alt = alt orelse false,
+                    .shift = shift orelse false,
+                    .super = super orelse false,
+                }) catch |err| switch (err) {
                     error.MissingKey => return try mcpError(allocator, out, id_value, -32602, "send_terminal_key requires exactly one of key or chord"),
                     error.ConflictingKeySpec => return try mcpError(allocator, out, id_value, -32602, "send_terminal_key accepts key plus modifiers or chord, not both"),
                     error.InvalidKey => return try mcpError(allocator, out, id_value, -32602, "unsupported terminal key or chord"),
@@ -12777,44 +12796,6 @@ fn presentDaemonChatOpenAlloc(
 fn confirmationRemainingMs(deadline_ms: i64) ?i64 {
     const remaining_ms = deadline_ms -| daemon_client.monotonicNowMs();
     return if (remaining_ms > 0) remaining_ms else null;
-}
-
-const McpTerminalKeyEncodeError = error{
-    MissingKey,
-    ConflictingKeySpec,
-    InvalidKey,
-    WriteFailed,
-} || std.mem.Allocator.Error;
-
-fn mcpEncodeTerminalKeyAlloc(
-    allocator: std.mem.Allocator,
-    key: ?[]const u8,
-    chord: ?[]const u8,
-    ctrl: bool,
-    alt: bool,
-    shift: bool,
-    super: bool,
-) McpTerminalKeyEncodeError![]u8 {
-    const modifiers: terminal.TerminalKeyModifiers = .{
-        .ctrl = ctrl,
-        .alt = alt,
-        .shift = shift,
-        .super = super,
-    };
-    const parsed_chord: terminal.TerminalKeyChord = blk: {
-        if (chord) |value| {
-            if (key != null or @as(u4, @bitCast(modifiers)) != 0) return error.ConflictingKeySpec;
-            break :blk terminal.TerminalKeyChord.parse(value) catch return error.InvalidKey;
-        }
-        const key_text = key orelse return error.MissingKey;
-        break :blk .{
-            .key = terminal.TerminalKey.parse(key_text) orelse return error.InvalidKey,
-            .modifiers = modifiers,
-        };
-    };
-    // Default protocol encoding rejects free-form control-character strings
-    // (only allowlisted keys/chords encode), matching Live terminal.key validation.
-    return try terminal.encodeKeyChordDefaultAlloc(allocator, parsed_chord);
 }
 
 const McpBrowserReadiness = enum { ready, wait, passthrough };
