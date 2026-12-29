@@ -3,6 +3,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const runtime = @import("platform_runtime");
+const peer_process = @import("peer_process.zig");
 
 const windows = std.os.windows;
 
@@ -85,6 +86,10 @@ pub const ServerCallbacks = struct {
     context: *anyopaque,
     should_stop: *const fn (context: *anyopaque) bool,
     handle_request: *const fn (context: *anyopaque, request: []u8) anyerror![]u8,
+    /// Learns who connected, on the thread that then handles the request and
+    /// before that is read: a caller may be gone right after sending it.
+    /// Unix transports only.
+    on_peer: ?*const fn (context: *anyopaque, peer: peer_process.Peer) void = null,
     /// Runs after the transport has acquired exclusive endpoint ownership.
     /// Servers use this to publish state and start lifetime-dependent workers.
     on_ready: ?*const fn (context: *anyopaque) anyerror!void = null,
@@ -204,7 +209,12 @@ fn serveUnix(
             error.WouldBlock, error.ConnectionAborted => continue,
             else => return err,
         };
-        if (!pool.tryPush(stream)) rejectBusyUnix(io, stream);
+        var accepted: Accepted = .{ .stream = stream };
+        if (callbacks.on_peer != null) accepted.peer = peer_process.ofConnection(stream.socket.handle);
+        if (!pool.tryPush(accepted)) {
+            accepted.peer.close();
+            rejectBusyUnix(io, stream);
+        }
     }
 }
 
@@ -213,6 +223,8 @@ fn serveUnix(
 fn lockPoolQueue(mutex: *std.atomic.Mutex) void {
     while (!mutex.tryLock()) std.atomic.spinLoopHint();
 }
+
+const Accepted = struct { stream: std.Io.net.Stream, peer: peer_process.Peer = .{} };
 
 /// Fixed worker pool + bounded accept queue for the Unix serve loop (Q7).
 /// The accept loop stays the single accept() caller; workers only consume
@@ -223,7 +235,7 @@ const UnixWorkerPool = struct {
     options: Options,
     /// Ring of accepted-but-unassigned connections, capped at
     /// TRANSPORT_ACCEPT_QUEUE_CAP; overflow is rejected at accept time.
-    queue: [TRANSPORT_ACCEPT_QUEUE_CAP]std.Io.net.Stream = undefined,
+    queue: [TRANSPORT_ACCEPT_QUEUE_CAP]Accepted = undefined,
     queue_head: usize = 0,
     queue_len: usize = 0,
     queue_lock: std.atomic.Mutex = .unlocked,
@@ -243,26 +255,26 @@ const UnixWorkerPool = struct {
     /// Bounded handoff: false when the queue is at cap (caller sends busy).
     /// Only the accept thread pushes, so a false result is an authoritative
     /// overflow signal, not a transient race.
-    fn tryPush(self: *UnixWorkerPool, stream: std.Io.net.Stream) bool {
+    fn tryPush(self: *UnixWorkerPool, accepted: Accepted) bool {
         {
             lockPoolQueue(&self.queue_lock);
             defer self.queue_lock.unlock();
             if (self.queue_len == TRANSPORT_ACCEPT_QUEUE_CAP) return false;
-            self.queue[(self.queue_head + self.queue_len) % TRANSPORT_ACCEPT_QUEUE_CAP] = stream;
+            self.queue[(self.queue_head + self.queue_len) % TRANSPORT_ACCEPT_QUEUE_CAP] = accepted;
             self.queue_len += 1;
         }
         self.bumpSignal(1);
         return true;
     }
 
-    fn pop(self: *UnixWorkerPool) ?std.Io.net.Stream {
+    fn pop(self: *UnixWorkerPool) ?Accepted {
         lockPoolQueue(&self.queue_lock);
         defer self.queue_lock.unlock();
         if (self.queue_len == 0) return null;
-        const stream = self.queue[self.queue_head];
+        const accepted = self.queue[self.queue_head];
         self.queue_head = (self.queue_head + 1) % TRANSPORT_ACCEPT_QUEUE_CAP;
         self.queue_len -= 1;
-        return stream;
+        return accepted;
     }
 
     fn bumpSignal(self: *UnixWorkerPool, max_waiters: u32) void {
@@ -281,8 +293,8 @@ const UnixWorkerPool = struct {
         const io = threaded.io();
         while (true) {
             const observed = self.signal.load(.acquire);
-            if (self.pop()) |stream| {
-                handleUnixClient(self.allocator, io, stream, self.callbacks, self.options);
+            if (self.pop()) |accepted| {
+                handleUnixClient(self.allocator, io, accepted, self.callbacks, self.options);
                 continue;
             }
             // pop-before-shutdown-check: accepted connections are always
@@ -346,11 +358,15 @@ pub fn rejectBusyUnix(io: std.Io, stream: std.Io.net.Stream) void {
 fn handleUnixClient(
     allocator: std.mem.Allocator,
     io: std.Io,
-    stream: std.Io.net.Stream,
+    accepted: Accepted,
     callbacks: ServerCallbacks,
     options: Options,
 ) void {
+    const stream = accepted.stream;
     defer stream.close(io);
+    var peer = accepted.peer;
+    defer peer.close();
+    if (callbacks.on_peer) |on_peer| on_peer(callbacks.context, peer);
     const request = readUnixLineAlloc(
         allocator,
         io,
@@ -1515,17 +1531,17 @@ test "unix accept queue is bounded at TRANSPORT_ACCEPT_QUEUE_CAP" {
     const fake_stream: std.Io.net.Stream = .{ .socket = .{ .handle = undefined, .address = undefined } };
 
     for (0..TRANSPORT_ACCEPT_QUEUE_CAP) |_| {
-        try std.testing.expect(pool.tryPush(fake_stream));
+        try std.testing.expect(pool.tryPush(.{ .stream = fake_stream }));
     }
     // Overflow is an authoritative bounded-queue signal (caller sends busy).
-    try std.testing.expect(!pool.tryPush(fake_stream));
+    try std.testing.expect(!pool.tryPush(.{ .stream = fake_stream }));
 
     for (0..TRANSPORT_ACCEPT_QUEUE_CAP) |_| {
         try std.testing.expect(pool.pop() != null);
     }
     try std.testing.expect(pool.pop() == null);
     // The ring recovers after wrap-around: capacity is reusable, not consumed.
-    try std.testing.expect(pool.tryPush(fake_stream));
+    try std.testing.expect(pool.tryPush(.{ .stream = fake_stream }));
     try std.testing.expect(pool.pop() != null);
 }
 

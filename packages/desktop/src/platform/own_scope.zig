@@ -294,7 +294,7 @@ fn readCgroup(io: std.Io, pid: std.posix.pid_t, buffer: []u8) ![]const u8 {
 }
 
 /// The unit of the user's own systemd manager that holds the process.
-fn userUnit(cgroup: []const u8) ?[]const u8 {
+pub fn userUnit(cgroup: []const u8) ?[]const u8 {
     const manager = "/user@";
     const start = std.mem.indexOf(u8, cgroup, manager) orelse return null;
     var parts = std.mem.tokenizeAny(u8, cgroup[start + manager.len ..], "/\n");
@@ -303,6 +303,22 @@ fn userUnit(cgroup: []const u8) ?[]const u8 {
         if (std.mem.endsWith(u8, part, ".service") or std.mem.endsWith(u8, part, ".scope")) return part;
     }
     return null;
+}
+
+/// Whether the agents this process starts get scopes. Best effort: one that
+/// couldn't be moved runs in this process's unit.
+pub fn childrenGetScopes() bool {
+    return children_enabled;
+}
+
+/// Which of Verde's scopes a unit is, and the process it was made for. Another
+/// Verde of this user gives its scopes the same names.
+pub fn parseUnit(unit: []const u8) ?struct { kind: Kind, pid: u32 } {
+    if (!std.mem.startsWith(u8, unit, "verde-") or !std.mem.endsWith(u8, unit, ".scope")) return null;
+    var parts = std.mem.splitScalar(u8, unit["verde-".len .. unit.len - ".scope".len], '-');
+    const kind = std.meta.stringToEnum(Kind, parts.first()) orelse return null;
+    const pid = std.fmt.parseInt(u32, parts.next() orelse return null, 10) catch return null;
+    return if (parts.next() == null) .{ .kind = kind, .pid = pid } else null;
 }
 
 /// Whether the process sits in a unit that takes it down when it ends. A
@@ -323,6 +339,14 @@ fn launcherOwnsLifetime(cgroup: []const u8) bool {
         if (std.mem.indexOf(u8, path, ".service") != null or std.mem.indexOf(u8, path, ".scope") != null) return true;
     }
     return false;
+}
+
+test "a unit says which of Verde's scopes it is" {
+    const agent = parseUnit("verde-agent-4711.scope").?;
+    try std.testing.expect(agent.kind == .agent and agent.pid == 4711);
+    try std.testing.expect(parseUnit("verde-terminal-8.scope").?.kind == .terminal);
+    for ([_][]const u8{ "", "verde-agent-.scope", "verde-agent-1-2.scope", "verde-agent-1.service", "verde-phone-1.scope", "verde.scope", "x-verde-agent-1.scope", "session-3.scope" }) |unit|
+        try std.testing.expect(parseUnit(unit) == null);
 }
 
 test "a daemon leaves units that would end it, and stays in a login session" {

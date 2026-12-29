@@ -100,6 +100,13 @@ fn classify(name: []const u8, args: []const []const u8) ?Ancestry {
     return null;
 }
 
+/// Whether this process is an agent CLI, by its name: a guess that only says
+/// what kind of program it is, never whose. Linux only.
+pub fn isAgentCli(pid: u32) bool {
+    if (comptime builtin.os.tag != .linux) return false;
+    return (linuxProcess(pid) orelse return false).found == .agent;
+}
+
 fn oneOf(names: []const []const u8, name: []const u8) bool {
     for (names) |candidate| if (std.mem.eql(u8, candidate, name)) return true;
     return false;

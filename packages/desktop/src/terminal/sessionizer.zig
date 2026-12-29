@@ -64,6 +64,7 @@ const chat_private = @import("../daemon/chat_private.zig");
 const chat_starters = @import("../daemon/chat_starters.zig");
 const kept_open = @import("../daemon/kept_open.zig");
 const request_caller = @import("../daemon/request_caller.zig");
+const caller_check = @import("../daemon/caller_check.zig");
 const action_gate = @import("../daemon/action_gate.zig");
 const page_yes = @import("../daemon/page_yes.zig");
 const tool_yes = @import("../daemon/tool_yes.zig");
@@ -80,6 +81,7 @@ const approval_policy = @import("../daemon/approval_policy.zig");
 const access_level = @import("../daemon/access_level.zig");
 const agent_origin = @import("../platform/agent_origin.zig");
 const agent_runs = @import("../platform/agent_runs.zig");
+const peer_process = @import("../platform/peer_process.zig");
 const limited_device = @import("../daemon/limited_device.zig");
 const mid_task = @import("../daemon/mid_task.zig");
 const agent_prompt_queue = @import("../daemon/agent_prompt_queue.zig");
@@ -14877,6 +14879,7 @@ pub fn runDaemonForTest(
         .context = &server_context,
         .should_stop = sessionizerServerShouldStop,
         .handle_request = handleSessionizerServerRequest,
+        .on_peer = sessionizerServerPeer,
         .on_ready = sessionizerServerReady,
         .on_closing = sessionizerServerClosing,
         .on_draining = sessionizerServerDraining,
@@ -14950,6 +14953,7 @@ fn runSessionizerServer(allocator: std.mem.Allocator, pref_path: []const u8, opt
         .context = &server_context,
         .should_stop = sessionizerServerShouldStop,
         .handle_request = handleSessionizerServerRequest,
+        .on_peer = sessionizerServerPeer,
         .on_ready = sessionizerServerReady,
         // Transfer commit + store close run here — after accept exits AND
         // after every transport worker is quiesced/joined, before ipc.serve's
@@ -19403,8 +19407,14 @@ fn retentionExpiredForDaemon(start_ms: i64, now_ms: i64, retention_ms: i64) bool
     return now_ms - start_ms > retention_ms;
 }
 
+/// Runs on the thread that answers the connection's one request.
+fn sessionizerServerPeer(_: *anyopaque, peer: peer_process.Peer) void {
+    caller_check.begin(peer);
+}
+
 fn handleSessionizerServerRequest(raw_context: *anyopaque, request: []u8) anyerror![]u8 {
     const context: *SessionizerServerContext = @ptrCast(@alignCast(raw_context));
+    defer caller_check.end();
     defer context.daemon.allocator.free(request);
     return handleSessionizerRequestBytes(context.daemon, request);
 }

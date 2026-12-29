@@ -2357,6 +2357,8 @@ test {
     _ = @import("daemon/caller_token.zig");
     _ = @import("platform/agent_origin.zig");
     _ = @import("platform/agent_runs.zig");
+    _ = @import("platform/peer_process.zig");
+    _ = @import("daemon/caller_check.zig");
     _ = @import("daemon/chat_starters.zig");
     _ = @import("daemon/chat_moves.zig");
     _ = @import("daemon/codex_commands.zig");
