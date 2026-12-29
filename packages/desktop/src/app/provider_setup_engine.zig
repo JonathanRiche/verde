@@ -4963,7 +4963,8 @@ test "lost or damaged managed-providers.json repairs provable private copy and r
     defer alloc.free(fake_home);
     const local_bin = try std.fs.path.join(alloc, &.{ fake_home, ".local", "bin" });
     defer alloc.free(local_bin);
-    const xdg_data = try std.fs.path.join(alloc, &.{ root, "xdg" });
+    // macOS has its own folder in the home and no XDG_DATA_HOME.
+    const xdg_data = try std.fs.path.join(alloc, if (builtin.os.tag == .macos) &.{ fake_home, "Library", "Application Support" } else &.{ root, "xdg" });
     defer alloc.free(xdg_data);
     const priv_bin = try std.fs.path.join(alloc, &.{ xdg_data, "verde", "providers", "fx", "bin" });
     defer alloc.free(priv_bin);

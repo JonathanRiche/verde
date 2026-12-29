@@ -4362,15 +4362,16 @@ test "Linux Tailscale permission grant runs pkexec on click and falls back clean
     try std.testing.expectEqual(OutcomeKind.uninstalled, job_renamed.outcome.?.kind);
 }
 
-test "Off while password window is open ends prompt then runs real check; startup checks asked-for note or saved port" {
-    if (!supported) return error.SkipZigTest;
+test "Off while password window is open ends prompt then runs real check" {
+    // Only Linux asks for a password in a window of its own.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const pref_dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(pref_dir);
 
-    // 1. User flipped Off while `pkexec` password prompt was open and answered yes:
-    //    `grant_transport_permission` MUST run `runDisableLocked` instead of publishing.
+    // User flipped Off while `pkexec` password prompt was open and answered yes:
+    // `grant_transport_permission` MUST run `runDisableLocked` instead of publishing.
     const on_saved: Saved = .{ .enabled = true, .revision = 1, .https_port = 443, .gateway_port = 6783 };
     try saveSaved(std.testing.io, std.testing.allocator, pref_dir, &on_saved);
     const RacingPrompt = struct {
@@ -4423,8 +4424,16 @@ test "Off while password window is open ends prompt then runs real check; startu
     try std.testing.expect(job.outcome.?.admin_remove);
     try std.testing.expect(!job.result_saved.enabled);
     try std.testing.expect(job.result_saved.teardown_pending);
+}
 
-    // 2. Next Verde startup with `enabled: false, teardown_pending: false`,
+test "startup checks asked-for note or saved port and only looks" {
+    if (!supported) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const pref_dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(pref_dir);
+
+    // 1. Verde startup with `enabled: false, teardown_pending: false`,
     //    and a switch-owned `desktop-tailscale-serve.json` asked-for note on disk ->
     //    ONLY LOOKS (0 verde-server uninstall calls!), spots the published entry,
     //    and shows the card with a button so taking away happens after a click!
@@ -4474,7 +4483,7 @@ test "Off while password window is open ends prompt then runs real check; startu
     // Disk was NOT mutated to teardown_pending so a second restart without a click still only looks!
     try std.testing.expect(!loadSaved(std.testing.io, std.testing.allocator, pref_dir).teardown_pending);
 
-    // 3. Startup with `enabled: false, teardown_pending: false`, no note, but saved `gateway_port: 6783`
+    // 2. Startup with `enabled: false, teardown_pending: false`, no note, but saved `gateway_port: 6783`
     //    and nothing published -> looks read-only (0 server calls), clears saved port cleanly to Off.
     {
         const note_path = try std.fs.path.join(std.testing.allocator, &.{ pref_dir, "desktop-tailscale-serve.json" });
@@ -4975,7 +4984,8 @@ test "local port changed (6783 -> 6784) uses note so both On and Off ask for pas
         };
         defer job.arena.deinit();
         try job.run(std.testing.io, FakeServer.appWith("1.0.0"));
-        try std.testing.expectEqual(@as(usize, 1), pk.pkexec_calls);
+        // Only Linux has that password window.
+        try std.testing.expectEqual(@as(usize, if (builtin.os.tag == .linux) 1 else 0), pk.pkexec_calls);
     }
 
     // Safety: without any note or prior_gateway_port, an unknown entry on 9999 MUST NOT invoke pkexec.

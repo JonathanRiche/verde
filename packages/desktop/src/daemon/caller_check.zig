@@ -1354,6 +1354,7 @@ fn click(buffer: []u8, key: []const u8) []const u8 {
 }
 
 test "only the app's own click is the person, and what else it does is the app" {
+    if (comptime !peer_process.supported) return error.SkipZigTest;
     desktop_app.forgetForTest();
     defer desktop_app.forgetForTest();
     const NOBODY: Caller = .{ .unclear = .not_registered };
@@ -1397,6 +1398,7 @@ test "only the app's own click is the person, and what else it does is the app" 
 }
 
 test "the app here is Verde's program and holds the address for live control" {
+    if (comptime !peer_process.supported) return error.SkipZigTest;
     desktop_app.forgetForTest();
     defer desktop_app.forgetForTest();
     var computer: Computer = .{
@@ -1438,6 +1440,7 @@ test "the app here is Verde's program and holds the address for live control" {
 }
 
 test "an app that an agent started is known, and nothing it sends is the person's" {
+    if (comptime !peer_process.supported) return error.SkipZigTest;
     agent_runs.forgetAllForTest();
     defer agent_runs.forgetAllForTest();
     defer desktop_app.forgetForTest();
@@ -1499,6 +1502,7 @@ test "an app that an agent started is known, and nothing it sends is the person'
 }
 
 test "an app that a supervised chat started counts as its agent for as long as it runs" {
+    if (comptime !peer_process.supported) return error.SkipZigTest;
     agent_runs.forgetAllForTest();
     defer agent_runs.forgetAllForTest();
     desktop_app.forgetForTest();
@@ -1549,6 +1553,7 @@ test "an app that a supervised chat started counts as its agent for as long as i
 }
 
 test "an app that an agent of an earlier daemon started is limited only when that was a supervised one" {
+    if (comptime !peer_process.supported) return error.SkipZigTest;
     agent_runs.forgetAllForTest();
     defer agent_runs.forgetAllForTest();
     defer desktop_app.forgetForTest();
@@ -1584,6 +1589,7 @@ test "an app that an agent of an earlier daemon started is limited only when tha
 }
 
 test "a gateway that a supervised chat started counts as its agent, and any other is Verde's own" {
+    if (comptime !peer_process.supported) return error.SkipZigTest;
     agent_runs.forgetAllForTest();
     defer agent_runs.forgetAllForTest();
     const low: chat_keys.Chat = .{ .workspace_id = "w", .thread_id = "low" };
@@ -1639,6 +1645,7 @@ test "a gateway that a supervised chat started counts as its agent, and any othe
 }
 
 test "only the process that listens for commands may ask about a sender" {
+    if (comptime !peer_process.supported) return error.SkipZigTest;
     desktop_app.forgetForTest();
     defer desktop_app.forgetForTest();
     var computer: Computer = .{
@@ -1703,6 +1710,7 @@ test "Verde's command is a bridge when it runs as one" {
 }
 
 test "a new daemon knows the app once it has said hello again" {
+    if (comptime !peer_process.supported) return error.SkipZigTest;
     desktop_app.forgetForTest();
     defer desktop_app.forgetForTest();
     // The app is above the daemon that it has started, also without scopes.
@@ -1874,6 +1882,7 @@ test "marks in the environment place what nothing else does" {
 }
 
 test "what an earlier daemon's agents left running is known by which Verde it is from" {
+    if (comptime !peer_process.supported) return error.SkipZigTest;
     agent_runs.forgetAllForTest();
     defer agent_runs.forgetAllForTest();
     desktop_app.forgetForTest();
@@ -2186,6 +2195,7 @@ test "whatever goes wrong is unclear" {
 }
 
 test "where others' processes can't be seen the way ends below them" {
+    if (comptime !peer_process.supported) return error.SkipZigTest;
     agent_runs.forgetAllForTest();
     defer agent_runs.forgetAllForTest();
     desktop_app.forgetForTest();
@@ -2233,6 +2243,23 @@ test "where others' processes can't be seen the way ends below them" {
         computer.still = false;
         try testing.expectEqual(Caller{ .unclear = .gone }, computer.ask(701));
     };
+}
+
+test "where the system says nothing about processes nobody is known by one" {
+    if (comptime peer_process.supported) return error.SkipZigTest;
+    const envelope: std.json.Value = .{ .object = .empty };
+    // Without a request of its own there is nobody to ask about either.
+    try testing.expectEqual(Caller{ .unclear = .no_request }, current());
+    for ([_]?u32{ null, 1, peer_process.ownId() }) |pid| {
+        begin(.{ .pid = pid });
+        defer end();
+        hearApp(envelope);
+        try testing.expectEqual(Caller{ .unclear = .no_answer }, current());
+        // What the request says of itself still counts, and nothing is hidden.
+        try testing.expect(!shownByProcess() and !provesChat() and !isOutOfSight() and !hasEnded() and !isAgentsApp());
+        try testing.expect(!current().isPersonHere() and !current().mayAllowRestOfTurn());
+        try testing.expect(hello(envelope, "") == null and !listensForCommands("") and !isBridge(peer_process.ownId()));
+    }
 }
 
 test "a connection from this process, a child and one that is gone" {

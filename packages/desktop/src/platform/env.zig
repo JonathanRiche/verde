@@ -1045,6 +1045,8 @@ test "resolveExecutableInEnvMapAlloc skips Node.js older than 18 and prefers use
 
 test "resolveExecutableInEnvMapAlloc uses Verde private provider copy ONLY when recorded in managed-providers.json" {
     if (builtin.os.tag == .windows) return;
+    // macOS has its own folder for that and no XDG_DATA_HOME.
+    const data = if (builtin.os.tag == .macos) "Library/Application Support" else "xdg";
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1054,8 +1056,8 @@ test "resolveExecutableInEnvMapAlloc uses Verde private provider copy ONLY when 
     const root = root_buf[0..root_len];
 
     try tmp.dir.createDirPath(std.testing.io, "user_bin");
-    try tmp.dir.createDirPath(std.testing.io, "xdg/verde/providers/claude/bin");
-    try tmp.dir.createDirPath(std.testing.io, "xdg/verde/providers/codex/bin");
+    try tmp.dir.createDirPath(std.testing.io, data ++ "/verde/providers/claude/bin");
+    try tmp.dir.createDirPath(std.testing.io, data ++ "/verde/providers/codex/bin");
 
     // User's own unrelated `claude` and `codex` on PATH.
     {
@@ -1071,21 +1073,21 @@ test "resolveExecutableInEnvMapAlloc uses Verde private provider copy ONLY when 
     // Verde's private copy of `claude` (and an unrecorded private `codex`).
     const priv_claude_body = "#!/bin/sh\necho VERDE_CLAUDE\n";
     {
-        var f = try tmp.dir.createFile(std.testing.io, "xdg/verde/providers/claude/bin/claude", .{ .permissions = .fromMode(0o755) });
+        var f = try tmp.dir.createFile(std.testing.io, data ++ "/verde/providers/claude/bin/claude", .{ .permissions = .fromMode(0o755) });
         defer f.close(std.testing.io);
         try f.writeStreamingAll(std.testing.io, priv_claude_body);
     }
     {
-        var f = try tmp.dir.createFile(std.testing.io, "xdg/verde/providers/codex/bin/codex", .{ .permissions = .fromMode(0o755) });
+        var f = try tmp.dir.createFile(std.testing.io, data ++ "/verde/providers/codex/bin/codex", .{ .permissions = .fromMode(0o755) });
         defer f.close(std.testing.io);
         try f.writeStreamingAll(std.testing.io, "#!/bin/sh\necho UNRECORDED_CODEX\n");
     }
 
     const user_bin = try std.fs.path.join(allocator, &.{ root, "user_bin" });
     defer allocator.free(user_bin);
-    const xdg_dir = try std.fs.path.join(allocator, &.{ root, "xdg" });
+    const xdg_dir = try std.fs.path.join(allocator, &.{ root, data });
     defer allocator.free(xdg_dir);
-    const priv_claude = try std.fs.path.join(allocator, &.{ root, "xdg", "verde", "providers", "claude", "bin", "claude" });
+    const priv_claude = try std.fs.path.join(allocator, &.{ root, data, "verde", "providers", "claude", "bin", "claude" });
     defer allocator.free(priv_claude);
     const user_claude = try std.fs.path.join(allocator, &.{ user_bin, "claude" });
     defer allocator.free(user_claude);
@@ -1113,7 +1115,7 @@ test "resolveExecutableInEnvMapAlloc uses Verde private provider copy ONLY when 
     const reg_json = try std.fmt.allocPrint(allocator, "{{\"schema_version\":1,\"entries\":[{{\"provider\":\"claude\",\"path\":\"{s}\",\"sha256\":\"{s}\"}}]}}", .{ priv_claude, sha_hex });
     defer allocator.free(reg_json);
     {
-        var rf = try tmp.dir.createFile(std.testing.io, "xdg/verde/managed-providers.json", .{ .truncate = true });
+        var rf = try tmp.dir.createFile(std.testing.io, data ++ "/verde/managed-providers.json", .{ .truncate = true });
         defer rf.close(std.testing.io);
         try rf.writeStreamingAll(std.testing.io, reg_json);
     }
@@ -1136,7 +1138,7 @@ test "resolveExecutableInEnvMapAlloc uses Verde private provider copy ONLY when 
 
     // 3. Tampering with the private binary breaks SHA-256 -> falls back to PATH.
     {
-        var f = try tmp.dir.createFile(std.testing.io, "xdg/verde/providers/claude/bin/claude", .{ .truncate = true, .permissions = .fromMode(0o755) });
+        var f = try tmp.dir.createFile(std.testing.io, data ++ "/verde/providers/claude/bin/claude", .{ .truncate = true, .permissions = .fromMode(0o755) });
         defer f.close(std.testing.io);
         try f.writeStreamingAll(std.testing.io, "#!/bin/sh\necho TAMPERED\n");
     }
