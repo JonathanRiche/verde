@@ -4111,6 +4111,8 @@ pub const Daemon = struct {
         }
         for ([_]std.json.Value{ envelope.caller, envelope.params.via_mcp, envelope.params.via_agent, envelope.params.caller_token, envelope.params.chat_key }) |mark|
             if (mark != .null) return self.handleRequest(request_json);
+        try settleCaller(self, arena, null);
+        if (agentMarks(null, envelope.method) != null) return self.handleRequest(request_json);
         const replace: Replace = .{ .mutation = envelope.params.mutation, .snapshot = envelope.params.snapshot, .bootstrap = envelope.params.bootstrap };
         if (try self.requestTargetRejection(envelope.id, envelope.target)) |response| {
             return response;
@@ -4195,18 +4197,19 @@ pub const Daemon = struct {
         try self.resolveWorkspaceAliasParam(parsed.arena.allocator(), method, params);
         try hideAgentPromptSecrets(parsed.arena.allocator(), method, parsed.value);
         // Copies, because fields are added to and taken from the params below.
-        const agent: ?request_caller.Marks = if (request_caller.marks(parsed.value)) |marks| .{
+        const said: ?request_caller.Marks = if (request_caller.marks(parsed.value)) |marks| .{
             .first = try marks.first.clone(parsed.arena.allocator()),
             .second = if (marks.second) |second| try second.clone(parsed.arena.allocator()) else null,
         } else null;
-        try settleCaller(self, parsed.arena.allocator(), agent);
+        try settleCaller(self, parsed.arena.allocator(), said);
+        const agent = agentMarks(said, method);
         // Only what is found out here says that a yes was used up.
         if (params == .object) _ = params.object.orderedRemove(tool_yes.TAKEN);
         if (agent != null and std.mem.eql(u8, method, store_protocol.METHOD_STATE_SNAPSHOT_REPLACE))
             return try errorResponseAlloc(self.allocator, id_value, access_level.REFUSAL_CODE, action_gate.WHOLE_STATE);
         // `openerLimit` reads this with the marks of a call that may open something.
         if (agent) |marks| if (params == .object and approval_policy.fromAgent(params.object)) for (request_caller.SAID_FIELDS) |name| {
-            if (marks.first.get(name)) |said| try params.object.put(parsed.arena.allocator(), name, said);
+            if (marks.first.get(name)) |word| try params.object.put(parsed.arena.allocator(), name, word);
         };
         if (std.mem.eql(u8, method, request_caller.METHOD_FILTER)) return try privateFilterResponse(self, parsed.arena.allocator(), id_value, agent, params);
         if (std.mem.eql(u8, method, action_gate.METHOD)) return try toolCheckResponse(self, parsed.arena.allocator(), id_value, agent, params);
@@ -4243,7 +4246,9 @@ pub const Daemon = struct {
         if (std.mem.eql(u8, method, "chat.turn.list")) refreshOtherChatNames(self, null);
         var response = blk: {
             const before = caller_beside;
-            caller_beside = if (agent != null and (parsed.value.object.get(request_caller.FIELD) orelse .null) != .null) agent.?.first else null;
+            // What it says in its params is found there.
+            const only_params = said != null and (parsed.value.object.get(request_caller.FIELD) orelse .null) == .null;
+            caller_beside = if (agent) |marks| if (only_params) null else marks.first else null;
             defer caller_beside = before;
             if (locks) lockDaemon(self);
             defer if (locks) self.mutex.unlock();
@@ -10327,6 +10332,8 @@ pub const Daemon = struct {
         const before = caller_beside;
         caller_beside = null;
         defer caller_beside = before;
+        const caller = caller_check.setAside();
+        defer caller.end();
         const own_before = starting_own_turn;
         starting_own_turn = true;
         defer starting_own_turn = own_before;
@@ -13912,6 +13919,17 @@ pub const Daemon = struct {
             if (call.suits(other) and other.agentMayRun()) return false;
         }
         return true;
+    }
+
+    /// Whether the agent of a turn of `chat` that is at work may have no key.
+    fn callsWithoutKey(self: *Daemon, chat: chat_keys.Chat) bool {
+        lockDaemon(self);
+        defer self.mutex.unlock();
+        for (self.chat_turns.items) |turn| {
+            if (!chat.eql(.{ .workspace_id = turn.workspace_id, .thread_id = turn.local_thread_id })) continue;
+            if (turn.isAtWork() and turn.mayCallWithoutKey()) return true;
+        }
+        return false;
     }
 
     /// Whether a supervised turn of `chat` is at work.
@@ -24072,7 +24090,12 @@ fn openerLimit(daemon: *Daemon, arena: std.mem.Allocator, params: std.json.Objec
 }
 
 fn openerLimitOf(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.Marks) error{OutOfMemory}!access_level.Limit {
-    if (try provenAgent(daemon, arena, marks)) |chat| {
+    switch (byProcess()) {
+        .agent => |agent| return .{ .level = agent.level, .reason = if (agent.chat == null) .unproven else .opener },
+        .outside => return .{ .level = .full_access, .reason = .opener },
+        .unknown => {},
+    }
+    if (try keyAgent(daemon, arena, marks)) |chat| {
         if (daemon.lowestAccess(.{ .chat = chat })) |level| return .{ .level = level, .reason = .opener };
         // Its turn ended just now.
         return .{ .level = .supervised, .reason = .unknown_key };
@@ -24236,6 +24259,29 @@ fn savedConversation(daemon: *Daemon, arena: std.mem.Allocator, id: []const u8) 
     return found.items;
 }
 
+/// What the process behind the request shows of it. Its words count only where
+/// that is unknown, or where a key says which of several chats it is.
+fn byProcess() union(enum) { agent: caller_check.Agent, outside, unknown } {
+    if (!caller_check.shownByProcess()) return .unknown;
+    return switch (caller_check.current()) {
+        .agent => |agent| .{ .agent = agent },
+        .own_agent, .program => .outside,
+        .unclear, .device, .app, .person => .unknown,
+    };
+}
+
+/// The marks of the agent behind a request: what it says of itself, or none of
+/// them when only its process shows that it is one. Null for a person. An agent
+/// that a person started is one only where cards are answered.
+fn agentMarks(said: ?request_caller.Marks, method: []const u8) ?request_caller.Marks {
+    if (said) |marks| return marks;
+    return switch (caller_check.current()) {
+        .agent => .{ .first = .empty },
+        .own_agent => if (std.mem.eql(u8, method, "chat.turn.approve")) .{ .first = .empty } else null,
+        .unclear, .program, .device, .app, .person => null,
+    };
+}
+
 /// Adds what the request says of its caller to what its process shows
 /// (daemon/caller_check.zig). Take no lock before calling.
 fn settleCaller(daemon: *Daemon, arena: std.mem.Allocator, agent: ?request_caller.Marks) error{OutOfMemory}!void {
@@ -24243,7 +24289,7 @@ fn settleCaller(daemon: *Daemon, arena: std.mem.Allocator, agent: ?request_calle
     const found = caller_check.unsettled() orelse return;
     var said: caller_check.Said = .{ .marked = agent != null };
     if (agent) |marks| {
-        if (try provenAgent(daemon, arena, marks)) |chat|
+        if (try keyAgent(daemon, arena, marks)) |chat|
             said.proven = .{ .chat = chat, .level = daemon.lowestAccess(.{ .chat = chat }) orelse .supervised }
         else if (marks.says(chat_keys.FIELD))
             said.bad_key = !(try endedKey(daemon, arena, marks)).full_access;
@@ -24670,8 +24716,21 @@ fn agentTurnAccess(daemon: *Daemon, arena: std.mem.Allocator, params: std.json.O
 
 // ---- private chats and proven links (chat_private.zig, chat_origins.zig) ----
 
-/// The chat behind an agent's marks, or null when it proves none.
+/// The chat behind an agent's call, or null when nothing proves one: the process
+/// of its run does while that lasts, and otherwise its key. What belongs to one
+/// chat proves no other.
 fn provenAgent(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.Marks) error{OutOfMemory}!?chat_starters.Chat {
+    const by_key = try keyAgent(daemon, arena, marks);
+    const chat = switch (byProcess()) {
+        .agent => |agent| agent.chat orelse return by_key,
+        .outside, .unknown => return by_key,
+    };
+    if (by_key) |shown| return if (shown.eql(chat)) shown else null;
+    return if (caller_check.provesChat() and !marks.says(chat_keys.FIELD)) chat else null;
+}
+
+/// The chat that an agent's marks prove, or null.
+fn keyAgent(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.Marks) error{OutOfMemory}!?chat_starters.Chat {
     if (try provenCaller(daemon, arena, marks.first)) |chat| return chat;
     // A key that is not good (any more) settles it, whatever else is there.
     if ((marks.first.get(chat_keys.FIELD) orelse .null) != .null) return null;
@@ -24694,7 +24753,16 @@ fn reportsForOwnChat(daemon: *Daemon, arena: std.mem.Allocator, marks: request_c
     const service = pinStoreService(daemon) orelse return true;
     defer _ = service.lifetime_pins.fetchSub(1, .monotonic);
     const turn_id = try resolveReportTurnId(daemon, service, arena, requested);
-    if (try provenAgent(daemon, arena, marks)) |chat| {
+    const by_process: ?chat_starters.Chat = switch (byProcess()) {
+        .agent => |agent| agent.chat,
+        .unknown => null,
+        .outside => {
+            lockDaemon(daemon);
+            defer daemon.mutex.unlock();
+            return daemon.findChatTurn(turn_id) == null;
+        },
+    };
+    if (by_process orelse try keyAgent(daemon, arena, marks)) |chat| {
         lockDaemon(daemon);
         defer daemon.mutex.unlock();
         // One that isn't there is the method's to refuse, in its own words.
@@ -24816,10 +24884,13 @@ fn fromLimitedDevice(daemon: *Daemon, params: std.json.Value) !bool {
 /// or it proves nothing while such a chat may be the one that calls. Take no
 /// lock before calling.
 fn deviceWorkText(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.Marks) error{OutOfMemory}!?[]const u8 {
-    const run = agent_runs.known(saidRun(marks));
+    const by_process = byProcess();
+    const run = if (caller_check.currentRun()) |id| if (try agent_runs.ofId(arena, id)) |known| known.run else null else agent_runs.known(saidRun(marks));
     const run_limited = run != null and run.?.limited;
-    if (!run_limited and !daemon.mayWorkForDevice(.any, true)) return null;
-    if (try provenAgent(daemon, arena, marks)) |chat|
+    if (by_process == .outside or !run_limited and !daemon.mayWorkForDevice(.any, true)) return null;
+    if (by_process == .agent) if (by_process.agent.chat) |chat|
+        return if (run_limited or daemon.mayWorkForDevice(.{ .chat = chat }, false)) limited_device.AGENT_REFUSED else null;
+    if (try keyAgent(daemon, arena, marks)) |chat|
         return if (daemon.mayWorkForDevice(.{ .chat = chat }, false)) limited_device.AGENT_REFUSED else null;
     // The turn this key was for is over.
     if (marks.says(chat_keys.FIELD)) return limited_device.AGENT_UNCLEAR;
@@ -24852,9 +24923,34 @@ fn deviceWorkRefusal(daemon: *Daemon, arena: std.mem.Allocator, id_value: std.js
 /// Who calls one of Verde's tools, as `action_gate` has to know it. A person and
 /// a chat with full access aren't limited. Take no lock before calling.
 fn toolCaller(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.Marks) error{OutOfMemory}!action_gate.Caller {
+    const agent = switch (byProcess()) {
+        .agent => |agent| agent,
+        .outside => return .{},
+        .unknown => return try saidCaller(daemon, arena, marks),
+    };
+    if (agent.level == .full_access) {
+        const chat = (try keyAgent(daemon, arena, marks)) orelse return .{};
+        if (agent.chat == null or !chat.eql(agent.chat.?)) return .{};
+        const caller = (try daemon.callingAgent(arena, .{ .chat = .{ chat, .by_key } })) orelse action_gate.Caller{};
+        return if (caller.supervised) .{} else caller;
+    }
+    // The person is asked in the chat only about a call of its agent's own.
+    const said = try saidCaller(daemon, arena, marks);
+    const over_mcp = overMcp(marks);
+    if (agent.chat) |chat| {
+        if (said.supervised and said.who == .chat) if (said.chat) |named| if (named.eql(chat)) return said;
+        if (caller_check.currentRun()) |id| if (try agent_runs.ofId(arena, id)) |known| if (known.run.ended) return .{ .supervised = true, .who = .over };
+        if (over_mcp and !marks.says(chat_keys.FIELD) and !marks.says(request_caller.CONVERSATIONS_FIELD) and daemon.callsWithoutKey(chat))
+            if (try daemon.callingAgent(arena, .{ .chat = .{ chat, .by_key } })) |caller| if (caller.supervised) return caller;
+    }
+    return .{ .supervised = true, .who = if (said.supervised and said.who != .chat) said.who else if (over_mcp) .unplaced else .command };
+}
+
+/// The same by what the call says of itself.
+fn saidCaller(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.Marks) error{OutOfMemory}!action_gate.Caller {
     const over: action_gate.Caller = .{ .supervised = true, .who = .over };
     const has_key = marks.says(chat_keys.FIELD);
-    if (try provenAgent(daemon, arena, marks)) |chat|
+    if (try keyAgent(daemon, arena, marks)) |chat|
         return (try daemon.callingAgent(arena, .{ .chat = .{ chat, if (has_key) .by_key else .by_token } })) orelse over;
     if (has_key) {
         // Codex works towards a goal between the turns too, with what its last
@@ -25346,6 +25442,8 @@ fn mayUseCompanion(daemon: *Daemon, arena: std.mem.Allocator, marks: request_cal
 /// her chat's key or the number of her run, or nothing speaks against a turn of
 /// hers that runs.
 fn comesFromCompanion(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.Marks, hers: chat_keys.Chat) !bool {
+    const by_process = byProcess();
+    if (by_process == .agent) if (by_process.agent.chat) |chat| return chat.eql(hers);
     var others = false;
     for ([_]?std.json.ObjectMap{ marks.first, marks.second }) |said| {
         const token = jsonString((said orelse continue).get("caller_token") orelse .null) orelse continue;
@@ -25353,7 +25451,7 @@ fn comesFromCompanion(daemon: *Daemon, arena: std.mem.Allocator, marks: request_
         if (named.eql(hers)) return true;
         others = true;
     }
-    if (others) return false;
+    if (others or by_process == .outside) return false;
     // Codex works between the turns too, with the key of its chat.
     const shown = codex_chat_keys.Shown.parse(marks.text(chat_keys.FIELD) orelse "");
     if (try daemon.chat_keys.named(arena, shown.key)) |named| {
@@ -25984,8 +26082,9 @@ fn slowRegistryResponse(daemon: *Daemon, request: []const u8) ![]u8 {
     defer parsed.deinit();
     const method = jsonString(parsed.value.object.get("method") orelse .null) orelse "";
     var params = parsed.value.object.get("params") orelse .null;
-    const agent = request_caller.marks(parsed.value);
-    try settleCaller(daemon, parsed.arena.allocator(), agent);
+    const said = request_caller.marks(parsed.value);
+    try settleCaller(daemon, parsed.arena.allocator(), said);
+    const agent = agentMarks(said, method);
     if (agent) |marks| if (try deviceWorkRefusal(daemon, parsed.arena.allocator(), parsed.value.object.get("id") orelse .null, marks, method, &params)) |refusal| return refusal;
     if (agent) |marks| if (try supervisedWorkRefusal(daemon, parsed.arena.allocator(), parsed.value.object.get("id") orelse .null, marks, method, &params)) |refusal| return refusal;
     const response = try daemon.handleSlowRegistryRequest(daemon.allocator, request);
@@ -53368,6 +53467,163 @@ test "keys and conversations name the chat where the process serves several, and
     // A sub-agent counts for its chat, at the level it ran at.
     try codex_conversations.noteOpencode("ses_kid", "ses_open", .supervised);
     try H.is(daemon, arena, SERVICE, "{\"via_agent\":true,\"agent_conversations\":\"ses_kid \"}", H.agent("open", .supervised));
+}
+
+test "what an agent may do follows from the process that asks" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: SwitchTest = undefined;
+    try t.start();
+    defer t.stop();
+    const daemon = &t.daemon;
+    const A = AccessTest;
+    const G = GateTest;
+    const R = RunTest;
+    const Found = caller_check.Found;
+    agent_runs.forgetAllForTest();
+    defer agent_runs.forgetAllForTest();
+    codex_conversations.forgetAll();
+    defer codex_conversations.forgetAll();
+    defer caller_check.end();
+    const H = struct {
+        var count: usize = 0;
+
+        fn agent(chat: ?[]const u8, level: access_level.Level) Found {
+            return .{ .proves = chat != null, .caller = .{ .agent = .{ .chat = if (chat) |name| .{ .workspace_id = "ws", .thread_id = name } else null, .level = level } } };
+        }
+        /// One request, as this caller sends it.
+        fn asks(d: *Daemon, a: std.mem.Allocator, found: Found, method: []const u8, params: anytype, marks: ?[]const u8) !std.json.Value {
+            caller_check.beginForTest(found);
+            return if (marks) |own| G.asks(d, a, method, params, own) else testPrRpc(d, a, method, params);
+        }
+        fn opens(d: *Daemon, a: std.mem.Allocator, found: Found, marks: ?[]const u8, level: access_level.Level) !void {
+            errdefer std.debug.print("{t}, {s}, not {t}\n", .{ found.caller, marks orelse "no marks", level });
+            for ([_]?[]const u8{ null, "full_access" }) |asked| {
+                count += 1;
+                const name = try a.print("by-process-{d}", .{count});
+                const reply = try asks(d, a, found, store_protocol.METHOD_CHAT_THREAD_UPSERT, .{
+                    .mutation = .{ .request_key = name, .client_id = A.client[0..A.client_len] },
+                    .workspace_id = "ws",
+                    .thread = .{ .local_thread_id = name, .title = "New Chat", .provider = "codex", .harness = "local_cli", .access_mode = asked },
+                }, marks);
+                if (level == .supervised and asked != null) try A.refused(d, a, name, reply) else {
+                    _ = try testIssueResult(reply);
+                    // The person's own request keeps the word it names.
+                    const saved = try A.saved(d, a, name);
+                    try std.testing.expectEqual(level, if (std.mem.eql(u8, saved, "unset")) .full_access else std.meta.stringToEnum(access_level.Level, saved).?);
+                }
+            }
+            const written = G.says(try asks(d, a, found, "session.write", .{ .id = "none", .text = "ls" }, marks));
+            try std.testing.expectEqual(level == .full_access, std.mem.eql(u8, written, "session not found"));
+        }
+        fn checks(d: *Daemon, a: std.mem.Allocator, found: Found, marks: []const u8) !action_gate.Answer {
+            caller_check.beginForTest(found);
+            return G.check(d, a, .{ .tool = "start_process", .arguments = .{ .name = "web" } }, marks);
+        }
+    };
+    const full = try t.works(arena, "full", .claude, .full_access, "full_access");
+    defer G.ends(full);
+    const low = try t.works(arena, "low", .claude, .supervised, "supervised");
+    defer G.ends(low);
+    const pi = try t.works(arena, "pi", .pi, .supervised, "supervised");
+    defer G.ends(pi);
+    const other_pi = try t.works(arena, "other-pi", .pi, .supervised, "supervised");
+    defer G.ends(other_pi);
+    const full_key = try G.keyed(daemon, arena, full);
+    const low_key = try G.keyed(daemon, arena, low);
+    const by_full = H.agent("full", .full_access);
+    const by_low = H.agent("low", .supervised);
+    const own: Found = .{ .caller = .own_agent };
+
+    // Beside supervised chats too, with and without a word about itself.
+    for ([_]Found{ own, .{ .caller = .program, .over_network = true }, by_full }) |found|
+        for ([_]?[]const u8{ null, G.command, G.no_key, G.no_run }) |marks| try H.opens(daemon, arena, found, marks, .full_access);
+    try H.opens(daemon, arena, by_full, full_key, .full_access);
+    for ([_]Found{ by_low, H.agent(null, .supervised) }) |found|
+        for ([_]?[]const u8{ null, G.command, G.no_key, G.no_run }) |marks| try H.opens(daemon, arena, found, marks, .supervised);
+    // Another chat's key gives it nothing.
+    try H.opens(daemon, arena, by_low, full_key, .supervised);
+    // Nor where it started OpenCode's service. Verde's own says nothing of that.
+    try H.opens(daemon, arena, .{ .caller = H.agent(null, .supervised).caller, .service = 7, .if_own = by_low.caller }, full_key, .supervised);
+    try H.opens(daemon, arena, .{ .caller = H.agent(null, .supervised).caller, .service = 7, .if_own = .own_agent }, full_key, .full_access);
+    try H.opens(daemon, arena, by_full, low_key, .supervised);
+    // Where the process says nothing, its words count as before.
+    for ([_]Found{ .{ .caller = .{ .unclear = .detached } }, .{ .caller = .{ .unclear = .network } } }) |found| {
+        try H.opens(daemon, arena, found, null, .full_access);
+        try H.opens(daemon, arena, found, full_key, .full_access);
+        try H.opens(daemon, arena, found, G.command, .supervised);
+        try H.opens(daemon, arena, found, G.no_key, .supervised);
+    }
+
+    // Tools: nothing is asked for full access, and for another one the person is
+    // asked in its own chat.
+    for ([_]Found{ own, by_full }) |found| for ([_][]const u8{ G.no_key, G.no_run }) |marks|
+        try std.testing.expectEqualDeep(action_gate.Answer{}, try H.checks(daemon, arena, found, marks));
+    try std.testing.expectEqualDeep(action_gate.Answer{}, try H.checks(daemon, arena, by_full, full_key));
+    const keyed = try H.checks(daemon, arena, by_low, low_key);
+    try std.testing.expect(keyed.asks == true and keyed.refusal == null);
+    try std.testing.expectEqualStrings("low", keyed.chat.?);
+    const keyless = try H.checks(daemon, arena, H.agent("pi", .supervised), G.no_key);
+    try std.testing.expect(keyless.asks == true and keyless.refusal == null);
+    try std.testing.expectEqualStrings("pi", keyless.chat.?);
+    // It has a key, so this is a command of its.
+    try G.starts((try H.checks(daemon, arena, by_low, G.no_key)).refusal.?, R.UNPLACED);
+    try G.starts((try H.checks(daemon, arena, by_low, full_key)).refusal.?, R.UNPLACED);
+    try G.starts((try H.checks(daemon, arena, H.agent(null, .supervised), G.no_key)).refusal.?, R.UNPLACED);
+
+    // A run that has ended keeps its level, and nobody is asked for it.
+    const number = try R.number(daemon, arena, other_pi);
+    var left = H.agent("other-pi", .supervised);
+    left.run = agent_runs.idOf(number);
+    R.over(other_pi, number);
+    left.proves = false;
+    try G.starts((try H.checks(daemon, arena, left, G.no_key)).refusal.?, R.OVER);
+    try H.opens(daemon, arena, left, null, .supervised);
+
+    // The whole state is the app's to write.
+    const whole = .{ .mutation = .{ .request_key = "whole", .client_id = "daemon" }, .snapshot = .{} };
+    for ([_]Found{ by_low, by_full }) |found|
+        try std.testing.expectEqualStrings(action_gate.WHOLE_STATE, G.says(try H.asks(daemon, arena, found, store_protocol.METHOD_STATE_SNAPSHOT_REPLACE, whole, null)));
+
+    // Reports are for the chat it is.
+    const service_turn = pi.turn_id;
+    try std.testing.expect((try H.asks(daemon, arena, H.agent("pi", .supervised), "chat.tasks.milestone", .{ .task_id = service_turn, .summary = "half" }, G.no_key)).object.get("error") == null);
+    for ([_]Found{ by_full, own }) |found|
+        try std.testing.expectEqualStrings(REPORT_REFUSAL, G.says(try H.asks(daemon, arena, found, "chat.tasks.milestone", .{ .task_id = service_turn, .summary = "half" }, G.no_key)));
+
+    // Work for a limited device, by its process alone.
+    low.from_limited_device = true;
+    const stop = .{ .process_id = "p" };
+    for ([_]?[]const u8{ null, G.command, G.no_key }) |marks| {
+        try std.testing.expectEqualStrings(limited_device.AGENT_REFUSED, G.says(try H.asks(daemon, arena, by_low, "process.stop", stop, marks)));
+        for ([_]Found{ own, by_full }) |found| for ([_][]const u8{ limited_device.AGENT_REFUSED, limited_device.AGENT_UNCLEAR }) |refusal|
+            try std.testing.expect(!std.mem.eql(u8, refusal, G.says(try H.asks(daemon, arena, found, "process.stop", stop, marks))));
+    }
+}
+
+test "a card is not answered by an agent that says nothing of itself" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: SwitchTest = undefined;
+    try t.start();
+    defer t.stop();
+    const daemon = &t.daemon;
+    defer caller_check.end();
+    const chat: chat_keys.Chat = .{ .workspace_id = "ws", .thread_id = "asks" };
+    const turn = try AccessTest.running(daemon, "ws", "asks", .claude, .supervised);
+    defer GateTest.ends(turn);
+    turn.status = .waiting_approval;
+    const answer = .{ .turn_id = turn.turn_id, .call_id = try arena.dupe(u8, turn.pending_approval.?.call_id), .decision = "approve" };
+    for ([_]caller_check.Caller{ .own_agent, .{ .agent = .{ .chat = chat, .level = .supervised } }, .{ .agent = .{ .chat = null, .level = .supervised } } }) |caller| {
+        caller_check.beginForTest(.{ .caller = caller });
+        try std.testing.expect((try testPrRpc(daemon, arena, "chat.turn.approve", answer)).object.get("error") != null);
+        try std.testing.expect(turn.pending_approval != null);
+    }
+    // A command that the person types, as before.
+    caller_check.beginForTest(.{ .caller = .program });
+    _ = try testIssueResult(try testPrRpc(daemon, arena, "chat.turn.approve", answer));
 }
 
 test "after a restart a conversation still says which level its agent has" {
