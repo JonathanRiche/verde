@@ -13310,7 +13310,9 @@ fn runChatKeyScenario(allocator: std.mem.Allocator, io: std.Io) !void {
     const boss = try it.startBoss("boss-1", null);
     const peer = try it.start("peer", "peer-1", "IT-HOLD", null);
     if (std.mem.eql(u8, boss.key().?, peer.key().?)) return error.ChatKeyShared;
-    if (boss.headers.len != 4 or boss.session_id != null) return error.ChatKeyConnectionShape;
+    // Three that every entry has, the chat's key and the number of the run.
+    if (boss.headers.len != 5 or boss.session_id != null) return error.ChatKeyConnectionShape;
+    if (!std.ascii.eqlIgnoreCase(boss.headers[4].name, "x-verde-agent-run")) return error.ChatKeyNumberNotLast;
     try expectQuestionWithKey(&it, server.state.endpoint, "peer", peer, boss);
 
     // Each opens a chat of its own; "boss" also adopts the other's.
@@ -13336,8 +13338,12 @@ fn runChatKeyScenario(allocator: std.mem.Allocator, io: std.Io) !void {
     // A key passed as an argument is not a key, with or without a header.
     try it.expectRefused(peer, "boss-child-1", asked.call_id, .{ .chat_key = boss.key().?, .caller_token = boss.key().? });
     var bare = boss;
-    bare.headers = boss.headers[0 .. boss.headers.len - 1];
+    bare.headers = boss.headers[0..3];
     if (bare.key() != null) return error.ChatKeyNotLast;
+    // The number of its run stands for a level, not for a chat.
+    var numbered = boss;
+    numbered.headers = try std.mem.concat(arena, std.http.Header, &.{ bare.headers, boss.headers[4..] });
+    try it.expectRefused(numbered, "boss-child-1", asked.call_id, .{});
     // An agent set up by a Verde without keys proves nothing, as before.
     try it.expectRefused(bare, "boss-child-1", asked.call_id, .{ .chat_key = boss.key().? });
     // Its connection says which chat it is, so it can answer for its own.
