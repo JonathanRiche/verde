@@ -46364,7 +46364,7 @@ test "what a companion keeps for herself changes with her token or in the app" {
         .{ .{ her_token, "null" }, "companion" },
     }, 0..) |who, round| {
         const step: Step = .{ .c = &c, .by_id = &by_id, .marks = who[0] };
-        const rule = (try step.does(companion_rules.METHOD_RULE_UPSERT, "{{\"text\":\"Ask first {d}\"}}", .{round})).get("rule").?.object;
+        const rule = (try step.does(companion_rules.METHOD_RULE_UPSERT, "{{\"scope\":\"global\",\"text\":\"Ask first {d}\"}}", .{round})).get("rule").?.object;
         try std.testing.expectEqualStrings(who[1], rule.get("created_by").?.string);
         _ = try step.does(companion_rules.METHOD_RULE_DELETE, "{{\"id\":\"{s}\"}}", .{rule.get("id").?.string});
         const promise = (try step.does(companion_rules.METHOD_COMMITMENT_CREATE, "{{\"text\":\"Look at CI {d}\"}}", .{round})).get("commitment").?.object.get("id").?.string;
@@ -46376,7 +46376,7 @@ test "what a companion keeps for herself changes with her token or in the app" {
     }
     // Another chat's token isn't hers.
     const before = try c.stands();
-    const others = try c.sends(companion_rules.METHOD_RULE_UPSERT, try arena.print("{{\"companion_id\":\"{s}\",\"text\":\"Ask nobody\"}}", .{c.juniper.id}), .{ try c.token("ws", "own"), own_key });
+    const others = try c.sends(companion_rules.METHOD_RULE_UPSERT, try arena.print("{{\"companion_id\":\"{s}\",\"scope\":\"global\",\"text\":\"Ask nobody\"}}", .{c.juniper.id}), .{ try c.token("ws", "own"), own_key });
     try std.testing.expectEqualStrings("not_companion_thread", testPrErrorCode(others));
     try std.testing.expectEqualStrings(before, try c.stands());
 }
