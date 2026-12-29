@@ -21,7 +21,8 @@
 //! and gets a key if no agent started it. A request with that key, from that
 //! process, for the person's own click is the person's (`hearApp`). One that is
 //! shown to be the work of a supervised chat's agent counts as that agent for as
-//! long as it runs: by a run known here, or by the mark of a supervised one.
+//! long as it runs: by a run known here, or by the mark of a supervised one. So
+//! does the gateway.
 //!
 //! A tool call comes over the network address, and the daemon then asks itself.
 //! `Ticket` carries what was found about the program over to that request.
@@ -298,11 +299,11 @@ fn join(before: Found, said: Said) Found {
     return joined;
 }
 
-/// An app that a supervised agent started stays its work, whatever a
+/// An app or gateway that a supervised agent started stays its work, whatever a
 /// conversation says.
 fn settleAgentsApp() void {
     const request = if (answering) |*request| request else return;
-    if (!request.found.agents_app) return;
+    if (!request.found.agents_app and (request.found.of_verde == null or !request.found.by_supervised)) return;
     if (request.found.caller != .agent or request.found.caller.agent.level != .supervised) request.found.caller = SUPERVISED;
 }
 
@@ -880,15 +881,18 @@ fn climb(system: anytype, first: u32, way: *Way) error{ Moved, Ended, TooDeep, N
 fn judge(system: anytype, arena: std.mem.Allocator, way: *const Way) error{OutOfMemory}!Found {
     const caller = way.steps[0];
     if (!system.passesOn(caller.pid)) return place(system, arena, way, false);
-    if (!system.isApp(caller.pid)) return .{ .caller = .{ .unclear = .not_registered }, .of_verde = caller };
-    if (try supervisedStarter(system, arena, caller)) |agent| return .{ .caller = .{ .agent = agent }, .of_verde = caller, .agents_app = true };
-    return .{ .caller = if (system.isRegistered(caller)) .app else .{ .unclear = .not_registered }, .of_verde = caller };
+    const is_app = system.isApp(caller.pid);
+    // The daemon's own gateway has the marks that the daemon has.
+    const of_daemon = !is_app and way.to_daemon and system.startedByAgent();
+    if (!of_daemon) if (try supervisedStarter(system, arena, caller)) |agent| return .{ .caller = .{ .agent = agent }, .of_verde = caller, .agents_app = is_app, .by_supervised = true };
+    return .{ .caller = if (is_app and system.isRegistered(caller)) .app else .{ .unclear = .not_registered }, .of_verde = caller };
 }
 
-/// The agent of a supervised chat that is shown to have started this app: as was
-/// found when it said hello, or as it shows before. An agent that nobody knows
-/// may have had full access, as the one that starts Verde again after an update,
-/// so it limits nothing: whoever sends such an app a command is still looked at.
+/// The agent of a supervised chat that is shown to have started this app or
+/// gateway: as was found when it said hello, or as it shows before. An
+/// agent that nobody knows may have had full access, as the one that starts Verde
+/// again after an update, so it limits nothing: whoever sends such an app a
+/// command is still looked at.
 fn supervisedStarter(system: anytype, arena: std.mem.Allocator, app: Process) error{OutOfMemory}!?Agent {
     if (system.isRegistered(app)) if (try desktop_app.starterOf(arena, app)) |starter| return switch (starter) {
         .supervised => |chat| .{ .chat = chat, .level = .supervised },
@@ -1507,6 +1511,61 @@ test "an app that an agent of an earlier daemon started is limited only when tha
             for ([_][]const u8{ "", click(&buffer, "") }) |beside|
                 try testing.expectEqual(if (limited) SUPERVISED else other, computer.sends(pid, beside));
         }
+    };
+}
+
+test "a gateway that a supervised chat started counts as its agent, and any other is Verde's own" {
+    agent_runs.forgetAllForTest();
+    defer agent_runs.forgetAllForTest();
+    const low: chat_keys.Chat = .{ .workspace_id = "w", .thread_id = "low" };
+    const full: chat_keys.Chat = .{ .workspace_id = "w", .thread_id = "full" };
+    const marks = agent_origin.ENV_NAME ++ "=1\x00" ++ agent_runs.ENV_NAME ++ "=7777\x00";
+    const Gateway = struct {
+        fn row(pid: u32, parent: u32, unit: ?[]const u8, environ: []const u8) Computer.Row {
+            return .{ .pid = pid, .parent = parent, .started = 7000 + pid, .unit = unit, .environ = environ, .passes_on = true };
+        }
+    };
+    var computer: Computer = .{
+        .scopes = true,
+        .starts = &.{
+            .{ 700, .{ .run = agent_runs.idOf(&agent_runs.beginFor(low, .{ .supervised = true }).?) } },
+            .{ 710, .{ .run = agent_runs.idOf(&agent_runs.beginFor(full, .{ .supervised = false }).?) } },
+        },
+        .more = &.{
+            .{ .pid = 700, .parent = 100, .started = 7000 },
+            .{ .pid = 710, .parent = 100, .started = 7000 },
+            Gateway.row(801, 700, null, ""),
+            Gateway.row(802, 10, "run-r1.scope", marks ++ agent_origin.ACCESS_ENV ++ "=supervised\x00"),
+            // Of the app or a terminal, of the daemon, of a chat with full
+            // access, and of an agent that nobody knows.
+            Gateway.row(811, 90, null, ""),
+            Gateway.row(812, 20, null, ""),
+            Gateway.row(813, 100, null, ""),
+            Gateway.row(814, 710, null, ""),
+            Gateway.row(815, 10, "run-r2.scope", marks),
+            // The daemon's, with what the daemon has from whoever started it.
+            Gateway.row(816, 100, null, marks ++ agent_origin.ACCESS_ENV ++ "=supervised\x00"),
+        },
+    };
+    const its_agent: Caller = .{ .agent = .{ .chat = low, .level = .supervised } };
+    for ([_]bool{ false, true }) |by_agent| for (801..817) |number| {
+        const pid: u32 = @intCast(number);
+        if (computer.row(pid) == null or (pid == 816 and !by_agent)) continue;
+        errdefer std.debug.print("{d}, the daemon by an agent: {}\n", .{ pid, by_agent });
+        computer.by_agent = by_agent;
+        computer.asks(pid, "");
+        defer end();
+        const expected: Caller = switch (pid) {
+            801 => its_agent,
+            802 => SUPERVISED,
+            else => .{ .unclear = .not_registered },
+        };
+        try testing.expectEqualDeep(expected, current());
+        // It isn't the app, and what it passes on gives it no more.
+        try testing.expect(!isAgentsApp());
+        if (pid > 810) continue;
+        settle(.{ .conversation = .{ .chat = .{ .chat = full, .level = .full_access } } });
+        try testing.expectEqualDeep(expected, current());
     };
 }
 
