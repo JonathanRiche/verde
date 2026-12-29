@@ -38908,7 +38908,7 @@ fn jsonString(value: std.json.Value) ?[]const u8 {
 
 fn jsonU32(value: std.json.Value) ?u32 {
     return switch (value) {
-        .integer => |int| if (int >= 0) @intCast(int) else null,
+        .integer => |int| std.math.cast(u32, int),
         .number_string => |text| std.fmt.parseInt(u32, text, 10) catch null,
         else => null,
     };
@@ -38916,7 +38916,7 @@ fn jsonU32(value: std.json.Value) ?u32 {
 
 fn jsonU64(value: std.json.Value) ?u64 {
     return switch (value) {
-        .integer => |int| if (int >= 0) @intCast(int) else null,
+        .integer => |int| std.math.cast(u64, int),
         .number_string => |text| std.fmt.parseInt(u64, text, 10) catch null,
         else => null,
     };
@@ -38924,15 +38924,18 @@ fn jsonU64(value: std.json.Value) ?u64 {
 
 fn jsonUsize(value: std.json.Value) ?usize {
     return switch (value) {
-        .integer => |int| if (int >= 0) @intCast(int) else null,
+        .integer => |int| std.math.cast(usize, int),
         .number_string => |text| std.fmt.parseInt(usize, text, 10) catch null,
         else => null,
     };
 }
 
 fn jsonU16(value: std.json.Value) ?u16 {
-    const value_u32 = jsonU32(value) orelse return null;
-    return if (value_u32 <= std.math.maxInt(u16)) @intCast(value_u32) else null;
+    return switch (value) {
+        .integer => |int| std.math.cast(u16, int),
+        .number_string => |text| std.fmt.parseInt(u16, text, 10) catch null,
+        else => null,
+    };
 }
 
 fn jsonBool(value: std.json.Value) ?bool {
@@ -62992,4 +62995,26 @@ test "OpenCode models are named with their provider" {
     }
 
     try std.testing.expect(modelRefNames(.claude, "opus", .{ .provider_id = "claude", .provider_name = "Claude", .model_id = "opus", .model_name = "Opus" }));
+}
+
+test "json unsigned integer helpers reject negative and out-of-range values" {
+    const over_u32: i64 = @as(i64, std.math.maxInt(u32)) + 1;
+    const over_u16: i64 = @as(i64, std.math.maxInt(u16)) + 1;
+
+    try std.testing.expectEqual(@as(?u32, null), jsonU32(.{ .integer = -1 }));
+    try std.testing.expectEqual(@as(?u32, null), jsonU32(.{ .integer = over_u32 }));
+    try std.testing.expectEqual(@as(?u32, null), jsonU32(.{ .integer = std.math.maxInt(i64) }));
+    try std.testing.expectEqual(@as(?u32, std.math.maxInt(u32)), jsonU32(.{ .integer = std.math.maxInt(u32) }));
+    try std.testing.expectEqual(@as(?u32, 0), jsonU32(.{ .integer = 0 }));
+
+    try std.testing.expectEqual(@as(?u16, null), jsonU16(.{ .integer = -1 }));
+    try std.testing.expectEqual(@as(?u16, null), jsonU16(.{ .integer = over_u16 }));
+    try std.testing.expectEqual(@as(?u16, null), jsonU16(.{ .integer = over_u32 }));
+    try std.testing.expectEqual(@as(?u16, std.math.maxInt(u16)), jsonU16(.{ .integer = std.math.maxInt(u16) }));
+
+    try std.testing.expectEqual(@as(?u64, null), jsonU64(.{ .integer = -1 }));
+    try std.testing.expectEqual(@as(?u64, @intCast(std.math.maxInt(i64))), jsonU64(.{ .integer = std.math.maxInt(i64) }));
+
+    try std.testing.expectEqual(@as(?usize, null), jsonUsize(.{ .integer = -1 }));
+    try std.testing.expectEqual(@as(?usize, 42), jsonUsize(.{ .integer = 42 }));
 }
