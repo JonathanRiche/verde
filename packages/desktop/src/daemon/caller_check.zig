@@ -176,7 +176,7 @@ pub const Said = struct {
 pub fn settle(said: Said) void {
     const request = if (answering) |*request| request else return;
     // What was said lives only as long as the request does.
-    request.found = join(request.found, said).copy(request.memory.allocator()) catch .unclear(.no_answer);
+    request.found = join(request.found, said).copy(request.memory.allocator()) catch .unclear(.unreadable);
 }
 
 fn join(before: Found, said: Said) Found {
@@ -206,7 +206,7 @@ fn join(before: Found, said: Said) Found {
                     return joined;
                 },
                 .no_answer => {
-                    joined.caller = .{ .unclear = .no_answer };
+                    joined.caller = .{ .unclear = .unreadable };
                     return joined;
                 },
             }
@@ -229,7 +229,7 @@ fn join(before: Found, said: Said) Found {
                     return joined;
                 },
                 .no_answer => {
-                    joined.caller = .{ .unclear = .no_answer };
+                    joined.caller = .{ .unclear = .unreadable };
                     return joined;
                 },
                 .none, .own => {},
@@ -337,8 +337,10 @@ pub const Why = enum {
     gone,
     /// It is below more programs than are looked at.
     too_deep,
-    /// The system didn't say, or can't on this computer.
+    /// The system didn't say which process asks, or can't on this computer.
     no_answer,
+    /// There is a process, but the system or whoever knows it didn't say.
+    unreadable,
     /// Nothing shows whose it is any more: what started it has ended.
     detached,
     /// It is outside the part of the system that the daemon can see.
@@ -444,7 +446,7 @@ fn beginOn(system: anytype, peer: peer_process.Peer) void {
     end();
     var memory: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
     const found = if (comptime peer_process.supported)
-        find(system, memory.allocator(), peer) catch Found.unclear(.no_answer)
+        find(system, memory.allocator(), peer) catch Found.unclear(.unreadable)
     else
         Found.unclear(.no_answer);
     answering = .{ .found = found, .memory = memory, .peer = peer };
@@ -476,7 +478,7 @@ pub const Ticket = struct {
     /// there is none to be had; the request then says that the daemon asks.
     pub fn forClient(from: u16, port: u16) ?Ticket {
         var memory: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
-        var found = behindConnection(memory.allocator(), from, port) catch Found.unclear(.no_answer);
+        var found = behindConnection(memory.allocator(), from, port) catch Found.unclear(.unreadable);
         found.over_network = true;
         // The app itself asks the daemon directly.
         if (found.caller == .app) found.caller = .{ .unclear = .not_registered };
@@ -519,7 +521,7 @@ pub const Ticket = struct {
         mutex.lock();
         defer mutex.unlock();
         for (open.items) |entry| if (std.mem.eql(u8, &entry.number, number)) {
-            request.found = entry.found.copy(request.memory.allocator()) catch .unclear(.no_answer);
+            request.found = entry.found.copy(request.memory.allocator()) catch .unclear(.unreadable);
             return;
         };
     }
@@ -633,7 +635,7 @@ fn find(system: anytype, arena: std.mem.Allocator, peer: peer_process.Peer) erro
             error.Moved => continue,
             error.Ended => return .unclear(.gone),
             error.TooDeep => return .unclear(.too_deep),
-            error.NoAnswer => return .unclear(.no_answer),
+            error.NoAnswer => return .unclear(.unreadable),
         };
         const registered = system.opencodeService(arena);
         const service: ?usize = if (registered) |service| for (way.all(), 0..) |step, index| {
@@ -918,6 +920,8 @@ const Computer = struct {
     service: ?u32 = null,
     /// Who holds the address for live control.
     listener: u32 = 90,
+    /// Nothing can be read about it.
+    hidden: u32 = 0,
 
     fn row(self: Computer, pid: u32) ?Row {
         for ([_][]const Row{ self.more, self.rows }) |rows| for (rows) |found| if (found.pid == pid) return found;
@@ -927,6 +931,7 @@ const Computer = struct {
         return DAEMON;
     }
     fn stat(self: Computer, pid: u32) peer_process.Answer {
+        if (pid == self.hidden) return .unknown;
         const found = self.row(pid) orelse return .ended;
         return .{ .stat = .{ .parent = found.parent, .started = found.started } };
     }
@@ -1476,7 +1481,7 @@ test "what a request says never gives it more than its process does" {
         .{ agent(null, .supervised), .{ .lowers = true, .conversation = .{ .chat = .{ .chat = other, .level = .full_access } } }, agent(other, .supervised) },
         .{ agent(null, .supervised), .{ .marked = true }, agent(null, .supervised) },
         .{ agent(null, .supervised), .{ .conversation = .own }, agent(null, .supervised) },
-        .{ agent(null, .supervised), .{ .conversation = .no_answer }, .{ .unclear = .no_answer } },
+        .{ agent(null, .supervised), .{ .conversation = .no_answer }, .{ .unclear = .unreadable } },
         // A person's own.
         .{ .own_agent, .{ .marked = true }, .own_agent },
         .{ .own_agent, .{ .marked = true, .lowers = true }, PASSED },
@@ -1508,6 +1513,7 @@ test "whatever goes wrong is unclear" {
     try testing.expectEqual(Caller.program, deep.ask(700));
     try testing.expectEqual(Caller{ .unclear = .too_deep }, deep.ask(700 + MAX_DEPTH));
     try testing.expectEqual(Caller{ .unclear = .no_answer }, deep.ask(null));
+    for ([_]u32{ 700, 20 }) |pid| try testing.expectEqual(Caller{ .unclear = .unreadable }, (Computer{ .more = &chain, .hidden = pid }).ask(700));
     try testing.expectEqual(Caller{ .unclear = .other_system }, deep.ask(0));
     try testing.expectEqual(Caller{ .unclear = .own_daemon }, deep.ask(Computer.DAEMON));
     try testing.expectEqual(Caller{ .unclear = .gone }, deep.ask(8000));

@@ -1243,7 +1243,7 @@ fn noteTerminal(pid: u32) void {
         .unclear => |why| switch (why) {
             // The app opens the person's own, and so does Verde at its start.
             .not_registered, .no_request, .no_answer => .person,
-            .gone, .too_deep, .detached, .other_system, .own_daemon, .network, .passed_on => return,
+            .unreadable, .gone, .too_deep, .detached, .other_system, .own_daemon, .network, .passed_on => return,
         },
     });
 }
@@ -53463,7 +53463,7 @@ test "keys and conversations name the chat where the process serves several, and
         .{ SHARED, by_shell, H.agent("low", .supervised) },
         .{ SHARED, "{\"via_agent\":true,\"agent_conversations\":\"c-new \"}", H.agent(null, .supervised) },
         // A version of Codex that doesn't name the chat of a sub-agent.
-        .{ SHARED, "{\"via_agent\":true,\"via_mcp\":true,\"codex_call\":\"c-new \"}", .{ .unclear = .no_answer } },
+        .{ SHARED, "{\"via_agent\":true,\"via_mcp\":true,\"codex_call\":\"c-new \"}", .{ .unclear = .unreadable } },
         .{ SHARED, "{\"via_agent\":true,\"via_mcp\":true,\"codex_call\":\"c-kid c-low\"}", H.agent("low", .supervised) },
         .{ by_open, null, H.agent("open", .full_access) },
         .{ SERVICE, "{\"via_agent\":true,\"via_mcp\":true,\"opencode_session\":\"ses_open\"}", H.agent("open", .full_access) },
@@ -53658,6 +53658,28 @@ test "what an agent may do follows from the process that asks" {
         try std.testing.expectEqualStrings(limited_device.AGENT_REFUSED, G.says(try H.asks(daemon, arena, by_low, "process.stop", stop, marks)));
         for ([_]Found{ own, by_full }) |found| for ([_][]const u8{ limited_device.AGENT_REFUSED, limited_device.AGENT_UNCLEAR }) |refusal|
             try std.testing.expect(!std.mem.eql(u8, refusal, G.says(try H.asks(daemon, arena, found, "process.stop", stop, marks))));
+    }
+}
+
+test "a terminal is the person's only when no other process asked for it" {
+    if (comptime !peer_process.supported) return error.SkipZigTest;
+    defer agent_runs.forgetAllForTest();
+    defer caller_check.end();
+    var child = try std.process.spawn(std.testing.io, .{ .argv = &.{ "sleep", "60" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    defer child.kill(std.testing.io);
+    const pid: u32 = @intCast(child.id.?);
+    const process = peer_process.identify(pid).?;
+    for (std.enums.values(caller_check.Why)) |why| {
+        agent_runs.forgetAllForTest();
+        caller_check.beginForTest(.{ .caller = .{ .unclear = why } });
+        noteTerminal(pid);
+        const by_person = switch (why) {
+            // Verde itself, its app, and a system that never says who asks.
+            .no_request, .not_registered, .no_answer => true,
+            .unreadable, .gone, .too_deep, .detached, .other_system, .own_daemon, .network, .passed_on => false,
+        };
+        errdefer std.debug.print("{t}\n", .{why});
+        try std.testing.expectEqual(@as(?agent_runs.Whose, if (by_person) .person else null), agent_runs.whoseIs(process));
     }
 }
 
