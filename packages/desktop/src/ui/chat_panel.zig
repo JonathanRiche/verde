@@ -4027,7 +4027,9 @@ pub fn handleTranscriptPaletteMouseMotion(state: *app_state.AppState) void {
 
 fn applyTranscriptMarkdownMulticlick(state: *app_state.AppState, hit: TranscriptMarkdownHit, clicks: usize) void {
     if (clicks < 2) return;
-    const snap = transcriptMarkdownMessageSnapshot(state, hit.message_index) orelse return;
+    var text_arena = std.heap.ArenaAllocator.init(state.allocator);
+    defer text_arena.deinit();
+    const snap = transcriptMarkdownMessageSnapshot(text_arena.allocator(), state, hit.message_index) orelse return;
     var view = buildTranscriptSelectableBodyView(state.allocator, snap.kind, snap.body_trim, snap.streaming) catch return;
     defer view.deinit(state.allocator);
     const md = transcriptSelectableOptions(snap.kind);
@@ -4200,10 +4202,12 @@ fn queueBannerButtonLabel(state: *app_state.AppState, rect: palette.Rect, label:
 pub fn selectAllTranscriptMarkdownInThread(state: *app_state.AppState) bool {
     var list = std.ArrayList(usize).empty;
     defer list.deinit(state.allocator);
+    var text_arena = std.heap.ArenaAllocator.init(state.allocator);
+    defer text_arena.deinit();
 
     const thread = state.currentThread();
     for (thread.messages.items, 0..) |_, i| {
-        if (transcriptMarkdownMessageSnapshot(state, i) == null) continue;
+        if (transcriptMarkdownMessageSnapshot(text_arena.allocator(), state, i) == null) continue;
         list.append(state.allocator, i) catch return false;
     }
 
@@ -4217,11 +4221,11 @@ pub fn selectAllTranscriptMarkdownInThread(state: *app_state.AppState) bool {
     if (pending_active) {
         for (0..pending_count) |pi| {
             const idx = base + pi;
-            if (transcriptMarkdownMessageSnapshot(state, idx) == null) continue;
+            if (transcriptMarkdownMessageSnapshot(text_arena.allocator(), state, idx) == null) continue;
             list.append(state.allocator, idx) catch return false;
         }
         const stream_idx = base + pending_count;
-        if (transcriptMarkdownMessageSnapshot(state, stream_idx) != null) {
+        if (transcriptMarkdownMessageSnapshot(text_arena.allocator(), state, stream_idx) != null) {
             list.append(state.allocator, stream_idx) catch return false;
         }
     }
@@ -4229,7 +4233,7 @@ pub fn selectAllTranscriptMarkdownInThread(state: *app_state.AppState) bool {
     if (list.items.len == 0) return false;
     const first_msg = list.items[0];
     const last_msg = list.items[list.items.len - 1];
-    const last_snap = transcriptMarkdownMessageSnapshot(state, last_msg) orelse return false;
+    const last_snap = transcriptMarkdownMessageSnapshot(text_arena.allocator(), state, last_msg) orelse return false;
 
     var last_view = buildTranscriptSelectableBodyView(state.allocator, last_snap.kind, last_snap.body_trim, last_snap.streaming) catch return false;
     defer last_view.deinit(state.allocator);
@@ -4250,7 +4254,9 @@ pub fn selectAllTranscriptMarkdownInThread(state: *app_state.AppState) bool {
     return true;
 }
 
-fn transcriptMarkdownMessageSnapshot(state: *app_state.AppState, message_index: usize) ?struct {
+/// Text of a running turn is copied to `arena`: the worker of a `$` command
+/// can move the original as soon as the lock is released.
+fn transcriptMarkdownMessageSnapshot(arena: std.mem.Allocator, state: *app_state.AppState, message_index: usize) ?struct {
     body_trim: []const u8,
     body_inner_w: f32,
     kind: TranscriptSelectableBodyKind,
@@ -4285,15 +4291,15 @@ fn transcriptMarkdownMessageSnapshot(state: *app_state.AppState, message_index: 
         if (needs_you_view.isSyntheticQuestionPromptBody(ev.role, ev.body)) return null;
         if (needs_you_view.isDecisionResolvedPrompt(ev.role, ev.body)) return null;
         const kind = transcriptSelectableBodyKind(ev.role, ev.author, ev.body, false, false) orelse return null;
-        const body_trim = std.mem.trim(u8, transcriptDisplayBodyIn(state, ev.role, ev.body), "\n\r\t ");
         const body_rect = transcriptSelectableBodyRect(column, 0.0, 100000.0, ev.role, ev.author, ev.body) orelse return null;
+        const body_trim = arena.dupe(u8, std.mem.trim(u8, transcriptDisplayBodyIn(state, ev.role, ev.body), "\n\r\t ")) catch return null;
         return .{ .body_trim = body_trim, .body_inner_w = @max(body_rect.w, theme.scaledUi(80.0)), .kind = kind, .streaming = false };
     }
     if (pi != send_state.pending_events.items.len) return null;
 
     const stream_text: []const u8 = quiet_markers.stripAssistantQuietMarker(send_state.streamRevealedText(), true);
     const body: []const u8 = if (stream_text.len > 0) stream_text else "Waiting for streamed output...";
-    const body_trim = std.mem.trim(u8, body, "\n\r\t ");
+    const body_trim = arena.dupe(u8, std.mem.trim(u8, body, "\n\r\t ")) catch return null;
     const inner = @max(column.w - theme.scaledUi(28.0), theme.scaledUi(80.0));
     return .{
         .body_trim = body_trim,
@@ -4318,7 +4324,9 @@ pub fn transcriptMarkdownSelectionPlainText(state: *app_state.AppState) std.mem.
 
     var mi = o.start_msg;
     while (mi <= o.end_msg) : (mi += 1) {
-        const snap = transcriptMarkdownMessageSnapshot(state, mi) orelse continue;
+        var text_arena = std.heap.ArenaAllocator.init(state.allocator);
+        defer text_arena.deinit();
+        const snap = transcriptMarkdownMessageSnapshot(text_arena.allocator(), state, mi) orelse continue;
         var view = try buildTranscriptSelectableBodyView(state.allocator, snap.kind, snap.body_trim, snap.streaming);
         defer view.deinit(state.allocator);
 
@@ -15776,6 +15784,26 @@ const CursorBenchFixture = struct {
         self.tmp.cleanup();
     }
 };
+
+test "text taken from a running turn stays as it was" {
+    const allocator = std.testing.allocator;
+    var fixture = try CursorBenchFixture.init(allocator, 1, 1);
+    defer fixture.deinit(allocator);
+    const state = fixture.state;
+    state.transcript_controller.palette_column = fixture.column;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const first = state.currentThread().messages.items.len;
+    const event = transcriptMarkdownMessageSnapshot(arena.allocator(), state, first).?;
+    const streamed = transcriptMarkdownMessageSnapshot(arena.allocator(), state, first + 1).?;
+
+    // The turn goes on writing.
+    const send_state = state.currentThreadMutable().send_state;
+    @memset(send_state.pending_events.items[0].body, 'x');
+    @memset(send_state.partial_text.items, 'x');
+    try std.testing.expect(std.mem.startsWith(u8, event.body_trim, "Step 0.0: inspected"));
+    try std.testing.expect(std.mem.startsWith(u8, streamed.body_trim, "Paragraph 0 of the streamed reply"));
+}
 
 test "companion chat renders one live status and names streamed and completed replies" {
     const allocator = std.testing.allocator;
