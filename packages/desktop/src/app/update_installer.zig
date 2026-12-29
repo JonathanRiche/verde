@@ -766,7 +766,7 @@ fn syncFd(fd: std.posix.fd_t) !void {
     if (builtin.os.tag == .macos) {
         if (posix_fs.fcntl(fd, posix_fs.MACOS_F_FULLFSYNC) == 0) return;
         const ferr = std.posix.errno(-1);
-        if (ferr != .NOTSUP and ferr != .INVAL and ferr != .NOTTY) {
+        if (ferr != .OPNOTSUPP and ferr != .INVAL and ferr != .NOTTY) {
             return switch (ferr) {
                 .NOSPC, .DQUOT => error.NoSpaceLeft,
                 .ACCES, .PERM, .ROFS => error.PermissionDenied,
