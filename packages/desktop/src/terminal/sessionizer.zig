@@ -3976,17 +3976,30 @@ pub const Daemon = struct {
     /// the generic `std.json.Value` DOM materialization on multi-megabyte GUI
     /// snapshot flushes. Falls back to `handleRequest` on any malformed/schema
     /// error so error envelopes and `invalid_request` vs `invalid_params`
-    /// classification stay byte-for-byte identical.
+    /// classification stay byte-for-byte identical. So does whatever carries an
+    /// agent's mark: the app sends none.
     fn handleSnapshotReplaceRequest(self: *Daemon, request_json: []const u8) ![]u8 {
         var arena_state: std.heap.ArenaAllocator = .init(self.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
 
+        const Replace = store_protocol.SnapshotReplaceRequest;
+        // Each of its fields is read and passed on below.
+        comptime std.debug.assert(std.meta.fieldNames(Replace).len == 3);
         const Envelope = struct {
             id: std.json.Value = .null,
             method: []const u8,
-            params: store_protocol.SnapshotReplaceRequest,
+            params: struct {
+                mutation: @FieldType(Replace, "mutation"),
+                snapshot: @FieldType(Replace, "snapshot"),
+                bootstrap: @FieldType(Replace, "bootstrap") = false,
+                via_mcp: std.json.Value = .null,
+                via_agent: std.json.Value = .null,
+                caller_token: std.json.Value = .null,
+                chat_key: std.json.Value = .null,
+            },
             target: ?std.json.Value = null,
+            caller: std.json.Value = .null,
         };
         const envelope = std.json.parseFromSliceLeaky(Envelope, arena, request_json, .{
             .ignore_unknown_fields = true,
@@ -3997,6 +4010,9 @@ pub const Daemon = struct {
         if (!std.mem.eql(u8, envelope.method, store_protocol.METHOD_STATE_SNAPSHOT_REPLACE)) {
             return self.handleRequest(request_json);
         }
+        for ([_]std.json.Value{ envelope.caller, envelope.params.via_mcp, envelope.params.via_agent, envelope.params.caller_token, envelope.params.chat_key }) |mark|
+            if (mark != .null) return self.handleRequest(request_json);
+        const replace: Replace = .{ .mutation = envelope.params.mutation, .snapshot = envelope.params.snapshot, .bootstrap = envelope.params.bootstrap };
         if (try self.requestTargetRejection(envelope.id, envelope.target)) |response| {
             return response;
         }
@@ -4020,7 +4036,7 @@ pub const Daemon = struct {
                 "store capability is unavailable",
             );
         };
-        if (self.registry.client(envelope.params.mutation.client_id) == null) {
+        if (self.registry.client(replace.mutation.client_id) == null) {
             self.mutex.unlock();
             return try errorResponseAlloc(
                 self.allocator,
@@ -4034,7 +4050,7 @@ pub const Daemon = struct {
         defer _ = service.in_flight.fetchSub(1, .monotonic);
 
         lockStoreService(service);
-        const write_result = service.store.applyMutation(.{ .snapshot_replace = envelope.params }) catch |err| {
+        const write_result = service.store.applyMutation(.{ .snapshot_replace = replace }) catch |err| {
             service.mutex.unlock();
             return try storeErrorResponse(self.allocator, envelope.id, err);
         };
@@ -4083,6 +4099,8 @@ pub const Daemon = struct {
             .first = try marks.first.clone(parsed.arena.allocator()),
             .second = if (marks.second) |second| try second.clone(parsed.arena.allocator()) else null,
         } else null;
+        if (agent != null and std.mem.eql(u8, method, store_protocol.METHOD_STATE_SNAPSHOT_REPLACE))
+            return try errorResponseAlloc(self.allocator, id_value, access_level.REFUSAL_CODE, action_gate.WHOLE_STATE);
         // `openerLimit` reads this with the marks of a call that may open something.
         if (agent) |marks| if (params == .object and approval_policy.fromAgent(params.object)) for (request_caller.SAID_FIELDS) |name| {
             if (marks.first.get(name)) |said| try params.object.put(parsed.arena.allocator(), name, said);
@@ -45651,6 +45669,63 @@ fn testRewindStaleSave(
         .mutation = .{ .request_key = key, .expected_store_revision = revision, .client_id = client_id },
         .snapshot = .{ .store_revision = revision, .workspaces = &workspaces },
     }));
+}
+
+test "only the app itself replaces the whole state, and no request with an agent's mark does" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: SwitchTest = undefined;
+    try t.start();
+    defer t.stop();
+    const daemon = &t.daemon;
+    const T = struct {
+        fn replaces(d: *Daemon, a: std.mem.Allocator, key: []const u8, label: []const u8, mark: []const u8, beside: []const u8, fast: bool) !std.json.Value {
+            const revision = try d.store_service.?.store.storeRevision();
+            const workspaces = [_]store_protocol.Workspace{.{ .workspace_id = "ws", .label = label, .path = d.pref_path }};
+            const params = try std.json.Stringify.valueAlloc(a, store_protocol.SnapshotReplaceRequest{
+                .mutation = .{ .request_key = key, .expected_store_revision = revision, .client_id = AccessTest.client[0..AccessTest.client_len] },
+                .snapshot = .{ .store_revision = revision, .workspaces = &workspaces },
+            }, .{ .emit_null_optional_fields = false });
+            const request = try a.print("{{\"id\":1,\"method\":\"{s}\",\"params\":{s}{s}}}{s}}}", .{ store_protocol.METHOD_STATE_SNAPSHOT_REPLACE, params[0 .. params.len - 1], mark, beside });
+            const response = if (fast) try handleSessionizerRequestBytes(d, request) else try d.handleRequest(request);
+            defer d.allocator.free(response);
+            return std.json.parseFromSliceLeaky(std.json.Value, a, response, .{ .allocate = .alloc_always });
+        }
+        fn saved(d: *Daemon, a: std.mem.Allocator) ![]const u8 {
+            const row = (try d.store_service.?.store.conn.row("select label from workspaces where workspace_id='ws'", .{})).?;
+            defer row.deinit();
+            return a.dupe(u8, row.text(0));
+        }
+    };
+    const own = try t.works(arena, "own", .claude, .full_access, "full_access");
+    defer GateTest.ends(own);
+    const key = try AccessTest.key(daemon, arena, own);
+    for ([_]bool{ true, false }) |fast| {
+        for ([_][2][]const u8{
+            .{ "", ",\"caller\":{\"via_agent\":true}" },
+            .{ "", ",\"caller\":{}" },
+            .{ "", ",\"caller\":true" },
+            .{ "", try arena.print(",\"caller\":{s}", .{try GateTest.keyed(daemon, arena, own)}) },
+            .{ ",\"via_agent\":true", "" },
+            .{ ",\"via_mcp\":true", "" },
+            .{ ",\"via_mcp\":\"yes\"", "" },
+            .{ ",\"caller_token\":\"vct1.nope\"", "" },
+            .{ try arena.print(",\"chat_key\":\"{s}\"", .{key}), "" },
+        }, 0..) |marks, index| {
+            errdefer std.debug.print("{s} {s}\n", .{ marks[0], marks[1] });
+            const reply = try T.replaces(daemon, arena, try arena.print("agent-{}-{d}", .{ fast, index }), "Taken", marks[0], marks[1], fast);
+            try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(reply));
+            try std.testing.expectEqualStrings(action_gate.WHOLE_STATE, GateTest.says(reply));
+            try std.testing.expect(!std.mem.eql(u8, "Taken", try T.saved(daemon, arena)));
+        }
+        // The app sends no mark, and an empty one is none.
+        for ([_][2][]const u8{ .{ "", "" }, .{ ",\"via_agent\":false,\"chat_key\":null", ",\"caller\":null" } }, 0..) |marks, index| {
+            const name = try arena.print("App {} {d}", .{ fast, index });
+            _ = try testIssueResult(try T.replaces(daemon, arena, name, name, marks[0], marks[1], fast));
+            try std.testing.expectEqualStrings(name, try T.saved(daemon, arena));
+        }
+    }
 }
 
 test "issue intake end to end: list, view, link, the stored message carries the block, and gh failures" {
