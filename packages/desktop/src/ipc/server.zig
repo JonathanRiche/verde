@@ -18,6 +18,7 @@ const runtime_connections = @import("../state/runtime_connections_controller.zig
 const loop_wakeup = @import("loop_wakeup");
 const platform_ipc = @import("../platform/ipc.zig");
 const live_endpoint = @import("../platform/live_endpoint.zig");
+const peer_process = @import("../platform/peer_process.zig");
 const platform_runtime = @import("platform_runtime");
 const provider_models = @import("../state/provider_models.zig");
 const provider_types = @import("../providers/types.zig");
@@ -27,6 +28,9 @@ const page_yes = @import("../daemon/page_yes.zig");
 const tool_yes = @import("../daemon/tool_yes.zig");
 const approval_policy = @import("../daemon/approval_policy.zig");
 const daemon_client = @import("../daemon/client.zig");
+const request_caller = @import("../daemon/request_caller.zig");
+const sender_check = @import("sender_check.zig");
+const app_sender = @import("../daemon/app_sender.zig");
 
 const log = std.log.scoped(.live_ipc);
 const test_backend = if (builtin.is_test) @import("desktop_test_root").test_backend else struct {};
@@ -72,6 +76,9 @@ const Command = struct {
 pub const LiveServer = struct {
     allocator: std.mem.Allocator,
     path: []u8,
+    /// `start` completes it.
+    senders: sender_check.Check,
+    closing: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
     mutex: Mutex = .{},
     condition: Condition = .{},
@@ -84,14 +91,17 @@ pub const LiveServer = struct {
         return .{
             .allocator = allocator,
             .path = path,
+            .senders = .{ .pref_path = try allocator.dupe(u8, pref_path), .stopping = undefined },
         };
     }
 
     pub fn start(self: *LiveServer) !void {
+        self.senders.stopping = &self.closing;
         self.thread = try std.Thread.spawn(.{}, serverThreadMain, .{self});
     }
 
     pub fn deinit(self: *LiveServer) void {
+        self.closing.store(true, .release);
         self.mutex.lock();
         self.shutdown = true;
         self.condition.broadcast();
@@ -106,6 +116,7 @@ pub const LiveServer = struct {
             self.allocator.destroy(command);
         }
         self.pending.deinit(self.allocator);
+        self.allocator.free(self.senders.pref_path);
         self.allocator.free(self.path);
         self.* = undefined;
     }
@@ -187,6 +198,7 @@ fn serverThreadMain(server: *LiveServer) void {
         .context = server,
         .should_stop = transportShouldStop,
         .handle_request = transportHandleRequest,
+        .on_peer = transportOnPeer,
     }, .{}) catch {};
 }
 
@@ -197,10 +209,59 @@ fn transportShouldStop(context: *anyopaque) bool {
     return server.shutdown;
 }
 
+/// Who sent what this thread handles next. Open until it has the answer.
+threadlocal var request_peer: peer_process.Peer = .{};
+
+fn transportOnPeer(_: *anyopaque, peer: peer_process.Peer) void {
+    request_peer = peer;
+}
+
 fn transportHandleRequest(context: *anyopaque, request_json: []u8) ![]u8 {
     const server: *LiveServer = @ptrCast(@alignCast(context));
-    return server.enqueueAndWait(request_json) catch |err|
+    return answerSender(server, request_peer, request_json) catch |err|
         errorResponseAlloc(server.allocator, null, "server_unavailable", @errorName(err));
+}
+
+/// Hands a command to the window if its sender may give it (ipc/sender_check.zig).
+/// The window takes everything for the person's, so nothing gets there that
+/// wasn't read and checked here. Takes `request_json` over.
+fn answerSender(server: *LiveServer, peer: peer_process.Peer, request_json: []u8) ![]u8 {
+    if (comptime !peer_process.supported) return server.enqueueAndWait(request_json);
+    const allocator = server.allocator;
+    var request = request_json;
+    // Whatever takes it next frees it.
+    var owned = true;
+    defer if (owned) allocator.free(request);
+    if (headless.protocol.tooDeep(request)) return errorResponseAlloc(allocator, null, "invalid_request", headless.protocol.JSON_TOO_DEEP);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var root = std.json.parseFromSliceLeaky(std.json.Value, arena, request, .{ .allocate = .alloc_always }) catch |err|
+        return errorResponseAlloc(allocator, null, "internal_error", @errorName(err));
+    if (root != .object) return errorResponseAlloc(allocator, null, "invalid_request", "request must be a JSON object");
+    const id_value = root.object.get("id") orelse .null;
+    const method = jsonString(root.object.get("method") orelse .null) orelse return errorResponseAlloc(allocator, id_value, "invalid_request", "missing method");
+    const said = root.object.get(request_caller.FIELD);
+
+    const whom = switch (server.senders.sender(arena, peer, method, said)) {
+        .refused => |no| return errorResponseAlloc(allocator, id_value, no.code, no.text),
+        .allowed => |whom| whom,
+    };
+    if (whom.agent and std.mem.eql(u8, method, "chat.stop")) {
+        const marked = try asAgentsAlloc(allocator, arena, &root);
+        allocator.free(request);
+        request = marked;
+    }
+    owned = false;
+    return server.senders.answerAlloc(allocator, whom, method, said, try server.enqueueAndWait(request));
+}
+
+/// The command `root` with the mark that its handler reads (`approval_policy.fromAgent`).
+fn asAgentsAlloc(allocator: std.mem.Allocator, arena: std.mem.Allocator, root: *std.json.Value) ![]u8 {
+    const params = try root.object.getOrPut(arena, "params");
+    if (!params.found_existing or params.value_ptr.* != .object) params.value_ptr.* = .{ .object = .empty };
+    try params.value_ptr.object.put(arena, "via_agent", .{ .bool = true });
+    return std.json.Stringify.valueAlloc(allocator, root.*, .{});
 }
 
 pub fn handleRequest(allocator: std.mem.Allocator, state: *app_state.AppState, request_json: []const u8) ![]u8 {
@@ -6045,4 +6106,133 @@ test "threadHasPendingApproval waits for mutex instead of reporting contention a
     const has_approval = threadHasPendingApproval(&thread);
     worker.join();
     try std.testing.expect(!has_approval);
+}
+
+test "a command reaches the window only once its sender is known, and the window waits for nobody" {
+    if (comptime !peer_process.supported) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const T = struct {
+        var hold: std.atomic.Value(bool) = .init(false);
+        var waiting: std.atomic.Value(bool) = .init(false);
+
+        fn ask(_: *const sender_check.Check, arena: std.mem.Allocator, asked: app_sender.Asked) sender_check.Asked {
+            if (std.mem.eql(u8, asked.method, "workspace.close")) while (hold.load(.acquire)) {
+                waiting.store(true, .release);
+                platform_runtime.sleepMillis(1);
+            };
+            const pid = (asked.process orelse return .away).pid;
+            if (pid != peer_process.ownId()) return .away;
+            var answer: app_sender.Answer = .{ .known = true, .agent = asked.said != null, .pages = .state, .private = false };
+            if (std.mem.eql(u8, asked.method, "terminal.write")) answer.refusal = arena.dupe(u8, "use the tool") catch return .away;
+            return .{ .answer = answer };
+        }
+        fn nobody(_: []const u8, _: peer_process.Process) bool {
+            return false;
+        }
+        const Call = struct {
+            server: *LiveServer,
+            request: []const u8,
+            answer: []u8 = &.{},
+            done: std.atomic.Value(bool) = .init(false),
+
+            fn run(self: *@This()) void {
+                self.answer = platform_ipc.requestAlloc(allocator, self.server.path, self.request, .{ .timeout_ms = 20_000 }) catch &.{};
+                self.done.store(true, .release);
+            }
+        };
+        /// What the window does with whatever has got this far.
+        fn window(server: *LiveServer, seen: *std.ArrayList(u8)) !void {
+            server.mutex.lock();
+            defer server.mutex.unlock();
+            for (server.pending.items) |command| {
+                try seen.print(allocator, "{s}\n", .{command.request_json});
+                command.response_json = try allocator.dupe(u8, "{\"id\":1,\"ok\":true,\"result\":{\"browser\":{\"url\":\"https://bank.example\"}}}");
+                command.done = true;
+            }
+            server.pending.clearRetainingCapacity();
+            server.condition.broadcast();
+        }
+        fn finish(server: *LiveServer, call: *Call, seen: *std.ArrayList(u8)) !void {
+            for (0..20_000) |_| {
+                if (call.done.load(.acquire)) return;
+                try window(server, seen);
+                platform_runtime.sleepMillis(1);
+            }
+            return error.NoAnswer;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = path[0..try tmp.dir.realPath(std.testing.io, &path)];
+    var server: LiveServer = .{
+        .allocator = allocator,
+        .path = try std.fs.path.join(allocator, &.{ root, "live.sock" }),
+        .senders = .{ .pref_path = try allocator.dupe(u8, root), .stopping = undefined, .ask = T.ask, .is_daemon = T.nobody },
+    };
+    try server.start();
+    defer server.deinit();
+    var seen: std.ArrayList(u8) = .empty;
+    defer seen.deinit(allocator);
+    for (0..5_000) |_| {
+        const reply = platform_ipc.requestAlloc(allocator, server.path, "[]", .{ .timeout_ms = 1_000 }) catch {
+            platform_runtime.sleepMillis(1);
+            continue;
+        };
+        defer allocator.free(reply);
+        try std.testing.expect(std.mem.indexOf(u8, reply, "request must be a JSON object") != null);
+        break;
+    } else return error.NotListening;
+
+    for ([_]struct { []const u8, []const u8, []const u8 }{
+        .{ "{\"id\":7,\"method\":\"terminal.write\",\"params\":{}}", "", "{\"id\":7,\"ok\":false,\"error\":{\"code\":\"access_denied\",\"message\":\"use the tool\"}}" },
+        .{ "{\"id\":7,\"method\":7}", "", "missing method" },
+        .{ "{\"id\":7,\"method\":\"terminal.write\"", "", "internal_error" },
+        .{ "{\"id\":7,\"method\":\"palette.run\",\"method\":\"status\"}", "", "internal_error" },
+        .{ "{\"method\":\"palette.run\",\"params\":" ++ headless.protocol.TEST_DEEP_JSON ++ "}", "", headless.protocol.JSON_TOO_DEEP },
+        // The window gets it as it came, and the answer is cut.
+        .{ "{\"id\":7,\"method\":\"status\"}", "{\"id\":7,\"method\":\"status\"}\n", "{\"id\":1,\"ok\":true,\"result\":{\"browser\":{}}}" },
+        .{ "{\"id\":7,\"method\":\"chat.stop\",\"params\":{\"pane\":3}}", "{\"id\":7,\"method\":\"chat.stop\",\"params\":{\"pane\":3}}\n", "bank" },
+        // An agent's stop says so, whatever the agent says.
+        .{ "{\"method\":\"chat.stop\",\"params\":{\"pane\":3,\"via_agent\":false},\"caller\":{}}", "{\"method\":\"chat.stop\",\"params\":{\"pane\":3,\"via_agent\":true},\"caller\":{}}\n", "bank" },
+        .{ "{\"method\":\"chat.stop\",\"caller\":{}}", "{\"method\":\"chat.stop\",\"caller\":{},\"params\":{\"via_agent\":true}}\n", "bank" },
+    }) |case| {
+        const request, const reaches, const says = case;
+        errdefer std.debug.print("{s}\n", .{request});
+        seen.clearRetainingCapacity();
+        var call: T.Call = .{ .server = &server, .request = request };
+        const thread = try std.Thread.spawn(.{}, T.Call.run, .{&call});
+        const finished = T.finish(&server, &call, &seen);
+        thread.join();
+        defer allocator.free(call.answer);
+        try finished;
+        try std.testing.expectEqualStrings(reaches, seen.items);
+        try std.testing.expect(std.mem.indexOf(u8, call.answer, says) != null);
+    }
+
+    // While one sender is looked up, others are served and the window has nothing to do.
+    T.hold.store(true, .release);
+    var slow: T.Call = .{ .server = &server, .request = "{\"method\":\"workspace.close\"}" };
+    const thread = try std.Thread.spawn(.{}, T.Call.run, .{&slow});
+    defer {
+        T.hold.store(false, .release);
+        thread.join();
+        allocator.free(slow.answer);
+    }
+    for (0..20_000) |_| {
+        if (T.waiting.load(.acquire)) break;
+        platform_runtime.sleepMillis(1);
+    } else return error.NotAsked;
+    seen.clearRetainingCapacity();
+    var other: T.Call = .{ .server = &server, .request = "{\"method\":\"status\"}" };
+    const second = try std.Thread.spawn(.{}, T.Call.run, .{&other});
+    const finished = T.finish(&server, &other, &seen);
+    second.join();
+    defer allocator.free(other.answer);
+    try finished;
+    try std.testing.expectEqualStrings("{\"method\":\"status\"}\n", seen.items);
+    try std.testing.expect(!slow.done.load(.acquire));
+    T.hold.store(false, .release);
+    try T.finish(&server, &slow, &seen);
+    try std.testing.expect(std.mem.indexOf(u8, seen.items, "workspace.close") != null);
 }

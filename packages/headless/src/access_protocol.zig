@@ -99,6 +99,9 @@ pub const GATEWAY_HERE_EVERY_MS = 30_000;
 /// The desktop app makes itself known to the daemon on its own computer, at its
 /// start and to each new daemon: `AppHello`. Never through a gateway.
 pub const METHOD_APP_HELLO: []const u8 = "app.hello";
+/// The app asks what goes for the process that sent it a command. Never through
+/// a gateway either.
+pub const METHOD_APP_SENDER: []const u8 = "app.sender";
 // Owner-only approval RPCs used by the desktop on the runtime machine.
 pub const METHOD_DAEMON_PAIRING_REQUEST_LIST: []const u8 = "daemon.access.pairing.request.list";
 pub const METHOD_DAEMON_PAIRING_REQUEST_DECIDE: []const u8 = "daemon.access.pairing.request.decide";
@@ -1579,6 +1582,7 @@ test "approval pairing DTOs parse strictly and validate identities" {
     try std.testing.expectEqualStrings("tagged-device", requesterLoginShort("tagged-device"));
     try std.testing.expect(requiredScopeMaskForRpc(METHOD_DAEMON_PAIRING_REQUEST_DECIDE) == null);
     try std.testing.expect(requiredScopeMaskForRpc(METHOD_APP_HELLO) == null);
+    try std.testing.expect(requiredScopeMaskForRpc(METHOD_APP_SENDER) == null);
     try std.testing.expect(requiredScopeMaskForRpc(METHOD_DAEMON_PAIRING_REQUEST_POLL) == null);
 }
 

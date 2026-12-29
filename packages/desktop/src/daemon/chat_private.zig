@@ -32,6 +32,7 @@
 const std = @import("std");
 const zqlite = @import("zqlite");
 const headless = @import("headless");
+const blank_text = @import("blank_text.zig");
 const chat_origins = @import("chat_origins.zig");
 const chat_starters = @import("chat_starters.zig");
 
@@ -42,13 +43,13 @@ pub const Chat = chat_starters.Chat;
 
 pub const REFUSAL_CODE = "access_denied";
 pub const REFUSAL = "This chat is private. Only the person, the chat itself and the companion that owns it can read it.";
-pub const TITLE = @import("request_caller.zig").PRIVATE_TITLE;
+pub const TITLE = blank_text.TITLE;
 /// Stands in for what a private chat reports to a chat that may not read it.
 pub const REPORT = "This chat is private, so its text is not shown here. The person can read it in Verde.";
 
-/// Stands next to what is left of an answer that could not be checked.
-pub const UNCHECKED = "Verde can't tell right now which chats are private, so this answer has no text. If it is no error, what you asked for was done.";
-pub const NOTE_FIELD = "private_note";
+pub const UNCHECKED = blank_text.UNCHECKED;
+pub const NOTE_FIELD = blank_text.NOTE_FIELD;
+pub const withoutTextAlloc = blank_text.withoutTextAlloc;
 
 /// Daemon-made param of `chat.thread.list`: a JSON list of `searchKeyAlloc`.
 /// Whether a search finds a chat already says what is in it, so the search
@@ -288,14 +289,11 @@ pub const Hidden = struct {
                 for (object.keys(), object.values()) |key, *item| {
                     if (whole or self.names(key)) {
                         switch (item.*) {
-                            .string => |text| if (!keepsText(key) and !(std.mem.eql(u8, key, "owner") and self.names(text))) {
-                                item.* = .{ .string = if (isOneOf(key, &TITLE_KEYS)) TITLE else "" };
-                            },
-                            .array => item.* = .{ .array = .init(arena) },
+                            .string => |text| if (!std.mem.eql(u8, key, "owner") or !self.names(text)) blank_text.blankField(arena, key, item),
                             .object => try self.blank(arena, item, true),
-                            else => {},
+                            else => blank_text.blankField(arena, key, item),
                         }
-                    } else if (parent and std.mem.startsWith(u8, key, "parent_") and item.* == .string and !keepsText(key)) {
+                    } else if (parent and std.mem.startsWith(u8, key, "parent_") and item.* == .string and !blank_text.keepsText(key)) {
                         item.* = .{ .string = TITLE };
                     } else try self.blank(arena, item, false);
                 }
@@ -332,58 +330,11 @@ pub fn isRead(method: []const u8) bool {
     return !headless.isMutatingMethod(method) or startsWithAny(method, &.{ "chat.rewind.", "git.changes.", "provider.thread.sync" });
 }
 
-/// `response` without any text, for what is already done when nobody can say
-/// what in it is private: ids, state, numbers and `note` stay. Allocated with
-/// `allocator`.
-pub fn withoutTextAlloc(allocator: Allocator, arena: Allocator, response: []const u8, note: []const u8) error{OutOfMemory}![]u8 {
-    var value = std.json.parseFromSliceLeaky(Value, arena, response, .{ .parse_numbers = false }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => .null,
-    };
-    if (value != .object) value = .{ .object = .empty };
-    const envelope = &value.object;
-    const nothing: Hidden = .{ .chats = &.{} };
-    for (envelope.keys(), envelope.values()) |key, *item| {
-        if (isOneOf(key, &.{ "id", "jsonrpc", "ok", "error" })) continue;
-        switch (item.*) {
-            .object => try nothing.blank(arena, item, true),
-            .array => item.* = .{ .array = .init(arena) },
-            .string => item.* = .{ .string = "" },
-            else => {},
-        }
-    }
-    const failure = if (envelope.getPtr("error")) |found| (if (found.* == .object) &found.object else null) else null;
-    if (failure) |object| {
-        const code = object.get("code") orelse .null;
-        object.* = .empty;
-        try object.put(arena, "code", code);
-        try object.put(arena, "message", .{ .string = note });
-    } else {
-        const result = try envelope.getOrPut(arena, "result");
-        if (!result.found_existing or result.value_ptr.* != .object) result.value_ptr.* = .{ .object = .empty };
-        try result.value_ptr.object.put(arena, NOTE_FIELD, .{ .string = note });
-    }
-    return std.json.Stringify.valueAlloc(allocator, value, .{});
-}
-
 const MAX_ID_BYTES = 512;
 const ID_BREAKS = ":#";
-const TITLE_KEYS = [_][]const u8{ "title", "thread_title", "name", "owner_title" };
 /// What people and agents wrote. An id in there names nothing.
 const CONTENT_KEYS = [_][]const u8{ "body", "text", "prompt", "title", "thread_title", "summary", "description", "draft", "query", "content" };
 const POINTER_KEYS = [_][]const u8{ "parent_", "selected_", "active_", "companion_thread" };
-/// What a chat is doing, not what it says.
-const STATE_KEYS = [_][]const u8{
-    "id",        "status",   "state",   "kind",      "type",             "source",    "topic",       "classification",
-    "attention", "provider", "harness", "model_ref", "reasoning_effort", "fast_mode", "access_mode", "owner_kind",
-};
-
-fn keepsText(key: []const u8) bool {
-    // Agents keep their own copy of the talk under this one.
-    if (std.mem.eql(u8, key, "provider_thread_id")) return false;
-    return std.mem.endsWith(u8, key, "_id") or isOneOf(key, &STATE_KEYS);
-}
-
 fn isOneOf(key: []const u8, list: []const []const u8) bool {
     for (list) |item| if (std.mem.eql(u8, key, item)) return true;
     return false;
