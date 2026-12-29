@@ -52474,9 +52474,11 @@ test "a supervised agent puts no chat under somebody else's chat with full acces
     try P.puts(daemon, arena, "raised", by_raised, false);
     try P.puts(daemon, arena, "low-idle", by_low, false);
     for ([_][]const u8{ "wide", "wide-idle", "raised", "raised-idle" }) |parent| try P.puts(daemon, arena, parent, by_low, true);
-    // Pi shows nothing. What can't be told apart may be the supervised one.
-    try P.puts(daemon, arena, "quiet", G.no_key, false);
-    try P.puts(daemon, arena, "wide", G.no_key, true);
+    // Pi has only the number of its run. What can't be told apart may be the
+    // supervised one.
+    const by_quiet = try arena.print("{{\"via_agent\":true,\"via_mcp\":true,\"agent_run\":\"{s}\"}}", .{try RunTest.number(daemon, arena, quiet)});
+    try P.puts(daemon, arena, "quiet", by_quiet, false);
+    for ([_][]const u8{ by_quiet, G.no_key }) |caller| try P.puts(daemon, arena, "wide", caller, true);
     // The new chat isn't there either, when the tool opens it first.
     const upsert = try A.open(daemon, arena, "orphan", "claude", null, .{ .via_mcp = true, .parent_thread_id = "wide" });
     try std.testing.expectEqualStrings(action_gate.PARENT, G.says(upsert));
@@ -61489,17 +61491,20 @@ test "who is asked about a page, and who isn't" {
         const refused = try P.says(daemon, arena, read, caller);
         try std.testing.expect(refused.state == .refused and refused.text.len > 0 and turn.pending_approval == null);
     }
-    // One that shows nothing: only where a single chat can be meant, and the
-    // card says so.
+    // One that shows only the number of its run: where a single chat can be
+    // meant, and the card says so.
     const pi = try t.works(arena, "pi", .pi, .supervised, "supervised");
     defer G.ends(pi);
-    const guessed = try P.waits(daemon, arena, read, G.no_key);
+    const by_pi = try arena.print("{{\"via_agent\":true,\"via_mcp\":true,\"agent_run\":\"{s}\"}}", .{try RunTest.number(daemon, arena, pi)});
+    const guessed = try P.waits(daemon, arena, read, by_pi);
     try std.testing.expectEqualStrings(pi.turn_id, guessed.turn_id);
     try std.testing.expect(std.mem.indexOf(u8, (try P.card(daemon, arena, pi.turn_id)).get("body").?.string, "Verde can't tell which program asks") != null);
-    _ = try P.says(daemon, arena, P.next(guessed, .withdraw), G.no_key);
+    _ = try P.says(daemon, arena, P.next(guessed, .withdraw), by_pi);
+    // It may be any program that says nothing at all.
+    try G.starts((try P.says(daemon, arena, read, G.no_key)).text, "Verde can't tell which program asks");
     const second = try t.works(arena, "second", .pi, .supervised, "supervised");
     defer G.ends(second);
-    for ([_][]const u8{ (try P.says(daemon, arena, read, G.no_key)).text, (try G.check(daemon, arena, .{ .tool = "inspect_browser_page" }, G.no_key)).refusal.? }) |text| try G.starts(text, "Verde can't tell which program asks");
+    for ([_][]const u8{ by_pi, G.no_key }) |caller| for ([_][]const u8{ (try P.says(daemon, arena, read, caller)).text, (try G.check(daemon, arena, .{ .tool = "inspect_browser_page" }, caller)).refusal.? }) |text| try G.starts(text, "Verde can't tell which program asks");
     try std.testing.expect(pi.pending_approval == null and second.pending_approval == null);
 }
 
