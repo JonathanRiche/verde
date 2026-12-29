@@ -101,6 +101,16 @@ pub fn runCommand(allocator: std.mem.Allocator, args: []const []const u8) ?u8 {
     return if (std.posix.W.IFEXITED(status)) std.posix.W.EXITSTATUS(status) else 1;
 }
 
+/// The command that a guard runs whose daemon is gone, or null. `args` is a
+/// process's whole command line and `parent` its parent now. A guard is always
+/// started by its daemon, so another parent is proof. That the daemon's number is
+/// free would be none, because it may be another process's by now.
+pub fn leftCommand(args: []const []const u8, parent: u32) ?[]const []const u8 {
+    if (args.len < 4 or !std.mem.eql(u8, args[1], COMMAND)) return null;
+    const daemon = std.fmt.parseInt(u32, args[2], 10) catch return null;
+    return if (daemon == parent) null else args[3..];
+}
+
 /// Whether the whole group or unit was asked to stop, and so the server too.
 var asked: std.atomic.Value(bool) = .init(false);
 
@@ -208,6 +218,23 @@ fn sleepMs(milliseconds: u64) void {
 }
 
 extern "c" fn setpgid(pid: std.c.pid_t, group: std.c.pid_t) c_int;
+
+test "a guard is left behind once it has another parent than its daemon" {
+    const args = [_][]const u8{ "/Applications/Verde.app/Contents/MacOS/verde-daemon", COMMAND, "700", "/usr/local/bin/codex", "app-server", "--listen", "ws://127.0.0.1:0" };
+    const command = leftCommand(&args, 1).?;
+    try std.testing.expectEqual(@as(usize, 4), command.len);
+    try std.testing.expectEqualStrings("/usr/local/bin/codex", command[0]);
+    // This daemon's own one, and that of another that runs.
+    try std.testing.expect(leftCommand(&args, 700) == null);
+    // What a person started is no guard, whatever it is about.
+    try std.testing.expect(leftCommand(args[3..], 1) == null);
+    // Nor is the background service that Codex runs for itself.
+    try std.testing.expect(leftCommand(&.{ "codex", "app-server", "daemon", "pid-update-loop" }, 1) == null);
+    try std.testing.expect(leftCommand(&.{ "codex", "app-server", "--listen", "unix://", "--analytics-default-enabled", "--managed-daemon" }, 7211) == null);
+    try std.testing.expect(leftCommand(&.{ "sh", "-c", COMMAND, "700", "codex" }, 1) == null);
+    try std.testing.expect(leftCommand(args[0..3], 1) == null);
+    try std.testing.expect(leftCommand(&.{ "verde-daemon", COMMAND, "x", "codex" }, 1) == null);
+}
 
 test "a server is asked to stop once its daemon is killed" {
     if (comptime !supported) return error.SkipZigTest;

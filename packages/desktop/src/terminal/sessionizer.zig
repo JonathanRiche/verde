@@ -71,6 +71,7 @@ const turn_yes = @import("../daemon/turn_yes.zig");
 const chat_keys = @import("../daemon/chat_keys.zig");
 const codex_chat_keys = @import("../providers/codex_chat_keys.zig");
 const codex_conversations = @import("../providers/codex_conversations.zig");
+const codex_commands = @import("../daemon/codex_commands.zig");
 const codex_orphans = @import("../providers/codex_orphans.zig");
 const codex_provider = @import("../providers/codex.zig");
 const codex_reviewer = @import("../providers/codex_reviewer.zig");
@@ -13234,6 +13235,8 @@ pub const Daemon = struct {
         run.supervised = supervised;
         run.begin(self);
         defer run.end(self);
+        if (chat.found and request.provider == .codex and request.command != .usage) rememberCodexCommand(self, run.chat) catch |err|
+            return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_PROVIDER_UNAVAILABLE, @errorName(err));
         if (self.test_agent_run) |hook| {
             try hook(self);
             return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_PROVIDER_UNAVAILABLE, "test");
@@ -36126,13 +36129,25 @@ fn mayHaveUsedCodex(daemon: *Daemon, chat: codex_full_access.Owner) bool {
     defer _ = service.in_flight.fetchSub(1, .monotonic);
     lockStoreService(service);
     defer service.mutex.unlock();
+    const all_of_workspace = std.mem.eql(u8, chat.workspace_id, companions.HOME_WORKSPACE_ID);
+    if (codex_commands.ran(service.store.conn, chat.workspace_id, chat.thread_id, all_of_workspace) catch return true) return true;
     // The turn that asks is in there too, without a conversation if it is new.
     const row = (service.store.conn.row(
         "select 1 from chat_turns where workspace_id=?1 and (local_thread_id=?2 or ?3) and provider='codex' and (provider_thread_id is not null or status not in ('accepted','running','waiting_approval')) limit 1",
-        .{ chat.workspace_id, chat.thread_id, @as(i64, @intFromBool(std.mem.eql(u8, chat.workspace_id, companions.HOME_WORKSPACE_ID))) },
+        .{ chat.workspace_id, chat.thread_id, @as(i64, @intFromBool(all_of_workspace)) },
     ) catch return true) orelse return false;
     row.deinit();
     return true;
+}
+
+/// Before it runs: what it starts may outlast this Verde. Take no lock before
+/// calling.
+fn rememberCodexCommand(daemon: *Daemon, chat: chat_keys.Chat) !void {
+    const service = (try daemon.beginStagedAttachmentRequest()) orelse return error.StoreUnavailable;
+    defer _ = service.in_flight.fetchSub(1, .monotonic);
+    lockStoreService(service);
+    defer service.mutex.unlock();
+    try codex_commands.remember(service.store.conn, chat.workspace_id, chat.thread_id);
 }
 
 /// After Codex couldn't be reached. Nothing outlasts a Codex that ended, but one
@@ -55882,6 +55897,48 @@ test "a chat goes on supervised only once a Codex left behind can't be working f
         }
     };
     var asks: Asks = .{ .daemon = &daemon };
+
+    // `imported` came with its conversation and only had a command in Codex,
+    // `untouched` came with one too. Both go on with another agent.
+    {
+        const svc = daemon.store_service.?;
+        for ([_][]const u8{ "imported", "untouched" }) |id| {
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            const conversation = try std.fmt.allocPrint(allocator, "x-{s}", .{id});
+            defer allocator.free(conversation);
+            _ = try svc.store.upsertThread(.{
+                .mutation = .{ .request_key = id, .client_id = "daemon" },
+                .workspace_id = "ws",
+                .thread = .{ .local_thread_id = id, .title = "t", .provider = "codex", .harness = "local_cli", .provider_thread_id = conversation },
+            });
+        }
+        daemon.test_agent_run = struct {
+            fn run(_: *Daemon) !void {}
+        }.run;
+        defer daemon.test_agent_run = null;
+        var params = try std.json.parseFromSlice(std.json.Value, allocator,
+            \\{"provider":"codex","project_path":"/ws","command":"review","raw_text":"/review","args":"","thread_id":"x-imported"}
+        , .{});
+        defer params.deinit();
+        allocator.free(try daemon.providerSlashRunResponse(.{ .integer = 1 }, params.value));
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        try svc.store.conn.execNoArgs(
+            \\update threads set provider_thread_id=null,provider=3 where local_thread_id in ('imported','untouched');
+            \\insert into chat_turns(turn_id,workspace_id,local_thread_id,status,started_at_ms,provider) values
+            \\ ('i1','ws','imported','running',4,'claude'),('u1','ws','untouched','running',5,'claude');
+        );
+    }
+    {
+        var leftover = try Leftover.start(tmp.dir, root, "x-imported");
+        defer leftover.stop();
+        try std.testing.expectError(error.CodexTurnInterrupted, asks.message("imported", null));
+        try std.testing.expectError(error.CodexFullAccessUnclear, asks.device("imported"));
+        try asks.message("untouched", null);
+        try std.testing.expect(leftover.runs());
+    }
+    try asks.message("imported", null);
 
     // It works in a conversation that is no open chat's: `moved` may have had it,
     // or a sub-agent of `moved` is at work there.

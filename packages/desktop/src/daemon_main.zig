@@ -2359,6 +2359,7 @@ test {
     _ = @import("platform/agent_runs.zig");
     _ = @import("daemon/chat_starters.zig");
     _ = @import("daemon/chat_moves.zig");
+    _ = @import("daemon/codex_commands.zig");
     _ = @import("daemon/kept_open.zig");
     _ = @import("daemon/chat_origins.zig");
     _ = @import("daemon/chat_private.zig");
@@ -2422,6 +2423,7 @@ test {
     _ = @import("providers/codex_full_access.zig");
     _ = @import("providers/codex_launch.zig");
     _ = @import("providers/codex_orphans.zig");
+    if (builtin.os.tag == .macos) _ = @import("providers/codex_orphans_macos.zig");
     _ = @import("providers/codex_peer.zig");
     _ = @import("providers/codex_project.zig");
     _ = @import("providers/codex_reviewer.zig");

@@ -14,6 +14,9 @@
 //! Only a server that names the Verde that started it is ended, and only when
 //! that Verde has verifiably ended. All else is left alone, such as a server
 //! that a person started, one without the marker, and one in a container.
+//!
+//! On macOS none is ended, see codex_orphans_macos.zig. On Windows none is
+//! found.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -75,7 +78,7 @@ pub fn classify(candidate: Candidate, self_identity: ?Identity, owner_alive: *co
     return if (owner_alive(owner)) .keep else .reap;
 }
 
-fn isVerdeAppServerArgs(args: []const []const u8) bool {
+pub fn isVerdeAppServerArgs(args: []const []const u8) bool {
     if (args.len < 3) return false;
     if (!std.mem.eql(u8, args[0], "app-server") or !std.mem.eql(u8, args[1], "--listen")) return false;
     return std.mem.startsWith(u8, args[2], "ws://127.0.0.1:");
@@ -87,7 +90,8 @@ pub const ReapResult = struct {
     /// lock, i.e. they are finishing a turn nobody is watching. Their work
     /// lands in the thread history, so Verde waits rather than killing it.
     busy: usize = 0,
-    /// Those without a lock, where none was to be ended.
+    /// Those left running although they hold no lock or that can't be told:
+    /// where none was to be ended, and always on macOS.
     spared: usize = 0,
 };
 
@@ -103,6 +107,7 @@ pub fn reapOrphans(allocator: std.mem.Allocator) ReapResult {
 /// The same, or with `ends` false without ending any. Adds to `held` the
 /// conversations that the busy ones have open.
 pub fn lookAtOrphans(allocator: std.mem.Allocator, ends: bool, held: ?*std.ArrayList([]const u8)) error{OutOfMemory}!ReapResult {
+    if (builtin.os.tag == .macos) return @import("codex_orphans_macos.zig").look(allocator, held);
     if (builtin.os.tag != .linux) return .{};
     const self_pid: u32 = @intCast(std.c.getpid());
     const self_identity: ?Identity = if (processStartTime(self_pid)) |start| .{ .pid = self_pid, .start_time = start } else null;
@@ -167,7 +172,7 @@ fn holdsThreadWriterLock(allocator: std.mem.Allocator, pid: u32, held: ?*std.Arr
 }
 
 /// The thread whose writer lock file this is, if it is one.
-fn lockedThread(path: []const u8) ?[]const u8 {
+pub fn lockedThread(path: []const u8) ?[]const u8 {
     const dir = "/thread-writer-locks/";
     const index = std.mem.lastIndexOf(u8, path, dir) orelse return null;
     const name = path[index + dir.len ..];
@@ -378,7 +383,9 @@ test "orphaned app-servers are reaped only when their Verde owner is gone" {
 
     // Never touch the user's own Codex, also when a marked Codex started it.
     for ([_][]const []const u8{
+        &.{ "app-server", "daemon", "pid-update-loop" },
         &.{ "app-server", "--listen", "unix://", "--managed-daemon" },
+        &.{ "app-server", "--listen", "unix://", "--analytics-default-enabled", "--managed-daemon" },
         &.{"resume"},
         &.{ "exec", "--json", "hi" },
     }) |args| for ([_]?Identity{ null, other }) |owner| {
@@ -507,4 +514,60 @@ test "this process is its own live owner" {
     const identity = parseOwner(marker).?;
     try std.testing.expect(ownerAlive(identity));
     try std.testing.expect(!ownerAlive(.{ .pid = identity.pid, .start_time = identity.start_time + 1 }));
+}
+
+test "the background service that Codex runs for itself isn't left behind by Verde" {
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const platform_process = @import("../platform/process.zig");
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
+    try tmp.dir.createDirPath(io, "thread-writer-locks");
+    const guard = @import("../platform/daemon_guard.zig").COMMAND;
+    for ([_]struct { args: []const []const u8, expected: ReapResult = .{} }{
+        .{ .args = &.{ "app-server", "daemon", "pid-update-loop" } },
+        .{ .args = &.{ "app-server", "--listen", "unix://", "--analytics-default-enabled", "--managed-daemon" } },
+        // One that a person started with the same address as Verde's.
+        .{ .args = &.{ "app-server", "--listen", "ws://127.0.0.1:0" } },
+        // A guard without a daemon, started the same way, is found where Verde
+        // goes by those.
+        .{ .args = &.{ guard, "999999999", "/usr/bin/codex", "app-server", "--listen", "ws://127.0.0.1:0" }, .expected = .{ .spared = if (builtin.os.tag == .macos) 1 else 0 } },
+    }) |case| {
+        errdefer std.debug.print("{s} {s}\n", .{ case.args[0], case.args[1] });
+        tmp.dir.deleteFile(io, "up") catch {};
+        try tmp.dir.writeFile(io, .{ .sub_path = case.args[0], .data = "exec 9>thread-writer-locks/x-kid.lock\necho $$ > number\nmv number up\nwhile :; do sleep 0.1; done\n" });
+        var argv: [12][]const u8 = undefined;
+        for ([_][]const u8{ "/bin/sh", "-c", "/bin/sh \"$@\" &", "start" }, argv[0..4]) |text, *slot| slot.* = text;
+        @memcpy(argv[4..][0..case.args.len], case.args);
+        var threaded: std.Io.Threaded = .init(allocator, .{});
+        defer threaded.deinit();
+        var starter = try platform_process.spawn(allocator, threaded.io(), .{
+            .argv = argv[0 .. 4 + case.args.len],
+            .cwd = .{ .path = root },
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+            // Otherwise waiting for it ends what it has started.
+            .own_process_tree = false,
+        });
+        // It ends at once, and what it has started has no parent of its own then.
+        _ = try starter.wait(threaded.io());
+        var number: [32]u8 = undefined;
+        const pid = for (0..500) |_| {
+            const text = tmp.dir.readFile(io, "up", &number) catch {
+                @import("platform_runtime").sleepMillis(10);
+                continue;
+            };
+            break try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, text, " \n"), 10);
+        } else return error.NotStarted;
+        defer std.posix.kill(pid, .KILL) catch {};
+        only_for_test = @intCast(pid);
+        defer only_for_test = null;
+        try std.testing.expectEqual(case.expected, try lookAtOrphans(allocator, false, null));
+        // It was there to be found.
+        try std.posix.kill(pid, @fromBackingInt(@intCast(0)));
+    }
 }

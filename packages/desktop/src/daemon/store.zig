@@ -518,6 +518,7 @@ pub const Store = struct {
         @import("chat_links.zig").initialize(conn) catch |err| return mapOpenError(err);
         chat_starters.initialize(conn) catch |err| return mapOpenError(err);
         chat_moves.initialize(conn) catch |err| return mapOpenError(err);
+        @import("codex_commands.zig").initialize(conn) catch |err| return mapOpenError(err);
         const companions_v2_reset = @import("companions.zig").initialize(conn) catch |err| return mapOpenError(err);
         @import("chat_origins.zig").initialize(conn) catch |err| return mapOpenError(err);
         chat_private.initialize(conn);

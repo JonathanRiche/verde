@@ -192,9 +192,9 @@ const darwin = struct {
     extern "c" fn sysctl(name: [*]const c_int, name_len: c_uint, old: ?*anyopaque, old_len: *usize, new: ?*const anyopaque, new_len: usize) c_int;
     const CTL_KERN = 1;
     const KERN_PROCARGS2 = 49;
-    /// ARG_MAX; the kernel wants room for all of it.
-    const MAX_ARGS_BYTES = 1024 * 1024;
 };
+/// ARG_MAX; the kernel wants room for all of it.
+pub const DARWIN_ARGS_BYTES = 1024 * 1024;
 
 fn darwinProcess(pid: u32) ?Process {
     var info: darwin.ShortInfo = undefined;
@@ -202,12 +202,18 @@ fn darwinProcess(pid: u32) ?Process {
     const name = std.mem.sliceTo(&info.name, 0);
     // Another user's arguments are not readable; the name alone still counts.
     const by_name: Process = .{ .parent = info.parent, .found = classify(name, &.{}) };
-    const raw = std.heap.page_allocator.alloc(u8, darwin.MAX_ARGS_BYTES) catch return by_name;
+    const raw = std.heap.page_allocator.alloc(u8, DARWIN_ARGS_BYTES) catch return by_name;
     defer std.heap.page_allocator.free(raw);
-    var len = raw.len;
-    if (darwin.sysctl(&.{ darwin.CTL_KERN, darwin.KERN_PROCARGS2, @intCast(pid) }, 3, raw.ptr, &len, null, 0) != 0) return by_name;
     var args: [16][]const u8 = undefined;
-    return .{ .parent = info.parent, .found = classify(name, darwinArgs(raw[0..len], &args)) };
+    return .{ .parent = info.parent, .found = classify(name, darwinArguments(pid, raw, &args) orelse return by_name) };
+}
+
+/// The command line of a process, as much of it as fits into `args`. Null when it
+/// can't be read. `raw` has `DARWIN_ARGS_BYTES`.
+pub fn darwinArguments(pid: u32, raw: []u8, args: [][]const u8) ?[]const []const u8 {
+    var len = raw.len;
+    if (darwin.sysctl(&.{ darwin.CTL_KERN, darwin.KERN_PROCARGS2, @intCast(pid) }, 3, raw.ptr, &len, null, 0) != 0) return null;
+    return darwinArgs(raw[0..len], args);
 }
 
 /// KERN_PROCARGS2: the argument count, the executable's path, zero padding,

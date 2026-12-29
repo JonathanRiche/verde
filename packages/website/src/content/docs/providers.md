@@ -61,6 +61,14 @@ codex login
 Verify `codex` is on `PATH` from a normal shell. Verde starts `codex app-server`
 when a Codex thread begins; you do not need to start it yourself.
 
+If Verde stops unexpectedly while Codex is working, that Codex finishes its turn
+first. On Linux and macOS a supervised chat it may still be working for says
+**Waiting for Codex** and goes on once it has finished. Verde waits up to 20
+minutes; after that, send the message again. **Stop** ends the waiting, not the
+old Codex. That one ends two hours after Verde did at the latest, not counting
+the time the computer was asleep. One that Verde v0.1.139 or older started has
+no such limit: end it yourself or restart the computer.
+
 Codex threads expose **Default** and **Fast** under the composer's **Run** pill.
 The setting maps to Codex's `service_tier` / `fast_mode`. The Run menu also
 shows the reasoning levels supported by the selected model and the thread's
