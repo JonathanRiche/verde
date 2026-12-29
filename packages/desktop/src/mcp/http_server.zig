@@ -22,6 +22,9 @@ pub const SUPPORTED_PROTOCOL_VERSIONS = [_][]const u8{
 };
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 
+/// Begins what a connection owns by itself; the agent's name follows.
+pub const OWNER_PREFIX = "mcp:http:";
+
 pub const RequestContext = struct {
     internal_task_watch: bool = false,
     protocol_version: []const u8,
@@ -507,7 +510,7 @@ fn handleRequest(state: *State, io: std.Io, request: *std.http.Server.Request, s
     var client_buffer: [64]u8 = undefined;
     const client_name = sanitizeClientName(&headers, &client_buffer);
     var owner_buffer: [96]u8 = undefined;
-    const owner = try std.fmt.bufPrint(&owner_buffer, "mcp:http:{s}", .{client_name});
+    const owner = try std.fmt.bufPrint(&owner_buffer, OWNER_PREFIX ++ "{s}", .{client_name});
     if (std.mem.eql(u8, method, "subscriptions/listen")) return taskSubscription(state, io, request, id_value, params, .{
         .protocol_version = protocol_version,
         .client_name = client_name,

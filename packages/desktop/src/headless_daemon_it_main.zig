@@ -221,7 +221,7 @@ pub fn main(init: std.process.Init) !void {
             // endpoint override routes every daemon transport to the parent's
             // hermetic daemon; the loop exits cleanly on stdin EOF.
             const out: cli_output.Output = .{ .io = io };
-            try cli_main.handleMcp(allocator, out, io);
+            try cli_main.handleMcp(allocator, out, io, null);
             return;
         }
         if (std.mem.eql(u8, arg, "--core-cli")) {

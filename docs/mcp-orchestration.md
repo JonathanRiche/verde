@@ -153,8 +153,10 @@ result's `access_mode` says what the chat got, and `access_note` why.
     `X-Verde-Agent-Run` with the variable's value and the header
     `X-Verde-Passes-Agent-Run: 1`. A `verde mcp` entry passes the number on by
     itself where the agent hands its environment on.
-  - Antigravity can't put a variable into a header. With an entry of its own, and
-    without the chat's key, it counts like an entry you wrote.
+  - Antigravity can't put a variable into a header, so the entry Verde installs
+    for it starts `verde mcp`. Where this computer has no `verde` command that
+    stays in its place, the entry has the address, and without the chat's key it
+    counts like an entry you wrote.
   - A chat counts until its agent has ended, also after Stop. A key of a turn that
     is over gives supervised.
 - If a new chat is supervised only because Verde can't tell who opened it, the

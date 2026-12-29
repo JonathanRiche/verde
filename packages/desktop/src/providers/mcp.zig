@@ -212,6 +212,9 @@ const JsonSpec = struct {
     /// A placeholder that is always filled in, for an agent that sends the one
     /// above as it is when there is no number.
     passes_run: ?[]const u8 = null,
+    /// Where this computer's `verde` is, for an agent that starts `verde mcp`
+    /// instead of calling the address.
+    command: ?[]const u8 = null,
 };
 
 /// Empty without a number.
@@ -293,7 +296,8 @@ pub fn isInstalled(allocator: std.mem.Allocator, provider: Provider) bool {
 }
 
 /// Installs or refreshes Verde's user-scoped MCP entry for every detected provider.
-pub fn install(allocator: std.mem.Allocator) !Summary {
+/// `verde` is the command that belongs to this Verde.
+pub fn install(allocator: std.mem.Allocator, verde: []const u8) !Summary {
     const home = try platform_paths.userHome(allocator);
     defer allocator.free(home);
     const pref_path = try platform_paths.sdlPrefPathFallback(allocator, "verde", "Native");
@@ -305,7 +309,7 @@ pub fn install(allocator: std.mem.Allocator) !Summary {
     else
         try mcp_endpoint.loadOrCreateForPort(allocator, threaded.io(), pref_path, mcp_endpoint.DEFAULT_PORT);
     defer endpoint.deinit(allocator);
-    return installAtHome(allocator, home, &endpoint, detectedProvidersAtHome(allocator, home));
+    return installAtHome(allocator, home, &endpoint, if (staysAt(threaded.io(), verde)) verde else null, detectedProvidersAtHome(allocator, home));
 }
 
 /// Removes only MCP entries carrying Verde's ownership marker.
@@ -376,16 +380,27 @@ fn providerConfigExistsAtHome(allocator: std.mem.Allocator, home: []const u8, pr
     return true;
 }
 
+/// Whether an agent can start `verde` there also after this Verde has quit.
+fn staysAt(io: std.Io, verde: []const u8) bool {
+    if (!std.fs.path.isAbsolute(verde) or !std.ascii.eqlIgnoreCase(std.fs.path.stem(verde), "verde")) return false;
+    // Where macOS shows an app that nobody moved to a folder yet, and where an
+    // AppImage is while it runs.
+    for ([_][]const u8{ "/AppTranslocation/", "/.mount_" }) |passing| if (std.mem.indexOf(u8, verde, passing) != null) return false;
+    std.Io.Dir.cwd().access(io, verde, .{ .execute = true }) catch return false;
+    return true;
+}
+
 fn installAtHome(
     allocator: std.mem.Allocator,
     home: []const u8,
     endpoint: *const mcp_endpoint.Endpoint,
+    verde: ?[]const u8,
     detected: [ALL_PROVIDERS.len]bool,
 ) !Summary {
     var failed = @as([ALL_PROVIDERS.len]bool, @splat(false));
     for (ALL_PROVIDERS, 0..) |provider, index| {
         if (!detected[index]) continue;
-        installProviderAtHome(allocator, home, endpoint, provider) catch |err| switch (err) {
+        installProviderAtHome(allocator, home, endpoint, verde, provider) catch |err| switch (err) {
             error.ProviderMcpConflict => continue,
             else => {
                 log.warn("failed to install {s} MCP registration: {s}", .{ @tagName(provider), @errorName(err) });
@@ -423,7 +438,7 @@ fn setSummaryStatus(summary: *Summary, provider: Provider, status: RegistrationS
     }
 }
 
-fn installProviderAtHome(allocator: std.mem.Allocator, home: []const u8, endpoint: *const mcp_endpoint.Endpoint, provider: Provider) !void {
+fn installProviderAtHome(allocator: std.mem.Allocator, home: []const u8, endpoint: *const mcp_endpoint.Endpoint, verde: ?[]const u8, provider: Provider) !void {
     return switch (provider) {
         .codex => installCodexAtHome(allocator, home, endpoint),
         .claude => installJsonAtHome(allocator, home, endpoint, .claude, CLAUDE_SPEC),
@@ -433,7 +448,11 @@ fn installProviderAtHome(allocator: std.mem.Allocator, home: []const u8, endpoin
         .pi => installPiAtHome(allocator, home, endpoint),
         .fx => installFxAtHome(allocator, home, endpoint),
         .grok => installGrokAtHome(allocator, home, endpoint),
-        .antigravity => installJsonAtHome(allocator, home, endpoint, .antigravity, ANTIGRAVITY_SPEC),
+        .antigravity => blk: {
+            var spec = ANTIGRAVITY_SPEC;
+            spec.command = verde;
+            break :blk installJsonAtHome(allocator, home, endpoint, .antigravity, spec);
+        },
         .muse => installJsonAtHome(allocator, home, endpoint, .muse, MUSE_SPEC),
     };
 }
@@ -1009,6 +1028,20 @@ fn jsonManagedEntry(
     provider: Provider,
     spec: JsonSpec,
 ) !std.json.Value {
+    if (spec.command) |command| {
+        var args: std.json.Array = .init(arena);
+        try args.append(.{ .string = "mcp" });
+        // Names no chat: it says that Verde wrote the entry (cli/main.zig `mcpAgent`).
+        try args.append(.{ .string = try std.fmt.allocPrint(arena, "--agent={s}", .{@tagName(provider)}) });
+        var environment: std.json.ObjectMap = .empty;
+        try environment.put(arena, MANAGED_ENV_KEY, .{ .string = MANAGED_ENV_VALUE });
+        var started: std.json.ObjectMap = .empty;
+        try started.put(arena, "command", .{ .string = try arena.dupe(u8, command) });
+        try started.put(arena, "args", .{ .array = args });
+        try started.put(arena, spec.environment_key, .{ .object = environment });
+        if (spec.timeout_key) |key| try started.put(arena, key, .{ .integer = PERSON_WAIT_SECONDS });
+        return .{ .object = started };
+    }
     const url = try endpoint.urlAlloc(arena);
     var headers: std.json.ObjectMap = .empty;
     if (spec.bearer_token_env == null) {
@@ -1082,13 +1115,13 @@ test "only an entry with Verde's mark is written again" {
         const file = try configPathAlloc(allocator, home, relative_path);
         defer allocator.free(file);
         try writeFileAtomic(allocator, threaded.io(), file, theirs);
-        try std.testing.expectError(error.ProviderMcpConflict, installProviderAtHome(allocator, home, &endpoint, provider));
+        try std.testing.expectError(error.ProviderMcpConflict, installProviderAtHome(allocator, home, &endpoint, null, provider));
         const kept = (try readFileIfPresent(allocator, threaded.io(), file)).?;
         defer allocator.free(kept);
         try std.testing.expectEqualStrings(theirs, kept);
 
         try writeFileAtomic(allocator, threaded.io(), file, with_mark);
-        try installProviderAtHome(allocator, home, &endpoint, provider);
+        try installProviderAtHome(allocator, home, &endpoint, null, provider);
         const written = (try readFileIfPresent(allocator, threaded.io(), file)).?;
         defer allocator.free(written);
         try std.testing.expect(std.mem.indexOf(u8, written, agent_runs.ENV_NAME) != null and std.mem.indexOf(u8, written, "x_mine") == null);
@@ -1116,7 +1149,7 @@ test "managed JSON registration preserves user servers and uninstalls only Verde
     );
     const endpoint = testEndpoint(47_371);
     const detected = [ALL_PROVIDERS.len]bool{ false, true, true, true, true, false, true, false, false, true };
-    const installed = try installAtHome(std.testing.allocator, home, &endpoint, detected);
+    const installed = try installAtHome(std.testing.allocator, home, &endpoint, null, detected);
     try std.testing.expectEqual(RegistrationStatus.installed, installed.claude);
     try std.testing.expectEqual(RegistrationStatus.installed, installed.cursor);
     try std.testing.expectEqual(RegistrationStatus.installed, installed.opencode);
@@ -1176,7 +1209,7 @@ test "Antigravity registration accepts the empty file agy creates" {
     try std.testing.expectEqual(RegistrationStatus.not_installed, inspectProviderAtHome(std.testing.allocator, home, .antigravity));
 
     const endpoint = testEndpoint(47_372);
-    try installProviderAtHome(std.testing.allocator, home, &endpoint, .antigravity);
+    try installProviderAtHome(std.testing.allocator, home, &endpoint, null, .antigravity);
     try std.testing.expectEqual(RegistrationStatus.installed, inspectProviderAtHome(std.testing.allocator, home, .antigravity));
     const installed = (try readFileIfPresent(std.testing.allocator, threaded.io(), path)).?;
     defer std.testing.allocator.free(installed);
@@ -1192,6 +1225,68 @@ test "Antigravity registration accepts the empty file agy creates" {
 
     try removeProviderAtHome(std.testing.allocator, home, .antigravity);
     try std.testing.expectEqual(RegistrationStatus.not_installed, inspectProviderAtHome(std.testing.allocator, home, .antigravity));
+}
+
+test "Antigravity starts this computer's verde, or calls the address where there is none" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var threaded: std.Io.Threaded = .init(allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(home);
+    const verde = try std.fs.path.join(allocator, &.{ home, if (builtin.os.tag == .windows) "verde.exe" else "verde" });
+    defer allocator.free(verde);
+    try std.testing.expect(!staysAt(io, verde));
+    {
+        var file = try std.Io.Dir.cwd().createFile(io, verde, .{ .permissions = if (builtin.os.tag == .windows) .default_file else @fromBackingInt(@intCast(0o700)) });
+        file.close(io);
+    }
+    try std.testing.expect(staysAt(io, verde) and !staysAt(io, "verde") and !staysAt(io, home));
+
+    const path = try configPathAlloc(allocator, home, ANTIGRAVITY_SPEC.relative_path);
+    defer allocator.free(path);
+    const endpoint = testEndpoint(47_373);
+    const H = struct {
+        fn entry(a: std.mem.Allocator, i: std.Io, file: []const u8) !std.json.ObjectMap {
+            const text = (try readFileIfPresent(a, i, file)).?;
+            const root = try std.json.parseFromSliceLeaky(std.json.Value, a, text, .{});
+            return root.object.get("mcpServers").?.object.get("verde").?.object;
+        }
+    };
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // What an older Verde wrote becomes the command, and an older one still
+    // knows that for its own.
+    for ([_]?[]const u8{ null, verde, verde, null }) |command| {
+        try installProviderAtHome(allocator, home, &endpoint, command, .antigravity);
+        try std.testing.expectEqual(RegistrationStatus.installed, inspectProviderAtHome(allocator, home, .antigravity));
+        const entry = try H.entry(arena, io, path);
+        try std.testing.expectEqual(@as(i64, PERSON_WAIT_SECONDS), entry.get("timeoutSeconds").?.integer);
+        try std.testing.expectEqual(command == null, entry.contains("url"));
+        try std.testing.expectEqual(command == null, entry.contains("headers"));
+        const written = (entry.get("command") orelse {
+            try std.testing.expect(command == null);
+            continue;
+        }).string;
+        try std.testing.expectEqualStrings(command.?, written);
+        const args = entry.get("args").?.array.items;
+        try std.testing.expectEqual(@as(usize, 2), args.len);
+        try std.testing.expectEqualStrings("mcp", args[0].string);
+        try std.testing.expectEqualStrings("--agent=antigravity", args[1].string);
+        try std.testing.expectEqualStrings(MANAGED_ENV_VALUE, entry.get("env").?.object.get(MANAGED_ENV_KEY).?.string);
+    }
+    try installProviderAtHome(allocator, home, &endpoint, verde, .antigravity);
+    try removeProviderAtHome(allocator, home, .antigravity);
+    try std.testing.expectEqual(RegistrationStatus.not_installed, inspectProviderAtHome(allocator, home, .antigravity));
+
+    // One that a person wrote stays, also when it starts the same command.
+    const theirs = "{\"mcpServers\":{\"verde\":{\"command\":\"verde\",\"args\":[\"mcp\"]}}}";
+    try writeFileAtomic(allocator, io, path, theirs);
+    try std.testing.expectError(error.ProviderMcpConflict, installProviderAtHome(allocator, home, &endpoint, verde, .antigravity));
+    try std.testing.expectEqualStrings(theirs, (try readFileIfPresent(arena, io, path)).?);
 }
 
 test "Codex managed block is idempotent and preserves surrounding TOML" {

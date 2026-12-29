@@ -13139,10 +13139,11 @@ pub const Daemon = struct {
         defer parsed.deinit();
         self.config_mutex.lock();
         defer self.config_mutex.unlock();
-        const summary = if (parsed.value.installed)
-            provider_mcp.install(self.allocator)
-        else
-            provider_mcp.uninstall(self.allocator);
+        const summary = if (parsed.value.installed) blk: {
+            const verde = try sessionCliPathAlloc(self.allocator);
+            defer self.allocator.free(verde);
+            break :blk provider_mcp.install(self.allocator, verde);
+        } else provider_mcp.uninstall(self.allocator);
         const result = summary catch |err| return try errorResponseAlloc(
             self.allocator,
             id_value,

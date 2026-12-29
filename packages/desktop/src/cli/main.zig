@@ -5975,8 +5975,8 @@ fn handleMcpCommand(
     io: std.Io,
     argv: []const []const u8,
 ) !void {
-    const command = args.positional(argv, 0) orelse return handleMcp(allocator, out, io);
-    if (std.mem.eql(u8, command, "serve")) return handleMcp(allocator, out, io);
+    const command = args.positional(argv, 0) orelse return handleMcp(allocator, out, io, mcpAgent(argv));
+    if (std.mem.eql(u8, command, "serve")) return handleMcp(allocator, out, io, mcpAgent(argv));
     if (std.mem.eql(u8, command, "stats") or std.mem.eql(u8, command, "errors")) {
         const pref_path = try prefPath(allocator);
         defer allocator.free(pref_path);
@@ -5994,18 +5994,28 @@ fn handleMcpCommand(
     return error.InvalidMcpCommand;
 }
 
-pub fn handleMcp(allocator: std.mem.Allocator, out: output.Output, io: std.Io) !void {
+/// The agent whose settings start this `verde mcp`, when Verde wrote them.
+fn mcpAgent(argv: []const []const u8) ?[]const u8 {
+    for (argv) |arg| if (std.mem.cutPrefix(u8, arg, "--agent=")) |agent| return agent;
+    return null;
+}
+
+pub fn handleMcp(allocator: std.mem.Allocator, out: output.Output, io: std.Io, agent: ?[]const u8) !void {
     const cwd_workspace = std.Io.Dir.cwd().realPathFileAlloc(io, ".", allocator) catch null;
     defer if (cwd_workspace) |path| allocator.free(path);
-    const default_workspace = mcpDefaultWorkspace(
+    // An entry of Verde's works like one that calls the address.
+    const default_workspace = if (agent != null) null else mcpDefaultWorkspace(
         getenvSlice("VERDE_WORKSPACE_ID"),
         getenvSlice("VERDE_WORKSPACE_PATH"),
         cwd_workspace,
     );
-    var fallback_owner_buffer: [64]u8 = undefined;
-    const fallback_owner = try std.fmt.bufPrint(&fallback_owner_buffer, "mcp:stdio:{d}", .{platform_runtime.processId()});
-    const default_owner = getenvSlice("VERDE_MCP_OWNER") orelse getenvSlice("VERDE_SESSION_ID") orelse fallback_owner;
-    var server: McpStdio = .{ .allocator = allocator, .out = out, .io = io, .default_workspace = default_workspace, .default_owner = default_owner };
+    const own_owner = if (agent) |name|
+        try std.fmt.allocPrint(allocator, mcp_http.OWNER_PREFIX ++ "{s}", .{name})
+    else
+        try std.fmt.allocPrint(allocator, "mcp:stdio:{d}", .{platform_runtime.processId()});
+    defer allocator.free(own_owner);
+    const default_owner = if (agent != null) own_owner else getenvSlice("VERDE_MCP_OWNER") orelse getenvSlice("VERDE_SESSION_ID") orelse own_owner;
+    var server: McpStdio = .{ .allocator = allocator, .out = out, .io = io, .default_workspace = default_workspace, .default_owner = default_owner, .agent = agent };
     // Without its client nobody hears an answer, so the end of input ends what
     // still waits for one.
     defer {
@@ -6046,6 +6056,8 @@ const McpStdio = struct {
     io: std.Io,
     default_workspace: ?[]const u8,
     default_owner: []const u8,
+    /// See `mcpAgent`.
+    agent: ?[]const u8 = null,
     waits: mcp_waiting.Waits = .{},
     asking: std.Io.Group = .init,
     writing: std.Io.Mutex = .init,
@@ -6105,6 +6117,8 @@ const McpStdio = struct {
         // told.
         request_caller.current = shellAgent(mcp_transport_caller_token);
         request_caller.current.?.over_mcp = true;
+        // Its entry would have passed a number on.
+        if (self.agent != null and request_caller.current.?.agent_run == null) request_caller.current.?.agent_run = agent_runs.NONE;
         defer request_caller.current = null;
         var parsed = std.json.parseFromSlice(std.json.Value, allocator, line, .{}) catch null;
         defer if (parsed) |*value| value.deinit();
@@ -6140,11 +6154,11 @@ const McpStdio = struct {
             defer allocator.free(response);
             try self.write("{s}\n", .{response});
             call.wait.settle(true);
-            recordMcpOutcome(allocator, self.io, "stdio", "stdio", line, response, elapsedMs(started_ns));
+            recordMcpOutcome(allocator, self.io, "stdio", self.agent orelse "stdio", line, response, elapsedMs(started_ns));
         } else {
             try self.write("{s}", .{legacy_response});
             call.wait.settle(true);
-            recordMcpOutcome(allocator, self.io, "stdio", "stdio", line, legacy_response, elapsedMs(started_ns));
+            recordMcpOutcome(allocator, self.io, "stdio", self.agent orelse "stdio", line, legacy_response, elapsedMs(started_ns));
         }
     }
 };
@@ -11094,7 +11108,7 @@ fn mcpToolsCall(
             const owner = coordination_owner orelse return try mcpError(allocator, out, id_value, -32602, "release_lease requires owner outside a Verde terminal session");
             // HTTP clients share one default owner per provider; releasing
             // "all of mine" would drop every other chat's leases too.
-            if (mcpArgString(arguments, "lease_id") == null and mcpArgString(arguments, "owner") == null and std.mem.startsWith(u8, owner, "mcp:http:")) {
+            if (mcpArgString(arguments, "lease_id") == null and mcpArgString(arguments, "owner") == null and std.mem.startsWith(u8, owner, mcp_http.OWNER_PREFIX)) {
                 return try mcpError(allocator, out, id_value, -32602, "release_lease needs lease_id (or your own owner) here; this connection's default owner is shared by every chat of this provider");
             }
             break :blk sendLiveRequestAlloc(allocator, io, "workspace.releaseLease", .{
@@ -14931,6 +14945,49 @@ test "a tool call from a shell says which conversation the shell belongs to" {
         if (expected.len > 0) _ = c.setenv("CODEX_THREAD_ID", "c-low", 1);
         try server.answer("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"evaluate_browser_js\",\"arguments\":{\"script\":\"1\"}}}", null);
         try std.testing.expectEqualStrings(expected, T.said[0..T.said_len]);
+    }
+}
+
+test "`verde mcp` that Verde's own entry starts says that there is no number" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const c = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    const T = struct {
+        threadlocal var run: ?[]const u8 = null;
+        fn seen(_: []const u8, from: ?request_caller.Agent) error{OutOfMemory}!?[]u8 {
+            run = from.?.agent_run;
+            return try std.testing.allocator.dupe(u8, "not here");
+        }
+    };
+    const allocator = std.testing.allocator;
+    test_tool_caller = T.seen;
+    defer test_tool_caller = null;
+    // The one who runs the tests may be an agent too.
+    agent_origin.ownEnvironmentForTest();
+    for (agent_origin.AGENT_ENV) |name| _ = c.unsetenv(name);
+    defer for (agent_origin.AGENT_ENV) |name| {
+        _ = c.unsetenv(name);
+    };
+    var writer: std.Io.Writer.Allocating = .init(allocator);
+    defer writer.deinit();
+    for ([_]struct { ?[:0]const u8, ?[:0]const u8, []const []const u8, ?[]const u8 }{
+        .{ null, null, &.{"--agent=antigravity"}, agent_runs.NONE },
+        // One that a person wrote.
+        .{ null, null, &.{}, null },
+        // What Verde started keeps what it is told.
+        .{ "1", null, &.{"--agent=antigravity"}, agent_runs.MARKED },
+        .{ "1", "vrn1_x", &.{"--agent=antigravity"}, "vrn1_x" },
+        .{ "1", "vrn1_x", &.{}, "vrn1_x" },
+    }) |case| {
+        const mark, const number, const argv, const expected = case;
+        for ([_][:0]const u8{ agent_origin.ENV_NAME, agent_runs.ENV_NAME }, [_]?[:0]const u8{ mark, number }) |name, value| {
+            _ = if (value) |set| c.setenv(name, set, 1) else c.unsetenv(name);
+        }
+        var server: McpStdio = .{ .allocator = allocator, .io = std.testing.io, .out = .{ .io = std.testing.io, .stdout_writer = &writer.writer }, .default_workspace = null, .default_owner = "test-owner", .agent = mcpAgent(argv) };
+        try server.answer("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"evaluate_browser_js\",\"arguments\":{\"script\":\"1\"}}}", null);
+        try std.testing.expectEqualDeep(expected, T.run);
     }
 }
 
