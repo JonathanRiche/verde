@@ -51000,11 +51000,15 @@ const AccessTest = struct {
         try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(reply));
         try std.testing.expectEqualStrings("missing", try saved(d, a, thread_id));
     }
-    fn addWorkspace(d: *Daemon, root: []const u8) !void {
+    /// The app makes itself known to this daemon, as after every start.
+    fn connect(d: *Daemon) !void {
         const id = try registerTestClientId(d, std.testing.allocator);
         defer std.testing.allocator.free(id);
         client_len = id.len;
         @memcpy(client[0..id.len], id);
+    }
+    fn addWorkspace(d: *Daemon, root: []const u8) !void {
+        try connect(d);
         const svc = d.store_service.?;
         lockStoreService(svc);
         defer svc.mutex.unlock();
@@ -52661,6 +52665,53 @@ test "a call without proof gets the level of the run it says it belongs to" {
     try R.expect(daemon, arena, by_hand, .{ .agent_run = full[0] }, R.OVER);
     const by_person = try testIssueResult(try R.schedule(daemon, arena, schedules.METHOD_RUN, by_hand, null));
     try std.testing.expectEqual(access_level.Level.full_access, (try A.settled(daemon, by_person.get("turn_id").?.string)).request.access_mode);
+}
+
+test "after a restart a conversation still says which level its agent has" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: SwitchTest = undefined;
+    try t.start();
+    defer t.stop();
+    const daemon = &t.daemon;
+    const A = AccessTest;
+    const R = RunTest;
+    agent_runs.forgetAllForTest();
+    defer agent_runs.forgetAllForTest();
+    codex_conversations.forgetAll();
+    defer codex_conversations.forgetAll();
+    _ = try testIssueResult(try A.open(daemon, arena, "deep", "codex", "full_access", .{}));
+    const by_hand = (try testIssueResult(try R.schedule(daemon, arena, schedules.METHOD_CREATE, null, null))).get("schedule").?.object.get("id").?.string;
+    for ([_][4][]const u8{
+        .{ "open-full", "opencode", "full_access", "ses_full" },
+        .{ "open-low", "opencode", "supervised", "ses_low" },
+        .{ "codex-full", "codex", "full_access", "c-full" },
+    }) |chat| {
+        _ = try testIssueResult(try A.open(daemon, arena, chat[0], chat[1], chat[2], .{}));
+        const svc = daemon.store_service.?;
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        try svc.store.conn.exec("update threads set provider_thread_id=? where local_thread_id=?", .{ chat[3], chat[0] });
+    }
+    // OpenCode's service goes on without the daemon, with the mark of the one
+    // that started it.
+    for ([_]bool{ false, true }) |restarted| {
+        errdefer std.debug.print("restarted: {}\n", .{restarted});
+        if (restarted) try t.restart();
+        for ([_]struct { R.Says, ?[]const u8 }{
+            .{ .{ .agent_run = agent_runs.MARKED, .agent_conversations = "ses_full " }, null },
+            .{ .{ .agent_run = agent_runs.MARKED, .agent_conversations = "ses_low " }, R.OVER },
+            // The person's own, in the same service.
+            .{ .{ .agent_run = agent_runs.MARKED, .agent_conversations = "ses_own " }, null },
+            .{ .{ .agent_run = agent_runs.MARKED, .agent_conversations = "c-full " }, null },
+            .{ .{ .agent_run = agent_runs.MARKED, .agent_conversations = "c-new " }, R.OVER },
+            .{ .{ .agent_run = agent_runs.MARKED }, R.OVER },
+            .{ .{ .via_mcp = true, .agent_run = agent_runs.NONE, .opencode_session = "ses_full" }, null },
+            .{ .{ .via_mcp = true, .agent_run = agent_runs.MARKED, .opencode_session = "ses_full" }, null },
+            .{ .{ .via_mcp = true, .agent_run = agent_runs.NONE, .opencode_session = "ses_low" }, R.OVER },
+        }) |case| try R.expect(daemon, arena, by_hand, case[0], case[1]);
+    }
 }
 
 test "a run that works for a limited device is known by its number, also when it is over" {
@@ -57027,6 +57078,20 @@ const SwitchTest = struct {
         self.daemon.deinit();
         std.testing.allocator.free(self.db_path);
         self.tmp.cleanup();
+    }
+    /// The daemon again on the same store, knowing only what is saved there.
+    fn restart(self: *@This()) !void {
+        var next = Daemon.initWithPrefPath(std.testing.allocator, self.daemon.pref_path);
+        next.test_force_chat_stub = true;
+        std.mem.swap([]u8, &next.runtime_id, &self.daemon.runtime_id);
+        std.mem.swap([]u8, &next.instance_id, &self.daemon.instance_id);
+        detachTestStoreService(&self.daemon);
+        self.daemon.deinit();
+        self.daemon = next;
+        agent_runs.forgetAllForTest();
+        codex_conversations.forgetAll();
+        try attachTestRuntimeStoreService(&self.daemon, self.db_path);
+        try AccessTest.connect(&self.daemon);
     }
     /// A turn at work in a chat whose saved level is `chat` by now.
     fn works(self: *@This(), a: std.mem.Allocator, thread_id: []const u8, provider: harness.Provider, level: access_level.Level, chat: ?[]const u8) !*ChatTurn {
