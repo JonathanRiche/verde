@@ -783,6 +783,8 @@ const Way = struct {
     len: usize = 0,
     /// It ended at the daemon.
     to_daemon: bool = false,
+    /// It goes on above, where /proc doesn't show this user the processes.
+    cut: bool = false,
     /// It ended at a process that the daemon has started for somebody.
     whose: ?agent_runs.Whose = null,
     /// An agent CLI is on it.
@@ -863,8 +865,16 @@ fn climb(system: anytype, first: u32, way: *Way) error{ Moved, Ended, TooDeep, N
         }
         const stat = switch (system.stat(pid)) {
             .stat => |stat| stat,
-            .ended => return if (way.len == 0) error.Ended else error.Moved,
-            .unknown => return error.NoAnswer,
+            .ended => {
+                if (way.len == 0) return error.Ended;
+                way.cut = isHidden(system, way.steps[way.len - 1], pid);
+                return if (way.cut) {} else error.Moved;
+            },
+            .unknown => {
+                if (way.len == 0) return error.NoAnswer;
+                way.cut = isHidden(system, way.steps[way.len - 1], pid);
+                return if (way.cut) {} else error.NoAnswer;
+            },
         };
         // Its number is used again: a parent is never younger.
         if (way.len > 0 and stat.started > way.steps[way.len - 1].started) return error.Moved;
@@ -876,6 +886,16 @@ fn climb(system: anytype, first: u32, way: *Way) error{ Moved, Ended, TooDeep, N
         if (way.whose != null) return;
         pid = stat.parent;
     }
+}
+
+/// Whether `parent` runs, and /proc keeps it from this user (`hidepid`). Process
+/// 1 always runs, so where that can't be seen, not seeing one says nothing.
+fn isHidden(system: anytype, child: Process, parent: u32) bool {
+    if (system.stat(1) == .stat) return false;
+    return switch (system.stat(child.pid)) {
+        .stat => |stat| stat.started == child.started and stat.parent == parent,
+        .ended, .unknown => false,
+    };
 }
 
 fn judge(system: anytype, arena: std.mem.Allocator, way: *const Way) error{OutOfMemory}!Found {
@@ -1060,6 +1080,7 @@ fn outsideVerde(way: *const Way) Found {
 /// of an agent are the daemon and what is above that. So a process elsewhere
 /// that is older than the daemon has nothing to do with its agents, nor has what
 /// is below it. The same goes for one that came in from outside a container.
+/// Where part of the parents can't be seen they show nothing.
 fn startedElsewhere(system: anytype, way: *const Way) bool {
     var above: Way = .{};
     const me = system.ownId();
@@ -1068,6 +1089,7 @@ fn startedElsewhere(system: anytype, way: *const Way) bool {
         .ended, .unknown => return false,
     };
     if (daemon.parent != 0) climb(system, daemon.parent, &above) catch return false;
+    if (way.cut or above.cut) return false;
     for (way.all()) |step| {
         if (step.pid == 1) return false;
         for (above.all()) |ancestor| if (ancestor.pid == step.pid) return false;
@@ -1134,6 +1156,10 @@ const Computer = struct {
     listener: u32 = 90,
     /// Nothing can be read about it.
     hidden: u32 = 0,
+    /// The processes of others, where /proc doesn't show them, and what it says
+    /// instead.
+    others: []const u32 = &.{},
+    others_are: peer_process.Answer = .ended,
 
     fn row(self: Computer, pid: u32) ?Row {
         for ([_][]const Row{ self.more, self.rows }) |rows| for (rows) |found| if (found.pid == pid) return found;
@@ -1144,6 +1170,7 @@ const Computer = struct {
     }
     fn stat(self: Computer, pid: u32) peer_process.Answer {
         if (pid == self.hidden) return .unknown;
+        if (std.mem.indexOfScalar(u32, self.others, pid) != null) return self.others_are;
         const found = self.row(pid) orelse return .ended;
         return .{ .stat = .{ .parent = found.parent, .started = found.started } };
     }
@@ -2013,6 +2040,56 @@ test "whatever goes wrong is unclear" {
     } };
     for ([_]u32{ 801, 803 }) |pid| try testing.expectEqual(Caller{ .unclear = .gone }, reused.ask(pid));
     try testing.expectEqual(Caller{ .unclear = .no_request }, current());
+}
+
+test "where others' processes can't be seen the way ends below them" {
+    agent_runs.forgetAllForTest();
+    defer agent_runs.forgetAllForTest();
+    desktop_app.forgetForTest();
+    defer desktop_app.forgetForTest();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const low: chat_keys.Chat = .{ .workspace_id = "w", .thread_id = "low" };
+    const low_run = agent_runs.idOf(&agent_runs.beginFor(low, .{ .supervised = true }).?);
+    const by_low: Caller = .{ .agent = .{ .chat = low, .level = .supervised } };
+    // They are missing, or say nothing.
+    for ([_]peer_process.Answer{ .ended, .unknown }) |others_are| for ([_]bool{ true, false }) |scopes| {
+        errdefer std.debug.print("{any}, scopes: {}\n", .{ others_are, scopes });
+        desktop_app.forgetForTest();
+        var computer: Computer = .{
+            .scopes = scopes,
+            .others = &.{ 1, 30, 750 },
+            .others_are = others_are,
+            .starts = &.{.{ 710, .{ .run = low_run } }},
+            .more = &.{
+                .{ .pid = 30, .parent = 1, .started = 30 },
+                // From a terminal, over SSH, and the gateway.
+                .{ .pid = 700, .parent = 20, .started = 7000, .unit = if (scopes) "app-terminal.scope" else null },
+                .{ .pid = 701, .parent = 700, .started = 7001, .unit = if (scopes) "app-terminal.scope" else null },
+                .{ .pid = 702, .parent = 30, .started = 7002, .unit = if (scopes) "session-3.scope" else null },
+                .{ .pid = 703, .parent = 10, .started = 7003, .unit = if (scopes) "verde-web.service" else null, .passes_on = true },
+                // An agent, what it left running, and one with a parent that is hidden.
+                .{ .pid = 710, .parent = 100, .started = 7100, .unit = if (scopes) "verde-agent-710.scope" else null },
+                .{ .pid = 711, .parent = 710, .started = 7101, .unit = if (scopes) "verde-agent-710.scope" else null },
+                .{ .pid = 712, .parent = 10, .started = 7102, .unit = if (scopes) "verde-agent-710.scope" else null },
+                .{ .pid = 750, .parent = 710, .started = 7103 },
+                .{ .pid = 713, .parent = 750, .started = 7104, .unit = if (scopes) "verde-agent-710.scope" else null },
+            },
+        };
+        const by_person: Caller = if (scopes) .program else .{ .unclear = .detached };
+        for ([_]u32{ 700, 701, 702 }) |pid| try testing.expectEqual(by_person, computer.ask(pid));
+        for ([_]u32{ 90, 703 }) |pid| try testing.expectEqual(Caller{ .unclear = .not_registered }, computer.ask(pid));
+        // The app shows itself as before, also one from after the daemon.
+        try testing.expect(computer.hello(90).?.key != null);
+        for ([_]u32{ 710, 711 }) |pid| try testing.expectEqualDeep(by_low, (try computer.look(arena, pid)).caller);
+        for ([_]u32{ 712, 713 }) |pid| try testing.expectEqualDeep(if (scopes) by_low else Caller{ .unclear = .detached }, (try computer.look(arena, pid)).caller);
+        // Only the caller itself can have ended, or not be seen itself.
+        try testing.expectEqual(Caller{ .unclear = .gone }, computer.ask(8000));
+        try testing.expect(outOfSight(computer.ask(750)));
+        computer.still = false;
+        try testing.expectEqual(Caller{ .unclear = .gone }, computer.ask(701));
+    };
 }
 
 test "a connection from this process, a child and one that is gone" {
