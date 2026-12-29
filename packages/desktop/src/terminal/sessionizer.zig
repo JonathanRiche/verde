@@ -24801,12 +24801,17 @@ fn keyAgent(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.Mar
 }
 
 /// Whether the program behind this request may show the key of `chat`. False when
-/// the system shows that it belongs to another chat, or that it can't be looked
-/// at. True when nothing can be told, and for a program that the person started.
+/// the system shows that it belongs to another chat, or when it can't be looked
+/// at, isn't found, or was left behind by nobody knows whom. True where the
+/// system tells nothing, and for a program that the person started.
 /// Call it after `settleCaller` and while the caller waits. Take no lock before.
 fn keyFitsProcess(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.Marks, chat: chat_keys.Chat) error{OutOfMemory}!bool {
     const found = caller_check.shownAlone();
     if (found.isOutOfSight()) return false;
+    if (found.caller == .unclear) switch (found.caller.unclear) {
+        .detached, .network => return false,
+        else => {},
+    };
     if (found.caller == .agent) if (found.caller.agent.chat) |own| return own.eql(chat);
     // A shell is its conversation's, whichever one the request names.
     const by_shell = found.conversations.len > 0 or found.shells.len > 0 or switch (found.codex) {
@@ -53821,10 +53826,11 @@ test "a key fits the processes of its chat, and none of another one" {
         .{ .{ .caller = .own_agent }, true },
         .{ .{ .caller = .program }, true },
         .{ .{ .caller = .{ .unclear = .no_answer } }, true },
-        .{ .{ .caller = .{ .unclear = .detached } }, true },
-        .{ .{ .caller = .{ .unclear = .network } }, true },
         .{ .{ .caller = .{ .unclear = .not_registered } }, true },
-        // Whoever can't be looked at.
+        // Whoever can't be placed, found or looked at.
+        .{ .{ .caller = .{ .unclear = .detached } }, false },
+        .{ .{ .caller = .{ .unclear = .detached }, .conversations = &.{"c-full"} }, false },
+        .{ .{ .caller = .{ .unclear = .network } }, false },
         .{ .{ .caller = .{ .unclear = .gone } }, false },
         .{ .{ .caller = .{ .unclear = .too_deep } }, false },
         .{ .{ .caller = .{ .unclear = .hidden } }, false },
