@@ -134,12 +134,9 @@ result's `access_mode` says what the chat got, and `access_note` why.
   below). The same goes for a tool call that says neither its chat nor its run,
   while something supervised runs that it could come from. Besides chats that is
   a commit message, pull request text or title that Verde has written, and a
-  slash command.
-- This holds back agents that use what Verde gives them. It doesn't cover:
-  - `verde-daemon pair create`. It is a program of its own that doesn't tell
-    agents from you, so an agent with a shell outside its sandbox can pair a new
-    device with it.
-  - A request that a program sends straight to the daemon's socket.
+  slash command. The commands of `verde-daemon` follow the same rules.
+- This holds back agents that use what Verde gives them. It doesn't cover a
+  request that a program sends straight to the daemon's socket.
 - Verde can't make Pi and custom agents ask before they act. Where a chat would
   have to be supervised, these are refused rather than opened as supervised in
   name only. OpenCode is refused there as well.

@@ -22,6 +22,10 @@ const fair_mutex = @import("../platform/fair_mutex.zig");
 const agent_origin = @import("../platform/agent_origin.zig");
 const agent_runs = @import("../platform/agent_runs.zig");
 const request_caller = @import("../daemon/request_caller.zig");
+const shell_caller = @import("../daemon/shell_caller.zig");
+const CliApprovalCaller = shell_caller.Caller;
+const cliApprovalCaller = shell_caller.caller;
+const shellAgent = shell_caller.agent;
 const chat_private = @import("../daemon/chat_private.zig");
 const process_env = @import("../platform/env.zig");
 const provider_hooks = @import("../providers/hooks.zig");
@@ -99,7 +103,7 @@ fn dispatchArgs(allocator: std.mem.Allocator, io: std.Io, argv: []const []const 
         try printVersion(allocator, out, parsed.json);
         return .handled;
     }
-    markAgentRequests(io);
+    shell_caller.markRequests(io);
     if (std.mem.eql(u8, parsed.command, "links")) {
         try handleLinks(allocator, out, parsed.rest, parsed.json);
         return .handled;
@@ -4052,74 +4056,6 @@ fn handleLiveChat(allocator: std.mem.Allocator, out: output.Output, io: std.Io, 
     const method = try std.fmt.allocPrint(allocator, "chat.{s}", .{subcommand});
     defer allocator.free(method);
     try sendLiveRequest(allocator, out, io, method, commonPaneParams(argv), json);
-}
-
-/// Tells the daemon when an agent runs this command: some chats are private.
-fn markAgentRequests(io: std.Io) void {
-    const caller = cliApprovalCaller(io);
-    if (caller.via_agent) request_caller.current = shellAgent(caller.token);
-}
-
-threadlocal var shell_conversations: [512]u8 = undefined;
-
-/// An agent's command, with what its shell says of the turn it comes from. The
-/// slices stay good until this thread asks again.
-fn shellAgent(token: ?[]const u8) request_caller.Agent {
-    var ids: std.Io.Writer = .fixed(&shell_conversations);
-    for (agent_origin.CONVERSATION_ENV) |name| ids.print("{s} ", .{getenvSlice(name) orelse continue}) catch break;
-    const number = getenvSlice(agent_runs.ENV_NAME) orelse "";
-    return .{
-        .caller_token = token,
-        .agent_access = getenvSlice(agent_origin.ACCESS_ENV),
-        .agent_conversations = if (ids.end > 0) ids.buffered() else null,
-        // Without the mark it is an agent that a person started, or one whose
-        // settings pass nothing on.
-        .agent_run = if (number.len > 0) number else if (getenvSlice(agent_origin.ENV_NAME) != null) agent_runs.MARKED else null,
-    };
-}
-
-test "an agent's command says what its shell knows of the turn" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-    const c = struct {
-        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
-        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
-    };
-    // The one who runs the tests may be an agent too.
-    agent_origin.ownEnvironmentForTest();
-    for (agent_origin.AGENT_ENV) |name| _ = c.unsetenv(name);
-    const allocator = std.testing.allocator;
-    const plain = try request_caller.markAlloc(allocator, "{}", shellAgent(null));
-    defer allocator.free(plain);
-    try std.testing.expectEqualStrings("{,\"caller\":{\"via_agent\":true}}", plain);
-
-    _ = c.setenv(agent_origin.ACCESS_ENV, "supervised", 1);
-    _ = c.setenv("CODEX_THREAD_ID", "kid", 1);
-    _ = c.setenv("CODEX_SESSION_ID", "chat", 1);
-    defer for (agent_origin.AGENT_ENV) |name| {
-        _ = c.unsetenv(name);
-    };
-    const shell = shellAgent(null);
-    try std.testing.expectEqualStrings("supervised", shell.agent_access.?);
-    try std.testing.expectEqualStrings("kid chat ", shell.agent_conversations.?);
-    // The number of its run, or that it has none although Verde started it.
-    try std.testing.expect(shell.agent_run == null);
-    _ = c.setenv(agent_origin.ENV_NAME, "1", 1);
-    try std.testing.expectEqualStrings(agent_runs.MARKED, shellAgent(null).agent_run.?);
-    _ = c.setenv(agent_runs.ENV_NAME, "vrn1_x", 1);
-    try std.testing.expectEqualStrings("vrn1_x", shellAgent(null).agent_run.?);
-}
-
-const CliApprovalCaller = struct { via_agent: bool, token: ?[]const u8 };
-
-/// Whether `verde live chat approve` or `stop` runs for an agent, which must
-/// then prove its chat like an MCP call does. A person at a prompt, in a script or over
-/// SSH notices nothing. platform/agent_origin.zig lists what this misses.
-fn cliApprovalCaller(io: std.Io) CliApprovalCaller {
-    const token = getenvSlice("VERDE_CALLER_TOKEN") orelse "";
-    if (token.len > 0) return .{ .via_agent = true, .token = token };
-    const marked = getenvSlice(agent_origin.ENV_NAME) != null;
-    const at_prompt = std.Io.File.stdin().isTty(io) catch false;
-    return .{ .via_agent = agent_origin.startedByAgent(marked, at_prompt), .token = null };
 }
 
 /// No agent's shell can prove its chat, so one that is refused here may still

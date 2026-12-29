@@ -8,9 +8,12 @@ const headless = @import("headless");
 const daemon_guard = @import("platform/daemon_guard.zig");
 const inherited_files = @import("platform/inherited_files.zig");
 const own_scope = @import("platform/own_scope.zig");
+const platform_ipc = @import("platform/ipc.zig");
 const platform_paths = @import("platform_paths");
 const platform_runtime = @import("platform_runtime");
 const cli = @import("cli/main.zig");
+const request_caller = @import("daemon/request_caller.zig");
+const shell_caller = @import("daemon/shell_caller.zig");
 const sessionizer = @import("terminal/sessionizer.zig");
 const access_protocol = headless.access_protocol;
 const connect_protocol = headless.connect_protocol;
@@ -389,6 +392,9 @@ fn run(allocator: std.mem.Allocator, io: std.Io, process_args: std.process.Args)
         }
         return 0;
     }
+
+    // What the daemon itself does is nobody's request.
+    if (options.command != .serve and options.command != .session_daemon_compat) shell_caller.markRequests(io);
 
     if (options.command == .notify) {
         prepareAndHandleNotify(allocator, io, options) catch |err| {
@@ -1812,7 +1818,7 @@ fn writeCommandError(
     data_dir: []const u8,
     err: anyerror,
 ) !void {
-    const message = commandErrorMessage(err);
+    const message = commandErrorMessage(err, request_caller.current != null);
     if (json) {
         try writeJson(io, allocator, .{
             .ok = false,
@@ -1825,7 +1831,7 @@ fn writeCommandError(
     try writeStderr(io, "verde-daemon: {s}: {s}\n", .{ message, data_dir });
 }
 
-fn commandErrorMessage(err: anyerror) []const u8 {
+fn commandErrorMessage(err: anyerror, by_agent: bool) []const u8 {
     return switch (err) {
         error.ConnectionRefused, error.FileNotFound => "daemon is not running for data directory",
         error.ConnectionTimedOut => "daemon did not respond before the request deadline",
@@ -1850,7 +1856,10 @@ fn commandErrorMessage(err: anyerror) []const u8 {
         // Downgrade after an upgrade migrated the store. Nothing was opened
         // for writing; the data stays for the newer Verde.
         error.SchemaTooNew, error.DatabaseSchemaTooNew => "a newer Verde upgraded this data and this older version cannot open it (nothing was changed); install the newer Verde again to use it",
-        error.RemoteError => "daemon rejected the request",
+        error.RemoteError => if (by_agent)
+            "daemon rejected the request (in a supervised chat, only the user can change which devices get in and the Connect sign-in)"
+        else
+            "daemon rejected the request",
         else => @errorName(err),
     };
 }
@@ -2246,6 +2255,79 @@ test "signal watcher recognizes only an accepted prepare-shutdown result" {
     try std.testing.expect(!prepareShutdownAccepted(std.testing.allocator, "not json"));
 }
 
+test "a verde-daemon command says when an agent runs it" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    if (getenvSlice(sessionizer.SESSIONIZER_SOCKET_ENV_NAME) != null) return error.SkipZigTest;
+    const c = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    const Daemon = struct {
+        endpoint: []const u8,
+        stop: std.atomic.Value(bool) = .init(false),
+        asked: usize = 0,
+        by_agent: bool = false,
+        token: bool = false,
+
+        fn run(self: *@This()) void {
+            platform_ipc.serve(std.testing.allocator, self.endpoint, .{
+                .context = self,
+                .should_stop = shouldStop,
+                .handle_request = handle,
+            }, .{ .max_message_bytes = 64 * 1024 }) catch {};
+        }
+        fn shouldStop(context: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            return self.stop.load(.acquire);
+        }
+        fn handle(context: *anyopaque, request: []u8) anyerror![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            defer std.testing.allocator.free(request);
+            const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, request, .{});
+            defer parsed.deinit();
+            const marks = request_caller.marks(parsed.value);
+            self.asked += 1;
+            self.by_agent = marks != null;
+            self.token = if (marks) |found| std.mem.eql(u8, found.text("caller_token") orelse "", "vct1_test") else false;
+            return std.testing.allocator.dupe(u8, "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":\"forbidden\",\"message\":\"no\"}}");
+        }
+    };
+    const allocator = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A short folder of its own: a socket's path can't be long.
+    var random: [8]u8 = undefined;
+    std.testing.io.random(&random);
+    const data_dir = try std.fmt.allocPrint(arena, "/tmp/verde-marks-{x}", .{std.mem.readInt(u64, &random, .little)});
+    try std.Io.Dir.createDirAbsolute(std.testing.io, data_dir, .default_dir);
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, data_dir) catch {};
+    var daemon: Daemon = .{ .endpoint = try sessionizer.socketPath(arena, data_dir) };
+    const thread = try std.Thread.spawn(.{}, Daemon.run, .{&daemon});
+    defer {
+        daemon.stop.store(true, .release);
+        platform_ipc.wake(allocator, daemon.endpoint, .{ .timeout_ms = 250 });
+        thread.join();
+    }
+    const deadline = platform_runtime.unixTimestampMs() + 5_000;
+    while (!platform_ipc.unixEndpointAcceptsConnections(std.testing.io, daemon.endpoint)) {
+        if (platform_runtime.unixTimestampMs() > deadline) return error.TestDaemonDidNotBind;
+        std.Io.sleep(std.testing.io, .fromMilliseconds(5), .awake) catch {};
+    }
+
+    defer request_caller.current = null;
+    request_caller.current = null;
+    try std.testing.expect(std.meta.isError(queryStatus(arena, data_dir)));
+    try std.testing.expect(daemon.asked > 0 and !daemon.by_agent);
+
+    _ = c.setenv("VERDE_CALLER_TOKEN", "vct1_test", 1);
+    defer _ = c.unsetenv("VERDE_CALLER_TOKEN");
+    shell_caller.markRequests(std.testing.io);
+    const before = daemon.asked;
+    try std.testing.expect(std.meta.isError(queryStatus(arena, data_dir)));
+    try std.testing.expect(daemon.asked > before and daemon.by_agent and daemon.token);
+}
+
 // Include the daemon's RPC/store/provider regression tests in its owning test target.
 test {
     _ = sessionizer;
@@ -2281,6 +2363,7 @@ test {
     _ = @import("daemon/chat_origins.zig");
     _ = @import("daemon/chat_private.zig");
     _ = @import("daemon/request_caller.zig");
+    _ = shell_caller;
     _ = @import("daemon/chat_keys.zig");
     _ = @import("daemon/secret_text.zig");
     _ = @import("daemon/secret_pieces.zig");

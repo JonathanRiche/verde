@@ -743,10 +743,12 @@ pub const HeadlessTransport = struct {
 
     pub fn send(ctx: *anyopaque, request_json: []const u8) anyerror![]u8 {
         const self: *HeadlessTransport = @ptrCast(@alignCast(ctx));
+        const marked = try request_caller.markedAlloc(self.allocator, request_json);
+        defer request_caller.freeMarked(self.allocator, marked);
         return try sendRequestJsonAllocWithTimeout(
             self.allocator,
             self.pref_path,
-            request_json,
+            marked orelse request_json,
             self.timeout_ms,
         );
     }
