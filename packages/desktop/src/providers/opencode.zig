@@ -1443,29 +1443,39 @@ const CONVERSATION_TIMEOUT_MS: u64 = 1_500;
 /// a request may wait.
 pub fn askConversation(arena: std.mem.Allocator, id: []const u8) Conversation {
     if (id.len == 0) return .no_answer;
-    for (id) |byte| if (!std.ascii.isAlphanumeric(byte) and byte != '_' and byte != '-') return .not_there;
+    if (!isId(id)) return .not_there;
     var endpoint = (discoverHealthyService(arena, .{ .allocator = arena }) catch return .no_answer) orelse return .no_answer;
     defer endpoint.deinit(arena);
     return askConversationAt(arena, .{ .allocator = arena, .base_url = endpoint.base_url, .password = endpoint.password }, endpoint, id) catch .no_answer;
 }
 
+fn isId(text: []const u8) bool {
+    for (text) |byte| if (!std.ascii.isAlphanumeric(byte) and byte != '_' and byte != '-') return false;
+    return text.len > 0;
+}
+
 fn askConversationAt(arena: std.mem.Allocator, config: Config, endpoint: Endpoint, id: []const u8) !Conversation {
-    const Event = union(enum) { answer: anyerror!Conversation, timeout: std.Io.Cancelable!void };
+    return (try inTime(Conversation, followConversation, .{ arena, config, endpoint, id })) orelse .no_answer;
+}
+
+/// Null when `ask` takes longer than a request may wait.
+fn inTime(comptime Answer: type, comptime ask: anytype, about: anytype) !?Answer {
+    const Event = union(enum) { answer: anyerror!Answer, timeout: std.Io.Cancelable!void };
     var threaded: std.Io.Threaded = .init(std.heap.page_allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
     var results: [2]Event = undefined;
     var select = std.Io.Select(Event).init(io, &results);
     defer select.cancelDiscard();
-    try select.concurrent(.answer, followConversation, .{ arena, io, config, endpoint, id });
+    try select.concurrent(.answer, ask, .{io} ++ about);
     try select.concurrent(.timeout, std.Io.sleep, .{ io, std.Io.Duration.fromMilliseconds(CONVERSATION_TIMEOUT_MS), std.Io.Clock.awake });
     return switch (try select.await()) {
         .answer => |answer| try answer,
-        .timeout => .no_answer,
+        .timeout => null,
     };
 }
 
-fn followConversation(arena: std.mem.Allocator, io: std.Io, config: Config, endpoint: Endpoint, id: []const u8) anyerror!Conversation {
+fn followConversation(io: std.Io, arena: std.mem.Allocator, config: Config, endpoint: Endpoint, id: []const u8) anyerror!Conversation {
     const info = (try fetchData(arena, io, config, endpoint, "/api/info")) orelse return .no_answer;
     const service = info.object.get("pid") orelse return .no_answer;
     if (service != .integer) return .no_answer;
@@ -1481,6 +1491,45 @@ fn followConversation(arena: std.mem.Allocator, io: std.Io, config: Config, endp
             return .{ .there = .{ .ids = ids.items, .service = std.math.cast(u32, service.integer) orelse return .no_answer } };
     }
     return .no_answer;
+}
+
+pub const Shell = union(enum) {
+    /// The conversation that opened it.
+    of: []const u8,
+    not_there,
+    no_answer,
+};
+
+/// Whose shell one of the processes `pids` is, by what the service itself says.
+/// It lists its shells by folder, so `id`, the conversation that a program in the
+/// shell names, only says where to look. Strings live in `arena`.
+pub fn askShell(arena: std.mem.Allocator, id: []const u8, pids: []const u32) Shell {
+    if (!isId(id)) return .not_there;
+    var endpoint = (discoverHealthyService(arena, .{ .allocator = arena }) catch return .no_answer) orelse return .no_answer;
+    defer endpoint.deinit(arena);
+    return askShellAt(arena, .{ .allocator = arena, .base_url = endpoint.base_url, .password = endpoint.password }, endpoint, id, pids) catch .no_answer;
+}
+
+fn askShellAt(arena: std.mem.Allocator, config: Config, endpoint: Endpoint, id: []const u8, pids: []const u32) !Shell {
+    return (try inTime(Shell, followShell, .{ arena, config, endpoint, id, pids })) orelse .no_answer;
+}
+
+fn followShell(io: std.Io, arena: std.mem.Allocator, config: Config, endpoint: Endpoint, id: []const u8, pids: []const u32) anyerror!Shell {
+    const session = (try fetchData(arena, io, config, endpoint, try std.fmt.allocPrint(arena, "/api/session/{s}", .{id}))) orelse return .not_there;
+    const location = getObjectField(getObjectField(session, "data") orelse return .no_answer, "location") orelse return .no_answer;
+    var path: std.Io.Writer.Allocating = .init(arena);
+    try path.writer.writeAll("/api/shell?location%5Bdirectory%5D=");
+    try std.Uri.Component.percentEncode(&path.writer, getOptionalObjectString(location, "directory") orelse return .no_answer, std.ascii.isAlphanumeric);
+    const answer = (try fetchData(arena, io, config, endpoint, path.written())) orelse return .no_answer;
+    const shells = getObjectField(answer, "data") orelse return .no_answer;
+    if (shells != .array) return .no_answer;
+    for (shells.array.items) |shell| {
+        const pid = jsonInteger(getObjectField(shell, "pid")) orelse continue;
+        if (!std.mem.eql(u8, getOptionalObjectString(shell, "status") orelse "", "running")) continue;
+        for (pids) |one| if (one == pid)
+            return .{ .of = getOptionalObjectString(getObjectField(shell, "metadata") orelse return .no_answer, "sessionID") orelse return .no_answer };
+    }
+    return .not_there;
 }
 
 /// Null when there is no such thing.
@@ -3977,6 +4026,29 @@ test "the service says whose sub-agent a conversation is" {
     try std.testing.expectEqual(Conversation.not_there, askConversation(arena, "ses_1/../x"));
 }
 
+test "the service says which conversation opened a shell" {
+    var service: FakeOpenCodeService = .{ .threaded = .init(std.testing.allocator, .{}), .subagent = .{} };
+    try service.start();
+    defer service.stop();
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const endpoint: Endpoint = .{ .base_url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{service.port}), .password = null };
+    const config: Config = .{ .allocator = arena };
+    const NOT: Shell = .not_there;
+    // What it started counts with it. One of them runs no more.
+    for ([_]struct { []const u8, []const u32, Shell }{
+        .{ "ses_shell", &.{61}, .{ .of = "ses_shell" } },
+        .{ "ses_shell", &.{ 9, 8, 61 }, .{ .of = "ses_shell" } },
+        .{ "ses_shell", &.{62}, .{ .of = "ses_kid" } },
+        .{ "ses_shell", &.{63}, NOT },
+        .{ "ses_shell", &.{ 9, 8 }, NOT },
+        .{ "ses_nothere", &.{61}, NOT },
+        .{ "ses_1", &.{61}, .no_answer },
+    }) |case| try std.testing.expectEqualDeep(case[2], try askShellAt(arena, config, endpoint, case[0], case[1]));
+    try std.testing.expectEqual(NOT, askShell(arena, "ses_1/../x", &.{61}));
+}
+
 /// A sub-agent of the sub-agent `ses_child` of the chat `ses_1`. It runs until
 /// its permission request is answered or it is stopped; the chat then takes
 /// one more round. A session of another chat runs next to them all the time.
@@ -4004,6 +4076,10 @@ const FakeSubagent = struct {
         if (std.mem.eql(u8, path, "/api/session/ses_child")) return "{\"data\":{\"id\":\"ses_child\",\"parentID\":\"ses_1\"}}";
         if (std.mem.eql(u8, path, "/api/session/ses_1")) return "{\"data\":{\"id\":\"ses_1\"}}";
         if (std.mem.eql(u8, path, "/api/info")) return "{\"version\":\"2.5.1\",\"pid\":77}";
+        if (std.mem.eql(u8, path, "/api/session/ses_shell")) return "{\"data\":{\"id\":\"ses_shell\",\"location\":{\"directory\":\"/my work\"}}}";
+        if (std.mem.eql(u8, path, "/api/shell?location%5Bdirectory%5D=%2Fmy%20work")) return
+        \\{"data":[{"status":"exited","pid":63,"metadata":{"sessionID":"ses_shell"}},{"status":"running","pid":61,"metadata":{"sessionID":"ses_shell"}},{"status":"running","pid":62,"metadata":{"sessionID":"ses_kid"}}]}
+        ;
         if (std.mem.eql(u8, path, "/api/session/ses_other")) return "{\"data\":{\"id\":\"ses_other\"}}";
         if (std.mem.eql(u8, path, "/api/session/ses_grandchild/permission")) {
             if (self.ended) return "{\"data\":[]}";
@@ -4163,7 +4239,7 @@ const FakeOpenCodeService = struct {
             return request.respond(reply.body, .{ .status = reply.status, .keep_alive = false });
         };
         if (std.mem.endsWith(u8, path, "/prompt")) _ = self.prompts.fetchAdd(1, .acq_rel);
-        const subagent_body = if (self.subagent) |*subagent| subagent.respond(path, request_body) else null;
+        const subagent_body = if (self.subagent) |*subagent| subagent.respond(if (std.mem.startsWith(u8, full_target, "/api/shell?")) full_target else path, request_body) else null;
         const body = if (subagent_body) |text| text else if (std.mem.endsWith(u8, path, "/interrupt")) blk: {
             _ = self.interrupts.fetchAdd(1, .acq_rel);
             break :blk "{}";

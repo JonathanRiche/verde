@@ -101,6 +101,10 @@ pub const Found = struct {
     conversations: []const []const u8 = &.{},
     /// OpenCode's service, when it is on the way.
     service: ?u32 = null,
+    /// The process and those above it, up to the helper that opens the shells of
+    /// OpenCode's service. One of them is the shell, and only the service knows
+    /// whose. Empty when it comes from no such shell.
+    shells: []const u32 = &.{},
     /// The conversations that the service itself was started from.
     started_from: []const []const u8 = &.{},
     /// Who it is if the conversation turns out to be none of Verde's. Null: it
@@ -127,6 +131,7 @@ pub const Found = struct {
         var own = self;
         own.conversations = try copyList(arena, self.conversations);
         own.started_from = try copyList(arena, self.started_from);
+        own.shells = try arena.dupe(u32, self.shells);
         own.caller = try copyCaller(arena, self.caller);
         if (self.if_own) |caller| own.if_own = try copyCaller(arena, caller);
         return own;
@@ -598,6 +603,11 @@ const System = struct {
     fn opencodeService(_: System, arena: std.mem.Allocator) ?u32 {
         return opencode.serviceProcess(arena);
     }
+    /// Whether it is the helper of OpenCode's that opens the shells.
+    fn opensShells(_: System, pid: u32) bool {
+        var buffer: [std.posix.PATH_MAX]u8 = undefined;
+        return std.mem.eql(u8, std.fs.path.basename(executable(pid, &buffer) orelse return false), "opencode-pty");
+    }
     fn environ(_: System, arena: std.mem.Allocator, pid: u32) error{OutOfMemory}!?[]const u8 {
         return peer_process.environAlloc(arena, pid);
     }
@@ -655,10 +665,21 @@ fn find(system: anytype, arena: std.mem.Allocator, peer: peer_process.Peer) erro
             };
         }
         found = throughService(&way, service, try withEnvironment(system, arena, &way, service, found));
+        // Another server of OpenCode's has a helper of its own, and the service
+        // knows nothing of the shells there.
+        if (service) |index| if (index > 0 and system.opensShells(way.steps[index - 1].pid)) {
+            found.shells = try belowAlloc(arena, &way, index - 1);
+        };
         // Whoever has the number by now need not be who connected.
         return if (system.isStill(peer, way.steps[0].started)) found else .unclear(.gone);
     }
     return .unclear(.gone);
+}
+
+fn belowAlloc(arena: std.mem.Allocator, way: *const Way, index: usize) error{OutOfMemory}![]const u32 {
+    const below = try arena.alloc(u32, index);
+    for (below, way.steps[0..index]) |*pid, step| pid.* = step.pid;
+    return below;
 }
 
 fn climb(system: anytype, first: u32, way: *Way) error{ Moved, Ended, TooDeep, NoAnswer }!void {
@@ -903,7 +924,7 @@ const testing = std.testing;
 /// A made-up computer. The daemon is 100, started at 1000 by the app below the
 /// user's systemd.
 const Computer = struct {
-    const Row = struct { pid: u32, parent: u32, started: u64, unit: ?[]const u8 = null, cli: bool = false, passes_on: bool = false, app: bool = false, environ: []const u8 = "" };
+    const Row = struct { pid: u32, parent: u32, started: u64, unit: ?[]const u8 = null, cli: bool = false, passes_on: bool = false, app: bool = false, opens_shells: bool = false, environ: []const u8 = "" };
     const DAEMON = 100;
     const DESKTOP = [_]Row{
         .{ .pid = 1, .parent = 0, .started = 0 },
@@ -953,6 +974,9 @@ const Computer = struct {
     }
     fn isApp(self: Computer, pid: u32) bool {
         return (self.row(pid) orelse return false).app;
+    }
+    fn opensShells(self: Computer, pid: u32) bool {
+        return (self.row(pid) orelse return false).opens_shells;
     }
     fn isRegistered(_: Computer, process: Process) bool {
         return desktop_app.is(process);
@@ -1418,8 +1442,14 @@ test "a conversation says whose a call through OpenCode's service is" {
             .more = &.{
                 .{ .pid = 800, .parent = 1, .started = 8000, .unit = case.unit, .cli = true, .environ = try std.mem.concat(arena, u8, &.{ "CODEX_THREAD_ID=c-1\x00OPENCODE_SESSION_ID=ses_0\x00", case.environ }) },
                 // A helper of the service's that opens the shells.
-                .{ .pid = 802, .parent = 800, .started = 8001, .unit = case.unit, .environ = "CODEX_THREAD_ID=c-1\x00OPENCODE_SESSION_ID=ses_0\x00" },
+                .{ .pid = 802, .parent = 800, .started = 8001, .unit = case.unit, .opens_shells = true, .environ = "CODEX_THREAD_ID=c-1\x00OPENCODE_SESSION_ID=ses_0\x00" },
                 .{ .pid = 801, .parent = 802, .started = 8001, .unit = case.unit, .environ = "CODEX_THREAD_ID=c-1\x00OPENCODE_SESSION_ID=ses_1\x00" },
+                .{ .pid = 803, .parent = 801, .started = 8002, .unit = case.unit },
+                // A server that the shell started, and one beside the service.
+                .{ .pid = 804, .parent = 803, .started = 8003, .unit = case.unit, .opens_shells = true },
+                .{ .pid = 805, .parent = 804, .started = 8003, .unit = case.unit },
+                .{ .pid = 812, .parent = 1, .started = 8001, .unit = "app.scope", .opens_shells = true },
+                .{ .pid = 811, .parent = 812, .started = 8001, .unit = "app.scope", .environ = "OPENCODE_SESSION_ID=ses_1\x00" },
             },
         };
         const found = try computer.look(arena, 801);
@@ -1428,6 +1458,8 @@ test "a conversation says whose a call through OpenCode's service is" {
         try testing.expectEqualDeep(case.caller, join(found, .{ .starter = case.starter }).caller);
         try testing.expectEqualDeep(@as([]const []const u8, &.{"ses_1"}), found.conversations);
         try testing.expectEqualDeep(@as([]const []const u8, &.{ "c-1", "ses_0" }), found.started_from);
+        for ([_]u32{ 800, 801, 802, 803, 805, 811 }, [_][]const u32{ &.{}, &.{801}, &.{}, &.{ 803, 801 }, &.{ 805, 804, 803, 801 }, &.{} }) |pid, shells|
+            try testing.expectEqualDeep(shells, (try (try computer.look(arena, pid)).copy(arena)).shells);
         // The conversation that it was started from goes on in it.
         try testing.expectEqualDeep(@as([]const []const u8, &.{"ses_0"}), (try computer.look(arena, 802)).conversations);
         const others: Agent = .{ .chat = .{ .workspace_id = "w", .thread_id = "others" }, .level = .full_access };

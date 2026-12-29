@@ -24317,6 +24317,9 @@ fn endedKey(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.Mar
     return .{ .chat = named.chat, .full_access = !named.supervised and savedLevel(daemon, arena, named.chat) == .full_access };
 }
 
+/// A shell of OpenCode's, of nobody knows which conversation.
+const SUPERVISED_SHELL: caller_check.Said.Conversation = .{ .chat = .{ .chat = null, .level = .supervised } };
+
 /// Whose the conversations are that a call names, and the shells it comes from,
 /// where its process doesn't say that. Take no lock before calling.
 fn callerConversation(daemon: *Daemon, arena: std.mem.Allocator, agent: ?request_caller.Marks, found: caller_check.Found) error{OutOfMemory}!caller_check.Said.Conversation {
@@ -24332,6 +24335,16 @@ fn callerConversation(daemon: *Daemon, arena: std.mem.Allocator, agent: ?request
         // Codex' own conversations are in the app-server that Verde started.
         if (std.mem.startsWith(u8, id, "ses_") or shared and found.service == null) try ids.append(arena, id);
     };
+    // Which conversation a shell of OpenCode's belongs to, its service says.
+    if (found.shells.len > 0 and ids.items.len > 0) {
+        const own = for (ids.items) |id| switch (opencode_provider.askShell(arena, id, found.shells)) {
+            .of => |own| break own,
+            .not_there => {},
+            .no_answer => return SUPERVISED_SHELL,
+        } else return SUPERVISED_SHELL;
+        const whose = try whoseConversations(daemon, arena, &.{own}, if (shared) found.service orelse 0 else null);
+        return if (whose == .no_answer) SUPERVISED_SHELL else whose;
+    }
     const whose = try whoseConversations(daemon, arena, ids.items, if (shared) found.service orelse 0 else null);
     if (whose == .chat) return whose;
     // Older versions of Codex don't say whose sub-agent calls.
@@ -53469,6 +53482,10 @@ test "keys and conversations name the chat where the process serves several, and
         .{ by_open, null, H.agent("open", .full_access) },
         .{ SERVICE, "{\"via_agent\":true,\"via_mcp\":true,\"opencode_session\":\"ses_open\"}", H.agent("open", .full_access) },
         .{ SERVICE, null, H.agent(null, .supervised) },
+        // From a shell there, which the service doesn't confirm.
+        .{ .{ .caller = SERVICE.caller, .service = 7, .if_own = .own_agent, .shells = &.{9}, .conversations = &.{"ses_open"} }, null, H.agent(null, .supervised) },
+        .{ .{ .caller = SERVICE.caller, .service = 7, .if_own = .own_agent, .shells = &.{9} }, "{\"via_agent\":true,\"via_mcp\":true,\"opencode_session\":\"ses_open\"}", H.agent(null, .supervised) },
+        .{ .{ .caller = SERVICE.caller, .service = 7, .if_own = .own_agent, .shells = &.{9}, .conversations = &.{"ses_open"} }, full_key, H.agent("full", .full_access) },
         // A service that an agent started from its shell.
         .{ .{ .caller = SERVICE.caller, .service = 7, .if_own = H.agent("low", .supervised), .conversations = &.{"ses_open"} }, null, H.agent("open", .supervised) },
         .{ .{ .caller = SERVICE.caller, .service = 7, .if_own = H.agent("full", .full_access), .conversations = &.{"ses_open"} }, null, H.agent("open", .full_access) },
