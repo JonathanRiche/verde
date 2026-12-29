@@ -2320,7 +2320,7 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
                 syncWindowTextInput(window, state);
                 return true;
             }
-            if (approval_card_ui.handleKeyDown(state, key_event) or chat_panel_ui.handleMediaTileKey(state, key_event)) {
+            if (approval_card_ui.handleKeyDown(state, key_event) or chat_panel_ui.handleNotAskingKeyDown(state, key_event) or chat_panel_ui.handleMediaTileKey(state, key_event)) {
                 return true;
             }
             if (!state.composer_controller.composer.focused and keyboard.workspaceFocusPromptForEvent(key_event)) {

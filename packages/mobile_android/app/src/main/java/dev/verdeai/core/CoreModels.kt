@@ -213,6 +213,14 @@ data class ChatTurn(
     val `elapsed_ms`: Long = 0,
     val `stop_pending`: Boolean = false,
     val `crew`: Boolean = false,
+    val `not_asking`: Boolean = false,
+)
+
+@Serializable
+data class ChatApprovalRequestRest(
+    val `label`: String,
+    val `text`: String,
+    val `offer`: String,
 )
 
 @Serializable
@@ -225,6 +233,7 @@ data class ChatApprovalRequest(
     val `says`: String? = null,
     val `notes`: List<String> = emptyList(),
     val `warnings`: List<String> = emptyList(),
+    val `rest`: ChatApprovalRequestRest? = null,
 )
 
 @Serializable
@@ -1007,6 +1016,18 @@ data class EventTurnCancel(
 ) : Event()
 
 @Serializable
+@SerialName("turn_ask_again")
+data class EventTurnAskAgain(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `workspace_id`: String,
+    val `thread_id`: String,
+    val `turn_id`: String,
+) : Event()
+
+@Serializable
 enum class EventFollowupSubmitKind {
     `queue`,
     `steer`,
@@ -1093,6 +1114,7 @@ data class EventFollowupCancel(
 enum class EventApprovalDecideDecision {
     `approve`,
     `deny`,
+    `approve_rest`,
 }
 
 @Serializable

@@ -118,6 +118,25 @@ function claudeUnstreamedText(text, streamedText) {
 
 let nextApprovalRequestId = 1;
 const pendingApprovals = new Map();
+// Real working directory noted by PreToolUse for each tool_use_id; bounded so
+// non-asking tool calls never accumulate.
+const claudeToolCwd = new Map();
+const CLAUDE_TOOL_CWD_MAX = 256;
+function rememberClaudeToolCwd(toolUseId, cwd) {
+  if (typeof toolUseId !== "string" || toolUseId.length === 0) return;
+  if (typeof cwd !== "string" || cwd.length === 0) return;
+  if (claudeToolCwd.size >= CLAUDE_TOOL_CWD_MAX) {
+    const oldest = claudeToolCwd.keys().next().value;
+    if (oldest !== undefined) claudeToolCwd.delete(oldest);
+  }
+  claudeToolCwd.set(toolUseId, cwd);
+}
+function takeClaudeToolCwd(toolUseId) {
+  if (typeof toolUseId !== "string" || toolUseId.length === 0) return undefined;
+  const cwd = claudeToolCwd.get(toolUseId);
+  claudeToolCwd.delete(toolUseId);
+  return cwd;
+}
 let activeClaudePromptChannel = null;
 let activeClaudeQuery = null;
 let activeClaudeBackground = null;
@@ -268,6 +287,7 @@ async function requestToolApproval(toolName, input, options) {
   const longRunning = longRunningClaudeCommand(toolName, input);
   // A copy, so that nothing can change between the question and the answer.
   const shown = JSON.parse(JSON.stringify(input ?? {}));
+  const cwd = takeClaudeToolCwd(options?.toolUseID);
   activeClaudeCommands?.ask(options?.toolUseID);
   write({
     type: "approval_request",
@@ -276,8 +296,19 @@ async function requestToolApproval(toolName, input, options) {
     tool_name: toolName,
     input: shown,
     background: longRunning !== null,
+    cwd,
     blocked_path: options?.blockedPath,
     decision_reason: options?.decisionReason,
+    decision_reason_type: typeof options?.decisionReasonType === "string" ? options.decisionReasonType : undefined,
+    suppress_always_allow_rule: options?.suppressAlwaysAllowRule === true ? true : undefined,
+    matched_ask_rule: options?.matchedAskRule != null && options?.matchedAskRule !== false ? true : undefined,
+    requires_user_interaction: options?.requiresUserInteraction === true ? true : undefined,
+    default_to_no: options?.defaultToNo === true ? true : undefined,
+    auto_mode_unchecked: options?.autoModeUnchecked === true ? true : undefined,
+    server_policy_ask_only: options?.serverPolicyAskOnly === true ? true : undefined,
+    plan_floor_ask_only: options?.planFloorAskOnly === true ? true : undefined,
+    checked_call_ask_only: options?.checkedCallAskOnly === true ? true : undefined,
+    agent_id: typeof options?.agentID === "string" && options.agentID.length > 0 ? options.agentID : undefined,
     tool: options?.toolUseID ? claudeToolRow({ type: "tool_use", id: options.toolUseID, name: toolName, input }) : undefined,
   });
 
@@ -1274,12 +1305,23 @@ function buildFullAccessClaudeHooks() {
 // Settings, skills and agents that change while Claude works count from the next
 // turn on, after Verde has looked at them. This holds for every source: taking
 // over one change makes Claude Code read all files again.
-function buildSupervisedClaudeHooks() {
-  return {
+// In interactive supervised mode (`trackCwd`), a PreToolUse hook also notes the
+// real folder by `tool_use_id` without making any permission decision.
+function buildSupervisedClaudeHooks(trackCwd = false) {
+  const hooks = {
     ConfigChange: [{
       hooks: [async () => ({ decision: "block", reason: "Verde takes this over with the next message." })],
     }],
   };
+  if (trackCwd) {
+    hooks.PreToolUse = [{
+      hooks: [async (input) => {
+        rememberClaudeToolCwd(input?.tool_use_id, input?.cwd);
+        return { continue: true };
+      }],
+    }];
+  }
+  return hooks;
 }
 
 function claudePermissionMode(approvalPolicy, sandboxMode) {
@@ -1359,7 +1401,7 @@ function buildClaudeOptions(request) {
       options.allowDangerouslySkipPermissions = true;
       options.hooks = buildFullAccessClaudeHooks();
     }
-    if (supervised) options.hooks = buildSupervisedClaudeHooks();
+    if (supervised) options.hooks = buildSupervisedClaudeHooks(mode === "default");
     if (mode === "default") {
       options.canUseTool = async (toolName, input, context) => {
         const skill = toolName === "Skill" ? approvingClaudeSkill(input?.skill, request) : null;

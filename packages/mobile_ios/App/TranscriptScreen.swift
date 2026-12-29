@@ -286,6 +286,9 @@ struct TranscriptBody: View {
                 if let agents = state.thread?.orchestration, agents.waiting_count > 0, let onAgents {
                     AgentsWaitingBar(agents: agents, view: state.thread, open: onAgents)
                 }
+                if let turn = state.turn, turn.not_asking, activeTurn(turn.status) {
+                    NotAskingBar { model.approvals.askAgain(turnID: turn.turn_id) }
+                }
                 if let accessory { accessory }
                 ChatComposer(model: model.input, availableHeight: geometry.size.height, availableWidth: geometry.size.width, compact: compactComposer)
                     // Lines up with the transcript's capped text (the card has 8 points of margin).

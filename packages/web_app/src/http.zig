@@ -2330,6 +2330,18 @@ fn handleRpc(
         return;
     }
 
+    if (auth_context != .pair and ownerBlockedRpcMethod(parsed.request.method)) {
+        const forbidden = try headless.encodeErrorResponse(
+            allocator,
+            parsed.request.id,
+            "forbidden",
+            "method is not available from a browser session",
+        );
+        defer allocator.free(forbidden);
+        try respondJson(request, .forbidden, forbidden);
+        return;
+    }
+
     const result = (if (auth_context == .pair)
         callPairedRpc(allocator, daemon, auth, auth_context.pair, trimmed, verified_policy)
     else
@@ -2753,6 +2765,18 @@ fn serveWebSocket(
                     };
                     defer allocator.free(encoded);
                     try session.send(encoded);
+                    continue;
+                }
+
+                if (session.authentication != .pair and ownerBlockedRpcMethod(parsed.request.method)) {
+                    const encoded = try headless.encodeErrorResponse(
+                        allocator,
+                        parsed.request.id,
+                        "forbidden",
+                        "method is not available from a browser session",
+                    );
+                    defer allocator.free(encoded);
+                    session.send(encoded) catch {};
                     continue;
                 }
 
@@ -3521,6 +3545,11 @@ fn webSocketTargetAllowed(method: std.http.Method, target: []const u8) bool {
 
 fn isApiPath(path: []const u8) bool {
     return std.mem.eql(u8, path, "/api") or std.mem.startsWith(u8, path, "/api/");
+}
+
+/// Refuses RPCs that are not available through a browser sign-in.
+fn ownerBlockedRpcMethod(method: []const u8) bool {
+    return std.mem.eql(u8, method, "chat.turn.allow_rest");
 }
 
 fn blockedRpcMethod(method: []const u8) bool {
@@ -5814,6 +5843,10 @@ test "attached video route serves only stored video bytes by id" {
     }
     // The host-path lookup never crosses the generic RPC forwarders.
     try t.expect(blockedRpcMethod(headless.attachment_protocol.METHOD_CHAT_ATTACHMENT_VIDEO));
+    try t.expect(ownerBlockedRpcMethod("chat.turn.allow_rest"));
+    try t.expect(!ownerBlockedRpcMethod("chat.turn.ask_again"));
+    try t.expect(!blockedRpcMethod("chat.turn.allow_rest"));
+    try t.expect(!blockedRpcMethod("chat.turn.ask_again"));
     const all = try headless.access_protocol.scopeMask(&headless.access_protocol.DEFAULT_SCOPE_NAMES);
     try t.expectEqual(PairedRpcPolicy.forbidden, pairedRpcPolicy(headless.attachment_protocol.METHOD_CHAT_ATTACHMENT_VIDEO, all));
 }

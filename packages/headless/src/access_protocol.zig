@@ -309,9 +309,9 @@ pub const PairedRpcMethod = struct {
 /// gateway's stamp only serves `LimitedUse`, and the daemon takes it off again.
 pub fn readsDevice(method: []const u8) bool {
     for ([_][]const u8{
-        "links.open",               "chat.turn.start",   "chat.thread.upsert", "chat.subagent.open",
-        "chat.question.answer",     "chat.turn.approve", "chat.turn.cancel",   "chat.turn.steer",
-        "chat.turn.mid_task_reply", "chat.followup",
+        "links.open",           "chat.turn.start",   "chat.thread.upsert",       "chat.subagent.open",
+        "chat.question.answer", "chat.turn.approve", "chat.turn.allow_rest",     "chat.turn.tail",
+        "chat.turn.cancel",     "chat.turn.steer",   "chat.turn.mid_task_reply", "chat.followup",
     }) |name| if (std.mem.eql(u8, method, name)) return true;
     return false;
 }
@@ -672,6 +672,8 @@ pub const PAIRED_RPC_METHODS = [_]PairedRpcMethod{
     .{ .method = attachment_protocol.METHOD_CHAT_ATTACHMENT_COMMIT, .scope_mask = CHAT_WRITE, .limited = .{ .fields = &.{"attachment_id"} } },
     .{ .method = "chat.question.answer", .scope_mask = CHAT_WRITE, .limited = .{ .supervised = &.{ "id", "answers", "action" } } },
     .{ .method = "chat.turn.approve", .scope_mask = CHAT_WRITE, .limited = .{ .fields = &.{ "turn_id", "call_id", "decision", "answered_by" } } },
+    .{ .method = "chat.turn.allow_rest", .scope_mask = CHAT_WRITE, .limited = .refused },
+    .{ .method = "chat.turn.ask_again", .scope_mask = CHAT_WRITE, .limited = .{ .fields = &.{"turn_id"} } },
     .{ .method = "chat.turn.steer", .scope_mask = CHAT_WRITE, .limited = .{ .supervised = &.{
         "turn_id", "steer_id", "prompt", "image_paths", "reply_to", "followup_if_queued", "access_mode",
     } } },

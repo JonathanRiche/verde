@@ -5284,3 +5284,147 @@ test "retrying a queued follow-up after restart waits while the restored chat st
     try std.testing.expectError(error.MissingRequest, f.find("chat.turn.start"));
     try eql("unsent", f.host.state.chat.threads[0].saved.followup.?.delivery);
 }
+
+test "allow_rest: old host omits rest and not_asking; approve_rest is rejected without RPC" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    try f.seedTurn();
+
+    // Phone core always asks tail for `wants_rest: true`.
+    const tail_params = try f.params("chat.turn.tail");
+    try expect(p.yes(p.get(tail_params, "wants_rest")));
+
+    // Older host responds without `rest` or `not_asking`.
+    try f.tail(.{
+        .status = "running",
+        .events = .{},
+        .pending_approval = .{
+            .call_id = "call-old",
+            .title = "Claude wants to run a command",
+            .body = "npm test",
+            .request = .{ .kind = "command", .text = "npm test", .exact = true, .whole = true, .speaker = "Claude" },
+        },
+    });
+    const view = p.get(try f.query("thread"), "data");
+    try expect(!p.yes(p.get(p.get(view, "turn"), "not_asking")));
+    try expect(p.get(p.get(p.get(view, "approval"), "request"), "rest") == .null);
+
+    // Pressing approve_rest without a host offer is rejected locally without any RPC.
+    _ = try f.intent("approval_decide", .{ .turn_id = "fixture-turn", .call_id = "call-old", .decision = "approve_rest" });
+    try std.testing.expectError(error.MissingRequest, f.find("chat.turn.allow_rest"));
+    try std.testing.expectError(error.MissingRequest, f.find("chat.turn.approve"));
+}
+
+test "allow_rest: new host offer flows to chat.turn.allow_rest, preserves offer across snapshot, and turn_ask_again clears not_asking" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    try f.seedTurn();
+
+    const rest_offer = .{
+        .label = "Allow the rest of this turn",
+        .text = "Claude may change files and run commands in this workspace without asking.",
+        .offer = "tok-abc-123",
+    };
+    try f.tail(.{
+        .status = "running",
+        .events = .{},
+        .pending_approval = .{
+            .call_id = "call-new",
+            .title = "Claude wants to run a command",
+            .body = "npm test",
+            .request = .{ .kind = "command", .text = "npm test", .exact = true, .whole = true, .speaker = "Claude", .rest = rest_offer },
+        },
+    });
+    const req_view = p.get(p.get(p.get(try f.query("thread"), "data"), "approval"), "request");
+    try eql("Allow the rest of this turn", p.s(p.get(req_view, "rest"), "label"));
+    try eql("tok-abc-123", p.s(p.get(req_view, "rest"), "offer"));
+
+    // Pressing approve_rest sends `chat.turn.allow_rest` with the one-time offer.
+    _ = try f.intent("approval_decide", .{ .turn_id = "fixture-turn", .call_id = "call-new", .decision = "approve_rest" });
+    const allow_params = try f.params("chat.turn.allow_rest");
+    try eql("fixture-turn", p.s(allow_params, "turn_id"));
+    try eql("call-new", p.s(allow_params, "call_id"));
+    try eql("tok-abc-123", p.s(allow_params, "offer"));
+    try f.reply("chat.turn.allow_rest", .{ .accepted = true });
+
+    // Next tail brings `not_asking: true` and clears the card.
+    if (countRpc(&f, "chat.turn.tail") == 0) try f.tick(2000);
+    const tail_res = try f.response("chat.turn.tail", try f.value(.{
+        .status = "running",
+        .not_asking = true,
+        .events = .{},
+        .pending_approval = @as(?u8, null),
+    }), null);
+    _ = tail_res;
+    try expect(f.host.state.chat.threads[0].turn.?.not_asking);
+    try expect(p.yes(p.get(p.get(p.get(try f.query("thread"), "data"), "turn"), "not_asking")));
+
+    // Pressing Ask again sends `chat.turn.ask_again` and turns off `not_asking` on acceptance.
+    _ = try f.intent("turn_ask_again", .{ .turn_id = "fixture-turn" });
+    const ask_params = try f.params("chat.turn.ask_again");
+    try eql("fixture-turn", p.s(ask_params, "turn_id"));
+    try f.reply("chat.turn.ask_again", .{ .accepted = true });
+    try expect(!f.host.state.chat.threads[0].turn.?.not_asking);
+
+    // Terminal turn always clears `not_asking`.
+    if (countRpc(&f, "chat.turn.tail") == 0) try f.tick(2000);
+    try f.tail(.{ .status = "completed", .not_asking = true, .events = .{} });
+    try expect(!f.host.state.chat.threads[0].turn.?.not_asking);
+
+    // Stale turn_ask_again on a completed turn is rejected locally.
+    _ = try f.intent("turn_ask_again", .{ .turn_id = "fixture-turn" });
+    try std.testing.expectError(error.MissingRequest, f.find("chat.turn.ask_again"));
+}
+
+test "allow_rest: snapshot approval carries no rest offer until the first tail" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    const request = .{ .kind = "command", .text = "npm test", .exact = true, .whole = true, .speaker = "Claude" };
+    {
+        var tx = try h.Transaction.init(&f.host);
+        defer tx.deinit();
+        tx.state.sync.snapshot = try h.parse(tx.allocator(), try h.encode(tx.allocator(), .{ .turns = .{.{
+            .turn_id = "waiting-turn",
+            .workspace_id = ws,
+            .local_thread_id = thread,
+            .status = "waiting_approval",
+            .started_at_ms = 5,
+            .pending_approval = .{
+                .call_id = "c1",
+                .title = "Claude wants to run a command",
+                .body = "npm test",
+                .request = request,
+            },
+        }} }));
+        try chat.pump(&tx);
+        _ = try tx.commit(&f.host, f.a());
+    }
+    const first = p.get(p.get(try f.query("thread"), "data"), "approval");
+    try eql("c1", p.s(first, "call_id"));
+    try eql("npm test", p.s(p.get(first, "request"), "text"));
+    try expect(p.get(p.get(first, "request"), "rest") == .null);
+
+    try f.tail(.{
+        .status = "waiting_approval",
+        .events = .{},
+        .pending_approval = .{
+            .call_id = "c1",
+            .title = "Claude wants to run a command",
+            .body = "npm test",
+            .request = .{
+                .kind = "command",
+                .text = "npm test",
+                .exact = true,
+                .whole = true,
+                .speaker = "Claude",
+                .rest = .{ .label = "Allow the rest of this turn", .text = "t", .offer = "o" },
+            },
+        },
+    });
+    const second = p.get(p.get(try f.query("thread"), "data"), "approval");
+    try eql("c1", p.s(second, "call_id"));
+    try eql("o", p.s(p.get(p.get(second, "request"), "rest"), "offer"));
+}

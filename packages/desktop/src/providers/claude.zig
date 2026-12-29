@@ -798,6 +798,22 @@ pub const Client = struct {
                         .call_id = call_id,
                         .details = try approvalDetails(arena_state.allocator(), parsed.value),
                         .tool = if (getObjectField(parsed.value, "tool")) |tool| bridgeToolCall(tool) else null,
+                        .claude_meta = .{
+                            .tool_name = getOptionalObjectString(parsed.value, "tool_name") orelse "",
+                            .input = getObjectField(parsed.value, "input") orelse .null,
+                            .cwd = getOptionalObjectString(parsed.value, "cwd"),
+                            .blocked_path = getOptionalObjectString(parsed.value, "blocked_path"),
+                            .decision_reason_type = getOptionalObjectString(parsed.value, "decision_reason_type"),
+                            .suppress_always_allow_rule = getOptionalObjectBool(parsed.value, "suppress_always_allow_rule") orelse false,
+                            .matched_ask_rule = getOptionalObjectBool(parsed.value, "matched_ask_rule") orelse false,
+                            .requires_user_interaction = getOptionalObjectBool(parsed.value, "requires_user_interaction") orelse false,
+                            .default_to_no = getOptionalObjectBool(parsed.value, "default_to_no") orelse false,
+                            .auto_mode_unchecked = getOptionalObjectBool(parsed.value, "auto_mode_unchecked") orelse false,
+                            .server_policy_ask_only = getOptionalObjectBool(parsed.value, "server_policy_ask_only") orelse false,
+                            .plan_floor_ask_only = getOptionalObjectBool(parsed.value, "plan_floor_ask_only") orelse false,
+                            .checked_call_ask_only = getOptionalObjectBool(parsed.value, "checked_call_ask_only") orelse false,
+                            .agent_id = getOptionalObjectString(parsed.value, "agent_id"),
+                        },
                     });
                     if (stdin) |input| {
                         try writeJsonLine(self.allocator, input, .{
@@ -830,6 +846,9 @@ fn approvalDetails(arena: std.mem.Allocator, event: std.json.Value) !provider_ty
         .own = !std.mem.startsWith(u8, name, "mcp__"),
         .input = getObjectField(event, "input") orelse .null,
     });
+    if (getOptionalObjectString(event, "agent_id")) |agent_id| if (agent_id.len > 0) {
+        details.from = .sub_agent;
+    };
     var notes: std.ArrayList([]const u8) = .empty;
     try notes.appendSlice(arena, details.notes);
     if (getOptionalObjectBool(event, "background") orelse false) for (details.notes) |note| {
@@ -1562,4 +1581,19 @@ test "handleBridgeLine frees parsed JSON when type is missing" {
     try client.handleBridgeLine("{\"payload\":\"ignored\"}", null, null, &child, &response);
     try std.testing.expect(response.result == null);
     try std.testing.expect(response.error_message == null);
+}
+
+test "approvalDetails marks sub-agent origin from agent_id" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const parsed = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        "{\"tool_name\":\"Bash\",\"input\":{\"command\":\"npm test\"},\"agent_id\":\"sub-1\"}",
+        .{},
+    );
+    const details = try approvalDetails(arena, parsed);
+    try std.testing.expectEqual(provider_types.ApprovalOrigin.sub_agent, details.from);
+    try std.testing.expectEqualStrings("npm test", details.command.?);
 }

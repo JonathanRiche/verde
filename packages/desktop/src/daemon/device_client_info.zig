@@ -130,6 +130,16 @@ pub fn record(conn: zqlite.Conn, allocator: std.mem.Allocator, device_id: []cons
     );
 }
 
+/// Whether `device_id` has reported itself as an Android or iOS phone.
+/// Paired browsers and paired computers never report those platforms.
+pub fn isReportedPhone(conn: zqlite.Conn, device_id: []const u8) bool {
+    if (device_id.len == 0) return false;
+    var row = (conn.row("select platform from device_client_info where device_id = ?1", .{device_id}) catch return false) orelse return false;
+    defer row.deinit();
+    const platform = row.text(0);
+    return std.mem.eql(u8, platform, "android") or std.mem.eql(u8, platform, "ios");
+}
+
 pub const Status = enum { current, stale, unknown };
 
 pub fn status(reported_at_ms: ?i64, last_used_at_ms: ?i64, now_ms: i64) Status {

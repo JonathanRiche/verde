@@ -56,11 +56,14 @@ pub const CrewExchange = struct { id: []const u8, name: []const u8 = "", thread_
 /// normally. On live rows it goes away as soon as the human writes in that turn.
 pub const Row = struct { id: []const u8, role: []const u8, kind: []const u8 = "message", author: []const u8 = "", body: []const u8, created_at_ms: ?i64 = null, delivery: []const u8 = "committed", attachments: []const Attachment = &.{}, tool: ?Tool = null, message_id: ?[]const u8 = null, background: ?Background = null, updated_at_ms: ?i64 = null, sender: ?Sender = null, reactions: []const Reaction = &.{}, reply_to: ?ReplyTo = null, skill_uses: []const SkillUse = &.{}, crew_exchange: ?CrewExchange = null };
 /// `crew`: the turn is only an exchange with another chat, with nothing in it for the human (yet).
-pub const Turn = struct { turn_id: []const u8, status: []const u8, after_seq: []const u8 = "0", started_at_ms: ?i64 = null, elapsed_ms: i64 = 0, stop_pending: bool = false, crew: bool = false };
+/// `not_asking`: true while covered actions run without asking for the rest of this turn.
+pub const Turn = struct { turn_id: []const u8, status: []const u8, after_seq: []const u8 = "0", started_at_ms: ?i64 = null, elapsed_ms: i64 = 0, stop_pending: bool = false, crew: bool = false, not_asking: bool = false };
+/// Host offer for the "Allow the rest of this turn" button on this approval card.
+pub const ApprovalRest = struct { label: []const u8, text: []const u8, offer: []const u8 };
 /// What an approval asks, in the parts the daemon makes once for every app
 /// (`daemon/approval_request.zig`): `text` first, then `warnings` and `notes`, then `says` under
 /// `speaker`'s name. `exact` is false when `text` is marked or cut, so Copy needs `approval_text`.
-pub const ApprovalRequest = struct { kind: []const u8, text: []const u8, exact: bool = false, whole: bool = false, speaker: []const u8 = "", says: ?[]const u8 = null, notes: []const []const u8 = &.{}, warnings: []const []const u8 = &.{} };
+pub const ApprovalRequest = struct { kind: []const u8, text: []const u8, exact: bool = false, whole: bool = false, speaker: []const u8 = "", says: ?[]const u8 = null, notes: []const []const u8 = &.{}, warnings: []const []const u8 = &.{}, rest: ?ApprovalRest = null };
 /// `request` is null from an older host: then `body` is all there is. `real` is the request's real
 /// text once `approval_text` got it.
 pub const Approval = struct { turn_id: []const u8, call_id: []const u8, title: []const u8, body: []const u8, resolution: []const u8 = "idle", @"error": ?h.LocalError = null, request: ?ApprovalRequest = null, real: ?[]const u8 = null };

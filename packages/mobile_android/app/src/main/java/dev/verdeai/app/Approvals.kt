@@ -13,10 +13,11 @@ import java.util.UUID
  * UI state so D-14's notification actions can reuse them.
  */
 
-/** The daemon only supports a one-off allow or deny per request (`chat.turn.approve`). */
+/** One approval choice for a request (`chat.turn.approve`, or `chat.turn.allow_rest` for [ApproveRest]). */
 internal enum class ApprovalDecision(val wire: EventApprovalDecideDecision) {
     Approve(EventApprovalDecideDecision.approve),
     Deny(EventApprovalDecideDecision.deny),
+    ApproveRest(EventApprovalDecideDecision.approve_rest),
 }
 
 /** The exact request a decision answers; the core rejects anything but the current turn + call. */
@@ -44,6 +45,18 @@ internal suspend fun decideApproval(host: CoreHost, target: ApprovalTarget, deci
     host.send { n, w ->
         EventApprovalDecide(now_ms=n, wall_time_ms=w, intent_id=intentId, workspace_id=target.workspaceId,
             thread_id=target.threadId, turn_id=target.turnId, call_id=target.callId, decision=decision.wire)
+    }
+    DecideResult.Sent(intentId)
+} catch (e: CancellationException) { throw e }
+catch (_: CoreInputRejected) { DecideResult.Rejected }
+catch (_: Exception) { DecideResult.Failed }
+
+/** Tells the host to start asking before actions again for [turnId]. */
+internal suspend fun askAgainTurn(host: CoreHost, workspaceId: String, threadId: String, turnId: String,
+                                  intentId: String = UUID.randomUUID().toString()): DecideResult = try {
+    host.send { n, w ->
+        EventTurnAskAgain(now_ms=n, wall_time_ms=w, intent_id=intentId, workspace_id=workspaceId,
+            thread_id=threadId, turn_id=turnId)
     }
     DecideResult.Sent(intentId)
 } catch (e: CancellationException) { throw e }
@@ -86,8 +99,11 @@ internal sealed interface ApprovalPhase {
     data class Sent(val decision: ApprovalDecision?) : ApprovalPhase
     /** The request is no longer current — answered on another device or expired. */
     data object Stale : ApprovalPhase
-    data class Failed(val decision: ApprovalDecision?, val uncertain: Boolean) : ApprovalPhase
+    data class Failed(val decision: ApprovalDecision?, val uncertain: Boolean, val message: String? = null) : ApprovalPhase
 }
+
+private fun tooEarlyMessage(error: LocalError?): String? =
+    error?.takeIf { it.rpc_code == "too_early" }?.message?.ifBlank { null }
 
 /** Pure merge of the core's resolution with this phone's in-flight decision. */
 internal fun approvalPhase(approval: ChatApproval, local: LocalDecision?): ApprovalPhase {
@@ -95,12 +111,12 @@ internal fun approvalPhase(approval: ChatApproval, local: LocalDecision?): Appro
     if (mine?.state == LocalDecision.State.Stale) return ApprovalPhase.Stale
     return when (approval.resolution) {
         "failed" -> if (staleApprovalError(approval.error)) ApprovalPhase.Stale
-            else ApprovalPhase.Failed(mine?.decision, approval.error?.delivery == "uncertain")
+            else ApprovalPhase.Failed(mine?.decision, approval.error?.delivery == "uncertain", tooEarlyMessage(approval.error))
         "pending" -> if (mine?.state == LocalDecision.State.Sent) ApprovalPhase.Sent(mine.decision) else ApprovalPhase.Sending(mine?.decision)
         else -> when (mine?.state) {
             LocalDecision.State.Sending -> ApprovalPhase.Sending(mine.decision)
             LocalDecision.State.Sent -> ApprovalPhase.Sent(mine.decision)
-            LocalDecision.State.Failed -> ApprovalPhase.Failed(mine.decision, mine.error?.delivery == "uncertain")
+            LocalDecision.State.Failed -> ApprovalPhase.Failed(mine.decision, mine.error?.delivery == "uncertain", tooEarlyMessage(mine.error))
             else -> ApprovalPhase.Idle
         }
     }
@@ -164,7 +180,7 @@ internal class ApprovalController(
         if (mine?.state == LocalDecision.State.Sending) return
         val outcome = when {
             mine != null && mine.state == LocalDecision.State.Sent ->
-                if (mine.decision == ApprovalDecision.Approve) ApprovalOutcome.Approved else ApprovalOutcome.Denied
+                if (mine.decision == ApprovalDecision.Deny) ApprovalOutcome.Denied else ApprovalOutcome.Approved
             mine?.state == LocalDecision.State.Stale -> ApprovalOutcome.Refused
             view.turn?.let { activeTurn(it.status) } == true && view.turn.turn_id == previous.turn_id -> ApprovalOutcome.Elsewhere
             else -> ApprovalOutcome.Closed
@@ -206,12 +222,18 @@ internal class ApprovalController(
             // Its card has left, so a notice says what became of the answer.
             mutableLocal.update { it?.takeIf { mine -> mine.key != key } }
             show(when (next.first) {
-                LocalDecision.State.Sent -> if (decision == ApprovalDecision.Approve) ApprovalOutcome.Approved else ApprovalOutcome.Denied
+                LocalDecision.State.Sent -> if (decision == ApprovalDecision.Deny) ApprovalOutcome.Denied else ApprovalOutcome.Approved
                 LocalDecision.State.Stale -> ApprovalOutcome.Refused
                 else -> ApprovalOutcome.Unconfirmed
             })
         }
         return true
+    }
+
+    /** Turns off "Not asking" immediately for [turnId], without confirmation. */
+    fun askAgain(turnId: String) {
+        val host = host() ?: return
+        scope.launch { askAgainTurn(host, workspaceId, threadId, turnId) }
     }
 
     /** The real text, for Copy: what a card shows can be marked or cut. Null when it can't be had. */

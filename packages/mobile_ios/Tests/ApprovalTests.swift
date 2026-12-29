@@ -209,5 +209,31 @@ final class ApprovalTests: XCTestCase {
         XCTAssertEqual(phaseFeedback(from: .sending(.approve), to: .sent(.approve)), .confirm)
         XCTAssertNil(phaseFeedback(from: .sent(.approve), to: .sent(.approve)))
         XCTAssertNil(phaseAnnouncement(from: .sending(.deny), to: .idle))
+        XCTAssertEqual(tapFeedback(.approveRest), .confirm)
+        let tooEarly = LocalDecision(key: idle.key, decision: .approveRest, state: .failed,
+            error: LocalError(code: "remote_error", message: "Wait a moment before allowing the rest of this turn.", rpc_code: "too_early"))
+        let earlyPhase = approvalPhase(idle, tooEarly)
+        XCTAssertTrue(earlyPhase.canDecide)
+        XCTAssertEqual(phaseText(earlyPhase), "Wait a moment before allowing the rest of this turn.")
+    }
+
+    func testApproveRestAndAskAgainSendDedicatedEvents() async throws {
+        let fake = ChatCore(SavedHost(id: "alpha", label: "Studio"), directory: "d09", thread: "approval-command")
+        fake.ensured = true
+        let host = CoreHost(core: fake, store: CoreViewStore(), transport: NullTransport(), storage: MemoryStorage())
+        let target = ApprovalTarget(workspaceID: chatWS, threadID: chatThread, turnID: "fixture-turn", callID: "call-cmd")
+        let restResult = await decideApproval(host: host, target: target, decision: .approveRest, intentID: "intent-rest")
+        XCTAssertEqual(restResult, .sent("intent-rest"))
+        let decideEvent = try XCTUnwrap(fake.events.all.compactMap { if case .approval_decide(let e) = $0 { return e }; return nil }.first)
+        XCTAssertEqual(decideEvent.decision, .approve_rest)
+        XCTAssertEqual(decideEvent.call_id, "call-cmd")
+
+        let askResult = await askAgainTurn(host: host, workspaceID: chatWS, threadID: chatThread, turnID: "fixture-turn", intentID: "intent-ask")
+        XCTAssertEqual(askResult, .sent("intent-ask"))
+        let askEvent = try XCTUnwrap(fake.events.all.compactMap { if case .turn_ask_again(let e) = $0 { return e }; return nil }.first)
+        XCTAssertEqual(askEvent.turn_id, "fixture-turn")
+        XCTAssertEqual(askEvent.workspace_id, chatWS)
+        XCTAssertEqual(askEvent.thread_id, chatThread)
+        try await host.shutdown()
     }
 }

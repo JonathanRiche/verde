@@ -34,7 +34,7 @@ const BODY_LINES: usize = 6;
 const NOTE_LINES: usize = 4;
 const SAYS_LINES: usize = 2;
 
-const Action = enum { expand, copy, deny, approve };
+const Action = enum { expand, copy, deny, allow_rest, approve };
 
 pub const Style = enum {
     title,
@@ -81,6 +81,16 @@ pub const Part = struct { style: Style, text: []const u8 };
 
 /// The request in the order it is read, everything Verde knows about it.
 pub fn partsAlloc(arena: std.mem.Allocator, title: []const u8, body: []const u8, request: ?*const provider_types.ApprovalView) ![]const Part {
+    return partsAllocWithRest(arena, title, body, request, null);
+}
+
+pub fn partsAllocWithRest(
+    arena: std.mem.Allocator,
+    title: []const u8,
+    body: []const u8,
+    request: ?*const provider_types.ApprovalView,
+    rest_offer: ?provider_types.ApprovalRestOffer,
+) ![]const Part {
     var out: std.ArrayList(Part) = .empty;
     try out.append(arena, .{ .style = .title, .text = title });
     const view = request orelse {
@@ -93,6 +103,7 @@ pub fn partsAlloc(arena: std.mem.Allocator, title: []const u8, body: []const u8,
     for (view.warnings) |warning| try out.append(arena, .{ .style = .warning, .text = warning });
     for (view.notes) |note| try out.append(arena, .{ .style = .note, .text = note });
     if (view.says) |words| try out.append(arena, .{ .style = .says, .text = try arena.print("{s} says: {s}", .{ view.speaker, words }) });
+    if (rest_offer) |rest| try out.append(arena, .{ .style = .note, .text = try arena.print("{s}: {s}", .{ rest.label, rest.text }) });
     return out.items;
 }
 
@@ -104,6 +115,8 @@ const Layout = struct {
     hidden: usize = 0,
     open: bool = false,
     sign: bool = false,
+    rest_own_row: bool = false,
+    rest_w: f32 = 0,
     content_h: f32 = 0,
     card_h: f32 = 0,
 };
@@ -139,7 +152,8 @@ fn layoutFor(state: *runtime.AppState, approval: runtime.PendingApproval, key: ?
     var layout: Layout = .{ .open = key != null and open_key == key };
     var rows: std.ArrayList(Row) = .empty;
     var y: f32 = 0;
-    const parts = partsAlloc(arena, approval.title, approval.body, if (approval.request) |request| request.view() else null) catch return layout;
+    const rest_offer = if (approval.request) |request| request.restOffer() else null;
+    const parts = partsAllocWithRest(arena, approval.title, approval.body, if (approval.request) |request| request.view() else null, rest_offer) catch return layout;
     for (parts) |part| {
         const style = part.style;
         const value = part.text;
@@ -157,11 +171,20 @@ fn layoutFor(state: *runtime.AppState, approval: runtime.PendingApproval, key: ?
     }
     layout.rows = rows.items;
     layout.content_h = y;
-    const chrome = theme.scaledUi(TOP + 10.0 + BUTTON_H + PAD);
-    const limit_h = @max(max_h, theme.scaledUi(MIN_H));
+    const gap = theme.scaledUi(12.0);
+    const btn_font = theme.scaledUi(13.0);
+    if (rest_offer) |rest| {
+        const raw_w = text_measure.textWidth(.ui, btn_font, rest.label) + theme.scaledUi(24.0);
+        layout.rest_w = @min(@max(raw_w, theme.scaledUi(160.0)), inner_w);
+        const base_row_w = theme.scaledUi(72.0 + 96.0 + 96.0) + gap * 3.0 + layout.rest_w;
+        layout.rest_own_row = base_row_w > inner_w;
+    }
+    const buttons_h_extra: f32 = if (layout.rest_own_row) theme.scaledUi(BUTTON_H + 8.0) else 0.0;
+    const chrome = theme.scaledUi(TOP + 10.0 + BUTTON_H + PAD) + buttons_h_extra;
+    const limit_h = @max(max_h, theme.scaledUi(MIN_H) + buttons_h_extra);
     layout.sign = layout.hidden > 0 or layout.open or y > limit_h - chrome + 0.5;
     const sign_h = if (layout.sign) theme.scaledUi(SIGN_H) else 0;
-    layout.card_h = std.math.clamp(chrome + sign_h + y, theme.scaledUi(MIN_H), limit_h);
+    layout.card_h = std.math.clamp(chrome + sign_h + y, theme.scaledUi(MIN_H) + buttons_h_extra, limit_h);
     return layout;
 }
 
@@ -186,9 +209,11 @@ pub fn render(state: *runtime.AppState, rect: palette.Rect, approval: runtime.Pe
     // Text, between the top edge and the sign or the buttons.
     const pad = theme.scaledUi(PAD);
     const button_h = theme.scaledUi(BUTTON_H);
+    const rest_row_h: f32 = if (layout.rest_own_row) button_h + theme.scaledUi(8.0) else 0.0;
     const buttons_y = rect.y + rect.h - pad - button_h;
+    const buttons_top_y = buttons_y - rest_row_h;
     const sign_h = if (layout.sign) theme.scaledUi(SIGN_H) else 0;
-    const area = snap(.{ .x = rect.x + pad, .y = rect.y + theme.scaledUi(TOP), .w = rect.w - pad * 2.0, .h = @max(buttons_y - theme.scaledUi(10.0) - sign_h - rect.y - theme.scaledUi(TOP), 0) });
+    const area = snap(.{ .x = rect.x + pad, .y = rect.y + theme.scaledUi(TOP), .w = rect.w - pad * 2.0, .h = @max(buttons_top_y - theme.scaledUi(10.0) - sign_h - rect.y - theme.scaledUi(TOP), 0) });
     max_scroll = layout.content_h - area.h;
     if (max_scroll < 1.0) max_scroll = 0;
     scroll_y = std.math.clamp(scroll_y, 0, max_scroll);
@@ -224,25 +249,54 @@ pub fn render(state: *runtime.AppState, rect: palette.Rect, approval: runtime.Pe
         const tint = if (hovered(state, sign)) theme.COLOR_WHITE else theme.warning();
         batch.roleText(allocator, snap(.{ .x = sign.x, .y = sign.y + (sign.h - font * 1.4) * 0.5, .w = sign.w, .h = font * 1.4 }), value, rgba(tint), font, .ui, null, rect) catch {};
     }
+    const rest_offer = if (approval.request) |request| request.restOffer() else null;
     const gap = theme.scaledUi(12.0);
+    const drawButton = struct {
+        fn paint(
+            st: *runtime.AppState,
+            alloc: std.mem.Allocator,
+            hl: f32,
+            action: Action,
+            name: []const u8,
+            button: palette.Rect,
+        ) void {
+            const b = &st.palette_overlay_batch;
+            drawn.rects.set(action, button);
+            const hover = hovered(st, button);
+            const fill = if (action == .approve)
+                (if (hover) theme.raise(theme.COLOR_GREEN, 0.08) else theme.COLOR_GREEN)
+            else
+                (if (hover) theme.raise(theme.COLOR_PANEL_MUTED, 0.10) else theme.COLOR_PANEL_MUTED);
+            const border = if (action == .approve) fill else if (hover) theme.COLOR_TEXT_MUTED else theme.borderMuted();
+            b.panel(alloc, button, rgba(fill), rgba(border), theme.scaledUi(8.0), hl) catch {};
+            const ink = if (action == .approve) theme.foregroundOn(fill) else if (hover) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED;
+            const font = theme.scaledUi(13.0);
+            const name_w = text_measure.textWidth(.ui, font, name);
+            b.roleText(alloc, snap(.{ .x = button.x + @max((button.w - name_w) * 0.5, 0), .y = button.y + (button.h - font * 1.4) * 0.5, .w = @min(name_w + 1.0, button.w), .h = font * 1.4 }), name, rgba(ink), font, .ui, null, button) catch {};
+        }
+    }.paint;
+
+    if (rest_offer) |rest| if (layout.rest_own_row) {
+        const rest_button = snap(.{ .x = rect.x + rect.w - pad - layout.rest_w, .y = buttons_top_y, .w = layout.rest_w, .h = button_h });
+        drawButton(state, allocator, hairline, .allow_rest, rest.label, rest_button);
+    };
     var x = rect.x + rect.w - pad;
-    for ([_]struct { Action, []const u8, f32 }{ .{ .approve, "Allow", 96.0 }, .{ .deny, "Decline", 96.0 }, .{ .copy, "Copy", 72.0 } }) |entry| {
+    {
+        const w = theme.scaledUi(96.0);
+        x -= w;
+        drawButton(state, allocator, hairline, .approve, "Allow", snap(.{ .x = x, .y = buttons_y, .w = w, .h = button_h }));
+        x -= gap;
+    }
+    if (rest_offer) |rest| if (!layout.rest_own_row) {
+        x -= layout.rest_w;
+        drawButton(state, allocator, hairline, .allow_rest, rest.label, snap(.{ .x = x, .y = buttons_y, .w = layout.rest_w, .h = button_h }));
+        x -= gap;
+    };
+    for ([_]struct { Action, []const u8, f32 }{ .{ .deny, "Decline", 96.0 }, .{ .copy, "Copy", 72.0 } }) |entry| {
         const action, const name, const w = entry;
         x -= theme.scaledUi(w);
-        const button = snap(.{ .x = x, .y = buttons_y, .w = theme.scaledUi(w), .h = button_h });
-        drawn.rects.set(action, button);
+        drawButton(state, allocator, hairline, action, name, snap(.{ .x = x, .y = buttons_y, .w = theme.scaledUi(w), .h = button_h }));
         x -= gap;
-        const hover = hovered(state, button);
-        const fill = if (action == .approve)
-            (if (hover) theme.raise(theme.COLOR_GREEN, 0.08) else theme.COLOR_GREEN)
-        else
-            (if (hover) theme.raise(theme.COLOR_PANEL_MUTED, 0.10) else theme.COLOR_PANEL_MUTED);
-        const border = if (action == .approve) fill else if (hover) theme.COLOR_TEXT_MUTED else theme.borderMuted();
-        batch.panel(allocator, button, rgba(fill), rgba(border), theme.scaledUi(8.0), hairline) catch {};
-        const ink = if (action == .approve) theme.foregroundOn(fill) else if (hover) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED;
-        const font = theme.scaledUi(13.0);
-        const name_w = text_measure.textWidth(.ui, font, name);
-        batch.roleText(allocator, snap(.{ .x = button.x + @max((button.w - name_w) * 0.5, 0), .y = button.y + (button.h - font * 1.4) * 0.5, .w = @min(name_w + 1.0, button.w), .h = font * 1.4 }), name, rgba(ink), font, .ui, null, button) catch {};
     }
     const real = if (approval.request) |request| request.view().text else approval.body;
     drawn.exact = if (approval.request) |request| request.view().exact else true;
@@ -292,9 +346,20 @@ fn run(state: *runtime.AppState, action: Action) void {
             if (state.project_controller.projects.items.len > 0) chat_controller.copyApprovalText(state, state.currentThreadMutable(), key);
         },
         .approve, .deny => answer(state, action == .approve),
+        .allow_rest => allowRest(state),
     }
     state.noteInteraction();
     state.markDirty();
+}
+
+fn allowRest(state: *runtime.AppState) void {
+    const key = drawn.key orelse return;
+    if (state.project_controller.projects.items.len == 0) return;
+    const thread = state.currentThreadMutable();
+    const result = chat_controller.allowRestApproval(state, thread, key);
+    if (result == .gone or result == .too_early) {
+        if (result.failure()) |msg| state.setSidebarNotice(msg);
+    }
 }
 
 fn answer(state: *runtime.AppState, allow: bool) void {
@@ -357,7 +422,7 @@ pub fn handleKeyDown(state: *runtime.AppState, event: *const palette.event.KeyEv
     switch (event.hidScancode()) {
         .tab => {
             // The same rects a click uses, from left to right.
-            const order = [_]Action{ .expand, .copy, .deny, .approve };
+            const order = [_]Action{ .expand, .copy, .deny, .allow_rest, .approve };
             var at: ?usize = if (focus) |action| std.mem.indexOfScalar(Action, &order, action) else null;
             if (at == null and event.mod.shift) return false;
             while (true) {
@@ -572,4 +637,86 @@ test "the approval card says what it leaves out, and answers only the request it
     enter.scancode = 28; // evdev KEY_ENTER
     try testing.expect(handleKeyDown(&state, &enter));
     try testing.expect(send_state.approval_decision.? == .deny);
+}
+
+test "allow_rest desktop card shows explanation, non-green button, wraps on narrow width, and keeps Tab order" {
+    const storage_mod = @import("../state/storage.zig");
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try runtime.AppState.init(allocator, &storage, .{}, .{ .gl_texture_uploads_enabled = false, .browser_textures_enabled = false });
+    defer {
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+    for (state.project_controller.projects.items) |*project| project.deinit(allocator);
+    state.project_controller.projects.clearRetainingCapacity();
+    var project = try runtime.Project.init(allocator, "approvals", "Approvals", "/tmp/approvals", 0);
+    state.project_controller.projects.append(allocator, project) catch |err| {
+        project.deinit(allocator);
+        return err;
+    };
+    state.project_controller.selected_index = 0;
+    defer {
+        drawn = .{};
+        open_key = null;
+        focus = null;
+        text.reset();
+    }
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator,
+        \\{"call_id":"c-rest","title":"Claude wants to run a command","body":"npm test","request":{"kind":"command","text":"npm test","exact":true,"whole":true,"speaker":"Claude","notes":[],"warnings":[],"card":{"text":"npm test","cut":false},"rest":{"label":"Allow the rest of this turn","text":"Claude may change files and run commands in this workspace without asking.","offer":"deadbeef0123456789abcdef01234567"}}}
+    , .{});
+    defer parsed.deinit();
+    const send_state = state.currentThreadMutable().send_state;
+    send_state.status = .pending;
+    send_state.started_at_ms = 1;
+    try testing.expect(try chat_controller.syncDaemonPendingApprovalLocked(send_state, parsed.value));
+    send_state.ui_revision += 1;
+
+    // A follow-up chat.turn.list without `rest` preserves the existing `rest` offer.
+    var list_parsed = try std.json.parseFromSlice(std.json.Value, allocator,
+        \\{"call_id":"c-rest","title":"Claude wants to run a command","body":"npm test","request":{"kind":"command","text":"npm test","exact":true,"whole":true,"speaker":"Claude","notes":[],"warnings":[],"card":{"text":"npm test","cut":false}}}
+    , .{});
+    defer list_parsed.deinit();
+    try testing.expect(!(try chat_controller.syncDaemonPendingApprovalLocked(send_state, list_parsed.value)));
+    try testing.expect(send_state.pending_approval.?.request.?.restOffer() != null);
+
+    // Wide window: single row, left-to-right [Copy] [Decline] [Allow the rest of this turn] [Allow].
+    _ = drawTestFrame(&state);
+    try testing.expect(drawn.rects.get(.allow_rest).w > 0);
+    try testing.expect(drawn.rects.get(.copy).x < drawn.rects.get(.deny).x);
+    try testing.expect(drawn.rects.get(.deny).x < drawn.rects.get(.allow_rest).x);
+    try testing.expect(drawn.rects.get(.allow_rest).x < drawn.rects.get(.approve).x);
+    try testing.expectEqual(drawn.rects.get(.allow_rest).y, drawn.rects.get(.approve).y);
+
+    // Narrow window: allow_rest moves onto its own row above [Copy] [Decline] [Allow].
+    state.palette_overlay_batch.clear();
+    beginFrame();
+    const approval = state.pendingApprovalSnapshotCached().?.*;
+    const key = state.pending_ui_snapshot_cache.approval_key;
+    const narrow_rect: palette.Rect = .{ .x = 20, .y = 100, .w = 340, .h = height(&state, approval, key, 340, 420) };
+    render(&state, narrow_rect, approval, key, null);
+    try testing.expect(drawn.rects.get(.allow_rest).y < drawn.rects.get(.approve).y);
+
+    // Keyboard Tab order: copy -> deny -> allow_rest -> approve; Escape clears focus.
+    state.composer_controller.focused = false;
+    state.terminal_controller.focused = false;
+    state.browser_controller.pane_focused = false;
+    state.transcript_controller.focused = true;
+    var tab: palette.event.KeyEvent = std.mem.zeroes(palette.event.KeyEvent);
+    tab.down = true;
+    tab.scancode = 15; // KEY_TAB
+    for ([_]Action{ .copy, .deny, .allow_rest, .approve }) |action| {
+        try testing.expect(handleKeyDown(&state, &tab));
+        try testing.expectEqual(@as(?Action, action), focus);
+    }
+    var esc = tab;
+    esc.scancode = 1; // KEY_ESC
+    try testing.expect(handleKeyDown(&state, &esc));
+    try testing.expect(focus == null);
 }

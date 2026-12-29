@@ -190,6 +190,32 @@ pub const ApprovalDecision = enum(u8) {
     deny,
 };
 
+/// Claude-specific metadata attached to an approval request for `turn_yes`.
+pub const ClaudeApprovalMeta = struct {
+    tool_name: []const u8 = "",
+    input: std.json.Value = .null,
+    cwd: ?[]const u8 = null,
+    blocked_path: ?[]const u8 = null,
+    decision_reason_type: ?[]const u8 = null,
+    suppress_always_allow_rule: bool = false,
+    matched_ask_rule: bool = false,
+    requires_user_interaction: bool = false,
+    default_to_no: bool = false,
+    auto_mode_unchecked: bool = false,
+    server_policy_ask_only: bool = false,
+    plan_floor_ask_only: bool = false,
+    checked_call_ask_only: bool = false,
+    agent_id: ?[]const u8 = null,
+};
+
+/// Offer attached to `pending_approval.request.rest` in `chat.turn.tail` when
+/// the caller may allow covered Claude actions for the rest of the turn.
+pub const ApprovalRestOffer = struct {
+    label: []const u8,
+    text: []const u8,
+    offer: []const u8,
+};
+
 /// What an agent wants to do and waits for. A provider hands over `details`,
 /// and `daemon/approval_request.zig` makes every text of the card from it.
 /// `title` and `body` count only without them.
@@ -201,6 +227,8 @@ pub const ApprovalRequest = struct {
     /// The tool call this decides about, by the id its transcript row uses. A "no" marks that row
     /// as denied, or adds it when the provider shows no row of its own.
     tool: ?ToolCallUpdate = null,
+    /// Claude metadata for `daemon/turn_yes.zig`; null for other providers.
+    claude_meta: ?ClaudeApprovalMeta = null,
 };
 
 pub const ApprovalKind = enum { command, file_change, tool, permissions, question };

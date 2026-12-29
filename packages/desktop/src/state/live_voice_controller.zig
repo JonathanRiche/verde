@@ -532,7 +532,7 @@ fn decideApproval(self: *Self, host: anytype, arena: std.mem.Allocator, target: 
     switch (given) {
         .sent, .queued => {},
         .gone => return objectOf(arena, .{ .chat = title, .@"error" = "request_gone", .say = read_out.GONE }),
-        .failed => return objectOf(arena, .{ .chat = title, .@"error" = "failed", .say = "I couldn't send your answer. Open the chat and try there." }),
+        .failed, .too_early => return objectOf(arena, .{ .chat = title, .@"error" = "failed", .say = "I couldn't send your answer. Open the chat and try there." }),
     }
     if (self.transcript) |record| {
         const line = try std.fmt.allocPrint(arena, "{s} {s}", .{ if (approve) "✓ Approved" else "✗ Denied", title });

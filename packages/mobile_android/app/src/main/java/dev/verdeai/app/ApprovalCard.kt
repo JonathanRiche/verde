@@ -34,11 +34,14 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import dev.verdeai.core.ChatApproval
 import dev.verdeai.core.ChatApprovalRequest
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 internal const val APPROVAL_CARD = "approval-card"
 internal const val APPROVAL_BANNER = "approval-banner"
 internal const val APPROVAL_OUTCOME = "approval-outcome"
+internal const val APPROVAL_ALLOW_REST = "approval-allow-rest"
+internal const val ALLOW_REST_GUARD_MS = 700L
 internal const val APPROVE_LABEL = "Approve"
 internal const val DENY_LABEL = "Deny"
 
@@ -49,7 +52,7 @@ internal val ApprovalRenderer: @Composable (TranscriptItem.Approval, TranscriptC
 internal fun phaseText(phase: ApprovalPhase): String? = when (phase) {
     ApprovalPhase.Idle -> null
     is ApprovalPhase.Sending -> when (phase.decision) {
-        ApprovalDecision.Approve -> "Sending your approval…"
+        ApprovalDecision.Approve, ApprovalDecision.ApproveRest -> "Sending your approval…"
         ApprovalDecision.Deny -> "Sending your denial…"
         null -> "Sending your decision…"
     }
@@ -59,8 +62,9 @@ internal fun phaseText(phase: ApprovalPhase): String? = when (phase) {
     }
     ApprovalPhase.Stale -> APPROVAL_GONE
     is ApprovalPhase.Failed ->
-        if (phase.uncertain) "Couldn't confirm your decision reached the host. Try again."
-        else "Couldn't send your decision. Try again."
+        phase.message
+            ?: if (phase.uncertain) "Couldn't confirm your decision reached the host. Try again."
+            else "Couldn't send your decision. Try again."
 }
 
 /**
@@ -133,6 +137,9 @@ private fun ApprovalRequestParts(key: String, request: ChatApprovalRequest) {
     request.warnings.forEachIndexed { index, line -> CutText("$key:warning$index", AnnotatedString(line), plain, 4, color = VerdeColors.Warning) }
     request.notes.forEachIndexed { index, line -> CutText("$key:note$index", AnnotatedString(line), plain, 4, color = colors.onSurfaceVariant) }
     request.says?.let { CutText("$key:says", AnnotatedString("${request.speaker} says: $it"), plain, 4, color = colors.onSurfaceVariant) }
+    request.rest?.let { rest ->
+        CutText("$key:rest", AnnotatedString("${rest.label}: ${rest.text}"), plain, 6, color = colors.onSurfaceVariant)
+    }
 }
 
 @Composable
@@ -202,7 +209,27 @@ internal fun ApprovalCard(approval: ChatApproval, controller: ApprovalController
             val sending = (phase as? ApprovalPhase.Sending)?.decision
             // S37: Deny and Approve are always the same height, even when one label wraps at large
             // text; each button's own node is just "Deny" / "Approve" (the request is the card's).
+            // Place the optional "Allow the rest of this turn" button above Deny / Approve so
+            // bottom-anchored Deny / Approve stay in place when the offer arrives, and ignore
+            // taps on it for its first 0.7 s on screen.
             val colors = MaterialTheme.colorScheme
+            parts?.rest?.let { rest ->
+                var allowRestReady by remember(approval.key, rest.offer) { mutableStateOf(false) }
+                LaunchedEffect(approval.key, rest.offer) {
+                    allowRestReady = false
+                    delay(ALLOW_REST_GUARD_MS)
+                    allowRestReady = true
+                }
+                val restLabel = if (sending == ApprovalDecision.ApproveRest) "Allowing…" else rest.label
+                NamedButton(restLabel, {
+                    if (allowRestReady && controller.decide(approval, ApprovalDecision.ApproveRest)) {
+                        haptics.performHapticFeedback(HapticFeedbackType.Confirm)
+                    }
+                }, Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag(APPROVAL_ALLOW_REST), enabled = enabled,
+                    container = colors.secondaryContainer, content = colors.onSecondaryContainer, shape = MaterialTheme.shapes.small) {
+                    Text(restLabel, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+                }
+            }
             Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 NamedButton(if (sending == ApprovalDecision.Deny) "Denying…" else DENY_LABEL, {
                     if (controller.decide(approval, ApprovalDecision.Deny)) haptics.performHapticFeedback(HapticFeedbackType.Reject)

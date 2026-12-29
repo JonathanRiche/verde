@@ -1238,7 +1238,7 @@ fn chatCommandResponse(allocator: std.mem.Allocator, id_value: std.json.Value, s
         switch (state.approveWorkspaceChatPaneForProject(target.project_index, target.pane_id, turn_id.?, call_id.?, decision)) {
             .sent, .queued => accepted = true,
             .gone => return try errorResponseAlloc(allocator, id_value, "not_found", headless.provider_types.APPROVAL_GONE),
-            .failed => {},
+            .failed, .too_early => {},
         }
     } else {
         return try errorResponseAlloc(allocator, id_value, "method_not_found", command);

@@ -125,6 +125,28 @@ class ApprovalTest {
         assertEquals(ApprovalPhase.Idle, approvalPhase(idle, sending.copy(key = "other")))
         assertTrue(ApprovalPhase.Idle.canDecide()); assertTrue(ApprovalPhase.Failed(null, false).canDecide())
         assertFalse(ApprovalPhase.Sending(null).canDecide()); assertFalse(ApprovalPhase.Stale.canDecide())
+        val tooEarly = LocalDecision(idle.key, ApprovalDecision.ApproveRest, LocalDecision.State.Failed,
+            LocalError(code = "remote_error", message = "Wait a moment before allowing the rest of this turn.", rpc_code = "too_early"))
+        val earlyPhase = approvalPhase(idle, tooEarly)
+        assertTrue(earlyPhase.canDecide())
+        assertEquals("Wait a moment before allowing the rest of this turn.", phaseText(earlyPhase))
+    }
+
+    @Test fun approveRestAndAskAgainSendDedicatedEvents() = runBlocking {
+        val fake = ApprovalCore(SavedHost("alpha", "Studio"))
+        withHost(fake) { host ->
+            val target = ApprovalTarget(WS, THREAD, "fixture-turn", "call-cmd")
+            assertEquals(DecideResult.Sent("intent-rest"), decideApproval(host, target, ApprovalDecision.ApproveRest, intentId = "intent-rest"))
+            val decideEvent = fake.events.filterIsInstance<EventApprovalDecide>().single()
+            assertEquals(EventApprovalDecideDecision.approve_rest, decideEvent.decision)
+            assertEquals("call-cmd", decideEvent.call_id)
+
+            assertEquals(DecideResult.Sent("intent-ask"), askAgainTurn(host, WS, THREAD, "fixture-turn", intentId = "intent-ask"))
+            val askEvent = fake.events.filterIsInstance<EventTurnAskAgain>().single()
+            assertEquals("fixture-turn", askEvent.turn_id)
+            assertEquals(WS, askEvent.workspace_id)
+            assertEquals(THREAD, askEvent.thread_id)
+        }
     }
 
     private object Fixtures {

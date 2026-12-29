@@ -420,12 +420,38 @@ test('an approval request carries the whole input of the tool, and a yes allows 
   }
 });
 
-test('only a full-access chat has a hook that allows commands', () => {
+test('only a full-access chat has a hook that allows commands', async () => {
   const { context } = bridge();
-  for (const request of [SUPERVISED, {}, { approval_policy: 'never' }, { mid_task_reply: true }]) {
+  for (const request of [{}, { approval_policy: 'never' }, { mid_task_reply: true }]) {
     assert.equal(context.buildClaudeOptions(request).hooks?.PreToolUse, undefined);
   }
+  // Supervised default mode only notes cwd in PreToolUse and decides nothing.
+  const supHooks = context.buildClaudeOptions(SUPERVISED).hooks.PreToolUse;
+  assert.equal(supHooks.length, 1);
+  const out = await supHooks[0].hooks[0]({ tool_use_id: 'tu_cwd', tool_name: 'Bash', tool_input: { command: 'npm run dev' }, cwd: '/work/proj' });
+  assert.deepEqual(plain(out), { continue: true });
+  assert.equal(out.hookSpecificOutput, undefined);
   assert.equal(context.buildClaudeOptions(FULL_ACCESS).hooks.PreToolUse.length, 1);
+});
+
+test('PreToolUse notes cwd and approval_request forwards metadata fields', async () => {
+  const { context, events } = bridge();
+  const options = context.buildClaudeOptions(SUPERVISED);
+  await options.hooks.PreToolUse[0].hooks[0]({ tool_use_id: 'tu_meta', tool_name: 'Bash', tool_input: { command: 'npm test' }, cwd: '/work/real' });
+  const pending = options.canUseTool('Bash', { command: 'npm test' }, {
+    toolUseID: 'tu_meta',
+    signal: new AbortController().signal,
+    decisionReasonType: 'other',
+    suppressAlwaysAllowRule: true,
+    agentID: 'sub-42',
+  });
+  const asked = events.find(e => e.type === 'approval_request');
+  assert.equal(asked.cwd, '/work/real');
+  assert.equal(asked.decision_reason_type, 'other');
+  assert.equal(asked.suppress_always_allow_rule, true);
+  assert.equal(asked.agent_id, 'sub-42');
+  context.handleInputLine(JSON.stringify({ type: 'approval_response', request_id: asked.request_id, decision: 'deny' }));
+  await pending;
 });
 
 const signInRequired = 'Claude Code is not signed in. Sign in, then send your message again.';
@@ -1912,4 +1938,49 @@ test('formatDurationMs floors minutes and carries rounded 60s into the next minu
   assert.equal(context.formatDurationMs(119_400), '1m 59s');
   assert.equal(context.formatDurationMs(119_600), '2m 0s');
   assert.equal(context.formatDurationMs(60_000), '1m 0s');
+});
+
+test('requestToolApproval forwards Claude ask-forcing rule and policy fields to the daemon', async () => {
+  const { context, events } = bridge();
+  const options = context.buildClaudeOptions(SUPERVISED);
+  const pending = options.canUseTool('Bash', { command: 'npm test' }, {
+    toolUseID: 'tu_rule_1',
+    signal: new AbortController().signal,
+    decisionReasonType: 'other',
+    matchedAskRule: { source: 'userSettings', toolName: 'Bash', ruleContent: 'npm test' },
+    requiresUserInteraction: true,
+    defaultToNo: true,
+    autoModeUnchecked: true,
+    serverPolicyAskOnly: true,
+    planFloorAskOnly: true,
+    checkedCallAskOnly: true,
+  });
+  const asked = events.find(e => e.type === 'approval_request');
+  context.handleInputLine(JSON.stringify({ type: 'approval_response', request_id: asked.request_id, decision: 'deny' }));
+  await pending;
+  assert.equal(asked.matched_ask_rule, true);
+  assert.equal(asked.requires_user_interaction, true);
+  assert.equal(asked.default_to_no, true);
+  assert.equal(asked.auto_mode_unchecked, true);
+  assert.equal(asked.server_policy_ask_only, true);
+  assert.equal(asked.plan_floor_ask_only, true);
+  assert.equal(asked.checked_call_ask_only, true);
+
+  // Absent/false fields stay omitted.
+  events.length = 0;
+  const pendingPlain = options.canUseTool('Bash', { command: 'npm test' }, {
+    toolUseID: 'tu_rule_2',
+    signal: new AbortController().signal,
+    decisionReasonType: 'other',
+  });
+  const plainAsked = events.find(e => e.type === 'approval_request');
+  context.handleInputLine(JSON.stringify({ type: 'approval_response', request_id: plainAsked.request_id, decision: 'approve' }));
+  await pendingPlain;
+  assert.equal(plainAsked.matched_ask_rule, undefined);
+  assert.equal(plainAsked.requires_user_interaction, undefined);
+  assert.equal(plainAsked.default_to_no, undefined);
+  assert.equal(plainAsked.auto_mode_unchecked, undefined);
+  assert.equal(plainAsked.server_policy_ask_only, undefined);
+  assert.equal(plainAsked.plan_floor_ask_only, undefined);
+  assert.equal(plainAsked.checked_call_ask_only, undefined);
 });

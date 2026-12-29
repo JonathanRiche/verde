@@ -18,7 +18,7 @@ const E = h.ApiError;
 const eq = h.eq;
 const add = c.append;
 const A = std.mem.Allocator;
-const Kind = enum { page, legacy, tail, followup_tail, followup_page, followup_legacy, register, upsert_read, upsert, create, append, commit, start, cancel, approve, steer, ask, approval_text, shell, slash_list, slash_run, access_register, access_read, access_save, model_list, mentions, history, react, question_list, question_answer };
+const Kind = enum { page, legacy, tail, followup_tail, followup_page, followup_legacy, register, upsert_read, upsert, create, append, commit, start, cancel, approve, ask_again, steer, ask, approval_text, shell, slash_list, slash_run, access_register, access_read, access_save, model_list, mentions, history, react, question_list, question_answer };
 const Request = struct { id: u64, thread: usize, kind: Kind, intent: []const u8 = "", cursor: ?[]const u8 = null, reconcile: bool = false, epoch: u64 = 0, turn_id: []const u8 = "", call_id: []const u8 = "" };
 /// `orchestration_note` for a `send`/queued follow-up with `voice: true` (exact text is a
 /// cross-platform contract; the daemon appends it to the provider prompt only).
@@ -462,7 +462,7 @@ fn page(tx: *h.Transaction, i: usize, older: bool, intent_id: []const u8) E!void
 fn tail(tx: *h.Transaction, i: usize) E!void {
     const t = &tx.state.chat.threads[i];
     if (t.turn == null or exists(tx, i, .tail)) return;
-    try call(tx, i, .tail, "chat.turn.tail", .{ .turn_id = t.turn.?.turn_id, .after_seq = t.after_seq, .wait_ms = @min(@as(u32, 25000), tx.state.rpc.limits.max_parked_wait_ms), .max_bytes = tx.state.rpc.limits.max_response_bytes }, false, "");
+    try call(tx, i, .tail, "chat.turn.tail", .{ .turn_id = t.turn.?.turn_id, .after_seq = t.after_seq, .wait_ms = @min(@as(u32, 25000), tx.state.rpc.limits.max_parked_wait_ms), .max_bytes = tx.state.rpc.limits.max_response_bytes, .wants_rest = true }, false, "");
     tx.state.chat.threads[i].tail_sent_ms = tx.state.now_ms orelse 0;
 }
 /// A live tail long-polls: the daemon parks it until the next event. So after a page that
@@ -1027,7 +1027,7 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
         return true;
     }
     var owned = false;
-    inline for (.{ "chat_react", "chat_watch", "focus", "thread_open", "thread_load_older", "history_search", "history_load_more", "draft_set", "composer_select", "composer_reply", "send", "turn_cancel", "followup_submit", "followup_retry", "followup_send_again", "followup_dismiss", "followup_pull_back", "followup_cancel", "approval_decide", "approval_text", "shell_prepare", "shell_confirm", "slash_search", "slash_run", "mention_search" }) |name| {
+    inline for (.{ "chat_react", "chat_watch", "focus", "thread_open", "thread_load_older", "history_search", "history_load_more", "draft_set", "composer_select", "composer_reply", "send", "turn_cancel", "turn_ask_again", "followup_submit", "followup_retry", "followup_send_again", "followup_dismiss", "followup_pull_back", "followup_cancel", "approval_decide", "approval_text", "shell_prepare", "shell_confirm", "slash_search", "slash_run", "mention_search" }) |name| {
         if (eq(tag, name)) owned = true;
     }
     if (!owned) return false;
@@ -1479,19 +1479,38 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
         }
         t.turn.?.stop_pending = true;
         try call(tx, i, .cancel, "chat.turn.cancel", .{ .turn_id = t.turn.?.turn_id }, true, id);
+    } else if (eq(tag, "turn_ask_again")) {
+        if (!active(t) or !eq(t.turn.?.turn_id, p.s(event, "turn_id"))) {
+            reject(tx, id, "stale_turn");
+            return true;
+        }
+        const turn_id = t.turn.?.turn_id;
+        try call(tx, i, .ask_again, "chat.turn.ask_again", .{ .turn_id = turn_id }, true, id);
+        aboutApproval(tx, turn_id, "");
     } else if (eq(tag, "approval_decide")) {
         const turn_id = p.s(event, "turn_id");
         const call_id = p.s(event, "call_id");
+        const decision = p.s(event, "decision");
         const shown = approvalIs(t, turn_id, call_id);
         // Only an open chat is followed. A companion's card can answer another one, whose
         // requests only the daemon knows: it refuses the answer when that one is gone.
-        const stale = if (t.focused or t.watched) !active(t) or !shown else turn_id.len == 0 or call_id.len == 0;
+        const stale = if (eq(decision, "approve_rest"))
+            !active(t) or !shown or t.approval.?.request == null or t.approval.?.request.?.rest == null
+        else if (t.focused or t.watched)
+            !active(t) or !shown
+        else
+            turn_id.len == 0 or call_id.len == 0;
         if (stale or (shown and eq(t.approval.?.resolution, "pending"))) {
             reject(tx, id, "stale_approval");
             return true;
         }
         if (shown) t.approval.?.resolution = "pending";
-        try call(tx, i, .approve, "chat.turn.approve", .{ .turn_id = turn_id, .call_id = call_id, .decision = p.s(event, "decision") }, true, id);
+        if (eq(decision, "approve_rest")) {
+            const rest = t.approval.?.request.?.rest.?;
+            try call(tx, i, .approve, "chat.turn.allow_rest", .{ .turn_id = turn_id, .call_id = call_id, .offer = rest.offer }, true, id);
+        } else {
+            try call(tx, i, .approve, "chat.turn.approve", .{ .turn_id = turn_id, .call_id = call_id, .decision = decision }, true, id);
+        }
         aboutApproval(tx, turn_id, call_id);
     } else if (eq(tag, "approval_text")) {
         const turn_id = p.s(event, "turn_id");
@@ -2081,6 +2100,16 @@ fn approvalRequest(a: A, value_: V) E!?m.ApprovalRequest {
     for ([_][]const u8{ "command", "file_change", "tool", "permissions", "question" }) |known| {
         if (eq(kind, known)) break;
     } else return null;
+    var rest: ?m.ApprovalRest = null;
+    const rest_val = p.get(value_, "rest");
+    if (rest_val == .object) {
+        const label = p.s(rest_val, "label");
+        const text = p.s(rest_val, "text");
+        const offer = p.s(rest_val, "offer");
+        if (label.len > 0 and text.len > 0 and offer.len > 0) {
+            rest = .{ .label = label, .text = text, .offer = offer };
+        }
+    }
     return .{
         .kind = kind,
         .text = p.s(value_, "text"),
@@ -2090,6 +2119,7 @@ fn approvalRequest(a: A, value_: V) E!?m.ApprovalRequest {
         .says = if (p.s(value_, "says").len > 0) p.s(value_, "says") else null,
         .notes = try sentences(a, p.get(value_, "notes")),
         .warnings = try sentences(a, p.get(value_, "warnings")),
+        .rest = rest,
     };
 }
 fn sentences(a: A, value_: V) E![]const []const u8 {
@@ -2097,7 +2127,7 @@ fn sentences(a: A, value_: V) E![]const []const u8 {
     for (p.rows(value_)) |item| if (item == .string) try add([]const u8, a, &out, item.string);
     return out;
 }
-fn approvalFromTurn(tx: *h.Transaction, t: *Thread, value_: V) E!void {
+fn approvalFromTurn(tx: *h.Transaction, t: *Thread, value_: V, from_tail: bool) E!void {
     const approval = p.get(value_, "pending_approval");
     if (!active(t) or p.s(approval, "call_id").len == 0 or p.get(approval, "title") != .string or p.get(approval, "body") != .string) {
         t.approval = null;
@@ -2109,6 +2139,13 @@ fn approvalFromTurn(tx: *h.Transaction, t: *Thread, value_: V) E!void {
         t.approval.?.real = previous.real;
         t.approval.?.resolution = previous.resolution;
         t.approval.?.@"error" = previous.@"error";
+        if (!from_tail) {
+            if (t.approval.?.request) |*req| {
+                if (req.rest == null) {
+                    if (previous.request) |prev_req| req.rest = prev_req.rest;
+                }
+            }
+        }
     };
 }
 fn receiveTail(tx: *h.Transaction, i: usize, result: V) E!void {
@@ -2237,8 +2274,9 @@ fn receiveTail(tx: *h.Transaction, i: usize, result: V) E!void {
     t.turn.?.after_seq = try decimal(tx.allocator(), t.after_seq);
     t.turn.?.started_at_ms = p.num(p.get(result, "started_at_ms"));
     t.turn.?.crew = if (eq(status, "completed")) p.yes(p.get(result, "quiet")) else p.get(result, "crew_exchange") == .object;
+    t.turn.?.not_asking = !terminal(status) and p.yes(p.get(result, "not_asking"));
     if (p.get(result, "provider_thread_id") == .string) t.metadata.provider_thread_id = p.s(result, "provider_thread_id");
-    try approvalFromTurn(tx, t, result);
+    try approvalFromTurn(tx, t, result, true);
     const user_sender = senderOf(p.get(result, "user_sender"));
     const user_reply_to = replyToOf(p.get(result, "user_reply_to"));
     // The host drops this from the live turn as soon as the human writes in it.
@@ -2337,6 +2375,11 @@ fn failed(tx: *h.Transaction, request: Request, failure: h.LocalError, fallback:
         if (try settleReaction(tx.allocator(), t, request.intent)) |pending| {
             if (pending.before) |before| try setOverride(tx.allocator(), t, pending.message_id, before) else dropOverride(tx.allocator(), t, pending.message_id);
         }
+        operation(tx, request.intent, if (eq(failure.delivery orelse "", "uncertain")) "uncertain" else "failed", failure);
+        return;
+    }
+    if (request.kind == .ask_again) {
+        t.retry_at = 0;
         operation(tx, request.intent, if (eq(failure.delivery orelse "", "uncertain")) "uncertain" else "failed", failure);
         return;
     }
@@ -2603,6 +2646,10 @@ fn receiveResult(tx: *h.Transaction, request: Request, result: V) E!void {
         .cancel, .approve => {
             t.retry_at = 0;
         },
+        .ask_again => {
+            if (t.turn != null and eq(t.turn.?.turn_id, request.turn_id)) t.turn.?.not_asking = false;
+            t.retry_at = 0;
+        },
         .approval_text => {
             if (p.get(result, "approval_text") != .string) return failed(tx, request, err("invalid_approval_text"), false);
             if (approvalIs(t, request.turn_id, request.call_id)) t.approval.?.real = p.s(result, "approval_text");
@@ -2845,13 +2892,13 @@ pub fn pump(tx: *h.Transaction) E!void {
                 if (next == .null or (p.num(p.get(turn, "started_at_ms")) orelse 0) >= (p.num(p.get(next, "started_at_ms")) orelse 0)) next = turn;
             }
             if (next != .null) {
-                t.turn = .{ .turn_id = p.s(next, "turn_id"), .status = p.s(next, "status"), .started_at_ms = p.num(p.get(next, "started_at_ms")), .crew = p.get(next, "crew_exchange") == .object };
+                t.turn = .{ .turn_id = p.s(next, "turn_id"), .status = p.s(next, "status"), .started_at_ms = p.num(p.get(next, "started_at_ms")), .crew = p.get(next, "crew_exchange") == .object, .not_asking = p.yes(p.get(next, "not_asking")) };
                 t.events = &.{};
                 t.overlay = &.{};
                 t.after_seq = 0;
                 t.retry_at = 0;
                 t.@"error" = null;
-                try approvalFromTurn(tx, t, next);
+                try approvalFromTurn(tx, t, next, false);
             }
         }
         if (t.followup_dispatch and t.storage_id == null and t.loaded and t.saved.followup != null) {
@@ -3165,7 +3212,7 @@ fn sameTurnView(a: ?m.Turn, b: ?m.Turn) bool {
     if (a == null or b == null) return false;
     const x = a.?;
     const y = b.?;
-    return eq(x.turn_id, y.turn_id) and eq(x.status, y.status) and x.started_at_ms == y.started_at_ms and x.stop_pending == y.stop_pending and x.crew == y.crew;
+    return eq(x.turn_id, y.turn_id) and eq(x.status, y.status) and x.started_at_ms == y.started_at_ms and x.stop_pending == y.stop_pending and x.crew == y.crew and x.not_asking == y.not_asking;
 }
 
 fn sameThreadView(a: Thread, b: Thread) bool {

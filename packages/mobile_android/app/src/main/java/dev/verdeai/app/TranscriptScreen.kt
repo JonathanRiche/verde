@@ -462,6 +462,7 @@ internal fun TranscriptScreen(
         state.thread?.orchestration?.let { AgentsWaitingBar(it, state.thread) { agentsOpen = true } }
         // U1: running background commands stay in view above the composer.
         state.thread?.background_tasks?.takeIf { it.isNotEmpty() }?.let { tasks -> RunningTasksBar(tasks) { jump.target = it } }
+        state.turn?.takeIf { it.not_asking && activeTurn(it.status) }?.let { turn -> NotAskingBar { model.approvals.askAgain(turn.turn_id) } }
         Box(Modifier.fillMaxWidth().keyboardRegion(headerEntry, newestFocus)) {
             CompositionLocalProvider(LocalComposerFocus provides composerFocus) { bottomBar(model, state) }
         }

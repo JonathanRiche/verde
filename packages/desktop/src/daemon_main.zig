@@ -2372,6 +2372,7 @@ test {
     _ = @import("daemon/action_gate.zig");
     _ = @import("daemon/page_yes.zig");
     _ = @import("daemon/tool_yes.zig");
+    _ = @import("daemon/turn_yes.zig");
     _ = @import("daemon/approval_policy.zig");
     _ = @import("daemon/message_senders.zig");
     _ = @import("daemon/crew_exchange.zig");

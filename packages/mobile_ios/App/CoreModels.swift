@@ -885,6 +885,7 @@ struct ChatTurn: Codable {
     var `elapsed_ms`: Int64 = 0
     var `stop_pending`: Bool = false
     var `crew`: Bool = false
+    var `not_asking`: Bool = false
 }
 
 extension ChatTurn {
@@ -896,6 +897,7 @@ extension ChatTurn {
         case `elapsed_ms`
         case `stop_pending`
         case `crew`
+        case `not_asking`
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -916,6 +918,9 @@ extension ChatTurn {
         if !c.contains(.`crew`) { self.`crew` = false } else {
         self.`crew` = try c.decode(Bool.self, forKey: .`crew`)
         }
+        if !c.contains(.`not_asking`) { self.`not_asking` = false } else {
+        self.`not_asking` = try c.decode(Bool.self, forKey: .`not_asking`)
+        }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -926,6 +931,33 @@ extension ChatTurn {
         try c.encode(self.`elapsed_ms`, forKey: .`elapsed_ms`)
         try c.encode(self.`stop_pending`, forKey: .`stop_pending`)
         try c.encode(self.`crew`, forKey: .`crew`)
+        try c.encode(self.`not_asking`, forKey: .`not_asking`)
+    }
+}
+
+struct ChatApprovalRequestRest: Codable {
+    var `label`: String
+    var `text`: String
+    var `offer`: String
+}
+
+extension ChatApprovalRequestRest {
+    private enum CodingKeys: String, CodingKey {
+        case `label`
+        case `text`
+        case `offer`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`label` = try c.decode(String.self, forKey: .`label`)
+        self.`text` = try c.decode(String.self, forKey: .`text`)
+        self.`offer` = try c.decode(String.self, forKey: .`offer`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`label`, forKey: .`label`)
+        try c.encode(self.`text`, forKey: .`text`)
+        try c.encode(self.`offer`, forKey: .`offer`)
     }
 }
 
@@ -938,6 +970,7 @@ struct ChatApprovalRequest: Codable {
     var `says`: String? = nil
     var `notes`: [String] = []
     var `warnings`: [String] = []
+    var `rest`: ChatApprovalRequestRest? = nil
 }
 
 extension ChatApprovalRequest {
@@ -950,6 +983,7 @@ extension ChatApprovalRequest {
         case `says`
         case `notes`
         case `warnings`
+        case `rest`
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -973,6 +1007,9 @@ extension ChatApprovalRequest {
         if !c.contains(.`warnings`) { self.`warnings` = [] } else {
         self.`warnings` = try c.decode([String].self, forKey: .`warnings`)
         }
+        if !c.contains(.`rest`) { self.`rest` = nil } else {
+        self.`rest` = try c.decodeIfPresent(ChatApprovalRequestRest.self, forKey: .`rest`)
+        }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -984,6 +1021,7 @@ extension ChatApprovalRequest {
         try c.encode(self.`says`, forKey: .`says`)
         try c.encode(self.`notes`, forKey: .`notes`)
         try c.encode(self.`warnings`, forKey: .`warnings`)
+        try c.encode(self.`rest`, forKey: .`rest`)
     }
 }
 
@@ -2337,6 +2375,7 @@ enum Event: Codable {
     case `composer_reply`(EventComposerReply)
     case `send`(EventSend)
     case `turn_cancel`(EventTurnCancel)
+    case `turn_ask_again`(EventTurnAskAgain)
     case `followup_submit`(EventFollowupSubmit)
     case `followup_retry`(EventFollowupRetry)
     case `followup_send_again`(EventFollowupSendAgain)
@@ -2490,6 +2529,7 @@ enum Event: Codable {
         case "composer_reply": self = .`composer_reply`(try EventComposerReply(from: decoder))
         case "send": self = .`send`(try EventSend(from: decoder))
         case "turn_cancel": self = .`turn_cancel`(try EventTurnCancel(from: decoder))
+        case "turn_ask_again": self = .`turn_ask_again`(try EventTurnAskAgain(from: decoder))
         case "followup_submit": self = .`followup_submit`(try EventFollowupSubmit(from: decoder))
         case "followup_retry": self = .`followup_retry`(try EventFollowupRetry(from: decoder))
         case "followup_send_again": self = .`followup_send_again`(try EventFollowupSendAgain(from: decoder))
@@ -2644,6 +2684,7 @@ enum Event: Codable {
         case .`composer_reply`(let value): try value.encode(to: encoder)
         case .`send`(let value): try value.encode(to: encoder)
         case .`turn_cancel`(let value): try value.encode(to: encoder)
+        case .`turn_ask_again`(let value): try value.encode(to: encoder)
         case .`followup_submit`(let value): try value.encode(to: encoder)
         case .`followup_retry`(let value): try value.encode(to: encoder)
         case .`followup_send_again`(let value): try value.encode(to: encoder)
@@ -4481,6 +4522,52 @@ extension EventTurnCancel {
     }
 }
 
+struct EventTurnAskAgain: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `intent_id`: String
+    var `workspace_id`: String
+    var `thread_id`: String
+    var `turn_id`: String
+}
+
+extension EventTurnAskAgain {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `intent_id`
+        case `workspace_id`
+        case `thread_id`
+        case `turn_id`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
+        self.`workspace_id` = try c.decode(String.self, forKey: .`workspace_id`)
+        self.`thread_id` = try c.decode(String.self, forKey: .`thread_id`)
+        self.`turn_id` = try c.decode(String.self, forKey: .`turn_id`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`intent_id`, forKey: .`intent_id`)
+        try c.encode(self.`workspace_id`, forKey: .`workspace_id`)
+        try c.encode(self.`thread_id`, forKey: .`thread_id`)
+        try c.encode(self.`turn_id`, forKey: .`turn_id`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("turn_ask_again", forKey: .type)
+    }
+}
+
 enum EventFollowupSubmitKind: String, Codable {
     case `queue`
     case `steer`
@@ -4783,6 +4870,7 @@ extension EventFollowupCancel {
 enum EventApprovalDecideDecision: String, Codable {
     case `approve`
     case `deny`
+    case `approve_rest`
 }
 
 struct EventApprovalDecide: Codable {

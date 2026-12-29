@@ -438,6 +438,7 @@ pub const RUNTIME_CAPABILITY_NAMES_BASE = [_][]const u8{
     PROVIDERS_USAGE_CAPABILITY,
     PROVIDER_TRIAGE_CAPABILITY,
     CHAT_HELD_SUPERVISED_CAPABILITY,
+    CHAT_ALLOW_REST_CAPABILITY,
 };
 
 /// Complete current-daemon feature set when the durable store is attached.
@@ -479,6 +480,9 @@ pub const RUNTIME_CAPABILITY_NAMES = RUNTIME_CAPABILITY_NAMES_BASE ++
 
 /// `providers.usage`: per-provider plan limits read without a model turn.
 pub const PROVIDERS_USAGE_CAPABILITY: []const u8 = "providers.usage.v1";
+/// `chat.turn.allow_rest` and `chat.turn.ask_again`: allow covered Claude
+/// actions for the rest of one supervised turn.
+pub const CHAT_ALLOW_REST_CAPABILITY: []const u8 = "chat.turn.allow_rest.v1";
 /// `provider.triage.run`: one turn-less prompt on the default provider, used
 /// by `verde bug-report`.
 pub const PROVIDER_TRIAGE_CAPABILITY: []const u8 = "provider.triage.v1";

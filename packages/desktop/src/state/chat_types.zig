@@ -721,6 +721,17 @@ pub const ChatThread = struct {
         return self.send_state.status == .pending;
     }
 
+    pub fn isNotAskingForUi(self: *const ChatThread) bool {
+        if (self.pinnedRuntimeRoute()) |pinned| {
+            if (!std.mem.eql(u8, pinned.profile_id, LOCAL_RUNTIME_PROFILE_ID) and pinned.runtime_id != null) {
+                return false;
+            }
+        }
+        if (!self.send_state.mutex.tryLock()) return false;
+        defer self.send_state.mutex.unlock();
+        return self.send_state.status == .pending and self.send_state.not_asking;
+    }
+
     /// Activity state consumed by provider-neutral pane chrome and the ACTIVE
     /// cluster. Pending approvals need user action (`.waiting`), while running
     /// background tasks are passive `.background` work (never amber).
@@ -1082,6 +1093,8 @@ pub const SendState = struct {
     /// later per-edit lifecycle deltas must not replace it.
     pending_diff_has_turn_snapshot: bool = false,
     pending_approval: ?PendingApproval = null,
+    /// True while the daemon turn has "Allow the rest of this turn" active.
+    not_asking: bool = false,
     ui_revision: u64 = 0,
     polled_ui_revision: u64 = 0,
     /// Whole-second elapsed value last reported to the UI poll loop for the
@@ -1193,6 +1206,7 @@ pub const PendingApproval = struct {
 pub const ApprovalParts = struct {
     refs: std.atomic.Value(usize) = .init(1),
     parsed: std.json.Parsed(provider_types.ApprovalView),
+    rest: ?std.json.Parsed(provider_types.ApprovalRestOffer) = null,
 
     /// Null when the daemon sent none, or one this version can't read.
     pub fn read(value: ?std.json.Value) ?*ApprovalParts {
@@ -1200,11 +1214,22 @@ pub const ApprovalParts = struct {
         if (object != .object) return null;
         const page = std.heap.page_allocator;
         const parsed = std.json.parseFromValue(provider_types.ApprovalView, page, object, .{ .ignore_unknown_fields = true }) catch return null;
+        var rest: ?std.json.Parsed(provider_types.ApprovalRestOffer) = null;
+        if (object.object.get("rest")) |rest_val| if (rest_val == .object) {
+            if (std.json.parseFromValue(provider_types.ApprovalRestOffer, page, rest_val, .{ .ignore_unknown_fields = true })) |parsed_rest| {
+                if (parsed_rest.value.label.len > 0 and parsed_rest.value.text.len > 0 and parsed_rest.value.offer.len > 0) {
+                    rest = parsed_rest;
+                } else {
+                    parsed_rest.deinit();
+                }
+            } else |_| {}
+        };
         const self = page.create(ApprovalParts) catch {
+            if (rest) |r| r.deinit();
             parsed.deinit();
             return null;
         };
-        self.* = .{ .parsed = parsed };
+        self.* = .{ .parsed = parsed, .rest = rest };
         return self;
     }
 
@@ -1215,12 +1240,17 @@ pub const ApprovalParts = struct {
 
     pub fn release(self: *ApprovalParts) void {
         if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+        if (self.rest) |r| r.deinit();
         self.parsed.deinit();
         std.heap.page_allocator.destroy(self);
     }
 
     pub fn view(self: *const ApprovalParts) *const provider_types.ApprovalView {
         return &self.parsed.value;
+    }
+
+    pub fn restOffer(self: *const ApprovalParts) ?provider_types.ApprovalRestOffer {
+        return if (self.rest) |r| r.value else null;
     }
 };
 
@@ -1231,6 +1261,8 @@ pub const ApprovalAnswer = enum {
     queued,
     /// That request is no longer the one waiting. Nothing was answered.
     gone,
+    /// Pressed within the accidental-click guard window; try again shortly.
+    too_early,
     failed,
 
     /// What the person is told where they answered.
@@ -1238,6 +1270,7 @@ pub const ApprovalAnswer = enum {
         return switch (self) {
             .sent, .queued => null,
             .gone => provider_types.APPROVAL_GONE,
+            .too_early => "Wait a moment before allowing the rest of this turn.",
             .failed => "Failed to send approval decision. Try again.",
         };
     }

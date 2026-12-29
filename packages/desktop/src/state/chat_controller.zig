@@ -850,7 +850,22 @@ pub fn syncDaemonPendingApprovalLocked(send_state: *SendState, approval_value: s
     if (send_state.pending_approval) |current| {
         if (std.mem.eql(u8, current.call_id, call_id) and
             std.mem.eql(u8, current.title, title) and
-            std.mem.eql(u8, current.body, body)) return false;
+            std.mem.eql(u8, current.body, body))
+        {
+            // Keep an existing `rest` offer across `chat.turn.list` polls, and
+            // adopt one when a `chat.turn.tail` with `wants_rest: true` arrives.
+            if (current.request == null or current.request.?.restOffer() == null) {
+                if (chat_types.ApprovalParts.read(approval_value.object.get("request"))) |parts| {
+                    if (parts.restOffer() != null) {
+                        if (current.request) |old| old.release();
+                        send_state.pending_approval.?.request = parts;
+                        return true;
+                    }
+                    parts.release();
+                }
+            }
+            return false;
+        }
     }
 
     const owned_call_id = try page_alloc.dupe(u8, call_id);
@@ -4739,6 +4754,35 @@ pub fn approveDaemonChatTurn(self: anytype, turn_id: []const u8, call_id: []cons
     try ensureJsonRpcOk(self.allocator, response);
 }
 
+pub fn allowRestDaemonChatTurn(self: anytype, turn_id: []const u8, call_id: []const u8, offer: []const u8) !void {
+    const response = try daemon_client.requestAlloc(self.allocator, self.storage.pref_path, "chat.turn.allow_rest", .{
+        .turn_id = turn_id,
+        .call_id = call_id,
+        .offer = offer,
+    }, 4);
+    defer self.allocator.free(response);
+    if (approvalErrorCode(self.allocator, response, "too_early")) return error.TooEarly;
+    if (approvalGone(self.allocator, response)) return error.ApprovalGone;
+    try ensureJsonRpcOk(self.allocator, response);
+}
+
+pub fn askAgainDaemonChatTurn(self: anytype, turn_id: []const u8) !void {
+    const response = try daemon_client.requestAlloc(self.allocator, self.storage.pref_path, "chat.turn.ask_again", .{
+        .turn_id = turn_id,
+    }, 4);
+    defer self.allocator.free(response);
+    try ensureJsonRpcOk(self.allocator, response);
+}
+
+fn approvalErrorCode(allocator: std.mem.Allocator, response: []const u8, expected: []const u8) bool {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, response, .{}) catch return false;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    const err = parsed.value.object.get("error") orelse return false;
+    if (err != .object) return false;
+    return std.mem.eql(u8, jsonValueString(err.object.get("code") orelse .null) orelse "", expected);
+}
+
 /// The daemon refused an answer because that request is no longer the one waiting.
 fn approvalGone(allocator: std.mem.Allocator, response: []const u8) bool {
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, response, .{}) catch return false;
@@ -6425,6 +6469,7 @@ fn daemonTailWorkerMain(connection: *daemon_client.ReusableRequestConnection, ar
             .after_seq = args.after_seq,
             .max_bytes = DAEMON_CHAT_TAIL_PAGE_BYTES,
             .wait_ms = DAEMON_CHAT_TAIL_WAIT_MS,
+            .wants_rest = true,
         },
         2,
         args.response_buffer,
@@ -7083,6 +7128,11 @@ pub fn applyDaemonChatTurnTailValue(self: anytype, thread: *ChatThread, root: st
     if (result.object.get("pending_approval")) |approval_value| {
         if (try syncDaemonPendingApprovalLocked(send_state, approval_value)) changed = true;
     }
+    const next_not_asking = if (result.object.get("not_asking")) |v| (v == .bool and v.bool) else false;
+    if (send_state.not_asking != next_not_asking) {
+        send_state.not_asking = next_not_asking;
+        changed = true;
+    }
     // The daemon titles the opening prompt while the reply streams, then may
     // refine it at completion, so adopt a durable title from any page.
     if (jsonValueString(result.object.get("generated_title") orelse .null)) |generated_title| {
@@ -7492,6 +7542,7 @@ pub fn pollThreadSend(self: anytype, project_index: usize, thread_index: usize, 
             send_state.pending_diff_files = .empty;
             send_state.pending_diff_has_turn_snapshot = false;
             freePendingApprovalLocked(std.heap.page_allocator, &send_state.pending_approval);
+            send_state.not_asking = false;
             send_state.approval_decision = null;
             send_state.provider = null;
             send_state.started_at_ms = 0;
@@ -7523,6 +7574,7 @@ pub fn pollThreadSend(self: anytype, project_index: usize, thread_index: usize, 
             send_state.pending_diff_files = .empty;
             send_state.pending_diff_has_turn_snapshot = false;
             freePendingApprovalLocked(std.heap.page_allocator, &send_state.pending_approval);
+            send_state.not_asking = false;
             send_state.approval_decision = null;
             send_state.provider = null;
             send_state.started_at_ms = 0;
@@ -7554,6 +7606,7 @@ pub fn pollThreadSend(self: anytype, project_index: usize, thread_index: usize, 
             send_state.pending_diff_files = .empty;
             send_state.pending_diff_has_turn_snapshot = false;
             freePendingApprovalLocked(std.heap.page_allocator, &send_state.pending_approval);
+            send_state.not_asking = false;
             send_state.approval_decision = null;
             send_state.provider = null;
             send_state.started_at_ms = 0;
@@ -11931,6 +11984,90 @@ pub fn approvalKeyLocked(thread: *const ChatThread) ?u64 {
     return hash.final();
 }
 
+/// Allows covered Claude actions for the rest of this turn, bound to `expected`.
+pub fn allowRestApproval(self: anytype, thread: *ChatThread, expected: u64) chat_types.ApprovalAnswer {
+    const send_state = thread.send_state;
+    send_state.mutex.lock();
+    if (approvalKeyLocked(thread) != expected) {
+        send_state.mutex.unlock();
+        return .gone;
+    }
+    if (!send_state.daemon_owned or threadUsesRemoteRuntime(thread)) {
+        send_state.mutex.unlock();
+        return .gone;
+    }
+    const rest_offer = if (send_state.pending_approval) |approval|
+        if (approval.request) |req| req.restOffer() else null
+    else
+        null;
+    const offer_str = if (rest_offer) |r| r.offer else {
+        send_state.mutex.unlock();
+        return .gone;
+    };
+    const turn_id = if (send_state.daemon_turn_id) |tid| self.allocator.dupe(u8, tid) catch null else null;
+    const call_id = if (send_state.pending_approval) |approval| self.allocator.dupe(u8, approval.call_id) catch null else null;
+    const offer = self.allocator.dupe(u8, offer_str) catch null;
+    send_state.mutex.unlock();
+    defer if (turn_id) |v| self.allocator.free(v);
+    defer if (call_id) |v| self.allocator.free(v);
+    defer if (offer) |v| self.allocator.free(v);
+    if (turn_id == null or call_id == null or offer == null) return .failed;
+
+    allowRestDaemonChatTurn(self, turn_id.?, call_id.?, offer.?) catch |err| {
+        if (err == error.TooEarly) return .too_early;
+        log.warn("failed to allow rest of daemon chat turn: {s}", .{@errorName(err)});
+        const answer: chat_types.ApprovalAnswer = if (err == error.ApprovalGone) .gone else .failed;
+        send_state.mutex.lock();
+        setControlFailureLocked(send_state, answer.failure().?);
+        send_state.mutex.unlock();
+        return answer;
+    };
+    send_state.mutex.lock();
+    defer send_state.mutex.unlock();
+    clearControlFailureLocked(send_state);
+    send_state.not_asking = true;
+    if (send_state.pending_approval) |current| {
+        if (std.mem.eql(u8, current.call_id, call_id.?)) _ = resolveApprovalLocked(send_state, .approve);
+    }
+    send_state.ui_revision +%= 1;
+    return .sent;
+}
+
+/// Turns asking back on immediately for the thread's active local turn.
+/// Chats pinned to a remote computer do not show the bar and are left unchanged.
+pub fn askAgainForThread(self: anytype, thread: *ChatThread) void {
+    const send_state = thread.send_state;
+    send_state.mutex.lock();
+    if (threadUsesRemoteRuntime(thread)) {
+        send_state.mutex.unlock();
+        return;
+    }
+    const active_turn_id = if (send_state.status == .pending and send_state.not_asking and send_state.daemon_owned)
+        if (send_state.daemon_turn_id) |tid| self.allocator.dupe(u8, tid) catch null else null
+    else
+        null;
+    if (active_turn_id == null) {
+        // Local-only fallback only when no daemon owns this turn.
+        if (!send_state.daemon_owned and send_state.not_asking) {
+            send_state.not_asking = false;
+            send_state.ui_revision +%= 1;
+        }
+        send_state.mutex.unlock();
+        return;
+    }
+    send_state.mutex.unlock();
+    defer self.allocator.free(active_turn_id.?);
+
+    askAgainDaemonChatTurn(self, active_turn_id.?) catch |err| {
+        log.warn("failed to ask again for daemon chat turn: {s}", .{@errorName(err)});
+        return;
+    };
+    send_state.mutex.lock();
+    defer send_state.mutex.unlock();
+    send_state.not_asking = false;
+    send_state.ui_revision +%= 1;
+}
+
 /// Answers the request `expected` names, and only while it is the one waiting.
 pub fn answerApproval(self: anytype, thread: *ChatThread, decision: provider_types.ApprovalDecision, expected: u64) chat_types.ApprovalAnswer {
     const send_state = thread.send_state;
@@ -12174,4 +12311,27 @@ pub fn applySendFailure(
     });
     thread.touch();
     if (persist_projection) self.markDirty();
+}
+
+test "allow_rest: remote-host chat hides not-asking bar and ignores local ask-again" {
+    const allocator = std.testing.allocator;
+    const Fake = struct {
+        allocator: std.mem.Allocator,
+        storage: struct { pref_path: []const u8 = "/nonexistent-allow-rest-remote" } = .{},
+    };
+    var fake: Fake = .{ .allocator = allocator };
+    var thread = try ChatThread.init(allocator, "Remote");
+    defer thread.deinit(allocator);
+    _ = try thread.selectRuntimeRoute(allocator, .{ .profile_id = "other-computer", .repository_id = "repo-1" });
+    try thread.pinRuntimeRoute(allocator, "0123456789abcdef0123456789abcdef");
+    try std.testing.expect(threadUsesRemoteRuntime(&thread));
+
+    thread.send_state.status = .pending;
+    thread.send_state.daemon_owned = true;
+    thread.send_state.daemon_turn_id = try std.heap.page_allocator.dupe(u8, "turn-1");
+    thread.send_state.not_asking = true;
+
+    try std.testing.expect(!thread.isNotAskingForUi());
+    askAgainForThread(&fake, &thread);
+    try std.testing.expect(thread.send_state.not_asking);
 }

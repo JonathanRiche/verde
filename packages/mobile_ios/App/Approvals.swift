@@ -8,10 +8,16 @@ import Observation
  * state so notification actions (I-08) can reuse them. Request bodies are never logged.
  */
 
-/// The daemon only supports a one-off allow or deny per request (`chat.turn.approve`).
+/// One approval choice for a request (`chat.turn.approve`, or `chat.turn.allow_rest` for `.approveRest`).
 enum ApprovalDecision: Equatable {
-    case approve, deny
-    var wire: EventApprovalDecideDecision { self == .approve ? .approve : .deny }
+    case approve, deny, approveRest
+    var wire: EventApprovalDecideDecision {
+        switch self {
+        case .approve: return .approve
+        case .deny: return .deny
+        case .approveRest: return .approve_rest
+        }
+    }
 }
 
 /// The exact request a decision answers; the core rejects anything but the current turn + call.
@@ -53,6 +59,20 @@ func decideApproval(host: CoreHost, target: ApprovalTarget, decision: ApprovalDe
         try await host.send(.approval_decide(EventApprovalDecide(now_ms: 0, wall_time_ms: 0, intent_id: intentID,
             workspace_id: target.workspaceID, thread_id: target.threadID, turn_id: target.turnID,
             call_id: target.callID, decision: decision.wire)))
+        return .sent(intentID)
+    } catch CoreBridgeError.rejected {
+        return .rejected
+    } catch {
+        return .failed
+    }
+}
+
+/// Tells the host to start asking before actions again for `turnID`.
+func askAgainTurn(host: CoreHost, workspaceID: String, threadID: String, turnID: String,
+                  intentID: String = UUID().uuidString) async -> DecideResult {
+    do {
+        try await host.send(.turn_ask_again(EventTurnAskAgain(now_ms: 0, wall_time_ms: 0, intent_id: intentID,
+            workspace_id: workspaceID, thread_id: threadID, turn_id: turnID)))
         return .sent(intentID)
     } catch CoreBridgeError.rejected {
         return .rejected
@@ -123,7 +143,7 @@ enum ApprovalPhase: Equatable {
     case sent(ApprovalDecision?)
     /// The request is no longer current — answered on another device or expired.
     case stale
-    case failed(ApprovalDecision?, uncertain: Bool)
+    case failed(ApprovalDecision?, uncertain: Bool, message: String? = nil)
 
     var canDecide: Bool {
         switch self {
@@ -135,13 +155,19 @@ enum ApprovalPhase: Equatable {
     var isSent: Bool { if case .sent = self { return true }; return false }
 }
 
+private func tooEarlyMessage(_ error: LocalError?) -> String? {
+    guard let error, error.rpc_code == "too_early" else { return nil }
+    let trimmed = error.message.trimmingCharacters(in: .whitespacesAndNewlines)
+    return trimmed.isEmpty ? nil : trimmed
+}
+
 /// Pure merge of the core's resolution with this phone's in-flight decision.
 func approvalPhase(_ approval: ChatApproval, _ local: LocalDecision?) -> ApprovalPhase {
     let mine = local?.key == approval.key ? local : nil
     if mine?.state == .stale { return .stale }
     switch approval.resolution {
     case "failed":
-        return staleApprovalError(approval.error) ? .stale : .failed(mine?.decision, uncertain: approval.error?.delivery == "uncertain")
+        return staleApprovalError(approval.error) ? .stale : .failed(mine?.decision, uncertain: approval.error?.delivery == "uncertain", message: tooEarlyMessage(approval.error))
     case "pending":
         return mine?.state == .sent ? .sent(mine?.decision) : .sending(mine?.decision)
     default:
@@ -149,7 +175,7 @@ func approvalPhase(_ approval: ChatApproval, _ local: LocalDecision?) -> Approva
         switch mine.state {
         case .sending: return .sending(mine.decision)
         case .sent: return .sent(mine.decision)
-        case .failed: return .failed(mine.decision, uncertain: mine.error?.delivery == "uncertain")
+        case .failed: return .failed(mine.decision, uncertain: mine.error?.delivery == "uncertain", message: tooEarlyMessage(mine.error))
         case .stale: return .stale
         }
     }
@@ -184,14 +210,15 @@ func phaseText(_ phase: ApprovalPhase) -> String? {
     case .idle: return nil
     case .sending(let decision):
         switch decision {
-        case .approve: return "Sending your approval…"
+        case .approve, .approveRest: return "Sending your approval…"
         case .deny: return "Sending your denial…"
         case nil: return "Sending your decision…"
         }
     case .sent(let decision):
         return decision == .deny ? "Denied — waiting for the agent." : "Approved — waiting for the agent to continue."
     case .stale: return approvalGone
-    case .failed(_, let uncertain):
+    case .failed(_, let uncertain, let message):
+        if let message { return message }
         return uncertain ? "Couldn't confirm your decision reached the host. Try again." : "Couldn't send your decision. Try again."
     }
 }
@@ -200,7 +227,7 @@ func phaseText(_ phase: ApprovalPhase) -> String? {
 enum ApprovalFeedback: Equatable { case confirm, reject }
 
 /// The haptic for a tap that sent `decision`.
-func tapFeedback(_ decision: ApprovalDecision) -> ApprovalFeedback { decision == .approve ? .confirm : .reject }
+func tapFeedback(_ decision: ApprovalDecision) -> ApprovalFeedback { decision == .deny ? .reject : .confirm }
 
 /// A failure or confirmation the user didn't just cause (e.g. a retried send) is still felt once.
 func phaseFeedback(from previous: ApprovalPhase, to next: ApprovalPhase) -> ApprovalFeedback? {
@@ -276,7 +303,7 @@ final class ApprovalController {
         guard last?.key == key else {
             if local?.key == key { local = nil }
             switch state {
-            case .sent: show(decision == .approve ? .approved : .denied)
+            case .sent: show(decision == .deny ? .denied : .approved)
             case .stale: show(.refused)
             default: show(.unconfirmed)
             }
@@ -307,7 +334,7 @@ final class ApprovalController {
         if mine?.state == .sending { return }
         let result: ApprovalOutcome
         if let mine, mine.state == .sent {
-            result = mine.decision == .approve ? .approved : .denied
+            result = mine.decision == .deny ? .denied : .approved
         } else if mine?.state == .stale {
             result = .refused
         } else if let turn = view.turn, activeTurn(turn.status), turn.turn_id == previous.turn_id {
@@ -351,6 +378,14 @@ final class ApprovalController {
             }
         }
         return true
+    }
+
+    /// Turns off "Not asking" immediately for `turnID`, without confirmation.
+    func askAgain(turnID: String) {
+        guard let host = host() else { return }
+        let ws = workspaceID
+        let tid = threadID
+        Task { _ = await askAgainTurn(host: host, workspaceID: ws, threadID: tid, turnID: turnID) }
     }
 
     /// The real text, for Copy: what a card shows can be marked or cut. Nil when it can't be had.

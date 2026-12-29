@@ -67,6 +67,7 @@ const request_caller = @import("../daemon/request_caller.zig");
 const action_gate = @import("../daemon/action_gate.zig");
 const page_yes = @import("../daemon/page_yes.zig");
 const tool_yes = @import("../daemon/tool_yes.zig");
+const turn_yes = @import("../daemon/turn_yes.zig");
 const chat_keys = @import("../daemon/chat_keys.zig");
 const codex_chat_keys = @import("../providers/codex_chat_keys.zig");
 const codex_conversations = @import("../providers/codex_conversations.zig");
@@ -1897,6 +1898,16 @@ const PendingApproval = struct {
     looked_at_ms: ?i64 = null,
     /// What a yes opens besides the call that asked. In `arena`.
     gives: ?Gives = null,
+    /// Rule verdict from `turn_yes.check`, computed before taking the turn lock.
+    covered: bool = false,
+    /// Why `turn_yes.check` still asks when `covered` is false.
+    reason: ?turn_yes.Reason = null,
+    /// Random one-time token for "Allow the rest of this turn", null without a button. Never logged.
+    offer: ?[]u8 = null,
+    /// Set once `chat.turn.allow_rest` answered this card.
+    allowed_rest: bool = false,
+    /// Monotonic time when this card became the shown card (accidental-click guard).
+    shown_at_ms: i64 = 0,
 
     fn unwatched(self: *const PendingApproval, now_ms: i64) bool {
         return now_ms - (self.looked_at_ms orelse return false) >= APPROVAL_UNWATCHED_MS;
@@ -1906,6 +1917,7 @@ const PendingApproval = struct {
         allocator.free(self.call_id);
         allocator.free(self.title);
         allocator.free(self.body);
+        if (self.offer) |offer| allocator.free(offer);
         if (self.arena) |*arena| arena.deinit();
     }
 };
@@ -2441,6 +2453,10 @@ const ChatTurn = struct {
     requests_yes: std.ArrayList(struct { digest: tool_yes.Digest, at_ms: i64 }) = .empty,
     /// `here`: the card said which of the daemon's own terminals it is.
     enter_yes: ?struct { terminal: []u8, here: bool, at_ms: i64 } = null,
+    /// Saved access level at the press of "Allow the rest of this turn". While
+    /// non-null, covered Claude actions in this turn run without asking. Never
+    /// saved to disk.
+    rest_yes: ?access_level.Level = null,
     /// Ids of questions that such a yes answered before they were shown, until
     /// their calls look.
     answered_by_site: std.ArrayList([]u8) = .empty,
@@ -2583,8 +2599,14 @@ const ChatTurn = struct {
 
     fn showApproval(self: *ChatTurn, asked: PendingApproval) void {
         self.pending_approval = asked;
+        if (self.rest_yes != null) {
+            if (self.pending_approval) |*shown| {
+                appendRestReasonNote(shown);
+            }
+        }
+        self.pending_approval.?.shown_at_ms = monotonicNowMs();
         self.status = .waiting_approval;
-        self.appendStringEvent(self.allocator, "approval_requested", "call_id", asked.call_id);
+        self.appendStringEvent(self.allocator, "approval_requested", "call_id", self.pending_approval.?.call_id);
     }
 
     /// Takes a request out, for the caller to free. In the same moment the next
@@ -2614,7 +2636,44 @@ const ChatTurn = struct {
         self.answered_by_site.clearRetainingCapacity();
         self.page_yes.clear(self.allocator);
         self.requests_yes.clearRetainingCapacity();
+        self.rest_yes = null;
         self.dropEnter();
+    }
+
+    /// Ends "Allow the rest of this turn" on this turn. When `reason` is set
+    /// (any end before the turn itself finishes), writes a visible line into
+    /// the chat. Turn mutex held.
+    fn endRest(self: *ChatTurn, reason: ?[]const u8) void {
+        if (self.rest_yes == null) return;
+        self.rest_yes = null;
+        if (reason) |why| {
+            var arena_state: std.heap.ArenaAllocator = .init(self.allocator);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            const body = std.fmt.allocPrint(arena, "Verde asks again: {s}.", .{why}) catch return;
+            const payload = std.json.Stringify.valueAlloc(arena, .{ .title = "Asking again", .body = body }, .{}) catch return;
+            self.appendEvent(self.allocator, "message", payload);
+        }
+    }
+
+    /// Activates "Allow the rest of this turn" under the turn lock, records
+    /// the visible line, and approves waiting cards that pass the rule.
+    fn rememberRestYes(self: *ChatTurn, saved_level: access_level.Level) void {
+        self.rest_yes = saved_level;
+        self.appendEvent(self.allocator, "message", REST_ALLOWED_EVENT);
+        var index: usize = 0;
+        while (index < self.later_approvals.items.len) {
+            const item = &self.later_approvals.items[index];
+            if (!item.covered or tool_yes.isOwn(item.call_id)) {
+                index += 1;
+                continue;
+            }
+            self.answered_by_site.ensureUnusedCapacity(self.allocator, 1) catch return;
+            const id = self.allocator.dupe(u8, item.call_id) catch return;
+            self.answered_by_site.appendAssumeCapacity(id);
+            var answered = self.later_approvals.orderedRemove(index);
+            answered.deinit(self.allocator);
+        }
     }
 
     /// The person said yes. Without room to remember it the next call asks again.
@@ -3426,6 +3485,8 @@ pub const Daemon = struct {
     test_force_chat_stub: bool = false,
     /// Test-only: fail worker spawn in `chatTurnStartResponseUnruled`.
     test_fail_turn_spawn: bool = false,
+    /// Accidental-click guard for `chat.turn.allow_rest` after a card appears.
+    rest_guard_ms: i64 = REST_GUARD_MS,
     /// This computer's gateways. lockDaemon.
     gateways: action_gate.Gateways = .{},
     /// `SideRun`s under way. lockDaemon.
@@ -4073,6 +4134,7 @@ pub const Daemon = struct {
         service.mutex.unlock();
         self.endKeysOfDeletedChats(service);
         noteLoweredChats(self, service);
+        checkChangedRestAccess(self, service);
         return try okValueResponse(self.allocator, envelope.id, write_result);
     }
 
@@ -4142,7 +4204,9 @@ pub const Daemon = struct {
             if (!try reportsForOwnChat(self, parsed.arena.allocator(), marks, reported)) return try errorResponseAlloc(self.allocator, id_value, access_level.REFUSAL_CODE, REPORT_REFUSAL);
         };
         // Any mark makes an answer an agent's, here and where it is passed on to.
-        if (agent != null and params == .object and std.mem.eql(u8, method, "chat.turn.approve") and !approval_policy.fromAgent(params.object))
+        if (agent != null and params == .object and
+            (std.mem.eql(u8, method, "chat.turn.approve") or std.mem.eql(u8, method, "chat.turn.allow_rest") or std.mem.eql(u8, method, "chat.turn.ask_again")) and
+            !approval_policy.fromAgent(params.object))
             try params.object.put(parsed.arena.allocator(), "via_agent", .{ .bool = true });
         if (try limitedDeviceRefusal(self, parsed.arena.allocator(), id_value, method, &params)) |refusal| return refusal;
 
@@ -4368,6 +4432,8 @@ pub const Daemon = struct {
         if (std.mem.eql(u8, method, "chat.turn.list")) return try self.chatTurnListResponse(id_value, params);
         if (std.mem.eql(u8, method, "chat.turn.tail")) return try self.chatTurnTailResponse(id_value, params);
         if (std.mem.eql(u8, method, "chat.turn.approve")) return try self.chatTurnApproveResponse(id_value, params);
+        if (std.mem.eql(u8, method, "chat.turn.allow_rest")) return try self.chatTurnAllowRestResponse(id_value, params);
+        if (std.mem.eql(u8, method, "chat.turn.ask_again")) return try self.chatTurnAskAgainResponse(id_value, params);
         if (std.mem.eql(u8, method, "chat.turn.mid_task_reply")) return try self.midTaskReplyResponse(id_value, params);
         if (std.mem.eql(u8, method, "chat.turn.steer")) return try self.chatTurnSteerResponse(id_value, params);
         if (std.mem.eql(u8, method, "chat.followup")) return try self.chatFollowupResponse(id_value, params);
@@ -7098,10 +7164,12 @@ pub const Daemon = struct {
             .snapshot_replace => {
                 self.endKeysOfDeletedChats(service);
                 noteLoweredChats(self, service);
+                checkChangedRestAccess(self, service);
             },
             .thread_upsert => |request| {
                 if (unclear_start) self.noteUnclearStart(request.workspace_id, request.thread.local_thread_id);
                 noteLoweredChats(self, service);
+                checkChangedRestAccess(self, service);
             },
             // It is another chat now, and must be given its own key.
             .thread_move => |request| {
@@ -7195,6 +7263,7 @@ pub const Daemon = struct {
         var entries: std.ArrayList(changes_protocol.ChangeEntry) = .empty;
         var next_cursor: u64 = 0;
         var floor_seq: u64 = 0;
+
         park_loop: while (true) {
             // Missed-wake protocol: load the signal word BEFORE the window
             // read. An append bumps it only AFTER releasing the leaf lock, so
@@ -10852,6 +10921,7 @@ pub const Daemon = struct {
             return response;
         }
         if (settings_revision) |revision| self.appendJournalEntry(.chat_thread, turn.local_thread_id, turn.workspace_id, .{ .store = revision });
+        checkChangedRestAccess(self, service);
         const response = try okValueResponse(self.allocator, id_value, .{ .turn_id = turn.turn_id, .created = false, .queued = true });
         errdefer self.allocator.free(response);
         try prepareQueuedChatTurn(self, turn, params, claim);
@@ -10880,6 +10950,7 @@ pub const Daemon = struct {
 
     fn chatTurnListResponse(self: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
         const workspace_filter = if (params == .object) jsonString(params.object.get("workspace_id") orelse .null) else null;
+        const hide_not_asking = if (params == .object) isMarkedCaller(params.object) else (caller_beside != null);
         var writer: std.Io.Writer.Allocating = .init(self.allocator);
         errdefer writer.deinit();
         var s: std.json.Stringify = .{ .writer = &writer.writer, .options = .{} };
@@ -10894,7 +10965,7 @@ pub const Daemon = struct {
             {
                 lockTurn(turn);
                 defer turn.mutex.unlock();
-                try writeChatTurnSummary(&s, turn, limited_device.isFrom(params));
+                try writeChatTurnSummary(&s, turn, limited_device.isFrom(params), hide_not_asking);
             }
         }
         for (self.queued_agent_prompts.items) |queued| {
@@ -10902,7 +10973,7 @@ pub const Daemon = struct {
             if (workspace_filter) |wanted| if (!std.mem.eql(u8, wanted, turn.workspace_id)) continue;
             lockTurn(turn);
             defer turn.mutex.unlock();
-            try writeChatTurnSummary(&s, turn, limited_device.isFrom(params));
+            try writeChatTurnSummary(&s, turn, limited_device.isFrom(params), hide_not_asking);
         }
         try s.endArray();
         try s.endObject();
@@ -10951,6 +11022,12 @@ pub const Daemon = struct {
             // Otherwise it may be on a paired machine, below.
             self.mutex.unlock();
         }
+
+        var tail_policy_arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer tail_policy_arena.deinit();
+        const wants_rest = jsonBool(params.object.get("wants_rest") orelse .null) orelse false;
+        const allow_rest_offer = wants_rest and (try mayAllowRest(self, tail_policy_arena.allocator(), params.object));
+        const hide_not_asking = isMarkedCaller(params.object);
 
         park_loop: while (true) {
             // Missed-wake protocol: load the signal word BEFORE reading turn
@@ -11002,7 +11079,7 @@ pub const Daemon = struct {
                 var s: std.json.Stringify = .{ .writer = &writer.writer, .options = .{} };
                 try beginOk(&s, id_value);
                 try s.objectField("result");
-                try writeChatTurnTail(self.allocator, &s, turn, after, through_seq, has_more_events, effective_max_bytes, limited_device.isFrom(params));
+                try writeChatTurnTail(self.allocator, &s, turn, after, through_seq, has_more_events, effective_max_bytes, limited_device.isFrom(params), allow_rest_offer, hide_not_asking);
                 try s.endObject();
                 return try writer.toOwnedSlice();
             }
@@ -11114,6 +11191,113 @@ pub const Daemon = struct {
             return try forwardRemoteTurnRpc(self, svc, id_value, task, "chat.turn.approve", params, true);
         }
         return try errorResponseAlloc(self.allocator, id_value, "not_found", headless.provider_types.APPROVAL_GONE);
+    }
+
+    fn chatTurnAllowRestResponse(self: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
+        if (params != .object) return try errorResponseAlloc(self.allocator, id_value, "invalid_params", "params must be an object");
+        var policy_arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer policy_arena.deinit();
+        if (!try mayAllowRest(self, policy_arena.allocator(), params.object)) {
+            return try errorResponseAlloc(self.allocator, id_value, approval_policy.REFUSAL_CODE, ALLOW_REST_REFUSAL);
+        }
+        const turn_id = jsonString(params.object.get("turn_id") orelse .null) orelse return try errorResponseAlloc(self.allocator, id_value, "invalid_params", "missing turn_id");
+        const call_id = jsonString(params.object.get("call_id") orelse .null) orelse return try errorResponseAlloc(self.allocator, id_value, "invalid_params", "missing call_id");
+        const offer = jsonString(params.object.get("offer") orelse .null) orelse return try errorResponseAlloc(self.allocator, id_value, "invalid_params", "missing offer");
+        if (turn_id.len == 0 or call_id.len == 0 or offer.len == 0) {
+            return try errorResponseAlloc(self.allocator, id_value, "invalid_params", "missing turn_id, call_id or offer");
+        }
+
+        const target = blk: {
+            lockDaemon(self);
+            defer self.mutex.unlock();
+            if (!self.accepting_mutations) return try errorResponseAlloc(self.allocator, id_value, "invalid_state", headless.protocol.SHUTTING_DOWN_MESSAGE);
+            const turn = self.findChatTurn(turn_id) orelse return try errorResponseAlloc(self.allocator, id_value, "not_found", headless.provider_types.APPROVAL_GONE);
+            lockTurn(turn);
+            defer turn.mutex.unlock();
+            break :blk .{
+                .workspace_id = try policy_arena.allocator().dupe(u8, turn.workspace_id),
+                .thread_id = try policy_arena.allocator().dupe(u8, turn.local_thread_id),
+                .fallback_level = if (turn.request.access_mode == .full_access) access_level.Level.full_access else access_level.Level.supervised,
+            };
+        };
+
+        // Read the chat's current saved access level before taking turn lock
+        // so any subsequent raise or lower ends `rest_yes`.
+        const saved_level: access_level.Level = blk: {
+            const service = pinStoreService(self) orelse break :blk target.fallback_level;
+            defer _ = service.lifetime_pins.fetchSub(1, .monotonic);
+            lockStoreService(service);
+            defer service.mutex.unlock();
+            const chat = (savedAccess(service.store.conn, policy_arena.allocator(), target.workspace_id, target.thread_id) catch null) orelse break :blk target.fallback_level;
+            break :blk chat.level orelse .full_access;
+        };
+
+        {
+            lockDaemon(self);
+            if (!self.accepting_mutations) {
+                self.mutex.unlock();
+                return try errorResponseAlloc(self.allocator, id_value, "invalid_state", headless.protocol.SHUTTING_DOWN_MESSAGE);
+            }
+            const turn = self.findChatTurn(turn_id) orelse {
+                self.mutex.unlock();
+                return try errorResponseAlloc(self.allocator, id_value, "not_found", headless.provider_types.APPROVAL_GONE);
+            };
+            lockTurn(turn);
+            self.mutex.unlock();
+            defer turn.mutex.unlock();
+
+            const approval = turn.answerableApproval(call_id) orelse return try errorResponseAlloc(self.allocator, id_value, "not_found", headless.provider_types.APPROVAL_GONE);
+            const expected_offer = approval.offer orelse return try errorResponseAlloc(self.allocator, id_value, "not_found", headless.provider_types.APPROVAL_GONE);
+            if (offer.len != expected_offer.len or !std.mem.eql(u8, offer, expected_offer)) {
+                return try errorResponseAlloc(self.allocator, id_value, "not_found", headless.provider_types.APPROVAL_GONE);
+            }
+            if (approval.decision) |given| {
+                if (given == .approve and approval.allowed_rest) return try okValueResponse(self.allocator, id_value, .{ .accepted = true });
+                return try errorResponseAlloc(self.allocator, id_value, "not_found", headless.provider_types.APPROVAL_GONE);
+            }
+            if (turn.request.provider != .claude or turn.request.access_mode != .supervised or !approval.covered or tool_yes.isOwn(call_id)) {
+                return try errorResponseAlloc(self.allocator, id_value, "not_found", headless.provider_types.APPROVAL_GONE);
+            }
+            if (self.rest_guard_ms > 0 and monotonicNowMs() - approval.shown_at_ms < self.rest_guard_ms) {
+                return try errorResponseAlloc(self.allocator, id_value, "too_early", "Wait a moment before allowing the rest of this turn.");
+            }
+            approval.decision = .approve;
+            approval.allowed_rest = true;
+            turn.rememberRestYes(saved_level);
+        }
+        // Re-check the chat's saved level after recording the press so a concurrent
+        // level change or unreadable store row ends the yes right away.
+        if (pinStoreService(self)) |svc| {
+            defer _ = svc.lifetime_pins.fetchSub(1, .monotonic);
+            checkChangedRestAccess(self, svc);
+        }
+        return try okValueResponse(self.allocator, id_value, .{ .accepted = true });
+    }
+
+    fn chatTurnAskAgainResponse(self: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
+        if (params != .object) return try errorResponseAlloc(self.allocator, id_value, "invalid_params", "params must be an object");
+        var policy_arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer policy_arena.deinit();
+        if (!try mayAskAgain(self, policy_arena.allocator(), params.object)) {
+            return try errorResponseAlloc(self.allocator, id_value, approval_policy.REFUSAL_CODE, ASK_AGAIN_REFUSAL);
+        }
+        const turn_id = jsonString(params.object.get("turn_id") orelse .null) orelse return try errorResponseAlloc(self.allocator, id_value, "invalid_params", "missing turn_id");
+        if (turn_id.len == 0) return try errorResponseAlloc(self.allocator, id_value, "invalid_params", "missing turn_id");
+
+        lockDaemon(self);
+        if (!self.accepting_mutations) {
+            self.mutex.unlock();
+            return try errorResponseAlloc(self.allocator, id_value, "invalid_state", headless.protocol.SHUTTING_DOWN_MESSAGE);
+        }
+        const turn = self.findChatTurn(turn_id) orelse {
+            self.mutex.unlock();
+            return try errorResponseAlloc(self.allocator, id_value, "not_found", "turn not found");
+        };
+        lockTurn(turn);
+        self.mutex.unlock();
+        defer turn.mutex.unlock();
+        turn.endRest("you turned it off");
+        return try okValueResponse(self.allocator, id_value, .{ .accepted = true });
     }
 
     /// Answers a text message about a running local turn without disturbing it.
@@ -11435,6 +11619,7 @@ pub const Daemon = struct {
         if (!human_steer or action_gate.isFromAgent(params)) {
             turn.page_yes.clear(self.allocator);
             turn.dropEnter();
+            turn.endRest("another message joined this turn");
         }
         turn.steering_requests += 1;
         defer {
@@ -18912,6 +19097,8 @@ fn methodRunsUnlocked(method: []const u8) bool {
         std.mem.eql(u8, method, "chat.turn.start") or
         std.mem.eql(u8, method, "chat.turn.cancel") or
         std.mem.eql(u8, method, "chat.turn.approve") or
+        std.mem.eql(u8, method, "chat.turn.allow_rest") or
+        std.mem.eql(u8, method, "chat.turn.ask_again") or
         std.mem.eql(u8, method, "chat.turn.tail") or
         std.mem.eql(u8, method, "chat.turn.mid_task_reply") or
         std.mem.eql(u8, method, "chat.turn.steer") or
@@ -20099,7 +20286,7 @@ fn writeSessionSummary(s: *std.json.Stringify, session: *const PtySession) !void
     try s.endObject();
 }
 
-fn writeChatTurnSummary(s: *std.json.Stringify, turn: *const ChatTurn, for_limited_device: bool) !void {
+fn writeChatTurnSummary(s: *std.json.Stringify, turn: *const ChatTurn, for_limited_device: bool, hide_not_asking: bool) !void {
     try s.beginObject();
     try s.objectField("turn_id");
     try s.write(turn.turn_id);
@@ -20119,7 +20306,11 @@ fn writeChatTurnSummary(s: *std.json.Stringify, turn: *const ChatTurn, for_limit
     try s.objectField("provider_thread_id");
     if (turn.provider_thread_id) |value| try s.write(value) else try s.write(null);
     try s.objectField("pending_approval");
-    try writePendingApproval(s, turn.pending_approval, for_limited_device);
+    try writePendingApproval(s, turn.pending_approval, for_limited_device, false);
+    if (turn.rest_yes != null and !hide_not_asking) {
+        try s.objectField("not_asking");
+        try s.write(true);
+    }
     try s.objectField("committed_store_revision");
     if (turn.committed_store_revision) |value| try s.write(value) else try s.write(null);
     try s.objectField("durability_pending");
@@ -20139,6 +20330,8 @@ fn writeChatTurnTail(
     has_more_events: bool,
     max_bytes: ?usize,
     for_limited_device: bool,
+    include_rest: bool,
+    hide_not_asking: bool,
 ) !void {
     try s.beginObject();
     try s.objectField("status");
@@ -20234,7 +20427,11 @@ fn writeChatTurnTail(
         if (turn.failure_reason) |value| try s.write(@tagName(value)) else try s.write(null);
     } else try s.write(null);
     try s.objectField("pending_approval");
-    try writePendingApproval(s, turn.pending_approval, for_limited_device);
+    try writePendingApproval(s, turn.pending_approval, for_limited_device, include_rest);
+    if (turn.rest_yes != null and !hide_not_asking) {
+        try s.objectField("not_asking");
+        try s.write(true);
+    }
     // M4 durable-commit publication: present only after the store receipt.
     try s.objectField("committed_store_revision");
     if (turn.committed_store_revision) |value| try s.write(value) else try s.write(null);
@@ -20433,7 +20630,9 @@ fn chatTailMetadataUpperBound(turn: *const ChatTurn, include_prompt: bool, inclu
                     total = saturatedAdd(total, jsonStringUpperBound(line));
                 };
         }
+        if (approval.offer != null) total = saturatedAdd(total, 512);
     }
+    if (turn.rest_yes != null) total = saturatedAdd(total, 32);
     return total;
 }
 
@@ -20561,7 +20760,7 @@ fn saturatedAdd(left: usize, right: usize) usize {
     return std.math.add(usize, left, right) catch std.math.maxInt(usize);
 }
 
-fn writePendingApproval(s: *std.json.Stringify, pending: ?PendingApproval, for_limited_device: bool) !void {
+fn writePendingApproval(s: *std.json.Stringify, pending: ?PendingApproval, for_limited_device: bool, include_rest: bool) !void {
     const approval = pending orelse {
         try s.write(null);
         return;
@@ -20584,7 +20783,38 @@ fn writePendingApproval(s: *std.json.Stringify, pending: ?PendingApproval, for_l
             view.whole = false;
         }
         try s.objectField("request");
-        try s.write(view);
+        if (include_rest and !for_limited_device and approval.offer != null) {
+            try s.beginObject();
+            try s.objectField("kind");
+            try s.write(view.kind);
+            try s.objectField("text");
+            try s.write(view.text);
+            try s.objectField("exact");
+            try s.write(view.exact);
+            try s.objectField("whole");
+            try s.write(view.whole);
+            try s.objectField("more");
+            try s.write(view.more);
+            try s.objectField("speaker");
+            try s.write(view.speaker);
+            try s.objectField("says");
+            try s.write(view.says);
+            try s.objectField("notes");
+            try s.write(view.notes);
+            try s.objectField("warnings");
+            try s.write(view.warnings);
+            try s.objectField("card");
+            try s.write(view.card);
+            try s.objectField("rest");
+            try s.write(harness.types.ApprovalRestOffer{
+                .label = turn_yes.BUTTON_LABEL,
+                .text = turn_yes.BUTTON_TEXT,
+                .offer = approval.offer.?,
+            });
+            try s.endObject();
+        } else {
+            try s.write(view);
+        }
     }
     try s.endObject();
 }
@@ -23712,6 +23942,69 @@ fn approvalCaller(daemon: *Daemon, arena: std.mem.Allocator, params: std.json.Ob
     return .{ .chat = .{ .chat = (try provenCaller(daemon, arena, params)) orelse return .unproven_agent } };
 }
 
+const ALLOW_REST_REFUSAL = "Only the person on this computer or a paired phone may allow the rest of a turn.";
+const ASK_AGAIN_REFUSAL = "Only the person may turn asking back on.";
+const REST_GUARD_MS: i64 = 700;
+const REST_ALLOWED_EVENT = "{\"title\":\"Not asking\",\"body\":\"Not asking: you allowed the rest of this turn.\"}";
+
+/// True when `params` carries any run-number or agent-origin field (including
+/// garbled values), or `caller` beside `params`.
+fn hasRunNumberOrAgentField(params: std.json.ObjectMap) bool {
+    for ([_][]const u8{
+        "agent_run",   "run_number",          "run_id",       "agent_run_id",
+        "codex_call",  "opencode_session",    "agent_access", "agent_conversations",
+        "_from_agent", "_held_to_supervised",
+    }) |name| {
+        switch (params.get(name) orelse .null) {
+            .null => {},
+            .bool => |v| if (v) return true,
+            else => return true,
+        }
+    }
+    return false;
+}
+
+/// True when the request carries any mark of an agent (used to omit `not_asking`).
+fn isMarkedCaller(params: std.json.ObjectMap) bool {
+    return caller_beside != null or approval_policy.fromAgent(params) or hasRunNumberOrAgentField(params);
+}
+
+/// Platform switch for "Allow the rest of this turn": disabled on Windows.
+const ALLOW_REST_ENABLED_ON_PLATFORM = builtin.os.tag != .windows;
+
+/// Single check for who may see or press "Allow the rest of this turn".
+/// Keeps the entire caller decision in one place so a stricter caller-identity
+/// check can replace this body directly.
+fn mayAllowRest(daemon: *Daemon, arena: std.mem.Allocator, params: std.json.ObjectMap) error{OutOfMemory}!bool {
+    if (!ALLOW_REST_ENABLED_ON_PLATFORM) return false;
+    if (caller_beside != null) return false;
+    if (try approvalCaller(daemon, arena, params) != .person) return false;
+    if (hasRunNumberOrAgentField(params)) return false;
+    if (limited_device.isFrom(.{ .object = params })) return false;
+    if (params.contains(access_protocol.ANSWERED_BY)) return false;
+    if (params.get("_gateway_actor")) |actor| {
+        if (actor != .object) return false;
+        const device_id = jsonString(actor.object.get("device_id") orelse .null) orelse return false;
+        if (device_id.len == 0) return false;
+        const service = pinStoreService(daemon) orelse return false;
+        defer _ = service.lifetime_pins.fetchSub(1, .monotonic);
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        return device_client_info.isReportedPhone(service.store.conn, device_id);
+    }
+    return true;
+}
+
+/// Who may turn asking back on (`chat.turn.ask_again`): the person on desktop,
+/// phones, or limited phones; never an agent.
+fn mayAskAgain(daemon: *Daemon, arena: std.mem.Allocator, params: std.json.ObjectMap) error{OutOfMemory}!bool {
+    if (caller_beside != null) return false;
+    if (try approvalCaller(daemon, arena, params) != .person) return false;
+    if (hasRunNumberOrAgentField(params)) return false;
+    if (params.contains(access_protocol.ANSWERED_BY)) return false;
+    return true;
+}
+
 /// What the request this thread handles says of its agent beside `params`, null
 /// when it says nothing there. It can hold a key, and requests are saved with
 /// their params, so it stays out of those.
@@ -23941,6 +24234,7 @@ fn joinTurnForDevice(daemon: *Daemon, turn_id: []const u8) !bool {
         if (turn.status != .running and turn.status != .waiting_approval) return true;
         turn.from_limited_device = true;
         if (turn.run) |run| agent_runs.limit(run);
+        turn.endRest("a limited device joined this turn");
     }
     if (service) |svc| {
         lockStoreService(svc);
@@ -24073,6 +24367,63 @@ fn noteLoweredChats(daemon: *Daemon, service: *StoreService) void {
         return job.destroy();
     };
     worker.detach();
+}
+
+/// Ends `rest_yes` on any active turn whose chat's saved access level changed
+/// (raised or lowered) since the button was pressed. Take no lock before calling.
+fn checkChangedRestAccess(daemon: *Daemon, service: *StoreService) void {
+    const ActiveRest = struct {
+        turn_id: []const u8,
+        workspace_id: []const u8,
+        local_thread_id: []const u8,
+        level_at_press: access_level.Level,
+    };
+    var arena_state: std.heap.ArenaAllocator = .init(daemon.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var active: std.ArrayList(ActiveRest) = .empty;
+    {
+        lockDaemon(daemon);
+        defer daemon.mutex.unlock();
+        for (daemon.chat_turns.items) |turn| {
+            lockTurn(turn);
+            defer turn.mutex.unlock();
+            const level = turn.rest_yes orelse continue;
+            active.append(arena, .{
+                .turn_id = arena.dupe(u8, turn.turn_id) catch continue,
+                .workspace_id = arena.dupe(u8, turn.workspace_id) catch continue,
+                .local_thread_id = arena.dupe(u8, turn.local_thread_id) catch continue,
+                .level_at_press = level,
+            }) catch continue;
+        }
+    }
+    if (active.items.len == 0) return;
+
+    var changed_turns: std.ArrayList([]const u8) = .empty;
+    {
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        for (active.items) |entry| {
+            const saved = savedAccess(service.store.conn, arena, entry.workspace_id, entry.local_thread_id) catch {
+                changed_turns.append(arena, entry.turn_id) catch {};
+                continue;
+            };
+            const current_level: ?access_level.Level = if (saved) |chat| (chat.level orelse .full_access) else null;
+            if (current_level == null or current_level.? != entry.level_at_press) {
+                changed_turns.append(arena, entry.turn_id) catch continue;
+            }
+        }
+    }
+    if (changed_turns.items.len == 0) return;
+
+    lockDaemon(daemon);
+    defer daemon.mutex.unlock();
+    for (changed_turns.items) |turn_id| {
+        const turn = daemon.findChatTurn(turn_id) orelse continue;
+        lockTurn(turn);
+        defer turn.mutex.unlock();
+        turn.endRest("this chat's access level changed");
+    }
 }
 
 const LoweredGoals = struct {
@@ -28478,7 +28829,7 @@ test "routine runs carry daemon-proven routine provenance on list, tail and stee
         var out: std.Io.Writer.Allocating = .init(allocator);
         defer out.deinit();
         var s: std.json.Stringify = .{ .writer = &out.writer };
-        try writeChatTurnTail(allocator, &s, turn, 0, 0, false, null, false);
+        try writeChatTurnTail(allocator, &s, turn, 0, 0, false, null, false, false, false);
         const expected_tail = try std.fmt.allocPrint(arena, "\"user_sender\":{{\"kind\":\"routine\",\"schedule_id\":\"{s}\",\"name\":\"Morning check\"}}", .{start_schedule.id});
         try std.testing.expect(std.mem.indexOf(u8, out.written(), expected_tail) != null);
         try std.testing.expectEqual(AcceptanceOwnership.owned, try stageAcceptedChatTurn(&daemon, turn));
@@ -38930,9 +39281,90 @@ fn chatSinkAccess(context: ?*anyopaque) harness.types.ChatAccess {
     return if ((chat.level orelse .full_access) == .full_access) .full_access else .supervised;
 }
 
+const TurnYesEval = struct {
+    covered: bool = false,
+    reason: ?turn_yes.Reason = null,
+};
+
+fn processHomeDir() ?[]const u8 {
+    if (std.c.getenv("HOME")) |ptr| return std.mem.span(ptr);
+    if (std.c.getenv("USERPROFILE")) |ptr| return std.mem.span(ptr);
+    return null;
+}
+
+/// Evaluates `turn_yes.check` and folder eligibility before taking the turn lock.
+fn evalTurnYes(turn: *const ChatTurn, request: harness.ApprovalRequest) TurnYesEval {
+    if (!ALLOW_REST_ENABLED_ON_PLATFORM) return .{};
+    if (turn.request.provider != .claude or turn.request.access_mode != .supervised) return .{};
+    if (tool_yes.isOwn(request.call_id)) return .{ .covered = false, .reason = .tool };
+    const meta = request.claude_meta orelse return .{ .covered = false, .reason = .tool };
+
+    var arena_state: std.heap.ArenaAllocator = .init(turn.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var threaded = std.Io.Threaded.init_single_threaded;
+    const io = threaded.io();
+
+    const verde_data_dir = if (turn.daemon) |d| d.pref_path else "";
+    const home_dir = processHomeDir();
+
+    var roots_list: std.ArrayList([]const u8) = .empty;
+    if (turn.request.project_path.len > 0) {
+        const resolved = workspace_files.rootsFor(arena, io, turn.request.project_path) catch &.{};
+        for (resolved) |root| roots_list.append(arena, root.path) catch {};
+    }
+    if (turn.repository_cwd) |repo_cwd| if (repo_cwd.len > 0) {
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        if (std.Io.Dir.realPathFileAbsolute(io, repo_cwd, &buf)) |len| {
+            const dup = arena.dupe(u8, buf[0..len]) catch null;
+            if (dup) |path| roots_list.append(arena, path) catch {};
+        } else |_| {}
+    };
+
+    const verdict = turn_yes.check(arena, io, request, meta.cwd, roots_list.items, verde_data_dir, turn_yes.System.current());
+    switch (verdict) {
+        .asks => |reason| return .{ .covered = false, .reason = reason },
+        .runs => {
+            const folder = meta.cwd orelse return .{ .covered = false, .reason = .no_folder };
+            if (!turn_yes.folderEligible(io, folder, home_dir, verde_data_dir)) {
+                return .{ .covered = false, .reason = .outside };
+            }
+            for (roots_list.items) |root| {
+                if (!turn_yes.folderEligible(io, root, home_dir, verde_data_dir)) {
+                    return .{ .covered = false, .reason = .outside };
+                }
+            }
+            return .{ .covered = true, .reason = null };
+        },
+    }
+}
+
+fn appendRestReasonNote(approval: *PendingApproval) void {
+    const reason = approval.reason orelse return;
+    const texts = if (approval.texts) |*t| t else return;
+    const arena_state = if (approval.arena) |*a| a else return;
+    const note = reason.note();
+    for (texts.view.notes) |existing| if (std.mem.eql(u8, existing, note)) return;
+    const arena = arena_state.allocator();
+    const updated = arena.alloc([]const u8, texts.view.notes.len + 1) catch return;
+    @memcpy(updated[0..texts.view.notes.len], texts.view.notes);
+    updated[texts.view.notes.len] = note;
+    texts.view.notes = updated;
+}
+
 fn chatSinkApproval(context: ?*anyopaque, request: harness.ApprovalRequest) harness.ApprovalDecision {
     const turn = chatTurnFromContext(context) orelse return .deny;
-    const call_id = requestApproval(turn, turn.allocator, request, null, null) catch return .deny;
+    const eval = evalTurnYes(turn, request);
+    {
+        lockTurn(turn);
+        const auto_allow = !turn.approvalsOver() and turn.rest_yes != null and eval.covered;
+        turn.mutex.unlock();
+        if (auto_allow) {
+            if (request.tool) |tool| noteToolDecision(turn, tool, .approve);
+            return .approve;
+        }
+    }
+    const call_id = requestApprovalWithTurnYes(turn, turn.allocator, request, null, null, eval) catch return .deny;
     defer turn.allocator.free(call_id);
     const decision: ApprovalDecision = while (true) {
         sleepMs(20);
@@ -38950,7 +39382,18 @@ fn chatSinkApproval(context: ?*anyopaque, request: harness.ApprovalRequest) harn
 /// Puts a request behind those that are open and returns its id. The call that
 /// asks must look at it with `approvalAnswer` until something came of it.
 fn requestApproval(turn: *ChatTurn, allocator: std.mem.Allocator, request: harness.ApprovalRequest, looked_at_ms: ?i64, gives: ?Gives) ![]u8 {
-    var asked = try pendingApprovalAlloc(turn, request);
+    return requestApprovalWithTurnYes(turn, allocator, request, looked_at_ms, gives, .{});
+}
+
+fn requestApprovalWithTurnYes(
+    turn: *ChatTurn,
+    allocator: std.mem.Allocator,
+    request: harness.ApprovalRequest,
+    looked_at_ms: ?i64,
+    gives: ?Gives,
+    eval: TurnYesEval,
+) ![]u8 {
+    var asked = try pendingApprovalAlloc(turn, request, eval);
     asked.looked_at_ms = looked_at_ms;
     if (gives) |more| asked.gives = more.dupe(asked.arena.?.allocator()) catch |err| {
         asked.deinit(turn.allocator);
@@ -39153,7 +39596,7 @@ fn letTurnGo(daemon: *Daemon, turn: *ChatTurn) void {
 }
 
 /// The texts of a request, and an id of its own.
-fn pendingApprovalAlloc(turn: *ChatTurn, request: harness.ApprovalRequest) !PendingApproval {
+fn pendingApprovalAlloc(turn: *ChatTurn, request: harness.ApprovalRequest, eval: TurnYesEval) !PendingApproval {
     const allocator = turn.allocator;
     var arena: std.heap.ArenaAllocator = .init(allocator);
     errdefer arena.deinit();
@@ -39163,7 +39606,22 @@ fn pendingApprovalAlloc(turn: *ChatTurn, request: harness.ApprovalRequest) !Pend
     const body = try allocator.dupe(u8, texts.body);
     errdefer allocator.free(body);
     const call_id = try approvalIdAlloc(turn, request.call_id);
-    return .{ .call_id = call_id, .title = title, .body = body, .texts = texts, .arena = arena };
+    errdefer allocator.free(call_id);
+    const offer: ?[]u8 = if (eval.covered and !tool_yes.isOwn(call_id)) blk: {
+        var bytes: [16]u8 = undefined;
+        std.Io.Threaded.global_single_threaded.io().random(&bytes);
+        break :blk try allocator.dupe(u8, &std.fmt.bytesToHex(bytes, .lower));
+    } else null;
+    return .{
+        .call_id = call_id,
+        .title = title,
+        .body = body,
+        .texts = texts,
+        .arena = arena,
+        .covered = eval.covered,
+        .reason = eval.reason,
+        .offer = offer,
+    };
 }
 
 /// The agent's id with a part that is new for each request, also after a
@@ -51354,6 +51812,7 @@ test "every param of a method that a limited device may use is either in the tab
         .{ "chat.followup", .{ .functions = &.{"chatFollowupResponse"} }, &.{} },
         // `answered_by` is read where the device's limit is.
         .{ "chat.turn.approve", .{ .functions = &.{"chatTurnApproveResponse"} }, &.{} },
+        .{ "chat.turn.ask_again", .{ .functions = &.{"chatTurnAskAgainResponse"} }, &.{} },
         .{ "chat.turn.cancel", .{ .functions = &.{"chatTurnCancelResponse"} }, &.{} },
         .{ "chat.turn.consume", .{ .functions = &.{"chatTurnConsumeResponse"} }, &.{} },
         // The list of questions reads `thread_id`.
@@ -54058,6 +54517,7 @@ test "every call a limited device can make reaches the daemon's work" {
         .{ "chat.attachment.append", .{ .attachment_id = file, .offset = 0, .data = "aGVsbG8=" }, "" },
         .{ "chat.attachment.commit", .{ .attachment_id = file }, "" },
         .{ "chat.turn.consume", .{ .turn_id = "finished" }, "" },
+        .{ "chat.turn.ask_again", .{ .turn_id = "finished" }, "heard" },
         .{ "chat.draft.set", .{ .mutation = try M.header(arena, "draft"), .workspace_id = "ws", .local_thread_id = "chat", .text = "next" }, "" },
         .{ "chat.issue.link", .{ .workspace_id = "ws", .local_thread_id = "chat", .ref = .{ .host = "github.com", .repository = "acme/app", .key = "7", .number = 7, .kind = "issue", .url = "https://github.com/acme/app/issues/7" } }, "" },
         .{ "chat.thread.upsert", .{ .mutation = try M.header(arena, "upsert"), .workspace_id = "ws", .thread = .{ .local_thread_id = "new", .title = "New Chat", .provider = "codex", .harness = "local_cli" } }, "" },
@@ -54169,9 +54629,9 @@ test "behind an older gateway a limited device writes, answers and stops as befo
     const phone = try A.device(daemon, arena, .supervised);
     // The calls it names the device on. It doesn't on the others.
     const named = [_][]const u8{
-        "links.open",               "chat.turn.start",   "chat.thread.upsert", "chat.subagent.open",
-        "chat.question.answer",     "chat.turn.approve", "chat.turn.cancel",   "chat.turn.steer",
-        "chat.turn.mid_task_reply", "chat.followup",
+        "links.open",           "chat.turn.start",   "chat.thread.upsert",       "chat.subagent.open",
+        "chat.question.answer", "chat.turn.approve", "chat.turn.allow_rest",     "chat.turn.tail",
+        "chat.turn.cancel",     "chat.turn.steer",   "chat.turn.mid_task_reply", "chat.followup",
     };
     for (access_protocol.PAIRED_RPC_METHODS) |entry| {
         const is_named = for (named) |method| {
@@ -64952,4 +65412,471 @@ test "chat turn start frees the turn once when worker spawn fails" {
 
     try std.testing.expectError(error.ThreadQuotaExceeded, daemon.chatTurnStartResponse(.{ .integer = 1 }, params.value));
     try std.testing.expectEqual(@as(usize, 0), daemon.chat_turns.items.len);
+}
+
+test "allow_rest: covered actions run, risky actions ask with reason, waiting cards and other chats" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.createDirPath(io, "data");
+    try tmp.dir.createDirPath(io, "shop/src");
+    var base_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = base_buf[0..try tmp.dir.realPath(io, &base_buf)];
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const data_dir = try std.fs.path.join(arena, &.{ base, "data" });
+    const shop_dir = try std.fs.path.join(arena, &.{ base, "shop" });
+    const db_path = try std.fs.path.join(arena, &.{ data_dir, "store.sqlite" });
+
+    var daemon = Daemon.initWithPrefPath(allocator, data_dir);
+    daemon.test_force_chat_stub = true;
+    daemon.rest_guard_ms = 0;
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+
+    const A = AccessTest;
+    try A.addWorkspace(&daemon, shop_dir);
+    _ = try testIssueResult(try A.open(&daemon, arena, "chat-1", "claude", "supervised", .{}));
+    _ = try testIssueResult(try A.open(&daemon, arena, "chat-2", "claude", "supervised", .{}));
+
+    const mkTurn = struct {
+        fn run(d: *Daemon, turn_id: []const u8, thread_id: []const u8, project_path: []const u8) !*ChatTurn {
+            const turn = try ApprovalTest.paused(d, turn_id, "ws", thread_id);
+            turn.request.provider = .claude;
+            turn.request.access_mode = .supervised;
+            turn.allocator.free(turn.request.project_path);
+            turn.request.project_path = try turn.allocator.dupe(u8, project_path);
+            turn.dropApprovals();
+            turn.status = .running;
+            return turn;
+        }
+        fn bashReq(a: std.mem.Allocator, call_id: []const u8, cmd: []const u8, cwd: []const u8, agent_id: ?[]const u8) !harness.ApprovalRequest {
+            var input: std.json.ObjectMap = .empty;
+            try input.put(a, "command", .{ .string = cmd });
+            return .{
+                .call_id = call_id,
+                .details = .{ .agent = "Claude", .from = if (agent_id != null) .sub_agent else .chat, .kind = .command, .command = cmd },
+                .claude_meta = .{ .tool_name = "Bash", .input = .{ .object = input }, .cwd = cwd, .agent_id = agent_id },
+            };
+        }
+    };
+
+    const turn1 = try mkTurn.run(&daemon, "turn-1", "chat-1", shop_dir);
+    const turn2 = try mkTurn.run(&daemon, "turn-2", "chat-2", shop_dir);
+
+    // Queue 3 requests on turn1: covered (shown), covered (waiting), risky rm (waiting).
+    const req1 = try mkTurn.bashReq(arena, "c1", "npm test", shop_dir, null);
+    const req2 = try mkTurn.bashReq(arena, "c2", "npm run build", shop_dir, "sub-1");
+    const req3 = try mkTurn.bashReq(arena, "c3", "rm -rf dist", shop_dir, null);
+
+    const id1 = try requestApprovalWithTurnYes(turn1, arena, req1, null, null, evalTurnYes(turn1, req1));
+    const id2 = try requestApprovalWithTurnYes(turn1, arena, req2, null, null, evalTurnYes(turn1, req2));
+    const id3 = try requestApprovalWithTurnYes(turn1, arena, req3, null, null, evalTurnYes(turn1, req3));
+
+    // chat.turn.list never carries rest/offer; chat.turn.tail without wants_rest never carries rest/offer.
+    const listed = try testPrRpc(&daemon, arena, "chat.turn.list", .{});
+    const listed_raw = try std.json.Stringify.valueAlloc(arena, listed, .{});
+    try std.testing.expect(std.mem.indexOf(u8, listed_raw, "\"rest\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, listed_raw, "\"offer\"") == null);
+
+    const tail_plain = try testPrRpc(&daemon, arena, "chat.turn.tail", .{ .turn_id = "turn-1" });
+    const req_plain = tail_plain.object.get("result").?.object.get("pending_approval").?.object.get("request").?.object;
+    try std.testing.expect(req_plain.get("rest") == null);
+
+    // chat.turn.tail with wants_rest: true includes rest = {label, text, offer} for covered card.
+    const tail_rest = try testPrRpc(&daemon, arena, "chat.turn.tail", .{ .turn_id = "turn-1", .wants_rest = true });
+    const rest_obj = tail_rest.object.get("result").?.object.get("pending_approval").?.object.get("request").?.object.get("rest").?.object;
+    try std.testing.expectEqualStrings(turn_yes.BUTTON_LABEL, rest_obj.get("label").?.string);
+    try std.testing.expectEqualStrings(turn_yes.BUTTON_TEXT, rest_obj.get("text").?.string);
+    const offer1 = rest_obj.get("offer").?.string;
+    try std.testing.expect(offer1.len == 32);
+
+    // Wrong offer is refused with APPROVAL_GONE.
+    const wrong = try testPrRpc(&daemon, arena, "chat.turn.allow_rest", .{ .turn_id = "turn-1", .call_id = id1, .offer = "wrong-offer" });
+    try std.testing.expectEqualStrings(headless.provider_types.APPROVAL_GONE, wrong.object.get("error").?.object.get("message").?.string);
+
+    // Pressing allow_rest with the matching offer approves c1, activates rest_yes, and auto-approves waiting covered c2, leaving risky c3!
+    _ = try testIssueResult(try testPrRpc(&daemon, arena, "chat.turn.allow_rest", .{ .turn_id = "turn-1", .call_id = id1, .offer = offer1 }));
+    // Repeating the exact same press is idempotent.
+    _ = try testIssueResult(try testPrRpc(&daemon, arena, "chat.turn.allow_rest", .{ .turn_id = "turn-1", .call_id = id1, .offer = offer1 }));
+    // Crossed press (plain deny after allow_rest) gets APPROVAL_GONE.
+    const crossed = try testPrRpc(&daemon, arena, "chat.turn.approve", .{ .turn_id = "turn-1", .call_id = id1, .decision = "deny" });
+    try std.testing.expectEqualStrings(headless.provider_types.APPROVAL_GONE, crossed.object.get("error").?.object.get("message").?.string);
+
+    // Consume answers: c1 approved, c2 approved via waiting queue, c3 now shown with reason note and NO rest button!
+    try std.testing.expectEqual(ApprovalAnswer.approve, approvalAnswer(turn1, id1));
+    try std.testing.expectEqual(ApprovalAnswer.approve, approvalAnswer(turn1, id2));
+    try std.testing.expectEqual(ApprovalAnswer.waits, approvalAnswer(turn1, id3));
+
+    const tail_after = try testPrRpc(&daemon, arena, "chat.turn.tail", .{ .turn_id = "turn-1", .wants_rest = true });
+    const res_after = tail_after.object.get("result").?.object;
+    try std.testing.expectEqual(true, res_after.get("not_asking").?.bool);
+    const c3_req = res_after.get("pending_approval").?.object.get("request").?.object;
+    try std.testing.expect(c3_req.get("rest") == null);
+    // c3 card carries the plain-language reason note.
+    var saw_delete_reason = false;
+    for (c3_req.get("notes").?.array.items) |n| {
+        if (std.mem.eql(u8, n.string, turn_yes.Reason.deleting.note())) saw_delete_reason = true;
+    }
+    try std.testing.expect(saw_delete_reason);
+    // Visible line in chat events.
+    var saw_not_asking_msg = false;
+    for (res_after.get("events").?.array.items) |ev| {
+        if (std.mem.eql(u8, ev.object.get("kind").?.string, "message") and
+            std.mem.indexOf(u8, ev.object.get("payload_json").?.string, "Not asking: you allowed the rest of this turn.") != null)
+        {
+            saw_not_asking_msg = true;
+        }
+    }
+    try std.testing.expect(saw_not_asking_msg);
+
+    // Late press for c1 after c1 was consumed gets APPROVAL_GONE.
+    const late = try testPrRpc(&daemon, arena, "chat.turn.allow_rest", .{ .turn_id = "turn-1", .call_id = id1, .offer = offer1 });
+    try std.testing.expectEqualStrings(headless.provider_types.APPROVAL_GONE, late.object.get("error").?.object.get("message").?.string);
+
+    // Covered sub-agent request on turn1 runs without asking via chatSinkApproval!
+    const sub_req = try mkTurn.bashReq(arena, "c-sub", "npm test", shop_dir, "sub-99");
+    try std.testing.expectEqual(harness.ApprovalDecision.approve, chatSinkApproval(turn1, sub_req));
+
+    // Other chat (turn2) does NOT share rest_yes!
+    const tail2 = try testPrRpc(&daemon, arena, "chat.turn.tail", .{ .turn_id = "turn-2", .wants_rest = true });
+    try std.testing.expect(tail2.object.get("result").?.object.get("not_asking") == null);
+    try std.testing.expect(turn2.rest_yes == null);
+
+    // Cleanup c3 on turn1.
+    _ = try testIssueResult(try testPrRpc(&daemon, arena, "chat.turn.approve", .{ .turn_id = "turn-1", .call_id = id3, .decision = "deny" }));
+    try std.testing.expectEqual(ApprovalAnswer.deny, approvalAnswer(turn1, id3));
+}
+
+test "allow_rest: endings (ask_again, level change up/down, agent steer, limited steer, stop, human steer keeps it)" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.createDirPath(io, "data");
+    try tmp.dir.createDirPath(io, "shop");
+    var base_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = base_buf[0..try tmp.dir.realPath(io, &base_buf)];
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const data_dir = try std.fs.path.join(arena, &.{ base, "data" });
+    const shop_dir = try std.fs.path.join(arena, &.{ base, "shop" });
+    const db_path = try std.fs.path.join(arena, &.{ data_dir, "store.sqlite" });
+
+    var daemon = Daemon.initWithPrefPath(allocator, data_dir);
+    daemon.test_force_chat_stub = true;
+    daemon.rest_guard_ms = 0;
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+
+    const A = AccessTest;
+    try A.addWorkspace(&daemon, shop_dir);
+    _ = try testIssueResult(try A.open(&daemon, arena, "chat-e", "claude", "supervised", .{}));
+
+    const turn = try ApprovalTest.paused(&daemon, "turn-e", "ws", "chat-e");
+    turn.request.provider = .claude;
+    turn.request.access_mode = .supervised;
+    turn.use_stub = true;
+    turn.allocator.free(turn.request.project_path);
+    turn.request.project_path = try turn.allocator.dupe(u8, shop_dir);
+    turn.dropApprovals();
+    turn.status = .running;
+
+    // 1. Ask again ends it immediately with a visible line.
+    turn.rememberRestYes(.supervised);
+    try std.testing.expect(turn.rest_yes != null);
+    _ = try testIssueResult(try testPrRpc(&daemon, arena, "chat.turn.ask_again", .{ .turn_id = "turn-e" }));
+    try std.testing.expect(turn.rest_yes == null);
+
+    // 2. Human steer KEEPS rest_yes.
+    turn.rememberRestYes(.supervised);
+    _ = try testIssueResult(try testPrRpc(&daemon, arena, "chat.turn.steer", .{ .turn_id = "turn-e", .prompt = "keep going" }));
+    try std.testing.expect(turn.rest_yes != null);
+
+    // 3. Agent steer ENDS rest_yes.
+    _ = try testIssueResult(try testPrRpc(&daemon, arena, "chat.turn.steer", .{ .turn_id = "turn-e", .prompt = "from agent", .via_agent = true }));
+    try std.testing.expect(turn.rest_yes == null);
+
+    // 4. Limited device joining the turn ENDS rest_yes.
+    turn.rememberRestYes(.supervised);
+    try std.testing.expect(try joinTurnForDevice(&daemon, "turn-e"));
+    try std.testing.expect(turn.rest_yes == null);
+
+    // 5. Raising chat access level (supervised -> full_access) ENDS rest_yes.
+    turn.rememberRestYes(.supervised);
+    _ = try testIssueResult(try A.open(&daemon, arena, "chat-e", "claude", "full_access", .{}));
+    try std.testing.expect(turn.rest_yes == null);
+
+    // 6. Lowering chat access level (full_access -> supervised) ENDS rest_yes.
+    turn.rememberRestYes(.full_access);
+    _ = try testIssueResult(try A.open(&daemon, arena, "chat-e", "claude", "supervised", .{}));
+    try std.testing.expect(turn.rest_yes == null);
+
+    // 7. Stop (chat.turn.cancel) ENDS rest_yes.
+    turn.rememberRestYes(.supervised);
+    _ = try testIssueResult(try testPrRpc(&daemon, arena, "chat.turn.cancel", .{ .turn_id = "turn-e" }));
+    try std.testing.expect(turn.rest_yes == null);
+}
+
+test "allow_rest: caller marks (alone and garbled), limited devices, phones vs browsers, and 0.7s guard" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.createDirPath(io, "data");
+    try tmp.dir.createDirPath(io, "shop");
+    var base_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = base_buf[0..try tmp.dir.realPath(io, &base_buf)];
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const data_dir = try std.fs.path.join(arena, &.{ base, "data" });
+    const shop_dir = try std.fs.path.join(arena, &.{ base, "shop" });
+    const db_path = try std.fs.path.join(arena, &.{ data_dir, "store.sqlite" });
+
+    var daemon = Daemon.initWithPrefPath(allocator, data_dir);
+    daemon.test_force_chat_stub = true;
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+
+    const A = AccessTest;
+    try A.addWorkspace(&daemon, shop_dir);
+    _ = try testIssueResult(try A.open(&daemon, arena, "chat-m", "claude", "supervised", .{}));
+    const phone = try A.device(&daemon, arena, null);
+    const other_dev = try A.device(&daemon, arena, null);
+    const limited_phone = try A.device(&daemon, arena, .supervised);
+
+    // Mark `phone` and `limited_phone` as Android in device_client_info; leave `other_dev` unreported (paired computer / browser).
+    {
+        const svc = daemon.store_service.?;
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        try device_client_info.record(svc.store.conn, allocator, phone, .{ .platform = .android, .app_version = "1.0.0", .build = "1" }, nowMs());
+        try device_client_info.record(svc.store.conn, allocator, limited_phone, .{ .platform = .ios, .app_version = "1.0.0", .build = "1" }, nowMs());
+    }
+
+    const turn = try ApprovalTest.paused(&daemon, "turn-m", "ws", "chat-m");
+    turn.request.provider = .claude;
+    turn.request.access_mode = .supervised;
+    turn.allocator.free(turn.request.project_path);
+    turn.request.project_path = try turn.allocator.dupe(u8, shop_dir);
+    turn.dropApprovals();
+    turn.status = .running;
+
+    var input: std.json.ObjectMap = .empty;
+    try input.put(arena, "command", .{ .string = "npm test" });
+    const req: harness.ApprovalRequest = .{
+        .call_id = "cm1",
+        .details = .{ .agent = "Claude", .kind = .command, .command = "npm test" },
+        .claude_meta = .{ .tool_name = "Bash", .input = .{ .object = input }, .cwd = shop_dir },
+    };
+    const cid = try requestApprovalWithTurnYes(turn, arena, req, null, null, evalTurnYes(turn, req));
+
+    // Local unmarked desktop gets the offer, and the 0.7s guard refuses an immediate press.
+    const tail_ok = try testPrRpc(&daemon, arena, "chat.turn.tail", .{ .turn_id = "turn-m", .wants_rest = true });
+    const offer = tail_ok.object.get("result").?.object.get("pending_approval").?.object.get("request").?.object.get("rest").?.object.get("offer").?.string;
+    const early = try testPrRpc(&daemon, arena, "chat.turn.allow_rest", .{ .turn_id = "turn-m", .call_id = cid, .offer = offer });
+    try std.testing.expectEqualStrings("too_early", testPrErrorCode(early));
+
+    // Disable guard for the remaining caller-mark checks.
+    daemon.rest_guard_ms = 0;
+
+    // Every agent mark (valid or garbled) + answered_by + run number + caller beside params is refused on allow_rest and gets no offer on tail!
+    const bad_requests = [_][]const u8{
+        "{\"id\":1,\"method\":\"chat.turn.allow_rest\",\"params\":{\"turn_id\":\"turn-m\",\"call_id\":\"%s\",\"offer\":\"%s\",\"via_mcp\":true}}",
+        "{\"id\":1,\"method\":\"chat.turn.allow_rest\",\"params\":{\"turn_id\":\"turn-m\",\"call_id\":\"%s\",\"offer\":\"%s\",\"via_mcp\":\"yes\"}}",
+        "{\"id\":1,\"method\":\"chat.turn.allow_rest\",\"params\":{\"turn_id\":\"turn-m\",\"call_id\":\"%s\",\"offer\":\"%s\",\"via_agent\":true}}",
+        "{\"id\":1,\"method\":\"chat.turn.allow_rest\",\"params\":{\"turn_id\":\"turn-m\",\"call_id\":\"%s\",\"offer\":\"%s\",\"via_agent\":1}}",
+        "{\"id\":1,\"method\":\"chat.turn.allow_rest\",\"params\":{\"turn_id\":\"turn-m\",\"call_id\":\"%s\",\"offer\":\"%s\",\"caller_token\":\"tok\"}}",
+        "{\"id\":1,\"method\":\"chat.turn.allow_rest\",\"params\":{\"turn_id\":\"turn-m\",\"call_id\":\"%s\",\"offer\":\"%s\",\"caller_token\":7}}",
+        "{\"id\":1,\"method\":\"chat.turn.allow_rest\",\"params\":{\"turn_id\":\"turn-m\",\"call_id\":\"%s\",\"offer\":\"%s\",\"chat_key\":\"vck1_x\"}}",
+        "{\"id\":1,\"method\":\"chat.turn.allow_rest\",\"params\":{\"turn_id\":\"turn-m\",\"call_id\":\"%s\",\"offer\":\"%s\",\"chat_key\":[]}}",
+        "{\"id\":1,\"method\":\"chat.turn.allow_rest\",\"params\":{\"turn_id\":\"turn-m\",\"call_id\":\"%s\",\"offer\":\"%s\",\"agent_run\":\"r1\"}}",
+        "{\"id\":1,\"method\":\"chat.turn.allow_rest\",\"params\":{\"turn_id\":\"turn-m\",\"call_id\":\"%s\",\"offer\":\"%s\",\"run_number\":42}}",
+        "{\"id\":1,\"method\":\"chat.turn.allow_rest\",\"params\":{\"turn_id\":\"turn-m\",\"call_id\":\"%s\",\"offer\":\"%s\",\"run_id\":\"r1\"}}",
+        "{\"id\":1,\"method\":\"chat.turn.allow_rest\",\"params\":{\"turn_id\":\"turn-m\",\"call_id\":\"%s\",\"offer\":\"%s\",\"answered_by\":\"person\"}}",
+        "{\"id\":1,\"method\":\"chat.turn.allow_rest\",\"params\":{\"turn_id\":\"turn-m\",\"call_id\":\"%s\",\"offer\":\"%s\",\"answered_by\":\"agent\"}}",
+        "{\"id\":1,\"method\":\"chat.turn.allow_rest\",\"params\":{\"turn_id\":\"turn-m\",\"call_id\":\"%s\",\"offer\":\"%s\",\"answered_by\":null}}",
+        "{\"id\":1,\"method\":\"chat.turn.allow_rest\",\"params\":{\"turn_id\":\"turn-m\",\"call_id\":\"%s\",\"offer\":\"%s\"},\"caller\":{\"via_agent\":true}}",
+        "{\"id\":1,\"method\":\"chat.turn.allow_rest\",\"params\":{\"turn_id\":\"turn-m\",\"call_id\":\"%s\",\"offer\":\"%s\"},\"caller\":false}",
+    };
+    for (bad_requests) |tmpl| {
+        // Substitute %s twice (cid, offer).
+        const p1 = std.mem.indexOf(u8, tmpl, "%s").?;
+        const p2 = std.mem.indexOfPos(u8, tmpl, p1 + 2, "%s").?;
+        const raw = try std.fmt.allocPrint(arena, "{s}{s}{s}{s}{s}", .{ tmpl[0..p1], cid, tmpl[p1 + 2 .. p2], offer, tmpl[p2 + 2 ..] });
+        const resp_bytes = try handleSessionizerRequestBytes(&daemon, raw);
+        defer allocator.free(resp_bytes);
+        const resp = try std.json.parseFromSliceLeaky(std.json.Value, arena, resp_bytes, .{});
+        try std.testing.expectEqualStrings(approval_policy.REFUSAL_CODE, testPrErrorCode(resp));
+    }
+
+    // Paired non-phone (browser/computer) gets no offer and is refused; limited phone gets no offer and is refused.
+    const tail_other = try A.from(&daemon, arena, other_dev, "chat.turn.tail", .{ .turn_id = "turn-m", .wants_rest = true });
+    try std.testing.expect(tail_other.object.get("result").?.object.get("pending_approval").?.object.get("request").?.object.get("rest") == null);
+    const press_other = try A.from(&daemon, arena, other_dev, "chat.turn.allow_rest", .{ .turn_id = "turn-m", .call_id = cid, .offer = offer });
+    try std.testing.expectEqualStrings(approval_policy.REFUSAL_CODE, testPrErrorCode(press_other));
+
+    const tail_lim = try A.from(&daemon, arena, limited_phone, "chat.turn.tail", .{ .turn_id = "turn-m", .wants_rest = true });
+    try std.testing.expect(tail_lim.object.get("result").?.object.get("pending_approval").?.object.get("request").?.object.get("rest") == null);
+    const press_lim = try A.from(&daemon, arena, limited_phone, "chat.turn.allow_rest", .{ .turn_id = "turn-m", .call_id = cid, .offer = offer });
+    try std.testing.expectEqualStrings(approval_policy.REFUSAL_CODE, testPrErrorCode(press_lim));
+
+    // Reported non-limited phone gets the offer and succeeds!
+    const tail_phone = try A.from(&daemon, arena, phone, "chat.turn.tail", .{ .turn_id = "turn-m", .wants_rest = true });
+    const phone_offer = tail_phone.object.get("result").?.object.get("pending_approval").?.object.get("request").?.object.get("rest").?.object.get("offer").?.string;
+    try std.testing.expectEqualStrings(offer, phone_offer);
+    _ = try testIssueResult(try A.from(&daemon, arena, phone, "chat.turn.allow_rest", .{ .turn_id = "turn-m", .call_id = cid, .offer = phone_offer }));
+    try std.testing.expectEqual(ApprovalAnswer.approve, approvalAnswer(turn, cid));
+
+    // Marked caller sees no `not_asking`; limited phone DOES see `not_asking` and may press `ask_again`!
+    const marked_tail = try testPrRpc(&daemon, arena, "chat.turn.tail", .{ .turn_id = "turn-m", .via_mcp = true });
+    try std.testing.expect(marked_tail.object.get("result").?.object.get("not_asking") == null);
+    const lim_tail_after = try A.from(&daemon, arena, limited_phone, "chat.turn.tail", .{ .turn_id = "turn-m" });
+    try std.testing.expectEqual(true, lim_tail_after.object.get("result").?.object.get("not_asking").?.bool);
+    _ = try testIssueResult(try A.from(&daemon, arena, limited_phone, "chat.turn.ask_again", .{ .turn_id = "turn-m" }));
+    try std.testing.expect(turn.rest_yes == null);
+}
+
+test "allow_rest: queued access change ends yes, behind-card press refused, offer stays out of lists, real symlinks caught" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.createDirPath(io, "data");
+    try tmp.dir.createDirPath(io, "shop/src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "shop/package.json", .data = "{}" });
+    try tmp.dir.createDirPath(io, "private");
+    try tmp.dir.writeFile(io, .{ .sub_path = "private/key", .data = "k" });
+    try tmp.dir.symLink(io, "../private", "shop/out", .{ .is_directory = true });
+    try tmp.dir.symLink(io, "../private/key", "shop/keyfile", .{});
+
+    var base_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = base_buf[0..try tmp.dir.realPath(io, &base_buf)];
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const data_dir = try std.fs.path.join(arena, &.{ base, "data" });
+    const shop_dir = try std.fs.path.join(arena, &.{ base, "shop" });
+    const db_path = try std.fs.path.join(arena, &.{ data_dir, "store.sqlite" });
+
+    var daemon = Daemon.initWithPrefPath(allocator, data_dir);
+    daemon.test_force_chat_stub = true;
+    daemon.rest_guard_ms = 0;
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const A = AccessTest;
+    try A.addWorkspace(&daemon, shop_dir);
+
+    const H = struct {
+        fn openTurn(d: *Daemon, a: std.mem.Allocator, chat: []const u8, folder: []const u8) !*ChatTurn {
+            _ = try testIssueResult(try AccessTest.open(d, a, chat, "claude", "supervised", .{}));
+            const t = try ApprovalTest.paused(d, try a.print("turn-{s}", .{chat}), "ws", chat);
+            t.request.provider = .claude;
+            t.request.access_mode = .supervised;
+            t.use_stub = true;
+            t.allocator.free(t.request.project_path);
+            t.request.project_path = try t.allocator.dupe(u8, folder);
+            t.dropApprovals();
+            t.status = .running;
+            return t;
+        }
+        fn bash(a: std.mem.Allocator, id: []const u8, cmd: []const u8, cwd: []const u8) !harness.ApprovalRequest {
+            var input: std.json.ObjectMap = .empty;
+            try input.put(a, "command", .{ .string = cmd });
+            return .{
+                .call_id = id,
+                .details = .{ .agent = "Claude", .kind = .command, .command = cmd },
+                .claude_meta = .{ .tool_name = "Bash", .input = .{ .object = input }, .cwd = cwd },
+            };
+        }
+        fn finish(t: *ChatTurn) void {
+            lockTurn(t);
+            defer t.mutex.unlock();
+            t.status = .completed;
+            t.worker_done = true;
+            t.durability_pending = false;
+        }
+    };
+
+    // 1. A queued message with a changed access level (raised or lowered) ends rest_yes immediately.
+    {
+        const turn = try H.openTurn(&daemon, arena, "q-access", shop_dir);
+        defer H.finish(turn);
+        turn.rememberRestYes(.supervised);
+        _ = try testIssueResult(try testPrRpc(&daemon, arena, "chat.turn.start", .{
+            .turn_id = "queued-raise-1",
+            .workspace_id = "ws",
+            .local_thread_id = "q-access",
+            .project_path = shop_dir,
+            .prompt = "continue",
+            .thread_title = "T",
+            .provider = "claude",
+            .harness = "local_cli",
+            .access_mode = "full_access",
+        }));
+        try std.testing.expect(turn.rest_yes == null);
+
+        // Lowering back down via queued message also ends rest_yes.
+        turn.rememberRestYes(.full_access);
+        _ = try testIssueResult(try testPrRpc(&daemon, arena, "chat.turn.start", .{
+            .turn_id = "queued-lower-1",
+            .workspace_id = "ws",
+            .local_thread_id = "q-access",
+            .project_path = shop_dir,
+            .prompt = "continue",
+            .thread_title = "T",
+            .provider = "claude",
+            .harness = "local_cli",
+            .access_mode = "supervised",
+        }));
+        try std.testing.expect(turn.rest_yes == null);
+
+        for ([_][]const u8{ "queued-raise-1", "queued-lower-1" }) |id| {
+            _ = testPrRpc(&daemon, arena, "chat.turn.cancel", .{ .turn_id = id }) catch {};
+        }
+    }
+
+    // 2. Pressing a card waiting behind or with mixed-up offer is refused, and offer never appears in lists.
+    {
+        const turn = try H.openTurn(&daemon, arena, "q-behind", shop_dir);
+        defer H.finish(turn);
+        const risky = try H.bash(arena, "r1", "rm -rf dist", shop_dir);
+        const first_id = try requestApprovalWithTurnYes(turn, arena, risky, null, null, evalTurnYes(turn, risky));
+        const fine = try H.bash(arena, "f1", "npm test", shop_dir);
+        const second_id = try requestApprovalWithTurnYes(turn, arena, fine, null, null, evalTurnYes(turn, fine));
+        const behind_offer = try arena.dupe(u8, turn.later_approvals.items[0].offer.?);
+
+        const crossed = try testPrRpc(&daemon, arena, "chat.turn.allow_rest", .{ .turn_id = turn.turn_id, .call_id = second_id, .offer = behind_offer });
+        try std.testing.expectEqualStrings("not_found", testPrErrorCode(crossed));
+        const mixed = try testPrRpc(&daemon, arena, "chat.turn.allow_rest", .{ .turn_id = turn.turn_id, .call_id = first_id, .offer = behind_offer });
+        try std.testing.expectEqualStrings("not_found", testPrErrorCode(mixed));
+        try std.testing.expect(turn.rest_yes == null);
+
+        for ([_][]const u8{ "chat.tasks.list", "chat.turn.list", "core.snapshot", "core.status", "chat.thread.list", "chat.links.list", "chat.message.list" }) |method| {
+            const reply = testPrRpc(&daemon, arena, method, .{ .workspace_id = "ws", .thread_id = "q-behind", .local_thread_id = "q-behind", .wants_rest = true }) catch continue;
+            const raw = try std.json.Stringify.valueAlloc(arena, reply, .{});
+            try std.testing.expect(std.mem.indexOf(u8, raw, behind_offer) == null);
+        }
+        turn.dropApprovals();
+    }
+
+    // 3. Real symlinks through evalTurnYes: escaping asks, workspace-internal cd runs.
+    {
+        const turn = try H.openTurn(&daemon, arena, "q-links", shop_dir);
+        defer H.finish(turn);
+        for ([_][]const u8{ "cat keyfile", "echo x > keyfile", "cd out && echo x > key", "cd out && ls", "cat out/key" }) |cmd| {
+            const eval = evalTurnYes(turn, try H.bash(arena, "l", cmd, shop_dir));
+            try std.testing.expect(!eval.covered);
+        }
+        const ok_eval = evalTurnYes(turn, try H.bash(arena, "l_ok", "cd src && cat ../package.json", shop_dir));
+        try std.testing.expect(ok_eval.covered);
+    }
 }

@@ -120,6 +120,9 @@ private struct ApprovalRequestParts: View {
         if let says = request.says {
             CutText(text: "\(request.speaker) says: \(says)", color: VerdeTheme.muted, limit: 4, key: key + ":says", disclosure: disclosure)
         }
+        if let rest = request.rest {
+            CutText(text: "\(rest.label): \(rest.text)", color: VerdeTheme.muted, limit: 6, key: key + ":rest", disclosure: disclosure)
+        }
     }
 }
 
@@ -169,6 +172,11 @@ struct ApprovalCard: View {
             }
             if phase != .stale && !phase.isSent {
                 let sending: ApprovalDecision? = { if case .sending(let d) = phase { return d }; return nil }()
+                if let rest = approval.request?.rest {
+                    AllowRestButton(key: approval.key, title: title, rest: rest, sending: sending, enabled: phase.canDecide) {
+                        decide(.approveRest)
+                    }
+                }
                 // S37: Deny and Approve share one height at every text size.
                 HStack(spacing: 8) {
                     Button { decide(.deny) } label: { Text(sending == .deny ? "Denying…" : "Deny").frame(maxHeight: .infinity) }
@@ -210,6 +218,37 @@ struct ApprovalCard: View {
 
     private func decide(_ decision: ApprovalDecision) {
         if controller.decide(approval, decision) { ApprovalHaptics.perform(tapFeedback(decision)) }
+    }
+}
+
+/// Renders "Allow the rest of this turn" above Deny / Approve and ignores taps
+/// for its first 0.7 s on screen, counted from when the button appears.
+private struct AllowRestButton: View {
+    let key: String
+    let title: String
+    let rest: ChatApprovalRequestRest
+    let sending: ApprovalDecision?
+    let enabled: Bool
+    let onTap: () -> Void
+    @State private var ready = false
+
+    var body: some View {
+        let restLabel = sending == .approveRest ? "Allowing…" : rest.label
+        Button {
+            guard ready else { return }
+            onTap()
+        } label: {
+            Text(restLabel).frame(maxWidth: .infinity, minHeight: 44)
+        }
+        .buttonStyle(TonalButtonStyle(tall: true))
+        .accessibilityLabel("\(rest.label): \(title)")
+        .accessibilityIdentifier("approval-allow-rest")
+        .disabled(!enabled)
+        .task(id: "\(key):\(rest.offer)") {
+            ready = false
+            try? await Task.sleep(for: .milliseconds(700))
+            if !Task.isCancelled { ready = true }
+        }
     }
 }
 

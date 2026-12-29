@@ -31,6 +31,7 @@ const utils = @import("../utils.zig");
 const browser_panel = @import("browser.zig");
 const bang_commands = @import("../workspace/bang_commands.zig");
 const chat_types = @import("../state/chat_types.zig");
+const chat_controller = @import("../state/chat_controller.zig");
 const quiet_markers = @import("../chat/quiet_markers.zig");
 const linked_chats = @import("../state/linked_chats_controller.zig");
 const git_changes = @import("../state/git_changes_controller.zig");
@@ -359,6 +360,134 @@ const RuntimeBannerHitCache = struct {
     profile_id: [128]u8 = undefined,
     profile_id_len: usize = 0,
 };
+const MAX_NOT_ASKING_HITS = 8;
+const NOT_ASKING_BAR_HEIGHT: f32 = 30.0;
+const NotAskingHit = struct {
+    pane_id: ?app_state.WorkspacePaneId = null,
+    button_rect: palette.Rect = .{},
+};
+var not_asking_hits: [MAX_NOT_ASKING_HITS]NotAskingHit = @splat(.{});
+var not_asking_hit_count: usize = 0;
+var not_asking_focused_pane: ?app_state.WorkspacePaneId = null;
+var not_asking_focused: bool = false;
+
+fn appendNotAskingHit(hit: NotAskingHit) void {
+    if (not_asking_hit_count >= not_asking_hits.len) return;
+    not_asking_hits[not_asking_hit_count] = hit;
+    not_asking_hit_count += 1;
+}
+
+fn notAskingHitAt(x: f32, y: f32) ?NotAskingHit {
+    var index: usize = 0;
+    while (index < not_asking_hit_count) : (index += 1) {
+        const hit = not_asking_hits[index];
+        if (rectContains(hit.button_rect, x, y)) return hit;
+    }
+    return null;
+}
+
+pub fn handleNotAskingKeyDown(state: *app_state.AppState, event: *const palette.event.KeyEvent) bool {
+    if (!event.down or not_asking_hit_count == 0) {
+        if (not_asking_hit_count == 0) not_asking_focused = false;
+        return false;
+    }
+    if (state.composer_controller.focused or state.focusedWorkspacePaneKind() != .chat) {
+        not_asking_focused = false;
+        return false;
+    }
+    if (event.mod.ctrl or event.mod.alt or event.mod.super) return false;
+    const focused_pane = state.focusedWorkspaceChatPaneId();
+    const matched_hit: ?NotAskingHit = blk: {
+        var i: usize = 0;
+        while (i < not_asking_hit_count) : (i += 1) {
+            if (not_asking_hits[i].pane_id == null or not_asking_hits[i].pane_id == focused_pane) break :blk not_asking_hits[i];
+        }
+        break :blk null;
+    };
+    const hit = matched_hit orelse {
+        not_asking_focused = false;
+        return false;
+    };
+    if (!not_asking_focused and !state.isTranscriptFocused()) return false;
+    switch (event.hidScancode()) {
+        .tab => {
+            if (!not_asking_focused) {
+                if (event.mod.shift) return false;
+                not_asking_focused = true;
+                not_asking_focused_pane = hit.pane_id;
+                state.markDirty();
+                return true;
+            }
+            not_asking_focused = false;
+            state.markDirty();
+            return event.mod.shift;
+        },
+        .@"return", .kp_enter, .space => {
+            if (!not_asking_focused) return false;
+            if (!event.repeat) {
+                not_asking_focused = false;
+                if (state.project_controller.projects.items.len > 0) {
+                    chat_controller.askAgainForThread(state, state.currentThreadMutable());
+                }
+                state.noteInteraction();
+                state.markDirty();
+            }
+            if (event.hidScancode() == .space) state.prefix_swallow_text_input = true;
+            return true;
+        },
+        .escape => {
+            if (!not_asking_focused) return false;
+            not_asking_focused = false;
+            state.markDirty();
+            return true;
+        },
+        else => return false,
+    }
+}
+
+fn renderNotAskingBar(state: *app_state.AppState, rect: palette.Rect, pane_id: ?app_state.WorkspacePaneId) void {
+    const batch = &state.palette_overlay_batch;
+    const allocator = state.allocator;
+    const hairline = @max(@round(theme.scaledUi(1.0)), 1.0);
+    const snapped = snapRect(rect);
+    batch.panel(allocator, snapped, paletteColor(theme.COLOR_PANEL_ALT), paletteColor(theme.borderMuted()), theme.scaledUi(8.0), hairline) catch {};
+
+    const pad_x = theme.scaledUi(12.0);
+    const font = theme.scaledUi(12.5);
+    const line_h = @round(font * 1.4);
+    const dot_size = theme.scaledUi(7.0);
+    const text_y = snapped.y + (snapped.h - line_h) * 0.5;
+    batch.roundedRect(allocator, .{ .x = snapped.x + pad_x, .y = snapped.y + (snapped.h - dot_size) * 0.5, .w = dot_size, .h = dot_size }, paletteColor(theme.warning()), dot_size * 0.5) catch {};
+
+    const prefix = "Not asking \u{00B7} ";
+    const prefix_x = snapped.x + pad_x + dot_size + theme.scaledUi(8.0);
+    const prefix_w = text_measure.textWidth(.ui, font, prefix);
+    batch.roleText(allocator, snapRect(.{ .x = prefix_x, .y = text_y, .w = @min(prefix_w + 1.0, snapped.w), .h = line_h }), prefix, paletteColor(theme.COLOR_TEXT_MUTED), font, .ui, null, snapped) catch {};
+
+    const action_label = "Ask again";
+    const action_w = text_measure.textWidth(.ui, font, action_label);
+    const btn_pad_x = theme.scaledUi(8.0);
+    const btn_h = @min(snapped.h - theme.scaledUi(4.0), theme.scaledUi(24.0));
+    const btn_rect = snapRect(.{
+        .x = prefix_x + prefix_w,
+        .y = snapped.y + (snapped.h - btn_h) * 0.5,
+        .w = @min(action_w + btn_pad_x * 2.0, @max(snapped.x + snapped.w - pad_x - (prefix_x + prefix_w), 0.0)),
+        .h = btn_h,
+    });
+    const hover = rectContains(btn_rect, state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y);
+    if (hover) {
+        batch.roundedRect(allocator, btn_rect, paletteColor(theme.COLOR_PANEL_MUTED), theme.scaledUi(6.0)) catch {};
+    }
+    const ink = if (hover) theme.COLOR_WHITE else theme.warning();
+    batch.roleText(allocator, snapRect(.{ .x = btn_rect.x + btn_pad_x, .y = text_y, .w = @min(action_w + 1.0, btn_rect.w), .h = line_h }), action_label, paletteColor(ink), font, .ui, null, btn_rect) catch {};
+    if (not_asking_focused and not_asking_focused_pane == pane_id) {
+        const ring_gap = theme.ui.focusRingGap();
+        const ring = theme.ui.focusRingRect(btn_rect, ring_gap);
+        batch.rectBorder(allocator, ring, paletteColor(theme.ui.focusRingColor()), theme.scaledUi(6.0) + ring_gap, theme.ui.focusRingWidth()) catch {};
+    }
+    appendNotAskingHit(.{ .pane_id = pane_id, .button_rect = btn_rect });
+}
+
 var runtime_banner_hits: RuntimeBannerHitCache = .{};
 
 const RuntimeBannerAction = enum { primary, setup, diagnostics };
@@ -705,6 +834,7 @@ pub fn resetTranscriptHitCache() void {
     agents_popover.rect = .{};
     agents_popover.item_count = 0;
     followup_pin_hit_count = 0;
+    not_asking_hit_count = 0;
     background_task_pin_hit_count = 0;
     usage_action_hit_count = 0;
     workspace_setup_hit_count = 0;
@@ -744,6 +874,7 @@ pub fn renderWorkspaceAt(state: *app_state.AppState, rect: palette.Rect) void {
 pub fn renderWorkspaceAtWithTranscriptLayoutWidth(state: *app_state.AppState, rect: palette.Rect, transcript_layout_width: f32) void {
     resetWorkspaceHeaderHitCache();
     followup_pin_hit_count = 0;
+    not_asking_hit_count = 0;
     renderWorkspaceAtForPaneWithReserveAndTranscriptLayoutWidth(state, rect, null, 0.0, transcript_layout_width);
 }
 
@@ -899,6 +1030,11 @@ pub fn renderWorkspaceAtForPaneWithReserveAndTranscriptLayoutWidth(
         theme.scaledUi(BANG_MODE_BANNER_HEIGHT) + theme.scaledUi(8.0)
     else
         0.0;
+    const show_not_asking = !blocked_by_quick and !subagent_view and state.currentThread().isNotAskingForUi();
+    const not_asking_reserve: f32 = if (show_not_asking)
+        theme.scaledUi(NOT_ASKING_BAR_HEIGHT) + theme.scaledUi(8.0)
+    else
+        0.0;
 
     // Cached across frames: a borrowed per-revision snapshot.
     const pending_approval = if (live_composer) state.pendingApprovalSnapshotCached() else null;
@@ -986,7 +1122,7 @@ pub fn renderWorkspaceAtForPaneWithReserveAndTranscriptLayoutWidth(
         theme.scaledUi(AGENTS_BAR_HEIGHT_CSS) + theme.scaledUi(8.0)
     else
         0.0;
-    const background_task_reserve = pinned_background_reserve + agents_bar_reserve;
+    const background_task_reserve = pinned_background_reserve + agents_bar_reserve + not_asking_reserve;
 
     // Pin the messages waiting for this turn just above the composer (AMP-TUI
     // style), one card each, so every provider shows what is still to be sent.
@@ -1073,6 +1209,16 @@ pub fn renderWorkspaceAtForPaneWithReserveAndTranscriptLayoutWidth(
         renderBangModeBanner(state, banner_rect);
     }
 
+    if (show_not_asking) {
+        const bar_rect = palette.Rect{
+            .x = composer_rect.x,
+            .y = composer_rect.y - bang_mode_reserve - attachment_reserve - theme.scaledUi(NOT_ASKING_BAR_HEIGHT) - theme.scaledUi(8.0),
+            .w = composer_rect.w,
+            .h = theme.scaledUi(NOT_ASKING_BAR_HEIGHT),
+        };
+        renderNotAskingBar(state, bar_rect, pane_id);
+    }
+
     // Running background-command cards stay pinned above the prompt so Stop /
     // Output remain reachable after the stream commits and the transcript row
     // is hidden. Sit above bang/attachments and below follow-up/approval.
@@ -1080,7 +1226,7 @@ pub fn renderWorkspaceAtForPaneWithReserveAndTranscriptLayoutWidth(
         renderPinnedBackgroundCommands(
             state,
             composer_rect,
-            bang_mode_reserve + attachment_reserve,
+            bang_mode_reserve + attachment_reserve + not_asking_reserve,
             pinned_background_commands[0..pinned_background_count],
             pinned_background_heights[0..pinned_background_count],
             pane_id,
@@ -1091,7 +1237,7 @@ pub fn renderWorkspaceAtForPaneWithReserveAndTranscriptLayoutWidth(
     if (show_agents_bar) {
         const bar_rect = snapRect(.{
             .x = composer_rect.x,
-            .y = composer_rect.y - bang_mode_reserve - attachment_reserve - pinned_background_reserve - theme.scaledUi(AGENTS_BAR_HEIGHT_CSS) - theme.scaledUi(8.0),
+            .y = composer_rect.y - bang_mode_reserve - attachment_reserve - not_asking_reserve - pinned_background_reserve - theme.scaledUi(AGENTS_BAR_HEIGHT_CSS) - theme.scaledUi(8.0),
             .w = composer_rect.w,
             .h = theme.scaledUi(AGENTS_BAR_HEIGHT_CSS),
         });
@@ -3239,7 +3385,7 @@ pub fn transcriptLinkWantsPointerAt(state: *app_state.AppState, x: f32, y: f32) 
 }
 
 pub fn transcriptActionWantsPointerAt(x: f32, y: f32) bool {
-    return transcriptActionAt(x, y) != null;
+    return notAskingHitAt(x, y) != null or transcriptActionAt(x, y) != null;
 }
 
 const TranscriptAction = union(enum) {
@@ -3422,12 +3568,23 @@ pub fn handleFollowupPinMouseButton(state: *app_state.AppState, x: f32, y: f32, 
 
 /// True when the mouse rests on a banner action.
 pub fn bannerActionWantsPointerAt(x: f32, y: f32) bool {
-    return runtimeBannerActionAt(x, y) != null or daemonBannerActionAt(x, y) != null;
+    return notAskingHitAt(x, y) != null or runtimeBannerActionAt(x, y) != null or daemonBannerActionAt(x, y) != null;
 }
 
 /// Handles the banners above the composer before pane and transcript routing:
 /// they overlay the strip between those two regions.
 pub fn handleBannerPaletteMouseButton(state: *app_state.AppState, x: f32, y: f32, down: bool) bool {
+    if (notAskingHitAt(x, y)) |hit| {
+        if (!down) return true;
+        not_asking_focused = false;
+        if (hit.pane_id) |id| _ = state.focusCurrentProjectWorkspacePane(id);
+        if (state.project_controller.projects.items.len > 0) {
+            chat_controller.askAgainForThread(state, state.currentThreadMutable());
+        }
+        state.noteInteraction();
+        state.markDirty();
+        return true;
+    }
     if (daemonBannerActionAt(x, y)) |banner_action| {
         if (!down) return true;
         if (daemon_banner_hits.pane_id) |id| _ = state.focusCurrentProjectWorkspacePane(id);
@@ -17180,4 +17337,187 @@ test "live turn pill switches from Working to Needs your OK for open approvals a
     try std.testing.expect(T.textY(state, "Needs your OK") != null);
     try std.testing.expect(T.textY(state, "Working \u{00B7}") == null);
     try std.testing.expect(T.textY(state, "Needs your OK \u{00B7}") == null);
+}
+
+test "allow_rest desktop not-asking bar renders across two panes and handles click and keyboard" {
+    const storage_mod = @import("../state/storage.zig");
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try app_state.AppState.init(allocator, &storage, .{}, .{ .gl_texture_uploads_enabled = false, .browser_textures_enabled = false });
+    defer {
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+    for (state.project_controller.projects.items) |*project| project.deinit(allocator);
+    state.project_controller.projects.clearRetainingCapacity();
+    const project = try app_state.Project.init(allocator, "p", "P", "/tmp/p", 0);
+    try state.project_controller.projects.append(allocator, project);
+    state.project_controller.selected_index = 0;
+    defer {
+        not_asking_hit_count = 0;
+        not_asking_focused = false;
+        not_asking_focused_pane = null;
+    }
+
+    theme.applyTheme(1.0);
+    state.currentThreadMutable().send_state.status = .pending;
+    state.currentThreadMutable().send_state.not_asking = true;
+
+    // Two panes: both register distinct hit targets without clobbering each other.
+    not_asking_hit_count = 0;
+    renderNotAskingBar(&state, .{ .x = 20, .y = 300, .w = 400, .h = 30 }, 1);
+    renderNotAskingBar(&state, .{ .x = 460, .y = 300, .w = 400, .h = 30 }, 2);
+    try std.testing.expectEqual(@as(usize, 2), not_asking_hit_count);
+    const btn1 = not_asking_hits[0].button_rect;
+    const btn2 = not_asking_hits[1].button_rect;
+    try std.testing.expect(btn1.w > 0 and btn2.w > 0 and btn1.x < btn2.x);
+    try std.testing.expect(transcriptActionWantsPointerAt(btn1.x + 2, btn1.y + 2));
+    try std.testing.expect(transcriptActionWantsPointerAt(btn2.x + 2, btn2.y + 2));
+
+    // Clicking "Ask again" turns off not_asking immediately.
+    try std.testing.expect(handleBannerPaletteMouseButton(&state, btn1.x + 2, btn1.y + 2, true));
+    try std.testing.expect(!state.currentThread().isNotAskingForUi());
+
+    // Keyboard Tab focuses "Ask again" and Enter activates it.
+    state.currentThreadMutable().send_state.not_asking = true;
+    not_asking_hit_count = 0;
+    renderNotAskingBar(&state, .{ .x = 20, .y = 300, .w = 400, .h = 30 }, null);
+    state.composer_controller.focused = false;
+    state.terminal_controller.focused = false;
+    state.browser_controller.pane_focused = false;
+    state.transcript_controller.focused = true;
+    var tab: palette.event.KeyEvent = std.mem.zeroes(palette.event.KeyEvent);
+    tab.down = true;
+    tab.scancode = 15; // KEY_TAB
+    try std.testing.expect(handleNotAskingKeyDown(&state, &tab));
+    try std.testing.expect(not_asking_focused);
+    var enter = tab;
+    enter.scancode = 28; // KEY_ENTER
+    try std.testing.expect(handleNotAskingKeyDown(&state, &enter));
+    try std.testing.expect(!not_asking_focused);
+    try std.testing.expect(!state.currentThread().isNotAskingForUi());
+}
+
+test "allow_rest desktop visual fixtures: card and not-asking bar" {
+    const destination = std.c.getenv("VERDE_TURNBUTTON_VISUAL_DIR") orelse return;
+    const storage_mod = @import("../state/storage.zig");
+    const allocator = std.heap.page_allocator;
+    const gfx = try palette.Graphics.init(allocator, null, .{ .fonts = .{
+        .ui = .{ .memory = @embedFile("../assets/fonts/NotoSans-Regular.ttf") },
+        .bold = .{ .memory = @embedFile("../assets/fonts/NotoSans-Bold.ttf") },
+        .prose = .{ .memory = @embedFile("../assets/fonts/NotoSans-Regular.ttf") },
+        .mono = .{ .memory = @embedFile("../assets/fonts/JetBrainsMonoNerdFont-Regular.ttf") },
+        .icon = .{ .memory = @embedFile("../assets/fonts/SymbolsNerdFontMono-Regular.ttf") },
+        .icon_fallback = .{ .memory = @embedFile("../assets/fonts/Codicon.ttf") },
+        .symbols = .{ .memory = @embedFile("../assets/fonts/NotoSansSymbols2-Regular.ttf") },
+        .symbols_alt = .{ .memory = @embedFile("../assets/fonts/NotoSansSymbols-Regular.ttf") },
+    }, .font_options = .{ .io = std.testing.io } });
+    defer gfx.deinit();
+    text_measure.configure(gfx.fonts);
+    defer text_measure.clear();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try app_state.AppState.init(allocator, &storage, .{}, .{ .gl_texture_uploads_enabled = false, .browser_textures_enabled = false });
+    defer {
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+    for (state.project_controller.projects.items) |*p| p.deinit(allocator);
+    state.project_controller.projects.clearRetainingCapacity();
+    const project = try app_state.Project.init(allocator, "p", "P", "/tmp/p", 0);
+    try state.project_controller.projects.append(allocator, project);
+    state.project_controller.selected_index = 0;
+    theme.applyTheme(1.0);
+    defer theme.applyTheme(1.0);
+
+    const request_json =
+        \\{"kind":"command","text":"npm test","exact":true,"whole":true,"speaker":"Claude","says":"Run the test suite","rest":{"label":"Allow the rest of this turn","text":"Claude may change files and run commands in this workspace without asking. Verde still asks when it recognises deleting, publishing or anything outside. It can't see what a script does.","offer":"offer-demo-1"}}
+    ;
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, request_json, .{});
+    defer parsed.deinit();
+    const parts = chat_types.ApprovalParts.read(parsed.value).?;
+    defer parts.release();
+    const call_id_buf = try allocator.dupe(u8, "call-demo-1");
+    defer allocator.free(call_id_buf);
+    const title_buf = try allocator.dupe(u8, "Claude wants to run a command");
+    defer allocator.free(title_buf);
+    const body_buf = try allocator.dupe(u8, "npm test");
+    defer allocator.free(body_buf);
+    const approval: app_state.PendingApproval = .{
+        .call_id = call_id_buf,
+        .title = title_buf,
+        .body = body_buf,
+        .request = parts,
+    };
+
+    const writeShot = struct {
+        fn save(g: *palette.Graphics, st: *app_state.AppState, dest: [*:0]const u8, name: []const u8, w: u32, h: u32) !void {
+            var offscreen = try palette.gpu.Offscreen.init(g.renderer, w, h);
+            defer offscreen.deinit();
+            _ = try offscreen.render(&st.palette_overlay_batch, .{ .clear = paletteColor(theme.background()) });
+            const pixels = try allocator.alloc(u8, @as(usize, w) * h * 4);
+            defer allocator.free(pixels);
+            try offscreen.readRgba(pixels);
+            const png = try palette.image_codec.encodeRgba(allocator, pixels, w, h, .{});
+            defer allocator.free(png);
+            const path = try std.fmt.allocPrint(allocator, "{s}/{s}.png", .{ std.mem.span(dest), name });
+            defer allocator.free(path);
+            try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = png });
+        }
+    }.save;
+
+    // 1. Wide desktop approval card
+    {
+        const w: u32 = 860;
+        const card_w: f32 = 812;
+        const card_h = approval_card.height(&state, approval, 1, card_w, 420);
+        const h: u32 = @intFromFloat(@ceil(card_h + 48.0));
+        state.palette_overlay_batch.clear();
+        approval_card.beginFrame();
+        approval_card.render(&state, .{ .x = 24, .y = 24, .w = card_w, .h = card_h }, approval, 1, null);
+        try writeShot(gfx, &state, destination, "desktop-card", w, h);
+    }
+
+    // 2. Narrow desktop approval card (button wraps to its own row)
+    {
+        const w: u32 = 420;
+        const card_w: f32 = 372;
+        const card_h = approval_card.height(&state, approval, 2, card_w, 480);
+        const h: u32 = @intFromFloat(@ceil(card_h + 48.0));
+        state.palette_overlay_batch.clear();
+        approval_card.beginFrame();
+        approval_card.render(&state, .{ .x = 24, .y = 24, .w = card_w, .h = card_h }, approval, 2, null);
+        try writeShot(gfx, &state, destination, "desktop-card-narrow", w, h);
+    }
+
+    // 3. Persistent "Not asking · Ask again" bar above composer
+    {
+        const w: u32 = 860;
+        const h: u32 = 220;
+        state.currentThreadMutable().send_state.status = .pending;
+        state.currentThreadMutable().send_state.not_asking = true;
+        state.palette_overlay_batch.clear();
+        not_asking_hit_count = 0;
+        const batch = &state.palette_overlay_batch;
+        const hairline = 1.0;
+        // Visible chat notice line above the bar
+        const font = theme.scaledUi(13.0);
+        batch.roleText(allocator, .{ .x = 28, .y = 28, .w = 800, .h = 22 }, "Not asking: you allowed the rest of this turn.", paletteColor(theme.COLOR_TEXT_MUTED), font, .ui, null, null) catch {};
+        // Persistent bar
+        renderNotAskingBar(&state, .{ .x = 24, .y = 66, .w = 812, .h = NOT_ASKING_BAR_HEIGHT }, null);
+        // Composer frame below to show placement above the message box
+        batch.panel(allocator, .{ .x = 24, .y = 104, .w = 812, .h = 92 }, paletteColor(theme.COLOR_PANEL), paletteColor(theme.borderMuted()), theme.scaledUi(12.0), hairline) catch {};
+        batch.roleText(allocator, .{ .x = 40, .y = 122, .w = 400, .h = 22 }, "Message Claude...", paletteColor(theme.COLOR_TEXT_MUTED), font, .ui, null, null) catch {};
+        try writeShot(gfx, &state, destination, "desktop-not-asking", w, h);
+    }
 }
