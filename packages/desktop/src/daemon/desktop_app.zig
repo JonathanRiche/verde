@@ -19,9 +19,9 @@ pub const Key = [64]u8;
 /// Who had the app started.
 pub const Starter = union(enum) {
     person,
-    /// Some agent.
+    /// Some agent, not shown to be a supervised one.
     agent,
-    /// The agent of a supervised chat, or of one that nobody knows.
+    /// The agent of a supervised chat. Null when nothing says which.
     supervised: ?chat_keys.Chat,
 };
 

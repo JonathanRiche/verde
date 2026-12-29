@@ -13039,6 +13039,10 @@ fn runAppSenderScenario(allocator: std.mem.Allocator, io: std.Io) !void {
             if (jsonObjectField(try it.sends("person", "--live", "panes", .{ .workspace = "ws-keys" }), "result") == null) return error.AppSenderAgentsApp;
             try it.expect("person", "pane.close", none, text);
         }
+        // The next daemon doesn't know that agent, only what the app shows.
+        daemon.kill(io);
+        daemon = try spawnIsolatedDaemonWithEnv(allocator, io, daemon_exe, pref, options);
+        try it.expect("person", "pane.close", none, text);
     }
     std.debug.print("headless-daemon-it: app and senders ok\n", .{});
 }

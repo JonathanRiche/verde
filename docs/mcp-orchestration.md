@@ -139,8 +139,9 @@ result's `access_mode` says what the chat got, and `access_note` why.
   - Your own terminal, scripts and agents do there what they always could.
   - While the background service is away, the app waits up to 3 seconds for it.
     Then it still shows things, without texts, and changes nothing.
-  - An app that a supervised chat's agent opened only does what that agent may,
-    also when you click in it. Close it and open Verde yourself.
+  - When Verde sees that a supervised chat's agent opened the app, the app only
+    does what that agent may, also when you click in it. Close it and open Verde
+    yourself. An agent with full access can open Verde for you.
   - A `verde mcp` that has been running since before an update may have to be
     started again with its agent before these tools work.
 - A supervised chat can't make or withdraw a pairing code, remove a device or change
