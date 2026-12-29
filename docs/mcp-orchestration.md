@@ -121,6 +121,10 @@ result's `access_mode` says what the chat got, and `access_note` why.
   the app itself is recognized, by what is in it.
 - Only you approve tool requests for the chats that a supervised chat started. It
   can deny one or stop that chat. A chat with full access can still approve.
+- What a companion asks you for is yours to answer, in Verde itself: a routine she
+  proposes, access to a workspace, more independence. The same goes for a new
+  device that asks to be paired. No agent can answer these, with full access
+  either.
 - While something supervised is running, an agent can't do these things with the
   `verde` command unless the command belongs to a run with full access (see
   below). The same goes for a tool call that says neither its chat nor its run,

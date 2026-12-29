@@ -4129,6 +4129,7 @@ pub const Daemon = struct {
         const guarded: ?request_caller.Marks = if (request_caller.answersNoChat(method) or request_caller.isDaemonStatus(method)) null else agent;
         if (guarded) |marks| if (try privateChatRefusal(self, parsed.arena.allocator(), id_value, marks, method, &params)) |refusal| return refusal;
         if (agent) |marks| if (try deviceWorkRefusal(self, parsed.arena.allocator(), id_value, marks, method, &params)) |refusal| return refusal;
+        if (agent != null and action_gate.isPersonsAnswer(method)) return try errorResponseAlloc(self.allocator, id_value, access_level.REFUSAL_CODE, action_gate.PERSONS_ANSWER);
         // Before the person is asked about anything.
         if (agent) |marks| if (try parentRefusal(self, parsed.arena.allocator(), marks, method, params)) |text| return try errorResponseAlloc(self.allocator, id_value, access_level.REFUSAL_CODE, text);
         if (agent) |marks| if (try renameRefusal(self, parsed.arena.allocator(), marks, method, params)) |text| return try errorResponseAlloc(self.allocator, id_value, access_level.REFUSAL_CODE, text);
@@ -45752,6 +45753,113 @@ test "only the app itself replaces the whole state, and no request with an agent
             const name = try arena.print("App {} {d}", .{ fast, index });
             _ = try testIssueResult(try T.replaces(daemon, arena, name, name, marks[0], marks[1], fast));
             try std.testing.expectEqualStrings(name, try T.saved(daemon, arena));
+        }
+    }
+}
+
+test "only the person answers what Verde asks them, and no request with an agent's mark does" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: SwitchTest = undefined;
+    try t.start();
+    defer t.stop();
+    const daemon = &t.daemon;
+    const svc = daemon.store_service.?;
+    const conn = svc.store.conn;
+    const juniper = made: {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        _ = try svc.store.upsertWorkspace(.{ .mutation = .{ .request_key = "ws-2", .client_id = "daemon" }, .workspace = .{ .workspace_id = "ws-2", .label = "Second", .path = daemon.pref_path } });
+        break :made (try companions.create(&svc.store, std.testing.io, arena, daemon.pref_path, .{ .name = "Juniper", .provider = "codex", .model = "gpt-5" }, 1)).companion;
+    };
+    const T = struct {
+        fn sends(d: *Daemon, a: std.mem.Allocator, method: []const u8, params: []const u8, mark: []const u8, beside: []const u8) !std.json.Value {
+            const response = try handleSessionizerRequestBytes(d, try a.print("{{\"id\":1,\"method\":\"{s}\",\"params\":{s}{s}}}{s}}}", .{ method, params[0 .. params.len - 1], mark, beside }));
+            defer d.allocator.free(response);
+            return std.json.parseFromSliceLeaky(std.json.Value, a, response, .{ .allocate = .alloc_always });
+        }
+        /// What waits for the person, and what an answer changes.
+        fn stands(d: *Daemon, a: std.mem.Allocator) ![]const u8 {
+            const service = d.store_service.?;
+            var out: std.Io.Writer.Allocating = .init(a);
+            {
+                lockStoreService(service);
+                defer service.mutex.unlock();
+                for ([_][:0]const u8{
+                    "select id||' '||enabled from schedules order by id",
+                    "select 'proposed '||schedule_id from companion_routine_proposals order by schedule_id",
+                    "select id||' '||status from companion_access_requests order by id",
+                    "select id||' '||status from companion_self_changes order by id",
+                    "select 'autonomy '||autonomy from companions order by id",
+                }) |query| {
+                    var rows = try service.store.conn.rows(query, .{});
+                    defer rows.deinit();
+                    while (rows.next()) |row| try out.writer.print("{s}\n", .{row.text(0)});
+                    if (rows.err) |err| return err;
+                }
+            }
+            const waiting = try testIssueResult(try testPrRpc(d, a, access_protocol.METHOD_DAEMON_PAIRING_REQUEST_LIST, .{ .access_protocol_version = 1 }));
+            for (waiting.get("requests").?.array.items) |item| try out.writer.print("{s} waits\n", .{item.object.get("request_id").?.string});
+            return out.written();
+        }
+    };
+    const own = try t.works(arena, "own", .claude, .full_access, "full_access");
+    defer GateTest.ends(own);
+    const key = try AccessTest.key(daemon, arena, own);
+    const hers = try caller_token.mintAlloc(arena, companions.HOME_WORKSPACE_ID, juniper.thread_id);
+
+    for ([_]bool{ true, false }, 0..) |yes, round| {
+        const routine = (try testIssueResult(try testPrRpc(daemon, arena, "schedule.create", .{
+            .name = "Nightly",
+            .prompt = "work",
+            .target = .{ .kind = "new_chat", .workspace_id = "ws", .provider = "codex" },
+            .repeat = .{ .kind = "daily", .time = "23:00" },
+            .enabled = false,
+        }))).get("schedule").?.object.get("id").?.string;
+        const change = try arena.print("change-{d}", .{round});
+        const access = asked: {
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            try conn.exec("insert into companion_routine_proposals(schedule_id,companion_id,schedule_text,created_at_ms) values(?,?,'daily',1)", .{ routine, juniper.id });
+            try conn.exec("insert into companion_self_changes(id,companion_id,change,value,reason,created_at_ms) values(?,?,'autonomy','autonomous','',1)", .{ change, juniper.id });
+            break :asked try companion_ops.requestAccess(conn, arena, std.testing.io, juniper.id, "ws-2", "to look", null, 1);
+        };
+        const device = try arena.print("{d}123456789abcdef0123456789abcdef", .{round});
+        _ = try testIssueResult(try testPrRpc(daemon, arena, access_protocol.METHOD_DAEMON_PAIRING_REQUEST_SUBMIT, .{
+            .access_protocol_version = 1,
+            .request_id = device,
+            .device_label = "lightning",
+            .requester_login = "someone@example.com",
+            .requester_name = "Someone",
+            .requester_address = "100.64.0.7",
+        }));
+        for ([_][2][]const u8{
+            .{ companion_ops.METHOD_ROUTINE_RESOLVE, try arena.print("{{\"id\":\"{s}\",\"schedule_id\":\"{s}\",\"approve\":{}}}", .{ juniper.id, routine, yes }) },
+            .{ companion_ops.METHOD_ACCESS_RESOLVE, try arena.print("{{\"id\":\"{s}\",\"request_id\":\"{s}\",\"action\":\"{s}\"}}", .{ juniper.id, access, if (yes) "add" else "deny" }) },
+            .{ companion_ops.METHOD_SELF_CHANGE_RESOLVE, try arena.print("{{\"id\":\"{s}\",\"request_id\":\"{s}\",\"approve\":{}}}", .{ juniper.id, change, yes }) },
+            .{ access_protocol.METHOD_DAEMON_PAIRING_REQUEST_DECIDE, try arena.print("{{\"access_protocol_version\":1,\"request_id\":\"{s}\",\"allow\":{}}}", .{ device, yes }) },
+        }) |answer| {
+            errdefer std.debug.print("{s} {s}\n", .{ answer[0], answer[1] });
+            const before = try T.stands(daemon, arena);
+            for ([_][2][]const u8{
+                .{ "", ",\"caller\":{\"via_agent\":true}" },
+                .{ "", ",\"caller\":{}" },
+                .{ "", try arena.print(",\"caller\":{s}", .{try GateTest.keyed(daemon, arena, own)}) },
+                .{ ",\"via_agent\":true", "" },
+                .{ ",\"via_mcp\":true", "" },
+                .{ try arena.print(",\"caller_token\":\"{s}\"", .{hers}), "" },
+                .{ try arena.print(",\"chat_key\":\"{s}\"", .{key}), "" },
+            }) |marks| {
+                errdefer std.debug.print("{s} {s}\n", .{ marks[0], marks[1] });
+                const reply = try T.sends(daemon, arena, answer[0], answer[1], marks[0], marks[1]);
+                try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(reply));
+                try std.testing.expectEqualStrings(action_gate.PERSONS_ANSWER, GateTest.says(reply));
+                try std.testing.expectEqualStrings(before, try T.stands(daemon, arena));
+            }
+            // The app, the web and a phone send none.
+            _ = try testIssueResult(try T.sends(daemon, arena, answer[0], answer[1], "", ",\"caller\":null"));
+            try std.testing.expect(!std.mem.eql(u8, before, try T.stands(daemon, arena)));
         }
     }
 }

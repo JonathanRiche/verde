@@ -382,6 +382,21 @@ pub const DELEGATED_ANSWER = "This answer wasn't given: the chat that asked has 
 /// Only the app has all of it (`state.snapshot.replace`).
 pub const WHOLE_STATE = "Only the Verde app itself saves its whole state, so nothing was changed. Use Verde's tools for what you want to change.";
 
+/// To what Verde asks the user, where nobody else may answer.
+pub const PERSONS_ANSWER = "Only the user can answer this, in Verde itself, so nothing was changed. It still waits for them.";
+
+/// Answers that the app, the web and the phones give for the user. No tool and
+/// no command does.
+const PERSONS_ANSWERS = [_][]const u8{
+    "companion.routine.resolve",     "companion.access.resolve",
+    "companion.self_change.resolve", "daemon.access.pairing.request.decide",
+};
+
+pub fn isPersonsAnswer(method: []const u8) bool {
+    for (PERSONS_ANSWERS) |name| if (std.mem.eql(u8, name, method)) return true;
+    return false;
+}
+
 pub const POINTER = "Clicking at a position isn't available in a supervised chat, because nobody could tell what it would hit. Name the element instead: find it with inspect_browser_page, then use click_browser_element.";
 pub const ADDRESS = "A supervised chat can only open web addresses that start with http:// or https://. Nothing was opened.";
 pub const NOT_WEB = "A supervised chat can only read and use pages on the web. This one isn't, so nothing was done.";
