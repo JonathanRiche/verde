@@ -19,6 +19,8 @@ const daemon_client = @import("daemon/client.zig");
 const caller_token = @import("daemon/caller_token.zig");
 const chat_private = @import("daemon/chat_private.zig");
 const request_caller = @import("daemon/request_caller.zig");
+const app_sender = @import("daemon/app_sender.zig");
+const tool_yes = @import("daemon/tool_yes.zig");
 const limited_device = @import("daemon/limited_device.zig");
 const db_schema = @import("db/schema.zig");
 const mcp_endpoint = @import("mcp/endpoint.zig");
@@ -161,7 +163,8 @@ pub fn main(init: std.process.Init) !void {
             std.process.exit(own_scope.runCommand(allocator, io, hidden.items) orelse
                 daemon_guard.runCommand(std.heap.page_allocator, hidden.items) orelse 2);
         }
-        if (posix_pty_supported and std.mem.eql(u8, arg, "serve")) {
+        const as_app_starts_it = std.mem.eql(u8, arg, "__session-daemon") and !try currentEnviron().contains(allocator, IT_DAEMON_PREF_PATH_ENV);
+        if (posix_pty_supported and (as_app_starts_it or std.mem.eql(u8, arg, "serve"))) {
             // Exercise the standalone command's real SIGTERM watcher. Require
             // an explicit test directory and parent before entering the CLI.
             if (!std.mem.eql(u8, iterator.next() orelse "", "--data-dir")) return error.MissingServeDataDir;
@@ -215,6 +218,13 @@ pub fn main(init: std.process.Init) !void {
             caller_token.useIntegrationTestKey(itCallerKey(pref_path));
             try sessionizer.runDaemon(allocator, pref_path);
             return;
+        }
+        if (std.mem.eql(u8, arg, "--app")) return runAppWithoutWindow(allocator, iterator.next() orelse return error.MissingAppDir);
+        if (std.mem.eql(u8, arg, "--live")) return sendToApp(allocator, io, iterator.next() orelse return error.MissingAppRequest);
+        if (std.mem.eql(u8, arg, "mcp")) {
+            // `verde mcp`, or one that sends the app what it was told to.
+            if (iterator.next()) |_| return sendToApp(allocator, io, iterator.next() orelse return error.MissingAppRequest);
+            return cli_main.handleMcp(allocator, .{ .io = io }, io, null);
         }
         if (std.mem.eql(u8, arg, "--app-hello")) return runAsApp(allocator, io, iterator.next() orelse return error.MissingAppHelloDir, iterator.next() != null);
         if (std.mem.eql(u8, arg, "--mcp")) {
@@ -294,6 +304,7 @@ pub fn main(init: std.process.Init) !void {
     };
     if (scenario) |value| if (std.mem.eql(u8, value, "codex_leftover")) return runCodexLeftoverScenario(allocator, io);
     if (scenario) |value| if (std.mem.eql(u8, value, "app_hello")) return runAppHelloScenario(allocator, io);
+    if (scenario) |value| if (std.mem.eql(u8, value, "app_sender")) return runAppSenderScenario(allocator, io);
     if (scenario) |value| if (std.mem.eql(u8, value, "chat_keys")) return runChatKeyScenario(allocator, io);
     if (scenario) |value| if (std.mem.eql(u8, value, "remote_hosts")) {
         try runRemoteHostsScenario(allocator, io);
@@ -609,6 +620,8 @@ const IsolatedDaemonOptions = struct {
     auto_resume: ?bool = null,
     resume_config: ?[]const u8 = null,
     serve: bool = false,
+    /// With `serve`: the way the app starts it, which has the MCP address too.
+    for_app: bool = false,
     /// When set with `store_dir`, maps to `VERDE_SESSION_DAEMON_CHAT_COMMIT_FAULT`
     /// (MAJOR-3 bounded-retry IT: `fail_once`).
     chat_commit_fault: ?[]const u8 = null,
@@ -770,7 +783,7 @@ fn spawnIsolatedDaemonWithOptions(
     }
     var child = try std.process.spawn(io, .{
         .argv = if (options.serve)
-            &.{ self_exe, "serve", "--data-dir", pref_path }
+            &.{ self_exe, if (options.for_app) "__session-daemon" else "serve", "--data-dir", pref_path }
         else if (options.connect_test_ca) |ca|
             &.{ self_exe, "--daemon", pref_path, "--parent-pid", parent_pid_arg, "--connect-test-ca", ca }
         else
@@ -12723,6 +12736,313 @@ fn runAppHelloScenario(allocator: std.mem.Allocator, io: std.Io) !void {
     std.debug.print("headless-daemon-it: app hello ok\n", .{});
 }
 
+/// The desktop app without its window: its state, its live control and its hello.
+/// It goes on until its folder is gone.
+fn runAppWithoutWindow(allocator: std.mem.Allocator, pref_path: []const u8) !void {
+    if (comptime builtin.os.tag != .linux) return;
+    var storage = try state_storage.Storage.initWithPrefPath(allocator, pref_path);
+    defer storage.deinit();
+    var state = try desktop_state.AppState.init(allocator, &storage, app_config.AppConfig{}, .{
+        .gl_texture_uploads_enabled = false,
+        .browser_textures_enabled = false,
+    });
+    defer state.deinit();
+    const live = @import("ipc/server.zig");
+    var server = try live.LiveServer.init(allocator, pref_path);
+    defer server.deinit();
+    try server.start();
+    app_hello.start(pref_path);
+    defer app_hello.stop();
+    const folder = try allocator.dupeSentinel(u8, pref_path, 0);
+    defer allocator.free(folder);
+    while (std.c.access(folder, 0) == 0) {
+        _ = server.processPending(&state);
+        platform_runtime.sleepMillis(5);
+    }
+}
+
+/// One command for the app of this home, as any program can send it.
+fn sendToApp(allocator: std.mem.Allocator, io: std.Io, request: []const u8) !void {
+    const pref = try platform_paths.sdlPrefPathFallback(allocator, "verde", "Native");
+    defer allocator.free(pref);
+    const address = try live_endpoint.alloc(allocator, pref);
+    defer allocator.free(address);
+    const answer = platform_ipc.requestAlloc(allocator, address, request, .{ .timeout_ms = 20_000 }) catch |err|
+        try std.fmt.allocPrint(allocator, "{{\"error\":{{\"code\":\"no_app\",\"message\":\"{t}\"}}}}", .{err});
+    defer allocator.free(answer);
+    const out: cli_output.Output = .{ .io = io };
+    try out.stdout("{s}\n", .{answer});
+}
+
+/// Has programs send the app commands, each from where it runs.
+const AppSenderIt = struct {
+    arena: std.mem.Allocator,
+    io: std.Io,
+    agent_dir: []const u8,
+    /// The programs of this Verde.
+    bin: []const u8,
+    /// This test's own folder, from where they find their libraries.
+    here: []const u8,
+
+    fn path(self: AppSenderIt, comptime name: []const u8, who: []const u8) ![]const u8 {
+        return std.fmt.allocPrint(self.arena, "{s}/" ++ name ++ "{s}", .{ self.agent_dir, who });
+    }
+
+    fn begin(self: AppSenderIt, who: []const u8, command: []const u8) !void {
+        const draft = try self.path("draft-", who);
+        try std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = draft, .data = try std.fmt.allocPrint(self.arena, "cd '{s}'\n{s}", .{ self.here, command }) });
+        try std.Io.Dir.rename(.cwd(), draft, .cwd(), try self.path("do-", who), self.io);
+    }
+
+    fn finish(self: AppSenderIt, who: []const u8) ![]const u8 {
+        const answer = try self.path("did-", who);
+        const deadline = sessionizer.nowMs() + 30_000;
+        while (sessionizer.nowMs() < deadline) {
+            if (std.Io.Dir.cwd().readFileAlloc(self.io, answer, self.arena, .limited(4 * 1024 * 1024))) |text| {
+                try std.Io.Dir.cwd().deleteFile(self.io, answer);
+                return text;
+            } else |_| std.Io.sleep(self.io, .fromMilliseconds(10), .awake) catch {};
+        }
+        std.debug.print("headless-daemon-it: {s} never did what it was told\n", .{who});
+        return error.AppSenderNoAnswer;
+    }
+
+    /// What the app answers `who`. `how` stands before the command.
+    fn sends(self: AppSenderIt, who: []const u8, how: []const u8, method: []const u8, params: anytype) !std.json.Value {
+        const request = try std.json.Stringify.valueAlloc(self.arena, .{ .id = 1, .method = method, .params = params }, .{});
+        // While an app starts, nobody listens yet.
+        for (0..100) |_| {
+            try self.begin(who, try std.fmt.allocPrint(self.arena, "'{s}/verde' {s} '{s}'\n", .{ self.bin, how, request }));
+            const text = try self.finish(who);
+            if (std.mem.indexOf(u8, text, "\"no_app\"") == null) return std.json.parseFromSliceLeaky(std.json.Value, self.arena, text, .{}) catch {
+                const errors = std.Io.Dir.cwd().readFileAlloc(self.io, try self.path("errors-", who), self.arena, .limited(64 * 1024)) catch "";
+                std.debug.print("headless-daemon-it: {s} {s}: {s}\n{s}\n", .{ who, method, text, errors });
+                return error.AppSenderAnswer;
+            };
+            std.Io.sleep(self.io, .fromMilliseconds(100), .awake) catch {};
+        }
+        return error.AppSenderNoApp;
+    }
+
+    /// `text` null: it is done, or the app itself says why not.
+    fn expect(self: AppSenderIt, who: []const u8, method: []const u8, params: anytype, text: ?[]const u8) !void {
+        try refusedWith(who, method, try self.sends(who, "--live", method, params), text);
+    }
+
+    fn refusedWith(who: []const u8, method: []const u8, answer: std.json.Value, text: ?[]const u8) !void {
+        errdefer std.debug.print("headless-daemon-it: {s} {s}: {f}\n", .{ who, method, std.json.fmt(answer, .{}) });
+        const refused = if (jsonObjectField(answer, "error")) |failure| std.mem.eql(u8, jsonObjectField(failure, "code").?.string, "access_denied") else false;
+        if (refused != (text != null)) return error.AppSenderRefusal;
+        if (text) |part| if (std.mem.indexOf(u8, jsonObjectField(jsonObjectField(answer, "error").?, "message").?.string, part) == null) return error.AppSenderText;
+    }
+
+    /// The panes of the workspace, which the person looks at.
+    fn panes(self: AppSenderIt) ![]const u32 {
+        const answer = try self.sends("person", "--live", "panes", .{ .workspace = "ws-keys" });
+        var ids: std.ArrayList(u32) = .empty;
+        const list = jsonObjectField(jsonObjectField(answer, "result") orelse return error.AppSenderPanes, "panes") orelse return error.AppSenderPanes;
+        for (list.array.items) |pane| try ids.append(self.arena, @intCast(jsonObjectField(pane, "pane_id").?.integer));
+        return ids.items;
+    }
+
+    fn addPane(self: AppSenderIt) !u32 {
+        try self.expect("person", "tab.add", .{ .workspace = "ws-keys", .kind = "chat" }, null);
+        const all = try self.panes();
+        if (all.len < 2) return error.AppSenderNoPane;
+        return all[all.len - 1];
+    }
+
+    fn has(self: AppSenderIt, pane: u32) !bool {
+        return std.mem.indexOfScalar(u32, try self.panes(), pane) != null;
+    }
+
+    /// The question that `turn_id` waits with.
+    fn question(self: AppSenderIt, client: *headless.Client, turn_id: []const u8) ![]const u8 {
+        for (0..1000) |_| {
+            const tail = try client.call("chat.turn.tail", .{ .turn_id = turn_id, .after_seq = 0 });
+            const text = try std.json.Stringify.valueAlloc(self.arena, tail.response.result orelse return error.AppSenderTail, .{});
+            if (std.mem.indexOf(u8, text, tool_yes.CALL_ID)) |from| {
+                const to = std.mem.findAnyPos(u8, text, from, "\"\\") orelse return error.AppSenderTail;
+                return text[from..to];
+            }
+            std.Io.sleep(self.io, .fromMilliseconds(20), .awake) catch {};
+        }
+        return error.AppSenderNotAsked;
+    }
+};
+
+/// Somebody's terminal, their own agent and the agents of two chats send the app
+/// the same commands, and each gets as far as with the daemon.
+fn runAppSenderScenario(allocator: std.mem.Allocator, io: std.Io) !void {
+    if (comptime builtin.os.tag != .linux) return;
+    const root = try makePrefPath(allocator, "door");
+    defer allocator.free(root);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const home = try std.fs.path.join(arena, &.{ root, "home" });
+    const agent_dir = try std.fs.path.join(arena, &.{ home, "agent" });
+    // Where every program with this home looks for its Verde.
+    const pref = try std.fs.path.join(arena, &.{ home, ".local/share/verde/Native" });
+    const project = try std.fs.path.join(arena, &.{ root, "project" });
+    const bin = try std.fs.path.join(arena, &.{ root, "bin" });
+    for ([_][]const u8{ agent_dir, pref, project, bin, try std.fs.path.join(arena, &.{ home, "bin" }), try std.fs.path.join(arena, &.{ home, "own" }), try std.fs.path.join(arena, &.{ home, ".grok" }) }) |dir|
+        try std.Io.Dir.cwd().createDirPath(io, dir);
+    // It takes no server from Verde, as Antigravity: it runs `verde mcp` itself.
+    const own_bridge = try std.mem.replaceOwned(u8, arena, FAKE_GROK, "\\\"http\\\":true", "\\\"http\\\":false");
+    if (std.mem.eql(u8, own_bridge, FAKE_GROK)) return error.AppSenderAgent;
+    for ([_][2][]const u8{ .{ "bin/grok", own_bridge }, .{ "own/grok", FAKE_SHELL }, .{ "person", FAKE_SHELL } }) |script| {
+        const file = try arena.dupeSentinel(u8, try std.fs.path.join(arena, &.{ home, script[0] }), 0);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = script[1] });
+        if (std.c.chmod(file, 0o755) != 0) return error.AppSenderMode;
+    }
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = try std.fs.path.join(arena, &.{ home, ".grok/config.toml" }),
+        .data = "# >>> verde managed mcp >>>\n[mcp_servers.verde]\n# <<< verde managed mcp <<<\n",
+    });
+    const exe = try std.process.executablePathAlloc(io, arena);
+    for ([_][]const u8{ "verde-daemon", "verde-gui", "verde" }) |name| try std.Io.Dir.cwd().copyFile(exe, .cwd(), try std.fs.path.join(arena, &.{ bin, name }), io, .{});
+    const daemon_exe = try std.fs.path.join(arena, &.{ bin, "verde-daemon" });
+    const app_exe = try std.fs.path.join(arena, &.{ bin, "verde-gui" });
+
+    var isolation = try EndpointIsolation.install(allocator, pref);
+    defer isolation.deinit(allocator);
+    const options: IsolatedDaemonOptions = .{ .serve = true, .for_app = true, .auto_resume = false, .agent_home = home, .stderr_path = try std.fs.path.join(arena, &.{ root, "daemon.log" }) };
+    errdefer if (std.Io.Dir.cwd().readFileAlloc(io, options.stderr_path.?, arena, .limited(64 * 1024))) |log| std.debug.print("headless-daemon-it: daemon log:\n{s}\n", .{log}) else |_| {};
+    var transport: sessionizer.HeadlessTransport = .{ .allocator = arena, .pref_path = pref };
+    var client = sessionizer.headlessClient(arena, &transport);
+    {
+        var first = try spawnIsolatedDaemonWithEnv(allocator, io, daemon_exe, pref, options);
+        defer first.kill(io);
+        var registered = try client.call(headless.registry.METHOD_DAEMON_CLIENT_REGISTER, .{ .persistent = false });
+        const client_id = (try client.decodeClientRegister(&registered)).client_id;
+        const workspace = try client.call(headless.store.METHOD_WORKSPACE_UPSERT, headless.store.WorkspaceUpsertRequest{
+            .mutation = .{ .request_key = "door-ws", .client_id = client_id },
+            .workspace = .{ .workspace_id = "ws-keys", .label = "Door", .path = project },
+        });
+        if (!workspace.response.isOk()) return error.AppSenderWorkspace;
+        for ([_][3][]const u8{ .{ "low", "low", "supervised" }, .{ "full", "full", "full_access" }, .{ "secret", "tulip", "full_access" } }) |chat| {
+            const thread = try client.call(headless.store.METHOD_CHAT_THREAD_UPSERT, .{
+                .mutation = .{ .request_key = chat[0], .client_id = client_id },
+                .workspace_id = "ws-keys",
+                .thread = .{ .local_thread_id = chat[0], .title = chat[1], .provider = "grok", .harness = "local_cli", .access_mode = chat[2], .committed = true },
+            });
+            if (!thread.response.isOk()) return error.AppSenderThread;
+        }
+        const conn = try zqlite.open(try std.fs.path.joinZ(arena, &.{ pref, "state.sqlite" }), zqlite.OpenFlags.EXResCode);
+        defer conn.close();
+        try conn.busyTimeout(5_000);
+        try chat_private.set(conn, .{ .workspace_id = "ws-keys", .thread_id = "secret" }, 1);
+    }
+
+    // Before the daemon, which knows by that whose they are where there are no
+    // scopes.
+    var env_map: std.process.Environ.Map = .init(arena);
+    for ([_][2][]const u8{ .{ "HOME", home }, .{ "PATH", "/usr/bin:/bin" }, .{ "LANG", "C.UTF-8" }, .{ "XDG_RUNTIME_DIR", pref } }) |entry| try env_map.put(entry[0], entry[1]);
+    const Start = struct {
+        fn start(on: std.Io, env: *std.process.Environ.Map, argv: []const []const u8) !std.process.Child {
+            return std.process.spawn(on, .{ .argv = argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore, .environ_map = env });
+        }
+    };
+    var person = try Start.start(io, &env_map, &.{ try std.fs.path.join(arena, &.{ home, "person" }), "person" });
+    defer person.kill(io);
+    var own = try Start.start(io, &env_map, &.{ try std.fs.path.join(arena, &.{ home, "own/grok" }), "own" });
+    defer own.kill(io);
+    var app: ?std.process.Child = try Start.start(io, &env_map, &.{ app_exe, "--app", pref });
+    defer if (app) |*child| child.kill(io);
+    // The system counts in hundredths of a second who came first.
+    try io.sleep(.fromMilliseconds(100), .awake);
+    var daemon = try spawnIsolatedDaemonWithEnv(allocator, io, daemon_exe, pref, options);
+    defer daemon.kill(io);
+
+    const it: AppSenderIt = .{ .arena = arena, .io = io, .agent_dir = agent_dir, .bin = bin, .here = try std.process.currentPathAlloc(io, arena) };
+    var chats: ChatKeyIt = .{ .arena = arena, .io = io, .client = &client, .project = project, .agent_dir = agent_dir, .connected = false };
+    const low = try chats.start("low", "low-1", "IT-HOLD", null);
+    chats.access = "full_access";
+    const full = try chats.start("full", "full-1", "IT-HOLD", null);
+
+    // Everybody sees what there is, and agents no private chat.
+    for ([_][]const u8{ "person", "own", low.pid, full.pid }, [_]bool{ true, true, false, false }) |who, sees| {
+        const answer = try it.sends(who, "--live", "threads", .{ .workspace = "ws-keys" });
+        const text = try std.json.Stringify.valueAlloc(arena, answer, .{});
+        errdefer std.debug.print("headless-daemon-it: {s} was shown {s}\n", .{ who, text });
+        if (std.mem.indexOf(u8, text, "\"full\"") == null) return error.AppSenderShown;
+        if ((std.mem.indexOf(u8, text, "tulip") != null) != sees) return error.AppSenderPrivate;
+    }
+    // Only the supervised one is refused a change.
+    const none = .{ .workspace = "ws-keys", .pane = 999 };
+    const pane = try it.addPane();
+    try it.expect(low.pid, "pane.close", .{ .workspace = "ws-keys", .pane = pane }, "close_pane");
+    try it.expect(low.pid, "palette.run", .{ .command = "none" }, "supervised");
+    if (!try it.has(pane)) return error.AppSenderClosed;
+    for ([_][]const u8{ "person", "own", full.pid }) |who| try it.expect(who, "pane.close", none, null);
+    try it.expect(full.pid, "pane.close", .{ .workspace = "ws-keys", .pane = pane }, null);
+    if (try it.has(pane)) return error.AppSenderNotClosed;
+    // No agent answers for the person.
+    try it.expect("person", "chat.approve", none, null);
+    for ([_][]const u8{ "own", low.pid, full.pid }) |who| try it.expect(who, "chat.approve", none, "approve_chat_turn");
+    // A bridge that says nothing of its agent is from before the update.
+    try AppSenderIt.refusedWith("older bridge", "pane.close", try it.sends(low.pid, "mcp --live", "pane.close", none), app_sender.OLDER_BRIDGE);
+    try AppSenderIt.refusedWith("older bridge", "pane.close", try it.sends(full.pid, "mcp --live", "pane.close", none), null);
+
+    // The bridge of today has the daemon do it, once the person says yes.
+    const wanted = try it.addPane();
+    const input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}";
+    try it.begin(low.pid, try std.fmt.allocPrint(arena,
+        \\{{ printf '%s\n' '{s}' '{s}'; while [ ! -e "$HOME/agent/heard" ]; do sleep 0.05; done; }} | '{s}/verde' mcp > "$HOME/agent/bridge"
+        \\cat "$HOME/agent/bridge"
+        \\
+    , .{ input, try mcpToolCallRequestAlloc(arena, 7, "close_pane", .{ .workspace = "ws-keys", .pane_id = wanted }), bin }));
+    const call_id = it.question(&client, "low-1") catch |err| {
+        std.debug.print("headless-daemon-it: the bridge said {s}\n", .{chats.read("bridge") orelse "nothing"});
+        return err;
+    };
+    if (!try it.has(wanted)) return error.AppSenderClosedUnasked;
+    const yes = try client.call("chat.turn.approve", .{ .turn_id = "low-1", .call_id = call_id, .decision = "approve" });
+    if (!yes.response.isOk()) return error.AppSenderYes;
+    for (0..1000) |_| {
+        if (std.mem.indexOf(u8, chats.read("bridge") orelse "", "\"id\":7") != null) break;
+        std.Io.sleep(io, .fromMilliseconds(20), .awake) catch {};
+    }
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try it.path("heard", ""), .data = "" });
+    const bridge = try it.finish(low.pid);
+    if (try it.has(wanted) or std.mem.indexOf(u8, bridge, "\"id\":7") == null) {
+        std.debug.print("headless-daemon-it: the bridge said {s}\n", .{bridge});
+        return error.AppSenderBridge;
+    }
+
+    // Without the daemon it shows what it can, and changes nothing.
+    for ([_]ChatKeyIt.Agent{ low, full }) |agent| try chats.end(agent, "ok");
+    daemon.kill(io);
+    const away = try it.sends("person", "--live", "threads", .{ .workspace = "ws-keys" });
+    if (jsonObjectField(away, "result") == null or std.mem.indexOf(u8, try std.json.Stringify.valueAlloc(arena, away, .{}), "tulip") != null) return error.AppSenderAway;
+    const later = try it.sends("person", "--live", "pane.close", none);
+    if (!std.mem.eql(u8, jsonObjectField(jsonObjectField(later, "error") orelse return error.AppSenderAway, "code").?.string, "server_unavailable")) return error.AppSenderAway;
+    daemon = try spawnIsolatedDaemonWithEnv(allocator, io, daemon_exe, pref, options);
+    try it.expect("person", "pane.close", none, null);
+
+    // An app that an agent starts goes as far as that agent, for everybody.
+    for ([_]bool{ true, false }) |supervised| {
+        const name: []const u8 = if (supervised) "low" else "full";
+        chats.access = if (supervised) "supervised" else "full_access";
+        const agent = try chats.start(name, try std.fmt.allocPrint(arena, "{s}-2", .{name}), "IT-HOLD", null);
+        if (app) |*child| child.kill(io);
+        app = null;
+        try it.begin(agent.pid, try std.fmt.allocPrint(arena, "setsid '{s}' --app '{s}' >/dev/null 2>&1 &\necho $!\n", .{ app_exe, pref }));
+        const pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, try it.finish(agent.pid), " \n"), 10);
+        defer std.posix.kill(pid, .KILL) catch {};
+        const text: ?[]const u8 = if (supervised) app_sender.AGENTS_APP else null;
+        for ([_]bool{ true, false }) |at_work| {
+            errdefer std.debug.print("headless-daemon-it: app of {s}, whose agent is at work: {}\n", .{ name, at_work });
+            if (!at_work) try chats.end(agent, "ok");
+            if (jsonObjectField(try it.sends("person", "--live", "panes", .{ .workspace = "ws-keys" }), "result") == null) return error.AppSenderAgentsApp;
+            try it.expect("person", "pane.close", none, text);
+        }
+    }
+    std.debug.print("headless-daemon-it: app and senders ok\n", .{});
+}
+
 /// Stands for the desktop app: listens for live control, starts daemons below
 /// itself and says hello to each.
 fn runAsApp(allocator: std.mem.Allocator, io: std.Io, pref_path: []const u8, by_agent: bool) !void {
@@ -12886,11 +13206,36 @@ extern "c" fn flock(fd: std.posix.fd_t, operation: c_int) c_int;
 const LOCK_EX: c_int = 2;
 const LOCK_NB: c_int = 4;
 
+/// Runs what the test puts into `do-<name>`, and leaves the answer in
+/// `did-<name>`.
+const RUNS_COMMANDS =
+    \\run_command() {
+    \\  [ -e "$dir/do-$me" ] || return 0
+    \\  mv "$dir/do-$me" "$dir/doing-$me"
+    \\  sh "$dir/doing-$me" > "$dir/said-$me" 2> "$dir/errors-$me"
+    \\  mv "$dir/said-$me" "$dir/did-$me"
+    \\}
+;
+
+/// Somebody's terminal, or an agent of their own.
+const FAKE_SHELL =
+    \\#!/bin/sh
+    \\dir="$HOME/agent"; me=$1
+    \\
+++ RUNS_COMMANDS ++
+    \\
+    \\while [ -d "$dir" ]; do run_command; sleep 0.02; done
+    \\
+;
+
 /// An ACP agent under the name `grok`. It writes down what it was given and
 /// ends its turn when the test says so, or asks before a tool call.
 const FAKE_GROK =
     \\#!/bin/sh
     \\dir="$HOME/agent"; me=$$
+    \\
+++ RUNS_COMMANDS ++
+    \\
     \\printf '%s\n' "$*" > "$dir/argv-$me"
     \\env > "$dir/env-$me"
     \\say() { printf '%s\n' "$1"; }
@@ -12912,6 +13257,7 @@ const FAKE_GROK =
     \\        *IT-HOLD*)
     \\          while [ ! -e "$dir/end-$me" ]; do
     \\            kill -0 "$PPID" 2>/dev/null || exit 0
+    \\            run_command
     \\            sleep 0.02
     \\          done
     \\          read -r how < "$dir/end-$me"
@@ -12944,6 +13290,8 @@ const ChatKeyIt = struct {
     agent_dir: []const u8,
     /// Set, turns are also tasks an MCP client can cancel.
     task_owner: ?[]const u8 = null,
+    /// Whether the agents take Verde's MCP server, and with it their chat's key.
+    connected: bool = true,
     /// The access level of the turns `start` starts.
     access: []const u8 = "supervised",
     /// Whether they work for a paired device that is limited to supervised.
@@ -13019,7 +13367,8 @@ const ChatKeyIt = struct {
             const parsed = try std.json.parseFromSliceLeaky(std.json.Value, self.arena, setup, .{});
             const params = parsed.object.get("params").?.object;
             const servers = params.get("mcpServers").?.array.items;
-            if (servers.len != 1) return error.ChatKeyServerCount;
+            if (servers.len != @intFromBool(self.connected)) return error.ChatKeyServerCount;
+            if (!self.connected) return .{ .pid = pid, .turn_id = turn_id, .session_id = null, .url = "", .headers = &.{} };
             const server = servers[0].object;
             if (!std.mem.eql(u8, server.get("name").?.string, "verde")) return error.ChatKeyServerName;
             var headers: std.ArrayList(std.http.Header) = .empty;
