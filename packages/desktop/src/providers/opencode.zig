@@ -671,6 +671,7 @@ pub const Client = struct {
     /// Enqueues the prompt and returns the id of the user message it created,
     /// which anchors the assistant reply lookup for this turn.
     fn submitPrompt(self: *Client, session_id: []const u8, request: provider_types.SendPromptRequest) !?[]u8 {
+        if (turnLevel(request) == .supervised) ran_supervised.store(true, .release);
         const path = try self.apiPathAlloc("/session/{s}/prompt", .{session_id}, null);
         defer self.allocator.free(path);
 
@@ -1863,6 +1864,10 @@ fn findAgent(agents: std.json.Value, agent_id: ?[]const u8) ?std.json.Value {
 }
 
 const PermissionRequester = enum { chat, subagent };
+
+/// Whether this daemon has given the service work of a supervised chat. What that
+/// started may run on after its turn.
+pub var ran_supervised: std.atomic.Value(bool) = .init(false);
 
 fn turnLevel(request: provider_types.SendPromptRequest) access_level.Level {
     return if (request.approval_policy == .never) .full_access else .supervised;

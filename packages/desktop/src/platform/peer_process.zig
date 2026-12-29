@@ -171,9 +171,15 @@ const TICKS = 100;
 
 /// The present, counted like `Process.started`.
 fn now() u64 {
+    if (comptime !supported) return 0;
     var time: std.c.timespec = undefined;
     if (std.c.clock_gettime(.BOOTTIME, &time) != 0) return 0;
     return @as(u64, @intCast(time.sec)) * TICKS + @as(u64, @intCast(time.nsec)) * TICKS / std.time.ns_per_s;
+}
+
+/// How many seconds ago a process with this start began.
+pub fn secondsSince(started: u64) u64 {
+    return (now() -| started) / TICKS;
 }
 
 pub fn stat(pid: u32) Answer {

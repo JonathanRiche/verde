@@ -24320,6 +24320,24 @@ fn endedKey(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.Mar
 /// A shell of OpenCode's, of nobody knows which conversation.
 const SUPERVISED_SHELL: caller_check.Said.Conversation = .{ .chat = .{ .chat = null, .level = .supervised } };
 
+/// Whether a supervised chat has worked in OpenCode's service `pid` since that
+/// started, as far as this daemon and its store know. Take no lock before.
+fn mayHaveSupervisedShells(daemon: *Daemon, pid: ?u32) bool {
+    if (opencode_provider.ran_supervised.load(.acquire)) return true;
+    const process = peer_process.identify(pid orelse return true) orelse return true;
+    const since = @divTrunc(nowMs(), std.time.ms_per_s) - @as(i64, @intCast(peer_process.secondsSince(process.started))) - 1;
+    const service = pinStoreService(daemon) orelse return true;
+    defer _ = service.lifetime_pins.fetchSub(1, .monotonic);
+    lockStoreService(service);
+    defer service.mutex.unlock();
+    const row = service.store.conn.row(
+        "select 1 from threads where provider=?1 and access_mode=?2 and coalesce(case when last_activity_at>=1000000000000 then last_activity_at/1000 else last_activity_at end,?3)>=?3 limit 1",
+        .{ daemon_store.providerCode("opencode") catch unreachable, daemon_store.accessModeCode("supervised") catch unreachable, since },
+    ) catch return true;
+    if (row) |found| found.deinit();
+    return row != null;
+}
+
 /// Whose the conversations are that a call names, and the shells it comes from,
 /// where its process doesn't say that. Take no lock before calling.
 fn callerConversation(daemon: *Daemon, arena: std.mem.Allocator, agent: ?request_caller.Marks, found: caller_check.Found) error{OutOfMemory}!caller_check.Said.Conversation {
@@ -24335,8 +24353,9 @@ fn callerConversation(daemon: *Daemon, arena: std.mem.Allocator, agent: ?request
         // Codex' own conversations are in the app-server that Verde started.
         if (std.mem.startsWith(u8, id, "ses_") or shared and found.service == null) try ids.append(arena, id);
     };
-    // Which conversation a shell of OpenCode's belongs to, its service says.
-    if (found.shells.len > 0 and ids.items.len > 0) {
+    // Which conversation a shell of OpenCode's belongs to, its service says. That
+    // only matters next to a supervised one.
+    if (found.shells.len > 0 and ids.items.len > 0 and mayHaveSupervisedShells(daemon, found.service)) {
         const own = for (ids.items) |id| switch (opencode_provider.askShell(arena, id, found.shells)) {
             .of => |own| break own,
             .not_there => {},
@@ -53476,6 +53495,8 @@ test "keys and conversations name the chat where the process serves several, and
     const open = try t.works(arena, "open", .opencode, .full_access, "full_access");
     defer G.ends(open);
     open.provider_thread_id = try daemon.allocator.dupe(u8, "ses_open");
+    opencode_provider.ran_supervised.store(true, .release);
+    defer opencode_provider.ran_supervised.store(false, .release);
     const full_key = try G.keyed(daemon, arena, full);
     const low_key = try G.codexKey(daemon, arena, low);
     const by_shell = "{\"via_agent\":true,\"agent_conversations\":\"c-low \"}";
@@ -53515,6 +53536,29 @@ test "keys and conversations name the chat where the process serves several, and
         .{ OWN, "{\"via_agent\":true,\"chat_key\":\"gone\"}", .{ .unclear = .passed_on } },
         .{ .{ .caller = .program }, low_key, H.agent("low", .supervised) },
     }) |case| try H.is(daemon, arena, case[0], case[1], case[2]);
+
+    // The service is asked whose shell it is only when a supervised chat has
+    // worked there since it started. This one doesn't answer.
+    if (comptime peer_process.supported) {
+        opencode_provider.ran_supervised.store(false, .release);
+        const by_shell_there: caller_check.Found = .{ .caller = SERVICE.caller, .service = peer_process.ownId(), .if_own = .own_agent, .shells = &.{9}, .conversations = &.{"ses_open"} };
+        try H.is(daemon, arena, by_shell_there, null, H.agent("open", .full_access));
+        const careful = try t.works(arena, "careful", .opencode, .full_access, "full_access");
+        defer G.ends(careful);
+        const conn = daemon.store_service.?.store.conn;
+        try conn.exec("update threads set access_mode=? where local_thread_id='careful'", .{daemon_store.accessModeCode("supervised") catch unreachable});
+        for ([_]struct { []const u8, access_level.Level }{
+            .{ "update threads set last_activity_at=1000 where local_thread_id='careful'", .full_access },
+            .{ "update threads set last_activity_at=unixepoch() where local_thread_id='careful'", .supervised },
+            .{ "update threads set last_activity_at=1000*unixepoch() where local_thread_id='careful'", .supervised },
+            .{ "update threads set last_activity_at=1000,access_mode=null where local_thread_id='careful'", .full_access },
+        }) |case| {
+            try conn.execNoArgs(try arena.dupeSentinel(u8, case[0], 0));
+            try H.is(daemon, arena, by_shell_there, null, H.agent(if (case[1] == .full_access) "open" else null, case[1]));
+        }
+        opencode_provider.ran_supervised.store(true, .release);
+        try H.is(daemon, arena, by_shell_there, null, H.agent(null, .supervised));
+    }
 
     // A sub-agent counts for its chat, at the level it ran at.
     try codex_conversations.noteOpencode("ses_kid", "ses_open", .supervised);
