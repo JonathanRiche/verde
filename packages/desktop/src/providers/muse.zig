@@ -466,6 +466,7 @@ pub const Client = struct {
         var view_unavailable = false;
         var separate_next_text = false;
         var cancel_sent = false;
+        var interrupted_for_approval = false;
         var agent_message_completed = false;
         var model_step_done = false;
         var turn_succeeded = false;
@@ -634,10 +635,10 @@ pub const Client = struct {
                     emitItemEvent(request, item, &workflow_labels);
                 }
             } else if (std.mem.eql(u8, method, "approval/requested")) {
-                emitApprovalProgress(request, params);
-                try decideApproval(allocator, &proc, request, session_id, params, &approval_answer_id);
+                if (!interrupted_for_approval or acp.isFromAnotherSession(params, session_id)) emitApprovalProgress(request, params);
+                try decideApproval(allocator, &proc, request, session_id, turn_id_storage, params, &approval_answer_id, &cancel_sent, &interrupted_for_approval);
             } else if (std.mem.eql(u8, method, "approval/updated")) {
-                if (approvalStillOpen(params)) try decideApproval(allocator, &proc, request, session_id, params, &approval_answer_id);
+                if (approvalStillOpen(params)) try decideApproval(allocator, &proc, request, session_id, turn_id_storage, params, &approval_answer_id, &cancel_sent, &interrupted_for_approval);
             } else if (std.mem.eql(u8, method, "session/todoListChanged")) {
                 emitTodoEvent(request, params);
             } else if (std.mem.eql(u8, method, "session/tokenUsage")) {
@@ -680,7 +681,7 @@ pub const Client = struct {
                     return error.MuseTurnFailed;
                 }
                 if (std.mem.eql(u8, terminal, "cancelled")) {
-                    if (published_answer) {
+                    if (published_answer or interrupted_for_approval) {
                         turn_succeeded = true;
                         break;
                     }
@@ -730,7 +731,7 @@ pub const Client = struct {
                 }
             }
         }
-        if (!turn_succeeded and !published_answer) return error.MuseProtocolFailed;
+        if (!turn_succeeded and !published_answer and !interrupted_for_approval) return error.MuseProtocolFailed;
         publishAnswerIfReady(request, reply.items, true, 0, 0, &published_answer);
         active_processes.unregister(&active);
         proc.stop();
@@ -1758,23 +1759,32 @@ fn approvalStillOpen(params: std.json.Value) bool {
     return acp.getOptionalObjectInteger(decided, "sourceIndex") != acp.getOptionalObjectInteger(current, "sourceIndex");
 }
 
+fn shouldStop(request: provider_types.SendPromptRequest) bool {
+    return if (request.on_should_stop) |callback| callback(request.stream_context) else false;
+}
+
 /// Each answer takes its own request id: Muse may still be handling the last one.
 fn decideApproval(
     allocator: std.mem.Allocator,
     proc: *acp.Process,
     request: provider_types.SendPromptRequest,
     own_session_id: []const u8,
+    own_turn_id: ?[]const u8,
     params: std.json.Value,
     answer_id: *i64,
+    cancel_sent: *bool,
+    interrupted_for_approval: *bool,
 ) !void {
+    if (shouldStop(request)) return;
+    const foreign = acp.isFromAnotherSession(params, own_session_id);
+    if (!foreign and interrupted_for_approval.*) return;
     const approval_id = acp.getOptionalObjectString(params, "approvalId") orelse return error.MuseProtocolFailed;
     const requirement = acp.getObjectField(params, "currentRequirementId") orelse return error.MuseProtocolFailed;
-    const choices = acp.getObjectField(params, "availableChoices") orelse return error.MuseProtocolFailed;
-    if (choices != .array) return error.MuseProtocolFailed;
+    const choices_value = acp.getObjectField(params, "availableChoices");
+    const choices: []const std.json.Value = if (choices_value) |value| (if (value == .array) value.array.items else &.{}) else &.{};
     // Only the first request for a call names its tool; an update has the subject.
     const command = if (acp.getObjectField(params, "subject")) |subject| acp.getOptionalObjectString(subject, "command") else null;
     const tool_name = acp.getOptionalObjectString(params, "toolName") orelse if (command != null) "bash" else "";
-    const foreign = acp.isFromAnotherSession(params, own_session_id);
     const decision = if (!foreign and acp.shouldAutoApprovePermission(request))
         provider_types.ApprovalDecision.approve
     else if (request.on_approval_request) |callback| blk: {
@@ -1782,6 +1792,9 @@ fn decideApproval(
         defer arena_state.deinit();
         var details = try approvalDetails(arena_state.allocator(), params, command);
         if (foreign) details.from = .other_session;
+        if (chooseApprovalChoice(choices, .approve) == null) {
+            details.notes = try std.mem.concat(arena_state.allocator(), []const u8, &.{ details.notes, &.{acp.NO_ONCE_CARD_NOTE} });
+        }
         break :blk callback(request.stream_context, .{
             .call_id = approval_id,
             .details = details,
@@ -1789,11 +1802,75 @@ fn decideApproval(
             .tool = if (foreign) null else if (approvalCallId(params)) |id| .{ .call_id = id, .title = "", .kind = toolKind(tool_name) } else null,
         });
     } else provider_types.ApprovalDecision.deny;
-    const choice_id = chooseApprovalChoice(choices.array.items, decision) orelse return error.MuseProtocolFailed;
+    if (shouldStop(request)) return;
+    const choice_id: ?[]const u8 = switch (decision) {
+        .approve => chooseApprovalChoice(choices, .approve) orelse blk: {
+            emitMissingOnceNotice(choices, request);
+            break :blk chooseApprovalChoice(choices, .deny);
+        },
+        .deny => chooseApprovalChoice(choices, .deny),
+    };
     const command_id = try uuidV7Alloc(allocator, proc.threaded.io());
     defer allocator.free(command_id);
-    try proc.writeLine(try makeApprovalDecisionRequestAlloc(allocator, answer_id.*, command_id, params, requirement, choice_id));
+    if (choice_id) |selected| {
+        try proc.writeLine(try makeApprovalDecisionRequestAlloc(allocator, answer_id.*, command_id, params, requirement, selected));
+        answer_id.* += 1;
+        return;
+    }
+    if (!foreign and cancel_sent.*) return;
+    const target_session = acp.getOptionalObjectString(params, "sessionId") orelse own_session_id;
+    try proc.writeLine(try makeTurnInterruptRequestAlloc(
+        allocator,
+        answer_id.*,
+        command_id,
+        target_session,
+        if (foreign) null else own_turn_id,
+    ));
     answer_id.* += 1;
+    if (!foreign) {
+        cancel_sent.* = true;
+        interrupted_for_approval.* = true;
+    }
+}
+
+const PersistentApproveScope = enum { none, session, lasting };
+
+fn persistentApproveScope(choices: []const std.json.Value) PersistentApproveScope {
+    var saw_session = false;
+    for (choices) |choice| {
+        const id = acp.getOptionalObjectString(choice, "choiceId") orelse continue;
+        if (id.len == 0) continue;
+        const value = approvalDecisionName(choice) orelse continue;
+        if (!std.mem.startsWith(u8, value, "approved")) continue;
+        const scope = acp.getOptionalObjectString(choice, "scope");
+        if (std.mem.eql(u8, value, "approved")) {
+            const s = scope orelse continue;
+            if (std.mem.eql(u8, s, "once")) continue;
+            if (std.mem.eql(u8, s, "session")) {
+                saw_session = true;
+            } else {
+                return .lasting;
+            }
+        } else if (std.mem.eql(u8, value, "approvedForSession") or (scope != null and std.mem.eql(u8, scope.?, "session"))) {
+            saw_session = true;
+        } else {
+            return .lasting;
+        }
+    }
+    return if (saw_session) .session else .none;
+}
+
+fn emitMissingOnceNotice(choices: []const std.json.Value, request: provider_types.SendPromptRequest) void {
+    const callback = request.on_stream_event orelse return;
+    const body = switch (persistentApproveScope(choices)) {
+        .session => "Muse only offered to allow this for the rest of the session, so Verde didn't allow it. Nothing was run.",
+        .lasting => "Muse only offered to allow this for good, so Verde didn't allow it. Nothing was run.",
+        .none => "Muse didn't offer to allow this just once, so Verde didn't allow it. Nothing was run.",
+    };
+    callback(request.stream_context, .{ .message = .{
+        .title = "Not allowed",
+        .body = body,
+    } });
 }
 
 /// `rawArgs` is the tool's input as JSON text, or the command alone. When Muse
@@ -1821,23 +1898,32 @@ fn approvalDetails(arena: std.mem.Allocator, params: std.json.Value, command: ?[
     });
 }
 
+fn choiceIdAppearsOnce(choices: []const std.json.Value, target: []const u8) bool {
+    var count: usize = 0;
+    for (choices) |choice| {
+        const id = acp.getOptionalObjectString(choice, "choiceId") orelse continue;
+        if (std.mem.eql(u8, id, target)) {
+            count += 1;
+            if (count > 1) return false;
+        }
+    }
+    return count == 1;
+}
+
+/// Matches only a unique, explicit one-time choice (`scope: "once"` and an exact
+/// one-time decision name).
 fn chooseApprovalChoice(choices: []const std.json.Value, decision: provider_types.ApprovalDecision) ?[]const u8 {
     for (choices) |choice| {
+        const id = acp.getOptionalObjectString(choice, "choiceId") orelse continue;
+        if (id.len == 0) continue;
         const value = approvalDecisionName(choice) orelse continue;
-        const scope = acp.getOptionalObjectString(choice, "scope") orelse "once";
+        const scope = acp.getOptionalObjectString(choice, "scope") orelse continue;
+        if (!std.mem.eql(u8, scope, "once")) continue;
         const matches = switch (decision) {
-            .approve => std.mem.startsWith(u8, value, "approved") and std.mem.eql(u8, scope, "once"),
-            .deny => std.mem.startsWith(u8, value, "denied") or std.mem.eql(u8, value, "abort"),
+            .approve => std.mem.eql(u8, value, "approved"),
+            .deny => std.mem.eql(u8, value, "denied") or std.mem.eql(u8, value, "abort"),
         };
-        if (matches) return acp.getOptionalObjectString(choice, "choiceId");
-    }
-    for (choices) |choice| {
-        const value = approvalDecisionName(choice) orelse continue;
-        const matches = switch (decision) {
-            .approve => std.mem.startsWith(u8, value, "approved"),
-            .deny => std.mem.startsWith(u8, value, "denied") or std.mem.eql(u8, value, "abort"),
-        };
-        if (matches) return acp.getOptionalObjectString(choice, "choiceId");
+        if (matches and choiceIdAppearsOnce(choices, id)) return id;
     }
     return null;
 }
@@ -2357,6 +2443,66 @@ test "Muse approval choice prefers once and reads object-shaped decisions" {
     }
 }
 
+test "Muse approval choice accepts only explicit once scope and decision" {
+    const Case = struct {
+        json: []const u8,
+        approve: ?[]const u8,
+        deny: ?[]const u8,
+    };
+    const cases = [_]Case{
+        // Once and always/session offered: picks once.
+        .{
+            .json = "[{\"choiceId\":\"session\",\"decision\":\"approvedForSession\",\"label\":\"Allow session\",\"scope\":\"session\"},{\"choiceId\":\"once\",\"decision\":\"approved\",\"label\":\"Allow once\",\"scope\":\"once\"},{\"choiceId\":\"deny_always\",\"decision\":\"denied\",\"label\":\"Deny always\",\"scope\":\"always\"},{\"choiceId\":\"deny_once\",\"decision\":\"denied\",\"label\":\"Deny once\",\"scope\":\"once\"}]",
+            .approve = "once",
+            .deny = "deny_once",
+        },
+        // Only session or persistent policy-amendment approvals offered.
+        .{
+            .json = "[{\"choiceId\":\"session\",\"decision\":\"approvedForSession\",\"label\":\"Allow session\",\"scope\":\"session\"},{\"choiceId\":\"amend\",\"decision\":\"approvedPolicyAmendment\",\"label\":\"Always allow\",\"scope\":\"localPersistent\"},{\"choiceId\":\"saved\",\"decision\":\"approved\",\"label\":\"Always allow\",\"scope\":\"always\"}]",
+            .approve = null,
+            .deny = null,
+        },
+        // Only persistent reject choices offered.
+        .{
+            .json = "[{\"choiceId\":\"deny_amend\",\"decision\":\"deniedPolicyAmendment\",\"label\":\"Always deny\",\"scope\":\"localPersistent\"},{\"choiceId\":\"deny_always\",\"decision\":\"denied\",\"label\":\"Deny always\",\"scope\":\"always\"},{\"choiceId\":\"deny_session\",\"decision\":\"deniedForSession\",\"label\":\"Deny session\",\"scope\":\"once\"}]",
+            .approve = null,
+            .deny = null,
+        },
+        // Empty list.
+        .{
+            .json = "[]",
+            .approve = null,
+            .deny = null,
+        },
+        // Missing or unknown scope or unknown decision kinds do not count as once.
+        .{
+            .json = "[{\"choiceId\":\"missing_scope\",\"decision\":\"approved\",\"label\":\"Allow once\"},{\"choiceId\":\"missing_scope_deny\",\"decision\":\"denied\",\"label\":\"Deny once\"},{\"choiceId\":\"unknown_scope\",\"decision\":\"approved\",\"scope\":\"workspace\"},{\"choiceId\":\"unknown_kind\",\"decision\":\"maybe\",\"scope\":\"once\"}]",
+            .approve = null,
+            .deny = null,
+        },
+        // Choice whose choiceId or label says "once" but whose decision/scope is lasting.
+        .{
+            .json = "[{\"choiceId\":\"once\",\"decision\":\"approvedForSession\",\"label\":\"Allow once\",\"scope\":\"once\"},{\"choiceId\":\"allow_once\",\"decision\":{\"kind\":\"approvedAlways\"},\"label\":\"Allow once\",\"scope\":\"once\"},{\"choiceId\":\"allow_once_2\",\"decision\":\"approved\",\"label\":\"Allow once\",\"scope\":\"always\"},{\"choiceId\":\"reject_once\",\"decision\":\"deniedAlways\",\"label\":\"Reject once\",\"scope\":\"once\"},{\"choiceId\":\"deny_once\",\"decision\":\"denied\",\"label\":\"Deny once\",\"scope\":\"always\"}]",
+            .approve = null,
+            .deny = null,
+        },
+    };
+    for (cases) |case| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, case.json, .{});
+        defer parsed.deinit();
+        if (case.approve) |expected| {
+            try std.testing.expectEqualStrings(expected, chooseApprovalChoice(parsed.value.array.items, .approve).?);
+        } else {
+            try std.testing.expect(chooseApprovalChoice(parsed.value.array.items, .approve) == null);
+        }
+        if (case.deny) |expected| {
+            try std.testing.expectEqualStrings(expected, chooseApprovalChoice(parsed.value.array.items, .deny).?);
+        } else {
+            try std.testing.expect(chooseApprovalChoice(parsed.value.array.items, .deny) == null);
+        }
+    }
+}
+
 test "Muse ignores leftover turn completion before start ack" {
     try std.testing.expect(!eventBelongsToTurn(null, "old-turn"));
     try std.testing.expect(!eventBelongsToTurn("new-turn", "old-turn"));
@@ -2749,11 +2895,22 @@ const FixtureRun = struct {
     /// Folders left for temporary files, and lines shown to the person.
     folders: usize = 0,
     messages: usize = 0,
+    last_message_buf: [512]u8 = undefined,
+    last_message_len: usize = 0,
+    send_succeeded: bool = false,
     asked: usize = 0,
+    saw_no_once_note: bool = false,
     /// How many of those cards said they come from another session.
     asked_foreign: usize = 0,
     foreign_rows: usize = 0,
     asked_unnamed: bool = false,
+    stop_now: bool = false,
+    stop_during_approval: bool = false,
+    decision: provider_types.ApprovalDecision = .approve,
+
+    fn lastMessage(self: *const FixtureRun) []const u8 {
+        return self.last_message_buf[0..self.last_message_len];
+    }
 
     fn deinit(self: FixtureRun, a: std.mem.Allocator) void {
         for ([_][]u8{ self.args, self.env, self.wrapper, self.temp_dir, self.sent }) |text| a.free(text);
@@ -2777,6 +2934,12 @@ const FixtureMuse = struct {
     mode: ?[]const u8 = null,
     /// How many decisions the fixture's command needs.
     decisions: []const u8 = "0",
+    choices: []const u8 = "[{\"choiceId\":\"allow_once\",\"decision\":\"approved\",\"scope\":\"once\"},{\"choiceId\":\"abort\",\"decision\":\"abort\",\"scope\":\"once\"}]",
+    decide: provider_types.ApprovalDecision = .approve,
+    stop_before: bool = false,
+    stop_during: bool = false,
+    /// Printed right after the first approval request.
+    second: []const u8 = "",
     bwrap: enum { works, missing, fails } = .works,
     temp_folder: bool = true,
     /// The session those decisions are for.
@@ -2795,7 +2958,7 @@ fn runFixture(a: std.mem.Allocator, muse: FixtureMuse, base: provider_types.Send
         \\#!/bin/sh
         \\printf '%s\n' "$*" > "$0.args"
         \\printf '%s\n' "${TMPDIR-}" "${TMP-}" "${TEMP-}" > "$0.env"
-        \\decided=0; needed=$(cat "$0.decisions"); asking=$(cat "$0.asking"); used=' '
+        \\decided=0; needed=$(cat "$0.decisions"); asking=$(cat "$0.asking"); choices=$(cat "$0.choices"); used=' '
         \\finish() {
         \\  echo '{"method":"item/started","params":{"item":{"kind":"toolCallArguments","itemId":"p1","turnId":"t1","callId":"c1","tool":"bash","status":"inProgress"}}}'
         \\  echo '{"method":"item/completed","params":{"item":{"kind":"toolCallArguments","itemId":"p1","turnId":"t1","callId":"c1","tool":"bash","status":"completed"}}}'
@@ -2804,7 +2967,7 @@ fn runFixture(a: std.mem.Allocator, muse: FixtureMuse, base: provider_types.Send
         \\  echo '{"method":"turn/completed","params":{"turnId":"t1","terminal":"completed"}}'
         \\}
         \\approval() {
-        \\  printf '{"method":"approval/%s","params":{"sessionId":"%s","approvalId":"a1","currentRequirementId":{"approvalId":"a1","sourceIndex":%s},"availableChoices":[{"choiceId":"allow_once","decision":"approved","scope":"once"},{"choiceId":"abort","decision":"abort","scope":"once"}],"subject":{"kind":"shell","command":"one && two"}%s}}\n' "$1" "$asking" "$2" "$3"
+        \\  printf '{"method":"approval/%s","params":{"sessionId":"%s","approvalId":"a1","currentRequirementId":{"approvalId":"a1","sourceIndex":%s},"availableChoices":%s,"subject":{"kind":"shell","command":"one && two"}%s}}\n' "$1" "$asking" "$2" "$choices" "$3"
         \\}
         \\while IFS= read -r line; do
         \\  printf '%s\n' "$line" >> "$0.sent"
@@ -2814,7 +2977,11 @@ fn runFixture(a: std.mem.Allocator, muse: FixtureMuse, base: provider_types.Send
         \\    *'"method":"session/setApprovalMode"'*) cat "$0.mode" ;;
         \\    *'"method":"turn/start"'*)
         \\      echo '{"id":5,"result":{"turnId":"t1"}}'
-        \\      if [ "$needed" = 0 ]; then finish; else approval requested 0 ',"toolName":"bash","toolCallId":"c1","rawArgs":"one && two"'; fi ;;
+        \\      if [ "$needed" = 0 ]; then finish; else approval requested 0 ',"toolName":"bash","toolCallId":"c1","rawArgs":"one && two"'; cat "$0.second"; fi ;;
+        \\    *'"method":"turn/interrupt"'*)
+        \\      id=${line#*'"id":'}; id=${id%%,*}
+        \\      printf '{"id":%s,"result":{}}\n' "$id"
+        \\      echo '{"method":"turn/completed","params":{"turnId":"t1","terminal":"cancelled"}}' ;;
         \\    *'"method":"approval/decide"'*)
         \\      id=${line#*'"id":'}; id=${id%%,*}
         \\      case "$used" in *" $id "*) printf '{"id":%s,"error":{"code":-32600,"message":"request id in use"}}\n' "$id"; continue ;; esac
@@ -2842,8 +3009,8 @@ fn runFixture(a: std.mem.Allocator, muse: FixtureMuse, base: provider_types.Send
     , .flags = .{ .permissions = .fromMode(0o755) } });
     const mode = try a.print("{{\"id\":3,\"result\":{{\"applyOutcome\":\"completed\",\"effectiveMode\":{{\"mode\":\"{s}\"}}}}}}", .{muse.approvalMode()});
     defer a.free(mode);
-    const answers = .{ .version = muse.version, .setup = muse.setup, .mode = muse.mode orelse mode, .decisions = muse.decisions, .asking = muse.asking };
-    inline for (.{ "version", "setup", "mode", "decisions", "asking" }) |name| {
+    const answers = .{ .version = muse.version, .setup = muse.setup, .mode = muse.mode orelse mode, .decisions = muse.decisions, .asking = muse.asking, .choices = muse.choices, .second = muse.second };
+    inline for (.{ "version", "setup", "mode", "decisions", "asking", "choices", "second" }) |name| {
         const line = try a.print("{s}\n", .{@field(answers, name)});
         defer a.free(line);
         try tmp.dir.writeFile(io, .{ .sub_path = "muse." ++ name, .data = line });
@@ -2858,7 +3025,20 @@ fn runFixture(a: std.mem.Allocator, muse: FixtureMuse, base: provider_types.Send
     const bwrap = try std.fs.path.join(a, &.{ cwd, if (muse.bwrap == .missing) "no-bwrap" else "bwrap" });
     defer a.free(bwrap);
 
-    var run: FixtureRun = .{ .args = &.{}, .env = &.{}, .wrapper = &.{}, .temp_dir = &.{}, .sent = &.{}, .notice = "", .thread_id = false, .answered = false, .commands = 0 };
+    var run: FixtureRun = .{
+        .args = &.{},
+        .env = &.{},
+        .wrapper = &.{},
+        .temp_dir = &.{},
+        .sent = &.{},
+        .notice = "",
+        .thread_id = false,
+        .answered = false,
+        .commands = 0,
+        .stop_now = muse.stop_before,
+        .stop_during_approval = muse.stop_during,
+        .decision = muse.decide,
+    };
     var request = base;
     request.prompt = "fixture prompt";
     const folders_path = try std.fs.path.join(a, &.{ cwd, "data", "temp" });
@@ -2889,19 +3069,39 @@ fn runFixture(a: std.mem.Allocator, muse: FixtureMuse, base: provider_types.Send
             if (details.from == .other_session) target.asked_foreign += 1;
             if (details.from == .other_session and approval.tool != null) target.foreign_rows += 1;
             if (details.kind != .command or !std.mem.eql(u8, details.command orelse "", "one && two")) target.asked_unnamed = true;
-            return .approve;
+            for (details.notes) |item| {
+                if (std.mem.eql(u8, item, acp.NO_ONCE_CARD_NOTE)) target.saw_no_once_note = true;
+            }
+            if (target.stop_during_approval) {
+                target.stop_now = true;
+                return .deny;
+            }
+            return target.decision;
         }
     }.note;
+    if (muse.stop_before or muse.stop_during) {
+        request.on_should_stop = struct {
+            fn check(context: ?*anyopaque) bool {
+                const target: *FixtureRun = @ptrCast(@alignCast(context.?));
+                return target.stop_now;
+            }
+        }.check;
+    }
     request.on_stream_event = struct {
         fn note(context: ?*anyopaque, event: provider_types.StreamEvent) void {
             const target: *FixtureRun = @ptrCast(@alignCast(context.?));
             if (event == .tool_call and event.tool_call.kind == .execute) target.commands += 1;
-            if (event == .message) target.messages += 1;
+            if (event == .message) {
+                target.messages += 1;
+                target.last_message_len = @min(event.message.body.len, target.last_message_buf.len);
+                @memcpy(target.last_message_buf[0..target.last_message_len], event.message.body[0..target.last_message_len]);
+            }
         }
     }.note;
     var client = try Client.init(a, .{ .executable = executable, .cwd = cwd, .bwrap = bwrap });
     defer client.deinit();
     if (client.sendPrompt(a, request)) |result| {
+        run.send_succeeded = true;
         run.answered = std.mem.eql(u8, result.reply_text, "done");
         a.free(result.thread_id);
         a.free(result.reply_text);
@@ -3223,5 +3423,184 @@ test "Muse asks a person about another session's commands, whatever the chat's a
         const answer = (try run.params(arena.allocator(), "approval/decide")).?;
         try std.testing.expectEqualStrings("s2", acp.getOptionalObjectString(answer, "sessionId").?);
         try std.testing.expect(run.answered);
+    }
+}
+
+test "Muse refuses non-once approvals with a plain notice and cancels without storing" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const Case = struct {
+        name: []const u8,
+        choices: []const u8,
+        decide: provider_types.ApprovalDecision = .approve,
+        policy: provider_types.ApprovalPolicy = .on_request,
+        thread_id: ?[]const u8 = "s1",
+        stop_before: bool = false,
+        stop_during: bool = false,
+        expected_choice: ?[]const u8 = null,
+        expect_interrupt: bool = false,
+        expect_notice: ?[]const u8 = null,
+        expect_card_note: bool = false,
+        expect_succeeds: bool = true,
+        expect_asked: ?usize = null,
+    };
+    const cases = [_]Case{
+        // Only session approval + one-time deny: card notes it, Allow uses one-time deny and explains why, turn continues.
+        .{
+            .name = "session_with_once_abort",
+            .choices = "[{\"choiceId\":\"session\",\"decision\":\"approvedForSession\",\"label\":\"Allow session\",\"scope\":\"session\"},{\"choiceId\":\"abort\",\"decision\":\"abort\",\"label\":\"Reject\",\"scope\":\"once\"}]",
+            .expected_choice = "abort",
+            .expect_notice = "Muse only offered to allow this for the rest of the session, so Verde didn't allow it. Nothing was run.",
+            .expect_card_note = true,
+        },
+        // Full access with only localPersistent policy amendment + one-time deny: refuses cleanly and explains why.
+        .{
+            .name = "full_access_only_persistent_with_once_deny",
+            .choices = "[{\"choiceId\":\"amend\",\"decision\":\"approvedPolicyAmendment\",\"label\":\"Always allow\",\"scope\":\"localPersistent\"},{\"choiceId\":\"deny\",\"decision\":\"denied\",\"label\":\"Deny\",\"scope\":\"once\"}]",
+            .policy = .never,
+            .expected_choice = "deny",
+            .expect_notice = "Muse only offered to allow this for good, so Verde didn't allow it. Nothing was run.",
+            .expect_asked = 0,
+        },
+        // Only session approval (no one-time deny): card notes it, interrupts without approval/decide, turn ends cleanly.
+        .{
+            .name = "only_session_no_once_deny",
+            .choices = "[{\"choiceId\":\"session\",\"decision\":\"approvedForSession\",\"label\":\"Allow session\",\"scope\":\"session\"}]",
+            .expect_interrupt = true,
+            .expect_notice = "Muse only offered to allow this for the rest of the session, so Verde didn't allow it. Nothing was run.",
+            .expect_card_note = true,
+        },
+        // Only persistent reject on Decline: interrupts without approval/decide, no refusal notice.
+        .{
+            .name = "only_reject_persistent",
+            .choices = "[{\"choiceId\":\"once\",\"decision\":\"approved\",\"label\":\"Allow once\",\"scope\":\"once\"},{\"choiceId\":\"deny_amend\",\"decision\":\"deniedPolicyAmendment\",\"label\":\"Deny always\",\"scope\":\"localPersistent\"}]",
+            .decide = .deny,
+            .expect_interrupt = true,
+        },
+        // Empty choices on Allow: card notes it, interrupts without approval/decide, explains why.
+        .{
+            .name = "empty_choices_allow",
+            .choices = "[]",
+            .expect_interrupt = true,
+            .expect_notice = "Muse didn't offer to allow this just once, so Verde didn't allow it. Nothing was run.",
+            .expect_card_note = true,
+        },
+        // Missing scope on Allow: card notes it, interrupts without approval/decide, explains why.
+        .{
+            .name = "missing_scope_allow",
+            .choices = "[{\"choiceId\":\"once\",\"decision\":\"approved\",\"label\":\"Allow once\"}]",
+            .expect_interrupt = true,
+            .expect_notice = "Muse didn't offer to allow this just once, so Verde didn't allow it. Nothing was run.",
+            .expect_card_note = true,
+        },
+        // Choice whose id/label says once while scope is localPersistent.
+        .{
+            .name = "label_once_but_persistent_scope",
+            .choices = "[{\"choiceId\":\"allow_once\",\"decision\":\"approved\",\"label\":\"Allow once\",\"scope\":\"localPersistent\"}]",
+            .expect_interrupt = true,
+            .expect_notice = "Muse only offered to allow this for good, so Verde didn't allow it. Nothing was run.",
+            .expect_card_note = true,
+        },
+        // Stopped turn before approval in Full access: interrupts without approval/decide.
+        .{
+            .name = "stopped_before_full_access",
+            .choices = "[{\"choiceId\":\"allow_once\",\"decision\":\"approved\",\"scope\":\"once\"},{\"choiceId\":\"abort\",\"decision\":\"abort\",\"scope\":\"once\"}]",
+            .policy = .never,
+            .stop_before = true,
+            .expect_interrupt = true,
+            .expect_succeeds = false,
+            .expect_asked = 0,
+        },
+        // Stopped turn while waiting on approval card: interrupts without approval/decide.
+        .{
+            .name = "stopped_during_supervised",
+            .choices = "[{\"choiceId\":\"allow_once\",\"decision\":\"approved\",\"scope\":\"once\"},{\"choiceId\":\"abort\",\"decision\":\"abort\",\"scope\":\"once\"}]",
+            .policy = .on_request,
+            .stop_during = true,
+            .expect_interrupt = true,
+            .expect_succeeds = false,
+            .expect_asked = 1,
+        },
+    };
+
+    for (cases) |case| {
+        errdefer std.debug.print("muse case={s}\n", .{case.name});
+        const run = try runFixture(a, .{
+            .decisions = "1",
+            .choices = case.choices,
+            .decide = case.decide,
+            .stop_before = case.stop_before,
+            .stop_during = case.stop_during,
+        }, .{
+            .prompt = "",
+            .approval_policy = case.policy,
+            .thread_id = case.thread_id,
+        });
+        defer run.deinit(a);
+        var arena: std.heap.ArenaAllocator = .init(a);
+        defer arena.deinit();
+        if (case.expected_choice) |choice_id| {
+            const answer = (try run.params(arena.allocator(), "approval/decide")) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqualStrings(choice_id, acp.getOptionalObjectString(answer, "choiceId") orelse "");
+            try std.testing.expect(std.mem.indexOf(u8, run.sent, "\"method\":\"turn/interrupt\"") == null);
+            try std.testing.expect(run.answered);
+        } else {
+            try std.testing.expect(std.mem.indexOf(u8, run.sent, "\"method\":\"approval/decide\"") == null);
+        }
+        if (case.expect_interrupt) {
+            try std.testing.expect(std.mem.indexOf(u8, run.sent, "\"method\":\"turn/interrupt\"") != null);
+        }
+        if (case.expect_notice) |expected| {
+            try std.testing.expectEqualStrings(expected, run.lastMessage());
+        } else {
+            try std.testing.expectEqualStrings("", run.lastMessage());
+        }
+        if (case.expect_succeeds) {
+            try std.testing.expect(run.send_succeeded);
+            try std.testing.expectEqualStrings("", run.notice);
+        }
+        if (case.expect_asked) |asked| {
+            try std.testing.expectEqual(asked, run.asked);
+        }
+        try std.testing.expectEqual(case.expect_card_note, run.saw_no_once_note);
+    }
+}
+
+test "Muse approval choice requires unique choiceId and valid field types" {
+    const Case = struct {
+        json: []const u8,
+        decision: provider_types.ApprovalDecision,
+    };
+    const cases = [_]Case{
+        .{ .json = "[{\"choiceId\":\"x\",\"decision\":\"approved\",\"scope\":\"once\"},{\"choiceId\":\"x\",\"decision\":\"approvedPolicyAmendment\",\"scope\":\"localPersistent\"}]", .decision = .approve },
+        .{ .json = "[{\"choiceId\":\"x\",\"decision\":\"approvedForSession\",\"scope\":\"session\"},{\"choiceId\":\"x\",\"decision\":\"denied\",\"scope\":\"once\"}]", .decision = .deny },
+        .{ .json = "[5,null,\"once\",[],{\"choiceId\":7,\"decision\":\"approved\",\"scope\":\"once\"},{\"choiceId\":\"a\",\"decision\":[\"approved\"],\"scope\":\"once\"},{\"choiceId\":\"b\",\"decision\":\"approved\",\"scope\":[\"once\"]},{\"choiceId\":\"c\",\"decision\":{\"kind\":{}},\"scope\":\"once\"}]", .decision = .approve },
+    };
+    for (cases) |case| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, case.json, .{});
+        defer parsed.deinit();
+        try std.testing.expect(chooseApprovalChoice(parsed.value.array.items, case.decision) == null);
+    }
+}
+
+test "Muse ignores further approvals for the same chat after interrupting a refusal" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const second_request = "{\"method\":\"approval/requested\",\"params\":{\"sessionId\":\"s1\",\"approvalId\":\"a2\",\"currentRequirementId\":{\"approvalId\":\"a2\",\"sourceIndex\":0},\"availableChoices\":[{\"choiceId\":\"allow_once\",\"decision\":\"approved\",\"scope\":\"once\"},{\"choiceId\":\"abort\",\"decision\":\"abort\",\"scope\":\"once\"}],\"subject\":{\"kind\":\"shell\",\"command\":\"one && two\"},\"toolName\":\"bash\",\"toolCallId\":\"c2\",\"rawArgs\":\"one && two\"}}";
+    for ([_]struct { policy: provider_types.ApprovalPolicy, expected_asked: usize }{
+        .{ .policy = .never, .expected_asked = 0 },
+        .{ .policy = .on_request, .expected_asked = 1 },
+    }) |case| {
+        const run = try runFixture(a, .{
+            .decisions = "1",
+            .choices = "[{\"choiceId\":\"session\",\"decision\":\"approvedForSession\",\"scope\":\"session\"}]",
+            .second = second_request,
+        }, .{ .prompt = "", .approval_policy = case.policy, .thread_id = "s1" });
+        defer run.deinit(a);
+        try std.testing.expectEqual(case.expected_asked, run.asked);
+        try std.testing.expect(run.send_succeeded);
+        try std.testing.expectEqualStrings("", run.notice);
+        try std.testing.expect(std.mem.indexOf(u8, run.sent, "\"method\":\"turn/interrupt\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, run.sent, "\"method\":\"approval/decide\"") == null);
     }
 }

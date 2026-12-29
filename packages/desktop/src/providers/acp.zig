@@ -2035,6 +2035,20 @@ fn countUnifiedPatchLines(patch: []const u8, prefix: u8) i64 {
     return count;
 }
 
+/// Shown on an approval card when the agent offered no one-time allow choice.
+pub const NO_ONCE_CARD_NOTE = "Verde can't allow this just once, so it can only be declined.";
+
+fn shouldStop(request: provider_types.SendPromptRequest) bool {
+    return if (request.on_should_stop) |callback| callback(request.stream_context) else false;
+}
+
+fn sendPermissionResponse(allocator: std.mem.Allocator, stdin: ?std.Io.File, id: std.json.Value, option_id: ?[]const u8) !void {
+    const file = stdin orelse return;
+    const response = try makePermissionResponseAlloc(allocator, id, option_id);
+    defer allocator.free(response);
+    try writeJsonLineToFile(allocator, file, response);
+}
+
 fn handlePermissionRequest(
     allocator: std.mem.Allocator,
     harness: Harness,
@@ -2045,6 +2059,10 @@ fn handlePermissionRequest(
 ) !void {
     const id = serverRequestId(value) orelse return;
     const params = getObjectField(value, "params") orelse value;
+    if (shouldStop(request)) {
+        try sendPermissionResponse(allocator, stdin, id, null);
+        return;
+    }
     const tool_call = getObjectField(params, "toolCall") orelse params;
     cutHookFromTitle(params, tool_call);
     const foreign = isFromAnotherSession(params, own_session_id orelse request.thread_id);
@@ -2060,6 +2078,9 @@ fn handlePermissionRequest(
         defer arena_state.deinit();
         var details = try acp_approval.read(arena_state.allocator(), harness.assistant_author, params);
         if (foreign) details.from = .other_session;
+        if (permissionOptionId(params, .approve) == null) {
+            details.notes = try std.mem.concat(arena_state.allocator(), []const u8, &.{ details.notes, &.{NO_ONCE_CARD_NOTE} });
+        }
         break :blk on_approval_request(request.stream_context, .{
             .call_id = call_id,
             .details = details,
@@ -2067,12 +2088,48 @@ fn handlePermissionRequest(
             .tool = if (foreign) null else if (row) |event| .{ .call_id = event.call_id, .title = event.title, .kind = event.tool_kind, .input = event.input, .locations = event.locations } else null,
         });
     } else .deny;
-    if (stdin) |file| {
-        const option_id = permissionOptionId(params, decision);
-        const response = try makePermissionResponseAlloc(allocator, id, option_id);
-        defer allocator.free(response);
-        try writeJsonLineToFile(allocator, file, response);
+    if (shouldStop(request)) {
+        try sendPermissionResponse(allocator, stdin, id, null);
+        return;
     }
+    const option_id: ?[]const u8 = switch (decision) {
+        .approve => permissionOptionId(params, .approve) orelse blk: {
+            try emitMissingOnceNotice(allocator, harness.assistant_author, params, request);
+            break :blk permissionOptionId(params, .deny);
+        },
+        .deny => permissionOptionId(params, .deny),
+    };
+    try sendPermissionResponse(allocator, stdin, id, option_id);
+}
+
+fn emitMissingOnceNotice(
+    allocator: std.mem.Allocator,
+    agent_name: []const u8,
+    params: std.json.Value,
+    request: provider_types.SendPromptRequest,
+) !void {
+    const on_stream_event = request.on_stream_event orelse return;
+    const body = if (hasPersistentAllowOption(params))
+        try std.fmt.allocPrint(allocator, "{s} only offered to allow this for good, so Verde didn't allow it. Nothing was run.", .{agent_name})
+    else
+        try std.fmt.allocPrint(allocator, "{s} didn't offer to allow this just once, so Verde didn't allow it. Nothing was run.", .{agent_name});
+    defer allocator.free(body);
+    on_stream_event(request.stream_context, .{ .message = .{
+        .title = "Not allowed",
+        .body = body,
+    } });
+}
+
+fn hasPersistentAllowOption(params: std.json.Value) bool {
+    const options = getObjectField(params, "options") orelse return false;
+    if (options != .array) return false;
+    for (options.array.items) |option| {
+        const id = getOptionalObjectString(option, "optionId") orelse getOptionalObjectString(option, "id") orelse continue;
+        if (id.len == 0) continue;
+        const kind = getOptionalObjectString(option, "kind") orelse continue;
+        if (std.mem.eql(u8, kind, "allow_always") or std.mem.eql(u8, kind, "allow-always")) return true;
+    }
+    return false;
 }
 
 /// Grok adds which hook made it ask, with the path of its file. The card says
@@ -2294,20 +2351,38 @@ fn openUrlBestEffort(allocator: std.mem.Allocator, url: []const u8) void {
     _ = child.wait(threaded.io()) catch {};
 }
 
+fn optionIdAppearsOnce(options: []const std.json.Value, target: []const u8) bool {
+    var count: usize = 0;
+    for (options) |option| {
+        const primary = getOptionalObjectString(option, "optionId");
+        const alt = getOptionalObjectString(option, "id");
+        const matched = (primary != null and std.mem.eql(u8, primary.?, target)) or
+            (alt != null and std.mem.eql(u8, alt.?, target));
+        if (matched) {
+            count += 1;
+            if (count > 1) return false;
+        }
+    }
+    return count == 1;
+}
+
 fn permissionOptionId(params: std.json.Value, decision: provider_types.ApprovalDecision) ?[]const u8 {
     const options = getObjectField(params, "options") orelse return null;
     if (options != .array) return null;
     const desired = if (decision == .approve) "allow_once" else "reject_once";
-    const persistent = if (decision == .approve) "allow_always" else "reject_always";
-    var fallback: ?[]const u8 = null;
+    const desired_hyphen = if (decision == .approve) "allow-once" else "reject-once";
     for (options.array.items) |option| {
         const id = getOptionalObjectString(option, "optionId") orelse getOptionalObjectString(option, "id") orelse continue;
-        const kind = getOptionalObjectString(option, "kind") orelse id;
-        if (std.mem.eql(u8, kind, desired) or std.mem.eql(u8, kind, if (decision == .approve) "allow-once" else "reject-once")) return id;
-        if (std.mem.eql(u8, kind, persistent) or std.mem.eql(u8, kind, if (decision == .approve) "allow-always" else "reject-always")) fallback = id;
+        if (id.len == 0) continue;
+        const kind = getOptionalObjectString(option, "kind") orelse continue;
+        if ((std.mem.eql(u8, kind, desired) or std.mem.eql(u8, kind, desired_hyphen)) and
+            optionIdAppearsOnce(options.array.items, id))
+        {
+            return id;
+        }
     }
-    // Never answer a rejection with an unrelated (possibly approving) option.
-    return fallback;
+    // Only a unique, explicit one-time option kind matches; anything else cancels.
+    return null;
 }
 
 fn sessionUpdateObject(value: std.json.Value) ?std.json.Value {
@@ -3971,6 +4046,380 @@ pub fn expectAgentExitFailsTurn(comptime Send: type) !void {
     }
 }
 
+/// Runs permission-choice cases through a provider's real `sendPrompt` path
+/// (`Send.run`) and verifies Allow/Decline only use explicit one-time choices.
+pub fn expectPermissionChoicesOnceOnly(comptime Send: type, agent_name: []const u8) !void {
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const Capture = struct {
+        decision: provider_types.ApprovalDecision,
+        asked: usize = 0,
+        saw_no_once_note: bool = false,
+        last_title: [64]u8 = undefined,
+        last_title_len: usize = 0,
+        last_body: [512]u8 = undefined,
+        last_body_len: usize = 0,
+        messages: usize = 0,
+
+        fn onApproval(context: ?*anyopaque, approval: provider_types.ApprovalRequest) provider_types.ApprovalDecision {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.asked += 1;
+            if (approval.details) |details| {
+                for (details.notes) |note| {
+                    if (std.mem.eql(u8, note, NO_ONCE_CARD_NOTE)) self.saw_no_once_note = true;
+                }
+            }
+            return self.decision;
+        }
+
+        fn onEvent(context: ?*anyopaque, event: provider_types.StreamEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            if (event != .message) return;
+            self.messages += 1;
+            self.last_title_len = @min(event.message.title.len, self.last_title.len);
+            @memcpy(self.last_title[0..self.last_title_len], event.message.title[0..self.last_title_len]);
+            self.last_body_len = @min(event.message.body.len, self.last_body.len);
+            @memcpy(self.last_body[0..self.last_body_len], event.message.body[0..self.last_body_len]);
+        }
+    };
+    const Case = struct {
+        name: []const u8,
+        options: []const u8,
+        decision: provider_types.ApprovalDecision,
+        policy: provider_types.ApprovalPolicy = .on_request,
+        expected_outcome: []const u8,
+        expected_option: ?[]const u8 = null,
+        expect_notice_contains: ?[]const u8 = null,
+        expect_card_note: bool = false,
+    };
+    const for_good_notice = try std.fmt.allocPrint(allocator, "{s} only offered to allow this for good, so Verde didn't allow it. Nothing was run.", .{agent_name});
+    defer allocator.free(for_good_notice);
+    const no_once_notice = try std.fmt.allocPrint(allocator, "{s} didn't offer to allow this just once, so Verde didn't allow it. Nothing was run.", .{agent_name});
+    defer allocator.free(no_once_notice);
+
+    const cases = [_]Case{
+        .{
+            .name = "once_and_always_allow",
+            .options = "[{\"optionId\":\"always\",\"kind\":\"allow_always\"},{\"optionId\":\"once\",\"kind\":\"allow_once\"},{\"optionId\":\"no_once\",\"kind\":\"reject_once\"}]",
+            .decision = .approve,
+            .expected_outcome = "selected",
+            .expected_option = "once",
+        },
+        .{
+            .name = "once_and_always_deny",
+            .options = "[{\"optionId\":\"always\",\"kind\":\"allow_always\"},{\"optionId\":\"once\",\"kind\":\"allow_once\"},{\"optionId\":\"no_always\",\"kind\":\"reject_always\"},{\"optionId\":\"no_once\",\"kind\":\"reject_once\"}]",
+            .decision = .deny,
+            .expected_outcome = "selected",
+            .expected_option = "no_once",
+        },
+        .{
+            .name = "only_always_with_reject_once",
+            .options = "[{\"optionId\":\"always\",\"kind\":\"allow_always\"},{\"optionId\":\"no_once\",\"kind\":\"reject_once\"}]",
+            .decision = .approve,
+            .expected_outcome = "selected",
+            .expected_option = "no_once",
+            .expect_notice_contains = for_good_notice,
+            .expect_card_note = true,
+        },
+        .{
+            .name = "only_always_alone",
+            .options = "[{\"optionId\":\"always\",\"kind\":\"allow_always\"}]",
+            .decision = .approve,
+            .expected_outcome = "cancelled",
+            .expect_notice_contains = for_good_notice,
+            .expect_card_note = true,
+        },
+        .{
+            .name = "only_reject_always",
+            .options = "[{\"optionId\":\"once\",\"kind\":\"allow_once\"},{\"optionId\":\"no_always\",\"kind\":\"reject_always\"}]",
+            .decision = .deny,
+            .expected_outcome = "cancelled",
+        },
+        .{
+            .name = "empty_options_allow",
+            .options = "[]",
+            .decision = .approve,
+            .expected_outcome = "cancelled",
+            .expect_notice_contains = no_once_notice,
+            .expect_card_note = true,
+        },
+        .{
+            .name = "unknown_kinds_and_missing_kind",
+            .options = "[{\"optionId\":\"allow_once\"},{\"optionId\":\"sess\",\"kind\":\"allow_session\"},{\"optionId\":\"reject_once\"}]",
+            .decision = .approve,
+            .expected_outcome = "cancelled",
+            .expect_notice_contains = no_once_notice,
+            .expect_card_note = true,
+        },
+        .{
+            .name = "id_and_label_say_once_kind_says_always",
+            .options = "[{\"optionId\":\"allow_once\",\"name\":\"Allow once\",\"label\":\"once\",\"kind\":\"allow_always\"},{\"optionId\":\"reject_once\",\"name\":\"Reject once\",\"label\":\"once\",\"kind\":\"reject_always\"}]",
+            .decision = .approve,
+            .expected_outcome = "cancelled",
+            .expect_notice_contains = for_good_notice,
+            .expect_card_note = true,
+        },
+        .{
+            .name = "deny_id_and_label_say_once_kind_says_reject_always",
+            .options = "[{\"optionId\":\"reject_once\",\"name\":\"Reject once\",\"label\":\"once\",\"kind\":\"reject_always\"}]",
+            .decision = .deny,
+            .expected_outcome = "cancelled",
+            .expect_card_note = true,
+        },
+    };
+
+    const script =
+        \\#!/bin/sh
+        \\options=$(cat "$0.options")
+        \\while IFS= read -r line; do
+        \\  id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
+        \\  case "$line" in
+        \\    *'"method":"initialize"'*)
+        \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{},"authMethods":[{"id":"cached_token","name":"x"}]}}\n' "$id" ;;
+        \\    *'"method":"session/new"'*)
+        \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-1"}}\n' "$id" ;;
+        \\    *'"method":"session/prompt"'*)
+        \\      printf '{"jsonrpc":"2.0","id":99,"method":"session/request_permission","params":{"sessionId":"sess-1","toolCall":{"toolCallId":"c1","title":"Run ls","kind":"execute","rawInput":{"command":"ls"}},"options":%s}}\n' "$options"
+        \\      IFS= read -r answer || exit 0
+        \\      printf '%s\n' "$answer" > "$0.answer"
+        \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+        \\    *'"id":'*) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+        \\  esac
+        \\done
+        \\
+    ;
+
+    for (cases) |case| {
+        errdefer std.debug.print("provider={s} case={s}\n", .{ agent_name, case.name });
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const executable = try writeTestScriptAlloc(allocator, tmp.dir, script);
+        defer allocator.free(executable);
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "test-agent.options", .data = case.options });
+        var capture: Capture = .{ .decision = case.decision };
+        const reply = try Send.run(allocator, executable, std.fs.path.dirname(executable).?, .{
+            .prompt = "hi",
+            .approval_policy = case.policy,
+            .stream_context = &capture,
+            .on_approval_request = Capture.onApproval,
+            .on_stream_event = Capture.onEvent,
+        });
+        defer allocator.free(reply.thread_id);
+        defer allocator.free(reply.reply_text);
+        const answer_text = try tmp.dir.readFileAlloc(std.testing.io, "test-agent.answer", allocator, .limited(4096));
+        defer allocator.free(answer_text);
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, std.mem.trim(u8, answer_text, " \t\r\n"), .{});
+        defer parsed.deinit();
+        const result = getObjectField(parsed.value, "result") orelse return error.TestUnexpectedResult;
+        const outcome = getObjectField(result, "outcome") orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(case.expected_outcome, getOptionalObjectString(outcome, "outcome") orelse "");
+        if (case.expected_option) |expected_id| {
+            try std.testing.expectEqualStrings(expected_id, getOptionalObjectString(outcome, "optionId") orelse "");
+        } else {
+            try std.testing.expect(getOptionalObjectString(outcome, "optionId") == null);
+        }
+        if (case.expect_notice_contains) |expected_notice| {
+            try std.testing.expectEqual(@as(usize, 1), capture.messages);
+            try std.testing.expectEqualStrings(expected_notice, capture.last_body[0..capture.last_body_len]);
+        } else {
+            try std.testing.expectEqual(@as(usize, 0), capture.messages);
+        }
+        try std.testing.expectEqual(case.expect_card_note, capture.saw_no_once_note);
+    }
+}
+
+test "ACP permissionOptionId accepts only explicit once kinds" {
+    const Case = struct {
+        json: []const u8,
+        approve: ?[]const u8,
+        deny: ?[]const u8,
+    };
+    const cases = [_]Case{
+        .{
+            .json = "{\"options\":[{\"optionId\":\"a-always\",\"kind\":\"allow_always\"},{\"optionId\":\"a-once\",\"kind\":\"allow_once\"},{\"optionId\":\"r-always\",\"kind\":\"reject_always\"},{\"optionId\":\"r-once\",\"kind\":\"reject_once\"}]}",
+            .approve = "a-once",
+            .deny = "r-once",
+        },
+        .{
+            .json = "{\"options\":[{\"optionId\":\"a-always\",\"kind\":\"allow_always\"}]}",
+            .approve = null,
+            .deny = null,
+        },
+        .{
+            .json = "{\"options\":[{\"optionId\":\"r-always\",\"kind\":\"reject_always\"}]}",
+            .approve = null,
+            .deny = null,
+        },
+        .{
+            .json = "{\"options\":[]}",
+            .approve = null,
+            .deny = null,
+        },
+        .{
+            .json = "{\"options\":[{\"optionId\":\"allow_once\"},{\"optionId\":\"allow-once\"},{\"optionId\":\"reject_once\"},{\"optionId\":\"reject-once\"}]}",
+            .approve = null,
+            .deny = null,
+        },
+        .{
+            .json = "{\"options\":[{\"optionId\":\"s\",\"kind\":\"allow_session\"},{\"optionId\":\"u\",\"kind\":\"custom\"},{\"optionId\":\"d\",\"kind\":\"reject_session\"},{\"optionId\":\"e\",\"kind\":\"\"}]}",
+            .approve = null,
+            .deny = null,
+        },
+        .{
+            .json = "{\"options\":[{\"optionId\":\"allow_once\",\"id\":\"allow_once\",\"name\":\"Allow once\",\"label\":\"once\",\"kind\":\"allow_always\"},{\"optionId\":\"reject_once\",\"id\":\"reject_once\",\"name\":\"Reject once\",\"label\":\"once\",\"kind\":\"reject_always\"}]}",
+            .approve = null,
+            .deny = null,
+        },
+    };
+    for (cases) |case| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, case.json, .{});
+        defer parsed.deinit();
+        if (case.approve) |expected| {
+            try std.testing.expectEqualStrings(expected, permissionOptionId(parsed.value, .approve).?);
+        } else {
+            try std.testing.expect(permissionOptionId(parsed.value, .approve) == null);
+        }
+        if (case.deny) |expected| {
+            try std.testing.expectEqualStrings(expected, permissionOptionId(parsed.value, .deny).?);
+        } else {
+            try std.testing.expect(permissionOptionId(parsed.value, .deny) == null);
+        }
+    }
+}
+
+test "ACP permission refusal explains why, protects full access, and honors stopped turns" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const Context = struct {
+        decision: provider_types.ApprovalDecision = .approve,
+        stop_before: bool = false,
+        stop_during: bool = false,
+        stopped: bool = false,
+        asked: usize = 0,
+        messages: usize = 0,
+        last_body: [512]u8 = undefined,
+        last_body_len: usize = 0,
+
+        fn onApproval(ctx: ?*anyopaque, _: provider_types.ApprovalRequest) provider_types.ApprovalDecision {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.asked += 1;
+            if (self.stop_during) {
+                self.stopped = true;
+                return .deny;
+            }
+            return self.decision;
+        }
+
+        fn onShouldStop(ctx: ?*anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            return self.stop_before or self.stopped;
+        }
+
+        fn onEvent(ctx: ?*anyopaque, event: provider_types.StreamEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (event != .message) return;
+            self.messages += 1;
+            self.last_body_len = @min(event.message.body.len, self.last_body.len);
+            @memcpy(self.last_body[0..self.last_body_len], event.message.body[0..self.last_body_len]);
+        }
+    };
+    const harness: Harness = .{
+        .diagnostics_category = .cursor_acp,
+        .assistant_author = "Cursor",
+        .permission_default_title = "Cursor permission request",
+    };
+
+    // Full access with allow_once still approves once; without allow_once it refuses and explains why.
+    const full_cases = [_]struct {
+        options: []const u8,
+        expected_answer: []const u8,
+        expected_notice: ?[]const u8,
+    }{
+        .{
+            .options = "[{\"optionId\":\"always\",\"kind\":\"allow_always\"},{\"optionId\":\"once\",\"kind\":\"allow_once\"}]",
+            .expected_answer = "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"once\"}}}\n",
+            .expected_notice = null,
+        },
+        .{
+            .options = "[{\"optionId\":\"always\",\"kind\":\"allow_always\"},{\"optionId\":\"no\",\"kind\":\"reject_once\"}]",
+            .expected_answer = "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"no\"}}}\n",
+            .expected_notice = "Cursor only offered to allow this for good, so Verde didn't allow it. Nothing was run.",
+        },
+        .{
+            .options = "[{\"optionId\":\"always\",\"kind\":\"allow_always\"}]",
+            .expected_answer = "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}\n",
+            .expected_notice = "Cursor only offered to allow this for good, so Verde didn't allow it. Nothing was run.",
+        },
+    };
+    for (full_cases) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var ctx: Context = .{};
+        var state: SendPromptState = .{ .session_id = try allocator.dupe(u8, "own") };
+        defer state.deinit(allocator);
+        const line = try std.fmt.allocPrint(allocator, "{{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"session/request_permission\",\"params\":{{\"sessionId\":\"own\",\"toolCall\":{{\"toolCallId\":\"c1\",\"title\":\"Run ls\"}},\"options\":{s}}}}}", .{case.options});
+        defer allocator.free(line);
+        {
+            const sent = try tmp.dir.createFile(std.testing.io, "sent", .{});
+            defer sent.close(std.testing.io);
+            try std.testing.expectEqual(SendLineAction.continue_reading, try handleSendPromptLine(allocator, harness, line, .{
+                .prompt = "",
+                .approval_policy = .never,
+                .stream_context = &ctx,
+                .on_stream_event = Context.onEvent,
+                .on_should_stop = Context.onShouldStop,
+            }, &state, sent));
+        }
+        const answer = try tmp.dir.readFileAlloc(std.testing.io, "sent", allocator, .limited(4096));
+        defer allocator.free(answer);
+        try std.testing.expectEqualStrings(case.expected_answer, answer);
+        try std.testing.expectEqual(@as(usize, 0), ctx.asked);
+        if (case.expected_notice) |expected| {
+            try std.testing.expectEqual(@as(usize, 1), ctx.messages);
+            try std.testing.expectEqualStrings(expected, ctx.last_body[0..ctx.last_body_len]);
+        } else {
+            try std.testing.expectEqual(@as(usize, 0), ctx.messages);
+        }
+    }
+
+    // Stopped turns cancel without approving, asking (when already stopped), or storing a rejection.
+    const stop_cases = [_]struct {
+        policy: provider_types.ApprovalPolicy,
+        stop_before: bool,
+        stop_during: bool,
+        expected_asked: usize,
+    }{
+        .{ .policy = .never, .stop_before = true, .stop_during = false, .expected_asked = 0 },
+        .{ .policy = .on_request, .stop_before = true, .stop_during = false, .expected_asked = 0 },
+        .{ .policy = .on_request, .stop_before = false, .stop_during = true, .expected_asked = 1 },
+    };
+    for (stop_cases) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var ctx: Context = .{ .stop_before = case.stop_before, .stop_during = case.stop_during };
+        var state: SendPromptState = .{ .session_id = try allocator.dupe(u8, "own") };
+        defer state.deinit(allocator);
+        const line = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"own\",\"toolCall\":{\"toolCallId\":\"c1\",\"title\":\"Run ls\"},\"options\":[{\"optionId\":\"yes\",\"kind\":\"allow_once\"},{\"optionId\":\"no\",\"kind\":\"reject_once\"}]}}";
+        {
+            const sent = try tmp.dir.createFile(std.testing.io, "sent", .{});
+            defer sent.close(std.testing.io);
+            try std.testing.expectEqual(SendLineAction.continue_reading, try handleSendPromptLine(allocator, harness, line, .{
+                .prompt = "",
+                .approval_policy = case.policy,
+                .stream_context = &ctx,
+                .on_approval_request = Context.onApproval,
+                .on_stream_event = Context.onEvent,
+                .on_should_stop = Context.onShouldStop,
+            }, &state, sent));
+        }
+        const answer = try tmp.dir.readFileAlloc(std.testing.io, "sent", allocator, .limited(4096));
+        defer allocator.free(answer);
+        try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}\n", answer);
+        try std.testing.expectEqual(case.expected_asked, ctx.asked);
+        try std.testing.expectEqual(@as(usize, 0), ctx.messages);
+    }
+}
+
 test "the running turn's key is one more header, only where the provider set it" {
     const allocator = std.testing.allocator;
     const provider_mcp = @import("mcp.zig");
@@ -4128,4 +4577,124 @@ test "elicitationResponseAlloc frees buffer on cancel and enum decline" {
     );
     defer allocator.free(cancelled);
     try std.testing.expect(std.mem.indexOf(u8, cancelled, "\"action\":\"cancel\"") != null);
+}
+
+const PermissionTestPerson = struct {
+    decision: provider_types.ApprovalDecision,
+    asked: usize = 0,
+    noted: usize = 0,
+
+    fn decide(context: ?*anyopaque, asked: provider_types.ApprovalRequest) provider_types.ApprovalDecision {
+        const self: *PermissionTestPerson = @ptrCast(@alignCast(context.?));
+        self.asked += 1;
+        if (asked.details) |details| for (details.notes) |item| {
+            if (std.mem.eql(u8, item, NO_ONCE_CARD_NOTE)) self.noted += 1;
+        };
+        return self.decision;
+    }
+};
+
+fn permissionTestAnswersAlloc(lines: []const []const u8, policy: provider_types.ApprovalPolicy, person: *PermissionTestPerson) ![]u8 {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var state: SendPromptState = .{ .session_id = try allocator.dupe(u8, "own") };
+    defer state.deinit(allocator);
+    {
+        const sent = try tmp.dir.createFile(std.testing.io, "sent", .{});
+        defer sent.close(std.testing.io);
+        for (lines) |line| _ = handleSendPromptLine(allocator, TEST_HARNESS, line, .{
+            .prompt = "",
+            .approval_policy = policy,
+            .stream_context = person,
+            .on_approval_request = PermissionTestPerson.decide,
+        }, &state, sent) catch {};
+    }
+    return tmp.dir.readFileAlloc(std.testing.io, "sent", allocator, .limited(16 * 1024));
+}
+
+fn permissionTestLine(comptime id: []const u8, comptime options: []const u8) []const u8 {
+    return "{\"jsonrpc\":\"2.0\",\"id\":" ++ id ++ ",\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"own\",\"toolCall\":{\"toolCallId\":\"c1\",\"title\":\"Run ls\"},\"options\":" ++ options ++ "}}";
+}
+
+test "ACP duplicate option ids are rejected for allow, decline, and full access" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const Case = struct {
+        options: []const u8,
+        decision: provider_types.ApprovalDecision,
+        policy: provider_types.ApprovalPolicy,
+        expected_noted: usize,
+    };
+    inline for ([_]Case{
+        .{ .options = "[{\"optionId\":\"x\",\"kind\":\"allow_once\"},{\"optionId\":\"x\",\"kind\":\"allow_always\"}]", .decision = .approve, .policy = .on_request, .expected_noted = 1 },
+        .{ .options = "[{\"optionId\":\"x\",\"kind\":\"allow_always\"},{\"optionId\":\"x\",\"kind\":\"allow_once\"}]", .decision = .approve, .policy = .never, .expected_noted = 0 },
+        .{ .options = "[{\"optionId\":\"x\",\"kind\":\"allow_always\"},{\"optionId\":\"x\",\"kind\":\"reject_once\"}]", .decision = .deny, .policy = .on_request, .expected_noted = 1 },
+        .{ .options = "[{\"optionId\":\"x\",\"kind\":\"allow_once\"},{\"id\":\"x\",\"kind\":\"allow_always\"}]", .decision = .approve, .policy = .on_request, .expected_noted = 1 },
+    }) |case| {
+        var person: PermissionTestPerson = .{ .decision = case.decision };
+        const sent = try permissionTestAnswersAlloc(&.{permissionTestLine("9", case.options)}, case.policy, &person);
+        defer std.testing.allocator.free(sent);
+        try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}\n", sent);
+        try std.testing.expectEqual(case.expected_noted, person.noted);
+    }
+}
+
+test "ACP permission options reject non-array shapes, wrong field types, and duplicate keys" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    inline for (.{
+        "null",
+        "\"allow_once\"",
+        "{\"optionId\":\"x\",\"kind\":\"allow_once\"}",
+        "[5,null,\"allow_once\",[],{\"optionId\":7,\"kind\":\"allow_once\"},{\"optionId\":\"x\",\"kind\":[\"allow_once\"]},{\"optionId\":\"\",\"kind\":\"allow_once\"},{\"optionId\":\"x\",\"kind\":\"ALLOW_ONCE\"},{\"optionId\":\"x\",\"kind\":\"allow_once \"}]",
+        "[{\"optionId\":\"x\",\"kind\":\"allow_always\",\"kind\":\"allow_once\"}]",
+    }) |options| {
+        inline for (.{ provider_types.ApprovalPolicy.on_request, provider_types.ApprovalPolicy.never }) |policy| {
+            var person: PermissionTestPerson = .{ .decision = .approve };
+            const sent = try permissionTestAnswersAlloc(&.{permissionTestLine("9", options)}, policy, &person);
+            defer std.testing.allocator.free(sent);
+            try std.testing.expect(std.mem.indexOf(u8, sent, "\"selected\"") == null);
+        }
+    }
+}
+
+test "ACP back-to-back permission requests each use their own options" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var person: PermissionTestPerson = .{ .decision = .approve };
+    const sent = try permissionTestAnswersAlloc(&.{
+        permissionTestLine("9", "[{\"optionId\":\"always\",\"kind\":\"allow_always\"}]"),
+        permissionTestLine("10", "[{\"optionId\":\"once\",\"kind\":\"allow_once\"}]"),
+    }, .on_request, &person);
+    defer std.testing.allocator.free(sent);
+    try std.testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"once\"}}}\n",
+        sent,
+    );
+    try std.testing.expectEqual(@as(usize, 2), person.asked);
+    try std.testing.expectEqual(@as(usize, 1), person.noted);
+}
+
+test "ACP permission options match the shapes sent by Cursor, FX, Antigravity, and Grok" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const Row = struct { []const u8, []const u8, []const u8 };
+    inline for ([_]Row{
+        // Cursor 2026.12.15
+        .{ "[{\"optionId\":\"allow-once\",\"name\":\"Allow once\",\"kind\":\"allow_once\"},{\"optionId\":\"allow-always\",\"name\":\"Allow always\",\"kind\":\"allow_always\"},{\"optionId\":\"reject-once\",\"name\":\"Reject\",\"kind\":\"reject_once\"}]", "allow-once", "reject-once" },
+        // FX 0.0.20
+        .{ "[{\"optionId\":\"allow_once\",\"name\":\"Allow once\",\"kind\":\"allow_once\"},{\"optionId\":\"allow_always\",\"name\":\"Allow for this session\",\"kind\":\"allow_always\"},{\"optionId\":\"reject_once\",\"name\":\"Reject\",\"kind\":\"reject_once\"}]", "allow_once", "reject_once" },
+        // Antigravity
+        .{ "[{\"optionId\":\"allow\",\"name\":\"Allow\",\"kind\":\"allow_once\"},{\"optionId\":\"deny\",\"name\":\"Deny\",\"kind\":\"reject_once\"}]", "allow", "deny" },
+        // Grok
+        .{ "[{\"optionId\":\"always-allow\",\"name\":\"Always\",\"kind\":\"allow_always\"},{\"optionId\":\"allow-once\",\"name\":\"Yes\",\"kind\":\"allow_once\"},{\"optionId\":\"reject-once\",\"name\":\"No\",\"kind\":\"reject_once\"},{\"optionId\":\"reject-always\",\"name\":\"Never\",\"kind\":\"reject_always\"}]", "allow-once", "reject-once" },
+    }) |row| {
+        inline for (.{ provider_types.ApprovalDecision.approve, provider_types.ApprovalDecision.deny }) |decision| {
+            var person: PermissionTestPerson = .{ .decision = decision };
+            const sent = try permissionTestAnswersAlloc(&.{permissionTestLine("9", row[0])}, .on_request, &person);
+            defer std.testing.allocator.free(sent);
+            const expected_id = if (decision == .approve) row[1] else row[2];
+            try std.testing.expect(std.mem.indexOf(u8, sent, expected_id) != null);
+            try std.testing.expect(std.mem.indexOf(u8, sent, "\"selected\"") != null);
+            try std.testing.expectEqual(@as(usize, 0), person.noted);
+        }
+    }
 }

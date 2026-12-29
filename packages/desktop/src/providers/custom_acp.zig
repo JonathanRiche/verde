@@ -422,6 +422,18 @@ test "custom agent turn fails when its agent is killed mid-reply" {
     });
 }
 
+test "custom agent permissions only use explicit one-time choices" {
+    try acp.expectPermissionChoicesOnceOnly(struct {
+        pub fn run(allocator: std.mem.Allocator, executable: []const u8, cwd: []const u8, request: provider_types.SendPromptRequest) !provider_types.SendPromptResult {
+            var client = try Client.init(allocator, .{ .cwd = cwd });
+            defer client.deinit();
+            var id = "CustomBot".*;
+            const agent: custom_agents.Agent = .{ .id = &id, .name = &id, .command = @constCast(executable) };
+            return client.sendPromptAcp(allocator, agent, null, request);
+        }
+    }, "CustomBot");
+}
+
 test "a supervised custom agent chat says before the reply that Verde can't make it ask" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;

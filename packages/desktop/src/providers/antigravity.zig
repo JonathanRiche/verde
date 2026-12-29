@@ -2055,6 +2055,16 @@ test "antigravity turn fails when its agent is killed mid-reply" {
     });
 }
 
+test "antigravity permissions only use explicit one-time choices" {
+    try acp.expectPermissionChoicesOnceOnly(struct {
+        pub fn run(allocator: std.mem.Allocator, executable: []const u8, cwd: []const u8, request: provider_types.SendPromptRequest) !provider_types.SendPromptResult {
+            var client = try Client.init(allocator, .{ .executable = executable, .cwd = cwd });
+            defer client.deinit();
+            return client.sendPrompt(allocator, request);
+        }
+    }, "Antigravity");
+}
+
 test "antigravity supervised chats say what runs without a question" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var folders: supervised_notice.TestFolders = try .init();

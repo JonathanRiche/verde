@@ -1546,6 +1546,16 @@ test "grok turn fails when its agent is killed mid-reply" {
     });
 }
 
+test "grok permissions only use explicit one-time choices" {
+    try acp.expectPermissionChoicesOnceOnly(struct {
+        pub fn run(allocator: std.mem.Allocator, executable: []const u8, cwd: []const u8, request: provider_types.SendPromptRequest) !provider_types.SendPromptResult {
+            var client = try Client.init(allocator, .{ .executable = executable, .cwd = cwd, .home = cwd });
+            defer client.deinit();
+            return client.sendPrompt(allocator, request);
+        }
+    }, "Grok");
+}
+
 test "grok supervised turns need settings that let Grok ask, full access runs" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
