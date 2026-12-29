@@ -1071,6 +1071,30 @@ test "only an entry with Verde's mark is written again" {
     const own = (try readFileIfPresent(allocator, threaded.io(), path)).?;
     defer allocator.free(own);
     try std.testing.expect(std.mem.indexOf(u8, own, agent_runs.HEADER) != null and std.mem.indexOf(u8, own, "X-Mine") == null);
+
+    // The same in the files that aren't JSON.
+    for ([_]struct { Provider, []const u8, []const u8, []const u8 }{
+        .{ .codex, ".codex/config.toml", "[mcp_servers.verde]\ncommand = \"verde\"\n", CODEX_BLOCK_BEGIN ++ "\n[mcp_servers.verde]\nx_mine = 1\n" ++ CODEX_BLOCK_END ++ "\n[mcp_servers.theirs]\ncommand = \"c\"\n" },
+        .{ .grok, ".grok/config.toml", "[mcp_servers.verde]\ncommand = \"verde\"\n", GROK_BLOCK_BEGIN ++ "\n[mcp_servers.verde]\nx_mine = 1\n" ++ GROK_BLOCK_END ++ "\n[mcp_servers.theirs]\ncommand = \"c\"\n" },
+        .{ .pi, ".pi/agent/extensions/verde-mcp.ts", "// theirs\n", PI_MARKER ++ "const x_mine = 1;\n" },
+    }) |case| {
+        const provider, const relative_path, const theirs, const with_mark = case;
+        const file = try configPathAlloc(allocator, home, relative_path);
+        defer allocator.free(file);
+        try writeFileAtomic(allocator, threaded.io(), file, theirs);
+        try std.testing.expectError(error.ProviderMcpConflict, installProviderAtHome(allocator, home, &endpoint, provider));
+        const kept = (try readFileIfPresent(allocator, threaded.io(), file)).?;
+        defer allocator.free(kept);
+        try std.testing.expectEqualStrings(theirs, kept);
+
+        try writeFileAtomic(allocator, threaded.io(), file, with_mark);
+        try installProviderAtHome(allocator, home, &endpoint, provider);
+        const written = (try readFileIfPresent(allocator, threaded.io(), file)).?;
+        defer allocator.free(written);
+        try std.testing.expect(std.mem.indexOf(u8, written, agent_runs.ENV_NAME) != null and std.mem.indexOf(u8, written, "x_mine") == null);
+        // What stands beside it stays.
+        if (provider != .pi) try std.testing.expect(std.mem.indexOf(u8, written, "[mcp_servers.theirs]\ncommand = \"c\"\n") != null);
+    }
 }
 
 test "managed JSON registration preserves user servers and uninstalls only Verde" {
