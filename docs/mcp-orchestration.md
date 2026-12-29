@@ -141,8 +141,13 @@ result's `access_mode` says what the chat got, and `access_note` why.
   while something supervised runs that it could come from. Besides chats that is
   a commit message, pull request text or title that Verde has written, and a
   slash command. The commands of `verde-daemon` follow the same rules.
-- This holds back agents that use what Verde gives them. It doesn't cover a
-  request that a program sends straight to the daemon's socket.
+- This holds back agents that use what Verde gives them. On Linux Verde also goes
+  by the process a request comes from, so it covers what a program sends straight
+  to the daemon's socket too, and an agent you started yourself keeps full access
+  while supervised chats run. What outlives the program that started it is
+  recognised by its systemd scope, which needs a systemd user session. Without one,
+  as in most containers, only the rules below are left for that. macOS and Windows
+  have only those so far.
 - Verde can't make Pi and custom agents ask before they act. Where a chat would
   have to be supervised, these are refused rather than opened as supervised in
   name only. OpenCode is refused there as well.
