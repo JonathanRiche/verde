@@ -57,6 +57,7 @@ const companion_log = @import("../daemon/companion_log.zig");
 const companion_ops = @import("../daemon/companion_ops.zig");
 const companion_memory = @import("../daemon/companion_memory.zig");
 const message_senders = @import("../daemon/message_senders.zig");
+const message_search = @import("../daemon/message_search.zig");
 const crew_exchange = @import("../daemon/crew_exchange.zig");
 const caller_token = @import("../daemon/caller_token.zig");
 const chat_origins = @import("../daemon/chat_origins.zig");
@@ -6220,11 +6221,12 @@ pub const Daemon = struct {
         const is_thread_get = std.mem.eql(u8, method, store_protocol.METHOD_CHAT_THREAD_GET);
         const is_thread_list = std.mem.eql(u8, method, store_protocol.METHOD_CHAT_THREAD_LIST);
         const is_message_list = std.mem.eql(u8, method, store_protocol.METHOD_CHAT_MESSAGE_LIST);
+        const is_message_search = std.mem.eql(u8, method, store_protocol.METHOD_CHAT_MESSAGE_SEARCH);
         const is_turn_record = std.mem.eql(u8, method, store_protocol.METHOD_CHAT_TURN_RECORD);
         const is_surface_observe = std.mem.eql(u8, method, store_protocol.METHOD_SURFACE_COMPLETION_OBSERVE);
         const is_surface_proof = std.mem.eql(u8, method, store_protocol.METHOD_SURFACE_COMMIT_PROOF_CLASSIFY);
         const is_chat_read = is_workspace_list or is_repository_manifest or is_thread_get or
-            is_thread_list or is_message_list or is_turn_record or is_surface_observe or is_surface_proof;
+            is_thread_list or is_message_list or is_message_search or is_turn_record or is_surface_observe or is_surface_proof;
         const is_core_snapshot = std.mem.eql(u8, method, store_protocol.METHOD_CORE_SNAPSHOT);
         const is_core_changes = std.mem.eql(u8, method, changes_protocol.METHOD_CORE_CHANGES);
         // Reads never join the mutator drain gate or in_flight write counter.
@@ -6246,6 +6248,7 @@ pub const Daemon = struct {
         var decoded_thread_get: ?store_protocol.ThreadGetRequest = null;
         var decoded_thread_list: ?store_protocol.ThreadListRequest = null;
         var decoded_message_list: ?store_protocol.MessageListRequest = null;
+        var decoded_message_search: ?store_protocol.MessageSearchRequest = null;
         var decoded_turn_record: ?store_protocol.TurnRecordRequest = null;
         var decoded_surface_observe: ?store_protocol.SurfaceCompletionObserveRequest = null;
         var decoded_surface_proof: ?store_protocol.SurfaceCommitProofClassifyRequest = null;
@@ -6351,6 +6354,18 @@ pub const Daemon = struct {
                 break :blk null;
             };
             if (req) |value| decoded_message_list = value;
+        } else if (is_message_search) {
+            const req = std.json.parseFromValueLeaky(
+                store_protocol.MessageSearchRequest,
+                arena,
+                params,
+                .{ .ignore_unknown_fields = true },
+            ) catch |err| blk: {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                decode_failed = true;
+                break :blk null;
+            };
+            if (req) |value| decoded_message_search = value;
         } else if (is_turn_record) {
             const req = std.json.parseFromValueLeaky(
                 store_protocol.TurnRecordRequest,
@@ -6715,6 +6730,8 @@ pub const Daemon = struct {
             decoded_thread_list == null
         else if (is_message_list)
             decoded_message_list == null
+        else if (is_message_search)
+            decoded_message_search == null
         else if (is_turn_record)
             decoded_turn_record == null
         else if (is_surface_observe)
@@ -6940,6 +6957,25 @@ pub const Daemon = struct {
                 };
             };
             const est = estimateMessagesResponseCapacity(result.messages);
+            return try okValueResponseWithCapacity(self.allocator, id_value, result, est);
+        }
+        if (is_message_search) {
+            const req = decoded_message_search orelse return try errorResponseAlloc(
+                self.allocator,
+                id_value,
+                headless.protocol.ERR_INVALID_PARAMS,
+                "invalid params",
+            );
+            const result = blk: {
+                var read_guard = service.acquireReadView();
+                defer read_guard.deinit();
+                read_guard.beginSnapshot() catch |err| return try storeErrorResponse(self.allocator, id_value, err);
+                defer read_guard.endSnapshot();
+                break :blk message_search.searchThread(arena, read_guard.store(), req) catch |err| {
+                    return try storeErrorResponse(self.allocator, id_value, err);
+                };
+            };
+            const est = @min(@max(result.matches.len * 160 + 256, 1024), MAX_RESPONSE_BYTES);
             return try okValueResponseWithCapacity(self.allocator, id_value, result, est);
         }
         if (is_turn_record) {
@@ -15204,6 +15240,7 @@ fn workspaceAliasResolvingMethod(method: []const u8) bool {
         store_protocol.METHOD_CHAT_THREAD_GET,
         store_protocol.METHOD_CHAT_THREAD_LIST,
         store_protocol.METHOD_CHAT_MESSAGE_LIST,
+        store_protocol.METHOD_CHAT_MESSAGE_SEARCH,
         store_protocol.METHOD_CHAT_TURN_RECORD,
         store_protocol.METHOD_CHAT_THREAD_UPSERT,
         store_protocol.METHOD_CHAT_THREAD_ARCHIVE_SET,
@@ -15252,6 +15289,7 @@ fn isStoreMethod(method: []const u8) bool {
         std.mem.eql(u8, method, store_protocol.METHOD_CHAT_THREAD_GET) or
         std.mem.eql(u8, method, store_protocol.METHOD_CHAT_THREAD_LIST) or
         std.mem.eql(u8, method, store_protocol.METHOD_CHAT_MESSAGE_LIST) or
+        std.mem.eql(u8, method, store_protocol.METHOD_CHAT_MESSAGE_SEARCH) or
         std.mem.eql(u8, method, store_protocol.METHOD_CHAT_TURN_RECORD) or
         std.mem.eql(u8, method, store_protocol.METHOD_SURFACE_COMPLETION_OBSERVE) or
         std.mem.eql(u8, method, store_protocol.METHOD_SURFACE_COMMIT_PROOF_CLASSIFY) or
@@ -17648,9 +17686,13 @@ fn loadMessageListResult(
     request: store_protocol.MessageListRequest,
 ) daemon_store.StoreError!store_protocol.MessageListResult {
     if (request.workspace_id.len == 0 or request.local_thread_id.len == 0) return error.InvalidParams;
-    const is_backward = std.mem.eql(u8, request.direction, "backward");
-    const is_forward = std.mem.eql(u8, request.direction, "forward");
-    if (!is_backward and !is_forward) return error.InvalidParams;
+    if (request.around_sort_index != null) {
+        if (request.cursor != null or request.before_offset != null) return error.InvalidParams;
+    } else {
+        const is_backward = std.mem.eql(u8, request.direction, "backward");
+        const is_forward = std.mem.eql(u8, request.direction, "forward");
+        if (!is_backward and !is_forward) return error.InvalidParams;
+    }
     return loadMessageListResultBudgeted(allocator, store, request, TRANSCRIPT_PAGE_BYTE_BUDGET);
 }
 
@@ -17688,14 +17730,145 @@ fn markCrewExchanges(allocator: std.mem.Allocator, store: *daemon_store.Store, w
     };
 }
 
+fn loadMessageListAroundBudgeted(
+    allocator: std.mem.Allocator,
+    store: *daemon_store.Store,
+    request: store_protocol.MessageListRequest,
+    thread_row_id: i64,
+    target_sort_index: usize,
+    limit: u32,
+    byte_budget: usize,
+) daemon_store.StoreError!store_protocol.MessageListResult {
+    const target_i64 = std.math.cast(i64, target_sort_index) orelse return error.InvalidParams;
+    const before_limit: usize = @intCast((limit + 1) / 2);
+    const after_limit: usize = @intCast(limit - @as(u32, @intCast(before_limit)));
+    const has_reactions = storeHasAnyReactions(store);
+
+    var before_msgs: std.ArrayListUnmanaged(store_protocol.Message) = .empty;
+    errdefer {
+        for (before_msgs.items) |message| freeOwnedMessage(allocator, message);
+        before_msgs.deinit(allocator);
+    }
+    var after_msgs: std.ArrayListUnmanaged(store_protocol.Message) = .empty;
+    errdefer {
+        for (after_msgs.items) |message| freeOwnedMessage(allocator, message);
+        after_msgs.deinit(allocator);
+    }
+
+    var budget_used: usize = 0;
+    var has_older = false;
+    {
+        var rows = store.conn.rows(
+            if (has_reactions)
+                MESSAGE_SELECT_WITH_REACTIONS ++ " where m.thread_id = ?1 and m.sort_index <= ?2 order by m.sort_index desc limit ?3"
+            else
+                MESSAGE_SELECT_NO_REACTIONS ++ " where m.thread_id = ?1 and m.sort_index <= ?2 order by m.sort_index desc limit ?3",
+            .{ thread_row_id, target_i64, @as(i64, @intCast(before_limit + 1)) },
+        ) catch return error.StoreUnavailable;
+        defer rows.deinit();
+        while (rows.next()) |row| {
+            const message = try decodeOwnedMessage(allocator, row);
+            errdefer freeOwnedMessage(allocator, message);
+            const cost = transcriptMessageWireBytes(message);
+            if (before_msgs.items.len > 0 and budget_used + cost > byte_budget) {
+                freeOwnedMessage(allocator, message);
+                has_older = true;
+                break;
+            }
+            if (before_msgs.items.len >= before_limit) {
+                freeOwnedMessage(allocator, message);
+                has_older = true;
+                break;
+            }
+            budget_used += cost;
+            before_msgs.append(allocator, message) catch return error.OutOfMemory;
+        }
+        if (rows.err) |_| return error.StoreUnavailable;
+    }
+
+    var has_newer = false;
+    {
+        const effective_after: usize = after_limit + (before_limit - before_msgs.items.len);
+        var rows = store.conn.rows(
+            if (has_reactions)
+                MESSAGE_SELECT_WITH_REACTIONS ++ " where m.thread_id = ?1 and m.sort_index > ?2 order by m.sort_index asc limit ?3"
+            else
+                MESSAGE_SELECT_NO_REACTIONS ++ " where m.thread_id = ?1 and m.sort_index > ?2 order by m.sort_index asc limit ?3",
+            .{ thread_row_id, target_i64, @as(i64, @intCast(effective_after + 1)) },
+        ) catch return error.StoreUnavailable;
+        defer rows.deinit();
+        while (rows.next()) |row| {
+            const message = try decodeOwnedMessage(allocator, row);
+            errdefer freeOwnedMessage(allocator, message);
+            const cost = transcriptMessageWireBytes(message);
+            if ((before_msgs.items.len + after_msgs.items.len) > 0 and budget_used + cost > byte_budget) {
+                freeOwnedMessage(allocator, message);
+                has_newer = true;
+                break;
+            }
+            if (after_msgs.items.len >= effective_after) {
+                freeOwnedMessage(allocator, message);
+                has_newer = true;
+                break;
+            }
+            budget_used += cost;
+            after_msgs.append(allocator, message) catch return error.OutOfMemory;
+        }
+        if (rows.err) |_| return error.StoreUnavailable;
+    }
+
+    std.mem.reverse(store_protocol.Message, before_msgs.items);
+    before_msgs.appendSlice(allocator, after_msgs.items) catch return error.OutOfMemory;
+    after_msgs.clearRetainingCapacity();
+    after_msgs.deinit(allocator);
+
+    try markCrewExchanges(allocator, store, request.workspace_id, request.local_thread_id, before_msgs.items);
+    const older_cursor = if (has_older and before_msgs.items.len > 0)
+        try encodeMessageIndex(allocator, 'b', before_msgs.items[0].sort_index)
+    else
+        null;
+    errdefer if (older_cursor) |value| allocator.free(value);
+    const newer_cursor = if (has_newer and before_msgs.items.len > 0)
+        try encodeMessageIndex(allocator, 'f', before_msgs.items[before_msgs.items.len - 1].sort_index)
+    else
+        null;
+    errdefer if (newer_cursor) |value| allocator.free(value);
+    const next_cursor = if (older_cursor) |value|
+        (allocator.dupe(u8, value) catch return error.OutOfMemory)
+    else
+        null;
+    errdefer if (next_cursor) |value| allocator.free(value);
+    const store_revision = store.storeRevision() catch return error.StoreUnavailable;
+    return .{
+        .messages = before_msgs.toOwnedSlice(allocator) catch return error.OutOfMemory,
+        .next_cursor = next_cursor,
+        .older_cursor = older_cursor,
+        .newer_cursor = newer_cursor,
+        .store_revision = store_revision,
+    };
+}
+
 fn loadMessageListResultBudgeted(
     allocator: std.mem.Allocator,
     store: *daemon_store.Store,
     request: store_protocol.MessageListRequest,
     byte_budget: usize,
 ) daemon_store.StoreError!store_protocol.MessageListResult {
-    const is_backward = std.mem.eql(u8, request.direction, "backward");
     const limit = try boundedPageLimit(request.limit);
+    const thread_row = (store.conn.row(
+        \\select t.id
+        \\from threads t join workspaces w on w.id = t.workspace_id
+        \\where w.workspace_id = ?1 and t.local_thread_id = ?2
+    , .{ request.workspace_id, request.local_thread_id }) catch return error.StoreUnavailable) orelse
+        return error.ResourceNotFound;
+    const thread_row_id = thread_row.int(0);
+    thread_row.deinit();
+
+    if (request.around_sort_index) |target_sort_index| {
+        return loadMessageListAroundBudgeted(allocator, store, request, thread_row_id, target_sort_index, limit, byte_budget);
+    }
+
+    const is_backward = std.mem.eql(u8, request.direction, "backward");
     const cursor_index = try decodeMessageIndex(request.cursor, if (is_backward) 'b' else 'f');
     const boundary: i64 = if (request.cursor) |_|
         (std.math.cast(i64, cursor_index) orelse return error.InvalidParams)
@@ -17706,15 +17879,6 @@ fn loadMessageListResultBudgeted(
     else
         -1;
     const fetch_limit: i64 = @intCast(limit + 1);
-
-    const thread_row = (store.conn.row(
-        \\select t.id
-        \\from threads t join workspaces w on w.id = t.workspace_id
-        \\where w.workspace_id = ?1 and t.local_thread_id = ?2
-    , .{ request.workspace_id, request.local_thread_id }) catch return error.StoreUnavailable) orelse
-        return error.ResourceNotFound;
-    const thread_row_id = thread_row.int(0);
-    thread_row.deinit();
 
     var messages: std.ArrayListUnmanaged(store_protocol.Message) = .empty;
     errdefer {
@@ -17787,6 +17951,8 @@ fn freeMessageListResult(allocator: std.mem.Allocator, result: store_protocol.Me
     for (result.messages) |message| freeOwnedMessage(allocator, message);
     allocator.free(result.messages);
     if (result.next_cursor) |value| allocator.free(value);
+    if (result.older_cursor) |value| allocator.free(value);
+    if (result.newer_cursor) |value| allocator.free(value);
 }
 
 fn dupeOptionalText(allocator: std.mem.Allocator, value: ?[]const u8) !?[]u8 {
@@ -44602,6 +44768,135 @@ test "durable reads decode canonical and historical daemon chat role codes" {
     );
     defer allocator.free(oversized_page_response);
     try expectErrorCodeMessage(oversized_page_response, allocator, headless.protocol.ERR_INVALID_PARAMS, "invalid params");
+
+    const around_response = try daemon.handleRequest(
+        \\{"jsonrpc":"2.0","id":10,"method":"chat.message.list","params":{"workspace_id":"ws-dto","local_thread_id":"t-dto","around_sort_index":4,"limit":4}}
+    );
+    defer allocator.free(around_response);
+    var around_page = try std.json.parseFromSlice(std.json.Value, allocator, around_response, .{});
+    defer around_page.deinit();
+    const around_result = around_page.value.object.get("result").?.object;
+    const around_messages = around_result.get("messages").?.array.items;
+    try std.testing.expectEqual(@as(usize, 4), around_messages.len);
+    try std.testing.expectEqual(@as(i64, 3), around_messages[0].object.get("sort_index").?.integer);
+    try std.testing.expectEqual(@as(i64, 6), around_messages[3].object.get("sort_index").?.integer);
+    try std.testing.expectEqualStrings("b:3", around_result.get("older_cursor").?.string);
+    try std.testing.expectEqualStrings("f:6", around_result.get("newer_cursor").?.string);
+    try std.testing.expectEqualStrings("b:3", around_result.get("next_cursor").?.string);
+}
+
+test "chat message search filters tools by default, excludes hidden rows, and supports pagination" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(root);
+    const db_path = try std.fs.path.join(allocator, &.{ root, "state.sqlite" });
+    defer allocator.free(db_path);
+
+    var daemon = Daemon.init(allocator);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+
+    {
+        const svc = daemon.store_service.?;
+        svc.mutex.lock();
+        defer svc.mutex.unlock();
+        _ = try svc.store.applyMutation(.{ .workspace_upsert = .{
+            .mutation = .{ .request_key = "ws-search-1", .client_id = "test" },
+            .workspace = .{ .workspace_id = "ws-search", .label = "Search", .path = root },
+        } });
+        _ = try svc.store.applyMutation(.{ .thread_upsert = .{
+            .mutation = .{ .request_key = "t-search-1", .client_id = "test" },
+            .workspace_id = "ws-search",
+            .thread = .{ .local_thread_id = "t-search", .title = "Search Thread" },
+        } });
+        const rows = [_]store_protocol.Message{
+            .{ .message_id = "m-0", .role = "user", .author = "You", .body = "Check /api/rpc error ECONNRESET" },
+            .{ .message_id = "m-1", .role = "system", .author = "Execute", .body = "Tool:\nExecute\nOutput:\nECONNRESET on /api/rpc", .tool_call_id = "tc-1", .tool_call_kind = "execute", .tool_call_status = "completed" },
+            .{ .message_id = "m-2", .role = "system", .author = "__verde_codex_background_snapshot", .body = "ECONNRESET hidden snapshot" },
+            .{ .message_id = "m-3", .role = "system", .author = "Changed files", .body = "VERDE_DIFF_V2\nsrc/ECONNRESET.zig" },
+            .{ .message_id = "m-4", .role = "assistant", .author = "Codex", .body = "Fixed econnreset and ECONNRESET in retry loop" },
+            .{ .message_id = "turn:child-event:question:review:q1:user", .role = "user", .author = "You", .body = "ECONNRESET internal wake" },
+        };
+        for (rows, 0..) |msg, i| {
+            var key_buf: [32]u8 = undefined;
+            const key = try std.fmt.bufPrint(&key_buf, "msg-search-{d}", .{i});
+            _ = try svc.store.applyMutation(.{ .message_append = .{
+                .mutation = .{ .request_key = key, .client_id = "test" },
+                .workspace_id = "ws-search",
+                .thread_id = "t-search",
+                .message = msg,
+            } });
+        }
+    }
+
+    // Default: include_tools = false (conversational messages only), case-insensitive.
+    const default_resp = try daemon.handleRequest(
+        \\{"jsonrpc":"2.0","id":1,"method":"chat.message.search","params":{"workspace_id":"ws-search","local_thread_id":"t-search","query":"econnreset"}}
+    );
+    defer allocator.free(default_resp);
+    var parsed_default = try std.json.parseFromSlice(std.json.Value, allocator, default_resp, .{});
+    defer parsed_default.deinit();
+    const res_default = parsed_default.value.object.get("result").?.object;
+    const matches_default = res_default.get("matches").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), matches_default.len);
+    try std.testing.expectEqualStrings("m-0", matches_default[0].object.get("message_id").?.string);
+    try std.testing.expectEqual(@as(i64, 1), matches_default[0].object.get("match_count").?.integer);
+    try std.testing.expectEqualStrings("m-4", matches_default[1].object.get("message_id").?.string);
+    try std.testing.expectEqual(@as(i64, 2), matches_default[1].object.get("match_count").?.integer);
+    try std.testing.expectEqual(@as(i64, 3), res_default.get("total_occurrences").?.integer);
+    try std.testing.expect(!res_default.get("capped").?.bool);
+
+    // Optional include_tools = true: includes visible tool & diff rows, still excludes hidden/internal rows.
+    const tools_resp = try daemon.handleRequest(
+        \\{"jsonrpc":"2.0","id":2,"method":"chat.message.search","params":{"workspace_id":"ws-search","local_thread_id":"t-search","query":"ECONNRESET","case_sensitive":true,"include_tools":true}}
+    );
+    defer allocator.free(tools_resp);
+    var parsed_tools = try std.json.parseFromSlice(std.json.Value, allocator, tools_resp, .{});
+    defer parsed_tools.deinit();
+    const res_tools = parsed_tools.value.object.get("result").?.object;
+    const matches_tools = res_tools.get("matches").?.array.items;
+    try std.testing.expectEqual(@as(usize, 4), matches_tools.len);
+    try std.testing.expectEqualStrings("m-0", matches_tools[0].object.get("message_id").?.string);
+    try std.testing.expectEqualStrings("m-1", matches_tools[1].object.get("message_id").?.string);
+    try std.testing.expectEqualStrings("execute", matches_tools[1].object.get("tool_call_kind").?.string);
+    try std.testing.expectEqualStrings("m-3", matches_tools[2].object.get("message_id").?.string);
+    try std.testing.expectEqualStrings("m-4", matches_tools[3].object.get("message_id").?.string);
+    try std.testing.expectEqual(@as(i64, 1), matches_tools[3].object.get("match_count").?.integer);
+
+    // Never match internal diff header marker.
+    const header_resp = try daemon.handleRequest(
+        \\{"jsonrpc":"2.0","id":3,"method":"chat.message.search","params":{"workspace_id":"ws-search","local_thread_id":"t-search","query":"VERDE_DIFF_V2","include_tools":true}}
+    );
+    defer allocator.free(header_resp);
+    var parsed_header = try std.json.parseFromSlice(std.json.Value, allocator, header_resp, .{});
+    defer parsed_header.deinit();
+    try std.testing.expectEqual(@as(usize, 0), parsed_header.value.object.get("result").?.object.get("matches").?.array.items.len);
+
+    // Limit + cursor pagination.
+    const page1_resp = try daemon.handleRequest(
+        \\{"jsonrpc":"2.0","id":4,"method":"chat.message.search","params":{"workspace_id":"ws-search","local_thread_id":"t-search","query":"ECONNRESET","include_tools":true,"limit":2}}
+    );
+    defer allocator.free(page1_resp);
+    var parsed_p1 = try std.json.parseFromSlice(std.json.Value, allocator, page1_resp, .{});
+    defer parsed_p1.deinit();
+    const res_p1 = parsed_p1.value.object.get("result").?.object;
+    try std.testing.expect(res_p1.get("capped").?.bool);
+    const cursor = res_p1.get("next_cursor").?.string;
+    try std.testing.expectEqualStrings("s:2", cursor);
+
+    const page2_req = try std.fmt.allocPrint(allocator, "{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"chat.message.search\",\"params\":{{\"workspace_id\":\"ws-search\",\"local_thread_id\":\"t-search\",\"query\":\"ECONNRESET\",\"include_tools\":true,\"limit\":2,\"cursor\":\"{s}\"}}}}", .{cursor});
+    defer allocator.free(page2_req);
+    const page2_resp = try daemon.handleRequest(page2_req);
+    defer allocator.free(page2_resp);
+    var parsed_p2 = try std.json.parseFromSlice(std.json.Value, allocator, page2_resp, .{});
+    defer parsed_p2.deinit();
+    const res_p2 = parsed_p2.value.object.get("result").?.object;
+    try std.testing.expect(!res_p2.get("capped").?.bool);
+    try std.testing.expectEqual(@as(usize, 2), res_p2.get("matches").?.array.items.len);
+    try std.testing.expectEqualStrings("m-3", res_p2.get("matches").?.array.items[0].object.get("message_id").?.string);
 }
 
 test "chat turn tail pages large replay before publishing terminal status" {
@@ -59756,6 +60051,7 @@ test "no chat is private until marked, and a marked one shows other agents nothi
     const direct = [_]Read{
         .{ .method = "chat.thread.get", .params = "{\"workspace_id\":\"ws\",\"local_thread_id\":\"secret\"}" },
         .{ .method = "chat.message.list", .params = "{\"workspace_id\":\"ws\",\"local_thread_id\":\"secret\"}" },
+        .{ .method = "chat.message.search", .params = "{\"workspace_id\":\"ws\",\"local_thread_id\":\"secret\",\"query\":\"tulip\"}" },
         .{ .method = "chat.turn.record", .params = "{\"turn_id\":\"secret-old\"}" },
         .{ .method = "chat.turn.tail", .params = "{\"turn_id\":\"secret-1\"}" },
         .{ .method = "chat.tasks.get", .params = "{\"task_id\":\"secret-task\"}" },

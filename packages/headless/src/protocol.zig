@@ -473,6 +473,7 @@ pub const RUNTIME_CAPABILITY_NAMES = RUNTIME_CAPABILITY_NAMES_BASE ++
         CHAT_REVIEW_CAPABILITY,
         CHAT_SKILL_USES_CAPABILITY,
         CHAT_OPENER_ACCESS_CAPABILITY,
+        CHAT_MESSAGE_SEARCH_CAPABILITY,
     };
 
 // Mobile capability names. Advertising a name promises the feature works;
@@ -558,6 +559,9 @@ pub const CHAT_MID_TASK_REPLY_CAPABILITY: []const u8 = "chat.mid_task_reply.v1";
 /// Auto-resuming chats whose turns were interrupted by a daemon restart
 /// (`chat.turns.resumeInterrupted`); store-backed.
 pub const CHAT_INTERRUPTED_RESUME_CAPABILITY: []const u8 = "chat.interrupted_resume.v1";
+/// In-chat message search (`chat.message.search`) and centered history jump
+/// (`chat.message.list` with `around_sort_index`); store-backed.
+pub const CHAT_MESSAGE_SEARCH_CAPABILITY: []const u8 = "chat.message.search.v1";
 pub const METHOD_CHAT_TURNS_RESUME_INTERRUPTED: []const u8 = "chat.turns.resumeInterrupted";
 
 /// Reserved names that must not be advertised yet; tests assert their absence.

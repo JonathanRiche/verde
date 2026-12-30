@@ -182,6 +182,7 @@ pub const ALLOWED_RPC_METHODS = [_][]const u8{
     "chat.thread.list",
     "chat.thread.get",
     "chat.message.list",
+    "chat.message.search",
     "issue.list",
     "issue.view",
     "schedule.list",

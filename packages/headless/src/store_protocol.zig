@@ -62,6 +62,7 @@ pub const METHOD_WORKSPACE_ATTACH: []const u8 = "workspace.attach";
 /// (closed workspaces, rows the caller has not seen) keep their relative order after them.
 pub const METHOD_WORKSPACE_REORDER: []const u8 = "workspace.reorder";
 pub const METHOD_CHAT_MESSAGE_LIST: []const u8 = "chat.message.list";
+pub const METHOD_CHAT_MESSAGE_SEARCH: []const u8 = "chat.message.search";
 pub const METHOD_CHAT_TURN_RECORD: []const u8 = "chat.turn.record";
 /// Composer shell mode (`!command`): run one bounded command in the chat's
 /// daemon-resolved working directory and record it in the transcript.
@@ -99,6 +100,7 @@ pub const WORKSPACE_REPOSITORY_DEFAULT_SET_METHOD = METHOD_WORKSPACE_REPOSITORY_
 pub const WORKSPACE_REPOSITORY_BINDING_UPSERT_METHOD = METHOD_WORKSPACE_REPOSITORY_BINDING_UPSERT;
 pub const WORKSPACE_REPOSITORY_BINDING_REMOVE_METHOD = METHOD_WORKSPACE_REPOSITORY_BINDING_REMOVE;
 pub const CHAT_MESSAGE_LIST_METHOD = METHOD_CHAT_MESSAGE_LIST;
+pub const CHAT_MESSAGE_SEARCH_METHOD = METHOD_CHAT_MESSAGE_SEARCH;
 pub const CHAT_TURN_RECORD_METHOD = METHOD_CHAT_TURN_RECORD;
 pub const CONFIG_FAVORITE_MODEL_SET_METHOD = METHOD_CONFIG_FAVORITE_MODEL_SET;
 pub const CONFIG_UI_SET_METHOD = METHOD_CONFIG_UI_SET;
@@ -119,6 +121,9 @@ pub const ERR_REVISION_EXPIRED = protocol.ERR_REVISION_EXPIRED;
 pub const DEFAULT_PAGE_ITEMS: u32 = 100;
 pub const MAX_PAGE_ITEMS: u32 = 200;
 pub const MAX_PAGE_CURSOR_BYTES: usize = @import("pagination.zig").MAX_CURSOR_BYTES;
+pub const MAX_MESSAGE_SEARCH_QUERY_BYTES: usize = 256;
+pub const DEFAULT_MESSAGE_SEARCH_LIMIT: u32 = 500;
+pub const MAX_MESSAGE_SEARCH_LIMIT: u32 = 500;
 
 /// Stable provider failure codes persisted with terminal turn outcomes.
 pub const ProviderFailureReason = enum {
@@ -1150,10 +1155,47 @@ pub const MessageListRequest = struct {
     /// Absolute transcript boundary used by GUI projections that already
     /// retain a durable message offset. Opaque cursors take precedence.
     before_offset: ?usize = null,
+    /// Centered jump target: loads a window around `around_sort_index`
+    /// (requires `cursor == null` and `before_offset == null`) and populates
+    /// both `older_cursor` and `newer_cursor` for bidirectional scrolling.
+    around_sort_index: ?usize = null,
 };
 
 pub const MessageListResult = struct {
     messages: []const Message = &.{},
+    next_cursor: ?[]const u8 = null,
+    older_cursor: ?[]const u8 = null,
+    newer_cursor: ?[]const u8 = null,
+    store_revision: u64 = 0,
+};
+
+/// Single-thread literal substring search over durable visible messages.
+/// Defaults to visible conversational messages (`include_tools = false`);
+/// hidden/internal rows are never searched or returned.
+pub const MessageSearchRequest = struct {
+    workspace_id: []const u8,
+    local_thread_id: []const u8,
+    query: []const u8,
+    case_sensitive: bool = false,
+    include_tools: bool = false,
+    limit: u32 = DEFAULT_MESSAGE_SEARCH_LIMIT,
+    cursor: ?[]const u8 = null,
+};
+
+pub const MessageSearchHit = struct {
+    message_id: []const u8,
+    sort_index: usize,
+    role: []const u8,
+    author: []const u8,
+    tool_call_kind: ?[]const u8 = null,
+    match_count: u32,
+};
+
+pub const MessageSearchResult = struct {
+    matches: []const MessageSearchHit = &.{},
+    total_matching_messages: u32 = 0,
+    total_occurrences: u32 = 0,
+    capped: bool = false,
     next_cursor: ?[]const u8 = null,
     store_revision: u64 = 0,
 };

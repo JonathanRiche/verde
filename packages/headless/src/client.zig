@@ -573,6 +573,15 @@ pub const Client = struct {
         return try self.call(store_protocol.METHOD_CHAT_MESSAGE_LIST, request);
     }
 
+    pub fn callMessageSearch(
+        self: *Client,
+        capabilities: protocol.Capabilities,
+        request: store_protocol.MessageSearchRequest,
+    ) !protocol.ParsedResponse {
+        try requireCapabilityChecked(capabilities, .message_pagination);
+        return try self.call(store_protocol.METHOD_CHAT_MESSAGE_SEARCH, request);
+    }
+
     pub fn callProviderStatus(
         self: *Client,
         capabilities: protocol.Capabilities,
