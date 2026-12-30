@@ -39,7 +39,7 @@ internal object ImageAttachments {
             val resolver = context.contentResolver
             val picked = uris.mapNotNull { uri ->
                 val type = try { resolver.getType(uri) } catch (_: Exception) { null }
-                if (anyFile || includeVideos) {
+                if (includeVideos) {
                     val name = fileName(rawName(resolver, uri))
                     val mime = videoMime(type, name)
                     if (mime != null) {
