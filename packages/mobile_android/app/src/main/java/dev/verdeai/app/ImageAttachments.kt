@@ -8,9 +8,12 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
+import java.io.InputStream
 
 /**
  * Turns picked or captured images into JPEGs no larger than providers keep (2048 px edge), and
@@ -20,20 +23,41 @@ import java.io.File
 internal object ImageAttachments {
     private const val MAX_EDGE = 2048
 
-    class Prepared(val images: List<PickedImage>, val rejected: Int, val tooLarge: Int = 0)
+    class Prepared(val items: List<PickedAttachment>, val rejected: Int, val tooLarge: Int)
 
     /**
      * [anyFile]: the document picker, where a file that isn't an image (or is one this phone can't
-     * decode) attaches as it is. Photos and the camera only ever give images.
+     * decode) attaches as it is. [includeVideos] also accepts videos from the media picker.
      */
-    suspend fun prepare(context: Context, uris: List<Uri>, anyFile: Boolean = false, maxBytes: Int = ComposerModel.MAX_IMAGE_BYTES): Prepared =
+    suspend fun prepare(
+        context: Context, uris: List<Uri>, anyFile: Boolean = false, includeVideos: Boolean = false,
+        maxBytes: Int = ComposerModel.MAX_IMAGE_BYTES,
+    ): Prepared =
         withContext(Dispatchers.IO) {
             var rejected = 0
             var tooLarge = 0
             val resolver = context.contentResolver
             val picked = uris.mapNotNull { uri ->
-                // From the document picker only a stated image is decoded; anything else is read once, as a file.
-                val tryImage = !anyFile || try { resolver.getType(uri) } catch (_: Exception) { null }?.startsWith("image/") == true
+                val type = try { resolver.getType(uri) } catch (_: Exception) { null }
+                if (anyFile || includeVideos) {
+                    val name = fileName(rawName(resolver, uri))
+                    val mime = videoMime(type, name)
+                    if (mime != null) {
+                        val size = statedSize(resolver, uri)
+                        if (size != null && size > ComposerModel.MAX_FILE_BYTES) {
+                            tooLarge++
+                            return@mapNotNull null
+                        }
+                        val fileName = if (name.substringAfterLast('.', "").isEmpty()) {
+                            val ext = VIDEO_MIMES.entries.firstOrNull { it.value == mime }?.key
+                                ?: android.webkit.MimeTypeMap.getSingleton()?.getExtensionFromMimeType(mime)
+                            if (ext == null) name else fileName("$name.$ext")
+                        } else name
+                        return@mapNotNull PickedVideo(fileName, mime, size) { resolver.openInputStream(uri) }
+                    }
+                }
+                // A stated image from Documents gets the same JPEG processing as library photos.
+                val tryImage = !anyFile || type?.startsWith("image/") == true
                 val image = if (tryImage) try { one(resolver, uri, maxBytes) } catch (_: Exception) { null } else null
                 if (image != null) return@mapNotNull image
                 if (!anyFile) { rejected++; return@mapNotNull null }
@@ -60,6 +84,18 @@ internal object ImageAttachments {
     }
 
     private val MIME = Regex("^[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+$")
+
+    private val VIDEO_MIMES = mapOf("mp4" to "video/mp4", "mov" to "video/quicktime",
+        "m4v" to "video/x-m4v", "webm" to "video/webm")
+
+    internal fun videoMime(reported: String?, name: String): String? {
+        val type = reported?.lowercase()
+        if (type?.startsWith("video/") == true && type.length <= 127 && MIME.matches(type)) return type
+        if (type != null && type != "*/*" && type != "application/octet-stream") return null
+        val ext = name.substringAfterLast('.', "").lowercase()
+        return VIDEO_MIMES[ext] ?: android.webkit.MimeTypeMap.getSingleton()?.getMimeTypeFromExtension(ext)
+            ?.takeIf { it.startsWith("video/") }
+    }
 
     /**
      * The type a file is sent under. An `image/` type is reserved for images the host can show
@@ -191,5 +227,39 @@ internal object ImageAttachments {
 
     fun clearCamera(context: Context) {
         File(context.cacheDir, "camera").listFiles()?.forEach { it.delete() }
+    }
+}
+
+internal class AttachmentTooLarge : IOException()
+
+/** Stream one video through the same chunk contract as other draft files, even when size is unknown. */
+internal suspend fun readDraftVideo(
+    video: PickedVideo,
+    limit: Int = ComposerModel.MAX_FILE_BYTES,
+    consume: suspend (offset: Int, bytes: ByteArray) -> Unit,
+): Int = withContext(Dispatchers.IO) {
+    val input = video.open() ?: throw IOException("Video unavailable")
+    input.use {
+        var offset = 0
+        val buffer = ByteArray(AttachmentSupport.STAGE_CHUNK_BYTES)
+        while (true) {
+            ensureActive()
+            val capacity = minOf(buffer.size, limit - offset + 1)
+            var count = 0
+            while (count < capacity) {
+                val read = input.read(buffer, count, capacity - count)
+                if (read < 0) break
+                if (read == 0) throw IOException("Video stream did not advance")
+                count += read
+            }
+            if (count == 0) break
+            if (count > limit - offset) throw AttachmentTooLarge()
+            consume(offset, if (count == buffer.size) buffer else buffer.copyOf(count))
+            offset += count
+        }
+        if (offset == 0 || (video.expectedSize != null && offset.toLong() != video.expectedSize)) {
+            throw IOException("Incomplete video")
+        }
+        offset
     }
 }

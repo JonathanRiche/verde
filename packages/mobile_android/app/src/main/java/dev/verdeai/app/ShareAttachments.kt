@@ -206,7 +206,7 @@ internal suspend fun stageShareIntent(context: Context, request: RawShareIntent)
             when (kind) {
                 AttachmentKind.IMAGE -> {
                     val prepared = ImageAttachments.prepare(context, listOf(uri), anyFile = false)
-                    val img = prepared.images.firstOrNull()
+                    val img = prepared.items.firstOrNull() as? PickedImage
                     if (img != null) {
                         val outFile = File(batchDir, "img-$index.jpg")
                         outFile.writeBytes(img.bytes)
@@ -313,17 +313,15 @@ internal suspend fun stageDraftAttachmentBytes(core: CoreHost, localId: String, 
     while (offset < bytes.size) {
         val end = minOf(bytes.size, offset + AttachmentSupport.STAGE_CHUNK_BYTES)
         val slice = bytes.copyOfRange(offset, end)
-        val chunkOffset = offset.toULong()
         val encoded = withContext(Dispatchers.Default) { encoder.encodeToString(slice) }
-        core.send { n, w ->
-            EventDraftAttachmentChunk(
-                now_ms = n,
-                wall_time_ms = w,
-                local_id = localId,
-                offset = chunkOffset,
-                data_base64 = encoded,
-            )
-        }
+        stageDraftAttachmentChunk(core, localId, offset, encoded)
         offset = end
+    }
+}
+
+internal suspend fun stageDraftAttachmentChunk(core: CoreHost, localId: String, offset: Int, encoded: String) {
+    core.send { n, w ->
+        EventDraftAttachmentChunk(now_ms = n, wall_time_ms = w, local_id = localId,
+            offset = offset.toULong(), data_base64 = encoded)
     }
 }

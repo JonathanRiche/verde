@@ -550,6 +550,26 @@ internal class TranscriptModel(
         }
     }
 
+    internal suspend fun stageDraftVideo(localId: String, video: PickedVideo): Int {
+        val host = core ?: throw java.io.IOException("Host unavailable")
+        try {
+            val encoder = java.util.Base64.getEncoder()
+            return readDraftVideo(video) { offset, bytes ->
+                stageDraftAttachmentChunk(host, localId, offset, encoder.encodeToString(bytes))
+            }
+        } catch (e: Exception) {
+            dropDraftBlob(localId, host)
+            throw e
+        }
+    }
+
+    internal suspend fun dropDraftBlob(localId: String, host: CoreHost? = core) {
+        if (host == null) return
+        withContext(NonCancellable) {
+            try { stageDraftAttachmentChunk(host, localId, 0, "") } catch (_: Exception) { }
+        }
+    }
+
     /**
      * Sends one chat intent with a fresh id and returns its operation. A call the core refuses
      * outright (malformed or over a size limit; state unchanged) comes back as a failed operation

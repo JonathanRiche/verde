@@ -585,11 +585,11 @@ struct ChatComposer: View {
         // Several at once, in the order picked, up to the room left on the draft.
         .photosPicker(isPresented: $photos, selection: $photoItems,
                       maxSelectionCount: max(1, ComposerModel.maxImages - model.attachedImageCount),
-                      selectionBehavior: .ordered, matching: .images)
+                      selectionBehavior: .ordered, matching: .any(of: [.images, .videos]), preferredItemEncoding: .current)
         .onChange(of: photoItems) { _, items in
             guard !items.isEmpty else { return }
             photoItems = []
-            Task { await preparePhotos(items) }
+            prepareMedia(items)
         }
         .fileImporter(isPresented: $files, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
             guard case .success(let urls) = result else { return }
@@ -641,7 +641,7 @@ struct ChatComposer: View {
                 .accessibilityIdentifier("composer-attach-progress")
             }
             if let notice = model.notice ?? model.view?.error?.message {
-                Text(notice) .font(VerdeTheme.ui(12)).foregroundStyle(.red).accessibilityIdentifier("composer-notice")
+                Text(notice).font(VerdeTheme.ui(12)).foregroundStyle(.red).textSelection(.enabled).accessibilityIdentifier("composer-notice")
             }
             if let token = model.token {
                 let items = suggestionsFor(token)
@@ -664,20 +664,23 @@ struct ChatComposer: View {
                 )
             }
             if let attachments = model.view?.draft.attachments, !attachments.isEmpty {
-                // Up to 16 images: one row that scrolls sideways, never taller than one thumbnail.
-                // A plain stack: 16 small items are cheap, and every Remove stays reachable. Like
-                // Android, the chips are "Photo 1…16" with a count above.
+                let photoIDs = attachments.filter { $0.mime.hasPrefix("image/") }.map(\.local_id)
                 if attachments.count > 1 {
-                    Text(composerImageCount(attachments.count)).font(VerdeTheme.ui(12, bold: true)).foregroundStyle(VerdeTheme.muted)
+                    let count = photoIDs.count == attachments.count
+                        ? composerImageCount(photoIDs.count) : "\(attachments.count) attachments"
+                    Text(count).font(VerdeTheme.ui(12, bold: true)).foregroundStyle(VerdeTheme.muted)
                         .accessibilityIdentifier("composer-attachment-count")
                 }
                 ScrollView(.horizontal) {
                     HStack {
-                        ForEach(Array(attachments.enumerated()), id: \.element.local_id) { index, item in
-                            let isImage = item.mime.hasPrefix("image/")
+                        ForEach(attachments, id: \.local_id) { item in
+                            let photoIndex = photoIDs.firstIndex(of: item.local_id)
+                            let isImage = photoIndex != nil
                             let name = isImage
-                                ? composerImageName(index: index, of: attachments.count)
+                                ? composerImageName(index: photoIndex ?? 0, of: photoIDs.count)
                                 : fileAttachmentDisplayName(name: item.name, mime: item.mime)
+                            let spokenName = isImage
+                                ? composerImageSpokenName(index: photoIndex ?? 0, of: photoIDs.count) : name
                             HStack(spacing: 6) {
                                 if let data = model.previews[item.local_id], let image = UIImage(data: data) {
                                     Image(uiImage: image).resizable().scaledToFit().frame(width: 44, height: 44).accessibilityHidden(true)
@@ -685,13 +688,13 @@ struct ChatComposer: View {
                                     FileTypeBadge(badge: SharedAttachmentSupport.typeBadge(mime: item.mime, name: name))
                                 }
                                 Text(name).font(VerdeTheme.ui(12)).lineLimit(1).truncationMode(.middle)
-                                    .accessibilityLabel(isImage ? composerImageSpokenName(index: index, of: attachments.count) : name)
+                                    .accessibilityLabel(spokenName)
                                 Button { model.detach(item.local_id) } label: {
                                     Image(systemName: "xmark.circle.fill").foregroundStyle(VerdeTheme.muted).minTarget()
                                 }
                                 .buttonStyle(.plain)
                                 // S44: "Remove photo 3 of 16".
-                                .accessibilityLabel("Remove " + (isImage ? composerImageSpokenName(index: index, of: attachments.count).lowercased() : name))
+                                .accessibilityLabel("Remove " + (isImage ? spokenName.lowercased() : spokenName))
                                 .disabled(model.busy || model.pending)
                             }
                         }
@@ -847,11 +850,11 @@ struct ChatComposer: View {
 
     private var attachMenu: some View {
         Menu {
-            Button("Photos", systemImage: "photo") { photos = true }
+            Button("Photos & Videos", systemImage: "photo.on.rectangle") { photos = true }
             Button("Camera", systemImage: "camera") { openCamera() }
             Button("Files", systemImage: "folder") { files = true }
-        } label: { Image(systemName: "paperclip").frame(width: 44, height: 44).accessibilityLabel("Attach image") }
-            .accessibilityLabel("Attach image").disabled(model.busy || model.pending)
+        } label: { Image(systemName: "paperclip").frame(width: 44, height: 44).accessibilityLabel("Add attachment") }
+            .accessibilityLabel("Add attachment").disabled(model.busy || model.pending)
     }
 
     /// The input on its own full-width row, then one compact row: "+", the brain chip, the mic,
@@ -943,7 +946,7 @@ struct ChatComposer: View {
     private func plusMenu(brainLocked: Bool) -> some View {
         Menu {
             Section {
-                Button("Photos", systemImage: "photo") { photos = true }
+                Button("Photos & Videos", systemImage: "photo.on.rectangle") { photos = true }
                 Button("Camera", systemImage: "camera") { openCamera() }
                 Button("Files", systemImage: "folder") { files = true }
             }
@@ -1238,23 +1241,24 @@ struct ChatComposer: View {
         model.attach(bytes)
     }
 
-    /// Loads the picked photos concurrently, keeps their order, and attaches the readable ones in
-    /// one step; an unreadable one gets the per-item notice without blocking the rest.
-    /// I15-1: one photo at a time (a full-size photo can be tens of megabytes decoded, and 16 at
-    /// once could exhaust memory), each re-encoded and its original dropped before the next.
-    @MainActor private func preparePhotos(_ items: [PhotosPickerItem]) async {
-        var images: [Data] = []
-        var unreadable = false
-        for (index, item) in items.enumerated() {
-            model.attachProgress = "Preparing images… \(index + 1) of \(items.count)"
-            if let data = try? await item.loadTransferable(type: Data.self), data.count <= 24 * 1024 * 1024,
-               let image = UIImage(data: data), let bytes = composerImage(image) {
-                images.append(bytes)
-            } else {
-                unreadable = true
+    @MainActor private func prepareMedia(_ items: [PhotosPickerItem]) {
+        model.attachPickedMedia(count: items.count) { index in
+            let item = items[index]
+            let types = item.supportedContentTypes
+            // Live Photos still attach as photos.
+            if types.contains(where: { $0.conforms(to: .movie) }) &&
+                !types.contains(where: { $0.conforms(to: .image) }) {
+                guard let video = try await item.loadTransferable(type: PickedVideo.self) else {
+                    throw PickedVideo.ImportError.unreadable
+                }
+                return .init(name: video.name, mime: video.mime, source: .video(video))
             }
+            guard let data = try? await item.loadTransferable(type: Data.self), data.count <= 24 * 1024 * 1024,
+                  let image = UIImage(data: data), let bytes = composerImage(image) else {
+                throw PickedVideo.ImportError.unreadablePhoto
+            }
+            return .init(name: "Photo.jpg", mime: "image/jpeg", data: bytes)
         }
-        model.attachAll(images, skipped: unreadable ? "This image couldn't be opened." : nil)
     }
 
     /// Picked files, in order: accepts images (re-encoded to JPEG) and PDFs up to 25 MB,

@@ -81,7 +81,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.verdeai.core.*
-import kotlinx.coroutines.launch
 
 internal const val COMPOSER = "composer"
 
@@ -222,7 +221,6 @@ internal fun ChatComposer(model: TranscriptModel, state: TranscriptState,
         composer.pendingSelection?.let { current.copy(selection = it) } ?: current
     }
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
     val lifecycle = LocalLifecycleOwner.current
     DisposableEffect(lifecycle) {
         val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_STOP) composer.flushNow() }
@@ -230,14 +228,18 @@ internal fun ChatComposer(model: TranscriptModel, state: TranscriptState,
         onDispose { lifecycle.lifecycle.removeObserver(observer) }
     }
 
-    fun add(uris: List<Uri>, camera: Boolean = false, anyFile: Boolean = false) = scope.launch {
-        // Never read more than a message can carry (the file picker has no count limit).
-        val picked = uris.take(ComposerModel.MAX_IMAGES)
-        val prepared = ImageAttachments.prepare(context, picked, anyFile)
-        if (camera) ImageAttachments.clearCamera(context)
-        composer.attach(prepared.images, prepared.rejected, overflow = uris.size - picked.size, tooLarge = prepared.tooLarge)
+    fun add(uris: List<Uri>, camera: Boolean = false, anyFile: Boolean = false, includeVideos: Boolean = false) {
+        composer.attach(uris.size) { take ->
+            try {
+                ImageAttachments.prepare(context, uris.take(take), anyFile = anyFile, includeVideos = includeVideos)
+            } finally {
+                if (camera) ImageAttachments.clearCamera(context)
+            }
+        }
     }
-    val photos = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(ComposerModel.MAX_IMAGES)) { if (it.isNotEmpty()) add(it) }
+    val photos = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(ComposerModel.MAX_IMAGES)) {
+        if (it.isNotEmpty()) add(it, includeVideos = true)
+    }
     val files = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { if (it.isNotEmpty()) add(it, anyFile = true) }
     var cameraUri by rememberSaveable { mutableStateOf<Uri?>(null) }
     val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
@@ -366,8 +368,10 @@ internal fun ChatComposer(model: TranscriptModel, state: TranscriptState,
             }
             val notice = composer.notice ?: composerError(view?.error)
             if (notice != null) {
-                Text(notice, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall,
-                    modifier = Modifier.testTag(COMPOSER_NOTICE).semantics { liveRegion = LiveRegionMode.Polite })
+                SelectionContainer {
+                    Text(notice, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.testTag(COMPOSER_NOTICE).semantics { liveRegion = LiveRegionMode.Polite })
+                }
             }
             // Reply: the quoted passage, from the core's composer projection (survives a fold and a restart).
             view?.reply?.let { reply ->
@@ -398,7 +402,7 @@ internal fun ChatComposer(model: TranscriptModel, state: TranscriptState,
                 else -> "Ask anything, or use / for commands and @ to mention."
             }
             val attach = view != null && !sendPending && !composer.busy
-            val onPhotos = { photos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
+            val onPhotos = { photos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) }
             val onCamera = {
                 if (context.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) startCamera()
                 else permission.launch(Manifest.permission.CAMERA)
@@ -551,7 +555,7 @@ private fun CompactSettings(view: ChatComposerView, state: TranscriptState, prov
                 LiveOverMenu()
                 if (c.access.isNotEmpty()) DropdownMenuItem(text = { Text("Access: ${accessChipLabel(c.access, s.access)}") },
                     onClick = { menu = false; onPicker(ComposerPicker.Access) })
-                DropdownMenuItem(text = { Text("Attach photos") }, enabled = attach, onClick = { menu = false; onPhotos() })
+                DropdownMenuItem(text = { Text("Attach photos & videos") }, enabled = attach, onClick = { menu = false; onPhotos() })
                 DropdownMenuItem(text = { Text("Take a photo") }, enabled = attach, onClick = { menu = false; onCamera() })
                 DropdownMenuItem(text = { Text("Attach files") }, enabled = attach, onClick = { menu = false; onFiles() })
             }
@@ -590,7 +594,7 @@ private fun CompactSettings(view: ChatComposerView, state: TranscriptState, prov
             pickers.forEach { (text, picker) -> DropdownMenuItem(text = { Text(text) }, onClick = { menu = false; onPicker(picker) }) }
             if (attachInMenu) {
                 HorizontalDivider()
-                DropdownMenuItem(text = { Text("Attach photos") }, enabled = attach, onClick = { menu = false; onPhotos() },
+                DropdownMenuItem(text = { Text("Attach photos & videos") }, enabled = attach, onClick = { menu = false; onPhotos() },
                     modifier = Modifier.testTag(COMPOSER_ATTACH))
                 DropdownMenuItem(text = { Text("Take a photo") }, enabled = attach, onClick = { menu = false; onCamera() })
                 DropdownMenuItem(text = { Text("Attach files") }, enabled = attach, onClick = { menu = false; onFiles() })
@@ -608,7 +612,7 @@ private fun AttachButton(enabled: Boolean, onPhotos: () -> Unit, onCamera: () ->
         }
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
             LiveOverMenu()
-            DropdownMenuItem(text = { Text("Photos") }, onClick = { menu = false; onPhotos() })
+            DropdownMenuItem(text = { Text("Photos & Videos") }, onClick = { menu = false; onPhotos() })
             DropdownMenuItem(text = { Text("Camera") }, onClick = { menu = false; onCamera() })
             DropdownMenuItem(text = { Text("Files") }, onClick = { menu = false; onFiles() })
         }

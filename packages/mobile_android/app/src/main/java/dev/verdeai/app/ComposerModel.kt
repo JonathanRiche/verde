@@ -145,7 +145,19 @@ internal val PROVIDERS = listOf("codex" to "Codex", "claude" to "Claude", "curso
  * One attachment ready for the core: an image already downscaled and re-encoded by
  * [ImageAttachments] (`image/jpeg`), or any other file as it was picked.
  */
-internal class PickedImage(val name: String, val mime: String, val bytes: ByteArray)
+internal sealed interface PickedAttachment {
+    val name: String
+    val mime: String
+}
+
+internal class PickedImage(override val name: String, override val mime: String, val bytes: ByteArray) : PickedAttachment
+
+internal class PickedVideo(
+    override val name: String,
+    override val mime: String,
+    val expectedSize: Long?,
+    val open: () -> java.io.InputStream?,
+) : PickedAttachment
 
 /** User-facing text for a failed composer operation; codes and daemon messages only, never draft content. */
 internal fun composerError(error: LocalError?): String? {
@@ -684,43 +696,77 @@ internal class ComposerModel(
     private suspend fun choose(s: ChatSelection) = chat.dispatch { id, n, w -> EventComposerSelect(now_ms=n, wall_time_ms=w, intent_id=id,
         workspace_id=workspaceId, thread_id=threadId, provider=s.provider, model=s.model, effort=s.effort, access=s.access, speed=s.speed) }
 
-    /**
-     * New images go to the core with bytes; the draft's existing ones by reference. One `draft_set`
-     * per image keeps each event's base64 inside the core's 1 MiB input.
-     */
-    fun attach(images: List<PickedImage>, rejected: Int = 0, overflow: Int = 0, tooLarge: Int = 0) = action {
-        if (!flush()) return@action
-        var existing = references()
-        val room = MAX_IMAGES - existing.size
-        val accepted = images.take(room.coerceAtLeast(0))
-        if (accepted.isEmpty() && images.isNotEmpty()) { notice = "Up to $MAX_IMAGES attachments per message."; return@action }
-        for (image in accepted) {
-            val isImage = image.mime.startsWith("image/")
-            if (isImage && image.bytes.size > MAX_IMAGE_BYTES) { notice = "This image is too large to attach."; return@action }
-            if (image.bytes.size > MAX_FILE_BYTES) { notice = FILE_TOO_LARGE; return@action }
-            val localId = (if (isImage) "img-" else "file-") + UUID.randomUUID()
-            val b64 = if (image.bytes.size <= AttachmentSupport.INLINE_THRESHOLD_BYTES) {
-                Base64.getEncoder().encodeToString(image.bytes)
-            } else {
-                if (!chat.stageDraftBlob(localId, image.bytes)) {
-                    notice = "Couldn't attach ${image.name}."
-                    return@action
-                }
-                ""
-            }
-            val added = AttachmentInput(local_id = localId, name = image.name, mime = image.mime,
-                byte_size = image.bytes.size.toString(), bytes_base64 = b64)
-            val op = setDraft(field.text, existing + added)
-            if (op == null || op.state == "failed") return@action fail(op)
-            // Only images are previewed; a file's bytes stay with the core alone.
-            if (isImage) imagePreviews = imagePreviews + (added.local_id to image.bytes)
-            existing = existing + added.copy(bytes_base64="")
+    /** Keep preparation and staging in the same composer action as the draft update. */
+    fun attach(count: Int, prepare: suspend (Int) -> ImageAttachments.Prepared) {
+        if (busy || pendingSelection != null) {
+            notice = "Couldn't add the selection while the composer is busy. Try again."
+            return
         }
-        notice = when {
-            tooLarge > 0 -> FILE_TOO_LARGE
-            rejected > 0 -> if (accepted.isEmpty()) "Couldn't attach that file." else "Some files couldn't be attached."
-            accepted.size < images.size || overflow > 0 -> "Up to $MAX_IMAGES attachments per message."
-            else -> null
+        action {
+            if (!flush()) return@action
+            var existing = references()
+            val take = minOf(count, (MAX_IMAGES - existing.size).coerceAtLeast(0))
+            val prepared = prepare(take)
+            val issues = mutableListOf<String>()
+            var tooLarge = prepared.tooLarge > 0
+            for (item in prepared.items) {
+                val isImage = item.mime.startsWith("image/")
+                val localId = (if (isImage) "img-" else "file-") + UUID.randomUUID()
+                val byteSize: Int
+                val b64: String
+                when (item) {
+                    is PickedImage -> {
+                        byteSize = item.bytes.size
+                        if (isImage && byteSize > MAX_IMAGE_BYTES) {
+                            issues += "This image is too large to attach."
+                            continue
+                        }
+                        if (byteSize > MAX_FILE_BYTES) {
+                            tooLarge = true
+                            continue
+                        }
+                        b64 = if (byteSize <= AttachmentSupport.INLINE_THRESHOLD_BYTES) {
+                            Base64.getEncoder().encodeToString(item.bytes)
+                        } else {
+                            if (!chat.stageDraftBlob(localId, item.bytes)) {
+                                chat.dropDraftBlob(localId)
+                                issues += "Couldn't attach ${item.name}."
+                                continue
+                            }
+                            ""
+                        }
+                    }
+                    is PickedVideo -> {
+                        try {
+                            byteSize = chat.stageDraftVideo(localId, item)
+                            b64 = ""
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: AttachmentTooLarge) {
+                            tooLarge = true
+                            continue
+                        } catch (_: Exception) {
+                            issues += "Couldn't attach ${item.name}."
+                            continue
+                        }
+                    }
+                }
+                val added = AttachmentInput(local_id = localId, name = item.name, mime = item.mime,
+                    byte_size = byteSize.toString(), bytes_base64 = b64)
+                val op = setDraft(field.text, existing + added)
+                if (op == null || op.state == "failed") {
+                    if (b64.isEmpty() && op != null) chat.dropDraftBlob(localId)
+                    issues += composerError(op?.error) ?: "Couldn't attach ${item.name}."
+                    if (op == null) break
+                    continue
+                }
+                if (isImage && item is PickedImage) imagePreviews = imagePreviews + (added.local_id to item.bytes)
+                existing = existing + added.copy(bytes_base64 = "")
+            }
+            if (tooLarge) issues += FILE_TOO_LARGE
+            if (prepared.rejected > 0) issues += if (prepared.items.isEmpty()) "Couldn't attach that file." else "Some files couldn't be attached."
+            if (take < count) issues += "Up to $MAX_IMAGES attachments per message."
+            if (issues.isNotEmpty()) notice = issues.distinct().joinToString(" ")
         }
     }
 

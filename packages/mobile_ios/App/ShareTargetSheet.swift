@@ -8,18 +8,15 @@ func stageDraftAttachmentBytes(host: CoreHost, localID: String, data: Data) asyn
     var offset = 0
     while offset < data.count {
         let end = min(data.count, offset + chunkSize)
-        let slice = data.subdata(in: offset..<end)
-        let encoded = slice.base64EncodedString()
-        let chunkOffset = UInt64(offset)
-        try await host.send(.draft_attachment_chunk(EventDraftAttachmentChunk(
-            now_ms: 0,
-            wall_time_ms: 0,
-            local_id: localID,
-            offset: chunkOffset,
-            data_base64: encoded
-        )))
+        try await stageDraftAttachmentChunk(host: host, localID: localID, offset: offset, data: data.subdata(in: offset..<end))
         offset = end
     }
+}
+
+func stageDraftAttachmentChunk(host: CoreHost, localID: String, offset: Int, data: Data) async throws {
+    try await host.send(.draft_attachment_chunk(EventDraftAttachmentChunk(
+        now_ms: 0, wall_time_ms: 0, local_id: localID, offset: UInt64(offset), data_base64: data.base64EncodedString()
+    )))
 }
 
 /// Share destination picker + attached-files composer matching Android's ShareTargetSheet UX:
