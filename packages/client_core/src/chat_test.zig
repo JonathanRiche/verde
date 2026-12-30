@@ -4021,6 +4021,39 @@ test "subagent query streams live transcript and delta from parent turn tail" {
     try eql("This subagent is still running.", p.s(rows[3], "body"));
 }
 
+test "chat queued follow-up waits after a failed reply and Retry sends it once" {
+    for ([_][]const u8{ "failed", "aborted", "interrupted" }) |status| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        try f.open();
+        try f.seedTurn();
+        try f.draft("next");
+        _ = try f.intent("followup_submit", .{ .draft_revision = try draftRevision(&f), .kind = "queue" });
+        try drainStorage(&f);
+        const reason = "Verde lost its connection to Codex during this reply.";
+        try f.tail(.{ .status = status, .error_message = reason, .events = .{} });
+        try drainStorage(&f);
+        // Nothing goes out by itself behind a reply that didn't finish.
+        const waiting = f.host.state.chat.threads[0].saved.followup.?;
+        try expect(waiting.paused);
+        try eql("unsent", waiting.delivery);
+        try expect(countRpc(&f, "chat.turn.start") == 0);
+        // The daemon's own words, on every phone.
+        const overlay = f.host.state.chat.threads[0].overlay;
+        if (h.eq(status, "failed")) try eql(reason, overlay[overlay.len - 1].body);
+
+        const id = try f.a().dupe(u8, waiting.id);
+        _ = try f.intent("followup_retry", .{ .followup_id = id });
+        try drainStorage(&f);
+        try eql("sending", f.host.state.chat.threads[0].saved.followup.?.delivery);
+        // Pressed twice, it still goes out once.
+        _ = try f.intent("followup_retry", .{ .followup_id = id });
+        try drainStorage(&f);
+        try expect(countRpc(&f, "chat.turn.start") == 1);
+        try expect(!f.host.state.chat.threads[0].followup_after_failure);
+    }
+}
+
 test "chat mid-task ask leaves the queued follow-up and running turn intact across tail replays" {
     var f = try Fixture.init();
     defer f.deinit();

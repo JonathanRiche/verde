@@ -84,6 +84,8 @@ pub const Thread = struct {
     send_intent: ?[]const u8 = null,
     followup_intent: []const u8 = "",
     followup_dispatch: bool = false,
+    /// The user chose Retry after the turn before it failed or was stopped.
+    followup_after_failure: bool = false,
     followup_clear_draft: bool = false,
     followup_check: ?FollowupCheck = null,
     dynamic_models: V = .null,
@@ -1572,6 +1574,7 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
             t.followup_clear_draft = false;
             f.paused = false;
             t.followup_dispatch = true;
+            t.followup_after_failure = t.turn != null and terminal(t.turn.?.status);
             try persist(tx, i);
             operation(tx, id, "pending", null);
         } else if (eq(tag, "followup_send_again")) {
@@ -2905,13 +2908,14 @@ pub fn pump(tx: *h.Transaction) E!void {
             const f = &t.saved.followup.?;
             // A switch to Supervised goes first.
             const turn_settled = if (t.turn) |turn|
-                eq(turn.status, "completed") or (eq(f.kind, "interrupt") and terminal(turn.status))
+                eq(turn.status, "completed") or ((eq(f.kind, "interrupt") or t.followup_after_failure) and terminal(turn.status))
             else
                 tx.state.sync.snapshot == .object and !tx.state.stale and !t.reconcile and !running(tx, t) and !(eq(f.kind, "steer") and eq(f.state, "pending"));
             const eligible = !t.saved.supervise and ((eq(f.kind, "steer") and eq(f.state, "pending") and active(t)) or
                 (!active(t) and turn_settled));
             if (eligible and !f.paused and eq(f.delivery, "unsent") and !eq(f.state, "not_delivered") and eq(t.saved.route, try route(tx.allocator(), t))) {
                 f.delivery = "sending";
+                t.followup_after_failure = false;
                 f.can_pull_back = false;
                 f.can_retry = false;
                 f.can_send_again = false;
