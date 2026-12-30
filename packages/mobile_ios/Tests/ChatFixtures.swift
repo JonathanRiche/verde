@@ -322,6 +322,20 @@ final class ChatCore: HostCore {
             guard let view = _companionFiles else { return Self.notFound }
             return try encoded(CompanionFilesQuery(api_version: 1, revision: String(sequence), data: view, error: nil))
         default:
+            // The rows of a running reply alone, as the real core sends them: the app keeps the saved rows
+            // it already has (`ThreadViewCache`).
+            if announcesChangesOnly, selector.hasPrefix("thread_live:") {
+                guard _ensured, var thread = try JSONDecoder().decode(ThreadQuery.self, from: SharedFixtures.data(directory, "\(_thread).json")).data else { return Self.notFound }
+                let saved = thread.rows.count + _extraRows.prefix { $0.delivery != "streaming" }.count
+                thread.rows = Array((thread.rows + _extraRows).dropFirst(saved))
+                if let status = _turnStatus { thread.turn = ChatTurn(turn_id: "fixture-turn", status: status) }
+                let bytes = try encoded(ThreadQuery(api_version: 1, revision: String(sequence), data: thread, error: nil))
+                guard var object = try JSONSerialization.jsonObject(with: bytes) as? [String: Any], var view = object["data"] as? [String: Any] else { return bytes }
+                view["live_from"] = saved
+                view["prefix_digest"] = "\(_thread) \(saved)"
+                object["data"] = view
+                return try JSONSerialization.data(withJSONObject: object)
+            }
             if selector.hasPrefix("thread:") {
                 guard _ensured else { return Self.notFound }
                 let recorded = SharedFixtures.data(directory, "\(_thread).json")
