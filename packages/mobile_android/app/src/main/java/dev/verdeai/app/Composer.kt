@@ -111,7 +111,7 @@ internal fun followupHint(pending: ChatFollowup?, kind: EventFollowupSubmitKind)
     pending?.delivery == "sending" -> "Sending follow-up…"
     pending?.state == "sent_inline" -> "Steer applied to the current reply."
     pending != null && pending.state == "not_delivered" && pending.delivery == "unsent" -> "Not delivered to the agent. Send again, edit in draft, or dismiss."
-    pending != null && pending.paused && pending.delivery == "unsent" -> "Paused after a reconnect. Retry to send it."
+    pending != null && pending.paused && pending.delivery == "unsent" -> "Paused because the last reply failed or the connection dropped. Retry to send it."
     pending != null && pending.kind == "interrupt" -> "Stopping the current reply to continue with this\u2026"
     pending != null -> if (pending.state == "fallback_next_turn") "Steering unavailable. Queued for the next turn." else "Queued. Sends after the current reply."
     else -> followupKindHint(kind)

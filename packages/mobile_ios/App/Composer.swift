@@ -1793,7 +1793,7 @@ private struct FollowupBanner: View {
         if followup.state == "not_delivered" && followup.delivery == "unsent" {
             return "Not delivered to the agent. Send again, edit in draft, or dismiss."
         }
-        if followup.paused && followup.delivery == "unsent" { return "Paused after a reconnect. Retry to send it." }
+        if followup.paused && followup.delivery == "unsent" { return "Paused because the last reply failed or the connection dropped. Retry to send it." }
         if followup.kind == "interrupt" { return "Stopping the current reply to continue with this…" }
         return followup.state == "fallback_next_turn"
             ? "Steering unavailable. Queued for the next turn."

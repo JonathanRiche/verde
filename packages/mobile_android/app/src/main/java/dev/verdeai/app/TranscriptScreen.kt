@@ -145,7 +145,13 @@ internal fun transcriptBanner(state: TranscriptState, nowMs: Long): Banner? {
     // A failed approval decision also lands in the thread error; the approval card reports it.
     // S19: a failed send is reported on its message row, not as a chat that couldn't load.
     val error = state.thread?.error?.takeIf { state.thread?.page?.loading != true && it != state.thread?.approval?.error && !state.sendFailed }
-    if (error != null) return Banner("Couldn't load this chat. ${error.message}".trim(), BannerAction.Retry, error=true)
+    if (error != null) {
+        val text = when (error.code) {
+            "reply_save_failed", "turn_updates_delayed" -> error.message
+            else -> "Couldn't load this chat. ${error.message}".trim()
+        }
+        return Banner(text, BannerAction.Retry, error = true)
+    }
     return host
 }
 

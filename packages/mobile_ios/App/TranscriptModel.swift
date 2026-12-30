@@ -69,6 +69,9 @@ func transcriptBanner(_ state: TranscriptState, _ nowMs: Int64, sendError: Local
     // A failed approval decision is also mirrored into the thread error; the approval card reports it.
     if let error = state.thread?.error, state.thread?.page.loading != true, !sameError(error, state.thread?.approval?.error),
        !isSendFailure(error, thread: state.thread, sendError: sendError, sendNotice: sendNotice) {
+        if error.code == "reply_save_failed" || error.code == "turn_updates_delayed" {
+            return Banner(text: error.message, action: .retry, error: true)
+        }
         // A loaded chat didn't fail to load; only an empty one gets that wording.
         let loaded = state.thread?.rows.isEmpty == false
         let lead = loaded ? "Something went wrong in this chat." : "Couldn't load this chat."
