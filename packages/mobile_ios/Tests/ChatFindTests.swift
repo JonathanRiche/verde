@@ -15,7 +15,7 @@ final class ChatFindTests: XCTestCase {
             ChatRow(id: "message", role: "assistant", body: "TARGET target"),
             ChatRow(id: "hidden", role: "system", author: "__verde_snapshot", body: "target"),
             ChatRow(id: "prompt", role: "user", body: "[Verde] The user asked you to decide."),
-            ChatRow(id: "tool", role: "system", body: "VERDE_DIFF_V2\ntarget")
+            ChatRow(id: "tool", role: "system", body: "VERDE_DIFF_V2\nFILE\t11\t1\t0\t6\nsrc/a.swifttarget")
         ]
         find.update("target", false, false)
         XCTAssertEqual(find.view(rows)?.matches.map(\.message_id), ["message"])
@@ -25,6 +25,8 @@ final class ChatFindTests: XCTestCase {
         find.step(.newer, rows: rows)
         XCTAssertEqual(find.view(rows)?.active_occurrence_index, 1)
         find.update("VERDE_DIFF_V2", true, true)
+        XCTAssertEqual(find.view(rows)?.total_occurrences, 0)
+        find.update("FILE", true, true)
         XCTAssertEqual(find.view(rows)?.total_occurrences, 0)
         find.update("decide", false, true)
         XCTAssertEqual(find.view(rows)?.total_occurrences, 0)

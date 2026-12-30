@@ -92,5 +92,16 @@ class ChatFindTest {
         assertEquals(69, late.spanStyles.last().start)
         assertEquals(emptyList<IntRange>(), findRanges("Ä", "ä", false, 5))
     }
+
+    @Test fun metaFAndF3ShortcutsAndByteFramedDiffsWorkCleanly() {
+        assertEquals(FindKey.Open, findKey(Key.F, ctrl = false, shift = false, active = false, field = false, meta = true))
+        assertEquals(FindKey.Older, findKey(Key.F3, ctrl = false, shift = false, active = true, field = false))
+        assertEquals(FindKey.Newer, findKey(Key.F3, ctrl = false, shift = true, active = true, field = false))
+        val find = LocalChatFind().apply { open(); update("0", true, true) }
+        val diffRow = ChatRow(id = "d", role = "system", body = "VERDE_DIFF_V2\nFILE\t13\t0\t0\t0\nexample.swift")
+        assertEquals(0L, find.view(listOf(diffRow))?.total_occurrences)
+        find.update("example.swift", true, true)
+        assertEquals(1L, find.view(listOf(diffRow))?.total_occurrences)
+    }
 }
 

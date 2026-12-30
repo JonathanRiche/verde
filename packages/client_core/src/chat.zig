@@ -67,6 +67,9 @@ pub const Thread = struct {
     newer_cursor: ?[]const u8 = null,
     oldest_sort_index: ?usize = null,
     detached_from_tail: bool = false,
+    saved_live_rows: ?[]const m.Row = null,
+    saved_live_cursor: ?[]const u8 = null,
+    saved_live_oldest_sort: ?usize = null,
     return_to_latest: bool = false,
     find: chat_find.State = .{},
     seen_cursors: []const []const u8 = &.{},
@@ -498,6 +501,24 @@ pub fn findWindow(tx: *h.Transaction, i: usize, index: usize) E!void {
 pub fn jumpLatest(tx: *h.Transaction, i: usize, intent_id: []const u8) E!void {
     const t = &tx.state.chat.threads[i];
     try cancelFindWindow(tx, t);
+    if (t.saved_live_rows) |saved| {
+        t.rows = saved;
+        t.cursor = t.saved_live_cursor;
+        t.oldest_sort_index = t.saved_live_oldest_sort;
+        t.saved_live_rows = null;
+        t.saved_live_cursor = null;
+        t.saved_live_oldest_sort = null;
+        t.newer_cursor = null;
+        t.detached_from_tail = false;
+        t.return_to_latest = false;
+        t.@"error" = null;
+        tx.changed = true;
+        if (!canRead(tx)) {
+            t.page_refresh = true;
+            operation(tx, intent_id, "succeeded", null);
+            return;
+        }
+    }
     try windowPage(tx, i, .latest, null, null, intent_id);
 }
 
@@ -1152,7 +1173,13 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
         return true;
     }
     if (eq(tag, "focus")) {
-        for (tx.state.chat.threads) |*t| t.focused = false;
+        const next_ws = p.s(event, "workspace_id");
+        const next_th = if (p.get(event, "thread_id") == .string) p.s(event, "thread_id") else "";
+        for (tx.state.chat.threads) |*t| {
+            const switching_away = t.focused and (next_th.len == 0 or !eq(t.workspace_id, next_ws) or !eq(t.id, next_th));
+            t.focused = false;
+            if (switching_away) try chat_find.close(tx, t);
+        }
         if (tx.state.chat.focus_pending) |pending| {
             operation(tx, pending.intent, "succeeded", null);
             tx.state.chat.focus_pending = null;
@@ -1397,6 +1424,15 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
         tx.changed = true;
         return true;
     }
+    if (eq(tag, "jump_to_latest")) {
+        t.find.reveal = false;
+        if (t.saved_live_rows == null and (!online(tx) or !scope(tx, "chat:read"))) {
+            reject(tx, id, "unavailable");
+            return true;
+        }
+        try jumpLatest(tx, i, id);
+        return true;
+    }
     if (!online(tx) or !scope(tx, "chat:read")) {
         if (eq(tag, "thread_open") or eq(tag, "focus")) {
             // Keep focus and schedule reconciliation so the transcript and composer recover
@@ -1433,11 +1469,6 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
             try page(tx, i, false, id);
         }
         if (t.dynamic_models == .null and scope(tx, "runtime:read") and c.supportsModelDiscovery(t.saved.selection.provider orelse t.metadata.provider) and !exists(tx, i, .model_list)) try call(tx, i, .model_list, "provider.models.list", .{ .provider = t.saved.selection.provider orelse t.metadata.provider, .project_path = t.cwd }, false, "");
-        return true;
-    }
-    if (eq(tag, "jump_to_latest")) {
-        t.find.reveal = false;
-        try jumpLatest(tx, i, id);
         return true;
     }
     if (eq(tag, "thread_load_newer")) {
@@ -2164,7 +2195,23 @@ fn receivePage(tx: *h.Transaction, request: Request, result: V) E!void {
     } else if (replacing) {
         t.oldest_sort_index = null;
     }
-    t.rows = next;
+    const MAX_DETACHED_ROWS: usize = 400;
+    const will_detach = if (replacing or request.kind == .newer) newer == .string else t.detached_from_tail;
+    if (request.kind == .window and !t.detached_from_tail and will_detach and t.rows.len > 0) {
+        t.saved_live_rows = t.rows;
+        t.saved_live_cursor = t.cursor;
+        t.saved_live_oldest_sort = t.oldest_sort_index;
+    }
+    if (!will_detach) {
+        t.saved_live_rows = null;
+        t.saved_live_cursor = null;
+        t.saved_live_oldest_sort = null;
+    }
+    const bounded_next: []const m.Row = if (will_detach and next.len > MAX_DETACHED_ROWS)
+        (if (request.kind == .newer) next[next.len - MAX_DETACHED_ROWS ..] else next[0..MAX_DETACHED_ROWS])
+    else
+        next;
+    t.rows = bounded_next;
     t.retry_count = 0;
     // The page is the host's current reaction state; keep only overrides a pending react still owns.
     var kept: []const ReactionOverride = &.{};

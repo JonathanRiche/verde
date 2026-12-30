@@ -515,6 +515,10 @@ private struct TranscriptList: View {
     var find: ChatFind? = nil
     private var detached: Bool { page?.detached_from_tail == true }
     private var findItem: String? { chatFindItemID(find?.active_message_id, in: model.items) }
+    private var findScrollKey: String? {
+        guard let item = findItem else { return nil }
+        return "\(item)#\(find?.active_occurrence_index ?? 0)#\(find?.query ?? "")"
+    }
 
     @State private var position: String?
     @State private var initialScrollComplete = false
@@ -547,8 +551,8 @@ private struct TranscriptList: View {
         ScrollViewReader { proxy in
             GeometryReader { outer in list(proxy: proxy, outer: outer) }
                 .onChange(of: model.browse.session?.questionContext, initial: true) { _, _ in revealQuestionContext() }
-                .onChange(of: findItem) { _, item in
-                    guard let item, position != item else { return }
+                .onChange(of: findScrollKey) { _, _ in
+                    guard let item = findItem else { return }
                     follow = false
                     proxy.scrollTo(item, anchor: .center)
                 }
@@ -570,6 +574,9 @@ private struct TranscriptList: View {
         .onChange(of: position) { _, value in
             scrollMemory?.position = value
             if detached, let value, model.items.suffix(2).contains(where: { $0.id == value }) { model.loadNewer() }
+        }
+        .onChange(of: atBottom) { _, nearBottom in
+            if detached && nearBottom { model.loadNewer() }
         }
         .onChange(of: follow) { _, value in scrollMemory?.follow = value }
         // Ordinary chats pin the timer above the composer. Companion chats
@@ -701,6 +708,7 @@ private struct TranscriptList: View {
         // the last row clear of the bar (I14-1).
         if !background.isEmpty { Color.clear.frame(height: backgroundBarHeight + 8).accessibilityHidden(true) }
         Color.clear.frame(height: 1).id(bottomID)
+            .onAppear { if detached { model.loadNewer() } }
             .background(GeometryReader { g in
                 Color.clear.preference(key: BottomOffsetKey.self, value: g.frame(in: .named("transcript")).maxY)
             })

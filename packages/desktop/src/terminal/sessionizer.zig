@@ -44848,7 +44848,7 @@ test "chat message search filters tools by default, excludes hidden rows, and su
             .{ .message_id = "m-0", .role = "user", .author = "You", .body = "Check /api/rpc error ECONNRESET" },
             .{ .message_id = "m-1", .role = "system", .author = "Execute", .body = "Tool:\nExecute\nOutput:\nECONNRESET on /api/rpc", .tool_call_id = "tc-1", .tool_call_kind = "execute", .tool_call_status = "completed" },
             .{ .message_id = "m-2", .role = "system", .author = "__verde_codex_background_snapshot", .body = "ECONNRESET hidden snapshot" },
-            .{ .message_id = "m-3", .role = "system", .author = "Changed files", .body = "VERDE_DIFF_V2\nsrc/ECONNRESET.zig" },
+            .{ .message_id = "m-3", .role = "system", .author = "Changed files", .body = "VERDE_DIFF_V2\nFILE\t18\t1\t0\t0\nsrc/ECONNRESET.zig" },
             .{ .message_id = "m-4", .role = "assistant", .author = "Codex", .body = "Fixed econnreset and ECONNRESET in retry loop" },
             .{ .message_id = "turn:child-event:question:review:q1:user", .role = "user", .author = "You", .body = "ECONNRESET internal wake" },
         };

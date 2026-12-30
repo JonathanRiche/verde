@@ -33,7 +33,8 @@ final class CompanionSurfaceState {
     @ObservationIgnored let scroll = TranscriptScrollMemory()
     /// Per-(host, workspace, thread) cached TranscriptModels so unsent drafts stay isolated across
     /// companions and hosts (even with identical companion names) and survive quick switches.
-    @ObservationIgnored private var conversations: [String: TranscriptModel] = [:]
+    /// Observed so companion headers react immediately when a conversation mounts.
+    private var conversations: [String: TranscriptModel] = [:]
     @ObservationIgnored private var activeConversationKey = ""
     /// Views showing each model; it turns invisible only when the last one goes, since the new
     /// presentation can appear before the old one disappears.

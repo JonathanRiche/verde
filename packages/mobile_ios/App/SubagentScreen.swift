@@ -175,8 +175,8 @@ struct SubagentScreen: View {
                         .padding(.vertical, 10)
                     }
                     .environment(\.transcriptFind, projectedFind)
-                    .onChange(of: chatFindItemID(projectedFind?.active_message_id, in: rendered)) { _, item in
-                        guard let item else { return }
+                    .onChange(of: chatFindItemID(projectedFind?.active_message_id, in: rendered).map { "\($0)#\(projectedFind?.active_occurrence_index ?? 0)#\(projectedFind?.query ?? "")" }) { _, _ in
+                        guard let item = chatFindItemID(projectedFind?.active_message_id, in: rendered) else { return }
                         follow = false
                         proxy.scrollTo(item, anchor: .center)
                     }

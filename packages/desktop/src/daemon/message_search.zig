@@ -100,28 +100,57 @@ pub fn visibleSearchBody(body: []const u8) []const u8 {
     return slice;
 }
 
-/// Counts matches across visible diff lines (ignoring V2 `FILE\t...` metadata framing)
-/// or plain visible body text.
+/// Counts matches across visible diff file paths/patches (ignoring V2/V1
+/// `FILE\t...` framing and byte lengths) or plain visible body text.
 pub fn countVisibleMatches(body: []const u8, needle: []const u8, case_sensitive: bool) u32 {
     if (std.mem.startsWith(u8, body, DIFF_MARKER_V2)) {
         var total: u32 = 0;
-        var lines = std.mem.splitScalar(u8, body[DIFF_MARKER_V2.len..], '\n');
-        while (lines.next()) |line| {
-            if (total >= MAX_HITS_PER_MESSAGE) break;
-            // V2 framing lines start with `FILE\t<status>\t<added>\t<removed>\t<path>`;
-            // search only the visible path segment, never internal framing tokens.
-            const searchable = if (std.mem.startsWith(u8, line, "FILE\t")) blk: {
-                var tabs: usize = 0;
-                var idx: usize = 0;
-                while (idx < line.len) : (idx += 1) {
-                    if (line[idx] == '\t') {
-                        tabs += 1;
-                        if (tabs == 4) break :blk line[idx + 1 ..];
-                    }
-                }
-                break :blk "";
-            } else line;
-            total = @min(MAX_HITS_PER_MESSAGE, total +| countMatches(searchable, needle, case_sensitive));
+        var rest = body[DIFF_MARKER_V2.len..];
+        while (rest.len > 0 and total < MAX_HITS_PER_MESSAGE) {
+            if (!std.mem.startsWith(u8, rest, "FILE\t")) break;
+            const nl = std.mem.indexOfScalar(u8, rest, '\n') orelse break;
+            const header = rest["FILE\t".len..nl];
+            rest = rest[nl + 1 ..];
+            var cols = std.mem.splitScalar(u8, header, '\t');
+            const path_len = std.fmt.parseInt(usize, cols.next() orelse break, 10) catch break;
+            _ = cols.next() orelse break; // additions
+            _ = cols.next() orelse break; // deletions
+            const patch_len = std.fmt.parseInt(usize, cols.next() orelse break, 10) catch break;
+            if (cols.next() != null) break;
+            if (path_len > rest.len) break;
+            const path = rest[0..path_len];
+            rest = rest[path_len..];
+            if (patch_len > rest.len) break;
+            const patch = rest[0..patch_len];
+            rest = rest[patch_len..];
+            total = @min(MAX_HITS_PER_MESSAGE, total +| countMatches(path, needle, case_sensitive));
+            if (total < MAX_HITS_PER_MESSAGE and patch.len > 0) {
+                total = @min(MAX_HITS_PER_MESSAGE, total +| countMatches(patch, needle, case_sensitive));
+            }
+        }
+        return total;
+    }
+    if (std.mem.startsWith(u8, body, DIFF_MARKER_V1)) {
+        var total: u32 = 0;
+        var rest = body[DIFF_MARKER_V1.len..];
+        while (rest.len > 0 and total < MAX_HITS_PER_MESSAGE) {
+            const nl = std.mem.indexOfScalar(u8, rest, '\n') orelse break;
+            const line = rest[0..nl];
+            rest = rest[nl + 1 ..];
+            if (line.len == 0 or !std.mem.startsWith(u8, line, "FILE\t")) continue;
+            var cols = std.mem.splitScalar(u8, line["FILE\t".len..], '\t');
+            const path = cols.next() orelse continue;
+            _ = cols.next(); // additions
+            _ = cols.next(); // deletions
+            const patch_len = std.fmt.parseInt(usize, cols.next() orelse "0", 10) catch break;
+            if (patch_len > rest.len) break;
+            const patch = rest[0..patch_len];
+            rest = rest[patch_len..];
+            if (rest.len > 0 and rest[0] == '\n') rest = rest[1..];
+            total = @min(MAX_HITS_PER_MESSAGE, total +| countMatches(path, needle, case_sensitive));
+            if (total < MAX_HITS_PER_MESSAGE and patch.len > 0) {
+                total = @min(MAX_HITS_PER_MESSAGE, total +| countMatches(patch, needle, case_sensitive));
+            }
         }
         return total;
     }
@@ -313,8 +342,16 @@ test "hidden internal messages and diff headers are excluded" {
     try std.testing.expectEqualStrings("path/a.zig", visibleSearchBody("VERDE_DIFF_V2\npath/a.zig"));
     try std.testing.expectEqualStrings("path/b.zig", visibleSearchBody("EDITORTS_DIFF_V1\npath/b.zig"));
     try std.testing.expectEqualStrings("plain", visibleSearchBody("plain"));
-    try std.testing.expectEqual(@as(u32, 0), countVisibleMatches("VERDE_DIFF_V2\nFILE\tM\t2\t1\tsrc/foo.zig", "FILE", true));
-    try std.testing.expectEqual(@as(u32, 1), countVisibleMatches("VERDE_DIFF_V2\nFILE\tM\t2\t1\tsrc/foo.zig", "src/foo.zig", true));
+    const v2_diff = "VERDE_DIFF_V2\nFILE\t11\t2\t1\t14\nsrc/foo.zig+const x = 1;\n";
+    try std.testing.expectEqual(@as(u32, 0), countVisibleMatches(v2_diff, "FILE", true));
+    try std.testing.expectEqual(@as(u32, 0), countVisibleMatches(v2_diff, "14", true));
+    try std.testing.expectEqual(@as(u32, 1), countVisibleMatches(v2_diff, "src/foo.zig", true));
+    try std.testing.expectEqual(@as(u32, 1), countVisibleMatches(v2_diff, "const x = 1", true));
+    const v1_diff = "EDITORTS_DIFF_V1\nFILE\tsrc/bar.zig\t1\t0\t12\n+pub fn y()\n";
+    try std.testing.expectEqual(@as(u32, 0), countVisibleMatches(v1_diff, "FILE", true));
+    try std.testing.expectEqual(@as(u32, 0), countVisibleMatches(v1_diff, "12", true));
+    try std.testing.expectEqual(@as(u32, 1), countVisibleMatches(v1_diff, "src/bar.zig", true));
+    try std.testing.expectEqual(@as(u32, 1), countVisibleMatches(v1_diff, "pub fn y", true));
     try std.testing.expectEqual(@as(u32, 0), countVisibleMatches("Tool:\nRun\nTranscript:\nsecret child line", "secret child", false));
     try std.testing.expectEqual(@as(u32, 0), countVisibleMatches("[Verde decision resolved: Pick color (dec_123)]\nThe user answered this pending decision:\n- Blue\nContinue the waiting work using this decision.", "dec_123", false));
     try std.testing.expectEqual(@as(u32, 1), countVisibleMatches("[Verde decision resolved: Pick color (dec_123)]\nThe user answered this pending decision:\n- Blue\nContinue the waiting work using this decision.", "Blue", false));

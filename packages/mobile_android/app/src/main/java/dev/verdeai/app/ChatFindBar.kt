@@ -35,19 +35,22 @@ import dev.verdeai.core.ChatRow
 
 internal enum class FindKey { Open, Close, Older, Newer }
 
-internal fun findKey(key: Key, ctrl: Boolean, shift: Boolean, active: Boolean, field: Boolean): FindKey? = when {
-    ctrl && key == Key.F -> FindKey.Open
+internal fun findKey(key: Key, ctrl: Boolean, shift: Boolean, active: Boolean, field: Boolean, meta: Boolean = false): FindKey? = when {
+    (ctrl || meta) && key == Key.F -> FindKey.Open
     active && key == Key.Escape -> FindKey.Close
-    active && field && !ctrl && (key == Key.Enter || key == Key.NumPadEnter) -> if (shift) FindKey.Newer else FindKey.Older
+    active && !ctrl && !meta && key == Key.F3 -> if (shift) FindKey.Newer else FindKey.Older
+    active && field && !ctrl && !meta && (key == Key.Enter || key == Key.NumPadEnter) -> if (shift) FindKey.Newer else FindKey.Older
     else -> null
 }
 
-internal fun Modifier.chatFindKeys(active: Boolean, open: () -> Unit, close: () -> Unit, enabled: Boolean = true) =
+internal fun Modifier.chatFindKeys(active: Boolean, open: () -> Unit, close: () -> Unit, enabled: Boolean = true, step: ((String) -> Unit)? = null) =
     onPreviewKeyEvent { event ->
         if (!enabled || event.type != KeyEventType.KeyDown) false
-        else when (findKey(event.key, event.isCtrlPressed, event.isShiftPressed, active, field = false)) {
+        else when (findKey(event.key, event.isCtrlPressed, event.isShiftPressed, active, field = false, meta = event.isMetaPressed)) {
             FindKey.Open -> { open(); true }
             FindKey.Close -> { close(); true }
+            FindKey.Older -> if (step != null) { step("older"); true } else false
+            FindKey.Newer -> if (step != null) { step("newer"); true } else false
             else -> false
         }
     }
@@ -97,7 +100,7 @@ internal fun ChatFindBar(
                     .semantics { contentDescription = "Search in chat" }
                     .onPreviewKeyEvent { event ->
                         if (event.type != KeyEventType.KeyDown) false
-                        else when (findKey(event.key, event.isCtrlPressed, event.isShiftPressed, active = true, field = true)) {
+                        else when (findKey(event.key, event.isCtrlPressed, event.isShiftPressed, active = true, field = true, meta = event.isMetaPressed)) {
                             FindKey.Older -> { onStep("older"); true }
                             FindKey.Newer -> { onStep("newer"); true }
                             else -> false
@@ -279,9 +282,10 @@ private fun localSearchBody(row: ChatRow, tools: Boolean): String? {
             "[Verde] A crew question is ready for your review.", "[Verde] The user asked you to decide.",
         )) return null
     if (row.body.startsWith("VERDE_DIFF_V2\n")) {
-        return row.body.removePrefix("VERDE_DIFF_V2\n").lineSequence().joinToString("\n") { line ->
-            if (line.startsWith("FILE\t")) line.split('\t', limit = 5).getOrNull(4).orEmpty() else line
-        }
+        return extractDiffV2Text(row.body.removePrefix("VERDE_DIFF_V2\n"))
+    }
+    if (row.body.startsWith("EDITORTS_DIFF_V1\n")) {
+        return extractDiffV1Text(row.body.removePrefix("EDITORTS_DIFF_V1\n"))
     }
     val decision = row.body.trim()
     if (decision.startsWith("[Verde decision resolved: ")) {
@@ -290,7 +294,62 @@ private fun localSearchBody(row: ChatRow, tools: Boolean): String? {
             .removePrefix("The companion decided this delegated item:")
             .removeSuffix("Continue the waiting work using this decision.").trim()
     }
-    return row.body.removePrefix("EDITORTS_DIFF_V1\n").substringBefore("\nTranscript:\n")
+    return row.body.substringBefore("\nTranscript:\n")
+}
+
+private fun extractDiffV2Text(rest: String): String {
+    val bytes = rest.toByteArray(Charsets.UTF_8)
+    val out = StringBuilder()
+    var offset = 0
+    while (offset < bytes.size) {
+        var nl = offset
+        while (nl < bytes.size && bytes[nl] != '\n'.code.toByte()) nl++
+        if (nl >= bytes.size) break
+        val header = bytes.copyOfRange(offset, nl).toString(Charsets.UTF_8)
+        offset = nl + 1
+        if (!header.startsWith("FILE\t")) break
+        val cols = header.removePrefix("FILE\t").split('\t')
+        if (cols.size != 4) break
+        val pathLen = cols[0].toIntOrNull()?.takeIf { it >= 0 } ?: break
+        val patchLen = cols[3].toIntOrNull()?.takeIf { it >= 0 } ?: break
+        if (pathLen > bytes.size - offset || patchLen > bytes.size - offset - pathLen) break
+        if (out.isNotEmpty()) out.append('\n')
+        out.append(bytes.copyOfRange(offset, offset + pathLen).toString(Charsets.UTF_8))
+        offset += pathLen
+        if (patchLen > 0) {
+            out.append('\n')
+            out.append(bytes.copyOfRange(offset, offset + patchLen).toString(Charsets.UTF_8))
+            offset += patchLen
+        }
+    }
+    return out.toString()
+}
+
+private fun extractDiffV1Text(rest: String): String {
+    val bytes = rest.toByteArray(Charsets.UTF_8)
+    val out = StringBuilder()
+    var offset = 0
+    while (offset < bytes.size) {
+        var nl = offset
+        while (nl < bytes.size && bytes[nl] != '\n'.code.toByte()) nl++
+        if (nl >= bytes.size) break
+        val header = bytes.copyOfRange(offset, nl).toString(Charsets.UTF_8)
+        offset = nl + 1
+        if (!header.startsWith("FILE\t")) continue
+        val cols = header.removePrefix("FILE\t").split('\t')
+        val path = cols.getOrNull(0).orEmpty()
+        val patchLen = cols.getOrNull(3)?.toIntOrNull()?.takeIf { it >= 0 } ?: break
+        if (patchLen > bytes.size - offset) break
+        if (out.isNotEmpty()) out.append('\n')
+        out.append(path)
+        if (patchLen > 0) {
+            out.append('\n')
+            out.append(bytes.copyOfRange(offset, offset + patchLen).toString(Charsets.UTF_8))
+            offset += patchLen
+        }
+        if (offset < bytes.size && bytes[offset] == '\n'.code.toByte()) offset++
+    }
+    return out.toString()
 }
 
 @Composable

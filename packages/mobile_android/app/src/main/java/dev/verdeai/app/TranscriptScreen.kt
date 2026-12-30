@@ -349,7 +349,7 @@ internal fun TranscriptScreen(
         }
     }) {
     Column(Modifier.fillMaxSize()
-        .chatFindKeys(find?.active == true, openFind, model::closeFind, enabled = !covered && !chatMenu && !agentsOpen && state.thread != null)
+        .chatFindKeys(find?.active == true, openFind, model::closeFind, enabled = !covered && !chatMenu && !agentsOpen && state.thread != null, step = model::stepFind)
         .padding(end = if (agentsOpen && wideAgents) AGENTS_PANEL_WIDTH_DP.dp else 0.dp).then(if (tabletop != null) Modifier.onGloballyPositioned { columnBounds.value = it.boundsInWindow() } else Modifier)) {
         Box(Modifier.focusRequester(headerEntry).keyboardRegion(composerFocus)) {
         VerdeTopBar(
@@ -650,11 +650,15 @@ internal fun TranscriptList(items: List<TranscriptItem>, state: TranscriptState,
     }
     val findTarget = find?.active_message_id
     val findItemKey = findTarget?.let { id -> reversed.firstOrNull { it.showsRow(id) }?.key }
-    LaunchedEffect(findItemKey, findTarget, find?.query) {
+    LaunchedEffect(findItemKey, findTarget, find?.active_occurrence_index, find?.query) {
         val key = findItemKey ?: return@LaunchedEffect
         val index = reversed.indexOfFirst { it.key == key }
         if (index < 0) return@LaunchedEffect
-        if (list.layoutInfo.visibleItemsInfo.none { it.index == index }) {
+        val visible = list.layoutInfo.visibleItemsInfo.firstOrNull { it.index == index }
+        val fullyVisible = visible != null &&
+            visible.offset >= list.layoutInfo.viewportStartOffset &&
+            visible.offset + visible.size <= list.layoutInfo.viewportEndOffset
+        if (!fullyVisible) {
             follow = false
             list.scrollToItem(index)
         }

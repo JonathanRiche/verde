@@ -271,13 +271,13 @@ private func chatFindBody(_ row: ChatRow, tools: Bool) -> String? {
     guard row.role == "assistant" || row.role == "user" || (tools && row.role == "system") else { return nil }
     if row.role != "assistant" && ["[Verde] A crew question is ready for your review.", "[Verde] The user asked you to decide."].contains(
         row.body.trimmingCharacters(in: .whitespacesAndNewlines)) { return nil }
-    let marker = "VERDE_DIFF_V2\n"
-    if row.body.hasPrefix(marker) {
-        return row.body.dropFirst(marker.count).split(separator: "\n", omittingEmptySubsequences: false).map { line in
-            guard line.hasPrefix("FILE\t") else { return String(line) }
-            let columns = line.split(separator: "\t", maxSplits: 4, omittingEmptySubsequences: false)
-            return columns.count == 5 ? String(columns[4]) : ""
-        }.joined(separator: "\n")
+    let markerV2 = "VERDE_DIFF_V2\n"
+    if row.body.hasPrefix(markerV2) {
+        return extractDiffV2Text(String(row.body.dropFirst(markerV2.count)))
+    }
+    let markerV1 = "EDITORTS_DIFF_V1\n"
+    if row.body.hasPrefix(markerV1) {
+        return extractDiffV1Text(String(row.body.dropFirst(markerV1.count)))
     }
     let whitespace = CharacterSet.whitespacesAndNewlines
     let decision = row.body.trimmingCharacters(in: whitespace)
@@ -292,8 +292,54 @@ private func chatFindBody(_ row: ChatRow, tools: Bool) -> String? {
         if rest.hasSuffix(footer) { rest = String(rest.dropLast(footer.count)) }
         return rest.trimmingCharacters(in: whitespace)
     }
-    let oldDiff = "EDITORTS_DIFF_V1\n"
-    let body = row.body.hasPrefix(oldDiff) ? String(row.body.dropFirst(oldDiff.count)) : row.body
-    if let end = body.range(of: "\nTranscript:\n") { return String(body[..<end.lowerBound]) }
-    return body
+    if let end = row.body.range(of: "\nTranscript:\n") { return String(row.body[..<end.lowerBound]) }
+    return row.body
+}
+
+private func extractDiffV2Text(_ rest: String) -> String {
+    let bytes = Array(rest.utf8)
+    var parts: [String] = []
+    var offset = 0
+    while offset < bytes.count {
+        guard let nl = bytes[offset...].firstIndex(of: 0x0A) else { break }
+        let header = String(decoding: bytes[offset..<nl], as: UTF8.self)
+        offset = nl + 1
+        guard header.hasPrefix("FILE\t") else { break }
+        let cols = header.dropFirst(5).split(separator: "\t", omittingEmptySubsequences: false)
+        guard cols.count == 4,
+              let pathLen = Int(cols[0]), pathLen >= 0,
+              let patchLen = Int(cols[3]), patchLen >= 0,
+              pathLen <= bytes.count - offset,
+              patchLen <= bytes.count - offset - pathLen else { break }
+        parts.append(String(decoding: bytes[offset..<(offset + pathLen)], as: UTF8.self))
+        offset += pathLen
+        if patchLen > 0 {
+            parts.append(String(decoding: bytes[offset..<(offset + patchLen)], as: UTF8.self))
+            offset += patchLen
+        }
+    }
+    return parts.joined(separator: "\n")
+}
+
+private func extractDiffV1Text(_ rest: String) -> String {
+    let bytes = Array(rest.utf8)
+    var parts: [String] = []
+    var offset = 0
+    while offset < bytes.count {
+        guard let nl = bytes[offset...].firstIndex(of: 0x0A) else { break }
+        let header = String(decoding: bytes[offset..<nl], as: UTF8.self)
+        offset = nl + 1
+        guard header.hasPrefix("FILE\t") else { continue }
+        let cols = header.dropFirst(5).split(separator: "\t", omittingEmptySubsequences: false)
+        guard cols.count >= 4,
+              let patchLen = Int(cols[3]), patchLen >= 0,
+              patchLen <= bytes.count - offset else { break }
+        parts.append(String(cols[0]))
+        if patchLen > 0 {
+            parts.append(String(decoding: bytes[offset..<(offset + patchLen)], as: UTF8.self))
+            offset += patchLen
+        }
+        if offset < bytes.count && bytes[offset] == 0x0A { offset += 1 }
+    }
+    return parts.joined(separator: "\n")
 }

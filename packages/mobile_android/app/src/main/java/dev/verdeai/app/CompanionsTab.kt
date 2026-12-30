@@ -782,6 +782,7 @@ internal fun CompanionScreen(
             )
           Row(Modifier.heightIn(min = CHAT_HEADER_HEIGHT).padding(start = 8.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (tab == CompanionTab.Chat && transcript != null) ChatFindButton(transcript::openFind)
             LocalCompanionHeader.current?.takeIf { it.favoriteHost != null }?.let { CompanionHeaderButton(it) }
             if (live != null) {
                 val liveState = companionLiveButtonState(liveUi, liveStarting && isActive, liveSupported, online, isActive)

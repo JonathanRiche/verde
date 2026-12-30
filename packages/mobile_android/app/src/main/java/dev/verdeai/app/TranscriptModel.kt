@@ -701,6 +701,15 @@ internal class TranscriptModel(
     override fun onCleared() {
         if (composerModel.isInitialized()) composer.flushDetached()
         val host = core
+        val findActive = state.value.thread?.find?.active == true
+        if (findActive && host != null) {
+            detached.launch {
+                try {
+                    host.send { n, w -> EventChatFindClose(now_ms = n, wall_time_ms = w, intent_id = UUID.randomUUID().toString(),
+                        workspace_id = workspaceId, thread_id = threadId) }
+                } catch (_: Exception) { }
+            }
+        }
         if (focused && host != null && FocusClaim.owner === this) {
             FocusClaim.owner = null
             // Detached so the unfocus still reaches the core after this model's scope is gone.

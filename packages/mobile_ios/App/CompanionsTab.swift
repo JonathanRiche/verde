@@ -565,6 +565,12 @@ struct CompanionMainScreen: View {
                         .presentationCompactAdaptation(.popover)
                     }
                 }
+                if tab == .chat, let conversation = model.conversation,
+                   let chat = surface?.cachedConversation(hostID: browse.hostID ?? "", workspace: conversation.workspace, thread: conversation.thread) {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        ChatFindButton { chat.openFind() }
+                    }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     let online = browse.state.host?.phase == "ready" && browse.state.networkAvailable
                     let liveState = companionLiveButtonState(phase: live.phase, liveSupported: live.supported, online: online, isActive: model.active?.id == row.id)

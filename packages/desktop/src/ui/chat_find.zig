@@ -349,21 +349,52 @@ pub fn visibleSearchBody(body: []const u8) []const u8 {
 pub fn countVisibleLiteralMatches(body: []const u8, needle: []const u8, case_sensitive: bool) u32 {
     if (std.mem.startsWith(u8, body, DIFF_MARKER_V2)) {
         var total: u32 = 0;
-        var lines = std.mem.splitScalar(u8, body[DIFF_MARKER_V2.len..], '\n');
-        while (lines.next()) |line| {
-            if (total >= MAX_HITS_PER_MESSAGE) break;
-            const searchable = if (std.mem.startsWith(u8, line, "FILE\t")) blk: {
-                var tabs: usize = 0;
-                var idx: usize = 0;
-                while (idx < line.len) : (idx += 1) {
-                    if (line[idx] == '\t') {
-                        tabs += 1;
-                        if (tabs == 4) break :blk line[idx + 1 ..];
-                    }
-                }
-                break :blk "";
-            } else line;
-            total = @min(MAX_HITS_PER_MESSAGE, total +| countLiteralMatches(searchable, needle, case_sensitive));
+        var rest = body[DIFF_MARKER_V2.len..];
+        while (rest.len > 0 and total < MAX_HITS_PER_MESSAGE) {
+            if (!std.mem.startsWith(u8, rest, "FILE\t")) break;
+            const nl = std.mem.indexOfScalar(u8, rest, '\n') orelse break;
+            const header = rest["FILE\t".len..nl];
+            rest = rest[nl + 1 ..];
+            var cols = std.mem.splitScalar(u8, header, '\t');
+            const path_len = std.fmt.parseInt(usize, cols.next() orelse break, 10) catch break;
+            _ = cols.next() orelse break; // additions
+            _ = cols.next() orelse break; // deletions
+            const patch_len = std.fmt.parseInt(usize, cols.next() orelse break, 10) catch break;
+            if (cols.next() != null) break;
+            if (path_len > rest.len) break;
+            const path = rest[0..path_len];
+            rest = rest[path_len..];
+            if (patch_len > rest.len) break;
+            const patch = rest[0..patch_len];
+            rest = rest[patch_len..];
+            total = @min(MAX_HITS_PER_MESSAGE, total +| countLiteralMatches(path, needle, case_sensitive));
+            if (total < MAX_HITS_PER_MESSAGE and patch.len > 0) {
+                total = @min(MAX_HITS_PER_MESSAGE, total +| countLiteralMatches(patch, needle, case_sensitive));
+            }
+        }
+        return total;
+    }
+    if (std.mem.startsWith(u8, body, DIFF_MARKER_V1)) {
+        var total: u32 = 0;
+        var rest = body[DIFF_MARKER_V1.len..];
+        while (rest.len > 0 and total < MAX_HITS_PER_MESSAGE) {
+            const nl = std.mem.indexOfScalar(u8, rest, '\n') orelse break;
+            const line = rest[0..nl];
+            rest = rest[nl + 1 ..];
+            if (line.len == 0 or !std.mem.startsWith(u8, line, "FILE\t")) continue;
+            var cols = std.mem.splitScalar(u8, line["FILE\t".len..], '\t');
+            const path = cols.next() orelse continue;
+            _ = cols.next(); // additions
+            _ = cols.next(); // deletions
+            const patch_len = std.fmt.parseInt(usize, cols.next() orelse "0", 10) catch break;
+            if (patch_len > rest.len) break;
+            const patch = rest[0..patch_len];
+            rest = rest[patch_len..];
+            if (rest.len > 0 and rest[0] == '\n') rest = rest[1..];
+            total = @min(MAX_HITS_PER_MESSAGE, total +| countLiteralMatches(path, needle, case_sensitive));
+            if (total < MAX_HITS_PER_MESSAGE and patch.len > 0) {
+                total = @min(MAX_HITS_PER_MESSAGE, total +| countLiteralMatches(patch, needle, case_sensitive));
+            }
         }
         return total;
     }
@@ -1656,6 +1687,11 @@ test "chat_find visibility excludes hidden rows and diff headers" {
     try std.testing.expectEqualStrings("file.zig", visibleSearchBody("VERDE_DIFF_V2\nfile.zig"));
     try std.testing.expectEqualStrings("file.zig", visibleSearchBody("EDITORTS_DIFF_V1\nfile.zig"));
     try std.testing.expectEqualStrings("normal", visibleSearchBody("normal"));
+    const v2_diff = "VERDE_DIFF_V2\nFILE\t11\t2\t1\t14\nsrc/foo.zig+const x = 1;\n";
+    try std.testing.expectEqual(@as(u32, 0), countVisibleLiteralMatches(v2_diff, "FILE", true));
+    try std.testing.expectEqual(@as(u32, 0), countVisibleLiteralMatches(v2_diff, "14", true));
+    try std.testing.expectEqual(@as(u32, 1), countVisibleLiteralMatches(v2_diff, "src/foo.zig", true));
+    try std.testing.expectEqual(@as(u32, 1), countVisibleLiteralMatches(v2_diff, "const x = 1", true));
 }
 
 test "chat_find countLiteralMatches handles case sensitivity and punctuation" {

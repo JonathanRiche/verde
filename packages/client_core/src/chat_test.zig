@@ -5578,7 +5578,7 @@ test "chat find on an older daemon searches loaded rows and clears on close" {
     try f.reply("chat.message.list", .{ .messages = .{
         .{ .message_id = "user", .role = "user", .author = "User", .body = "target" },
         .{ .message_id = "hidden", .role = "system", .author = "__verde_internal", .body = "target" },
-        .{ .message_id = "tool", .role = "system", .author = "Edit", .body = "VERDE_DIFF_V2\ntarget TARGET" },
+        .{ .message_id = "tool", .role = "system", .author = "Edit", .body = "VERDE_DIFF_V2\nFILE\t9\t1\t0\t13\nsrc/a.zigtarget TARGET" },
     } });
     _ = try f.intent("chat_find_query", .{ .query = "target" });
     var view = p.get(p.get(try f.query("thread"), "data"), "find");
@@ -5594,6 +5594,57 @@ test "chat find on an older daemon searches loaded rows and clears on close" {
     try eql("user", p.s(p.get(p.get(try f.query("thread"), "data"), "find"), "active_message_id"));
     _ = try f.intent("chat_find_close", .{});
     try expect(p.get(p.get(try f.query("thread"), "data"), "find") == .null);
+}
+
+test "chat find follows next_cursor across capped pages, clears on focus switch, and restores saved tail offline" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    {
+        var tx = try h.Transaction.init(&f.host);
+        defer tx.deinit();
+        tx.state.rpc.runtime_capabilities = &.{@import("headless").protocol.CHAT_MESSAGE_SEARCH_CAPABILITY};
+        _ = try tx.commit(&f.host, f.a());
+    }
+    // 1) Page 1 is time-capped with 0 matches and a next_cursor -> automatically fetches page 2.
+    _ = try f.intent("chat_find_query", .{ .query = "needle" });
+    try fireFindTimer(&f);
+    try f.reply("chat.message.search", .{
+        .matches = .{},
+        .total_occurrences = 0,
+        .capped = true,
+        .next_cursor = "s:100",
+    });
+    const page2_params = try f.params("chat.message.search");
+    try eql("s:100", p.s(page2_params, "cursor"));
+    try f.reply("chat.message.search", .{
+        .matches = .{.{ .message_id = "late-hit", .sort_index = 250, .match_count = 1 }},
+        .total_occurrences = 1,
+        .capped = false,
+    });
+    // Centered window jump detaches from live tail while saving live rows.
+    try expect(p.num(p.get(try f.params("chat.message.list"), "around_sort_index")).? == 250);
+    try f.reply("chat.message.list", .{
+        .messages = .{.{ .message_id = "late-hit", .sort_index = 250, .role = "assistant", .author = "Agent", .body = "needle" }},
+        .older_cursor = "b:250",
+        .newer_cursor = "f:250",
+    });
+    var view = p.get(try f.query("thread"), "data");
+    try expect(p.yes(p.get(p.get(view, "page"), "detached_from_tail")));
+    try eql("late-hit", p.s(p.get(view, "find"), "active_message_id"));
+
+    // 2) Even if network drops while detached, jump_to_latest restores the cached live tail immediately.
+    f.host.state.network_available = false;
+    _ = try f.intent("jump_to_latest", .{});
+    view = p.get(try f.query("thread"), "data");
+    try expect(!p.yes(p.get(p.get(view, "page"), "detached_from_tail")));
+    try expect(p.rows(p.get(view, "rows")).len > 0);
+    f.host.state.network_available = true;
+
+    // 3) Unfocusing clears active search and cancels in-flight work.
+    try focusAway(&f);
+    view = p.get(try f.query("thread"), "data");
+    try expect(p.get(view, "find") == .null);
 }
 
 fn fireFindTimer(f: *Fixture) !void {

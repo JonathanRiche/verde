@@ -11,7 +11,9 @@ const eq = h.eq;
 
 const TIMER_PREFIX = "chat_find:";
 const MAX_PER_MESSAGE = 256;
+const MAX_SEARCH_PAGES: u32 = 20;
 const DIFF_V2 = "VERDE_DIFF_V2\n";
+const DIFF_V1 = "EDITORTS_DIFF_V1\n";
 const WHITESPACE = " \t\r\n";
 
 const Hit = struct { message_id: []const u8, match_count: u32, sort_index: ?usize = null };
@@ -25,6 +27,8 @@ pub const State = struct {
     include_tools: bool = false,
     debouncing: bool = false,
     request: ?u64 = null,
+    next_cursor: ?[]const u8 = null,
+    pages_fetched: u32 = 0,
     remote: ?Results = null,
     anchor: ?Anchor = null,
     refused: bool = false,
@@ -72,10 +76,7 @@ pub fn change(tx: *h.Transaction, t: *chat.Thread, tag: []const u8, event: std.j
         t.find.anchor = .{ .message_id = projected.hits[i].message_id, .occurrence = occurrence };
         t.find.reveal = true;
     } else {
-        try chat.cancelFindWindow(tx, t);
-        if (t.find.request) |id| try tx.cancelRpc(id);
-        if (t.find.debouncing) try tx.cancelTimer(try purpose(tx.allocator(), t));
-        t.find = .{};
+        try close(tx, t);
         if (eq(tag, "chat_find_query")) {
             t.find.active = true;
             t.find.query = std.mem.trim(u8, p.s(event, "query"), " \t\r\n");
@@ -86,6 +87,29 @@ pub fn change(tx: *h.Transaction, t: *chat.Thread, tag: []const u8, event: std.j
         }
     }
     tx.changed = true;
+}
+
+/// Explicitly clears search state, cancels any pending debounce timer or in-flight
+/// search/window RPC, so switching threads or locking never leaves stale search work.
+pub fn close(tx: *h.Transaction, t: *chat.Thread) h.ApiError!void {
+    if (!t.find.active and t.find.request == null and !t.find.debouncing and t.find.query.len == 0) return;
+    try chat.cancelFindWindow(tx, t);
+    if (t.find.request) |id| try tx.cancelRpc(id);
+    if (t.find.debouncing) try tx.cancelTimer(try purpose(tx.allocator(), t));
+    t.find = .{};
+    tx.changed = true;
+}
+
+fn sendSearch(tx: *h.Transaction, t: *chat.Thread) h.ApiError!void {
+    t.find.request = try rpc.request(tx, "chat.message.search", store.MessageSearchRequest{
+        .workspace_id = t.workspace_id,
+        .local_thread_id = t.id,
+        .query = t.find.query,
+        .case_sensitive = t.find.case_sensitive,
+        .include_tools = t.find.include_tools,
+        .limit = @min(store.MAX_MESSAGE_SEARCH_LIMIT, tx.state.rpc.limits.max_page_items),
+        .cursor = t.find.next_cursor,
+    }, .{ .mutation = false, .retry_auth = false, .intent_id = "@chat_find" });
 }
 
 pub fn arm(tx: *h.Transaction, t: *chat.Thread) h.ApiError!void {
@@ -107,14 +131,9 @@ pub fn timer(tx: *h.Transaction, pending: h.Pending) h.ApiError!bool {
             t.find.needs_search = true;
             return true;
         }
-        t.find.request = try rpc.request(tx, "chat.message.search", store.MessageSearchRequest{
-            .workspace_id = t.workspace_id,
-            .local_thread_id = t.id,
-            .query = t.find.query,
-            .case_sensitive = t.find.case_sensitive,
-            .include_tools = t.find.include_tools,
-            .limit = @min(store.MAX_MESSAGE_SEARCH_LIMIT, tx.state.rpc.limits.max_page_items),
-        }, .{ .mutation = false, .retry_auth = false, .intent_id = "@chat_find" });
+        t.find.next_cursor = null;
+        t.find.pages_fetched = 0;
+        try sendSearch(tx, t);
         break;
     }
     return true;
@@ -127,6 +146,7 @@ pub fn receive(tx: *h.Transaction, result: rpc.Result) h.ApiError!bool {
         t.find.request = null;
         tx.changed = true;
         if (result.@"error") |failure| {
+            t.find.next_cursor = null;
             if (rpc.cancelled(failure)) {
                 t.find.needs_search = true;
                 return true;
@@ -142,17 +162,43 @@ pub fn receive(tx: *h.Transaction, result: rpc.Result) h.ApiError!bool {
         }
         const value = result.value orelse return true;
         if (p.get(value, "matches") != .array) return true;
+        const is_continuation = t.find.next_cursor != null;
         var hits: std.ArrayList(Hit) = .empty;
+        if (is_continuation) {
+            if (t.find.remote) |prev| {
+                try hits.appendSlice(tx.allocator(), prev.hits);
+            }
+        }
         for (p.rows(p.get(value, "matches"))) |item| {
             const sort_index = std.math.cast(usize, p.num(p.get(item, "sort_index")) orelse -1) orelse continue;
             const count = p.num(p.get(item, "match_count")) orelse 0;
             if (count <= 0 or count > MAX_PER_MESSAGE) continue;
             const raw_id = p.s(item, "message_id");
             const id = if (raw_id.len > 0) raw_id else try legacyId(tx.allocator(), t.id, sort_index);
-            try hits.append(tx.allocator(), .{ .message_id = id, .match_count = @intCast(count), .sort_index = sort_index });
+            var duplicate = false;
+            for (hits.items) |existing| {
+                if (eq(existing.message_id, id) or (existing.sort_index != null and existing.sort_index.? == sort_index)) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (!duplicate) try hits.append(tx.allocator(), .{ .message_id = id, .match_count = @intCast(count), .sort_index = sort_index });
         }
         t.find.refused = false;
-        t.find.remote = .{ .hits = hits.items, .capped = p.yes(p.get(value, "capped")) };
+        const raw_capped = p.yes(p.get(value, "capped"));
+        const next_cursor_val = p.get(value, "next_cursor");
+        const next_cursor: ?[]const u8 = if (next_cursor_val == .string and next_cursor_val.string.len > 0) next_cursor_val.string else null;
+        const limit = @min(store.MAX_MESSAGE_SEARCH_LIMIT, tx.state.rpc.limits.max_page_items);
+        const should_continue = raw_capped and next_cursor != null and hits.items.len < limit and t.find.pages_fetched + 1 < MAX_SEARCH_PAGES and chat.canRead(tx) and supported(&tx.state);
+        if (should_continue) {
+            t.find.next_cursor = next_cursor;
+            t.find.pages_fetched += 1;
+            t.find.remote = .{ .hits = hits.items, .capped = true };
+            try sendSearch(tx, t);
+            return true;
+        }
+        t.find.next_cursor = null;
+        t.find.remote = .{ .hits = hits.items, .capped = raw_capped };
         // A fresh query may land on an unloaded match. A refresh keeps its anchor.
         if (t.find.anchor == null) t.find.reveal = true;
         return true;
@@ -286,10 +332,8 @@ fn searchableBody(row: m.Row, include_tools: bool) ?[]const u8 {
         if (eq(trimmed, "[Verde] A crew question is ready for your review.") or
             eq(trimmed, "[Verde] The user asked you to decide.")) return null;
     }
-    var body = row.body;
-    if (std.mem.startsWith(u8, body, DIFF_V2)) return body;
-    const old_diff = "EDITORTS_DIFF_V1\n";
-    if (std.mem.startsWith(u8, body, old_diff)) body = body[old_diff.len..];
+    const body = row.body;
+    if (std.mem.startsWith(u8, body, DIFF_V2) or std.mem.startsWith(u8, body, DIFF_V1)) return body;
     const trimmed = std.mem.trim(u8, body, WHITESPACE);
     if (std.mem.startsWith(u8, trimmed, "[Verde decision resolved: ")) {
         const newline = std.mem.indexOfScalar(u8, trimmed, '\n') orelse return "";
@@ -323,19 +367,58 @@ fn quiet(body: []const u8, streaming: bool) bool {
 }
 
 fn countVisibleMatches(body: []const u8, query: []const u8, case_sensitive: bool) u32 {
-    if (!std.mem.startsWith(u8, body, DIFF_V2)) return countMatches(body, query, case_sensitive);
-    var lines = std.mem.splitScalar(u8, body[DIFF_V2.len..], '\n');
-    var total: u32 = 0;
-    while (lines.next()) |line| {
-        const searchable = if (std.mem.startsWith(u8, line, "FILE\t")) blk: {
-            var fields = std.mem.splitScalar(u8, line, '\t');
-            for (0..4) |_| _ = fields.next();
-            break :blk fields.rest();
-        } else line;
-        total = @min(MAX_PER_MESSAGE, total + countMatches(searchable, query, case_sensitive));
-        if (total == MAX_PER_MESSAGE) break;
+    if (std.mem.startsWith(u8, body, DIFF_V2)) {
+        var total: u32 = 0;
+        var rest = body[DIFF_V2.len..];
+        while (rest.len > 0 and total < MAX_PER_MESSAGE) {
+            if (!std.mem.startsWith(u8, rest, "FILE\t")) break;
+            const nl = std.mem.indexOfScalar(u8, rest, '\n') orelse break;
+            const header = rest["FILE\t".len..nl];
+            rest = rest[nl + 1 ..];
+            var cols = std.mem.splitScalar(u8, header, '\t');
+            const path_len = std.fmt.parseInt(usize, cols.next() orelse break, 10) catch break;
+            _ = cols.next() orelse break;
+            _ = cols.next() orelse break;
+            const patch_len = std.fmt.parseInt(usize, cols.next() orelse break, 10) catch break;
+            if (cols.next() != null) break;
+            if (path_len > rest.len) break;
+            const path = rest[0..path_len];
+            rest = rest[path_len..];
+            if (patch_len > rest.len) break;
+            const patch = rest[0..patch_len];
+            rest = rest[patch_len..];
+            total = @min(MAX_PER_MESSAGE, total +| countMatches(path, query, case_sensitive));
+            if (total < MAX_PER_MESSAGE and patch.len > 0) {
+                total = @min(MAX_PER_MESSAGE, total +| countMatches(patch, query, case_sensitive));
+            }
+        }
+        return total;
     }
-    return total;
+    if (std.mem.startsWith(u8, body, DIFF_V1)) {
+        var total: u32 = 0;
+        var rest = body[DIFF_V1.len..];
+        while (rest.len > 0 and total < MAX_PER_MESSAGE) {
+            const nl = std.mem.indexOfScalar(u8, rest, '\n') orelse break;
+            const line = rest[0..nl];
+            rest = rest[nl + 1 ..];
+            if (line.len == 0 or !std.mem.startsWith(u8, line, "FILE\t")) continue;
+            var cols = std.mem.splitScalar(u8, line["FILE\t".len..], '\t');
+            const path = cols.next() orelse continue;
+            _ = cols.next();
+            _ = cols.next();
+            const patch_len = std.fmt.parseInt(usize, cols.next() orelse "0", 10) catch break;
+            if (patch_len > rest.len) break;
+            const patch = rest[0..patch_len];
+            rest = rest[patch_len..];
+            if (rest.len > 0 and rest[0] == '\n') rest = rest[1..];
+            total = @min(MAX_PER_MESSAGE, total +| countMatches(path, query, case_sensitive));
+            if (total < MAX_PER_MESSAGE and patch.len > 0) {
+                total = @min(MAX_PER_MESSAGE, total +| countMatches(patch, query, case_sensitive));
+            }
+        }
+        return total;
+    }
+    return countMatches(body, query, case_sensitive);
 }
 
 fn countMatches(body: []const u8, query: []const u8, case_sensitive: bool) u32 {
@@ -350,15 +433,24 @@ fn countMatches(body: []const u8, query: []const u8, case_sensitive: bool) u32 {
 }
 
 test "chat find filters hidden rows and counts non-overlapping literal matches" {
-    const row: m.Row = .{ .id = "r", .role = "system", .body = "VERDE_DIFF_V2\nNeedle needle NEEDLE" };
-    try std.testing.expect(searchableBody(row, false) == null);
-    const body = searchableBody(row, true).?;
+    const v2_row: m.Row = .{ .id = "r", .role = "system", .body = "VERDE_DIFF_V2\nFILE\t11\t2\t1\t20\nvisible.zigNeedle needle NEEDLE" };
+    try std.testing.expect(searchableBody(v2_row, false) == null);
+    const body = searchableBody(v2_row, true).?;
     try std.testing.expectEqual(@as(u32, 3), countVisibleMatches(body, "needle", false));
     try std.testing.expectEqual(@as(u32, 1), countVisibleMatches(body, "needle", true));
     try std.testing.expectEqual(@as(u32, 0), countVisibleMatches(body, "VERDE_DIFF_V2", false));
+    try std.testing.expectEqual(@as(u32, 0), countVisibleMatches(body, "FILE", true));
+    try std.testing.expectEqual(@as(u32, 0), countVisibleMatches(body, "20", true));
+    try std.testing.expectEqual(@as(u32, 1), countVisibleMatches(body, "visible.zig", true));
+    const empty_patch = "VERDE_DIFF_V2\nFILE\t13\t0\t0\t0\nexample.swift";
+    try std.testing.expectEqual(@as(u32, 0), countVisibleMatches(empty_patch, "0", true));
+    try std.testing.expectEqual(@as(u32, 1), countVisibleMatches(empty_patch, "example.swift", true));
+    const v1_diff = "EDITORTS_DIFF_V1\nFILE\tsrc/bar.zig\t1\t0\t11\n+pub fn y()";
+    try std.testing.expectEqual(@as(u32, 0), countVisibleMatches(v1_diff, "FILE", true));
+    try std.testing.expectEqual(@as(u32, 0), countVisibleMatches(v1_diff, "11", true));
+    try std.testing.expectEqual(@as(u32, 1), countVisibleMatches(v1_diff, "src/bar.zig", true));
+    try std.testing.expectEqual(@as(u32, 1), countVisibleMatches(v1_diff, "pub fn y", true));
     try std.testing.expectEqual(@as(u32, 2), countMatches("aaaaa", "aa", false));
-    try std.testing.expectEqual(@as(u32, 0), countVisibleMatches("VERDE_DIFF_V2\nFILE\tmodified\t42\t3\tvisible.zig", "modified", false));
-    try std.testing.expectEqual(@as(u32, 1), countVisibleMatches("VERDE_DIFF_V2\nFILE\tmodified\t42\t3\tvisible.zig", "visible", false));
     try std.testing.expect(searchableBody(.{ .id = "r", .role = "assistant", .body = "<no_reply/>" }, true) == null);
     try std.testing.expect(searchableBody(.{ .id = "r", .role = "system", .author = "Background task completed", .body = "needle" }, true) == null);
     try std.testing.expect(searchableBody(.{ .id = "r", .role = "assistant", .author = "__verde_internal", .body = "needle" }, true) == null);
