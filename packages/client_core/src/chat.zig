@@ -6,6 +6,7 @@ const p = @import("projection.zig");
 pub const models = @import("chat_models.zig");
 const m = models;
 const c = @import("chat_catalogs.zig");
+const chat_find = @import("chat_find.zig");
 const chat_index = @import("chat_index.zig");
 const store = @import("headless").store_protocol;
 const apply = @import("verde_remote").transcript_apply;
@@ -18,7 +19,7 @@ const E = h.ApiError;
 const eq = h.eq;
 const add = c.append;
 const A = std.mem.Allocator;
-const Kind = enum { page, legacy, tail, followup_tail, followup_page, followup_legacy, register, upsert_read, upsert, create, append, commit, start, cancel, approve, ask_again, steer, ask, approval_text, shell, slash_list, slash_run, access_register, access_read, access_save, model_list, mentions, history, react, question_list, question_answer };
+const Kind = enum { page, window, newer, latest, legacy, tail, followup_tail, followup_page, followup_legacy, register, upsert_read, upsert, create, append, commit, start, cancel, approve, ask_again, steer, ask, approval_text, shell, slash_list, slash_run, access_register, access_read, access_save, model_list, mentions, history, react, question_list, question_answer };
 const Request = struct { id: u64, thread: usize, kind: Kind, intent: []const u8 = "", cursor: ?[]const u8 = null, reconcile: bool = false, epoch: u64 = 0, turn_id: []const u8 = "", call_id: []const u8 = "" };
 /// `orchestration_note` for a `send`/queued follow-up with `voice: true` (exact text is a
 /// cross-platform contract; the daemon appends it to the provider prompt only).
@@ -63,6 +64,11 @@ pub const Thread = struct {
     overlay: []const m.Row = &.{},
     events: []const apply.ChatEvent = &.{},
     cursor: ?[]const u8 = null,
+    newer_cursor: ?[]const u8 = null,
+    oldest_sort_index: ?usize = null,
+    detached_from_tail: bool = false,
+    return_to_latest: bool = false,
+    find: chat_find.State = .{},
     seen_cursors: []const []const u8 = &.{},
     loading: bool = false,
     reconcile: bool = false,
@@ -147,6 +153,9 @@ fn scope(tx: *h.Transaction, name: []const u8) bool {
     const credential = tx.state.auth.credential orelse return false;
     for (credential.scopes) |s| if (eq(s, name)) return true;
     return false;
+}
+pub fn canRead(tx: *h.Transaction) bool {
+    return online(tx) and scope(tx, "chat:read");
 }
 fn terminal(status: []const u8) bool {
     return eq(status, "completed") or eq(status, "failed") or eq(status, "aborted") or eq(status, "interrupted");
@@ -449,7 +458,7 @@ fn page(tx: *h.Transaction, i: usize, older: bool, intent_id: []const u8) E!void
         if (intent_id.len > 0) reject(tx, intent_id, "page_pending");
         return;
     }
-    if (older and t.cursor == null) {
+    if ((older and t.cursor == null) or (!older and t.detached_from_tail)) {
         operation(tx, intent_id, "succeeded", null);
         return;
     }
@@ -458,6 +467,59 @@ fn page(tx: *h.Transaction, i: usize, older: bool, intent_id: []const u8) E!void
     const last = @constCast(&tx.state.chat.requests[tx.state.chat.requests.len - 1]);
     last.cursor = if (older) t.cursor else null;
     last.reconcile = t.reconcile and !older;
+    t.loading = true;
+    t.@"error" = null;
+}
+pub fn cancelFindWindow(tx: *h.Transaction, t: *Thread) E!void {
+    const requests = tx.state.chat.requests;
+    const i = for (tx.state.chat.threads, 0..) |*thread, index| {
+        if (thread == t) break index;
+    } else return;
+    for (requests, 0..) |request, index| {
+        if (request.thread != i or request.kind != .window) continue;
+        try tx.cancelRpc(request.id);
+        const rest = try tx.allocator().alloc(Request, requests.len - 1);
+        @memcpy(rest[0..index], requests[0..index]);
+        @memcpy(rest[index..], requests[index + 1 ..]);
+        tx.state.chat.requests = rest;
+        t.loading = false;
+        return;
+    }
+}
+
+pub fn findOlder(tx: *h.Transaction, i: usize) E!void {
+    try page(tx, i, true, "");
+}
+
+pub fn findWindow(tx: *h.Transaction, i: usize, index: usize) E!void {
+    try windowPage(tx, i, .window, index, null, "");
+}
+
+pub fn jumpLatest(tx: *h.Transaction, i: usize, intent_id: []const u8) E!void {
+    const t = &tx.state.chat.threads[i];
+    try cancelFindWindow(tx, t);
+    try windowPage(tx, i, .latest, null, null, intent_id);
+}
+
+fn windowPage(tx: *h.Transaction, i: usize, kind: Kind, index: ?usize, cursor: ?[]const u8, intent_id: []const u8) E!void {
+    const t = &tx.state.chat.threads[i];
+    if (t.loading) {
+        if (kind == .latest) t.return_to_latest = true;
+        operation(tx, intent_id, "succeeded", null);
+        return;
+    }
+    const limit = @min(@as(u32, 40), tx.state.rpc.limits.max_page_items);
+    try call(tx, i, kind, "chat.message.list", store.MessageListRequest{
+        .workspace_id = t.workspace_id,
+        .local_thread_id = t.id,
+        .direction = if (kind == .newer) "forward" else "backward",
+        .limit = limit,
+        .cursor = cursor,
+        .around_sort_index = index,
+    }, false, intent_id);
+    const request = @constCast(&tx.state.chat.requests[tx.state.chat.requests.len - 1]);
+    request.cursor = cursor;
+    request.reconcile = kind == .latest and t.reconcile;
     t.loading = true;
     t.@"error" = null;
 }
@@ -779,6 +841,10 @@ fn runSlash(tx: *h.Transaction, i: usize, run: SlashRun) E!void {
 }
 fn beginSend(tx: *h.Transaction, i: usize, intent_id: []const u8, followup: bool, voice: bool) E!void {
     const t = &tx.state.chat.threads[i];
+    if (t.detached_from_tail) {
+        t.find.reveal = false;
+        try jumpLatest(tx, i, "");
+    }
     const a = tx.allocator();
     const turn_id = if (followup) t.saved.followup.?.next_turn_id else try std.fmt.allocPrint(a, "mobile:{s}:{d}", .{ tx.state.config.session_nonce, tx.state.next_id });
     const message_id = try std.fmt.allocPrint(a, "{s}:user", .{turn_id});
@@ -1032,7 +1098,7 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
     inline for (.{ "chat_react", "chat_watch", "focus", "thread_open", "thread_load_older", "history_search", "history_load_more", "draft_set", "composer_select", "composer_reply", "send", "turn_cancel", "turn_ask_again", "followup_submit", "followup_retry", "followup_send_again", "followup_dismiss", "followup_pull_back", "followup_cancel", "approval_decide", "approval_text", "shell_prepare", "shell_confirm", "slash_search", "slash_run", "mention_search" }) |name| {
         if (eq(tag, name)) owned = true;
     }
-    if (!owned) return false;
+    if (!owned and !chat_find.action(tag) and !eq(tag, "thread_load_newer") and !eq(tag, "jump_to_latest")) return false;
     const id = p.s(event, "intent_id");
     if (eq(tag, "history_search") or eq(tag, "history_load_more")) {
         if (!online(tx) or !scope(tx, "chat:read")) {
@@ -1129,6 +1195,11 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
         return true;
     }
     const t = &tx.state.chat.threads[i];
+    if (chat_find.action(tag)) {
+        try chat_find.change(tx, t, tag, event);
+        operation(tx, id, "succeeded", null);
+        return true;
+    }
     if (eq(tag, "chat_react")) {
         const message_id = p.s(event, "message_id");
         const emoji = p.s(event, "emoji");
@@ -1364,6 +1435,17 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
         if (t.dynamic_models == .null and scope(tx, "runtime:read") and c.supportsModelDiscovery(t.saved.selection.provider orelse t.metadata.provider) and !exists(tx, i, .model_list)) try call(tx, i, .model_list, "provider.models.list", .{ .provider = t.saved.selection.provider orelse t.metadata.provider, .project_path = t.cwd }, false, "");
         return true;
     }
+    if (eq(tag, "jump_to_latest")) {
+        t.find.reveal = false;
+        try jumpLatest(tx, i, id);
+        return true;
+    }
+    if (eq(tag, "thread_load_newer")) {
+        if (t.newer_cursor) |cursor| {
+            try windowPage(tx, i, .newer, null, cursor, id);
+        } else operation(tx, id, "succeeded", null);
+        return true;
+    }
     if (eq(tag, "thread_load_older")) {
         try page(tx, i, true, id);
         return true;
@@ -1443,6 +1525,10 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
                 operation(tx, id, "failed", .{ .code = "ask_unavailable", .message = "Mid-task replies are unavailable. Your draft is kept." });
                 return true;
             }
+            if (t.detached_from_tail) {
+                t.find.reveal = false;
+                try jumpLatest(tx, i, "");
+            }
             const fid = try std.fmt.allocPrint(tx.allocator(), "mobile-ask:{s}:{d}", .{ tx.state.config.session_nonce, tx.state.next_id });
             try call(tx, i, .ask, "chat.turn.mid_task_reply", .{ .turn_id = t.turn.?.turn_id, .steer_id = fid, .prompt = t.saved.text }, true, id);
             t.send_intent = id;
@@ -1462,6 +1548,10 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
             t.saved.route = try route(tx.allocator(), t);
             t.followup_intent = id;
             t.followup_dispatch = eq(t.saved.followup.?.kind, "steer");
+            if (t.detached_from_tail and t.followup_dispatch) {
+                t.find.reveal = false;
+                try jumpLatest(tx, i, "");
+            }
             t.followup_clear_draft = true;
             t.followup_check = null;
             // Receipt owns the draft; actual clearing waits for its durable acknowledgement.
@@ -1615,6 +1705,7 @@ fn historyPage(tx: *h.Transaction, id: []const u8) E!void {
 }
 /// Storage and retry timer completions are correlated by the host first.
 pub fn complete(tx: *h.Transaction, pending: h.Pending, event: V) E!bool {
+    if (pending.kind == .timer and try chat_find.timer(tx, pending)) return true;
     if (pending.kind == .timer and (eq(pending.purpose, "chat_retry") or eq(pending.purpose, "agents_refresh"))) return true;
     if (pending.kind != .store_get and pending.kind != .store_put) return false;
     for (tx.state.chat.threads, 0..) |*t, i| {
@@ -2015,7 +2106,7 @@ fn receivePage(tx: *h.Transaction, request: Request, result: V) E!void {
     try next_list.ensureTotalCapacity(tx.allocator(), raw_messages.len + t.rows.len);
     for (raw_messages, 0..) |item, index| {
         const message = std.json.parseFromValueLeaky(store.Message, tx.allocator(), item, .{ .ignore_unknown_fields = true }) catch |e| return h.mapError(e);
-        const id = try std.fmt.allocPrint(tx.allocator(), "legacy:{s}:{d}", .{ t.id, message.sort_index + index });
+        const id = try chat_find.legacyId(tx.allocator(), t.id, if (p.get(item, "sort_index") != .null) message.sort_index else index);
         var converted = try messageRow(tx.allocator(), message, id, "committed");
         converted.reactions = try reactionsOf(tx.allocator(), p.get(item, "reactions"));
         converted.reply_to = replyToOf(p.get(item, "reply_to"));
@@ -2037,25 +2128,41 @@ fn receivePage(tx: *h.Transaction, request: Request, result: V) E!void {
         };
         if (!duplicate) unmatched_list.appendAssumeCapacity(old);
     }
-    const next: []const m.Row = if (request.cursor != null) blk: {
+    const replacing = request.kind == .window or request.kind == .latest;
+    const next: []const m.Row = if (replacing) next_list.items else if (request.kind != .newer and request.cursor != null) blk: {
         next_list.appendSliceAssumeCapacity(unmatched_list.items);
         break :blk next_list.items;
     } else blk: {
         unmatched_list.appendSliceAssumeCapacity(next_list.items);
         break :blk unmatched_list.items;
     };
-    const cursor = p.get(result, "next_cursor");
+    const cursor = if (request.kind == .window) p.get(result, "older_cursor") else p.get(result, "next_cursor");
+    const newer = if (request.kind == .window) p.get(result, "newer_cursor") else if (request.kind == .newer) cursor else .null;
+    if (newer != .null and (newer != .string or newer.string.len == 0 or (request.cursor != null and eq(newer.string, request.cursor.?)))) {
+        t.@"error" = err("invalid_cursor");
+        return;
+    }
     if (cursor != .null) {
         if (cursor != .string or cursor.string.len == 0) {
             t.@"error" = err("invalid_cursor");
             return;
         }
         if (request.cursor != null) for (t.seen_cursors) |seen| if (eq(seen, cursor.string)) {
+            t.find.reveal = false;
             t.@"error" = err("repeated_cursor");
             return;
         };
         if (request.cursor == null) t.seen_cursors = &.{};
         try add([]const u8, tx.allocator(), &t.seen_cursors, cursor.string);
+    }
+    if (raw_messages.len > 0) {
+        if (p.num(p.get(raw_messages[0], "sort_index"))) |raw| {
+            if (std.math.cast(usize, raw)) |position| {
+                t.oldest_sort_index = if (replacing) position else @min(t.oldest_sort_index orelse position, position);
+            }
+        }
+    } else if (replacing) {
+        t.oldest_sort_index = null;
     }
     t.rows = next;
     t.retry_count = 0;
@@ -2066,9 +2173,14 @@ fn receivePage(tx: *h.Transaction, request: Request, result: V) E!void {
         break;
     };
     t.reaction_overrides = kept;
-    t.cursor = if (cursor == .string) cursor.string else null;
+    if (request.kind != .newer) t.cursor = if (cursor == .string) cursor.string else null;
+    if (replacing or request.kind == .newer) {
+        t.newer_cursor = if (newer == .string) newer.string else null;
+        t.detached_from_tail = t.newer_cursor != null;
+    }
     if (request.cursor == null) t.page_refresh = false;
     if (request.reconcile) {
+        try chat_find.refresh(tx, t);
         // Terminal publication is durable-first. Only clear live overlay/events once the turn
         // is no longer active; clearing during an active turn drops streamed cards while
         // `after_seq` stays ahead.
@@ -2355,7 +2467,9 @@ fn receiveTail(tx: *h.Transaction, i: usize, result: V) E!void {
     if (terminal(status)) {
         t.turn.?.stop_pending = false;
         t.reconcile = true;
-        if (!t.loading) try page(tx, i, false, "");
+        if (t.detached_from_tail) {
+            try chat_find.refresh(tx, t);
+        } else if (!t.loading) try page(tx, i, false, "");
         if (t.saved.followup) |*f| if (eq(f.turn_id, t.turn.?.turn_id)) {
             if (eq(f.delivery, "accepted")) {
                 t.saved.followup = null;
@@ -2377,6 +2491,12 @@ fn receiveTail(tx: *h.Transaction, i: usize, result: V) E!void {
 }
 fn failed(tx: *h.Transaction, request: Request, failure: h.LocalError, fallback: bool) E!void {
     const t = &tx.state.chat.threads[request.thread];
+    if (request.kind == .window or request.kind == .newer or request.kind == .latest) {
+        t.loading = false;
+        if (!rpc.cancelled(failure)) t.@"error" = err("could_not_load_history");
+        operation(tx, request.intent, "failed", if (rpc.cancelled(failure)) null else t.@"error");
+        return;
+    }
     if (request.kind == .react) {
         // Roll the optimistic chip back; a failed reaction is not a broken chat.
         if (try settleReaction(tx.allocator(), t, request.intent)) |pending| {
@@ -2458,6 +2578,7 @@ fn failed(tx: *h.Transaction, request: Request, failure: h.LocalError, fallback:
     }
     operation(tx, request.intent, if (eq(failure.delivery orelse "", "uncertain")) "uncertain" else "failed", failure);
     if (request.kind == .page or request.kind == .legacy) {
+        if (request.cursor != null) t.find.reveal = false;
         t.loading = false;
         const backoff_ms: u32 = if (t.retry_count == 0) 150 else 1000;
         const auto_retry = (failure.retryable or rpc.cancelled(failure)) and request.cursor == null and (t.focused or t.watched);
@@ -2545,7 +2666,7 @@ fn receiveResult(tx: *h.Transaction, request: Request, result: V) E!void {
     // Saving the access in the background says nothing about the chat's own error.
     if (request.kind != .access_register and request.kind != .access_read and request.kind != .access_save) t.@"error" = null;
     switch (request.kind) {
-        .page, .legacy => {
+        .page, .legacy, .window, .newer, .latest => {
             t.loading = false;
             try receivePage(tx, request, result);
         },
@@ -2719,6 +2840,10 @@ pub fn pump(tx: *h.Transaction) E!void {
         s.client_id = null;
         for (s.threads) |*t| {
             t.confirmation = null;
+            if (t.find.debouncing) {
+                t.find.debouncing = false;
+                t.find.needs_search = true;
+            }
             t.retry_at = 0;
             if (t.saved.followup) |*f| {
                 f.paused = true;
@@ -2756,6 +2881,7 @@ pub fn pump(tx: *h.Transaction) E!void {
     const count = tx.state.rpc.results.len;
     for (0..count) |_| {
         const result = rpc.takeResult(tx).?;
+        if (try chat_find.receive(tx, result)) continue;
         var owned: ?Request = null;
         for (s.requests, 0..) |request, index| if (request.id == result.id) {
             owned = request;
@@ -2896,7 +3022,7 @@ pub fn pump(tx: *h.Transaction) E!void {
         // A different client can start another turn after the one we tailed.
         // Finish durable reconciliation first, and never revive that same turn
         // from a snapshot which still reports it running after its final tail.
-        if (!active(t) and !t.reconcile and !exists(tx, i, .tail)) {
+        if (!active(t) and (!t.reconcile or t.detached_from_tail) and !exists(tx, i, .tail)) {
             var next: V = .null;
             for (p.rows(p.get(tx.state.sync.snapshot, "turns"))) |turn| {
                 if (!eq(p.s(turn, "workspace_id"), t.workspace_id) or !eq(p.s(turn, "local_thread_id"), t.id) or !activeStatus(p.s(turn, "status")) or p.s(turn, "turn_id").len == 0) continue;
@@ -2938,8 +3064,14 @@ pub fn pump(tx: *h.Transaction) E!void {
         const wanted = t.focused or t.saved.followup != null or t.send_intent != null or
             // A watched thread's tail is the extra one; never let it crowd out the RPC queue.
             (t.watched and tx.state.rpc.calls.len + tx.state.rpc.results.len + 8 < h.MAX_PENDING);
-        if ((t.reconcile or t.page_refresh) and !t.loading) try page(tx, i, false, "");
-        if (active(t) and wanted and !t.reconcile) try tail(tx, i);
+        if (t.return_to_latest and !t.loading) {
+            t.return_to_latest = false;
+            try jumpLatest(tx, i, "");
+        }
+        if ((t.reconcile or t.page_refresh) and !t.loading and !t.detached_from_tail) try page(tx, i, false, "");
+        if (active(t) and wanted and (!t.reconcile or t.detached_from_tail)) try tail(tx, i);
+        try chat_find.arm(tx, t);
+        try chat_find.reveal(tx, i);
     }
     try armRetry(tx);
 }
@@ -3021,7 +3153,7 @@ pub fn queryJson(a: A, state: *const h.State, selector: []const u8) E!?[]u8 {
     var rows_list: std.ArrayList(m.Row) = .empty;
     try rows_list.ensureTotalCapacity(a, t.rows.len + t.overlay.len);
     rows_list.appendSliceAssumeCapacity(t.rows);
-    for (t.overlay) |overlay| {
+    for (if (t.detached_from_tail) &.{} else t.overlay) |overlay| {
         var duplicate = false;
         for (rows_list.items) |r| if (eq(r.id, overlay.id)) {
             duplicate = true;
@@ -3067,9 +3199,10 @@ pub fn queryJson(a: A, state: *const h.State, selector: []const u8) E!?[]u8 {
     if (active(t)) try @import("orchestration.zig").countRunningSubagents(a, &agents);
     const from = if (live) liveFrom(t, background.rows) else 0;
     const thread_summary = try summary(a, t, state.wall_time_ms);
-    const page_view: m.Page = .{ .has_older = t.cursor != null, .cursor = t.cursor, .loading = t.loading or ((t.reconcile or t.page_refresh) and t.rows.len == 0 and t.@"error" == null and state.lifecycle == .foreground and state.network_available and state.rpc.phase == .ready) };
+    const page_view: m.Page = .{ .has_older = t.cursor != null, .cursor = t.cursor, .has_newer = t.newer_cursor != null, .newer_cursor = t.newer_cursor, .detached_from_tail = t.detached_from_tail, .loading = t.loading or ((t.reconcile or t.page_refresh) and t.rows.len == 0 and t.@"error" == null and state.lifecycle == .foreground and state.network_available and state.rpc.phase == .ready) };
+    const find_view = try chat_find.view(a, t);
     if (!live) {
-        return try h.encode(a, m.ThreadView{ .orchestration = agents, .thread = thread_summary, .rows = background.rows[from..], .page = page_view, .turn = turn, .approval = t.approval, .usage = usage_, .stale = state.stale, .@"error" = t.@"error", .background_tasks = background.running });
+        return try h.encode(a, m.ThreadView{ .find = find_view, .orchestration = agents, .thread = thread_summary, .rows = background.rows[from..], .page = page_view, .turn = turn, .approval = t.approval, .usage = usage_, .stale = state.stale, .@"error" = t.@"error", .background_tasks = background.running });
     }
     var hasher = std.hash.Wyhash.init(0);
     hashRows(&hasher, background.rows[0..from]);
@@ -3085,10 +3218,11 @@ pub fn queryJson(a: A, state: *const h.State, selector: []const u8) E!?[]u8 {
         @"error": ?h.LocalError,
         background_tasks: []const m.BackgroundTask = &.{},
         orchestration: ?m.Orchestration = null,
+        find: ?m.Find,
         live_from: usize,
         prefix_digest: []const u8,
     };
-    return try h.encode(a, LiveThreadView{ .orchestration = agents, .thread = thread_summary, .rows = background.rows[from..], .page = page_view, .turn = turn, .approval = t.approval, .usage = usage_, .stale = state.stale, .@"error" = t.@"error", .background_tasks = background.running, .live_from = from, .prefix_digest = digest });
+    return try h.encode(a, LiveThreadView{ .find = find_view, .orchestration = agents, .thread = thread_summary, .rows = background.rows[from..], .page = page_view, .turn = turn, .approval = t.approval, .usage = usage_, .stale = state.stale, .@"error" = t.@"error", .background_tasks = background.running, .live_from = from, .prefix_digest = digest });
 }
 /// Pure query using the revision-1 workspace-qualified identity.
 pub fn query(a: A, state: *const h.State, selector: []const u8) E!?V {
@@ -3239,7 +3373,9 @@ fn sameThreadView(a: Thread, b: Thread) bool {
         equal([]const m.Row, a.rows, b.rows) and
         equal([]const m.Row, a.overlay, b.overlay) and
         a.events.len == b.events.len and
-        optEq(a.cursor, b.cursor) and
+        optEq(a.cursor, b.cursor) and optEq(a.newer_cursor, b.newer_cursor) and
+        a.detached_from_tail == b.detached_from_tail and
+        equal(chat_find.State, a.find, b.find) and
         a.loading == b.loading and a.reconcile == b.reconcile and a.page_refresh == b.page_refresh and
         sameTurnView(a.turn, b.turn) and
         equal(?m.Approval, a.approval, b.approval) and

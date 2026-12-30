@@ -44,7 +44,7 @@ internal sealed interface MdBlock {
     data class Heading(val level: Int, val text: AnnotatedString) : MdBlock
     data class Bullets(val ordered: Boolean, val items: List<List<MdBlock>>) : MdBlock
     data class Quote(val blocks: List<MdBlock>) : MdBlock
-    data class Code(val code: String, val language: String?) : MdBlock
+    data class Code(val code: String, val language: String?, val search: List<AnnotatedString.Range<SpanStyle>> = emptyList()) : MdBlock
     data object Rule : MdBlock
     data class Table(val rows: List<List<AnnotatedString>>) : MdBlock
 }
@@ -288,6 +288,7 @@ internal fun MarkdownText(
     onMention: (MentionRef) -> Unit = {},
     previews: Boolean = true,
 ) {
+    val find = LocalFindHighlight.current
     if (!streaming) {
         val latestText by rememberUpdatedState(text)
         // Let one parse finish, then take the newest body. Restarting on every delta
@@ -298,16 +299,17 @@ internal fun MarkdownText(
         val nodes = result?.value
         if (nodes == null) {
             // Pending (first frame) or unrenderable: the source text, never re-parsed in Kotlin.
-            Text(text, modifier.testTag(PLAIN_TAG), style = MaterialTheme.typography.bodyMedium)
+            Text(findText(text), modifier.testTag(PLAIN_TAG), style = MaterialTheme.typography.bodyMedium)
             return
         }
         val colors = MaterialTheme.colorScheme
         val callback by rememberUpdatedState(onCitation)
         val mentionCallback by rememberUpdatedState(onMention)
         // S3: inline code is one neutral token (surfaceVariant fill, onSurface text) on every platform.
-        val blocks = remember(nodes, colors) {
+        val parsed = remember(nodes, colors) {
             markdownBlocks(nodes, MdStyle(colors.primary, colors.surfaceVariant, colors.onSurface), { callback(it) }, { mentionCallback(it) })
         }
+        val blocks = remember(parsed, find) { parsed.withFind(find) }
         val origin = model.mediaOrigin.takeIf { previews }
         val media = remember(nodes, origin) { if (origin == null) emptyList() else mediaCitations(nodes) }
         if (origin == null || media.isEmpty()) MarkdownBlocks(blocks, model, modifier.testTag(MARKDOWN_TAG))
@@ -376,7 +378,7 @@ internal fun MarkdownText(
     val lastRendered = remember(model) { RenderedStreamingNodes() }
 
     if (stableFailed || tailFailed) {
-        Text(visible, modifier.testTag(PLAIN_TAG), style = MaterialTheme.typography.bodyMedium)
+        Text(findText(visible), modifier.testTag(PLAIN_TAG), style = MaterialTheme.typography.bodyMedium)
         return
     }
     val stableReady = stablePrefix.isEmpty() || currentStable?.value != null
@@ -393,7 +395,7 @@ internal fun MarkdownText(
         displayStable = lastRendered.stable
         displayTail = lastRendered.tail
     } else {
-        Text(visible, modifier.testTag(PLAIN_TAG), style = MaterialTheme.typography.bodyMedium)
+        Text(findText(visible), modifier.testTag(PLAIN_TAG), style = MaterialTheme.typography.bodyMedium)
         return
     }
     val colors = MaterialTheme.colorScheme
@@ -407,8 +409,8 @@ internal fun MarkdownText(
         if (displayTail.isEmpty()) emptyList() else markdownBlocks(displayTail, style, { callback(it) }, { mentionCallback(it) })
     }
     Column(modifier.testTag(MARKDOWN_TAG), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        stableBlocks.forEach { MdBlockView(it, model, streaming = false) }
-        tailBlocks.forEach { MdBlockView(it, model, streaming = true) }
+        val styled = remember(stableBlocks, tailBlocks, find) { (stableBlocks + tailBlocks).withFind(find) }
+        styled.forEachIndexed { index, block -> MdBlockView(block, model, streaming = index >= stableBlocks.size) }
     }
 }
 
@@ -451,7 +453,7 @@ private fun MdBlockView(block: MdBlock, model: HighlightSource, streaming: Boole
             Box(Modifier.width(3.dp).fillMaxHeight().background(MaterialTheme.colorScheme.outlineVariant))
             CompositionLocalProvider(LocalBlockPress provides null) { MarkdownBlocks(block.blocks, model, Modifier.padding(start = 8.dp).weight(1f), streaming) }
         }
-        is MdBlock.Code -> Box(Modifier.blockPress("code block") { plainBlock(block) }) { CodeBlock(block.code, block.language, model, streaming) }
+        is MdBlock.Code -> Box(Modifier.blockPress("code block") { plainBlock(block) }) { CodeBlock(block.code, block.language, model, streaming, block.search) }
         MdBlock.Rule -> HorizontalDivider()
         is MdBlock.Table -> Box(Modifier.blockPress("table") { plainBlock(block) }) { MarkdownTable(block.rows) }
     }
@@ -526,7 +528,7 @@ internal fun ScrollMoreHint(scroll: androidx.compose.foundation.ScrollState, mod
 internal const val CODE_BLOCK_TAG = "code-block"
 
 @Composable
-internal fun CodeBlock(code: String, language: String?, model: HighlightSource, streaming: Boolean = false) {
+internal fun CodeBlock(code: String, language: String?, model: HighlightSource, streaming: Boolean = false, search: List<AnnotatedString.Range<SpanStyle>> = emptyList()) {
     @Suppress("DEPRECATION") val clipboard = LocalClipboardManager.current
     val latestCode by rememberUpdatedState(code)
     val latestStreaming by rememberUpdatedState(streaming)
@@ -543,7 +545,12 @@ internal fun CodeBlock(code: String, language: String?, model: HighlightSource, 
     }
     val style = tokenStyle()
     // Spans index the exact code the core highlighted; only the trailing newline is dropped for display.
-    val text = remember(code, spans, style) { highlighted(code, spans?.value.orEmpty(), style).let { if (code.endsWith("\n")) it.subSequence(0, code.length - 1) else it } }
+    val text = remember(code, spans, style, search) {
+        val builder = AnnotatedString.Builder(highlighted(code, spans?.value.orEmpty(), style))
+        search.forEach { builder.addStyle(it.item, it.start, it.end) }
+        val styled = builder.toAnnotatedString()
+        if (code.endsWith("\n")) styled.subSequence(0, code.length - 1) else styled
+    }
     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(VerdeColors.Background)
         .border(1.dp, VerdeColors.Border, RoundedCornerShape(8.dp)).testTag(CODE_BLOCK_TAG)) {
         Row(Modifier.fillMaxWidth().background(VerdeColors.PanelAlt).padding(start = 10.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -554,5 +561,20 @@ internal fun CodeBlock(code: String, language: String?, model: HighlightSource, 
         Text(text, Modifier.fillMaxWidth().horizontalEdgeFade(scroll, VerdeColors.Background).horizontalScroll(scroll)
             .padding(start = 10.dp, end = 10.dp, top = 8.dp, bottom = 10.dp),
             style = MaterialTheme.typography.bodySmall.copy(fontFamily = VerdeMono), softWrap = false)
+    }
+}
+
+private fun List<MdBlock>.withFind(find: FindHighlight?): List<MdBlock> =
+    if (find == null) this else searchBlocks(this, FindHighlighter(find))
+
+private fun searchBlocks(blocks: List<MdBlock>, highlight: FindHighlighter): List<MdBlock> = blocks.map { block ->
+    when (block) {
+        is MdBlock.Paragraph -> block.copy(text = highlight.apply(block.text))
+        is MdBlock.Heading -> block.copy(text = highlight.apply(block.text))
+        is MdBlock.Bullets -> block.copy(items = block.items.map { searchBlocks(it, highlight) })
+        is MdBlock.Quote -> block.copy(blocks = searchBlocks(block.blocks, highlight))
+        is MdBlock.Table -> block.copy(rows = block.rows.map { it.map(highlight::apply) })
+        is MdBlock.Code -> block.copy(search = highlight.apply(AnnotatedString(block.code)).spanStyles)
+        MdBlock.Rule -> block
     }
 }

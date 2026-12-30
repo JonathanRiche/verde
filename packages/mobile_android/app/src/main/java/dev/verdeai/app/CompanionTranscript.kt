@@ -159,7 +159,7 @@ private fun CompactMessageRow(row: ChatRow, ctx: TranscriptContext) {
                 .padding(horizontal = 10.dp, vertical = 8.dp), horizontalAlignment = Alignment.End) {
                 quote()
                 if (selecting) selectPanel()
-                else if (row.body.isNotEmpty()) CompositionLocalProvider(LocalBlockPress provides pressBlock) {
+                else if (row.body.isNotEmpty()) CompositionLocalProvider(LocalBlockPress provides pressBlock, LocalFindHighlight provides LocalTranscriptFind.current.highlightFor(row)) {
                     MarkdownText(row.body, ctx.model, ctx.onCitation, onMention = ctx.onMention)
                 }
                 ReactionChips(row)
@@ -177,7 +177,7 @@ private fun CompactMessageRow(row: ChatRow, ctx: TranscriptContext) {
             .padding(horizontal = 10.dp, vertical = 8.dp)) {
             quote()
             if (selecting) selectPanel()
-            else if (row.body.isNotEmpty()) CompositionLocalProvider(LocalBlockPress provides pressBlock) {
+            else if (row.body.isNotEmpty()) CompositionLocalProvider(LocalBlockPress provides pressBlock, LocalFindHighlight provides LocalTranscriptFind.current.highlightFor(row)) {
                 MarkdownText(streamTail(row), ctx.model, ctx.onCitation, streaming = row.delivery == "streaming", onMention = ctx.onMention)
             }
             delivery?.let { Text(it, style = MaterialTheme.typography.labelSmall, color = VerdeColors.Subtle) }
@@ -199,7 +199,9 @@ private fun compactToolColor(row: ChatRow) = when {
 internal fun CompactToolRow(row: ChatRow, indent: Boolean = false) {
     @Suppress("DEPRECATION") val clipboard = LocalClipboardManager.current
     val disclosure = rememberDisclosure("tool:" + row.id, false)
-    val expanded = disclosure.expanded
+    val hit = LocalTranscriptFind.current.highlightFor(row)
+    val active = (hit?.activeMatch ?: 0) > 0
+    val expanded = disclosure.expanded || active
     Column(Modifier.fillMaxWidth().padding(start = if (indent) 12.dp else 0.dp)) {
         Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).then(disclosure.track)
             .clickable(onClickLabel = if (expanded) "Hide output" else "Show output") { disclosure.toggle() }
@@ -212,8 +214,8 @@ internal fun CompactToolRow(row: ChatRow, indent: Boolean = false) {
                 color = VerdeColors.Subtle, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         if (expanded) {
-            val (shown, truncated) = remember(row.body) { leadingLines(row.body, COMPACT_OUTPUT_LINES) }
-            Text(shown, Modifier.fillMaxWidth().background(VerdeColors.Panel, RoundedCornerShape(8.dp)).padding(8.dp),
+            val (shown, truncated) = remember(row.body, active) { if (active) row.body to false else leadingLines(row.body, COMPACT_OUTPUT_LINES) }
+            Text(remember(shown, hit) { FindHighlighter(hit).apply(AnnotatedString(shown)) }, Modifier.fillMaxWidth().background(VerdeColors.Panel, RoundedCornerShape(8.dp)).padding(8.dp),
                 style = MaterialTheme.typography.bodySmall.copy(fontFamily = VerdeMono), color = VerdeColors.Muted)
             Row {
                 if (truncated) Text("Showing the first $COMPACT_OUTPUT_LINES lines", Modifier.weight(1f).align(Alignment.CenterVertically),
@@ -230,7 +232,8 @@ private const val COMPACT_OUTPUT_LINES = 20
 private fun CompactToolGroupRow(item: TranscriptItem.ToolGroup, ctx: TranscriptContext) {
     val counts = remember(item.rows) { toolCounts(item.rows) }
     val disclosure = rememberGroupDisclosure(item)
-    val expanded = disclosure.expanded
+    val activeHit = LocalTranscriptFind.current?.active_message_id
+    val expanded = disclosure.expanded || item.rows.any { it.id == activeHit }
     val elapsed = ctx.turnStartedAt?.let { elapsedLabel(it, ctx.now) }
     val color = when { counts.failed > 0 -> MaterialTheme.colorScheme.error; counts.running > 0 -> MaterialTheme.colorScheme.primary; else -> VerdeColors.Subtle }
     Column(Modifier.fillMaxWidth()) {

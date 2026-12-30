@@ -111,6 +111,11 @@ struct TranscriptScreen: View {
             if adaptive.inlineGit {
                 ToolbarItem(placement: .topBarTrailing) { GitChatControls(browse: browse, workspace: workspaceID, thread: threadID, model: git) }
             }
+            if let model {
+                ToolbarItem(placement: .topBarTrailing) {
+                    ChatFindButton(open: model.openFind).disabled(model.thread == nil)
+                }
+            }
             ToolbarItem(placement: .topBarTrailing) {
                 ManageContainer(browse: browse) { manage in ThreadActions(workspace: workspaceID, thread: threadID, title: model?.thread?.thread.title ?? fallbackTitle ?? "Chat", manage: manage, git: git) }
             }
@@ -239,6 +244,7 @@ struct TranscriptBody: View {
     /// The Companion sheet's single-row composer.
     var compactComposer: CompactComposer? = nil
     var onAgents: (() -> Void)? = nil
+    @Environment(\.chatFindCovered) private var findCovered
     @Environment(\.adaptive) private var adaptive
     @Environment(\.routeHost) private var routeHost
     @Environment(\.openRoute) private var openRoute
@@ -257,6 +263,10 @@ struct TranscriptBody: View {
                 model.retry()
             }
             VStack(spacing: 0) {
+                if !findCovered, let find = model.thread?.find, find.active {
+                    ChatFindBar(find: find, focusRequest: model.findFocus, update: model.queryFind,
+                                step: model.stepFind, close: model.closeFind)
+                }
                 TimelineView(.periodic(from: .now, by: 30)) { context in
                     TranscriptBannerSlot(model: model, date: context.date, slim: false, retry: retryAll, hosts: onHosts)
                 }
@@ -268,10 +278,14 @@ struct TranscriptBody: View {
                         PlaceholderView(kind: placeholder, retry: retryAll)
                     } else {
                         TranscriptList(model: model, page: state.thread?.page, approval: state.thread?.approval, turn: state.turn,
-                                       background: state.thread?.background_tasks ?? [])
+                                       background: state.thread?.background_tasks ?? [], find: findCovered ? nil : state.thread?.find)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .onChange(of: findCovered, initial: true) { _, covered in
+                    if covered { model.closeFind() }
+                }
+                .onDisappear { model.closeFind() }
                 .background {
                     if compactComposer != nil { Color.clear.liveTranscriptAnchor() }
                 }
@@ -498,6 +512,9 @@ private struct TranscriptList: View {
     let turn: ChatTurn?
     /// Running background tasks, pinned above the composer (U1).
     var background: [ChatBackgroundTask] = []
+    var find: ChatFind? = nil
+    private var detached: Bool { page?.detached_from_tail == true }
+    private var findItem: String? { chatFindItemID(find?.active_message_id, in: model.items) }
 
     @State private var position: String?
     @State private var initialScrollComplete = false
@@ -530,6 +547,14 @@ private struct TranscriptList: View {
         ScrollViewReader { proxy in
             GeometryReader { outer in list(proxy: proxy, outer: outer) }
                 .onChange(of: model.browse.session?.questionContext, initial: true) { _, _ in revealQuestionContext() }
+                .onChange(of: findItem) { _, item in
+                    guard let item, position != item else { return }
+                    follow = false
+                    proxy.scrollTo(item, anchor: .center)
+                }
+                .onChange(of: detached) { old, current in
+                    if old && !current && follow { proxy.scrollTo(bottomID, anchor: .bottom) }
+                }
                 .onChange(of: model.items.count) { _, _ in revealQuestionContext() }
                 // Reply: a quote's source message, scrolled into the middle.
                 .onChange(of: model.revealRequest) { _, request in
@@ -541,7 +566,11 @@ private struct TranscriptList: View {
                     model.revealHandled()
                 }
         }
-        .onChange(of: position) { _, value in scrollMemory?.position = value }
+        .environment(\.transcriptFind, find)
+        .onChange(of: position) { _, value in
+            scrollMemory?.position = value
+            if detached, let value, model.items.suffix(2).contains(where: { $0.id == value }) { model.loadNewer() }
+        }
         .onChange(of: follow) { _, value in scrollMemory?.follow = value }
         // Ordinary chats pin the timer above the composer. Companion chats
         // have their own expandable status row in the transcript.
@@ -594,6 +623,7 @@ private struct TranscriptList: View {
     private func jumpToLatest(_ proxy: ScrollViewProxy) {
         follow = true
         showLatest = false
+        if detached { model.jumpToLatest(); return }
         withAnimation(reducedMotion || AppearanceSettings.shared.reducedMotion ? nil : .default) { proxy.scrollTo(bottomID, anchor: .bottom) }
     }
 
@@ -601,7 +631,7 @@ private struct TranscriptList: View {
         PageHeader(page: page, loadOlder: { model.loadOlder(force: true) }).id(headerID)
         let windows: [(from: Int64?, until: Int64?)?] = extras == nil ? [] : transcriptInsertWindows(items.map(transcriptItemTime))
         // R8: the running turn's tool rows fold into the live status row (finished turns keep their group).
-        let live: Set<String> = liveStatus == nil ? [] : liveToolItemIDs(items, turnActive: turn.map { activeTurn($0.status) } ?? false)
+        let live: Set<String> = liveStatus == nil || find?.active == true ? [] : liveToolItemIDs(items, turnActive: turn.map { activeTurn($0.status) } ?? false)
         let answers = resolvedQuestionsByItem(model.questions.cards, items: items, hidden: live)
         let today = Calendar.current.startOfDay(for: Date())
         ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
@@ -706,13 +736,13 @@ private struct TranscriptList: View {
                     // made its layout loop (I3-1). It only shows away from the newest output.
                     .overlay(alignment: .bottom) {
                         VStack(spacing: 0) {
-                            if showLatest { LatestStrip { jumpToLatest(proxy) } }
+                            if detached || showLatest { LatestStrip(detached: detached) { jumpToLatest(proxy) } }
                             // U1: running tasks above the composer; a tap shows the task's row.
                             BackgroundTasksBar(tasks: background) { task in showBackground(task, proxy) }
                                 .onGeometryChange(for: CGFloat.self) { ceil($0.size.height) } action: { height in
                                     guard height > 0 && abs(height - backgroundBarHeight) > 1 else { return }
                                     backgroundBarHeight = height
-                                    if follow { proxy.scrollTo(bottomID, anchor: .bottom) }
+                                    if follow && !detached { proxy.scrollTo(bottomID, anchor: .bottom) }
                                 }
                         }
                     }
@@ -747,12 +777,12 @@ private struct TranscriptList: View {
                     .onChange(of: outer.size.width) {
                         // Pass 16: a reader at the end (the companion panel opening, a sidebar) stays at
                         // the end once the rows reflow, even if the reflow briefly moved the offset.
-                        if follow || atBottom {
+                        if !detached && (follow || atBottom) {
                             follow = true
                             proxy.scrollTo(bottomID, anchor: .bottom)
                             Task { @MainActor in
                                 try? await Task.sleep(for: .milliseconds(250))
-                                if follow { proxy.scrollTo(bottomID, anchor: .bottom) }
+                                if follow && !detached { proxy.scrollTo(bottomID, anchor: .bottom) }
                             }
                         } else if let position { proxy.scrollTo(position, anchor: .top) }
                     }
@@ -771,7 +801,7 @@ private struct TranscriptList: View {
                         Task { @MainActor in
                             for delay in [300, 900] {
                                 try? await Task.sleep(for: .milliseconds(delay))
-                                if follow { proxy.scrollTo(bottomID, anchor: .bottom) }
+                                if follow && !detached { proxy.scrollTo(bottomID, anchor: .bottom) }
                             }
                         }
                     }
@@ -779,10 +809,10 @@ private struct TranscriptList: View {
                         // Your own message always brings the transcript to the new turn (I3-6).
                         if ownSendAtTail(items) && !follow { follow = true }
                         // `follow` still describes the layout before this change.
-                        if follow { proxy.scrollTo(bottomID, anchor: .bottom) }
+                        if follow && !detached { proxy.scrollTo(bottomID, anchor: .bottom) }
                     }
                     .modifier(TailFollower(follow: $follow, atBottom: $atBottom, output: tailKey(items),
-                                           nearTop: { model.loadOlder() }) { proxy.scrollTo(bottomID, anchor: .bottom) })
+                                           nearTop: { model.loadOlder() }) { if !detached { proxy.scrollTo(bottomID, anchor: .bottom) } })
 
                     ApprovalBanner(approval: approval, cardVisible: cardVisible, controller: model.approvals) {
                         guard let approval else { return }
@@ -804,13 +834,14 @@ private struct TranscriptList: View {
 
 /// "Latest" under the transcript while the reader is scrolled up; a tap follows the newest output.
 private struct LatestStrip: View {
+    var detached = false
     let jump: () -> Void
 
     var body: some View {
         Button(action: jump) {
             HStack(spacing: 6) {
                 Image(systemName: "arrow.down").font(.system(size: 12, weight: .semibold))
-                Text("Latest").font(VerdeTheme.ui(13, bold: true))
+                Text(detached ? "Viewing earlier messages · Jump to latest" : "Latest").font(VerdeTheme.ui(13, bold: true))
             }
             .foregroundStyle(VerdeTheme.accent)
             .frame(maxWidth: .infinity, minHeight: 44)
@@ -1065,19 +1096,21 @@ struct TranscriptRow: View {
     /// Today, for rows whose time says "3:05 PM" today and the date from tomorrow on.
     var day: Date? = nil
 
+    @Environment(\.transcriptFind) private var find
+
     var body: some View {
         let _ = RenderProbe.hit("TranscriptRow")
         switch item {
-        case .message(let row): MessageRow(row: row, model: model)
+        case .message(let row): MessageRow(row: row, model: model).environment(\.chatFindHighlight, find?.highlight(row.id))
         case .tool(let row): ToolCard(row: row, child: false, disclosure: model.disclosure, source: model)
         case .toolGroup(let rows, let subagent):
             ToolGroupCard(rows: rows, subagent: subagent, turnStartedAt: turnStartedAt, disclosure: model.disclosure, source: model)
-        case .think(let row): ThinkCard(row: row, model: model)
-        case .diff(let row): DiffCard(id: row.id, text: row.body, source: model, disclosure: model.disclosure)
+        case .think(let row): ThinkCard(row: row, model: model).environment(\.chatFindHighlight, find?.highlight(row.id))
+        case .diff(let row): DiffCard(id: row.id, text: row.body, source: model, disclosure: model.disclosure).environment(\.chatFindHighlight, find?.highlight(row.id))
         case .notice(let row):
             if row.author == "git" {
                 GitCommitNoticeCard(bodyText: row.body)
-            } else { NoticeRow(row: row, model: model) }
+            } else { NoticeRow(row: row, model: model).environment(\.chatFindHighlight, find?.highlight(row.id)) }
         case .usage(_, let usage): UsageCard(usage: usage)
         case .childNotification(let row, let notifications):
             // A batched delivery stacks its rows tightly in one container with thin dividers.
@@ -1097,7 +1130,7 @@ struct TranscriptRow: View {
             }
         case .approval(let approval): ApprovalCard(approval: approval, controller: model.approvals, disclosure: model.disclosure)
         case .background(let rows): BackgroundTaskCard(rows: rows, disclosure: model.disclosure)
-        case .routine(let row): RoutineRow(row: row, model: model)
+        case .routine(let row): RoutineRow(row: row, model: model).environment(\.chatFindHighlight, find?.highlight(row.id))
         case .decisionResolved(_, let resolved): DecisionResolvedRow(resolved: resolved)
         case .crewExchange(let exchange, let rows): CrewExchangeRow(exchange: exchange, rows: rows, model: model, turnStartedAt: turnStartedAt)
         }
@@ -1504,10 +1537,11 @@ private struct StatusDot: View {
 private struct ThinkCard: View {
     let row: ChatRow
     let model: TranscriptModel
+    @Environment(\.chatFindHighlight) private var findHighlight
 
     var body: some View {
         let key = "\(row.id):think"
-        let expanded = model.disclosure.flag(key)
+        let expanded = model.disclosure.flag(key) || (findHighlight?.activeMatch ?? 0) > 0
         VStack(alignment: .leading, spacing: 4) {
             Button { model.disclosure.toggle(key) } label: {
                 HStack(spacing: 6) {
@@ -1570,11 +1604,12 @@ private struct NoticeRow: View {
 private struct RoutineRow: View {
     let row: ChatRow
     let model: TranscriptModel
+    @Environment(\.chatFindHighlight) private var findHighlight
     @Environment(\.compactChat) private var compact
 
     var body: some View {
         let key = "\(row.id):routine"
-        let expanded = model.disclosure.flag(key)
+        let expanded = model.disclosure.flag(key) || (findHighlight?.activeMatch ?? 0) > 0
         let prompt = row.body.trimmingCharacters(in: .whitespacesAndNewlines)
         let label = routineLabel(row)
         VStack(alignment: .leading, spacing: 4) {
@@ -1595,7 +1630,7 @@ private struct RoutineRow: View {
             .accessibilityValue(prompt.isEmpty ? "" : (expanded ? "Expanded" : "Collapsed"))
             .accessibilityIdentifier("routine-row")
             if expanded && !prompt.isEmpty {
-                Text(prompt).font(VerdeTheme.ui(compact ? 13 : 14)).foregroundStyle(VerdeTheme.muted)
+                Text(findHighlight?.apply(AttributedString(prompt)) ?? AttributedString(prompt)).font(VerdeTheme.ui(compact ? 13 : 14)).foregroundStyle(VerdeTheme.muted)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 10).padding(.vertical, 8)

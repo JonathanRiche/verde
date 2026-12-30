@@ -107,19 +107,21 @@ internal fun CrewExchangeRow(item: TranscriptItem.CrewExchange, ctx: TranscriptC
     val time = routineTimeLabel(crewExchangeTime(item.rows), ctx.now)
     // Keyed by the turn: it stays open while the turn finishes and when older rows of it load.
     val disclosure = rememberDisclosure(item.key, false)
+    val active = LocalTranscriptFind.current?.active_message_id
+    val expanded = disclosure.expanded || item.rows.any { it.id == active }
     val shape = RoundedCornerShape(10.dp)
     Column(Modifier.fillMaxWidth().testTag("crew-exchange").clip(shape).background(VerdeColors.Panel).border(1.dp, VerdeColors.Border, shape)
-        .then(rememberGroupTab(disclosure.expanded))) {
+        .then(rememberGroupTab(expanded))) {
         Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).then(disclosure.track)
-            .clickable(role = Role.Button, onClickLabel = if (disclosure.expanded) "Collapse" else "Expand") { disclosure.toggle() }
-            .nameOnly(listOfNotNull("$from to $to", time).joinToString(", "), state = if (disclosure.expanded) "Expanded" else "Collapsed")
+            .clickable(role = Role.Button, onClickLabel = if (expanded) "Collapse" else "Expand") { disclosure.toggle() }
+            .nameOnly(listOfNotNull("$from to $to", time).joinToString(", "), state = if (expanded) "Expanded" else "Collapsed")
             .padding(start = 12.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("$from \u2192 $to", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, color = VerdeColors.Muted,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
             time?.let { Text(it, style = MaterialTheme.typography.labelSmall, color = VerdeColors.Subtle, maxLines = 1) }
-            Chevron(disclosure.expanded)
+            Chevron(expanded)
         }
-        if (disclosure.expanded) {
+        if (expanded) {
             val children = remember(item, companion) {
                 crewExchangeItems(item, companion?.let { ChatSender("companion", it.id, it.displayName) })
             }

@@ -1,6 +1,7 @@
 package dev.verdeai.app
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -66,6 +67,18 @@ internal fun DiffCard(id: String, body: String, source: DiffRenderSource, onOpen
     var fileLimit by rememberSaveable("$id:files") { mutableIntStateOf(DIFF_FILE_PAGE) }
     val colors = MaterialTheme.colorScheme
     val files = index?.value?.files
+    val find = LocalTranscriptFind.current.findHighlight(id)
+    val hits = remember(find, files, diffBody) {
+        var next = find
+        files.orEmpty().map { entry ->
+            val path = next
+            val record = if (path == null) null else diffBody.record(entry)
+            val patch = path?.after(entry.path)
+            next = patch?.after(record?.patch.orEmpty())
+            DiffFind(path, patch, path?.containsActive(entry.path) == true || patch?.containsActive(record?.patch.orEmpty()) == true)
+        }
+    }
+    val searchLimit = maxOf(fileLimit, hits.indexOfFirst { it.active } + 1)
     Column(Modifier.fillMaxWidth().border(1.dp, colors.outlineVariant, RoundedCornerShape(10.dp))
         .background(colors.surfaceContainerLow, RoundedCornerShape(10.dp)).testTag(DIFF_CARD)) {
         Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 8.dp, top = 4.dp), verticalAlignment = Alignment.CenterVertically,
@@ -88,12 +101,12 @@ internal fun DiffCard(id: String, body: String, source: DiffRenderSource, onOpen
         }
         if (note != null) Text(note, Modifier.padding(12.dp), style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
         if (files != null) {
-            files.take(fileLimit).forEachIndexed { i, entry ->
+            files.take(searchLimit).forEachIndexed { i, entry ->
                 if (i > 0) HorizontalDivider(color = colors.outlineVariant.copy(alpha = 0.5f))
-                DiffFileSection("$id:$i", entry, diffBody, source, wrap, defaultExpanded = files.size == 1, onOpenFile, onComment)
+                DiffFileSection("$id:$i", entry, diffBody, source, wrap, defaultExpanded = files.size == 1, onOpenFile, onComment, hits.getOrNull(i))
             }
-            if (files.size > fileLimit) {
-                val more = files.size - fileLimit
+            if (files.size > searchLimit) {
+                val more = files.size - searchLimit
                 TextButton(onClick = { fileLimit += DIFF_FILE_PAGE }, Modifier.padding(horizontal = 4.dp)) {
                     Text("Show ${minOf(more, DIFF_FILE_PAGE)} more files · $more hidden")
                 }
@@ -114,25 +127,26 @@ private fun DiffCounts(added: ULong, removed: ULong) {
 
 @Composable
 private fun DiffFileSection(key: String, entry: DiffIndexEntry, body: DiffBody, source: DiffRenderSource, wrap: Boolean, defaultExpanded: Boolean,
-                            onOpenFile: ((FileCitation) -> Unit)?, onComment: ((DiffIndexEntry) -> Unit)?) {
-    var expanded by rememberSaveable("$key:open") { mutableStateOf(defaultExpanded) }
+                            onOpenFile: ((FileCitation) -> Unit)?, onComment: ((DiffIndexEntry) -> Unit)?, hit: DiffFind?) {
+    var opened by rememberSaveable("$key:open") { mutableStateOf(defaultExpanded) }
+    val expanded = opened || hit?.active == true
     val colors = MaterialTheme.colorScheme
     Column(Modifier.fillMaxWidth()) {
-        Row(Modifier.fillMaxWidth().clickable(onClickLabel = if (expanded) "Collapse ${entry.path}" else "Expand ${entry.path}") { expanded = !expanded }
+        Row(Modifier.fillMaxWidth().clickable(onClickLabel = if (expanded) "Collapse ${entry.path}" else "Expand ${entry.path}") { opened = !opened }
             .padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(if (expanded) "▾" else "▸", color = colors.onSurfaceVariant)
-            Text(entry.path, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall.copy(fontFamily = VerdeMono),
+            Text(FindHighlighter(hit?.path).apply(AnnotatedString(entry.path)), Modifier.weight(1f), style = MaterialTheme.typography.bodySmall.copy(fontFamily = VerdeMono),
                 maxLines = 1, overflow = TextOverflow.StartEllipsis)
             DiffCounts(entry.additions, entry.deletions)
         }
-        if (expanded) DiffFileBody(key, entry, body, source, wrap, onOpenFile, onComment)
+        if (expanded) DiffFileBody(key, entry, body, source, wrap, onOpenFile, onComment, hit)
     }
 }
 
 @Composable
 private fun DiffFileBody(key: String, entry: DiffIndexEntry, body: DiffBody, source: DiffRenderSource, wrap: Boolean,
-                         onOpenFile: ((FileCitation) -> Unit)?, onComment: ((DiffIndexEntry) -> Unit)?) {
+                         onOpenFile: ((FileCitation) -> Unit)?, onComment: ((DiffIndexEntry) -> Unit)?, hit: DiffFind?) {
     @Suppress("DEPRECATION") val clipboard = LocalClipboardManager.current
     val record by produceState<DiffRecord?>(null, entry, body) { value = withContext(Dispatchers.Default) { body.record(entry) } }
     val render by produceState<DiffFileRender?>(null, record) {
@@ -156,6 +170,17 @@ private fun DiffFileBody(key: String, entry: DiffIndexEntry, body: DiffBody, sou
         if (onOpenFile != null && !(parsed?.model?.binary == true && viewerKind(entry.path) == ViewerKind.Text)) TextButton(onClick = {
             onOpenFile(FileCitation(entry.path, parsed?.model?.let(::firstNewLine)))
         }) { Text("Open file") }
+    }
+    val patchHit = hit?.patch
+    if (patch != null && patchHit != null && patchHit.containsActive(patch)) {
+        val styled = remember(patch, patchHit) { FindHighlighter(patchHit).apply(AnnotatedString(patch)) }
+        val range = remember(patch, patchHit) { patchHit.activeExcerpt(patch) }
+        SelectionContainer {
+            Text(styled.subSequence(range.first, range.last + 1),
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp).testTag(DIFF_LINES),
+                style = diffTextStyle(), softWrap = false)
+        }
+        return
     }
     when (val r = render) {
         null -> Text("Rendering…", Modifier.padding(horizontal = 12.dp, vertical = 6.dp), style = MaterialTheme.typography.bodySmall,
@@ -377,4 +402,14 @@ private fun DiffFullScreen(path: String, model: DiffFileModel, initialWrap: Bool
 internal fun firstNewLine(model: DiffFileModel): ULong? {
     val rows = model.hunks.asSequence().flatMap { it.rows }
     return rows.firstOrNull { it.kind == "add" && it.newLine != null }?.newLine ?: rows.firstNotNullOfOrNull { it.newLine }
+}
+
+private data class DiffFind(val path: FindHighlight?, val patch: FindHighlight?, val active: Boolean)
+
+private fun FindHighlight.activeExcerpt(text: String): IntRange {
+    val hit = findRanges(text, query, caseSensitive, scanLimit - preceding).getOrNull(activeMatch - preceding - 1)
+        ?: return text.indices
+    val start = text.lastIndexOf('\n', (hit.first - 2_000).coerceAtLeast(0)).let { if (it < 0) 0 else it + 1 }
+    val end = text.indexOf('\n', (hit.last + 2_000).coerceAtMost(text.length)).let { if (it < 0) text.length else it }
+    return start until end
 }

@@ -220,6 +220,11 @@ internal fun CompanionSheet(
     // In the sidebar's slot the way back to the chat list is one tap: closing Moss restores it.
     val onChats = onDismiss.takeIf { placement == MossPlacement.SidebarSlot }
     val onClose = onDismiss.takeIf { placement == MossPlacement.ThirdPane }
+    var findFocus by remember(transcript) { mutableIntStateOf(0) }
+    val findFlow = remember(transcript) { transcript?.state?.map { it.thread?.find }?.distinctUntilChanged() }
+    val find = findFlow?.collectAsState(initial = null)?.value
+    val covered = LocalAppLocked.current
+    val openFind: (() -> Unit)? = transcript?.let { chat -> { chat.openFind(); findFocus += 1 } }
     val panel: @Composable ColumnScope.() -> Unit = panel@{
             if (active == null) {
                 if (inPane) CompanionPaneControls(onChats, onClose)
@@ -232,58 +237,62 @@ internal fun CompanionSheet(
             val shownStrip = shownPanel(strip, snapshot)
             // S32: the pills under the header carry the counts; the header doesn't repeat them.
             val pillsShown = snapshot.needKeys.isNotEmpty() || snapshot.failed > 0 || activitySummary(snapshot.activity.map { it.status }) != null
-            CompanionHeader(active, state.companions, pose, handoff ?: companionHeaderSuffix(snapshot.pulse.needsYou, snapshot.pulse.running).takeIf { !pillsShown },
-                enabled = state.view?.can_edit == true && !state.saving,
-                // The status count toggles the panel it summarizes.
-                onSuffix = if (handoff == null) headerPanel(snapshot)?.let { panel -> { strip = if (shownStrip != null) null else panel } } else null,
-                suffixExpanded = shownStrip != null,
-                onNewConversation = { confirmNew = true },
-                onNewCompanion = if ((state.companions?.size ?: 0) < MAX_COMPANIONS) ({ newCompanion = true; settings = true }) else null,
-                onSwitch = companion::switchTo, onSettings = { settings = true }, onActivity = onActivity, onHideBubble = onHideBubble,
-                liveActive = liveUi?.active == true,
-                // A11-3: a voice notice goes in the same frame Live starts, before "Connecting…" shows.
-                onLive = if (live != null && liveSupported) ({ voice?.clearError(); transcript?.composer?.clearNotice(); onLive() }) else null,
-                onChats = onChats, onClose = onClose, scheduledButton = !inPane,
-                // Hosts without scheduled tasks hide the entry; the count appears once the list loads.
-                onScheduled = if (schedules.view?.supported != false) ({ scheduled = true }) else null,
-                scheduledCount = schedules.enabledCount.takeIf { schedules.loaded },
-                avatarRing = headerRing)
-            // F4: Back closes an open needs-you / running list before it closes the companion.
-            BackHandler(enabled = shownStrip != null) { strip = null }
-            SummaryStrip(snapshot, workspaces, shownStrip, { strip = it }, onOpenPane, onOpenChat)
-            // S9: a failed call explains itself here and offers its repair; it goes away with the sheet.
-            if (live != null && liveUi?.phase == LivePhase.Failed) LiveFailureCard(liveUi,
-                onSettings = { live.dismissError(); settingsForLive = true; settings = true }, onRetry = onLive, onClose = live::dismissError)
-            HorizontalDivider(thickness = androidx.compose.ui.unit.Dp.Hairline, color = VerdeColors.Border)
-            Box(Modifier.weight(1f).fillMaxWidth()) {
-                val liveName = active.name.ifBlank { "your companion" }
-                // The call bar (LiveOverModal, above) controls Live and shows a failed call's reason; its
-                // companion, dots or captions open this full view with big captions instead of the conversation.
-                val liveFull = live != null && liveUi?.active == true && liveExpanded
-                when {
-                    liveFull && live != null -> LivePanel(live, liveName, onCollapse = { onLiveExpanded(false) })
-                    transcript != null -> {
-                        val knownThreads = remember(workspaces, active.workspace_id) {
-                            workspaces.find { it.workspace_id == active.workspace_id }?.threads.orEmpty() +
-                                workspaces.filter { it.workspace_id != active.workspace_id }.flatMap { it.threads }
+            Column(Modifier.fillMaxSize().chatFindKeys(find?.active == true, { openFind?.invoke() },
+                { transcript?.closeFind() }, enabled = !inPane && !covered && transcript != null)) {
+                CompanionHeader(active, state.companions, pose, handoff ?: companionHeaderSuffix(snapshot.pulse.needsYou, snapshot.pulse.running).takeIf { !pillsShown },
+                    enabled = state.view?.can_edit == true && !state.saving,
+                    // The status count toggles the panel it summarizes.
+                    onSuffix = if (handoff == null) headerPanel(snapshot)?.let { panel -> { strip = if (shownStrip != null) null else panel } } else null,
+                    suffixExpanded = shownStrip != null,
+                    onNewConversation = { confirmNew = true },
+                    onNewCompanion = if ((state.companions?.size ?: 0) < MAX_COMPANIONS) ({ newCompanion = true; settings = true }) else null,
+                    onSwitch = companion::switchTo, onSettings = { settings = true }, onActivity = onActivity, onHideBubble = onHideBubble,
+                    liveActive = liveUi?.active == true,
+                    // A11-3: a voice notice goes in the same frame Live starts, before "Connecting…" shows.
+                    onLive = if (live != null && liveSupported) ({ voice?.clearError(); transcript?.composer?.clearNotice(); onLive() }) else null,
+                    onChats = onChats, onClose = onClose, scheduledButton = !inPane,
+                    // Hosts without scheduled tasks hide the entry; the count appears once the list loads.
+                    onScheduled = if (schedules.view?.supported != false) ({ scheduled = true }) else null,
+                    scheduledCount = schedules.enabledCount.takeIf { schedules.loaded },
+                    avatarRing = headerRing, onFind = openFind)
+                // F4: Back closes an open needs-you / running list before it closes the companion.
+                BackHandler(enabled = shownStrip != null) { strip = null }
+                SummaryStrip(snapshot, workspaces, shownStrip, { strip = it }, onOpenPane, onOpenChat)
+                // S9: a failed call explains itself here and offers its repair; it goes away with the sheet.
+                if (live != null && liveUi?.phase == LivePhase.Failed) LiveFailureCard(liveUi,
+                    onSettings = { live.dismissError(); settingsForLive = true; settings = true }, onRetry = onLive, onClose = live::dismissError)
+                HorizontalDivider(thickness = androidx.compose.ui.unit.Dp.Hairline, color = VerdeColors.Border)
+                if (transcript != null) CoreChatFindBar(transcript, find, findFocus)
+                Box(Modifier.weight(1f).fillMaxWidth()) {
+                    val liveName = active.name.ifBlank { "your companion" }
+                    // The call bar (LiveOverModal, above) controls Live and shows a failed call's reason; its
+                    // companion, dots or captions open this full view with big captions instead of the conversation.
+                    val liveFull = live != null && liveUi?.active == true && liveExpanded
+                    when {
+                        liveFull && live != null -> LivePanel(live, liveName, onCollapse = { onLiveExpanded(false) })
+                        transcript != null -> {
+                            val knownThreads = remember(workspaces, active.workspace_id) {
+                                workspaces.find { it.workspace_id == active.workspace_id }?.threads.orEmpty() +
+                                    workspaces.filter { it.workspace_id != active.workspace_id }.flatMap { it.threads }
+                            }
+                            CompanionConversation(transcript, active, knownThreads, voice, onBrain = { brainOnly = true },
+                                onSelection = { choice, picked -> companion.persistBrain(active, choice, transcript.composer.takeIf { picked }) },
+                                onCitation = { onCitation(active.workspace_id, it) },
+                                onMention = onMention,
+                                onOpenThread = { childId -> onOpenChat(knownThreads.find { it.thread_id == childId }?.workspace_id ?: active.workspace_id, childId) },
+                                onRetry = { browse.refresh(); companion.refresh(); transcript.retry() },
+                                crew = activeCrew,
+                                onOpenCrewChat = onOpenChat,
+                                workspaceLabels = remember(workspaces) { workspaceLabels(workspaces) })
                         }
-                        CompanionConversation(transcript, active, knownThreads, voice, onBrain = { brainOnly = true },
-                            onSelection = { choice, picked -> companion.persistBrain(active, choice, transcript.composer.takeIf { picked }) },
-                            onCitation = { onCitation(active.workspace_id, it) },
-                            onMention = onMention,
-                            onOpenThread = { childId -> onOpenChat(knownThreads.find { it.thread_id == childId }?.workspace_id ?: active.workspace_id, childId) },
-                            onRetry = { browse.refresh(); companion.refresh(); transcript.retry() },
-                            crew = activeCrew,
-                            onOpenCrewChat = onOpenChat,
-                            workspaceLabels = remember(workspaces) { workspaceLabels(workspaces) })
+                        state.view?.can_edit != true -> Centered {
+                            val label = browseState.row?.saved?.label ?: browseState.host?.label
+                            Text(if (label != null) "Can't reach $label." else "${active.displayName} will be ready when the host is reachable.")
+                            Button(onClick = { browse.refresh(); companion.refresh() }, shape = MaterialTheme.shapes.small) { Text("Retry") }
+                        }
+                        // The daemon creates the thread with the companion; it shows once it has synced.
+                        else -> Centered { CircularProgressIndicator(); Text("Waking ${active.displayName}…") }
                     }
-                    state.view?.can_edit != true -> Centered {
-                        val label = browseState.row?.saved?.label ?: browseState.host?.label
-                        Text(if (label != null) "Can't reach $label." else "${active.displayName} will be ready when the host is reachable.")
-                        Button(onClick = { browse.refresh(); companion.refresh() }, shape = MaterialTheme.shapes.small) { Text("Retry") }
-                    }
-                    // The daemon creates the thread with the companion; it shows once it has synced.
-                    else -> Centered { CircularProgressIndicator(); Text("Waking ${active.displayName}…") }
                 }
             }
     }
@@ -293,8 +302,10 @@ internal fun CompanionSheet(
         // Keyboard users land in the pane they opened, and Escape closes it.
         LaunchedEffect(focus) { focus.requestFocus() }
         Column(Modifier.fillMaxSize().testTag(COMPANION_PANE)
+            .chatFindKeys(find?.active == true, { openFind?.invoke() }, { transcript?.closeFind() },
+                enabled = !covered && transcript != null)
             .onKeyEvent { event ->
-                val escape = event.key == Key.Escape && event.type == KeyEventType.KeyUp
+                val escape = event.key == Key.Escape && event.type == KeyEventType.KeyDown
                 if (escape) onDismiss()
                 escape
             }
@@ -402,7 +413,7 @@ internal fun CompanionHeader(active: CompanionEntry, companions: List<CompanionE
     liveActive: Boolean = false, onLive: (() -> Unit)? = null, onNewConversation: (() -> Unit)? = null, onNewCompanion: (() -> Unit)? = null,
     onSuffix: (() -> Unit)? = null, suffixExpanded: Boolean = false, onScheduled: (() -> Unit)? = null, scheduledCount: Int? = null,
     onChats: (() -> Unit)? = null, onClose: (() -> Unit)? = null, scheduledButton: Boolean = true,
-    avatarRing: CompanionAvatarRing = CompanionAvatarRing.`none`) {
+    avatarRing: CompanionAvatarRing = CompanionAvatarRing.`none`, onFind: (() -> Unit)? = null) {
     val context = LocalContext.current
     val reduced = remember(context) { reducedMotion(context) }
     val look = active.avatarLook
@@ -431,6 +442,7 @@ internal fun CompanionHeader(active: CompanionEntry, companions: List<CompanionE
                     .wrapContentHeight(Alignment.CenterVertically).nameOnly(suffix, selected = suffixExpanded) else Modifier),
                 style = MaterialTheme.typography.bodySmall, color = suffixColor)
         }
+        onFind?.let { ChatFindButton(it) }
         // Tight in a pane; the menu below always has it.
         if (scheduledButton) onScheduled?.let { ScheduledButton(scheduledCount, it) }
         onLive?.let { LiveButton(liveActive, it) }
@@ -604,7 +616,7 @@ internal fun CompanionConversation(model: TranscriptModel, active: CompanionEntr
     val now = rememberNow(state.turn?.started_at_ms != null)
     val context = TranscriptContext(model, now, onCitation, state.turn?.started_at_ms, threads, onOpenThread, onMention = onMention)
     val jump = remember { TranscriptJump() }
-    val items = live.items.map { item ->
+    val items = (if (state.thread?.find?.active == true) merged else live.items).map { item ->
         if (item !is TranscriptItem.Working) item
         else TranscriptItem.Extra("live-status") {
             CompanionLiveStatus(active, liveStatusLabel(item, live.hidden + merged.filterIsInstance<TranscriptItem.CrewExchange>()), live.hidden, context,

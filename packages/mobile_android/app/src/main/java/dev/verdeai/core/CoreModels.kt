@@ -346,6 +346,31 @@ data class ChatPage(
     val `has_older`: Boolean,
     val `cursor`: String?,
     val `loading`: Boolean,
+    val `has_newer`: Boolean = false,
+    val `newer_cursor`: String? = null,
+    val `detached_from_tail`: Boolean = false,
+)
+
+@Serializable
+data class ChatFindMatch(
+    val `message_id`: String,
+    val `match_count`: Long,
+)
+
+@Serializable
+data class ChatFind(
+    val `active`: Boolean,
+    val `query`: String,
+    val `case_sensitive`: Boolean,
+    val `include_tools`: Boolean,
+    val `loading`: Boolean,
+    val `loaded_only`: Boolean,
+    val `capped`: Boolean,
+    val `total_occurrences`: Long,
+    val `active_occurrence_index`: Long,
+    val `active_message_id`: String?,
+    val `active_match_in_message`: Long,
+    val `matches`: List<ChatFindMatch>,
 )
 
 @Serializable
@@ -413,6 +438,7 @@ data class ChatThreadView(
     val `error`: LocalError?,
     val `background_tasks`: List<ChatBackgroundTask> = emptyList(),
     val `orchestration`: ChatOrchestration? = null,
+    val `find`: ChatFind? = null,
 )
 
 @Serializable
@@ -917,6 +943,76 @@ data class EventTerminalCreate(
 @Serializable
 @SerialName("thread_open")
 data class EventThreadOpen(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `workspace_id`: String,
+    val `thread_id`: String,
+) : Event()
+
+@Serializable
+@SerialName("chat_find_open")
+data class EventChatFindOpen(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `workspace_id`: String,
+    val `thread_id`: String,
+) : Event()
+
+@Serializable
+@SerialName("chat_find_query")
+data class EventChatFindQuery(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `workspace_id`: String,
+    val `thread_id`: String,
+    val `query`: String,
+    val `case_sensitive`: Boolean = false,
+    val `include_tools`: Boolean = false,
+) : Event()
+
+@Serializable
+@SerialName("chat_find_step")
+data class EventChatFindStep(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `workspace_id`: String,
+    val `thread_id`: String,
+    val `direction`: String,
+) : Event()
+
+@Serializable
+@SerialName("chat_find_close")
+data class EventChatFindClose(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `workspace_id`: String,
+    val `thread_id`: String,
+) : Event()
+
+@Serializable
+@SerialName("thread_load_newer")
+data class EventThreadLoadNewer(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `workspace_id`: String,
+    val `thread_id`: String,
+) : Event()
+
+@Serializable
+@SerialName("jump_to_latest")
+data class EventJumpToLatest(
     val `api_version`: Long = 1,
     val `now_ms`: Long,
     val `wall_time_ms`: Long,

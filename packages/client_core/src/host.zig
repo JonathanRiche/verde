@@ -366,6 +366,32 @@ pub const Transaction = struct {
         try append(Pending, self.allocator(), &self.state.pending, .{ .id = id, .generation = self.state.generation, .kind = .timer, .deadline = deadline, .purpose = purpose });
     }
 
+    pub fn cancelTimer(self: *Transaction, purpose: []const u8) ApiError!void {
+        for (self.state.pending, 0..) |pending, i| {
+            if (pending.kind != .timer or !eq(pending.purpose, purpose)) continue;
+            _ = try self.emit("cancel_timer", .{ .timer_id = pending.id });
+            return self.remove(i);
+        }
+    }
+
+    pub fn cancelRpc(self: *Transaction, id: u64) ApiError!void {
+        const calls = self.state.rpc.calls;
+        for (calls, 0..) |call, i| {
+            if (call.id != id) continue;
+            for (self.state.pending, 0..) |pending, j| {
+                if (pending.kind != .http or !eq(pending.id, call.effect_id)) continue;
+                _ = try self.emit("http_cancel", .{ .request_id = pending.id });
+                try self.remove(j);
+                break;
+            }
+            const rest = try self.allocator().alloc(rpc.Call, calls.len - 1);
+            @memcpy(rest[0..i], calls[0..i]);
+            @memcpy(rest[i..], calls[i + 1 ..]);
+            self.state.rpc.calls = rest;
+            return;
+        }
+    }
+
     pub fn invalidateTransport(self: *Transaction) ApiError!void {
         if (self.state.generation == std.math.maxInt(u64)) return error.ResourceLimit;
         try rpc.invalidate(self);
@@ -986,7 +1012,7 @@ fn append(comptime T: type, a: A, slice: *[]const T, item: T) ApiError!void {
     next[slice.len] = item;
     slice.* = next;
 }
-const intents = [_][]const u8{ "git_status_refresh", "git_push", "git_retry", "git_summary_refresh", "git_review_open", "git_message_generate", "git_commit", "git_pull_push", "git_config_set", "git_pr_prepare", "git_pr_message", "git_pr_create", "git_pr_close", "sign_out", "forget_host", "pair", "trust_decision", "retry_connection", "question_list", "question_answer", "chat_react", "chat_watch", "focus", "thread_open", "thread_load_older", "history_search", "history_load_more", "draft_set", "composer_select", "composer_reply", "send", "turn_cancel", "turn_ask_again", "followup_submit", "followup_retry", "followup_send_again", "followup_dismiss", "followup_pull_back", "followup_cancel", "approval_decide", "approval_text", "shell_prepare", "shell_confirm", "slash_search", "slash_run", "mention_search", "terminal_create", "terminal_attach", "terminal_detach", "terminal_input", "terminal_resize", "terminal_kill", "push_register", "thread_rename", "thread_pin", "thread_review", "thread_close", "thread_sync", "thread_create", "new_chat_select", "links_open", "workspace_create", "workspace_rename", "workspace_identity", "workspace_archive", "workspace_close", "directory_list", "file_open", "download_start", "download_retry", "download_cancel", "download_dismiss", "workspace_files_list", "workspace_file_read", "workspace_preview_close", "workspace_changes_open", "workspace_changes_close", "workspace_file_patch", "workspace_file_save", "companion_refresh", "companion_create", "companion_update", "companion_delete", "companion_set_active", "companion_new_conversation", "companion_activity_refresh", "companion_memory_refresh", "companion_needs_you_refresh", "companion_crew_index_refresh", "companion_memory_write", "companion_memory_undo", "companion_skills_refresh", "companion_skill_open", "companion_skill_write", "companion_skill_remove", "companion_files_refresh", "companion_files_more", "companion_routine_resolve", "companion_access_resolve", "companion_self_change_resolve", "companion_decision_update", "companion_ask", "companion_rules_load", "companion_rule_upsert", "companion_rule_delete", "companion_commitments_load", "companion_commitment_update", "companion_change_load", "companion_crew_refresh", "companion_transcript_save", "companion_brain_switch", "schedule_refresh", "schedule_create", "schedule_update", "schedule_delete", "schedule_run", "voice_providers_refresh", "voice_provider_configure", "voice_session_create", "voice_request_submit", "voice_request_cancel", "attachment_fetch", "attachment_release", "skill_open", "skill_close", "peer_intro_status", "peer_intro_grant", "peer_intro_accept", "peer_intro_clear_grant" };
+const intents = [_][]const u8{ "git_status_refresh", "git_push", "git_retry", "git_summary_refresh", "git_review_open", "git_message_generate", "git_commit", "git_pull_push", "git_config_set", "git_pr_prepare", "git_pr_message", "git_pr_create", "git_pr_close", "sign_out", "forget_host", "pair", "trust_decision", "retry_connection", "question_list", "question_answer", "chat_react", "chat_watch", "focus", "thread_open", "thread_load_older", "thread_load_newer", "jump_to_latest", "chat_find_open", "chat_find_query", "chat_find_step", "chat_find_close", "history_search", "history_load_more", "draft_set", "composer_select", "composer_reply", "send", "turn_cancel", "turn_ask_again", "followup_submit", "followup_retry", "followup_send_again", "followup_dismiss", "followup_pull_back", "followup_cancel", "approval_decide", "approval_text", "shell_prepare", "shell_confirm", "slash_search", "slash_run", "mention_search", "terminal_create", "terminal_attach", "terminal_detach", "terminal_input", "terminal_resize", "terminal_kill", "push_register", "thread_rename", "thread_pin", "thread_review", "thread_close", "thread_sync", "thread_create", "new_chat_select", "links_open", "workspace_create", "workspace_rename", "workspace_identity", "workspace_archive", "workspace_close", "directory_list", "file_open", "download_start", "download_retry", "download_cancel", "download_dismiss", "workspace_files_list", "workspace_file_read", "workspace_preview_close", "workspace_changes_open", "workspace_changes_close", "workspace_file_patch", "workspace_file_save", "companion_refresh", "companion_create", "companion_update", "companion_delete", "companion_set_active", "companion_new_conversation", "companion_activity_refresh", "companion_memory_refresh", "companion_needs_you_refresh", "companion_crew_index_refresh", "companion_memory_write", "companion_memory_undo", "companion_skills_refresh", "companion_skill_open", "companion_skill_write", "companion_skill_remove", "companion_files_refresh", "companion_files_more", "companion_routine_resolve", "companion_access_resolve", "companion_self_change_resolve", "companion_decision_update", "companion_ask", "companion_rules_load", "companion_rule_upsert", "companion_rule_delete", "companion_commitments_load", "companion_commitment_update", "companion_change_load", "companion_crew_refresh", "companion_transcript_save", "companion_brain_switch", "schedule_refresh", "schedule_create", "schedule_update", "schedule_delete", "schedule_run", "voice_providers_refresh", "voice_provider_configure", "voice_session_create", "voice_request_submit", "voice_request_cancel", "attachment_fetch", "attachment_release", "skill_open", "skill_close", "peer_intro_status", "peer_intro_grant", "peer_intro_accept", "peer_intro_clear_grant" };
 fn isIntent(tag: []const u8) bool {
     for (intents) |intent| if (eq(tag, intent)) return true;
     return false;
@@ -1050,6 +1076,12 @@ fn validateIntent(a: A, tag: []const u8, event: V) ApiError!void {
     } else if (!eq(tag, "retry_connection") and !eq(tag, "history_load_more")) {
         _ = try string(event, "workspace_id");
         _ = try string(event, "thread_id");
+        if (eq(tag, "chat_find_query")) {
+            _ = try decode(struct { query: []const u8, case_sensitive: bool = false, include_tools: bool = false }, a, event);
+        }
+        if (eq(tag, "chat_find_step")) {
+            _ = try decode(struct { direction: enum { older, newer } }, a, event);
+        }
         if (eq(tag, "draft_set")) {
             _ = try decode(struct { text: []const u8, attachments: []const struct { local_id: []const u8, name: []const u8, mime: []const u8, byte_size: []const u8, bytes_base64: []const u8 } }, a, event);
         }
@@ -1128,7 +1160,10 @@ fn receiptField(context: []const u8, key: []const u8, top: bool) bool {
         if (eq(context, "chat_react")) break :blk "workspace_id thread_id message_id emoji on";
         if (eq(context, "focus")) break :blk "workspace_id thread_id terminal_id";
         if (eq(context, "thread_open")) break :blk "workspace_id thread_id";
-        if (eq(context, "thread_load_older")) break :blk "workspace_id thread_id";
+        if (eq(context, "thread_load_older") or eq(context, "thread_load_newer") or eq(context, "jump_to_latest") or
+            eq(context, "chat_find_open") or eq(context, "chat_find_close")) break :blk "workspace_id thread_id";
+        if (eq(context, "chat_find_query")) break :blk "workspace_id thread_id query case_sensitive include_tools";
+        if (eq(context, "chat_find_step")) break :blk "workspace_id thread_id direction";
         if (eq(context, "history_search")) break :blk "query workspace_id";
         if (eq(context, "history_load_more")) break :blk "";
         if (eq(context, "draft_set")) break :blk "workspace_id thread_id text attachments";

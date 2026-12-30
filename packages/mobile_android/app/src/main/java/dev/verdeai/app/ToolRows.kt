@@ -324,7 +324,9 @@ internal fun ToolRow(row: ChatRow, child: Boolean, onOpenSubagent: ((String) -> 
         return
     }
     val display = remember(row) { toolDisplay(row) }
+    val hit = LocalTranscriptFind.current.highlightFor(row)
     val disclosure = rememberDisclosure("tool:" + row.id, false)
+    val expanded = disclosure.expanded || (hit?.activeMatch ?: 0) > 0
     val colors = MaterialTheme.colorScheme
     val failed = commandFailed(row)
     val shape = RoundedCornerShape(10.dp)
@@ -338,10 +340,10 @@ internal fun ToolRow(row: ChatRow, child: Boolean, onOpenSubagent: ((String) -> 
         // its own target (outside the cleared subtree) so it stays reachable by TalkBack and Tab.
         Box(Modifier.fillMaxWidth()) {
         Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).then(disclosure.track)
-            .clickable(role = Role.Button, onClickLabel = if (disclosure.expanded) "Collapse" else "Expand") { disclosure.toggle() }
+            .clickable(role = Role.Button, onClickLabel = if (expanded) "Collapse" else "Expand") { disclosure.toggle() }
             .clearAndSetSemantics {
                 contentDescription = toolRowLabel(display, row)
-                stateDescription = if (disclosure.expanded) "Expanded" else "Collapsed"
+                stateDescription = if (expanded) "Expanded" else "Collapsed"
             }
             .padding(start = 12.dp, end = 4.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -351,46 +353,52 @@ internal fun ToolRow(row: ChatRow, child: Boolean, onOpenSubagent: ((String) -> 
             Text(display.summary.orEmpty(), Modifier.weight(1f), style = MaterialTheme.typography.bodySmall.copy(fontFamily = VerdeMono),
                 maxLines = 1, overflow = TextOverflow.Ellipsis, color = colors.onSurfaceVariant)
             ToolStatusIcon(row)
-            Spacer(Modifier.width(if (disclosure.expanded) 48.dp else 4.dp))
-            Chevron(disclosure.expanded, Modifier.padding(end = 8.dp))
+            Spacer(Modifier.width(if (expanded) 48.dp else 4.dp))
+            Chevron(expanded, Modifier.padding(end = 8.dp))
         }
         // End inset: row padding 4 + chevron 20 + its padding 8 + the 8dp gap before it.
-        if (disclosure.expanded) Box(Modifier.align(Alignment.CenterEnd).padding(end = 40.dp)) {
+        if (expanded) Box(Modifier.align(Alignment.CenterEnd).padding(end = 40.dp)) {
             CopyIconButton("Copy output") { toolCopyText(display, row) }
         }
         }
-        if (disclosure.expanded) ToolBody(row, display)
+        if (expanded) ToolBody(row, display, hit)
     }
 }
 
 @Composable
-private fun ToolBody(row: ChatRow, display: ToolDisplay) {
+private fun ToolBody(row: ChatRow, display: ToolDisplay, hit: FindHighlight?) {
+    val styles = remember(hit, row.body, display) {
+        val highlighter = FindHighlighter(hit)
+        listOf(row.body.takeUnless { display.sectioned }, display.input, display.output, display.error)
+            .map { text -> text?.let { highlighter.apply(AnnotatedString(it.trim())) } }
+    }
+    val expand = (hit?.activeMatch ?: 0) > 0
     val colors = MaterialTheme.colorScheme
     Column(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (!display.sectioned) ToolSection(null, row.body, row.id + ":body", diff = false, error = false)
+        if (!display.sectioned) ToolSection(null, row.body, row.id + ":body", diff = false, error = false, search = styles[0], expand = expand)
         else {
-            display.input?.let { ToolSection("Input", it, row.id + ":input", diff = false, error = false) }
-            display.output?.let { ToolSection("Output", it, row.id + ":output", diff = display.kind == ToolKind.Edit && looksLikeDiff(it), error = false) }
-            display.error?.let { ToolSection("Error", it, row.id + ":error", diff = false, error = true) }
+            display.input?.let { ToolSection("Input", it, row.id + ":input", diff = false, error = false, search = styles[1], expand = expand) }
+            display.output?.let { ToolSection("Output", it, row.id + ":output", diff = display.kind == ToolKind.Edit && looksLikeDiff(it), error = false, search = styles[2], expand = expand) }
+            display.error?.let { ToolSection("Error", it, row.id + ":error", diff = false, error = true, search = styles[3], expand = expand) }
         }
         if (!display.sectioned && row.body.isBlank()) Text("No output", style = MaterialTheme.typography.bodySmall, color = colors.outline)
     }
 }
 
 @Composable
-private fun ToolSection(label: String?, text: String, key: String, diff: Boolean, error: Boolean) {
+private fun ToolSection(label: String?, text: String, key: String, diff: Boolean, error: Boolean, search: AnnotatedString?, expand: Boolean) {
     val colors = MaterialTheme.colorScheme
     var all by rememberSaveable(key) { mutableStateOf(false) }
     val total = remember(text) { countLines(text) }
-    val (shown, truncated) = remember(text, all) { if (all) text.trim() to false else leadingLines(text, TOOL_PREVIEW_LINES) }
+    val (shown, truncated) = remember(text, all, expand) { if (all || expand) text.trim() to false else leadingLines(text, TOOL_PREVIEW_LINES) }
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         if (label != null) Text(label, style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
             color = if (error) colors.error else colors.onSurfaceVariant)
         val shape = RoundedCornerShape(7.dp)
         Box(Modifier.fillMaxWidth().background(colors.surfaceVariant.copy(alpha = .5f), shape).padding(vertical = 8.dp)) {
             SelectionContainer {
-                if (diff) DiffOutput(shown)
-                else Text(shown, Modifier.fillMaxWidth().padding(horizontal = 10.dp),
+                if (diff && search?.spanStyles.isNullOrEmpty()) DiffOutput(shown)
+                else Text(search?.takeIf { it.text.startsWith(shown) }?.subSequence(0, shown.length) ?: AnnotatedString(shown), Modifier.fillMaxWidth().padding(horizontal = 10.dp),
                     style = MaterialTheme.typography.bodySmall.copy(fontFamily = VerdeMono),
                     color = if (error) colors.error else colors.onSurface, softWrap = true)
             }
@@ -510,7 +518,9 @@ internal fun ToolGroupCard(item: TranscriptItem.ToolGroup, ctx: TranscriptContex
     }
     val counts = remember(item.rows) { toolCounts(item.rows) }
     val disclosure = rememberGroupDisclosure(item)
-    val tabbing = rememberGroupTab(disclosure.expanded)
+    val activeHit = LocalTranscriptFind.current?.active_message_id
+    val expanded = disclosure.expanded || item.rows.any { it.id == activeHit }
+    val tabbing = rememberGroupTab(expanded)
     val colors = MaterialTheme.colorScheme
     val elapsed = ctx.turnStartedAt?.let { elapsedLabel(it, ctx.now) }
     val summary = toolGroupSummary(item.rows, item.subagent, elapsed)
@@ -522,10 +532,10 @@ internal fun ToolGroupCard(item: TranscriptItem.ToolGroup, ctx: TranscriptContex
     Column(Modifier.fillMaxWidth().border(if (highlighted) 2.dp else 1.dp, if (highlighted) colors.primary else colors.outlineVariant, shape)
         .background(bg, shape).then(tabbing)) {
         Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).then(disclosure.track)
-            .clickable(role = Role.Button, onClickLabel = if (disclosure.expanded) "Collapse" else "Expand") { disclosure.toggle() }
+            .clickable(role = Role.Button, onClickLabel = if (expanded) "Collapse" else "Expand") { disclosure.toggle() }
             .clearAndSetSemantics {
                 contentDescription = summary
-                stateDescription = if (disclosure.expanded) "Expanded" else "Collapsed"
+                stateDescription = if (expanded) "Expanded" else "Collapsed"
             }
             .padding(start = 12.dp, end = 8.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -536,9 +546,9 @@ internal fun ToolGroupCard(item: TranscriptItem.ToolGroup, ctx: TranscriptContex
                 maxLines = 2, overflow = TextOverflow.Ellipsis,
                 color = if (counts.failed > 0) colors.error else colors.onSurfaceVariant)
             if (counts.running > 0) RunningDot(colors.primary)
-            Chevron(disclosure.expanded)
+            Chevron(expanded)
         }
-        if (disclosure.expanded) Column(Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, bottom = 4.dp)) {
+        if (expanded) Column(Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, bottom = 4.dp)) {
             item.rows.forEachIndexed { index, row ->
                 if (index > 0 && !commandFailed(row) && !commandFailed(item.rows[index - 1]))
                     HorizontalDivider(Modifier.padding(horizontal = 8.dp), thickness = 1.dp, color = colors.outlineVariant.copy(alpha = .6f))

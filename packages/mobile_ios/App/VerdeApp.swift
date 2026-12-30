@@ -1023,6 +1023,7 @@ struct RootView: View {
             .preferredColorScheme(appearance.resolvedScheme)
         }
         .presentationAccessibilityRoot(covered: lock.covered)
+        .environment(\.chatFindCovered, lock.covered)
     }
 }
 

@@ -118,6 +118,7 @@ struct CrewExchangeRow: View {
     let model: TranscriptModel
     let turnStartedAt: Int64?
     @Environment(\.companionSpeaker) private var speaker
+    @Environment(\.transcriptFind) private var transcriptFind
     @Environment(\.companionLauncher) private var companionLauncher
 
     var body: some View {
@@ -127,7 +128,7 @@ struct CrewExchangeRow: View {
         let time = crewExchangeTimeLabel(crewExchangeTime(rows))
         // Keyed by the turn: it stays open while the turn finishes and when older rows of it load.
         let key = "crew:" + exchange.id
-        let expanded = model.disclosure.flag(key)
+        let expanded = model.disclosure.flag(key) || rows.contains(where: { $0.id == transcriptFind?.active_message_id })
         VStack(alignment: .leading, spacing: 0) {
             Button { model.disclosure.toggle(key) } label: {
                 HStack(spacing: 8) {

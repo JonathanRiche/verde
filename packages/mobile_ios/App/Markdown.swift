@@ -508,6 +508,7 @@ struct MarkdownText: View {
     /// Shows cited images and videos under the settled text.
     var previews = false
     @Environment(\.compactChat) private var compact
+    @Environment(\.chatFindHighlight) private var findHighlight
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var settledResult: RenderResult<[MdBlock]>?
     @State private var renderedTail: RenderedTailMarkdown?
@@ -560,7 +561,7 @@ struct MarkdownText: View {
                     }
                 } else {
                     // Pending (first frame) or unrenderable: the source text, never re-parsed in Swift.
-                    Text(text).font(VerdeTheme.ui(compact ? 14 : 15)).textSelection(.enabled).accessibilityIdentifier("plain-text")
+                    Text(findHighlight?.apply(AttributedString(text)) ?? AttributedString(text)).font(VerdeTheme.ui(compact ? 14 : 15)).textSelection(.enabled).accessibilityIdentifier("plain-text")
                 }
             } else {
                 streamingContent
@@ -605,11 +606,12 @@ struct MarkdownText: View {
                 }
                 if !tBlocks.isEmpty {
                     MarkdownBlocks(blocks: tBlocks, source: model, streaming: true)
+                        .environment(\.chatFindHighlight, findHighlight?.after(markdownPlainText(sBlocks)))
                 }
             }
             .accessibilityIdentifier("markdown")
         case .plain:
-            Text(visible).font(VerdeTheme.ui(compact ? 14 : 15)).textSelection(.enabled).accessibilityIdentifier("plain-text")
+            Text(findHighlight?.apply(AttributedString(visible)) ?? AttributedString(visible)).font(VerdeTheme.ui(compact ? 14 : 15)).textSelection(.enabled).accessibilityIdentifier("plain-text")
         }
     }
 
@@ -750,10 +752,15 @@ struct MarkdownBlocks: View {
     let blocks: [MdBlock]
     let source: HighlightSource
     var streaming: Bool = false
+    @Environment(\.chatFindHighlight) private var findHighlight
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in MdBlockView(block: block, source: source, streaming: streaming) }
+            let highlights = findHighlights(blocks, starting: findHighlight) { [$0] }
+            ForEach(Array(blocks.enumerated()), id: \.offset) { index, block in
+                MdBlockView(block: block, source: source, streaming: streaming)
+                    .environment(\.chatFindHighlight, highlights[index])
+            }
         }
     }
 }
@@ -763,21 +770,29 @@ private struct MdBlockView: View {
     let source: HighlightSource
     var streaming: Bool = false
     @Environment(\.compactChat) private var compact
+    @Environment(\.chatFindHighlight) private var findHighlight
+
+    private func styled(_ text: AttributedString) -> AttributedString {
+        let themed = themedInline(text, background: VerdeTheme.alternate)
+        return findHighlight?.apply(themed) ?? themed
+    }
 
     var body: some View {
         switch block {
         case .paragraph(let text):
-            Text(themedInline(text, background: VerdeTheme.alternate)) .font(VerdeTheme.ui(compact ? 14 : 15)).frame(maxWidth: .infinity, alignment: .leading)
+            Text(styled(text)) .font(VerdeTheme.ui(compact ? 14 : 15)).frame(maxWidth: .infinity, alignment: .leading)
         case .heading(let level, let text):
-            Text(themedInline(text, background: VerdeTheme.alternate)).font(VerdeTheme.ui(compact ? (level == 1 ? 18 : level == 2 ? 16 : 15) : (level == 1 ? 24 : level == 2 ? 20 : 17), bold: true)).foregroundStyle(VerdeTheme.text)
+            Text(styled(text)).font(VerdeTheme.ui(compact ? (level == 1 ? 18 : level == 2 ? 16 : 15) : (level == 1 ? 24 : level == 2 ? 20 : 17), bold: true)).foregroundStyle(VerdeTheme.text)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .accessibilityAddTraits(.isHeader)
         case .bullets(let ordered, let items):
             VStack(alignment: .leading, spacing: 4) {
+                let highlights = findHighlights(items, starting: findHighlight) { $0 }
                 ForEach(Array(items.enumerated()), id: \.offset) { index, item in
                     HStack(alignment: .firstTextBaseline, spacing: 4) {
                         Text(ordered ? "\(index + 1)." : "•") .font(VerdeTheme.ui(compact ? 14 : 15)).frame(minWidth: 20, alignment: .leading)
                         MarkdownBlocks(blocks: item, source: source, streaming: streaming)
+                            .environment(\.chatFindHighlight, highlights[index])
                     }
                 }
             }
@@ -801,6 +816,7 @@ private struct MdBlockView: View {
 /// well with an edge fade, so no cell is cut off.
 private struct MarkdownTable: View {
     let rows: [[AttributedString]]
+    @Environment(\.chatFindHighlight) private var findHighlight
     /// Roughly one footnote character, scaled with Dynamic Type.
     @ScaledMetric(relativeTo: .footnote) private var charWidth: CGFloat = 7.4
     @ScaledMetric(relativeTo: .footnote) private var maxColumn: CGFloat = 240
@@ -815,8 +831,10 @@ private struct MarkdownTable: View {
         let widths = (0..<columns).map(width)
         OverflowScroll(moreLabel: "More columns") {
             VStack(alignment: .leading, spacing: 0) {
+                let highlights = findHighlights(rows, starting: findHighlight) { [.table([$0])] }
                 ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
                     MarkdownTableRow(cells: row, widths: widths, header: index == 0)
+                        .environment(\.chatFindHighlight, highlights[index])
                     if index < rows.count - 1 { Divider().overlay(VerdeTheme.border) }
                 }
             }
@@ -831,11 +849,14 @@ private struct MarkdownTableRow: View {
     let cells: [AttributedString]
     let widths: [CGFloat]
     let header: Bool
+    @Environment(\.chatFindHighlight) private var findHighlight
 
     var body: some View {
         HStack(alignment: .top, spacing: 0) {
+            let highlights = findHighlights(cells, starting: findHighlight) { [.paragraph($0)] }
             ForEach(Array(cells.enumerated()), id: \.offset) { column, cell in
-                Text(themedInline(cell, background: VerdeTheme.alternate))
+                let themed = themedInline(cell, background: VerdeTheme.alternate)
+                Text(highlights[column]?.apply(themed) ?? themed)
                     .font(header ? .footnote.weight(.semibold) : .footnote)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 10).padding(.vertical, 6)
@@ -949,6 +970,7 @@ struct CodeBlock: View {
     let language: String?
     let source: HighlightSource
     var streaming: Bool = false
+    @Environment(\.chatFindHighlight) private var findHighlight
     @State private var spans: RenderResult<[RenderSpan]>?
 
     private var key: String { (language ?? "") + "\u{0}" + (streaming ? "1" : "0") + "\u{0}" + code }
@@ -966,7 +988,7 @@ struct CodeBlock: View {
             }
             .padding(.leading, 10)
             OverflowScroll {
-                Text(text).font(VerdeTheme.mono()).fixedSize()
+                Text(findHighlight?.apply(text) ?? text).font(VerdeTheme.mono()).fixedSize()
                     .padding(.horizontal, 10).padding(.bottom, 10)
                     .textSelection(.enabled)
             }
@@ -1076,4 +1098,16 @@ func selectedQuote(_ text: String, range: NSRange) -> String? {
     guard range.length > 0, let bounds = Range(range, in: text) else { return nil }
     let quote = text[bounds].trimmingCharacters(in: .whitespacesAndNewlines)
     return quote.isEmpty ? nil : quote
+}
+
+
+private func findHighlights<T>(_ parts: [T], starting: ChatFindHighlight?, blocks: (T) -> [MdBlock]) -> [ChatFindHighlight?] {
+    var next = starting
+    return parts.map { part in
+        let previous = next
+        if let previous, previous.preceding < previous.scanLimit {
+            next = previous.after(markdownPlainText(blocks(part)))
+        }
+        return previous
+    }
 }

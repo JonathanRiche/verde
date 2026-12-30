@@ -438,6 +438,35 @@ internal class TranscriptModel(
         scope.launch { sendFocus(host) }
     }
 
+    private fun findEvent(event: (Long, Long, String) -> Event) {
+        val host = core ?: return
+        scope.launch { send(host) { now, wall -> event(now, wall, UUID.randomUUID().toString()) } }
+    }
+
+    fun openFind() = findEvent { now, wall, id -> EventChatFindOpen(now_ms = now, wall_time_ms = wall,
+        intent_id = id, workspace_id = workspaceId, thread_id = threadId) }
+    fun queryFind(query: String, matchCase: Boolean, tools: Boolean) = findEvent { now, wall, id ->
+        EventChatFindQuery(now_ms = now, wall_time_ms = wall, intent_id = id, workspace_id = workspaceId,
+            thread_id = threadId, query = query, case_sensitive = matchCase, include_tools = tools)
+    }
+    fun stepFind(direction: String) = findEvent { now, wall, id -> EventChatFindStep(now_ms = now, wall_time_ms = wall,
+        intent_id = id, workspace_id = workspaceId, thread_id = threadId, direction = direction) }
+    fun closeFind() = findEvent { now, wall, id -> EventChatFindClose(now_ms = now, wall_time_ms = wall,
+        intent_id = id, workspace_id = workspaceId, thread_id = threadId) }
+
+    fun loadNewer() {
+        val page = state.value.thread?.page ?: return
+        if (page.loading || !page.has_newer || page.newer_cursor == null) return
+        findEvent { now, wall, id -> EventThreadLoadNewer(now_ms = now, wall_time_ms = wall,
+            intent_id = id, workspace_id = workspaceId, thread_id = threadId) }
+    }
+
+    fun jumpToLatest() {
+        requestedCursor = null
+        findEvent { now, wall, id -> EventJumpToLatest(now_ms = now, wall_time_ms = wall, intent_id = id,
+            workspace_id = workspaceId, thread_id = threadId) }
+    }
+
     /** Requests the next older page once per cursor; the core rejects overlapping pages anyway. */
     fun loadOlder(force: Boolean = false) {
         val host = core ?: return

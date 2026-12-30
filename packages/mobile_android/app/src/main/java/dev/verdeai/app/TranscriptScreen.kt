@@ -315,6 +315,10 @@ internal fun TranscriptScreen(
         onDispose { setAgentsPanelVisible(false) }
     }
     var chatMenu by remember { mutableStateOf(false) }
+    val find = state.thread?.find
+    var findFocus by remember(model) { mutableIntStateOf(0) }
+    val openFind = { model.openFind(); findFocus += 1 }
+    val covered = LocalAppLocked.current
     val jump = remember { TranscriptJump() }
     // A8-6: where Shift+Tab lands when it leaves the top of the transcript (the header's last control).
     val headerFocus = remember { androidx.compose.ui.focus.FocusRequester() }
@@ -344,7 +348,9 @@ internal fun TranscriptScreen(
             else -> false
         }
     }) {
-    Column(Modifier.fillMaxSize().padding(end = if (agentsOpen && wideAgents) AGENTS_PANEL_WIDTH_DP.dp else 0.dp).then(if (tabletop != null) Modifier.onGloballyPositioned { columnBounds.value = it.boundsInWindow() } else Modifier)) {
+    Column(Modifier.fillMaxSize()
+        .chatFindKeys(find?.active == true, openFind, model::closeFind, enabled = !covered && !chatMenu && !agentsOpen && state.thread != null)
+        .padding(end = if (agentsOpen && wideAgents) AGENTS_PANEL_WIDTH_DP.dp else 0.dp).then(if (tabletop != null) Modifier.onGloballyPositioned { columnBounds.value = it.boundsInWindow() } else Modifier)) {
         Box(Modifier.focusRequester(headerEntry).keyboardRegion(composerFocus)) {
         VerdeTopBar(
             title = {
@@ -362,6 +368,7 @@ internal fun TranscriptScreen(
                 }
             },
             actions = {
+                ChatFindButton(openFind, enabled = state.thread != null)
                 TextButton(onClick = { agentsOpen = !agentsOpen }, modifier = Modifier.heightIn(min = 48.dp).named("Show linked agents")) { Text("Agents") }
                 // Git actions never sit before ⋯: they get the row under the header.
                 val onNewChat = LocalNewChat.current
@@ -386,6 +393,7 @@ internal fun TranscriptScreen(
                 }
             })
         }
+        CoreChatFindBar(model, find, findFocus)
         gitChanges?.let { GitChangesHeader(it) }
         LocalCompanionOrigin.current(model.workspaceId, model.threadId)?.let { CompanionOriginStrip(it) }
         LocalCompanionAsked.current(model.workspaceId, model.threadId).takeIf { it.isNotEmpty() }?.let { AskedChips(it) }
@@ -541,7 +549,7 @@ private const val PREFETCH_ITEMS = 5
 @Composable
 internal fun TranscriptList(items: List<TranscriptItem>, state: TranscriptState, ctx: TranscriptContext, renderers: TranscriptRenderers,
     spacing: Dp = 8.dp, contentPadding: PaddingValues = PaddingValues(horizontal = 12.dp, vertical = 8.dp), jump: TranscriptJump? = null,
-    cardView: List<String> = emptyList()) {
+    cardView: List<String> = emptyList(), find: ChatFind? = state.thread?.find) {
     // Newest first + reverseLayout: index 0 sits at the bottom, so growth of the streaming row
     // and older pages prepended at the top both leave the reading position alone.
     val reversed = remember(items, state.inbox, state.openQuestions, state.resolvedQuestions, state.recentlyResolvedQuestions) {
@@ -567,7 +575,9 @@ internal fun TranscriptList(items: List<TranscriptItem>, state: TranscriptState,
         }
     }
     val newest = reversed.firstOrNull()?.key
-    LaunchedEffect(newest, reversed.size) { if (follow && reversed.isNotEmpty()) list.scrollToItem(0) }
+    val page = state.thread?.page
+    val detached = page?.detached_from_tail == true
+    LaunchedEffect(newest, reversed.size, detached) { if (follow && !detached && reversed.isNotEmpty()) list.scrollToItem(0) }
     // F3 / A7-5: across a fold/unfold or any resize (each recreates the activity) the reader keeps the
     // row at the top of the screen where it was, found by its key: the TOP row and its gap below the
     // viewport's top edge (the restored index anchored the bottom row, so the top drifted each cycle).
@@ -638,7 +648,22 @@ internal fun TranscriptList(items: List<TranscriptItem>, state: TranscriptState,
         }
         jump.target = null
     }
-    val page = state.thread?.page
+    val findTarget = find?.active_message_id
+    val findItemKey = findTarget?.let { id -> reversed.firstOrNull { it.showsRow(id) }?.key }
+    LaunchedEffect(findItemKey, findTarget, find?.query) {
+        val key = findItemKey ?: return@LaunchedEffect
+        val index = reversed.indexOfFirst { it.key == key }
+        if (index < 0) return@LaunchedEffect
+        if (list.layoutInfo.visibleItemsInfo.none { it.index == index }) {
+            follow = false
+            list.scrollToItem(index)
+        }
+    }
+    LaunchedEffect(list, detached) {
+        if (!detached) return@LaunchedEffect
+        snapshotFlow { list.isScrollInProgress && list.firstVisibleItemIndex <= 1 }
+            .collect { if (it) ctx.model.loadNewer() }
+    }
     LaunchedEffect(list, page) {
         snapshotFlow { Triple(follow, list.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0, list.layoutInfo.totalItemsCount) }
             .distinctUntilChanged()
@@ -648,6 +673,7 @@ internal fun TranscriptList(items: List<TranscriptItem>, state: TranscriptState,
                 if (!following && total > 0 && top >= total - PREFETCH_ITEMS) ctx.model.loadOlder()
             }
     }
+    val visibleFind = if (LocalAppLocked.current) null else find
     val anchor = remember(list, scope) { DisclosureAnchor(list, scope) }
     val hostId = ctx.model.mediaOrigin.hostId
     val disclosures = remember(hostId, ctx.model.workspaceId, ctx.model.threadId, cardView) {
@@ -656,7 +682,8 @@ internal fun TranscriptList(items: List<TranscriptItem>, state: TranscriptState,
     // A2-6: "Jump to latest" takes its own strip under the transcript instead of floating over text.
     Column(Modifier.fillMaxSize()) {
     Box(Modifier.weight(1f).fillMaxWidth()) {
-        CompositionLocalProvider(LocalDisclosureAnchor provides anchor, LocalDisclosureStore provides disclosures, LocalTranscriptJump provides jump) {
+        CompositionLocalProvider(LocalDisclosureAnchor provides anchor, LocalDisclosureStore provides disclosures, LocalTranscriptJump provides jump,
+            LocalTranscriptFind provides visibleFind) {
         LazyColumn(Modifier.fillMaxSize().testTag(TRANSCRIPT_LIST).keepTopRowOnResize(list) { atBottom }, state = list, reverseLayout = true,
             contentPadding = contentPadding, verticalArrangement = Arrangement.spacedBy(spacing, Alignment.Bottom)) {
             itemsIndexed(reversed, key = { _, it -> it.key }, contentType = { _, it -> it::class }) { index, item ->
@@ -677,13 +704,9 @@ internal fun TranscriptList(items: List<TranscriptItem>, state: TranscriptState,
         ApprovalBanner(reversed, list, ctx.model.approvals, Modifier.align(Alignment.TopCenter))
     }
     // S42: "Latest" is one full-width strip under the transcript (as on iOS), never a pill over it.
-    if (!atBottom && reversed.isNotEmpty()) Row(Modifier.fillMaxWidth().heightIn(min = 44.dp).background(VerdeColors.AccentWash)
-        .clickable(role = androidx.compose.ui.semantics.Role.Button) { follow = true; scope.launch { list.animateScrollToItem(0) } }
-        .nameOnly(JUMP_TO_BOTTOM).testTag(LATEST_STRIP),
-        horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
-        Icon(Icons.Filled.KeyboardArrowDown, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
-        Spacer(Modifier.width(4.dp))
-        Text("Latest", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+    if (detached || (!atBottom && reversed.isNotEmpty())) TranscriptLatestStrip(detached) {
+        follow = true
+        if (detached) ctx.model.jumpToLatest() else scope.launch { list.animateScrollToItem(0) }
     }
     }
 }
@@ -783,7 +806,9 @@ internal fun MessageRow(row: ChatRow, ctx: TranscriptContext) {
                 // transcriptBodyUsesMarkdown), so `code` and **bold** in a prompt render. It is safe
                 // by construction: only http(s)/mailto links are tappable and remote images never load.
                 CompositionLocalProvider(LocalBlockPress provides pressBlock) {
-                    MarkdownText(streamTail(row.copy(body = body)), ctx.model, ctx.onCitation, streaming = row.delivery == "streaming", onMention = ctx.onMention)
+                    CompositionLocalProvider(LocalFindHighlight provides LocalTranscriptFind.current.highlightFor(row)) {
+                        MarkdownText(streamTail(row.copy(body = body)), ctx.model, ctx.onCitation, streaming = row.delivery == "streaming", onMention = ctx.onMention)
+                    }
                 }
             }
             ReactionChips(row)
@@ -820,19 +845,23 @@ internal fun streamTail(row: ChatRow, max: Int = 16_000): String {
 
 @Composable
 internal fun ThinkCard(row: ChatRow, ctx: TranscriptContext) {
+    val hit = LocalTranscriptFind.current.highlightFor(row)
     val disclosure = rememberDisclosure("think:" + row.id, false)
+    val expanded = disclosure.expanded || (hit?.activeMatch ?: 0) > 0
     val colors = MaterialTheme.colorScheme
     Column(Modifier.fillMaxWidth()) {
         Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).then(disclosure.track)
-            .clickable(role = androidx.compose.ui.semantics.Role.Button, onClickLabel = if (disclosure.expanded) "Collapse" else "Expand") { disclosure.toggle() }
-            .nameOnly(if (commandRunning(row)) "Thinking…" else "Thought", state = if (disclosure.expanded) "Expanded" else "Collapsed")
+            .clickable(role = androidx.compose.ui.semantics.Role.Button, onClickLabel = if (expanded) "Collapse" else "Expand") { disclosure.toggle() }
+            .nameOnly(if (commandRunning(row)) "Thinking…" else "Thought", state = if (expanded) "Expanded" else "Collapsed")
             .padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             Icon(toolKindPainter(ToolKind.Think), contentDescription = null, tint = colors.outline, modifier = Modifier.size(16.dp))
             Text(if (commandRunning(row)) "Thinking…" else "Thought", style = MaterialTheme.typography.labelMedium, color = colors.outline)
-            Chevron(disclosure.expanded)
+            Chevron(expanded)
         }
-        if (disclosure.expanded && row.body.isNotEmpty()) {
-            MarkdownText(streamTail(row), ctx.model, ctx.onCitation, Modifier.padding(start = 12.dp, top = 4.dp), streaming = row.delivery == "streaming", onMention = ctx.onMention, previews = false)
+        if (expanded && row.body.isNotEmpty()) {
+            CompositionLocalProvider(LocalFindHighlight provides hit) {
+                MarkdownText(streamTail(row), ctx.model, ctx.onCitation, Modifier.padding(start = 12.dp, top = 4.dp), streaming = row.delivery == "streaming", onMention = ctx.onMention, previews = false)
+            }
         }
     }
 }
@@ -851,7 +880,9 @@ internal fun NoticeRow(row: ChatRow, ctx: TranscriptContext) {
     Column(Modifier.fillMaxWidth().background(colors.secondaryContainer.copy(alpha = 0.6f), RoundedCornerShape(10.dp))
         .padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
         if (row.author.isNotEmpty()) Text(row.author, style = MaterialTheme.typography.labelSmall, color = colors.onSecondaryContainer)
-        MarkdownText(row.body, ctx.model, ctx.onCitation, onMention = ctx.onMention, previews = false)
+        CompositionLocalProvider(LocalFindHighlight provides LocalTranscriptFind.current.highlightFor(row)) {
+            MarkdownText(row.body, ctx.model, ctx.onCitation, onMention = ctx.onMention, previews = false)
+        }
     }
 }
 
@@ -874,15 +905,17 @@ internal fun routineTimeLabel(atMs: Long?, nowMs: Long): String? {
 internal fun RoutineRow(row: ChatRow, now: Long) {
     val colors = MaterialTheme.colorScheme
     val disclosure = rememberDisclosure("routine:" + row.id, false)
+    val hit = LocalTranscriptFind.current.highlightFor(row)
+    val expanded = disclosure.expanded || (hit?.activeMatch ?: 0) > 0
     val label = routineLabel(row)
     val time = routineTimeLabel(row.created_at_ms, now)
     val prompt = row.body.trim()
     Column(Modifier.fillMaxWidth().testTag("routine-row")) {
         Row(Modifier.fillMaxWidth().heightIn(min = 40.dp).clip(RoundedCornerShape(10.dp)).background(VerdeColors.PanelAlt).then(disclosure.track)
             .clickable(enabled = prompt.isNotEmpty(), role = androidx.compose.ui.semantics.Role.Button,
-                onClickLabel = if (disclosure.expanded) "Hide prompt" else "Show prompt") { disclosure.toggle() }
+                onClickLabel = if (expanded) "Hide prompt" else "Show prompt") { disclosure.toggle() }
             .nameOnly(listOfNotNull(label, time).joinToString(", "),
-                state = if (prompt.isEmpty()) null else if (disclosure.expanded) "Expanded" else "Collapsed")
+                state = if (prompt.isEmpty()) null else if (expanded) "Expanded" else "Collapsed")
             .padding(horizontal = 10.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             Icon(androidx.compose.ui.res.painterResource(R.drawable.ic_schedule), contentDescription = null, tint = VerdeColors.Subtle,
@@ -891,12 +924,12 @@ internal fun RoutineRow(row: ChatRow, now: Long) {
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
             time?.let { Text("\u00b7 $it", style = MaterialTheme.typography.labelSmall, color = VerdeColors.Subtle, maxLines = 1) }
             Spacer(Modifier.weight(1f))
-            if (prompt.isNotEmpty()) Chevron(disclosure.expanded)
+            if (prompt.isNotEmpty()) Chevron(expanded)
         }
-        if (disclosure.expanded && prompt.isNotEmpty()) Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp, top = 2.dp),
+        if (expanded && prompt.isNotEmpty()) Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp, top = 2.dp),
             verticalAlignment = Alignment.Top) {
             androidx.compose.foundation.text.selection.SelectionContainer(Modifier.weight(1f).padding(top = 8.dp)) {
-                Text(prompt, Modifier.testTag("routine-prompt"), style = MaterialTheme.typography.bodySmall, color = colors.onSurface)
+                Text(remember(prompt, hit) { FindHighlighter(hit).apply(AnnotatedString(prompt)) }, Modifier.testTag("routine-prompt"), style = MaterialTheme.typography.bodySmall, color = colors.onSurface)
             }
             CopyIconButton("Copy prompt") { prompt }
         }

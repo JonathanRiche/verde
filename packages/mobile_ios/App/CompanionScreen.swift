@@ -414,12 +414,15 @@ struct CompanionSheet: View {
     }
 
     private func content(_ active: CompanionRow) -> some View {
-        VStack(spacing: 0) {
+        let target = conversationFor(active)
+        let chat = target.flatMap { surface.cachedConversation(hostID: effectiveHostID ?? browse.hostID ?? "", workspace: $0.workspace, thread: $0.thread) }
+        return VStack(spacing: 0) {
             CompanionHeader(model: model, browse: browse, live: live, entry: active, hostMatches: hostMatches, canAddCompanion: canAddCompanion,
                             identity: navBarHidden ? identityButton(active) : nil,
                             panel: $surface.panel, showHome: showHome,
                             newCompanion: startCreating, selectCompanion: selectCompanion,
-                            showScheduled: { scheduled = true }, allCompanions: openUnifiedCompanions ?? { surface.companionsOpen = true }) {
+                            showScheduled: { scheduled = true }, allCompanions: openUnifiedCompanions ?? { surface.companionsOpen = true },
+                            find: chat.map { model in { model.openFind() } }) {
                 settingsBrain = false; settingsLive = false; settings = true
             }
             if active.setupPending {
@@ -741,6 +744,7 @@ private struct CompanionHeader: View {
     var selectCompanion: ((String) -> Void)? = nil
     let showScheduled: () -> Void
     var allCompanions: (() -> Void)? = nil
+    var find: (() -> Void)? = nil
     let openSettings: () -> Void
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.sidebarToggle) private var sidebarToggle
@@ -805,6 +809,7 @@ private struct CompanionHeader: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            if let find { ChatFindButton(open: find) }
             if !adaptive.slotVisible, !live.active, let shortcuts, let favorite = shortcuts.favorite,
                favorite.hostID != browse.hostID || favorite.row.id != entry.id {
                 CompanionShortcutButton(entry: shortcuts, target: favorite)

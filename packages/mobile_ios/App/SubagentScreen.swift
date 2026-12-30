@@ -16,6 +16,11 @@ struct SubagentScreen: View {
     @State private var model: TranscriptModel?
     @State private var view: ChatSubagentView?
     @State private var follow = true
+    @State private var find = LocalChatFind()
+    @State private var findFocus = 0
+    @Environment(\.chatFindCovered) private var findCovered
+
+    private var projectedFind: ChatFind? { findCovered ? nil : find.view(view?.rows ?? []) }
     /// A skill opened from its chip.
     @State private var skill: ViewerRequest?
     @Environment(\.openRoute) private var openRoute
@@ -80,6 +85,10 @@ struct SubagentScreen: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if let projection = projectedFind {
+                ChatFindBar(find: projection, focusRequest: findFocus, update: { find.update($0, $1, $2) },
+                            step: { find.step($0, rows: view?.rows ?? []) }, close: { find.close() })
+            }
             content
             readOnlyBanner
         }
@@ -87,6 +96,9 @@ struct SubagentScreen: View {
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                ChatFindButton { find.open(); findFocus += 1 }.disabled(view?.found != true || findCovered)
+            }
             ToolbarItem(placement: .principal) {
                 VStack(alignment: .center, spacing: 2) {
                     Text(title)
@@ -117,7 +129,9 @@ struct SubagentScreen: View {
             }
             model?.setVisible(true)
         }
+        .onChange(of: findCovered) { _, covered in if covered { find.close() } }
         .onDisappear {
+            find.close()
             model?.setVisible(false)
         }
         .task(id: refreshKey) {
@@ -159,6 +173,12 @@ struct SubagentScreen: View {
                         }
                         .padding(.horizontal, 12)
                         .padding(.vertical, 10)
+                    }
+                    .environment(\.transcriptFind, projectedFind)
+                    .onChange(of: chatFindItemID(projectedFind?.active_message_id, in: rendered)) { _, item in
+                        guard let item else { return }
+                        follow = false
+                        proxy.scrollTo(item, anchor: .center)
                     }
                     .environment(\.openSkillUse, { target in
                         openSkillUse(target, hostID: browse.hostID, companion: openCompanionSkill) { skill = $0 }

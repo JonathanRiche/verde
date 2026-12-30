@@ -151,7 +151,15 @@ internal fun SubagentScreen(
         onMention = onMention,
     )
 
-    Column(Modifier.fillMaxSize().background(colors.background)) {
+    val localFind = remember(model, refs) { LocalChatFind() }
+    val covered = LocalAppLocked.current
+    val find = localFind.view(view?.rows.orEmpty())
+    var findFocus by remember(model, refs) { mutableIntStateOf(0) }
+    val openFind = { localFind.open(); findFocus += 1 }
+    ClearChatFindOnLock(localFind.active, localFind::close)
+
+    Column(Modifier.fillMaxSize().background(colors.background)
+        .chatFindKeys(localFind.active, openFind, localFind::close, enabled = !covered && view?.found == true)) {
         // Header: always shows Back (in both narrow phone and foldable/tablet two-pane),
         // subagent title/description, and a Running/Done status badge.
         TopAppBar(
@@ -163,6 +171,7 @@ internal fun SubagentScreen(
                     Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                 }
             },
+            actions = { ChatFindButton(openFind, enabled = view?.found == true) },
             title = {
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
@@ -187,6 +196,8 @@ internal fun SubagentScreen(
             },
         )
         HorizontalDivider(color = colors.primary.copy(alpha = 0.22f))
+        if (find != null && !covered) ChatFindBar(find, findFocus, localFind::update,
+            { direction -> localFind.step(direction, view?.rows.orEmpty()) }, localFind::close)
 
         Box(Modifier.weight(1f).fillMaxWidth()) {
             when {
@@ -211,7 +222,7 @@ internal fun SubagentScreen(
                         ctx = context,
                         renderers = TranscriptRenderers.Default,
                         // Child rows are numbered, so each subagent keeps its own opened cards.
-                        cardView = refs,
+                        cardView = refs, find = find,
                     )
                 }
             }

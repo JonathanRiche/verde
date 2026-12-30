@@ -77,6 +77,7 @@ struct DiffCard: View {
     let text: String
     let source: DiffRenderSource
     let disclosure: DisclosureStore
+    @Environment(\.chatFindHighlight) private var findHighlight
     @State private var index: RenderResult<DiffIndexView>?
     @State private var diffBody: DiffBody?
 
@@ -104,13 +105,15 @@ struct DiffCard: View {
             }
             if let files {
                 let diffBody = self.diffBody ?? DiffBody(text)
-                ForEach(Array(files.prefix(limit).enumerated()), id: \.offset) { i, entry in
+                let find = diffHighlights(files, body: diffBody, starting: findHighlight)
+                let shown = max(limit, find.firstIndex(where: \.active).map { $0 + 1 } ?? 0)
+                ForEach(Array(files.prefix(shown).enumerated()), id: \.offset) { i, entry in
                     if i > 0 { Divider().opacity(0.5) }
                     DiffFileSection(key: "\(id):\(i)", entry: entry, diffBody: diffBody, source: source, wrap: wrap.wrappedValue,
-                                    defaultExpanded: files.count == 1, disclosure: disclosure)
+                                    defaultExpanded: files.count == 1, disclosure: disclosure, find: find[i])
                 }
-                if files.count > limit {
-                    let more = files.count - limit
+                if files.count > shown {
+                    let more = files.count - shown
                     Button("Show \(min(more, diffFilePage)) more files · \(more) hidden") {
                         disclosure.setNumber("\(id):files", limit + diffFilePage)
                     }
@@ -153,14 +156,15 @@ private struct DiffFileSection: View {
     let wrap: Bool
     let defaultExpanded: Bool
     let disclosure: DisclosureStore
+    let find: DiffFind
 
     var body: some View {
-        let expanded = disclosure.flag("\(key):open", defaultExpanded)
+        let expanded = disclosure.flag("\(key):open", defaultExpanded) || find.active
         VStack(alignment: .leading, spacing: 0) {
             Button { disclosure.toggle("\(key):open", defaultExpanded) } label: {
                 HStack(spacing: 8) {
                     Text(expanded ? "▾" : "▸").foregroundStyle(.secondary)
-                    Text(entry.path).font(VerdeTheme.mono()).lineLimit(1).truncationMode(.head)
+                    Text(find.path?.apply(AttributedString(entry.path)) ?? AttributedString(entry.path)).font(VerdeTheme.mono()).lineLimit(1).truncationMode(.head)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     DiffCounts(added: entry.additions, removed: entry.deletions)
                 }
@@ -169,7 +173,7 @@ private struct DiffFileSection: View {
             }
             .buttonStyle(.plain)
             .accessibilityHint(expanded ? "Collapse \(entry.path)" : "Expand \(entry.path)")
-            if expanded { DiffFileBody(key: key, entry: entry, diffBody: diffBody, source: source, wrap: wrap, disclosure: disclosure) }
+            if expanded { DiffFileBody(key: key, entry: entry, diffBody: diffBody, source: source, wrap: wrap, disclosure: disclosure, find: find.patch) }
         }
     }
 }
@@ -181,6 +185,7 @@ private struct DiffFileBody: View {
     let source: DiffRenderSource
     let wrap: Bool
     let disclosure: DisclosureStore
+    let find: ChatFindHighlight?
     @State private var record: DiffRecord?
     @State private var render: DiffFileRender?
     @State private var fullScreen = false
@@ -199,17 +204,24 @@ private struct DiffFileBody: View {
                 }
             }
              .font(VerdeTheme.ui(12)).padding(.horizontal, 12).padding(.vertical, 6)
-            switch render {
-            case nil:
-                DiffNote(text: "Rendering…")
-            case .source(let patch):
-                DiffSourceText(patch: patch, budget: budget) { disclosure.setNumber("\(key):budget", budget + diffMoreLines) }
-            case .parsed(let model):
-                if model.binary { DiffNote(text: "Binary file — not shown.") }
-                else if model.hunks.isEmpty { DiffNote(text: "No line changes.") }
-                else {
-                    DiffHunks(key: key, model: model, wrap: wrap, budget: budget, disclosure: disclosure) {
-                        if budget >= diffInlineMax { fullScreen = true } else { disclosure.setNumber("\(key):budget", budget + diffMoreLines) }
+            if let patch = record?.patch, let find, let excerpt = find.activeExcerpt(patch) {
+                ScrollView(.horizontal) {
+                    Text(excerpt).font(VerdeTheme.mono()).textSelection(.enabled)
+                        .fixedSize().padding(.horizontal, 12)
+                }
+            } else {
+                switch render {
+                case nil:
+                    DiffNote(text: "Rendering…")
+                case .source(let patch):
+                    DiffSourceText(patch: patch, budget: budget) { disclosure.setNumber("\(key):budget", budget + diffMoreLines) }
+                case .parsed(let model):
+                    if model.binary { DiffNote(text: "Binary file — not shown.") }
+                    else if model.hunks.isEmpty { DiffNote(text: "No line changes.") }
+                    else {
+                        DiffHunks(key: key, model: model, wrap: wrap, budget: budget, disclosure: disclosure) {
+                            if budget >= diffInlineMax { fullScreen = true } else { disclosure.setNumber("\(key):budget", budget + diffMoreLines) }
+                        }
                     }
                 }
             }
@@ -453,5 +465,38 @@ private struct DiffFullScreen: View {
                 }
             }
         }
+    }
+}
+
+
+private struct DiffFind {
+    let path: ChatFindHighlight?
+    let patch: ChatFindHighlight?
+    let active: Bool
+}
+
+private func diffHighlights(_ files: [DiffIndexEntry], body: DiffBody, starting: ChatFindHighlight?) -> [DiffFind] {
+    var next = starting
+    return files.map { entry in
+        guard let current = next, let record = body.record(entry) else {
+            return DiffFind(path: nil, patch: nil, active: false)
+        }
+        let patch = current.after(entry.path)
+        next = patch.after(record.patch)
+        return DiffFind(path: current, patch: patch,
+                        active: current.activeMatch > current.preceding && current.activeMatch <= (next?.preceding ?? 0))
+    }
+}
+
+private extension ChatFindHighlight {
+    func activeExcerpt(_ text: String) -> AttributedString? {
+        let index = activeMatch - preceding - 1
+        let hits = chatFindRanges(text, query: query, caseSensitive: caseSensitive, limit: scanLimit - preceding)
+        guard hits.indices.contains(index), let target = Range(hits[index], in: text) else { return nil }
+        let start = text.index(target.lowerBound, offsetBy: -2_000, limitedBy: text.startIndex) ?? text.startIndex
+        let end = text.index(target.upperBound, offsetBy: 2_000, limitedBy: text.endIndex) ?? text.endIndex
+        let styled = apply(AttributedString(text))
+        guard let from = AttributedString.Index(start, within: styled), let to = AttributedString.Index(end, within: styled) else { return nil }
+        return AttributedString(styled[from..<to])
     }
 }

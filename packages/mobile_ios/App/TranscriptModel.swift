@@ -377,6 +377,40 @@ final class TranscriptModel: DiffRenderSource {
         sendFocus(host)
     }
 
+    private(set) var findFocus = 0
+    func openFind() {
+        guard let host, thread != nil else { return }
+        findFocus += 1
+        enqueue(host, .chat_find_open(EventChatFindOpen(now_ms: 0, wall_time_ms: 0, intent_id: UUID().uuidString,
+            workspace_id: workspaceID, thread_id: threadID)))
+    }
+    func queryFind(_ query: String, _ matchCase: Bool, _ tools: Bool) {
+        guard let host else { return }
+        enqueue(host, .chat_find_query(EventChatFindQuery(now_ms: 0, wall_time_ms: 0, intent_id: UUID().uuidString,
+            workspace_id: workspaceID, thread_id: threadID, query: query, case_sensitive: matchCase, include_tools: tools)))
+    }
+    func stepFind(_ direction: ChatFindDirection) {
+        guard let host else { return }
+        enqueue(host, .chat_find_step(EventChatFindStep(now_ms: 0, wall_time_ms: 0, intent_id: UUID().uuidString,
+            workspace_id: workspaceID, thread_id: threadID, direction: direction.rawValue)))
+    }
+    func closeFind() {
+        guard let host else { return }
+        enqueue(host, .chat_find_close(EventChatFindClose(now_ms: 0, wall_time_ms: 0, intent_id: UUID().uuidString,
+            workspace_id: workspaceID, thread_id: threadID)))
+    }
+    func loadNewer() {
+        guard let host, let page = thread?.page, page.has_newer, !page.loading, page.newer_cursor != nil else { return }
+        enqueue(host, .thread_load_newer(EventThreadLoadNewer(now_ms: 0, wall_time_ms: 0, intent_id: UUID().uuidString,
+            workspace_id: workspaceID, thread_id: threadID)))
+    }
+    func jumpToLatest() {
+        guard let host else { return }
+        requestedCursor = nil
+        enqueue(host, .jump_to_latest(EventJumpToLatest(now_ms: 0, wall_time_ms: 0, intent_id: UUID().uuidString,
+            workspace_id: workspaceID, thread_id: threadID)))
+    }
+
     /// Requests the next older page once per cursor; the core rejects overlapping pages anyway.
     func loadOlder(force: Bool = false) {
         guard let host, let page = thread?.page, page.has_older, !page.loading, let cursor = page.cursor else { return }

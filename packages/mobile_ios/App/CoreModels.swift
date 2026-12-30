@@ -1495,6 +1495,9 @@ struct ChatPage: Codable {
     var `has_older`: Bool
     var `cursor`: String?
     var `loading`: Bool
+    var `has_newer`: Bool = false
+    var `newer_cursor`: String? = nil
+    var `detached_from_tail`: Bool = false
 }
 
 extension ChatPage {
@@ -1502,18 +1505,117 @@ extension ChatPage {
         case `has_older`
         case `cursor`
         case `loading`
+        case `has_newer`
+        case `newer_cursor`
+        case `detached_from_tail`
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.`has_older` = try c.decode(Bool.self, forKey: .`has_older`)
         self.`cursor` = try c.decodeIfPresent(String.self, forKey: .`cursor`)
         self.`loading` = try c.decode(Bool.self, forKey: .`loading`)
+        if !c.contains(.`has_newer`) { self.`has_newer` = false } else {
+        self.`has_newer` = try c.decode(Bool.self, forKey: .`has_newer`)
+        }
+        if !c.contains(.`newer_cursor`) { self.`newer_cursor` = nil } else {
+        self.`newer_cursor` = try c.decodeIfPresent(String.self, forKey: .`newer_cursor`)
+        }
+        if !c.contains(.`detached_from_tail`) { self.`detached_from_tail` = false } else {
+        self.`detached_from_tail` = try c.decode(Bool.self, forKey: .`detached_from_tail`)
+        }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(self.`has_older`, forKey: .`has_older`)
         try c.encode(self.`cursor`, forKey: .`cursor`)
         try c.encode(self.`loading`, forKey: .`loading`)
+        try c.encode(self.`has_newer`, forKey: .`has_newer`)
+        try c.encode(self.`newer_cursor`, forKey: .`newer_cursor`)
+        try c.encode(self.`detached_from_tail`, forKey: .`detached_from_tail`)
+    }
+}
+
+struct ChatFindMatch: Codable {
+    var `message_id`: String
+    var `match_count`: UInt32
+}
+
+extension ChatFindMatch {
+    private enum CodingKeys: String, CodingKey {
+        case `message_id`
+        case `match_count`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`message_id` = try c.decode(String.self, forKey: .`message_id`)
+        self.`match_count` = try c.decode(UInt32.self, forKey: .`match_count`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`message_id`, forKey: .`message_id`)
+        try c.encode(self.`match_count`, forKey: .`match_count`)
+    }
+}
+
+struct ChatFind: Codable {
+    var `active`: Bool
+    var `query`: String
+    var `case_sensitive`: Bool
+    var `include_tools`: Bool
+    var `loading`: Bool
+    var `loaded_only`: Bool
+    var `capped`: Bool
+    var `total_occurrences`: UInt32
+    var `active_occurrence_index`: UInt32
+    var `active_message_id`: String?
+    var `active_match_in_message`: UInt32
+    var `matches`: [ChatFindMatch]
+}
+
+extension ChatFind {
+    private enum CodingKeys: String, CodingKey {
+        case `active`
+        case `query`
+        case `case_sensitive`
+        case `include_tools`
+        case `loading`
+        case `loaded_only`
+        case `capped`
+        case `total_occurrences`
+        case `active_occurrence_index`
+        case `active_message_id`
+        case `active_match_in_message`
+        case `matches`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`active` = try c.decode(Bool.self, forKey: .`active`)
+        self.`query` = try c.decode(String.self, forKey: .`query`)
+        self.`case_sensitive` = try c.decode(Bool.self, forKey: .`case_sensitive`)
+        self.`include_tools` = try c.decode(Bool.self, forKey: .`include_tools`)
+        self.`loading` = try c.decode(Bool.self, forKey: .`loading`)
+        self.`loaded_only` = try c.decode(Bool.self, forKey: .`loaded_only`)
+        self.`capped` = try c.decode(Bool.self, forKey: .`capped`)
+        self.`total_occurrences` = try c.decode(UInt32.self, forKey: .`total_occurrences`)
+        self.`active_occurrence_index` = try c.decode(UInt32.self, forKey: .`active_occurrence_index`)
+        self.`active_message_id` = try c.decodeIfPresent(String.self, forKey: .`active_message_id`)
+        self.`active_match_in_message` = try c.decode(UInt32.self, forKey: .`active_match_in_message`)
+        self.`matches` = try c.decode([ChatFindMatch].self, forKey: .`matches`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`active`, forKey: .`active`)
+        try c.encode(self.`query`, forKey: .`query`)
+        try c.encode(self.`case_sensitive`, forKey: .`case_sensitive`)
+        try c.encode(self.`include_tools`, forKey: .`include_tools`)
+        try c.encode(self.`loading`, forKey: .`loading`)
+        try c.encode(self.`loaded_only`, forKey: .`loaded_only`)
+        try c.encode(self.`capped`, forKey: .`capped`)
+        try c.encode(self.`total_occurrences`, forKey: .`total_occurrences`)
+        try c.encode(self.`active_occurrence_index`, forKey: .`active_occurrence_index`)
+        try c.encode(self.`active_message_id`, forKey: .`active_message_id`)
+        try c.encode(self.`active_match_in_message`, forKey: .`active_match_in_message`)
+        try c.encode(self.`matches`, forKey: .`matches`)
     }
 }
 
@@ -1806,6 +1908,7 @@ struct ChatThreadView: Codable {
     var `error`: LocalError?
     var `background_tasks`: [ChatBackgroundTask] = []
     var `orchestration`: ChatOrchestration? = nil
+    var `find`: ChatFind? = nil
 }
 
 extension ChatThreadView {
@@ -1820,6 +1923,7 @@ extension ChatThreadView {
         case `error`
         case `background_tasks`
         case `orchestration`
+        case `find`
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -1837,6 +1941,9 @@ extension ChatThreadView {
         if !c.contains(.`orchestration`) { self.`orchestration` = nil } else {
         self.`orchestration` = try c.decodeIfPresent(ChatOrchestration.self, forKey: .`orchestration`)
         }
+        if !c.contains(.`find`) { self.`find` = nil } else {
+        self.`find` = try c.decodeIfPresent(ChatFind.self, forKey: .`find`)
+        }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -1850,6 +1957,7 @@ extension ChatThreadView {
         try c.encode(self.`error`, forKey: .`error`)
         try c.encode(self.`background_tasks`, forKey: .`background_tasks`)
         try c.encode(self.`orchestration`, forKey: .`orchestration`)
+        try c.encode(self.`find`, forKey: .`find`)
     }
 }
 
@@ -2368,6 +2476,12 @@ enum Event: Codable {
     case `shell_confirm`(EventShellConfirm)
     case `terminal_create`(EventTerminalCreate)
     case `thread_open`(EventThreadOpen)
+    case `chat_find_open`(EventChatFindOpen)
+    case `chat_find_query`(EventChatFindQuery)
+    case `chat_find_step`(EventChatFindStep)
+    case `chat_find_close`(EventChatFindClose)
+    case `thread_load_newer`(EventThreadLoadNewer)
+    case `jump_to_latest`(EventJumpToLatest)
     case `thread_load_older`(EventThreadLoadOlder)
     case `draft_attachment_chunk`(EventDraftAttachmentChunk)
     case `draft_set`(EventDraftSet)
@@ -2522,6 +2636,12 @@ enum Event: Codable {
         case "shell_confirm": self = .`shell_confirm`(try EventShellConfirm(from: decoder))
         case "terminal_create": self = .`terminal_create`(try EventTerminalCreate(from: decoder))
         case "thread_open": self = .`thread_open`(try EventThreadOpen(from: decoder))
+        case "chat_find_open": self = .`chat_find_open`(try EventChatFindOpen(from: decoder))
+        case "chat_find_query": self = .`chat_find_query`(try EventChatFindQuery(from: decoder))
+        case "chat_find_step": self = .`chat_find_step`(try EventChatFindStep(from: decoder))
+        case "chat_find_close": self = .`chat_find_close`(try EventChatFindClose(from: decoder))
+        case "thread_load_newer": self = .`thread_load_newer`(try EventThreadLoadNewer(from: decoder))
+        case "jump_to_latest": self = .`jump_to_latest`(try EventJumpToLatest(from: decoder))
         case "thread_load_older": self = .`thread_load_older`(try EventThreadLoadOlder(from: decoder))
         case "draft_attachment_chunk": self = .`draft_attachment_chunk`(try EventDraftAttachmentChunk(from: decoder))
         case "draft_set": self = .`draft_set`(try EventDraftSet(from: decoder))
@@ -2677,6 +2797,12 @@ enum Event: Codable {
         case .`shell_confirm`(let value): try value.encode(to: encoder)
         case .`terminal_create`(let value): try value.encode(to: encoder)
         case .`thread_open`(let value): try value.encode(to: encoder)
+        case .`chat_find_open`(let value): try value.encode(to: encoder)
+        case .`chat_find_query`(let value): try value.encode(to: encoder)
+        case .`chat_find_step`(let value): try value.encode(to: encoder)
+        case .`chat_find_close`(let value): try value.encode(to: encoder)
+        case .`thread_load_newer`(let value): try value.encode(to: encoder)
+        case .`jump_to_latest`(let value): try value.encode(to: encoder)
         case .`thread_load_older`(let value): try value.encode(to: encoder)
         case .`draft_attachment_chunk`(let value): try value.encode(to: encoder)
         case .`draft_set`(let value): try value.encode(to: encoder)
@@ -4167,6 +4293,278 @@ extension EventThreadOpen {
         try c.encode(self.`thread_id`, forKey: .`thread_id`)
         var tag = encoder.container(keyedBy: ModelDiscriminator.self)
         try tag.encode("thread_open", forKey: .type)
+    }
+}
+
+struct EventChatFindOpen: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `intent_id`: String
+    var `workspace_id`: String
+    var `thread_id`: String
+}
+
+extension EventChatFindOpen {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `intent_id`
+        case `workspace_id`
+        case `thread_id`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
+        self.`workspace_id` = try c.decode(String.self, forKey: .`workspace_id`)
+        self.`thread_id` = try c.decode(String.self, forKey: .`thread_id`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`intent_id`, forKey: .`intent_id`)
+        try c.encode(self.`workspace_id`, forKey: .`workspace_id`)
+        try c.encode(self.`thread_id`, forKey: .`thread_id`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("chat_find_open", forKey: .type)
+    }
+}
+
+struct EventChatFindQuery: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `intent_id`: String
+    var `workspace_id`: String
+    var `thread_id`: String
+    var `query`: String
+    var `case_sensitive`: Bool = false
+    var `include_tools`: Bool = false
+}
+
+extension EventChatFindQuery {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `intent_id`
+        case `workspace_id`
+        case `thread_id`
+        case `query`
+        case `case_sensitive`
+        case `include_tools`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
+        self.`workspace_id` = try c.decode(String.self, forKey: .`workspace_id`)
+        self.`thread_id` = try c.decode(String.self, forKey: .`thread_id`)
+        self.`query` = try c.decode(String.self, forKey: .`query`)
+        if !c.contains(.`case_sensitive`) { self.`case_sensitive` = false } else {
+        self.`case_sensitive` = try c.decode(Bool.self, forKey: .`case_sensitive`)
+        }
+        if !c.contains(.`include_tools`) { self.`include_tools` = false } else {
+        self.`include_tools` = try c.decode(Bool.self, forKey: .`include_tools`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`intent_id`, forKey: .`intent_id`)
+        try c.encode(self.`workspace_id`, forKey: .`workspace_id`)
+        try c.encode(self.`thread_id`, forKey: .`thread_id`)
+        try c.encode(self.`query`, forKey: .`query`)
+        try c.encode(self.`case_sensitive`, forKey: .`case_sensitive`)
+        try c.encode(self.`include_tools`, forKey: .`include_tools`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("chat_find_query", forKey: .type)
+    }
+}
+
+struct EventChatFindStep: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `intent_id`: String
+    var `workspace_id`: String
+    var `thread_id`: String
+    var `direction`: String
+}
+
+extension EventChatFindStep {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `intent_id`
+        case `workspace_id`
+        case `thread_id`
+        case `direction`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
+        self.`workspace_id` = try c.decode(String.self, forKey: .`workspace_id`)
+        self.`thread_id` = try c.decode(String.self, forKey: .`thread_id`)
+        self.`direction` = try c.decode(String.self, forKey: .`direction`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`intent_id`, forKey: .`intent_id`)
+        try c.encode(self.`workspace_id`, forKey: .`workspace_id`)
+        try c.encode(self.`thread_id`, forKey: .`thread_id`)
+        try c.encode(self.`direction`, forKey: .`direction`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("chat_find_step", forKey: .type)
+    }
+}
+
+struct EventChatFindClose: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `intent_id`: String
+    var `workspace_id`: String
+    var `thread_id`: String
+}
+
+extension EventChatFindClose {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `intent_id`
+        case `workspace_id`
+        case `thread_id`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
+        self.`workspace_id` = try c.decode(String.self, forKey: .`workspace_id`)
+        self.`thread_id` = try c.decode(String.self, forKey: .`thread_id`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`intent_id`, forKey: .`intent_id`)
+        try c.encode(self.`workspace_id`, forKey: .`workspace_id`)
+        try c.encode(self.`thread_id`, forKey: .`thread_id`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("chat_find_close", forKey: .type)
+    }
+}
+
+struct EventThreadLoadNewer: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `intent_id`: String
+    var `workspace_id`: String
+    var `thread_id`: String
+}
+
+extension EventThreadLoadNewer {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `intent_id`
+        case `workspace_id`
+        case `thread_id`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
+        self.`workspace_id` = try c.decode(String.self, forKey: .`workspace_id`)
+        self.`thread_id` = try c.decode(String.self, forKey: .`thread_id`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`intent_id`, forKey: .`intent_id`)
+        try c.encode(self.`workspace_id`, forKey: .`workspace_id`)
+        try c.encode(self.`thread_id`, forKey: .`thread_id`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("thread_load_newer", forKey: .type)
+    }
+}
+
+struct EventJumpToLatest: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `intent_id`: String
+    var `workspace_id`: String
+    var `thread_id`: String
+}
+
+extension EventJumpToLatest {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `intent_id`
+        case `workspace_id`
+        case `thread_id`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
+        self.`workspace_id` = try c.decode(String.self, forKey: .`workspace_id`)
+        self.`thread_id` = try c.decode(String.self, forKey: .`thread_id`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`intent_id`, forKey: .`intent_id`)
+        try c.encode(self.`workspace_id`, forKey: .`workspace_id`)
+        try c.encode(self.`thread_id`, forKey: .`thread_id`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("jump_to_latest", forKey: .type)
     }
 }
 

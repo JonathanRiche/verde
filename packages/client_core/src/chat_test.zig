@@ -5510,3 +5510,98 @@ test "allow_rest: snapshot approval carries no rest offer until the first tail" 
     try eql("c1", p.s(second, "call_id"));
     try eql("o", p.s(p.get(p.get(second, "request"), "rest"), "offer"));
 }
+
+test "chat find loads a centered window, pages forward and returns to the live tail" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    {
+        var tx = try h.Transaction.init(&f.host);
+        defer tx.deinit();
+        tx.state.rpc.runtime_capabilities = &.{@import("headless").protocol.CHAT_MESSAGE_SEARCH_CAPABILITY};
+        _ = try tx.commit(&f.host, f.a());
+    }
+    _ = try f.intent("chat_find_open", .{});
+    _ = try f.intent("chat_find_query", .{ .query = "example" });
+    try expect(countRpc(&f, "chat.message.search") == 0);
+    try fireFindTimer(&f);
+    const first_effect = try f.a().dupe(u8, (try f.find("chat.message.search")).effect_id);
+    const changed = try f.intent("chat_find_query", .{ .query = "target" });
+    var cancelled = false;
+    for (p.rows(p.get(changed, "effects"))) |effect| {
+        if (h.eq(p.s(effect, "type"), "http_cancel") and h.eq(first_effect, p.s(effect, "request_id"))) cancelled = true;
+    }
+    try expect(cancelled);
+    try fireFindTimer(&f);
+    try eql("target", p.s(try f.params("chat.message.search"), "query"));
+    try f.reply("chat.message.search", .{ .matches = .{
+        .{ .message_id = "far", .sort_index = 1, .match_count = 2 },
+        .{ .message_id = "near", .sort_index = 300, .match_count = 1 },
+    }, .total_occurrences = 3 });
+    try expect(p.num(p.get(try f.params("chat.message.list"), "around_sort_index")).? == 300);
+    try f.reply("chat.message.list", .{
+        .messages = .{.{ .message_id = "near", .sort_index = 300, .role = "user", .author = "User", .body = "target" }},
+        .older_cursor = "b:300",
+        .newer_cursor = "f:300",
+    });
+    var view = p.get(try f.query("thread"), "data");
+    try expect(p.yes(p.get(p.get(view, "page"), "detached_from_tail")));
+    try expect(p.yes(p.get(p.get(view, "page"), "has_newer")));
+    try expect(p.num(p.get(p.get(view, "find"), "active_occurrence_index")).? == 3);
+    _ = try f.intent("chat_find_step", .{ .direction = "older" });
+    try expect(p.num(p.get(try f.params("chat.message.list"), "around_sort_index")).? == 1);
+    try f.reply("chat.message.list", .{
+        .messages = .{.{ .message_id = "far", .sort_index = 1, .role = "assistant", .author = "Agent", .body = "target target" }},
+        .newer_cursor = "f:1",
+    });
+    view = p.get(try f.query("thread_live"), "data");
+    try eql("far", p.s(p.get(view, "find"), "active_message_id"));
+    try expect(p.num(p.get(p.get(view, "find"), "active_match_in_message")).? == 2);
+    _ = try f.intent("thread_load_newer", .{});
+    try eql("forward", p.s(try f.params("chat.message.list"), "direction"));
+    try eql("f:1", p.s(try f.params("chat.message.list"), "cursor"));
+    try f.reply("chat.message.list", .{ .messages = .{}, .next_cursor = "f:2" });
+    _ = try f.intent("jump_to_latest", .{});
+    try expect(p.get(try f.params("chat.message.list"), "cursor") == .null);
+    try f.recorded("chat.message.list", @embedFile("fixtures/chat/page-0.json"));
+    view = p.get(try f.query("thread"), "data");
+    try expect(!p.yes(p.get(p.get(view, "page"), "detached_from_tail")));
+    _ = try f.intent("chat_find_close", .{});
+    try expect(p.get(p.get(try f.query("thread"), "data"), "find") == .null);
+}
+
+test "chat find on an older daemon searches loaded rows and clears on close" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    _ = try f.intent("thread_open", .{});
+    _ = try f.storage(null, false);
+    try f.reply("chat.message.list", .{ .messages = .{
+        .{ .message_id = "user", .role = "user", .author = "User", .body = "target" },
+        .{ .message_id = "hidden", .role = "system", .author = "__verde_internal", .body = "target" },
+        .{ .message_id = "tool", .role = "system", .author = "Edit", .body = "VERDE_DIFF_V2\ntarget TARGET" },
+    } });
+    _ = try f.intent("chat_find_query", .{ .query = "target" });
+    var view = p.get(p.get(try f.query("thread"), "data"), "find");
+    try expect(p.yes(p.get(view, "loaded_only")));
+    try eql("user", p.s(view, "active_message_id"));
+    try expect(p.num(p.get(view, "total_occurrences")).? == 1);
+    try expect(countRpc(&f, "chat.message.search") == 0);
+    _ = try f.intent("chat_find_query", .{ .query = "target", .include_tools = true });
+    view = p.get(p.get(try f.query("thread"), "data"), "find");
+    try eql("tool", p.s(view, "active_message_id"));
+    try expect(p.num(p.get(view, "total_occurrences")).? == 3);
+    _ = try f.intent("chat_find_step", .{ .direction = "newer" });
+    try eql("user", p.s(p.get(p.get(try f.query("thread"), "data"), "find"), "active_message_id"));
+    _ = try f.intent("chat_find_close", .{});
+    try expect(p.get(p.get(try f.query("thread"), "data"), "find") == .null);
+}
+
+fn fireFindTimer(f: *Fixture) !void {
+    f.now += 200;
+    for (f.host.state.pending) |pending| {
+        if (pending.kind != .timer or !std.mem.startsWith(u8, pending.purpose, "chat_find:")) continue;
+        _ = try f.event("timer_fired", .{ .timer_id = pending.id, .generation = try f.a().print("{d}", .{pending.generation}) });
+        return;
+    }
+    return error.MissingTimer;
+}

@@ -144,6 +144,7 @@ struct ToolCard: View {
     var source: HighlightSource? = nil
     @Environment(\.compactChat) private var compact
     @Environment(\.openSubagent) private var openSubagent
+    @Environment(\.transcriptFind) private var transcriptFind
 
     var body: some View {
         if isSubagentRow(row), let openSubagent {
@@ -157,13 +158,14 @@ struct ToolCard: View {
     private var standardToolCard: some View {
         let key = "\(row.id):tool"
         let failed = commandFailed(row)
-        let expanded = disclosure.flag(key)
+        let find = transcriptFind?.highlight(row.id)
+        let expanded = disclosure.flag(key) || (find?.activeMatch ?? 0) > 0
         let parts = toolParts(row)
         VStack(alignment: .leading, spacing: 0) {
             ToolHeader(parts: parts, failed: failed, running: commandRunning(row), status: toolStatusLabel(row), expanded: expanded, compact: compact,
                        toggle: { disclosure.toggle(key) }, copy: { toolCopyText(row) })
             if expanded {
-                ToolDetails(parts: parts, rowID: row.id, disclosure: disclosure, source: source)
+                ToolDetails(parts: parts, rowID: row.id, disclosure: disclosure, source: source, find: find)
                     .padding(.horizontal, compact ? 2 : 12).padding(.bottom, 10)
             }
         }
@@ -241,26 +243,30 @@ private struct ToolDetails: View {
     let rowID: String
     let disclosure: DisclosureStore
     let source: HighlightSource?
+    let find: ChatFindHighlight?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if let input = parts.input { section("Input", input, key: "input") }
-            if let output = parts.output { section("Output", output, key: "output", diff: toolOutputIsDiff(parts), language: toolOutputLanguage(parts)) }
-            if let error = parts.error { section("Error", error, key: "error", error: true) }
+            let afterInput = find?.after(parts.input ?? "")
+            let afterOutput = afterInput?.after(parts.output ?? "")
+            if let input = parts.input { section("Input", input, key: "input", highlight: find) }
+            if let output = parts.output { section("Output", output, key: "output", diff: toolOutputIsDiff(parts), language: toolOutputLanguage(parts), highlight: afterInput) }
+            if let error = parts.error { section("Error", error, key: "error", error: true, highlight: afterOutput) }
             if parts.input == nil && parts.output == nil && parts.error == nil {
                 Text("No output").font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.muted)
             }
         }
     }
 
-    private func section(_ title: String, _ text: String, key: String, diff: Bool = false, error: Bool = false, language: String? = nil) -> some View {
+    private func section(_ title: String, _ text: String, key: String, diff: Bool = false, error: Bool = false, language: String? = nil, highlight: ChatFindHighlight?) -> some View {
         let flag = "\(rowID):tool:\(key):all"
-        let all = disclosure.flag(flag)
+        let all = disclosure.flag(flag) || (find?.activeMatch ?? 0) > 0
         let cut = all ? (text, false) : leadingLines(text, toolPreviewLines)
         return VStack(alignment: .leading, spacing: 4) {
             Text(title).font(VerdeTheme.ui(11, bold: true)).foregroundStyle(error ? VerdeTheme.danger : VerdeTheme.muted)
                 .accessibilityAddTraits(.isHeader)
             ToolText(text: cut.0, diff: diff, error: error, language: language, source: source)
+                .environment(\.chatFindHighlight, highlight)
             if cut.1 {
                 Button("Show all \(countLines(text)) lines") { disclosure.setFlag(flag, true) }
                     .font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.accent)
@@ -277,6 +283,7 @@ private struct ToolText: View {
     let error: Bool
     var language: String? = nil
     var source: HighlightSource? = nil
+    @Environment(\.chatFindHighlight) private var findHighlight
     @State private var spans: RenderResult<[RenderSpan]>?
 
     var body: some View {
@@ -301,9 +308,8 @@ private struct ToolText: View {
     }
 
     @ViewBuilder private var content: some View {
-        if diff { Text(toolDiffText(text)) }
-        else if !error, let current { Text(highlighted(text, current)).foregroundStyle(VerdeTheme.text) }
-        else { Text(text).foregroundStyle(error ? VerdeTheme.danger : VerdeTheme.text) }
+        let styled = diff ? toolDiffText(text) : (!error ? current.map { highlighted(text, $0) } : nil) ?? AttributedString(text)
+        Text(findHighlight?.apply(styled) ?? styled).foregroundStyle(error ? VerdeTheme.danger : VerdeTheme.text)
     }
 }
 
@@ -340,6 +346,7 @@ struct ToolGroupCard: View {
     var source: HighlightSource? = nil
     @Environment(\.compactChat) private var compact
     @Environment(\.openSubagent) private var openSubagent
+    @Environment(\.transcriptFind) private var transcriptFind
 
     var body: some View {
         if subagent && rows.count == 1, let openSubagent {
@@ -354,7 +361,7 @@ struct ToolGroupCard: View {
         let counts = toolCounts(rows)
         // Collapsed until the user opens it, a failure included (the header shows it).
         let key = disclosure.groupKey(rows, subagent: subagent)
-        let expanded = disclosure.flag(key)
+        let expanded = disclosure.flag(key) || rows.contains(where: { $0.id == transcriptFind?.active_message_id })
         VStack(alignment: .leading, spacing: 0) {
             Button { disclosure.toggle(key) } label: { header(counts, expanded: expanded) }
                 .buttonStyle(.plain)

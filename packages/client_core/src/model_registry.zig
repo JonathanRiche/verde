@@ -55,6 +55,8 @@ pub const types = .{
     .{ "ChatUsageStat", chat.UsageStat },
     .{ "ChatUsage", chat.Usage },
     .{ "ChatPage", chat.Page },
+    .{ "ChatFindMatch", chat.FindMatch },
+    .{ "ChatFind", chat.Find },
     .{ "ChatLinkedAgent", chat.LinkedAgent },
     .{ "ChatSubagent", chat.Subagent },
     .{ "ChatSubagentView", chat.SubagentView },

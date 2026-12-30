@@ -83,7 +83,23 @@ pub const ShellConfirmation = struct { id: []const u8, command: []const u8, cwd:
 pub const UsageLimit = struct { label: []const u8, percent_left: u8, reset: []const u8 };
 pub const UsageStat = struct { label: []const u8, value: []const u8 };
 pub const Usage = struct { provider: []const u8, limits: []const UsageLimit = &.{}, stats: []const UsageStat = &.{}, recent: []const UsageStat = &.{} };
-pub const Page = struct { has_older: bool, cursor: ?[]const u8, loading: bool };
+pub const Page = struct { has_older: bool, cursor: ?[]const u8, loading: bool, has_newer: bool = false, newer_cursor: ?[]const u8 = null, detached_from_tail: bool = false };
+pub const FindMatch = struct { message_id: []const u8, match_count: u32 };
+/// Occurrence indices are one-based; zero means the query has no matches.
+pub const Find = struct {
+    active: bool,
+    query: []const u8,
+    case_sensitive: bool,
+    include_tools: bool,
+    loading: bool,
+    loaded_only: bool,
+    capped: bool,
+    total_occurrences: u32,
+    active_occurrence_index: u32,
+    active_message_id: ?[]const u8,
+    active_match_in_message: u32,
+    matches: []const FindMatch,
+};
 /// `background_tasks`: the thread's running background tasks, oldest first, for the bar above the composer.
 /// `host`: the machine the child runs on; null when it is this host.
 pub const LinkedAgent = struct { link_id: []const u8 = "", workspace_id: []const u8 = "", local_thread_id: []const u8 = "", title: []const u8 = "", provider: []const u8 = "", model: []const u8 = "", status: []const u8 = "idle", status_label: []const u8 = "Idle", summary: []const u8 = "", updated_at_ms: i64 = 0, hidden: bool = false, needs_you: bool = false, host: ?@import("companion.zig").LinkHost = null };
@@ -98,7 +114,7 @@ pub const SubagentView = struct { title: []const u8 = "Subagent", status: []cons
 /// from the transcript, newest first; filled only in the thread view, where running ones count as
 /// waiting (and working) while the turn is active.
 pub const Orchestration = struct { links: []const LinkedAgent = &.{}, loaded: bool = false, loading: bool = false, @"error": ?h.LocalError = null, waiting_count: u32 = 0, working_count: u32 = 0, approval_count: u32 = 0, input_count: u32 = 0, needs_you: bool = false, title: []const u8 = "", summary: []const u8 = "", subagents: []const Subagent = &.{} };
-pub const ThreadView = struct { thread: p.ThreadSummary, rows: []const Row, page: Page, turn: ?Turn, approval: ?Approval, usage: ?Usage, stale: bool, @"error": ?h.LocalError, background_tasks: []const BackgroundTask = &.{}, orchestration: ?Orchestration = null };
+pub const ThreadView = struct { thread: p.ThreadSummary, rows: []const Row, page: Page, turn: ?Turn, approval: ?Approval, usage: ?Usage, stale: bool, @"error": ?h.LocalError, background_tasks: []const BackgroundTask = &.{}, orchestration: ?Orchestration = null, find: ?Find = null };
 /// The composer's pending reply (`composer_reply`), shown above the input with a cancel; saved with the draft.
 pub const Reply = struct { message_id: []const u8, quote: []const u8, author: []const u8 = "" };
 /// `reply`: the pending reply the next send carries, else null. `can_reply`: the host accepts

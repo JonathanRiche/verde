@@ -162,6 +162,7 @@ test {
     _ = @import("soak_test.zig");
     _ = @import("terminal_test.zig");
     _ = @import("chat_test.zig");
+    _ = @import("chat_find.zig");
     _ = @import("subagent.zig");
     _ = @import("manage_test.zig");
     _ = @import("git_changes_test.zig");
