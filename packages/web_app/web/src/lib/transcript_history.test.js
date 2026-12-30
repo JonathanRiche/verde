@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test'
+import { fetchTranscriptPage } from './store'
 import { createTranscriptHistory, mergeTranscriptPage, reconcileOptimisticMessages } from './transcript_history'
 const message = (id, body = id) => ({ message_id: id, role: 'assistant', author: 'Codex', body })
 const page = (ids, cursor = null) => ({ messages: ids.map(id => message(id)), cursor })
@@ -158,4 +159,72 @@ test('load waits for in-flight loadOlder and then fetches latest messages', asyn
   older.resolve(page(['m1']))
   await Promise.all([olderReq, refreshReq])
   expect(f.messages().map(row => row.message_id)).toEqual(['m1', 'm2', 'm3'])
+})
+
+const indexedPage = (indices, cursor = null, newerCursor = null) => ({
+  messages: indices.map(index => ({ ...message(`m${index}`), sort_index: index })), cursor, newerCursor,
+})
+
+test('centered jump keeps live refreshes offscreen and pages in both directions to the latest tail', async () => {
+  let refreshed = false
+  const f = fixture(async (cursor, options) => {
+    if (options?.around === 4) return indexedPage([4, 5], 'before', 'after')
+    if (cursor === 'before') return indexedPage([2, 3], 'first')
+    if (cursor === 'after' && options?.direction === 'forward') return indexedPage([6], 'final')
+    if (cursor === 'final' && options?.direction === 'forward') return indexedPage([7, 8])
+    return refreshed ? indexedPage([7, 8, 9], 'tail') : indexedPage([7, 8], 'tail')
+  })
+  const context = f.context()
+  const ids = () => f.api.windowMessages('pane', 'a')?.map(row => row.sort_index)
+  await f.api.load(context)
+  expect(await f.api.jump(context, 4, 'm4', () => true)).toBeTrue()
+  expect(f.state()).toMatchObject({ detached: true, hasOlder: true })
+  expect(ids()).toEqual([4, 5])
+  refreshed = true
+  await f.api.load(context, true)
+  expect(ids()).toEqual([4, 5])
+  expect(f.messages().map(row => row.sort_index)).toEqual([7, 8, 9])
+  await f.api.loadOlder(context)
+  expect(ids()).toEqual([2, 3, 4, 5])
+  await f.api.loadNewer(context)
+  expect(ids()).toEqual([2, 3, 4, 5, 6])
+  await f.api.loadNewer(context)
+  expect(ids()).toBeUndefined()
+  expect(f.state()).toMatchObject({ detached: false, hasOlder: true })
+  expect(f.messages().map(row => row.sort_index)).toEqual([2, 3, 4, 5, 6, 7, 8, 9])
+})
+
+test('jump to latest restores the current cache immediately and cancels an in-flight page', async () => {
+  const pending = deferred()
+  const f = fixture(async (cursor, options) => {
+    if (options?.around === 4) return indexedPage([4, 5], 'before', 'after')
+    if (cursor === 'after') return pending.promise
+    return indexedPage([9, 10], 'tail')
+  })
+  const context = f.context()
+  await f.api.load(context)
+  expect(await f.api.jump(context, 4, 'm4', () => true)).toBeTrue()
+  const paging = f.api.loadNewer(context)
+  f.api.latest(context)
+  pending.resolve(indexedPage([6, 7], 'after-2'))
+  await paging
+  expect(f.state()).toMatchObject({ detached: false, loadingNewer: false, latestEpoch: 1 })
+  expect(f.messages().map(row => row.sort_index)).toEqual([9, 10])
+})
+
+
+test('centered and forward requests preserve the gateway cursors and legacy row IDs', async () => {
+  const args = { workspace_id: 'ws', local_thread_id: 'thread' }
+  const centered = await fetchTranscriptPage(async (method, params) => {
+    expect(method).toBe('chat.message.list')
+    expect(params).toEqual({ ...args, direction: 'backward', limit: 40, around_sort_index: 0 })
+    return { result: { messages: [{ message_id: '', sort_index: 0, body: 'first' }], older_cursor: null, newer_cursor: 'f:0' } }
+  }, args, undefined, { around: 0 })
+  expect(centered).toMatchObject({ messages: [{ message_id: 'thread-0', sort_index: 0 }], cursor: null, newerCursor: 'f:0' })
+  const newer = await fetchTranscriptPage(async (method, params) => {
+    expect(method).toBe('chat.message.list')
+    expect(params).toEqual({ ...args, direction: 'forward', limit: 40, cursor: 'f:0' })
+    return { result: { messages: [{ sort_index: 1, body: 'next' }], next_cursor: 'f:1' } }
+  }, args, centered.newerCursor, { direction: 'forward' })
+  expect(newer).toMatchObject({ messages: [{ message_id: 'thread-1', sort_index: 1 }], cursor: 'f:1' })
 })

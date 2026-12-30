@@ -1,0 +1,81 @@
+import { expect, test } from 'bun:test'
+import { createSearchRequest, loadedHits, matchOrdinal, mergeSearchHits, searchQuery, stepMatch } from './chat_find'
+import type { SearchResult } from './chat_find'
+import { chatFindKey } from './keybinds'
+
+const terms = { query: 'TOKEN::', caseSensitive: false, includeTools: false }
+const row = (id: string, body: string, sort_index?: number, role = 'assistant', author = 'Agent') =>
+  ({ message_id: id, body, role, author, sort_index })
+const result: SearchResult = {
+  matches: [
+    { ...row('older', '', 1), match_count: 2 },
+    { ...row('loaded', '', 2), match_count: 2 },
+    { ...row('hidden', '', 3, 'assistant', '__verde_meta'), match_count: 10 },
+    { ...row('system', '', 4, 'system'), match_count: 10 },
+  ],
+  capped: true,
+}
+
+test('loaded bodies supersede durable duplicates and live hits are ordered after history', () => {
+  const messages = [row('loaded', 'token::', 2), row('live', 'TOKEN:: TOKEN::'), row('tools', 'TOKEN::', 4, 'system')]
+  const found = mergeSearchHits(loadedHits(messages, terms), result, false)
+  expect(found.hits.map(hit => hit.message_id)).toEqual(['older', 'loaded', 'live'])
+  expect(found.count).toBe(5)
+  expect(found.capped).toBeTrue()
+  const newest = stepMatch(found, undefined, -1)
+  expect(newest).toEqual({ id: 'live', occurrence: 1 })
+  expect(matchOrdinal(found, newest)).toBe(5)
+  expect(stepMatch(found, newest, 1)).toEqual({ id: 'older', occurrence: 0 })
+  expect(stepMatch(found, { id: 'older', occurrence: 0 }, -1)).toEqual(newest)
+  expect(stepMatch(found, newest, -1)).toEqual({ id: 'live', occurrence: 0 })
+})
+
+test('literal local search honors case and revealable tools without internal rows', () => {
+  const messages = [
+    row('tool', 'TOKEN::', 1, 'system'),
+    row('lower', 'token::'),
+    row('internal', 'TOKEN::', 3, 'assistant', '__verde_internal'),
+    row('turn:child-event:question:review:4:user', 'TOKEN::', 4, 'user'),
+  ]
+  expect(loadedHits(messages, { ...terms, includeTools: true, caseSensitive: true }))
+    .toEqual([{ message_id: 'tool', sort_index: 1, match_count: 1 }, { message_id: 'lower', sort_index: undefined, match_count: 0 }])
+  expect(searchQuery(' é '.repeat(100))).toBe('')
+  expect(searchQuery('  a+b  ')).toBe('a+b')
+})
+
+test('debounces local and remote searches and discards superseded responses on change and close', async () => {
+  const history: Array<SearchResult | null> = []
+  let pending: (() => void) | undefined
+  const delays: number[] = []
+  const request = createSearchRequest(value => history.push(value), (callback, ms) => {
+    pending = callback
+    delays.push(ms)
+    return 1 as unknown as ReturnType<typeof setTimeout>
+  }, () => { pending = undefined })
+  let complete!: (value: SearchResult) => void
+  const late = new Promise<SearchResult>(resolve => { complete = resolve })
+  request.run(false, () => late)
+  pending?.()
+  request.run(true, async current => {
+    expect(current()).toBeTrue()
+    return null
+  })
+  pending?.()
+  await Promise.resolve()
+  complete(result)
+  await Promise.resolve()
+  expect(delays).toEqual([150, 200])
+  expect(history).toEqual([null])
+  request.run(false, async () => result)
+  request.cancel()
+  expect(pending).toBeUndefined()
+})
+
+test('find shortcut leaves other chords and composing input alone', () => {
+  const key = (code: string, flags: Partial<KeyboardEvent>) => chatFindKey({ key: code, ...flags } as KeyboardEvent)
+  expect(key('f', { ctrlKey: true, metaKey: false })).toBe('open')
+  expect(key('f', { ctrlKey: false, metaKey: true })).toBe('open')
+  expect(key('f', { ctrlKey: true, shiftKey: true })).toBeNull()
+  expect(key('F3', { shiftKey: true })).toBe('newer')
+  expect(key('Escape', { isComposing: true })).toBeNull()
+})

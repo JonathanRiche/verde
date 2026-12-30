@@ -1,7 +1,8 @@
-import { createSignal } from 'solid-js'
+import { batch, createSignal } from 'solid-js'
 import type { Message } from './types'
 
-export interface TranscriptPage { messages: Message[]; cursor: string | null }
+export interface TranscriptPage { messages: Message[]; cursor: string | null; newerCursor?: string | null }
+export interface TranscriptPageOptions { direction?: 'forward'; around?: number }
 export interface TranscriptState {
   loaded: boolean
   loading: boolean
@@ -9,15 +10,22 @@ export interface TranscriptState {
   hasOlder: boolean
   error: string | null
   olderError: string | null
+  detached: boolean
+  loadingNewer: boolean
+  newerError: string | null
+  latestEpoch: number
 }
-interface History extends TranscriptState { identity: string; cursor: string | null }
+interface History extends TranscriptState { identity: string; cursor: string | null; window?: TranscriptPage }
 export interface TranscriptContext {
   key: string
   identity: string
   current: () => boolean
-  fetch: (cursor?: string) => Promise<TranscriptPage>
+  fetch: (cursor?: string, options?: TranscriptPageOptions) => Promise<TranscriptPage>
 }
-const EMPTY: TranscriptState = { loaded: false, loading: false, loadingOlder: false, hasOlder: false, error: null, olderError: null }
+const EMPTY: TranscriptState = {
+  loaded: false, loading: false, loadingOlder: false, hasOlder: false, error: null, olderError: null,
+  detached: false, loadingNewer: false, newerError: null, latestEpoch: 0,
+}
 
 /// Inserts an older page ahead of a known newer boundary, keeping cached row
 /// objects (and their mounted UI) when the page overlaps existing history.
@@ -29,7 +37,7 @@ export function mergeTranscriptPage(existing: Message[], page: Message[], before
   const old = new Map(existing.map(row => [row.message_id, row]))
   const rows = page.map(row => {
     const cached = old.get(row.message_id)
-    return cached && cached.role === row.role && cached.author === row.author && cached.body === row.body &&
+    return cached && cached.sort_index === row.sort_index && cached.role === row.role && cached.author === row.author && cached.body === row.body &&
       cached.created_at_ms === row.created_at_ms && cached.tool_call_id === row.tool_call_id &&
       cached.tool_call_kind === row.tool_call_kind && cached.tool_call_status === row.tool_call_status &&
       JSON.stringify(cached.images ?? []) === JSON.stringify(row.images ?? []) &&
@@ -65,10 +73,15 @@ export function createTranscriptHistory(options: {
 }) {
   const [histories, setHistories] = createSignal<Record<string, History>>({})
   const pending = new Map<string, { kind: 'load' | 'older'; promise: Promise<void> }>()
+  const windows = new Map<string, object>()
   const requestKey = (context: TranscriptContext) => JSON.stringify([context.key, context.identity])
-  const state = (key: string, identity: string): TranscriptState => {
+  const get = (key: string, identity: string) => {
     const history = histories()[key]
-    return history?.identity === identity ? history : EMPTY
+    return history?.identity === identity ? history : undefined
+  }
+  const state = (key: string, identity: string): TranscriptState => {
+    const history = get(key, identity)
+    return history?.window ? { ...history, hasOlder: !!history.window.cursor } : history ?? EMPTY
   }
   const valid = (context: TranscriptContext) => context.current() && histories()[context.key]?.identity === context.identity
   const update = (context: TranscriptContext, patch: Partial<History>) => {
@@ -127,6 +140,7 @@ export function createTranscriptHistory(options: {
     try { await job } finally { if (pending.get(key) === entry) pending.delete(key) }
   }
   async function loadOlder(context: TranscriptContext): Promise<void> {
+    if (get(context.key, context.identity)?.window) return pageWindow(context, 'older')
     const key = requestKey(context)
     if (!context.current() || pending.has(key)) return
     const history = histories()[context.key]
@@ -149,6 +163,83 @@ export function createTranscriptHistory(options: {
     pending.set(key, entry)
     try { await job } finally { if (pending.get(key) === entry) pending.delete(key) }
   }
+  // The live cache keeps receiving committed turns while the user reads a
+  // separate window. A pending jump cannot replace it or survive a trip to latest.
+  async function jump(context: TranscriptContext, sortIndex: number, messageId: string, current: () => boolean): Promise<boolean> {
+    if (!context.current()) return false
+    prepare(context)
+    const key = requestKey(context)
+    const request = {}
+    windows.set(key, request)
+    update(context, { loadingOlder: false, loadingNewer: false })
+    try {
+      const page = await context.fetch(undefined, { around: sortIndex })
+      if (!valid(context) || windows.get(key) !== request || !current()) return false
+      if (!page.messages.some(row => row.message_id === messageId)) return false
+      publishWindow(context, page)
+      return true
+    } catch {
+      return false
+    } finally {
+      if (windows.get(key) === request) windows.delete(key)
+    }
+  }
+
+  function publishWindow(context: TranscriptContext, page: TranscriptPage) {
+    batch(() => {
+      if (page.newerCursor) {
+        update(context, { window: page, detached: true, loadingOlder: false, loadingNewer: false, olderError: null, newerError: null })
+      } else {
+        const tail = options.read(context.key)
+        const ids = new Set(page.messages.map(row => row.message_id))
+        const lastOverlap = tail.findLastIndex(row => ids.has(row.message_id))
+        // A live refresh may have already added messages past this response.
+        const end = page.messages.at(-1)?.sort_index
+        const newer = tail.slice(lastOverlap + 1).filter(row =>
+          row.sort_index == null ? row.message_id.startsWith('local-user-') : end != null && row.sort_index > end)
+        options.write(context.key, [...page.messages, ...newer])
+        update(context, { window: undefined, detached: false, loaded: true, cursor: page.cursor, hasOlder: !!page.cursor,
+          loadingOlder: false, loadingNewer: false, olderError: null, newerError: null, error: null })
+      }
+    })
+  }
+
+  async function pageWindow(context: TranscriptContext, direction: 'older' | 'newer') {
+    const key = requestKey(context)
+    const window = get(context.key, context.identity)?.window
+    const older = direction === 'older'
+    const cursor = older ? window?.cursor : window?.newerCursor
+    if (!window || !cursor || !valid(context) || windows.has(key)) return
+    const request = {}
+    windows.set(key, request)
+    const current = () => valid(context) && windows.get(key) === request
+    update(context, older ? { loadingOlder: true, olderError: null } : { loadingNewer: true, newerError: null })
+    try {
+      const page = await context.fetch(cursor, older ? undefined : { direction: 'forward' })
+      if (!current()) return
+      if (page.cursor === cursor) throw new Error('Transcript pagination did not advance.')
+      publishWindow(context, {
+        messages: mergeTranscriptPage(window.messages, page.messages, older ? window.messages[0]?.message_id : undefined),
+        cursor: older ? page.cursor : window.cursor,
+        newerCursor: older ? window.newerCursor : page.cursor,
+      })
+    } catch {
+      if (current()) update(context, older ? { olderError: 'Could not load earlier messages.' } : { newerError: 'Could not load newer messages.' })
+    } finally {
+      if (current()) update(context, older ? { loadingOlder: false } : { loadingNewer: false })
+      if (windows.get(key) === request) windows.delete(key)
+    }
+  }
+
+  function latest(context: TranscriptContext, snap = true) {
+    const history = get(context.key, context.identity)
+    const cancelled = windows.delete(requestKey(context))
+    if (!history || (!history.window && !cancelled)) return
+    update(context, { window: undefined, detached: false, latestEpoch: history.latestEpoch + Number(snap),
+      loadingOlder: false, loadingNewer: false, olderError: null, newerError: null })
+  }
+
+  const windowMessages = (key: string, identity: string) => get(key, identity)?.window?.messages
   const matches = (key: string, identity: string) => !histories()[key] || histories()[key]!.identity === identity
-  return { state, load, loadOlder, matches }
+  return { state, load, loadOlder, loadNewer: (context: TranscriptContext) => pageWindow(context, 'newer'), jump, latest, windowMessages, matches }
 }

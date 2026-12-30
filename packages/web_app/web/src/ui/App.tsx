@@ -1,3 +1,5 @@
+import { ChatSearchButton, MAIN_CHAT_FIND, DRAWER_CHAT_FIND, handleChatFindKey, mountedChatFind, paneFindKey } from './ChatFindBar'
+import { chatFindKey } from '../lib/keybinds'
 import { Show, createEffect, createSignal, on, onCleanup, onMount } from 'solid-js'
 
 import { store } from '../lib/store'
@@ -27,7 +29,21 @@ export function App() {
   onMount(() => {
     store.start()
     const onKey = (event: KeyboardEvent) => {
-      if (!desktopViewerOpen()) store.handleKey(event)
+      if (event.defaultPrevented || desktopViewerOpen()) return
+      if (chatFindKey(event)) {
+        const target = event.target instanceof Element ? event.target : null
+        const overlay = store.drawerOpen() || store.paletteOpen() || store.prefixMode() ||
+          document.querySelector('[aria-modal="true"]:not([data-companion-drawer]), dialog[open]') ||
+          target?.closest('[role="menu"], [role="dialog"]:not([data-companion-drawer]), [data-terminal-pane]')
+        if (!overlay) {
+          const pane = store.focusedPane()
+          const key = companion.panelOpen() ? DRAWER_CHAT_FIND :
+            companion.mainView() === 'companion' ? MAIN_CHAT_FIND :
+            !companion.mainView() && pane?.kind === 'chat' ? paneFindKey(pane) : ''
+          if (handleChatFindKey(event, mountedChatFind(key))) return
+        }
+      }
+      store.handleKey(event)
     }
     window.addEventListener('keydown', onKey)
     onCleanup(() => window.removeEventListener('keydown', onKey))
@@ -99,6 +115,12 @@ export function App() {
           </div>
           <Show when={focused()?.kind === 'chat' ? focused() : undefined} keyed>
             {(pane) => <><IssueBadges pane={pane} /><GitChangesChip pane={pane} /></>}
+          </Show>
+          <Show when={!companion.mainView() && focused()?.kind === 'chat' && focused()?.thread_id}>
+            <ChatSearchButton onClick={button => {
+              const pane = focused()
+              if (pane) mountedChatFind(paneFindKey(pane))?.show(button)
+            }} />
           </Show>
           <SidePanelSheetButton />
           <CompanionDock variant="icon" />

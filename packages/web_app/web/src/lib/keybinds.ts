@@ -329,8 +329,20 @@ function walksControls(event: KeyboardEvent): boolean {
   return event.target.closest(event.shiftKey ? 'button, a[href], [tabindex]' : '.media-strip') !== null
 }
 
+export function chatFindKey(event: KeyboardEvent): 'open' | 'older' | 'newer' | 'close' | null {
+  if (event.isComposing || event.altKey || event.defaultPrevented) return null
+  const key = event.key.toLowerCase()
+  const primary = event.ctrlKey !== event.metaKey
+  if (primary && key === 'f' && !event.shiftKey) return 'open'
+  if ((event.metaKey && !event.ctrlKey && key === 'g') || (!event.ctrlKey && !event.metaKey && key === 'f3'))
+    return event.shiftKey ? 'newer' : 'older'
+  if (!event.ctrlKey && !event.metaKey && key === 'escape') return 'close'
+  return null
+}
+
 export function matchKeyAction(event: KeyboardEvent, config: WebKeybindConfig = DEFAULT_WEB_KEYBINDS): KeyAction | null {
   if (event.key === 'Escape') return 'escape'
+  if (event.key === 'Tab' && event.target instanceof Element && event.target.closest('[data-chat-find-bar]')) return null
   if (event.key === 'Tab' && !event.ctrlKey && !event.metaKey && !event.altKey && !isEditableTarget(event.target)) {
     return walksControls(event) ? null : 'focus_prompt'
   }

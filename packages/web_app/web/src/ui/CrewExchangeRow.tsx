@@ -1,3 +1,4 @@
+import { useChatFindReveal } from './ChatFindBar'
 import { For, Show, createSignal } from 'solid-js'
 
 import { exchangeAgentName, exchangeLabel, exchangeTime, type ExchangeGroup } from '../lib/crew_exchange'
@@ -14,9 +15,11 @@ import { SkillUseChips } from './SkillUseChips'
 /// kept by turn id, so new messages and older pages do not change it.
 export function CrewExchangeRow(props: { group: ExchangeGroup; pane: LivePane }) {
   const key = () => cardKey(props.pane, 'exchange', props.group.id)
-  const [open, setOpen] = createSignal(cardOpen(key()))
+  const [userOpen, setOpen] = createSignal(cardOpen(key()))
+  const find = useChatFindReveal()
+  const open = () => userOpen() || props.group.items.some(row => row.message_id === find?.active()?.id)
   const toggle = () => {
-    setCardOpen(key(), !open())
+    setCardOpen(key(), !userOpen())
     setOpen((value) => !value)
   }
   const name = () => companion.companions().find((row) => row.thread_id === props.pane.thread_id)?.name || paneTitle(props.pane)

@@ -1,3 +1,4 @@
+import { CHAT_SEARCH_CAPABILITY, type SearchOptions, type SearchResult } from './chat_find'
 import { batch, createEffect, createMemo, createRoot, createSignal, on, onCleanup } from 'solid-js'
 
 import {
@@ -27,7 +28,7 @@ import { orchestratingKey, workingChildrenByChat } from './orchestrating'
 import { createChatCwdApi, chatCwdLocked, chatCwdTurnParams } from './chat_cwd'
 import { createProviderReadinessApi, runtimeBlocker } from './provider_readiness'
 import { latestPaneUsage } from './usage'
-import { createTranscriptHistory, mergeTranscriptPage, type TranscriptContext, type TranscriptPage } from './transcript_history'
+import { createTranscriptHistory, mergeTranscriptPage, type TranscriptContext, type TranscriptPage, type TranscriptPageOptions } from './transcript_history'
 import { dispatchWebCommand, openChatCommandPicker, sidebarActionUnavailableReason, requestSidebarThreadSync, type ChatPickerCommand } from './commands'
 import { requestNewThread, requestWorkspaceCommand, type WorkspaceCommandPatch } from './command_requests'
 import { createThreadSaver, mergeThreadMetadata } from './thread_save'
@@ -57,6 +58,7 @@ import {
   chatImageUrl,
   deleteChatImage,
   fetchRpc,
+  hasRuntimeCapability,
   supportsMidTaskReplies,
   unwrapList,
   unwrapResult,
@@ -384,6 +386,7 @@ function stablePaneId(kind: 'chat' | 'term' | 'browser', key: string): number {
 function sameMessage(a: Message, b: Message): boolean {
   return (
     a.message_id === b.message_id &&
+    a.sort_index === b.sort_index &&
     a.role === b.role &&
     a.author === b.author &&
     a.body === b.body &&
@@ -672,17 +675,23 @@ export async function fetchTranscriptPage(
   call: (method: string, params: unknown) => Promise<RpcEnvelope>,
   args: { workspace_id: string; local_thread_id: string },
   cursor?: string,
+  options?: TranscriptPageOptions,
 ): Promise<TranscriptPage> {
   let limit = TRANSCRIPT_PAGE_LIMIT
   for (;;) {
     const response = await call('chat.message.list', {
-      ...args, direction: 'backward', limit, ...(cursor ? { cursor } : {}),
+      ...args, direction: options?.direction ?? 'backward', limit, ...(cursor ? { cursor } : {}),
+      ...(options?.around != null ? { around_sort_index: options.around } : {}),
     })
     if (!rpcFailed(response)) {
       const messages = mapTranscriptRows(response, args.local_thread_id)
-      return { messages, cursor: messages.length ? messageListCursor(response) ?? null : null }
+      if (options?.around != null) {
+        const result = unwrapResult<{ older_cursor?: string | null; newer_cursor?: string | null }>(response)
+        return { messages, cursor: result?.older_cursor ?? null, newerCursor: result?.newer_cursor ?? null }
+      }
+      return { messages, cursor: messageListCursor(response) ?? null }
     }
-    if (methodUnavailable(response) && !cursor) {
+    if (methodUnavailable(response) && !cursor && !options) {
       // Compatibility only: older daemons have no paginated endpoint.
       const legacy = await call('chat.thread.get', args)
       if (rpcFailed(legacy)) throw new Error(legacy.error?.message ?? 'Could not load messages.')
@@ -709,6 +718,7 @@ export function mapTranscriptRows(raw: unknown, fallbackId: string): Message[] {
     const skill_uses = parseSkillUses(record.skill_uses)
     return {
       message_id: typeof record.message_id === 'string' && record.message_id.length > 0 ? record.message_id : `${fallbackId}-${record.sort_index ?? index}`,
+      sort_index: typeof record.sort_index === 'number' ? record.sort_index : undefined,
       role: String(record.role ?? 'assistant'),
       author: String(record.author ?? ''),
       body: typeof body === 'string' ? body : JSON.stringify(body),
@@ -1994,10 +2004,11 @@ export function createAppStore() {
       : 0
   const [turnActivity, setTurnActivity] = createSignal<Record<string, number>>({})
 
+  const [chatRevisions, setChatRevisions] = createSignal<Record<string, number>>({})
   const applyChanges = (params: unknown) => {
     const root = params as {
-      result?: { entries?: Array<{ topic: string; workspace_id?: string | null }>; heartbeat?: boolean }
-      entries?: Array<{ topic: string; workspace_id?: string | null }>
+      result?: { entries?: Array<{ topic: string; workspace_id?: string | null; resource_id?: string; change_seq?: number }>; heartbeat?: boolean }
+      entries?: Array<{ topic: string; workspace_id?: string | null; resource_id?: string; change_seq?: number }>
       heartbeat?: boolean
     }
     const result = root.result ?? root
@@ -2006,10 +2017,14 @@ export function createAppStore() {
     // cue that a chat may have touched its working tree (debounced).
     const turned = new Set<string>()
     let companionsChanged = false
+    const chatChanges: Record<string, number> = {}
     for (const entry of result.entries ?? []) {
       if (entry.topic === 'chat.turn' && entry.workspace_id) { gitChanges.scheduleSummaryRefresh(entry.workspace_id); turned.add(entry.workspace_id) }
+      if (entry.topic === 'chat.thread' && entry.workspace_id && entry.resource_id && entry.change_seq != null)
+        chatChanges[orchestratingKey(entry.workspace_id, entry.resource_id)] = entry.change_seq
       if (entry.topic === 'companions') companionsChanged = true
     }
+    if (Object.keys(chatChanges).length) setChatRevisions(previous => ({ ...previous, ...chatChanges }))
     // Companion rows are read by lib/companion.ts state, not the projection.
     if (companionsChanged) setCompanionsRevision((value) => value + 1)
     if (turned.size > 0) setTurnActivity((prev) => { const next = { ...prev }; for (const id of turned) next[id] = (next[id] ?? 0) + 1; return next })
@@ -2596,12 +2611,12 @@ export function createAppStore() {
     }
     return {
       key, identity, current,
-      fetch: cursor => {
+      fetch: (cursor, options) => {
         if (!current()) return Promise.reject(new Error('Chat connection changed.'))
         return fetchTranscriptPage((method, params) => {
           if (!current()) return Promise.reject(new Error('Chat connection changed.'))
           return paneRpc(pane, method, params)
-        }, { workspace_id: paneOwningWorkspaceId(pane), local_thread_id: pane.thread_id! }, cursor)
+        }, { workspace_id: paneOwningWorkspaceId(pane), local_thread_id: pane.thread_id! }, cursor, options)
       },
     }
   }
@@ -2616,6 +2631,35 @@ export function createAppStore() {
     await transcriptHistory.loadOlder(transcriptContext(pane))
   }
   const retryTranscript = (pane: LivePane) => loadTranscript(pane, true)
+  const transcriptWindow = (pane: LivePane) => transcriptHistory.windowMessages(paneKey(pane.workspace_id, pane.pane_id), transcriptIdentity(pane))
+  const transcriptMessagesFor = (pane: LivePane) => transcriptWindow(pane) ?? messagesFor(pane)
+  const jumpTranscript = (pane: LivePane, sortIndex: number, messageId: string, current: () => boolean) =>
+    transcriptHistory.jump(transcriptContext(pane), sortIndex, messageId, current)
+  const loadNewerTranscript = (pane: LivePane) => transcriptHistory.loadNewer(transcriptContext(pane))
+  const latestTranscript = (pane: LivePane, snap = true) => transcriptHistory.latest(transcriptContext(pane), snap)
+  const chatSearchRevision = (pane: LivePane) => {
+    const durable = transcripts()[paneKey(pane.workspace_id, pane.pane_id)]
+    return JSON.stringify([chatRevisions()[orchestratingKey(paneOwningWorkspaceId(pane), pane.thread_id ?? '')],
+      durable?.length, durable?.at(-1)?.message_id])
+  }
+  const searchTranscript = async (pane: LivePane, options: SearchOptions, current: () => boolean): Promise<SearchResult | null> => {
+    if (!connections() && !knownLocalConnection(pane)) await refreshConnections()
+    // Local capabilities are already obtained by the targeted RPC bootstrap.
+    // The connection gateway only forwards chat methods. An older remote
+    // endpoint signals lack of support when it receives the search method.
+    if (!current() || (connectionFor(pane) === 'local' && hasRuntimeCapability(CHAT_SEARCH_CAPABILITY) === false)) return null
+    const response = await paneRpc(pane, 'chat.message.search', {
+      workspace_id: paneOwningWorkspaceId(pane), local_thread_id: pane.thread_id,
+      query: options.query, case_sensitive: options.caseSensitive, include_tools: options.includeTools, limit: 500,
+    })
+    if (methodUnavailable(response) || response.error?.message === 'UnsupportedRemoteMethod') return null
+    if (rpcFailed(response)) throw new Error('Could not search chat history.')
+    const result = unwrapResult<SearchResult>(response)
+    if (!Array.isArray(result?.matches)) return null
+    return { ...result, matches: result.matches.map(hit => ({
+      ...hit, message_id: hit.message_id || `${pane.thread_id}-${hit.sort_index}`,
+    })) }
+  }
 
   // ---- Live turn streaming ------------------------------------------------
   // The daemon executes every chat turn (desktop-started ones included) and
@@ -3590,6 +3634,7 @@ export function createAppStore() {
       return false
     }
     if (!text.trim()) return false
+    latestTranscript(pane)
     setSending(true)
     try {
       const steer_id = sendAttempts.idFor(pane, box, JSON.stringify(['ask', activeFollowupTurn(pane), text]), () => mintId('web-followup-'))
@@ -3631,6 +3676,7 @@ export function createAppStore() {
     const key = paneKey(pane.workspace_id, pane.pane_id)
     if (chips.length > 0) setDraftMentionChips((prev) => ({ ...prev, [key]: [] }))
     const ok = await followups.submit(pane, expanded, images, kind)
+    if (ok) latestTranscript(pane)
     if (ok) sendAttempts.forget(pane, box)
     if (!ok && chips.length > 0 && mentionChipsFor(pane).length === 0) {
       setDraftMentionChips((prev) => ({ ...prev, [key]: chips }))
@@ -3652,6 +3698,7 @@ export function createAppStore() {
       return
     }
     setSending(true)
+    latestTranscript(current)
     const key = paneKey(current.workspace_id, current.pane_id)
     const ids = { command: mintId('local-shell-'), running: mintId('local-shell-run-') }
     setDraftFor(current, '')
@@ -3760,6 +3807,7 @@ export function createAppStore() {
     if ('error' in issue_plan) { setNotice(issue_plan.error); return }
     const prompt = issue_plan.text
     if (!prompt && images.length === 0) return
+    latestTranscript(current)
     setSending(true)
     // Optimistic send: clear the store draft immediately. The textarea is
     // uncontrolled, so ChatPane also blanks the DOM node at click time;
@@ -5747,7 +5795,8 @@ export function createAppStore() {
     uploadingAttachmentsFor,
     attachFiles,
     removeAttachment,
-    messagesFor, liveExchange, transcriptState, loadOlderTranscript, retryTranscript,
+    messagesFor, transcriptMessagesFor, transcriptWindow, liveExchange, transcriptState, loadOlderTranscript, retryTranscript,
+    transcriptIdentity, loadNewerTranscript, latestTranscript, jumpTranscript, chatSearchRevision, searchTranscript,
     ensureTranscript,
     selectWorkspace,
     focusPane,

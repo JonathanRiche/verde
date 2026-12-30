@@ -1074,3 +1074,75 @@ a.mention-link:focus-visible {
     .composer-suggest { max-height: min(260px, 30dvh); }
   }
 }
+
+.chat-find-button, .chat-find-controls button, .chat-find-history button, .chat-find-page {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  min-inline-size: 32px;
+  min-block-size: 30px;
+  padding-inline: 6px;
+  border-radius: 6px;
+  color: var(--text-muted);
+}
+.chat-find-button:hover, .chat-find-controls button:hover, .chat-find-history button:hover, .chat-find-page:hover {
+  background: var(--accent-hover);
+  color: var(--text);
+}
+.chat-find-controls button[aria-pressed="true"] {
+  background: var(--accent-wash);
+  color: var(--accent);
+}
+.chat-find-button:disabled, .chat-find-controls button:disabled, .chat-find-page:disabled {
+  opacity: .45;
+  cursor: default;
+}
+.chat-find-button:focus-visible, .chat-find-controls :is(input, button):focus-visible,
+.chat-find-history button:focus-visible, .chat-find-page:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.chat-find-bar, .chat-find-history {
+  flex: none;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--border-muted);
+  background: var(--panel);
+  color: var(--text-muted);
+  font-size: 12px;
+}
+.chat-find-bar { cursor: default; }
+.chat-find-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.chat-find-controls input {
+  flex: 1 1 100px;
+  min-width: 0;
+  min-height: 32px;
+  padding: 4px 7px;
+  border: 1px solid var(--border-muted);
+  border-radius: 6px;
+  background: var(--chat-black);
+  color: var(--text);
+  cursor: text;
+}
+.chat-find-controls input::-webkit-search-cancel-button { display: none; }
+.chat-find-count { position: relative; font-variant-numeric: tabular-nums; padding-inline-end: 10px; }
+.chat-find-loading { position: absolute; inset-inline-end: 0; }
+.chat-find-note { margin: 2px 0 0; user-select: text; cursor: text; }
+.chat-find-history { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; column-gap: 8px; }
+.chat-find-history button { color: var(--accent); }
+.chat-find-page { margin: 0 auto; background: var(--panel-alt); font-size: 12px; }
+@media (pointer: coarse) {
+  .chat-find-button, .chat-find-controls button, .chat-find-history button, .chat-find-page, .chat-find-controls input {
+    min-block-size: 44px;
+    min-inline-size: 44px;
+  }
+}
+@media (max-width: 399px) {
+  .chat-find-controls { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); }
+  .chat-find-controls input { grid-column: span 4; }
+  .chat-find-count { justify-self: end; }
+}
+::highlight(chat-find) { background: rgba(245, 158, 11, .32); }
+::highlight(chat-find-active) { background: #fbbf24; color: #191209; }
+.chat-find-hit { background: rgba(245, 158, 11, .32); color: inherit; }
+.chat-find-hit.chat-find-current { background: #fbbf24; color: #191209; }
+.chat-find-active-row { outline: 1px solid #fbbf24; outline-offset: 2px; border-radius: 6px; }

@@ -1,3 +1,4 @@
+import { useChatFindReveal } from './ChatFindBar'
 import { Show, createSignal } from 'solid-js'
 
 import { routineLabel } from '../lib/message_sender'
@@ -10,7 +11,9 @@ import { Icon } from './Icons'
 /// selectable text. `prompt` is the body with the scheduler envelope already
 /// stripped (attributeRow); `name` is "" for a deleted schedule.
 export function RoutineEventRow(props: { message: Message; name: string; prompt: string; steered?: boolean }) {
-  const [open, setOpen] = createSignal(false)
+  const [userOpen, setOpen] = createSignal(false)
+  const find = useChatFindReveal()
+  const open = () => userOpen() || find?.active()?.id === props.message.message_id
   const ms = () => props.message.created_at_ms ?? 0
   const time = () => (ms() > 0 ? new Date(ms()).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : '')
   const promptId = () => `routine-prompt-${props.message.message_id}`

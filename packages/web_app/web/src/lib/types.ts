@@ -18,6 +18,7 @@ export interface Attachment {
 
 export interface Message {
   message_id: string
+  sort_index?: number
   role: string
   author: string
   body: string

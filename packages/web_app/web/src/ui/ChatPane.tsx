@@ -1,4 +1,6 @@
-import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount, untrack, type JSX } from 'solid-js'
+import { ChatFindBar, ChatFindReveal, ChatSearchButton, EarlierMessagesBar, MAIN_CHAT_FIND, createChatFind, paneFindKey, useChatFindReveal } from './ChatFindBar'
+import { occurrences } from '../lib/chat_find'
+import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount, untrack, type JSX } from 'solid-js'
 
 import { composerAskKeyLabel, composerAskShortcut, composerEnterShouldSubmit } from '../lib/composer_input'
 import { registerChatCommandPickers } from '../lib/commands'
@@ -110,7 +112,7 @@ export function ChatPane(props: { pane: LivePane; embedded?: EmbeddedChat }) {
   let scroller: HTMLDivElement | undefined
   let pinToBottom = true
   let initial_jump = true
-  const messages = createMemo(() => store.messagesFor(props.pane))
+  const messages = createMemo(() => store.transcriptMessagesFor(props.pane))
   const focused = () => Boolean(props.embedded) || store.focusedPaneId() === props.pane.pane_id
   const focusThisPane = () => { if (!props.embedded) store.focusPane(props.pane) }
 
@@ -120,6 +122,30 @@ export function ChatPane(props: { pane: LivePane; embedded?: EmbeddedChat }) {
   const [nearViewport, setNearViewport] = createSignal(false)
   const [revealed, setRevealed] = createSignal(focused())
   const transcript = () => store.transcriptState(props.pane)
+  const find = createChatFind({
+    key: () => props.embedded ? MAIN_CHAT_FIND : paneFindKey(props.pane),
+    pane: () => props.pane, scroller: () => scroller, bodyFor: transcriptSearchBody,
+    unpin: () => { pinToBottom = false },
+    mount: id => {
+      setRevealed(true)
+      const items = allItems()
+      const index = items.findIndex(item => item.kind === 'row' ? item.message.message_id === id :
+        item.kind === 'group' ? item.items.some(row => row.message_id === id) :
+        item.kind === 'exchange' && exchanges().get(item.id)?.items.some(row => row.message_id === id))
+      if (index < 0) return
+      const required = items.length - index
+      setRowLimit(value => Math.max(value, required))
+      setWindowTarget(value => Math.max(value, required))
+    },
+  })
+  const latest = () => store.latestTranscript(props.pane)
+  const chatLatestEpoch = createMemo(() => transcript().latestEpoch)
+  createEffect(on(chatLatestEpoch, () => {
+    pinToBottom = true
+    setRowLimit(INITIAL_MOUNT_ROWS)
+    setWindowTarget(TRANSCRIPT_WINDOW_ROWS)
+    queueMicrotask(() => { if (scroller) scroller.scrollTop = scroller.scrollHeight })
+  }, { defer: true }))
   createEffect(() => {
     if (focused()) setRevealed(true)
     if (focused() || nearViewport()) store.ensureTranscript(props.pane)
@@ -146,7 +172,7 @@ export function ChatPane(props: { pane: LivePane; embedded?: EmbeddedChat }) {
     if (!node) return
     queueMicrotask(() => {
       const el = scroller
-      if (!el || !pinToBottom) return
+      if (!el || !pinToBottom || transcript().detached) return
       if (initial_jump) {
         // Don't spend the one-shot jump while the transcript is still empty
         // or unrevealed — a PWA relaunch runs this effect before the rows
@@ -172,12 +198,16 @@ export function ChatPane(props: { pane: LivePane; embedded?: EmbeddedChat }) {
   const onScroll = () => {
     const node = scroller
     if (!node) return
-    pinToBottom = node.scrollHeight - node.scrollTop - node.clientHeight < 96
+    const bottomDistance = node.scrollHeight - node.scrollTop - node.clientHeight
+    pinToBottom = !transcript().detached && bottomDistance < 96
     const movingUp = node.scrollTop < lastScrollTop
     lastScrollTop = node.scrollTop
     if (movingUp && node.scrollTop < 160 && performance.now() < readIntentUntil) {
       readIntentUntil = 0
       void showEarlier()
+    } else if (!movingUp && transcript().detached && bottomDistance < 160 && performance.now() < readIntentUntil) {
+      readIntentUntil = 0
+      void showNewer()
     }
   }
 
@@ -203,8 +233,8 @@ export function ChatPane(props: { pane: LivePane; embedded?: EmbeddedChat }) {
   const entries = createMemo(() => groupExchanges(
     // Internal Codex resume metadata is persisted for the daemon, but it is
     // not part of the user-facing web transcript.
-    messages().filter((message) => message.author !== '__verde_codex_background_snapshot'),
-    store.liveExchange(props.pane),
+    messages().filter((message) => !message.author.startsWith('__verde_')),
+    transcript().detached ? null : store.liveExchange(props.pane),
   ))
   const exchanges = createMemo(() => new Map(entries().filter(isExchangeGroup).map((group): [string, ExchangeGroup] => [group.id, group])))
   const itemKey = (item: RenderItem) =>
@@ -258,7 +288,7 @@ export function ChatPane(props: { pane: LivePane; embedded?: EmbeddedChat }) {
         const rows = item.kind === 'row' ? [item.message] : item.kind === 'group' ? item.items : []
         const isLiveTool = rows.length > 0 && rows.every((row) => row.message_id.startsWith(live) && isCommandCardRow(row))
         if (isLiveTool) hidden.push(...rows)
-        if (!isLiveTool || liveDetails()) return [item]
+        if (!isLiveTool || liveDetails() || rows.some(row => row.message_id === find.active()?.id)) return [item]
         // Not anchored to the status row like other notices: that row is
         // replaced on every delta, which would drop a chip's focus or click.
         const opened = rows.filter((row) => row.skill_uses?.length)
@@ -270,7 +300,7 @@ export function ChatPane(props: { pane: LivePane; embedded?: EmbeddedChat }) {
       setLiveHidden([])
     }
     // Embedded views (the companion view) interleave their own cards by time.
-    const extras = props.embedded?.extras?.() ?? []
+    const extras = transcript().detached ? [] : props.embedded?.extras?.() ?? []
     if (extras.length > 0) {
       const merged = interleaveByTime(out, extras, itemTime)
         .map((entry): RenderItem => ('item' in entry ? entry.item : { kind: 'extra', extra: entry.extra }))
@@ -386,6 +416,20 @@ export function ChatPane(props: { pane: LivePane; embedded?: EmbeddedChat }) {
     setWindowTarget((target) => Math.max(target, rowLimit()) + TRANSCRIPT_WINDOW_STEP)
   }
 
+  const showNewer = async () => {
+    if (transcript().loadingNewer) return
+    const node = scroller
+    const before = node?.scrollTop
+    const count = allItems().length
+    // Keep the existing mounted start through an append, including when
+    // the restored live tail contains additional committed rows.
+    const hidden = hiddenCount()
+    setRowLimit(value => Math.max(value, count - hidden + TRANSCRIPT_WINDOW_ROWS))
+    await store.loadNewerTranscript(props.pane)
+    setRowLimit(value => Math.max(value, allItems().length - hidden))
+    if (node && before != null) node.scrollTop = before
+  }
+
   const working = createMemo(() => messages().findLast((m) => m.message_id.endsWith('-stream')))
   const workingSince = () => working()?.created_at_ms ?? null
   const subagent = () => isSubagentThreadId(props.pane.thread_id)
@@ -422,10 +466,14 @@ export function ChatPane(props: { pane: LivePane; embedded?: EmbeddedChat }) {
         <GitChangesChip pane={props.pane} />
         <ZoomButton pane={props.pane} />
         <SidePanelToggle />
+        <ChatSearchButton disabled={!props.pane.thread_id} onClick={find.show} />
         <PaneActionsButton pane={props.pane} />
       </header>
       <StartedBy pane={props.pane} compact />
       </Show>
+      <ChatFindBar find={find} />
+      <Show when={transcript().detached}><EarlierMessagesBar onLatest={latest} /></Show>
+      <ChatFindReveal value={find}>
       {/* [overflow-anchor:none]: the browser's own scroll anchoring repositions
           the viewport a frame late when a tall card collapses (visible jitter)
           and would double-compensate the manual anchoring in showEarlier and
@@ -437,15 +485,15 @@ export function ChatPane(props: { pane: LivePane; embedded?: EmbeddedChat }) {
         ref={(node) => { scroller = node }}
         onScroll={onScroll}
         tabIndex={0}
-        onWheel={(event) => { if (event.deltaY < 0) markReadIntent() }}
+        onWheel={(event) => { if (event.deltaY !== 0) markReadIntent() }}
         onTouchStart={(event) => { touchY = event.touches[0]?.clientY ?? null }}
         onTouchMove={(event) => {
           const y = event.touches[0]?.clientY
-          if (y !== undefined && touchY !== null && y > touchY) markReadIntent()
+          if (y !== undefined && touchY !== null && y !== touchY) markReadIntent()
           touchY = y ?? null
         }}
         onKeyDown={(event) => {
-          if (event.target === event.currentTarget && ['ArrowUp', 'PageUp', 'Home'].includes(event.key)) markReadIntent()
+          if (event.target === event.currentTarget && ['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End'].includes(event.key)) markReadIntent()
         }}
         onMouseDown={focusThisPane}
       >
@@ -507,6 +555,11 @@ export function ChatPane(props: { pane: LivePane; embedded?: EmbeddedChat }) {
               </Show>
             </div>}
           </For>
+          <Show when={transcript().detached}>
+            <button type="button" class="chat-find-page" disabled={transcript().loadingNewer} onClick={() => void showNewer()}>
+              {transcript().loadingNewer ? 'Loading newer messages…' : transcript().newerError ? 'Retry newer messages' : 'Show newer messages'}
+            </button>
+          </Show>
           <Show when={messages().length === 0}>
             <Show when={!props.pane.thread_id || transcript().loaded} fallback={
               <div class="px-2 py-16 text-[var(--text-muted)]" role="status">
@@ -522,6 +575,7 @@ export function ChatPane(props: { pane: LivePane; embedded?: EmbeddedChat }) {
           </Show>
         </div>
       </div>
+      </ChatFindReveal>
       <Show when={working()}>
         {(row) => <div class="shrink-0 px-3 py-2 lg:px-5">
           <div class="mx-auto flex max-w-[900px] items-center gap-2 text-[12px] text-[var(--text-muted)]">
@@ -687,14 +741,14 @@ function formatElapsed(startedAtMs: number, now: number): string {
 
 /// A card's open state. It outlives the row (live rows are rebuilt on every
 /// streamed event) and the pane, so returning to a chat finds it again.
-function useCardOpen(key: () => string) {
+function useCardOpen(key: () => string, reveal: () => boolean = () => false) {
   const [value, setValue] = createSignal(cardOpen(key()))
   const toggle = () => {
     const next = !value()
     setValue(next)
     setCardOpen(key(), next)
   }
-  return [value, toggle] as const
+  return [() => value() || reveal(), toggle] as const
 }
 
 function Chevron(props: { open: boolean }) {
@@ -740,8 +794,10 @@ function CommandCard(props: { message: Message; child?: boolean; pane: LivePane 
   const failed = () => commandFailed(props.message)
   const running = () => commandRunning(props.message)
   const subagent = createMemo(() => isSubagentCardRow(props.message))
-  const [expanded, toggleExpanded] = useCardOpen(() => cardKey(props.pane, 'cmd', cardRowId(props.message)))
-  const [showAll, toggleShowAll] = useCardOpen(() => cardKey(props.pane, 'cmd-more', cardRowId(props.message)))
+  const find = useChatFindReveal()
+  const reveal = () => find?.active()?.id === props.message.message_id
+  const [expanded, toggleExpanded] = useCardOpen(() => cardKey(props.pane, 'cmd', cardRowId(props.message)), reveal)
+  const [showAll, toggleShowAll] = useCardOpen(() => cardKey(props.pane, 'cmd-more', cardRowId(props.message)), reveal)
   const label = () => (props.message.author === 'MCP tool' && commandDenied(props.message) ? 'MCP tool denied' : props.message.author || 'Ran command')
   const preview = createMemo(() => commandPreview(props.message.body))
   const leading = createMemo(() => takeLeadingLines(props.message.body, TOOL_OUTPUT_COLLAPSED_LINES))
@@ -830,7 +886,9 @@ function ToolCallGroup(props: { items: Message[]; workingSince: number | null; g
     }
     return { count: props.items.length, failed, running, denied, completed: props.items.length - failed - running - denied }
   })
-  const [expanded, toggleExpanded] = useCardOpen(() => groupCardKey(props.pane, props.groupKind, props.items))
+  const find = useChatFindReveal()
+  const [expanded, toggleExpanded] = useCardOpen(() => groupCardKey(props.pane, props.groupKind, props.items),
+    () => props.items.some(row => row.message_id === find?.active()?.id))
   const summary = () => {
     const { count, failed, running, denied, completed } = counts()
     const noun =
@@ -966,8 +1024,24 @@ function parseDiffSummary(body: string): DiffFileEntry[] | null {
   return null
 }
 
+export function transcriptSearchBody(message: Message): string {
+  if (isDiffSummaryRow(message)) {
+    return (parseDiffSummary(message.body) ?? []).map(file => file.path + '\n' + file.patch).join('\n')
+  }
+  if (message.role === 'user') {
+    return attributeRow(message, { nameOf: () => undefined, byThread: () => undefined }).body
+  }
+  return message.body
+}
+
 function DiffFileRow(props: { file: DiffFileEntry; cardId: string; pane: LivePane }) {
-  const [expanded, toggleExpanded] = useCardOpen(() => cardKey(props.pane, `diff:${props.cardId}`, props.file.path))
+  const find = useChatFindReveal()
+  const reveal = () => {
+    const terms = find?.search()
+    return terms != null && find?.active()?.id === props.cardId &&
+      !occurrences(props.file.path + '\n' + props.file.patch, terms, 1).next().done
+  }
+  const [expanded, toggleExpanded] = useCardOpen(() => cardKey(props.pane, `diff:${props.cardId}`, props.file.path), reveal)
   let row_el: HTMLDivElement | undefined
   // Toggling a tall patch changes the transcript height by hundreds of pixels;
   // Solid updates the DOM synchronously, so measuring the row before and after
@@ -987,6 +1061,7 @@ function DiffFileRow(props: { file: DiffFileEntry; cardId: string; pane: LivePan
       <button
         type="button"
         class="diff-file-toggle"
+        data-find-text
         aria-expanded={expanded()}
         aria-label={`${expanded() ? 'Collapse' : 'Expand'} patch for ${props.file.path}`}
         title={props.file.path}
@@ -1005,7 +1080,7 @@ function DiffFileRow(props: { file: DiffFileEntry; cardId: string; pane: LivePan
             onClick={() => openFileViewer(props.file.path)}>Open</button>
           <CopyPill payload={props.file.patch} label={`Copy patch for ${props.file.path}`} class="diff-action" />
         </div>
-        <DiffPatch patch={props.file.patch} path={props.file.path} />
+        <DiffPatch patch={props.file.patch} path={props.file.path} revealAll={reveal()} />
       </Show>
     </div>
   )
@@ -1135,7 +1210,7 @@ export function TranscriptRow(props: { message: Message; pane: LivePane; agentNa
     const sender = () => companion.companions().find((row) => row.id === who().companion_id)
     return (
       <Reactable message={props.message} pane={props.pane} align="center">
-      <article class="flex justify-center">
+      <article class="flex justify-center" data-find-complete>
         <div
           class={`w-full max-w-full rounded-[10px] px-3 py-2 text-[15px] leading-[21px] break-words [overflow-wrap:anywhere] text-[var(--text)] lg:max-w-[36rem] lg:px-4 lg:py-2.5 ${
             who().who === 'you' ? 'bg-[var(--user-bubble)]' : who().who === 'agent'
@@ -1147,7 +1222,7 @@ export function TranscriptRow(props: { message: Message; pane: LivePane; agentNa
             <Show when={who().who === 'companion' && sender()}>
               {(row) => <CompanionAvatar look={row().look} shape={row().shape} color={row().color} state="idle" class="h-4 w-4" decorations={false} />}
             </Show>
-            <span>{(who().who === 'agent' && props.agentName) || who().name}</span>
+            <span data-find-ignore>{(who().who === 'agent' && props.agentName) || who().name}</span>
             <Show when={who().steered}>
               <span class="rounded-full bg-[color-mix(in_srgb,var(--accent)_16%,transparent)] px-1.5 text-[10px] text-[var(--accent)]">steered</span>
             </Show>
@@ -1166,8 +1241,8 @@ export function TranscriptRow(props: { message: Message; pane: LivePane; agentNa
 
   return (
     <Reactable message={props.message} pane={props.pane}>
-    <article class="min-w-0 rounded-[10px] border border-[var(--border-muted)] bg-[var(--assistant-card)] px-3 py-3 lg:px-4">
-          <div class="mb-1.5 text-[12px] text-[var(--text-subtle)]">{props.message.author || 'Assistant'}</div>
+    <article class="min-w-0 rounded-[10px] border border-[var(--border-muted)] bg-[var(--assistant-card)] px-3 py-3 lg:px-4" data-find-complete>
+          <div data-find-ignore class="mb-1.5 text-[12px] text-[var(--text-subtle)]">{props.message.author || 'Assistant'}</div>
           <MarkdownBody html={html()} highlight />
           {/* Replies only: "Thought" and other system rows keep plain links. */}
           <Show when={props.message.role === 'assistant'}><MediaPreviews html={html()} scope={props.message.message_id} /></Show>
@@ -1479,7 +1554,7 @@ function CompanionLiveRow(props: {
   const html = () => renderSafeMarkdown(props.message.body.slice(-16_000), { fileCitations: true })
   return (
     <article class="companion-ui min-w-0 rounded-[10px] border border-[var(--border-muted)] bg-[var(--assistant-card)] px-3 py-2.5 lg:px-4" aria-live="polite">
-      <div class="flex items-center gap-2 text-[12.5px]">
+      <div data-find-ignore class="flex items-center gap-2 text-[12.5px]">
         <span class="h-6 w-6 shrink-0">{props.avatar(state())}</span>
         <Show
           when={needs()}

@@ -4799,6 +4799,15 @@ test "gateway alone adds delta capability once and preserves response fields" {
     try std.testing.expectEqualStrings(failure, forwarded);
 }
 
+test "paired gateway requires chat read scope for message search" {
+    const access = headless.access_protocol;
+    const method = "chat.message.search";
+    const chat_read = access.scopeBit(.chat_read);
+    try std.testing.expectEqual(PairedRpcPolicy{ .authorize = chat_read }, pairedRpcPolicy(method, chat_read));
+    try std.testing.expectEqual(PairedRpcPolicy.insufficient_scope, pairedRpcPolicy(method, access.scopeBit(.runtime_read)));
+    try std.testing.expectEqual(PairedRpcPolicy.insufficient_scope, pairedRpcPolicy(method, 0));
+}
+
 test "device management is available to owners and denied to every paired scope" {
     const access = headless.access_protocol;
     for ([_][]const u8{ access.METHOD_DEVICE_LIST, access.METHOD_DEVICE_REVOKE }) |method| {

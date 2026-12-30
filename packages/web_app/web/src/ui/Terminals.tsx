@@ -1032,6 +1032,7 @@ export function TerminalView(props: { workspaceId: string; paneId: number; sessi
 
   return (
     <section
+      data-terminal-pane
       ref={(node) => {
         frame = node
       }}

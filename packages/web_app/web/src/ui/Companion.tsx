@@ -1,3 +1,4 @@
+import { ChatFindBar, ChatFindReveal, ChatSearchButton, DRAWER_CHAT_FIND, EarlierMessagesBar, createChatFind, handleChatFindKey, mountedChatFind } from './ChatFindBar'
 import {
   For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount, untrack, type JSX,
 } from 'solid-js'
@@ -25,7 +26,7 @@ import { needsYouTotal, showNeedsYouRow, workspacesWorkingIn } from '../lib/comp
 import type { CompanionState } from '../lib/companionLooks'
 import { useStartedBy } from './CompanionChatBits'
 import { providerLabel } from '../lib/web_actions'
-import { AccessPicker, ApprovalCard, TranscriptRow, type AccessLevel } from './ChatPane'
+import { AccessPicker, ApprovalCard, TranscriptRow, transcriptSearchBody, type AccessLevel } from './ChatPane'
 import { CrewExchangeRow } from './CrewExchangeRow'
 import { groupExchanges, isExchangeGroup, type ExchangeGroup } from '../lib/crew_exchange'
 import { CompanionAvatar } from './CompanionAvatar'
@@ -360,11 +361,15 @@ function CompanionPanel() {
         ref={(node) => { panel = node }}
         role="dialog"
         aria-modal="true"
+        data-companion-drawer
         aria-label={companion.view() === 'create' ? 'New companion' : `Companion ${current()?.name ?? ''}`.trim()}
         tabindex="-1"
         class="companion-ui anim-menu flex h-full w-full flex-col border-l border-[var(--border-muted)] bg-[var(--panel)] pt-[var(--safe-top)] pb-[var(--safe-bottom)] shadow-[-8px_0_40px_rgba(0,0,0,0.45)] sm:w-[min(480px,100vw)]"
         onClick={(event) => event.stopPropagation()}
         onKeyDown={(event) => {
+          const innerLayer = event.target instanceof Element && event.target.closest('[role="dialog"], [role="menu"]')
+          if (companion.view() === 'chat' && innerLayer === event.currentTarget &&
+            handleChatFindKey(event, mountedChatFind(DRAWER_CHAT_FIND))) return
           if (event.key !== 'Escape' || event.isComposing) return
           event.preventDefault()
           event.stopPropagation()
@@ -421,6 +426,9 @@ function CompanionPanel() {
                 <Icon name="settings" class="h-4 w-4" />
               </button>
             </Show>
+          </Show>
+          <Show when={companion.view() === 'chat'}>
+            <ChatSearchButton disabled={!pane()?.thread_id} onClick={button => mountedChatFind(DRAWER_CHAT_FIND)?.show(button)} />
           </Show>
           <button
             type="button"
@@ -570,9 +578,9 @@ function Conversation(props: { fieldRef: (node: HTMLTextAreaElement) => void }) 
   const messages = createMemo<Message[]>(() => {
     const live = pane()
     if (!live) return []
-    return store.messagesFor(live).filter((row) => row.author !== '__verde_codex_background_snapshot')
+    return store.transcriptMessagesFor(live).filter(row => !row.author.startsWith('__verde_'))
   })
-  const entries = createMemo(() => groupExchanges(messages(), store.liveExchange(pane())))
+  const entries = createMemo(() => groupExchanges(messages(), transcript()?.detached ? null : store.liveExchange(pane())))
   const exchanges = createMemo(() => new Map(entries().filter(isExchangeGroup).map((group): [string, ExchangeGroup] => [group.id, group])))
   // Exchange rows are listed by a lasting reference: new rows must not remount
   // (and so reset the focus or selection in) an open one.
@@ -598,9 +606,26 @@ function Conversation(props: { fieldRef: (node: HTMLTextAreaElement) => void }) 
 
   // Stay pinned to the newest message unless the user scrolled up.
   let pinned = true
+  let scrollIntent = false
+  const find = createChatFind({
+    key: () => DRAWER_CHAT_FIND, pane, scroller: () => scroller, bodyFor: transcriptSearchBody,
+    unpin: () => { pinned = false },
+    mount: id => {
+      const index = entries().findIndex(entry => isExchangeGroup(entry)
+        ? entry.items.some(row => row.message_id === id) : entry.message_id === id)
+      if (index >= 0) setLimit(limit => Math.max(limit, entries().length - index))
+    },
+  })
+  const latest = () => { const live = pane(); if (live) store.latestTranscript(live) }
+  const chatLatestEpoch = createMemo(() => transcript()?.latestEpoch)
+  createEffect(on(chatLatestEpoch, () => {
+    pinned = true
+    setLimit(CONVERSATION_WINDOW)
+    queueMicrotask(() => { if (scroller) scroller.scrollTop = scroller.scrollHeight })
+  }, { defer: true }))
   createEffect(on(() => [visible().length, messages().at(-1)?.body.length], () => {
     queueMicrotask(() => {
-      if (scroller && pinned) scroller.scrollTop = scroller.scrollHeight
+      if (scroller && pinned && !transcript()?.detached) scroller.scrollTop = scroller.scrollHeight
     })
   }))
 
@@ -612,9 +637,25 @@ function Conversation(props: { fieldRef: (node: HTMLTextAreaElement) => void }) 
     }
     const live = pane()
     if (live && transcript()?.hasOlder) {
+      const node = scroller
+      const distance = node ? node.scrollHeight - node.scrollTop : 0
       await store.loadOlderTranscript(live)
-      setLimit((value) => value + CONVERSATION_WINDOW)
+      if (pane()?.thread_id !== live.thread_id) return
+      setLimit(value => value + CONVERSATION_WINDOW)
+      if (node) node.scrollTop = node.scrollHeight - distance
     }
+  }
+
+  const showNewer = async () => {
+    const live = pane()
+    if (!live || transcript()?.loadingNewer) return
+    const before = scroller?.scrollTop
+    const hidden = Math.max(0, entries().length - limit())
+    setLimit(value => value + CONVERSATION_WINDOW)
+    await store.loadNewerTranscript(live)
+    if (pane()?.thread_id !== live.thread_id) return
+    setLimit(value => Math.max(value, entries().length - hidden))
+    if (scroller && before != null) scroller.scrollTop = before
   }
 
   /// The daemon creates each companion's thread with the companion, so a send
@@ -674,13 +715,28 @@ function Conversation(props: { fieldRef: (node: HTMLTextAreaElement) => void }) 
 
   return (
     <>
+      <ChatFindBar find={find} />
+      <Show when={transcript()?.detached}><EarlierMessagesBar onLatest={latest} /></Show>
+      <ChatFindReveal value={find}>
       <div
         ref={(node) => { scroller = node }}
-        class="min-h-0 flex-1 overflow-y-auto px-4 py-3 scrollbar-thin"
+        class="min-h-0 flex-1 overflow-y-auto px-4 py-3 scrollbar-thin [overflow-anchor:none]"
+        data-chat-scroller
+        onWheel={() => { scrollIntent = true }}
+        onTouchMove={() => { scrollIntent = true }}
+        onKeyDown={event => {
+          if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End'].includes(event.key)) scrollIntent = true
+        }}
         tabindex="0"
         aria-label="Conversation"
         onScroll={() => {
-          if (scroller) pinned = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 96
+          if (!scroller) return
+          const distance = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight
+          pinned = !transcript()?.detached && distance < 96
+          if (!scrollIntent) return
+          scrollIntent = false
+          if (transcript()?.detached && scroller.scrollTop < 120 && transcript()?.hasOlder) void showEarlier()
+          else if (transcript()?.detached && distance < 120) void showNewer()
         }}
       >
         <Show when={!missing()} fallback={
@@ -748,15 +804,18 @@ function Conversation(props: { fieldRef: (node: HTMLTextAreaElement) => void }) 
                   <For each={visible()}>
                     {(message) => ('exchange_id' in message
                       ? <Show when={exchanges().get(message.exchange_id)}>{(group) => <CrewExchangeRow group={group()} pane={live()} />}</Show>
-                      : <Show when={message.skill_uses?.length} fallback={<TranscriptRow message={message} pane={live()} />}>
-                        <div class="min-w-0">
-                          <TranscriptRow message={message} pane={live()} />
-                          <SkillUseChips messages={[message]} pane={live()} />
-                        </div>
-                      </Show>
+                      : <div class="min-w-0" data-transcript-item={`r:${message.message_id}`}>
+                        <TranscriptRow message={message} pane={live()} />
+                        <Show when={message.skill_uses?.length}><SkillUseChips messages={[message]} pane={live()} /></Show>
+                      </div>
                     )}
                   </For>
                 )}
+              </Show>
+              <Show when={transcript()?.detached}>
+                <button type="button" class="chat-find-page" disabled={transcript()?.loadingNewer} onClick={() => void showNewer()}>
+                  {transcript()?.loadingNewer ? 'Loading newer messages…' : transcript()?.newerError ? 'Retry newer messages' : 'Show newer messages'}
+                </button>
               </Show>
               <Show when={transcript() && !transcript()!.loaded && messages().length === 0}>
                 <p class="text-center text-[12px] text-[var(--text-muted)]" role="status">
@@ -767,6 +826,7 @@ function Conversation(props: { fieldRef: (node: HTMLTextAreaElement) => void }) 
           </Show>
         </Show>
       </div>
+      </ChatFindReveal>
       <Show when={pane()}>{(live) => <ApprovalCard pane={live()} />}</Show>
       <form
         class="relative flex shrink-0 flex-col border-t border-[var(--border-muted)] px-3 py-2.5"

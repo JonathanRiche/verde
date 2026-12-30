@@ -198,7 +198,7 @@ function FoldRow(props: { fold: DiffFold; controls: DiffFoldControls; path: stri
 
 const MAX_ROWS = 2000
 
-export function DiffPatch(props: { patch: string; path: string; fold?: DiffFoldControls; split?: boolean; select?: DiffSelectControls; hunks?: DiffHunkControls }) {
+export function DiffPatch(props: { patch: string; path: string; revealAll?: boolean; fold?: DiffFoldControls; split?: boolean; select?: DiffSelectControls; hunks?: DiffHunkControls }) {
   const [showAll, setShowAll] = createSignal(false)
   const allLines = createMemo(() => parsePatchLines(props.patch))
   const split = () => props.split ?? (diffLayout() === 'split' && wideScreen())
@@ -212,8 +212,8 @@ export function DiffPatch(props: { patch: string; path: string; fold?: DiffFoldC
     return { byFold, top }
   })
   const total = () => folded()?.length ?? allLines().length
-  const lines = createMemo(() => showAll() ? allLines() : allLines().slice(0, MAX_ROWS))
-  const items = createMemo(() => { const all = folded() ?? []; return showAll() ? all : all.slice(0, MAX_ROWS) })
+  const lines = createMemo(() => showAll() || props.revealAll ? allLines() : allLines().slice(0, MAX_ROWS))
+  const items = createMemo(() => { const all = folded() ?? []; return showAll() || props.revealAll ? all : all.slice(0, MAX_ROWS) })
   return (
     <div class="mono diff-patch mb-2 max-w-full overflow-x-auto text-[12.5px] leading-[1.45] scrollbar-thin">
       <Show

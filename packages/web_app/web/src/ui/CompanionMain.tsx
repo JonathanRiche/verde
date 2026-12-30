@@ -1,3 +1,4 @@
+import { ChatSearchButton, MAIN_CHAT_FIND, mountedChatFind } from './ChatFindBar'
 import {
   For, Match, Show, Switch, createEffect, createMemo, createResource, createSignal, on, onCleanup, untrack, type JSX,
 } from 'solid-js'
@@ -259,7 +260,12 @@ function CompanionView(props: { companion: Companion }) {
 
   return (
     <div class="flex min-h-0 flex-1 flex-col">
-      <CompanionHeader companion={row()} onEdit={() => setTab('settings')} />
+      <CompanionHeader companion={row()} onEdit={() => setTab('settings')} onFind={pane() ? button => {
+        if (!wide() && tab() !== 'chat') {
+          setTab('chat')
+          queueMicrotask(() => mountedChatFind(MAIN_CHAT_FIND)?.show(button))
+        } else mountedChatFind(MAIN_CHAT_FIND)?.show(button)
+      } : undefined} />
       {/* Narrow screens show one tab at a time, so the strip sits above the
           chat too; inside the rail it would be out of reach from Chat. */}
       <Show when={!wide()}><RailTabs tabs={tabs()} value={tab()} onChange={setTab} /></Show>
@@ -365,7 +371,7 @@ type HeaderPopup = 'scope' | 'brain' | 'more' | null
 /// Header (Revisions R3/R4): avatar, name and ★ lead. Scope ("Works
 /// across…") and the brain live in ⋯; "Show workspace scope in companion
 /// header" restores the "↔ All workspaces" pill.
-function CompanionHeader(props: { companion: Companion; onEdit: () => void }) {
+function CompanionHeader(props: { companion: Companion; onEdit: () => void; onFind?: (button: HTMLButtonElement) => void }) {
   let moreButton: HTMLButtonElement | undefined
   let scopeButton: HTMLButtonElement | undefined
   const [popup, setPopup] = createSignal<HeaderPopup>(null)
@@ -391,6 +397,7 @@ function CompanionHeader(props: { companion: Companion; onEdit: () => void }) {
         </Show>
       </div>
       <div class="relative flex flex-wrap items-center gap-2">
+        <Show when={props.onFind}><ChatSearchButton onClick={button => props.onFind?.(button)} /></Show>
         <Show when={details()}>
           <button ref={(node) => { scopeButton = node }} type="button" class={pillClass(true)} aria-haspopup="dialog" aria-expanded={popup() === 'scope'} onClick={() => toggle('scope')}>
             ↔ {scopeLabel(props.companion)} <Icon name="chevronDown" class="h-3.5 w-3.5" />
