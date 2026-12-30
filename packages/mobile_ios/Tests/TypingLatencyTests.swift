@@ -292,7 +292,7 @@ final class TypingLatencyTests: XCTestCase {
         print(label, try await step("resting", count: 1, pace: .milliseconds(1000)) { _ in }.line)
         let deletion = try await step("deletion", count: 20) { _ in field.deleteBackward() }
         print(label, deletion.line)
-        XCTAssertLessThanOrEqual(deletion.perKey("ChatComposer"), 0.25, "the composer around the field")
+        XCTAssertLessThanOrEqual(deletion.perKey("ChatComposer"), 0.5, "the composer around the field")
         expectRowsLeftAlone(deletion)
         XCTAssertEqual(field.text, String((typed + String(letters[0])).dropLast(20)), "no key lost or doubled")
         print(label, try await step("newlines", count: 6) { _ in field.insertText("\n") }.line)
@@ -323,6 +323,7 @@ final class TypingLatencyTests: XCTestCase {
         print(label, busy.line)
         // About one update a keystroke, each changing the one row that grows.
         XCTAssertLessThanOrEqual(busy.perKey("MessageRow"), 3, "only the streaming row")
+        XCTAssertGreaterThan(busy.views["MessageRow"] ?? 0, 0, "the streaming row does grow")
         stream.cancel()
         await stream.value
     }

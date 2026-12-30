@@ -80,6 +80,18 @@ final class ComposerTests: XCTestCase {
         XCTAssertFalse(shown.drawsLike(.message(row)))
         row.reactions = []; row.delivery = "failed"
         XCTAssertFalse(shown.drawsLike(.message(row)))
+        // Every kind of row shows a changed body, and stays put with the same one.
+        let exchange = ChatRowCrewExchange(id: "crew")
+        let kinds: [(ChatRow) -> TranscriptItem] = [
+            { .message($0) }, { .tool($0) }, { .think($0) }, { .diff($0) }, { .notice($0) }, { .routine($0) }, { .childNotification($0, []) },
+            { .toolGroup([$0], subagent: false) }, { .background([$0]) }, { .crewExchange(exchange, [$0]) },
+        ]
+        var changed = row
+        changed.body = "Changed"
+        for kind in kinds {
+            XCTAssertTrue(kind(row).drawsLike(kind(row)), kind(row).kindName)
+            XCTAssertFalse(kind(row).drawsLike(kind(changed)), kind(row).kindName)
+        }
         XCTAssertFalse(TranscriptItem.toolGroup([row], subagent: false).drawsLike(.toolGroup([row, row], subagent: false)))
         XCTAssertFalse(TranscriptItem.toolGroup([row], subagent: false).drawsLike(.toolGroup([row], subagent: true)))
     }

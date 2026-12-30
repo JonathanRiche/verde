@@ -603,6 +603,7 @@ private struct TranscriptList: View {
         // R8: the running turn's tool rows fold into the live status row (finished turns keep their group).
         let live: Set<String> = liveStatus == nil ? [] : liveToolItemIDs(items, turnActive: turn.map { activeTurn($0.status) } ?? false)
         let answers = resolvedQuestionsByItem(model.questions.cards, items: items, hidden: live)
+        let today = Calendar.current.startOfDay(for: Date())
         ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
             if case .working(let running, let waiting) = item, let liveStatus {
                 let question = model.questions.cards.first { $0.open && $0.turn_id == running.turn_id }
@@ -616,7 +617,7 @@ private struct TranscriptList: View {
                 }
                 .id(item.id)
             } else if !live.contains(item.id) && item.id != "working" {
-                TranscriptRow(item: item, model: model, turnStartedAt: turn?.started_at_ms)
+                TranscriptRow(item: item, model: model, turnStartedAt: turn?.started_at_ms, day: today)
                     // A streaming reply re-publishes every row many times a second; only changed ones draw.
                     .equatable()
                     .frame(maxWidth: (compact ? nil : transcriptRowCap(item, tier: adaptive.tier)) ?? .infinity, alignment: .leading)
@@ -1053,7 +1054,7 @@ private struct StopBar: View {
 extension TranscriptRow: Equatable {
     /// Nothing else a row shows comes in through its parent: what it reads from `model` is observed.
     nonisolated static func == (a: TranscriptRow, b: TranscriptRow) -> Bool {
-        a.model === b.model && a.turnStartedAt == b.turnStartedAt && a.item.drawsLike(b.item)
+        a.model === b.model && a.turnStartedAt == b.turnStartedAt && a.day == b.day && a.item.drawsLike(b.item)
     }
 }
 
@@ -1061,6 +1062,8 @@ struct TranscriptRow: View {
     let item: TranscriptItem
     let model: TranscriptModel
     let turnStartedAt: Int64?
+    /// Today, for rows whose time says "3:05 PM" today and the date from tomorrow on.
+    var day: Date? = nil
 
     var body: some View {
         let _ = RenderProbe.hit("TranscriptRow")
