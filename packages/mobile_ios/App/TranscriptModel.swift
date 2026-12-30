@@ -32,7 +32,8 @@ private func encodedSelector(_ prefix: String, _ parts: [String]) -> String {
 struct TranscriptState {
     var browse = BrowseState()
     var thread: ChatThreadView?
-    var composer: ChatComposerView?
+    /// The core offers Stop for this chat (its composer projection's `can_stop`).
+    var stopOffered = false
     /// Error code of the latest failed `focus` receipt, e.g. `unavailable` or `thread_unavailable`.
     var focusError: String?
     var stopSending = false
@@ -41,7 +42,7 @@ struct TranscriptState {
     var turn: ChatTurn? { thread?.turn.flatMap { activeTurn($0.status) ? $0 : nil } }
     /// The core handle or this host's session died and needs reopening.
     var unavailable: Bool { fatal || browse.fatal || browse.row?.fatal == true }
-    var canStop: Bool { composer?.can_stop == true && turn?.stop_pending == false && !stopSending }
+    var canStop: Bool { stopOffered && turn?.stop_pending == false && !stopSending }
     var stopping: Bool { turn?.stop_pending == true || stopSending }
 }
 
@@ -179,7 +180,12 @@ final class TranscriptModel: DiffRenderSource {
     let composerSelector: String
 
     private(set) var thread: ChatThreadView?
-    private(set) var composer: ChatComposerView?
+    /// The core's composer projection as last published; screens read `input.view`. Not observed: every
+    /// draft save changes it, and `state` (which the whole chat screen reads) needs only `stopOffered`.
+    @ObservationIgnored private(set) var composer: ChatComposerView? {
+        didSet { if stopOffered != (composer?.can_stop == true) { stopOffered = composer?.can_stop == true } }
+    }
+    private(set) var stopOffered = false
     /// Renderable items, rebuilt once per thread projection (never per frame).
     private(set) var items: [TranscriptItem] = []
     /// Reply: a quoted message to scroll to; the transcript list takes it.
@@ -292,12 +298,13 @@ final class TranscriptModel: DiffRenderSource {
             }
             if let compBytes = initialStore.snapshots[composerSelector] {
                 composer = (try? JSONDecoder().decode(ComposerQuery.self, from: compBytes))?.data
+                stopOffered = composer?.can_stop == true // `didSet` doesn't run inside `init`.
             }
         }
     }
 
     var state: TranscriptState {
-        TranscriptState(browse: browse.state, thread: thread, composer: composer, focusError: focusError,
+        TranscriptState(browse: browse.state, thread: thread, stopOffered: stopOffered, focusError: focusError,
                         stopSending: stopSending, fatal: fatal)
     }
 

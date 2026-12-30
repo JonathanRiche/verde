@@ -1,3 +1,4 @@
+import Observation
 import XCTest
 import UIKit
 @testable import VerdeApp
@@ -24,6 +25,63 @@ final class ComposerTests: XCTestCase {
         XCTAssertEqual(model.view?.selection.speed, "on")
         XCTAssertEqual(model.text, "Keep draft")
         chat.stop(); await harness.close()
+    }
+
+    /// What the composer around the field shows is only touched by keys that change it.
+    func testPlainKeysLeaveEverythingButTheTextAlone() async throws {
+        let harness = ChatHarness()
+        try await harness.launch()
+        let chat = TranscriptModel(browse: harness.browse, workspaceID: chatWS, threadID: chatThread)
+        chat.start(); chat.setVisible(true)
+        try await waitUntil { chat.input.view != nil && chat.thread != nil }
+        let model = chat.input
+        final class Changes { var count = 0 }
+        let changes = Changes()
+        func watch() {
+            withObservationTracking {
+                _ = (model.isEmpty, model.hasWords, model.command, model.token, model.notice, model.canReply)
+                _ = (model.canSubmit, model.view, model.previews, model.busy)
+            } onChange: { changes.count += 1 }
+        }
+        func edit(_ text: String) { model.edit(text, selection: NSRange(location: (text as NSString).length, length: 0)) }
+        edit("H")
+        XCTAssertTrue(model.hasWords && !model.isEmpty && model.canSubmit)
+        watch()
+        edit("He"); edit("Hel"); edit("Hello there")
+        model.edit("Hello there", selection: NSRange(location: 2, length: 3))
+        XCTAssertEqual(changes.count, 0)
+        XCTAssertEqual(model.selection, NSRange(location: 2, length: 3))
+        // The same projection again (a save is announced twice) isn't a change either.
+        model.adopt(model.view)
+        XCTAssertEqual(changes.count, 0)
+        edit("   \n")
+        XCTAssertEqual(changes.count, 1)
+        XCTAssertFalse(model.hasWords || model.isEmpty || model.canSubmit)
+        edit("Ask @jun")
+        XCTAssertEqual(model.token?.query, "jun")
+        model.edit("Ask @jun", selection: NSRange(location: 3, length: 0))
+        XCTAssertNil(model.token, "the caret left the word")
+        edit("/he"); XCTAssertEqual(model.command, "/h"); XCTAssertEqual(model.token?.marker, "/")
+        edit("//he"); XCTAssertEqual(model.command, "//")
+        edit("!ls"); XCTAssertEqual(model.command, "!l")
+        edit(""); XCTAssertTrue(model.isEmpty && !model.hasWords && model.command.isEmpty && model.token == nil && !model.canSubmit)
+        chat.stop(); await harness.close()
+    }
+
+    func testRowsAreTheSameOnlyWithTheSameContent() {
+        var row = ChatRow(id: "a", role: "assistant", body: "Hello")
+        let shown = TranscriptItem.message(row)
+        XCTAssertTrue(shown.drawsLike(.message(row)))
+        XCTAssertFalse(shown.drawsLike(.think(row)))
+        row.body += "."
+        XCTAssertFalse(shown.drawsLike(.message(row)))
+        row.body = "Hello"
+        row.reactions = [ChatReaction(emoji: "👍", count: 1)]
+        XCTAssertFalse(shown.drawsLike(.message(row)))
+        row.reactions = []; row.delivery = "failed"
+        XCTAssertFalse(shown.drawsLike(.message(row)))
+        XCTAssertFalse(TranscriptItem.toolGroup([row], subagent: false).drawsLike(.toolGroup([row, row], subagent: false)))
+        XCTAssertFalse(TranscriptItem.toolGroup([row], subagent: false).drawsLike(.toolGroup([row], subagent: true)))
     }
 
     func testMentionsRespectCaretAndUTF16() {

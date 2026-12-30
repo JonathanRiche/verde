@@ -22,7 +22,7 @@ final class Pass2Tests: XCTestCase {
         XCTAssertEqual(followupAlternatives(provider: "custom", images: false, canAsk: true), [.ask, .interrupt])
         XCTAssertEqual(followupAlternatives(provider: "claude", images: true, canAsk: true), [.interrupt])
         XCTAssertEqual(followupAlternatives(provider: "claude", images: false, canAsk: false), [.interrupt, .queue])
-        XCTAssertEqual(composerHintLine(.queue, text: "go", followupShown: false, canAsk: true),
+        XCTAssertEqual(composerHintLine(.queue, empty: false, followupShown: false, canAsk: true),
                        "Queue after the current reply. Hold Send to ask without interrupting.")
     }
 
@@ -30,10 +30,10 @@ final class Pass2Tests: XCTestCase {
         XCTAssertEqual(composerPlaceholder(.steer), "Steer the current reply…")
         XCTAssertEqual(composerPlaceholder(nil), "Ask anything, or use / for commands and @ to search files.")
         // Empty field: the placeholder says it, so no second line.
-        XCTAssertNil(composerHintLine(.steer, text: "", followupShown: false))
-        XCTAssertNil(composerHintLine(.steer, text: "go", followupShown: true))
-        XCTAssertNil(composerHintLine(nil, text: "go", followupShown: false))
-        XCTAssertEqual(composerHintLine(.steer, text: "go", followupShown: false), "Steer the current reply. Hold Send for more.")
+        XCTAssertNil(composerHintLine(.steer, empty: true, followupShown: false))
+        XCTAssertNil(composerHintLine(.steer, empty: false, followupShown: true))
+        XCTAssertNil(composerHintLine(nil, empty: false, followupShown: false))
+        XCTAssertEqual(composerHintLine(.steer, empty: false, followupShown: false), "Steer the current reply. Hold Send for more.")
     }
 
     func testMoreColumnsOnlyWhileContentRunsPastTheEdge() {

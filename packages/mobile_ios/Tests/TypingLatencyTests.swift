@@ -113,6 +113,11 @@ final class TypingLatencyTests: XCTestCase {
 
     override func tearDown() async throws {
         if let keyboardObserver { NotificationCenter.default.removeObserver(keyboardObserver) }
+        try await close()
+        try await super.tearDown()
+    }
+
+    private func close() async throws {
         meter?.invalidate()
         meter = nil
         window?.endEditing(true)
@@ -123,7 +128,6 @@ final class TypingLatencyTests: XCTestCase {
         harness = nil
         CompanionModel.makeRPC = CompanionModel.liveRPC
         _ = PushInbox.shared.take()
-        try await super.tearDown()
     }
 
     func testShortChat() async throws { try await measure(.chat, rows: 4) }
@@ -209,6 +213,60 @@ final class TypingLatencyTests: XCTestCase {
         return step
     }
 
+    private func expectRowsLeftAlone(_ step: Step, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual(step.views["MessageRow"] ?? 0, 0, "message rows drawn while \(step.name)", file: file, line: line)
+        XCTAssertEqual(step.views["TranscriptRow"] ?? 0, 0, "rows drawn while \(step.name)", file: file, line: line)
+    }
+
+    /// The caret, composed text (an IME, dictation) and a send, through the real field and the saves
+    /// that happen meanwhile.
+    func testTheFieldKeepsCaretAndMarkedTextThroughSaves() async throws {
+        for surface in [Surface.chat, .companion] {
+            let field = try await open(surface, rows: 4)
+            let core = try XCTUnwrap(harness?.core)
+            func drafts() -> [String] { core.events.all.compactMap { if case .draft_set(let value) = $0 { return value.text }; return nil } }
+            for letter in "hello world" { field.insertText(String(letter)) }
+            field.selectedRange = NSRange(location: 5, length: 0)
+            field.insertText("X")
+            XCTAssertEqual(field.selectedRange, NSRange(location: 6, length: 0))
+            try await waitUntil("saved") { drafts().last == "helloX world" }
+            try await Task.sleep(for: .milliseconds(300))
+            XCTAssertEqual(field.text, "helloX world")
+            XCTAssertEqual(field.selectedRange, NSRange(location: 6, length: 0), "a save leaves the caret alone")
+
+            // A selected word replaced, as autocorrect and paste do.
+            field.selectedRange = NSRange(location: 0, length: 6)
+            field.insertText("Hello")
+            XCTAssertEqual(field.text, "Hello world")
+            XCTAssertEqual(field.selectedRange, NSRange(location: 5, length: 0))
+
+            field.selectedRange = NSRange(location: 11, length: 0)
+            field.setMarkedText("に", selectedRange: NSRange(location: 1, length: 0))
+            field.setMarkedText("にほ", selectedRange: NSRange(location: 2, length: 0))
+            try await waitUntil("saved while composing") { drafts().last == "Hello worldにほ" }
+            try await Task.sleep(for: .milliseconds(300))
+            XCTAssertNotNil(field.markedTextRange, "a save must not end composition")
+            field.setMarkedText("日本", selectedRange: NSRange(location: 2, length: 0))
+            field.unmarkText()
+            XCTAssertEqual(field.text, "Hello world日本")
+            XCTAssertEqual(field.selectedRange, NSRange(location: 13, length: 0))
+
+            // A send started right after the last key carries it, and clears the field.
+            let conversation = try XCTUnwrap(harness)
+            let before = drafts().count
+            let sender = TranscriptModel(browse: conversation.browse, workspaceID: chatWS, threadID: chatThread)
+            sender.start()
+            try await waitUntil("saved after composing") { drafts().count > before && drafts().last == "Hello world日本" }
+            // Another screen on the same chat (a restored one) shows the saved draft, ready to send.
+            try await waitUntil("restored") { sender.input.text == "Hello world日本" && sender.input.canSubmit }
+            sender.input.submit()
+            try await waitUntil("sent") { core.events.count { if case .send = $0 { return true }; return false } == 1 }
+            try await waitUntil("cleared") { field.text.isEmpty }
+            sender.stop()
+            try await close()
+        }
+    }
+
     private func measure(_ surface: Surface, rows count: Int) async throws {
         let field = try await open(surface, rows: count)
         let core = try XCTUnwrap(harness?.core), host = try XCTUnwrap(harness?.hosts.session("alpha")?.host)
@@ -222,17 +280,28 @@ final class TypingLatencyTests: XCTestCase {
         _ = try await step("warm", count: 5, type)
         let typing = try await step("typing", count: 40, type)
         print(label, typing.line)
+        // The field draws; the chips, menus and buttons around it only when a line is added, the
+        // transcript never. Every row used to be drawn again after each pause, when the draft is saved.
+        XCTAssertLessThanOrEqual(typing.perKey("ChatComposer"), 0.25, "the composer around the field")
+        expectRowsLeftAlone(typing)
         let typed = field.text ?? ""
-        print(label, try await step("pause+save", count: 1, pace: .milliseconds(1500), type).line)
+        let saving = try await step("pause+save", count: 1, pace: .milliseconds(1500), type)
+        print(label, saving.line)
+        XCTAssertLessThanOrEqual(saving.perKey("ChatComposer"), 4, "draft save")
+        expectRowsLeftAlone(saving)
         print(label, try await step("resting", count: 1, pace: .milliseconds(1000)) { _ in }.line)
         let deletion = try await step("deletion", count: 20) { _ in field.deleteBackward() }
         print(label, deletion.line)
+        XCTAssertLessThanOrEqual(deletion.perKey("ChatComposer"), 0.25, "the composer around the field")
+        expectRowsLeftAlone(deletion)
         XCTAssertEqual(field.text, String((typed + String(letters[0])).dropLast(20)), "no key lost or doubled")
         print(label, try await step("newlines", count: 6) { _ in field.insertText("\n") }.line)
         let pasted = String(repeating: "Pasted words that wrap over a few lines on a phone. ", count: 80)
         print(label, try await step("paste", count: 1, pace: .milliseconds(1500)) { _ in field.insertText(pasted) }.line)
         let long = try await step("typing in a long draft", count: 25, type)
         print(label, long.line)
+        XCTAssertLessThanOrEqual(long.perKey("ChatComposer"), 0.25, "the composer around the field")
+        expectRowsLeftAlone(long)
 
         // A reply streaming in, about ten updates a second, as the core announces them.
         let history = core.extraRows
@@ -250,7 +319,10 @@ final class TypingLatencyTests: XCTestCase {
         }
         try await Task.sleep(for: .milliseconds(500))
         print(label, try await step("streaming alone", count: 15) { _ in }.line)
-        print(label, try await step("typing while streaming", count: 40, type).line)
+        let busy = try await step("typing while streaming", count: 40, type)
+        print(label, busy.line)
+        // About one update a keystroke, each changing the one row that grows.
+        XCTAssertLessThanOrEqual(busy.perKey("MessageRow"), 3, "only the streaming row")
         stream.cancel()
         await stream.value
     }

@@ -102,8 +102,18 @@ final class ComposerModel {
     static let maxImages = 16
 
     let chat: TranscriptModel
+    /// The draft as typed. Written only by `put`. Only the field itself may read `text` or `selection`
+    /// while drawing: every key changes them. Everything around the field reads what follows from them
+    /// (`isEmpty`, `hasWords`, `command`, `token`), so a key that changes none of it redraws only the field.
     private(set) var text = ""
     private(set) var selection = NSRange(location: 0, length: 0)
+    private(set) var isEmpty = true
+    /// More than spaces and line breaks.
+    private(set) var hasWords = false
+    /// The first two characters when the draft starts like a command ("/" or "!"), else empty.
+    private(set) var command = ""
+    /// The `@` or `/` word at the caret.
+    private(set) var token: ComposerToken?
     private(set) var busy = false
     /// "Preparing images… 3 of 16" while a multi-pick loads and uploads (I15-1).
     var attachProgress: String?
@@ -114,6 +124,9 @@ final class ComposerModel {
     /// Bumped to put the keyboard in the field (a diff comment's hand-off).
     private(set) var focusRequest = 0
     private(set) var view: ChatComposerView?
+    /// The host takes replies (`chat.reply_to.v1`); Reply is hidden otherwise. Kept apart from `view`,
+    /// which every draft save changes: each message row reads this.
+    private(set) var canReply = false
     private(set) var previews: [String: Data] = [:]
     /// Companion and agent-chat mentions picked in the current draft; expanded to canonical
     /// `@[Title](...)` tokens via `client_core` on send.
@@ -128,34 +141,50 @@ final class ComposerModel {
     private var slashRequested = false
 
     init(chat: TranscriptModel) { self.chat = chat }
-    var token: ComposerToken? { composerToken(text, caret: selection.location) }
     var displayedSelection: ChatSelection? { pendingSelection ?? view?.selection }
     var pending: Bool { view?.send_operation?.state == "pending" }
     var canSubmit: Bool { canSendDraft(asking: false) }
 
-    func canSendDraft(asking: Bool) -> Bool {
-        let hasContent = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-            !draftMentions.isEmpty ||
+    private func put(_ value: String, selection next: NSRange) {
+        if selection != next { selection = next }
+        if text != value {
+            text = value
+            if isEmpty != value.isEmpty { isEmpty = value.isEmpty }
+            let words = value.unicodeScalars.contains { !CharacterSet.whitespacesAndNewlines.contains($0) }
+            if hasWords != words { hasWords = words }
+            let start = value.hasPrefix("/") || value.hasPrefix("!") ? String(value.prefix(2)) : ""
+            if command != start { command = start }
+        }
+        let word = composerToken(value, caret: next.location)
+        if token != word { token = word }
+    }
+
+    /// `running`: a turn is running; a view that already knows passes it, so it needn't watch the whole chat.
+    func canSendDraft(asking: Bool, running: Bool? = nil) -> Bool {
+        let hasContent = hasWords || !draftMentions.isEmpty ||
             !(view?.draft.attachments.isEmpty ?? true)
         guard let view, !busy, pendingSelection == nil, !pending, hasContent else { return false }
+        let running = running ?? (chat.state.turn != nil)
         if asking {
-            guard chat.state.turn != nil, view.can_ask, view.provider_ready else { return false }
-            return (!text.hasPrefix("!") || text.hasPrefix("!!")) && (!text.hasPrefix("/") || text.hasPrefix("//"))
+            guard running, view.can_ask, view.provider_ready else { return false }
+            return (!command.hasPrefix("!") || command.hasPrefix("!!")) && (!command.hasPrefix("/") || command.hasPrefix("//"))
         }
-        if text.hasPrefix("/") && !text.hasPrefix("//") { return view.provider_ready }
-        if chat.state.turn != nil { return view.provider_ready && (view.followup.map(visibleFollowup) != true || text.hasPrefix("!")) }
+        if command.hasPrefix("/") && !command.hasPrefix("//") { return view.provider_ready }
+        if running { return view.provider_ready && (view.followup.map(visibleFollowup) != true || command.hasPrefix("!")) }
         return view.can_send
     }
 
     func adopt(_ next: ChatComposerView?) {
         guard let next else { return }
-        view = next
-        previews = previews.filter { key, _ in next.draft.attachments.contains { $0.local_id == key } }
+        // The same projection arrives twice after every draft save: from the receipt and from the store.
+        if view != next { view = next }
+        if canReply != next.can_reply { canReply = next.can_reply }
+        let kept = previews.filter { key, _ in next.draft.attachments.contains { $0.local_id == key } }
+        if kept.count != previews.count { previews = kept }
         if !busy && (generation == savedGeneration || (!adopted && generation == 0)) {
             adopted = true
             if text != next.draft.text {
-                text = next.draft.text
-                selection = NSRange(location: (text as NSString).length, length: 0)
+                put(next.draft.text, selection: NSRange(location: (next.draft.text as NSString).length, length: 0))
                 if next.draft.text.isEmpty { clearDraftMentions() }
             }
         }
@@ -163,11 +192,11 @@ final class ComposerModel {
 
     func edit(_ value: String, selection: NSRange) {
         guard !pending else { return }
-        self.selection = selection
-        if text != value {
-            text = value
+        let typed = text != value
+        put(value, selection: selection)
+        if typed {
             generation += 1
-            notice = nil
+            if notice != nil { notice = nil }
             debounce?.cancel()
             debounce = Task { [weak self] in
                 try? await Task.sleep(for: .milliseconds(600))
@@ -302,8 +331,6 @@ final class ComposerModel {
     /// The passage the next message replies to, from the core's projection (so it survives a
     /// resize, the companion's sheet ⇄ pane swap and a restart, like the draft).
     var reply: ChatReply? { view?.reply }
-    /// The host takes replies (`chat.reply_to.v1`); Reply is hidden otherwise.
-    var canReply: Bool { view?.can_reply == true }
 
     /// Reply to a passage: the quote chip appears above the input and the keyboard comes up. The
     /// draft is untouched. Ordered after any pending draft save, so a send sees the reply.
@@ -392,16 +419,14 @@ final class ComposerModel {
         let preExpandText = text
         if !chipsToSend.isEmpty {
             let expanded = ComposerMentions.expand(draft: text, chips: chipsToSend)
-            text = expanded
-            selection = NSRange(location: (expanded as NSString).length, length: 0)
+            put(expanded, selection: NSRange(location: (expanded as NSString).length, length: 0))
             generation += 1
             clearDraftMentions()
         }
         action { [self] in
             guard await flush(), let view else {
                 if !chipsToSend.isEmpty {
-                    text = preExpandText
-                    selection = NSRange(location: (preExpandText as NSString).length, length: 0)
+                    put(preExpandText, selection: NSRange(location: (preExpandText as NSString).length, length: 0))
                     draftMentions = chipsToSend
                     draftMentionSubtitles = subtitlesToSend
                     generation += 1
@@ -643,8 +668,7 @@ final class ComposerModel {
     /// Remove on a failed message (S19): drops the kept draft (text and images) and its notice.
     func discardDraft() {
         action { [self] in
-            text = ""
-            selection = NSRange(location: 0, length: 0)
+            put("", selection: NSRange(location: 0, length: 0))
             clearDraftMentions()
             generation += 1
             if await setDraft("", []) { savedGeneration = generation }

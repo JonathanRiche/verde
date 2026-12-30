@@ -325,7 +325,7 @@ extension TerminalQuery {
     }
 }
 
-struct ChatAttachment: Codable {
+struct ChatAttachment: Codable, Equatable {
     var `local_id`: String
     var `name`: String
     var `mime`: String
@@ -391,7 +391,7 @@ extension ChatAttachment {
     }
 }
 
-struct ChatTool: Codable {
+struct ChatTool: Codable, Equatable {
     var `id`: String
     var `kind`: String
     var `status`: String
@@ -447,7 +447,7 @@ extension ChatTool {
     }
 }
 
-struct ChatBackground: Codable {
+struct ChatBackground: Codable, Equatable {
     var `label`: String
     var `status`: String
     var `task_id`: String? = nil
@@ -525,7 +525,7 @@ extension ChatBackgroundTask {
     }
 }
 
-struct ChatSender: Codable {
+struct ChatSender: Codable, Equatable {
     var `kind`: String
     var `companion_id`: String = ""
     var `name`: String = ""
@@ -561,7 +561,7 @@ extension ChatSender {
     }
 }
 
-struct ChatReactor: Codable {
+struct ChatReactor: Codable, Equatable {
     var `kind`: String
     var `companion_id`: String? = nil
     var `name`: String? = nil
@@ -591,7 +591,7 @@ extension ChatReactor {
     }
 }
 
-struct ChatReaction: Codable {
+struct ChatReaction: Codable, Equatable {
     var `emoji`: String
     var `count`: UInt32 = 0
     var `mine`: Bool = false
@@ -627,7 +627,7 @@ extension ChatReaction {
     }
 }
 
-struct ChatReplyTo: Codable {
+struct ChatReplyTo: Codable, Equatable {
     var `host_id`: String? = nil
     var `workspace_id`: String = ""
     var `thread_id`: String = ""
@@ -673,7 +673,7 @@ extension ChatReplyTo {
     }
 }
 
-struct ChatSkillUse: Codable {
+struct ChatSkillUse: Codable, Equatable {
     var `name`: String
     var `path`: String = ""
     var `companion_id`: String = ""
@@ -709,7 +709,7 @@ extension ChatSkillUse {
     }
 }
 
-struct ChatRowCrewExchange: Codable {
+struct ChatRowCrewExchange: Codable, Equatable {
     var `id`: String
     var `name`: String = ""
     var `thread_id`: String = ""
@@ -739,7 +739,7 @@ extension ChatRowCrewExchange {
     }
 }
 
-struct ChatRow: Codable {
+struct ChatRow: Codable, Equatable {
     var `id`: String
     var `role`: String
     var `kind`: String = "message"
@@ -849,7 +849,7 @@ extension ChatRow {
     }
 }
 
-struct ChatReply: Codable {
+struct ChatReply: Codable, Equatable {
     var `message_id`: String
     var `quote`: String
     var `author`: String = ""
@@ -1079,7 +1079,7 @@ extension ChatApproval {
     }
 }
 
-struct ChatFollowup: Codable {
+struct ChatFollowup: Codable, Equatable {
     var `id`: String
     var `kind`: String
     var `state`: String = "pending"
@@ -1183,7 +1183,7 @@ extension ChatFollowup {
     }
 }
 
-struct ChatSelection: Codable {
+struct ChatSelection: Codable, Equatable {
     var `provider`: String? = nil
     var `model`: String? = nil
     var `effort`: String? = nil
@@ -1227,7 +1227,7 @@ extension ChatSelection {
     }
 }
 
-struct ChatChoice: Codable {
+struct ChatChoice: Codable, Equatable {
     var `id`: String
     var `label`: String
     var `enabled`: Bool = true
@@ -1267,7 +1267,7 @@ extension ChatChoice {
     }
 }
 
-struct ChatCatalogs: Codable {
+struct ChatCatalogs: Codable, Equatable {
     var `models`: [ChatChoice] = []
     var `efforts`: [ChatChoice] = []
     var `access`: [ChatChoice] = []
@@ -1329,7 +1329,7 @@ extension ChatCatalogs {
     }
 }
 
-struct ChatDraft: Codable {
+struct ChatDraft: Codable, Equatable {
     var `revision`: String
     var `text`: String
     var `attachments`: [ChatAttachment]
@@ -1359,7 +1359,7 @@ extension ChatDraft {
     }
 }
 
-struct ChatMention: Codable {
+struct ChatMention: Codable, Equatable {
     var `path`: String
     var `label`: String
 }
@@ -1381,7 +1381,7 @@ extension ChatMention {
     }
 }
 
-struct ChatShellConfirmation: Codable {
+struct ChatShellConfirmation: Codable, Equatable {
     var `id`: String
     var `command`: String
     var `cwd`: String
@@ -1853,7 +1853,7 @@ extension ChatThreadView {
     }
 }
 
-struct ChatComposerView: Codable {
+struct ChatComposerView: Codable, Equatable {
     var `draft`: ChatDraft
     var `selection`: ChatSelection
     var `catalogs`: ChatCatalogs
@@ -2072,7 +2072,7 @@ enum Lifecycle: String, Codable {
     case `stopped`
 }
 
-struct LocalError: Codable {
+struct LocalError: Codable, Equatable {
     var `domain`: String = "input"
     var `code`: String
     var `message`: String
@@ -2136,7 +2136,7 @@ extension LocalError {
     }
 }
 
-struct Operation: Codable {
+struct Operation: Codable, Equatable {
     var `intent_id`: String
     var `state`: String = "failed"
     var `error`: LocalError?

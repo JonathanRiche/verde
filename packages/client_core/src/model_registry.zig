@@ -18,6 +18,11 @@ const voice = @import("voice.zig");
 const attachments = @import("attachments.zig");
 const opened_skill = @import("opened_skill.zig");
 const peer_intro = @import("peer_intro.zig");
+
+/// Swift models compared by value, with every struct they contain: redrawing a transcript row or the
+/// composer is skipped when its data did not change. Kotlin data classes already compare this way.
+pub const swift_equatable = .{ chat.Row, chat.ComposerView };
+
 pub const types = .{
     .{ "TerminalConfig", terminal.Config },
     .{ "TerminalCursorShape", terminal.CursorShape },

@@ -71,6 +71,23 @@ enum TranscriptItem: Identifiable {
     }
 }
 
+extension TranscriptItem {
+    /// The same row with the same content. The parts parsed out of a row follow from its text. Cards
+    /// about the running turn never count as the same: there is one of each at most.
+    func drawsLike(_ other: TranscriptItem) -> Bool {
+        switch (self, other) {
+        case (.message(let a), .message(let b)), (.tool(let a), .tool(let b)), (.think(let a), .think(let b)), (.diff(let a), .diff(let b)),
+             (.notice(let a), .notice(let b)), (.childNotification(let a, _), .childNotification(let b, _)),
+             (.routine(let a), .routine(let b)), (.decisionResolved(let a, _), .decisionResolved(let b, _)):
+            return a == b
+        case (.toolGroup(let a, let x), .toolGroup(let b, let y)): return x == y && a == b
+        case (.background(let a), .background(let b)): return a == b
+        case (.crewExchange(let x, let a), .crewExchange(let y, let b)): return x == y && a == b
+        default: return false
+        }
+    }
+}
+
 let diffMarker = "VERDE_DIFF_V2\n"
 private let hiddenAuthor = "__verde_codex_background_snapshot"
 

@@ -258,10 +258,7 @@ struct TranscriptBody: View {
             }
             VStack(spacing: 0) {
                 TimelineView(.periodic(from: .now, by: 30)) { context in
-                    if let banner = transcriptBanner(state, nowMs(context.date), sendError: model.input.view?.error, sendNotice: model.input.notice),
-                       !banner.slim {
-                        BannerCard(banner: banner, retry: retryAll, hosts: onHosts)
-                    }
+                    TranscriptBannerSlot(model: model, date: context.date, slim: false, retry: retryAll, hosts: onHosts)
                 }
                 if let offline = transcriptOfflineLine(state) {
                     OfflineStrip(text: offline, retry: retryAll)
@@ -280,10 +277,7 @@ struct TranscriptBody: View {
                 }
                 // The quiet reconnect capsule floats over the transcript (its text has no time in it).
                 .overlay(alignment: .top) {
-                    if let banner = transcriptBanner(state, nowMs(Date()), sendError: model.input.view?.error, sendNotice: model.input.notice),
-                       banner.slim {
-                        SlimBanner(text: banner.text).padding(.top, 8)
-                    }
+                    TranscriptBannerSlot(model: model, date: Date(), slim: true, retry: retryAll, hosts: onHosts)
                 }
                 if let agents = state.thread?.orchestration, agents.waiting_count > 0, let onAgents {
                     AgentsWaitingBar(agents: agents, view: state.thread, open: onAgents)
@@ -292,7 +286,7 @@ struct TranscriptBody: View {
                     NotAskingBar { model.approvals.askAgain(turnID: turn.turn_id) }
                 }
                 if let accessory { accessory }
-                ChatComposer(model: model.input, availableHeight: geometry.size.height, availableWidth: geometry.size.width, compact: compactComposer)
+                ChatComposer(model: model.input, turn: ComposerTurn(state), availableHeight: geometry.size.height, availableWidth: geometry.size.width, compact: compactComposer)
                     // Lines up with the transcript's capped text (the card has 8 points of margin).
                     .frame(maxWidth: adaptive.tier.wide && compactComposer == nil ? transcriptTextWidth + 16 : .infinity)
             }
@@ -360,6 +354,24 @@ struct TranscriptBody: View {
         .accessibleSheet(item: $file) { request in
             let targetBrowse = request.hostID.map { browse.pinned($0) } ?? browse
             FileViewer(browse: targetBrowse, workspaceID: request.workspaceID ?? model.workspaceID, citation: request.citation, hostLabel: request.hostLabel, autoplay: request.play, skill: request.skill)
+        }
+    }
+}
+
+/// The banner reads the composer's error and notice, which change with drafts; on its own it can do
+/// that without the transcript and composer beside it being drawn again.
+private struct TranscriptBannerSlot: View {
+    let model: TranscriptModel
+    let date: Date
+    /// The quiet reconnect capsule floating over the transcript, or the card above it.
+    let slim: Bool
+    let retry: () -> Void
+    let hosts: () -> Void
+
+    var body: some View {
+        if let banner = transcriptBanner(model.state, nowMs(date), sendError: model.input.view?.error, sendNotice: model.input.notice),
+           banner.slim == slim {
+            if slim { SlimBanner(text: banner.text).padding(.top, 8) } else { BannerCard(banner: banner, retry: retry, hosts: hosts) }
         }
     }
 }
@@ -605,6 +617,8 @@ private struct TranscriptList: View {
                 .id(item.id)
             } else if !live.contains(item.id) && item.id != "working" {
                 TranscriptRow(item: item, model: model, turnStartedAt: turn?.started_at_ms)
+                    // A streaming reply re-publishes every row many times a second; only changed ones draw.
+                    .equatable()
                     .frame(maxWidth: (compact ? nil : transcriptRowCap(item, tier: adaptive.tier)) ?? .infinity, alignment: .leading)
                     .frame(maxWidth: .infinity)
                     .id(item.id)
@@ -1035,6 +1049,13 @@ private struct StopBar: View {
 }
 
 // MARK: - Rows
+
+extension TranscriptRow: Equatable {
+    /// Nothing else a row shows comes in through its parent: what it reads from `model` is observed.
+    nonisolated static func == (a: TranscriptRow, b: TranscriptRow) -> Bool {
+        a.model === b.model && a.turnStartedAt == b.turnStartedAt && a.item.drawsLike(b.item)
+    }
+}
 
 struct TranscriptRow: View {
     let item: TranscriptItem

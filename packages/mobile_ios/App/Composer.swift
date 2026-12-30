@@ -46,8 +46,8 @@ func composerFieldPlaceholder(view: ChatComposerView?, state: TranscriptState, f
 
 /// The line under the controls while a reply runs. The empty field's placeholder already says
 /// it, and a follow-up card speaks for itself, so the hint shows once (I2-5).
-func composerHintLine(_ kind: FollowupKind?, text: String, followupShown: Bool, canAsk: Bool = false) -> String? {
-    guard let kind, !followupShown, !text.isEmpty else { return nil }
+func composerHintLine(_ kind: FollowupKind?, empty: Bool, followupShown: Bool, canAsk: Bool = false) -> String? {
+    guard let kind, !followupShown, !empty else { return nil }
     // I14-5: short enough not to be cut at large text; it wraps if it must.
     return kind.hint + (canAsk ? ". Hold Send to ask without interrupting." : ". Hold Send for more.")
 }
@@ -512,8 +512,31 @@ func composerChipLabel(model: String, effort: String?) -> String {
     return model + " · " + effort
 }
 
+/// What the composer shows of the chat's turn. The transcript screen passes it in, so a composer doesn't
+/// draw again for every piece of a reply that streams into the chat.
+struct ComposerTurn: Equatable {
+    var running = false
+    var stopping = false
+    var canStop = false
+    var waitingForApproval = false
+    /// The chat has no messages yet (its provider can still be picked).
+    var fresh = false
+
+    init() {}
+    init(_ state: TranscriptState) {
+        running = state.turn != nil
+        stopping = state.stopping
+        canStop = state.canStop
+        waitingForApproval = state.thread?.approval != nil
+        fresh = state.thread?.rows.isEmpty == true
+    }
+}
+
+/// The composer around its text field. It must not read `model.text` or `model.selection` while drawing
+/// (`ComposerField` does): menus, chips and buttons would all be built again on every key.
 struct ChatComposer: View {
     let model: ComposerModel
+    var turn = ComposerTurn()
     let availableHeight: CGFloat
     /// The conversation's width; the chip row's layout is chosen from it (I7-1).
     var availableWidth: CGFloat = 0
@@ -629,7 +652,7 @@ struct ChatComposer: View {
     }
 
     /// Follow-up, notice, slash/mention suggestions, draft mention chips and attachments (both layouts).
-    @ViewBuilder private var extras: some View {
+    @ViewBuilder private func extras(_ items: [ComposerSuggestion], _ plan: ComposerVerticalPlan) -> some View {
             if let followup = model.view?.followup, visibleFollowup(followup) {
                 FollowupBanner(followup: followup, model: model, sendPending: model.view?.send_operation?.state == "pending")
             }
@@ -644,15 +667,12 @@ struct ChatComposer: View {
             if let notice = model.notice ?? model.view?.error?.message {
                 Text(notice).font(VerdeTheme.ui(12)).foregroundStyle(.red).textSelection(.enabled).accessibilityIdentifier("composer-notice")
             }
-            if let token = model.token {
-                let items = suggestionsFor(token)
-                if !items.isEmpty {
-                    ComposerSuggestionList(items: items, files: token.marker == "@", maximumHeight: verticalPlan.suggestions) { suggestion in
-                        if let ranked = suggestion.mentionItem {
-                            model.acceptMentionItem(ranked)
-                        } else {
-                            model.accept(suggestion.value)
-                        }
+            if let token = model.token, !items.isEmpty {
+                ComposerSuggestionList(items: items, files: token.marker == "@", maximumHeight: plan.suggestions) { suggestion in
+                    if let ranked = suggestion.mentionItem {
+                        model.acceptMentionItem(ranked)
+                    } else {
+                        model.accept(suggestion.value)
                     }
                 }
             }
@@ -710,8 +730,12 @@ struct ChatComposer: View {
     }
 
     private var fullBody: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            extras
+        // Once per drawing: ranking mentions goes through every chat of every device.
+        let items = model.token.map(suggestionsFor) ?? []
+        let plan = verticalPlan(suggesting: !items.isEmpty)
+        let promptHeight = fieldHeight(plan)
+        return VStack(alignment: .leading, spacing: 8) {
+            extras(items, plan)
             Capsule().fill(VerdeTheme.border).frame(width: 40, height: 4)
                 .frame(maxWidth: .infinity).frame(height: adaptive.tier.wide ? 14 : 24).contentShape(Rectangle())
                 .gesture(DragGesture(minimumDistance: 2).onChanged { value in
@@ -722,16 +746,16 @@ struct ChatComposer: View {
                 .accessibilityElement().accessibilityLabel("Resize prompt box")
                 .accessibilityValue("\(Int(promptHeight)) points")
                 .accessibilityHint("Drag up to expand, down to shrink, or double-tap to reset.")
-                .accessibilityAction(named: "Expand prompt box") { resizePrompt(56) }
-                .accessibilityAction(named: "Shrink prompt box") { resizePrompt(-56) }
+                .accessibilityAction(named: "Expand prompt box") { resizePrompt(from: promptHeight, by: 56) }
+                .accessibilityAction(named: "Shrink prompt box") { resizePrompt(from: promptHeight, by: -56) }
                 .accessibilityAction(named: "Reset prompt box size") { resizedHeight = nil }
                 .accessibilityIdentifier("composer-resize")
-            ComposerText(text: model.text, selection: model.selection, editable: !model.pending, edit: model.edit, focus: { focused = $0 },
-                         height: { height in if abs(height - contentHeight) > 1 { contentHeight = height } }, focusRequest: model.focusRequest, ask: askShortcut)
+            ComposerField(model: model, focus: { focused = $0 },
+                          height: { height in if abs(height - contentHeight) > 1 { contentHeight = height } }, focusRequest: model.focusRequest, ask: askShortcut)
                 .frame(height: promptHeight)
                 .overlay(alignment: .topLeading) {
-                    if model.text.isEmpty {
-                        Text(composerFieldPlaceholder(view: model.view, state: model.chat.state, followup: followupKind, short: dynamicTypeSize.isAccessibilitySize))
+                    if model.isEmpty {
+                        Text(composerFieldPlaceholder(view: model.view, state: loadingState, followup: followupKind, short: dynamicTypeSize.isAccessibilitySize))
                             .font(VerdeTheme.ui()).foregroundStyle(VerdeTheme.subtle).allowsHitTesting(false).accessibilityHidden(true)
                     }
                 }
@@ -751,11 +775,11 @@ struct ChatComposer: View {
                 // chip layout never changes because a turn started or ended.
                 VStack(spacing: 4) {
                     if running { stopButton }
-                    if !running || model.canSubmit || canAsk { sendButton }
+                    if !running || canSubmit || canAsk { sendButton }
                 }
             }
             .onGeometryChange(for: CGFloat.self) { ceil($0.size.height) } action: { controlsHeight = $0 }
-            if let line = composerHintLine(followupKind, text: model.text, followupShown: model.view?.followup.map(visibleFollowup) ?? false, canAsk: canAsk) {
+            if let line = composerHintLine(followupKind, empty: model.isEmpty, followupShown: model.view?.followup.map(visibleFollowup) ?? false, canAsk: canAsk) {
                 Text(line).font(VerdeTheme.ui(12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("composer-action-hint")
                     .onGeometryChange(for: CGFloat.self) { ceil($0.size.height) } action: { hintHeight = $0 }
                     .onDisappear { hintHeight = 0 }
@@ -776,20 +800,23 @@ struct ChatComposer: View {
         return composerChipRowWidth(column)
     }
 
-    private var running: Bool { model.chat.state.turn != nil }
+    private var running: Bool { turn.running }
+    private var canSubmit: Bool { model.canSendDraft(asking: false, running: turn.running) }
+    /// Only a composer still without its projection explains itself from the chat's own state.
+    private var loadingState: TranscriptState { model.view == nil ? model.chat.state : TranscriptState() }
 
     private var stopButton: some View {
         Button(action: model.chat.stopTurn) {
             Image(systemName: "stop.fill").font(.system(size: 10)).foregroundStyle(VerdeTheme.background)
                 .frame(width: 44, height: 44).background(VerdeTheme.warning, in: Circle())
                 // I10-6: no pulse while the turn waits on an approval; nothing is working then.
-                .modifier(Pulse(active: !model.chat.state.stopping && model.chat.state.thread?.approval == nil, minimum: 0.74, period: 1.4))
+                .modifier(Pulse(active: !turn.stopping && !turn.waitingForApproval, minimum: 0.74, period: 1.4))
         }
-        .buttonStyle(.plain).disabled(!model.chat.state.canStop).accessibilityLabel("Stop")
+        .buttonStyle(.plain).disabled(!turn.canStop).accessibilityLabel("Stop")
     }
 
     @ViewBuilder private var sendButton: some View {
-        if canAsk && !model.canSubmit {
+        if canAsk && !canSubmit {
             askMenu
         } else {
             regularSendButton
@@ -809,12 +836,12 @@ struct ChatComposer: View {
     private var regularSendButton: some View {
         Button { sendWithMentions() } label: {
             Image(systemName: "arrow.up").font(.system(size: 18, weight: .bold))
-                .foregroundStyle(model.canSubmit ? VerdeTheme.onAccent : VerdeTheme.disabledContent)
+                .foregroundStyle(canSubmit ? VerdeTheme.onAccent : VerdeTheme.disabledContent)
                 .frame(width: 44, height: 44)
-                .background(model.canSubmit ? VerdeTheme.accent : VerdeTheme.disabledFill, in: Circle())
+                .background(canSubmit ? VerdeTheme.accent : VerdeTheme.disabledFill, in: Circle())
         }
         .buttonStyle(.plain)
-        .disabled(!model.canSubmit).accessibilityLabel(sendLabel).accessibilityHint(sendHint)
+        .disabled(!canSubmit).accessibilityLabel(sendLabel).accessibilityHint(sendHint)
         .accessibilityIdentifier("composer-send")
         .contextMenu { sendAlternatives }
     }
@@ -861,8 +888,9 @@ struct ChatComposer: View {
     /// The input on its own full-width row, then one compact row: "+", the brain chip, the mic,
     /// stop (while running) and send.
     private func compactBody(_ compact: CompactComposer) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            extras
+        let items = model.token.map(suggestionsFor) ?? []
+        return VStack(alignment: .leading, spacing: 2) {
+            extras(items, verticalPlan(suggesting: !items.isEmpty))
             if let notice = compact.notice {
                 Text(notice).font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.warning).lineLimit(2)
             }
@@ -879,26 +907,26 @@ struct ChatComposer: View {
                 }
                 Spacer(minLength: 4)
                 if let trailing = compact.trailing { trailing }
-                if model.chat.state.turn != nil {
+                if running {
                     Button(action: model.chat.stopTurn) {
                         Image(systemName: "stop.fill").font(.system(size: 10)).foregroundStyle(VerdeTheme.background)
                             .frame(width: 32, height: 32).background(VerdeTheme.warning, in: Circle())
                             .frame(width: 44, height: 44).contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain).disabled(!model.chat.state.canStop).accessibilityLabel("Stop")
+                    .buttonStyle(.plain).disabled(!turn.canStop).accessibilityLabel("Stop")
                 }
-                if canAsk && !model.canSubmit {
+                if canAsk && !canSubmit {
                     askMenu
                 } else {
                     Button { sendWithMentions() } label: {
                         Image(systemName: "arrow.up").font(.system(size: 15, weight: .bold))
-                            .foregroundStyle(model.canSubmit ? VerdeTheme.onAccent : VerdeTheme.disabledContent)
+                            .foregroundStyle(canSubmit ? VerdeTheme.onAccent : VerdeTheme.disabledContent)
                             .frame(width: 32, height: 32)
-                            .background(model.canSubmit ? VerdeTheme.accent : VerdeTheme.disabledFill, in: Circle())
+                            .background(canSubmit ? VerdeTheme.accent : VerdeTheme.disabledFill, in: Circle())
                             .frame(width: 44, height: 44).contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .disabled(!model.canSubmit).accessibilityLabel(sendLabel).accessibilityHint(sendHint)
+                    .disabled(!canSubmit).accessibilityLabel(sendLabel).accessibilityHint(sendHint)
                     .accessibilityIdentifier("composer-send")
                     .contextMenu { sendAlternatives }
                 }
@@ -924,14 +952,13 @@ struct ChatComposer: View {
                 // Pass 16: the same text view as the chat composer, so the field itself (not only
                 // its pill) is a 44-point target; it grows with its text up to a few lines.
                 // I12-5: its identifier is distinct from the chat's own composer.
-                ComposerText(text: model.text, selection: model.selection, editable: !model.pending, edit: model.edit,
-                             focus: { focused = $0 },
-                             height: { height in if abs(height - contentHeight) > 1 { contentHeight = height } },
-                             identifier: "companion-composer-field", verticalInset: 11, ask: askShortcut)
+                ComposerField(model: model, focus: { focused = $0 },
+                              height: { height in if abs(height - contentHeight) > 1 { contentHeight = height } },
+                              identifier: "companion-composer-field", verticalInset: 11, ask: askShortcut)
                     .frame(height: min(max(44, contentHeight), dynamicTypeSize.isAccessibilitySize ? 140 : 160))
                     .overlay(alignment: .leading) {
-                        if model.text.isEmpty {
-                            Text(composerFieldPlaceholder(view: model.view, state: model.chat.state, followup: followupKind, compactPlaceholder: compact.placeholder))
+                        if model.isEmpty {
+                            Text(composerFieldPlaceholder(view: model.view, state: loadingState, followup: followupKind, compactPlaceholder: compact.placeholder))
                                 .font(VerdeTheme.ui(15)).foregroundStyle(VerdeTheme.subtle).lineLimit(1)
                                 .allowsHitTesting(false).accessibilityHidden(true)
                         }
@@ -1016,11 +1043,11 @@ struct ChatComposer: View {
     private var hasImages: Bool { model.view?.draft.attachments.isEmpty == false }
     /// How Send delivers while a turn runs (nil when nothing is running).
     private var followupKind: FollowupKind? {
-        guard model.chat.state.turn != nil else { return nil }
+        guard running else { return nil }
         return composerFollowupKind(provider: model.displayedSelection?.provider, images: hasImages)
     }
     private var sendLabel: String { followupKind?.label ?? "Send" }
-    private var canAsk: Bool { model.canSendDraft(asking: true) }
+    private var canAsk: Bool { model.canSendDraft(asking: true, running: turn.running) }
     private var askShortcut: (() -> Void)? {
         guard canAsk else { return nil }
         return { sendWithMentions(followup: .ask) }
@@ -1032,10 +1059,10 @@ struct ChatComposer: View {
 
     /// Long-press on Send while a turn runs: the other ways to deliver this message.
     @ViewBuilder private var sendAlternatives: some View {
-        if model.chat.state.turn != nil {
+        if running {
             ForEach(followupAlternatives(provider: model.displayedSelection?.provider, images: hasImages, canAsk: canAsk), id: \.self) { kind in
                 Button { sendWithMentions(followup: kind) } label: { Label(kind.insteadLabel, systemImage: followupIcon(kind)) }
-                    .disabled(!model.canSubmit)
+                    .disabled(!canSubmit)
             }
         }
     }
@@ -1048,18 +1075,17 @@ struct ChatComposer: View {
         case .queue: return "text.line.last.and.arrowtriangle.forward"
         }
     }
-    private var verticalPlan: ComposerVerticalPlan {
-        let suggestions = model.token.map { !suggestionsFor($0).isEmpty } ?? false
-        return composerVerticalPlan(available: availableHeight, controls: controlsHeight, hint: hintHeight,
-                                    minimumField: basePrompt, suggestions: suggestions)
+    private func verticalPlan(suggesting: Bool) -> ComposerVerticalPlan {
+        composerVerticalPlan(available: availableHeight, controls: controlsHeight, hint: hintHeight,
+                             minimumField: basePrompt, suggestions: suggesting)
     }
 
-    private var promptHeight: CGFloat {
+    private func fieldHeight(_ plan: ComposerVerticalPlan) -> CGFloat {
         let natural = min(max(basePrompt, contentHeight), basePrompt * 3)
-        let limit = verticalPlan.field
+        let limit = plan.field
         return min(limit, max(min(basePrompt, limit), resizedHeight ?? natural))
     }
-    private func resizePrompt(_ delta: CGFloat) { resizedHeight = composerPromptHeight(promptHeight + delta, available: availableHeight, minimum: basePrompt) }
+    private func resizePrompt(from height: CGFloat, by delta: CGFloat) { resizedHeight = composerPromptHeight(height + delta, available: availableHeight, minimum: basePrompt) }
     private func sortedChoices(_ kind: ComposerPicker) -> [ChatChoice] { choices(kind).sorted { $0.favorite && !$1.favorite } }
 
     /// The rows a picker lists and the current one (S45 folds the model's default row).
@@ -1142,7 +1168,7 @@ struct ChatComposer: View {
     private var visiblePickers: [ComposerPicker] {
         guard let view = model.view else { return [] }
         var kinds: [ComposerPicker] = []
-        if model.chat.state.thread?.rows.isEmpty == true && model.chat.state.turn == nil { kinds.append(.provider) }
+        if turn.fresh && !running { kinds.append(.provider) }
         kinds.append(.model)
         if !view.catalogs.efforts.isEmpty { kinds.append(.effort) }
         if view.catalogs.speeds.count > 1 { kinds.append(.speed) }
@@ -1320,6 +1346,22 @@ func composerImage(_ image: UIImage, maxBytes: Int = ComposerModel.maxImageBytes
         edge *= 0.7
     }
     return nil
+}
+
+/// The one part of the composer that draws on every key.
+private struct ComposerField: View {
+    let model: ComposerModel
+    let focus: (Bool) -> Void
+    let height: (CGFloat) -> Void
+    var identifier = "composer-field"
+    var verticalInset: CGFloat = 0
+    var focusRequest = 0
+    var ask: (() -> Void)?
+
+    var body: some View {
+        ComposerText(text: model.text, selection: model.selection, editable: !model.pending, edit: model.edit, focus: focus,
+                     height: height, identifier: identifier, verticalInset: verticalInset, focusRequest: focusRequest, ask: ask)
+    }
 }
 
 private struct ComposerText: UIViewRepresentable {

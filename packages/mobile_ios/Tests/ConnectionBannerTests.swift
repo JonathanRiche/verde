@@ -131,7 +131,7 @@ final class ConnectionBannerTests: XCTestCase {
             error: LocalError(domain: "rpc", code: "timeout", message: "Timed out"),
             history: HistoryView(query: "", items: [], next_cursor: nil, loading: false, error: nil)
         )
-        let stalledState = TranscriptState(browse: syncErrBrowse, thread: nil, composer: nil)
+        let stalledState = TranscriptState(browse: syncErrBrowse, thread: nil)
         XCTAssertEqual(transcriptPlaceholder(stalledState), .error)
         let stalledBanner = try XCTUnwrap(transcriptBanner(stalledState, 0))
         XCTAssertTrue(stalledBanner.error)
