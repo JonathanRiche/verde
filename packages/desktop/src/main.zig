@@ -38,6 +38,7 @@ const file_viewer_ui = @import("ui/file_viewer.zig");
 const sidebar_ui = @import("ui/sidebar.zig");
 const approval_card_ui = @import("ui/approval_card.zig");
 const chat_panel_ui = @import("ui/chat_panel.zig");
+const chat_find_ui = @import("ui/chat_find.zig");
 const browser_ui = @import("ui/browser.zig");
 const debug_ui = @import("ui/debug.zig");
 const terminal_panel_ui = @import("ui/terminal_panel.zig");
@@ -578,7 +579,8 @@ fn mainInner(init: std.process.Init) !void {
                 // frame renders so prepended history appears with its anchor
                 // rebased in the same frame.
                 const hydration_changed = app_state.pollTranscriptHydration();
-                changed.* = tasks_changed or hydration_changed;
+                const find_changed = chat_find_ui.poll(app_state);
+                changed.* = tasks_changed or hydration_changed or find_changed;
             }
         }.run, .{ &state, &background_tasks_need_render });
         var browser_needs_render = false;
@@ -900,6 +902,12 @@ fn syncMouseCursor(state: *AppState, cache: *CursorState) void {
     }
     if (!modalHitAtMouse(state) and toastMayOwnPointer(state)) {
         if (ui_layout.providerUpdateToastSystemCursorAt(mouse_x, mouse_y)) |cursor| {
+            applySystemCursor(cache, cursor);
+            return;
+        }
+    }
+    if (!modalHitAtMouse(state)) {
+        if (chat_find_ui.systemCursorAt(mouse_x, mouse_y)) |cursor| {
             applySystemCursor(cache, cursor);
             return;
         }
@@ -2193,6 +2201,21 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
                 syncWindowTextInput(window, state);
                 return true;
             }
+            // In-chat search: when the find bar owns focus (or for F3 / Primary+G
+            // stepping while open), route keys before composer/terminal/paste.
+            if (chat_find_ui.isOpen() and chat_find_ui.handleKeyDown(state, key_event.*)) {
+                syncWindowTextInput(window, state);
+                return true;
+            }
+            // Companion sidecar Primary+F opens sidecar search before companion composer.
+            if (key_event.mod.primary() and !key_event.mod.alt and !key_event.mod.shift and key_event.key == .f and
+                state.isCompanionEnabled() and state.companion_controller.visibility == .sidecar_open and
+                state.companion_composer.focused)
+            {
+                chat_find_ui.openForCompanionSidecar(state, null);
+                syncWindowTextInput(window, state);
+                return true;
+            }
             if (state.routeCompanionComposerKeyDown(key_event)) {
                 syncWindowTextInput(window, state);
                 return true;
@@ -2288,6 +2311,16 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
                 }
             }
             if (handleGuiChatShortcut(state, keyboard, key_event)) {
+                syncWindowTextInput(window, state);
+                return true;
+            }
+            // Ctrl+F / Cmd+F opens in-chat search when a chat pane owns focus
+            // (never stealing Ctrl+F from terminals, browsers, modals, or Files panel).
+            if (key_event.mod.primary() and !key_event.mod.alt and !key_event.mod.shift and key_event.key == .f and
+                !state.terminal_controller.focused and !state.isBrowserPaneFocused() and !state.browser_controller.address_focused and
+                (state.focusedWorkspacePaneKind() == .chat or state.focusedWorkspaceChatPaneId() != null))
+            {
+                chat_find_ui.openForChatPane(state, state.focusedWorkspaceChatPaneId(), null);
                 syncWindowTextInput(window, state);
                 return true;
             }
@@ -2524,6 +2557,10 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
                 syncWindowTextInput(window, state);
                 return true;
             }
+            if (chat_find_ui.handleTextInput(state, text_input)) {
+                syncWindowTextInput(window, state);
+                return true;
+            }
             if (state.routePaletteComposerTextInput(text_input)) {
                 syncWindowTextInput(window, state);
                 return true;
@@ -2564,6 +2601,9 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
         },
         .mouse_motion => |*motion_event| {
             tooltip_ui.notePointer(motion_event.x, motion_event.y);
+            if (chat_find_ui.handleMouseMotion(state, motion_event.x, motion_event.y)) {
+                return true;
+            }
             if (sidebar_ui.finishThreadDragIfMouseReleased(state, motion_event.x, motion_event.y, motion_event.state)) {
                 syncWindowTextInput(window, state);
                 return true;
@@ -2675,6 +2715,10 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
                 return true;
             }
             if (button_event.button == 1 and agent_prompt_popover_ui.handleMouseButton(state, button_event.x, button_event.y, button_event.down, button_event.clicks)) {
+                syncWindowTextInput(window, state);
+                return true;
+            }
+            if (chat_find_ui.handleMouseButton(state, button_event.x, button_event.y, button_event.button, button_event.down, button_event.clicks)) {
                 syncWindowTextInput(window, state);
                 return true;
             }
@@ -3088,6 +3132,7 @@ fn syncWindowTextInput(window: *palette.platform.Window, state: *AppState) void 
         // Held back text still has to arrive, so the person is told.
         state.composer_controller.chat_replaced == .typing or
         file_viewer_ui.wantsTextInput(state) or
+        chat_find_ui.wantsTextInput() or
         (state.isBrowserPaneFocused() and !macosNativeBrowserShouldOwnKeyboard(state));
     if (!needs_text_input) {
         if (window.isTextInputActive()) window.stopTextInput();

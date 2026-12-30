@@ -31,6 +31,7 @@ const companion_chat_bits = @import("companion_chat_bits.zig");
 const skill_use_chips = @import("skill_use_chips.zig");
 const skill_uses = @import("../state/skill_uses.zig");
 const chat_types = @import("../state/chat_types.zig");
+const chat_find = @import("chat_find.zig");
 const file_icons = @import("file_icons.zig");
 const mentions = @import("verde_remote").mentions;
 const builtin = @import("builtin");
@@ -267,6 +268,7 @@ pub const Geometry = struct {
     expand_button: palette.Rect,
     /// Header mic: starts and ends Live voice.
     live_button: palette.Rect,
+    search_button: palette.Rect = .{},
     close_button: palette.Rect,
     inbox: palette.Rect,
     /// Crew section: summary header plus the open list; zero-sized when the
@@ -522,6 +524,20 @@ pub fn handleMouseButton(state: *runtime.AppState, x: f32, y: f32, button: u8, d
             },
             .schedule_suggestion => state.prefillCompanionComposer(SCHEDULE_SUGGESTION),
             .live_toggle => state.toggleLiveVoice(),
+            .search_toggle => {
+                if (state.companionMainViewActive()) {
+                    const pane_id = state.focusedWorkspaceChatPaneId();
+                    if (chat_find.isOpenForChatPane(pane_id, state.currentProject().id, state.currentThread().local_thread_id)) {
+                        chat_find.close(state, true);
+                    } else {
+                        chat_find.openForChatPane(state, pane_id, null);
+                    }
+                } else if (chat_find.isOpenForCompanionSidecar()) {
+                    chat_find.close(state, true);
+                } else {
+                    chat_find.openForCompanionSidecar(state, null);
+                }
+            },
             .live_mute => state.toggleLiveVoiceMute(),
             .live_end => if (state.live_voice.engine != null) state.live_voice.stop(state) else state.live_voice.dismissError(),
             .live_interrupt => state.live_voice.interrupt(),
@@ -765,6 +781,9 @@ pub fn resetInputCaptures(state: *runtime.AppState) void {
 /// rows and their toggle, Run, and delete included), grabbing while the bubble is
 /// dragged; the arrow over plain chrome. Null when the Companion is not hit.
 pub fn systemCursorAt(state: *runtime.AppState, x: f32, y: f32) ?palette.platform.CursorShape {
+    if (chat_find.isOpenForCompanionSidecar()) {
+        if (chat_find.systemCursorAt(x, y)) |cursor| return cursor;
+    }
     if (!state.isCompanionEnabled()) return null;
     const companion = &state.companion_controller;
     if (companion.dock_press) |press| if (press.dragged) return .grabbing;
@@ -1113,14 +1132,16 @@ fn computeGeometryAt(state: *runtime.AppState, width: f32, height: f32, s: f32) 
     const schedules_button: palette.Rect = if (full) .{ .x = close_button.x, .y = button_y } else .{ .x = new_button.x - 6.0 * s - button, .y = button_y, .w = button, .h = button };
     const expand_button: palette.Rect = .{ .x = (if (full) close_button.x else schedules_button.x) - 6.0 * s - button, .y = button_y, .w = button, .h = button };
     const live_button: palette.Rect = .{ .x = expand_button.x - 6.0 * s - button, .y = button_y, .w = button, .h = button };
+    const search_button: palette.Rect = if (full) .{ .x = live_button.x, .y = button_y } else .{ .x = live_button.x - 6.0 * s - button, .y = button_y, .w = button, .h = button };
     var full_controls = FullControls{};
     if (full) full_controls = fullHeaderControls(state, live_button.x - 10.0 * s, button_y, button, s);
     const switcher = companion.identity.count > 1;
-    const next_button: palette.Rect = if (switcher) .{ .x = live_button.x - 10.0 * s - button, .y = button_y, .w = button, .h = button } else .{};
+    const switcher_anchor_x = if (full) live_button.x else search_button.x;
+    const next_button: palette.Rect = if (switcher) .{ .x = switcher_anchor_x - 10.0 * s - button, .y = button_y, .w = button, .h = button } else .{};
     const prev_button: palette.Rect = if (switcher) .{ .x = next_button.x - 2.0 * s - button, .y = button_y, .w = button, .h = button } else .{};
     const avatar: palette.Rect = if (full) .{ .x = header.x + 16.0 * s, .y = header.y + 10.0 * s, .w = 62.0 * s, .h = 64.0 * s } else .{ .x = header.x + 12.0 * s, .y = header.y + 9.0 * s, .w = 44.0 * s, .h = 46.0 * s };
     const text_x = avatar.x + avatar.w + 10.0 * s;
-    const text_right = (if (full) full_controls.left else if (switcher) prev_button.x else live_button.x) - 8.0 * s;
+    const text_right = (if (full) full_controls.left else if (switcher) prev_button.x else search_button.x) - 8.0 * s;
     // One row, vertically centred on the avatar: the name with its menu
     // caret. The model lives in the composer's model chip (like the chat
     // composer), so the header no longer repeats it in a truncated chip.
@@ -1201,6 +1222,7 @@ fn computeGeometryAt(state: *runtime.AppState, width: f32, height: f32, s: f32) 
         .schedules_button = schedules_button,
         .expand_button = expand_button,
         .live_button = live_button,
+        .search_button = search_button,
         .close_button = close_button,
         .inbox = inbox,
         .crew = crew,
@@ -1466,6 +1488,7 @@ fn registerHits(state: *runtime.AppState, geometry: Geometry) void {
             companion.addHit(geometry.schedules_button, .schedules_view);
             companion.addHit(geometry.expand_button, .toggle_expand);
             companion.addHit(geometry.live_button, .live_toggle);
+            companion.addHit(geometry.search_button, .search_toggle);
             companion.addHit(geometry.close_button, .collapse);
             // While the companion speaks, clicking it cuts the reply off.
             if (liveSpeaking(state)) companion.addHit(geometry.avatar, .live_interrupt);
@@ -1997,6 +2020,8 @@ fn headerTooltipAt(state: *runtime.AppState, geometry: Geometry, x: f32, y: f32)
         return .{ .target = geometry.expand_button, .label = if (companion.expanded) "Back to the side panel" else "Open full view" };
     if (pointInRect(geometry.live_button, x, y))
         return .{ .target = geometry.live_button, .label = if (state.live_voice.engine != null) "End Live voice · Ctrl+Alt+Space" else "Talk live with your companion · Ctrl+Alt+Space" };
+    if (pointInRect(geometry.search_button, x, y))
+        return .{ .target = geometry.search_button, .label = "Find in chat" };
     if (pointInRect(geometry.schedules_button, x, y))
         return .{ .target = geometry.schedules_button, .label = if (companion.view == .schedules) "Back to conversation" else "Scheduled tasks" };
     if (companion.identity.count > 1) {
@@ -2233,6 +2258,7 @@ fn renderHeader(state: *runtime.AppState, geometry: Geometry) void {
     renderSchedulesButton(state, geometry.schedules_button);
     renderHeaderIconButton(state, geometry.expand_button, if (state.companion_controller.expanded) NF_MD_ARROW_COLLAPSE else NF_MD_ARROW_EXPAND);
     renderLiveButton(state, geometry.live_button);
+    renderHeaderIconButton(state, geometry.search_button, "\u{ea6d}");
     renderHeaderIconButton(state, geometry.close_button, NF_COD_CHROME_MINIMIZE);
     const header_stroke = theme.ui.hairlineWidth();
     queueRect(state, .{ .x = header.x, .y = @round(header.y + header.h) - header_stroke, .w = header.w, .h = header_stroke }, color(theme.ui.dividerColor()));
@@ -3555,6 +3581,20 @@ fn renderConversation(state: *runtime.AppState, geometry: Geometry) void {
     for (frame.activity[0..frame.activity_count]) |*item| total += conversationItemHeight(state, item, conversation);
     const previous_scroll = companion.conversation_scroll_y;
     companion.updateConversationExtent(@max(total - conversation.h, 0.0));
+    if (chat_find.isOpenForCompanionSidecar()) {
+        if (chat_find.takeSidecarRevealItem()) |target_idx| {
+            var item_top: f32 = pad;
+            for (frame.activity[0..@min(target_idx, frame.activity_count)]) |*item| {
+                item_top += conversationItemHeight(state, item, conversation);
+            }
+            const target_h = if (target_idx < frame.activity_count) conversationItemHeight(state, &frame.activity[target_idx], conversation) else 0.0;
+            const margin = 52.0 * s;
+            const desired = @max(if (target_h + margin * 2.0 < conversation.h) item_top - (conversation.h - target_h) * 0.5 else item_top - margin, 0.0);
+            companion.conversation_scroll_y = std.math.clamp(desired, 0.0, companion.conversation_max_scroll);
+            companion.conversation_follow_tail = false;
+            companion.tail_gliding = false;
+        }
+    }
     // A streaming reply grows a line at a time; the followed tail glides
     // after it like a chat's instead of hopping (snaps under reduced motion).
     companion.easeConversationTail(previous_scroll, @intCast(@divTrunc(profiler.nowNs(), std.time.ns_per_ms)), conversation.h, frame.working and !state.app_config.reduced_motion.companion);
@@ -3568,6 +3608,9 @@ fn renderConversation(state: *runtime.AppState, geometry: Geometry) void {
     }
     if (companion.conversation_scroll_y > 1.0) renderFade(state, conversation, true);
     if (companion.conversation_max_scroll - companion.conversation_scroll_y > 1.0 and !companion.tail_gliding) renderFade(state, conversation, false);
+    if (chat_find.isOpenForCompanionSidecar()) {
+        chat_find.renderBar(state, conversation, conversation);
+    }
 }
 
 /// The compact live status row (R8): at the conversation's bottom while the
@@ -3771,6 +3814,7 @@ fn renderConversationItem(state: *runtime.AppState, item_index: usize, item: *co
     if (layout.bubble) |bubble| {
         queuePanelClipped(state, bubble, color(opaqueOver(surface(), chrome.ready_fill)), color(opaqueOver(surface(), theme.withAlpha(chrome.accent, 60))), 12.0 * s, 1.0 * s, conversation);
     }
+    renderFindHighlights(state, item_index, &layout, conversation);
     renderTextSelection(state, item_index, &layout, conversation);
     if (layout.voice_label) |label| renderVoiceLabel(state, label.x, label.y, label.label, item.kind == .user, conversation);
     if (layout.live_note_icon) |icon| queueWaveform(state, icon, color(chrome.text_subtle), conversation);
@@ -4103,6 +4147,38 @@ fn copyConversationSelection(state: *runtime.AppState) void {
 }
 
 /// Highlights the selected part of each line of one item.
+fn renderFindHighlights(state: *runtime.AppState, item_index: usize, layout: *const ItemTextLayout, conversation: palette.Rect) void {
+    const hl = chat_find.companionItemHighlight(item_index) orelse return;
+    if (hl.query.len == 0 or layout.text.len < hl.query.len) return;
+    const passive_fill = color(theme.withAlpha(theme.warning(), if (theme.isLightPalette()) 84 else 68));
+    const active_fill = color(theme.withAlpha(theme.warning(), if (theme.isLightPalette()) 185 else 170));
+    var occ: usize = 0;
+    var pos: usize = 0;
+    while (pos + hl.query.len <= layout.text.len and occ < 64) {
+        const found = if (hl.case_sensitive)
+            std.mem.find(u8, layout.text[pos..], hl.query)
+        else
+            std.ascii.findIgnoreCase(layout.text[pos..], hl.query);
+        const rel = found orelse break;
+        const from = pos + rel;
+        const to = from + hl.query.len;
+        const fill = if (hl.active_occurrence != null and hl.active_occurrence.? == occ) active_fill else passive_fill;
+        occ += 1;
+        for (layout.lines[0..layout.count]) |line| {
+            const line_end = line.offset + line.text.len;
+            if (to <= line.offset or from >= line_end) continue;
+            const a = @max(from, line.offset) - line.offset;
+            const b = @min(to, line_end) - line.offset;
+            const x0 = line.x + text_measure.textPrefixWidth(line.role, line.text, line.font, a);
+            const x1 = line.x + text_measure.textPrefixWidth(line.role, line.text, line.font, b);
+            if (x1 > x0) {
+                queueRoundedRectClipped(state, .{ .x = x0, .y = line.y, .w = x1 - x0, .h = line.h }, fill, 2.0 * companionScale(), conversation);
+            }
+        }
+        pos = to;
+    }
+}
+
 fn renderTextSelection(state: *runtime.AppState, item_index: usize, layout: *const ItemTextLayout, conversation: palette.Rect) void {
     const range = state.companion_controller.textRange() orelse return;
     if (item_index < range.start.item or item_index > range.end.item) return;
@@ -4975,16 +5051,18 @@ fn mainViewGeometry(state: *runtime.AppState) ?Geometry {
     var avatar: palette.Rect = empty;
     var name_button: palette.Rect = empty;
     var more_button: palette.Rect = empty;
+    var search_button: palette.Rect = empty;
     if (has_header) {
         header = header_area;
         const button = HEADER_BUTTON * s;
         const button_y = header.y + (header.h - button) * 0.5;
         const right_edge = header.x + header.w - main_header_right_reserve - 10.0 * s;
         more_button = .{ .x = @max(right_edge - button, header.x), .y = button_y, .w = button, .h = button };
+        search_button = .{ .x = @max(more_button.x - 6.0 * s - button, header.x), .y = button_y, .w = button, .h = button };
         const av_sz = 28.0 * s;
         avatar = .{ .x = header.x + 18.0 * s, .y = header.y + (header.h - av_sz) * 0.5, .w = av_sz, .h = av_sz };
         const text_x = avatar.x + avatar.w + 10.0 * s;
-        const row_w = @max(more_button.x - 8.0 * s - text_x, 0.0);
+        const row_w = @max(search_button.x - 8.0 * s - text_x, 0.0);
         const name_w = @min(text_measure.textWidth(.ui_bold, 16.0 * s, companion.identity.name.slice()) + 22.0 * s, row_w);
         name_button = .{ .x = text_x - 4.0 * s, .y = header.y + 4.0 * s, .w = name_w + 4.0 * s, .h = 22.0 * s };
     }
@@ -5011,6 +5089,7 @@ fn mainViewGeometry(state: *runtime.AppState) ?Geometry {
         .schedules_button = empty,
         .expand_button = empty,
         .live_button = empty,
+        .search_button = search_button,
         .close_button = empty,
         .inbox = empty,
         .crew = empty,
@@ -5039,6 +5118,7 @@ fn registerMainViewHits(state: *runtime.AppState, geometry: Geometry) void {
     companion.addHit(geometry.right_panel, .body);
     companion.addHit(geometry.name_button, .companion_menu);
     companion.addHit(geometry.avatar, .companion_menu);
+    if (geometry.search_button.w > 0.0) companion.addHit(geometry.search_button, .search_toggle);
     registerFullViewHits(state, geometry);
     if (routinesTabShown(state, geometry)) registerScheduleHits(state, geometry);
 }
@@ -5802,10 +5882,10 @@ fn renderFullHeader(state: *runtime.AppState, geometry: Geometry) void {
 
     renderHeaderPill(state, geometry.scope_button, framePrint(state, "{s} ▾", .{scopeLabel(state)}), state.companion_controller.menu == .scope);
     renderHeaderPill(state, geometry.brain_button, framePrint(state, "{s} ▾", .{truncatedText(state, .ui_bold, 12.0 * s, geometry.brain_button.w - 34.0 * s, brainLabel(state))}), state.companion_controller.menu == .brain);
-    if (compact_main)
-        renderHeaderIconButton(state, geometry.more_button, "\u{EA7C}")
-    else
-        renderHeaderButton(state, geometry.more_button, "⋯");
+    if (compact_main) {
+        renderHeaderIconButton(state, geometry.search_button, "\u{ea6d}");
+        renderHeaderIconButton(state, geometry.more_button, "\u{EA7C}");
+    } else renderHeaderButton(state, geometry.more_button, "⋯");
 
     renderHeaderIconButton(state, geometry.expand_button, NF_MD_ARROW_COLLAPSE);
     renderLiveButton(state, geometry.live_button);

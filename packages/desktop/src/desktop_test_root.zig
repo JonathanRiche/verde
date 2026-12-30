@@ -20,6 +20,7 @@ test {
     _ = @import("bug_report/workflow.zig");
     _ = @import("state/bug_report_controller.zig");
     _ = @import("ui/bug_report_sheet.zig");
+    _ = @import("ui/chat_find.zig");
     _ = @import("browser/screenshot.zig");
     // The GUI side of the Linux helper protocol (shm slots, frame socket).
     if (@import("builtin").os.tag == .linux) _ = @import("browser/platform/linux_wpe.zig");

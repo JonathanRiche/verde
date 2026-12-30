@@ -38,6 +38,7 @@ const git_changes = @import("../state/git_changes_controller.zig");
 const file_viewer_controller = @import("../state/file_viewer_controller.zig");
 const issue_context = app_state.issue_controller.issue_context;
 const chat_markdown = @import("chat_markdown.zig");
+const chat_find = @import("chat_find.zig");
 const colors = @import("colors.zig");
 const composer_pickers = @import("composer_pickers.zig");
 const diff_render = @import("diff_render.zig");
@@ -624,6 +625,7 @@ const WorkspaceHeaderHitCache = struct {
     used: bool = false,
     pane_id: ?app_state.WorkspacePaneId = null,
     header_rect: palette.Rect = .{},
+    search_rect: palette.Rect = .{},
     open_main_rect: palette.Rect = .{},
     chevron_rect: palette.Rect = .{},
     /// Git split button for `git_thread_buf`: the main part runs the
@@ -3247,6 +3249,19 @@ pub fn handleWorkspaceHeaderPaletteMouseButton(state: *app_state.AppState, x: f3
         state.markDirty();
         return true;
     }
+    if (rectContains(control_hit.search_rect, x, y)) {
+        state.workspace_header_open_menu_open = false;
+        state.workspace_header_open_menu_pane_id = null;
+        closeGitMenu();
+        closeIssueMenu();
+        if (chat_find.isOpen() and chat_find.isOpenForChatPane(control_hit.pane_id, state.currentProject().id, state.currentThread().local_thread_id)) {
+            chat_find.close(state, true);
+        } else {
+            chat_find.openForChatPane(state, control_hit.pane_id, null);
+        }
+        state.noteInteraction();
+        return true;
+    }
     if (rectContains(control_hit.open_main_rect, x, y)) {
         state.workspace_header_open_menu_open = false;
         state.workspace_header_open_menu_pane_id = null;
@@ -4601,7 +4616,8 @@ fn workspaceHeaderControlHit(x: f32, y: f32) ?*WorkspaceHeaderHitCache {
         i -= 1;
         const hit = &workspace_header_hits[i];
         if (!hit.used) continue;
-        if (rectContains(hit.open_main_rect, x, y) or
+        if (rectContains(hit.search_rect, x, y) or
+            rectContains(hit.open_main_rect, x, y) or
             rectContains(hit.chevron_rect, x, y) or
             rectContains(hit.git_main_rect, x, y) or
             rectContains(hit.git_chevron_rect, x, y) or
@@ -4658,8 +4674,9 @@ fn renderHeader(state: *app_state.AppState, rect: palette.Rect, right_reserve: f
     const open_tex = state.defaultOpenIconTexture();
     const open_main_w = theme.scaledUi(WORKSPACE_HEADER_ICON_CONTROL_CSS);
     const chevron_w = theme.scaledUi(WORKSPACE_HEADER_CHEVRON_CONTROL_CSS);
+    const search_w = open_main_w;
     const open_combo_w = open_main_w + chevron_w;
-    const actions_w = open_combo_w;
+    const actions_w = search_w + button_gap + open_combo_w;
 
     const actions_right = rect.x + rect.w - right_reserve - button_gap;
     const actions_x = actions_right - actions_w;
@@ -4825,12 +4842,29 @@ fn renderHeader(state: *app_state.AppState, rect: palette.Rect, right_reserve: f
     const mouse_ok = state.transcript_controller.palette_mouse_in_workspace;
 
     const actions_y = rect.y + @max((rect.h - button_h) * 0.5, theme.scaledUi(4.0));
-    const open_combo_x = actions_x;
+    const search_rect = snapRect(.{ .x = actions_x, .y = actions_y, .w = search_w, .h = button_h });
+    const open_combo_x = actions_x + search_w + button_gap;
     const open_main_rect = palette.Rect{ .x = open_combo_x, .y = actions_y, .w = open_main_w, .h = button_h };
     const chevron_rect = palette.Rect{ .x = open_combo_x + open_main_w, .y = actions_y, .w = chevron_w, .h = button_h };
 
+    header_hit.search_rect = search_rect;
     header_hit.open_main_rect = open_main_rect;
     header_hit.chevron_rect = chevron_rect;
+
+    {
+        const search_hover = mouse_ok and rectContains(search_rect, mx, my);
+        const search_active = chat_find.isOpenForChatPane(pane_id, project.id, thread.local_thread_id);
+        if (search_hover or search_active) {
+            queueRounded(state, search_rect, paletteColor(if (search_active) theme.withAlpha(theme.accent(), 42) else theme.ui.surfaceControlHover()), theme.scaledUi(theme.ui.RADIUS_SM));
+        }
+        const search_icon_sz = theme.scaledUi(14.0);
+        queueIconText(state, .{
+            .x = search_rect.x + (search_rect.w - search_icon_sz) * 0.5,
+            .y = search_rect.y + (search_rect.h - search_icon_sz) * 0.5,
+            .w = search_icon_sz,
+            .h = search_icon_sz,
+        }, "\u{ea6d}", paletteColor(if (search_active) theme.accent() else if (search_hover) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED), search_icon_sz, rect);
+    }
 
     if (git_main_rect.w > 0.0) {
         const busy = git_view.busy_label != null or git_view.menu.busy;
@@ -4961,6 +4995,7 @@ fn renderHeader(state: *app_state.AppState, rect: palette.Rect, right_reserve: f
         // ...and off the git / update card stack below it (A1).
         const header_avoid = [_]palette.Rect{ rect, pane_top_card_band };
         const header_row: []const palette.Rect = if (pane_top_card_band.w > 0.0) header_avoid[0..] else header_avoid[0..1];
+        tooltip.queueAvoiding(state, search_rect, "Find in chat", header_row);
         tooltip.queueAvoiding(state, open_main_rect, state.defaultOpenTooltip(), header_row);
         tooltip.queueAvoiding(state, chevron_rect, "Open with\u{2026}", header_row);
         if (git_chevron_rect.w > 0.0) tooltip.queueAvoiding(state, git_chevron_rect, "Git actions", header_row);
@@ -5844,6 +5879,17 @@ fn renderTranscriptContent(state: *app_state.AppState, rect: palette.Rect, lane:
         scroll_y = @max(scroll_y, materialized_top);
     }
     // R9: a rule's source link asked to show one message (companion_transcript.requestReveal).
+    if (active_geometry) {
+        chat_find.closeIfThreadChanged(state);
+        if (chat_find.revealScrollY(state, thread, estimatedPartialTranscriptHeight(thread), column.h)) |reveal_res| {
+            expandMessageCardForFind(state, thread, reveal_res.message_index);
+            scroll_y = snapTranscriptScrollY(reveal_res.scroll_y, max_scroll);
+            rememberTranscriptScroll(state, pane_id, scroll_y);
+            state.transcript_controller.auto_follow_pending = false;
+            state.transcript_controller.auto_follow_suspended = true;
+            state.transcript_controller.scroll_to_bottom_frames = 0;
+        }
+    }
     if (active_geometry) if (companion_transcript.revealScrollY(state, thread, estimatedPartialTranscriptHeight(thread), column.h)) |target| {
         scroll_y = snapTranscriptScrollY(target, max_scroll);
         rememberTranscriptScroll(state, pane_id, scroll_y);
@@ -5898,6 +5944,9 @@ fn renderTranscriptContent(state: *app_state.AppState, rect: palette.Rect, lane:
 
     content_y = renderPendingSlashCommand(state, column, content_y, clip);
     renderPendingTranscriptStream(state, thread, column, content_y, clip, strip, thread.messages.items.len, chips);
+    if (active_geometry and chat_find.isOpenForChatPane(pane_id, state.currentProject().id, thread.local_thread_id)) {
+        chat_find.renderBar(state, clip, clip);
+    }
     hit_marks.clipSince(state, clip);
     // Content continues below the viewport: fade it out above the composer
     // so a clipped card reads as "more below", not as cut off.
@@ -13093,6 +13142,20 @@ fn renderPlainSelectableBody(state: *app_state.AppState, message_index: usize, r
     renderSelectableBodyView(state, message_index, rect, view, clip, transcriptPlainTextOptions(color), false);
 }
 
+fn expandMessageCardForFind(state: *app_state.AppState, thread: *const app_state.ChatThread, message_index: usize) void {
+    if (message_index >= thread.messages.items.len) return;
+    if (thread.messages.items[message_index].role != .system) return;
+    for (thread.transcript_layout_items.items) |row| {
+        if (message_index >= row.message_index and message_index < row.group_end) {
+            if (row.group_end > row.message_index + 1) {
+                state.setCardExpanded(toolCallGroupKey(state, row.message_index), true);
+            }
+            break;
+        }
+    }
+    state.setCardExpanded(commandCardKey(state, message_index), true);
+}
+
 fn renderSelectableBodyView(
     state: *app_state.AppState,
     message_index: usize,
@@ -13120,6 +13183,13 @@ fn renderSelectableBodyView(
     const my = state.transcript_controller.palette_mouse_y;
     const hovered = state.transcript_controller.palette_mouse_in_workspace and rectContains(rect, mx, my) and rectContains(clip, mx, my);
 
+    var find_cursor: usize = 0;
+    const find_hl: ?chat_markdown.FindHighlight = if (state.project_controller.projects.items.len > 0) blk: {
+        const cur_thread = state.currentThread();
+        const msg_id: ?[]const u8 = if (message_index < cur_thread.messages.items.len) cur_thread.messages.items[message_index].message_id else null;
+        break :blk chat_find.highlightForMessage(state.currentProject().id, cur_thread.local_thread_id, msg_id, message_index, &find_cursor);
+    } else null;
+
     var context = chat_markdown.PaletteRenderContext{
         .allocator = state.allocator,
         .batch = &state.palette_overlay_batch,
@@ -13131,6 +13201,7 @@ fn renderSelectableBodyView(
         .hovered = hovered,
         .clip = clip,
         .code_copy_recorder = if (code_copy) state.codeCopyButtonRecorder() else null,
+        .find_highlight = find_hl,
     };
     var sel_out = chat_markdown.renderSelectablePaletteBody(
         &context,
@@ -13169,6 +13240,11 @@ fn transcriptBodyRenderCacheEligible(
     view: chat_markdown.BodyView,
     code_copy: bool,
 ) bool {
+    if (chat_find.isOpen() and state.project_controller.projects.items.len > 0) {
+        const cur_thread = state.currentThread();
+        const msg_id: ?[]const u8 = if (message_index < cur_thread.messages.items.len) cur_thread.messages.items[message_index].message_id else null;
+        if (chat_find.messageHasMatch(state.currentProject().id, cur_thread.local_thread_id, msg_id, message_index)) return false;
+    }
     if (state.peekTranscriptMarkdownSelection()) |selection| {
         if (transcriptMessageIntersectsSelection(message_index, selection)) return false;
     }

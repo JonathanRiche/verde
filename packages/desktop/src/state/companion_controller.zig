@@ -65,6 +65,7 @@ pub const HitAction = enum {
     menu_new_companion,
     /// `companion.new_conversation`: the old thread is archived, a fresh one starts.
     menu_new_conversation,
+    search_toggle,
     menu_rename,
     menu_orders,
     /// Opens the Edit sheet (appearance and reach).

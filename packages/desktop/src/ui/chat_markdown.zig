@@ -126,6 +126,20 @@ pub const TextTail = struct {
     h: f32,
 };
 
+/// Maximum number of rendered in-chat search highlight spans per message.
+pub const MAX_FIND_HIGHLIGHTS_PER_MESSAGE: usize = 64;
+
+/// Per-message find-in-chat highlight configuration driven from the same
+/// positioned line layout as text rendering and drag selection.
+pub const FindHighlight = struct {
+    query: []const u8,
+    case_sensitive: bool = false,
+    /// 0-based match index inside this message that is currently focused.
+    active_occurrence: ?usize = null,
+    /// Running occurrence counter incremented across blocks in this message.
+    occurrence_cursor: *usize,
+};
+
 pub const PaletteRenderContext = struct {
     allocator: Allocator,
     batch: *palette.RenderBatch,
@@ -137,6 +151,7 @@ pub const PaletteRenderContext = struct {
     hovered: bool = false,
     clip: ?palette.Rect = null,
     code_copy_recorder: ?CodeCopyButtonRecorder = null,
+    find_highlight: ?FindHighlight = null,
     /// Updated by every styled text chunk; after a body render it names the
     /// end of the last line of prose (null when nothing textual was drawn).
     text_tail: ?TextTail = null,
@@ -2247,6 +2262,20 @@ fn renderPaletteTextBlockLayout(
     /// Selection highlights; queued above inline-code pills, below glyphs.
     selection_rects: []const palette.Rect,
 ) f32 {
+    return renderPaletteTextBlockLayoutWithHighlights(context, start, block, available_width, options, selection_rects, &.{}, &.{});
+}
+
+fn renderPaletteTextBlockLayoutWithHighlights(
+    context: *PaletteRenderContext,
+    start: [2]f32,
+    block: TextBlockView,
+    available_width: f32,
+    options: RenderOptions,
+    /// Selection highlights; queued above find highlights and inline-code pills, below glyphs.
+    selection_rects: []const palette.Rect,
+    find_passive_rects: []const palette.Rect,
+    find_active_rects: []const palette.Rect,
+) f32 {
     var underlines: std.ArrayList(MarkdownUnderlineSpec) = .empty;
     defer underlines.deinit(context.allocator);
     var code_pills: std.ArrayList(palette.Rect) = .empty;
@@ -2351,6 +2380,20 @@ fn renderPaletteTextBlockLayout(
         const pill_radius = @max(theme.scaledUi(3.0), 2.0);
         for (code_pills.items) |rect| {
             queuePaletteRoundedRect(context, rect, pill_color, pill_radius);
+        }
+    }
+
+    if (find_passive_rects.len > 0) {
+        const passive_color = paletteColor(theme.withAlpha(theme.warning(), if (theme.isLightPalette()) 84 else 68));
+        for (find_passive_rects) |rect| {
+            queuePaletteRoundedRect(context, rect, passive_color, 2.0);
+        }
+    }
+
+    if (find_active_rects.len > 0) {
+        const active_color = paletteColor(theme.withAlpha(theme.warning(), if (theme.isLightPalette()) 185 else 170));
+        for (find_active_rects) |rect| {
+            queuePaletteRoundedRect(context, rect, active_color, 2.0);
         }
     }
 
@@ -3257,6 +3300,114 @@ fn renderSelectableBlankLine(
     advancePaletteCursor(context, height);
 }
 
+fn collectSelectableLineFindHighlights(
+    allocator: Allocator,
+    start: [2]f32,
+    line: SelectableLine,
+    find: FindHighlight,
+    passive_rects: *std.ArrayList(palette.Rect),
+    active_rects: *std.ArrayList(palette.Rect),
+) void {
+    if (find.query.len == 0 or line.chunks.len == 0) return;
+    if (find.occurrence_cursor.* >= MAX_FIND_HIGHLIGHTS_PER_MESSAGE) return;
+
+    var joined: std.ArrayList(u8) = .empty;
+    defer joined.deinit(allocator);
+    for (line.chunks) |chunk| joined.appendSlice(allocator, chunk.text) catch return;
+    const text = joined.items;
+    if (text.len < find.query.len) return;
+
+    const top = start[1] + line.y;
+    const height = line.height;
+    var pos: usize = 0;
+    while (pos + find.query.len <= text.len and find.occurrence_cursor.* < MAX_FIND_HIGHLIGHTS_PER_MESSAGE) {
+        const found = if (find.case_sensitive)
+            std.mem.find(u8, text[pos..], find.query)
+        else
+            std.ascii.findIgnoreCase(text[pos..], find.query);
+        const rel = found orelse break;
+        const match_start = pos + rel;
+        const match_end = match_start + find.query.len;
+        const occ = find.occurrence_cursor.*;
+        find.occurrence_cursor.* = occ + 1;
+        const target = if (find.active_occurrence != null and find.active_occurrence.? == occ) active_rects else passive_rects;
+
+        var chunk_byte: usize = 0;
+        for (line.chunks) |chunk| {
+            const c_start = chunk_byte;
+            const c_end = c_start + chunk.text.len;
+            chunk_byte = c_end;
+            const ov_start = @max(match_start, c_start);
+            const ov_end = @min(match_end, c_end);
+            if (ov_start >= ov_end) continue;
+            const local_start = ov_start - c_start;
+            const local_end = ov_end - c_start;
+            const x0 = start[0] + chunk.x + transcriptTextWidthForRole(chunk.font_size, chunk.font_role, chunk.text[0..local_start]);
+            const x1 = start[0] + chunk.x + transcriptTextWidthForRole(chunk.font_size, chunk.font_role, chunk.text[0..local_end]);
+            if (x1 > x0) {
+                target.append(allocator, .{ .x = x0, .y = top, .w = x1 - x0, .h = height }) catch {};
+            }
+        }
+        pos = match_end;
+    }
+}
+
+fn drawSelectableCodeLineFindHighlights(
+    allocator: Allocator,
+    context: *PaletteRenderContext,
+    start: [2]f32,
+    line: SelectableCodeLine,
+    options: RenderOptions,
+    find: FindHighlight,
+) void {
+    if (find.query.len == 0 or line.chunks.len == 0) return;
+    if (find.occurrence_cursor.* >= MAX_FIND_HIGHLIGHTS_PER_MESSAGE) return;
+
+    var joined: std.ArrayList(u8) = .empty;
+    defer joined.deinit(allocator);
+    for (line.chunks) |chunk| joined.appendSlice(allocator, chunk.text) catch return;
+    const text = joined.items;
+    if (text.len < find.query.len) return;
+
+    const top = start[1] + line.y;
+    const lh = codeLineHeight(options);
+    const font_size = codeFontSize(options);
+    const passive_color = paletteColor(theme.withAlpha(theme.warning(), if (theme.isLightPalette()) 84 else 68));
+    const active_color = paletteColor(theme.withAlpha(theme.warning(), if (theme.isLightPalette()) 185 else 170));
+
+    var pos: usize = 0;
+    while (pos + find.query.len <= text.len and find.occurrence_cursor.* < MAX_FIND_HIGHLIGHTS_PER_MESSAGE) {
+        const found = if (find.case_sensitive)
+            std.mem.find(u8, text[pos..], find.query)
+        else
+            std.ascii.findIgnoreCase(text[pos..], find.query);
+        const rel = found orelse break;
+        const match_start = pos + rel;
+        const match_end = match_start + find.query.len;
+        const occ = find.occurrence_cursor.*;
+        find.occurrence_cursor.* = occ + 1;
+        const fill = if (find.active_occurrence != null and find.active_occurrence.? == occ) active_color else passive_color;
+
+        var chunk_byte: usize = 0;
+        for (line.chunks) |chunk| {
+            const c_start = chunk_byte;
+            const c_end = c_start + chunk.text.len;
+            chunk_byte = c_end;
+            const ov_start = @max(match_start, c_start);
+            const ov_end = @min(match_end, c_end);
+            if (ov_start >= ov_end) continue;
+            const local_start = ov_start - c_start;
+            const local_end = ov_end - c_start;
+            const x0 = start[0] + chunk.x + transcriptTextWidthForRole(font_size, .mono, chunk.text[0..local_start]);
+            const x1 = start[0] + chunk.x + transcriptTextWidthForRole(font_size, .mono, chunk.text[0..local_end]);
+            if (x1 > x0) {
+                queuePaletteRoundedRect(context, .{ .x = x0, .y = top + chunk.y_offset, .w = x1 - x0, .h = lh }, fill, 2.0);
+            }
+        }
+        pos = match_end;
+    }
+}
+
 fn renderSelectableTextBlock(
     allocator: Allocator,
     output: *SelectionRenderOutput,
@@ -3278,9 +3429,16 @@ fn renderSelectableTextBlock(
     defer deinitSelectableLines(allocator, lines);
     var selection_rects: std.ArrayList(palette.Rect) = .empty;
     defer selection_rects.deinit(allocator);
+    var find_passive_rects: std.ArrayList(palette.Rect) = .empty;
+    defer find_passive_rects.deinit(allocator);
+    var find_active_rects: std.ArrayList(palette.Rect) = .empty;
+    defer find_active_rects.deinit(allocator);
 
     var height: f32 = 0.0;
     for (lines, 0..) |line, index| {
+        if (context.find_highlight) |find| {
+            collectSelectableLineFindHighlights(allocator, start, line, find, &find_passive_rects, &find_active_rects);
+        }
         renderSelectableLine(
             allocator,
             output,
@@ -3304,7 +3462,7 @@ fn renderSelectableTextBlock(
     // chunks on fixed cells) placed glyphs from a second measurement, so text
     // jumped whenever a drag-selection reached the message.
     if (block.style == .quote) queueQuoteChrome(context, block, available_width, height);
-    _ = renderPaletteTextBlockLayout(context, start, block, frame.width, options, selection_rects.items);
+    _ = renderPaletteTextBlockLayoutWithHighlights(context, start, block, frame.width, options, selection_rects.items, find_passive_rects.items, find_active_rects.items);
     if (lines.len > 0 and lines[lines.len - 1].chunks.len > 0) {
         const last_line = lines[lines.len - 1];
         const last_chunk = last_line.chunks[last_line.chunks.len - 1];
@@ -3464,6 +3622,10 @@ fn renderSelectableCodeLine(
     }
 
     const lh = codeLineHeight(options);
+
+    if (context.find_highlight) |find| {
+        drawSelectableCodeLineFindHighlights(allocator, context, start, line, options, find);
+    }
 
     if (selection) |ordered| {
         if (selectionColumnsForLine(ordered, line_index, line.total_columns)) |columns| {
