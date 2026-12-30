@@ -157,7 +157,7 @@ func chatFindRanges(_ text: String, query: String, caseSensitive: Bool, limit: I
     return ranges
 }
 
-struct ChatFindHighlight {
+struct ChatFindHighlight: Equatable {
     let query: String
     let caseSensitive: Bool
     let activeMatch: Int

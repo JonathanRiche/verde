@@ -1535,7 +1535,7 @@ extension ChatPage {
     }
 }
 
-struct ChatFindMatch: Codable {
+struct ChatFindMatch: Codable, Equatable {
     var `message_id`: String
     var `match_count`: UInt32
 }
@@ -1557,7 +1557,7 @@ extension ChatFindMatch {
     }
 }
 
-struct ChatFind: Codable {
+struct ChatFind: Codable, Equatable {
     var `active`: Bool
     var `query`: String
     var `case_sensitive`: Bool
