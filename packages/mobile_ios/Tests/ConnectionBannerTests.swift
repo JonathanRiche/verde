@@ -62,6 +62,17 @@ final class ConnectionBannerTests: XCTestCase {
         XCTAssertEqual(banner.action, .retry)
     }
 
+    func testDelayedOrUnsavedReplyIsNotAChatThatCouldNotLoad() {
+        for code in ["turn_updates_delayed", "reply_save_failed"] {
+            var state = TranscriptState(browse: browse(view("ready", "ready", notice: false)))
+            state.thread = ChatThreadView(thread: ThreadSummary(workspace_id: "w", thread_id: "t", title: "T", provider: "codex", model: nil, cwd: "",
+                                                                open: true, archived: false, last_activity_at_ms: nil, status: "idle", history_bucket: "Today"),
+                                          rows: [], page: ChatPage(has_older: false, cursor: nil, loading: false), turn: nil, approval: nil, usage: nil,
+                                          stale: false, error: LocalError(domain: "chat", code: code, message: "What happened."))
+            XCTAssertEqual(transcriptBanner(state, 0), Banner(text: "What happened.", action: .retry, error: true))
+        }
+    }
+
     func testLastingLossOfflineAndFailuresAreRed() throws {
         let lostView = view("reconnecting", "reconnecting", notice: true)
         let lasting = try XCTUnwrap(browseBanner(browse(lostView), 0))

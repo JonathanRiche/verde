@@ -45,6 +45,19 @@ class ConnectionBannerTest {
         assertTrue(transcriptBanner(state, 0)!!.slim)
     }
 
+    @Test fun aDelayedOrUnsavedReplyIsNotAChatThatCouldNotLoad() {
+        for (code in listOf("turn_updates_delayed", "reply_save_failed")) {
+            val thread = ChatThreadView(
+                thread = ThreadSummary("w", "t", "T", "codex", null, "", true, false, null, "idle", "Today"),
+                rows = emptyList(), page = ChatPage(false, null, false), turn = null, approval = null, usage = null, stale = false,
+                error = LocalError(domain = "chat", code = code, message = "What happened."))
+            val banner = transcriptBanner(TranscriptState("w", "t", browse(view("ready", "ready", false)), thread), 0)!!
+            assertEquals("What happened.", banner.text)
+            assertEquals(BannerAction.Retry, banner.action)
+            assertTrue(banner.error)
+        }
+    }
+
     @Test fun lastingLossOfflineAndFailuresAreRed() {
         val lasting = browseBanner(browse(view("reconnecting", "reconnecting", true)), 0)!!
         assertTrue(lasting.error && !lasting.slim)

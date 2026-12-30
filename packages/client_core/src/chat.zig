@@ -2340,7 +2340,11 @@ fn receiveTail(tx: *h.Transaction, i: usize, result: V) E!void {
         for (overlay_list.items) |*r| r.crew_exchange = if (foldsLive(r.*)) crew_exchange else null;
         t.overlay = overlay_list.items;
     }
-    t.@"error" = null;
+    t.@"error" = if (p.s(result, "durability_error").len != 0) .{
+        .domain = "chat",
+        .code = "reply_save_failed",
+        .message = "Verde couldn’t save the latest reply. Check the conversation before sending again.",
+    } else null;
     if (t.saved.followup) |*f| if (eq(f.next_turn_id, t.turn.?.turn_id)) {
         f.delivery = "accepted";
         f.can_pull_back = false;
@@ -2444,7 +2448,14 @@ fn failed(tx: *h.Transaction, request: Request, failure: h.LocalError, fallback:
     // connected (tails retry below; a cancelled page fails its focus receipt,
     // which the platform re-sends on the next ready edge).
     const quiet = rpc.cancelled(failure) and (request.kind == .page or request.kind == .legacy or request.kind == .tail);
-    if (!quiet) t.@"error" = failure;
+    if (!quiet) {
+        var notice = failure;
+        if (request.kind == .tail and failure.retryable) {
+            notice.code = "turn_updates_delayed";
+            notice.message = "Updates are delayed. Verde is checking this turn. Check the conversation before sending again.";
+        }
+        t.@"error" = notice;
+    }
     operation(tx, request.intent, if (eq(failure.delivery orelse "", "uncertain")) "uncertain" else "failed", failure);
     if (request.kind == .page or request.kind == .legacy) {
         t.loading = false;

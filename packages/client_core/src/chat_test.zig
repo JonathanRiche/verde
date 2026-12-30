@@ -136,6 +136,34 @@ const Fixture = struct {
     }
 };
 
+test "chat keeps the same turn attached during a reply save error" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    try f.seedTurn();
+    try f.tail(.{ .status = "running", .events = .{}, .durability_pending = true, .durability_error = "Conflict" });
+    try eql("reply_save_failed", f.host.state.chat.threads[0].@"error".?.code);
+    try eql("fixture-turn", f.host.state.chat.threads[0].turn.?.turn_id);
+    if (countRpc(&f, "chat.turn.tail") == 0) try f.tick(1000);
+    try eql("fixture-turn", p.s(try f.params("chat.turn.tail"), "turn_id"));
+    try f.tail(.{ .status = "running", .events = .{}, .durability_pending = false });
+    try expect(f.host.state.chat.threads[0].@"error" == null);
+    try expect(countRpc(&f, "chat.turn.start") == 0);
+}
+
+test "chat says updates are delayed when a turn read fails for now, and keeps the turn" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    try f.seedTurn();
+    if (countRpc(&f, "chat.turn.tail") == 0) try f.tick(1000);
+    const call = try f.find("chat.turn.tail");
+    _ = try f.event("http_response", .{ .effect_id = call.effect_id, .generation = try std.fmt.allocPrint(f.a(), "{d}", .{f.host.state.generation}), .status = 503, .headers = .{}, .body_base64 = @as(?[]const u8, null), .@"error" = @as(?u8, null) });
+    try eql("turn_updates_delayed", f.host.state.chat.threads[0].@"error".?.code);
+    try eql("fixture-turn", f.host.state.chat.threads[0].turn.?.turn_id);
+    try expect(countRpc(&f, "chat.turn.start") == 0);
+}
+
 test "chat recorded paging and tail match durable transcript and retain access-cap notice" {
     var f = try Fixture.init();
     defer f.deinit();
