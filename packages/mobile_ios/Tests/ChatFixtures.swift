@@ -172,7 +172,7 @@ final class ChatCore: HostCore {
         lock.lock(); defer { lock.unlock() }
         let event = try JSONDecoder().decode(Event.self, from: bytes)
         events.append(event)
-        let hostBefore = try encoded(row)
+        let hostBefore = try Self.stable(row)
         var effects: [Effect] = []
         func next() -> String { sequence += 1; return "e\(sequence)" }
         func connect() {
@@ -274,7 +274,7 @@ final class ChatCore: HostCore {
         }
         // Like the real core: `hosts`/`operations` are announced only when they changed.
         var scopes = changed(["home", "workspaces", "manage"], to: "\(row.phase)")
-        if try encoded(row) != hostBefore { scopes.append("hosts") }
+        if try Self.stable(row) != hostBefore { scopes.append("hosts") }
         if operationsChanged { scopes.append("operations"); operationsChanged = false }
         if _ensured {
             scopes += changed([chatSelector("thread", chatWS, chatThread)], to: "\(_thread) \(_turnStatus ?? "") \(threadEdits) \(approvalTextRead)")
@@ -283,6 +283,13 @@ final class ChatCore: HostCore {
         }
         effects.append(.state_changed(EffectStateChanged(effect_id: next(), generation: "1", revision: String(sequence), scopes: scopes)))
         return try encoded(EffectBatch(api_version: 1, revision: String(sequence), effects: effects))
+    }
+
+    /// Encoded with a fixed key order, so equal values give equal bytes.
+    private static func stable(_ row: HostView) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        return try encoder.encode(row)
     }
 
     /// `selectors`, or none when they were already announced at `version`.
