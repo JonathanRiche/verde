@@ -332,7 +332,7 @@ fn searchableBody(row: m.Row, include_tools: bool) ?[]const u8 {
         if (eq(trimmed, "[Verde] A crew question is ready for your review.") or
             eq(trimmed, "[Verde] The user asked you to decide.")) return null;
     }
-    const body = row.body;
+    const body = if (eq(row.role, "assistant")) stripTrailingQuietMarkers(row.body) else row.body;
     if (std.mem.startsWith(u8, body, DIFF_V2) or std.mem.startsWith(u8, body, DIFF_V1)) return body;
     const trimmed = std.mem.trim(u8, body, WHITESPACE);
     if (std.mem.startsWith(u8, trimmed, "[Verde decision resolved: ")) {
@@ -351,6 +351,30 @@ fn searchableBody(row: m.Row, include_tools: bool) ?[]const u8 {
     return if (std.mem.find(u8, body, "\nTranscript:\n")) |at| body[0..at] else body;
 }
 
+fn isQuietLine(line: []const u8, streaming: bool) bool {
+    for ([_][]const u8{ "<no_reply/>", "<no_reply />", "[no_reply]", "<silent/>", "<silent />" }) |sentinel| {
+        if (std.ascii.eqlIgnoreCase(line, sentinel) or
+            (streaming and line.len <= sentinel.len and std.ascii.eqlIgnoreCase(line, sentinel[0..line.len]))) return true;
+    }
+    return false;
+}
+
+fn stripTrailingQuietMarkers(body: []const u8) []const u8 {
+    var end = body.len;
+    while (end > 0) {
+        while (end > 0 and (body[end - 1] == '\n' or body[end - 1] == '\r' or body[end - 1] == ' ' or body[end - 1] == '\t')) end -= 1;
+        if (end == 0) return "";
+        const line_start = if (std.mem.lastIndexOfScalar(u8, body[0..end], '\n')) |nl| nl + 1 else 0;
+        const line = std.mem.trim(u8, body[line_start..end], WHITESPACE);
+        if (isQuietLine(line, false)) {
+            end = line_start;
+            continue;
+        }
+        return body[0..end];
+    }
+    return "";
+}
+
 fn quiet(body: []const u8, streaming: bool) bool {
     const trimmed = std.mem.trim(u8, body, WHITESPACE);
     if (trimmed.len == 0 or std.ascii.eqlIgnoreCase(trimmed, "no_reply")) return true;
@@ -358,10 +382,7 @@ fn quiet(body: []const u8, streaming: bool) bool {
     while (lines.next()) |raw| {
         const line = std.mem.trim(u8, raw, WHITESPACE);
         if (line.len == 0) continue;
-        for ([_][]const u8{ "<no_reply/>", "<no_reply />", "[no_reply]", "<silent/>", "<silent />" }) |sentinel| {
-            if (std.ascii.eqlIgnoreCase(line, sentinel) or
-                (streaming and line.len <= sentinel.len and std.ascii.eqlIgnoreCase(line, sentinel[0..line.len]))) break;
-        } else return false;
+        if (!isQuietLine(line, streaming)) return false;
     }
     return true;
 }
@@ -451,6 +472,8 @@ test "chat find filters hidden rows and counts non-overlapping literal matches" 
     try std.testing.expectEqual(@as(u32, 1), countVisibleMatches(v1_diff, "src/bar.zig", true));
     try std.testing.expectEqual(@as(u32, 1), countVisibleMatches(v1_diff, "pub fn y", true));
     try std.testing.expectEqual(@as(u32, 2), countMatches("aaaaa", "aa", false));
+    try std.testing.expectEqual(@as(u32, 0), countVisibleMatches(searchableBody(.{ .id = "r", .role = "assistant", .body = "Done!\n\n<no_reply/>" }, false).?, "no_reply", false));
+    try std.testing.expectEqual(@as(u32, 1), countVisibleMatches(searchableBody(.{ .id = "r", .role = "assistant", .body = "Done!\n\n<no_reply/>" }, false).?, "Done", false));
     try std.testing.expect(searchableBody(.{ .id = "r", .role = "assistant", .body = "<no_reply/>" }, true) == null);
     try std.testing.expect(searchableBody(.{ .id = "r", .role = "system", .author = "Background task completed", .body = "needle" }, true) == null);
     try std.testing.expect(searchableBody(.{ .id = "r", .role = "assistant", .author = "__verde_internal", .body = "needle" }, true) == null);

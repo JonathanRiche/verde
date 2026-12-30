@@ -104,4 +104,3 @@ class ChatFindTest {
         assertEquals(1L, find.view(listOf(diffRow))?.total_occurrences)
     }
 }
-

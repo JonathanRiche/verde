@@ -43,6 +43,25 @@ test('literal local search honors case and revealable tools without internal row
     .toEqual([{ message_id: 'tool', sort_index: 1, match_count: 1 }, { message_id: 'lower', sort_index: undefined, match_count: 0 }])
   expect(loadedHits([row('quiet', '<no_reply/>', 5, 'assistant', 'Agent')], { query: 'no_reply', caseSensitive: false, includeTools: true }))
     .toEqual([])
+  expect(loadedHits([
+    row('trailing', 'Done!\n\n<no_reply/>', 7, 'assistant', 'Agent'),
+    row('decision', '[Verde decision resolved: Pick color (dec_123)]\nThe user answered this pending decision:\n- Blue\nContinue the waiting work using this decision.', 8, 'user', 'You'),
+    row('dump', 'Tool:\nRun\nTranscript:\nsecret child line', 9, 'system', 'Execute'),
+  ], { query: 'no_reply', caseSensitive: false, includeTools: true })).toEqual([
+    { message_id: 'trailing', sort_index: 7, match_count: 0 },
+    { message_id: 'decision', sort_index: 8, match_count: 0 },
+    { message_id: 'dump', sort_index: 9, match_count: 0 },
+  ])
+  expect(loadedHits([
+    row('decision', '[Verde decision resolved: Pick color (dec_123)]\nThe user answered this pending decision:\n- Blue\nContinue the waiting work using this decision.', 8, 'user', 'You'),
+  ], { query: 'dec_123', caseSensitive: false, includeTools: true })).toEqual([
+    { message_id: 'decision', sort_index: 8, match_count: 0 },
+  ])
+  expect(loadedHits([
+    row('dump', 'Tool:\nRun\nTranscript:\nsecret child line', 9, 'system', 'Execute'),
+  ], { query: 'secret child', caseSensitive: false, includeTools: true })).toEqual([
+    { message_id: 'dump', sort_index: 9, match_count: 0 },
+  ])
   expect(searchQuery(' é '.repeat(100))).toBe('')
   expect(searchQuery('  a+b  ')).toBe('a+b')
 })

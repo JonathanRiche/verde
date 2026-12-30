@@ -515,6 +515,8 @@ pub fn close(state: *AppState, restore_focus: bool) void {
     find.active_occurrence = 0;
     find.capped = false;
     find.loaded_only = false;
+    find.case_sensitive = false;
+    find.include_tools = false;
     find.field.clear();
     find.input_scroll_x = 0.0;
     find.rects = .{};
@@ -790,7 +792,8 @@ fn runLocalScan(state: *AppState, query: []const u8) void {
         const msg_id = message.message_id orelse "";
         if (isHiddenInternalMessage(message.role, message.author, msg_id, message.body)) continue;
         if (!find.include_tools and message.role == .system) continue;
-        const count = countVisibleLiteralMatches(message.body, query, find.case_sensitive);
+        const effective_body = if (message.role == .assistant) quiet_markers.stripAssistantQuietMarker(message.body, false) else message.body;
+        const count = countVisibleLiteralMatches(effective_body, query, find.case_sensitive);
         if (count == 0) continue;
         var hit: Hit = .{
             .sort_index = base_offset + index,
@@ -1047,7 +1050,8 @@ fn mergeDaemonResult(state: *AppState, result: store_protocol.MessageSearchResul
                 }
             }
             if (already) continue;
-            const count = countVisibleLiteralMatches(msg.body, query, find.case_sensitive);
+            const effective_body = if (msg.role == .assistant) quiet_markers.stripAssistantQuietMarker(msg.body, false) else msg.body;
+            const count = countVisibleLiteralMatches(effective_body, query, find.case_sensitive);
             if (count == 0) continue;
             var hit: Hit = .{
                 .sort_index = t.persisted_message_offset + idx,

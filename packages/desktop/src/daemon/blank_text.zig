@@ -59,11 +59,14 @@ fn blankFields(arena: Allocator, value: *Value) void {
 /// otherwise disclose whether and how often a query matched a private chat.
 const ZERO_COUNT_KEYS = [_][]const u8{ "total_matching_messages", "total_occurrences", "match_count" };
 const FALSE_FLAG_KEYS = [_][]const u8{"capped"};
+const NULL_KEYS = [_][]const u8{"next_cursor"};
 
 /// One field of an object that tells about a chat nobody here may read.
 pub fn blankField(arena: Allocator, key: []const u8, item: *Value) void {
     switch (item.*) {
-        .string => if (!keepsText(key)) {
+        .string => if (isOneOf(key, &NULL_KEYS)) {
+            item.* = .null;
+        } else if (!keepsText(key)) {
             item.* = .{ .string = if (isOneOf(key, &TITLE_KEYS)) TITLE else "" };
         },
         .array => item.* = .{ .array = .init(arena) },

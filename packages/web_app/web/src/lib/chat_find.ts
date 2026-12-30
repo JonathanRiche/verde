@@ -42,6 +42,46 @@ const HIDDEN_SYSTEM_AUTHORS = new Set([
   'Background task failed',
   'Background task stopped',
 ])
+const DECISION_RESOLVED_PREFIX = '[Verde decision resolved: '
+const DECISION_RESOLVED_INTROS = [
+  'The user answered this pending decision:',
+  'The companion decided this delegated item:',
+]
+const DECISION_RESOLVED_FOOTER = 'Continue the waiting work using this decision.'
+
+export function visibleSearchText(row: Pick<Message, 'role' | 'body'>): string {
+  let body = row.body
+  if (row.role === 'assistant') {
+    const lines = body.split(/\r?\n/)
+    let end = lines.length
+    while (end > 0) {
+      const trimmed = lines[end - 1].trim()
+      if (!trimmed) { end--; continue }
+      if (QUIET_ASSISTANT_MARKERS.has(trimmed.toLowerCase())) { end--; continue }
+      break
+    }
+    body = lines.slice(0, end).join('\n')
+  }
+  const trimmed = body.trim()
+  if (trimmed.startsWith(DECISION_RESOLVED_PREFIX)) {
+    const nl = trimmed.indexOf('\n')
+    if (nl < 0) return ''
+    let rest = trimmed.slice(nl + 1).trim()
+    for (const intro of DECISION_RESOLVED_INTROS) {
+      if (rest.startsWith(intro)) {
+        rest = rest.slice(intro.length).trim()
+        break
+      }
+    }
+    if (rest.endsWith(DECISION_RESOLVED_FOOTER)) {
+      rest = rest.slice(0, rest.length - DECISION_RESOLVED_FOOTER.length).trim()
+    }
+    return rest
+  }
+  const transcriptAt = body.indexOf('\nTranscript:\n')
+  if (transcriptAt >= 0) body = body.slice(0, transcriptAt)
+  return body
+}
 
 export function visibleSearchMessage(row: Pick<Message, 'role' | 'author' | 'message_id'>, includeTools: boolean, body = ''): boolean {
   if (row.author.startsWith('__verde_') || (row.message_id.endsWith('-stream') && row.author === 'Thinking' && !includeTools)) return false
@@ -52,7 +92,7 @@ export function visibleSearchMessage(row: Pick<Message, 'role' | 'author' | 'mes
   return !['[Verde] A crew question is ready for your review.', '[Verde] The user asked you to decide.'].includes(body.trim())
 }
 
-export function loadedHits(rows: Message[], options: SearchOptions, bodyFor: (message: Message) => string = row => row.body, cache?: WeakMap<Message, SearchHit>): SearchHit[] {
+export function loadedHits(rows: Message[], options: SearchOptions, bodyFor: (message: Message) => string = visibleSearchText, cache?: WeakMap<Message, SearchHit>): SearchHit[] {
   return rows.filter(row => visibleSearchMessage(row, options.includeTools, row.body)).map(row => {
     const cached = cache?.get(row)
     if (cached) return cached

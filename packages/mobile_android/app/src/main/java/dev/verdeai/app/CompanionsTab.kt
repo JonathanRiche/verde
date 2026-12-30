@@ -46,6 +46,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.verdeai.core.*
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 
 /*
  * Companions v2, mockup section 6 (contract R2.3) on Android: the bottom bar with a Companions tab
@@ -751,7 +753,18 @@ internal fun CompanionScreen(
     // Activity rows carry no machine: a workspace only a remote crew chat has reads as that machine.
     fun label(ws: String) = workspaces.find { it.workspace_id == ws }?.label
         ?: crew.firstOrNull { it.host != null && it.workspaceId == ws }?.let { linkHostLabel(it.host) } ?: "Workspace"
-    Column(Modifier.fillMaxSize().testTag(COMPANION_SCREEN)) {
+    var findFocus by remember(transcript) { mutableIntStateOf(0) }
+    val findFlow = remember(transcript) { transcript?.state?.map { it.thread?.find }?.distinctUntilChanged() }
+    val find = findFlow?.collectAsState(initial = null)?.value
+    val covered = LocalAppLocked.current
+    val openFind: (() -> Unit)? = transcript?.let { chat -> { chat.openFind(); findFocus += 1 } }
+    Column(Modifier.fillMaxSize().testTag(COMPANION_SCREEN).chatFindKeys(
+        active = find?.active == true,
+        open = { openFind?.invoke() },
+        close = { transcript?.closeFind() },
+        enabled = tab == CompanionTab.Chat && !covered && transcript != null,
+        step = { transcript?.stepFind(it) },
+    )) {
         Row(Modifier.fillMaxWidth().statusBarsPadding().heightIn(min = CHAT_HEADER_HEIGHT).padding(end = 4.dp), verticalAlignment = Alignment.Top) {
           Row(Modifier.heightIn(min = CHAT_HEADER_HEIGHT), verticalAlignment = Alignment.CenterVertically) {
             LocalSidebarToggle.current?.let { SidebarToggleButton(it) }
@@ -782,7 +795,7 @@ internal fun CompanionScreen(
             )
           Row(Modifier.heightIn(min = CHAT_HEADER_HEIGHT).padding(start = 8.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (tab == CompanionTab.Chat && transcript != null) ChatFindButton(transcript::openFind)
+            if (tab == CompanionTab.Chat && openFind != null) ChatFindButton(openFind)
             LocalCompanionHeader.current?.takeIf { it.favoriteHost != null }?.let { CompanionHeaderButton(it) }
             if (live != null) {
                 val liveState = companionLiveButtonState(liveUi, liveStarting && isActive, liveSupported, online, isActive)
@@ -855,6 +868,7 @@ internal fun CompanionScreen(
                     if (live != null && isActive && liveUi?.active == true && liveExpanded) {
                         LivePanel(live, entry.name.ifBlank { "your companion" }, onCollapse = { onLiveExpanded(false) })
                     } else if (transcript != null) {
+                        CoreChatFindBar(transcript, find, findFocus)
                         val known = remember(workspaces) { workspaces.flatMap { it.threads } }
                         CompanionConversation(transcript, entry, known, voice, onBrain = onEdit, onCitation = { onCitation(entry.workspace_id, it) },
                             onOpenThread = { childId -> onOpenChat(known.find { it.thread_id == childId }?.workspace_id ?: entry.workspace_id, childId) },

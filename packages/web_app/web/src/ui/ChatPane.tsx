@@ -1,5 +1,5 @@
 import { ChatFindBar, ChatFindReveal, ChatSearchButton, EarlierMessagesBar, MAIN_CHAT_FIND, createChatFind, paneFindKey, useChatFindReveal } from './ChatFindBar'
-import { occurrences } from '../lib/chat_find'
+import { occurrences, visibleSearchText } from '../lib/chat_find'
 import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount, untrack, type JSX } from 'solid-js'
 
 import { composerAskKeyLabel, composerAskShortcut, composerEnterShouldSubmit } from '../lib/composer_input'
@@ -1030,10 +1030,11 @@ export function transcriptSearchBody(message: Message): string {
   if (isDiffSummaryRow(message)) {
     return (parseDiffSummary(message.body) ?? []).map(file => file.path + '\n' + file.patch).join('\n')
   }
+  const visible = visibleSearchText(message)
   if (message.role === 'user') {
-    return attributeRow(message, { nameOf: () => undefined, byThread: () => undefined }).body
+    return attributeRow({ ...message, body: visible }, { nameOf: () => undefined, byThread: () => undefined }).body
   }
-  return message.body
+  return visible
 }
 
 function DiffFileRow(props: { file: DiffFileEntry; cardId: string; pane: LivePane }) {

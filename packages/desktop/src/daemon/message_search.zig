@@ -280,7 +280,8 @@ pub fn searchThreadWithBudget(
             continue;
         }
 
-        const match_count = countVisibleMatches(body, query, request.case_sensitive);
+        const effective_body = if (role == .assistant) quiet_markers.stripAssistantQuietMarker(body, false) else body;
+        const match_count = countVisibleMatches(effective_body, query, request.case_sensitive);
         if (match_count == 0) {
             last_scanned_sort = sort_index;
             continue;
@@ -352,6 +353,8 @@ test "hidden internal messages and diff headers are excluded" {
     try std.testing.expectEqual(@as(u32, 0), countVisibleMatches(v1_diff, "12", true));
     try std.testing.expectEqual(@as(u32, 1), countVisibleMatches(v1_diff, "src/bar.zig", true));
     try std.testing.expectEqual(@as(u32, 1), countVisibleMatches(v1_diff, "pub fn y", true));
+    try std.testing.expectEqual(@as(u32, 0), countVisibleMatches(quiet_markers.stripAssistantQuietMarker("Done!\n\n<no_reply/>", false), "no_reply", false));
+    try std.testing.expectEqual(@as(u32, 1), countVisibleMatches(quiet_markers.stripAssistantQuietMarker("Done!\n\n<no_reply/>", false), "Done", false));
     try std.testing.expectEqual(@as(u32, 0), countVisibleMatches("Tool:\nRun\nTranscript:\nsecret child line", "secret child", false));
     try std.testing.expectEqual(@as(u32, 0), countVisibleMatches("[Verde decision resolved: Pick color (dec_123)]\nThe user answered this pending decision:\n- Blue\nContinue the waiting work using this decision.", "dec_123", false));
     try std.testing.expectEqual(@as(u32, 1), countVisibleMatches("[Verde decision resolved: Pick color (dec_123)]\nThe user answered this pending decision:\n- Blue\nContinue the waiting work using this decision.", "Blue", false));

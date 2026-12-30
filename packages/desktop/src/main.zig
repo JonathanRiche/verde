@@ -2209,10 +2209,12 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
                 return true;
             }
             // Companion sidecar Primary+F opens/refocuses sidecar search when sidecar is open
-            // and either its composer or sidecar Find owns focus.
+            // and either its composer or sidecar Find owns focus (never stealing from terminals,
+            // browsers, or the Files/Changes side panel).
             if (key_event.mod.primary() and !key_event.mod.alt and !key_event.mod.shift and key_event.key == .f and
                 state.isCompanionEnabled() and state.companion_controller.visibility == .sidecar_open and
-                (state.companion_composer.focused or chat_find_ui.isOpenForCompanionSidecar()))
+                !state.terminal_controller.focused and !state.isBrowserPaneFocused() and !state.browser_controller.address_focused and
+                (state.companion_composer.focused or (chat_find_ui.isOpenForCompanionSidecar() and chat_find_ui.isFocused())))
             {
                 chat_find_ui.openForCompanionSidecar(state, null);
                 syncWindowTextInput(window, state);
