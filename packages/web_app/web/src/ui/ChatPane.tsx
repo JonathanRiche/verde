@@ -420,12 +420,14 @@ export function ChatPane(props: { pane: LivePane; embedded?: EmbeddedChat }) {
     if (transcript().loadingNewer) return
     const node = scroller
     const before = node?.scrollTop
+    const epoch = transcript().latestEpoch
     const count = allItems().length
     // Keep the existing mounted start through an append, including when
     // the restored live tail contains additional committed rows.
     const hidden = hiddenCount()
     setRowLimit(value => Math.max(value, count - hidden + TRANSCRIPT_WINDOW_ROWS))
     await store.loadNewerTranscript(props.pane)
+    if (transcript().latestEpoch !== epoch) return
     setRowLimit(value => Math.max(value, allItems().length - hidden))
     if (node && before != null) node.scrollTop = before
   }

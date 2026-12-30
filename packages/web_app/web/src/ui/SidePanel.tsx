@@ -120,7 +120,7 @@ export function SidePanelSheet() {
   })
   return (
     <Show when={mounted()}>
-      <div class={`absolute inset-0 z-30 lg:hidden ${sidePanel.sheetOpen() ? 'drawer-open' : 'drawer-closing'}`}>
+      <div role="dialog" aria-modal="true" aria-label="Changes and files" class={`absolute inset-0 z-30 lg:hidden ${sidePanel.sheetOpen() ? 'drawer-open' : 'drawer-closing'}`}>
         <button type="button" class="drawer-backdrop absolute inset-0 bg-black/50" aria-label="Close side panel" onClick={() => sidePanel.setSheetOpen(false)} />
         <div class="side-sheet-panel absolute inset-y-0 right-0 w-[min(440px,94vw)] pt-[var(--safe-top)] pb-[var(--safe-bottom)] shadow-[-8px_0_40px_rgba(0,0,0,0.45)]">
           <PanelBody sheet onClose={() => sidePanel.setSheetOpen(false)} />

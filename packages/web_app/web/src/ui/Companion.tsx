@@ -632,7 +632,10 @@ function Conversation(props: { fieldRef: (node: HTMLTextAreaElement) => void }) 
   const showEarlier = async () => {
     pinned = false
     if (entries().length > limit()) {
+      const node = scroller
+      const distance = node ? node.scrollHeight - node.scrollTop : 0
       setLimit((value) => value + CONVERSATION_WINDOW)
+      queueMicrotask(() => { if (node) node.scrollTop = node.scrollHeight - distance })
       return
     }
     const live = pane()
@@ -650,10 +653,11 @@ function Conversation(props: { fieldRef: (node: HTMLTextAreaElement) => void }) 
     const live = pane()
     if (!live || transcript()?.loadingNewer) return
     const before = scroller?.scrollTop
+    const epoch = transcript()?.latestEpoch
     const hidden = Math.max(0, entries().length - limit())
     setLimit(value => value + CONVERSATION_WINDOW)
     await store.loadNewerTranscript(live)
-    if (pane()?.thread_id !== live.thread_id) return
+    if (pane()?.thread_id !== live.thread_id || transcript()?.latestEpoch !== epoch) return
     setLimit(value => Math.max(value, entries().length - hidden))
     if (scroller && before != null) scroller.scrollTop = before
   }

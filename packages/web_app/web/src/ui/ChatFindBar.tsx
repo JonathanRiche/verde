@@ -144,7 +144,9 @@ export function createChatFind(config: {
       scrollTarget = undefined
     }
     const previous = domCounts()
-    if (previous.size !== counts.size || [...counts].some(([id, count]) => previous.get(id) !== count)) setDomCounts(counts)
+    const merged = new Map(previous)
+    for (const [id, count] of counts) merged.set(id, count)
+    if (previous.size !== merged.size || [...merged].some(([id, count]) => previous.get(id) !== count)) setDomCounts(merged)
     observer ??= new MutationObserver(queuePaint)
     observer.observe(host, { childList: true, characterData: true, subtree: true })
   }
@@ -247,6 +249,12 @@ export function createChatFind(config: {
     onCleanup(() => { if (mounts.get(key) === api) mounts.delete(key) })
   })
   createEffect(on(identity, () => close(false), { defer: true }))
+  createEffect(on(() => store.focusedPane()?.pane_id, (focusedId) => {
+    const pane = config.pane()
+    if (open() && pane && config.key() !== MAIN_CHAT_FIND && config.key() !== DRAWER_CHAT_FIND && focusedId !== pane.pane_id) {
+      close(false)
+    }
+  }, { defer: true }))
   createEffect(on(latestEpoch, () => { navigation++; scrollTarget = undefined; manual = true }, { defer: true }))
   createEffect(on([open, search], ([opened, terms]) => {
     navigation++
@@ -294,7 +302,10 @@ export function createChatFind(config: {
       if (near) next = { id: near.dataset.transcriptItem!.slice(2), occurrence: 0 }
     }
     next ??= stepMatch(matches, undefined, -1)
-    if (next) void reveal(next)
+    if (next) {
+      manual = true
+      void reveal(next)
+    }
   }))
   createEffect(() => { open(); query(); options(); active(); rows(); queuePaint() })
   onCleanup(() => close(false))

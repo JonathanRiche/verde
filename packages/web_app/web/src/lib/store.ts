@@ -2648,17 +2648,34 @@ export function createAppStore() {
     // The connection gateway only forwards chat methods. An older remote
     // endpoint signals lack of support when it receives the search method.
     if (!current() || (connectionFor(pane) === 'local' && hasRuntimeCapability(CHAT_SEARCH_CAPABILITY) === false)) return null
-    const response = await paneRpc(pane, 'chat.message.search', {
-      workspace_id: paneOwningWorkspaceId(pane), local_thread_id: pane.thread_id,
-      query: options.query, case_sensitive: options.caseSensitive, include_tools: options.includeTools, limit: 500,
-    })
-    if (methodUnavailable(response) || response.error?.message === 'UnsupportedRemoteMethod') return null
-    if (rpcFailed(response)) throw new Error('Could not search chat history.')
-    const result = unwrapResult<SearchResult>(response)
-    if (!Array.isArray(result?.matches)) return null
-    return { ...result, matches: result.matches.map(hit => ({
-      ...hit, message_id: hit.message_id || `${pane.thread_id}-${hit.sort_index}`,
-    })) }
+    const seen = new Set<string>()
+    const matches: SearchResult['matches'] = []
+    let cursor: string | null = null
+    let capped = false
+    for (let page = 0; page < 20; page++) {
+      if (!current()) return null
+      const remaining = 500 - matches.length
+      if (remaining <= 0) { capped = true; break }
+      const response = await paneRpc(pane, 'chat.message.search', {
+        workspace_id: paneOwningWorkspaceId(pane), local_thread_id: pane.thread_id,
+        query: options.query, case_sensitive: options.caseSensitive, include_tools: options.includeTools,
+        limit: remaining, cursor,
+      })
+      if (methodUnavailable(response) || response.error?.message === 'UnsupportedRemoteMethod') return null
+      if (rpcFailed(response)) throw new Error('Could not search chat history.')
+      const result = unwrapResult<SearchResult & { next_cursor?: string | null }>(response)
+      if (!Array.isArray(result?.matches)) return null
+      for (const hit of result.matches) {
+        const id = hit.message_id || `${pane.thread_id}-${hit.sort_index}`
+        if (seen.has(id)) continue
+        seen.add(id)
+        matches.push({ ...hit, message_id: id })
+      }
+      capped = Boolean(result.capped)
+      if (!capped || !result.next_cursor || matches.length >= 500) break
+      cursor = result.next_cursor
+    }
+    return { matches, capped }
   }
 
   // ---- Live turn streaming ------------------------------------------------

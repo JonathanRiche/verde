@@ -36,9 +36,13 @@ test('literal local search honors case and revealable tools without internal row
     row('lower', 'token::'),
     row('internal', 'TOKEN::', 3, 'assistant', '__verde_internal'),
     row('turn:child-event:question:review:4:user', 'TOKEN::', 4, 'user'),
+    row('quiet', '<no_reply/>', 5, 'assistant', 'Agent'),
+    row('bg', 'TOKEN::', 6, 'system', 'Background task completed'),
   ]
   expect(loadedHits(messages, { ...terms, includeTools: true, caseSensitive: true }))
     .toEqual([{ message_id: 'tool', sort_index: 1, match_count: 1 }, { message_id: 'lower', sort_index: undefined, match_count: 0 }])
+  expect(loadedHits([row('quiet', '<no_reply/>', 5, 'assistant', 'Agent')], { query: 'no_reply', caseSensitive: false, includeTools: true }))
+    .toEqual([])
   expect(searchQuery(' é '.repeat(100))).toBe('')
   expect(searchQuery('  a+b  ')).toBe('a+b')
 })

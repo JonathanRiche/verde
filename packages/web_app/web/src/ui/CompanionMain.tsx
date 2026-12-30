@@ -272,17 +272,17 @@ function CompanionView(props: { companion: Companion }) {
       <div class="flex min-h-0 flex-1">
         <Show when={wide() || tab() === 'chat'}>
           <div class="flex min-h-0 min-w-0 flex-1 flex-col">
-            <Show when={pane()} keyed fallback={<ConversationMissing companion={row()} />}>
-              {(live) => <ChatPane pane={live} embedded={{
+            <Show when={pane()} fallback={<ConversationMissing companion={row()} />}>
+              {(live) => <ChatPane pane={live()} embedded={{
                 placeholder: `Message ${row().name}… (@ a workspace, chat or companion)`,
                 extras: crewExtras,
                 liveAvatar: (state) => <CompanionAvatar look={row().look} shape={row().shape} color={row().color} state={state} class="h-6 w-6" decorations={false} />,
                 annotate: (message) => (
                   <>
-                    <RememberedChip message={message} companion={row()} pane={live} />
-                    <SelfToolChipView message={message} companion={row()} pane={live} onOpenMemory={() => setTab('memory')} />
-                    <ExtraChangeChipView message={message} companion={row()} pane={live} onOpenMemory={() => setTab('memory')} onOpenSkills={() => setTab('skills')} />
-                    <RuleChipView message={message} data={rules} onOpen={openRules} companion_id={row().id} workspace_id={live.workspace_id} thread_id={live.thread_id} />
+                    <RememberedChip message={message} companion={row()} pane={live()} />
+                    <SelfToolChipView message={message} companion={row()} pane={live()} onOpenMemory={() => setTab('memory')} />
+                    <ExtraChangeChipView message={message} companion={row()} pane={live()} onOpenMemory={() => setTab('memory')} onOpenSkills={() => setTab('skills')} />
+                    <RuleChipView message={message} data={rules} onOpen={openRules} companion_id={row().id} workspace_id={live().workspace_id} thread_id={live().thread_id} />
                   </>
                 ),
               }} />}

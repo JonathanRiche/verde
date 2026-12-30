@@ -34,8 +34,19 @@ export function* occurrences(text: string, options: Pick<SearchOptions, 'query' 
   }
 }
 
+const QUIET_ASSISTANT_MARKERS = new Set(['<no_reply/>', '<no_reply />', '[no_reply]', '<silent/>', '<silent />', 'no_reply'])
+const HIDDEN_SYSTEM_AUTHORS = new Set([
+  'Background command',
+  'Backgrounded command',
+  'Background task completed',
+  'Background task failed',
+  'Background task stopped',
+])
+
 export function visibleSearchMessage(row: Pick<Message, 'role' | 'author' | 'message_id'>, includeTools: boolean, body = ''): boolean {
   if (row.author.startsWith('__verde_') || (row.message_id.endsWith('-stream') && row.author === 'Thinking' && !includeTools)) return false
+  if (row.role === 'assistant' && QUIET_ASSISTANT_MARKERS.has(body.trim().toLowerCase())) return false
+  if (row.role === 'system' && HIDDEN_SYSTEM_AUTHORS.has(row.author)) return false
   if (!includeTools && (row.role === 'system' || row.role === 'tool')) return false
   if (/^turn:child-event:question:(review|delegate):.*:user$/.test(row.message_id)) return false
   return !['[Verde] A crew question is ready for your review.', '[Verde] The user asked you to decide.'].includes(body.trim())

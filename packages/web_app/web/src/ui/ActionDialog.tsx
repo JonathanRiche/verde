@@ -16,7 +16,7 @@ export function ActionDialog() {
         const close = () => store.resolveActionDialog(null)
         return (
           <Portal>
-            <div class="anim-fade fixed inset-0 z-[60] grid place-items-center bg-black/60 p-4" onPointerDown={close}>
+            <div role="dialog" aria-modal="true" aria-label={request.title} class="anim-fade fixed inset-0 z-[60] grid place-items-center bg-black/60 p-4" onPointerDown={close}>
               <form
                 ref={form}
                 class="anim-pop w-full max-w-[460px] rounded-[14px] border border-[var(--border-muted)] bg-[var(--panel-alt)] p-5 shadow-[0_24px_70px_rgba(0,0,0,0.55)]"

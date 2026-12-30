@@ -78,6 +78,9 @@ function markRanges(host: HTMLElement, passive: Range[], active?: Range) {
   if (active) add(active, true)
   const restore: Array<() => void> = []
   let activeMark: HTMLElement | undefined
+  const mutated = new WeakSet<Text>()
+  let mutationObserver: MutationObserver | undefined
+  const tracked = new Set<Text>()
   for (const [node, highlights] of spans) {
     const doc = node.ownerDocument
     const original = node.data
@@ -95,15 +98,38 @@ function markRanges(host: HTMLElement, passive: Range[], active?: Range) {
     if (offset < original.length) fragment.append(doc.createTextNode(original.slice(offset)))
     const added = [...fragment.childNodes]
     // Keep Solid's original node in place so its next reactive text update
-    // still reaches the transcript. Preserve any such update during cleanup.
+    // still reaches the transcript. Track external characterData mutations so
+    // cleanup never resurrects stale text even if Solid sets `node.data = ''`.
     node.data = ''
+    tracked.add(node)
     node.after(fragment)
     restore.push(() => {
-      if (node.parentNode && node.data === '') node.data = original
+      if (node.parentNode && !mutated.has(node) && node.data === '') node.data = original
       for (const decoration of added) decoration.parentNode?.removeChild(decoration)
     })
   }
-  return { rect: () => activeMark?.getBoundingClientRect(), clear: () => restore.forEach(restoreNode => restoreNode()) }
+  const Observer = host.ownerDocument.defaultView?.MutationObserver ?? globalThis.MutationObserver
+  const recordMutations = (records: MutationRecord[]) => {
+    for (const record of records) {
+      if (record.type === 'characterData' && tracked.has(record.target as Text)) {
+        mutated.add(record.target as Text)
+      }
+    }
+  }
+  if (tracked.size > 0 && typeof Observer === 'function') {
+    mutationObserver = new Observer(recordMutations)
+    mutationObserver.observe(host, { characterData: true, subtree: true })
+  }
+  return {
+    rect: () => activeMark?.getBoundingClientRect(),
+    clear: () => {
+      if (mutationObserver) {
+        recordMutations(mutationObserver.takeRecords())
+        mutationObserver.disconnect()
+      }
+      restore.forEach(restoreNode => restoreNode())
+    },
+  }
 }
 
 const layers = new Map<HTMLElement, { passive: Range[]; active?: Range }>()

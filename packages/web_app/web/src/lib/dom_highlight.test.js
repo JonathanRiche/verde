@@ -36,6 +36,18 @@ test('fallback handles markup-looking queries as text and keeps concurrent text 
   expect(row.textContent).toBe('new live text')
 })
 
+test('fallback does not restore stale text when a live text node is cleared to empty', async () => {
+  const { row, host } = fixture('<p>token</p>')
+  const node = row.querySelector('p').firstChild
+  const { passive } = textRanges(row, { query: 'token', caseSensitive: true })
+  const paint = applyHighlights(host, passive)
+  node.data = ''
+  await Promise.resolve()
+  paint.clear()
+  expect(row.querySelector('p').firstChild).toBe(node)
+  expect(row.textContent).toBe('')
+})
+
 test('caps painted hits, reserves an active hit beyond the cap, and skips hidden text and control labels', () => {
   const { row } = fixture('<button>x</button><span hidden>x</span><p>' + 'x '.repeat(100) + '</p>')
   const { current, passive, count } = textRanges(row, { query: 'x', caseSensitive: true }, 88)
