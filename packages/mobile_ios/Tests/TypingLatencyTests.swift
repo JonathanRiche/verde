@@ -146,7 +146,8 @@ final class TypingLatencyTests: XCTestCase {
         guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else {
             throw XCTSkip("No window scene in the test host.")
         }
-        CompanionModel.makeRPC = { _, _ in surface == .companion ? OneCompanionRPC() : NoCompanionRPC() }
+        let rpc: CompanionRPC = surface == .companion ? OneCompanionRPC() as CompanionRPC : NoCompanionRPC()
+        CompanionModel.makeRPC = { _, _ in rpc }
         let harness = ChatHarness()
         self.harness = harness
         let history = rows(count)
