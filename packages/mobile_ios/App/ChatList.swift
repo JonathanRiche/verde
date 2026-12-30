@@ -585,6 +585,7 @@ struct ChatListView: View {
     private var slices: [DeviceSlice] { deviceSlices(browse) }
 
     var body: some View {
+        let _ = RenderProbe.hit("ChatListView")
         let slices = self.slices
         let paired = pairedDeviceIDs(slices)
         let current = effectiveChatListFilter(filter, paired: paired)

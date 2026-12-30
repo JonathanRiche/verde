@@ -1248,6 +1248,7 @@ struct CompanionConversation: View {
     }
 
     var body: some View {
+        let _ = RenderProbe.hit("CompanionConversation")
         let crewAccessory: AnyView? = (shouldShowCompanionCrewStrip(crewSummary) && openCrew != nil)
             ? AnyView(CompanionCrewBar(summary: crewSummary, links: crewLinks) { link in
                 guard !link.local_thread_id.isEmpty else { return }

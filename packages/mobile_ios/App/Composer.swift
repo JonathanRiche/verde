@@ -552,6 +552,7 @@ struct ChatComposer: View {
     @ScaledMetric(relativeTo: .body) private var basePrompt: CGFloat = 56
 
     var body: some View {
+        let _ = RenderProbe.hit("ChatComposer")
         Group {
             if let compact { compactBody(compact) } else { fullBody }
         }
@@ -1348,6 +1349,7 @@ private struct ComposerText: UIViewRepresentable {
         return view
     }
     func updateUIView(_ view: UITextView, context: Context) {
+        RenderProbe.hit("ComposerText")
         context.coordinator.parent = self
         (view as? MeasuredTextView)?.ask = ask
         if view.isEditable != editable { view.isEditable = editable }

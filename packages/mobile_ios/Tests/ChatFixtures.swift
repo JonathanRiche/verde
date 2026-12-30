@@ -70,7 +70,13 @@ final class ChatCore: HostCore {
     var canReply = false
     var reply: ChatReply?
     /// Rows appended to the recorded thread (e.g. a sent message with `reply_to`).
-    var extraRows: [ChatRow] = []
+    var extraRows: [ChatRow] { get { locked { _extraRows } } set { locked { _extraRows = newValue; threadEdits += 1 } } }
+    private var _extraRows: [ChatRow] = []
+    private var threadEdits = 0
+    /// Announce the lists, the thread and the composer only when they changed, as the real core
+    /// does (`chat.scopes`). Off: every event announces them all.
+    var announcesChangesOnly = false
+    private var announced: [String: String] = [:]
     /// The recorded thread's turn with this status instead (e.g. one that has ended).
     var turnStatus: String? { get { locked { _turnStatus } } set { locked { _turnStatus = newValue } } }
     private var _turnStatus: String?
@@ -267,12 +273,23 @@ final class ChatCore: HostCore {
         default: break
         }
         // Like the real core: `hosts`/`operations` are announced only when they changed.
-        var scopes = ["home", "workspaces", "manage"]
+        var scopes = changed(["home", "workspaces", "manage"], to: "\(row.phase)")
         if try encoded(row) != hostBefore { scopes.append("hosts") }
         if operationsChanged { scopes.append("operations"); operationsChanged = false }
-        if _ensured { scopes += [chatSelector("thread", chatWS, chatThread), chatSelector("composer", chatWS, chatThread)] }
+        if _ensured {
+            scopes += changed([chatSelector("thread", chatWS, chatThread)], to: "\(_thread) \(_turnStatus ?? "") \(threadEdits) \(approvalTextRead)")
+            let draft = draftView.map { "\($0.draft.revision) \($0.draft.text.isEmpty) \($0.selection) \($0.send_operation?.state ?? "")" } ?? ""
+            scopes += changed([chatSelector("composer", chatWS, chatThread)], to: "\(_composer) \(draft) \(reply?.message_id ?? "")")
+        }
         effects.append(.state_changed(EffectStateChanged(effect_id: next(), generation: "1", revision: String(sequence), scopes: scopes)))
         return try encoded(EffectBatch(api_version: 1, revision: String(sequence), effects: effects))
+    }
+
+    /// `selectors`, or none when they were already announced at `version`.
+    private func changed(_ selectors: [String], to version: String) -> [String] {
+        guard announcesChangesOnly else { return selectors }
+        defer { announced[selectors[0]] = version }
+        return announced[selectors[0]] == version ? [] : selectors
     }
 
     private static let notFound = Data(#"{"api_version":1,"revision":"1","data":null,"error":{"domain":"input","code":"not_found","message":"Unknown thread."}}"#.utf8)
@@ -301,8 +318,8 @@ final class ChatCore: HostCore {
             if selector.hasPrefix("thread:") {
                 guard _ensured else { return Self.notFound }
                 let recorded = SharedFixtures.data(directory, "\(_thread).json")
-                guard !extraRows.isEmpty || approvalTextRead || _turnStatus != nil, var thread = try JSONDecoder().decode(ThreadQuery.self, from: recorded).data else { return recorded }
-                thread.rows += extraRows
+                guard !_extraRows.isEmpty || approvalTextRead || _turnStatus != nil, var thread = try JSONDecoder().decode(ThreadQuery.self, from: recorded).data else { return recorded }
+                thread.rows += _extraRows
                 if approvalTextRead { thread.approval?.real = _approvalText }
                 if let status = _turnStatus { thread.turn = ChatTurn(turn_id: "fixture-turn", status: status) }
                 return try encoded(ThreadQuery(api_version: 1, revision: String(sequence), data: thread, error: nil))

@@ -20,16 +20,20 @@ on:
         description: How often to run them, 1 to 20; empty is once (implies test only)
         type: string
         default: ''
+      devices:
+        description: Simulators to run on, separated by spaces, like iPhone-15-Pro-Max iPad-Air-11-inch-M3 (implies test only)
+        type: string
+        default: ''
   push:
     tags: ['mobile-ios-v*']
 permissions:
   contents: read
 concurrency:
-  group: ${{ (inputs.test_only || inputs.commit != '' || inputs.only_testing != '' || inputs.runs != '') && 'mobile-ios-test' || 'mobile-ios-testflight' }}
+  group: ${{ (inputs.test_only || inputs.commit != '' || inputs.only_testing != '' || inputs.runs != '' || inputs.devices != '') && 'mobile-ios-test' || 'mobile-ios-testflight' }}
   cancel-in-progress: false
 jobs:
   test:
-    if: ${{ inputs.test_only || inputs.commit != '' || inputs.only_testing != '' || inputs.runs != '' }}
+    if: ${{ inputs.test_only || inputs.commit != '' || inputs.only_testing != '' || inputs.runs != '' || inputs.devices != '' }}
     runs-on: macos-26
     timeout-minutes: 90
     env:
@@ -41,10 +45,12 @@ jobs:
           COMMIT: ${{ inputs.commit }}
           ONLY_TESTING: ${{ inputs.only_testing }}
           RUNS: ${{ inputs.runs || '1' }}
+          DEVICES: ${{ inputs.devices }}
         run: |
           [[ -z $COMMIT || $COMMIT =~ ^[0-9a-f]{40}$ ]] || { echo 'commit must be a full SHA.' >&2; exit 1; }
           [[ $RUNS =~ ^([1-9]|1[0-9]|20)$ ]] || { echo 'runs must be 1 to 20.' >&2; exit 1; }
           [[ $ONLY_TESTING =~ ^[A-Za-z0-9_/\ ]*$ ]] || { echo 'only_testing has unexpected characters.' >&2; exit 1; }
+          [[ $DEVICES =~ ^[A-Za-z0-9.\ -]*$ ]] || { echo 'devices has unexpected characters.' >&2; exit 1; }
 
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
@@ -81,6 +87,7 @@ jobs:
         env:
           ONLY_TESTING: ${{ inputs.only_testing }}
           RUNS: ${{ inputs.runs || '1' }}
+          DEVICES: ${{ inputs.devices || 'iPhone-16' }}
         run: |
           set -o pipefail
           git log -1 --format='Testing %H %s'
@@ -88,6 +95,8 @@ jobs:
           args=(-project Verde.xcodeproj -scheme Verde -configuration Debug
                 -derivedDataPath "$PWD/build/DerivedData" -sdk iphonesimulator
                 CODE_SIGNING_ALLOWED=NO ARCHS=arm64)
+          # Times of an unoptimized app would mostly show the missing optimizer.
+          if [[ $ONLY_TESTING == *TypingLatencyTests* ]]; then args+=(SWIFT_OPTIMIZATION_LEVEL=-O); fi
           xcodebuild "${args[@]}" -destination 'generic/platform=iOS Simulator' build-for-testing
           runtime=$(xcrun simctl list runtimes --json | python3 -c '
           import json, sys
@@ -100,13 +109,14 @@ jobs:
           mkdir -p "$shots"
           if [[ $ONLY_TESTING == *NavScreenshotTests* ]]; then export TEST_RUNNER_VERDE_NAV_SHOTS="$shots"; fi
           failed=0
+          for type in $DEVICES; do
           for ((run = 1; run <= RUNS; run++)); do
             # A fresh device each time, as in an upload run.
-            device=$(xcrun simctl create "Verde-test-$run" com.apple.CoreSimulator.SimDeviceType.iPhone-16 "$runtime")
-            log="$RUNNER_TEMP/run-$run.log"
+            device=$(xcrun simctl create "Verde-test-$run" "com.apple.CoreSimulator.SimDeviceType.$type" "$runtime")
+            log="$RUNNER_TEMP/run-$type-$run.log"
             result=passed
             while sleep 2; do
-              xcrun simctl io "$device" screenshot --type=jpeg "$shots/run-$run-$(date -u +%H%M%S).jpg" >/dev/null 2>&1 || true
+              xcrun simctl io "$device" screenshot --type=jpeg "$shots/$type-$run-$(date -u +%H%M%S).jpg" >/dev/null 2>&1 || true
             done &
             camera=$!
             xcodebuild "${args[@]}" -destination "platform=iOS Simulator,id=$device" \
@@ -120,11 +130,12 @@ jobs:
             # A filter that matches nothing must not count as a pass.
             grep -qE "^Test Case .* passed" "$log" || result=failed
             if [[ $result == failed ]]; then failed=$((failed + 1)); fi
-            echo "run $run of $RUNS: $result on $runtime" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "$type run $run of $RUNS: $result on $runtime" | tee -a "$GITHUB_STEP_SUMMARY"
             xcrun simctl shutdown "$device" >/dev/null 2>&1 || true
             xcrun simctl delete "$device"
           done
-          echo "$failed of $RUNS failed" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+          echo "$failed failed" | tee -a "$GITHUB_STEP_SUMMARY"
           [[ $failed == 0 ]]
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -137,7 +148,7 @@ jobs:
 
   upload:
     # Also skipped when any other input is set without test_only: an upload only builds its own commit.
-    if: ${{ !(inputs.test_only || inputs.commit != '' || inputs.only_testing != '' || inputs.runs != '') }}
+    if: ${{ !(inputs.test_only || inputs.commit != '' || inputs.only_testing != '' || inputs.runs != '' || inputs.devices != '') }}
     # App Store Connect only accepts builds from Xcode 26+; the Mac mini stays on Xcode 16.2.
     runs-on: macos-26
     timeout-minutes: 60

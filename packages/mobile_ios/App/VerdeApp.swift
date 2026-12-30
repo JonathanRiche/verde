@@ -165,6 +165,7 @@ struct RootView: View {
 
     @ViewBuilder private var shell: some View {
         GeometryReader { geometry in
+            let _ = RenderProbe.hit("RootView")
             let panes = panesFor(width: geometry.size.width)
             ZStack(alignment: .leading) {
                 ContentStack(browse: browse, actions: screenActions, path: $navigation.path) { stackRoot(docked: panes.tier.docked) }

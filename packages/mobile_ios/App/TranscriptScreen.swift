@@ -62,6 +62,7 @@ struct TranscriptScreen: View {
     }
 
     var body: some View {
+        let _ = RenderProbe.hit("TranscriptScreen")
         VStack(spacing: 0) {
             // R2.3: a chat a companion started names it and leads back to it.
             CompanionStartedByBar(workspaceID: workspaceID, threadID: threadID, browse: browse)
@@ -249,6 +250,7 @@ struct TranscriptBody: View {
 
     var body: some View {
         GeometryReader { geometry in
+            let _ = RenderProbe.hit("TranscriptBody")
             let state = model.state
             let retryAll = {
                 Task { await browse.refresh() }
@@ -662,6 +664,7 @@ private struct TranscriptList: View {
     private func list(proxy: ScrollViewProxy, outer: GeometryProxy) -> some View {
                 // Observe rows inside the deferred content instead of capturing
                 // a snapshot that can stay on the optimistic Sending row.
+                RenderProbe.hit("TranscriptList")
                 let items = model.items
                 return ZStack(alignment: .top) {
                     ScrollView {
@@ -1039,6 +1042,7 @@ struct TranscriptRow: View {
     let turnStartedAt: Int64?
 
     var body: some View {
+        let _ = RenderProbe.hit("TranscriptRow")
         switch item {
         case .message(let row): MessageRow(row: row, model: model)
         case .tool(let row): ToolCard(row: row, child: false, disclosure: model.disclosure, source: model)
@@ -1093,6 +1097,7 @@ private struct MessageRow: View {
     }
 
     var body: some View {
+        let _ = RenderProbe.hit("MessageRow")
         let who = attribution
         // Yours: the human's turns (and steers). A companion's or an agent's words sit apart from them.
         let mine = who.speaker == .you

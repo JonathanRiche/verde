@@ -541,6 +541,7 @@ struct MarkdownText: View {
     }
 
     var body: some View {
+        let _ = RenderProbe.hit("MarkdownText")
         Group {
             if !streaming {
                 // A newer body keeps showing the previous render until its own arrives (no plain flash
