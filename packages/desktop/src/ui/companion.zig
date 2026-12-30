@@ -3574,7 +3574,13 @@ fn renderConversation(state: *runtime.AppState, geometry: Geometry) void {
     var conversation = geometry.conversation;
     conversation.h = @max(conversation.h - status.h, 0.0);
     if (conversation.w <= 0.0 or conversation.h <= 0.0) return;
-    if (frame.activity_count == 0) return renderEmptyState(state, geometry);
+    if (frame.activity_count == 0) {
+        renderEmptyState(state, geometry);
+        if (chat_find.isOpenForCompanionSidecar()) {
+            chat_find.renderBar(state, conversation, conversation);
+        }
+        return;
+    }
     const s = companionScale();
     const pad = 10.0 * s;
     var total: f32 = pad * 2.0;

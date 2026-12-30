@@ -55,6 +55,11 @@ fn blankFields(arena: Allocator, value: *Value) void {
     for (value.object.keys(), value.object.values()) |key, *item| blankField(arena, key, item);
 }
 
+/// Numeric/boolean summary fields from `chat.message.search` that would
+/// otherwise disclose whether and how often a query matched a private chat.
+const ZERO_COUNT_KEYS = [_][]const u8{ "total_matching_messages", "total_occurrences", "match_count" };
+const FALSE_FLAG_KEYS = [_][]const u8{"capped"};
+
 /// One field of an object that tells about a chat nobody here may read.
 pub fn blankField(arena: Allocator, key: []const u8, item: *Value) void {
     switch (item.*) {
@@ -63,6 +68,12 @@ pub fn blankField(arena: Allocator, key: []const u8, item: *Value) void {
         },
         .array => item.* = .{ .array = .init(arena) },
         .object => blankFields(arena, item),
+        .integer, .number_string => if (isOneOf(key, &ZERO_COUNT_KEYS)) {
+            item.* = .{ .integer = 0 };
+        },
+        .bool => if (isOneOf(key, &FALSE_FLAG_KEYS)) {
+            item.* = .{ .bool = false };
+        },
         else => {},
     }
 }

@@ -18,6 +18,7 @@ const theme = @import("theme.zig");
 const text_measure = @import("text_measure.zig");
 const text_edit = @import("text_edit.zig");
 const chat_markdown = @import("chat_markdown.zig");
+const quiet_markers = @import("../chat/quiet_markers.zig");
 const chat_types = @import("../state/chat_types.zig");
 const provider_models = @import("../state/provider_models.zig");
 const companion_controller = @import("../state/companion_controller.zig");
@@ -51,8 +52,21 @@ const NF_ARROW_UP = "\u{eaa1}";
 const NF_ARROW_DOWN = "\u{ea9a}";
 
 const HIDDEN_AUTHOR_PREFIX = "__verde_";
+const HIDDEN_SYSTEM_AUTHORS = [_][]const u8{
+    "Background command",
+    "Backgrounded command",
+    "Background task completed",
+    "Background task failed",
+    "Background task stopped",
+};
 const DIFF_MARKER_V2 = "VERDE_DIFF_V2\n";
 const DIFF_MARKER_V1 = "EDITORTS_DIFF_V1\n";
+const DECISION_RESOLVED_PREFIX = "[Verde decision resolved: ";
+const DECISION_RESOLVED_FOOTER = "Continue the waiting work using this decision.";
+const DECISION_RESOLVED_INTROS = [_][]const u8{
+    "The user answered this pending decision:",
+    "The companion decided this delegated item:",
+};
 const SYNTHETIC_QUESTION_PROMPTS = [_][]const u8{
     "[Verde] A crew question is ready for your review.",
     "[Verde] The user asked you to decide.",
@@ -192,7 +206,15 @@ const FindState = struct {
     reveal_requested_ns: u64 = 0,
     reveal_message_id: [160]u8 = @splat(0),
     reveal_message_id_len: usize = 0,
+    reveal_sort_index: usize = 0,
     reveal_loaded_index: ?usize = null,
+
+    /// Change-detection watermarks so streaming, hydration, and companion
+    /// switches automatically keep search hits fresh.
+    last_message_count: usize = 0,
+    last_persisted_offset: usize = 0,
+    last_sidecar_count: usize = 0,
+    daemon_cursor_active: bool = false,
 
     /// Pending sidecar scroll target (activity item index).
     sidecar_reveal_item: ?usize = null,
@@ -216,10 +238,11 @@ const FindState = struct {
         self.thread_id_len = tn;
     }
 
-    fn setRevealTarget(self: *FindState, msg_id: []const u8, loaded_index: ?usize) void {
+    fn setRevealTarget(self: *FindState, msg_id: []const u8, sort_index: usize, loaded_index: ?usize) void {
         const n = @min(msg_id.len, self.reveal_message_id.len);
         @memcpy(self.reveal_message_id[0..n], msg_id[0..n]);
         self.reveal_message_id_len = n;
+        self.reveal_sort_index = sort_index;
         self.reveal_loaded_index = loaded_index;
         self.reveal_pending = true;
         self.reveal_requested_ns = platform_runtime.monotonicTimestampNs();
@@ -254,9 +277,29 @@ pub fn resetHitCache() void {
     find.rects = .{};
 }
 
+/// Joins any in-flight search worker threads and releases module allocations
+/// before `loop_wakeup.deinit()` and app teardown.
+pub fn deinit(allocator: std.mem.Allocator) void {
+    find.generation +%= 1;
+    for (find.jobs.items) |job| {
+        if (job.thread) |thread| thread.join();
+        job.destroy();
+    }
+    find.jobs.deinit(allocator);
+    find.hits.deinit(allocator);
+    find.field.deinit(allocator);
+    find = .{};
+}
+
 /// Returns true for hidden/internal bookkeeping rows that must never match.
 pub fn isHiddenInternalMessage(role: provider_models.ChatRole, author: []const u8, message_id: []const u8, body: []const u8) bool {
     if (std.mem.startsWith(u8, author, HIDDEN_AUTHOR_PREFIX)) return true;
+    if (role == .assistant and quiet_markers.isSuppressedQuietAssistant(body, false)) return true;
+    if (role == .system) {
+        for (HIDDEN_SYSTEM_AUTHORS) |hidden_author| {
+            if (std.mem.eql(u8, author, hidden_author)) return true;
+        }
+    }
     if (std.mem.endsWith(u8, message_id, ":user") and
         (std.mem.startsWith(u8, message_id, "turn:child-event:question:review:") or
             std.mem.startsWith(u8, message_id, "turn:child-event:question:delegate:")))
@@ -272,11 +315,59 @@ pub fn isHiddenInternalMessage(role: provider_models.ChatRole, author: []const u
     return false;
 }
 
-/// Strips internal wire headers that are never shown verbatim to the user.
+/// Strips internal wire headers, decision-wake wrappers, and stripped child
+/// transcript sections that are never shown verbatim to the user.
 pub fn visibleSearchBody(body: []const u8) []const u8 {
-    if (std.mem.startsWith(u8, body, DIFF_MARKER_V2)) return body[DIFF_MARKER_V2.len..];
-    if (std.mem.startsWith(u8, body, DIFF_MARKER_V1)) return body[DIFF_MARKER_V1.len..];
-    return body;
+    var slice = body;
+    if (std.mem.startsWith(u8, slice, DIFF_MARKER_V2)) {
+        slice = slice[DIFF_MARKER_V2.len..];
+    } else if (std.mem.startsWith(u8, slice, DIFF_MARKER_V1)) {
+        slice = slice[DIFF_MARKER_V1.len..];
+    } else if (std.mem.startsWith(u8, std.mem.trimStart(u8, slice, " \t\r\n"), DECISION_RESOLVED_PREFIX)) {
+        const trimmed = std.mem.trim(u8, slice, " \t\r\n");
+        if (std.mem.indexOfScalar(u8, trimmed, '\n')) |nl| {
+            var rest = std.mem.trim(u8, trimmed[nl + 1 ..], " \t\r\n");
+            for (DECISION_RESOLVED_INTROS) |intro| {
+                if (std.mem.startsWith(u8, rest, intro)) {
+                    rest = std.mem.trim(u8, rest[intro.len..], " \t\r\n");
+                    break;
+                }
+            }
+            if (std.mem.endsWith(u8, rest, DECISION_RESOLVED_FOOTER)) {
+                rest = std.mem.trim(u8, rest[0 .. rest.len - DECISION_RESOLVED_FOOTER.len], " \t\r\n");
+            }
+            return rest;
+        }
+        return "";
+    }
+    if (std.mem.find(u8, slice, "\nTranscript:\n")) |at| {
+        slice = slice[0..at];
+    }
+    return slice;
+}
+
+pub fn countVisibleLiteralMatches(body: []const u8, needle: []const u8, case_sensitive: bool) u32 {
+    if (std.mem.startsWith(u8, body, DIFF_MARKER_V2)) {
+        var total: u32 = 0;
+        var lines = std.mem.splitScalar(u8, body[DIFF_MARKER_V2.len..], '\n');
+        while (lines.next()) |line| {
+            if (total >= MAX_HITS_PER_MESSAGE) break;
+            const searchable = if (std.mem.startsWith(u8, line, "FILE\t")) blk: {
+                var tabs: usize = 0;
+                var idx: usize = 0;
+                while (idx < line.len) : (idx += 1) {
+                    if (line[idx] == '\t') {
+                        tabs += 1;
+                        if (tabs == 4) break :blk line[idx + 1 ..];
+                    }
+                }
+                break :blk "";
+            } else line;
+            total = @min(MAX_HITS_PER_MESSAGE, total +| countLiteralMatches(searchable, needle, case_sensitive));
+        }
+        return total;
+    }
+    return countLiteralMatches(visibleSearchBody(body), needle, case_sensitive);
 }
 
 pub fn countLiteralMatches(haystack: []const u8, needle: []const u8, case_sensitive: bool) u32 {
@@ -403,7 +494,14 @@ pub fn close(state: *AppState, restore_focus: bool) void {
 pub fn closeIfThreadChanged(state: *AppState) void {
     if (!find.open) return;
     if (find.target == .companion_sidecar) {
-        if (state.companion_controller.visibility != .sidecar_open) close(state, false);
+        if (state.companion_controller.visibility != .sidecar_open) {
+            close(state, false);
+            return;
+        }
+        const sidecar_id = if (state.companion_roster.activeConst()) |active| active.thread_id.slice() else state.companion_controller.identity.name.slice();
+        if (!std.mem.eql(u8, find.threadId(), sidecar_id)) {
+            close(state, false);
+        }
         return;
     }
     if (state.project_controller.projects.items.len == 0) {
@@ -413,7 +511,6 @@ pub fn closeIfThreadChanged(state: *AppState) void {
     const project = state.currentProject();
     const thread = state.currentThread();
     if (!std.mem.eql(u8, find.workspaceId(), project.id) or !std.mem.eql(u8, find.threadId(), thread.local_thread_id)) {
-        // Re-scope search silently if the user switched threads, keeping privacy by clearing old hits.
         close(state, false);
     }
 }
@@ -444,8 +541,13 @@ pub fn messageHasMatch(workspace_id: []const u8, thread_id: []const u8, message_
     if (query.len == 0) return false;
     if (!std.mem.eql(u8, find.workspaceId(), workspace_id) or !std.mem.eql(u8, find.threadId(), thread_id)) return false;
     for (find.hits.items) |*hit| {
+        if (message_id) |id| {
+            if (hit.message_id_len > 0) {
+                if (std.mem.eql(u8, hit.messageId(), id)) return true;
+                continue;
+            }
+        }
         if (hit.loaded_index != null and hit.loaded_index.? == message_index) return true;
-        if (message_id) |id| if (hit.message_id_len > 0 and std.mem.eql(u8, hit.messageId(), id)) return true;
     }
     return false;
 }
@@ -465,12 +567,11 @@ pub fn highlightForMessage(
     cursor_storage.* = 0;
     var active_local: ?usize = null;
     if (activeHit()) |act| {
-        const matches_id = if (message_id) |id|
-            act.hit.message_id_len > 0 and std.mem.eql(u8, act.hit.messageId(), id)
-        else
-            false;
-        const matches_idx = act.hit.loaded_index != null and act.hit.loaded_index.? == message_index;
-        if (matches_id or matches_idx) active_local = act.local_occurrence;
+        const is_active = if (message_id) |id| blk: {
+            if (act.hit.message_id_len > 0) break :blk std.mem.eql(u8, act.hit.messageId(), id);
+            break :blk act.hit.loaded_index != null and act.hit.loaded_index.? == message_index;
+        } else (act.hit.loaded_index != null and act.hit.loaded_index.? == message_index);
+        if (is_active) active_local = act.local_occurrence;
     }
     return .{
         .query = query,
@@ -536,7 +637,7 @@ fn scheduleActiveReveal(state: *AppState) void {
         find.sidecar_reveal_item = act.hit.loaded_index;
         return;
     }
-    find.setRevealTarget(act.hit.messageId(), act.hit.loaded_index);
+    find.setRevealTarget(act.hit.messageId(), act.hit.sort_index, act.hit.loaded_index);
     if (act.hit.loaded_index == null and state.project_controller.projects.items.len > 0) {
         const thread = state.currentThread();
         if (thread.persisted_message_offset > 0) {
@@ -622,15 +723,19 @@ fn runLocalScan(state: *AppState, query: []const u8) void {
 
     if (find.target == .companion_sidecar) {
         const frame = &state.companion_controller.presentation;
+        find.last_sidecar_count = frame.activity_count;
         for (frame.activity[0..frame.activity_count], 0..) |*item, index| {
+            // Skip folded live tool rows that render with zero height.
+            if ((item.kind == .tool or item.kind == .process) and !item.for_human and frame.working and !state.companion_controller.live_details_open) {
+                continue;
+            }
             const is_system = switch (item.kind) {
                 .user, .assistant, .streaming => false,
                 .tool, .process, .skill, .exchange, .system => true,
             };
             if (is_system and !find.include_tools) continue;
             if (std.mem.startsWith(u8, item.author.slice(), HIDDEN_AUTHOR_PREFIX)) continue;
-            const visible = visibleSearchBody(item.body.slice());
-            const count = countLiteralMatches(visible, query, find.case_sensitive);
+            const count = countVisibleLiteralMatches(item.body.slice(), query, find.case_sensitive);
             if (count == 0) continue;
             var hit: Hit = .{
                 .sort_index = index,
@@ -647,13 +752,14 @@ fn runLocalScan(state: *AppState, query: []const u8) void {
 
     if (state.project_controller.projects.items.len == 0) return;
     const thread = state.currentThread();
+    find.last_message_count = thread.messages.items.len;
+    find.last_persisted_offset = thread.persisted_message_offset;
     const base_offset = thread.persisted_message_offset;
     for (thread.messages.items, 0..) |message, index| {
         const msg_id = message.message_id orelse "";
         if (isHiddenInternalMessage(message.role, message.author, msg_id, message.body)) continue;
         if (!find.include_tools and message.role == .system) continue;
-        const visible = visibleSearchBody(message.body);
-        const count = countLiteralMatches(visible, query, find.case_sensitive);
+        const count = countVisibleLiteralMatches(message.body, query, find.case_sensitive);
         if (count == 0) continue;
         var hit: Hit = .{
             .sort_index = base_offset + index,
@@ -667,7 +773,7 @@ fn runLocalScan(state: *AppState, query: []const u8) void {
     }
 }
 
-fn spawnDaemonSearch(state: *AppState) void {
+fn spawnDaemonSearch(state: *AppState, cursor: ?[]const u8) void {
     const query = trimmedQuery();
     if (query.len == 0) return;
     const job = std.heap.page_allocator.create(DaemonJob) catch return;
@@ -682,6 +788,13 @@ fn spawnDaemonSearch(state: *AppState) void {
         job.destroy();
         return;
     };
+    const owned_cursor: ?[]const u8 = if (cursor) |c|
+        (arena.dupe(u8, c) catch {
+            job.destroy();
+            return;
+        })
+    else
+        null;
     job.request = .{
         .workspace_id = arena.dupe(u8, find.workspaceId()) catch {
             job.destroy();
@@ -698,11 +811,13 @@ fn spawnDaemonSearch(state: *AppState) void {
         .case_sensitive = find.case_sensitive,
         .include_tools = find.include_tools,
         .limit = store_protocol.DEFAULT_MESSAGE_SEARCH_LIMIT,
+        .cursor = owned_cursor,
     };
     find.jobs.append(state.allocator, job) catch {
         job.destroy();
         return;
     };
+    find.daemon_cursor_active = cursor != null;
     find.loading = true;
     job.thread = std.Thread.spawn(.{}, daemonSearchWorker, .{job}) catch {
         _ = find.jobs.pop();
@@ -737,11 +852,33 @@ fn daemonSearchWorker(job: *DaemonJob) void {
 pub fn poll(state: *AppState) bool {
     var changed = false;
 
+    if (find.open) {
+        const was_open = find.open;
+        closeIfThreadChanged(state);
+        if (was_open and !find.open) return true;
+
+        // Keep local hits synchronized after hydration or new streamed messages.
+        if (trimmedQuery().len > 0) {
+            if (find.target == .companion_sidecar) {
+                if (state.companion_controller.presentation.activity_count != find.last_sidecar_count) {
+                    triggerSearch(state, false);
+                    changed = true;
+                }
+            } else if (state.project_controller.projects.items.len > 0) {
+                const thread = state.currentThread();
+                if (thread.messages.items.len != find.last_message_count or thread.persisted_message_offset != find.last_persisted_offset) {
+                    triggerSearch(state, false);
+                    changed = true;
+                }
+            }
+        }
+    }
+
     if (find.open and find.debounce_pending) {
         const now = platform_runtime.monotonicTimestampNs();
         if (now >= find.debounce_due_ns) {
             find.debounce_pending = false;
-            spawnDaemonSearch(state);
+            spawnDaemonSearch(state, null);
             changed = true;
         }
     }
@@ -768,11 +905,12 @@ pub fn poll(state: *AppState) bool {
             find.loaded_only = true;
             continue;
         }
-        const resp = &(job.response orelse continue);
-        if (resp.response.err) |err_val| {
-            if (daemon_features.isUnknownMethodCode(err_val.code)) {
-                find.loaded_only = true;
-            }
+        const resp = &(job.response orelse {
+            find.loaded_only = true;
+            continue;
+        });
+        if (resp.response.err != null) {
+            find.loaded_only = true;
             continue;
         }
         const result_val = resp.response.result orelse continue;
@@ -784,13 +922,20 @@ pub fn poll(state: *AppState) bool {
         ) catch continue;
         defer parsed.deinit();
 
-        mergeDaemonResult(state, parsed.value);
+        const is_continuation = job.request.cursor != null;
+        mergeDaemonResult(state, parsed.value, is_continuation);
+
+        // If the daemon hit its soft time budget before reaching the hit limit,
+        // automatically follow `next_cursor` so time-capped pages never undercount.
+        if (parsed.value.capped and parsed.value.next_cursor != null and find.hits.items.len < store_protocol.MAX_MESSAGE_SEARCH_LIMIT) {
+            spawnDaemonSearch(state, parsed.value.next_cursor.?);
+        }
     }
 
     return changed;
 }
 
-fn mergeDaemonResult(state: *AppState, result: store_protocol.MessageSearchResult) void {
+fn mergeDaemonResult(state: *AppState, result: store_protocol.MessageSearchResult, is_continuation: bool) void {
     var prev_msg_id: [160]u8 = @splat(0);
     var prev_msg_id_len: usize = 0;
     var prev_local_occ: usize = 0;
@@ -809,16 +954,38 @@ fn mergeDaemonResult(state: *AppState, result: store_protocol.MessageSearchResul
     defer merged.deinit(state.allocator);
     var total_occ: u32 = 0;
 
+    if (is_continuation) {
+        for (find.hits.items) |existing| {
+            merged.append(state.allocator, existing) catch break;
+            total_occ = total_occ +| existing.match_count;
+        }
+    }
+
     for (result.matches) |wire_hit| {
+        var dup = false;
+        for (merged.items) |*existing| {
+            if (existing.sort_index == wire_hit.sort_index and
+                (wire_hit.message_id.len == 0 or std.mem.eql(u8, existing.messageId(), wire_hit.message_id)))
+            {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
         var loaded_idx: ?usize = null;
         if (thread) |t| {
-            for (t.messages.items, 0..) |msg, idx| {
-                if (msg.message_id) |id| {
-                    if (std.mem.eql(u8, id, wire_hit.message_id)) {
-                        loaded_idx = idx;
-                        break;
+            if (wire_hit.message_id.len > 0) {
+                for (t.messages.items, 0..) |msg, idx| {
+                    if (msg.message_id) |id| {
+                        if (std.mem.eql(u8, id, wire_hit.message_id)) {
+                            loaded_idx = idx;
+                            break;
+                        }
                     }
                 }
+            } else if (wire_hit.sort_index >= t.persisted_message_offset) {
+                const candidate = wire_hit.sort_index - t.persisted_message_offset;
+                if (candidate < t.messages.items.len) loaded_idx = candidate;
             }
         }
         var hit: Hit = .{
@@ -849,7 +1016,7 @@ fn mergeDaemonResult(state: *AppState, result: store_protocol.MessageSearchResul
                 }
             }
             if (already) continue;
-            const count = countLiteralMatches(visibleSearchBody(msg.body), query, find.case_sensitive);
+            const count = countVisibleLiteralMatches(msg.body, query, find.case_sensitive);
             if (count == 0) continue;
             var hit: Hit = .{
                 .sort_index = t.persisted_message_offset + idx,
@@ -866,7 +1033,7 @@ fn mergeDaemonResult(state: *AppState, result: store_protocol.MessageSearchResul
     find.hits.clearRetainingCapacity();
     find.hits.appendSlice(state.allocator, merged.items) catch {};
     find.total_occurrences = total_occ;
-    find.capped = result.capped;
+    find.capped = result.capped and (result.next_cursor == null or find.hits.items.len >= store_protocol.MAX_MESSAGE_SEARCH_LIMIT);
     find.loaded_only = false;
 
     if (prev_msg_id_len > 0) {
@@ -913,6 +1080,9 @@ pub fn revealScrollY(
                 }
             }
         }
+    } else if (find.reveal_sort_index >= thread.persisted_message_offset) {
+        const idx = find.reveal_sort_index - thread.persisted_message_offset;
+        if (idx < thread.messages.items.len) resolved_index = idx;
     } else if (find.reveal_loaded_index) |idx| {
         if (idx < thread.messages.items.len) resolved_index = idx;
     }
@@ -962,6 +1132,10 @@ pub fn revealScrollY(
 // Keyboard & Text Input
 // ------------------------------------------------------------------
 
+pub fn retryRevealNextFrame() void {
+    find.reveal_pending = true;
+}
+
 pub fn handleTextInput(state: *AppState, text: []const u8) bool {
     if (!wantsTextInput()) return false;
     if (find.field.insert(state.allocator, text) catch false) {
@@ -976,8 +1150,11 @@ pub fn handleKeyDown(state: *AppState, event: palette.event.KeyEvent) bool {
     const primary = event.mod.primary();
     const shift = event.mod.shift;
 
-    // Global match stepping shortcuts while bar is open (even if transcript has focus).
-    if (event.key == .f3 or (primary and event.key == .g)) {
+    // Global match stepping shortcuts while bar is open, only when the target
+    // surface owns keyboard focus (never stealing F3 / Primary+G from terminals or browsers).
+    if ((event.key == .f3 or (primary and event.key == .g)) and
+        !state.terminal_controller.focused and !state.isBrowserPaneFocused() and !state.browser_controller.address_focused)
+    {
         step(state, !shift);
         return true;
     }
@@ -1249,6 +1426,11 @@ fn intersectRect(a: palette.Rect, b: palette.Rect) palette.Rect {
     return .{ .x = x0, .y = y0, .w = @max(x1 - x0, 0.0), .h = @max(y1 - y0, 0.0) };
 }
 
+pub fn computeBarWidth(host_w: f32, margin: f32, max_w: f32) f32 {
+    const avail_w = @max(host_w - margin * 2.0, 0.0);
+    return @min(avail_w, max_w);
+}
+
 /// Floating compact find bar docked inside the top-right edge of `host_rect`.
 pub fn renderBar(state: *AppState, host_rect: palette.Rect, clip: palette.Rect) void {
     if (!find.open) return;
@@ -1256,11 +1438,8 @@ pub fn renderBar(state: *AppState, host_rect: palette.Rect, clip: palette.Rect) 
 
     const margin = theme.scaledUi(BAR_MARGIN_CSS);
     const bar_h = theme.scaledUi(BAR_HEIGHT_CSS);
-    const bar_w = std.math.clamp(
-        host_rect.w - margin * 2.0,
-        theme.scaledUi(BAR_MIN_WIDTH_CSS),
-        @min(theme.scaledUi(BAR_MAX_WIDTH_CSS), host_rect.w - margin * 2.0),
-    );
+    const bar_w = computeBarWidth(host_rect.w, margin, theme.scaledUi(BAR_MAX_WIDTH_CSS));
+    if (bar_w <= 0.0) return;
     const bar = theme.ui.snapEdges(palette.Rect{
         .x = host_rect.x + host_rect.w - margin - bar_w,
         .y = host_rect.y + margin,
@@ -1342,10 +1521,10 @@ pub fn renderBar(state: *AppState, host_rect: palette.Rect, clip: palette.Rect) 
     };
     if (count_w > 0.0) cursor_right = count_rect.x - gap;
 
-    // Input field occupies remaining left width.
+    // Input field occupies remaining left width, clamping cleanly in narrow panes.
     const input_x = bar.x + pad_x;
-    const input_w = @max(cursor_right - input_x, theme.scaledUi(INPUT_MIN_W_CSS));
-    find.rects.input = theme.ui.snapEdges(palette.Rect{ .x = input_x, .y = btn_y, .w = input_w, .h = btn_sz });
+    const input_w = @max(cursor_right - input_x, theme.scaledUi(44.0));
+    find.rects.input = theme.ui.snapEdges(palette.Rect{ .x = input_x, .y = btn_y, .w = @min(input_w, @max(bar.x + bar.w - pad_x - input_x, 0.0)), .h = btn_sz });
 
     const input_active = find.focused and find.focus_control == .input;
     state.palette_overlay_batch.panel(
@@ -1461,6 +1640,13 @@ fn drawIconButton(state: *AppState, rect: palette.Rect, glyph: []const u8, enabl
 // ------------------------------------------------------------------
 // Unit tests
 // ------------------------------------------------------------------
+
+test "chat_find computeBarWidth handles narrow panes without clamp panic" {
+    try std.testing.expectEqual(@as(f32, 200.0), computeBarWidth(220.0, 10.0, 470.0));
+    try std.testing.expectEqual(@as(f32, 240.0), computeBarWidth(260.0, 10.0, 470.0));
+    try std.testing.expectEqual(@as(f32, 470.0), computeBarWidth(800.0, 10.0, 470.0));
+    try std.testing.expectEqual(@as(f32, 0.0), computeBarWidth(10.0, 10.0, 470.0));
+}
 
 test "chat_find visibility excludes hidden rows and diff headers" {
     try std.testing.expect(isHiddenInternalMessage(.system, "__verde_codex_background_snapshot", "m1", "x"));

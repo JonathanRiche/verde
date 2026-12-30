@@ -830,6 +830,7 @@ pub fn renderWorkspace(state: *app_state.AppState, width: f32, height: f32) void
 }
 
 pub fn resetTranscriptHitCache() void {
+    chat_find.resetHitCache();
     transcript_hit_count = 0;
     linked_chat_hit_count = 0;
     linked_chat_scroll_hit_count = 0;
@@ -5791,6 +5792,9 @@ fn renderTranscriptContent(state: *app_state.AppState, rect: palette.Rect, lane:
         }
         queueText(state, .{ .x = column.x, .y = column.y, .w = column.w, .h = theme.scaledUi(30.0) }, "No messages yet", paletteColor(theme.COLOR_WHITE), theme.scaledUi(20.0), clip);
         queueText(state, .{ .x = column.x, .y = column.y + theme.scaledUi(32.0), .w = column.w, .h = theme.scaledUi(26.0) }, "Choose a provider, type a prompt below, and start the first chat for this directory.", paletteColor(theme.COLOR_TEXT_MUTED), theme.scaledUi(15.0), clip);
+        if (active_geometry and chat_find.isOpenForChatPane(pane_id, state.currentProject().id, thread.local_thread_id)) {
+            chat_find.renderBar(state, clip, clip);
+        }
         return true;
     }
 
@@ -5882,12 +5886,17 @@ fn renderTranscriptContent(state: *app_state.AppState, rect: palette.Rect, lane:
     if (active_geometry) {
         chat_find.closeIfThreadChanged(state);
         if (chat_find.revealScrollY(state, thread, estimatedPartialTranscriptHeight(thread), column.h)) |reveal_res| {
-            expandMessageCardForFind(state, thread, reveal_res.message_index);
-            scroll_y = snapTranscriptScrollY(reveal_res.scroll_y, max_scroll);
-            rememberTranscriptScroll(state, pane_id, scroll_y);
-            state.transcript_controller.auto_follow_pending = false;
-            state.transcript_controller.auto_follow_suspended = true;
-            state.transcript_controller.scroll_to_bottom_frames = 0;
+            if (expandMessageCardForFind(state, thread, reveal_res.message_index)) {
+                // Re-reveal next frame once the expanded card geometry is measured.
+                chat_find.retryRevealNextFrame();
+                state.markDirty();
+            } else {
+                scroll_y = snapTranscriptScrollY(reveal_res.scroll_y, max_scroll);
+                rememberTranscriptScroll(state, pane_id, scroll_y);
+                state.transcript_controller.auto_follow_pending = false;
+                state.transcript_controller.auto_follow_suspended = true;
+                state.transcript_controller.scroll_to_bottom_frames = 0;
+            }
         }
     }
     if (active_geometry) if (companion_transcript.revealScrollY(state, thread, estimatedPartialTranscriptHeight(thread), column.h)) |target| {
@@ -13142,18 +13151,28 @@ fn renderPlainSelectableBody(state: *app_state.AppState, message_index: usize, r
     renderSelectableBodyView(state, message_index, rect, view, clip, transcriptPlainTextOptions(color), false);
 }
 
-fn expandMessageCardForFind(state: *app_state.AppState, thread: *const app_state.ChatThread, message_index: usize) void {
-    if (message_index >= thread.messages.items.len) return;
-    if (thread.messages.items[message_index].role != .system) return;
+fn expandMessageCardForFind(state: *app_state.AppState, thread: *const app_state.ChatThread, message_index: usize) bool {
+    if (message_index >= thread.messages.items.len) return false;
+    if (thread.messages.items[message_index].role != .system) return false;
+    var changed = false;
     for (thread.transcript_layout_items.items) |row| {
         if (message_index >= row.message_index and message_index < row.group_end) {
             if (row.group_end > row.message_index + 1) {
-                state.setCardExpanded(toolCallGroupKey(state, row.message_index), true);
+                const gk = toolCallGroupKey(state, row.message_index);
+                if (!state.isCardExpanded(gk)) {
+                    state.setCardExpanded(gk, true);
+                    changed = true;
+                }
             }
             break;
         }
     }
-    state.setCardExpanded(commandCardKey(state, message_index), true);
+    const ck = commandCardKey(state, message_index);
+    if (!state.isCardExpanded(ck)) {
+        state.setCardExpanded(ck, true);
+        changed = true;
+    }
+    return changed;
 }
 
 fn renderSelectableBodyView(

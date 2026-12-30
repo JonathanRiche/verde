@@ -7,6 +7,7 @@
 const std = @import("std");
 const headless = @import("headless");
 const db_types = @import("../db/types.zig");
+const quiet_markers = @import("../chat/quiet_markers.zig");
 const daemon_store = @import("store.zig");
 const platform_runtime = @import("platform_runtime");
 
@@ -16,8 +17,21 @@ pub const MAX_HITS_PER_MESSAGE: u32 = 256;
 pub const SOFT_TIME_BUDGET_NS: u64 = 150 * std.time.ns_per_ms;
 
 const HIDDEN_AUTHOR_PREFIX = "__verde_";
+const HIDDEN_SYSTEM_AUTHORS = [_][]const u8{
+    "Background command",
+    "Backgrounded command",
+    "Background task completed",
+    "Background task failed",
+    "Background task stopped",
+};
 const DIFF_MARKER_V2 = "VERDE_DIFF_V2\n";
 const DIFF_MARKER_V1 = "EDITORTS_DIFF_V1\n";
+const DECISION_RESOLVED_PREFIX = "[Verde decision resolved: ";
+const DECISION_RESOLVED_FOOTER = "Continue the waiting work using this decision.";
+const DECISION_RESOLVED_INTROS = [_][]const u8{
+    "The user answered this pending decision:",
+    "The companion decided this delegated item:",
+};
 const SYNTHETIC_QUESTION_PROMPTS = [_][]const u8{
     "[Verde] A crew question is ready for your review.",
     "[Verde] The user asked you to decide.",
@@ -32,6 +46,12 @@ pub fn isHiddenInternalMessage(
     body: []const u8,
 ) bool {
     if (std.mem.startsWith(u8, author, HIDDEN_AUTHOR_PREFIX)) return true;
+    if (role == .assistant and quiet_markers.isSuppressedQuietAssistant(body, false)) return true;
+    if (role == .system) {
+        for (HIDDEN_SYSTEM_AUTHORS) |hidden_author| {
+            if (std.mem.eql(u8, author, hidden_author)) return true;
+        }
+    }
     if (std.mem.endsWith(u8, message_id, ":user") and
         (std.mem.startsWith(u8, message_id, "turn:child-event:question:review:") or
             std.mem.startsWith(u8, message_id, "turn:child-event:question:delegate:")))
@@ -47,11 +67,65 @@ pub fn isHiddenInternalMessage(
     return false;
 }
 
-/// Strips internal wire headers that are never shown verbatim to the user.
+/// Strips internal wire headers, decision-wake wrappers, and stripped child
+/// transcript sections that are never shown verbatim to the user.
 pub fn visibleSearchBody(body: []const u8) []const u8 {
-    if (std.mem.startsWith(u8, body, DIFF_MARKER_V2)) return body[DIFF_MARKER_V2.len..];
-    if (std.mem.startsWith(u8, body, DIFF_MARKER_V1)) return body[DIFF_MARKER_V1.len..];
-    return body;
+    var slice = body;
+    if (std.mem.startsWith(u8, slice, DIFF_MARKER_V2)) {
+        slice = slice[DIFF_MARKER_V2.len..];
+    } else if (std.mem.startsWith(u8, slice, DIFF_MARKER_V1)) {
+        slice = slice[DIFF_MARKER_V1.len..];
+    } else if (std.mem.startsWith(u8, std.mem.trimStart(u8, slice, " \t\r\n"), DECISION_RESOLVED_PREFIX)) {
+        // Strip internal `[Verde decision resolved: ... (<id>)]`, intro, and continuation footer.
+        const trimmed = std.mem.trim(u8, slice, " \t\r\n");
+        if (std.mem.indexOfScalar(u8, trimmed, '\n')) |nl| {
+            var rest = std.mem.trim(u8, trimmed[nl + 1 ..], " \t\r\n");
+            for (DECISION_RESOLVED_INTROS) |intro| {
+                if (std.mem.startsWith(u8, rest, intro)) {
+                    rest = std.mem.trim(u8, rest[intro.len..], " \t\r\n");
+                    break;
+                }
+            }
+            if (std.mem.endsWith(u8, rest, DECISION_RESOLVED_FOOTER)) {
+                rest = std.mem.trim(u8, rest[0 .. rest.len - DECISION_RESOLVED_FOOTER.len], " \t\r\n");
+            }
+            return rest;
+        }
+        return "";
+    }
+    // Parent tool cards strip internal `\nTranscript:\n...` child dumps from display.
+    if (std.mem.find(u8, slice, "\nTranscript:\n")) |at| {
+        slice = slice[0..at];
+    }
+    return slice;
+}
+
+/// Counts matches across visible diff lines (ignoring V2 `FILE\t...` metadata framing)
+/// or plain visible body text.
+pub fn countVisibleMatches(body: []const u8, needle: []const u8, case_sensitive: bool) u32 {
+    if (std.mem.startsWith(u8, body, DIFF_MARKER_V2)) {
+        var total: u32 = 0;
+        var lines = std.mem.splitScalar(u8, body[DIFF_MARKER_V2.len..], '\n');
+        while (lines.next()) |line| {
+            if (total >= MAX_HITS_PER_MESSAGE) break;
+            // V2 framing lines start with `FILE\t<status>\t<added>\t<removed>\t<path>`;
+            // search only the visible path segment, never internal framing tokens.
+            const searchable = if (std.mem.startsWith(u8, line, "FILE\t")) blk: {
+                var tabs: usize = 0;
+                var idx: usize = 0;
+                while (idx < line.len) : (idx += 1) {
+                    if (line[idx] == '\t') {
+                        tabs += 1;
+                        if (tabs == 4) break :blk line[idx + 1 ..];
+                    }
+                }
+                break :blk "";
+            } else line;
+            total = @min(MAX_HITS_PER_MESSAGE, total +| countMatches(searchable, needle, case_sensitive));
+        }
+        return total;
+    }
+    return countMatches(visibleSearchBody(body), needle, case_sensitive);
 }
 
 /// Counts non-overlapping literal occurrences of `needle` in `haystack`,
@@ -177,8 +251,7 @@ pub fn searchThreadWithBudget(
             continue;
         }
 
-        const visible = visibleSearchBody(body);
-        const match_count = countMatches(visible, query, request.case_sensitive);
+        const match_count = countVisibleMatches(body, query, request.case_sensitive);
         if (match_count == 0) {
             last_scanned_sort = sort_index;
             continue;
@@ -232,12 +305,19 @@ test "countMatches handles case sensitivity, punctuation literals, and per-messa
 
 test "hidden internal messages and diff headers are excluded" {
     try std.testing.expect(isHiddenInternalMessage(.system, "__verde_codex_background_snapshot", "m1", "secret"));
+    try std.testing.expect(isHiddenInternalMessage(.assistant, "Codex", "m_quiet", "<no_reply/>"));
+    try std.testing.expect(isHiddenInternalMessage(.system, "Background task completed", "m_bg", "done"));
     try std.testing.expect(isHiddenInternalMessage(.user, "You", "turn:child-event:question:review:123:user", "hello"));
     try std.testing.expect(isHiddenInternalMessage(.user, "You", "m2", "[Verde] A crew question is ready for your review."));
     try std.testing.expect(!isHiddenInternalMessage(.user, "You", "m3", "Normal user question"));
     try std.testing.expectEqualStrings("path/a.zig", visibleSearchBody("VERDE_DIFF_V2\npath/a.zig"));
     try std.testing.expectEqualStrings("path/b.zig", visibleSearchBody("EDITORTS_DIFF_V1\npath/b.zig"));
     try std.testing.expectEqualStrings("plain", visibleSearchBody("plain"));
+    try std.testing.expectEqual(@as(u32, 0), countVisibleMatches("VERDE_DIFF_V2\nFILE\tM\t2\t1\tsrc/foo.zig", "FILE", true));
+    try std.testing.expectEqual(@as(u32, 1), countVisibleMatches("VERDE_DIFF_V2\nFILE\tM\t2\t1\tsrc/foo.zig", "src/foo.zig", true));
+    try std.testing.expectEqual(@as(u32, 0), countVisibleMatches("Tool:\nRun\nTranscript:\nsecret child line", "secret child", false));
+    try std.testing.expectEqual(@as(u32, 0), countVisibleMatches("[Verde decision resolved: Pick color (dec_123)]\nThe user answered this pending decision:\n- Blue\nContinue the waiting work using this decision.", "dec_123", false));
+    try std.testing.expectEqual(@as(u32, 1), countVisibleMatches("[Verde decision resolved: Pick color (dec_123)]\nThe user answered this pending decision:\n- Blue\nContinue the waiting work using this decision.", "Blue", false));
 }
 
 test "search cursor round-trip rejects invalid syntax" {

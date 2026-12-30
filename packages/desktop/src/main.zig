@@ -262,6 +262,7 @@ fn mainInner(init: std.process.Init) !void {
     defer app.deinit();
     loop_wakeup.init(app, postLoopWakeup);
     defer loop_wakeup.deinit();
+    defer chat_find_ui.deinit(allocator);
     if (builtin.os.tag == .macos) utils.native_clipboard_image_reader = readMacosClipboardImage;
     defer utils.native_clipboard_image_reader = null;
 
@@ -2177,6 +2178,12 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
                 syncWindowTextInput(window, state);
                 return true;
             }
+            // In-chat search owns Escape / editing / navigation BEFORE Companion Escape
+            // collapses the sidecar and BEFORE composer/terminal/paste handlers.
+            if (chat_find_ui.isOpen() and chat_find_ui.handleKeyDown(state, key_event.*)) {
+                syncWindowTextInput(window, state);
+                return true;
+            }
             if ((key_event.key == .escape or (key_event.key == .unknown and key_event.hidScancode() == .escape)) and
                 state.companion_composer.focused and state.dismissMentionSearch(.companion))
             {
@@ -2201,16 +2208,11 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
                 syncWindowTextInput(window, state);
                 return true;
             }
-            // In-chat search: when the find bar owns focus (or for F3 / Primary+G
-            // stepping while open), route keys before composer/terminal/paste.
-            if (chat_find_ui.isOpen() and chat_find_ui.handleKeyDown(state, key_event.*)) {
-                syncWindowTextInput(window, state);
-                return true;
-            }
-            // Companion sidecar Primary+F opens sidecar search before companion composer.
+            // Companion sidecar Primary+F opens/refocuses sidecar search when sidecar is open
+            // and either its composer or sidecar Find owns focus.
             if (key_event.mod.primary() and !key_event.mod.alt and !key_event.mod.shift and key_event.key == .f and
                 state.isCompanionEnabled() and state.companion_controller.visibility == .sidecar_open and
-                state.companion_composer.focused)
+                (state.companion_composer.focused or chat_find_ui.isOpenForCompanionSidecar()))
             {
                 chat_find_ui.openForCompanionSidecar(state, null);
                 syncWindowTextInput(window, state);
@@ -2545,6 +2547,10 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
                 syncWindowTextInput(window, state);
                 return true;
             }
+            if (chat_find_ui.handleTextInput(state, text_input)) {
+                syncWindowTextInput(window, state);
+                return true;
+            }
             if (side_panel_ui.handleTextInput(state, text_input)) {
                 syncWindowTextInput(window, state);
                 return true;
@@ -2554,10 +2560,6 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
                 return true;
             }
             if (file_viewer_ui.handleTextInput(state, text_input)) {
-                syncWindowTextInput(window, state);
-                return true;
-            }
-            if (chat_find_ui.handleTextInput(state, text_input)) {
                 syncWindowTextInput(window, state);
                 return true;
             }

@@ -17817,10 +17817,42 @@ fn loadMessageListAroundBudgeted(
         if (rows.err) |_| return error.StoreUnavailable;
     }
 
+    // If the target sat near the tail and left unused newer slots, backfill
+    // additional older rows so centered pages don't underfill at the end.
+    const remaining_slots = @as(usize, limit) -| (before_msgs.items.len + after_msgs.items.len);
+    if (remaining_slots > 0 and has_older and before_msgs.items.len > 0) {
+        const oldest_so_far: i64 = std.math.cast(i64, before_msgs.items[before_msgs.items.len - 1].sort_index) orelse 0;
+        has_older = false;
+        var extra_rows = store.conn.rows(
+            if (has_reactions)
+                MESSAGE_SELECT_WITH_REACTIONS ++ " where m.thread_id = ?1 and m.sort_index < ?2 order by m.sort_index desc limit ?3"
+            else
+                MESSAGE_SELECT_NO_REACTIONS ++ " where m.thread_id = ?1 and m.sort_index < ?2 order by m.sort_index desc limit ?3",
+            .{ thread_row_id, oldest_so_far, @as(i64, @intCast(remaining_slots + 1)) },
+        ) catch return error.StoreUnavailable;
+        defer extra_rows.deinit();
+        var added: usize = 0;
+        while (extra_rows.next()) |row| {
+            const message = try decodeOwnedMessage(allocator, row);
+            errdefer freeOwnedMessage(allocator, message);
+            const cost = transcriptMessageWireBytes(message);
+            if (budget_used + cost > byte_budget or added >= remaining_slots) {
+                freeOwnedMessage(allocator, message);
+                has_older = true;
+                break;
+            }
+            budget_used += cost;
+            before_msgs.append(allocator, message) catch return error.OutOfMemory;
+            added += 1;
+        }
+        if (extra_rows.err) |_| return error.StoreUnavailable;
+    }
+
     std.mem.reverse(store_protocol.Message, before_msgs.items);
     before_msgs.appendSlice(allocator, after_msgs.items) catch return error.OutOfMemory;
     after_msgs.clearRetainingCapacity();
     after_msgs.deinit(allocator);
+    after_msgs = .empty;
 
     try markCrewExchanges(allocator, store, request.workspace_id, request.local_thread_id, before_msgs.items);
     const older_cursor = if (has_older and before_msgs.items.len > 0)
