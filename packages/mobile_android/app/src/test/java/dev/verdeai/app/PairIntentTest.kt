@@ -38,6 +38,16 @@ class PairIntentTest {
         assertNull(verdeLinkSlug(Uri.parse(route)))
     }
 
+    @Test fun signInLinksAreNeitherPairingNorOpenLinks() {
+        for (link in listOf("verde://signin?runtime_id=a&request_id=b", "verde://signin", "verde://signin?x=1")) {
+            assertTrue(link, isSignInLink(link))
+            assertFalse(link, isVerdeLink(Uri.parse(link)))
+        }
+        for (link in listOf("verde://pair#fixture", "verde://links/open?slug=k7m2q9xw4t", "https://signin?runtime_id=a", "signin", "")) {
+            assertFalse(link, isSignInLink(link))
+        }
+    }
+
     @Test fun acceptsVerifiedHttpsOpenLinks() {
         val route = "https://verdeai.link/open/"
         assertEquals("k7m2q9xw4t", verdeLinkSlug(Uri.parse(route + "k7m2q9xw4t")))
@@ -63,6 +73,7 @@ class PairIntentTest {
         }
         assertTrue(matches("verde://pair"))
         assertTrue(matches("verde://links/open?slug=k7m2q9xw4t"))
+        assertTrue(matches("verde://signin?runtime_id=${"a".repeat(32)}&request_id=${"b".repeat(32)}"))
         assertFalse(matches("verde://other/open"))
         assertTrue(matches("https://verdeai.dev/pair"))
         assertFalse(matches("http://verdeai.dev/pair"))

@@ -35,7 +35,8 @@ import androidx.compose.ui.unit.dp
  * after selecting a paired host; with [onBack] it is a screen of its own with a ‹ Back.
  */
 @Composable
-internal fun HostsScreen(model: HostsModel, onUse: () -> Unit = {}, onSecurity: (() -> Unit)? = null, onBack: (() -> Unit)? = null) {
+internal fun HostsScreen(model: HostsModel, onUse: () -> Unit = {}, onSecurity: (() -> Unit)? = null, onBack: (() -> Unit)? = null,
+    signIns: SignInState = SignInState(), onBrowserSignIn: (String) -> Unit = {}) {
     val state by model.state.collectAsState()
     var adding by rememberSaveable { mutableStateOf(false) }
     var confirmation by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
@@ -53,7 +54,7 @@ internal fun HostsScreen(model: HostsModel, onUse: () -> Unit = {}, onSecurity: 
         if (pair != null) {
             Column(Modifier.safeDrawingPadding()) {
                 TextButton(onClick={ model.showPairing(null) }) { Text("Back to devices") }
-                Box(Modifier.weight(1f)) { PairingScreen(pair) }
+                Box(Modifier.weight(1f)) { PairingScreen(pair, onSignInLink={ model.showSignIn(SignInOpen(link=it)) }) }
             }
         } else Column(Modifier.safeDrawingPadding().verticalScroll(rememberScrollState()).padding(16.dp),
             verticalArrangement=Arrangement.spacedBy(16.dp)) {
@@ -129,6 +130,9 @@ internal fun HostsScreen(model: HostsModel, onUse: () -> Unit = {}, onSecurity: 
                                             }
                                         }
                                     }
+                                }
+                                if (usable) signIns.view(id)?.takeIf { it.available }?.let { view ->
+                                    BrowserSignInLink(row.saved.label, view) { onBrowserSignIn(id) }
                                 }
                                 when {
                                     failure?.code == "sign_out_unconfirmed" -> {

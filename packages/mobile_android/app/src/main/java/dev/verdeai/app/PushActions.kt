@@ -163,6 +163,11 @@ internal class NotificationActionRunner(
         val hostId = action.hostId ?: return ActionOutcome.Opened
         withTimeoutOrNull(timeoutMs) { hosts.state.first { !it.loading } } ?: return ActionOutcome.Unreachable
         if (hosts.state.value.rows.none { it.saved.id == hostId }) return ActionOutcome.Opened
+        // A browser sign-in is shown over whatever is open; it belongs to no chat and answers nothing.
+        action.signInRequestId?.let { request ->
+            hosts.showSignIn(SignInOpen(hostId = hostId, requestId = request))
+            return ActionOutcome.Opened
+        }
         if (hosts.state.value.active != hostId) {
             withTimeoutOrNull(timeoutMs) {
                 while (hosts.state.value.active != hostId) {

@@ -245,6 +245,7 @@ private struct HostCard: View {
                 }
             }
         }
+        if usable { BrowserSignInLink(hostID: id, computer: row.saved.label) }
         if failure?.code == "sign_out_unconfirmed" {
             Text("Sign out could not be confirmed. Your local pairing is still saved.")
             Text("If you remove it anyway, this device may remain listed on the desktop. Revoke it there when you can.")

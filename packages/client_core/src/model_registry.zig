@@ -18,6 +18,7 @@ const voice = @import("voice.zig");
 const attachments = @import("attachments.zig");
 const opened_skill = @import("opened_skill.zig");
 const peer_intro = @import("peer_intro.zig");
+const signin = @import("signin.zig");
 
 /// Swift models compared by value, with every struct they contain: redrawing a transcript row or the
 /// composer is skipped when its data did not change. Kotlin data classes already compare this way.
@@ -305,4 +306,13 @@ pub const types = .{
     .{ "PeerIntroAccept", peer_intro.Accept },
     .{ "PeerIntroView", peer_intro.View },
     .{ "PeerIntroQuery", wire.Query(peer_intro.View) },
+    .{ "SignInRequest", signin.Request },
+    .{ "SignInBrowser", signin.Browser },
+    .{ "SignInAnswer", signin.Answer },
+    .{ "SignInView", signin.View },
+    .{ "SignInQuery", wire.Query(signin.View) },
+    .{ "SignInLinkHost", signin.LinkHost },
+    .{ "SignInLinkRequest", signin.LinkRequest },
+    .{ "SignInLink", signin.Link },
+    .{ "SignInLinkQuery", wire.Query(signin.Link) },
 };

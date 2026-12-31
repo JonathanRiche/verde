@@ -29,6 +29,8 @@ struct PushTarget: Equatable, Sendable {
     var companionID: String? = nil
     /// The request Approve/Deny answers. Without one they only open the chat.
     var callID: String? = nil
+    /// The browser sign-in a tap shows. Showing it is all that a notification can do.
+    var signInRequestID: String? = nil
 
     /// Where an Open goes: the companion's chat when shown as one, else the thread.
     var opensCompanion: String? { action == .open ? companionID : nil }
@@ -52,6 +54,12 @@ struct PushTarget: Equatable, Sendable {
                                 turnID: id(PushUserInfo.turn), kind: kind, action: .open)
         target.companionID = id(PushUserInfo.companion)
         target.callID = id(PushUserInfo.call)
+        if kind == "sign_in" {
+            target.signInRequestID = id(PushUserInfo.signIn)
+            target.workspaceID = nil
+            target.threadID = nil
+            return target
+        }
         if target.workspaceID == nil || target.threadID == nil { target.workspaceID = nil; target.threadID = nil }
         guard target.threadKey != nil else { return target }
         if kind == "input_needed", let card = id(PushUserInfo.question) {
@@ -138,9 +146,38 @@ final class PushInbox {
     }
 }
 
-/// Foreground presentation: a push for the chat already on screen is not shown again.
+/// Browser sign-ins (`SignInPrompt.key`) listed while verde is in front and unlocked. The sheet
+/// already asked about them, so their notifications stay away.
+enum VisibleSignIns {
+    static let shared = VisibleThread()
+}
+
+/// Delivered browser sign-in notices with nothing left to say: verde asked about that browser
+/// itself, or the browser gave up.
+enum SignInNotices {
+    static let lifetime: TimeInterval = 3 * 60
+
+    static func done(_ delivered: [QuestionNotices.Delivered], listed: Set<String>, now: Date) -> [String] {
+        delivered.compactMap { notice in
+            guard let route = notice.userInfo[PushUserInfo.root] as? [String: Any], (route[PushUserInfo.kind] as? String) == "sign_in" else { return nil }
+            let key = signInKey(route[PushUserInfo.host] as? String ?? "", route[PushUserInfo.signIn] as? String ?? "")
+            return listed.contains(key) || now.timeIntervalSince(notice.date) >= lifetime ? notice.identifier : nil
+        }
+    }
+
+    static func remove(listed: Set<String>) {
+        UNUserNotificationCenter.current().getDeliveredNotifications { notifications in
+            let ids = done(notifications.map { .init(identifier: $0.request.identifier, userInfo: $0.request.content.userInfo, date: $0.date) },
+                           listed: listed, now: .now)
+            if !ids.isEmpty { UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ids) }
+        }
+    }
+}
+
+/// Foreground presentation: a push for the chat or the sign-in already on screen is not shown again.
 func presentationOptions(for target: PushTarget?, visible: [String]) -> UNNotificationPresentationOptions {
     if let key = target?.threadKey, visible.contains(key) { return [] }
+    if let target, let id = target.signInRequestID, visible.contains(signInKey(target.hostID, id)) { return [] }
     return [.banner, .list, .sound]
 }
 
@@ -188,7 +225,7 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
                                 withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
         let target = PushTarget.parse(notification.request.content.userInfo, action: UNNotificationDefaultActionIdentifier)
         if let target { Task { @MainActor in PushInbox.shared.received(target) } }
-        completionHandler(presentationOptions(for: target, visible: VisibleThread.shared.current))
+        completionHandler(presentationOptions(for: target, visible: VisibleThread.shared.current + VisibleSignIns.shared.current))
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,

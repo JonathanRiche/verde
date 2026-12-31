@@ -36,7 +36,7 @@ internal object PushChannels {
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
         manager.createNotificationChannels(listOf(
             NotificationChannel(ATTENTION, "Attention", NotificationManager.IMPORTANCE_HIGH).apply {
-                description = "Approvals, questions and failed turns"
+                description = "Approvals, questions, browser sign-ins and failed turns"
                 lockscreenVisibility = Notification.VISIBILITY_PRIVATE
             },
             NotificationChannel(COMPLETED, "Completed", NotificationManager.IMPORTANCE_DEFAULT).apply {
@@ -80,6 +80,8 @@ internal data class NotificationAction(
     val choice: QuestionChoice? = null,
     /** The request that Approve/Deny answers. Without one they only open the chat. */
     val callId: String? = null,
+    /** The browser sign-in a tap shows. Showing it is all that a notification can do. */
+    val signInRequestId: String? = null,
 ) {
     val hasThread get() = hostId != null && workspaceId != null && threadId != null
 }
@@ -100,8 +102,11 @@ internal object NotificationTags {
     fun running(host: String, workspace: String, thread: String) = "verde:r:" + listOf(host, workspace, thread).joinToString("\u001f")
     // Questions can coexist with each other and with a protected approval on the same thread.
     fun questionPrefix(host: String) = "verde:q:$host\u001f"
+    fun signIn(host: String, request: String) = "verde:s:$host\u001f$request"
     fun of(model: PushNotification): String {
         val host = model.host_id
+        val signIn = model.sign_in_request_id
+        if (host != null && signIn != null && model.kind == "sign_in") return signIn(host, signIn)
         if (host != null && model.question_id != null && model.kind == "input_needed")
             return questionPrefix(host) + model.question_id
         val ws = model.workspace_id
@@ -124,6 +129,7 @@ internal object NotificationIntents {
     private const val TAG = "tag"
     private const val ID = "notification_id"
     private const val COMPANION = "companion_id"
+    private const val SIGN_IN = "sign_in_request_id"
 
     private const val CARD = "card_id"
     private const val QUESTION = "question_id"
@@ -140,7 +146,7 @@ internal object NotificationIntents {
 
     /** Targets the non-exported [NotificationActionActivity], so no other app can forge an action. */
     fun intent(context: Context, verb: NotificationVerb, host: String?, workspace: String?, thread: String?,
-               turn: String?, tag: String, id: Int, companion: String? = null, call: String? = null): Intent =
+               turn: String?, tag: String, id: Int, companion: String? = null, call: String? = null, signIn: String? = null): Intent =
         Intent(context, NotificationActionActivity::class.java).setAction(ACTION).putExtras(Bundle().apply {
             putString(VERB, verb.wire)
             host?.let { putString(HOST, it) }
@@ -151,6 +157,7 @@ internal object NotificationIntents {
             putString(TAG, tag)
             putInt(ID, id)
             companion?.let { putString(COMPANION, it) }
+            signIn?.let { putString(SIGN_IN, it) }
         })
 
     fun pending(context: Context, intent: Intent, mutable: Boolean = false): PendingIntent {
@@ -176,7 +183,8 @@ internal object NotificationIntents {
             intent.getStringExtra(TURN), intent.getStringExtra(TAG) ?: NotificationTags.GENERIC,
             intent.getIntExtra(ID, NotificationTags.PUSH_ID), reply,
             intent.getStringExtra(COMPANION)?.takeIf { it.isNotBlank() }, choice,
-            intent.getStringExtra(CALL)?.takeIf { it.isNotBlank() })
+            intent.getStringExtra(CALL)?.takeIf { it.isNotBlank() },
+            intent.getStringExtra(SIGN_IN)?.takeIf { verb == NotificationVerb.Open && it.isNotBlank() })
     }
 
     private const val MAX_REPLY = 16 * 1024
@@ -189,6 +197,7 @@ internal fun pushLabel(kind: String): String = when (kind) {
     "aborted" -> "Turn stopped"
     "approval_pending" -> "Needs approval"
     "input_needed" -> "Needs input"
+    "sign_in" -> "A browser wants to sign in"
     "test" -> "Test notification"
     else -> "A verde chat needs attention"
 }
@@ -215,7 +224,7 @@ internal class PushNotifier(private val context: Context) {
         }
         // R9.4: shown as the companion, so a tap opens the companion's chat (crew pushes included).
         fun intent(verb: NotificationVerb) = NotificationIntents.intent(context, verb, model.host_id, model.workspace_id,
-            model.thread_id, model.turn_id, tag, id, fromCompanion?.id, model.call_id)
+            model.thread_id, model.turn_id, tag, id, fromCompanion?.id, model.call_id, model.sign_in_request_id)
         val builder = NotificationCompat.Builder(context, PushChannels.of(model.channel))
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(title)
@@ -228,6 +237,8 @@ internal class PushNotifier(private val context: Context) {
             // Lock screen: only "Verde · A Verde chat needs attention" until the phone is unlocked.
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setPublicVersion(publicVersion(PushChannels.of(model.channel)))
+        // The browser gives up by then. Open is all it offers: allowing takes a tap in Verde.
+        if (model.kind == "sign_in") builder.setTimeoutAfter(SIGN_IN_TIMEOUT_MS)
         val thread = model.host_id != null && model.workspace_id != null && model.thread_id != null
         if (thread && model.turn_id != null && model.call_id != null && "deny" in model.actions) {
             // Decision 5: allowed from the lock screen, after a biometric/credential unlock.
@@ -271,6 +282,8 @@ internal class PushNotifier(private val context: Context) {
         if (host != null && ws != null && thread != null) cancelRunning(host, ws, thread)
         // Already looking at this chat: the live view shows the result, so no alert.
         if (host != null && ws != null && thread != null && NotificationTags.thread(host, ws, thread) == VisibleThread.tag) return
+        // Verde is in front and already asked about this browser.
+        if (NotificationTags.of(model) in VisibleSignIns.tags) return
         manager.notify(NotificationTags.of(model), NotificationTags.PUSH_ID, build(model, hideContent))
     }
 
@@ -339,6 +352,7 @@ internal class PushNotifier(private val context: Context) {
     companion object {
         const val GENERIC_BODY = "A verde chat needs attention"
         const val RUNNING_TIMEOUT_MS = 2 * 60 * 60_000L
+        const val SIGN_IN_TIMEOUT_MS = 3 * 60_000L
     }
 }
 

@@ -6,7 +6,8 @@
 //! core writes itself. Nothing here logs payloads, keys or tokens.
 const std = @import("std");
 const h = @import("host.zig");
-const seal = @import("headless").push_seal;
+const headless = @import("headless");
+const seal = headless.push_seal;
 pub const QuickAnswer = seal.QuickAnswer;
 const companion_model = @import("companion.zig");
 const rpc = h.rpc;
@@ -51,7 +52,7 @@ pub const Notification = struct {
     workspace_id: ?[]const u8,
     thread_id: ?[]const u8,
     turn_id: ?[]const u8,
-    /// completed, failed, aborted, approval_pending, input_needed, test,
+    /// completed, failed, aborted, approval_pending, input_needed, sign_in, test,
     /// other (unknown daemon kind) or generic.
     kind: []const u8,
     /// Attention the event raises: unread, needs_approval, blocked, failed.
@@ -76,6 +77,9 @@ pub const Notification = struct {
     /// The request an approval is about; null from an older host. Approve and
     /// Deny answer only this one, and aren't offered without it.
     call_id: ?[]const u8 = null,
+    /// Kind `sign_in`: the request to show. The notification only opens it; it
+    /// has no Approve, and names no code, address or person.
+    sign_in_request_id: ?[]const u8 = null,
 };
 
 /// Companion avatar data from the daemon's push payload (contract "Push addendum").
@@ -90,7 +94,7 @@ pub const Companion = struct {
 };
 
 /// Plaintext sealed by the daemon (A-14 `push.Payload`).
-const Payload = struct { runtime_id: []const u8, workspace_id: []const u8 = "", thread_id: []const u8 = "", turn_id: []const u8 = "", approval: ?seal.Approval = null, question_id: ?[]const u8 = null, quick_answers: ?[]const QuickAnswer = null, kind: []const u8, title: []const u8 = "", snippet: []const u8 = "" };
+const Payload = struct { runtime_id: []const u8, workspace_id: []const u8 = "", thread_id: []const u8 = "", turn_id: []const u8 = "", approval: ?seal.Approval = null, question_id: ?[]const u8 = null, quick_answers: ?[]const QuickAnswer = null, sign_in_request_id: ?[]const u8 = null, kind: []const u8, title: []const u8 = "", snippet: []const u8 = "" };
 
 pub fn generic(code: ?[]const u8) Notification {
     return .{ .api_version = 1, .opened = false, .update_required = false, .@"error" = code, .host_id = null, .workspace_id = null, .thread_id = null, .turn_id = null, .kind = "generic", .attention = null, .channel = "attention", .title = GENERIC_TITLE, .body = GENERIC_BODY, .deep_link = "verde://open", .actions = &.{"open"}, .dedupe_key = null, .duplicate = false };
@@ -188,6 +192,7 @@ fn kindOf(kind: []const u8) Kind {
     if (h.eq(kind, "aborted")) return .{ .name = "aborted", .attention = null, .channel = "completed", .label = "Turn stopped" };
     if (h.eq(kind, "approval_pending") or h.eq(kind, "approval")) return .{ .name = "approval_pending", .attention = "needs_approval", .channel = "attention", .label = "Needs approval" };
     if (h.eq(kind, "input_needed")) return .{ .name = "input_needed", .attention = "blocked", .channel = "attention", .label = "Needs input" };
+    if (h.eq(kind, headless.signin_protocol.PUSH_KIND)) return .{ .name = "sign_in", .attention = null, .channel = "attention", .label = "A browser is asking. Open Verde to review it." };
     if (h.eq(kind, "test")) return .{ .name = "test", .attention = null, .channel = "completed", .label = "Test notification" };
     return .{ .name = "other", .attention = null, .channel = "attention", .label = GENERIC_BODY };
 }
@@ -205,6 +210,7 @@ fn notification(a: A, host_id: []const u8, runtime_id: []const u8, plaintext: []
     }
     if (host_id.len == 0) return error.InvalidPayload;
     const kind = kindOf(payload.kind);
+    if (h.eq(kind.name, "sign_in")) return signIn(a, host_id, payload, recent);
     if (payload.question_id) |id| {
         if (id.len == 0 or !h.eq(kind.name, "input_needed")) return error.InvalidPayload;
     }
@@ -278,6 +284,39 @@ fn notification(a: A, host_id: []const u8, runtime_id: []const u8, plaintext: []
         .dedupe_key = dedupe,
         .duplicate = duplicate,
         .companion = companion,
+    };
+}
+
+/// A browser asks to be let in. Opening it is all that a notification offers,
+/// whatever else the payload carries.
+fn signIn(a: A, host_id: []const u8, payload: Payload, recent: []const []const u8) !Notification {
+    const id = payload.sign_in_request_id orelse return error.InvalidPayload;
+    var buffer: [headless.signin_protocol.MAX_LINK_BYTES]u8 = undefined;
+    const link = headless.signin_protocol.link(&buffer, payload.runtime_id, id) catch return error.InvalidPayload;
+    const kind = kindOf(payload.kind);
+    const title = try clean(a, payload.title, MAX_TITLE, false);
+    const dedupe = try dedupeKey(a, host_id, id, kind.name);
+    var duplicate = false;
+    for (recent) |seen| duplicate = duplicate or h.eq(seen, dedupe);
+    return .{
+        .api_version = 1,
+        .opened = true,
+        .update_required = false,
+        .@"error" = null,
+        .host_id = host_id,
+        .workspace_id = null,
+        .thread_id = null,
+        .turn_id = null,
+        .kind = kind.name,
+        .attention = kind.attention,
+        .channel = kind.channel,
+        .title = if (title.len > 0) title else GENERIC_TITLE,
+        .body = kind.label,
+        .deep_link = try a.dupe(u8, link),
+        .actions = &.{"open"},
+        .dedupe_key = dedupe,
+        .duplicate = duplicate,
+        .sign_in_request_id = id,
     };
 }
 

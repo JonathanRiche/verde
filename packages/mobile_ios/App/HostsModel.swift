@@ -81,6 +81,9 @@ final class HostsModel {
     @ObservationIgnored var onStoreChange: ((String) -> Void)?
     /// Push registration (I-10): a host's projection changed or the host was removed.
     @ObservationIgnored var onPushChange: ((String) -> Void)?
+    /// Browser sign-in (`SignInModel`): a host's projection changed or the host was removed.
+    @ObservationIgnored var onSignInChange: ((String) -> Void)?
+    @ObservationIgnored var onSignInLink: ((String) -> Void)?
 
     private let storage: SecureStorage
     let cache: ViewCache?
@@ -336,6 +339,7 @@ final class HostsModel {
         downloads.hostRemoved(id)
         if pairing == id { pairing = nil }
         onPushChange?(id)
+        onSignInChange?(id)
     }
 
     /// Re-pairing a host leaves the old entry for the same runtime behind with dead credentials.
@@ -420,6 +424,7 @@ final class HostsModel {
         let id = saved.id
         let makeHost = self.makeHost
         let session = PairingModel(deviceLabel: deviceLabel, store: store) { store in try makeHost(saved, store) }
+        session.onSignInLink = { [weak self] link in self?.onSignInLink?(link) }
         store.onApply = { [weak self] in self?.storeChanged(id) }
         store.onDownloads = { [weak self, weak store] in self?.downloads.changed(id, store?.downloads) }
         sessions[id] = session
@@ -457,6 +462,7 @@ final class HostsModel {
         if session.awaitingSubmit { Task { await session.submitPending() } }
         onStoreChange?(id)
         onPushChange?(id)
+        onSignInChange?(id)
         if session.row?.auth_state == "signed_out" && (retiring[id] != nil || forgetting.contains(id)) { finishRetire(id) } else { reconcileDuplicates() }
     }
 
@@ -464,6 +470,8 @@ final class HostsModel {
     /// being paired, else to a new host slot.
     func receiveLink(_ link: String) {
         guard !closed else { return }
+        // A browser sign-in code is never a pairing link.
+        if isSignInLink(link) { onSignInLink?(link); return }
         if loading { pendingLink = link; return }
         let id = pairing ?? catalog.active
         if let id, let session = sessions[id], !session.complete {

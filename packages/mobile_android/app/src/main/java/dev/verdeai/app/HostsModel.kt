@@ -23,6 +23,7 @@ internal data class HostsState(val rows: List<HostRow> = emptyList(), val active
     val loading: Boolean = true, val busy: Boolean = false, val error: String? = null,
     val pairing: String? = null,
     val openLinkSlug: String? = null,
+    val signIn: SignInOpen? = null,
     val pendingShare: ShareBatch? = null,
     val peerLinks: Map<String, List<PeerLinkSummary>> = emptyMap())
 
@@ -322,6 +323,8 @@ internal class HostsModel(private val store: SecureStore,
         }
     }
     fun showOpenLink(slug: String?) { mutableState.update { it.copy(openLinkSlug = slug) } }
+    /** A browser sign-in to show; [SignInModel] takes it from here. */
+    fun showSignIn(target: SignInOpen?) { mutableState.update { it.copy(signIn = target) } }
     fun showPendingShare(batch: ShareBatch?) {
         val previous = mutableState.value.pendingShare
         if (previous != null && previous.id != batch?.id) previous.cleanup()

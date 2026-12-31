@@ -18,6 +18,7 @@ struct VerdeApp: App {
     @State private var companionVoice: CompanionVoice
     /// Real-time voice conversation with the Companion.
     @State private var live: LiveVoice
+    @State private var signIn: SignInModel
 
     init() {
         SharedFile.cleanup()
@@ -37,6 +38,7 @@ struct VerdeApp: App {
             }
         }
         _hosts = State(initialValue: hosts)
+        _signIn = State(initialValue: SignInModel(hosts: hosts))
         let browse = BrowseModel(hosts: hosts, cache: hosts.cache)
         _browse = State(initialValue: browse)
         let companion = CompanionModel(browse: browse)
@@ -48,7 +50,7 @@ struct VerdeApp: App {
     }
 
     var body: some Scene {
-        WindowGroup { RootView(hosts: hosts, browse: browse, push: push, companion: companion, companionVoice: companionVoice, live: live) }
+        WindowGroup { RootView(hosts: hosts, browse: browse, push: push, companion: companion, companionVoice: companionVoice, live: live, signIn: signIn) }
     }
 }
 
@@ -80,6 +82,8 @@ struct RootView: View {
     let companion: CompanionModel
     let companionVoice: CompanionVoice
     let live: LiveVoice
+    /// Browser sign-ins; nil in tests that don't look at them.
+    let signIn: SignInModel?
     @State private var inbox = PushInbox.shared
     @Environment(\.scenePhase) private var scenePhase
     /// The content stack (each entry names the host that owns it) and the companion's surface.
@@ -132,13 +136,14 @@ struct RootView: View {
 
     @MainActor
     init(hosts: HostsModel, browse: BrowseModel, push: PushRegistry, companion: CompanionModel, companionVoice: CompanionVoice,
-         live: LiveVoice, navigation: AppNavigation? = nil, lock: AppLock? = nil) {
+         live: LiveVoice, navigation: AppNavigation? = nil, lock: AppLock? = nil, signIn: SignInModel? = nil) {
         self.hosts = hosts
         self.browse = browse
         self.push = push
         self.companion = companion
         self.companionVoice = companionVoice
         self.live = live
+        self.signIn = signIn
         _navigation = State(initialValue: navigation ?? AppNavigation())
         // Tests pass a lock over temporary storage: the simulator keychain can refuse the read,
         // and the lock then fails closed (covered, hosts in the background).
@@ -773,6 +778,10 @@ struct RootView: View {
     /// returns to the list with its filters unchanged.
     private func openNotification() {
         guard !hosts.loading, inbox.pending != nil, let target = inbox.take(), let hostRow = hosts.row(target.hostID) else { return }
+        if let request = target.signInRequestID {
+            signIn?.open(.request(host: target.hostID, id: request))
+            return
+        }
         if isCompanionHostRevoked(hostRow.view) { return }
         settings = false
         devicesSheet = false
@@ -893,6 +902,11 @@ struct RootView: View {
     /// Deep link (`verde://open?host_id=...&companion_id=...`) targeting a known companion opens directly
     /// on its authoritative home host without falling back to another host on revocation or unknown host.
     func openDeepLink(_ url: URL) -> Bool {
+        // A browser's sign-in code only shows its request, over whatever is open.
+        if let signIn, isSignInLink(url.absoluteString) {
+            signIn.open(.link(url.absoluteString))
+            return true
+        }
         if let shareID = SharedShareQueue.parseShareURL(url) {
             if let batch = SharedShareQueue.loadBatch(id: shareID) {
                 settings = false
@@ -1017,6 +1031,8 @@ struct RootView: View {
             )
             .preferredColorScheme(appearance.resolvedScheme)
         }
+        .modifier(SignInPrompts(model: signIn, hosts: hosts, lock: lock))
+        .environment(signIn)
         .presentationAccessibilityRoot(covered: lock.covered)
         .environment(\.chatFindCovered, lock.covered)
     }

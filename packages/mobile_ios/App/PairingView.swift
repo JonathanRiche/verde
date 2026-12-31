@@ -135,23 +135,31 @@ struct PairingView: View {
     private func clearSecrets() { link = ""; grant = ""; code = ""; manualHost = "" }
     private func scan() async {
         cameraError = nil
-        guard DataScannerViewController.isSupported else {
-            cameraError = "QR scanning is unavailable on this device. Paste a link or enter the pairing details."; return
+        switch await QRScan.prepare() {
+        case .unsupported: cameraError = "QR scanning is unavailable on this device. Paste a link or enter the pairing details."
+        case .denied: cameraError = "Allow camera access in Settings, or paste a link or enter the pairing details."
+        case .ready: scanning = true
         }
+    }
+}
+
+/// Whether the QR scanner can open, asking for the camera the first time.
+enum QRScan {
+    case ready, unsupported, denied
+
+    @MainActor static func prepare() async -> QRScan {
+        guard DataScannerViewController.isSupported else { return .unsupported }
         let permission: Bool
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized: permission = true
         case .notDetermined: permission = await AVCaptureDevice.requestAccess(for: .video)
         default: permission = false
         }
-        guard permission, DataScannerViewController.isAvailable else {
-            cameraError = "Allow camera access in Settings, or paste a link or enter the pairing details."; return
-        }
-        scanning = true
+        return permission && DataScannerViewController.isAvailable ? .ready : .denied
     }
 }
 
-private struct PairingScanner: UIViewControllerRepresentable {
+struct PairingScanner: UIViewControllerRepresentable {
     let scanned: (String) -> Void
     let failed: () -> Void
     func makeCoordinator() -> Coordinator { Coordinator(scanned: scanned, failed: failed) }

@@ -180,6 +180,7 @@ test {
     _ = @import("link_test.zig");
     _ = @import("client_info_test.zig");
     _ = @import("peer_intro_test.zig");
+    _ = @import("signin_test.zig");
     _ = jni;
 }
 

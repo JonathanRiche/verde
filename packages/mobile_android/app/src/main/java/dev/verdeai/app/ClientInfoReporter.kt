@@ -71,7 +71,9 @@ internal fun clientInfoRecord(context: Context, appLockEnabled: Boolean, notific
  * host that is gone or busy simply gets the next foreground's record.
  */
 internal suspend fun observeClientInfo(foreground: StateFlow<Boolean>, hosts: HostsModel, record: () -> ClientInfoRecord) {
-    combine(foreground, hosts.state.map { state -> state.rows.map { it.saved.id } }.distinctUntilChanged()) { visible, ids -> visible to ids }
+    combine(foreground, hosts.state.map { state -> state.rows.map { it.saved.id } }.distinctUntilChanged(),
+        // A reopened session starts without the record.
+        hosts.sessionVersions) { visible, ids, _ -> visible to ids }
         .collect { (visible, ids) ->
             if (!visible) return@collect
             val current = record()

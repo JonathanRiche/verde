@@ -40,6 +40,10 @@ pub const State = struct {
     was_ready: bool = false,
     was_foreground: bool = false,
     rpc_id: ?u64 = null,
+    /// This connection's report was answered, one way or the other.
+    settled: bool = false,
+    /// Reports the host took.
+    accepted: u32 = 0,
 };
 
 const Class = enum { version, label, locale };
@@ -99,13 +103,18 @@ pub fn pump(tx: *h.Transaction) E!void {
             }
             // Diagnostics only: a refused or failed report is not retried
             // until the next connect or foreground.
-            if (s.rpc_id.? == result.id) s.rpc_id = null;
+            if (s.rpc_id.? == result.id) {
+                s.rpc_id = null;
+                s.settled = true;
+                if (result.@"error" == null) s.accepted +%= 1;
+            }
         }
     }
     const ready = tx.state.rpc.phase == .ready;
     const foreground = tx.state.lifecycle == .foreground;
     if ((ready and !s.was_ready) or (foreground and !s.was_foreground)) s.due = true;
     s.was_ready = ready;
+    if (!ready) s.settled = false;
     s.was_foreground = foreground;
     if (!s.due or s.rpc_id != null or s.platform.len == 0) return;
     if (!ready or !foreground or !tx.state.network_available or !advertised(&tx.state)) return;
@@ -139,6 +148,13 @@ pub fn pump(tx: *h.Transaction) E!void {
         else => return,
     };
     s.due = false;
+}
+
+/// The host doesn't know yet that this is a phone: the report of this connection
+/// is on its way. Never true for long, nor when no report will go out.
+pub fn waiting(state: *const h.State) bool {
+    const s = &state.client_info;
+    return !s.settled and s.platform.len > 0 and advertised(state) and scoped(state, "device:read");
 }
 
 pub fn advertised(state: *const h.State) bool {

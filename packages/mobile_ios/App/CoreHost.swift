@@ -372,6 +372,7 @@ actor CoreHost {
              .new_chat_select, .thread_create, .thread_rename, .thread_close, .thread_sync,
              .links_open, .workspace_create, .workspace_rename, .workspace_identity, .workspace_archive, .workspace_close,
              .directory_list, .history_search, .history_load_more, .file_open,
+             .signin_refresh, .signin_decide, .signin_revoke,
              // Downloads: e.g. an unsafe path or an ID the core no longer has.
              .download_start, .download_retry, .download_cancel, .download_dismiss,
              // Workspace explorer: e.g. an old host or an invalid path.

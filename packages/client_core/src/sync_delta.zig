@@ -227,6 +227,8 @@ pub fn fallback(tx: *h.Transaction, disable: bool) E!void {
     d.enabled = false;
     clearWork(d);
     d.fallbacks +|= 1;
+    // What changed in between is lost.
+    h.signin.changed(tx);
     if (disable or d.fallbacks >= MAX_FALLBACKS) d.disabled = true;
     s.cursor = null;
     s.snapshot_id = null;
@@ -256,6 +258,7 @@ pub fn changes(tx: *h.Transaction, params: V) E!void {
     var git_changes = false;
     var companions = false;
     var crew_changed = false;
+    var sign_ins = false;
     for (result.entries) |entry| {
         if (entry.change_seq > result.next_cursor) return fallback(tx, false);
         // Replayed entries are already incorporated or already queued.
@@ -278,6 +281,8 @@ pub fn changes(tx: *h.Transaction, params: V) E!void {
         } else if (eq(topic, "companions")) {
             // Not part of the sync snapshot: the companion module re-lists itself.
             companions = true;
+        } else if (h.signin.isChange(topic, entry.resource_id)) {
+            sign_ins = true;
         } else if (!eq(topic, "notification")) {
             // Unknown topics refresh everything a legacy change would.
             scopes_bits |= ALL;
@@ -286,6 +291,7 @@ pub fn changes(tx: *h.Transaction, params: V) E!void {
     }
     if (result.next_cursor == previous) return;
     if (git_changes) h.git.turnChanged(tx);
+    if (sign_ins) h.signin.changed(tx);
     if (companions) h.companion.topicChanged(tx) else if (crew_changed) h.companion.crewChanged(tx);
     d.queued_scopes |= scopes_bits;
     d.queued_catalog = d.queued_catalog or catalog;

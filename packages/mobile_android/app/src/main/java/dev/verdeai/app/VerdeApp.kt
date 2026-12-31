@@ -80,6 +80,9 @@ internal object Routes {
         "skill/${Uri.encode(target.workspaceId)}/${Uri.encode(target.threadId)}/${Uri.encode(target.toolCallId)}/${Uri.encode(target.name)}" +
             "?path=${Uri.encode(target.path)}&host=${Uri.encode(target.hostId.orEmpty())}"
     const val SECURITY = "settings/security"
+    /** One computer's browser sign-ins (Devices → Browser sign-in). */
+    const val BROWSER_SIGN_IN = "hosts/signin/{host}"
+    fun browserSignIn(hostId: String) = "hosts/signin/${Uri.encode(hostId)}"
     const val CHANGES = "changes/{ws}"
     const val FILES = "files/{ws}"
     /** One changed file of the Changes list: repository root and repo-relative path, each one encoded segment. */
@@ -173,6 +176,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
     val browseState by browse.state.collectAsState()
     val manage: ManageModel = viewModel(key = "manage", factory = viewModelFactory { initializer { ManageModel(hosts, browse.state) } })
     val companion: CompanionModel = viewModel(key = "companion", factory = viewModelFactory { initializer { CompanionModel(hosts, browse.state) } })
+    val signIn: SignInModel = viewModel(key = "sign-in", factory = viewModelFactory { initializer { SignInModel(hosts) } })
     // The one list: every paired device's own projection, read from its own core.
     val devicesModel: AllDevicesModel = viewModel(key = "all-devices", factory = viewModelFactory { initializer { AllDevicesModel(hosts, cache) } })
     val devicesRaw by devicesModel.state.collectAsState()
@@ -229,7 +233,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
         val openingCompanion = switchingToCompanionHost != null && switchingToCompanionHost == active
         val restoringThread = curThreadHost != null && curThreadHost == active
         if (!openingCompanion && !restoringThread && contentHost != active &&
-            curRoute !in setOf(Routes.HOME, Routes.HOSTS, Routes.SECURITY, Routes.COMPANIONS) && curCompanionHost != active) {
+            curRoute !in setOf(Routes.HOME, Routes.HOSTS, Routes.SECURITY, Routes.BROWSER_SIGN_IN, Routes.COMPANIONS) && curCompanionHost != active) {
             nav.popBackStack(Routes.HOME, inclusive = false)
         }
         if (openingCompanion) switchingToCompanionHost = null
@@ -1056,7 +1060,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
                     LocalCompanionMentions provides companionState.companions.orEmpty(), LocalCompanionOrigin provides companionOrigin,
                     LocalCompanionAsk provides (if (companionState.available) companion::ask else null), LocalCompanionAsked provides companionAskedChips,
                     LocalBubbleReserve provides (if (bubbleShown) BUBBLE_RESERVE else 0.dp), LocalBackVisible provides backVisible) {
-                    Graph(nav, hosts, browse, manage, devices.devices, companionsTab, companionScreen,
+                    Graph(nav, hosts, browse, manage, signIn, devices.devices, companionsTab, companionScreen,
                         openCitation = openCitation,
                         openMention = openMentionTarget,
                         openAgent = { agent, host -> openLinkedChat(agent.host, agent.workspace_id, agent.local_thread_id, host) },
@@ -1140,6 +1144,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
         }
     }
     if (addingDevice) AddHostDialog(onAdd = { hosts.add(it); open(Routes.HOSTS) }, onDismiss = { addingDevice = false })
+    SignInPrompts(signIn, hostsState)
     }
 }
 
@@ -1193,7 +1198,7 @@ internal fun HeldChatHeader(live: Boolean, content: @Composable () -> Unit) {
 }
 
 @Composable
-private fun Graph(nav: NavHostController, hosts: HostsModel, browse: BrowseModel, manage: ManageModel,
+private fun Graph(nav: NavHostController, hosts: HostsModel, browse: BrowseModel, manage: ManageModel, signIn: SignInModel,
     devices: List<DeviceProjection>,
     companionsTab: @Composable () -> Unit, companionScreen: @Composable (String?, String) -> Unit,
     openCitation: (String?, String, FileCitation) -> Unit,
@@ -1240,7 +1245,17 @@ private fun Graph(nav: NavHostController, hosts: HostsModel, browse: BrowseModel
         }
         composable(Routes.HOSTS) {
             val security = LocalAppLockControls.current?.let { { nav.navigate(Routes.SECURITY) { launchSingleTop = true } } }
-            HostsScreen(hosts, onUse = onUse, onSecurity = security, onBack = back)
+            val signIns by signIn.state.collectAsState()
+            HostsScreen(hosts, onUse = onUse, onSecurity = security, onBack = back, signIns = signIns,
+                onBrowserSignIn = { nav.navigate(Routes.browserSignIn(it)) { launchSingleTop = true } })
+        }
+        composable(Routes.BROWSER_SIGN_IN) { entry ->
+            val id = entry.arguments?.getString("host").orEmpty()
+            val signIns by signIn.state.collectAsState()
+            val saved by hosts.state.collectAsState()
+            BrowserSignInScreen(saved.rows.find { it.saved.id == id }?.saved?.label.orEmpty(), signIns.view(id), signIns.notices[id],
+                onRequest = { signIn.open(SignInOpen(hostId = id, requestId = it)) }, onRemove = { signIn.revoke(id, it) },
+                onLink = { signIn.open(SignInOpen(link = it)) }, onRetry = { signIn.refresh(id) }, onBack = back)
         }
         composable(Routes.SECURITY) {
             LocalAppLockControls.current?.let { SecuritySettingsScreen(it.model, it.auth, onHosts = showHosts, onBack = back) }

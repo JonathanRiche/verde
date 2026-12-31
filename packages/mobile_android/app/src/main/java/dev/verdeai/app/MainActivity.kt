@@ -116,7 +116,8 @@ class MainActivity : ComponentActivity() {
         }
         if (link == null) return
         val uri = android.net.Uri.parse(link)
-        if (isVerdeLink(uri)) {
+        if (isSignInLink(link)) hosts.showSignIn(SignInOpen(link = link))
+        else if (isVerdeLink(uri)) {
             verdeLinkSlug(uri)?.let(hosts::showOpenLink)
         } else hosts.receiveLink(link)
     }

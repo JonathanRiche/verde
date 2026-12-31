@@ -375,6 +375,7 @@ pub fn pushFrom(tx: *host.Transaction, socket: ?[]const u8, text: []const u8) ho
         }
         try delta.hello(tx, socket);
         host.companion.onReconnect(tx, false);
+        host.signin.changed(tx);
         // If the socket reconnected while RPC stayed ready, but an earlier seed
         // failed or never completed (so delta could not negotiate), refresh now
         // instead of waiting for manual pull-to-refresh.
@@ -411,6 +412,7 @@ pub fn pushFrom(tx: *host.Transaction, socket: ?[]const u8, text: []const u8) ho
         const nonce = p.s(p.get(value, "envelope"), "instance_nonce");
         const changed = nonce.len > 0 and tx.state.sync.nonce.len > 0 and !eq(nonce, tx.state.sync.nonce);
         if (changed or p.yes(p.get(value, "expired")) or eq(p.s(p.get(params, "error"), "code"), "revision_expired")) {
+            host.signin.changed(tx);
             if (tx.state.sync.loading and !changed) {
                 tx.state.sync.dirty = true;
                 tx.state.sync.cursor = null;
@@ -430,10 +432,8 @@ pub fn pushFrom(tx: *host.Transaction, socket: ?[]const u8, text: []const u8) ho
         var crew_changed = false;
         for (p.rows(p.get(value, "entries"))) |entry| {
             const topic = p.s(entry, "topic");
-            if (eq(topic, "companions")) {
-                companion_topic = true;
-                break;
-            }
+            if (host.signin.isChange(topic, p.s(entry, "resource_id"))) host.signin.changed(tx);
+            if (eq(topic, "companions")) companion_topic = true;
             if ((eq(topic, "chat.turn") or eq(topic, "chat.thread")) and !crew_changed) {
                 const ws_val = p.get(entry, "workspace_id");
                 const ws: ?[]const u8 = if (ws_val == .string and ws_val.string.len > 0) ws_val.string else null;

@@ -52,6 +52,8 @@ final class PairingModel {
     private(set) var submitting = false
     private(set) var inputError: String?
     var deviceLabel: String
+    /// A browser sign-in code was scanned, pasted or typed here; it is never a pairing link.
+    @ObservationIgnored var onSignInLink: ((String) -> Void)?
 
     init(deviceLabel: String, store: CoreViewStore? = nil,
          makeHost: @escaping (CoreViewStore) throws -> CoreHost) {
@@ -163,6 +165,8 @@ final class PairingModel {
     }
 
     func receive(_ link: String) async {
+        let text = link.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isSignInLink(text), let onSignInLink { onSignInLink(text); return }
         guard !busy else { return }
         guard link.utf8.count <= 8192 else { inputError = "This pairing link is too long."; return }
         pendingLink = link.trimmingCharacters(in: .whitespacesAndNewlines)

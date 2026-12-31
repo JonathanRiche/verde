@@ -45,6 +45,8 @@ struct PushModel: Decodable, Equatable {
     var quick_answers: [Choice]?
     /// The request an approval is about; nil from an older host.
     var call_id: String?
+    /// Kind `sign_in`: the browser's request to show. Such a notification only opens it.
+    var sign_in_request_id: String?
 }
 
 enum PushDecrypt {
@@ -103,6 +105,7 @@ enum PushUserInfo {
     static let dedupe = "dedupe_key"
     /// R9.4: the companion the push is shown as; a tap opens its chat, not `thread_id`.
     static let companion = "companion_id"
+    static let signIn = "sign_in_request_id"
 }
 
 enum PushContentBuilder {
@@ -150,6 +153,11 @@ enum PushContentBuilder {
                     }
                 }
             }
+        }
+        if model.kind == "sign_in" {
+            route[PushUserInfo.signIn] = model.sign_in_request_id
+            // Open is all it offers, whatever the payload says: allowing takes a tap in verde.
+            content.categoryIdentifier = PushCategory.open
         }
         if let companion = model.companion, companion.usable { route[PushUserInfo.companion] = companion.id }
         info[PushUserInfo.root] = route

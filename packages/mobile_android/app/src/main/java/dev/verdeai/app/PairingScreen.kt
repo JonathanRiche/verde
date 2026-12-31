@@ -17,7 +17,9 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 
 @Composable
-internal fun PairingScreen(model: PairingModel) {
+internal fun PairingScreen(model: PairingModel, onSignInLink: (String) -> Unit = {}) {
+    // A browser sign-in code can be scanned or pasted here too; it is never a pairing link.
+    val receive: (String) -> Unit = { if (isSignInLink(it.trim())) onSignInLink(it.trim()) else model.receiveLink(it) }
     val state by model.state.collectAsState()
     var manual by remember { mutableStateOf(false) }
     var scanning by remember { mutableStateOf(false) }
@@ -67,9 +69,12 @@ internal fun PairingScreen(model: PairingModel) {
                                     label={ Text("Pairing link") }, singleLine=true,
                                     visualTransformation=PasswordVisualTransformation(),
                                     keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Password), modifier=Modifier.fillMaxWidth())
-                                Button(shape = MaterialTheme.shapes.small, onClick={ model.pair() }, enabled=model.link.isNotBlank()) { Text("Continue") }
+                                Button(shape = MaterialTheme.shapes.small, onClick={
+                                    val typed = model.link.trim()
+                                    if (isSignInLink(typed)) { model.link=""; onSignInLink(typed) } else model.pair()
+                                }, enabled=model.link.isNotBlank()) { Text("Continue") }
                                 OutlinedButton(shape = MaterialTheme.shapes.small, onClick={
-                                    clipboard.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()?.let(model::receiveLink)
+                                    clipboard.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()?.let(receive)
                                         ?: model.notice("No pairing link is on the clipboard.")
                                 }) { Text("Paste link") }
                                 OutlinedButton(shape = MaterialTheme.shapes.small, onClick={ permission.launch(Manifest.permission.CAMERA) }) { Text("Scan QR code") }
@@ -92,7 +97,7 @@ internal fun PairingScreen(model: PairingModel) {
                 }
             }
         }
-        if (scanning && state.canEnter) QrScanner(onLink={ scanning=false; manual=false; model.receiveLink(it) },
+        if (scanning && state.canEnter) QrScanner(onLink={ scanning=false; manual=false; receive(it) },
             onClose={ scanning=false }, onError={ scanning=false; model.notice("Camera scanning is unavailable. Paste a pairing link or enter it manually.") })
     }
 }

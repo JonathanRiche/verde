@@ -23,7 +23,8 @@ import com.google.mlkit.vision.common.InputImage
 /** Frames and decoded links stay in memory. No image files, URI launch or payload logging. */
 @androidx.annotation.OptIn(androidx.camera.core.ExperimentalGetImage::class)
 @Composable
-internal fun QrScanner(onLink: (String) -> Unit, onClose: () -> Unit, onError: () -> Unit) {
+internal fun QrScanner(onLink: (String) -> Unit, onClose: () -> Unit, onError: () -> Unit,
+    prompt: String = "Scan the verde pairing QR code") {
     val context = LocalContext.current
     val owner = LocalLifecycleOwner.current
     val previewView = remember { PreviewView(context) }
@@ -68,7 +69,7 @@ internal fun QrScanner(onLink: (String) -> Unit, onClose: () -> Unit, onError: (
         LiveOverModal()
         Surface {
             Column(Modifier.padding(16.dp), verticalArrangement=Arrangement.spacedBy(12.dp)) {
-                Text("Scan the verde pairing QR code")
+                Text(prompt)
                 AndroidView(factory={ previewView }, modifier=Modifier.fillMaxWidth().height(320.dp))
                 TextButton(onClick=onClose) { Text("Cancel scan") }
             }

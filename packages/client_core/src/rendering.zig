@@ -8,6 +8,7 @@ pub const selection_prompt = @import("verde_remote").selection_prompt;
 pub const diff_comment = @import("verde_remote").diff_comment;
 /// Shared `@`-mention search, ranking, and token format/parser.
 pub const mentions = @import("verde_remote").mentions;
+const signin = @import("signin.zig");
 const syntax = @import("zig_dif").syntax;
 const A = std.mem.Allocator;
 const V = std.json.Value;
@@ -121,6 +122,13 @@ fn queryInnerBytes(a: A, request: V) Error!JsonResult {
         const token = try mentions.formatToken(a, parsed.ref);
         const placeholder = try mentions.formatPlaceholder(a, parsed.ref.title);
         return .{ .data_json = try encode(a, mentions.FormatResponse{ .token = token, .placeholder = placeholder }) };
+    }
+    if (eq(utility, "signin_link")) {
+        const parsed = std.json.parseFromValueLeaky(signin.LinkRequest, a, request, .{ .ignore_unknown_fields = true }) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.InvalidInput,
+        };
+        return .{ .data_json = try encode(a, signin.resolveLink(parsed)) };
     }
     if (!eq(utility, "markdown") and !eq(utility, "highlight") and !eq(utility, "diff") and !eq(utility, "diff_index"))
         return .{ .failure = .{ .code = "unsupported", .message = "Unknown rendering utility." } };

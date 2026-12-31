@@ -77,7 +77,7 @@ targets:
         ITSAppUsesNonExemptEncryption: false
         UIAppFonts: [cal_sans.ttf, jetbrains_mono.ttf, noto_sans_bold.ttf, noto_sans_regular.ttf]
         NSFaceIDUsageDescription: Unlock verde to access your chats and paired hosts.
-        NSCameraUsageDescription: Scan a verde pairing QR code or attach a photo to a chat.
+        NSCameraUsageDescription: Scan a verde pairing or browser sign-in QR code, or attach a photo to a chat.
         NSMicrophoneUsageDescription: Talk to your verde companion. The microphone is only on while you're talking to it.
         # A Live call keeps going while verde is in the background, like a phone call.
         UIBackgroundModes: [audio]

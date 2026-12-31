@@ -82,12 +82,13 @@ decrypt or payload problem instead returns a displayable `PushNotification`:
 | `attention` | `unread`, `needs_approval`, `blocked`, `failed` or null |
 | `channel` | `attention` (approval, input, failure) or `completed` |
 | `title`, `body` | display text (title ≤120, snippet ≤200 code points, controls removed) |
-| `deep_link` | `verde://open?host_id=…&workspace_id=…&thread_id=…` (percent-encoded) |
+| `deep_link` | `verde://open?host_id=…&workspace_id=…&thread_id=…` (percent-encoded); for `sign_in` `verde://signin?runtime_id=…&request_id=…` |
 | `actions` | `open`, plus `deny` and maybe `approve` (approval) or `reply` (completed) |
-| `dedupe_key` | `<host_id>:<turn_id>:<kind>`, with `:<call_id>` after it for an approval that names one, or `<host_id>:<question_id>:question` for structured cards |
+| `dedupe_key` | `<host_id>:<turn_id>:<kind>`, with `:<call_id>` after it for an approval that names one, or `<host_id>:<question_id>:question` for structured cards, or `<host_id>:<request_id>:sign_in` |
 | `call_id` | The request an approval is about, null from an older daemon |
 | `question_id` | Card ID for structured `input_needed` alerts |
 | `quick_answers` | Up to three buttons for a single prompt of kind `single` or `yes_no`. Each has a prompt `id`, `option_id` and `label`. Submit the chosen option with `question_answer` after checking the current card. Always offer opening the full form. |
+| `sign_in_request_id` | Kind `sign_in`: the browser's request to show |
 | `duplicate` | Suppress the alert when the key is in `recent` or the alert is `superseded` |
 
 The core strips content and navigation from delayed `input_needed` pushes without
@@ -116,6 +117,11 @@ the whole request. Without it there is no `approve`, only `deny` and `open`. A
 platform that hides the text, for example under app lock, leaves `approve` out
 too. For an approval from an older daemon there is only `open`: daemons from
 v0.1.139 leave the `turn_id` out as well and name no request.
+
+A `sign_in` notification says that a browser asks to be let in. It offers only
+`open`, whatever else the payload carries, has no workspace, thread or turn, and
+names no code, address or person. Opening it shows the request; allowing it takes
+a tap in the app (`signin_decide`).
 
 ## Attention
 

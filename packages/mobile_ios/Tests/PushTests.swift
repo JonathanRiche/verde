@@ -121,6 +121,25 @@ final class PushContentTests: XCTestCase {
         XCTAssertEqual(plainTarget.threadKey, "alpha/ws-1/th-1")
     }
 
+    /// A browser sign-in opens its request; nothing in the payload turns into a button.
+    func testASignInPushOffersOnlyOpen() throws {
+        let device = Curve25519.KeyAgreement.PrivateKey()
+        let runtime = String(repeating: "a1", count: 16), request = String(repeating: "b2", count: 16)
+        let plaintext = try JSONSerialization.data(withJSONObject: ["runtime_id": runtime, "kind": "sign_in",
+            "title": "Sign in to Verde on Desk?", "snippet": "code 7KQ4", "sign_in_request_id": request, "workspace_id": "w", "thread_id": "t",
+            "turn_id": "turn", "approval": ["turn_id": "turn", "call_id": "call", "whole": true] as [String: Any]] as [String: Any])
+        let records = [(host: "alpha", record: try Sealer.record(device, runtime: runtime))]
+        let content = PushContentBuilder.content(for: placeholder(try Sealer.seal(plaintext, to: device.publicKey))) { records }
+        XCTAssertEqual(content.title, "Sign in to Verde on Desk?")
+        XCTAssertEqual(content.body, "A browser is asking. Open Verde to review it.")
+        XCTAssertEqual(content.categoryIdentifier, PushCategory.open)
+        let category = try XCTUnwrap(PushTarget.categories().first { $0.identifier == content.categoryIdentifier })
+        XCTAssertFalse(category.actions.contains { ["Approve", "Allow", "Deny"].contains($0.title) })
+        let target = try XCTUnwrap(PushTarget.parse(content.userInfo, action: PushCategory.approveAction))
+        XCTAssertEqual(target.signInRequestID, request)
+        XCTAssertEqual(target.action, .open)
+    }
+
     func testDecryptFailureLeavesThePlaceholderAsIs() throws {
         let device = Curve25519.KeyAgreement.PrivateKey()
         let stranger = Curve25519.KeyAgreement.PrivateKey()

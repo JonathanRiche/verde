@@ -2356,6 +2356,39 @@ data class EventPeerIntroClearGrant(
 ) : Event()
 
 @Serializable
+@SerialName("signin_refresh")
+data class EventSigninRefresh(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+) : Event()
+
+@Serializable
+@SerialName("signin_decide")
+data class EventSigninDecide(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `request_id`: String,
+    val `match_code`: String,
+    val `allow`: Boolean,
+    val `remember`: Boolean,
+    val `preset`: String,
+) : Event()
+
+@Serializable
+@SerialName("signin_revoke")
+data class EventSigninRevoke(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `device_id`: String,
+) : Event()
+
+@Serializable
 @SerialName("companion_crew_refresh")
 data class EventCompanionCrewRefresh(
     val `api_version`: Long = 1,
@@ -3207,6 +3240,7 @@ data class PushNotification(
     val `question_id`: String? = null,
     val `quick_answers`: List<PushQuickAnswer>? = null,
     val `call_id`: String? = null,
+    val `sign_in_request_id`: String? = null,
 )
 
 @Serializable
@@ -4935,5 +4969,82 @@ data class PeerIntroQuery(
     val `api_version`: Long,
     val `revision`: String,
     val `data`: PeerIntroView?,
+    val `error`: LocalError?,
+)
+
+@Serializable
+data class SignInRequest(
+    val `request_id`: String,
+    val `browser`: String,
+    val `requester_login`: String,
+    val `requester_name`: String? = null,
+    val `requester_address`: String,
+    val `match_code`: String,
+    val `remember`: Boolean = false,
+    val `expires_at_ms`: Long,
+)
+
+@Serializable
+data class SignInBrowser(
+    val `device_id`: String,
+    val `label`: String,
+    val `preset`: String? = null,
+    val `created_at_ms`: Long,
+    val `last_used_at_ms`: Long? = null,
+    val `expires_at_ms`: Long,
+    val `approved_by`: String? = null,
+)
+
+@Serializable
+data class SignInAnswer(
+    val `intent_id`: String,
+    val `request_id`: String,
+    val `outcome`: String,
+)
+
+@Serializable
+data class SignInView(
+    val `state`: String = "loading",
+    val `available`: Boolean = false,
+    val `host`: String = "",
+    val `requests`: List<SignInRequest> = emptyList(),
+    val `browsers`: List<SignInBrowser> = emptyList(),
+    val `busy_ids`: List<String> = emptyList(),
+    val `answer`: SignInAnswer? = null,
+    val `error`: LocalError? = null,
+)
+
+@Serializable
+data class SignInQuery(
+    val `api_version`: Long,
+    val `revision`: String,
+    val `data`: SignInView?,
+    val `error`: LocalError?,
+)
+
+@Serializable
+data class SignInLinkHost(
+    val `host_id`: String,
+    val `runtime_id`: String? = null,
+)
+
+@Serializable
+data class SignInLinkRequest(
+    val `link`: String,
+    val `hosts`: List<SignInLinkHost> = emptyList(),
+)
+
+@Serializable
+data class SignInLink(
+    val `status`: String,
+    val `host_id`: String? = null,
+    val `request_id`: String? = null,
+)
+
+@Serializable
+data class SignInLinkQuery(
+    val `api_version`: Long,
+    val `revision`: String,
+    val `data`: SignInLink?,
     val `error`: LocalError?,
 )
