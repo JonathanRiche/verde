@@ -471,7 +471,7 @@ fn page(tx: *h.Transaction, i: usize, older: bool, intent_id: []const u8) E!void
     last.cursor = if (older) t.cursor else null;
     last.reconcile = t.reconcile and !older;
     t.loading = true;
-    t.@"error" = null;
+    if (!(older and isTurnReliabilityError(t.@"error"))) t.@"error" = null;
 }
 pub fn cancelFindWindow(tx: *h.Transaction, t: *Thread) E!void {
     const requests = tx.state.chat.requests;
@@ -501,6 +501,11 @@ pub fn findWindow(tx: *h.Transaction, i: usize, index: usize) E!void {
 fn isTurnReliabilityError(failure: ?h.LocalError) bool {
     const f = failure orelse return false;
     return eq(f.code, "reply_save_failed") or eq(f.code, "turn_updates_delayed");
+}
+
+fn isHistoryBrowseRequest(request: Request) bool {
+    return request.kind == .window or request.kind == .newer or request.kind == .latest or
+        (request.kind == .page and request.cursor != null);
 }
 
 pub fn jumpLatest(tx: *h.Transaction, i: usize, intent_id: []const u8) E!void {
@@ -2242,7 +2247,7 @@ fn receivePage(tx: *h.Transaction, request: Request, result: V) E!void {
         }
         t.reconcile = false;
     }
-    if (t.retry_at != std.math.maxInt(i64) and !((request.kind == .window or request.kind == .newer or request.kind == .latest) and isTurnReliabilityError(t.@"error"))) t.@"error" = null;
+    if (t.retry_at != std.math.maxInt(i64) and !(isHistoryBrowseRequest(request) and isTurnReliabilityError(t.@"error"))) t.@"error" = null;
     if (t.saved.followup) |f| if (eq(f.delivery, "uncertain") and eq(f.kind, "steer")) {
         for (t.rows) |row| if (isSteerRowFor(row, f.steer_id)) {
             try confirmSteerAccepted(tx, request.thread, t.followup_intent);
@@ -2627,7 +2632,7 @@ fn failed(tx: *h.Transaction, request: Request, failure: h.LocalError, fallback:
             notice.code = "turn_updates_delayed";
             notice.message = "Updates are delayed. Verde is checking this turn. Check the conversation before sending again.";
         }
-        t.@"error" = notice;
+        if (!(isHistoryBrowseRequest(request) and isTurnReliabilityError(t.@"error"))) t.@"error" = notice;
     }
     operation(tx, request.intent, if (eq(failure.delivery orelse "", "uncertain")) "uncertain" else "failed", failure);
     if (request.kind == .page or request.kind == .legacy) {
@@ -2717,7 +2722,7 @@ fn receiveResult(tx: *h.Transaction, request: Request, result: V) E!void {
     const i = request.thread;
     const t = &tx.state.chat.threads[i];
     // Saving the access in the background or browsing search history says nothing about an active turn's reliability error.
-    const keep_reliability_error = (request.kind == .window or request.kind == .newer or request.kind == .latest) and isTurnReliabilityError(t.@"error");
+    const keep_reliability_error = isHistoryBrowseRequest(request) and isTurnReliabilityError(t.@"error");
     if (request.kind != .access_register and request.kind != .access_read and request.kind != .access_save and !keep_reliability_error) t.@"error" = null;
     switch (request.kind) {
         .page, .legacy, .window, .newer, .latest => {

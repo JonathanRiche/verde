@@ -5682,6 +5682,41 @@ test "chat find window success and failure preserve turn reliability errors" {
     _ = try f.response("chat.message.list", .null, .{ .code = "store_unavailable", .message = "busy" });
     view = p.get(try f.query("thread"), "data");
     try eql("reply_save_failed", p.s(p.get(view, "error"), "code"));
+
+    // 3) Nearby older hits (<= 160 rows, using findOlder/.page with cursor) preserve turn_updates_delayed across request, success, and failure.
+    {
+        var tx = try h.Transaction.init(&f.host);
+        defer tx.deinit();
+        tx.state.chat.threads[0].@"error" = .{ .domain = "chat", .code = "turn_updates_delayed", .message = "Updates are delayed.", .retryable = true };
+        tx.state.chat.threads[0].oldest_sort_index = 250;
+        tx.state.chat.threads[0].cursor = "b:250";
+        _ = try tx.commit(&f.host, f.a());
+    }
+    _ = try f.intent("chat_find_query", .{ .query = "near" });
+    try fireFindTimer(&f);
+    try f.reply("chat.message.search", .{
+        .matches = .{
+            .{ .message_id = "near-1", .sort_index = 180, .match_count = 1 },
+            .{ .message_id = "near-2", .sort_index = 200, .match_count = 1 },
+        },
+        .total_occurrences = 2,
+        .capped = false,
+    });
+    // Request in flight for near-2 (250 - 200 = 50 <= 160 -> findOlder/.page): error stays.
+    view = p.get(try f.query("thread"), "data");
+    try eql("turn_updates_delayed", p.s(p.get(view, "error"), "code"));
+    // Successful .page response: error stays.
+    try f.reply("chat.message.list", .{
+        .messages = .{.{ .message_id = "near-2", .sort_index = 200, .role = "assistant", .author = "Agent", .body = "near" }},
+        .next_cursor = "b:200",
+    });
+    view = p.get(try f.query("thread"), "data");
+    try eql("turn_updates_delayed", p.s(p.get(view, "error"), "code"));
+    // Step older to near-1 (200 - 180 = 20 <= 160 -> findOlder/.page) and fail the RPC: error still stays.
+    _ = try f.intent("chat_find_step", .{ .direction = "older" });
+    _ = try f.response("chat.message.list", .null, .{ .code = "store_unavailable", .message = "busy" });
+    view = p.get(try f.query("thread"), "data");
+    try eql("turn_updates_delayed", p.s(p.get(view, "error"), "code"));
 }
 
 fn fireFindTimer(f: *Fixture) !void {
