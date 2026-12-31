@@ -770,10 +770,13 @@ pub fn ownsEscapeKey(state: *const runtime.AppState) bool {
 }
 
 pub fn ownsPointerRelease(state: *const runtime.AppState, button: u8) bool {
-    return state.isCompanionEnabled() and state.companion_controller.ownsPointerRelease(button);
+    if (!state.isCompanionEnabled()) return false;
+    if (button == 1 and name_dragging) return true;
+    return state.companion_controller.ownsPointerRelease(button);
 }
 
 pub fn resetInputCaptures(state: *runtime.AppState) void {
+    name_dragging = false;
     state.companion_controller.resetInputCaptures();
 }
 
@@ -6428,6 +6431,7 @@ fn renderMoreMenu(state: *runtime.AppState, geometry: Geometry) void {
 // without discarding an unsaved memory draft or an open rule editor.
 fn inspectorFieldsVisible(state: *const runtime.AppState) bool {
     if (!state.isCompanionEnabled()) return false;
+    if (state.companion_controller.menu.isSheet()) return false;
     if (state.companionMainViewActive()) return state.isSidePanelOpen() and state.companion_controller.inspector_page == .companion and inspector_body.w > 0 and inspector_body.h > 0;
     return state.companion_controller.visibility == .sidecar_open;
 }
@@ -6452,6 +6456,13 @@ fn releaseHiddenInspectorInput(state: *runtime.AppState) bool {
     if (!inspectorTabShown(state, .skills)) skills_panel.blur();
     if (!inspectorTabShown(state, .rules)) rules_panel.blurField();
     return visible;
+}
+
+/// Keeps platform text input on while the create sheet's name field is focused.
+pub fn sheetWantsTextInput(state: *const runtime.AppState) bool {
+    if (!state.isCompanionEnabled()) return false;
+    const companion = &state.companion_controller;
+    return companion.visibility == .sidecar_open and companion.menu == .create and companion.sheet.focusIs(.sheet_name_field, 0);
 }
 
 /// Keeps platform text input on while a right-panel text field is focused.
@@ -6506,14 +6517,145 @@ const SWATCH_SIZE: f32 = 28.0;
 /// Model chips the create sheet lists for one harness.
 const MAX_SHEET_MODELS: usize = 32;
 /// Dice suggestions; the user can type anything.
-const NAME_SUGGESTIONS = [_][]const u8{ "Juniper", "Otto", "Kai", "Pip", "Nova", "Basil", "Fern", "Milo", "Sage", "Hazel", "Indigo", "Rook" };
+const NAME_SUGGESTIONS = [_][]const u8{
+    // Original Verde companion names
+    "Juniper", "Otto",    "Kai",      "Pip",       "Nova",       "Basil",     "Fern",     "Milo",
+    "Sage",    "Hazel",   "Indigo",   "Rook",
+    // Botanical & woodland
+         "Alder",      "Aloe",      "Anise",    "Ash",
+    "Aspen",   "Aster",   "Birch",    "Bramble",   "Briar",      "Briony",    "Calla",    "Camellia",
+    "Cedar",   "Clover",  "Cypress",  "Dahlia",    "Daisy",      "Elder",     "Elm",      "Fennel",
+    "Fig",     "Flora",   "Freesia",  "Ginger",    "Gorse",      "Hawthorne", "Heath",    "Heather",
+    "Holly",   "Iris",    "Ivy",      "Jasmine",   "Larch",      "Laurel",    "Lavender", "Lilac",
+    "Linden",  "Lotus",   "Lupine",   "Magnolia",  "Maple",      "Marigold",  "Meadow",   "Mint",
+    "Moss",    "Myrtle",  "Nettle",   "Olive",     "Orchid",     "Peony",     "Petal",    "Pine",
+    "Poppy",   "Reed",    "Rosemary", "Rowan",     "Sorrel",     "Spruce",    "Tansy",    "Thistle",
+    "Thyme",   "Willow",  "Yarrow",   "Yew",
+    // Birds, fauna & woodland creatures
+          "Badger",     "Bear",      "Crane",    "Dove",
+    "Egret",   "Falcon",  "Fawn",     "Finch",     "Fox",        "Goldfinch", "Gosling",  "Gull",
+    "Hawk",    "Heron",   "Jay",      "Kestrel",   "Kingfisher", "Kit",       "Kiwi",     "Lark",
+    "Linnet",  "Lynx",    "Magpie",   "Martin",    "Merlin",     "Mink",      "Newt",     "Oriole",
+    "Osprey",  "Otter",   "Owl",      "Peregrine", "Plover",     "Puffin",    "Quail",    "Raven",
+    "Robin",   "Sparrow", "Starling", "Stork",     "Swallow",    "Swift",     "Teal",     "Thrush",
+    "Vole",    "Wagtail", "Warbler",  "Wren",
+    // Earth, mineral, sky & weather
+         "Agate",      "Amber",     "Beryl",    "Cairn",
+    "Canyon",  "Chalk",   "Cinder",   "Cloud",     "Cobalt",     "Comet",     "Coral",    "Cove",
+    "Creek",   "Crest",   "Dawn",     "Delta",     "Dew",        "Drift",     "Dune",     "Dusk",
+    "Echo",    "Ember",   "Estuary",  "Flint",     "Frost",      "Gale",      "Garnet",   "Glade",
+    "Glen",    "Granite", "Harbor",   "Haven",     "Horizon",    "Jade",      "Jasper",   "Lagoon",
+    "Lapis",   "Mica",    "Mist",     "Nimbus",    "Onyx",       "Opal",      "Pearl",    "Pebble",
+    "Quartz",  "Rain",    "Reef",     "Ridge",     "River",      "Shore",     "Slate",    "Solstice",
+    "Summit",  "Zephyr",
+    // Craft, warmth & studio
+     "Acorn",    "Anvil",     "Atlas",      "Beacon",    "Bell",     "Bobbin",
+    "Bough",   "Brass",   "Brook",    "Buckle",    "Candle",     "Canopy",    "Chime",    "Cinnabar",
+    "Clove",   "Compass", "Copper",   "Cork",      "Hearth",     "Ink",       "Ivory",    "Kettle",
+    "Kiln",    "Lantern", "Latch",    "Linen",     "Loom",       "Lute",      "Marble",   "Mortar",
+    "Nutmeg",  "Oaken",   "Ochre",    "Parchment", "Plumb",      "Prism",     "Quill",    "Ribbon",
+    "Saffron", "Seam",    "Shuttle",  "Spool",     "Thimble",    "Timber",    "Tinker",   "Velvet",
+    "Wicker",
+    // Classic & friendly given names
+     "Ada",     "Albie",    "Alma",      "Alva",       "Amos",      "Ansel",    "Arlo",
+    "Arthur",  "Astrid",  "August",   "Bea",       "Beatrix",    "Beckett",   "Beni",     "Bram",
+    "Bruno",   "Cal",     "Callum",   "Camille",   "Caro",       "Casper",    "Celia",    "Clara",
+    "Cleo",    "Clyde",   "Cora",     "Cosmo",     "Cyrus",      "Dalia",     "Dashiell", "Delia",
+    "Desmond", "Eden",    "Edith",    "Eira",      "Eli",        "Elio",      "Ella",     "Ellis",
+    "Eloise",  "Emil",    "Enid",     "Esme",      "Etta",       "Ezra",      "Felix",    "Finn",
+    "Frances", "Freya",   "Fritz",    "Galen",     "Gemma",      "Gideon",    "Greta",    "Gus",
+    "Hal",     "Hanna",   "Henrik",   "Hugo",      "Ida",        "Iggy",      "Imogen",   "Ines",
+    "Ira",     "Isaac",   "Isla",     "Ivo",       "Jo",         "Jonas",     "Jude",     "Jules",
+    "Juno",    "Kian",    "Kira",     "Klaus",     "Leo",        "Leon",      "Linnea",   "Liv",
+    "Lola",    "Lou",     "Luca",     "Lucia",     "Lucy",       "Mae",       "Maeve",    "Magnus",
+    "Maren",   "Margot",  "Marlowe",  "Marta",     "Mateo",      "Maude",     "Max",      "Mina",
+    "Mira",    "Moira",   "Nadia",    "Nell",      "Nico",       "Nils",      "Nina",     "Noah",
+    "Noemi",   "Nora",    "Nori",     "Odin",      "Olga",       "Oliver",    "Ollie",    "Omar",
+    "Orla",    "Orson",   "Oscar",    "Oskar",     "Otis",       "Paloma",    "Percy",    "Petra",
+    "Phineas", "Pia",     "Polly",    "Quinn",     "Rafael",     "Ramona",    "Ray",      "Remi",
+    "Remy",    "Rhea",    "Rio",      "Rory",      "Rosa",       "Roscoe",    "Ruby",     "Rudy",
+    "Rune",    "Ruth",    "Sabine",   "Sam",       "Sami",       "Soren",     "Stella",   "Sylvie",
+    "Talia",   "Tamsin",  "Thea",     "Theo",      "Tilda",      "Toby",      "Tomas",    "Uma",
+    "Vera",    "Vesper",  "Victor",   "Vida",      "Viggo",      "Viola",     "Walt",     "Wanda",
+    "Willa",   "Winona",  "Zadie",    "Zara",      "Zeke",       "Zora",
+};
 const ORIGINAL_SWATCH_FILL = [4]f32{ 0.314, 0.784, 0.471, 1.0 };
+
+var suggestion_seed_nonce: u64 = 0;
+
+fn nextSuggestionSeed() u64 {
+    suggestion_seed_nonce +%= 1;
+    var entropy: u64 = 0;
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    var bytes: [8]u8 = undefined;
+    if (std.Io.randomSecure(threaded.io(), &bytes)) |_| {
+        entropy = std.mem.readInt(u64, &bytes, .little);
+    } else |_| {}
+    const now_ms: u64 = @bitCast(platform_runtime.unixTimestampMs());
+    var x = entropy ^ (now_ms *% 0x9e3779b97f4a7c15) ^ (suggestion_seed_nonce *% 0xbf58476d1ce4e5b9);
+    x = (x ^ (x >> 30)) *% 0xbf58476d1ce4e5b9;
+    x = (x ^ (x >> 27)) *% 0x94d049bb133111eb;
+    return x ^ (x >> 31);
+}
+
+/// Shuffled permutation of `NAME_SUGGESTIONS` that yields each unused name at
+/// most once per cycle before reshuffling.
+const NameSuggestionDeck = struct {
+    order: [NAME_SUGGESTIONS.len]u16 = undefined,
+    cursor: usize = 0,
+    initialized: bool = false,
+    last_index: ?u16 = null,
+
+    fn resetWithSeed(self: *NameSuggestionDeck, seed: u64) void {
+        for (&self.order, 0..) |*slot, idx| slot.* = @intCast(idx);
+        var prng = std.Random.DefaultPrng.init(seed);
+        prng.random().shuffle(u16, &self.order);
+        if (self.last_index) |last| {
+            if (self.order.len > 1 and self.order[0] == last) {
+                const swap_idx = 1 + prng.random().uintLessThan(usize, self.order.len - 1);
+                std.mem.swap(u16, &self.order[0], &self.order[swap_idx]);
+            }
+        }
+        self.cursor = 0;
+        self.initialized = true;
+    }
+
+    fn reset(self: *NameSuggestionDeck) void {
+        self.last_index = null;
+        self.resetWithSeed(nextSuggestionSeed());
+    }
+
+    fn nextForRoster(self: *NameSuggestionDeck, roster: *const companion_roster) []const u8 {
+        if (!self.initialized) self.reset();
+        if (self.pickNext(roster, true)) |name| return name;
+        self.resetWithSeed(nextSuggestionSeed());
+        if (self.pickNext(roster, true)) |name| return name;
+        if (self.cursor >= self.order.len) self.resetWithSeed(nextSuggestionSeed());
+        return self.pickNext(roster, false) orelse NAME_SUGGESTIONS[0];
+    }
+
+    fn pickNext(self: *NameSuggestionDeck, roster: *const companion_roster, avoid_taken: bool) ?[]const u8 {
+        while (self.cursor < self.order.len) {
+            const idx = self.order[self.cursor];
+            self.cursor += 1;
+            const candidate = NAME_SUGGESTIONS[idx];
+            if (avoid_taken and roster.nameTaken(candidate, null)) continue;
+            self.last_index = idx;
+            return candidate;
+        }
+        return null;
+    }
+};
+
+var name_suggestions: NameSuggestionDeck = .{};
 
 /// The create sheet's name field (single line, 32 bytes).
 var name_field: text_edit.Field = .{ .max_bytes = companion_roster.NAME_CAPACITY };
 var name_dragging: bool = false;
 /// Where the name text starts, from the last pass, for caret hit-testing.
 var name_text_rect: palette.Rect = .{};
+/// Horizontal scroll offset for long names inside `name_text_rect`.
+var name_scroll_x: f32 = 0.0;
 /// Hit under the pointer at the last motion, to repaint hover only on change.
 var sheet_hover: ?controller.Hit = null;
 
@@ -6864,17 +7006,25 @@ fn sheetNameRow(pass: *SheetPass) void {
     const clip = intersectRects(name_text_rect, pass.frame.viewport) orelse return;
     const value = name_field.value();
     const caret_w = @max(@round(1.0 * s), 1.0);
+    const caret_x = namePrefixWidth(value, name_field.cursor, font);
+    const visible_w = @max(name_text_rect.w - caret_w, 0.0);
+    if (caret_x < name_scroll_x) name_scroll_x = caret_x;
+    if (caret_x > name_scroll_x + visible_w) name_scroll_x = caret_x - visible_w;
     if (value.len == 0) {
+        name_scroll_x = 0.0;
         queueText(state, .{ .x = name_text_rect.x, .y = text_y, .w = name_text_rect.w, .h = text_h }, "Your companion's name", color(chrome.text_subtle), font, clip);
     } else {
+        const total_w = namePrefixWidth(value, value.len, font);
+        name_scroll_x = std.math.clamp(name_scroll_x, 0.0, @max(total_w - visible_w, 0.0));
+        const origin_x = name_text_rect.x - name_scroll_x;
         if (active) if (name_field.selection()) |range| {
-            const x0 = name_text_rect.x + namePrefixWidth(value, range.start, font);
-            const x1 = name_text_rect.x + namePrefixWidth(value, range.end, font);
+            const x0 = origin_x + namePrefixWidth(value, range.start, font);
+            const x1 = origin_x + namePrefixWidth(value, range.end, font);
             queueRect(state, .{ .x = x0, .y = text_y, .w = x1 - x0, .h = text_h }, color(chrome.selection));
         };
-        queueText(state, .{ .x = name_text_rect.x, .y = text_y, .w = namePrefixWidth(value, value.len, font) + 1.0, .h = text_h }, value, color(chrome.text), font, clip);
+        queueText(state, .{ .x = origin_x, .y = text_y, .w = total_w + 1.0, .h = text_h }, value, color(chrome.text), font, clip);
     }
-    if (active) queueRect(state, .{ .x = @round(name_text_rect.x + namePrefixWidth(value, name_field.cursor, font)), .y = text_y + 2.0 * s, .w = caret_w, .h = text_h - 4.0 * s }, color(chrome.text));
+    if (active) queueRect(state, .{ .x = @round(name_text_rect.x - name_scroll_x + caret_x), .y = text_y + 2.0 * s, .w = caret_w, .h = text_h - 4.0 * s }, color(chrome.text));
     if (pass.focused(.sheet_name_field, 0)) renderFocusRing(state, field, 8.0 * s);
     renderSheetChip(pass, suggest, "Suggest", false, .sheet_name_suggest, 0);
 }
@@ -6889,7 +7039,7 @@ fn nameMeasurePrefix(font: f32, text: []const u8, end: usize) f32 {
 }
 
 fn nameOffsetAt(x: f32) usize {
-    return text_edit.offsetAtX(name_field.value(), x - name_text_rect.x, SHEET_FONT * companionScale(), nameMeasurePrefix);
+    return text_edit.offsetAtX(name_field.value(), x - name_text_rect.x + name_scroll_x, SHEET_FONT * companionScale(), nameMeasurePrefix);
 }
 
 /// Rounded chip (tab, brain, Suggest) with selection, hover, and focus.
@@ -7361,18 +7511,28 @@ fn sheetReach(pass: *SheetPass) void {
 
 // ---- sheet input --------------------------------------------------------------
 
-/// Opens the create sheet with an empty name field focused.
+/// Opens the create sheet with an empty name field focused and a freshly
+/// shuffled suggestion deck.
 pub fn openCreateSheet(state: *runtime.AppState) void {
     state.createCompanion();
     if (state.companion_controller.menu != .create) return;
+    rules_panel.blurField();
+    memory_panel.blur();
+    skills_panel.blur();
+    if (state.composer_controller.focused) state.blurPaletteComposer();
     name_field.clear();
     name_dragging = false;
+    name_scroll_x = 0.0;
+    name_suggestions.reset();
     state.companion_controller.sheet.focus = .{ .action = .sheet_name_field, .rect = .{} };
     state.markDirty();
 }
 
 pub fn openEditSheet(state: *runtime.AppState) void {
     state.editActiveCompanion();
+    rules_panel.blurField();
+    memory_panel.blur();
+    skills_panel.blur();
     name_dragging = false;
 }
 
@@ -7535,18 +7695,13 @@ fn cancelSheet(state: *runtime.AppState) void {
     }
 }
 
-/// Dice: the next suggested name not already taken.
+/// Dice: the next shuffled suggested name not already taken.
 fn suggestName(state: *runtime.AppState) void {
     const sheet = &state.companion_controller.sheet;
-    for (0..NAME_SUGGESTIONS.len) |_| {
-        const candidate = NAME_SUGGESTIONS[sheet.suggestion % NAME_SUGGESTIONS.len];
-        sheet.suggestion += 1;
-        if (state.companion_roster.nameTaken(candidate, null)) continue;
-        name_field.setText(state.allocator, candidate) catch return;
-        name_field.selectAll();
-        sheet.error_text.set("");
-        return;
-    }
+    const candidate = name_suggestions.nextForRoster(&state.companion_roster);
+    name_field.setText(state.allocator, candidate) catch return;
+    name_field.selectAll();
+    sheet.error_text.set("");
 }
 
 /// Current choice of a grouped control, for arrow keys.
@@ -7670,6 +7825,15 @@ pub fn handleSheetKeyDown(state: *runtime.AppState, event: *const palette.event.
     }
     const focus = sheet.focus orelse return false;
     if (focus.action == .sheet_name_field) {
+        // Shift+Insert pastes on Linux without a primary modifier.
+        if (event.key == .insert and event.mod.shift and !chord) {
+            if (state.readClipboardTextForPaste()) |pasted| {
+                defer state.allocator.free(pasted);
+                if (name_field.insert(state.allocator, pasted) catch false) sheet.error_text.set("");
+            }
+            refreshSheetHits(state);
+            return true;
+        }
         // Chords are keybinds (the companion toggle included) unless they are
         // the field's own editing shortcuts.
         if (chord and !nameFieldChord(event)) return false;
@@ -7782,6 +7946,8 @@ fn reconcileSheets(state: *runtime.AppState) void {
 fn resetNameField(allocator: std.mem.Allocator) void {
     name_field.deinit(allocator);
     name_dragging = false;
+    name_scroll_x = 0.0;
+    name_suggestions = .{};
 }
 
 const BrainMenuLayout = struct {
@@ -11970,4 +12136,149 @@ test "view details buttons render as secondary controls on needs-you cards" {
     try std.testing.expect(!isPrimaryCardButton(1, "Deny"));
     try std.testing.expect(!isPrimaryCardButton(1, "Dismiss"));
     try std.testing.expect(!isPrimaryCardButton(2, "View details"));
+}
+
+test "create sheet name field wants platform text input, edits cleanly, and preserves typed name on redraw" {
+    const allocator = std.testing.allocator;
+    theme.applyTheme(1.0);
+    var state: runtime.AppState = undefined;
+    try testState(allocator, &state);
+    defer deinitTestState(allocator, &state);
+    defer resetNameField(allocator);
+
+    state.companion_controller.show();
+    state.companion_controller.settleTransition();
+    state.companion_controller.frame_width = 1360.0;
+    state.companion_controller.frame_height = 860.0;
+
+    try std.testing.expect(!sheetWantsTextInput(&state));
+    openCreateSheet(&state);
+    try std.testing.expect(sheetWantsTextInput(&state));
+    try std.testing.expect(!inspectorFieldsVisible(&state));
+    try std.testing.expect(!inspectorWantsTextInput(&state));
+
+    // Typing, cursor movement, selection, deletion, and replacement work directly.
+    try std.testing.expect(handleSheetTextInput(&state, "Solstice"));
+    try std.testing.expectEqualStrings("Solstice", name_field.value());
+    const left: palette.event.KeyEvent = .{ .key = .left };
+    try std.testing.expect(handleSheetKeyDown(&state, &left));
+    try std.testing.expect(handleSheetKeyDown(&state, &left));
+    const shift_right: palette.event.KeyEvent = .{ .key = .right, .mod = .{ .shift = true } };
+    try std.testing.expect(handleSheetKeyDown(&state, &shift_right));
+    try std.testing.expect(handleSheetKeyDown(&state, &shift_right));
+    const backspace: palette.event.KeyEvent = .{ .key = .backspace };
+    try std.testing.expect(handleSheetKeyDown(&state, &backspace));
+    try std.testing.expectEqualStrings("Solsti", name_field.value());
+    try std.testing.expect(handleSheetTextInput(&state, "ce"));
+    try std.testing.expectEqualStrings("Solstice", name_field.value());
+
+    // Redraws, hit refreshes, and changing appearance/autonomy never overwrite manual entry.
+    const geometry = computeGeometry(&state, 1360.0, 860.0);
+    registerHits(&state, geometry);
+    state.palette_overlay_batch.clear();
+    render(&state, 1360.0, 860.0);
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Meet Solstice →"));
+    try std.testing.expectEqualStrings("Solstice", name_field.value());
+
+    activateSheetControl(&state, .sheet_look, 1);
+    activateSheetControl(&state, .sheet_autonomy, 2);
+    reconcileSheets(&state);
+    registerHits(&state, geometry);
+    state.palette_overlay_batch.clear();
+    render(&state, 1360.0, 860.0);
+    try std.testing.expectEqualStrings("Solstice", name_field.value());
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Meet Solstice →"));
+
+    // Tabbing away stops platform text input; clicking back in re-enables it.
+    const tab: palette.event.KeyEvent = .{ .key = .tab };
+    try std.testing.expect(handleSheetKeyDown(&state, &tab));
+    try std.testing.expect(!sheetWantsTextInput(&state));
+    const name_rect = state.companion_controller.sheet.stops[0].rect;
+    handleSheetPress(&state, name_rect.x + 8.0, .sheet_name_field, 0, 1);
+    try std.testing.expect(sheetWantsTextInput(&state));
+    try std.testing.expect(ownsPointerRelease(&state, 1));
+    try std.testing.expect(handleMouseButton(&state, 4.0, 4.0, 1, false, 1));
+    try std.testing.expect(!name_dragging);
+
+    // Explicit Suggest rerolls the name only when requested.
+    activateSheetControl(&state, .sheet_name_suggest, 0);
+    try std.testing.expect(name_field.value().len > 0);
+    try std.testing.expect(name_field.selection() != null);
+
+    // Clicking outside the sheet drops focus and text input.
+    try std.testing.expect(!handleMouseButton(&state, 4.0, 4.0, 1, true, 1));
+    try std.testing.expect(!sheetWantsTextInput(&state));
+}
+
+test "name suggestion pool has hundreds of unique tasteful names and shuffles without repeats" {
+    try std.testing.expect(NAME_SUGGESTIONS.len >= 300);
+    for (NAME_SUGGESTIONS, 0..) |name, i| {
+        try std.testing.expect(name.len > 0 and name.len <= companion_roster.NAME_CAPACITY);
+        try std.testing.expectEqualStrings(name, companion_roster.cleanName(name));
+        for (NAME_SUGGESTIONS[i + 1 ..]) |other| {
+            try std.testing.expect(!std.ascii.eqlIgnoreCase(name, other));
+        }
+    }
+    const originals = [_][]const u8{ "Juniper", "Otto", "Kai", "Pip", "Nova", "Basil", "Fern", "Milo", "Sage", "Hazel", "Indigo", "Rook" };
+    for (originals) |orig| {
+        var found = false;
+        for (NAME_SUGGESTIONS) |candidate| {
+            if (std.mem.eql(u8, orig, candidate)) {
+                found = true;
+                break;
+            }
+        }
+        try std.testing.expect(found);
+    }
+
+    // Full cycle yields every name once with zero repeats before reshuffling.
+    var roster: companion_roster = .{};
+    var deck: NameSuggestionDeck = .{};
+    deck.resetWithSeed(0x1234_5678_9abc_def0);
+    var seen: [NAME_SUGGESTIONS.len]bool = @splat(false);
+    var first_cycle_last: []const u8 = "";
+    for (0..NAME_SUGGESTIONS.len) |_| {
+        const picked = deck.nextForRoster(&roster);
+        var idx: ?usize = null;
+        for (NAME_SUGGESTIONS, 0..) |candidate, i| {
+            if (std.mem.eql(u8, candidate, picked)) {
+                idx = i;
+                break;
+            }
+        }
+        try std.testing.expect(idx != null);
+        try std.testing.expect(!seen[idx.?]);
+        seen[idx.?] = true;
+        first_cycle_last = picked;
+    }
+    // Next pick starts a fresh shuffled cycle and avoids immediate repeat.
+    const second_cycle_first = deck.nextForRoster(&roster);
+    try std.testing.expect(!std.mem.eql(u8, first_cycle_last, second_cycle_first));
+
+    // Existing companion names are skipped across the entire cycle.
+    roster.entries[0].name.set("Juniper");
+    roster.entries[1].name.set("otto");
+    roster.entries[2].name.set("Wren");
+    roster.count = 3;
+    deck.resetWithSeed(0xfedc_ba98_7654_3210);
+    for (0..NAME_SUGGESTIONS.len - 3) |_| {
+        const picked = deck.nextForRoster(&roster);
+        try std.testing.expect(!std.ascii.eqlIgnoreCase(picked, "Juniper"));
+        try std.testing.expect(!std.ascii.eqlIgnoreCase(picked, "Otto"));
+        try std.testing.expect(!std.ascii.eqlIgnoreCase(picked, "Wren"));
+    }
+
+    // Fresh dialogs produce varied first suggestions and orderings.
+    var deck_a: NameSuggestionDeck = .{};
+    var deck_b: NameSuggestionDeck = .{};
+    deck_a.resetWithSeed(101);
+    deck_b.resetWithSeed(202);
+    var differs = false;
+    for (0..16) |i| {
+        if (deck_a.order[i] != deck_b.order[i]) {
+            differs = true;
+            break;
+        }
+    }
+    try std.testing.expect(differs);
 }

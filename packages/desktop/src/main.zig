@@ -3120,6 +3120,8 @@ fn syncWindowTextInput(window: *palette.platform.Window, state: *AppState) void 
         state.prefix_help_search_active or
         state.composer_controller.composer.focused or
         (state.isCompanionEnabled() and state.companion_composer.focused) or
+        // New companion sheet's name field.
+        companion_ui.sheetWantsTextInput(state) or
         // Text fields of the companion's Rules and Memory tabs.
         companion_ui.inspectorWantsTextInput(state) or
         // The model picker's embedded search field consumes typed characters
