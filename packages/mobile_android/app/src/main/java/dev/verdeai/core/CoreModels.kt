@@ -170,6 +170,16 @@ data class ChatSkillUse(
 )
 
 @Serializable
+data class ChatSystemEvent(
+    val `kind`: String = "",
+    val `decision_id`: String = "",
+    val `companion_id`: String = "",
+    val `companion_name`: String = "",
+    val `topic`: String? = null,
+    val `state`: String = "",
+)
+
+@Serializable
 data class ChatRowCrewExchange(
     val `id`: String,
     val `name`: String = "",
@@ -195,6 +205,7 @@ data class ChatRow(
     val `reply_to`: ChatReplyTo? = null,
     val `skill_uses`: List<ChatSkillUse> = emptyList(),
     val `crew_exchange`: ChatRowCrewExchange? = null,
+    val `system_event`: ChatSystemEvent? = null,
 )
 
 @Serializable
@@ -619,6 +630,7 @@ data class EventQuestionAnswer(
     val `id`: String,
     val `answers`: List<QuestionResponse>,
     val `action`: String? = null,
+    val `remember`: QuestionRemember? = null,
 ) : Event()
 
 @Serializable
@@ -2177,6 +2189,57 @@ data class EventCompanionCommitmentUpdate(
 ) : Event()
 
 @Serializable
+@SerialName("companion_delegations")
+data class EventCompanionDelegations(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `companion_id`: String? = null,
+) : Event()
+
+@Serializable
+@SerialName("companion_delegation_upsert")
+data class EventCompanionDelegationUpsert(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `companion_id`: String,
+    val `id`: String? = null,
+    val `runtime_id`: String? = null,
+    val `workspace_id`: String,
+    val `decision_type`: String,
+    val `label`: String? = null,
+    val `enabled`: Boolean? = null,
+    val `revision`: Long? = null,
+) : Event()
+
+@Serializable
+@SerialName("companion_delegation_delete")
+data class EventCompanionDelegationDelete(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `companion_id`: String,
+    val `id`: String,
+) : Event()
+
+@Serializable
+@SerialName("companion_decision_audit")
+data class EventCompanionDecisionAudit(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `companion_id`: String? = null,
+    val `before_ms`: Long? = null,
+    val `before_id`: String? = null,
+    val `limit`: Long? = null,
+) : Event()
+
+@Serializable
 @SerialName("voice_providers_refresh")
 data class EventVoiceProvidersRefresh(
     val `api_version`: Long = 1,
@@ -3187,6 +3250,13 @@ data class QuestionResponse(
 )
 
 @Serializable
+data class QuestionRemember(
+    val `runtime_id`: String = "",
+    val `workspace_id`: String,
+    val `decision_type`: String,
+)
+
+@Serializable
 data class PushQuickAnswer(
     val `id`: String,
     val `option_id`: String,
@@ -4131,6 +4201,7 @@ data class CompanionEntry(
     val `updated_at_ms`: Long = 0,
     val `lead`: Boolean = false,
     val `needs_you`: Long = 0,
+    val `questions_open`: Long = 0,
     val `routines_freely`: Boolean = false,
     val `effort`: String = "",
     val `speed`: String = "",
@@ -4459,12 +4530,22 @@ data class CompanionNeedsYouCard(
 )
 
 @Serializable
+data class CompanionNeedsYouCounts(
+    val `approvals`: Long = 0,
+    val `requests`: Long = 0,
+    val `decisions`: Long = 0,
+    val `questions`: Long = 0,
+    val `total`: Long = 0,
+)
+
+@Serializable
 data class CompanionNeedsYouView(
     val `companion_id`: String? = null,
     val `loaded`: Boolean = false,
     val `loading`: Boolean = false,
     val `cards`: List<CompanionNeedsYouCard> = emptyList(),
     val `error`: LocalError? = null,
+    val `counts`: CompanionNeedsYouCounts? = null,
 )
 
 @Serializable
@@ -4616,6 +4697,80 @@ data class CompanionCommitmentsQuery(
     val `api_version`: Long,
     val `revision`: String,
     val `data`: CompanionCommitmentsView?,
+    val `error`: LocalError?,
+)
+
+@Serializable
+data class CompanionDelegation(
+    val `id`: String,
+    val `companion_id`: String = "",
+    val `runtime_id`: String = "",
+    val `workspace_id`: String = "",
+    val `workspace_label`: String = "",
+    val `decision_type`: String = "",
+    val `label`: String = "",
+    val `enabled`: Boolean = true,
+    val `revision`: Long = 1,
+    val `source_decision_id`: String = "",
+    val `created_at_ms`: Long = 0,
+    val `updated_at_ms`: Long = 0,
+    val `pending`: Boolean = false,
+)
+
+@Serializable
+data class CompanionDelegationsView(
+    val `companion_id`: String? = null,
+    val `loaded`: Boolean = false,
+    val `loading`: Boolean = false,
+    val `supported`: Boolean = false,
+    val `items`: List<CompanionDelegation> = emptyList(),
+    val `busy_ids`: List<String> = emptyList(),
+    val `error`: LocalError? = null,
+)
+
+@Serializable
+data class CompanionDelegationsQuery(
+    val `api_version`: Long,
+    val `revision`: String,
+    val `data`: CompanionDelegationsView?,
+    val `error`: LocalError?,
+)
+
+@Serializable
+data class CompanionDecisionAuditItem(
+    val `id`: String,
+    val `companion_id`: String = "",
+    val `event`: String = "",
+    val `runtime_id`: String = "",
+    val `workspace_id`: String = "",
+    val `workspace_label`: String = "",
+    val `decision_type`: String = "",
+    val `delegation_id`: String = "",
+    val `decision_id`: String = "",
+    val `title`: String = "",
+    val `summary`: String = "",
+    val `reason`: String = "",
+    val `source_thread_id`: String = "",
+    val `source_message_id`: String = "",
+    val `created_at_ms`: Long = 0,
+)
+
+@Serializable
+data class CompanionDecisionAuditView(
+    val `companion_id`: String? = null,
+    val `loaded`: Boolean = false,
+    val `loading`: Boolean = false,
+    val `supported`: Boolean = false,
+    val `has_more`: Boolean = false,
+    val `items`: List<CompanionDecisionAuditItem> = emptyList(),
+    val `error`: LocalError? = null,
+)
+
+@Serializable
+data class CompanionDecisionAuditQuery(
+    val `api_version`: Long,
+    val `revision`: String,
+    val `data`: CompanionDecisionAuditView?,
     val `error`: LocalError?,
 )
 

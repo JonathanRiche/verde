@@ -20,6 +20,7 @@ const add = @import("chat_catalogs.zig").append;
 pub const panels = @import("companion_panels.zig");
 /// R9 standing rules and commitments of the open companion.
 pub const rules = @import("companion_rules.zig");
+pub const delegations = @import("companion_delegations.zig");
 pub const changes = @import("companion_changes.zig");
 const A = std.mem.Allocator;
 const V = std.json.Value;
@@ -84,6 +85,8 @@ pub const Companion = struct {
     lead: bool = false,
     /// R2: pending approvals, routine proposals and workspace requests.
     needs_you: i64 = 0,
+    /// Open questions for the human, besides `needs_you`; 0 on a host that doesn't count them.
+    questions_open: i64 = 0,
     /// R2: "may create routines freely" (proposals skip the needs-you card).
     routines_freely: bool = false,
     /// R3: reasoning effort and speed (`off`/`on`, as in `composer_select`) for the brain; "" = the harness default.
@@ -270,6 +273,7 @@ pub const State = struct {
     fresh: []const Fresh = &.{},
     panels: panels.State = .{},
     rules: rules.State = .{},
+    delegations: delegations.State = .{},
     changes: changes.State = .{},
 };
 
@@ -378,7 +382,7 @@ pub fn colorOf(a: A, value: []const u8) E![]const u8 {
 
 pub fn owns(tag: []const u8) bool {
     for (tags) |t| if (eq(t, tag)) return true;
-    return panels.owns(tag) or rules.owns(tag) or changes.owns(tag);
+    return panels.owns(tag) or rules.owns(tag) or delegations.owns(tag) or changes.owns(tag);
 }
 
 pub fn receiptFields(context: []const u8) ?[]const u8 {
@@ -387,6 +391,7 @@ pub fn receiptFields(context: []const u8) ?[]const u8 {
     if (eq(context, "companion_update")) return "id revision name look shape color scope scope_workspace_ids autonomy provider model orders sort_index lead routines_freely effort speed";
     if (panels.receiptFields(context)) |fields| return fields;
     if (rules.receiptFields(context)) |fields| return fields;
+    if (delegations.receiptFields(context)) |fields| return fields;
     if (changes.receiptFields(context)) |fields| return fields;
     if (eq(context, "companion_delete") or eq(context, "companion_set_active") or eq(context, "companion_new_conversation")) return "id";
     if (eq(context, "companion_crew_refresh")) return "workspace_id thread_id fresh";
@@ -399,6 +404,7 @@ pub fn receiptFields(context: []const u8) ?[]const u8 {
 pub fn validate(a: A, tag: []const u8, event: V) E!void {
     if (panels.owns(tag)) return panels.validate(a, tag, event);
     if (rules.owns(tag)) return rules.validate(a, tag, event);
+    if (delegations.owns(tag)) return delegations.validate(a, tag, event);
     if (changes.owns(tag)) return changes.validate(a, tag, event);
     if (eq(tag, "companion_create")) {
         _ = try h.decode(Create, a, event);
@@ -431,6 +437,7 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!void {
     if (eq(tag, "companion_crew_refresh")) return crewRefresh(tx, id, event);
     if (panels.owns(tag)) return panels.intent(tx, tag, id, event);
     if (rules.owns(tag)) return rules.intent(tx, tag, id, event);
+    if (delegations.owns(tag)) return delegations.intent(tx, tag, id, event);
     if (changes.owns(tag)) return changes.intent(tx, tag, id, event);
     if (!scoped(&tx.state, "chat:write")) return receipt(tx, id, "failed", failure("insufficient_scope", "This phone can't change companions on this host."));
     if (!s.view.supported) return receipt(tx, id, "failed", failure("unsupported", "Update verde on the computer to use companions."));
@@ -482,6 +489,8 @@ pub fn pump(tx: *h.Transaction) E!void {
             // A side-panel read.
         } else if (try rules.result(tx, result)) {
             // A rules/commitments read or write.
+        } else if (try delegations.result(tx, result)) {
+            // A "let <companion> decide" preference or its log.
         } else if (try changes.result(tx, result)) {
             // A change-chip detail read (R10).
         } else for (s.ops, 0..) |op, i| if (op.rpc_id == result.id) {
@@ -498,6 +507,7 @@ pub fn pump(tx: *h.Transaction) E!void {
     try relistIfDirty(tx);
     try panels.relistIfDirty(tx);
     try rules.relistIfDirty(tx);
+    try delegations.relistIfDirty(tx);
     settleBrainSwitch(tx);
 }
 
@@ -534,6 +544,7 @@ pub fn topicChanged(tx: *h.Transaction) void {
     s.crew_dirty = true;
     panels.topicChanged(tx);
     rules.topicChanged(tx);
+    delegations.topicChanged(tx);
     changes.topicChanged(tx);
 }
 
@@ -570,7 +581,11 @@ pub fn crewChanged(tx: *h.Transaction) void {
 /// changed, reset the revision floor so a fresh store can replace the old list.
 pub fn onReconnect(tx: *h.Transaction, instance_changed: bool) void {
     const s = &tx.state.companion;
-    if (instance_changed) s.view.revision = 0;
+    if (instance_changed) {
+        s.view.revision = 0;
+        // It may have been updated.
+        s.delegations.refused = false;
+    }
     if (s.view.loaded) topicChanged(tx);
 }
 
@@ -588,7 +603,7 @@ pub fn observe(tx: *h.Transaction) void {
         (tx.state.rpc.phase == .ready and !scoped(&tx.state, "chat:read"));
     if (!revoked) return;
     const s = &tx.state.companion;
-    if (s.view.loaded or s.view.companions.len > 0 or s.view.crew.links.len > 0 or panels.active(s) or rules.active(s) or changes.active(s) or s.list_id != null or s.ops.len > 0 or s.crew_id != null or s.saves.len > 0 or s.dirty) {
+    if (s.view.loaded or s.view.companions.len > 0 or s.view.crew.links.len > 0 or panels.active(s) or rules.active(s) or delegations.active(s) or changes.active(s) or s.list_id != null or s.ops.len > 0 or s.crew_id != null or s.saves.len > 0 or s.dirty) {
         tx.state.companion = .{};
         tx.changed = true;
     }
@@ -597,6 +612,7 @@ pub fn observe(tx: *h.Transaction) void {
 pub fn query(a: A, state: *const h.State, selector: []const u8) E!?V {
     if (try panels.query(a, state, selector)) |view| return view;
     if (try rules.query(a, state, selector)) |view| return view;
+    if (try delegations.query(a, state, selector)) |view| return view;
     if (try changes.query(a, state, selector)) |view| return view;
     if (eq(selector, "companion_catalog")) return try h.parseLimit(a, try h.encode(a, catalog), h.MAX_HTTP_INPUT);
     if (!eq(selector, "companion")) return null;
@@ -621,6 +637,7 @@ pub fn scopes(a: A, before: *const h.State, after: *const h.State, host_changed:
     if (host_changed or !clone.equal(View, before.companion.view, after.companion.view)) try add([]const u8, a, &out, "companion");
     try panels.scopes(a, before, after, host_changed, &out);
     try rules.scopes(a, before, after, host_changed, &out);
+    try delegations.scopes(a, before, after, host_changed, &out);
     try changes.scopes(a, before, after, host_changed, &out);
     return out;
 }
@@ -962,6 +979,7 @@ pub fn parseCompanion(a: A, v: V, workspace_id: []const u8) E!?Companion {
         .updated_at_ms = p.num(p.get(v, "updated_at_ms")) orelse 0,
         .lead = p.yes(p.get(v, "lead")),
         .needs_you = @max(0, p.num(p.get(v, "needs_you")) orelse 0),
+        .questions_open = @max(0, p.num(p.get(v, "questions_open")) orelse 0),
         .routines_freely = p.yes(p.get(v, "routines_freely")),
         .effort = p.s(v, "effort"),
         .speed = speedShown(p.s(v, "speed")),

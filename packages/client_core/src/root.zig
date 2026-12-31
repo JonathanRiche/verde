@@ -163,6 +163,7 @@ test {
     _ = @import("terminal_test.zig");
     _ = @import("chat_test.zig");
     _ = @import("chat_find.zig");
+    _ = @import("delegation_event.zig");
     _ = @import("subagent.zig");
     _ = @import("manage_test.zig");
     _ = @import("git_changes_test.zig");

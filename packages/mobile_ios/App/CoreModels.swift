@@ -709,6 +709,56 @@ extension ChatSkillUse {
     }
 }
 
+struct ChatSystemEvent: Codable, Equatable {
+    var `kind`: String = ""
+    var `decision_id`: String = ""
+    var `companion_id`: String = ""
+    var `companion_name`: String = ""
+    var `topic`: String? = nil
+    var `state`: String = ""
+}
+
+extension ChatSystemEvent {
+    private enum CodingKeys: String, CodingKey {
+        case `kind`
+        case `decision_id`
+        case `companion_id`
+        case `companion_name`
+        case `topic`
+        case `state`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`kind`) { self.`kind` = "" } else {
+        self.`kind` = try c.decode(String.self, forKey: .`kind`)
+        }
+        if !c.contains(.`decision_id`) { self.`decision_id` = "" } else {
+        self.`decision_id` = try c.decode(String.self, forKey: .`decision_id`)
+        }
+        if !c.contains(.`companion_id`) { self.`companion_id` = "" } else {
+        self.`companion_id` = try c.decode(String.self, forKey: .`companion_id`)
+        }
+        if !c.contains(.`companion_name`) { self.`companion_name` = "" } else {
+        self.`companion_name` = try c.decode(String.self, forKey: .`companion_name`)
+        }
+        if !c.contains(.`topic`) { self.`topic` = nil } else {
+        self.`topic` = try c.decodeIfPresent(String.self, forKey: .`topic`)
+        }
+        if !c.contains(.`state`) { self.`state` = "" } else {
+        self.`state` = try c.decode(String.self, forKey: .`state`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`kind`, forKey: .`kind`)
+        try c.encode(self.`decision_id`, forKey: .`decision_id`)
+        try c.encode(self.`companion_id`, forKey: .`companion_id`)
+        try c.encode(self.`companion_name`, forKey: .`companion_name`)
+        try c.encode(self.`topic`, forKey: .`topic`)
+        try c.encode(self.`state`, forKey: .`state`)
+    }
+}
+
 struct ChatRowCrewExchange: Codable, Equatable {
     var `id`: String
     var `name`: String = ""
@@ -757,6 +807,7 @@ struct ChatRow: Codable, Equatable {
     var `reply_to`: ChatReplyTo? = nil
     var `skill_uses`: [ChatSkillUse] = []
     var `crew_exchange`: ChatRowCrewExchange? = nil
+    var `system_event`: ChatSystemEvent? = nil
 }
 
 extension ChatRow {
@@ -778,6 +829,7 @@ extension ChatRow {
         case `reply_to`
         case `skill_uses`
         case `crew_exchange`
+        case `system_event`
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -826,6 +878,9 @@ extension ChatRow {
         if !c.contains(.`crew_exchange`) { self.`crew_exchange` = nil } else {
         self.`crew_exchange` = try c.decodeIfPresent(ChatRowCrewExchange.self, forKey: .`crew_exchange`)
         }
+        if !c.contains(.`system_event`) { self.`system_event` = nil } else {
+        self.`system_event` = try c.decodeIfPresent(ChatSystemEvent.self, forKey: .`system_event`)
+        }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -846,6 +901,7 @@ extension ChatRow {
         try c.encode(self.`reply_to`, forKey: .`reply_to`)
         try c.encode(self.`skill_uses`, forKey: .`skill_uses`)
         try c.encode(self.`crew_exchange`, forKey: .`crew_exchange`)
+        try c.encode(self.`system_event`, forKey: .`system_event`)
     }
 }
 
@@ -2578,6 +2634,10 @@ enum Event: Codable {
     case `companion_commitments_load`(EventCompanionCommitmentsLoad)
     case `companion_change_load`(EventCompanionChangeLoad)
     case `companion_commitment_update`(EventCompanionCommitmentUpdate)
+    case `companion_delegations`(EventCompanionDelegations)
+    case `companion_delegation_upsert`(EventCompanionDelegationUpsert)
+    case `companion_delegation_delete`(EventCompanionDelegationDelete)
+    case `companion_decision_audit`(EventCompanionDecisionAudit)
     case `voice_providers_refresh`(EventVoiceProvidersRefresh)
     case `voice_provider_configure`(EventVoiceProviderConfigure)
     case `voice_request_submit`(EventVoiceRequestSubmit)
@@ -2741,6 +2801,10 @@ enum Event: Codable {
         case "companion_commitments_load": self = .`companion_commitments_load`(try EventCompanionCommitmentsLoad(from: decoder))
         case "companion_change_load": self = .`companion_change_load`(try EventCompanionChangeLoad(from: decoder))
         case "companion_commitment_update": self = .`companion_commitment_update`(try EventCompanionCommitmentUpdate(from: decoder))
+        case "companion_delegations": self = .`companion_delegations`(try EventCompanionDelegations(from: decoder))
+        case "companion_delegation_upsert": self = .`companion_delegation_upsert`(try EventCompanionDelegationUpsert(from: decoder))
+        case "companion_delegation_delete": self = .`companion_delegation_delete`(try EventCompanionDelegationDelete(from: decoder))
+        case "companion_decision_audit": self = .`companion_decision_audit`(try EventCompanionDecisionAudit(from: decoder))
         case "voice_providers_refresh": self = .`voice_providers_refresh`(try EventVoiceProvidersRefresh(from: decoder))
         case "voice_provider_configure": self = .`voice_provider_configure`(try EventVoiceProviderConfigure(from: decoder))
         case "voice_request_submit": self = .`voice_request_submit`(try EventVoiceRequestSubmit(from: decoder))
@@ -2905,6 +2969,10 @@ enum Event: Codable {
         case .`companion_commitments_load`(let value): try value.encode(to: encoder)
         case .`companion_change_load`(let value): try value.encode(to: encoder)
         case .`companion_commitment_update`(let value): try value.encode(to: encoder)
+        case .`companion_delegations`(let value): try value.encode(to: encoder)
+        case .`companion_delegation_upsert`(let value): try value.encode(to: encoder)
+        case .`companion_delegation_delete`(let value): try value.encode(to: encoder)
+        case .`companion_decision_audit`(let value): try value.encode(to: encoder)
         case .`voice_providers_refresh`(let value): try value.encode(to: encoder)
         case .`voice_provider_configure`(let value): try value.encode(to: encoder)
         case .`voice_request_submit`(let value): try value.encode(to: encoder)
@@ -2983,6 +3051,7 @@ struct EventQuestionAnswer: Codable {
     var `id`: String
     var `answers`: [QuestionResponse]
     var `action`: String? = nil
+    var `remember`: QuestionRemember? = nil
 }
 
 extension EventQuestionAnswer {
@@ -2994,6 +3063,7 @@ extension EventQuestionAnswer {
         case `id`
         case `answers`
         case `action`
+        case `remember`
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -3008,6 +3078,9 @@ extension EventQuestionAnswer {
         if !c.contains(.`action`) { self.`action` = nil } else {
         self.`action` = try c.decodeIfPresent(String.self, forKey: .`action`)
         }
+        if !c.contains(.`remember`) { self.`remember` = nil } else {
+        self.`remember` = try c.decodeIfPresent(QuestionRemember.self, forKey: .`remember`)
+        }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -3018,6 +3091,7 @@ extension EventQuestionAnswer {
         try c.encode(self.`id`, forKey: .`id`)
         try c.encode(self.`answers`, forKey: .`answers`)
         try c.encode(self.`action`, forKey: .`action`)
+        try c.encode(self.`remember`, forKey: .`remember`)
         var tag = encoder.container(keyedBy: ModelDiscriminator.self)
         try tag.encode("question_answer", forKey: .type)
     }
@@ -9128,6 +9202,222 @@ extension EventCompanionCommitmentUpdate {
     }
 }
 
+struct EventCompanionDelegations: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `intent_id`: String
+    var `companion_id`: String? = nil
+}
+
+extension EventCompanionDelegations {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `intent_id`
+        case `companion_id`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
+        if !c.contains(.`companion_id`) { self.`companion_id` = nil } else {
+        self.`companion_id` = try c.decodeIfPresent(String.self, forKey: .`companion_id`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`intent_id`, forKey: .`intent_id`)
+        try c.encode(self.`companion_id`, forKey: .`companion_id`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("companion_delegations", forKey: .type)
+    }
+}
+
+struct EventCompanionDelegationUpsert: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `intent_id`: String
+    var `companion_id`: String
+    var `id`: String? = nil
+    var `runtime_id`: String? = nil
+    var `workspace_id`: String
+    var `decision_type`: String
+    var `label`: String? = nil
+    var `enabled`: Bool? = nil
+    var `revision`: Int64? = nil
+}
+
+extension EventCompanionDelegationUpsert {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `intent_id`
+        case `companion_id`
+        case `id`
+        case `runtime_id`
+        case `workspace_id`
+        case `decision_type`
+        case `label`
+        case `enabled`
+        case `revision`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
+        self.`companion_id` = try c.decode(String.self, forKey: .`companion_id`)
+        if !c.contains(.`id`) { self.`id` = nil } else {
+        self.`id` = try c.decodeIfPresent(String.self, forKey: .`id`)
+        }
+        if !c.contains(.`runtime_id`) { self.`runtime_id` = nil } else {
+        self.`runtime_id` = try c.decodeIfPresent(String.self, forKey: .`runtime_id`)
+        }
+        self.`workspace_id` = try c.decode(String.self, forKey: .`workspace_id`)
+        self.`decision_type` = try c.decode(String.self, forKey: .`decision_type`)
+        if !c.contains(.`label`) { self.`label` = nil } else {
+        self.`label` = try c.decodeIfPresent(String.self, forKey: .`label`)
+        }
+        if !c.contains(.`enabled`) { self.`enabled` = nil } else {
+        self.`enabled` = try c.decodeIfPresent(Bool.self, forKey: .`enabled`)
+        }
+        if !c.contains(.`revision`) { self.`revision` = nil } else {
+        self.`revision` = try c.decodeIfPresent(Int64.self, forKey: .`revision`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`intent_id`, forKey: .`intent_id`)
+        try c.encode(self.`companion_id`, forKey: .`companion_id`)
+        try c.encode(self.`id`, forKey: .`id`)
+        try c.encode(self.`runtime_id`, forKey: .`runtime_id`)
+        try c.encode(self.`workspace_id`, forKey: .`workspace_id`)
+        try c.encode(self.`decision_type`, forKey: .`decision_type`)
+        try c.encode(self.`label`, forKey: .`label`)
+        try c.encode(self.`enabled`, forKey: .`enabled`)
+        try c.encode(self.`revision`, forKey: .`revision`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("companion_delegation_upsert", forKey: .type)
+    }
+}
+
+struct EventCompanionDelegationDelete: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `intent_id`: String
+    var `companion_id`: String
+    var `id`: String
+}
+
+extension EventCompanionDelegationDelete {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `intent_id`
+        case `companion_id`
+        case `id`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
+        self.`companion_id` = try c.decode(String.self, forKey: .`companion_id`)
+        self.`id` = try c.decode(String.self, forKey: .`id`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`intent_id`, forKey: .`intent_id`)
+        try c.encode(self.`companion_id`, forKey: .`companion_id`)
+        try c.encode(self.`id`, forKey: .`id`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("companion_delegation_delete", forKey: .type)
+    }
+}
+
+struct EventCompanionDecisionAudit: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `intent_id`: String
+    var `companion_id`: String? = nil
+    var `before_ms`: Int64? = nil
+    var `before_id`: String? = nil
+    var `limit`: UInt32? = nil
+}
+
+extension EventCompanionDecisionAudit {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `intent_id`
+        case `companion_id`
+        case `before_ms`
+        case `before_id`
+        case `limit`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
+        if !c.contains(.`companion_id`) { self.`companion_id` = nil } else {
+        self.`companion_id` = try c.decodeIfPresent(String.self, forKey: .`companion_id`)
+        }
+        if !c.contains(.`before_ms`) { self.`before_ms` = nil } else {
+        self.`before_ms` = try c.decodeIfPresent(Int64.self, forKey: .`before_ms`)
+        }
+        if !c.contains(.`before_id`) { self.`before_id` = nil } else {
+        self.`before_id` = try c.decodeIfPresent(String.self, forKey: .`before_id`)
+        }
+        if !c.contains(.`limit`) { self.`limit` = nil } else {
+        self.`limit` = try c.decodeIfPresent(UInt32.self, forKey: .`limit`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`intent_id`, forKey: .`intent_id`)
+        try c.encode(self.`companion_id`, forKey: .`companion_id`)
+        try c.encode(self.`before_ms`, forKey: .`before_ms`)
+        try c.encode(self.`before_id`, forKey: .`before_id`)
+        try c.encode(self.`limit`, forKey: .`limit`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("companion_decision_audit", forKey: .type)
+    }
+}
+
 struct EventVoiceProvidersRefresh: Codable {
     var `api_version`: UInt32 = 1
     var `now_ms`: Int64
@@ -13179,6 +13469,34 @@ extension QuestionResponse {
     }
 }
 
+struct QuestionRemember: Codable {
+    var `runtime_id`: String = ""
+    var `workspace_id`: String
+    var `decision_type`: String
+}
+
+extension QuestionRemember {
+    private enum CodingKeys: String, CodingKey {
+        case `runtime_id`
+        case `workspace_id`
+        case `decision_type`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`runtime_id`) { self.`runtime_id` = "" } else {
+        self.`runtime_id` = try c.decode(String.self, forKey: .`runtime_id`)
+        }
+        self.`workspace_id` = try c.decode(String.self, forKey: .`workspace_id`)
+        self.`decision_type` = try c.decode(String.self, forKey: .`decision_type`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`runtime_id`, forKey: .`runtime_id`)
+        try c.encode(self.`workspace_id`, forKey: .`workspace_id`)
+        try c.encode(self.`decision_type`, forKey: .`decision_type`)
+    }
+}
+
 struct PushQuickAnswer: Codable {
     var `id`: String
     var `option_id`: String
@@ -16843,6 +17161,7 @@ struct CompanionEntry: Codable {
     var `updated_at_ms`: Int64 = 0
     var `lead`: Bool = false
     var `needs_you`: Int64 = 0
+    var `questions_open`: Int64 = 0
     var `routines_freely`: Bool = false
     var `effort`: String = ""
     var `speed`: String = ""
@@ -16869,6 +17188,7 @@ extension CompanionEntry {
         case `updated_at_ms`
         case `lead`
         case `needs_you`
+        case `questions_open`
         case `routines_freely`
         case `effort`
         case `speed`
@@ -16928,6 +17248,9 @@ extension CompanionEntry {
         if !c.contains(.`needs_you`) { self.`needs_you` = 0 } else {
         self.`needs_you` = try c.decode(Int64.self, forKey: .`needs_you`)
         }
+        if !c.contains(.`questions_open`) { self.`questions_open` = 0 } else {
+        self.`questions_open` = try c.decode(Int64.self, forKey: .`questions_open`)
+        }
         if !c.contains(.`routines_freely`) { self.`routines_freely` = false } else {
         self.`routines_freely` = try c.decode(Bool.self, forKey: .`routines_freely`)
         }
@@ -16961,6 +17284,7 @@ extension CompanionEntry {
         try c.encode(self.`updated_at_ms`, forKey: .`updated_at_ms`)
         try c.encode(self.`lead`, forKey: .`lead`)
         try c.encode(self.`needs_you`, forKey: .`needs_you`)
+        try c.encode(self.`questions_open`, forKey: .`questions_open`)
         try c.encode(self.`routines_freely`, forKey: .`routines_freely`)
         try c.encode(self.`effort`, forKey: .`effort`)
         try c.encode(self.`speed`, forKey: .`speed`)
@@ -18478,12 +18802,57 @@ extension CompanionNeedsYouCard {
     }
 }
 
+struct CompanionNeedsYouCounts: Codable {
+    var `approvals`: Int64 = 0
+    var `requests`: Int64 = 0
+    var `decisions`: Int64 = 0
+    var `questions`: Int64 = 0
+    var `total`: Int64 = 0
+}
+
+extension CompanionNeedsYouCounts {
+    private enum CodingKeys: String, CodingKey {
+        case `approvals`
+        case `requests`
+        case `decisions`
+        case `questions`
+        case `total`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`approvals`) { self.`approvals` = 0 } else {
+        self.`approvals` = try c.decode(Int64.self, forKey: .`approvals`)
+        }
+        if !c.contains(.`requests`) { self.`requests` = 0 } else {
+        self.`requests` = try c.decode(Int64.self, forKey: .`requests`)
+        }
+        if !c.contains(.`decisions`) { self.`decisions` = 0 } else {
+        self.`decisions` = try c.decode(Int64.self, forKey: .`decisions`)
+        }
+        if !c.contains(.`questions`) { self.`questions` = 0 } else {
+        self.`questions` = try c.decode(Int64.self, forKey: .`questions`)
+        }
+        if !c.contains(.`total`) { self.`total` = 0 } else {
+        self.`total` = try c.decode(Int64.self, forKey: .`total`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`approvals`, forKey: .`approvals`)
+        try c.encode(self.`requests`, forKey: .`requests`)
+        try c.encode(self.`decisions`, forKey: .`decisions`)
+        try c.encode(self.`questions`, forKey: .`questions`)
+        try c.encode(self.`total`, forKey: .`total`)
+    }
+}
+
 struct CompanionNeedsYouView: Codable {
     var `companion_id`: String? = nil
     var `loaded`: Bool = false
     var `loading`: Bool = false
     var `cards`: [CompanionNeedsYouCard] = []
     var `error`: LocalError? = nil
+    var `counts`: CompanionNeedsYouCounts? = nil
 }
 
 extension CompanionNeedsYouView {
@@ -18493,6 +18862,7 @@ extension CompanionNeedsYouView {
         case `loading`
         case `cards`
         case `error`
+        case `counts`
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -18511,6 +18881,9 @@ extension CompanionNeedsYouView {
         if !c.contains(.`error`) { self.`error` = nil } else {
         self.`error` = try c.decodeIfPresent(LocalError.self, forKey: .`error`)
         }
+        if !c.contains(.`counts`) { self.`counts` = nil } else {
+        self.`counts` = try c.decodeIfPresent(CompanionNeedsYouCounts.self, forKey: .`counts`)
+        }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -18519,6 +18892,7 @@ extension CompanionNeedsYouView {
         try c.encode(self.`loading`, forKey: .`loading`)
         try c.encode(self.`cards`, forKey: .`cards`)
         try c.encode(self.`error`, forKey: .`error`)
+        try c.encode(self.`counts`, forKey: .`counts`)
     }
 }
 
@@ -19173,6 +19547,370 @@ extension CompanionCommitmentsQuery {
         self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
         self.`revision` = try c.decode(String.self, forKey: .`revision`)
         self.`data` = try c.decodeIfPresent(CompanionCommitmentsView.self, forKey: .`data`)
+        self.`error` = try c.decodeIfPresent(LocalError.self, forKey: .`error`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`revision`, forKey: .`revision`)
+        try c.encode(self.`data`, forKey: .`data`)
+        try c.encode(self.`error`, forKey: .`error`)
+    }
+}
+
+struct CompanionDelegation: Codable {
+    var `id`: String
+    var `companion_id`: String = ""
+    var `runtime_id`: String = ""
+    var `workspace_id`: String = ""
+    var `workspace_label`: String = ""
+    var `decision_type`: String = ""
+    var `label`: String = ""
+    var `enabled`: Bool = true
+    var `revision`: Int64 = 1
+    var `source_decision_id`: String = ""
+    var `created_at_ms`: Int64 = 0
+    var `updated_at_ms`: Int64 = 0
+    var `pending`: Bool = false
+}
+
+extension CompanionDelegation {
+    private enum CodingKeys: String, CodingKey {
+        case `id`
+        case `companion_id`
+        case `runtime_id`
+        case `workspace_id`
+        case `workspace_label`
+        case `decision_type`
+        case `label`
+        case `enabled`
+        case `revision`
+        case `source_decision_id`
+        case `created_at_ms`
+        case `updated_at_ms`
+        case `pending`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`id` = try c.decode(String.self, forKey: .`id`)
+        if !c.contains(.`companion_id`) { self.`companion_id` = "" } else {
+        self.`companion_id` = try c.decode(String.self, forKey: .`companion_id`)
+        }
+        if !c.contains(.`runtime_id`) { self.`runtime_id` = "" } else {
+        self.`runtime_id` = try c.decode(String.self, forKey: .`runtime_id`)
+        }
+        if !c.contains(.`workspace_id`) { self.`workspace_id` = "" } else {
+        self.`workspace_id` = try c.decode(String.self, forKey: .`workspace_id`)
+        }
+        if !c.contains(.`workspace_label`) { self.`workspace_label` = "" } else {
+        self.`workspace_label` = try c.decode(String.self, forKey: .`workspace_label`)
+        }
+        if !c.contains(.`decision_type`) { self.`decision_type` = "" } else {
+        self.`decision_type` = try c.decode(String.self, forKey: .`decision_type`)
+        }
+        if !c.contains(.`label`) { self.`label` = "" } else {
+        self.`label` = try c.decode(String.self, forKey: .`label`)
+        }
+        if !c.contains(.`enabled`) { self.`enabled` = true } else {
+        self.`enabled` = try c.decode(Bool.self, forKey: .`enabled`)
+        }
+        if !c.contains(.`revision`) { self.`revision` = 1 } else {
+        self.`revision` = try c.decode(Int64.self, forKey: .`revision`)
+        }
+        if !c.contains(.`source_decision_id`) { self.`source_decision_id` = "" } else {
+        self.`source_decision_id` = try c.decode(String.self, forKey: .`source_decision_id`)
+        }
+        if !c.contains(.`created_at_ms`) { self.`created_at_ms` = 0 } else {
+        self.`created_at_ms` = try c.decode(Int64.self, forKey: .`created_at_ms`)
+        }
+        if !c.contains(.`updated_at_ms`) { self.`updated_at_ms` = 0 } else {
+        self.`updated_at_ms` = try c.decode(Int64.self, forKey: .`updated_at_ms`)
+        }
+        if !c.contains(.`pending`) { self.`pending` = false } else {
+        self.`pending` = try c.decode(Bool.self, forKey: .`pending`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`id`, forKey: .`id`)
+        try c.encode(self.`companion_id`, forKey: .`companion_id`)
+        try c.encode(self.`runtime_id`, forKey: .`runtime_id`)
+        try c.encode(self.`workspace_id`, forKey: .`workspace_id`)
+        try c.encode(self.`workspace_label`, forKey: .`workspace_label`)
+        try c.encode(self.`decision_type`, forKey: .`decision_type`)
+        try c.encode(self.`label`, forKey: .`label`)
+        try c.encode(self.`enabled`, forKey: .`enabled`)
+        try c.encode(self.`revision`, forKey: .`revision`)
+        try c.encode(self.`source_decision_id`, forKey: .`source_decision_id`)
+        try c.encode(self.`created_at_ms`, forKey: .`created_at_ms`)
+        try c.encode(self.`updated_at_ms`, forKey: .`updated_at_ms`)
+        try c.encode(self.`pending`, forKey: .`pending`)
+    }
+}
+
+struct CompanionDelegationsView: Codable {
+    var `companion_id`: String? = nil
+    var `loaded`: Bool = false
+    var `loading`: Bool = false
+    var `supported`: Bool = false
+    var `items`: [CompanionDelegation] = []
+    var `busy_ids`: [String] = []
+    var `error`: LocalError? = nil
+}
+
+extension CompanionDelegationsView {
+    private enum CodingKeys: String, CodingKey {
+        case `companion_id`
+        case `loaded`
+        case `loading`
+        case `supported`
+        case `items`
+        case `busy_ids`
+        case `error`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`companion_id`) { self.`companion_id` = nil } else {
+        self.`companion_id` = try c.decodeIfPresent(String.self, forKey: .`companion_id`)
+        }
+        if !c.contains(.`loaded`) { self.`loaded` = false } else {
+        self.`loaded` = try c.decode(Bool.self, forKey: .`loaded`)
+        }
+        if !c.contains(.`loading`) { self.`loading` = false } else {
+        self.`loading` = try c.decode(Bool.self, forKey: .`loading`)
+        }
+        if !c.contains(.`supported`) { self.`supported` = false } else {
+        self.`supported` = try c.decode(Bool.self, forKey: .`supported`)
+        }
+        if !c.contains(.`items`) { self.`items` = [] } else {
+        self.`items` = try c.decode([CompanionDelegation].self, forKey: .`items`)
+        }
+        if !c.contains(.`busy_ids`) { self.`busy_ids` = [] } else {
+        self.`busy_ids` = try c.decode([String].self, forKey: .`busy_ids`)
+        }
+        if !c.contains(.`error`) { self.`error` = nil } else {
+        self.`error` = try c.decodeIfPresent(LocalError.self, forKey: .`error`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`companion_id`, forKey: .`companion_id`)
+        try c.encode(self.`loaded`, forKey: .`loaded`)
+        try c.encode(self.`loading`, forKey: .`loading`)
+        try c.encode(self.`supported`, forKey: .`supported`)
+        try c.encode(self.`items`, forKey: .`items`)
+        try c.encode(self.`busy_ids`, forKey: .`busy_ids`)
+        try c.encode(self.`error`, forKey: .`error`)
+    }
+}
+
+struct CompanionDelegationsQuery: Codable {
+    var `api_version`: UInt32
+    var `revision`: String
+    var `data`: CompanionDelegationsView?
+    var `error`: LocalError?
+}
+
+extension CompanionDelegationsQuery {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `revision`
+        case `data`
+        case `error`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        self.`revision` = try c.decode(String.self, forKey: .`revision`)
+        self.`data` = try c.decodeIfPresent(CompanionDelegationsView.self, forKey: .`data`)
+        self.`error` = try c.decodeIfPresent(LocalError.self, forKey: .`error`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`revision`, forKey: .`revision`)
+        try c.encode(self.`data`, forKey: .`data`)
+        try c.encode(self.`error`, forKey: .`error`)
+    }
+}
+
+struct CompanionDecisionAuditItem: Codable {
+    var `id`: String
+    var `companion_id`: String = ""
+    var `event`: String = ""
+    var `runtime_id`: String = ""
+    var `workspace_id`: String = ""
+    var `workspace_label`: String = ""
+    var `decision_type`: String = ""
+    var `delegation_id`: String = ""
+    var `decision_id`: String = ""
+    var `title`: String = ""
+    var `summary`: String = ""
+    var `reason`: String = ""
+    var `source_thread_id`: String = ""
+    var `source_message_id`: String = ""
+    var `created_at_ms`: Int64 = 0
+}
+
+extension CompanionDecisionAuditItem {
+    private enum CodingKeys: String, CodingKey {
+        case `id`
+        case `companion_id`
+        case `event`
+        case `runtime_id`
+        case `workspace_id`
+        case `workspace_label`
+        case `decision_type`
+        case `delegation_id`
+        case `decision_id`
+        case `title`
+        case `summary`
+        case `reason`
+        case `source_thread_id`
+        case `source_message_id`
+        case `created_at_ms`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`id` = try c.decode(String.self, forKey: .`id`)
+        if !c.contains(.`companion_id`) { self.`companion_id` = "" } else {
+        self.`companion_id` = try c.decode(String.self, forKey: .`companion_id`)
+        }
+        if !c.contains(.`event`) { self.`event` = "" } else {
+        self.`event` = try c.decode(String.self, forKey: .`event`)
+        }
+        if !c.contains(.`runtime_id`) { self.`runtime_id` = "" } else {
+        self.`runtime_id` = try c.decode(String.self, forKey: .`runtime_id`)
+        }
+        if !c.contains(.`workspace_id`) { self.`workspace_id` = "" } else {
+        self.`workspace_id` = try c.decode(String.self, forKey: .`workspace_id`)
+        }
+        if !c.contains(.`workspace_label`) { self.`workspace_label` = "" } else {
+        self.`workspace_label` = try c.decode(String.self, forKey: .`workspace_label`)
+        }
+        if !c.contains(.`decision_type`) { self.`decision_type` = "" } else {
+        self.`decision_type` = try c.decode(String.self, forKey: .`decision_type`)
+        }
+        if !c.contains(.`delegation_id`) { self.`delegation_id` = "" } else {
+        self.`delegation_id` = try c.decode(String.self, forKey: .`delegation_id`)
+        }
+        if !c.contains(.`decision_id`) { self.`decision_id` = "" } else {
+        self.`decision_id` = try c.decode(String.self, forKey: .`decision_id`)
+        }
+        if !c.contains(.`title`) { self.`title` = "" } else {
+        self.`title` = try c.decode(String.self, forKey: .`title`)
+        }
+        if !c.contains(.`summary`) { self.`summary` = "" } else {
+        self.`summary` = try c.decode(String.self, forKey: .`summary`)
+        }
+        if !c.contains(.`reason`) { self.`reason` = "" } else {
+        self.`reason` = try c.decode(String.self, forKey: .`reason`)
+        }
+        if !c.contains(.`source_thread_id`) { self.`source_thread_id` = "" } else {
+        self.`source_thread_id` = try c.decode(String.self, forKey: .`source_thread_id`)
+        }
+        if !c.contains(.`source_message_id`) { self.`source_message_id` = "" } else {
+        self.`source_message_id` = try c.decode(String.self, forKey: .`source_message_id`)
+        }
+        if !c.contains(.`created_at_ms`) { self.`created_at_ms` = 0 } else {
+        self.`created_at_ms` = try c.decode(Int64.self, forKey: .`created_at_ms`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`id`, forKey: .`id`)
+        try c.encode(self.`companion_id`, forKey: .`companion_id`)
+        try c.encode(self.`event`, forKey: .`event`)
+        try c.encode(self.`runtime_id`, forKey: .`runtime_id`)
+        try c.encode(self.`workspace_id`, forKey: .`workspace_id`)
+        try c.encode(self.`workspace_label`, forKey: .`workspace_label`)
+        try c.encode(self.`decision_type`, forKey: .`decision_type`)
+        try c.encode(self.`delegation_id`, forKey: .`delegation_id`)
+        try c.encode(self.`decision_id`, forKey: .`decision_id`)
+        try c.encode(self.`title`, forKey: .`title`)
+        try c.encode(self.`summary`, forKey: .`summary`)
+        try c.encode(self.`reason`, forKey: .`reason`)
+        try c.encode(self.`source_thread_id`, forKey: .`source_thread_id`)
+        try c.encode(self.`source_message_id`, forKey: .`source_message_id`)
+        try c.encode(self.`created_at_ms`, forKey: .`created_at_ms`)
+    }
+}
+
+struct CompanionDecisionAuditView: Codable {
+    var `companion_id`: String? = nil
+    var `loaded`: Bool = false
+    var `loading`: Bool = false
+    var `supported`: Bool = false
+    var `has_more`: Bool = false
+    var `items`: [CompanionDecisionAuditItem] = []
+    var `error`: LocalError? = nil
+}
+
+extension CompanionDecisionAuditView {
+    private enum CodingKeys: String, CodingKey {
+        case `companion_id`
+        case `loaded`
+        case `loading`
+        case `supported`
+        case `has_more`
+        case `items`
+        case `error`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`companion_id`) { self.`companion_id` = nil } else {
+        self.`companion_id` = try c.decodeIfPresent(String.self, forKey: .`companion_id`)
+        }
+        if !c.contains(.`loaded`) { self.`loaded` = false } else {
+        self.`loaded` = try c.decode(Bool.self, forKey: .`loaded`)
+        }
+        if !c.contains(.`loading`) { self.`loading` = false } else {
+        self.`loading` = try c.decode(Bool.self, forKey: .`loading`)
+        }
+        if !c.contains(.`supported`) { self.`supported` = false } else {
+        self.`supported` = try c.decode(Bool.self, forKey: .`supported`)
+        }
+        if !c.contains(.`has_more`) { self.`has_more` = false } else {
+        self.`has_more` = try c.decode(Bool.self, forKey: .`has_more`)
+        }
+        if !c.contains(.`items`) { self.`items` = [] } else {
+        self.`items` = try c.decode([CompanionDecisionAuditItem].self, forKey: .`items`)
+        }
+        if !c.contains(.`error`) { self.`error` = nil } else {
+        self.`error` = try c.decodeIfPresent(LocalError.self, forKey: .`error`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`companion_id`, forKey: .`companion_id`)
+        try c.encode(self.`loaded`, forKey: .`loaded`)
+        try c.encode(self.`loading`, forKey: .`loading`)
+        try c.encode(self.`supported`, forKey: .`supported`)
+        try c.encode(self.`has_more`, forKey: .`has_more`)
+        try c.encode(self.`items`, forKey: .`items`)
+        try c.encode(self.`error`, forKey: .`error`)
+    }
+}
+
+struct CompanionDecisionAuditQuery: Codable {
+    var `api_version`: UInt32
+    var `revision`: String
+    var `data`: CompanionDecisionAuditView?
+    var `error`: LocalError?
+}
+
+extension CompanionDecisionAuditQuery {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `revision`
+        case `data`
+        case `error`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        self.`revision` = try c.decode(String.self, forKey: .`revision`)
+        self.`data` = try c.decodeIfPresent(CompanionDecisionAuditView.self, forKey: .`data`)
         self.`error` = try c.decodeIfPresent(LocalError.self, forKey: .`error`)
     }
     func encode(to encoder: Encoder) throws {

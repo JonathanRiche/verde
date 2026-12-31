@@ -8,6 +8,7 @@ const m = models;
 const c = @import("chat_catalogs.zig");
 const chat_find = @import("chat_find.zig");
 const chat_index = @import("chat_index.zig");
+const delegation_event = @import("delegation_event.zig");
 const store = @import("headless").store_protocol;
 const apply = @import("verde_remote").transcript_apply;
 const wire = @import("wire.zig");
@@ -127,7 +128,7 @@ pub const Thread = struct {
     tail_sent_ms: i64 = 0,
     @"error": ?h.LocalError = null,
 };
-pub const QuestionAnswer = struct { id: []const u8, answers: []const wire.QuestionResponse, action: ?[]const u8 = null };
+pub const QuestionAnswer = struct { id: []const u8, answers: []const wire.QuestionResponse, action: ?[]const u8 = null, remember: ?wire.QuestionRemember = null };
 const QuestionResult = struct { intent: []const u8, json: []const u8 };
 pub const State = struct { questions: []const QuestionResult = &.{}, orchestration: []const @import("orchestration.zig").Parent = &.{}, threads: []Thread = &.{}, requests: []const Request = &.{}, client_id: ?[]const u8 = null, generation: u64 = 0, instance_id: ?[]const u8 = null, history: wire.HistoryView = .{ .query = "", .items = &.{}, .next_cursor = null, .loading = false, .@"error" = null }, history_epoch: u64 = 0, history_restarts: u8 = 0, history_workspace: []const u8 = "", history_cursors: []const []const u8 = &.{}, held: bool = false, watch_pending: ?PendingWatch = null, focus_pending: ?PendingWatch = null };
 /// A `chat_watch` for a thread sync does not list yet (see `attachPendingWatch`).
@@ -1134,6 +1135,13 @@ fn questionIntent(tx: *h.Transaction, tag: []const u8, event: V) E!void {
     if (params.action) |action| {
         if (params.answers.len != 0 or !(eq(action, "snooze") or eq(action, "dismiss") or eq(action, "delegate"))) return reject(tx, id, "invalid_params");
     }
+    if (params.remember) |offer| {
+        if (!eq(params.action orelse "", "delegate") or offer.workspace_id.len == 0 or offer.decision_type.len == 0) return reject(tx, id, "invalid_params");
+        // An older host would drop the field and remember nothing.
+        for (tx.state.rpc.runtime_capabilities) |cap| {
+            if (eq(cap, @import("headless").protocol.COMPANION_DELEGATION_CAPABILITY)) break;
+        } else return reject(tx, id, "unsupported");
+    }
     const bytes = std.json.Stringify.valueAlloc(tx.allocator(), params, .{ .emit_null_optional_fields = false }) catch |e| return h.mapError(e);
     try call(tx, 0, .question_answer, "chat.question.answer", try h.parse(tx.allocator(), bytes), true, id);
 }
@@ -1141,7 +1149,13 @@ fn questionIntent(tx: *h.Transaction, tag: []const u8, event: V) E!void {
 fn questionResult(tx: *h.Transaction, request: Request, result: rpc.Result) E!void {
     if (result.@"error") |failure| {
         const uncertain = request.kind == .question_answer and eq(failure.delivery orelse "", "uncertain");
-        return operation(tx, request.intent, if (uncertain) "uncertain" else "failed", failure);
+        var shown = failure;
+        // Nothing was answered: the card stays open with a different offer, or none.
+        if (eq(failure.rpc_code orelse "", "scope_changed")) {
+            shown.code = "scope_changed";
+            shown.message = "What Verde would remember has changed. Check the question again.";
+        }
+        return operation(tx, request.intent, if (uncertain) "uncertain" else "failed", shown);
     }
     const data = result.value orelse .null;
     if (request.kind == .question_list) {
@@ -1915,7 +1929,9 @@ fn messageRow(a: A, message: store.Message, fallback: []const u8, delivery: []co
     for (message.files) |file| try add(m.Attachment, a, &items, .{ .local_id = file.path, .name = if (file.name.len > 0) file.name else baseName(file.path), .mime = file.mime, .byte_size = try decimal(a, file.byte_size), .reference = file.path, .status = "committed", .index = null });
     var uses: []const m.SkillUse = &.{};
     for (message.skill_uses) |use| try add(m.SkillUse, a, &uses, .{ .name = use.name, .path = use.path, .companion_id = use.companion_id, .open = use.open });
-    return .{ .skill_uses = uses, .message_id = if (message.message_id.len > 0) message.message_id else null, .id = if (message.message_id.len > 0) message.message_id else fallback, .role = message.role, .author = message.author, .body = message.body, .delivery = delivery, .created_at_ms = message.created_at_ms, .updated_at_ms = message.updated_at_ms, .attachments = items, .kind = if (message.tool_call_id != null) "tool" else "message", .tool = if (message.tool_call_id) |id| try toolView(a, id, message) else null, .sender = if (message.sender) |s| senderFrom(s.kind, s.companion_id, s.name, s.schedule_id) else null, .crew_exchange = if (message.crew_exchange) |x| crewExchangeFrom(x.id, x.name, x.thread_id) else null };
+    var row: m.Row = .{ .skill_uses = uses, .message_id = if (message.message_id.len > 0) message.message_id else null, .id = if (message.message_id.len > 0) message.message_id else fallback, .role = message.role, .author = message.author, .body = message.body, .delivery = delivery, .created_at_ms = message.created_at_ms, .updated_at_ms = message.updated_at_ms, .attachments = items, .kind = if (message.tool_call_id != null) "tool" else "message", .tool = if (message.tool_call_id) |id| try toolView(a, id, message) else null, .sender = if (message.sender) |s| senderFrom(s.kind, s.companion_id, s.name, s.schedule_id) else null, .crew_exchange = if (message.crew_exchange) |x| crewExchangeFrom(x.id, x.name, x.thread_id) else null };
+    try delegation_event.normalize(a, &row, message.system_event, delegation_event.parse(message.message_id));
+    return row;
 }
 /// R6 `sender` (`{kind, companion_id, name}`) on a stored message, steer event or the tail's
 /// `user_sender`; null when absent (a human row).
@@ -2118,6 +2134,21 @@ fn replyToOf(v: V) ?m.ReplyTo {
     const quote = p.s(v, "quote");
     if (message_id.len == 0 or quote.len == 0) return null;
     return .{ .host_id = if (p.get(v, "host_id") == .string) p.s(v, "host_id") else null, .workspace_id = p.s(v, "workspace_id"), .thread_id = p.s(v, "thread_id"), .message_id = message_id, .quote = quote, .author = p.s(v, "author") };
+}
+/// The live turn's first row: the user's prompt, or the event that stands for Verde's own.
+fn startsTurn(row: m.Row) bool {
+    return row.message_id == null and (eq(row.role, "user") or row.system_event != null);
+}
+/// The live row of a turn Verde started because the user left a decision to a companion. Older
+/// hosts send its instruction as `user_prompt`; it never becomes a row. Null for any other turn.
+fn delegationRow(a: A, turn_id: []const u8, result: V) E!?m.Row {
+    const sent = delegation_event.fromTail(p.get(result, "system_event"));
+    // An older host sends the prompt with the first page only; the row then stays.
+    if (sent == null and p.get(result, "user_prompt") != .string) return null;
+    const user_id = p.s(result, "user_message_id");
+    var row: m.Row = .{ .id = if (user_id.len > 0) user_id else try std.fmt.allocPrint(a, "turn:{s}:user", .{turn_id}), .role = "user", .body = p.s(result, "user_prompt") };
+    try delegation_event.normalize(a, &row, sent, delegation_event.parse(user_id) orelse delegation_event.parseTurn(turn_id));
+    return if (row.system_event != null) row else null;
 }
 /// Live rows that fold with their exchange, as the host marks stored ones: the prompt, the answer and
 /// plain tools. Steered updates, background tasks, questions and notices stay visible.
@@ -2530,21 +2561,28 @@ fn receiveTail(tx: *h.Transaction, i: usize, result: V) E!void {
     var has_user_row = false;
     // Only the initiating prompt has no message_id. Mid-task user rows have
     // their own event IDs and will be replayed in order with the agent's reply.
-    for (t.overlay) |r| if (eq(r.role, "user") and r.message_id == null) {
+    for (t.overlay) |r| if (startsTurn(r)) {
         has_user_row = true;
         break;
     };
-    const needs_replay = events_mutated or !eq(prev_status, status) or terminal(status) or t.overlay.len == 0 or
+    // Verde's own prompt (the user left a decision to the companion) is an event, not a user row.
+    const delegation = try delegationRow(tx.allocator(), t.turn.?.turn_id, result);
+    const delegation_changed = if (delegation) |row| for (t.overlay) |r| {
+        if (startsTurn(r)) break !@import("state_clone.zig").equal(?m.SystemEvent, r.system_event, row.system_event);
+    } else true else false;
+    const needs_replay = delegation_changed or events_mutated or !eq(prev_status, status) or terminal(status) or t.overlay.len == 0 or
         (!has_user_row and p.get(result, "user_prompt") == .string) or user_sender != null or user_reply_to != null or crew_changed or
         p.s(result, "result_reply_text").len > 0 or p.get(result, "error_message") == .string;
     if (needs_replay) {
         var overlay_list: std.ArrayList(m.Row) = .empty;
-        for (t.overlay) |r| if (eq(r.role, "user") and r.message_id == null) {
+        if (delegation) |row| {
+            try overlay_list.append(tx.allocator(), row);
+        } else for (t.overlay) |r| if (startsTurn(r)) {
             try overlay_list.append(tx.allocator(), r);
         };
         if (overlay_list.items.len == 0 and p.get(result, "user_prompt") == .string) {
             try overlay_list.append(tx.allocator(), .{ .id = p.s(result, "user_message_id"), .role = "user", .body = p.s(result, "user_prompt"), .delivery = "streaming", .sender = user_sender, .reply_to = user_reply_to });
-        } else if (user_sender != null or user_reply_to != null) for (overlay_list.items) |*r| if (eq(r.id, p.s(result, "user_message_id"))) {
+        } else if (user_sender != null or user_reply_to != null) for (overlay_list.items) |*r| if (r.system_event == null and eq(r.id, p.s(result, "user_message_id"))) {
             if (user_sender != null) r.sender = user_sender;
             // The host's copy confirms the optimistic row's quote.
             if (user_reply_to != null) r.reply_to = user_reply_to;
@@ -3306,7 +3344,8 @@ pub fn queryJson(a: A, state: *const h.State, selector: []const u8) E!?[]u8 {
         };
         if (!duplicate) rows_list.appendAssumeCapacity(overlay);
     }
-    var rows: []const m.Row = rows_list.items;
+    // Rows this session has held since before the host said what they are leave as events too.
+    var rows = try delegation_event.project(a, rows_list.items, state.companion.view.companions, t.id);
     // Routine runs show their prompt, never the scheduler's envelope.
     for (rows, 0..) |r, index| if (r.sender) |sender| if (eq(sender.kind, "routine")) {
         const copy = try a.dupe(m.Row, rows);

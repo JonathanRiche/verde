@@ -51,10 +51,18 @@ pub const SkillUse = struct { name: []const u8, path: []const u8 = "", companion
 /// was not part of. `id` is the same on every row of one exchange; `name` is the other chat's title
 /// or companion name, "" when unknown ("another chat"); `thread_id` is "" when unknown.
 pub const CrewExchange = struct { id: []const u8, name: []const u8 = "", thread_id: []const u8 = "" };
+/// What a row Verde itself wrote stands for. `kind` is `delegation` (or newer): the user left the
+/// decision `decision_id` to a companion. `state` is `delegated` (it still decides), `decided`,
+/// `returned` (it waits for the user again), `closed`, or newer. `topic` is null for a private
+/// chat's question. An older host says no state: then it is `delegated` and `companion_name` may be "".
+pub const SystemEvent = struct { kind: []const u8 = "", decision_id: []const u8 = "", companion_id: []const u8 = "", companion_name: []const u8 = "", topic: ?[]const u8 = null, state: []const u8 = "" };
+/// `system_event`: set on `role` "system" rows that are such an event; draw one muted line, no bubble
+/// and no edit, resend or reply. `body` is already safe text ("Delegated to Moss: Map size"), never
+/// the instruction the companion got.
 /// `skill_uses`: one entry per skill, on the row that first opened it in its turn.
 /// `crew_exchange`: set by the host on rows to fold together by its `id` into one line; null rows show
 /// normally. On live rows it goes away as soon as the human writes in that turn.
-pub const Row = struct { id: []const u8, role: []const u8, kind: []const u8 = "message", author: []const u8 = "", body: []const u8, created_at_ms: ?i64 = null, delivery: []const u8 = "committed", attachments: []const Attachment = &.{}, tool: ?Tool = null, message_id: ?[]const u8 = null, background: ?Background = null, updated_at_ms: ?i64 = null, sender: ?Sender = null, reactions: []const Reaction = &.{}, reply_to: ?ReplyTo = null, skill_uses: []const SkillUse = &.{}, crew_exchange: ?CrewExchange = null };
+pub const Row = struct { id: []const u8, role: []const u8, kind: []const u8 = "message", author: []const u8 = "", body: []const u8, created_at_ms: ?i64 = null, delivery: []const u8 = "committed", attachments: []const Attachment = &.{}, tool: ?Tool = null, message_id: ?[]const u8 = null, background: ?Background = null, updated_at_ms: ?i64 = null, sender: ?Sender = null, reactions: []const Reaction = &.{}, reply_to: ?ReplyTo = null, skill_uses: []const SkillUse = &.{}, crew_exchange: ?CrewExchange = null, system_event: ?SystemEvent = null };
 /// `crew`: the turn is only an exchange with another chat, with nothing in it for the human (yet).
 /// `not_asking`: true while covered actions run without asking for the rest of this turn.
 pub const Turn = struct { turn_id: []const u8, status: []const u8, after_seq: []const u8 = "0", started_at_ms: ?i64 = null, elapsed_ms: i64 = 0, stop_pending: bool = false, crew: bool = false, not_asking: bool = false };

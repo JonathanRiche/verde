@@ -1,6 +1,7 @@
 //! In-memory transcript search. Only the host performs timers and RPCs.
 const std = @import("std");
 const chat = @import("chat.zig");
+const delegation_event = @import("delegation_event.zig");
 const h = @import("host.zig");
 const m = @import("chat_models.zig");
 const p = @import("projection.zig");
@@ -193,6 +194,8 @@ pub fn receive(tx: *h.Transaction, result: rpc.Result) h.ApiError!bool {
             const count = p.num(p.get(item, "match_count")) orelse 0;
             if (count <= 0 or count > MAX_PER_MESSAGE) continue;
             const raw_id = p.s(item, "message_id");
+            // An older host also searches the instructions Verde wrote for a companion.
+            if (delegation_event.parse(raw_id) != null) continue;
             const id = if (raw_id.len > 0) raw_id else try legacyId(tx.allocator(), t.id, sort_index);
             var duplicate = false;
             for (hits.items) |existing| {
@@ -339,9 +342,8 @@ fn validQuery(query: []const u8) bool {
 
 fn searchableBody(row: m.Row, include_tools: bool) ?[]const u8 {
     if (std.mem.startsWith(u8, row.author, "__verde_")) return null;
-    if (std.mem.endsWith(u8, row.id, ":user") and
-        (std.mem.startsWith(u8, row.id, "turn:child-event:question:review:") or
-            std.mem.startsWith(u8, row.id, "turn:child-event:question:delegate:"))) return null;
+    if (std.mem.endsWith(u8, row.id, ":user") and std.mem.startsWith(u8, row.id, "turn:child-event:question:review:")) return null;
+    if (delegation_event.isOurs(row)) return null;
     if (eq(row.role, "system") and @import("background_rows.zig").statusFor(row.author) != null) return null;
     if (eq(row.role, "assistant") and quiet(row.body, eq(row.delivery, "streaming"))) return null;
     const conversation = eq(row.role, "user") or eq(row.role, "assistant");
@@ -498,4 +500,15 @@ test "chat find filters hidden rows and counts non-overlapping literal matches" 
     try std.testing.expect(searchableBody(.{ .id = "r", .role = "assistant", .author = "__verde_internal", .body = "needle" }, true) == null);
     try std.testing.expect(searchableBody(.{ .id = "r", .role = "user", .body = "[Verde] The user asked you to decide." }, true) == null);
     try std.testing.expect(searchableBody(.{ .id = "turn:child-event:question:review:one:user", .role = "user", .body = "needle" }, true) == null);
+    for ([_][]const u8{
+        "turn:decision-delegated:dec_1:12:user",
+        "turn:cli-turn-1:steer:decision-delegated:dec_1:12",
+        "turn:child-event:question:delegate:dec_1:user",
+    }) |id| {
+        try std.testing.expect(searchableBody(.{ .id = id, .role = "user", .body = "needle dec_1" }, true) == null);
+        try std.testing.expect(searchableBody(.{ .id = "row", .message_id = id, .role = "system", .body = "needle dec_1" }, true) == null);
+    }
+    try std.testing.expect(searchableBody(.{ .id = "r", .role = "system", .body = "Delegated to Moss: needle", .system_event = .{ .kind = "delegation" } }, true) == null);
+    // What the user steered into the companion's turn is theirs.
+    try std.testing.expectEqualStrings("needle", searchableBody(.{ .id = "turn:decision-delegated:dec_1:12:steer:mine", .role = "user", .body = "needle" }, false).?);
 }

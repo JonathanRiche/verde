@@ -196,13 +196,18 @@ pub const NeedsYouCard = struct {
     created_at_ms: i64 = 0,
     detail_json: []const u8 = "{}",
 };
+/// What waits for the human: `approvals`, `requests` (routines, workspace access, changes the
+/// companion asks for), `decisions` (in prose) and `questions` (forms). `total` is their union.
+pub const NeedsYouCounts = struct { approvals: i64 = 0, requests: i64 = 0, decisions: i64 = 0, questions: i64 = 0, total: i64 = 0 };
 /// `companion_id` null lists every companion's cards (the global Needs-you section).
+/// `counts` is the host's own count for that filter, null from an older host.
 pub const NeedsYouView = struct {
     companion_id: ?[]const u8 = null,
     loaded: bool = false,
     loading: bool = false,
     cards: []const NeedsYouCard = &.{},
     @"error": ?h.LocalError = null,
+    counts: ?NeedsYouCounts = null,
 };
 pub const AvatarRing = c.AvatarRing;
 pub const CrewSummary = c.CrewSummary;
@@ -797,6 +802,13 @@ fn memoryRead(tx: *h.Transaction, r: rpc.Result) E!void {
     c.receipt(tx, id, "succeeded", null);
 }
 
+fn countsOf(v: V) ?NeedsYouCounts {
+    if (v != .object) return null;
+    var out: NeedsYouCounts = .{};
+    inline for (@typeInfo(NeedsYouCounts).@"struct".field_names) |name| @field(out, name) = @max(0, p.num(p.get(v, name)) orelse 0);
+    return out;
+}
+
 fn needsRead(tx: *h.Transaction, r: rpc.Result) E!void {
     const ps = &tx.state.companion.panels;
     const a = tx.allocator();
@@ -845,6 +857,7 @@ fn needsRead(tx: *h.Transaction, r: rpc.Result) E!void {
         });
     }
     ps.needs_you.cards = cards;
+    ps.needs_you.counts = countsOf(p.get(v, "counts"));
     ps.needs_you.loaded = true;
     c.receipt(tx, id, "succeeded", null);
 }

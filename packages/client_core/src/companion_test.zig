@@ -1777,3 +1777,242 @@ test "files stop at 1000 rows" {
     try eql("b9", p.s(rows[999], "key"));
     try expect(!p.yes(p.get(view, "has_more")));
 }
+
+// ---- Needs-you counts ----
+
+test "companions and needs-you carry open question counts, or none on an older host" {
+    var f = try Fixture.init(all_scopes);
+    defer f.deinit();
+    try loadedR2(&f);
+    for (try f.companions()) |row| try expect(p.num(p.get(row, "questions_open")).? == 0);
+    _ = try f.intent("companion_needs_you_refresh", .{});
+    _ = try f.reply("companion.needs_you.list", "{\"cards\":[]}");
+    try expect(p.get(try f.panel("companion_needs_you"), "counts") == .null);
+
+    _ = try f.intent("companion_refresh", .{});
+    _ = try f.reply("companion.list", "{\"revision\":20,\"companions\":[{\"id\":\"cmp_a\",\"name\":\"Moss\",\"needs_you\":1,\"questions_open\":3},{\"id\":\"cmp_b\",\"name\":\"Wren\",\"questions_open\":-1}]}");
+    const rows = try f.companions();
+    try expect(p.num(p.get(rows[0], "questions_open")).? == 3 and p.num(p.get(rows[0], "needs_you")).? == 1);
+    try expect(p.num(p.get(rows[1], "questions_open")).? == 0);
+    _ = try f.intent("companion_needs_you_refresh", .{});
+    _ = try f.reply("companion.needs_you.list", "{\"cards\":[],\"counts\":{\"approvals\":1,\"requests\":2,\"decisions\":3,\"questions\":4,\"total\":10,\"later\":9}}");
+    const counts = p.get(try f.panel("companion_needs_you"), "counts");
+    inline for (.{ "approvals", "requests", "decisions", "questions", "total" }, .{ 1, 2, 3, 4, 10 }) |name, n| try expect(p.num(p.get(counts, name)).? == n);
+}
+
+// ---- "Let <companion> decide" ----
+
+const delegation_list =
+    \\{"items":[
+    \\ {"id":"dlg_1","companion_id":"cmp_a","runtime_id":"","workspace_id":"ws1","workspace_label":"Shovel Builder","decision_type":"gameplay-defaults","label":"gameplay defaults","enabled":true,"revision":3,"source_decision_id":"dec_1","created_at_ms":10,"updated_at_ms":12},
+    \\ {"id":"dlg_2","companion_id":"cmp_a","runtime_id":"rt9","workspace_id":"ws2","decision_type":"ui-copy","label":"ui copy","enabled":false,"revision":1,"created_at_ms":20,"updated_at_ms":20,"future":1},
+    \\ {"label":"no id"}]}
+;
+
+fn delegating(f: *Fixture, yes: bool) !void {
+    var tx = try h.Transaction.init(&f.host);
+    defer tx.deinit();
+    tx.state.rpc.runtime_capabilities = if (yes) &.{"companion.delegation.v1"} else &.{};
+    std.testing.allocator.free(try tx.commit(&f.host, std.testing.allocator));
+}
+
+fn withDelegations() !Fixture {
+    var f = try Fixture.init(all_scopes);
+    errdefer f.deinit();
+    try delegating(&f, true);
+    try loadedR2(&f);
+    _ = try f.intent("companion_delegations", .{ .companion_id = "cmp_a" });
+    _ = try f.reply("companion.delegation.list", delegation_list);
+    return f;
+}
+
+fn delegationsOf(f: *Fixture) ![]const V {
+    return p.rows(p.get(try f.panel("companion_delegations"), "items"));
+}
+
+test "delegation preferences load per companion or for all and re-read on a companions change" {
+    var f = try Fixture.init(all_scopes);
+    defer f.deinit();
+    try delegating(&f, true);
+    try loadedR2(&f);
+    const id = try f.intent("companion_delegations", .{ .companion_id = "cmp_a" });
+    try eql("cmp_a", p.s(try f.params("companion.delegation.list"), "companion_id"));
+    _ = try f.intent("companion_delegations", .{ .companion_id = "cmp_a" });
+    try expect(f.pending("companion.delegation.list") == 1);
+    _ = try f.reply("companion.delegation.list", delegation_list);
+    try eql("succeeded", (try f.receipt(id)).state);
+    const view = try f.panel("companion_delegations");
+    try expect(p.yes(p.get(view, "loaded")) and p.yes(p.get(view, "supported")) and !p.yes(p.get(view, "loading")));
+    const rows = try delegationsOf(&f);
+    try expect(rows.len == 2);
+    try eql("Shovel Builder", p.s(rows[0], "workspace_label"));
+    try eql("dec_1", p.s(rows[0], "source_decision_id"));
+    try expect(p.yes(p.get(rows[0], "enabled")) and !p.yes(p.get(rows[1], "enabled")));
+    try eql("rt9", p.s(rows[1], "runtime_id"));
+    // The log was never opened, so a change re-reads only the preferences.
+    try f.topic();
+    try expect(f.pending("companion.delegation.list") == 1 and f.pending("companion.decision.audit.list") == 0);
+    // Everyone's: the one companion's rows leave the screen first.
+    _ = try f.intent("companion_delegations", .{});
+    try expect((try delegationsOf(&f)).len == 0);
+    try expect(p.get(try f.params("companion.delegation.list"), "companion_id") == .null or f.pending("companion.delegation.list") == 2);
+}
+
+test "delegation preferences are checked, shown at once, confirmed and rolled back" {
+    var f = try withDelegations();
+    defer f.deinit();
+    const Bad = struct { []const u8, []const u8, []const u8 };
+    for ([_]Bad{ .{ "", "ui-copy", "scope_required" }, .{ "ws1", "ui", "invalid_decision_type" }, .{ "ws1", "UI copy", "invalid_decision_type" }, .{ "ws1", "ui--copy", "invalid_decision_type" }, .{ "ws1", "ui-", "invalid_decision_type" } }) |bad| {
+        const id = try f.intent("companion_delegation_upsert", .{ .companion_id = "cmp_a", .workspace_id = bad[0], .decision_type = bad[1] });
+        try eql(bad[2], (try f.receipt(id)).@"error".?.code);
+    }
+    try eql("invalid_params", (try f.receipt(try f.intent("companion_delegation_upsert", .{ .companion_id = "cmp_a", .workspace_id = "ws1", .decision_type = "ui-copy", .label = "two\nlines" }))).@"error".?.code);
+    try eql("not_found", (try f.receipt(try f.intent("companion_delegation_upsert", .{ .companion_id = "cmp_zz", .workspace_id = "ws1", .decision_type = "ui-copy" }))).@"error".?.code);
+    try eql("not_found", (try f.receipt(try f.intent("companion_delegation_upsert", .{ .companion_id = "cmp_a", .id = "dlg_9", .workspace_id = "ws1", .decision_type = "ui-copy" }))).@"error".?.code);
+    try expect(f.pending("companion.delegation.upsert") == 0);
+
+    // Adding.
+    const add = try f.intent("companion_delegation_upsert", .{ .companion_id = "cmp_a", .workspace_id = "ws3", .decision_type = "level-names" });
+    var sent = try f.params("companion.delegation.upsert");
+    try eql("level-names", p.s(sent, "decision_type"));
+    try expect(p.get(sent, "id") == .null and p.get(sent, "revision") == .null and p.get(sent, "label") == .null and p.get(sent, "enabled") == .null);
+    var rows = try delegationsOf(&f);
+    try expect(rows.len == 3 and p.yes(p.get(rows[2], "pending")));
+    try eql(p.s(rows[2], "id"), p.str(p.rows(p.get(try f.panel("companion_delegations"), "busy_ids"))[0]));
+    _ = try f.reply("companion.delegation.upsert", "{\"item\":{\"id\":\"dlg_3\",\"companion_id\":\"cmp_a\",\"workspace_id\":\"ws3\",\"decision_type\":\"level-names\",\"label\":\"level names\",\"enabled\":true,\"revision\":1}}");
+    try eql("succeeded", (try f.receipt(add)).state);
+    rows = try delegationsOf(&f);
+    try expect(rows.len == 3 and !p.yes(p.get(rows[2], "pending")));
+    try eql("dlg_3", p.s(rows[2], "id"));
+
+    // Switching off names the revision that was on screen, and nothing else overtakes it.
+    const off = try f.intent("companion_delegation_upsert", .{ .companion_id = "cmp_a", .id = "dlg_1", .workspace_id = "ws1", .decision_type = "gameplay-defaults", .enabled = false });
+    sent = try f.params("companion.delegation.upsert");
+    try expect(p.num(p.get(sent, "revision")).? == 3 and p.get(sent, "enabled") == .bool);
+    rows = try delegationsOf(&f);
+    try expect(!p.yes(p.get(rows[0], "enabled")));
+    try eql("Shovel Builder", p.s(rows[0], "workspace_label"));
+    try eql("busy", (try f.receipt(try f.intent("companion_delegation_upsert", .{ .companion_id = "cmp_a", .id = "dlg_1", .workspace_id = "ws1", .decision_type = "gameplay-defaults", .enabled = true }))).@"error".?.code);
+    _ = try f.fail("companion.delegation.upsert", "conflict");
+    try eql("conflict", (try f.receipt(off)).@"error".?.code);
+    try expect(p.yes(p.get((try delegationsOf(&f))[0], "enabled")));
+    // It changed elsewhere, so the list is read again.
+    try expect(f.pending("companion.delegation.list") == 1);
+    _ = try f.reply("companion.delegation.list", delegation_list);
+
+    for ([_][]const u8{ "invalid_decision_type", "scope_required" }) |code| {
+        const refused = try f.intent("companion_delegation_upsert", .{ .companion_id = "cmp_a", .workspace_id = "ws1", .decision_type = "release-notes" });
+        _ = try f.fail("companion.delegation.upsert", code);
+        try eql(code, (try f.receipt(refused)).@"error".?.code);
+        try expect(!h.eq("host text", (try f.receipt(refused)).@"error".?.message));
+        try expect((try delegationsOf(&f)).len == 2);
+        _ = try f.reply("companion.delegation.list", delegation_list);
+    }
+}
+
+test "removing a delegation preference rolls back on failure and tolerates one already gone" {
+    var f = try withDelegations();
+    defer f.deinit();
+    const del = try f.intent("companion_delegation_delete", .{ .companion_id = "cmp_a", .id = "dlg_1" });
+    try eql("dlg_1", p.s(try f.params("companion.delegation.delete"), "id"));
+    try expect((try delegationsOf(&f)).len == 1);
+    _ = try f.fail("companion.delegation.delete", "internal");
+    try eql("failed", (try f.receipt(del)).state);
+    try expect((try delegationsOf(&f)).len == 2);
+    // A read that started before the removal doesn't bring it back.
+    const gone = try f.intent("companion_delegation_delete", .{ .companion_id = "cmp_a", .id = "dlg_1" });
+    _ = try f.reply("companion.delegation.list", delegation_list);
+    try expect((try delegationsOf(&f)).len == 1);
+    _ = try f.reply("companion.delegation.delete", "{\"deleted\":false}");
+    try eql("succeeded", (try f.receipt(gone)).state);
+    try expect((try delegationsOf(&f)).len == 1);
+}
+
+fn auditPage(f: *Fixture, from: usize, count: usize, more: bool) ![]const u8 {
+    var items: std.ArrayList(V) = .empty;
+    for (0..count) |i| {
+        const n = from - i;
+        try items.append(f.a(), try h.parse(f.a(), try h.encode(f.a(), .{ .id = try f.a().print("aud_{d}", .{n}), .companion_id = "cmp_a", .event = "decided_autonomy", .title = "Pick a name", .summary = "Short one", .created_at_ms = n })));
+    }
+    return h.encode(f.a(), .{ .items = items.items, .has_more = more });
+}
+
+test "the decision log pages without gaps and keeps older pages on a re-read" {
+    var f = try Fixture.init(all_scopes);
+    defer f.deinit();
+    try delegating(&f, true);
+    try loadedR2(&f);
+    try eql("invalid_params", (try f.receipt(try f.intent("companion_decision_audit", .{ .limit = 101 }))).@"error".?.code);
+    try eql("invalid_params", (try f.receipt(try f.intent("companion_decision_audit", .{ .before_ms = 5 }))).@"error".?.code);
+    const first = try f.intent("companion_decision_audit", .{ .companion_id = "cmp_a", .limit = 3 });
+    try expect(p.num(p.get(try f.params("companion.decision.audit.list"), "limit")).? == 3);
+    _ = try f.reply("companion.decision.audit.list", try auditPage(&f, 20, 3, true));
+    try eql("succeeded", (try f.receipt(first)).state);
+    var view = try f.panel("companion_decision_audit");
+    try expect(p.yes(p.get(view, "has_more")) and p.yes(p.get(view, "supported")));
+    try eql("Short one", p.s(p.rows(p.get(view, "items"))[0], "summary"));
+    // A page that doesn't follow what is shown would leave a gap.
+    try eql("invalid_params", (try f.receipt(try f.intent("companion_decision_audit", .{ .companion_id = "cmp_a", .before_ms = 11, .before_id = "aud_11" }))).@"error".?.code);
+    _ = try f.intent("companion_decision_audit", .{ .companion_id = "cmp_a", .before_ms = 18, .before_id = "aud_18", .limit = 3 });
+    const sent = try f.params("companion.decision.audit.list");
+    try eql("aud_18", p.s(sent, "before_id"));
+    try expect(p.num(p.get(sent, "before_ms")).? == 18);
+    _ = try f.reply("companion.decision.audit.list", try auditPage(&f, 17, 3, false));
+    view = try f.panel("companion_decision_audit");
+    try expect(p.rows(p.get(view, "items")).len == 6 and !p.yes(p.get(view, "has_more")));
+    // Two new decisions: they come first and the older page stays, still complete.
+    try f.topic();
+    _ = try f.reply("companion.decision.audit.list", try auditPage(&f, 22, 4, true));
+    view = try f.panel("companion_decision_audit");
+    const items = p.rows(p.get(view, "items"));
+    try expect(items.len == 8 and !p.yes(p.get(view, "has_more")));
+    for (items, 0..) |item, i| try expect(p.num(p.get(item, "created_at_ms")).? == 22 - @as(i64, @intCast(i)));
+    // Too many new ones to join up: start over rather than hide a gap.
+    try f.topic();
+    _ = try f.reply("companion.decision.audit.list", try auditPage(&f, 90, 4, true));
+    view = try f.panel("companion_decision_audit");
+    try expect(p.rows(p.get(view, "items")).len == 4 and p.yes(p.get(view, "has_more")));
+}
+
+test "a host without delegation preferences gets no request and says so" {
+    var f = try Fixture.init(all_scopes);
+    defer f.deinit();
+    try loadedR2(&f);
+    const intents = .{
+        .{ "companion_delegations", .{ .companion_id = "cmp_a" } },
+        .{ "companion_delegation_upsert", .{ .companion_id = "cmp_a", .workspace_id = "ws1", .decision_type = "ui-copy" } },
+        .{ "companion_delegation_delete", .{ .companion_id = "cmp_a", .id = "dlg_1" } },
+        .{ "companion_decision_audit", .{ .companion_id = "cmp_a" } },
+    };
+    inline for (intents) |item| {
+        const err = (try f.receipt(try f.intent(item[0], item[1]))).@"error".?;
+        try eql("unsupported", err.code);
+    }
+    for (f.host.state.rpc.calls) |call| try expect(std.mem.find(u8, call.method, "delegation") == null and std.mem.find(u8, call.method, "audit") == null);
+    for ([_][]const u8{ "companion_delegations", "companion_decision_audit" }) |selector| {
+        const view = try f.panel(selector);
+        try expect(!p.yes(p.get(view, "supported")) and !p.yes(p.get(view, "loaded")));
+        try expect(p.yes(p.get(try f.view(), "supported")));
+    }
+    // A host that names the capability but answers otherwise ends up the same.
+    try delegating(&f, true);
+    try expect(p.yes(p.get(try f.panel("companion_delegations"), "supported")));
+    const id = try f.intent("companion_delegations", .{});
+    _ = try f.fail("companion.delegation.list", "method_not_found");
+    try eql("unsupported", (try f.receipt(id)).@"error".?.code);
+    try expect(!p.yes(p.get(try f.panel("companion_delegations"), "supported")));
+    try expect(p.yes(p.get(try f.view(), "supported")));
+}
+
+test "a phone that may only read or do supervised work can't let companions decide" {
+    var f = try Fixture.init(&.{"chat:read"});
+    defer f.deinit();
+    try delegating(&f, true);
+    try eql("insufficient_scope", (try f.receipt(try f.intent("companion_delegation_delete", .{ .companion_id = "cmp_a", .id = "dlg_1" }))).@"error".?.code);
+    var g = try withDelegations();
+    defer g.deinit();
+    g.host.state.device = .{ .device_id = "fixture", .supervised_only = true };
+    try eql("insufficient_scope", (try g.receipt(try g.intent("companion_delegation_upsert", .{ .companion_id = "cmp_a", .workspace_id = "ws1", .decision_type = "level-names" }))).@"error".?.code);
+    // Taking authority away stays possible.
+    try eql("pending", (try g.receipt(try g.intent("companion_delegation_delete", .{ .companion_id = "cmp_a", .id = "dlg_1" }))).state);
+}

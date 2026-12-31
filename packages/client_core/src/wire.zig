@@ -17,9 +17,12 @@ pub const Tls = struct { origin: []const u8, spki_sha256: []const u8 };
 pub const VtModes = struct { application_cursor: bool, bracketed_paste: bool };
 pub const AttachmentInput = struct { local_id: []const u8, name: []const u8, mime: []const u8, byte_size: []const u8, bytes_base64: []const u8 };
 pub const QuestionResponse = struct { id: []const u8, selected: []const []const u8, other: ?[]const u8 = null, text: ?[]const u8 = null };
+/// "Remember for similar decisions": the card's own `remember` offer, copied as it is. An empty
+/// `runtime_id` is the host itself.
+pub const QuestionRemember = struct { runtime_id: []const u8 = "", workspace_id: []const u8, decision_type: []const u8 };
 pub const Event = union(enum) {
     question_list: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, thread_id: ?[]const u8 = null },
-    question_answer: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, id: []const u8, answers: []const QuestionResponse, action: ?[]const u8 = null },
+    question_answer: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, id: []const u8, answers: []const QuestionResponse, action: ?[]const u8 = null, remember: ?QuestionRemember = null },
     sign_out: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, host_id: []const u8 },
     forget_host: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, host_id: []const u8 },
     start: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, foreground: bool, network_available: bool },
@@ -155,6 +158,10 @@ pub const Event = union(enum) {
     companion_commitments_load: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, companion_id: []const u8, include_resolved: ?bool = null },
     companion_change_load: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, companion_id: []const u8, change_id: ?[]const u8 = null, tool_call_id: ?[]const u8 = null, workspace_id: ?[]const u8 = null, thread_id: ?[]const u8 = null },
     companion_commitment_update: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, companion_id: []const u8, id: []const u8, status: ?[]const u8 = null, text: ?[]const u8 = null },
+    companion_delegations: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, companion_id: ?[]const u8 = null },
+    companion_delegation_upsert: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, companion_id: []const u8, id: ?[]const u8 = null, runtime_id: ?[]const u8 = null, workspace_id: []const u8, decision_type: []const u8, label: ?[]const u8 = null, enabled: ?bool = null, revision: ?i64 = null },
+    companion_delegation_delete: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, companion_id: []const u8, id: []const u8 },
+    companion_decision_audit: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, companion_id: ?[]const u8 = null, before_ms: ?i64 = null, before_id: ?[]const u8 = null, limit: ?u32 = null },
     voice_providers_refresh: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8 },
     voice_provider_configure: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, provider: []const u8, api_key: ?[]const u8 = null, model: ?[]const u8 = null, voice: ?[]const u8 = null, make_default: ?bool = null },
     voice_request_submit: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, workspace_id: []const u8, thread_id: []const u8, prompt: []const u8 },
