@@ -14,6 +14,7 @@ import androidx.compose.foundation.background
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
@@ -61,6 +62,8 @@ internal object Routes {
     const val HOME = "home"
     const val WORKSPACES = "workspaces"
     const val HOSTS = "hosts"
+    /** Everything that needs the user, on every paired computer. */
+    const val NEEDS_YOU = "needs-you"
     /** R2.3: the Companions tab and one companion's full screen (host-qualified and legacy single-host). */
     const val COMPANIONS = "companions"
     const val COMPANION = "companion/{id}"
@@ -150,6 +153,21 @@ internal fun VerdeApp(hosts: HostsModel, browse: BrowseModel, clock: UiClock = r
     }
 }
 
+/** Watches every computer's questions and shows the new ones once; [CueState] outlives the screen in [model]. */
+@Composable
+private fun BoxScope.QuestionCueOverlay(model: AllDevicesModel, devices: DevicesState, screen: String?, onScreen: (NeedsYouItem.Question) -> Boolean,
+    topInset: Int, belowBar: Boolean, onAnswer: (NeedsYouItem.Question) -> Unit) {
+    val push = LocalPushControls.current
+    val pushState = push?.state?.collectAsState()?.value
+    val pending by model.cue.collectAsState()
+    val visible by rememberUpdatedState(onScreen)
+    LaunchedEffect(devices, pushState, screen) {
+        model.observeCue(devices, allowed = cueAllowed(pushState, push?.systemAllowed?.invoke() != false)) { visible(it) }
+    }
+    QuestionCue(pending, onAnswer = { model.clearCue(); onAnswer(it) }, onDismiss = model::clearCue,
+        modifier = Modifier.align(Alignment.TopCenter).padding(top = with(LocalDensity.current) { topInset.toDp() } + (if (belowBar) 120.dp else 60.dp), start = 12.dp, end = 12.dp))
+}
+
 @Composable
 internal fun SyncThreadHostEffect(
     entry: NavBackStackEntry?,
@@ -233,7 +251,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
         val openingCompanion = switchingToCompanionHost != null && switchingToCompanionHost == active
         val restoringThread = curThreadHost != null && curThreadHost == active
         if (!openingCompanion && !restoringThread && contentHost != active &&
-            curRoute !in setOf(Routes.HOME, Routes.HOSTS, Routes.SECURITY, Routes.BROWSER_SIGN_IN, Routes.COMPANIONS) && curCompanionHost != active) {
+            curRoute !in setOf(Routes.HOME, Routes.HOSTS, Routes.SECURITY, Routes.BROWSER_SIGN_IN, Routes.COMPANIONS, Routes.NEEDS_YOU) && curCompanionHost != active) {
             nav.popBackStack(Routes.HOME, inclusive = false)
         }
         if (openingCompanion) switchingToCompanionHost = null
@@ -385,7 +403,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
             go()
         } else {
             val curRoute = nav.currentDestination?.route
-            if (curRoute != null && curRoute !in setOf(Routes.HOME, Routes.COMPANIONS, Routes.COMPANION, Routes.COMPANION_ON_HOST)) {
+            if (curRoute != null && curRoute !in setOf(Routes.HOME, Routes.COMPANIONS, Routes.NEEDS_YOU, Routes.COMPANION, Routes.COMPANION_ON_HOST)) {
                 val threadHost = nav.currentBackStackEntry?.arguments?.getString("host")?.takeIf { it.isNotEmpty() }
                 pendingReturnHost = threadHost ?: contentHost ?: now.active
             }
@@ -779,6 +797,17 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
         val name = owner?.let { workspaceLabels(it.workspaces?.items.orEmpty())[ws] } ?: workspaceNames[ws]
         listOfNotNull(name, owner?.label?.takeIf { pairedDevices(devices.devices).size > 1 }).joinToString(" · ").ifEmpty { null }
     }
+    // One list behind the count, the inbox and the cue, over every computer.
+    val needsItems = remember(devices) { needsYouItems(devices) }
+    val needsCount = needsYouCount(needsItems)
+    var needsFocus by rememberSaveable { mutableStateOf<String?>(null) }
+    fun openNeedsYou(key: String? = null) {
+        needsFocus = key
+        if (route != Routes.NEEDS_YOU) nav.navigate(Routes.NEEDS_YOU) { launchSingleTop = true }
+    }
+    // Kept while the count stays, so the headers that show it don't recompose with the shell.
+    val openNeeds by rememberUpdatedState<() -> Unit> { openNeedsYou() }
+    val needsYouState = remember(needsCount) { NeedsYouState(needsCount) { openNeeds() } }
     val questionDetails: (QuestionInbox, ChatQuestionCard) -> Unit = details@{ inbox, card ->
         val device = devices.devices.find { it.inbox === inbox && card in it.questions } ?: return@details
         val host = device.hostId
@@ -811,11 +840,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
     val selectedSidebarEntry = sidebarDisplay.selected
     val companionCharacter = selectedSidebarEntry?.entry?.avatar ?: AvatarSpec()
     val companionName = selectedSidebarEntry?.entry?.displayName ?: companionCharacter.label
-    val sidebarNeedsCount = if (unifiedRoster.entries.isNotEmpty()) {
-        maxOf(unifiedRoster.totalNeedsYou, if (unifiedRoster.entries.any { it.hostId == browseState.hostId }) companionNow.pulse.needsYou else 0)
-    } else if (selectedSidebarEntry != null) {
-        selectedSidebarEntry.needsYou
-    } else companionNow.pulse.needsYou
+    val sidebarNeedsCount = needsCount
     val sidebarOnline = selectedSidebarEntry?.available ?: (unifiedRoster.entries.any { it.available } || (browseState.host?.phase == "ready" && browseState.networkAvailable))
     val sidebarWorking = selectedSidebarEntry?.let { it.hostId == browseState.hostId && companionNow.isWorking } ?: companionNow.isWorking
     val companionPoseNow = avatarStateOf(sidebarOnline, sidebarNeedsCount > 0 || (selectedSidebarEntry?.hostId == browseState.hostId && companionNow.asking), sidebarWorking)
@@ -981,6 +1006,41 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
         onReviewChat = { row, reviewedAtMs -> manage.reviewThread(row.hostId, row.workspaceId, row.threadId, reviewedAtMs) },
     )
     val docked = tier.docked
+    val cardWork by devicesModel.cardWork.collectAsState()
+    val needsInbox: @Composable () -> Unit = {
+        NeedsYouScreen(devices, needsItems, NeedsYouActions(
+            onOpenQuestion = questionDetails,
+            onOpenChat = { item, ws, thread ->
+                // A crew chat can run on another computer than the companion that shows its card.
+                val on = (item as? NeedsYouItem.Card)?.card?.host
+                when (val target = resolveLinkedChat(on, item.device.hostId, devices)) {
+                    is LinkedChatTarget.Open -> openOn(target.hostId, Routes.thread(ws, thread, target.hostId))
+                    is LinkedChatTarget.Unavailable -> linkedChatNotice = target.message
+                }
+            },
+            onOpenHost = { device ->
+                val entry = device.companions?.companions.orEmpty().let { all -> all.maxByOrNull { it.needs_you } }
+                if (entry != null) openCompanionTarget(device.hostId, entry.id) else openRoster()
+            },
+            onResolve = devicesModel::resolveCard,
+            onRetry = { devicesModel.retry(it.hostId) },
+        ), onBack = { nav.popBackStack() }, work = cardWork, focus = needsFocus, onFocused = { needsFocus = null })
+    }
+    /** The card, or the chat it belongs to, is what the user is looking at. */
+    val cueOnScreen: (NeedsYouItem.Question) -> Boolean = { item ->
+        val card = item.card
+        val host = item.device.hostId
+        val a = entry?.arguments
+        when (route) {
+            Routes.NEEDS_YOU -> true
+            Routes.THREAD -> (visibleThreadHost == host && a?.getString("thread") == card.contextThread) ||
+                (visibleThreadHost == host && card.source?.let { it.runtime_id.isNullOrBlank() && it.thread_id == a?.getString("thread") } == true)
+            Routes.COMPANION, Routes.COMPANION_ON_HOST -> routeCompanionHost == host && card.companionId != null && routeCompanionId == card.companionId
+            // The phone's list starts with the questions themselves.
+            Routes.HOME -> !docked && filter == ListFilter() && !listSearching && listScroll.firstVisibleItemIndex == 0
+            else -> false
+        }
+    }
     val selectedKey = if (onThreadRoute && docked) entry?.arguments?.let { a ->
         val host = a.getString("host")?.takeIf { it.isNotEmpty() } ?: contentHost
         "$host/${a.getString("ws")}/${a.getString("thread")}"
@@ -993,6 +1053,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
         ChatListScreen(devices, filter, { savedFilter = it }, listScroll, listQuery, { listQuery = it }, listSearching, { listSearching = it },
             listActions, companion = listAvatar, selected = selectedKey, onCollapse = onCollapse, hidden = companionThreads,
             hiddenByHost = unifiedCompanionThreadKeys, modifier = modifier, reviews = reviews, activity = activity,
+            needsYou = needsYouState,
             pinRow = if (showPins) ({ CompanionPinRow(pins, quickAccess.favorite, ::openPin, ::openRoster) }) else null)
     }
     // A6-2: when no control has focus (a tap on the transcript, a closed dialog), the shell itself
@@ -1055,6 +1116,8 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
                 .then(if (topLevel) Modifier.dismissKeyboardOnTouch(parkTouch) else Modifier).focusRequester(contentFocus)) {
                 CompositionLocalProvider(LocalAgentsPanelVisible provides { agentsPanelVisible = it }, LocalWorkspaceMenu provides null,
                     LocalSidebarToggle provides sidebarToggle, LocalNewChat provides listActions.onNewChat,
+                    // The list beside the content has the button; anywhere else the open screen's header does.
+                    LocalNeedsYou provides needsYouState.takeIf { !pairing && panes.sidebar != SidebarMode.Full },
                     LocalCompanionHeader provides headerState, LocalShellFocus provides shellFocus,
                     LocalMentionCatalog provides mentionCatalog,
                     LocalCompanionMentions provides companionState.companions.orEmpty(), LocalCompanionOrigin provides companionOrigin,
@@ -1065,6 +1128,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
                         openMention = openMentionTarget,
                         openAgent = { agent, host -> openLinkedChat(agent.host, agent.workspace_id, agent.local_thread_id, host) },
                         // The list is the root on one-pane windows; beside it, the empty detail.
+                        needsYou = needsInbox,
                         home = { if (docked) DetailPlaceholder() else chatList(Modifier, null) },
                         onUse = { nav.popBackStack(Routes.HOME, inclusive = false) }) { thread, action -> setThreadAction(thread to action) }
                 }
@@ -1078,6 +1142,8 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
             }
         }
         }
+        // New questions, below the open screen's header. It is composed over the content but takes no focus.
+        QuestionCueOverlay(devicesModel, devices, screen = entry?.id, onScreen = cueOnScreen, topInset = statusTop, belowBar = callUp) { openNeedsYou(it.key) }
         // Last, so it floats above every screen and the bubble.
         if (callUp) LiveShellBar(liveBar, statusTop)
     }
@@ -1204,6 +1270,7 @@ private fun Graph(nav: NavHostController, hosts: HostsModel, browse: BrowseModel
     openCitation: (String?, String, FileCitation) -> Unit,
     openMention: (MentionRef, String?) -> Unit,
     openAgent: (agent: ChatLinkedAgent, currentHost: String) -> Unit,
+    needsYou: @Composable () -> Unit,
     home: @Composable () -> Unit, onUse: () -> Unit,
     onThreadAction: (ThreadSummary, String) -> Unit) {
     val openPane: (Pane) -> Unit = { pane ->
@@ -1239,6 +1306,7 @@ private fun Graph(nav: NavHostController, hosts: HostsModel, browse: BrowseModel
             }
         }
         composable(Routes.COMPANIONS) { companionsTab() }
+        composable(Routes.NEEDS_YOU) { needsYou() }
         chatComposable(Routes.COMPANION) { entry -> chatScreen(entry) { companionScreen(null, entry.arguments?.getString("id").orEmpty()) } }
         chatComposable(Routes.COMPANION_ON_HOST) { entry ->
             chatScreen(entry) { companionScreen(entry.arguments?.getString("host"), entry.arguments?.getString("id").orEmpty()) }

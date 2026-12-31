@@ -1,5 +1,6 @@
 package dev.verdeai.app
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
@@ -13,6 +14,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.*
+import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.input.pointer.pointerHoverIcon
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -56,15 +60,16 @@ internal fun ChatQuestionCard.summary(): String = questions.mapNotNull { q ->
 }.joinToString(" · ").replace('\n', ' ')
 
 @Composable
-internal fun ResolvedDecisionSummary(title: String, answers: List<String>) {
+internal fun ResolvedDecisionSummary(title: String, answers: List<String>, decidedBy: String? = null) {
+    val answered = if (decidedBy != null) "$decidedBy decided" else "Answered"
     SelectionContainer {
         if (answers.size <= 1) {
             val value = answers.firstOrNull()?.takeIf { it.isNotBlank() } ?: "Resolved"
-            Text("✓ $title · Answered: $value", Modifier.padding(vertical = 6.dp),
+            Text("✓ $title · $answered: $value", Modifier.padding(vertical = 6.dp),
                 style = MaterialTheme.typography.bodyMedium, color = VerdeColors.Muted, maxLines = 2, overflow = TextOverflow.Ellipsis)
         } else {
             Column(Modifier.padding(vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text("✓ $title · Answered:", style = MaterialTheme.typography.bodyMedium, color = VerdeColors.Muted,
+                Text("✓ $title · $answered:", style = MaterialTheme.typography.bodyMedium, color = VerdeColors.Muted,
                     maxLines = 2, overflow = TextOverflow.Ellipsis)
                 answers.forEach { choice ->
                     Text("· $choice", Modifier.padding(start = 12.dp),
@@ -78,8 +83,58 @@ internal fun ResolvedDecisionSummary(title: String, answers: List<String>) {
 
 @Composable
 private fun ResolvedQuestion(card: ChatQuestionCard) {
-    ResolvedDecisionSummary(card.title, listOf(card.summary().ifBlank { "Resolved" }))
+    ResolvedDecisionSummary(card.title, listOf(card.summary().ifBlank { "Resolved" }),
+        decidedBy = if (card.decidedByCompanion) card.companion_name?.takeIf { it.isNotBlank() } ?: "Your companion" else null)
 }
+
+/** Who asks: the companion, or the chat that waits. */
+internal fun questionOwner(card: ChatQuestionCard): String? =
+    card.companion_name?.takeIf { it.isNotBlank() } ?: card.source?.title?.takeIf { it.isNotBlank() }
+
+/** "workspace · chat · 5 min ago · on Studio"; a host that sends no details leaves its parts out. */
+internal fun questionPlace(card: ChatQuestionCard, hostLabel: String?, nowMs: Long): String? = listOfNotNull(
+    card.source?.workspace_label?.takeIf { it.isNotBlank() },
+    card.source?.title?.takeIf { it.isNotBlank() && it != questionOwner(card) },
+    card.created_at_ms?.let { agoLabel(it, nowMs) },
+    hostLabel?.takeIf { it.isNotBlank() }?.let { "on $it" },
+).joinToString(" · ").ifBlank { null }
+
+/**
+ * "Let Moss decide" on a card that can also be remembered. Delegating is once by default; the box
+ * starts empty every time and names exactly what it would cover.
+ */
+@Composable
+private fun DelegateConfirm(card: ChatQuestionCard, offer: QuestionOffer, enabled: Boolean, onCancel: () -> Unit, onConfirm: (QuestionRemember?) -> Unit) {
+    var similar by remember(offer) { mutableStateOf(false) }
+    val label = QuestionAction.Delegate.label(card.companion_name)
+    BackHandler(onBack = onCancel)
+    Column(Modifier.fillMaxWidth().onPreviewKeyEvent { event ->
+        if (event.type != KeyEventType.KeyDown || event.key != Key.Escape) return@onPreviewKeyEvent false
+        onCancel(); true
+    }.testTag(DELEGATE_CONFIRM), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(Modifier.fillMaxWidth().toggleable(similar, enabled = enabled, role = Role.Checkbox) { similar = it }.pointerHoverIcon(PointerIcon.Hand).heightIn(min = 48.dp).padding(vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Checkbox(similar, null, enabled = enabled)
+            Column(Modifier.weight(1f)) {
+                Text("Remember for similar decisions", style = MaterialTheme.typography.titleSmall)
+                Text(offer.preview, style = MaterialTheme.typography.bodySmall, color = VerdeColors.Muted)
+            }
+        }
+        SelectionContainer {
+            Text(if (similar) "Similar decisions will go to ${companionOr(card)} until you change this in Decisions."
+                else "Only this decision. The next one still comes to you.", style = MaterialTheme.typography.bodySmall, color = VerdeColors.Muted)
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            TextButton(onCancel, Modifier.pointerHoverIcon(PointerIcon.Hand)) { Text("Cancel") }
+            Button({ onConfirm(if (similar) offer.wire() else null) }, Modifier.heightIn(min = 48.dp).pointerHoverIcon(PointerIcon.Hand), enabled = enabled,
+                shape = MaterialTheme.shapes.small) { Text(label) }
+        }
+    }
+}
+
+private fun companionOr(card: ChatQuestionCard) = card.companion_name?.takeIf { it.isNotBlank() } ?: "your companion"
+
+internal const val DELEGATE_CONFIRM = "delegate-confirm"
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -92,6 +147,11 @@ internal fun QuestionCard(
     writable: Boolean = true,
     details: (() -> Unit)? = null,
     onAction: (QuestionAction) -> Unit = {},
+    /** Null when the host can't remember a delegation: "Let … decide" is then once, with nothing to ask. */
+    onRemember: ((QuestionRemember) -> Unit)? = null,
+    place: String? = null,
+    stale: Boolean = false,
+    error: String? = null,
     submit: (List<QuestionResponse>) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -100,14 +160,18 @@ internal fun QuestionCard(
     fun draft(q: ChatQuestion) = drafts[q.id] ?: QuestionDraft(q.default)
     val answers = card.questions.mapNotNull { draft(it).answer(it) }
     val enabled = writable && !sending
-    val ready = enabled && answers.isNotEmpty() && answers.size == card.questions.size
+    val sendable = enabled && !stale
+    // A refusal such as `scope_changed` brings a new card: ask again, with the box empty.
+    var confirming by remember(card.id, card.remember, error) { mutableStateOf(false) }
+    val ready = sendable && answers.isNotEmpty() && answers.size == card.questions.size
     Column(Modifier.fillMaxWidth().border(1.dp, colors.tertiary, shape)
         .background(VerdeColors.Assistant, shape).padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         SelectionContainer {
             Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                card.companion_name?.takeIf { it.isNotBlank() }?.let {
+                (if (place != null) questionOwner(card) else card.companion_name?.takeIf { it.isNotBlank() })?.let {
                     Text(it, color = colors.primary, style = MaterialTheme.typography.labelLarge)
                 }
+                place?.takeIf { it.isNotBlank() }?.let { Text(it, style = MaterialTheme.typography.labelMedium, color = VerdeColors.Muted) }
                 Text(card.title.ifBlank { "Needs your input" }, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                     style = MaterialTheme.typography.titleMedium)
                 card.ask?.takeIf { it.isNotBlank() && it != card.title }?.let { Text(it, style = MaterialTheme.typography.bodyLarge) }
@@ -170,11 +234,16 @@ internal fun QuestionCard(
                 enabled = enabled, label = { Text(if (q.kind == "text") "Your answer" else "Other…") }, maxLines = 5)
         }
         if (failed) SelectionContainer {
-            Text("Couldn’t confirm your answer. Check the chat before trying again.", color = colors.error)
+            Text(questionFailure(error), color = colors.error)
+        }
+        if (stale) SelectionContainer {
+            Text("This may be out of date. You can answer once this host responds.", style = MaterialTheme.typography.bodySmall, color = VerdeColors.Muted)
         }
         if (!writable) SelectionContainer { Text("This device has read-only access.", color = VerdeColors.Muted) }
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            if (details != null) TextButton(details, enabled = !sending) { Text("View details") }
+            if (details != null) TextButton(details, enabled = !sending) {
+                Text(if (card.companionId == null && card.origin == "chat") "Open chat" else "View details")
+            }
             Spacer(Modifier.weight(1f))
             if (writable) Button({ submit(answers) }, Modifier.heightIn(min = 48.dp),
                 enabled = ready, shape = MaterialTheme.shapes.small) { Text(if (sending) "Sending…" else "Submit") }
@@ -182,9 +251,15 @@ internal fun QuestionCard(
         val actions = QuestionAction.entries.filter(card::supports)
         if (writable && actions.isNotEmpty()) {
             HorizontalDivider(color = VerdeColors.Border)
-            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            val offer = card.offer?.takeIf { onRemember != null && confirming }
+            if (offer != null) DelegateConfirm(card, offer, sendable, onCancel = { confirming = false }) { scope ->
+                confirming = false
+                if (scope != null) onRemember?.invoke(scope) else onAction(QuestionAction.Delegate)
+            } else FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 actions.forEach { action ->
-                    TextButton({ onAction(action) }, enabled = enabled, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                    TextButton({
+                        if (action == QuestionAction.Delegate && onRemember != null && card.offer != null) confirming = true else onAction(action)
+                    }, enabled = sendable, contentPadding = PaddingValues(horizontal = 8.dp)) {
                         Text(action.label(card.companion_name))
                     }
                 }
@@ -194,15 +269,19 @@ internal fun QuestionCard(
 }
 
 @Composable
-internal fun InboxQuestion(inbox: QuestionInbox, card: ChatQuestionCard) {
+internal fun InboxQuestion(inbox: QuestionInbox, card: ChatQuestionCard, place: String? = null, stale: Boolean = false) {
     if (card.status != "open") return ResolvedQuestion(card)
     val forms by inbox.forms.collectAsState()
     val writable by inbox.writable.collectAsState()
-    val form = forms.find { it.card == card } ?: return
+    val feed by inbox.feed.collectAsState()
+    val remembers by inbox.remembers.collectAsState()
+    val form = forms.find { it.card.sameAsk(card) } ?: return
     val open = LocalQuestionDetails.current
     QuestionCard(card, form.drafts, form.sending, form.failed,
         edit = { id, draft -> inbox.edit(card, id, draft) },
         details = open?.let { show -> { show(inbox, card) } },
         onAction = { action -> inbox.submit(card, emptyList(), action) },
+        onRemember = if (remembers) ({ scope -> inbox.submit(card, emptyList(), QuestionAction.Delegate, scope) }) else null,
+        place = place, stale = stale || feed.stale, error = form.error,
         submit = { answers -> inbox.submit(card, answers) }, writable = writable)
 }

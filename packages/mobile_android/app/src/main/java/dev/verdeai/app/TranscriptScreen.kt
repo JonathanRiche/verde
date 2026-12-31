@@ -101,6 +101,7 @@ internal data class TranscriptRenderers(
     val decisionResolved: @Composable (TranscriptItem.DecisionResolved, TranscriptContext) -> Unit = { item, _ ->
         ResolvedDecisionSummary(item.resolved.title, item.resolved.answers)
     },
+    val delegation: @Composable (TranscriptItem.Delegation, TranscriptContext) -> Unit = { item, _ -> DelegationRow(item.event) },
     val usage: @Composable (TranscriptItem.Usage, TranscriptContext) -> Unit = { item, _ -> UsageCard(item.usage) },
     val working: @Composable (TranscriptItem.Working, TranscriptContext) -> Unit = { item, ctx -> WorkingRow(item, ctx) },
     val approval: @Composable (TranscriptItem.Approval, TranscriptContext) -> Unit = ApprovalRenderer,
@@ -118,6 +119,7 @@ internal data class TranscriptRenderers(
         is TranscriptItem.Notice -> notice(item, ctx)
         is TranscriptItem.Routine -> routine(item, ctx)
         is TranscriptItem.DecisionResolved -> decisionResolved(item, ctx)
+        is TranscriptItem.Delegation -> delegation(item, ctx)
         is TranscriptItem.Usage -> usage(item, ctx)
         is TranscriptItem.Working -> working(item, ctx)
         is TranscriptItem.Approval -> approval(item, ctx)
@@ -368,17 +370,20 @@ internal fun TranscriptScreen(
                 }
             },
             actions = {
-                ChatFindButton(openFind, enabled = state.thread != null)
+                val hasMenu = onThreadAction != null || LocalNewChat.current != null
+                val findInMenu = hasMenu && findInMenu()
+                if (!findInMenu) ChatFindButton(openFind, enabled = state.thread != null)
                 TextButton(onClick = { agentsOpen = !agentsOpen }, modifier = Modifier.heightIn(min = 48.dp).named("Show linked agents")) { Text("Agents") }
                 // Git actions never sit before ⋯: they get the row under the header.
                 val onNewChat = LocalNewChat.current
-                if (onThreadAction != null || onNewChat != null) Box(Modifier.focusRequester(headerFocus)) {
+                if (hasMenu) Box(Modifier.focusRequester(headerFocus)) {
                     val thread = state.thread?.thread
                     IconButton(onClick = { chatMenu = true }, enabled = thread != null || onNewChat != null, modifier = Modifier.named("Chat actions")) {
                         Icon(Icons.Filled.MoreVert, contentDescription = null, modifier = Modifier.rotate(90f))
                     }
                     DropdownMenu(expanded = chatMenu, onDismissRequest = { chatMenu = false }) {
                         LiveOverMenu()
+                        if (findInMenu) DropdownMenuItem(text = { Text("Find in chat") }, enabled = thread != null, onClick = { chatMenu = false; openFind() })
                         onNewChat?.let { newChat ->
                             DropdownMenuItem(text = { Text("New chat") }, onClick = { chatMenu = false; newChat() })
                             if (onThreadAction != null) HorizontalDivider(color = VerdeColors.Border)
@@ -558,7 +563,10 @@ internal fun TranscriptList(items: List<TranscriptItem>, state: TranscriptState,
         val extras = questionInlines(items, cards) { card ->
             TranscriptItem.Extra("question:${card.id}") { InboxQuestion(inbox, card) }
         }
-        mergeInlineAt(items, extras).asReversed()
+        val shown = extras.mapTo(mutableSetOf()) { it.item.key }
+        val settled = cards.filter { it.status == "resolved" && "question:${it.id}" in shown }.mapTo(mutableSetOf()) { it.id }
+        // Merged first: a card may be anchored at the very row it replaces.
+        settleDelegations(mergeInlineAt(items, extras), cards, settled).asReversed()
     }
     val list = rememberLazyListState()
     val scope = rememberCoroutineScope()
@@ -887,6 +895,16 @@ internal fun NoticeRow(row: ChatRow, ctx: TranscriptContext) {
         CompositionLocalProvider(LocalFindHighlight provides LocalTranscriptFind.current.highlightFor(row)) {
             MarkdownText(row.body, ctx.model, ctx.onCitation, onMention = ctx.onMention, previews = false)
         }
+    }
+}
+
+/** "Delegated to Moss · Shovel size": a quiet line at the start edge, with nothing to act on. */
+@Composable
+internal fun DelegationRow(event: ChatSystemEvent) {
+    val label = delegationLabel(event)
+    androidx.compose.foundation.text.selection.SelectionContainer {
+        Text(label, Modifier.padding(horizontal = 2.dp, vertical = 4.dp).testTag("delegation-row").semantics { contentDescription = label },
+            style = MaterialTheme.typography.labelMedium, color = VerdeColors.Muted)
     }
 }
 

@@ -136,7 +136,7 @@ func companionTabCount(_ tab: CompanionMainTab, info: CompanionCardInfo) -> Stri
 
 /// The companion screen's sections, in the mockup's order.
 enum CompanionMainTab: String, CaseIterable, Identifiable {
-    case chat, needs, activity, files, routines, memory, skills, rules, crew
+    case chat, needs, activity, files, routines, memory, skills, rules, decisions, crew
     var id: String { rawValue }
     /// The sections this build shows (R9 Rules once client_core serves rules).
     static var shown: [CompanionMainTab] { allCases.filter { $0 != .rules || companionRulesSupported } }
@@ -153,6 +153,7 @@ enum CompanionMainTab: String, CaseIterable, Identifiable {
         case .memory: return "Memory"
         case .skills: return "Skills"
         case .rules: return "Rules"
+        case .decisions: return "Decisions"
         case .crew: return "Crew"
         }
     }
@@ -309,6 +310,7 @@ struct UnifiedCompanionsListScreen: View {
     let onCreateOnHost: (_ hostID: String) -> Void
     let onSettings: () -> Void
     let onRefresh: () async -> Void
+    @Environment(\.adaptive) private var adaptive
     @Environment(\.sidebarToggle) private var sidebarToggle
     @Environment(\.companionNavBarHidden) private var navBarHidden
 
@@ -327,6 +329,7 @@ struct UnifiedCompanionsListScreen: View {
                     if let sidebarToggle { SidebarToggleButton(state: sidebarToggle) }
                     Text("Companions").font(VerdeTheme.ui(20, bold: true)).accessibilityAddTraits(.isHeader)
                     Spacer(minLength: 0)
+                    if !adaptive.slotVisible { NeedsYouButton() }
                     Button(action: onSettings) {
                         Image(systemName: "gearshape").frame(width: 44, height: 44).contentShape(Rectangle())
                     }
@@ -662,6 +665,7 @@ struct CompanionMainScreen: View {
             case .memory: memory(row)
             case .skills: CompanionSkillsPanel(model: model, row: row, state: model.skillsState(for: row.id)).id(row.id)
             case .rules: CompanionRulesPanel(model: model, row: row, open: open)
+            case .decisions: CompanionDecisionsPanel(model: model, row: row, open: open).id(row.id)
             case .crew: crew(row)
             }
         }
@@ -678,7 +682,7 @@ struct CompanionMainScreen: View {
         .buttonStyle(.plain)
     }
 
-    /// Chat · Needs you · More (Activity, Files, Routines, Memory, Skills, Rules, Crew, Settings): three tabs that
+    /// Chat · Needs you · More (Activity, Files, Routines, Memory, Skills, Rules, Decisions, Crew, Settings): three tabs that
     /// fit every width, so nothing clips or hides off the edge.
     private func tabStrip(_ row: CompanionRow, info: CompanionCardInfo) -> some View {
         let moreSelected = CompanionMainTab.more.contains(tab)
@@ -800,7 +804,7 @@ struct CompanionMainScreen: View {
         .listStyle(.plain).scrollContentBackground(.hidden)
         .refreshable {
             browse.session?.questionRevision += 1
-            _ = await model.perform(.needsYouRefresh, ["id": .string(row.id)])
+            _ = await model.perform(.needsYouRefresh, [:])
         }
     }
 

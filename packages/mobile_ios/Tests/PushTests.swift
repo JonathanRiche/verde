@@ -183,6 +183,39 @@ final class PushContentTests: XCTestCase {
         }
     }
 
+    /// App lock on: the notification says only that something waits, and still opens the right place.
+    func testAppLockHidesEverythingButTheRoute() throws {
+        let device = Curve25519.KeyAgreement.PrivateKey()
+        let records = [(host: "alpha", record: try Sealer.record(device, runtime: "rt-1"))]
+        let question: [String: Any] = ["runtime_id": "rt-1", "workspace_id": "ws-1", "thread_id": "th-1", "turn_id": "turn-1",
+            "kind": "input_needed", "title": "Moss secret", "snippet": "Which secret?", "question_id": "card",
+            "quick_answers": [["id": "pick", "option_id": "yes", "label": "Yes"], ["id": "pick", "option_id": "no", "label": "No"]],
+            "companion": ["id": "cmp_moss", "name": "Moss secret", "crew": false, "workspace_id": "verde-companions", "thread_id": "th_m"]]
+        for payload in [try JSONSerialization.data(withJSONObject: question),
+                        try Sealer.approval(call: "2", whole: true), try Sealer.payload(kind: "completed")] {
+            let envelope = try Sealer.seal(payload, to: device.publicKey)
+            let hidden = PushContentBuilder.decrypted(for: placeholder(envelope), hidden: true) { records }
+            XCTAssertNil(hidden.model, "No sender picture or name can be built from it")
+            XCTAssertEqual(hidden.content.title, "Verde needs you")
+            XCTAssertEqual(hidden.content.body, "")
+            XCTAssertEqual(hidden.content.subtitle, "")
+            XCTAssertEqual(hidden.content.categoryIdentifier, PushCategory.open, "Nothing is answered unseen")
+            XCTAssertNil(hidden.content.userInfo["ciphertext"])
+            let route = try XCTUnwrap(hidden.content.userInfo["verde"] as? [String: String])
+            XCTAssertNil(route["prompt_id"])
+            XCTAssertTrue(PushCategory.answerActions.allSatisfy { route[$0] == nil })
+            for text in ["secret", "Fix the build", "Run the tests"] {
+                XCTAssertFalse(route.values.contains { $0.contains(text) }, text)
+            }
+            let target = try XCTUnwrap(PushTarget.parse(hidden.content.userInfo, action: UNNotificationDefaultActionIdentifier))
+            XCTAssertEqual(target.threadKey, "alpha/ws-1/th-1")
+            // The same push with the lock off still says it.
+            let shown = PushContentBuilder.decrypted(for: placeholder(envelope), hidden: false) { records }
+            XCTAssertNotNil(shown.model)
+            XCTAssertNotEqual(shown.content.title, "Verde needs you")
+        }
+    }
+
     func testTargetParsingAndForegroundPresentation() {
         let info: [AnyHashable: Any] = ["verde": ["host_id": "alpha", "workspace_id": "ws", "thread_id": "th", "kind": "completed"]]
         XCTAssertEqual(PushTarget.parse(info, action: PushCategory.replyAction, text: "  ship it \n")?.action, .reply("ship it"))
@@ -281,6 +314,45 @@ final class SharedKeychainTests: XCTestCase {
         try storage.delete("vc/1/alpha/push")
         XCTAssertEqual(SharedKeychain.pushRecords(api: api, group: group).map(\.host), ["beta"])
         XCTAssertTrue(SharedKeychain.pushRecords(api: GroupKeychain(), group: group).isEmpty)
+    }
+}
+
+final class PushPrivacyFlagTests: XCTestCase {
+    private let group = "ABCDE12345.dev.verdeai.app.shared"
+
+    func testOnlyAnExplicitOffShowsContent() {
+        let api = GroupKeychain()
+        XCTAssertTrue(SharedKeychain.hidesContent(api: api, group: group), "Never written")
+        for (value, hides) in [("off", false), ("on", true), ("", true), ("OFF", true), ("0", true)] {
+            api.items[SharedKeychain.privacyAccount] = (group, Data(value.utf8))
+            XCTAssertEqual(SharedKeychain.hidesContent(api: api, group: group), hides, value)
+        }
+        api.items[SharedKeychain.privacyAccount] = (nil, Data("off".utf8))
+        XCTAssertTrue(SharedKeychain.hidesContent(api: api, group: group), "Outside the shared group the extension can't read it")
+    }
+
+    func testAnUnreadableKeychainHidesContent() {
+        final class Locked: KeychainAPI {
+            func copy(_ query: CFDictionary, _ result: UnsafeMutablePointer<CFTypeRef?>) -> OSStatus { errSecInteractionNotAllowed }
+            func update(_ query: CFDictionary, _ attributes: CFDictionary) -> OSStatus { errSecInteractionNotAllowed }
+            func add(_ query: CFDictionary) -> OSStatus { errSecInteractionNotAllowed }
+            func remove(_ query: CFDictionary) -> OSStatus { errSecInteractionNotAllowed }
+        }
+        XCTAssertTrue(SharedKeychain.hidesContent(api: Locked(), group: group))
+    }
+
+    func testTheAppWritesTheFlagWhereTheExtensionReadsIt() throws {
+        let api = GroupKeychain()
+        let storage = KeychainStorage(api: api, sharedGroup: group)
+        try storage.put(SharedKeychain.privacyAccount, value: SharedKeychain.privacyValue(hidden: false))
+        XCTAssertEqual(api.items[SharedKeychain.privacyAccount]?.group, group)
+        XCTAssertFalse(SharedKeychain.hidesContent(api: api, group: group))
+        try storage.put(SharedKeychain.privacyAccount, value: SharedKeychain.privacyValue(hidden: true))
+        XCTAssertTrue(SharedKeychain.hidesContent(api: api, group: group))
+        // The lock's own settings stay the app's.
+        try storage.put(AppLock.key, value: Data("{}".utf8))
+        XCTAssertNil(api.items[AppLock.key]?.group)
+        XCTAssertTrue(SharedKeychain.pushRecords(api: api, group: group).isEmpty, "The flag is no key record")
     }
 }
 

@@ -20,11 +20,14 @@ struct SystemKeychainAPI: KeychainAPI {
 /// The per-host push key records (`vc/1/<host_id>/push`, written by the core) live in a
 /// Keychain access group shared with the notification service extension, so it can decrypt
 /// while the phone is locked (`AfterFirstUnlockThisDeviceOnly`). Every other record stays
-/// in the app's default group. No App Group is involved.
+/// in the app's default group. No App Group is involved. The one exception is `privacyAccount`:
+/// whether app lock is on, which the extension needs before it may show any content.
 enum SharedKeychain {
     static let service = "dev.verdeai.app.core"
     static let groupSuffix = "dev.verdeai.app.shared"
     static let infoKey = "VerdeSharedKeychainGroup"
+    /// App lock's own yes/no for the extension; never the lock settings themselves.
+    static let privacyAccount = "ios/1/push-privacy"
     /// Bound on records handed to `vc_push_open` (core `MAX_KEYS`).
     static let maxRecords = 32
 
@@ -37,6 +40,25 @@ enum SharedKeychain {
         let prefix = value.dropLast(groupSuffix.count + 1)
         guard !prefix.isEmpty, prefix.allSatisfy({ $0.isLetter || $0.isNumber }) else { return nil }
         return value
+    }
+
+    static func isShared(_ account: String) -> Bool { account == privacyAccount || pushHost(account) != nil }
+
+    static func privacyValue(hidden: Bool) -> Data { Data((hidden ? "on" : "off").utf8) }
+
+    /// Notifications may only name things after the app said so: a flag that is on, missing,
+    /// unknown or unreadable hides them.
+    static func hidesContent(api: KeychainAPI = SystemKeychainAPI(), group: String? = group) -> Bool {
+        var query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                                    kSecAttrService as String: service,
+                                    kSecAttrAccount as String: privacyAccount,
+                                    kSecAttrSynchronizable as String: false,
+                                    kSecReturnData as String: true,
+                                    kSecMatchLimit as String: kSecMatchLimitOne]
+        if let group { query[kSecAttrAccessGroup as String] = group }
+        var result: CFTypeRef?
+        guard api.copy(query as CFDictionary, &result) == errSecSuccess, let value = result as? Data else { return true }
+        return value != privacyValue(hidden: false)
     }
 
     /// `vc/1/<host_id>/push`; returns the host id.

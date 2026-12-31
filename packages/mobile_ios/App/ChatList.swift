@@ -180,13 +180,6 @@ func deviceSlices(_ browse: BrowseModel) -> [DeviceSlice] {
     return result
 }
 
-/// The companion's "Needs you" across every paired device: each device's own waits (not its
-/// failures, which have their own pill), merged by recency like the chat list and never deduped.
-/// Each row keeps its owning device, so it opens there.
-func companionNeedsAcross(_ slices: [DeviceSlice]) -> [ChatListEntry] {
-    mergeChatList(slices, filter: ChatListFilter(), recentLimit: 0).needs.filter { coreChatState($0.thread.state) == .needs_you }
-}
-
 /// The device's status as its menu row reads it.
 func deviceStatusLabel(_ status: DeviceStatus) -> String {
     switch status {
@@ -649,6 +642,7 @@ struct ChatListView: View {
                 .hoverEffect()
                 .accessibilityLabel(searching ? "Close search" : "Search chats")
                 .accessibilityIdentifier("chat-list-search")
+                NeedsYouButton()
                 if companionEntry?.showsDock(in: adaptive) != true { companionButton }
                 moreMenu(slices: slices, paired: paired, current: current, multi: multi)
             }
@@ -1458,6 +1452,7 @@ struct EmptyContent: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(VerdeTheme.background)
+        .modifier(NeedsYouToolbarModifier())
         .modifier(VerdeNavigation())
     }
 }

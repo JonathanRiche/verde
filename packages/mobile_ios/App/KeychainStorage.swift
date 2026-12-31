@@ -42,14 +42,15 @@ extension SecureStorage {
 struct KeychainStorage: SecureStorage {
     var service = SharedKeychain.service
     var api: KeychainAPI = SystemKeychainAPI()
-    /// Push key records go to the access group shared with the notification extension.
+    /// Push key records and app lock's privacy flag go to the access group shared with the
+    /// notification extension.
     var sharedGroup: String? = SharedKeychain.group
 
     func query(_ key: String) -> [String: Any] {
         var query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
                                     kSecAttrService as String: service, kSecAttrAccount as String: key,
                                     kSecAttrSynchronizable as String: false]
-        if let sharedGroup, SharedKeychain.pushHost(key) != nil { query[kSecAttrAccessGroup as String] = sharedGroup }
+        if let sharedGroup, SharedKeychain.isShared(key) { query[kSecAttrAccessGroup as String] = sharedGroup }
         return query
     }
     func get(_ key: String) throws -> Data? {

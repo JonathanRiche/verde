@@ -729,6 +729,30 @@ internal class CompanionSession(private val core: CompanionCore, private val sco
             change_id = ref.changeId, tool_call_id = ref.toolCallId, workspace_id = ref.workspaceId, thread_id = ref.threadId) }
     }
 
+    // ---- Decisions: what the companion may decide by itself, and the log of who decided what ----
+
+    val delegations = panel("companion_delegations") { CoreJson.decodeFromJsonElement<CompanionDelegationsQuery>(it).data }
+    val decisionAudit = panel("companion_decision_audit") { CoreJson.decodeFromJsonElement<CompanionDecisionAuditQuery>(it).data }
+
+    suspend fun loadDelegations(companionId: String) {
+        dispatch { n, w, rid -> EventCompanionDelegations(now_ms = n, wall_time_ms = w, intent_id = rid, companion_id = companionId) }
+    }
+    /** The newest page, or the one after [last]. */
+    suspend fun loadDecisionAudit(companionId: String, last: CompanionDecisionAuditItem? = null) {
+        dispatch { n, w, rid -> EventCompanionDecisionAudit(now_ms = n, wall_time_ms = w, intent_id = rid, companion_id = companionId,
+            before_ms = last?.created_at_ms, before_id = last?.id) }
+    }
+    /** Its scope goes along unchanged unless edited; the core adds the revision that was on screen. */
+    suspend fun saveDelegation(item: CompanionDelegation): CompanionSave = mutate { n, w, rid ->
+        EventCompanionDelegationUpsert(now_ms = n, wall_time_ms = w, intent_id = rid, companion_id = item.companion_id, id = item.id,
+            runtime_id = item.runtime_id, workspace_id = item.workspace_id, decision_type = item.decision_type,
+            label = item.label.takeIf { it.isNotBlank() }, enabled = item.enabled, revision = item.revision)
+    }.second.delegationFailure()
+    suspend fun deleteDelegation(companionId: String, id: String): CompanionSave =
+        mutate { n, w, rid -> EventCompanionDelegationDelete(now_ms = n, wall_time_ms = w, intent_id = rid, companion_id = companionId, id = id) }.second.delegationFailure()
+
+    private fun CompanionSave.delegationFailure(): CompanionSave = if (this is CompanionSave.Failed) copy(message = delegationError(code, message)) else this
+
     private fun CompanionSave.ruleFailure(): CompanionSave = if (this is CompanionSave.Failed) copy(message = ruleError(code, message)) else this
 
     /** `companion.new_conversation`: the old thread is archived and the companion gets a fresh one. */
@@ -1186,6 +1210,13 @@ internal class CompanionModel(
     fun deleteRule(companionId: String, ruleId: String, onDone: (String?) -> Unit = {}) = ruleWrite({ it.deleteRule(companionId, ruleId) }, onDone)
     fun resolveCommitment(companionId: String, id: String, status: CompanionCommitmentStatus, onDone: (String?) -> Unit = {}) =
         ruleWrite({ it.updateCommitment(companionId, id, status) }, onDone)
+
+    val delegations: StateFlow<CompanionDelegationsView?> = panelOf { it.delegations }
+    val decisionAudit: StateFlow<CompanionDecisionAuditView?> = panelOf { it.decisionAudit }
+    fun loadDelegations(id: String) { val s = session ?: return; scope.launch { s.loadDelegations(id) } }
+    fun loadDecisionAudit(id: String, last: CompanionDecisionAuditItem? = null) { val s = session ?: return; scope.launch { s.loadDecisionAudit(id, last) } }
+    fun saveDelegation(item: CompanionDelegation, onDone: (String?) -> Unit = {}) = ruleWrite({ it.saveDelegation(item) }, onDone)
+    fun deleteDelegation(companionId: String, id: String, onDone: (String?) -> Unit = {}) = ruleWrite({ it.deleteDelegation(companionId, id) }, onDone)
 
     /** "Asked <Name>" chips per originating chat (`ws\u001fthread`), this session; newest last. */
     private val mutableAsked = MutableStateFlow<Map<String, List<String>>>(emptyMap())

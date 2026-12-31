@@ -271,6 +271,8 @@ internal class LocalChatFind {
 
 private fun localSearchBody(row: ChatRow, tools: Boolean): String? {
     if (row.author.startsWith("__verde_")) return null
+    // Verde's own line about a delegated decision, not something anyone said.
+    if (delegationEvent(row) != null) return null
     if (row.role == "assistant" && isSuppressedQuietAssistant(row.body, row.delivery == "streaming")) return null
     if (row.role == "system" && row.author in listOf(
             "Background command", "Backgrounded command", "Background task completed", "Background task failed", "Background task stopped",

@@ -208,7 +208,8 @@ func chatFindItemID(_ messageID: String?, in items: [TranscriptItem]) -> String?
             if row.id == messageID { return item.id }
         case .toolGroup(let rows, _), .crewExchange(_, let rows), .background(let rows):
             if rows.contains(where: { $0.id == messageID }) { return item.id }
-        case .working, .approval:
+        // A delegation line is left out of search, like the instruction it stands for.
+        case .working, .approval, .delegation:
             break
         }
     }
@@ -262,7 +263,7 @@ struct LocalChatFind {
 }
 
 private func chatFindBody(_ row: ChatRow, tools: Bool) -> String? {
-    guard !row.author.hasPrefix("__verde_") else { return nil }
+    guard !row.author.hasPrefix("__verde_"), row.system_event == nil else { return nil }
     if row.role == "assistant" && isSuppressedQuietAssistant(row.body, streaming: row.delivery == "streaming") { return nil }
     if row.role == "system" && ["Background command", "Backgrounded command", "Background task completed",
                                 "Background task failed", "Background task stopped"].contains(row.author) { return nil }

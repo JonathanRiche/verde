@@ -42,7 +42,8 @@ and [core toolchain](../client_core/docs/ios-toolchain.md).
   update.
 - Push uses native APNs, no Firebase SDK and no App Group. Only the core's
   `vc/1/<host>/push` key records go to the shared Keychain access group
-  `$(AppIdentifierPrefix)dev.verdeai.app.shared` (`SharedKeychain`); every other
+  `$(AppIdentifierPrefix)dev.verdeai.app.shared` (`SharedKeychain`), with app lock's
+  on/off (`privacyAccount`), which makes notifications generic; every other
   record stays in the app's default group. The extension gets that group and
   nothing else (no `aps-environment`). `aps-environment` is development for
   Debug and production for Release, and `VerdeAPSEnvironment` keeps the relay

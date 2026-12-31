@@ -246,22 +246,6 @@ final class ChatListTests: XCTestCase {
         XCTAssertNil(chatPlaceLabel(workspace: nil, device: nil))
     }
 
-    func testCompanionNeedsCoverEveryDeviceWithTheirOwner() {
-        var devices = twoDevices
-        devices[1] = device("sls", "SLS", index: 1,
-            workspaces: [workspace("sw", "verde", path: "/srv/verde", threads: [thread("sw", "s4", "Approve deploy", at: 990)])],
-            attention: attention(needs: [("sw", "s4")]))
-        let needs = companionNeedsAcross(devices)
-        XCTAssertEqual(needs.map(\.host), ["sls", "lightning"], "Newest first across devices")
-        XCTAssertEqual(needs.first?.route, HostRoute(host: "sls", route: .thread(workspace: "sw", thread: "s4")))
-        XCTAssertEqual(needs.map(\.deviceLabel), ["SLS", "Lightning"])
-        // Failures keep their own pill.
-        var failing = devices[0].state
-        failing.attention?.failed = [AttentionChat(workspace_id: "lw", thread_id: "c1", title: "Triage", deep_link: "", state: .failed)]
-        devices[0] = DeviceSlice(id: "lightning", label: "Lightning", index: 0, state: failing)
-        XCTAssertEqual(companionNeedsAcross(devices).map(\.thread.thread_id), ["s4", "c2"])
-    }
-
     func testOfflineChatIsReadableWithASlimStripAndNoRedCard() {
         var view = hostView("sls", "SLS", phase: "connecting", lifecycle: .foreground, sync: "stale")
         view.connection = "reconnecting"

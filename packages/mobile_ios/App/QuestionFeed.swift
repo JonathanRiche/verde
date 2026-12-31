@@ -71,7 +71,10 @@ extension PairingModel {
         while !Task.isCancelled && questionsReady && ContinuousClock.now < deadline {
             let seq = store.currentApplySeq
             if let op = store.operations?.data?.items.first(where: { $0.intent_id == intent }), op.state != "pending" {
-                guard op.state == "succeeded" else { throw QuestionReadError.operation(state: op.state, code: op.error?.code) }
+                guard op.state == "succeeded" else {
+                    // The host's own code is the precise one (`not_found`, `scope_changed`).
+                    throw QuestionReadError.operation(state: op.state, code: op.error?.rpc_code ?? op.error?.code)
+                }
                 let data = try await host.query("questions:" + intent)
                 return try JSONDecoder().decode(QuestionResult<T>.self, from: data).data
             }
@@ -95,12 +98,21 @@ extension PairingModel {
         return result.items
     }
 
+    /// This host keeps standing "let <companion> decide" preferences.
+    var supportsDelegation: Bool { row?.capabilities.contains("companion.delegation.v1") == true }
+
+    /// This phone may answer here right now.
+    var canAnswerQuestions: Bool { questionsReady && row?.scopes.contains("chat:write") == true }
+
+    /// `remember` goes only with `delegate`, and only when the user ticked the box: it is the scope
+    /// of the card's own offer, unchanged.
     func answerQuestion(_ card: UserQuestionCard, answers: [UserQuestionCard.Answer],
-                        action: UserQuestionCard.Action?) async throws -> UserQuestionCard {
+                        action: UserQuestionCard.Action?, remember: QuestionRemember? = nil) async throws -> UserQuestionCard {
         let intent = UUID().uuidString
         var event = EventQuestionAnswer(now_ms: 0, wall_time_ms: 0, intent_id: intent, id: card.id,
             answers: answers.map { QuestionResponse(id: $0.id, selected: $0.selected ?? [], other: $0.other, text: $0.text) })
         event.action = action?.rawValue
+        event.remember = action == .delegate ? remember : nil
         let result: UserQuestionCard = try await questionResult(.question_answer(event), intent: intent)
         guard card.accepts(result, action: action) else { throw CoreBridgeError.invalidOutput }
         return result
@@ -113,6 +125,14 @@ final class QuestionFeed {
     private(set) var cards: [UserQuestionCard] = []
     private(set) var sending: Set<String> = []
     private(set) var failed: Set<String> = []
+    /// Why, for the cards in `failed` (the host's feed keeps it, like `sending`).
+    private(set) var failures: [String: QuestionFailure] = [:]
+    /// True once a list arrived in this session; until then the host's own counts stand in.
+    private(set) var loaded = false
+    /// The last read failed: the cards stay, but nothing can be sent from them.
+    private(set) var stale = false
+    /// "Already answered: <title>": what the user tried to answer was settled elsewhere first.
+    private(set) var notice: String?
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var watchedWorkspace: String?
     @ObservationIgnored private var watchedThread: String?
@@ -147,7 +167,13 @@ final class QuestionFeed {
         cards = []
         sending = []
         failed = []
+        failures = [:]
+        loaded = false
+        stale = false
+        notice = nil
     }
+
+    func clearNotice() { if notice != nil { notice = nil } }
 
     func watch(_ session: PairingModel, workspace: String? = nil, thread: String? = nil) async {
         guard !Task.isCancelled else { return }
@@ -163,6 +189,7 @@ final class QuestionFeed {
                 // Stay quiet in the UI (the next poll retries) but leave a trace of why the feed is empty.
                 QuestionLog.failure("question_list", error)
                 list = nil
+                if !Task.isCancelled, !(error is CancellationError), !stale { stale = true }
             }
             if let list, !Task.isCancelled, session.questionsReady, before == generation, revision == session.questionRevision {
                 let next = list.filter { card in
@@ -178,7 +205,10 @@ final class QuestionFeed {
                         for transcript in transcripts { transcript.feed?.retire(retired) }
                     }
                     // Every write redraws the rows, also one that changes nothing.
-                    if !failed.isSubset(of: active) { failed.formIntersection(active) }
+                    if !failed.isSubset(of: active) {
+                        failed.formIntersection(active)
+                        failures = failures.filter { active.contains($0.key) }
+                    }
                     // Only a whole-host read can retire delivered notices. A notice delivered after
                     // this read began may be for a question the read did not see yet.
                     if let host = session.row?.host_id {
@@ -186,6 +216,8 @@ final class QuestionFeed {
                     }
                 }
                 if cards != next { cards = next }
+                if !loaded { loaded = true }
+                if stale { stale = false }
                 if let action = session.questionAction, action.thread == thread, action.workspace == workspace {
                     session.questionAction = nil
                     if let card = next.first(where: { $0.id == action.cardID }), let answer = action.answer(for: card) {
@@ -200,24 +232,41 @@ final class QuestionFeed {
     }
 
     func submit(_ card: UserQuestionCard, answers: [UserQuestionCard.Answer] = [],
-                action: UserQuestionCard.Action? = nil, session: PairingModel) {
+                action: UserQuestionCard.Action? = nil, remember: QuestionRemember? = nil, session: PairingModel) {
         let inbox = session.questions
-        guard session.questionsReady, session.row?.scopes.contains("chat:write") == true,
+        guard session.canAnswerQuestions, !stale,
               (self === inbox || self.inbox === inbox), card.open, cards.contains(card),
               action.map({ card.supportedActions.contains($0) && answers.isEmpty }) ?? !answers.isEmpty,
               inbox.sending.insert(card.id).inserted else { return }
         inbox.failed.remove(card.id)
+        inbox.failures[card.id] = nil
+        inbox.clearNotice()
         Task {
-            let result = try? await session.answerQuestion(card, answers: answers, action: action)
+            var result: UserQuestionCard?
+            var failure = QuestionFailure.unconfirmed
+            var elsewhere = false
+            do { result = try await session.answerQuestion(card, answers: answers, action: action, remember: remember) }
+            catch QuestionReadError.operation(_, let code?) where code == "scope_changed" { failure = .scopeChanged }
+            catch QuestionReadError.operation(_, let code?) where QuestionFailure.maybeAnswered.contains(code) {
+                // One code covers "closed" and "not now"; the list tells which.
+                if let open = try? await session.listQuestions(thread: nil) {
+                    elsewhere = !open.contains { $0.id == card.id && $0.open }
+                }
+            } catch {}
             guard inbox.sending.remove(card.id) != nil else { return }
-            if let result {
+            if elsewhere {
+                inbox.settledElsewhere(card)
+            } else if let result {
                 if let host = session.row?.host_id {
                     let closed = result.id
                     QuestionNotices.remove(host: host) { $0 == closed }
                 }
                 inbox.finish(result, history: false)
                 for transcript in inbox.transcripts { transcript.feed?.finish(result, history: true) }
-            } else { inbox.failed.insert(card.id) }
+            } else {
+                inbox.failed.insert(card.id)
+                inbox.failures[card.id] = failure
+            }
             // A failed or timed-out operation only refreshes the authoritative lists.
             session.questionRevision += 1
         }
@@ -228,6 +277,13 @@ final class QuestionFeed {
     private func retire(_ ids: Set<String>) {
         generation += 1
         cards.removeAll { $0.open && ids.contains($0.id) }
+    }
+
+    /// Another device answered first: the card leaves every open list and the user is told once.
+    private func settledElsewhere(_ card: UserQuestionCard) {
+        retire([card.id])
+        for transcript in transcripts { transcript.feed?.retire([card.id]) }
+        notice = "Already answered: " + card.heading
     }
 
     private func finish(_ result: UserQuestionCard, history: Bool) {

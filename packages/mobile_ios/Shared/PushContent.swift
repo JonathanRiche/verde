@@ -108,6 +108,11 @@ enum PushUserInfo {
     static let signIn = "sign_in_request_id"
 }
 
+/// What a notification says while app lock is on: no name, title, question or answer.
+enum PushPrivacy {
+    static let title = "Verde needs you"
+}
+
 enum PushContentBuilder {
     /// The opened model for this push, or nil when there is nothing to decrypt or decryption
     /// failed (the caller then keeps the relay's placeholder alert exactly as delivered).
@@ -119,10 +124,13 @@ enum PushContentBuilder {
         return model
     }
 
-    /// Replaces the placeholder with the decrypted title, body, category and routing data.
-    static func apply(_ model: PushModel, to content: UNMutableNotificationContent) {
-        content.title = model.title
-        content.body = model.body
+    /// Replaces the placeholder with the decrypted title, body, category and routing data. `hidden`
+    /// keeps only the routing: what it is about shows once the app is unlocked, and nothing can be
+    /// answered unseen.
+    static func apply(_ model: PushModel, to content: UNMutableNotificationContent, hidden: Bool = false) {
+        content.title = hidden ? PushPrivacy.title : model.title
+        content.body = hidden ? "" : model.body
+        if hidden { content.subtitle = "" }
         content.sound = .default
         content.categoryIdentifier = PushCategory.identifier(for: model.actions)
         var info = content.userInfo
@@ -139,7 +147,7 @@ enum PushContentBuilder {
             content.categoryIdentifier = PushCategory.open
             // iOS registers action titles before delivery. Number the matching labels in
             // the decrypted body for custom choices. Only IDs go in the routing dictionary.
-            if let choices = model.quick_answers, let first = choices.first,
+            if !hidden, let choices = model.quick_answers, let first = choices.first,
                choices.count <= PushCategory.answerActions.count, choices.allSatisfy({ $0.id == first.id }) {
                 route[PushUserInfo.prompt] = first.id
                 for (action, choice) in zip(PushCategory.answerActions, choices) { route[action] = choice.option_id }
@@ -159,6 +167,7 @@ enum PushContentBuilder {
             // Open is all it offers, whatever the payload says: allowing takes a tap in verde.
             content.categoryIdentifier = PushCategory.open
         }
+        if hidden { content.categoryIdentifier = PushCategory.open }
         if let companion = model.companion, companion.usable { route[PushUserInfo.companion] = companion.id }
         info[PushUserInfo.root] = route
         content.userInfo = info
@@ -168,17 +177,18 @@ enum PushContentBuilder {
     }
 
     /// The extension's whole job: decrypted content, or the original placeholder unchanged.
-    static func content(for original: UNNotificationContent, records: () -> [(host: String, record: Data)]) -> UNNotificationContent {
-        decrypted(for: original, records: records).content
+    static func content(for original: UNNotificationContent, hidden: Bool = false, records: () -> [(host: String, record: Data)]) -> UNNotificationContent {
+        decrypted(for: original, hidden: hidden, records: records).content
     }
 
-    /// Decrypted content and its model (nil when the placeholder stays).
-    static func decrypted(for original: UNNotificationContent, records: () -> [(host: String, record: Data)]) -> (content: UNNotificationContent, model: PushModel?) {
+    /// Decrypted content and its model (nil when the placeholder stays, or when app lock hides the
+    /// content: nothing may be built from the model then).
+    static func decrypted(for original: UNNotificationContent, hidden: Bool, records: () -> [(host: String, record: Data)]) -> (content: UNNotificationContent, model: PushModel?) {
         guard original.userInfo[PushUserInfo.ciphertext] is String,
               let model = model(userInfo: original.userInfo, records: records()),
               let content = original.mutableCopy() as? UNMutableNotificationContent else { return (original, nil) }
-        apply(model, to: content)
-        return (content, model)
+        apply(model, to: content, hidden: hidden)
+        return (content, hidden ? nil : model)
     }
 
     /// The companion to show as the sender, when the push carries a usable one.

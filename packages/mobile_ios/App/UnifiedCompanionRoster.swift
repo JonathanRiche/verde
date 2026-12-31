@@ -405,6 +405,8 @@ func buildUnifiedCompanionRoster(
             guard seen.insert(dedupeKey).inserted else { continue }
             var row = raw
             if let counts = input.humanNeeds { row.needs_you = counts[row.id] ?? 0 }
+            else if row.questions_open != nil { row.needs_you = row.reportedNeeds }
+            row.questions_open = nil
             if row.workspace_id.isEmpty, !row.thread_id.isEmpty,
                let ws = input.workspaces.first(where: { $0.threads.contains(where: { $0.thread_id == row.thread_id }) })?.workspace_id {
                 row.workspace_id = ws

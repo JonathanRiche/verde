@@ -206,7 +206,7 @@ struct AppSettings: View {
                 }
                 // Settings › Appearance › Companions (contract §5).
                 CompanionAppearancePrefsSection()
-                NotificationSettingsSection(registry: push)
+                NotificationSettingsSection(registry: push, lockOn: lock.settings.enabled)
                 SecuritySettings(lock: lock)
                 CommitSettingsSection(browse: browse)
                 hostsSection

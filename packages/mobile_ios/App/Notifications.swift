@@ -175,10 +175,31 @@ enum SignInNotices {
 }
 
 /// Foreground presentation: a push for the chat or the sign-in already on screen is not shown again.
-func presentationOptions(for target: PushTarget?, visible: [String]) -> UNNotificationPresentationOptions {
+/// A question gets the app's own cue instead of a banner, except with app lock on (`hidden`), when
+/// the cue may have to wait. A notification written before the lock came on (`title` still names
+/// something) is not shown at all.
+func presentationOptions(for target: PushTarget?, visible: [String], hidden: Bool = false,
+                         title: String = PushPrivacy.title) -> UNNotificationPresentationOptions {
     if let key = target?.threadKey, visible.contains(key) { return [] }
     if let target, let id = target.signInRequestID, visible.contains(signInKey(target.hostID, id)) { return [] }
+    if hidden { return target == nil || title == PushPrivacy.title ? [.banner, .list, .sound] : [] }
+    if target?.action == .question { return [.list, .sound] }
     return [.banner, .list, .sound]
+}
+
+extension PushPrivacy {
+    /// Delivered notifications that still say what they are about.
+    static func revealing(_ delivered: [(identifier: String, title: String, userInfo: [AnyHashable: Any])]) -> [String] {
+        delivered.filter { $0.userInfo[PushUserInfo.root] is [String: Any] && $0.title != title }.map(\.identifier)
+    }
+
+    /// App lock was just turned on: takes them off the lock screen. What they were about is still in the app.
+    static func removeRevealing() {
+        UNUserNotificationCenter.current().getDeliveredNotifications { notifications in
+            let ids = revealing(notifications.map { ($0.request.identifier, $0.request.content.title, $0.request.content.userInfo) })
+            if !ids.isEmpty { UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ids) }
+        }
+    }
 }
 
 /// Delivered "Needs you" notices (`input_needed` with a `question_id`) whose question closed
@@ -225,7 +246,8 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
                                 withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
         let target = PushTarget.parse(notification.request.content.userInfo, action: UNNotificationDefaultActionIdentifier)
         if let target { Task { @MainActor in PushInbox.shared.received(target) } }
-        completionHandler(presentationOptions(for: target, visible: VisibleThread.shared.current + VisibleSignIns.shared.current))
+        completionHandler(presentationOptions(for: target, visible: VisibleThread.shared.current + VisibleSignIns.shared.current,
+                                              hidden: SharedKeychain.hidesContent(), title: notification.request.content.title))
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
@@ -348,6 +370,7 @@ extension TranscriptModel {
 
 struct NotificationSettingsSection: View {
     let registry: PushRegistry
+    var lockOn = false
     @Environment(\.openURL) private var openURL
 
     var body: some View {
@@ -367,6 +390,10 @@ struct NotificationSettingsSection: View {
                     Button("Allow notifications in iOS Settings") {
                         if let url = URL(string: UIApplication.openNotificationSettingsURLString) { openURL(url) }
                     }
+                }
+                if lockOn {
+                    Text("App lock is on, so notifications only say “\(PushPrivacy.title)”.")
+                        .font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.muted).textSelection(.enabled)
                 }
                 Text("Get notified when an agent needs approval or input, or finishes. Content is end-to-end encrypted from your host.")
                     .font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.muted)

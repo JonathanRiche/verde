@@ -163,7 +163,7 @@ func liveToolItemIDs(_ items: [TranscriptItem], turnActive: Bool) -> Set<String>
         switch item {
         case .message(let row) where row.role == "user": return out
         // A routine run or resolved-decision wake starts its turn just like a user message does.
-        case .routine, .decisionResolved, .crewExchange: return out
+        case .routine, .decisionResolved, .crewExchange, .delegation: return out
         case .tool, .toolGroup: out.insert(item.id)
         default: break
         }

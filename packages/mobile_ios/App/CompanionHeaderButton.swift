@@ -39,7 +39,9 @@ extension EnvironmentValues {
 /// place `CompanionHeaderButton` themselves, just before it.
 struct CompanionToolbar: ViewModifier {
     func body(content: Content) -> some View {
-        content.toolbar { ToolbarItem(placement: .topBarTrailing) { CompanionHeaderButton() } }
+        content
+            .modifier(NeedsYouToolbarModifier())
+            .toolbar { ToolbarItem(placement: .topBarTrailing) { CompanionHeaderButton() } }
     }
 }
 
@@ -252,7 +254,7 @@ private struct CompanionHeaderFace: View {
     @State private var cancelArmed = false
 
     var body: some View {
-        let badge = favorite?.needsYou ?? (entry.roster.totalCount > 0 ? max(entry.roster.totalNeedsYou, entry.model.badgeCount) : entry.model.badgeCount)
+        let badge = favorite?.needsYou ?? entry.model.badgeCount
         let failed = entry.model.failedCount
         let label = bubbleAccessibilityLabel(name: active.name, count: badge, failed: failed)
         let hint = entry.live.active ? "Ends the live conversation."

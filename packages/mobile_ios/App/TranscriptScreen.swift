@@ -29,6 +29,7 @@ struct TranscriptScreen: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.companionEntry) private var companionEntry
     @Environment(\.sidebarToggle) private var sidebarToggle
+    @Environment(\.needsYouLauncher) private var needsYouLauncher
 
     /// The companion after Back; nil when there is none to show, so the title takes its place.
     private var companionButton: CompanionHeaderButton? {
@@ -97,6 +98,7 @@ struct TranscriptScreen: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ChatLeadingToolbar(toggle: adaptive.tier.docked ? sidebarToggle : nil, face: companionButton)
+            NeedsYouToolbar(shown: needsYouLauncher != nil && !adaptive.slotVisible)
             ToolbarItem(placement: .topBarTrailing) {
                 // A sized label like the other bar buttons, so SwiftUI draws and names it. As a plain
                 // title + symbol, iOS 26 made its own bar button, which was called "person.2" when
@@ -106,7 +108,7 @@ struct TranscriptScreen: View {
                 }
                 .accessibilityLabel("Show linked agents")
             }
-            // S10: [back] [sidebar] [companion] title … [Agents] [⋯]. Only wide windows add the Commit button;
+            // S10: [back] [sidebar] [companion] title … [Needs you] [Agents] [⋯]. Only wide windows add the Commit button;
             // phones reach Git through ⋯ and keep its sheets mounted in the background.
             if adaptive.inlineGit {
                 ToolbarItem(placement: .topBarTrailing) { GitChatControls(browse: browse, workspace: workspaceID, thread: threadID, model: git) }
@@ -640,6 +642,7 @@ private struct TranscriptList: View {
         // R8: the running turn's tool rows fold into the live status row (finished turns keep their group).
         let live: Set<String> = liveStatus == nil || find?.active == true ? [] : liveToolItemIDs(items, turnActive: turn.map { activeTurn($0.status) } ?? false)
         let answers = resolvedQuestionsByItem(model.questions.cards, items: items, hidden: live)
+        let settled = hiddenDelegations(items, answers: answers)
         let today = Calendar.current.startOfDay(for: Date())
         ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
             if case .working(let running, let waiting) = item, let liveStatus {
@@ -653,7 +656,7 @@ private struct TranscriptList: View {
                     }
                 }
                 .id(item.id)
-            } else if !live.contains(item.id) && item.id != "working" {
+            } else if !live.contains(item.id) && item.id != "working" && !settled.contains(item.id) {
                 TranscriptRow(item: item, model: model, turnStartedAt: turn?.started_at_ms, day: today)
                     // A streaming reply re-publishes every row many times a second; only changed ones draw.
                     .equatable()
@@ -1141,6 +1144,7 @@ struct TranscriptRow: View {
         case .routine(let row): RoutineRow(row: row, model: model).environment(\.chatFindHighlight, find?.highlight(row.id))
         case .decisionResolved(_, let resolved): DecisionResolvedRow(resolved: resolved)
         case .crewExchange(let exchange, let rows): CrewExchangeRow(exchange: exchange, rows: rows, model: model, turnStartedAt: turnStartedAt)
+        case .delegation(_, let event): DelegationRow(event: event, feed: model.questions)
         }
     }
 }

@@ -128,6 +128,8 @@ struct CompanionRow: Decodable, Identifiable, Equatable {
     var leadKnown = false
     /// R2: the companion's needs-you cards (approvals, crew, proposals, requests); nil when not sent.
     var needs_you: Int?
+    /// Open questions for the user that `needs_you` leaves out; nil when not sent.
+    var questions_open: Int?
     /// R2: "may create routines freely" (proposed routines start enabled).
     var routines_freely = false
     /// R3: reasoning effort and speed (fast mode); "" is the harness default.
@@ -162,7 +164,7 @@ struct CompanionRow: Decodable, Identifiable, Equatable {
 
     private enum Keys: String, CodingKey {
         case id, name, look, shape, color, scope, scope_workspace_ids, autonomy, provider, model, thread_id, workspace_id, orders
-        case sort_index, created_at_ms, updated_at_ms, lead, needs_you, routines_freely, effort, speed, setup_state
+        case sort_index, created_at_ms, updated_at_ms, lead, needs_you, questions_open, routines_freely, effort, speed, setup_state
     }
 
     init(from decoder: Decoder) throws {
@@ -185,6 +187,7 @@ struct CompanionRow: Decodable, Identifiable, Equatable {
         updated_at_ms = flexibleInt(c, .updated_at_ms) ?? 0
         if let value = try? c.decodeIfPresent(Bool.self, forKey: .lead) { lead = value; leadKnown = true }
         needs_you = flexibleInt(c, .needs_you).map { Int($0) }
+        questions_open = flexibleInt(c, .questions_open).map { Int($0) }
         routines_freely = (try? c.decodeIfPresent(Bool.self, forKey: .routines_freely)) ?? false
         effort = (try? c.decodeIfPresent(String.self, forKey: .effort)) ?? ""
         speed = (try? c.decodeIfPresent(String.self, forKey: .speed)) ?? ""
@@ -846,6 +849,11 @@ enum CompanionMethod: String {
     case commitmentUpdate = "companion.commitment.update"
     /// R10: one self-change record (`companion.change.get`, or `companion.change.for_tool` by tool call).
     case changeLoad = "companion.change.get"
+    /// Standing "let this companion decide" preferences, and the log of who decided what.
+    case delegationList = "companion.delegation.list"
+    case delegationUpsert = "companion.delegation.upsert"
+    case delegationDelete = "companion.delegation.delete"
+    case decisionAudit = "companion.decision.audit.list"
 }
 
 enum CompanionRPCError: Error, Equatable {
@@ -1186,7 +1194,7 @@ extension CompanionNeedsYouCard: Identifiable {
     /// Raw crew blockers are private. With structured questions, the global inbox
     /// supplies decisions. Provider approvals keep their original authorization flow.
     func visibleToHuman(structured: Bool) -> Bool {
-        cardKind != .blocked && kind != "failed" && !(structured && cardKind == .decision)
+        cardKind != .blocked && kind != "failed" && kind != "budget" && !(structured && cardKind == .decision)
     }
 
     /// A stable key for lists: the daemon's id, else the request it answers.

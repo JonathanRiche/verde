@@ -25,11 +25,78 @@ internal data class ChatQuestionCard(
     val companion_thread_id: String? = null,
     val context_message_id: String? = null,
     val actions: List<String>? = null,
+    val created_at_ms: Long? = null,
+    val updated_at_ms: Long? = null,
+    /** `companion`, `crew` or `chat`. */
+    val origin: String? = null,
+    /** The chat that waits; absent for a private one. */
+    val source: QuestionSource? = null,
+    val decision_type: String? = null,
+    val escalation_reason: String? = null,
+    /** The companion's quiet hours: the card counts, but nothing announces it. */
+    val quiet: Boolean = false,
+    val remember: QuestionOffer? = null,
+    /** `user` or `companion`, once settled. */
+    val decided_by: String? = null,
 ) {
     val companionId get() = companion_id?.takeIf { it.isNotBlank() }
     val contextThread get() = companion_thread_id?.takeIf { it.isNotBlank() } ?: thread_id
     fun belongsTo(workspace: String, thread: String) = workspace_id == workspace && contextThread == thread
     fun supports(action: QuestionAction) = action.wire in actions.orEmpty()
+    /** What "Remember for similar decisions" would remember; null when the host offers nothing usable. */
+    val offer get() = remember?.takeIf { it.usable && supports(QuestionAction.Delegate) }
+    val decidedByCompanion get() = decided_by == "companion"
+    /** The same thing asked: what's around it (its age, quiet hours, the offer) can change while someone types. */
+    fun sameAsk(other: ChatQuestionCard) = asked() == other.asked()
+    private fun asked() = copy(created_at_ms = null, updated_at_ms = null, origin = null, source = null, decision_type = null,
+        escalation_reason = null, quiet = false, remember = null, decided_by = null)
+}
+
+@Serializable
+internal data class QuestionSource(
+    val workspace_id: String = "",
+    val workspace_label: String = "",
+    val thread_id: String = "",
+    val title: String = "",
+    val runtime_id: String? = null,
+)
+
+@Serializable
+internal data class QuestionOffer(
+    val companion_id: String = "",
+    /** Empty means the host that serves the card. */
+    val runtime_id: String = "",
+    val workspace_id: String = "",
+    val workspace_label: String = "",
+    val decision_type: String = "",
+    val label: String = "",
+    val preview: String = "",
+) {
+    val usable get() = workspace_id.isNotBlank() && decision_type.isNotBlank() && preview.isNotBlank()
+    /** Copied verbatim: the host refuses anything but its current offer. */
+    fun wire() = QuestionRemember(runtime_id = runtime_id, workspace_id = workspace_id, decision_type = decision_type)
+}
+
+internal const val DELEGATION_CAPABILITY = "companion.delegation.v1"
+internal fun HostView?.supportsDelegation() = DELEGATION_CAPABILITY in this?.capabilities.orEmpty()
+
+/** A question's settled or failed answer. [error] is the host's code, or null when it could not be confirmed. */
+internal data class QuestionOutcome(val card: ChatQuestionCard? = null, val error: String? = null)
+
+/**
+ * Another device, or the companion, may have got there first. The host says the same while it shuts
+ * down, so the card only goes once a read no longer has it.
+ */
+internal fun alreadyAnswered(code: String?) = code in setOf("conflict", "invalid_state", "not_found", "resource_not_found", "already_decided")
+
+internal const val SCOPE_CHANGED = "scope_changed"
+
+internal fun questionFailure(code: String?): String = when {
+    code == SCOPE_CHANGED -> "What would be remembered has changed. Check it, then choose again."
+    alreadyAnswered(code) -> "This may already be answered. Checking with the host…"
+    code in setOf("insufficient_scope", "scope_denied", "access_denied", "forbidden") -> "This phone isn’t allowed to do that. Pair again with more access."
+    code == "unsupported" -> "Update Verde on this host to remember decisions."
+    else -> "Couldn’t confirm your answer. Check the chat before trying again."
 }
 
 internal enum class QuestionAction(val wire: String, val result: String) {
@@ -67,7 +134,12 @@ internal data class QuestionForm(
     val drafts: Map<String, QuestionDraft> = emptyMap(),
     val sending: Boolean = false,
     val failed: Boolean = false,
+    /** The host's code for the last refusal, when it gave one. */
+    val error: String? = null,
 )
+
+/** Whether this host's open questions were ever read, and whether that list may be out of date. */
+internal data class QuestionFeed(val loaded: Boolean = false, val stale: Boolean = false)
 
 /**
  * Question reads stay quiet in the UI (the next poll retries), but a failing feed must be visible in
@@ -115,15 +187,18 @@ internal suspend fun questionList(host: CoreHost, threadId: String? = null): Lis
 }
 
 internal suspend fun answerQuestion(host: CoreHost, id: String, answers: List<QuestionResponse>,
-                                    action: QuestionAction? = null): ChatQuestionCard? {
-    if ((action == null) != answers.isNotEmpty()) return null
+                                    action: QuestionAction? = null, remember: QuestionRemember? = null): QuestionOutcome {
+    if ((action == null) != answers.isNotEmpty() || (remember != null && action != QuestionAction.Delegate)) return QuestionOutcome()
     val intent = UUID.randomUUID().toString()
     return try {
-        host.send { n, w -> EventQuestionAnswer(now_ms = n, wall_time_ms = w, intent_id = intent, id = id, answers = answers, action = action?.wire) }
-        if (withTimeoutOrNull(30_000) { awaitOperation(host, intent) }?.state != "succeeded") return null
-        val data = host.query("questions:$intent").jsonObject["data"] ?: return null
-        CoreJson.decodeFromJsonElement<ChatQuestionCard>(data).takeIf { it.id == id && it.status == (action?.result ?: "resolved") }
-    } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+        host.send { n, w -> EventQuestionAnswer(now_ms = n, wall_time_ms = w, intent_id = intent, id = id, answers = answers,
+            action = action?.wire, remember = remember) }
+        val op = withTimeoutOrNull(30_000) { awaitOperation(host, intent) } ?: return QuestionOutcome()
+        if (op.state != "succeeded") return QuestionOutcome(error = op.error?.let { e ->
+            e.rpc_code?.takeIf { it == SCOPE_CHANGED || alreadyAnswered(it) } ?: e.code })
+        val data = host.query("questions:$intent").jsonObject["data"] ?: return QuestionOutcome()
+        QuestionOutcome(CoreJson.decodeFromJsonElement<ChatQuestionCard>(data).takeIf { it.id == id && it.status == (action?.result ?: "resolved") })
+    } catch (e: CancellationException) { throw e } catch (_: Exception) { QuestionOutcome() }
 }
 
 private fun canKeepQuestions(view: HostView?) = view?.auth_state == "paired" && view.trust_proposal == null &&
@@ -133,7 +208,7 @@ private fun canReadQuestions(view: HostView?) = canKeepQuestions(view) && hostRe
     view?.lifecycle == Lifecycle.foreground && view.supportsQuestions()
 
 internal fun reconcileQuestions(forms: List<QuestionForm>, cards: List<ChatQuestionCard>) =
-    cards.filter { it.status == "open" }.map { card -> forms.find { it.card == card } ?: QuestionForm(card) }
+    cards.filter { it.status == "open" }.map { card -> forms.find { it.card.sameAsk(card) }?.copy(card = card) ?: QuestionForm(card) }
 
 /** One inbox per paired host. The sidebar and transcript edit the same in-memory form. */
 internal class QuestionInbox(private val scope: CoroutineScope) {
@@ -142,6 +217,14 @@ internal class QuestionInbox(private val scope: CoroutineScope) {
     private val refresh = Channel<Unit>(Channel.CONFLATED)
     private val mutableWritable = MutableStateFlow(false)
     val writable = mutableWritable.asStateFlow()
+    private val mutableFeed = MutableStateFlow(QuestionFeed())
+    val feed = mutableFeed.asStateFlow()
+    private val mutableRemembers = MutableStateFlow(false)
+    /** The host can remember "let my companion decide". */
+    val remembers = mutableRemembers.asStateFlow()
+    // Someone else answered while the card was on this screen; it is gone from the next read.
+    private val mutableAnsweredElsewhere = MutableStateFlow<ChatQuestionCard?>(null)
+    val answeredElsewhere = mutableAnsweredElsewhere.asStateFlow()
     private var core: CoreHost? = null
     private var generation = 0
     private val inFlight = mutableSetOf<String>()
@@ -157,8 +240,12 @@ internal class QuestionInbox(private val scope: CoroutineScope) {
 
     fun reload() { refresh.trySend(Unit) }
 
-    internal fun seed(cards: List<ChatQuestionCard>, writable: Boolean = true) {
+    fun clearAnsweredElsewhere() { mutableAnsweredElsewhere.value = null }
+
+    internal fun seed(cards: List<ChatQuestionCard>, writable: Boolean = true, remembers: Boolean = false, stale: Boolean = false) {
         mutableWritable.value = writable
+        mutableRemembers.value = remembers
+        mutableFeed.value = QuestionFeed(loaded = true, stale = stale)
         mutableForms.value = reconcileQuestions(mutableForms.value, cards)
     }
 
@@ -174,21 +261,29 @@ internal class QuestionInbox(private val scope: CoroutineScope) {
             core = null
             mutableOpenIds.value = null
             mutableWritable.value = "chat:write" in view?.scopes.orEmpty()
+            mutableRemembers.value = writable.value && view.supportsDelegation()
             if (!canKeepQuestions(view)) {
                 mutableForms.value = emptyList()
                 mutableRecentlyResolved.value = emptyList()
                 context.value = null
-            }
+                mutableAnsweredElsewhere.value = null
+                mutableFeed.value = QuestionFeed()
+            } else if (!hostReady(view)) mutableFeed.update { it.copy(stale = it.loaded) }
             if (!canReadQuestions(view)) return@collectLatest
             core = host
             // No question change stream. Serialize reads and stop on background, disconnect or wipe.
             while (currentCoroutineContext().isActive) {
                 val before = generation
                 val cards = questionList(host)
+                if (cards == null) mutableFeed.update { it.copy(stale = it.loaded) }
                 if (cards != null && generation == before) {
-                    mutableForms.update { reconcileQuestions(it, cards) }
+                    val open = cards.filter { it.status == "open" }.mapTo(mutableSetOf()) { it.id }
+                    forms.value.firstOrNull { alreadyAnswered(it.error) && it.card.id !in open }?.let { mutableAnsweredElsewhere.value = it.card }
+                    // Still open after all: say what the first refusal couldn't.
+                    mutableForms.update { old -> reconcileQuestions(old, cards).map { if (alreadyAnswered(it.error)) it.copy(error = null) else it } }
                     val ids = forms.value.mapTo(mutableSetOf()) { it.card.id }
                     mutableOpenIds.value = ids
+                    mutableFeed.value = QuestionFeed(loaded = true)
                     context.update { request -> request?.takeIf { it.id in ids } }
                 }
                 val busy = forms.value.isNotEmpty() || host.home.value?.data?.items.orEmpty().any { it.can_stop }
@@ -199,28 +294,33 @@ internal class QuestionInbox(private val scope: CoroutineScope) {
 
     fun edit(card: ChatQuestionCard, id: String, draft: QuestionDraft) {
         mutableForms.update { forms -> forms.map {
-            if (it.card == card && !it.sending) it.copy(drafts = it.drafts + (id to draft)) else it
+            if (it.card.sameAsk(card) && !it.sending) it.copy(drafts = it.drafts + (id to draft)) else it
         } }
     }
 
-    fun submit(card: ChatQuestionCard, answers: List<QuestionResponse>, action: QuestionAction? = null) {
+    fun submit(card: ChatQuestionCard, answers: List<QuestionResponse>, action: QuestionAction? = null, remember: QuestionRemember? = null) {
         if (action != null && !card.supports(action)) return
-        if (forms.value.none { it.card == card && !it.sending }) return
-        val host = core?.takeIf { writable.value }
+        if (remember != null && (action != QuestionAction.Delegate || !remembers.value || remember != card.offer?.wire())) return
+        if (forms.value.none { it.card.sameAsk(card) && !it.sending }) return
+        val host = core?.takeIf { writable.value && !feed.value.stale }
         if (host == null) {
-            mutableForms.update { forms -> forms.map { if (it.card == card) it.copy(failed = true) else it } }
+            mutableForms.update { forms -> forms.map { if (it.card.sameAsk(card)) it.copy(failed = true, error = null) else it } }
             return
         }
-        scope.launch { send(host, card.id, answers, action) }
+        scope.launch { send(host, card.id, answers, action, remember) }
     }
 
     /** Notification taps and inline forms share the same single submission and removal path. */
-    suspend fun send(host: CoreHost, id: String, answers: List<QuestionResponse>, action: QuestionAction? = null): Boolean {
+    suspend fun send(host: CoreHost, id: String, answers: List<QuestionResponse>, action: QuestionAction? = null,
+                     remember: QuestionRemember? = null): Boolean {
         if (!inFlight.add(id)) return false
-        mutableForms.update { forms -> forms.map { if (it.card.id == id) it.copy(sending = true, failed = false) else it } }
+        mutableForms.update { forms -> forms.map { if (it.card.id == id) it.copy(sending = true, failed = false, error = null) else it } }
         var resolved: ChatQuestionCard? = null
+        var refused: String? = null
         try {
-            resolved = answerQuestion(host, id, answers, action)
+            val outcome = answerQuestion(host, id, answers, action, remember)
+            resolved = outcome.card
+            refused = outcome.error
             return resolved != null
         } finally {
             val succeeded = resolved != null
@@ -237,7 +337,7 @@ internal class QuestionInbox(private val scope: CoroutineScope) {
                 when {
                     it.card.id != id -> it
                     succeeded -> null
-                    else -> it.copy(sending = false, failed = true)
+                    else -> it.copy(sending = false, failed = true, error = refused)
                 }
             } }
             reload()
@@ -328,6 +428,7 @@ internal fun questionInlines(
             is TranscriptItem.Think -> listOf(item.row)
             is TranscriptItem.Diff -> listOf(item.row)
             is TranscriptItem.Notice -> listOf(item.row)
+            is TranscriptItem.Delegation -> listOf(item.row)
             is TranscriptItem.Usage -> listOf(item.row)
             is TranscriptItem.Voice -> item.rows
             is TranscriptItem.Background -> item.rows

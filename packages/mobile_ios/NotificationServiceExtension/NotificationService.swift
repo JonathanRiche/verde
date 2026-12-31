@@ -5,7 +5,8 @@ import UserNotifications
 /// keys from the shared Keychain group, and replaces the generic placeholder alert. Any failure
 /// leaves the placeholder ("A Verde chat needs attention") exactly as delivered. A push from a
 /// companion becomes a Communication Notification with the companion's avatar as the sender
-/// picture; if that fails the decrypted notification is delivered as is. Nothing is logged.
+/// picture; if that fails the decrypted notification is delivered as is. With app lock on (or when
+/// that can't be read) it only says "Verde needs you". Nothing is logged.
 final class NotificationService: UNNotificationServiceExtension {
     private var handler: ((UNNotificationContent) -> Void)?
     private var original: UNNotificationContent?
@@ -16,7 +17,7 @@ final class NotificationService: UNNotificationServiceExtension {
     ) {
         handler = contentHandler
         original = request.content
-        let opened = PushContentBuilder.decrypted(for: request.content) { SharedKeychain.pushRecords() }
+        let opened = PushContentBuilder.decrypted(for: request.content, hidden: SharedKeychain.hidesContent()) { SharedKeychain.pushRecords() }
         guard let companion = PushContentBuilder.sender(opened.model) else {
             deliver(opened.content)
             return

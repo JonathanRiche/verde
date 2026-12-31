@@ -30,10 +30,19 @@ internal data class DeviceProjection(
     val questions: List<ChatQuestionCard> = emptyList(),
     val inbox: QuestionInbox? = null,
     val crewIndex: CompanionCrewIndexView? = null,
+    /** What needs the user for all of this device's companions. */
+    val needs: CompanionNeedsYouView? = null,
+    /** Whether [questions] were read, and may be out of date. */
+    val questionFeed: QuestionFeed = QuestionFeed(),
 ) {
     val view get() = row?.view
+    /** Revoked, or waiting for a new trust decision: nothing of its companions or questions stays. */
+    fun withoutAccess() = copy(companions = null, crewIndex = null, needs = null, questions = emptyList(), questionFeed = QuestionFeed())
     val hasData get() = workspaces != null && (synced || cachedAtMs != null || workspaces.items.isNotEmpty())
 }
+
+/** A needs-you card's choice on its way to the host, or why it failed. */
+internal data class CardWork(val busy: Boolean = false, val error: String? = null)
 
 internal data class DevicesState(
     val devices: List<DeviceProjection> = emptyList(),
@@ -137,7 +146,7 @@ internal class AllDevicesModel(
                         val known = current.devices.find { it.hostId == row.saved.id }
                         // A sign-out, removal, or revocation retires that device's rows and companions at once.
                         if (known == null || row.view?.auth_state in HostsModel.WIPED) DeviceProjection(row.saved.id, row.saved.label, row)
-                        else if (row.view?.auth_state == "repair_required" || row.view?.trust_proposal != null) known.copy(label = row.saved.label, row = row, companions = null, crewIndex = null, questions = emptyList())
+                        else if (row.view?.auth_state == "repair_required" || row.view?.trust_proposal != null) known.copy(label = row.saved.label, row = row).withoutAccess()
                         else known.copy(label = row.saved.label, row = row)
                     })
                 }
@@ -183,6 +192,10 @@ internal class AllDevicesModel(
                     update(id) { it.copy(questions = cards, inbox = inbox) }
                 }
             }
+            // With the cards it speaks for: "loaded" must never arrive before the list, or old questions would read as new.
+            launch { inbox.feed.collect { feed -> update(id) {
+                if (isCompanionHostRevoked(it)) it else it.copy(questions = inbox.forms.value.map { form -> form.card }, questionFeed = feed)
+            } } }
         }
         // Observe this host's companion projection and trigger companion_refresh on ready/reconnect.
         launch {
@@ -202,13 +215,23 @@ internal class AllDevicesModel(
                 if (elem != null) applyCrewIndex(id, elem)
             }
         }
+        // Needs you counts every computer, not only the selected one: read each when it is ready in the
+        // foreground. The core re-reads the panel itself on `companions` changes.
+        launch {
+            try { applyNeeds(id, core.query("companion_needs_you")) } catch (e: CancellationException) { throw e } catch (_: Exception) { }
+            core.views.map { it["companion_needs_you"] }.distinctUntilChanged().collect { elem -> if (elem != null) applyNeeds(id, elem) }
+        }
+        launch {
+            core.hosts.map { q -> q?.data?.items?.firstOrNull().let { it != null && it.phase == "ready" && it.auth_state == "paired" && it.trust_proposal == null &&
+                it.lifecycle == Lifecycle.foreground } }.distinctUntilChanged().collect { ready -> if (ready) refreshNeeds(id, core) }
+        }
         launch {
             var wasReady = false
             core.hosts.map { it?.data?.items?.firstOrNull() }.collect { view ->
                 val revoked = view != null && (view.auth_state in REVOKED_COMPANION_AUTH || view.trust_proposal != null)
                 if (revoked) {
                     wasReady = false
-                    update(id) { it.copy(companions = null, crewIndex = null, questions = emptyList()) }
+                    update(id) { it.withoutAccess() }
                     CompanionThreads.update(id, emptyList())
                     return@collect
                 }
@@ -243,7 +266,7 @@ internal class AllDevicesModel(
         val view = try { CoreJson.decodeFromJsonElement<CompanionQuery>(elem).data } catch (_: Exception) { null } ?: return
         val currentDevice = state.value.devices.find { it.hostId == id }
         if (currentDevice != null && isCompanionHostRevoked(currentDevice)) {
-            update(id) { it.copy(companions = null, questions = emptyList()) }
+            update(id) { it.withoutAccess() }
             CompanionThreads.update(id, emptyList())
             return
         }
@@ -256,6 +279,71 @@ internal class AllDevicesModel(
             prev.copy(companions = merged)
         }
         if (view.loaded) CompanionThreads.update(id, view.companions)
+    }
+
+    private suspend fun refreshNeeds(id: String, core: CoreHost) {
+        if (state.value.devices.find { it.hostId == id }?.companions?.supported == false) return
+        try { core.send { n, w -> EventCompanionNeedsYouRefresh(now_ms = n, wall_time_ms = w, intent_id = UUID.randomUUID().toString()) } }
+        catch (e: CancellationException) { throw e } catch (_: Exception) { }
+    }
+
+    private fun applyNeeds(id: String, elem: kotlinx.serialization.json.JsonElement) {
+        val view = try { CoreJson.decodeFromJsonElement<CompanionNeedsYouQuery>(elem).data } catch (_: Exception) { null } ?: return
+        update(id) { if (isCompanionHostRevoked(it)) it.copy(needs = null) else it.copy(needs = view) }
+    }
+
+    // ---- The new-question cue: here, so a fold or a rotation never announces a question twice ----
+
+    private var cueState = CueState()
+    private val mutableCue = MutableStateFlow<List<NeedsYouItem.Question>>(emptyList())
+    val cue = mutableCue.asStateFlow()
+    fun clearCue() { mutableCue.value = emptyList() }
+
+    /** What isn't [allowed], or is [onScreen] already, still counts as announced. */
+    fun observeCue(devices: DevicesState, allowed: Boolean, onScreen: (NeedsYouItem.Question) -> Boolean) {
+        val (next, fresh) = freshQuestionCue(cueState, devices)
+        cueState = next
+        val open = needsYouItems(devices).filterIsInstance<NeedsYouItem.Question>().mapTo(mutableSetOf()) { it.key }
+        // One that was opened or answered is done with: it doesn't come back when its screen closes.
+        mutableCue.update { old -> if (allowed) pendingCue((old + fresh).distinctBy { it.key }, open, onScreen) else emptyList() }
+    }
+
+    // ---- Needs-you cards, answered on the computer they came from without switching to it ----
+
+    private val mutableCardWork = MutableStateFlow<Map<String, CardWork>>(emptyMap())
+    val cardWork = mutableCardWork.asStateFlow()
+
+    fun resolveCard(item: NeedsYouItem.Card, choice: CardChoice) {
+        val key = item.key
+        if (mutableCardWork.value[key]?.busy == true) return
+        mutableCardWork.update { it + (key to CardWork(busy = true)) }
+        val card = item.card
+        val owner = item.entry.id
+        val hostId = item.device.hostId
+        scope.launch {
+            var error: String? = "Couldn't reach the host. Try again."
+            try {
+                val core = hosts.core(hostId) ?: return@launch // the finally below reports it
+                val id = UUID.randomUUID().toString()
+                core.send { n, w -> when (choice) {
+                    is CardChoice.Routine -> EventCompanionRoutineResolve(now_ms = n, wall_time_ms = w, intent_id = id, id = owner, schedule_id = card.schedule_id, approve = choice.approve)
+                    is CardChoice.Access -> EventCompanionAccessResolve(now_ms = n, wall_time_ms = w, intent_id = id, id = owner, request_id = card.request_id, action = choice.action)
+                    is CardChoice.SelfChange -> EventCompanionSelfChangeResolve(now_ms = n, wall_time_ms = w, intent_id = id, id = owner, request_id = card.request_id, approve = choice.approve)
+                    is CardChoice.Decision -> EventCompanionDecisionUpdate(now_ms = n, wall_time_ms = w, intent_id = id, id = owner,
+                        decision_id = card.decision_id.ifEmpty { card.id }, action = choice.action, snooze_ms = choice.snoozeMs)
+                } }
+                val op = withTimeoutOrNull(CompanionSession.SAVE_TIMEOUT_MS) { awaitOperation(core, id) }
+                error = when {
+                    op == null -> "The host didn't answer. Try again."
+                    op.state == "succeeded" -> null
+                    else -> companionError(op.error)
+                }
+                refreshNeeds(hostId, core)
+            } catch (e: CancellationException) { throw e } catch (_: Exception) {
+            } finally {
+                mutableCardWork.update { if (error == null) it - key else it + (key to CardWork(error = error)) }
+            }
+        }
     }
 
     private fun applyCrewIndex(id: String, elem: kotlinx.serialization.json.JsonElement) {
@@ -273,12 +361,12 @@ internal class AllDevicesModel(
         val workspaces = snap.workspaces?.data
         val attention = snap.attention?.data
         if (view?.auth_state in HostsModel.WIPED) {
-            update(id) { it.copy(workspaces = null, attention = null, companions = null, crewIndex = null, questions = emptyList(), cachedAtMs = null, synced = false) }
+            update(id) { it.withoutAccess().copy(workspaces = null, attention = null, cachedAtMs = null, synced = false) }
             CompanionThreads.update(id, emptyList())
             return
         }
         if (view?.auth_state == "repair_required" || view?.trust_proposal != null) {
-            update(id) { it.copy(companions = null, crewIndex = null, questions = emptyList()) }
+            update(id) { it.withoutAccess() }
             CompanionThreads.update(id, emptyList())
         }
         update(id) { p ->

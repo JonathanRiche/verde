@@ -25,6 +25,9 @@ enum BrowseRoute: Hashable {
     case companionTarget(String)
     /// The unified selectable list of all accessible companions across connected daemons.
     case companionsList
+    /// Everything that waits for the user on every paired host. `HostRoute.host` only names where it
+    /// was opened from.
+    case needsYou
 }
 
 /// The companion's full-size screen for `.companion` / `.companionTarget`, built by the root view.
@@ -92,6 +95,19 @@ func companionsListPath(_ path: [HostRoute], host: String) -> [HostRoute] {
     return path + [HostRoute(host: host, route: .companionsList)]
 }
 
+/// Opening the inbox: back to it when it is lower in the stack, else on top of what is open (also
+/// beside the list column), so Back returns exactly there.
+func needsYouPath(_ path: [HostRoute], host: String) -> [HostRoute] {
+    if let index = path.firstIndex(where: { $0.route == .needsYou }) { return Array(path.prefix(through: index)) }
+    return path + [HostRoute(host: host, route: .needsYou)]
+}
+
+/// A chat opened from the inbox: back to it when it is already under the inbox, else on top.
+func openedFromNeedsYou(_ path: [HostRoute], opening route: HostRoute) -> [HostRoute] {
+    if let index = path.firstIndex(of: route) { return Array(path.prefix(through: index)) }
+    return path + [route]
+}
+
 /// The root view's navigation: the content stack and the companion's surface state, which outlive
 /// any one view of them (resizes, rotation, a chat pushed over the companion and popped).
 @MainActor @Observable
@@ -129,6 +145,16 @@ final class AppNavigation {
 
     func openCompanionsList(host: String) {
         let next = companionsListPath(path, host: host)
+        if next != path { path = next }
+    }
+
+    /// The inbox row to bring into view, from the new-question cue.
+    var needsYouTarget: String?
+    var needsYouOnTop: Bool { path.last?.route == .needsYou }
+
+    func openNeedsYou(host: String, target: String? = nil) {
+        needsYouTarget = target
+        let next = needsYouPath(path, host: host)
         if next != path { path = next }
     }
 
@@ -610,7 +636,7 @@ struct TitledSection<Content: View>: View {
 
 private func isThreadRoute(_ route: BrowseRoute) -> Bool {
     switch route {
-    case .thread, .subagent, .companion, .companionTarget, .companionsList: return true
+    case .thread, .subagent, .companion, .companionTarget, .companionsList, .needsYou: return true
     default: return false
     }
 }
@@ -619,6 +645,14 @@ private func isThreadRoute(_ route: BrowseRoute) -> Bool {
 private func placesOwnLeadingBar(_ route: BrowseRoute) -> Bool {
     switch route {
     case .thread, .companion, .companionTarget: return true
+    default: return false
+    }
+}
+
+/// Screens without the companion in their bar that don't place the "Needs you" button themselves.
+private func needsNeedsYouToolbar(_ route: BrowseRoute) -> Bool {
+    switch route {
+    case .subagent, .companionsList: return true
     default: return false
     }
 }
@@ -643,6 +677,7 @@ struct ContentStack<Root: View>: View {
     @Environment(\.companionLauncher) private var launcher
     @Environment(\.companionDestination) private var companionDestination
     @Environment(\.companionsListDestination) private var companionsListDestination
+    @Environment(\.needsYouDestination) private var needsYouDestination
     var body: some View {
         NavigationStack(path: $path) {
             root().minimalBackTitle().navigationDestination(for: HostRoute.self) { item in
@@ -686,9 +721,11 @@ struct ContentStack<Root: View>: View {
             (companionsListDestination?() ?? AnyView(EmptyContent()))
                 .environment(\.companionNavBarHidden, firstBesideList)
                 .toolbar(firstBesideList ? .hidden : .visible, for: .navigationBar)
+        case .needsYou: needsYouDestination?() ?? AnyView(EmptyContent())
         } }
         // The chat and companion screens place the companion themselves (or don't need it).
         .modifier(OptionalCompanionToolbar(enabled: !isThreadRoute(route)))
+        .modifier(NeedsYouToolbarModifier(enabled: needsNeedsYouToolbar(route)))
         // The list replaces the route in place; a different route is a different screen.
         .id(item)
         .modifier(VerdeNavigation(placesToggle: !placesOwnLeadingBar(route)))

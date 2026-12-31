@@ -145,6 +145,25 @@ class QuestionLogicTest {
         assertEquals(listOf("r:r-think", "r:r-ans", "dec-crew-1", "r:new", "r:reply"), keys(rendered, listOf(escalatedLegacy)))
     }
 
+    @Test fun additiveFieldsParseAndTheirAbsenceChangesNothing() {
+        val card = CoreJson.decodeFromString<ChatQuestionCard>("""{"id":"c","workspace_id":"w","thread_id":"t","turn_id":"u","title":"T","status":"open","questions":[],
+            "created_at_ms":60000,"updated_at_ms":2,"origin":"companion","decision_type":"shovel-size","escalation_reason":"taste","quiet":true,"actions":["delegate"],
+            "companion_name":"Moss","source":{"workspace_id":"w","workspace_label":"Shovel Builder","thread_id":"t","title":"Gameplay","runtime_id":null},
+            "remember":{"companion_id":"m","runtime_id":"","workspace_id":"w","workspace_label":"Shovel Builder","decision_type":"shovel-size","label":"shovel size","preview":"p"}}""")
+        assertTrue(card.quiet)
+        assertEquals(QuestionRemember("", "w", "shovel-size"), card.offer?.wire())
+        assertNull(card.copy(remember = card.remember!!.copy(preview = " ")).offer)
+        assertNull(card.copy(actions = listOf("snooze")).offer)
+        assertEquals("Moss", questionOwner(card))
+        assertEquals("Shovel Builder · Gameplay · 5 min ago · on Studio", questionPlace(card, "Studio", 360_000))
+        // A plain chat's owner is the chat itself, so it isn't named twice.
+        assertEquals("Shovel Builder · 5 min ago", questionPlace(card.copy(companion_name = null), null, 360_000))
+        assertNull(sample.offer)
+        assertNull(questionPlace(sample, null, 0))
+        assertTrue(card.sameAsk(card.copy(updated_at_ms = 99, quiet = false, remember = null)))
+        assertFalse(card.sameAsk(card.copy(ask = "Something else")))
+    }
+
     @Test fun decisionResolvedWakeRowsParseCleanlyForLegacyUserAndSystemRoles() {
         val multiBody = """
             [Verde decision resolved: Mid-task replies: three calls before building (dec_3ef3aa7fa6e3fabc)]
@@ -244,6 +263,77 @@ class QuestionCardTest {
         compose.onNodeWithText("Let Juniper decide").performClick()
         compose.onNodeWithText("Dismiss").performClick()
         assertEquals(listOf(QuestionAction.Delegate, QuestionAction.Dismiss), actions)
+    }
+
+    private val delegable = sample.copy(actions = listOf("delegate"), companion_id = "moss", companion_name = "Moss",
+        remember = QuestionOffer("moss", "", "ws", "Shovel Builder", "gameplay-defaults", "gameplay defaults", "Moss · Shovel Builder · gameplay defaults"))
+
+    @Test fun rememberStartsUncheckedAndDelegatingIsOnceByDefault() {
+        val once = mutableListOf<QuestionAction>()
+        val remembered = mutableListOf<QuestionRemember>()
+        var card by mutableStateOf(delegable)
+        var error by mutableStateOf<String?>(null)
+        compose.setContent {
+            VerdeTheme { QuestionCard(card, emptyMap(), false, error != null, { _, _ -> }, onAction = { once.add(it) },
+                onRemember = { remembered.add(it) }, error = error) { fail() } }
+        }
+        compose.onNodeWithText("Let Moss decide").performClick()
+        assertTrue(once.isEmpty())
+        val box = hasText("Remember for similar decisions") and isToggleable()
+        compose.onNode(box).assertIsOff()
+        compose.onNodeWithText("Moss · Shovel Builder · gameplay defaults", substring = true, useUnmergedTree = true).assertExists()
+        compose.onNodeWithText("Let Moss decide").performClick()
+        assertEquals(listOf(QuestionAction.Delegate), once)
+        assertTrue(remembered.isEmpty())
+
+        compose.onNodeWithText("Let Moss decide").performClick()
+        compose.onNode(box).assertIsOff().performClick().assertIsOn()
+        // The offer moved on meanwhile: the confirmation closes, and the box is empty the next time.
+        compose.runOnUiThread { error = "scope_changed"; card = delegable.copy(remember = delegable.remember!!.copy(decision_type = "gameplay-tuning", preview = "Moss · Shovel Builder · gameplay tuning")) }
+        compose.waitForIdle()
+        compose.onNodeWithTag(DELEGATE_CONFIRM).assertDoesNotExist()
+        compose.onNodeWithText("What would be remembered has changed", substring = true).assertExists()
+        compose.onNodeWithText("Let Moss decide").performClick()
+        compose.onNode(box).assertIsOff().performClick()
+        compose.onNodeWithText("Let Moss decide").performClick()
+        assertEquals(listOf(QuestionRemember("", "ws", "gameplay-tuning")), remembered)
+        assertEquals(1, once.size)
+    }
+
+    @Test fun anOlderHostOrNoOfferDelegatesOnceWithoutAsking() {
+        val once = mutableListOf<QuestionAction>()
+        var offered by mutableStateOf(true)
+        compose.setContent {
+            VerdeTheme {
+                // First a host that can't remember, then one that can but offers nothing usable for this card.
+                if (offered) QuestionCard(delegable, emptyMap(), false, false, { _, _ -> }, onAction = { once.add(it) }) { fail() }
+                else QuestionCard(delegable.copy(remember = QuestionOffer(preview = "x")), emptyMap(), false, false, { _, _ -> },
+                    onAction = { once.add(it) }, onRemember = { fail() }) { fail() }
+            }
+        }
+        compose.onNodeWithText("Let Moss decide").performClick()
+        compose.runOnUiThread { offered = false }
+        compose.onNodeWithText("Let Moss decide").performClick()
+        assertEquals(listOf(QuestionAction.Delegate, QuestionAction.Delegate), once)
+    }
+
+    @Test fun staleCardsKeepTheFormButCannotBeSent() {
+        compose.setContent {
+            VerdeTheme { QuestionCard(delegable, mapOf("go" to QuestionDraft(listOf("yes"))), false, false, { _, _ -> }, stale = true) { fail() } }
+        }
+        compose.onNodeWithText("Submit").assertIsNotEnabled()
+        compose.onNodeWithText("Let Moss decide").assertIsNotEnabled()
+        compose.onNodeWithText("Yes").assertIsEnabled()
+        compose.onNodeWithText("This may be out of date", substring = true).assertExists()
+    }
+
+    @Test fun aCompanionsDecisionIsNotShownAsTheUsersAnswer() {
+        compose.setContent {
+            VerdeTheme { QuestionCard(sample.copy(status = "resolved", companion_name = "Moss", decided_by = "companion",
+                answers = listOf(QuestionResponse("go", listOf("yes")))), emptyMap(), false, false, { _, _ -> }) { fail() } }
+        }
+        compose.onNodeWithText("✓ Release plan · Moss decided: Yes").assertExists()
+        compose.onNodeWithText("Answered", substring = true).assertDoesNotExist()
     }
 
     @Test fun readOnlyDeviceCannotSubmit() {

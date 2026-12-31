@@ -217,6 +217,10 @@ enum CompanionIntent {
         case .commitmentList: return "companion_commitments_load"
         case .commitmentUpdate: return "companion_commitment_update"
         case .changeLoad: return "companion_change_load"
+        case .delegationList: return "companion_delegations"
+        case .delegationUpsert: return "companion_delegation_upsert"
+        case .delegationDelete: return "companion_delegation_delete"
+        case .decisionAudit: return "companion_decision_audit"
         }
     }
 
@@ -229,7 +233,8 @@ enum CompanionIntent {
         case .create, .update, .delete, .setActive, .newConversation, .ask, .activityRefresh, .memoryRefresh, .needsYouRefresh,
              .crewIndexRefresh, .memoryWrite, .memoryUndo, .routineResolve, .accessResolve, .selfChangeResolve, .decisionUpdate,
              .skillsRefresh, .skillOpen, .skillWrite, .skillRemove, .filesRefresh, .filesMore,
-             .ruleList, .ruleUpsert, .ruleDelete, .commitmentList, .commitmentUpdate, .changeLoad:
+             .ruleList, .ruleUpsert, .ruleDelete, .commitmentList, .commitmentUpdate, .changeLoad,
+             .delegationList, .delegationUpsert, .delegationDelete, .decisionAudit:
             guard case .object(let object)? = try? JSONDecoder().decode(JSONValue.self, from: params) else { throw CompanionRPCError.invalidResponse }
             for (key, value) in object where key != "intent_id" { fields[key] = value }
         case .linksList:
@@ -289,7 +294,8 @@ func companionReply(_ method: CompanionMethod, operation: CoreOperation, view: C
     case .delete, .ask, .activityRefresh, .memoryRefresh, .needsYouRefresh, .crewIndexRefresh, .memoryWrite,
          .memoryUndo, .skillsRefresh, .skillOpen, .skillWrite, .skillRemove, .filesRefresh, .filesMore,
          .routineResolve, .accessResolve, .selfChangeResolve, .decisionUpdate, .ruleList, .ruleUpsert,
-         .ruleDelete, .commitmentList, .commitmentUpdate, .changeLoad:
+         .ruleDelete, .commitmentList, .commitmentUpdate, .changeLoad,
+         .delegationList, .delegationUpsert, .delegationDelete, .decisionAudit:
         // R2 panels and R9 rules/commitments answer through their own selectors; the receipt is the answer here.
         return try encoder.encode(MutationReply(revision: list.revision))
     case .setActive:
@@ -313,7 +319,8 @@ func companionBusy(_ method: CompanionMethod, _ view: CompanionViewState) -> Boo
     case .ask, .activityRefresh, .memoryRefresh, .needsYouRefresh, .crewIndexRefresh, .memoryWrite, .memoryUndo,
          .skillsRefresh, .skillOpen, .skillWrite, .skillRemove, .filesRefresh, .filesMore,
          .routineResolve, .accessResolve, .selfChangeResolve, .decisionUpdate, .ruleList, .ruleUpsert, .ruleDelete,
-         .commitmentList, .commitmentUpdate, .changeLoad: return false
+         .commitmentList, .commitmentUpdate, .changeLoad,
+         .delegationList, .delegationUpsert, .delegationDelete, .decisionAudit: return false
     case .linksList: return view.crew.loading
     case .brainSwitch: return false
     }

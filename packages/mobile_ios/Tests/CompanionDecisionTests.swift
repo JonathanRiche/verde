@@ -9,6 +9,7 @@ final class CompanionDecisionTests: XCTestCase {
         for structured in [true, false] {
             XCTAssertFalse(CompanionNeedsYouCard(kind: "blocked").visibleToHuman(structured: structured))
             XCTAssertFalse(CompanionNeedsYouCard(kind: "failed").visibleToHuman(structured: structured))
+            XCTAssertFalse(CompanionNeedsYouCard(kind: "budget").visibleToHuman(structured: structured))
             XCTAssertTrue(CompanionNeedsYouCard(kind: "approval").visibleToHuman(structured: structured))
             XCTAssertTrue(CompanionNeedsYouCard(kind: "workspace_request").visibleToHuman(structured: structured))
         }

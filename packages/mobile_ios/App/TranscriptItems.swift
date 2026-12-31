@@ -36,11 +36,14 @@ enum TranscriptItem: Identifiable {
     case decisionResolved(ChatRow, ResolvedDecisionPrompt)
     /// A companion's exchange with another chat, folded into one line (see CrewExchange.swift).
     case crewExchange(ChatRowCrewExchange, [ChatRow])
+    /// The user left a decision to a companion (`system_event`): one quiet line of Verde's own, never
+    /// the user's bubble and never the instruction the companion got. See DelegationEvent.swift.
+    case delegation(ChatRow, ChatSystemEvent)
 
     var id: String {
         switch self {
         case .message(let row), .tool(let row), .think(let row), .diff(let row), .notice(let row), .usage(let row, _),
-             .childNotification(let row, _), .routine(let row), .decisionResolved(let row, _):
+             .childNotification(let row, _), .routine(let row), .decisionResolved(let row, _), .delegation(let row, _):
             return "r:" + row.id
         case .toolGroup(let rows, let subagent): return toolGroupKey(rows.first?.id ?? "", subagent: subagent)
         case .working: return "working"
@@ -67,6 +70,7 @@ enum TranscriptItem: Identifiable {
         case .routine: return "Routine"
         case .decisionResolved: return "DecisionResolved"
         case .crewExchange: return "CrewExchange"
+        case .delegation: return "Delegation"
         }
     }
 }
@@ -78,7 +82,8 @@ extension TranscriptItem {
         switch (self, other) {
         case (.message(let a), .message(let b)), (.tool(let a), .tool(let b)), (.think(let a), .think(let b)), (.diff(let a), .diff(let b)),
              (.notice(let a), .notice(let b)), (.childNotification(let a, _), .childNotification(let b, _)),
-             (.routine(let a), .routine(let b)), (.decisionResolved(let a, _), .decisionResolved(let b, _)):
+             (.routine(let a), .routine(let b)), (.decisionResolved(let a, _), .decisionResolved(let b, _)),
+             (.delegation(let a, _), .delegation(let b, _)):
             return a == b
         case (.toolGroup(let a, let x), .toolGroup(let b, let y)): return x == y && a == b
         case (.background(let a), .background(let b)): return a == b
@@ -467,6 +472,12 @@ func transcriptItems(_ view: ChatThreadView) -> [TranscriptItem] {
     let lastUsage = view.usage == nil ? -1 : (rows.lastIndex { $0.role == "system" && $0.author == "Usage" } ?? -1)
     for (index, row) in rows.enumerated() {
         if row.author == hiddenAuthor { continue }
+        // Before every check of the text or the ID: the core says what this row is.
+        if let event = delegationEvent(row) {
+            flush()
+            out.append(.delegation(row, event))
+            continue
+        }
         if isSyntheticQuestionPrompt(row) {
             flush()
             continue

@@ -224,28 +224,8 @@ final class CompanionModel {
         let provider = threadSummary?.provider ?? active?.provider ?? ""
         return companionBrainName(provider: provider, models: [], model: threadSummary?.model ?? active?.model)
     }
-    /// Use each device's own inbox and count approvals separately from questions.
-    var badgeCount: Int {
-        var total = 0
-        for host in browse.hosts.rows where browse.pinnedHost == nil || browse.pinnedHost == host.saved.id {
-            let state = browse.pinned(host.saved.id).state
-            guard deviceStatus(state) != .unpaired, let session = browse.hosts.session(host.saved.id) else { continue }
-            if session.supportsQuestions {
-                total += session.questions.cards.count
-                total += state.attention?.needs.filter { $0.kind == .needs_approval }.count ?? 0
-            } else {
-                total += Int(state.attention?.needs_you ?? 0)
-            }
-        }
-        return total
-    }
-
-    /// Needs-you rows across every paired device, or nil with one device (the main one's own list).
-    var needsAcrossDevices: [ChatListEntry]? {
-        guard browse.pinnedHost == nil, browse.hosts.rows.count > 1 else { return nil }
-        let slices = deviceSlices(browse)
-        return pairedDeviceIDs(slices).count > 1 ? companionNeedsAcross(slices) : nil
-    }
+    /// The one count of the "Needs you" inbox: every paired device, or a pinned model's own.
+    var badgeCount: Int { needsYouCount(needsYouHosts(browse)) }
 
     var accessibilityStatus: String {
         bubbleAccessibilityValue(count: badgeCount, failed: failedCount, status: presence.status)
@@ -633,10 +613,11 @@ final class CompanionModel {
     func loadPanels(_ id: String, force: Bool = false) async {
         let needActivity = force || activityView?.companion_id != id || activityView?.loaded != true
         let needMemory = force || memoryView?.companion_id != id || memoryView?.loaded != true
-        let needNeeds = force || needsYouView?.companion_id != id || needsYouView?.loaded != true
+        // The core keeps one needs-you list, and the inbox counts every companion's.
+        let needNeeds = force || !(needsYouView?.companion_id ?? "").isEmpty || needsYouView?.loaded != true
         async let activity: String? = needActivity ? perform(.activityRefresh, ["id": .string(id)]) : nil
         async let memory: String? = needMemory ? perform(.memoryRefresh, ["id": .string(id)]) : nil
-        async let needs: String? = needNeeds ? perform(.needsYouRefresh, ["id": .string(id)]) : nil
+        async let needs: String? = needNeeds ? perform(.needsYouRefresh, [:]) : nil
         _ = await (activity, memory, needs)
     }
 
@@ -719,7 +700,7 @@ final class CompanionModel {
         switch await decideApproval(host: host, target: target, decision: decision) {
         case .sent(let id):
             let op = await settledOperation(host: host, intentID: id)
-            _ = await perform(.needsYouRefresh, ["id": .string(card.companion_id)])
+            _ = await perform(.needsYouRefresh, [:])
             guard let op else { return approvalUnconfirmed }
             if op.state == "succeeded" { return nil }
             if staleApprovalError(op.error) { return approvalGone }
@@ -771,10 +752,14 @@ final class CompanionModel {
     func cardInfo(for row: CompanionRow) -> CompanionCardInfo {
         var current = row
         let waiting = needsYou(for: row)
-        if browse.session?.supportsQuestions == true {
-            let cards = needsYouCards(for: row.id)
-            let approvals = max(waiting.count, cards.filter { $0.cardKind == .approval }.count)
-            current.needs_you = questions(for: row.id).count + approvals + cards.filter { $0.cardKind != .approval }.count
+        if let session = browse.session, session.supportsQuestions {
+            if session.companionHumanNeeds != nil {
+                let cards = needsYouCards(for: row.id)
+                let approvals = max(waiting.count, cards.filter { $0.cardKind == .approval }.count)
+                current.needs_you = questions(for: row.id).count + approvals + cards.filter { $0.cardKind != .approval }.count
+            } else {
+                current.needs_you = row.reportedNeeds
+            }
         }
         return companionCardInfo(row: current, crew: crewEntries(for: row), ownStatus: threadStatus(row.thread_id), needs: waiting,
                           connected: browse.state.networkAvailable && browse.state.host?.phase == "ready", labels: workspaceLabels)
@@ -971,19 +956,24 @@ enum ChatWatchClaim {
 }
 
 extension PairingModel {
+    /// What waits per companion, from the lists themselves; nil until both have been read, when the
+    /// companions' own counts stand in.
     var companionHumanNeeds: [String: Int]? {
-        guard supportsQuestions else { return nil }
+        guard supportsQuestions, questions.loaded,
+              let panel = decodeCompanionPanel(self, "companion_needs_you", CompanionNeedsYouView.self),
+              panel.loaded, (panel.companion_id ?? "").isEmpty else { return nil }
         var counts: [String: Int] = [:]
         for card in questions.cards {
             if let owner = card.companionID { counts[owner, default: 0] += 1 }
         }
-        if let bytes = store.snapshots["companion_needs_you"],
-           let panel = (try? JSONDecoder().decode(CompanionPanelQuery<CompanionNeedsYouView>.self, from: bytes))?.data {
-            for card in panel.cards where card.visibleToHuman(structured: true) {
-                let owner = card.companion_id.isEmpty ? (panel.companion_id ?? "") : card.companion_id
-                counts[owner, default: 0] += 1
-            }
+        for card in panel.cards where card.visibleToHuman(structured: true) {
+            counts[card.companion_id, default: 0] += 1
         }
         return counts
     }
+}
+
+extension CompanionRow {
+    /// The computer's own count of what waits on the user: its cards plus its open questions.
+    var reportedNeeds: Int { max(0, needs_you ?? 0) + max(0, questions_open ?? 0) }
 }

@@ -68,7 +68,7 @@ final class CompanionsTabTests: XCTestCase {
         XCTAssertEqual(companionScopePill(limited, labels: labels), "↔ 3 workspaces")
         XCTAssertEqual(companionWorkingPill(3), "3 working")
         XCTAssertNil(companionWorkingPill(0))
-        XCTAssertEqual(CompanionMainTab.allCases.map(\.label), ["Chat", "Needs you", "Activity", "Files", "Routines", "Memory", "Skills", "Rules", "Crew"])
+        XCTAssertEqual(CompanionMainTab.allCases.map(\.label), ["Chat", "Needs you", "Activity", "Files", "Routines", "Memory", "Skills", "Rules", "Decisions", "Crew"])
     }
 
     func testCrewByWorkspace() {

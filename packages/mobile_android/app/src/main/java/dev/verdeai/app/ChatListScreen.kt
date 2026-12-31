@@ -114,6 +114,8 @@ internal fun ChatListScreen(
     hiddenByHost: Set<String> = emptySet(),
     modifier: Modifier = Modifier,
     pinRow: (@Composable () -> Unit)? = null,
+    /** Everything that needs the user, on every computer: the header's button and the unfiltered section's count. */
+    needsYou: NeedsYouState? = null,
     reviews: ChatReviews,
     activity: ListSections,
 ) {
@@ -135,6 +137,8 @@ internal fun ChatListScreen(
             (listOfNotNull(card.title, card.ask, card.why, card.companion_name).any { it.contains(query.trim(), ignoreCase = true) } ||
                 (card.ask.isNullOrBlank() && card.questions.any { it.question.contains(query.trim(), ignoreCase = true) }))
     }
+    // A filter or a search narrows the rows, so its number counts just those.
+    val needsTotal = needsYou?.count?.takeIf { filter == ListFilter() && query.isBlank() && it > 0 }
     val (failures, needs) = sections.needs.partition { it.state == ChatState.Failed }
     val now = rememberListNow(sections.running.isNotEmpty())
     val colorIndex = state.devices.mapIndexed { i, d -> d.hostId to i }.toMap()
@@ -168,7 +172,10 @@ internal fun ChatListScreen(
                 }
             }
         }
-        if (paired.isNotEmpty()) WorkspaceMenu(state, filter, onFilter, scope, colorIndex, actions)
+        if (paired.isNotEmpty()) Row(Modifier.fillMaxWidth().padding(end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.weight(1f)) { WorkspaceMenu(state, filter, onFilter, scope, colorIndex, actions) }
+            needsYou?.let { NeedsYouButton(it) }
+        }
         pinRow?.invoke()
         if (searching) OutlinedTextField(query, onQuery, singleLine = true, placeholder = { Text("Search chats") },
             leadingIcon = { Icon(Icons.Filled.Search, null) },
@@ -199,7 +206,9 @@ internal fun ChatListScreen(
                 val showDevice = multi && filter.device == null && !filter.scoped
                 fun section(title: String, rows: List<ListRow>) {
                     if (rows.isEmpty()) return
-                    if (title != "Needs you" || questions.isEmpty()) item(key = "section:$title") { VerdeSection(title) }
+                    if (title != "Needs you" || questions.isEmpty()) item(key = "section:$title") {
+                        VerdeSection(if (title == "Needs you" && needsTotal != null) "$title · $needsTotal" else title)
+                    }
                     items(rows, key = { "$title:${it.key}" }) { row ->
                         ListChatRow(row, now, showWorkspace = !filter.scoped, showDevice = showDevice,
                             mark = colorIndex[row.hostId] ?: 0, selected = selected == row.key,
@@ -207,7 +216,7 @@ internal fun ChatListScreen(
                     }
                 }
                 if (questions.isNotEmpty()) {
-                    item(key = "section:questions") { VerdeSection("Needs you · ${questions.size + needs.size}") }
+                    item(key = "section:questions") { VerdeSection("Needs you · ${needsTotal ?: (questions.size + needs.size)}") }
                     items(questions, key = { (device, card) -> "question:${device.hostId}:${card.id}" }) { (device, card) ->
                         device.inbox?.let { inbox ->
                             val workspace = device.workspaces?.items?.find { it.workspace_id == card.workspace_id }?.label
@@ -231,9 +240,11 @@ internal fun ChatListScreen(
                                 )
                             } else {
                                 Column(Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
-                                    val source = listOfNotNull(device.label.takeIf { showDevice }, workspace).joinToString(" · ")
-                                    if (source.isNotBlank()) Text(source, color = VerdeColors.Muted, style = MaterialTheme.typography.labelSmall)
-                                    InboxQuestion(inbox, card)
+                                    val place = questionPlace(card, device.label.takeIf { showDevice }, now)
+                                    // An older host names no source chat, so the card's own workspace stands in.
+                                    val source = listOfNotNull(device.label.takeIf { showDevice }, workspace).joinToString(" · ").takeIf { card.source == null }
+                                    if (!source.isNullOrBlank()) Text(source, color = VerdeColors.Muted, style = MaterialTheme.typography.labelSmall)
+                                    InboxQuestion(inbox, card, place = place.takeIf { card.source != null })
                                 }
                             }
                         }
@@ -718,6 +729,7 @@ internal fun DetailPlaceholder() {
                 SidebarToggleButton(toggle)
                 Spacer(Modifier.weight(1f))
                 LocalCompanionHeader.current?.let { CompanionHeaderButton(it) }
+                LocalNeedsYou.current?.let { NeedsYouButton(it) }
             }
         }
         Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {

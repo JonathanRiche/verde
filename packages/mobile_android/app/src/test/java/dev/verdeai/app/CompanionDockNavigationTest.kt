@@ -193,6 +193,60 @@ class CompanionDockNavigationTest {
         assertTrue(core.events.filterIsInstance<EventFocus>().all { it.thread_id == null || it.thread_id == JUNIPER_THREAD })
     }
 
+    private fun needsQuestion(id: String, title: String) = ChatQuestionCard(id, COMPANIONS_WS, JUNIPER_THREAD, "turn", title, "open",
+        listOf(ChatQuestion("answer", "Your call?", "text")), companion_id = JUNIPER, companion_name = "Juniper", companion_thread_id = JUNIPER_THREAD)
+
+    private fun openInboxFromCompanion() {
+        launch(activeCompanionId = JUNIPER, question = needsQuestion("q", "Preview audience"))
+        val button = hasTestTag(NEEDS_YOU_BUTTON)
+        await { compose.onAllNodes(button and hasContentDescription("Needs you, 1")).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNode(avatar).performClick()
+        assertFullSizeCompanion("Juniper")
+        if (exists(SHELL_SIDEBAR)) {
+            // Beside the list the list has the one button; collapsing it moves the button to the open chat.
+            compose.onAllNodes(button).assertCountEquals(1)
+            compose.onAllNodesWithTag(SIDEBAR_TOGGLE).onFirst().performClick()
+            compose.waitForIdle()
+        }
+        compose.onNode(button and hasAnyAncestor(hasTestTag(COMPANION_SCREEN))).performClick()
+        await { exists(NEEDS_YOU_SCREEN) }
+        compose.onNode(hasText("Preview audience") and hasAnyAncestor(hasTestTag(NEEDS_YOU_SCREEN))).assertExists()
+        assertTrue(core.events.none { it is EventQuestionAnswer })
+        assertTrue(core.events.any { it is EventCompanionNeedsYouRefresh && it.id == null })
+        assertTrue(core.events.none { it is EventCompanionNeedsYouRefresh && it.id != null })
+        backPress()
+        assertFullSizeCompanion("Juniper")
+        assertTrue(core.events.none { it is EventQuestionAnswer })
+    }
+
+    @Test @Config(qualifiers = "w412dp-h870dp") fun needsYouIsReachableInsideAChatOnAPhone() = openInboxFromCompanion()
+    @Test @Config(qualifiers = "w882dp-h900dp") fun needsYouIsReachableInsideAChatOnATabletWithTheListClosed() = openInboxFromCompanion()
+
+    @Test @Config(qualifiers = "w882dp-h900dp") fun aNewQuestionIsAnnouncedOnceAndAnswerOpensItsCard() {
+        launch(activeCompanionId = JUNIPER, history = listOf(needsQuestion("done", "Old").copy(status = "resolved")))
+        val inbox = hosts.pairing(HOST)!!.questions
+        await { inbox.feed.value.loaded }
+        compose.waitForIdle()
+        assertFalse(exists(QUESTION_CUE))
+        fun ask(card: ChatQuestionCard) {
+            compose.runOnUiThread { core.question = card; inbox.reload() }
+            await { inbox.forms.value.any { it.card.id == card.id } }
+            compose.waitForIdle()
+        }
+        ask(needsQuestion("quiet", "Hush").copy(quiet = true))
+        assertFalse(exists(QUESTION_CUE))
+        ask(needsQuestion("q", "Preview audience"))
+        await { exists(QUESTION_CUE) }
+        compose.onNodeWithText("Juniper asks: Preview audience").assertExists()
+        compose.onNodeWithText("Answer").performClick()
+        await { exists(NEEDS_YOU_SCREEN) }
+        compose.onNode(hasText("Preview audience") and hasAnyAncestor(hasTestTag(NEEDS_YOU_SCREEN))).assertExists()
+        assertFalse(exists(QUESTION_CUE))
+        backPress()
+        assertFalse(exists(QUESTION_CUE))
+        assertTrue(core.events.none { it is EventQuestionAnswer })
+    }
+
     @Test fun answeredDecisionsNeverBecomeAFooterAsJuniperReplies() {
         val anchored = ChatQuestionCard("answered", COMPANIONS_WS, JUNIPER_THREAD, "old", "Loaded decision", "resolved",
             listOf(ChatQuestion("answer", "Continue?", "text")), answers = listOf(QuestionResponse("answer", emptyList(), text = "Yes")),
@@ -974,6 +1028,12 @@ class CompanionDockNavigationTest {
         val button = compose.onNodeWithTag(COMPANION_HEADER).fetchSemanticsNode().boundsInRoot
         val inset = (button.width - 40 * compose.density.density) / 2
         val icon = button.deflate(inset)
+        val phone = name.startsWith("phone")
+        // On a phone Find is in the menu, so the Needs-you button never costs the title or the name its room.
+        assertEquals(!phone, compose.onAllNodesWithContentDescription("Find in chat").fetchSemanticsNodes().isNotEmpty())
+        fun room(what: String, node: SemanticsNodeInteraction) =
+            assertTrue("$name: room for the $what", node.fetchSemanticsNode().boundsInRoot.width > 24 * compose.density.density)
+        if (phone) room("title", compose.onAllNodesWithText("Chat fixture").onFirst())
         val title = compose.onNodeWithText("Agents").fetchSemanticsNode().boundsInRoot
         assertTrue("Agents stays on the right", title.left > button.right)
 
@@ -1002,6 +1062,8 @@ class CompanionDockNavigationTest {
         }
         frames("open", { compose.onNodeWithTag(COMPANION_HEADER).performSemanticsAction(SemanticsActions.OnClick) { it() } }) { exists(COMPANION_SCREEN) }
         assertFullSizeCompanion("Juniper")
+        // At the largest text the Live button alone leaves the name no more than "…" here, with or without Needs you.
+        if (name == "phone-360") room("name", compose.onNode(hasText("Juniper") and hasAnyAncestor(hasTestTag("companion-switcher-trigger")), useUnmergedTree = true))
         val own = shot("$name-companion")
         val face = compose.onNodeWithTag(COMPANION_HEADER_FACE, useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
         assertEquals(icon.left, face.left, .5f)
@@ -1463,7 +1525,7 @@ class CompanionDockNavigationTest {
             CompanionEntry(JUNIPER, "Juniper", thread_id = JUNIPER_THREAD, workspace_id = COMPANIONS_WS),
             CompanionEntry(ASTRA, "Astra", thread_id = ASTRA_THREAD, workspace_id = COMPANIONS_WS),
         ),
-        private var question: ChatQuestionCard? = null,
+        @Volatile var question: ChatQuestionCard? = null,
         private val history: List<ChatQuestionCard> = emptyList(),
         toolRows: List<ChatRow> = emptyList(),
         private val defaultProvider: String = "codex",

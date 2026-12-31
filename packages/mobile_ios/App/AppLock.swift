@@ -47,6 +47,8 @@ final class AppLock {
     private let now: () -> TimeInterval
     nonisolated static let key = "ios/1/app-lock"
     private let key = AppLock.key
+    /// The notification extension's copy of `settings.enabled` still has to be written.
+    private var privacyPending = false
     var covered: Bool {
         let prompting = SystemPrompts.shared.active > 0 && backgroundAt == nil
         return !loaded || locked || (inactive && settings.privacy && !prompting)
@@ -60,6 +62,7 @@ final class AppLock {
             let saved = try data.map { try JSONDecoder().decode(LockSettings.self, from: $0) } ?? LockSettings()
             guard [0, 60, 300, 900].contains(saved.timeout) else { throw StorageError(code: .io) }
             settings = saved; loaded = true; locked = saved.enabled; notice = nil
+            sharePrivacy()
         } catch { loaded = false; locked = true; notice = "Unlock your phone and retry loading security settings." }
     }
     func phase(_ phase: ScenePhase) {
@@ -70,7 +73,17 @@ final class AppLock {
         } else if phase == .active {
             if let start = backgroundAt, settings.enabled, now() - start >= settings.timeout { locked = true }
             backgroundAt = nil
+            if loaded && privacyPending { sharePrivacy() }
         }
+    }
+    /// Notifications name nothing while app lock is on. The extension can't read these settings, so
+    /// it gets its own yes/no; until one is there it hides everything too.
+    private func sharePrivacy() {
+        let value = SharedKeychain.privacyValue(hidden: settings.enabled)
+        do {
+            if try storage.get(SharedKeychain.privacyAccount) != value { try storage.put(SharedKeychain.privacyAccount, value: value) }
+            privacyPending = false
+        } catch { privacyPending = true }
     }
     func unlock() async {
         guard !busy else { return }
@@ -88,8 +101,16 @@ final class AppLock {
         if next.enabled != settings.enabled, !(await auth.authenticate()) {
             notice = "Set up a device passcode in Settings, then authenticate to change app lock."; return
         }
-        do { try storage.put(key, value: JSONEncoder().encode(next)); settings = next; if !next.enabled { locked = false } }
-        catch { notice = "Couldn't save security settings. Your previous settings still apply." }
+        do {
+            // Hide first and show last, so no notification says more than the setting allows.
+            if next.enabled { try storage.put(SharedKeychain.privacyAccount, value: SharedKeychain.privacyValue(hidden: true)) }
+            try storage.put(key, value: JSONEncoder().encode(next))
+            let turnedOn = next.enabled && !settings.enabled
+            settings = next
+            if !next.enabled { locked = false }
+            if turnedOn { PushPrivacy.removeRevealing() }
+        } catch { notice = "Couldn't save security settings. Your previous settings still apply." }
+        sharePrivacy()
     }
 }
 

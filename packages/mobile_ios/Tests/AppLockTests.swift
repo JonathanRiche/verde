@@ -52,4 +52,49 @@ import XCTest
         store.fail(); lock.load()
         XCTAssertFalse(lock.covered); XCTAssertTrue(lock.loaded)
     }
+
+    // MARK: What notifications may say
+
+    private func flag(_ store: MemoryStorage) -> String? {
+        store.values[SharedKeychain.privacyAccount].map { String(decoding: $0, as: UTF8.self) }
+    }
+
+    func testTheNotificationFlagFollowsTheLock() async throws {
+        let store = MemoryStorage(), auth = Auth()
+        let lock = AppLock(storage: store, auth: auth)
+        XCTAssertNil(flag(store))
+        lock.load(); lock.phase(.active)
+        XCTAssertEqual(flag(store), "off")
+        auth.result = false; await lock.update(LockSettings(enabled: true))
+        XCTAssertEqual(flag(store), "off", "Nothing changed")
+        auth.result = true; await lock.update(LockSettings(enabled: true))
+        XCTAssertEqual(flag(store), "on")
+        await lock.update(LockSettings(enabled: true, timeout: 300))
+        XCTAssertEqual(flag(store), "on")
+        await lock.update(LockSettings(enabled: false))
+        XCTAssertEqual(flag(store), "off")
+    }
+
+    func testAnUpdateFromAnOlderVersionWritesTheFlagAtLaunch() throws {
+        let store = MemoryStorage()
+        try store.put(AppLock.key, value: JSONEncoder().encode(LockSettings(enabled: true)))
+        AppLock(storage: store, auth: Auth()).load()
+        XCTAssertEqual(flag(store), "on")
+    }
+
+    func testAFailedWriteIsRetriedAndNeverSaysOffTooEarly() async throws {
+        let store = MemoryStorage()
+        let lock = AppLock(storage: store, auth: Auth())
+        store.fail(write: true)
+        lock.load(); lock.phase(.active)
+        XCTAssertTrue(lock.loaded)
+        XCTAssertNil(flag(store), "Missing means hidden")
+        store.fail()
+        lock.phase(.background); lock.phase(.active)
+        XCTAssertEqual(flag(store), "off")
+        // Turning the lock on fails whole: neither the lock nor a half-written flag.
+        store.fail(write: true); await lock.update(LockSettings(enabled: true))
+        XCTAssertFalse(lock.settings.enabled)
+        XCTAssertEqual(flag(store), "off")
+    }
 }

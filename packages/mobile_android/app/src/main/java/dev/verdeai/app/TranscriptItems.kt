@@ -34,6 +34,11 @@ internal sealed interface TranscriptItem {
     data class DecisionResolved(val row: ChatRow, val resolved: ResolvedDecisionPrompt) : TranscriptItem {
         override val key get() = "r:" + row.id
     }
+    /**
+     * "Let <companion> decide", as marked by the host (`system_event`): one quiet line saying where
+     * the decision stands. Never a message: nobody typed it, and there is nothing to edit or resend.
+     */
+    data class Delegation(val row: ChatRow, val event: ChatSystemEvent) : TranscriptItem { override val key get() = "r:" + row.id }
     /** System notices, including A-09 access-cap notices. */
     data class Notice(val row: ChatRow) : TranscriptItem { override val key get() = "r:" + row.id }
     /** The latest provider usage summary, parsed by the core. */
@@ -90,6 +95,7 @@ internal fun mergeInlineAt(items: List<TranscriptItem>, extras: List<InlineAt>):
         is TranscriptItem.Think -> item.row.created_at_ms
         is TranscriptItem.Diff -> item.row.created_at_ms
         is TranscriptItem.Notice -> item.row.created_at_ms
+        is TranscriptItem.Delegation -> item.row.created_at_ms
         is TranscriptItem.Routine -> item.row.created_at_ms
         is TranscriptItem.DecisionResolved -> item.row.created_at_ms
         is TranscriptItem.Usage -> item.row.created_at_ms
@@ -134,6 +140,7 @@ internal fun TranscriptItem.showsRow(id: String): Boolean = when (this) {
     is TranscriptItem.Think -> row.id == id
     is TranscriptItem.Diff -> row.id == id
     is TranscriptItem.Notice -> row.id == id
+    is TranscriptItem.Delegation -> row.id == id
     is TranscriptItem.Usage -> row.id == id
     is TranscriptItem.Voice -> rows.any { it.id == id }
     // The companion's live status jumps to the pending approval card by its key.
@@ -388,6 +395,13 @@ internal fun transcriptItems(view: ChatThreadView): List<TranscriptItem> {
     }
     view.rows.forEachIndexed { index, row ->
         if (row.author == HIDDEN_AUTHOR) return@forEachIndexed
+        // Before every rule that reads text or IDs: the host marked this row, whatever it says.
+        delegationEvent(row)?.let {
+            flush()
+            flushTasks()
+            out.add(TranscriptItem.Delegation(row, it))
+            return@forEachIndexed
+        }
         if (isSyntheticQuestionPrompt(row)) {
             flush()
             return@forEachIndexed
@@ -444,10 +458,50 @@ internal fun transcriptItems(view: ChatThreadView): List<TranscriptItem> {
     }
     flush()
     flushTasks()
-    groupVoice(out).let { out.clear(); out.addAll(it) }
+    groupVoice(settleDelegations(out)).let { out.clear(); out.addAll(it) }
     view.approval?.let { out.add(TranscriptItem.Approval(it)) }
     view.turn?.takeIf { activeTurn(it.status) }?.let { out.add(TranscriptItem.Working(it, it.status == "waiting_approval" || view.approval != null)) }
     return out
+}
+
+/** The host's mark on a "let my companion decide" row. Text that only looks like one stays a message. */
+internal fun delegationEvent(row: ChatRow): ChatSystemEvent? = row.system_event?.takeIf { it.kind == "delegation" }
+
+/** "Delegated to Moss · Shovel size"; [state] is where the decision stands now. */
+internal fun delegationLabel(event: ChatSystemEvent, state: String = event.state): String {
+    val name = event.companion_name.trim().ifEmpty { null }
+    val line = when (state) {
+        "delegated" -> "Delegated to ${name ?: "your companion"}"
+        "decided" -> "${name ?: "Your companion"} decided"
+        "returned" -> "${name ?: "Your companion"} needs your answer"
+        else -> "Delegation closed"
+    }
+    return listOfNotNull(line, event.topic?.replace('\n', ' ')?.trim()?.takeIf { it.isNotEmpty() }).joinToString(" · ")
+}
+
+/**
+ * One row per decision: a delegation row goes when its settled card shows in the transcript
+ * ([anchored]), and only the newest of several rows about the same decision stays. What the cards
+ * say wins over a row that was read earlier.
+ */
+internal fun settleDelegations(items: List<TranscriptItem>, cards: List<ChatQuestionCard> = emptyList(), anchored: Set<String> = emptySet()): List<TranscriptItem> {
+    if (items.none { it is TranscriptItem.Delegation }) return items
+    val newest = items.withIndex().filter { (_, item) -> item is TranscriptItem.Delegation && item.event.decision_id.isNotBlank() }
+        .associate { (index, item) -> (item as TranscriptItem.Delegation).event.decision_id to index }
+    val byId = cards.associateBy { it.id }
+    return items.mapIndexedNotNull { index, item ->
+        if (item !is TranscriptItem.Delegation) return@mapIndexedNotNull item
+        val id = item.event.decision_id
+        if (id.isBlank()) return@mapIndexedNotNull item
+        if (id in anchored || newest[id] != index) return@mapIndexedNotNull null
+        val card = byId[id] ?: return@mapIndexedNotNull item
+        val state = when {
+            card.status == "open" -> "returned"
+            card.status == "resolved" && card.decided_by != null -> if (card.decidedByCompanion) "decided" else "closed"
+            else -> item.event.state
+        }
+        if (state == item.event.state) item else item.copy(event = item.event.copy(state = state))
+    }
 }
 
 /** A scheduled routine run's prompt row, as marked by the daemon (the core already stripped the envelope). */

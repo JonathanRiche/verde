@@ -86,13 +86,21 @@ struct QuestionCardView: View {
     let session: PairingModel
     let feed: QuestionFeed
     let source: String?
+    /// Outside its own conversation the card says where it came from and how old it is.
+    let showsPlace: Bool
+    let detailsTitle: String
     let details: (() -> Void)?
     @State private var draft: QuestionDraft
     @State private var expanded = false
+    /// "Let <companion> decide" is being confirmed. The box starts empty every time.
+    @State private var confirming = false
+    @State private var remembering = false
 
-    init(card: UserQuestionCard, session: PairingModel, feed: QuestionFeed,
-         source: String? = nil, details: (() -> Void)? = nil) {
+    init(card: UserQuestionCard, session: PairingModel, feed: QuestionFeed, source: String? = nil,
+         showsPlace: Bool = false, detailsTitle: String = "View details", details: (() -> Void)? = nil) {
         self.source = source
+        self.showsPlace = showsPlace
+        self.detailsTitle = detailsTitle
         self.details = details
         self.card = card
         self.session = session
@@ -113,8 +121,7 @@ struct QuestionCardView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
             } label: {
-                Label(card.title + " · Answered: " + card.questions.map { card.summary(for: $0) }.joined(separator: " · "),
-                      systemImage: "checkmark.circle")
+                Label(card.settledLine, systemImage: "checkmark.circle")
                     .lineLimit(2).font(VerdeTheme.ui(13)).foregroundStyle(VerdeTheme.muted)
             }
         }
@@ -123,11 +130,9 @@ struct QuestionCardView: View {
     private var form: some View {
         let answers = draft.answers(for: card)
         let sending = session.questions.sending.contains(card.id)
-        let canSend = session.questionsReady && session.row?.scopes.contains("chat:write") == true
+        let canSend = session.canAnswerQuestions && !feed.stale
         return VStack(alignment: .leading, spacing: 12) {
-            if let origin = rowSubtitle([card.companionName, source]) {
-                Text(origin).font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.muted).textSelection(.enabled)
-            }
+            origin
             Label(card.heading, systemImage: "questionmark.bubble")
                 .font(VerdeTheme.ui(16, bold: true)).foregroundStyle(VerdeTheme.warning)
                 .textSelection(.enabled).accessibilityAddTraits(.isHeader)
@@ -148,8 +153,12 @@ struct QuestionCardView: View {
                 ))
             }
             if session.questions.failed.contains(card.id) {
-                Text("Couldn’t confirm the change. Check the request and try again.")
+                Text((session.questions.failures[card.id] ?? .unconfirmed).text)
                     .foregroundStyle(VerdeTheme.danger).textSelection(.enabled)
+            }
+            if feed.stale {
+                Text("This may be out of date. You can answer once it has refreshed.")
+                    .font(VerdeTheme.ui(13)).foregroundStyle(VerdeTheme.muted).textSelection(.enabled)
             }
             Button(sending ? "Sending…" : "Submit") {
                 if let answers { feed.submit(card, answers: answers, session: session) }
@@ -159,12 +168,22 @@ struct QuestionCardView: View {
             if !card.supportedActions.isEmpty {
                 Divider().overlay(VerdeTheme.border)
                 QuestionActionRow(actions: card.supportedActions, companion: card.companionName) { action in
-                    feed.submit(card, action: action, session: session)
+                    if action == .delegate, offersRemember { confirming.toggle(); remembering = false }
+                    else { feed.submit(card, action: action, session: session) }
                 }
                 .disabled(!canSend)
+                if confirming, offersRemember, let preview = card.rememberPreview {
+                    DelegateConfirm(title: UserQuestionCard.Action.delegate.label(companion: card.companionName), preview: preview,
+                                    remember: $remembering, canSend: canSend) {
+                        feed.submit(card, action: .delegate, remember: remembering ? card.rememberScope : nil, session: session)
+                    } cancel: {
+                        confirming = false
+                        remembering = false
+                    }
+                }
             }
             if let details {
-                Button("View details", action: details)
+                Button(detailsTitle, action: details)
                     .font(VerdeTheme.ui(14)).buttonStyle(.borderless).frame(minHeight: 44)
             }
         }
@@ -173,6 +192,71 @@ struct QuestionCardView: View {
         .background(VerdeTheme.assistant, in: RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(VerdeTheme.warning))
         .accessibilityIdentifier("question-card")
+        // A different offer is a different question; an earlier tick doesn't answer it.
+        .onChange(of: card.remember) { _, _ in remembering = false }
+        .onChange(of: session.questions.failures[card.id]) { _, failure in if failure != nil { remembering = false } }
+    }
+
+    /// The box needs the host's offer and a host that keeps preferences; without them the companion
+    /// decides this one question at once.
+    private var offersRemember: Bool { session.supportsDelegation && card.rememberScope != nil && card.supportedActions.contains(.delegate) }
+
+    /// "Moss · Shovel Builder · Level design · 5 min ago · Studio", as far as the host says.
+    @ViewBuilder private var origin: some View {
+        if showsPlace, let created = card.createdAt {
+            TimelineView(.periodic(from: .now, by: relativeTimeRefresh)) { context in
+                originText(age: agoLabel(created, Int64(context.date.timeIntervalSince1970 * 1000)))
+            }
+        } else {
+            originText(age: nil)
+        }
+    }
+
+    @ViewBuilder private func originText(age: String?) -> some View {
+        if let line = rowSubtitle([card.companionName, showsPlace ? card.place : nil, age, source]) {
+            Text(line).font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.muted).textSelection(.enabled)
+        }
+    }
+}
+
+/// "Let Moss decide", once a preference can be remembered with it. Without the tick only this one
+/// question is given away.
+struct DelegateConfirm: View {
+    let title: String
+    let preview: String
+    @Binding var remember: Bool
+    let canSend: Bool
+    let confirm: () -> Void
+    let cancel: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle(isOn: $remember) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Remember for similar decisions").font(VerdeTheme.ui(14))
+                    Text(preview).font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.muted).textSelection(.enabled)
+                }
+            }
+            .tint(VerdeTheme.accent)
+            .frame(minHeight: 44)
+            .accessibilityLabel("Remember for similar decisions")
+            .accessibilityHint(preview)
+            .accessibilityIdentifier("question-remember")
+            FlowRow(spacing: 8, lineSpacing: 8) {
+                Button(title, action: confirm)
+                    .buttonStyle(PrimaryButtonStyle(fullWidth: false, horizontalPadding: 12))
+                    .disabled(!canSend)
+                    .accessibilityIdentifier("question-delegate-confirm")
+                Button("Cancel", action: cancel)
+                    .buttonStyle(TonalButtonStyle(fullWidth: false))
+                    .keyboardShortcut(.cancelAction)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(VerdeTheme.alternate, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(VerdeTheme.border))
+        .accessibilityElement(children: .contain)
     }
 }
 

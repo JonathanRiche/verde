@@ -337,6 +337,9 @@ internal fun VerdeTopBar(title: @Composable () -> Unit, navigationIcon: @Composa
           Row(cluster, verticalAlignment = Alignment.CenterVertically) {
             // S1: on content screens other than a chat the companion sits here, before the screen's own actions and ⋯ menu.
             if (!chat) header?.let { CompanionHeaderButton(it) }
+            // A dialog has its own way back; everything else keeps the way to what needs the user.
+            if (companion && androidx.compose.ui.platform.LocalView.current.parent !is androidx.compose.ui.window.DialogWindowProvider)
+                LocalNeedsYou.current?.let { NeedsYouButton(it) }
             actions()
           }
         }

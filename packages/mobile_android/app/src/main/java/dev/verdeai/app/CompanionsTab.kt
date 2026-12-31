@@ -166,7 +166,7 @@ internal fun companionStartedChat(index: CompanionCrewIndexView?, workspaceId: S
     index?.crew.orEmpty().firstOrNull { it.host == null && it.thread_id == threadId && it.workspace_id == workspaceId }?.companion_id
 
 /** The tabs of the companion screen, in the mockup's order; Memory, Skills and Crew may scroll into view. */
-internal enum class CompanionTab(val label: String) { Chat("Chat"), Needs("Needs you"), Activity("Activity"), Files("Files"), Routines("Routines"), Memory("Memory"), Skills("Skills"), Rules("Rules"), Crew("Crew") }
+internal enum class CompanionTab(val label: String) { Chat("Chat"), Needs("Needs you"), Activity("Activity"), Files("Files"), Routines("Routines"), Memory("Memory"), Skills("Skills"), Rules("Rules"), Decisions("Decisions"), Crew("Crew") }
 
 /** Crew rows grouped by workspace label (or the other machine they run on), in first-seen order ("Crew by workspace"). */
 internal fun crewByWorkspace(crew: List<CrewRow>, label: (String) -> String): List<Pair<String, List<CrewRow>>> =
@@ -350,6 +350,7 @@ internal fun CompanionsTabScreen(
             sidebarToggle?.let { SidebarToggleButton(it) }
             back?.let { IconButton(onClick = it, modifier = Modifier.named("Back")) { Icon(Icons.AutoMirrored.Filled.ArrowBack, null, tint = VerdeColors.Accent) } }
             Text("Companions", Modifier.weight(1f), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+            LocalNeedsYou.current?.let { NeedsYouButton(it) }
             if (quickAccess != null && roster != null && (roster.entries.isNotEmpty() || quickAccess.pins.isNotEmpty())) QuickAccessEditor(roster, quickAccess)
             IconButton(onClick = onSettings, modifier = Modifier.named("Companion settings")) { Icon(Icons.Filled.Settings, null, tint = VerdeColors.Subtle) }
         }
@@ -651,7 +652,8 @@ internal fun CompanionScreen(
                 crewView.workspace_id != entry.workspace_id || crewView.thread_id != entry.thread_id)) {
             companion.refreshCrew(entry.workspace_id, entry.thread_id)
         }
-        if (cards?.companion_id != id || cards?.loaded != true) companion.refreshNeedsYou(id)
+        // Read for every companion: the panel is one per host, and Needs you counts them all.
+        if (cards?.companion_id != null || cards?.loaded != true) companion.refreshNeedsYou(null)
         // `chat_opened` times place the crew pills in the conversation.
         val act = companion.activity.value
         if (act?.companion_id != id || act.loaded != true) companion.refreshActivity(id)
@@ -795,8 +797,11 @@ internal fun CompanionScreen(
             )
           Row(Modifier.heightIn(min = CHAT_HEADER_HEIGHT).padding(start = 8.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (tab == CompanionTab.Chat && openFind != null) ChatFindButton(openFind)
+            val find = openFind.takeIf { tab == CompanionTab.Chat }
+            val findInMenu = findInMenu()
+            if (!findInMenu) find?.let { ChatFindButton(it) }
             LocalCompanionHeader.current?.takeIf { it.favoriteHost != null }?.let { CompanionHeaderButton(it) }
+            LocalNeedsYou.current?.let { NeedsYouButton(it) }
             if (live != null) {
                 val liveState = companionLiveButtonState(liveUi, liveStarting && isActive, liveSupported, online, isActive)
                 CompanionLiveButton(liveState, entry.displayName, hostLabel, onClick = {
@@ -807,6 +812,7 @@ internal fun CompanionScreen(
                 IconButton(onClick = { menu = true }, modifier = Modifier.named("More for ${entry.displayName}")) { Icon(Icons.Filled.MoreVert, null) }
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                     LiveOverMenu()
+                    if (findInMenu) find?.let { open -> DropdownMenuItem(text = { Text("Find in chat") }, onClick = { menu = false; open() }) }
                     DropdownMenuItem(text = { Text("Works across: ${scopeLabel(entry)}\u2026") }, enabled = state.canEdit,
                         modifier = Modifier.testTag("companion-menu-scope"), onClick = { menu = false; scoping = true })
                     DropdownMenuItem(text = { Text("Edit\u2026") }, onClick = { menu = false; onEdit() })
@@ -904,6 +910,8 @@ internal fun CompanionScreen(
                 CompanionTab.Memory -> MemoryTab(companion, entry)
                 CompanionTab.Skills -> SkillsTab(companion, entry)
                 CompanionTab.Rules -> RulesTab(companion, entry, workspaces, onOpenChat)
+                CompanionTab.Decisions -> DecisionsTab(companion, entry, workspaces,
+                    supported = (device?.view ?: host.takeIf { hostMatches }).supportsDelegation(), online = online, onOpenChat = onOpenChat)
                 CompanionTab.Crew -> CrewTab(crew, ::label, onOpenChat)
             }
         }
@@ -981,6 +989,7 @@ private fun NeedsTab(companion: CompanionModel, entry: CompanionEntry, cards: Li
     snapshot: CompanionSnapshot?, label: (String) -> String, onOpenChat: (String, String) -> Unit,
     questions: List<ChatQuestionCard>, inbox: QuestionInbox?, structured: Boolean) {
     val state by companion.state.collectAsState()
+    val now = rememberListNow(false)
     val enabled = state.canEdit
     if (!structured && questions.isEmpty() && (view == null || view.error != null && !view.loaded)) {
         // Older hosts: what the active companion's crew and the machine's attention say.
@@ -1001,7 +1010,7 @@ private fun NeedsTab(companion: CompanionModel, entry: CompanionEntry, cards: Li
     }
     if (cards.isEmpty() && questions.isEmpty()) return Note(if (view?.loading == true && !view.loaded) "Loading…" else "Nothing needs you right now.")
     LazyColumn(Modifier.fillMaxSize().testTag("companion-needs"), contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (inbox != null) items(questions, key = { "question:" + it.id }) { card -> InboxQuestion(inbox, card) }
+        if (inbox != null) items(questions, key = { "question:" + it.id }) { card -> InboxQuestion(inbox, card, place = questionPlace(card, null, now)) }
         items(cards, key = { it.kind + ":" + it.id }) { card ->
             NeedsCard(card, entry, label, enabled, onOpenChat,
                 onRoutine = { approve -> companion.resolveRoutine(entry.id, card.schedule_id, approve) },

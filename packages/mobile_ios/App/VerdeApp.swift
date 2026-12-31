@@ -206,6 +206,7 @@ struct RootView: View {
                 }
             }) : nil)
             .background { QuestionInboxes(hosts: hosts) }
+            .background { NeedsYouRefresher(hosts: hosts) }
             .background { ChatReviewObserver(browse: browse) }
             .environment(\.openQuestionDetails, openQuestionDetails)
             .environment(\.openNewChat, openNewChatAction)
@@ -220,6 +221,8 @@ struct RootView: View {
             .environment(\.companionEntry, companionEntry)
             .environment(\.companionDestination, { hostID, companionID in AnyView(companionScreen(hostID: hostID, companionID: companionID)) })
             .environment(\.companionsListDestination, { AnyView(companionsListScreen()) })
+            .environment(\.needsYouDestination, { AnyView(needsYouScreen()) })
+            .environment(\.needsYouLauncher, NeedsYouLauncher(browse: browse, isOpen: navigation.needsYouOnTop, open: { openNeedsYou() }))
             .environment(\.adaptive, AdaptiveContext(tier: panes.tier, slotVisible: panes.showsChats,
                                                      contentWidth: geometry.size.width - panes.contentLeading))
             .onChange(of: geometry.size.width, initial: true) { _, width in windowWidth = width }
@@ -507,8 +510,25 @@ struct RootView: View {
             openCompanionDirect(hostID: hostID, companionID: owner, fromList: true)
         } else {
             let target = HostRoute(host: hostID, route: .thread(workspace: card.workspace_id, thread: card.contextThread))
-            if path.last != target { openRoute(target) }
+            if navigation.needsYouOnTop { push(target) } else if path.last != target { openRoute(target) }
         }
+    }
+
+    /// The inbox over what is open, from its button or (with the card to show) from the cue.
+    private func openNeedsYou(target: String? = nil) {
+        guard let host = hosts.active ?? hosts.rows.first?.saved.id else { return }
+        companionSurface.flushActiveDraft()
+        companionSurface.companionsOpen = false
+        navigation.openNeedsYou(host: host, target: target)
+    }
+
+    private func needsYouScreen() -> some View {
+        NeedsYouScreen(browse: browse, navigation: navigation, open: { push($0) })
+    }
+
+    /// On top of what is open, so Back returns there; a chat already under the inbox isn't opened twice.
+    private func push(_ route: HostRoute) {
+        path = navigation.needsYouOnTop ? openedFromNeedsYou(path, opening: route) : path + [route]
     }
 
     /// Opens the active companion (used by Live call bar).
@@ -590,12 +610,12 @@ struct RootView: View {
     private func openLinkedChat(_ link: CompanionLinkHost?, _ hostID: String, _ route: BrowseRoute) {
         if companionSurface.companionsOpen { companionSurface.companionsOpen = false }
         guard let link else {
-            path.append(HostRoute(host: hostID, route: route))
+            push(HostRoute(host: hostID, route: route))
             return
         }
         switch resolveLinkedChat(host: link, currentHostID: hostID, hosts: unifiedHostInputs) {
         case .open(let target):
-            path.append(HostRoute(host: target, route: route))
+            push(HostRoute(host: target, route: route))
         case .unavailable(let message):
             Task { @MainActor in
                 // The sheet the chat was tapped in may still be closing, and SwiftUI drops an alert shown over that.
@@ -617,6 +637,7 @@ struct RootView: View {
 
     /// Replaces the content beside the list column without a push animation; pushes otherwise.
     private func openRoute(_ route: HostRoute) {
+        if route.route == .needsYou { openNeedsYou(); return }
         guard currentPanes.tier.docked else {
             path = adaptivePath(path, opening: route, docked: false)
             return
@@ -637,6 +658,11 @@ struct RootView: View {
         .headerProminence(.increased)
         .environment(\.defaultMinListRowHeight, 44)
         .background(SecurityShield(lock: lock, covered: lock.covered).frame(width: 0, height: 0))
+        // Below the lock's shield (its own window) and any sheet.
+        .overlay(alignment: .top) {
+            NeedsYouCueLayer(browse: browse, covered: lock.covered, enabled: push.authorization != .denied,
+                             inboxOpen: navigation.needsYouOnTop, visibleThreads: visibleThreads, answer: { openNeedsYou(target: $0) })
+        }
         .background(LiveCallBar(live: live, companion: companion, pill: livePill, companionOnTop: companionOnTop,
                                 call: live.active || (live.failure != nil && !companionOnTop), covered: lock.covered,
                                 prepare: prepareLiveTarget, present: presentLiveTarget).frame(width: 0, height: 0))
