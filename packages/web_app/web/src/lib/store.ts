@@ -90,6 +90,7 @@ import {
   paneIsActive,
   paneKey,
   paneTitle,
+  isHumanInitiatedThread,
   isSubagentThreadId,
   parseLayoutNode,
   synthesizeSplit,
@@ -1152,6 +1153,7 @@ function chatPane(workspace: Workspace, thread: Thread, turns: SnapshotTurn[]): 
     reasoning_variant: thread.reasoning_variant ?? null,
     fast_mode: thread.fast_mode === 'on',
     access_mode: thread.access_mode ?? 'full_access',
+    human_initiated: isHumanInitiatedThread(workspace.workspace_id, thread.local_thread_id, thread.human_initiated),
     send_pending: active,
     completion_pending: active,
   }
@@ -1292,8 +1294,9 @@ export function panesForWorkspace(
               ? pane.title
               : thread.title || pane.title || 'Chat'
           used_threads.add(thread.local_thread_id)
+          const base_pane = chatPane(workspace, thread, turns)
           const projected: LivePane = {
-            ...chatPane(workspace, thread, turns),
+            ...base_pane,
             native_pane_id: pane.id,
             focused,
             thread_index: pane.thread,
@@ -1307,12 +1310,20 @@ export function panesForWorkspace(
             // Live desktop activity beats the store-turn heuristic, which can
             // report long-finished turns as active while the flush lags.
             ...(pane.send_pending !== undefined
-              ? {
-                  send_pending: pane.send_pending,
-                  completion_pending: pane.completion_pending ?? false,
-                  pending_approval: pane.pending_approval ?? false,
-                  attention: pane.attention ?? false,
-                }
+              ? (() => {
+                  const human = isHumanInitiatedThread(workspace.workspace_id, thread.local_thread_id, thread.human_initiated)
+                  const waiting = Boolean(pane.pending_approval)
+                  const hasError = Boolean(base_pane.attention_reasons?.includes('error'))
+                  const completion = human && Boolean(pane.completion_pending)
+                  return {
+                    send_pending: pane.send_pending,
+                    completion_pending: completion,
+                    pending_approval: waiting,
+                    attention: human
+                      ? Boolean(pane.attention)
+                      : waiting || hasError || Boolean(pane.send_pending) || (Boolean(pane.attention) && !pane.completion_pending),
+                  }
+                })()
               : {}),
           }
           const duplicate_index = rows.findIndex(
@@ -1341,6 +1352,8 @@ export function panesForWorkspace(
           // Open on the desktop but its thread has not reached the store yet;
           // show it so the sidebar mirrors the desktop, transcript loads once
           // the store catches up and the title resolves.
+          const human = isHumanInitiatedThread(workspace.workspace_id, pane.local_thread_id, undefined)
+          const waiting = Boolean(pane.pending_approval)
           rows.push({
             pane_id: stablePaneId('chat', `${workspace.workspace_id}:live-pane:${pane.id ?? 0}`),
             native_pane_id: pane.id,
@@ -1351,12 +1364,15 @@ export function panesForWorkspace(
             model: pane.model ?? null,
             reasoning_effort: pane.reasoning_effort ?? null,
             fast_mode: pane.fast_mode ?? null,
+            human_initiated: human,
             focused,
             thread_index: pane.thread,
             send_pending: pane.send_pending ?? false,
-            completion_pending: pane.completion_pending ?? false,
-            pending_approval: pane.pending_approval ?? false,
-            attention: pane.attention ?? false,
+            completion_pending: human && Boolean(pane.completion_pending),
+            pending_approval: waiting,
+            attention: human
+              ? Boolean(pane.attention)
+              : waiting || Boolean(pane.send_pending) || (Boolean(pane.attention) && !pane.completion_pending),
           })
         }
       } else if (pane.kind === 'terminal' && typeof pane.dock === 'number') {

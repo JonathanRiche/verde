@@ -592,6 +592,10 @@ pub const Thread = struct {
     /// Display name of the agent/companion that marked this thread reviewed,
     /// or null when acknowledged by a human (or not yet reviewed).
     reviewed_by: ?[]const u8 = null,
+    /// Daemon-derived durable origin flag: true when a human initiated this chat,
+    /// false for agent, companion, MCP, scheduled, remote-companion, or synthetic
+    /// chats (even when unlinked). Null from older daemons; ignored on client upserts.
+    human_initiated: ?bool = null,
     /// Unix seconds since the last chat activity.
     last_activity_at: ?i64 = null,
     provider_thread_id: ?[]const u8 = null,
@@ -1041,6 +1045,8 @@ pub const ThreadListItem = struct {
     pinned_at_ms: ?i64 = null,
     reviewed_at_ms: ?i64 = null,
     reviewed_by: ?[]const u8 = null,
+    /// Daemon-derived durable origin flag (see `Thread.human_initiated`).
+    human_initiated: ?bool = null,
     /// Unix seconds since the last chat activity.
     last_activity_at: ?i64 = null,
     provider_thread_id: ?[]const u8 = null,

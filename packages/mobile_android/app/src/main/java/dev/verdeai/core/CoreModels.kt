@@ -3106,6 +3106,7 @@ data class ThreadSummary(
     val `pinned_at_ms`: Long? = null,
     val `reviewed_at_ms`: Long? = null,
     val `reviewed_by`: String? = null,
+    val `human_initiated`: Boolean? = null,
     val `orchestrating_label`: String = "",
 )
 
@@ -3346,6 +3347,7 @@ data class AttentionChat(
     val `state`: AttentionChatState,
     val `status`: String = "",
     val `last_activity_at_ms`: Long? = null,
+    val `human_initiated`: Boolean? = null,
 )
 
 @Serializable

@@ -93,6 +93,8 @@ export interface Thread {
   sort_index?: number
   archived?: boolean
   committed?: boolean
+  /// Daemon-derived durable origin flag; absent on older daemons.
+  human_initiated?: boolean
   /// Daemon-owned open/closed bit from chat.thread.list; chat.thread.close clears it.
   open?: boolean
   last_activity_at?: number | null
@@ -180,6 +182,7 @@ export interface LivePane {
   reasoning_variant?: string | null
   fast_mode?: boolean | null
   access_mode?: string | null
+  human_initiated?: boolean
   send_pending?: boolean
   completion_pending?: boolean
   completed_at_ms?: number | null
@@ -515,6 +518,27 @@ export function paneTitle(pane: LivePane): string {
 
 export function isSubagentThreadId(local_thread_id: string | undefined | null): boolean {
   return typeof local_thread_id === 'string' && local_thread_id.startsWith('subagent:')
+}
+
+/// True when a human initiated this chat. Trusts the daemon's `human_initiated`
+/// boolean when present; falls back on older daemons by excluding structurally
+/// automated thread IDs and the companion workspace.
+export function isHumanInitiatedThread(
+  workspace_id: string | undefined | null,
+  local_thread_id: string | undefined | null,
+  explicit?: boolean | null,
+): boolean {
+  if (typeof explicit === 'boolean') return explicit
+  if (workspace_id === 'verde-companions') return false
+  if (typeof local_thread_id !== 'string' || local_thread_id.length === 0) return true
+  return !(
+    local_thread_id.startsWith('cli-thread-') ||
+    local_thread_id.startsWith('remote-thread-') ||
+    local_thread_id.startsWith('schedule-thread-') ||
+    local_thread_id.startsWith('daemon-thread-') ||
+    local_thread_id.startsWith('companion-thread-') ||
+    local_thread_id.startsWith('subagent:')
+  )
 }
 
 export function paneKey(workspaceId: string, paneId: number): string {

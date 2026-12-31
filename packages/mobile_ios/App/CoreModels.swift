@@ -12757,6 +12757,7 @@ struct ThreadSummary: Codable {
     var `pinned_at_ms`: Int64? = nil
     var `reviewed_at_ms`: Int64? = nil
     var `reviewed_by`: String? = nil
+    var `human_initiated`: Bool? = nil
     var `orchestrating_label`: String = ""
 }
 
@@ -12780,6 +12781,7 @@ extension ThreadSummary {
         case `pinned_at_ms`
         case `reviewed_at_ms`
         case `reviewed_by`
+        case `human_initiated`
         case `orchestrating_label`
     }
     init(from decoder: Decoder) throws {
@@ -12816,6 +12818,9 @@ extension ThreadSummary {
         if !c.contains(.`reviewed_by`) { self.`reviewed_by` = nil } else {
         self.`reviewed_by` = try c.decodeIfPresent(String.self, forKey: .`reviewed_by`)
         }
+        if !c.contains(.`human_initiated`) { self.`human_initiated` = nil } else {
+        self.`human_initiated` = try c.decodeIfPresent(Bool.self, forKey: .`human_initiated`)
+        }
         if !c.contains(.`orchestrating_label`) { self.`orchestrating_label` = "" } else {
         self.`orchestrating_label` = try c.decode(String.self, forKey: .`orchestrating_label`)
         }
@@ -12840,6 +12845,7 @@ extension ThreadSummary {
         try c.encode(self.`pinned_at_ms`, forKey: .`pinned_at_ms`)
         try c.encode(self.`reviewed_at_ms`, forKey: .`reviewed_at_ms`)
         try c.encode(self.`reviewed_by`, forKey: .`reviewed_by`)
+        try c.encode(self.`human_initiated`, forKey: .`human_initiated`)
         try c.encode(self.`orchestrating_label`, forKey: .`orchestrating_label`)
     }
 }
@@ -13598,6 +13604,7 @@ struct AttentionChat: Codable {
     var `state`: AttentionChatState
     var `status`: String = ""
     var `last_activity_at_ms`: Int64? = nil
+    var `human_initiated`: Bool? = nil
 }
 
 extension AttentionChat {
@@ -13609,6 +13616,7 @@ extension AttentionChat {
         case `state`
         case `status`
         case `last_activity_at_ms`
+        case `human_initiated`
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -13623,6 +13631,9 @@ extension AttentionChat {
         if !c.contains(.`last_activity_at_ms`) { self.`last_activity_at_ms` = nil } else {
         self.`last_activity_at_ms` = try c.decodeIfPresent(Int64.self, forKey: .`last_activity_at_ms`)
         }
+        if !c.contains(.`human_initiated`) { self.`human_initiated` = nil } else {
+        self.`human_initiated` = try c.decodeIfPresent(Bool.self, forKey: .`human_initiated`)
+        }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -13633,6 +13644,7 @@ extension AttentionChat {
         try c.encode(self.`state`, forKey: .`state`)
         try c.encode(self.`status`, forKey: .`status`)
         try c.encode(self.`last_activity_at_ms`, forKey: .`last_activity_at_ms`)
+        try c.encode(self.`human_initiated`, forKey: .`human_initiated`)
     }
 }
 

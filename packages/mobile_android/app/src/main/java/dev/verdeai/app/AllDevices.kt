@@ -346,6 +346,16 @@ internal fun effectiveFilter(filter: ListFilter, devices: List<DeviceProjection>
 internal fun HostView?.supportsPinning() = "chat.pin.v1" in this?.capabilities.orEmpty()
 internal fun HostView?.supportsReviews() = "chat.review.v1" in this?.capabilities.orEmpty()
 
+internal fun isLegacyHumanInitiated(workspaceId: String, threadId: String): Boolean {
+    if (workspaceId == COMPANIONS_WORKSPACE_ID) return false
+    return !threadId.startsWith("cli-thread-") &&
+        !threadId.startsWith("remote-thread-") &&
+        !threadId.startsWith("schedule-thread-") &&
+        !threadId.startsWith("daemon-thread-") &&
+        !threadId.startsWith("companion-thread-") &&
+        !threadId.startsWith("subagent:")
+}
+
 internal data class ListRow(
     val hostId: String,
     val device: String,
@@ -366,6 +376,8 @@ internal data class ListRow(
     val reviewedAtMs: Long? = null,
     val reviewedBy: String? = null,
     val canReview: Boolean = false,
+    /** True when a human initiated this chat; only human-initiated chats enter To review. */
+    val humanInitiated: Boolean = true,
     /** The core's "Orchestrating: 2 chats working" while a linked chat works; empty shows no icon. */
     val orchestrating: String = "",
 ) {
@@ -402,13 +414,15 @@ internal fun deviceSections(device: DeviceProjection, wsId: String?, hidden: Set
     }
     val canPin = device.row?.view.supportsPinning()
     val canReview = device.row?.view.supportsReviews()
-    fun row(ws: String, id: String, title: String, status: String, at: Long?, state: ChatState): ListRow {
+    fun row(ws: String, id: String, title: String, status: String, at: Long?, state: ChatState, humanInitiated: Boolean? = null): ListRow {
         val known = threads[ws to id]
+        val resolvedHuman = known?.human_initiated ?: humanInitiated ?: isLegacyHumanInitiated(ws, id)
         return ListRow(device.hostId, device.label, ws, id, title.ifBlank { known?.title.orEmpty() }, known?.provider,
             status.ifEmpty { known?.status.orEmpty() }, state, at ?: known?.last_activity_at_ms,
             labels[ws] ?: items.find { it.workspace_id == ws }?.label ?: ws, known?.orchestration_subtitle.orEmpty(), stale,
             pinned = known?.pinned == true, pinnedAtMs = known?.pinned_at_ms, canPin = canPin,
             reviewedAtMs = known?.reviewed_at_ms, reviewedBy = known?.reviewed_by, canReview = canReview,
+            humanInitiated = resolvedHuman,
             orchestrating = known?.orchestrating_label.orEmpty())
     }
     fun inScope(ws: String, thread: String) = (wsId == null || ws == wsId) && ws != COMPANIONS_WORKSPACE_ID && thread !in deviceHidden
@@ -439,10 +453,10 @@ internal fun deviceSections(device: DeviceProjection, wsId: String?, hidden: Set
             val known = threads[n.workspace_id to n.thread_id]
             row(n.workspace_id, n.thread_id, n.title, known?.status.orEmpty(), known?.last_activity_at_ms, ChatState.NeedsYou)
         } + attention.failed.filter { inScope(it.workspace_id, it.thread_id) }.map {
-            row(it.workspace_id, it.thread_id, it.title, it.status, it.last_activity_at_ms, ChatState.Failed)
+            row(it.workspace_id, it.thread_id, it.title, it.status, it.last_activity_at_ms, ChatState.Failed, it.human_initiated)
         }).once()
         running = attention.running.filter { inScope(it.workspace_id, it.thread_id) }
-            .map { row(it.workspace_id, it.thread_id, it.title, it.status, it.last_activity_at_ms, ChatState.Running) }.once()
+            .map { row(it.workspace_id, it.thread_id, it.title, it.status, it.last_activity_at_ms, ChatState.Running, it.human_initiated) }.once()
     } else {
         val live = items.filter { (wsId != null && it.workspace_id == wsId) || (wsId == null && it.open) }
             .flatMap { it.threads }.filter { !it.archived && listed(it) && inScope(it.workspace_id, it.thread_id) }
@@ -464,7 +478,7 @@ internal fun deviceSections(device: DeviceProjection, wsId: String?, hidden: Set
     // retain viewed results even when a burst of completions pushes them out of Recent.
     val attentionRows = (attention?.unread_chats.orEmpty() + attention?.recent.orEmpty())
         .filter { inScope(it.workspace_id, it.thread_id) && (it.workspace_id in openIds || threads[it.workspace_id to it.thread_id] == null) }
-        .map { row(it.workspace_id, it.thread_id, it.title, it.status, it.last_activity_at_ms, chatState(it.state)) }
+        .map { row(it.workspace_id, it.thread_id, it.title, it.status, it.last_activity_at_ms, chatState(it.state), it.human_initiated) }
     val catalog = items.filter { it.open && it.workspace_id != COMPANIONS_WORKSPACE_ID }.flatMap { it.threads }
         .filter { !it.archived && listed(it) && it.thread_id !in deviceHidden }
         .map { row(it.workspace_id, it.thread_id, it.title, it.status, it.last_activity_at_ms, chatState(it.state)) }

@@ -447,6 +447,7 @@ fn threadSnapshotWithBodies(
         .pinned_at_ms = thread.pinned_at_ms,
         .reviewed_at_ms = thread.reviewed_at_ms,
         .reviewed_by = try dupeOptionalSlice(allocator, if (thread.reviewed_by) |v| v else null),
+        .human_initiated = thread.human_initiated,
         .local_thread_id = try allocator.dupe(u8, thread.local_thread_id),
         .last_activity_at = if (thread.last_activity_at == 0) null else thread.last_activity_at,
         .provider_thread_id = try dupeOptionalSlice(allocator, thread.provider_thread_id),
@@ -787,6 +788,7 @@ pub fn buildThreadFromPersisted(allocator: std.mem.Allocator, persisted_thread: 
         try allocator.dupeSentinel(u8, rb, 0)
     else
         null;
+    thread.human_initiated = persisted_thread.human_initiated;
     if (persisted_thread.local_thread_id) |local_thread_id| {
         allocator.free(thread.local_thread_id);
         thread.local_thread_id = try allocator.dupeSentinel(u8, local_thread_id, 0);
@@ -1236,6 +1238,7 @@ pub fn applyPersistedReusing(
                     try self.allocator.dupeSentinel(u8, rb, 0)
                 else
                     null;
+                thread.human_initiated = persisted_thread.human_initiated;
                 if (persisted_thread.local_thread_id) |local_thread_id| {
                     self.allocator.free(thread.local_thread_id);
                     thread.local_thread_id = try self.allocator.dupeSentinel(u8, local_thread_id, 0);
@@ -1516,16 +1519,19 @@ pub fn clearProjectChatCompletionFlags(project: *Project) void {
 }
 
 pub fn restoreProjectChatCompletions(project: *Project, completions: []const PersistedChatCompletion) void {
+    const is_companions = std.mem.eql(u8, project.id, "verde-companions");
     for (completions) |completion| {
         if (!std.mem.eql(u8, project.id, completion.workspace_id)) continue;
         for (project.threads.items) |*thread| {
             if (!std.mem.eql(u8, thread.local_thread_id, completion.local_thread_id)) continue;
+            if (!is_companions and !thread.isHumanInitiated(project.id)) break;
             thread.completion_pending = true;
             thread.completed_at_ms = completion.completed_at_ms;
             break;
         }
         for (project.archived_threads.items) |*thread| {
             if (!std.mem.eql(u8, thread.local_thread_id, completion.local_thread_id)) continue;
+            if (!is_companions and !thread.isHumanInitiated(project.id)) break;
             thread.completion_pending = true;
             thread.completed_at_ms = completion.completed_at_ms;
             break;
@@ -1603,6 +1609,7 @@ fn cloneThreads(
             .pinned_at_ms = thread.pinned_at_ms,
             .reviewed_at_ms = thread.reviewed_at_ms,
             .reviewed_by = try cloneOptionalSlice(allocator, thread.reviewed_by),
+            .human_initiated = thread.human_initiated,
             .local_thread_id = try cloneOptionalSlice(allocator, thread.local_thread_id),
             .last_activity_at = thread.last_activity_at,
             .provider_thread_id = try cloneOptionalSlice(allocator, thread.provider_thread_id),

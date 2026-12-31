@@ -19,6 +19,7 @@ internal data class ReviewStamp(val at: Long, val phase: Phase) {
 /** A focus acknowledgment clears unread, never a pending review. Track the running edge as well
  * because the core can acknowledge a foreground completion before we ever see it as unread. */
 internal fun reviewTransition(previous: ReviewStamp?, row: ListRow): ReviewStamp? {
+    if (!row.humanInitiated) return null
     val at = row.lastActivityMs ?: previous?.at ?: 0L
     if (row.stale) return previous
     val serverReviewed = row.reviewedAtMs
@@ -45,10 +46,16 @@ internal class ChatReviews(context: Context) {
         CoreJson.decodeFromString<Map<String, ReviewStamp>>(prefs.getString("reviews", null) ?: "{}")
     }.getOrDefault(emptyMap()))
 
-    fun pending(row: ListRow) = stamps[row.reviewKey]?.takeIf { it.phase == ReviewStamp.Phase.Pending }
+    fun pending(row: ListRow) =
+        if (!row.humanInitiated) null else stamps[row.reviewKey]?.takeIf { it.phase == ReviewStamp.Phase.Pending }
 
     fun observe(rows: List<ListRow>, pairedHosts: Set<String>) {
-        val next = stamps.filterKeys { it.substringBefore('\u001f') in pairedHosts }.toMutableMap()
+        val observedKeys = rows.mapTo(HashSet(rows.size)) { it.reviewKey }
+        val next = stamps.filterKeys { key ->
+            val parts = key.split('\u001f')
+            parts.size == 3 && parts[0] in pairedHosts &&
+                (key in observedKeys || isLegacyHumanInitiated(parts[1], parts[2]))
+        }.toMutableMap()
         for (row in rows) {
             val key = row.reviewKey
             val stamp = reviewTransition(next[key], row)
@@ -78,9 +85,10 @@ internal class ChatReviews(context: Context) {
     }
 
     private fun save(next: Map<String, ReviewStamp>) {
-        if (stamps == next) return
+        val nextPreferred = preferred?.takeIf { next[it]?.phase == ReviewStamp.Phase.Pending }
+        if (stamps == next && preferred == nextPreferred) return
         stamps = next
-        if (next[preferred]?.phase != ReviewStamp.Phase.Pending) preferred = null
+        preferred = nextPreferred
         prefs.edit().putString("reviews", CoreJson.encodeToString(next)).putString("review.preferred", preferred).apply()
     }
 }

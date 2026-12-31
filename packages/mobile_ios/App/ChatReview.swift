@@ -14,6 +14,7 @@ struct ChatReview: Codable, Equatable {
         let activity: Int64
         let state: AttentionChatState
         var reviewedAt: Int64? = nil
+        var humanInitiated: Bool = true
     }
 
     static func read(_ data: Data) -> Self {
@@ -23,8 +24,18 @@ struct ChatReview: Codable, Equatable {
     var data: Data { (try? JSONEncoder().encode(self)) ?? Data() }
 
     mutating func observe(_ updates: [Update]) {
+        let observed = Set(updates.map(\.id))
+        pending = pending.filter { observed.contains($0.key) || isLegacyHumanInitiated(workspace: $0.key.workspace, thread: $0.key.thread) }
+        reviewed = reviewed.filter { observed.contains($0.key) || isLegacyHumanInitiated(workspace: $0.key.workspace, thread: $0.key.thread) }
+        running = running.filter { observed.contains($0) || isLegacyHumanInitiated(workspace: $0.workspace, thread: $0.thread) }
         for update in updates {
             let id = update.id
+            guard update.humanInitiated else {
+                running.remove(id)
+                pending[id] = nil
+                reviewed[id] = nil
+                continue
+            }
             switch update.state {
             case .running:
                 running.insert(id)

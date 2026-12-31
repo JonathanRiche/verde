@@ -362,6 +362,8 @@ pub const ChatThread = struct {
     pinned_at_ms: ?i64 = null,
     reviewed_at_ms: ?i64 = null,
     reviewed_by: ?[:0]const u8 = null,
+    /// Daemon-derived durable origin flag; null on legacy daemons / unsaved local drafts.
+    human_initiated: ?bool = null,
     local_thread_id: [:0]const u8,
     last_activity_at: i64 = 0,
     provider_thread_id: ?[:0]const u8 = null,
@@ -624,6 +626,22 @@ pub const ChatThread = struct {
 
     pub fn isSubagentView(self: *const ChatThread) bool {
         return isSubagentLocalThreadId(self.local_thread_id);
+    }
+
+    /// Whether a human initiated this chat. Trusts the daemon's durable flag
+    /// when present; falls back on legacy daemons by excluding structurally
+    /// automated thread IDs and the companion workspace.
+    pub fn isHumanInitiated(self: *const ChatThread, workspace_id: []const u8) bool {
+        if (self.human_initiated) |value| return value;
+        if (std.mem.eql(u8, workspace_id, "verde-companions")) return false;
+        if (std.mem.startsWith(u8, self.local_thread_id, "cli-thread-") or
+            std.mem.startsWith(u8, self.local_thread_id, "remote-thread-") or
+            std.mem.startsWith(u8, self.local_thread_id, "schedule-thread-") or
+            std.mem.startsWith(u8, self.local_thread_id, "daemon-thread-") or
+            std.mem.startsWith(u8, self.local_thread_id, "companion-thread-") or
+            std.mem.startsWith(u8, self.local_thread_id, "subagent:"))
+            return false;
+        return true;
     }
 
     pub fn clearMessages(self: *ChatThread, allocator: std.mem.Allocator) void {

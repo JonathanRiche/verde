@@ -496,6 +496,74 @@ class AllDevicesTest {
         assertEquals(ReviewStamp(200L, ReviewStamp.Phase.Pending), newer)
     }
 
+    @Test fun chatListReviewBadgeAndSheetAgreeAndExcludeAutomatedBacklogWhilePreservingDoneHistory() {
+        val humanRow = ListRow("lightning", "Lightning", WS_VERDE, "web-thread-human", "Human debug", "codex", "idle",
+            ChatState.Unread, NOW - 10_000, "verde", humanInitiated = true)
+        val agentRow = ListRow("lightning", "Lightning", WS_VERDE, "cli-thread-agent", "Companion crew task", "codex", "idle",
+            ChatState.Unread, NOW - 5_000, "verde", humanInitiated = false)
+        val pinnedAgent = ListRow("lightning", "Lightning", WS_VERDE, "cli-thread-pinned", "Pinned crew", "codex", "idle",
+            ChatState.Idle, NOW - 4_000, "verde", pinned = true, humanInitiated = false)
+        val activeAgent = ListRow("lightning", "Lightning", WS_VERDE, "cli-thread-active", "Active crew", "codex", "running",
+            ChatState.Running, NOW - 2_000, "verde", humanInitiated = false)
+
+        val ctx = RuntimeEnvironment.getApplication()
+        ctx.getSharedPreferences("verde-chat-list", android.content.Context.MODE_PRIVATE).edit()
+            .putString("reviews", """{"${humanRow.reviewKey}":{"at":${humanRow.lastActivityMs},"phase":"Pending"},"${agentRow.reviewKey}":{"at":${agentRow.lastActivityMs},"phase":"Pending"}}""")
+            .apply()
+        val reviews = ChatReviews(ctx)
+        reviews.observe(listOf(humanRow, agentRow, pinnedAgent, activeAgent), setOf("lightning"))
+
+        val device = DeviceProjection(
+            hostId = "lightning",
+            label = "Lightning",
+            row = HostRow(SavedHost("lightning", "Lightning"), hostView("lightning", "Lightning", "ready")),
+            workspaces = WorkspacesView(LIGHTNING_DATA, false, false, null, HistoryView("", emptyList(), null, false, null)),
+        )
+        val state = DevicesState(listOf(device), loaded = true)
+        val actions = ChatListActions(
+            onOpenChat = {}, onRetry = {}, onNewChat = {}, onChanges = { _, _ -> }, onFiles = { _, _ -> },
+            onWorkspace = { _, _ -> }, onNewWorkspace = {}, onPairDevice = {}, onManageDevices = {},
+            onHistory = {}, onNewTerminal = {}, onSettings = null,
+        )
+        val sections = ListSections(
+            pinned = listOf(pinnedAgent),
+            running = listOf(activeAgent),
+            recent = listOf(humanRow, agentRow),
+        )
+        compose.setContent {
+            VerdeTheme {
+                ChatListScreen(
+                    state = state,
+                    filter = ListFilter(),
+                    onFilter = {},
+                    listState = androidx.compose.foundation.lazy.rememberLazyListState(),
+                    query = "",
+                    onQuery = {},
+                    searching = false,
+                    onSearching = {},
+                    actions = actions,
+                    reviews = reviews,
+                    activity = sections,
+                )
+            }
+        }
+        // Badge counts only the 1 human-initiated chat; Active and Pinned automated chats stay visible.
+        compose.onNodeWithTag("review-count").assertExists()
+        compose.onNodeWithText("1 to review").assertExists()
+        compose.onNodeWithText("Active crew", useUnmergedTree = true).assertExists()
+        compose.onNodeWithText("Pinned crew", useUnmergedTree = true).assertExists()
+        // Expand Done: automated settled chat is preserved in Done history.
+        compose.onNodeWithTag("done-toggle").performClick()
+        compose.onNodeWithText("Companion crew task", useUnmergedTree = true).assertExists()
+        // Open To review sheet: shows only the human chat, not the automated chat.
+        assertEquals(
+            listOf("web-thread-human"),
+            reviews.pendingRows(listOf(humanRow, agentRow, pinnedAgent, activeAgent)).map { it.threadId },
+        )
+        compose.onNodeWithTag("review-count").performClick()
+        compose.onNodeWithText("To review").assertExists()
+    }
+
     private fun pressBack() {
         compose.runOnUiThread { back.onBackPressed() }
         compose.waitForIdle()

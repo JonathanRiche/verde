@@ -12466,6 +12466,7 @@ pub const AppState = struct {
         const project = &self.project_controller.projects.items[pi];
         if (ti >= project.threads.items.len) return 0;
         const thread = &project.threads.items[ti];
+        if (!thread.isHumanInitiated(project.id)) return 0;
         const at = self.sidebar_reviews.get(project.id, thread.local_thread_id);
         if (at <= 0) return 0;
         if (thread.reviewed_at_ms) |reviewed_at| if (reviewed_at >= at) return 0;
@@ -12475,7 +12476,7 @@ pub const AppState = struct {
     pub fn noteSidebarReview(self: *AppState, pi: usize, ti: usize, at: i64) void {
         const project = &self.project_controller.projects.items[pi];
         const thread = &project.threads.items[ti];
-        if (isCompanionsWorkspace(project) or thread.isSubagentView() or thread.archived) return;
+        if (isCompanionsWorkspace(project) or thread.isSubagentView() or thread.archived or !thread.isHumanInitiated(project.id)) return;
         if (thread.reviewed_at_ms) |reviewed_at| if (reviewed_at >= at) return;
         self.sidebar_reviews.put(self.allocator, project.id, thread.local_thread_id, at) catch return;
         self.saveSidebarReviews();

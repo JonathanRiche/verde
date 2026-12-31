@@ -428,14 +428,17 @@ fn restoreSurfaceFailed(surface: anytype, ack: SurfaceAcknowledgement) bool {
 
 fn restoreChatInProject(project: anytype, ack: ChatAcknowledgement) bool {
     if (!std.mem.eql(u8, project.id, ack.workspace_id)) return false;
+    const is_companions = std.mem.eql(u8, project.id, "verde-companions");
     for (project.threads.items) |*thread| {
         if (!std.mem.eql(u8, thread.local_thread_id, ack.local_thread_id)) continue;
+        if (!is_companions and !thread.isHumanInitiated(project.id)) return false;
         thread.completion_pending = true;
         thread.completed_at_ms = ack.completed_at_ms;
         return true;
     }
     for (project.archived_threads.items) |*thread| {
         if (!std.mem.eql(u8, thread.local_thread_id, ack.local_thread_id)) continue;
+        if (!is_companions and !thread.isHumanInitiated(project.id)) return false;
         thread.completion_pending = true;
         thread.completed_at_ms = ack.completed_at_ms;
         return true;

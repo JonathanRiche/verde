@@ -55,7 +55,7 @@ pub const Need = struct { workspace_id: []const u8, thread_id: []const u8, kind:
 /// finished and this device has not opened it since; `idle` anything else.
 pub const ChatState = enum { needs_you, running, failed, unread, idle };
 /// One classified chat. `status` is its current turn status ("" without one).
-pub const Chat = struct { workspace_id: []const u8, thread_id: []const u8, title: []const u8, deep_link: []const u8, state: ChatState, status: []const u8 = "", last_activity_at_ms: ?i64 = null };
+pub const Chat = struct { workspace_id: []const u8, thread_id: []const u8, title: []const u8, deep_link: []const u8, state: ChatState, status: []const u8 = "", last_activity_at_ms: ?i64 = null, human_initiated: ?bool = null };
 pub const MAX_RECENT = 30;
 /// `items`/`count`: every attention entry. Every chat of an open workspace lands in exactly one
 /// of: `needs` (`needs_you` chats; `needs_you` is the badge count every surface shows),
@@ -213,11 +213,37 @@ pub fn pump(tx: *h.Transaction) E!void {
     if (s.dirty and s.save_id == null) try save(tx);
 }
 
-/// A failed child reports to its owner. Check at read time too, because the
-/// link can arrive after the turn or a restored attention record.
+fn threadHumanInitiated(state: *const h.State, ws: []const u8, thread_id: []const u8) bool {
+    if (state.sync.has_catalog) {
+        for (state.sync.catalog) |t| {
+            if (eq(p.s(t, "workspace_id"), ws) and eq(p.s(t, "local_thread_id"), thread_id)) {
+                return p.isHumanInitiated(ws, thread_id, p.boolOpt(p.get(t, "human_initiated")));
+            }
+        }
+    }
+    for (p.rows(p.get(p.get(state.sync.snapshot, "snapshot"), "workspaces"))) |w| {
+        if (!eq(p.s(w, "workspace_id"), ws)) continue;
+        for (p.rows(p.get(w, "threads"))) |t| {
+            if (eq(p.s(t, "local_thread_id"), thread_id)) {
+                return p.isHumanInitiated(ws, thread_id, p.boolOpt(p.get(t, "human_initiated")));
+            }
+        }
+    }
+    for (state.chat.threads) |t| {
+        if (eq(t.workspace_id, ws) and eq(t.id, thread_id)) {
+            return p.isHumanInitiated(ws, thread_id, t.metadata.human_initiated);
+        }
+    }
+    return p.isHumanInitiated(ws, thread_id, null);
+}
+
+/// A failed child reports to its owner; a completed automated chat never enters
+/// human unread/to-review counts or notifications. Check at read time too,
+/// because the link or thread origin can arrive after a restored attention record.
 fn visibleKind(state: *const h.State, entry: Entry) ?Kind {
     const kind = entry.attention orelse return null;
     if (kind == .blocked) return null;
+    if (kind == .unread and !threadHumanInitiated(state, entry.workspace_id, entry.thread_id)) return null;
     if (kind != .failed) return kind;
     for (state.companion.view.crew.links) |link| {
         if (eq(link.workspace_id, entry.workspace_id) and eq(link.local_thread_id, entry.thread_id)) return null;
@@ -404,7 +430,8 @@ pub fn received(tx: *h.Transaction, event: V) E!void {
     if (tx.state.auth.removal.wiping or tx.state.auth.credential == null) return;
     const status: Status, const kind: ?Kind = if (eq(r.kind, "completed")) .{ .done, .unread } else if (eq(r.kind, "failed")) .{ .@"error", .failed } else if (eq(r.kind, "approval_pending")) .{ .waiting, .needs_approval } else if (eq(r.kind, "aborted")) .{ .idle, null } else return;
     const focused = focusedOn(tx, r.workspace_id, r.thread_id);
-    const entry: Entry = .{ .workspace_id = r.workspace_id, .thread_id = r.thread_id, .turn_id = r.turn_id, .status = status, .attention = if (focused) null else kind, .since_ms = tx.state.wall_time_ms };
+    const suppress_unread = kind == .unread and !threadHumanInitiated(&tx.state, r.workspace_id, r.thread_id);
+    const entry: Entry = .{ .workspace_id = r.workspace_id, .thread_id = r.thread_id, .turn_id = r.turn_id, .status = status, .attention = if (focused or suppress_unread) null else kind, .since_ms = tx.state.wall_time_ms };
     if (kind) |k| try remember(tx, try push.dedupeKey(tx.allocator(), tx.state.config.host_id, r.turn_id, pushKind(k)));
     if (find(s.entries, r.workspace_id, r.thread_id)) |i| {
         @constCast(s.entries)[i] = entry;
@@ -490,9 +517,9 @@ fn classifyAll(a: A, state: *const h.State, out: *View) E!void {
             if (ws.len == 0 or thread_id.len == 0 or listedNeed(list.items, ws, thread_id)) return;
             try list.append(al, .{ .workspace_id = ws, .thread_id = thread_id, .kind = kind, .title = if (title.len > 0) title else "Chat", .deep_link = try push.deepLink(al, s.config.host_id, ws, thread_id) });
         }
-        fn chat(al: A, s: *const h.State, list: *std.ArrayList(Chat), ws: []const u8, thread_id: []const u8, st: ChatState, status: []const u8, title: []const u8, at: ?i64) E!void {
+        fn chat(al: A, s: *const h.State, list: *std.ArrayList(Chat), ws: []const u8, thread_id: []const u8, st: ChatState, status: []const u8, title: []const u8, at: ?i64, human_initiated: bool) E!void {
             if (ws.len == 0 or thread_id.len == 0 or listedChat(list.items, ws, thread_id)) return;
-            try list.append(al, .{ .workspace_id = ws, .thread_id = thread_id, .title = if (title.len > 0) title else "Chat", .deep_link = try push.deepLink(al, s.config.host_id, ws, thread_id), .state = st, .status = status, .last_activity_at_ms = at });
+            try list.append(al, .{ .workspace_id = ws, .thread_id = thread_id, .title = if (title.len > 0) title else "Chat", .deep_link = try push.deepLink(al, s.config.host_id, ws, thread_id), .state = st, .status = status, .last_activity_at_ms = at, .human_initiated = human_initiated });
         }
     };
     // Open workspaces' chats as the lists show them (titles and recency included).
@@ -505,16 +532,17 @@ fn classifyAll(a: A, state: *const h.State, out: *View) E!void {
             const thread_id = p.s(t, "thread_id");
             const title = p.s(t, "title");
             const at = p.num(p.get(t, "last_activity_at_ms"));
+            const human = p.isHumanInitiated(wid, thread_id, p.boolOpt(p.get(t, "human_initiated")));
             const c = classify(state, wid, thread_id);
             switch (c.state) {
                 .needs_you => try Add.need(a, state, &needs, wid, thread_id, c.kind.?, title),
-                .running => try Add.chat(a, state, &running, wid, thread_id, .running, c.status, title, at),
-                .failed => try Add.chat(a, state, &failed, wid, thread_id, .failed, c.status, title, at),
+                .running => try Add.chat(a, state, &running, wid, thread_id, .running, c.status, title, at, human),
+                .failed => try Add.chat(a, state, &failed, wid, thread_id, .failed, c.status, title, at, human),
                 .unread, .idle => {
-                    if (c.state == .unread) try Add.chat(a, state, &unread, wid, thread_id, .unread, c.status, title, at);
+                    if (c.state == .unread) try Add.chat(a, state, &unread, wid, thread_id, .unread, c.status, title, at, human);
                     // Drafts that never sent are not recent chats.
                     if (p.get(t, "committed") == .bool and !p.get(t, "committed").bool) continue;
-                    try Add.chat(a, state, &recent, wid, thread_id, c.state, c.status, title, at);
+                    try Add.chat(a, state, &recent, wid, thread_id, c.state, c.status, title, at, human);
                 },
             }
         }
@@ -524,11 +552,12 @@ fn classifyAll(a: A, state: *const h.State, out: *View) E!void {
         const kind = visibleKind(state, e) orelse continue;
         if (listedThread(state, e.workspace_id, e.thread_id)) continue;
         const title = titleOf(state, e.workspace_id, e.thread_id);
+        const human = threadHumanInitiated(state, e.workspace_id, e.thread_id);
         switch (kind) {
             .blocked => continue,
             .needs_approval => try Add.need(a, state, &needs, e.workspace_id, e.thread_id, kind, title),
-            .failed => try Add.chat(a, state, &failed, e.workspace_id, e.thread_id, .failed, "", title, null),
-            .unread => try Add.chat(a, state, &unread, e.workspace_id, e.thread_id, .unread, "", title, null),
+            .failed => try Add.chat(a, state, &failed, e.workspace_id, e.thread_id, .failed, "", title, null, human),
+            .unread => try Add.chat(a, state, &unread, e.workspace_id, e.thread_id, .unread, "", title, null, human),
         }
     }
     for (state.companion.view.crew.links) |link| {

@@ -59,6 +59,48 @@ class ChatReviewsTest {
         assertEquals(350L, reviews.pending(newer)?.at)
     }
 
+    @Test fun excludesAutomatedChatsAndClearsExistingBacklogOnRefreshWhileKeepingHumanChats() {
+        val human = row.copy(threadId = "web-thread-human", state = ChatState.Unread, lastActivityMs = 100, humanInitiated = true)
+        val agent = row.copy(threadId = "cli-thread-agent", state = ChatState.Unread, lastActivityMs = 110, humanInitiated = false)
+        val unlinkedMcp = row.copy(threadId = "custom-mcp", state = ChatState.Unread, lastActivityMs = 120, humanInitiated = false)
+        val scheduled = row.copy(threadId = "schedule-thread-1", state = ChatState.Unread, lastActivityMs = 130, humanInitiated = false)
+        val remoteCompanion = row.copy(threadId = "remote-thread-1", state = ChatState.Unread, lastActivityMs = 140, humanInitiated = false)
+        val humanWithAgentReply = row.copy(threadId = "chat-human-mixed", state = ChatState.Unread, lastActivityMs = 150, humanInitiated = true)
+
+        // Seed pre-upgrade backlog directly in SharedPreferences (simulating the 36-to-review backlog).
+        val prefs = context.getSharedPreferences("verde-chat-list", android.content.Context.MODE_PRIVATE)
+        prefs.edit().putString(
+            "reviews",
+            """{
+                "${human.reviewKey}":{"at":100,"phase":"Pending"},
+                "${agent.reviewKey}":{"at":110,"phase":"Pending"},
+                "${unlinkedMcp.reviewKey}":{"at":120,"phase":"Pending"},
+                "${scheduled.reviewKey}":{"at":130,"phase":"Pending"},
+                "${remoteCompanion.reviewKey}":{"at":140,"phase":"Pending"},
+                "${humanWithAgentReply.reviewKey}":{"at":150,"phase":"Pending"}
+            }""".trimIndent(),
+        ).putString("review.preferred", agent.reviewKey).apply()
+
+        val reviews = ChatReviews(context)
+        // Even before observe runs, pending(row) excludes non-human rows.
+        assertNull(reviews.pending(agent))
+        assertNull(reviews.pending(unlinkedMcp))
+        assertNotNull(reviews.pending(human))
+
+        // On refresh, automated backlog entries are cleared without touching genuine human chats.
+        val all = listOf(human, agent, unlinkedMcp, scheduled, remoteCompanion, humanWithAgentReply)
+        reviews.observe(all, hosts)
+        val pending = reviews.pendingRows(all)
+        assertEquals(listOf(human.threadId, humanWithAgentReply.threadId), pending.map { it.threadId })
+        assertNull(reviews.preferred)
+
+        // Restart preserves the cleaned state; running -> idle on an automated chat never re-adds it.
+        val restored = ChatReviews(context)
+        restored.observe(listOf(agent.copy(state = ChatState.Running, lastActivityMs = 200)), hosts)
+        restored.observe(listOf(agent.copy(state = ChatState.Idle, lastActivityMs = 250)), hosts)
+        assertEquals(listOf(human.threadId, humanWithAgentReply.threadId), restored.pendingRows(all).map { it.threadId })
+    }
+
     @Test fun pinOrderAndFavoriteAreIndependentAcrossRestarts() {
         val a = CompanionIdentity("studio", "juniper")
         val b = CompanionIdentity("laptop", "juniper")

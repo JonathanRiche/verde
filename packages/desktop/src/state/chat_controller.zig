@@ -9378,6 +9378,8 @@ pub fn noteChatCompletion(self: anytype, project_index: usize, thread_index: usi
         .codex, .opencode, .claude, .pi, .muse => {},
     }
     if (project_index >= self.project_controller.projects.items.len) return;
+    const project = &self.project_controller.projects.items[project_index];
+    if (!@TypeOf(self.*).isCompanionsWorkspace(project) and !thread.isHumanInitiated(project.id)) return;
     // Reading and reviewing are separate. Focus can acknowledge the daemon
     // notification immediately, even while the user is still drafting a reply.
     const completed_at_ms = unixTimestampMs();
@@ -9393,7 +9395,6 @@ pub fn noteChatCompletion(self: anytype, project_index: usize, thread_index: usi
         _ = self.clearChatCompletion(project_index, thread_index);
         return;
     }
-    const project = &self.project_controller.projects.items[project_index];
     thread.completion_pending = true;
     thread.completed_at_ms = completed_at_ms;
     if (!daemon_owned_completion) {

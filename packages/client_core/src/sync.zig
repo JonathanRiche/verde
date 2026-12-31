@@ -155,18 +155,20 @@ pub fn applySnapshotScopes(tx: *host.Transaction, value: V, requested: []const [
             const next_reviewed_by: ?[]const u8 = if (rb_val == .string and rb_val.string.len > 0) rb_val.string else null;
             const next_pinned: ?bool = if (p.get(src, "pinned") == .bool) p.get(src, "pinned").bool else t.metadata.pinned;
             const next_pinned_at = p.num(p.get(src, "pinned_at_ms"));
+            const next_human_initiated: ?bool = if (p.get(src, "human_initiated") == .bool) p.get(src, "human_initiated").bool else t.metadata.human_initiated;
             const same_by = if (t.metadata.reviewed_by == null and next_reviewed_by == null)
                 true
             else if (t.metadata.reviewed_by != null and next_reviewed_by != null)
                 eq(t.metadata.reviewed_by.?, next_reviewed_by.?)
             else
                 false;
-            if (t.metadata.reviewed_at_ms == next_reviewed_at and same_by and t.metadata.pinned == next_pinned and t.metadata.pinned_at_ms == next_pinned_at) continue;
+            if (t.metadata.reviewed_at_ms == next_reviewed_at and same_by and t.metadata.pinned == next_pinned and t.metadata.pinned_at_ms == next_pinned_at and t.metadata.human_initiated == next_human_initiated) continue;
             if (cloned == null) cloned = try tx.allocator().dupe(chat.Thread, tx.state.chat.threads);
             cloned.?[idx].metadata.reviewed_at_ms = next_reviewed_at;
             cloned.?[idx].metadata.reviewed_by = next_reviewed_by;
             cloned.?[idx].metadata.pinned = next_pinned;
             cloned.?[idx].metadata.pinned_at_ms = next_pinned_at;
+            cloned.?[idx].metadata.human_initiated = next_human_initiated;
         }
         if (cloned) |next_threads| tx.state.chat.threads = next_threads;
     }

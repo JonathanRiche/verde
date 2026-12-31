@@ -6243,6 +6243,8 @@ pub const Daemon = struct {
         var thread_upsert_limit: ?access_level.Limit = null;
         var thread_upsert_by_limited_device = false;
         var thread_upsert_parent_thread_id: ?[]const u8 = null;
+        var thread_upsert_from_agent: bool = false;
+        var thread_upsert_via_mcp: bool = false;
         var decoded_workspace_list: ?store_protocol.WorkspaceListRequest = null;
         var decoded_repository_manifest: ?store_protocol.WorkspaceRepositoryManifestRequest = null;
         var decoded_thread_get: ?store_protocol.ThreadGetRequest = null;
@@ -6560,6 +6562,8 @@ pub const Daemon = struct {
                 thread_upsert_caller = try provenCaller(self, arena, params.object);
                 thread_upsert_limit = try openerLimit(self, arena, params.object);
                 thread_upsert_by_limited_device = limited_device.isFrom(params);
+                thread_upsert_from_agent = approval_policy.fromAgent(params.object);
+                thread_upsert_via_mcp = jsonBool(params.object.get("via_mcp") orelse .null) orelse false;
             }
             if (req) |value| decoded_mutation = .{ .thread_upsert = value };
         } else if (std.mem.eql(u8, method, store_protocol.METHOD_CHAT_THREAD_ARCHIVE_SET)) {
@@ -7194,6 +7198,13 @@ pub const Daemon = struct {
         }
 
         // `open_chat` creates its chat here, whether or not the desktop runs.
+        const upsert_is_new: bool = switch (mutation) {
+            .thread_upsert => |req| chat_starters.isNew(service.store.conn, .{
+                .workspace_id = req.workspace_id,
+                .thread_id = req.thread.local_thread_id,
+            }) catch false,
+            else => false,
+        };
         const starter: ?ProvenStart = switch (mutation) {
             .thread_upsert => |req| try provenStart(service.store.conn, arena, thread_upsert_caller, .{
                 .workspace_id = req.workspace_id,
@@ -7206,6 +7217,34 @@ pub const Daemon = struct {
             return try storeErrorResponse(self.allocator, id_value, err);
         };
         if (starter) |start| if (write_result.applied and !write_result.duplicate) start.record(service.store.conn);
+        if (upsert_is_new and write_result.applied and !write_result.duplicate and mutation == .thread_upsert) {
+            const req = mutation.thread_upsert;
+            const chat: chat_starters.Chat = .{ .workspace_id = req.workspace_id, .thread_id = req.thread.local_thread_id };
+            const initiation: ?[]const u8 = if (std.mem.eql(u8, req.workspace_id, companions.HOME_WORKSPACE_ID) or
+                std.mem.startsWith(u8, req.thread.local_thread_id, "companion-thread-"))
+                "companion"
+            else if (std.mem.startsWith(u8, req.thread.local_thread_id, "subagent:"))
+                "subagent"
+            else if (std.mem.startsWith(u8, req.thread.local_thread_id, "daemon-thread-"))
+                "agent"
+            else if (std.mem.startsWith(u8, req.thread.local_thread_id, "schedule-thread-"))
+                "schedule"
+            else if (std.mem.startsWith(u8, req.thread.local_thread_id, "remote-thread-") or
+                std.mem.eql(u8, req.mutation.client_id, "remote-companion"))
+                "remote_companion"
+            else if (starter) |start|
+                if (start.start.companion_id != null) "companion" else "agent"
+            else if (thread_upsert_from_agent or thread_upsert_parent_thread_id != null)
+                if (thread_upsert_via_mcp) "mcp" else "agent"
+            else if (req.thread.provider_thread_id != null and !std.mem.startsWith(u8, req.thread.local_thread_id, "cli-thread-"))
+                "human"
+            else
+                null;
+            if (initiation) |origin| {
+                chat_origins.recordInitiation(service.store.conn, chat, origin, nowMs()) catch |err|
+                    log.warn("chat initiation not recorded thread={s}: {s}", .{ chat.thread_id, @errorName(err) });
+            }
+        }
         const unclear_start = if (access) |grant| grant.unclear and write_result.applied and !write_result.duplicate else false;
         // Hook CLIs persist first and normally follow with a Live request. A
         // focused pane can acknowledge the projected completion in between,
@@ -10255,6 +10294,13 @@ pub const Daemon = struct {
                 store_revision = write.store_revision;
                 created = true;
                 if (starter) |start| start.record(conn);
+                chat_origins.recordInitiation(
+                    conn,
+                    .{ .workspace_id = workspace_id, .thread_id = child_id },
+                    if (starter != null and starter.?.start.companion_id != null) "companion" else "agent",
+                    nowMs(),
+                ) catch |err|
+                    log.warn("subagent chat initiation not recorded thread={s}: {s}", .{ child_id, @errorName(err) });
             }
             rule_applied = companion_rules.linkBlock(conn, arena, optionalObjectString(object, "caller_token") catch null, parent_workspace_id, parent_thread_id, workspace_id, child_id) catch null;
             if (rule_applied == null) {
@@ -16239,6 +16285,10 @@ fn stageAcceptedChatTurn(daemon: *Daemon, turn: *ChatTurn) !AcceptanceOwnership 
     lockTurn(turn);
     const cancelled = turn.cancel_requested;
     turn.mutex.unlock();
+    const first_turn_on_thread = chat_origins.hasNoPriorTurnsOrUserMessages(svc.store.conn, .{
+        .workspace_id = workspace_id,
+        .thread_id = local_thread_id,
+    }, user_message_id) catch false;
     _ = svc.store.acceptTurn(.{
         .cancelled = cancelled,
         .recovery_json = try recoveryParams(arena, turn, user_message_id, user_author),
@@ -16274,6 +16324,46 @@ fn stageAcceptedChatTurn(daemon: *Daemon, turn: *ChatTurn) !AcceptanceOwnership 
         error.Conflict => return .conflict_not_owned,
         else => return err,
     };
+    if (first_turn_on_thread) {
+        const is_remote_on_behalf = if (turn.remote_actor) |actor|
+            actor.on_behalf_kind.len > 0 or actor.on_behalf_name.len > 0
+        else
+            false;
+        const is_automated_task_owner = if (turn.task_owner) |owner|
+            !std.mem.eql(u8, owner, "voice")
+        else
+            false;
+        const turn_origin: []const u8 = if (is_companion_acceptance)
+            "companion"
+        else if (is_synthetic_question_turn or
+            std.mem.startsWith(u8, turn_id, "child-event:") or
+            std.mem.startsWith(u8, turn_id, "remote-child-event:") or
+            chat_origins.isSyntheticPromptBody(user_message.body))
+            "automated"
+        else if (std.mem.startsWith(u8, turn_id, "schedule:"))
+            "schedule"
+        else if (turn.user_sender) |sender|
+            if (sender.isRoutine()) "schedule" else if (std.mem.eql(u8, sender.kind, "remote_companion")) "remote_companion" else "companion"
+        else if (is_remote_on_behalf)
+            "remote_companion"
+        else if (turn.agent_sent or
+            turn.parent_thread_id != null or
+            is_automated_task_owner or
+            turn.asker != null or
+            turn.asker_kept or
+            !std.mem.eql(u8, user_message.author, "You") or
+            chat_origins.isAutomatedThreadId(local_thread_id))
+            "agent"
+        else
+            "human";
+        chat_origins.recordInitiation(
+            svc.store.conn,
+            .{ .workspace_id = workspace_id, .thread_id = local_thread_id },
+            turn_origin,
+            started_at_ms,
+        ) catch |err|
+            log.warn("turn initiation not recorded thread={s}: {s}", .{ local_thread_id, @errorName(err) });
+    }
     if (turn.unclear_start and chat_access == .supervised) {
         lockTurn(turn);
         defer turn.mutex.unlock();
@@ -16548,6 +16638,9 @@ fn commitChatTurnDurable(daemon: *Daemon, turn: *ChatTurn) !void {
         null;
     const crew_answer: ?[]const u8 = if (crew_ending) |end| end.answer else null;
     const quiet = crew_ending != null and crew_answer == null;
+    const is_durable_companion = companions.isCompanionThread(service.store.conn, workspace_id, local_thread_id) catch false;
+    const is_human_or_companion_chat = is_durable_companion or is_companion_thread or
+        chat_origins.isHumanInitiated(service.store.conn, workspace_id, local_thread_id, null);
     const write_result = try service.store.commitTurn(.{
         .quiet = quiet,
         .crew = if (chatTurnStatusIsTerminal(status)) .{
@@ -16594,7 +16687,7 @@ fn commitChatTurnDurable(daemon: *Daemon, turn: *ChatTurn) !void {
         .user_message_id = user_message_id,
         .messages = messages,
         .followup_pending = followup_pending,
-        .completion = if (store_status == .completed) .{
+        .completion = if (store_status == .completed and is_human_or_companion_chat) .{
             .workspace_id = workspace_id,
             .local_thread_id = local_thread_id,
             .completed_at_ms = finished_at_ms,
@@ -16616,7 +16709,6 @@ fn commitChatTurnDurable(daemon: *Daemon, turn: *ChatTurn) !void {
     // update or final wrap-up (non-silent) should notify the user. Crew
     // outcomes go to the parent, including failures. Approvals have their
     // own path. A top-level blocker already notified at report time.
-    const is_durable_companion = companions.isCompanionThread(service.store.conn, workspace_id, local_thread_id) catch false;
     const is_child_or_agent_orchestration =
         std.mem.startsWith(u8, turn_id, "child-event:") or
         std.mem.startsWith(u8, turn_id, "remote-child-event:") or
@@ -16627,7 +16719,8 @@ fn commitChatTurnDurable(daemon: *Daemon, turn: *ChatTurn) !void {
         (std.mem.eql(u8, turn.task_owner orelse "", "remote") or
             (companions.parentForCrewChild(service.store.conn, arena, workspace_id, local_thread_id) catch null) != null or
             (companions.isCrewGrandchild(service.store.conn, workspace_id, local_thread_id) catch false));
-    if (chatTurnStatusIsTerminal(status) and blocked_reason == null and !interim_orchestration_reply and !silent_companion_reply and !suppress_crew_push and !quiet) {
+    const suppress_automated_completion_push = status == .completed and !is_human_or_companion_chat;
+    if (chatTurnStatusIsTerminal(status) and blocked_reason == null and !interim_orchestration_reply and !silent_companion_reply and !suppress_crew_push and !suppress_automated_completion_push and !quiet) {
         var threaded: std.Io.Threaded = .init(daemon.allocator, .{});
         defer threaded.deinit();
         enqueueAttentionPush(service.store.conn, arena, threaded.io(), .{
@@ -17076,6 +17169,7 @@ fn loadThreadGetResultBounded(
 
     const thread_issues = try store.threadIssueLinks(allocator, request.workspace_id, request.local_thread_id);
     errdefer daemon_store.freeIssueRefs(allocator, thread_issues);
+    const human_initiated = chat_origins.isHumanInitiated(store.conn, request.workspace_id, request.local_thread_id, thread_row_id);
     const store_revision = store.storeRevision() catch return error.StoreUnavailable;
     return .{
         .thread = .{
@@ -17087,6 +17181,7 @@ fn loadThreadGetResultBounded(
             .pinned_at_ms = pinned_at_ms,
             .reviewed_at_ms = reviewed_at_ms,
             .reviewed_by = reviewed_by,
+            .human_initiated = human_initiated,
             .last_activity_at = last_activity_at,
             .provider_thread_id = provider_thread_id,
             .model_ref = model_ref,
@@ -17541,7 +17636,7 @@ fn loadThreadListResult(
         \\       t.fast_mode, t.access_mode, t.provider, t.harness, t.sort_index, t.cwd,
         \\       t.profile_id, t.runtime_id, t.repository_id, t.repository_cwd,
         \\       w.workspace_id, t.open, coalesce(d.description, ''),
-        \\       t.pinned, t.pinned_at_ms, t.reviewed_at_ms, t.reviewed_by
+        \\       t.pinned, t.pinned_at_ms, t.reviewed_at_ms, t.reviewed_by, t.id
         \\from threads t
         \\join workspaces w on w.id = t.workspace_id
         \\left join thread_descriptions d
@@ -17564,74 +17659,84 @@ fn loadThreadListResult(
     ,
         .{ request.workspace_id, fetch_limit, offset_i64, open_filter, request.query, @as(i64, @intFromBool(request.recent_first)), skip_chats_json },
     ) catch return error.StoreUnavailable;
-    defer rows.deinit();
-    while (rows.next()) |row| {
-        const local_thread_id = allocator.dupe(u8, row.text(0)) catch return error.OutOfMemory;
-        errdefer allocator.free(local_thread_id);
-        const title = allocator.dupe(u8, row.text(1)) catch return error.OutOfMemory;
-        errdefer allocator.free(title);
-        const provider_thread_id = dupeOptionalText(allocator, row.nullableText(5)) catch return error.OutOfMemory;
-        errdefer if (provider_thread_id) |value| allocator.free(value);
-        const model_ref = dupeOptionalText(allocator, row.nullableText(6)) catch return error.OutOfMemory;
-        errdefer if (model_ref) |value| allocator.free(value);
-        const reasoning_variant = dupeOptionalText(allocator, row.nullableText(8)) catch return error.OutOfMemory;
-        errdefer if (reasoning_variant) |value| allocator.free(value);
-        const provider = allocator.dupe(u8, providerNameFromCode(row.int(11))) catch return error.OutOfMemory;
-        errdefer allocator.free(provider);
-        const harness_name = allocator.dupe(u8, harnessNameFromCode(row.int(12))) catch return error.OutOfMemory;
-        errdefer allocator.free(harness_name);
-        const cwd = dupeOptionalText(allocator, row.nullableText(14)) catch return error.OutOfMemory;
-        errdefer if (cwd) |value| allocator.free(value);
-        const profile_id = dupeOptionalText(allocator, row.nullableText(15)) catch return error.OutOfMemory;
-        errdefer if (profile_id) |value| allocator.free(value);
-        const runtime_id = dupeOptionalText(allocator, row.nullableText(16)) catch return error.OutOfMemory;
-        errdefer if (runtime_id) |value| allocator.free(value);
-        const repository_id = dupeOptionalText(allocator, row.nullableText(17)) catch return error.OutOfMemory;
-        errdefer if (repository_id) |value| allocator.free(value);
-        const repository_cwd = dupeOptionalText(allocator, row.nullableText(18)) catch return error.OutOfMemory;
-        errdefer if (repository_cwd) |value| allocator.free(value);
-        const item_workspace_id = allocator.dupe(u8, row.text(19)) catch return error.OutOfMemory;
-        errdefer allocator.free(item_workspace_id);
-        const description = allocator.dupe(u8, row.text(21)) catch return error.OutOfMemory;
-        errdefer allocator.free(description);
-        const reviewed_by = dupeOptionalText(allocator, row.nullableText(25)) catch return error.OutOfMemory;
-        errdefer if (reviewed_by) |value| allocator.free(value);
-        items.append(allocator, .{
-            .local_thread_id = local_thread_id,
-            .title = title,
-            .description = description,
-            .workspace_id = item_workspace_id,
-            .open = row.int(20) != 0,
-            .sort_index = std.math.cast(usize, row.int(13)) orelse 0,
-            .archived = row.int(2) != 0,
-            .committed = row.int(3) != 0,
-            .pinned = row.int(22) != 0,
-            .pinned_at_ms = row.nullableInt(23),
-            .reviewed_at_ms = row.nullableInt(24),
-            .reviewed_by = reviewed_by,
-            .last_activity_at = row.nullableInt(4),
-            .provider_thread_id = provider_thread_id,
-            .model_ref = model_ref,
-            .reasoning_effort = if (row.nullableInt(7)) |code| reasoningEffortNameFromCode(code) else null,
-            .reasoning_variant = reasoning_variant,
-            .fast_mode = if (row.nullableInt(9)) |code| fastModeNameFromCode(code) else null,
-            .access_mode = if (row.nullableInt(10)) |code| accessModeNameFromCode(code) else null,
-            .provider = provider,
-            .harness = harness_name,
-            .cwd = cwd,
-            .profile_id = profile_id,
-            .runtime_id = runtime_id,
-            .repository_id = repository_id,
-            .repository_cwd = repository_cwd,
-        }) catch return error.OutOfMemory;
+    var row_ids: std.ArrayListUnmanaged(i64) = .empty;
+    defer row_ids.deinit(allocator);
+    {
+        defer rows.deinit();
+        while (rows.next()) |row| {
+            const local_thread_id = allocator.dupe(u8, row.text(0)) catch return error.OutOfMemory;
+            errdefer allocator.free(local_thread_id);
+            const title = allocator.dupe(u8, row.text(1)) catch return error.OutOfMemory;
+            errdefer allocator.free(title);
+            const provider_thread_id = dupeOptionalText(allocator, row.nullableText(5)) catch return error.OutOfMemory;
+            errdefer if (provider_thread_id) |value| allocator.free(value);
+            const model_ref = dupeOptionalText(allocator, row.nullableText(6)) catch return error.OutOfMemory;
+            errdefer if (model_ref) |value| allocator.free(value);
+            const reasoning_variant = dupeOptionalText(allocator, row.nullableText(8)) catch return error.OutOfMemory;
+            errdefer if (reasoning_variant) |value| allocator.free(value);
+            const provider = allocator.dupe(u8, providerNameFromCode(row.int(11))) catch return error.OutOfMemory;
+            errdefer allocator.free(provider);
+            const harness_name = allocator.dupe(u8, harnessNameFromCode(row.int(12))) catch return error.OutOfMemory;
+            errdefer allocator.free(harness_name);
+            const cwd = dupeOptionalText(allocator, row.nullableText(14)) catch return error.OutOfMemory;
+            errdefer if (cwd) |value| allocator.free(value);
+            const profile_id = dupeOptionalText(allocator, row.nullableText(15)) catch return error.OutOfMemory;
+            errdefer if (profile_id) |value| allocator.free(value);
+            const runtime_id = dupeOptionalText(allocator, row.nullableText(16)) catch return error.OutOfMemory;
+            errdefer if (runtime_id) |value| allocator.free(value);
+            const repository_id = dupeOptionalText(allocator, row.nullableText(17)) catch return error.OutOfMemory;
+            errdefer if (repository_id) |value| allocator.free(value);
+            const repository_cwd = dupeOptionalText(allocator, row.nullableText(18)) catch return error.OutOfMemory;
+            errdefer if (repository_cwd) |value| allocator.free(value);
+            const item_workspace_id = allocator.dupe(u8, row.text(19)) catch return error.OutOfMemory;
+            errdefer allocator.free(item_workspace_id);
+            const description = allocator.dupe(u8, row.text(21)) catch return error.OutOfMemory;
+            errdefer allocator.free(description);
+            const reviewed_by = dupeOptionalText(allocator, row.nullableText(25)) catch return error.OutOfMemory;
+            errdefer if (reviewed_by) |value| allocator.free(value);
+            row_ids.append(allocator, row.int(26)) catch return error.OutOfMemory;
+            items.append(allocator, .{
+                .local_thread_id = local_thread_id,
+                .title = title,
+                .description = description,
+                .workspace_id = item_workspace_id,
+                .open = row.int(20) != 0,
+                .sort_index = std.math.cast(usize, row.int(13)) orelse 0,
+                .archived = row.int(2) != 0,
+                .committed = row.int(3) != 0,
+                .pinned = row.int(22) != 0,
+                .pinned_at_ms = row.nullableInt(23),
+                .reviewed_at_ms = row.nullableInt(24),
+                .reviewed_by = reviewed_by,
+                .last_activity_at = row.nullableInt(4),
+                .provider_thread_id = provider_thread_id,
+                .model_ref = model_ref,
+                .reasoning_effort = if (row.nullableInt(7)) |code| reasoningEffortNameFromCode(code) else null,
+                .reasoning_variant = reasoning_variant,
+                .fast_mode = if (row.nullableInt(9)) |code| fastModeNameFromCode(code) else null,
+                .access_mode = if (row.nullableInt(10)) |code| accessModeNameFromCode(code) else null,
+                .provider = provider,
+                .harness = harness_name,
+                .cwd = cwd,
+                .profile_id = profile_id,
+                .runtime_id = runtime_id,
+                .repository_id = repository_id,
+                .repository_cwd = repository_cwd,
+            }) catch return error.OutOfMemory;
+        }
+        if (rows.err) |_| return error.StoreUnavailable;
     }
-    if (rows.err) |_| return error.StoreUnavailable;
 
     const has_more = items.items.len > @as(usize, limit);
     if (has_more) {
         const extra_index = items.items.len - 1;
         freeThreadListItem(allocator, items.items[extra_index]);
         items.items.len = extra_index;
+        row_ids.items.len = extra_index;
+    }
+    const origin_flags = chat_origins.OriginTableFlags.detect(store.conn);
+    for (items.items, row_ids.items) |*item, tid| {
+        item.human_initiated = chat_origins.isHumanInitiatedWithFlags(store.conn, origin_flags, item.workspace_id, item.local_thread_id, tid);
     }
     // Issue links (`chat.issue.link`), read after the row statement closed.
     for (items.items) |*item| {
@@ -18628,6 +18733,10 @@ fn loadSnapshotContents(
     // never nest: each list is fully collected before the next query runs).
     // Skipped entirely for the lightweight workspaces-only scope.
     const ThreadRow = struct { row_id: i64, thread: store_protocol.Thread };
+    const origin_flags = if (include_threads)
+        chat_origins.OriginTableFlags.detect(store.conn)
+    else
+        chat_origins.OriginTableFlags{};
     for (workspace_rows.items) |*workspace_row| {
         if (!include_threads) break;
         var thread_rows: std.ArrayList(ThreadRow) = .empty;
@@ -18696,6 +18805,16 @@ fn loadSnapshotContents(
                 }) catch return error.OutOfMemory;
             }
             if (rows.err) |_| return error.StoreUnavailable;
+        }
+
+        for (thread_rows.items) |*thread_row| {
+            thread_row.thread.human_initiated = chat_origins.isHumanInitiatedWithFlags(
+                store.conn,
+                origin_flags,
+                workspace_row.workspace.workspace_id,
+                thread_row.thread.local_thread_id,
+                thread_row.row_id,
+            );
         }
 
         // Issue links (`chat.issue.link`) ride on each thread.
@@ -18809,6 +18928,29 @@ fn loadSnapshotContents(
             }) catch return error.OutOfMemory;
         }
         if (rows.err) |_| return error.StoreUnavailable;
+    }
+    if (completions.items.len > 0) {
+        const completion_origin_flags = if (include_threads)
+            origin_flags
+        else
+            chat_origins.OriginTableFlags.detect(store.conn);
+        var kept: usize = 0;
+        for (completions.items) |completion| {
+            const keep = std.mem.eql(u8, completion.workspace_id, companions.HOME_WORKSPACE_ID) or
+                (companions.isCompanionThread(store.conn, completion.workspace_id, completion.local_thread_id) catch false) or
+                chat_origins.isHumanInitiatedWithFlags(
+                    store.conn,
+                    completion_origin_flags,
+                    completion.workspace_id,
+                    completion.local_thread_id,
+                    null,
+                );
+            if (keep) {
+                completions.items[kept] = completion;
+                kept += 1;
+            }
+        }
+        completions.items.len = kept;
     }
     snapshot.chat_completions = completions.items;
     return snapshot;
@@ -29276,6 +29418,8 @@ fn openScheduleChat(
         // An agent made the schedule, and nobody can say which any more.
         chat_origins.recordLostStarter(conn, .{ .workspace_id = workspace_id, .thread_id = thread_id }) catch |err|
             log.warn("lost chat starter not noted thread={s}: {s}", .{ thread_id, @errorName(err) });
+    chat_origins.recordInitiation(conn, .{ .workspace_id = workspace_id, .thread_id = thread_id }, "schedule", nowMs()) catch |err|
+        log.warn("scheduled chat initiation not recorded thread={s}: {s}", .{ thread_id, @errorName(err) });
     try schedules.setPendingThread(conn, schedule.id, run_id, thread_id);
     if (schedule.parent_thread_id) |parent| {
         const parent_workspace = schedule.parent_workspace_id orelse
@@ -52625,7 +52769,7 @@ test "every param of a method that a limited device may use is either in the tab
         // Settings of `voice.config.set`, which is refused.
         .{ "voice.session.create", .{ .functions = &.{"voiceResponse"} }, &.{ "api_key", "make_default" } },
         // The text of a chat, its messages and its issues have methods of their own.
-        .{ "chat.thread.upsert", .{ .type = comptime S.fieldsOf(store_types.ThreadUpsertRequest, "thread") }, &.{ "thread.message_offset", "thread.messages", "thread.issues" } },
+        .{ "chat.thread.upsert", .{ .type = comptime S.fieldsOf(store_types.ThreadUpsertRequest, "thread") }, &.{ "thread.message_offset", "thread.messages", "thread.issues", "thread.human_initiated" } },
         // Only text. The rest is what an agent did, or a file by its path.
         .{ "chat.message.append", .{ .type = comptime S.fieldsOf(store_types.MessageAppendRequest, "message") }, &.{
             "message.images",        "message.image",     "message.tool_call_id", "message.tool_call_kind", "message.tool_call_status",
@@ -67584,4 +67728,133 @@ test "allow_rest: queued access change ends yes, behind-card press refused, offe
         const ok_eval = evalTurnYes(turn, try H.bash(arena, "l_ok", "cd src && cat ../package.json", shop_dir));
         try std.testing.expect(ok_eval.covered);
     }
+}
+
+test "human_initiated projects accurately across snapshot, list, and get for mixed origins" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    daemon.test_force_chat_stub = true;
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+
+    {
+        const svc = daemon.store_service.?;
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        _ = try svc.store.upsertWorkspace(.{
+            .mutation = .{ .request_key = "ws-origin", .client_id = "test" },
+            .workspace = .{ .workspace_id = "ws-origin", .label = "Origin", .path = root },
+        });
+    }
+
+    const reg = try testIssueResult(try testPrRpc(&daemon, arena, "daemon.client.register", .{ .persistent = false }));
+    const client_id = reg.get("client_id").?.string;
+
+    // 1. Human-created thread (web-thread-*) with no agent marks.
+    _ = try testIssueResult(try testPrRpc(&daemon, arena, "chat.thread.upsert", .{
+        .mutation = .{ .request_key = "u-human", .client_id = client_id },
+        .workspace_id = "ws-origin",
+        .thread = .{ .local_thread_id = "web-thread-human", .title = "Human chat", .provider = "codex", .harness = "local_cli" },
+    }));
+
+    // 2. Unlinked MCP-created thread (via_mcp: true, no parent_thread_id).
+    _ = try testIssueResult(try testPrRpc(&daemon, arena, "chat.thread.upsert", .{
+        .mutation = .{ .request_key = "u-mcp", .client_id = client_id },
+        .workspace_id = "ws-origin",
+        .via_mcp = true,
+        .thread = .{ .local_thread_id = "custom-mcp-unlinked", .title = "MCP unlinked", .provider = "codex", .harness = "local_cli" },
+    }));
+
+    // 3. Remote companion thread (remote-thread-*).
+    _ = try testIssueResult(try testPrRpc(&daemon, arena, "chat.thread.upsert", .{
+        .mutation = .{ .request_key = "u-remote-cmp", .client_id = client_id },
+        .workspace_id = "ws-origin",
+        .thread = .{ .local_thread_id = "remote-thread-1", .title = "Remote companion", .provider = "codex", .harness = "local_cli" },
+    }));
+
+    // 4. Scheduled chat (schedule-thread-*).
+    _ = try testIssueResult(try testPrRpc(&daemon, arena, "chat.thread.upsert", .{
+        .mutation = .{ .request_key = "u-sched", .client_id = client_id },
+        .workspace_id = "ws-origin",
+        .thread = .{ .local_thread_id = "schedule-thread-1", .title = "Scheduled chat", .provider = "codex", .harness = "local_cli" },
+    }));
+
+    // 5. Legacy pre-upgrade CLI/MCP thread without chat_initiations row, plus pre-upgrade chat_completions rows.
+    {
+        const svc = daemon.store_service.?;
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        _ = try svc.store.upsertThread(.{
+            .mutation = .{ .request_key = "u-legacy-cli", .client_id = client_id },
+            .workspace_id = "ws-origin",
+            .thread = .{ .local_thread_id = "cli-thread-legacy", .title = "Legacy CLI", .provider = "codex", .harness = "local_cli" },
+        });
+        try svc.store.conn.exec(
+            "insert into chat_completions(workspace_id, local_thread_id, completed_at_ms) values('ws-origin', 'web-thread-human', 100), ('ws-origin', 'cli-thread-legacy', 200), ('ws-origin', 'custom-mcp-unlinked', 300)",
+            .{},
+        );
+    }
+
+    // Verify all three read projections (get, list, snapshot) agree for every thread.
+    const expected = [_]struct { id: []const u8, human: bool }{
+        .{ .id = "web-thread-human", .human = true },
+        .{ .id = "custom-mcp-unlinked", .human = false },
+        .{ .id = "remote-thread-1", .human = false },
+        .{ .id = "schedule-thread-1", .human = false },
+        .{ .id = "cli-thread-legacy", .human = false },
+    };
+
+    const list_res = try testIssueResult(try testPrRpc(&daemon, arena, "chat.thread.list", .{
+        .workspace_id = "ws-origin",
+        .limit = 50,
+    }));
+    const list_items = list_res.get("threads").?.array.items;
+
+    const snap_res = try testIssueResult(try testPrRpc(&daemon, arena, "core.snapshot", .{
+        .workspace_id = "ws-origin",
+    }));
+    const snap_threads = snap_res.get("snapshot").?.object.get("workspaces").?.array.items[0].object.get("threads").?.array.items;
+
+    for (expected) |exp| {
+        const get_res = try testIssueResult(try testPrRpc(&daemon, arena, "chat.thread.get", .{
+            .workspace_id = "ws-origin",
+            .local_thread_id = exp.id,
+        }));
+        try std.testing.expectEqual(exp.human, get_res.get("thread").?.object.get("human_initiated").?.bool);
+
+        var found_list = false;
+        for (list_items) |item| {
+            if (std.mem.eql(u8, item.object.get("local_thread_id").?.string, exp.id)) {
+                try std.testing.expectEqual(exp.human, item.object.get("human_initiated").?.bool);
+                found_list = true;
+            }
+        }
+        try std.testing.expect(found_list);
+
+        var found_snap = false;
+        for (snap_threads) |item| {
+            if (std.mem.eql(u8, item.object.get("local_thread_id").?.string, exp.id)) {
+                try std.testing.expectEqual(exp.human, item.object.get("human_initiated").?.bool);
+                found_snap = true;
+            }
+        }
+        try std.testing.expect(found_snap);
+    }
+
+    // Pre-upgrade automated chat_completions are filtered out of core.snapshot, keeping human ones.
+    const snap_completions = snap_res.get("snapshot").?.object.get("chat_completions").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), snap_completions.len);
+    try std.testing.expectEqualStrings("web-thread-human", snap_completions[0].object.get("local_thread_id").?.string);
 }

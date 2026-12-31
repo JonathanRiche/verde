@@ -53,6 +53,9 @@ pub const ThreadSummary = struct {
     pinned_at_ms: ?i64 = null,
     reviewed_at_ms: ?i64 = null,
     reviewed_by: ?[]const u8 = null,
+    /// True when a human initiated this chat (daemon-derived, with legacy-host fallback).
+    /// Nullable so pre-upgrade cached views omit it and fall back to legacy thread-id rules.
+    human_initiated: ?bool = null,
     /// "Orchestrating: 2 chats working" while linked chats work for this one, else "". Rows show
     /// the orchestrating icon exactly when this is non-empty, with it as the accessibility label.
     orchestrating_label: []const u8 = "",
@@ -210,6 +213,27 @@ fn turnFor(turns: V, ws: []const u8, id: []const u8) V {
     }
     return result;
 }
+pub fn boolOpt(v: V) ?bool {
+    return if (v == .bool) v.bool else null;
+}
+
+/// Authoritative daemon flag when present; for older hosts that omit
+/// `human_initiated`, exclude structurally automated thread IDs and the
+/// companion workspace so legacy hosts immediately filter out agent, MCP,
+/// scheduled, remote-companion, and subagent chats.
+pub fn isHumanInitiated(workspace_id: []const u8, thread_id: []const u8, explicit: ?bool) bool {
+    if (explicit) |value| return value;
+    if (eq(workspace_id, "verde-companions")) return false;
+    if (std.mem.startsWith(u8, thread_id, "cli-thread-") or
+        std.mem.startsWith(u8, thread_id, "remote-thread-") or
+        std.mem.startsWith(u8, thread_id, "schedule-thread-") or
+        std.mem.startsWith(u8, thread_id, "daemon-thread-") or
+        std.mem.startsWith(u8, thread_id, "companion-thread-") or
+        std.mem.startsWith(u8, thread_id, "subagent:"))
+        return false;
+    return true;
+}
+
 fn summary(ws: []const u8, t: V, turns: V, now: i64, activity: []const ActivityStamp) ThreadSummary {
     const sec = store.threadActivitySeconds(num(get(t, "last_activity_at")));
     const id = s(t, "local_thread_id");
@@ -225,7 +249,7 @@ fn summary(ws: []const u8, t: V, turns: V, now: i64, activity: []const ActivityS
         ms = @max(ms orelse stamp.at_ms, stamp.at_ms);
     };
     const age = @as(i128, now) - @as(i128, ms orelse 0);
-    return .{ .workspace_id = ws, .thread_id = s(t, "local_thread_id"), .title = fallback(s(t, "title"), "Chat"), .provider = fallback(s(t, "provider"), "opencode"), .model = nullable(get(t, "model_ref")), .cwd = nullable(get(t, "cwd")), .open = !eqFalse(get(t, "open")), .archived = yes(get(t, "archived")), .pinned = yes(get(t, "pinned")), .pinned_at_ms = num(get(t, "pinned_at_ms")), .reviewed_at_ms = num(get(t, "reviewed_at_ms")), .reviewed_by = nullable(get(t, "reviewed_by")), .committed = !eqFalse(get(t, "committed")), .last_activity_at_ms = ms, .status = fallback(s(turnFor(turns, ws, s(t, "local_thread_id")), "status"), "idle"), .history_bucket = if (age < 86_400_000) "Today" else if (age < 604_800_000) "This week" else "Older" };
+    return .{ .workspace_id = ws, .thread_id = s(t, "local_thread_id"), .title = fallback(s(t, "title"), "Chat"), .provider = fallback(s(t, "provider"), "opencode"), .model = nullable(get(t, "model_ref")), .cwd = nullable(get(t, "cwd")), .open = !eqFalse(get(t, "open")), .archived = yes(get(t, "archived")), .pinned = yes(get(t, "pinned")), .pinned_at_ms = num(get(t, "pinned_at_ms")), .reviewed_at_ms = num(get(t, "reviewed_at_ms")), .reviewed_by = nullable(get(t, "reviewed_by")), .human_initiated = isHumanInitiated(ws, id, boolOpt(get(t, "human_initiated"))), .committed = !eqFalse(get(t, "committed")), .last_activity_at_ms = ms, .status = fallback(s(turnFor(turns, ws, s(t, "local_thread_id")), "status"), "idle"), .history_bucket = if (age < 86_400_000) "Today" else if (age < 604_800_000) "This week" else "Older" };
 }
 fn eqFalse(v: V) bool {
     return v == .bool and !v.bool;
@@ -242,7 +266,7 @@ pub fn parseWorkspaceLayout(a: A, json: V) host.ApiError!V {
 pub fn mergeThreadCatalogSettings(a: A, listed: V, snapshot: V, previous: V) host.ApiError!V {
     var out = listed;
     if (out != .object) return error.InvalidArgument;
-    inline for (.{ "reasoning_effort", "reasoning_variant", "fast_mode", "access_mode" }) |key| {
+    inline for (.{ "reasoning_effort", "reasoning_variant", "fast_mode", "access_mode", "human_initiated" }) |key| {
         if (!out.object.contains(key)) {
             const source = if (snapshot != .null) snapshot else previous;
             if (source == .object) {

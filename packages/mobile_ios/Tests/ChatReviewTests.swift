@@ -84,4 +84,58 @@ final class ChatReviewTests: XCTestCase {
         review.observe([.init(id: first, activity: 600, state: .unread, reviewedAt: summary.reviewed_at_ms)])
         XCTAssertEqual(review.pending[first], 600)
     }
+
+    func testOnlyHumanInitiatedChatsEnterPendingAndExistingAutomatedBacklogClearsOnRefresh() {
+        let human = ChatListID(host: "one", workspace: "project", thread: "web-thread-human")
+        let agent = ChatListID(host: "one", workspace: "project", thread: "cli-thread-agent")
+        let scheduled = ChatListID(host: "one", workspace: "project", thread: "schedule-thread-1")
+        let mixed = ChatListID(host: "one", workspace: "project", thread: "chat-human-with-agent-reply")
+
+        // Seed pre-upgrade pending backlog containing both human and automated chats.
+        var review = ChatReview()
+        review.observe([
+            .init(id: human, activity: 100, state: .unread, humanInitiated: true),
+            .init(id: agent, activity: 110, state: .unread, humanInitiated: true),
+            .init(id: scheduled, activity: 120, state: .unread, humanInitiated: true),
+            .init(id: mixed, activity: 130, state: .unread, humanInitiated: true),
+        ])
+        review.prefer(agent)
+        XCTAssertEqual(review.pending.count, 4)
+
+        // Refresh with durable origin clears automated chats and preferred pointer while keeping human chats.
+        review.observe([
+            .init(id: human, activity: 100, state: .idle, humanInitiated: true),
+            .init(id: agent, activity: 110, state: .idle, humanInitiated: false),
+            .init(id: scheduled, activity: 120, state: .idle, humanInitiated: false),
+            .init(id: mixed, activity: 130, state: .idle, humanInitiated: true),
+        ])
+        XCTAssertEqual(review.pending, [human: 100, mixed: 130])
+        XCTAssertNil(review.preferred)
+
+        // Running -> idle on an automated chat never re-enters pending, even after reload.
+        review = .read(review.data)
+        review.observe([.init(id: agent, activity: 200, state: .running, humanInitiated: false)])
+        review.observe([.init(id: agent, activity: 210, state: .idle, humanInitiated: false)])
+        XCTAssertEqual(review.pending, [human: 100, mixed: 130])
+
+        // Legacy fallback excludes automated thread IDs and keeps human ones.
+        XCTAssertTrue(isLegacyHumanInitiated(workspace: "project", thread: "chat-1"))
+        XCTAssertTrue(isLegacyHumanInitiated(workspace: "project", thread: "web-thread-1"))
+        XCTAssertFalse(isLegacyHumanInitiated(workspace: "project", thread: "cli-thread-1"))
+        XCTAssertFalse(isLegacyHumanInitiated(workspace: "project", thread: "remote-thread-1"))
+        XCTAssertFalse(isLegacyHumanInitiated(workspace: "project", thread: "schedule-thread-1"))
+        XCTAssertFalse(isLegacyHumanInitiated(workspace: "project", thread: "daemon-thread-1"))
+        XCTAssertFalse(isLegacyHumanInitiated(workspace: companionsWorkspaceID, thread: "companion-thread-1"))
+
+        // Pre-upgrade cached ThreadSummary JSON without human_initiated decodes as nil
+        // so legacy thread-id fallback applies on cold start.
+        let legacyJSON = """
+        {"workspace_id":"project","thread_id":"cli-thread-cached","title":"Cached","provider":"codex",
+         "model":null,"cwd":null,"open":true,"archived":false,"last_activity_at_ms":100,
+         "status":"idle","history_bucket":"Today","committed":true}
+        """.data(using: .utf8)!
+        let decoded = try? JSONDecoder().decode(ThreadSummary.self, from: legacyJSON)
+        XCTAssertNotNil(decoded)
+        XCTAssertNil(decoded?.human_initiated)
+    }
 }

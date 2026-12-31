@@ -6444,6 +6444,30 @@ test "activity sidebar keeps one review above Done through focus and new arrival
     try std.testing.expect(handleKeyboardFocusKeyDown(&state, &.{ .key = .space }));
     try std.testing.expectEqual(0, state.sidebarReviewAt(0, 1));
     try std.testing.expectEqual(3, collectActivityRows(&state, true, &buf).done.len);
+
+    // Automated / MCP / scheduled chats never enter To review, and pre-existing
+    // backlog entries for them stop qualifying while staying in Done history.
+    const auto_idx = try project.addThread(allocator);
+    project.threads.items[auto_idx].committed = true;
+    project.threads.items[auto_idx].human_initiated = false;
+    state.noteSidebarReview(0, auto_idx, 50);
+    try std.testing.expectEqual(@as(i64, 0), state.sidebarReviewAt(0, auto_idx));
+    // Simulate a pre-upgrade sidebar-reviews backlog entry on disk for an automated chat.
+    try state.sidebar_reviews.put(allocator, project.id, project.threads.items[auto_idx].local_thread_id, 60);
+    try std.testing.expectEqual(@as(i64, 0), state.sidebarReviewAt(0, auto_idx));
+    try std.testing.expect(!sidebarReviewEligible(&state, 0, auto_idx));
+    // Legacy daemon fallback: cli-thread-* without explicit flag is excluded.
+    const legacy_idx = try project.addThread(allocator);
+    project.threads.items[legacy_idx].committed = true;
+    allocator.free(project.threads.items[legacy_idx].local_thread_id);
+    project.threads.items[legacy_idx].local_thread_id = try allocator.dupeSentinel(u8, "cli-thread-legacy-1", 0);
+    try state.sidebar_reviews.put(allocator, project.id, project.threads.items[legacy_idx].local_thread_id, 70);
+    try std.testing.expectEqual(@as(i64, 0), state.sidebarReviewAt(0, legacy_idx));
+    // All settled chats (human + automated) stay in Done history.
+    var big_buf: [8]ActivityRow = undefined;
+    const final_part = collectActivityRows(&state, true, &big_buf);
+    try std.testing.expectEqual(@as(usize, 0), final_part.review_count);
+    try std.testing.expectEqual(@as(usize, 5), final_part.done.len);
 }
 
 test "activity sidebar distinguishes work, approval, completion and failure marks" {

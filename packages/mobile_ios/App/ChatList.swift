@@ -272,8 +272,11 @@ struct FinishedChats {
     init(_ entries: [ChatListEntry], review: ChatReview) {
         failed = entries.filter { coreChatState($0.thread.state) == .failed }
         settled = entries.filter { coreChatState($0.thread.state) != .failed }
-        pending = settled.filter { review.pending[$0.id] != nil }.sorted { review.precedes($0.id, $1.id) }
-        done = settled.filter { review.pending[$0.id] == nil }
+        let isHuman: (ChatListEntry) -> Bool = {
+            $0.thread.human_initiated ?? isLegacyHumanInitiated(workspace: $0.thread.workspace_id, thread: $0.thread.thread_id)
+        }
+        pending = settled.filter { isHuman($0) && review.pending[$0.id] != nil }.sorted { review.precedes($0.id, $1.id) }
+        done = settled.filter { !(isHuman($0) && review.pending[$0.id] != nil) }
         preview = pending.first { $0.id == review.preferred } ?? pending.first
         previewRevision = preview.flatMap { review.pending[$0.id] }
     }

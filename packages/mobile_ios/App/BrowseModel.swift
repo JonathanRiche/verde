@@ -315,22 +315,24 @@ func listed(_ thread: ThreadSummary) -> Bool { !isSubagent(thread) && (thread.co
 func homeSections(_ state: BrowseState, limit: Int, hidden: Set<String>) -> (needs: [ThreadSummary], running: [ThreadSummary], recent: [ThreadSummary]) {
     let catalog = Dictionary((state.workspaces?.items ?? []).flatMap(\.threads).map { ($0.workspace_id + "/" + $0.thread_id, $0) },
                              uniquingKeysWith: { a, _ in a })
-    func thread(_ workspace: String, _ id: String, _ title: String, _ chatState: AttentionChatState, _ status: String, _ activity: Int64?) -> ThreadSummary? {
+    func thread(_ workspace: String, _ id: String, _ title: String, _ chatState: AttentionChatState, _ status: String, _ activity: Int64?, _ human: Bool? = nil) -> ThreadSummary? {
         guard !hidden.contains(id) else { return nil }
         if var known = catalog[workspace + "/" + id] {
             known.state = chatState.rawValue
+            if known.human_initiated == nil { known.human_initiated = human }
             return known
         }
         var made = ThreadSummary(workspace_id: workspace, thread_id: id, title: title, provider: "", model: nil, cwd: nil,
                                  open: true, archived: false, last_activity_at_ms: activity, status: status, history_bucket: "")
         made.state = chatState.rawValue
+        made.human_initiated = human
         return made
     }
     guard let attention = state.attention else { return ([], [], []) }
     let needs = attention.needs.compactMap { thread($0.workspace_id, $0.thread_id, $0.title, .needs_you, $0.kind == .blocked ? "blocked" : "waiting_approval", nil) }
-        + attention.failed.compactMap { thread($0.workspace_id, $0.thread_id, $0.title, .failed, $0.status, $0.last_activity_at_ms) }
-    let running = attention.running.compactMap { thread($0.workspace_id, $0.thread_id, $0.title, .running, $0.status, $0.last_activity_at_ms) }
-    let recent = attention.recent.compactMap { thread($0.workspace_id, $0.thread_id, $0.title, $0.state, $0.status, $0.last_activity_at_ms) }
+        + attention.failed.compactMap { thread($0.workspace_id, $0.thread_id, $0.title, .failed, $0.status, $0.last_activity_at_ms, $0.human_initiated) }
+    let running = attention.running.compactMap { thread($0.workspace_id, $0.thread_id, $0.title, .running, $0.status, $0.last_activity_at_ms, $0.human_initiated) }
+    let recent = attention.recent.compactMap { thread($0.workspace_id, $0.thread_id, $0.title, $0.state, $0.status, $0.last_activity_at_ms, $0.human_initiated) }
     return (needs, running, Array(recent.prefix(max(0, limit))))
 }
 

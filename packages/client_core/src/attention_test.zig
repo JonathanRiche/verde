@@ -640,3 +640,121 @@ test "input pushes do not duplicate cards or overwrite approvals before sync" {
     try expect(needs.len == 1);
     try eql("needs_approval", p.s(needs[0], "kind"));
 }
+
+test "only human-initiated chats raise unread badges and notifications while preserving active, recent, and approvals" {
+    var f = try Fixture.init(&.{"chat:read"});
+    defer f.deinit();
+    const setSnap = struct {
+        fn run(fx: *Fixture, raw: []const u8) !void {
+            var tx = try h.Transaction.init(&fx.host);
+            defer tx.deinit();
+            tx.state.sync.snapshot = try h.parse(tx.allocator(), raw);
+            fx.a().free(try tx.commit(&fx.host, fx.a()));
+        }
+    }.run;
+    const snap1 =
+        \\{"store_revision":1,"change_cursor":1,"envelope":{"instance_nonce":"n1","registry_revision":1},
+        \\"snapshot":{"store_revision":1,"workspaces":[{"workspace_id":"ws","label":"Verde","path":"/repo","open":true,"threads":[
+        \\{"local_thread_id":"web-thread-human","title":"Human chat","provider":"codex","harness":"local_cli","open":true,"archived":false,"committed":true,"last_activity_at":100,"human_initiated":true},
+        \\{"local_thread_id":"t-agent-explicit","title":"Agent explicit","provider":"codex","harness":"local_cli","open":true,"archived":false,"committed":true,"last_activity_at":100,"human_initiated":false},
+        \\{"local_thread_id":"cli-thread-legacy","title":"Legacy MCP","provider":"codex","harness":"local_cli","open":true,"archived":false,"committed":true,"last_activity_at":100},
+        \\{"local_thread_id":"cli-thread-approval","title":"Legacy approval","provider":"codex","harness":"local_cli","open":true,"archived":false,"committed":true,"last_activity_at":100}
+        \\]}]},
+        \\"turns":[
+        \\{"turn_id":"turn-h","workspace_id":"ws","local_thread_id":"web-thread-human","status":"running","started_at_ms":100000},
+        \\{"turn_id":"turn-a","workspace_id":"ws","local_thread_id":"t-agent-explicit","status":"running","started_at_ms":100000},
+        \\{"turn_id":"turn-l","workspace_id":"ws","local_thread_id":"cli-thread-legacy","status":"running","started_at_ms":100000},
+        \\{"turn_id":"turn-p","workspace_id":"ws","local_thread_id":"cli-thread-approval","status":"waiting_approval","started_at_ms":100000}
+        \\],"sessions":[],"processes":[],"leases":[]}
+    ;
+    try setSnap(&f, snap1);
+    const get_batch = try f.tick();
+    if (find(get_batch, "secure_store_get", "/home/attention")) |get| {
+        // Seed a stale persisted unread entry for an automated chat to verify refresh cleans it.
+        _ = try f.answer(get,
+            \\{"version":1,"entries":[{"workspace_id":"ws","thread_id":"cli-thread-legacy","turn_id":"old-turn","attention":"unread","status":"done","since_ms":50}]}
+        );
+    }
+    const mid = try attentionView(&f);
+    // All 3 running chats stay Active; approval stays in Needs you.
+    try expect(p.num(p.get(mid, "running_count")).? == 3);
+    try expect(p.num(p.get(mid, "needs_you")).? == 1);
+    try expect(p.num(p.get(mid, "unread")).? == 0);
+
+    // Complete all three running turns; approval remains waiting_approval.
+    const snap2 =
+        \\{"store_revision":2,"change_cursor":2,"envelope":{"instance_nonce":"n1","registry_revision":1},
+        \\"snapshot":{"store_revision":2,"workspaces":[{"workspace_id":"ws","label":"Verde","path":"/repo","open":true,"threads":[
+        \\{"local_thread_id":"web-thread-human","title":"Human chat","provider":"codex","harness":"local_cli","open":true,"archived":false,"committed":true,"last_activity_at":200,"human_initiated":true},
+        \\{"local_thread_id":"t-agent-explicit","title":"Agent explicit","provider":"codex","harness":"local_cli","open":true,"archived":false,"committed":true,"last_activity_at":200,"human_initiated":false},
+        \\{"local_thread_id":"cli-thread-legacy","title":"Legacy MCP","provider":"codex","harness":"local_cli","open":true,"archived":false,"committed":true,"last_activity_at":200},
+        \\{"local_thread_id":"cli-thread-approval","title":"Legacy approval","provider":"codex","harness":"local_cli","open":true,"archived":false,"committed":true,"last_activity_at":100}
+        \\]}]},
+        \\"turns":[
+        \\{"turn_id":"turn-h","workspace_id":"ws","local_thread_id":"web-thread-human","status":"completed","started_at_ms":100000,"finished_at_ms":200000},
+        \\{"turn_id":"turn-a","workspace_id":"ws","local_thread_id":"t-agent-explicit","status":"completed","started_at_ms":100000,"finished_at_ms":200000},
+        \\{"turn_id":"turn-l","workspace_id":"ws","local_thread_id":"cli-thread-legacy","status":"completed","started_at_ms":100000,"finished_at_ms":200000},
+        \\{"turn_id":"turn-p","workspace_id":"ws","local_thread_id":"cli-thread-approval","status":"waiting_approval","started_at_ms":100000}
+        \\],"sessions":[],"processes":[],"leases":[]}
+    ;
+    try setSnap(&f, snap2);
+    const done_batch = try f.tick();
+    // Only the human-initiated chat triggers a completed notification.
+    try expect(count(done_batch, "notify") == 1);
+    const done_view = try attentionView(&f);
+    try expect(p.num(p.get(done_view, "unread")).? == 1);
+    try expect(listLen(done_view, "unread_chats") == 1);
+    try eql("web-thread-human", p.s(p.rows(p.get(done_view, "unread_chats"))[0], "thread_id"));
+    // All 3 settled chats remain in Done/recent history with accurate human_initiated flags.
+    try expect(listLen(done_view, "recent") == 3);
+    try expect(p.num(p.get(done_view, "needs_you")).? == 1);
+    // Completed push for a legacy automated thread is ignored for unread.
+    _ = try f.event("push_received", .{ .workspace_id = "ws", .thread_id = "cli-thread-legacy", .turn_id = "turn-l2", .kind = "completed" });
+    _ = try f.event("push_received", .{ .workspace_id = "ws", .thread_id = "daemon-thread-1", .turn_id = "turn-d1", .kind = "completed" });
+    try expect(p.num(p.get(try attentionView(&f), "unread")).? == 1);
+}
+
+test "push open suppresses legacy automated completed pushes while keeping human, companion, and approval pushes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const device = seal.KeyPair.generateDeterministic(hex("5555555555555555555555555555555555555555555555555555555555555555"));
+    const keys = [_]push.OpenKey{.{ .host_id = "home", .record_base64 = try record(a, device, runtime_id) }};
+    // Automated completed pushes from older hosts are suppressed (including crew children).
+    for ([_][]const u8{ "cli-thread-1", "schedule-thread-1", "remote-thread-1", "daemon-thread-1", "subagent:1" }) |tid| {
+        const raw = try h.encode(a, .{ .runtime_id = runtime_id, .workspace_id = "ws", .thread_id = tid, .turn_id = "t1", .kind = "completed", .title = "Auto", .snippet = "Done" });
+        const env = try seal.seal(a, std.testing.io, device.public_key, raw);
+        const model = try push.open(a, try request(a, env, &keys, &.{}));
+        try expect(!model.opened and model.duplicate);
+    }
+    {
+        const raw = try h.encode(a, .{ .runtime_id = runtime_id, .workspace_id = "ws", .thread_id = "cli-thread-crew", .turn_id = "t1c", .kind = "completed", .title = "Juniper", .snippet = "Crew done", .companion = .{ .id = "cmp", .name = "Juniper", .crew = true } });
+        const env = try seal.seal(a, std.testing.io, device.public_key, raw);
+        const model = try push.open(a, try request(a, env, &keys, &.{}));
+        try expect(!model.opened and model.duplicate);
+    }
+    // Automated approval push is preserved.
+    {
+        const raw = try h.encode(a, .{ .runtime_id = runtime_id, .workspace_id = "ws", .thread_id = "cli-thread-1", .turn_id = "t2", .kind = "approval_pending", .title = "Auto", .snippet = "Approve?" });
+        const env = try seal.seal(a, std.testing.io, device.public_key, raw);
+        const model = try push.open(a, try request(a, env, &keys, &.{}));
+        try expect(model.opened and !model.duplicate);
+        try eql("approval_pending", model.kind);
+    }
+    // Direct companion completed push is preserved.
+    {
+        const raw = try h.encode(a, .{ .runtime_id = runtime_id, .workspace_id = "verde-companions", .thread_id = "companion-thread-1", .turn_id = "t3", .kind = "completed", .title = "Juniper", .snippet = "Hi", .companion = .{ .id = "cmp", .name = "Juniper", .crew = false } });
+        const env = try seal.seal(a, std.testing.io, device.public_key, raw);
+        const model = try push.open(a, try request(a, env, &keys, &.{}));
+        try expect(model.opened and !model.duplicate);
+        try eql("completed", model.kind);
+    }
+    // Human chat completed push is preserved.
+    {
+        const raw = try h.encode(a, .{ .runtime_id = runtime_id, .workspace_id = "ws", .thread_id = "web-thread-1", .turn_id = "t4", .kind = "completed", .title = "Human", .snippet = "Done" });
+        const env = try seal.seal(a, std.testing.io, device.public_key, raw);
+        const model = try push.open(a, try request(a, env, &keys, &.{}));
+        try expect(model.opened and !model.duplicate);
+        try eql("completed", model.kind);
+    }
+}

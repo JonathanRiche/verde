@@ -225,6 +225,19 @@ fn notification(a: A, host_id: []const u8, runtime_id: []const u8, plaintext: []
         suppressed.duplicate = true;
         return suppressed;
     }
+    // Older hosts can still send completed pushes for automated chats
+    // (MCP, remote-companion, scheduled, subagent, daemon-subagent, crew).
+    // Suppress those unless the push is for a direct companion reply
+    // (not a crew child); approvals, failures, and human-started chats stay intact.
+    const is_direct_companion = (companion != null and !crew) or h.eq(payload.workspace_id, "verde-companions");
+    if (!is_direct_companion and h.eq(kind.name, "completed") and
+        payload.workspace_id.len > 0 and payload.thread_id.len > 0 and
+        !@import("projection.zig").isHumanInitiated(payload.workspace_id, payload.thread_id, null))
+    {
+        var suppressed = generic("superseded");
+        suppressed.duplicate = true;
+        return suppressed;
+    }
     const snippet = try clean(a, payload.snippet, MAX_SNIPPET, true);
     const title = try clean(a, payload.title, MAX_TITLE, false);
     const body = if (h.eq(kind.name, "completed") and snippet.len > 0) snippet else if (snippet.len > 0 and !h.eq(kind.name, "aborted") and !h.eq(kind.name, "other")) try std.fmt.allocPrint(a, "{s}: {s}", .{ kind.label, snippet }) else kind.label;

@@ -236,6 +236,7 @@ pub const PersistedThread = struct {
     pinned_at_ms: ?i64 = null,
     reviewed_at_ms: ?i64 = null,
     reviewed_by: ?[]const u8 = null,
+    human_initiated: ?bool = null,
     local_thread_id: ?[]const u8 = null,
     last_activity_at: ?i64 = null,
     provider_thread_id: ?[]const u8 = null,

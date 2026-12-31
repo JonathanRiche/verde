@@ -1,8 +1,8 @@
 import { createEffect, createSignal, onCleanup } from 'solid-js'
-import { paneKey, paneTitle, type LivePane, type Workspace } from './types'
+import { isHumanInitiatedThread, paneKey, paneTitle, type LivePane, type Workspace } from './types'
 
 export type AttentionStatus = 'working' | 'done' | 'waiting' | 'error' | 'idle'
-export interface AttentionPane { key: string; status: AttentionStatus }
+export interface AttentionPane { key: string; status: AttentionStatus; humanInitiated?: boolean }
 export interface AttentionState {
   previous: Map<string, AttentionStatus>
   attention: Set<string>
@@ -13,13 +13,13 @@ export function advanceAttention(state: AttentionState, panes: AttentionPane[], 
   const previous = new Map<string, AttentionStatus>()
   const attention = new Set(state.attention)
   const notifications: string[] = []
-  for (const { key, status } of panes) {
+  for (const { key, status, humanInitiated = true } of panes) {
     previous.set(key, status)
-    if (key === focused || status === 'working' || status === 'idle') attention.delete(key)
+    if (key === focused || status === 'working' || status === 'idle' || (status === 'done' && !humanInitiated)) attention.delete(key)
     const before = state.previous.get(key)
     const needsAttention = (before === 'working' && ['done', 'waiting', 'error'].includes(status)) ||
       (before === 'waiting' && (status === 'done' || status === 'error'))
-    if (needsAttention && key !== focused) {
+    if (needsAttention && key !== focused && (status !== 'done' || humanInitiated)) {
       attention.add(key)
       notifications.push(key)
     }
@@ -118,6 +118,7 @@ export function watchNotifications(input: {
     const rows = panes.map((pane) => ({
       key: paneKey(pane.workspace_id, pane.pane_id),
       status: notificationStatus(pane, turns.filter((turn) => turn.workspace_id === pane.workspace_id && turn.local_thread_id === pane.thread_id).at(-1), Boolean(input.approval(pane))),
+      humanInitiated: isHumanInitiatedThread(pane.workspace_id, pane.thread_id, pane.human_initiated),
     }))
     const focused = input.focused()
     const next = advanceAttention(state, rows, visible() && focused ? paneKey(focused.workspace_id, focused.pane_id) : null)
