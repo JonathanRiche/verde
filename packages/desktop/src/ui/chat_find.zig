@@ -768,7 +768,13 @@ fn runLocalScan(state: *AppState, query: []const u8) void {
             };
             if (is_system and !find.include_tools) continue;
             if (std.mem.startsWith(u8, item.author.slice(), HIDDEN_AUTHOR_PREFIX)) continue;
-            const count = countVisibleLiteralMatches(item.body.slice(), query, find.case_sensitive);
+            const raw_body = item.body.slice();
+            const effective_body = if (item.kind == .assistant or item.kind == .streaming)
+                quiet_markers.stripAssistantQuietMarker(raw_body, item.kind == .streaming)
+            else
+                raw_body;
+            if (effective_body.len == 0) continue;
+            const count = countVisibleLiteralMatches(effective_body, query, find.case_sensitive);
             if (count == 0) continue;
             var hit: Hit = .{
                 .sort_index = index,

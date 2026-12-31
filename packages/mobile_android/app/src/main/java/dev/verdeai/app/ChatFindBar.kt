@@ -281,20 +281,37 @@ private fun localSearchBody(row: ChatRow, tools: Boolean): String? {
     if (row.role != "assistant" && row.body.trim() in listOf(
             "[Verde] A crew question is ready for your review.", "[Verde] The user asked you to decide.",
         )) return null
-    if (row.body.startsWith("VERDE_DIFF_V2\n")) {
-        return extractDiffV2Text(row.body.removePrefix("VERDE_DIFF_V2\n"))
+    val rawBody = if (row.role == "assistant") stripTrailingQuietMarkers(row.body) else row.body
+    if (rawBody.startsWith("VERDE_DIFF_V2\n")) {
+        return extractDiffV2Text(rawBody.removePrefix("VERDE_DIFF_V2\n"))
     }
-    if (row.body.startsWith("EDITORTS_DIFF_V1\n")) {
-        return extractDiffV1Text(row.body.removePrefix("EDITORTS_DIFF_V1\n"))
+    if (rawBody.startsWith("EDITORTS_DIFF_V1\n")) {
+        return extractDiffV1Text(rawBody.removePrefix("EDITORTS_DIFF_V1\n"))
     }
-    val decision = row.body.trim()
+    val decision = rawBody.trim()
     if (decision.startsWith("[Verde decision resolved: ")) {
         return decision.substringAfter('\n', "").trim()
             .removePrefix("The user answered this pending decision:")
             .removePrefix("The companion decided this delegated item:")
             .removeSuffix("Continue the waiting work using this decision.").trim()
     }
-    return row.body.substringBefore("\nTranscript:\n")
+    return rawBody.substringBefore("\nTranscript:\n")
+}
+
+private val QUIET_MARKERS = setOf("<no_reply/>", "<no_reply />", "[no_reply]", "<silent/>", "<silent />", "no_reply")
+
+private fun stripTrailingQuietMarkers(body: String): String {
+    val lines = body.split('\n')
+    var end = lines.size
+    while (end > 0) {
+        val trimmed = lines[end - 1].trim()
+        if (trimmed.isEmpty() || trimmed.lowercase() in QUIET_MARKERS) {
+            end--
+            continue
+        }
+        break
+    }
+    return lines.subList(0, end).joinToString("\n")
 }
 
 private fun extractDiffV2Text(rest: String): String {

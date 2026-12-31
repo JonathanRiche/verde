@@ -271,16 +271,17 @@ private func chatFindBody(_ row: ChatRow, tools: Bool) -> String? {
     guard row.role == "assistant" || row.role == "user" || (tools && row.role == "system") else { return nil }
     if row.role != "assistant" && ["[Verde] A crew question is ready for your review.", "[Verde] The user asked you to decide."].contains(
         row.body.trimmingCharacters(in: .whitespacesAndNewlines)) { return nil }
+    let rawBody = row.role == "assistant" ? stripTrailingQuietMarkers(row.body) : row.body
     let markerV2 = "VERDE_DIFF_V2\n"
-    if row.body.hasPrefix(markerV2) {
-        return extractDiffV2Text(String(row.body.dropFirst(markerV2.count)))
+    if rawBody.hasPrefix(markerV2) {
+        return extractDiffV2Text(String(rawBody.dropFirst(markerV2.count)))
     }
     let markerV1 = "EDITORTS_DIFF_V1\n"
-    if row.body.hasPrefix(markerV1) {
-        return extractDiffV1Text(String(row.body.dropFirst(markerV1.count)))
+    if rawBody.hasPrefix(markerV1) {
+        return extractDiffV1Text(String(rawBody.dropFirst(markerV1.count)))
     }
     let whitespace = CharacterSet.whitespacesAndNewlines
-    let decision = row.body.trimmingCharacters(in: whitespace)
+    let decision = rawBody.trimmingCharacters(in: whitespace)
     if decision.hasPrefix("[Verde decision resolved: ") {
         guard let end = decision.firstIndex(of: "\n") else { return "" }
         var rest = decision[decision.index(after: end)...].trimmingCharacters(in: whitespace)
@@ -292,8 +293,24 @@ private func chatFindBody(_ row: ChatRow, tools: Bool) -> String? {
         if rest.hasSuffix(footer) { rest = String(rest.dropLast(footer.count)) }
         return rest.trimmingCharacters(in: whitespace)
     }
-    if let end = row.body.range(of: "\nTranscript:\n") { return String(row.body[..<end.lowerBound]) }
-    return row.body
+    if let end = rawBody.range(of: "\nTranscript:\n") { return String(rawBody[..<end.lowerBound]) }
+    return rawBody
+}
+
+private let chatFindQuietMarkers: Set<String> = ["<no_reply/>", "<no_reply />", "[no_reply]", "<silent/>", "<silent />", "no_reply"]
+
+private func stripTrailingQuietMarkers(_ body: String) -> String {
+    let lines = body.split(separator: "\n", omittingEmptySubsequences: false)
+    var end = lines.count
+    while end > 0 {
+        let trimmed = lines[end - 1].trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || chatFindQuietMarkers.contains(trimmed.lowercased()) {
+            end -= 1
+            continue
+        }
+        break
+    }
+    return lines[..<end].joined(separator: "\n")
 }
 
 private func extractDiffV2Text(_ rest: String) -> String {

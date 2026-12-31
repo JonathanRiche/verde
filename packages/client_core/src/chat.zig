@@ -498,6 +498,11 @@ pub fn findWindow(tx: *h.Transaction, i: usize, index: usize) E!void {
     try windowPage(tx, i, .window, index, null, "");
 }
 
+fn isTurnReliabilityError(failure: ?h.LocalError) bool {
+    const f = failure orelse return false;
+    return eq(f.code, "reply_save_failed") or eq(f.code, "turn_updates_delayed");
+}
+
 pub fn jumpLatest(tx: *h.Transaction, i: usize, intent_id: []const u8) E!void {
     const t = &tx.state.chat.threads[i];
     try cancelFindWindow(tx, t);
@@ -511,7 +516,7 @@ pub fn jumpLatest(tx: *h.Transaction, i: usize, intent_id: []const u8) E!void {
         t.newer_cursor = null;
         t.detached_from_tail = false;
         t.return_to_latest = false;
-        t.@"error" = null;
+        if (!isTurnReliabilityError(t.@"error")) t.@"error" = null;
         tx.changed = true;
         if (!canRead(tx)) {
             t.page_refresh = true;
@@ -542,7 +547,7 @@ fn windowPage(tx: *h.Transaction, i: usize, kind: Kind, index: ?usize, cursor: ?
     request.cursor = cursor;
     request.reconcile = kind == .latest and t.reconcile;
     t.loading = true;
-    t.@"error" = null;
+    if (!isTurnReliabilityError(t.@"error")) t.@"error" = null;
 }
 fn tail(tx: *h.Transaction, i: usize) E!void {
     const t = &tx.state.chat.threads[i];
@@ -2710,8 +2715,9 @@ fn failed(tx: *h.Transaction, request: Request, failure: h.LocalError, fallback:
 fn receiveResult(tx: *h.Transaction, request: Request, result: V) E!void {
     const i = request.thread;
     const t = &tx.state.chat.threads[i];
-    // Saving the access in the background says nothing about the chat's own error.
-    if (request.kind != .access_register and request.kind != .access_read and request.kind != .access_save) t.@"error" = null;
+    // Saving the access in the background or browsing search history says nothing about an active turn's reliability error.
+    const keep_reliability_error = (request.kind == .window or request.kind == .newer or request.kind == .latest) and isTurnReliabilityError(t.@"error");
+    if (request.kind != .access_register and request.kind != .access_read and request.kind != .access_save and !keep_reliability_error) t.@"error" = null;
     switch (request.kind) {
         .page, .legacy, .window, .newer, .latest => {
             t.loading = false;

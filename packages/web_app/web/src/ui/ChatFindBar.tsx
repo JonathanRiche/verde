@@ -119,13 +119,12 @@ export function createChatFind(config: {
       const id = row.dataset.transcriptItem!.slice(2)
       const message = known.get(id)
       if (!message || !visibleSearchMessage(message, search().includeTools, message.body)) continue
+      const loadedCount = localCounts.get(id) ?? 0
+      if (loadedCount === 0) continue
       const occurrence = selected?.id === id ? selected.occurrence : -1
       const hits = textRanges(row, search(), occurrence)
-      if (row.querySelector('[data-find-complete]')) counts.set(id, hits.count)
-      else if (hits.count > 0) {
-        const loadedCount = localCounts.get(id) ?? 0
-        if (hits.count > loadedCount) counts.set(id, hits.count)
-      }
+      if (row.querySelector('[data-find-complete]')) counts.set(id, Math.min(hits.count, loadedCount))
+      else if (hits.count > 0 && hits.count < loadedCount) counts.set(id, hits.count)
       passive.push(...hits.passive)
       if (occurrence >= 0 && (hits.count || !counts.has(id))) { activeRange = hits.current; activeRow = row }
     }
