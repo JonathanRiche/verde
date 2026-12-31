@@ -3262,14 +3262,20 @@ test "delegation rows read as one neutral line, hide behind the settled card and
 
 test "needs you counts and shows chat approvals when companions are disabled and clears stale confirm" {
     var app: TestApp = undefined;
-    try app.init(.{ .companion = false });
+    try app.init(.{ .companions = false });
     defer app.deinit();
     const state = &app.state;
-    var row: companion_controller.ChatRow = .{ .attention = .approval };
-    _ = row.workspace_id.set("ws");
-    _ = row.thread_id.set("plain-chat");
-    row.title.set("Deploy build");
-    state.companion_controller.setInbox(&.{row});
+    if (state.project_controller.projects.items.len == 0) try state.project_controller.projects.append(testing.allocator, try @import("../state.zig").Project.init(testing.allocator, "ws", "Fixture", "/tmp/fixture", 0));
+    const thread = state.currentThreadMutable();
+    const approval_json = try std.json.parseFromSlice(std.json.Value, testing.allocator,
+        \\{"call_id":"call_1","title":"Run deploy","body":"echo deploy"}
+    , .{});
+    defer approval_json.deinit();
+    thread.send_state.mutex.lock();
+    thread.send_state.status = .pending;
+    _ = try chat_controller.syncDaemonPendingApprovalLocked(thread.send_state, approval_json.value);
+    thread.send_state.mutex.unlock();
+    companion_ui.refreshHits(state, 1200, 800);
     try testing.expectEqual(@as(usize, 1), humanCount(state, null));
     openNeedsYouList(state);
     defer close(state);
@@ -3278,7 +3284,7 @@ test "needs you counts and shows chat approvals when companions are disabled and
     try testing.expect(view.confirm == null);
     var saw_title = false;
     for (text.lines[0..text.line_count]) |*line| {
-        if (std.mem.indexOf(u8, line.value(), "Deploy build") != null) saw_title = true;
+        if (std.mem.indexOf(u8, line.value(), "Run deploy") != null) saw_title = true;
     }
     try testing.expect(saw_title);
     // Remote companion links do not close the inbox when companions are turned off.

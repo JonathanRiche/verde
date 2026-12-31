@@ -394,7 +394,7 @@ internal class AllDevicesModel(
     fun retry(id: String) {
         hosts.retry(id)
         val ready = state.value.devices.find { it.hostId == id }?.view?.let { it.phase == "ready" && it.auth_state == "paired" } == true
-        val core = hosts.core(id)
+        val core = hosts.currentCoreOrNull(id)
         if (ready && core != null) scope.launch { refreshNeeds(id, core) }
     }
 
