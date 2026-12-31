@@ -1,20 +1,21 @@
 import { ChatSearchButton, MAIN_CHAT_FIND, mountedChatFind } from './ChatFindBar'
 import {
-  For, Match, Show, Switch, createEffect, createMemo, createResource, createSignal, on, onCleanup, untrack, type JSX,
+  For, Match, Show, Switch, createEffect, createMemo, createResource, createSignal, on, onCleanup, onMount, untrack, type JSX,
 } from 'solid-js'
 
 import { COMPANIONS_WORKSPACE_ID, companionBrainFromPane, diffPatch, type Companion } from '../lib/companion'
 import {
   ATTENTION_DOT, ATTENTION_LABEL, MEMORY_MAX_BYTES, activityLabel, answerApproval, crewByWorkspace, fetchActivity,
-  crewStartedAt, fetchMemory, fetchNeeds, fetchRoutines, nextUp, relativeTime, rememberedFromMessage, resolveSelfChange, selfToolChip, rememberedEntries, stripMemoryMarkers, undoMemory, updateDecision, resolveAccess, resolveRoutine, runRoutine, setRoutineEnabled,
-  visibleNeeds,
-  isMemoryConflict, writeMemory, type ActivityEvent, type CrewEntry, type MemoryFile, type NeedsCard, type R2Read, type Routine,
+  crewStartedAt, fetchMemory, fetchRoutines, nextUp, relativeTime, rememberedFromMessage, resolveSelfChange, selfToolChip, rememberedEntries, stripMemoryMarkers, undoMemory, updateDecision, resolveAccess, resolveRoutine, runRoutine, setRoutineEnabled,
+  isMemoryConflict, writeMemory, type ActivityEvent, type CrewEntry, type MemoryFile, type R2Read, type Routine,
 } from '../lib/companion_r2'
 import { sameApproval } from '../lib/approvals'
 import { call, companion } from '../lib/companion_state'
 import type { ChatHost } from '../lib/connections'
 import { questions } from '../lib/question_state'
-import { companionQuestions, type QuestionCard } from '../lib/questions'
+import { needs } from '../lib/needs_state'
+import type { NeedsInbox, NeedsItem } from '../lib/needs_you'
+import { companionQuestions } from '../lib/questions'
 import { store } from '../lib/store'
 import type { LivePane, Message } from '../lib/types'
 import { providerLabel } from '../lib/web_actions'
@@ -25,11 +26,12 @@ import { BrainFields, CompanionEdit, companionRowState, threadBrain } from './Co
 import { CompanionAvatar } from './CompanionAvatar'
 import { Icon } from './Icons'
 import { RuleChipView, RulesTab, revealRule, useCompanionRules } from './CompanionRules'
+import { DelegationsTab } from './CompanionDelegations'
 import { FilesTab } from './CompanionFiles'
 import { SkillsTab } from './CompanionSkills'
 import { ChangeChip } from './CompanionChangeDetail'
 import { extraChangeChip } from '../lib/companion_change'
-import { QuestionCardView, questionSource } from './QuestionCard'
+import { QuestionCardView } from './QuestionCard'
 
 /// The full companion view (Revision R2.2, mockup section 4): header with
 /// scope and brain in ⋯; the companion's conversation in the normal
@@ -167,7 +169,7 @@ function NoCompanion() {
 
 // ---- Companion view ---------------------------------------------------------------
 
-type RailTab = 'chat' | 'needs' | 'activity' | 'files' | 'crew' | 'routines' | 'memory' | 'skills' | 'rules' | 'settings'
+type RailTab = 'chat' | 'needs' | 'activity' | 'files' | 'crew' | 'routines' | 'memory' | 'skills' | 'rules' | 'decisions' | 'settings'
 
 function CompanionView(props: { companion: Companion }) {
   // `props.companion` is the row at mount; read the live row by id.
@@ -186,14 +188,9 @@ function CompanionView(props: { companion: Companion }) {
     () => (store.connected() ? { id: row().id, thread_id: row().thread_id, rev: store.companionsRevision() } : null),
     (key) => fetchRoutines(call, key),
   )
-  const [needs, { refetch: refetchNeeds }] = createResource(
-    () => (store.connected() ? { id: row().id, rev: store.companionsRevision(), approvals: store.needsYou().length } : null),
-    (key) => fetchNeeds(call, key.id),
-  )
   const routineList = () => (routines()?.status === 'ok' ? (routines() as { value: Routine[] }).value : [])
-  const needsCards = createMemo(() => companionNeeds(row(), crew(), needs()))
-  const questionCards = createMemo(() => companionQuestions(questions.cards(), row()))
-  // "View details" on this companion's card shows its conversation.
+  const inbox = createMemo(() => companionInbox(row(), crew()))
+  // "Open chat" on this companion's card shows its conversation.
   createEffect(on(questions.detailsRequest, (request) => {
     if (request?.companion_id === row().id && !wide()) setTab('chat')
   }, { defer: true }))
@@ -247,7 +244,7 @@ function CompanionView(props: { companion: Companion }) {
   ))
   const tabs = (): Array<{ id: RailTab; label: string; count?: number }> => [
     ...(wide() ? [] : [{ id: 'chat' as const, label: 'Chat' }]),
-    { id: 'needs', label: 'Needs you', count: needsCards().length + questionCards().length },
+    { id: 'needs', label: 'Needs you', count: inbox().approvals.length + inbox().decisions.length + inbox().questions.length },
     { id: 'activity', label: 'Activity' },
     { id: 'files', label: 'Files' },
     { id: 'crew', label: 'Crew' },
@@ -255,6 +252,7 @@ function CompanionView(props: { companion: Companion }) {
     { id: 'memory', label: 'Memory' },
     { id: 'skills', label: 'Skills' },
     ...(rules.available() ? [{ id: 'rules' as const, label: 'Rules' }] : []),
+    { id: 'decisions', label: 'Decisions' },
     { id: 'settings', label: '⚙︎' },
   ]
 
@@ -295,7 +293,7 @@ function CompanionView(props: { companion: Companion }) {
             <div id="companion-rail-panel" role="tabpanel" class="min-h-0 flex-1 overflow-y-auto p-3 scrollbar-thin">
               <Switch>
                 <Match when={tab() === 'needs'}>
-                  <NeedsList questions={questionCards()} cards={needsCards()} unsupported={needs()?.status === 'unsupported'} onChanged={() => { void refetchNeeds(); void companion.refresh() }} />
+                  <NeedsList inbox={inbox()} />
                   <Show when={wide()}>
                     <CrewByWorkspace crew={crew()} />
                     <NextUp routine={nextUp(routineList())} companion={row()} onChanged={() => void refetchRoutines()} />
@@ -313,6 +311,7 @@ function CompanionView(props: { companion: Companion }) {
                 <Match when={tab() === 'memory'}><MemoryTab companion={row()} /></Match>
                 <Match when={tab() === 'skills'}><SkillsTab companion={row()} /></Match>
                 <Match when={tab() === 'rules'}><RulesTab companion={row()} data={rules} onShowChat={() => { if (!wide()) setTab('chat') }} /></Match>
+                <Match when={tab() === 'decisions'}><DelegationsTab companion={row()} /></Match>
                 <Match when={tab() === 'settings'}><SettingsTab companion={row()} /></Match>
               </Switch>
             </div>
@@ -745,136 +744,150 @@ function RememberedChip(props: { message: Message; companion: Companion; pane: L
 
 // ---- Needs you -----------------------------------------------------------------
 
-/// Approvals the web already sees in the snapshot, as needs-you cards.
-function approvalCards(filter: (workspace_id: string, thread_id: string) => boolean): NeedsCard[] {
-  return store.needsYou()
-    .filter((row) => filter(row.workspace_id, row.local_thread_id))
-    .map((row) => ({
-      kind: 'approval' as const,
-      key: `approval:${row.workspace_id}:${row.local_thread_id}:${row.approval?.call_id ?? ''}`,
-      companion_id: '',
-      title: row.title,
-      body: row.approval_card.text,
-      cut: row.approval_card.cut,
-      meta: '',
-      workspace_id: row.workspace_id,
-      thread_id: row.local_thread_id,
-      approval_id: '',
-      request_id: '',
-      schedule_id: '',
-      turn_id: row.approval?.turn_id ?? '',
-      call_id: row.approval?.call_id ?? '',
-      pane_only: row.remote,
-    }))
+/// Rows keep their place in the DOM while their data changes, so a poll never
+/// takes the focus or closes an open confirmation.
+function KeyedRows<T extends { key: string }>(props: { items: readonly T[]; children: (item: () => T) => JSX.Element }) {
+  const keys = createMemo(() => props.items.map((item) => item.key), [], { equals: (a, b) => a.length === b.length && a.every((key, index) => key === b[index]) })
+  return (
+    <For each={keys()}>
+      {(key) => {
+        const first = untrack(() => props.items.find((item) => item.key === key)!)
+        return props.children(createMemo<T>((last) => props.items.find((item) => item.key === key) ?? last, first))
+      }}
+    </For>
+  )
 }
 
-/// Cards for one companion: the daemon's list when available, plus live
-/// approvals on its thread and crew (deduplicated by chat).
-function companionNeeds(row: Companion, crew: CrewEntry[], result: R2Read<NeedsCard[]> | undefined): NeedsCard[] {
-  const mine = (workspace_id: string, thread_id: string) =>
-    (thread_id === row.thread_id) || crew.some((entry) => entry.workspace_id === workspace_id && entry.thread_id === thread_id)
-  const daemon = visibleNeeds(result?.status === 'ok' ? result.value : [], questions.supported() === true)
-  const approvals = approvalCards(mine).filter((card) =>
-    !daemon.some((other) => other.kind === 'approval' && other.thread_id === card.thread_id && other.workspace_id === card.workspace_id))
-  return [...daemon, ...approvals]
+/// What of the inbox belongs to one companion: its own cards, and approvals
+/// in its conversation or its crew's.
+function companionInbox(row: Companion, crew: CrewEntry[]): Pick<NeedsInbox, 'approvals' | 'decisions' | 'questions'> {
+  const inbox = needs.inbox()
+  const mine = (item: NeedsItem) => !item.runtime_id && (item.card.companion_id
+    ? item.card.companion_id === row.id
+    : item.card.thread_id === row.thread_id || crew.some((entry) => entry.workspace_id === item.card.workspace_id && entry.thread_id === item.card.thread_id))
+  const cards = new Set(companionQuestions(inbox.questions.map((item) => item.card), row))
+  return { approvals: inbox.approvals.filter(mine), decisions: inbox.decisions.filter(mine), questions: inbox.questions.filter((item) => cards.has(item.card)) }
 }
 
-function NeedsList(props: { questions: QuestionCard[]; cards: NeedsCard[]; unsupported?: boolean; onChanged: () => void; showOwner?: boolean }) {
+const GROUP_TITLE = 'mt-1 text-[11px] font-semibold tracking-wide text-[var(--text-subtle)] first:mt-0'
+
+function NeedsList(props: { inbox: Pick<NeedsInbox, 'approvals' | 'decisions' | 'questions'>; showOwner?: boolean; elsewhere?: boolean }) {
+  const changed = () => { void needs.refreshLocal(); void questions.refreshRemote(); void companion.refresh() }
+  const empty = () => props.inbox.approvals.length + props.inbox.decisions.length + props.inbox.questions.length === 0
+  const card = (item: () => NeedsItem) => <NeedsCardView item={item()} onChanged={changed} showOwner={props.showOwner} />
   return (
     <div class="flex flex-col gap-2">
-      <For each={props.questions}>
-        {(card) => <QuestionCardView card={card} source={props.showOwner ? questionSource(card) : undefined} details />}
-      </For>
-      <For each={props.cards}>
-        {(card) => <NeedsCardView card={card} onChanged={props.onChanged} showOwner={props.showOwner} />}
-      </For>
-      <Show when={props.questions.length === 0 && props.cards.length === 0}>
+      <Show when={props.inbox.approvals.length > 0}>
+        <h2 class={GROUP_TITLE}>APPROVALS</h2>
+        <KeyedRows items={props.inbox.approvals}>{card}</KeyedRows>
+      </Show>
+      <Show when={props.inbox.questions.length + props.inbox.decisions.length > 0}>
+        <h2 class={GROUP_TITLE}>QUESTIONS</h2>
+        <KeyedRows items={props.inbox.questions}>{(item) => <QuestionCardView card={item().card} owner={props.showOwner} details />}</KeyedRows>
+        <KeyedRows items={props.inbox.decisions}>{card}</KeyedRows>
+      </Show>
+      <Show when={empty() && !props.elsewhere}>
         <p class="py-6 text-center text-[12.5px] text-[var(--text-muted)]">Nothing needs you right now.</p>
       </Show>
-      <Show when={props.unsupported}>
-        <p class="text-[11.5px] text-[var(--text-subtle)]">Workspace requests and routine proposals need a newer Verde.</p>
+      <Show when={needs.requestsUnsupported() && !companion.unavailable()}>
+        <p class="cursor-text text-[11.5px] text-[var(--text-subtle)] select-text">Workspace requests and routine proposals need a newer Verde.</p>
       </Show>
     </div>
   )
 }
 
-function NeedsCardView(props: { card: NeedsCard; onChanged: () => void; showOwner?: boolean }) {
+function NeedsCardView(props: { item: NeedsItem; onChanged: () => void; showOwner?: boolean }) {
   const action = useAction()
-  const owner = () => companion.companions().find((row) => row.id === props.card.companion_id) ?? (props.card.companion_id ? null : null)
+  // Another machine's companions and chats are not in this client's lists.
+  const remote = () => props.item.runtime_id
+  const owner = () => (remote() ? undefined : companion.companions().find((row) => row.id === props.item.card.companion_id))
   const pane = (): LivePane | undefined =>
-    [...store.activePanes(), ...store.openPanes()].find((row) => row.kind === 'chat' && row.workspace_id === props.card.workspace_id && row.thread_id === props.card.thread_id)
+    remote() ? undefined : [...store.activePanes(), ...store.openPanes()].find((row) => row.kind === 'chat' && row.workspace_id === props.item.card.workspace_id && row.thread_id === props.item.card.thread_id)
   const done = (ok: boolean) => { if (ok) props.onChanged() }
-  const openChat = () => void store.openChat(props.card.workspace_id, props.card.thread_id, props.card.host).then((ok) => { if (ok) companion.closeMain() })
-  const canAnswer = () => Boolean(props.card.turn_id && props.card.call_id && (pane() || !props.card.pane_only))
+  const openChat = () => void store.openChat(props.item.card.workspace_id, props.item.card.thread_id, remote() ? { runtime_id: remote(), label: props.item.host_label } : props.item.card.host).then((ok) => { if (ok) companion.closeMain() })
+  const place = () => (remote() ? props.item.card.workspace_label || '' : placeLabel(props.item.card))
+  const blocked = () => action.busy() || props.item.stale
+  const canAnswer = () => Boolean(props.item.card.turn_id && props.item.card.call_id && (pane() || !props.item.card.pane_only))
   // Only the request this card shows: the daemon refuses an id that is over.
   const approve = (decision: 'approve' | 'deny') => {
-    const { turn_id, call_id, pane_only } = props.card
+    const { turn_id, call_id, pane_only } = props.item.card
     const live = pane()
     void action.run(async () => {
       if (live && (pane_only || sameApproval(store.pendingApproval(live), { turn_id, call_id }))) await store.resolveApproval(live, decision, { turn_id, call_id })
-      else await answerApproval(call, turn_id, call_id, decision)
+      else await answerApproval(questions.callFor(remote()), turn_id, call_id, decision)
+      if (remote()) questions.retireNeed(remote(), props.item.card.key)
     }, 'Could not answer the approval').then(done)
   }
   const tone = () => 'var(--warning)'
-  const name = () => owner()?.name ?? 'Your companion'
+  const name = () => owner()?.name ?? (remote() ? 'A companion' : 'Your companion')
   return (
-    <section class="rounded-[10px] border bg-[var(--chat-black)] p-2.5 text-[12.5px]" style={{ 'border-color': `color-mix(in srgb, ${tone()} 55%, var(--border-muted))` }} aria-label={props.card.title || props.card.kind}>
+    <section class="rounded-[10px] border bg-[var(--chat-black)] p-2.5 text-[12.5px]" style={{ 'border-color': `color-mix(in srgb, ${tone()} 55%, var(--border-muted))` }} aria-label={props.item.card.title || props.item.card.kind}>
       <div class="flex items-center gap-1.5 text-[12px] font-medium">
         <Show when={owner()} fallback={<span class="h-2 w-2 shrink-0 rounded-full" style={{ background: tone() }} aria-hidden="true" />}>
           {(row) => <CompanionAvatar look={row().look} shape={row().shape} color={row().color} state="idle" class="h-3.5 w-3.5" decorations={false} />}
         </Show>
         <Switch>
-          <Match when={props.card.kind === 'approval'}>
+          <Match when={props.item.card.kind === 'approval'}>
             <span>Approval</span>
-            <Show when={props.card.workspace_id}><span class="rounded-[5px] bg-[var(--panel-alt)] px-1.5 text-[11px] text-[var(--text-muted)]">▤ {placeLabel(props.card)}</span></Show>
-            <span class="min-w-0 truncate">{props.card.title}</span>
+            <Show when={place()}><span class="rounded-[5px] bg-[var(--panel-alt)] px-1.5 text-[11px] text-[var(--text-muted)]">▤ {place()}</span></Show>
+            <span class="min-w-0 truncate">{props.item.card.title}</span>
           </Match>
-          <Match when={props.card.kind === 'workspace_request'}><span>{name()} wants a new workspace</span></Match>
-          <Match when={props.card.kind === 'routine_proposal'}><span>{name()} proposes a routine</span></Match>
-          <Match when={props.card.kind === 'self_change'}><span>{name()} wants to change its settings</span></Match>
-          <Match when={props.card.kind === 'decision'}>
+          <Match when={props.item.card.kind === 'workspace_request'}><span>{name()} wants a new workspace</span></Match>
+          <Match when={props.item.card.kind === 'routine_proposal'}><span>{name()} proposes a routine</span></Match>
+          <Match when={props.item.card.kind === 'self_change'}><span>{name()} wants to change its settings</span></Match>
+          <Match when={props.item.card.kind === 'decision'}>
             <span>Decision</span>
-            <Show when={props.card.workspace_id}><span class="rounded-[5px] bg-[var(--panel-alt)] px-1.5 text-[11px] text-[var(--text-muted)]">▤ {placeLabel(props.card)}</span></Show>
-            <span class="min-w-0 truncate">{props.card.title}</span>
+            <Show when={place()}><span class="rounded-[5px] bg-[var(--panel-alt)] px-1.5 text-[11px] text-[var(--text-muted)]">▤ {place()}</span></Show>
+            <span class="min-w-0 truncate">{props.item.card.title}</span>
           </Match>
         </Switch>
+        <span class="flex-1" />
+        <Show when={props.item.host_label}><span class="shrink-0 rounded-[5px] bg-[var(--panel-alt)] px-1.5 text-[11px] text-[var(--text-muted)]">on {props.item.host_label}</span></Show>
+        <Show when={props.item.card.created_at_ms > 0}>
+          <time class="shrink-0 text-[11px] font-normal text-[var(--text-subtle)]" dateTime={new Date(props.item.card.created_at_ms).toISOString()} title={new Date(props.item.card.created_at_ms).toLocaleString()}>{relativeTime(props.item.card.created_at_ms)}</time>
+        </Show>
       </div>
-      <Show when={props.card.kind === 'workspace_request'} fallback={
-        <Show when={props.card.body}><p class={`mt-1 select-text text-[var(--text)] ${props.card.kind === 'approval' ? 'whitespace-pre-wrap break-words' : ''}`}>{props.card.body}</p></Show>
+      <Show when={props.item.card.kind === 'workspace_request'} fallback={
+        <Show when={props.item.card.body}><p class={`mt-1 cursor-text select-text text-[var(--text)] ${props.item.card.kind === 'approval' ? 'whitespace-pre-wrap break-words' : ''}`}>{props.item.card.body}</p></Show>
       }>
-        <p class="mt-1 select-text">Access <b>{workspaceLabel(props.card.workspace_id)}</b>?</p>
+        <p class="mt-1 cursor-text select-text">Access <b>{(remote() && props.item.card.workspace_label) || workspaceLabel(props.item.card.workspace_id)}</b>?</p>
       </Show>
-      <Show when={props.card.meta}><p class="mt-0.5 select-text text-[11.5px] text-[var(--text-subtle)]">{props.card.meta}</p></Show>
+      <Show when={props.item.card.meta}><p class="mt-0.5 cursor-text select-text text-[11.5px] text-[var(--text-subtle)]">{props.item.card.meta}</p></Show>
+      <Show when={props.item.stale}><p class="mt-1 cursor-text text-[12px] text-[var(--warning)] select-text" role="status">{props.item.host_label ? `Can't reach ${props.item.host_label}.` : 'Reconnecting.'} This may be out of date.</p></Show>
       <div class="mt-2 flex flex-wrap gap-1.5">
         <Switch>
-          <Match when={props.card.kind === 'approval'}>
-            <Show when={!props.card.cut}>
-              <button type="button" class={PRIMARY} disabled={action.busy() || !canAnswer()} title={canAnswer() ? undefined : 'Open the chat to answer'} onClick={() => approve('approve')}>Approve</button>
+          {/* A paired machine only takes tool approvals from here. */}
+          <Match when={remote() && props.item.card.kind !== 'approval'}>
+            <button type="button" class={BUTTON} onClick={() => store.setNotice(`Open Verde on ${props.item.host_label} to answer.`)}>Open on host</button>
+          </Match>
+          <Match when={props.item.card.kind === 'approval'}>
+            <Show when={!props.item.card.cut}>
+              <button type="button" class={PRIMARY} disabled={blocked() || !canAnswer()} title={canAnswer() ? undefined : 'Open the chat to answer'} onClick={() => approve('approve')}>Approve</button>
             </Show>
-            <button type="button" class={DANGER} disabled={action.busy() || !canAnswer()} onClick={() => approve('deny')}>Deny</button>
-            <button type="button" class={BUTTON} onClick={openChat}>Open</button>
+            <button type="button" class={DANGER} disabled={blocked() || !canAnswer()} onClick={() => approve('deny')}>Deny</button>
+            <button type="button" class={BUTTON} onClick={openChat}>Open chat</button>
           </Match>
-          <Match when={props.card.kind === 'workspace_request'}>
-            <button type="button" class={PRIMARY} disabled={action.busy()} onClick={() => void action.run(() => resolveAccess(call, props.card.companion_id, props.card.request_id, 'allow_once'), 'Could not answer').then(done)}>Allow once</button>
-            <button type="button" class={BUTTON} disabled={action.busy()} onClick={() => void action.run(() => resolveAccess(call, props.card.companion_id, props.card.request_id, 'add'), 'Could not answer').then(done)}>Add to {name()}'s workspaces</button>
-            <button type="button" class={DANGER} disabled={action.busy()} onClick={() => void action.run(() => resolveAccess(call, props.card.companion_id, props.card.request_id, 'deny'), 'Could not answer').then(done)}>Deny</button>
+          <Match when={props.item.card.kind === 'workspace_request'}>
+            <button type="button" class={PRIMARY} disabled={blocked()} onClick={() => void action.run(() => resolveAccess(call, props.item.card.companion_id, props.item.card.request_id, 'allow_once'), 'Could not answer').then(done)}>Allow once</button>
+            <button type="button" class={BUTTON} disabled={blocked()} onClick={() => void action.run(() => resolveAccess(call, props.item.card.companion_id, props.item.card.request_id, 'add'), 'Could not answer').then(done)}>Add to {name()}'s workspaces</button>
+            <button type="button" class={DANGER} disabled={blocked()} onClick={() => void action.run(() => resolveAccess(call, props.item.card.companion_id, props.item.card.request_id, 'deny'), 'Could not answer').then(done)}>Deny</button>
           </Match>
-          <Match when={props.card.kind === 'routine_proposal'}>
-            <button type="button" class={PRIMARY} disabled={action.busy()} onClick={() => void action.run(() => resolveRoutine(call, props.card.companion_id, props.card.schedule_id, true), 'Could not answer').then(done)}>Approve</button>
-            <button type="button" class={DANGER} disabled={action.busy()} onClick={() => void action.run(() => resolveRoutine(call, props.card.companion_id, props.card.schedule_id, false), 'Could not answer').then(done)}>Deny</button>
+          <Match when={props.item.card.kind === 'routine_proposal'}>
+            <button type="button" class={PRIMARY} disabled={blocked()} onClick={() => void action.run(() => resolveRoutine(call, props.item.card.companion_id, props.item.card.schedule_id, true), 'Could not answer').then(done)}>Approve</button>
+            <button type="button" class={DANGER} disabled={blocked()} onClick={() => void action.run(() => resolveRoutine(call, props.item.card.companion_id, props.item.card.schedule_id, false), 'Could not answer').then(done)}>Deny</button>
           </Match>
-          <Match when={props.card.kind === 'self_change'}>
-            <button type="button" class={PRIMARY} disabled={action.busy()} onClick={() => void action.run(() => resolveSelfChange(call, props.card.companion_id, props.card.request_id || props.card.key, true), 'Could not answer').then(done)}>Approve</button>
-            <button type="button" class={DANGER} disabled={action.busy()} onClick={() => void action.run(() => resolveSelfChange(call, props.card.companion_id, props.card.request_id || props.card.key, false), 'Could not answer').then(done)}>Deny</button>
+          <Match when={props.item.card.kind === 'self_change'}>
+            <button type="button" class={PRIMARY} disabled={blocked()} onClick={() => void action.run(() => resolveSelfChange(call, props.item.card.companion_id, props.item.card.request_id || props.item.card.key, true), 'Could not answer').then(done)}>Approve</button>
+            <button type="button" class={DANGER} disabled={blocked()} onClick={() => void action.run(() => resolveSelfChange(call, props.item.card.companion_id, props.item.card.request_id || props.item.card.key, false), 'Could not answer').then(done)}>Deny</button>
           </Match>
-          <Match when={props.card.kind === 'decision'}>
-            <Show when={props.card.workspace_id && props.card.thread_id} fallback={
-              <button type="button" class={PRIMARY} onClick={() => { if (props.card.companion_id) void companion.select(props.card.companion_id); companion.openMain('companion') }}>Reply</button>
+          <Match when={props.item.card.kind === 'decision'}>
+            <Show when={props.item.card.workspace_id && props.item.card.thread_id} fallback={
+              <button type="button" class={PRIMARY} onClick={() => { if (props.item.card.companion_id) void companion.select(props.item.card.companion_id); companion.openMain('companion') }}>Reply</button>
             }>
               <button type="button" class={PRIMARY} onClick={openChat}>Open</button>
             </Show>
-            <button type="button" class={BUTTON} disabled={action.busy()} onClick={() => void action.run(() => updateDecision(call, props.card.companion_id, props.card.decision_id || props.card.key, 'snooze', 2 * 60 * 60 * 1000), 'Could not snooze').then(done)}>Snooze 2h</button>
-            <button type="button" class={DANGER} disabled={action.busy()} onClick={() => void action.run(() => updateDecision(call, props.card.companion_id, props.card.decision_id || props.card.key, 'dismiss'), 'Could not dismiss').then(done)}>Dismiss</button>
+            <button type="button" class={BUTTON} disabled={blocked()} onClick={() => void action.run(() => updateDecision(call, props.item.card.companion_id, props.item.card.decision_id || props.item.card.key, 'snooze', 2 * 60 * 60 * 1000), 'Could not snooze').then(done)}>Snooze 2h</button>
+            <button type="button" class={DANGER} disabled={blocked()} onClick={() => void action.run(() => updateDecision(call, props.item.card.companion_id, props.item.card.decision_id || props.item.card.key, 'dismiss'), 'Could not dismiss').then(done)}>Dismiss</button>
           </Match>
         </Switch>
       </div>
@@ -882,32 +895,70 @@ function NeedsCardView(props: { card: NeedsCard; onChanged: () => void; showOwne
   )
 }
 
-/// The sidebar's "Needs you": every companion's cards plus other approvals.
+/// Everything that waits for the user, on this machine and the paired ones.
+/// Opening it changes nothing: each card is answered by its own controls.
 function NeedsYouView() {
-  void questions.refresh()
-  const [needs, { refetch }] = createResource(
-    () => (store.connected() ? { rev: store.companionsRevision(), approvals: store.needsYou().length } : null),
-    () => fetchNeeds(call),
-  )
-  const cards = createMemo(() => {
-    const result = needs()
-    const daemon = visibleNeeds(result?.status === 'ok' ? result.value : [], questions.supported() === true)
-    const approvals = approvalCards(() => true).filter((card) =>
-      !daemon.some((other) => other.kind === 'approval' && other.thread_id === card.thread_id && other.workspace_id === card.workspace_id))
-    return [...daemon, ...approvals]
+  needs.refresh()
+  let list: HTMLDivElement | undefined
+  let title: HTMLHeadingElement | undefined
+  const inbox = needs.inbox
+  const elsewhere = () => inbox().on_host.length > 0
+  // From a cue's Answer: bring the card into view and start there.
+  createEffect(() => {
+    const target = needs.target()
+    if (!target || !inbox().questions.some((item) => item.key === target.key)) return
+    const card = [...(list?.querySelectorAll<HTMLElement>('[data-question-key]') ?? [])].find((node) => node.dataset.questionKey === target.key)
+    if (!card) return
+    needs.clearTarget()
+    card.scrollIntoView({ block: 'start' })
+    card.focus({ preventScroll: true })
   })
+  // The effect above clears the target, so remember that there was one.
+  const aimed = needs.target() !== null
+  onMount(() => { if (!aimed && !document.activeElement?.closest('textarea, input')) title?.focus({ preventScroll: true }) })
+  const close = () => {
+    companion.closeMain()
+    queueMicrotask(() => [...document.querySelectorAll<HTMLElement>('[data-needs-you-button]')].find((node) => node.offsetParent)?.focus())
+  }
   return (
-    <div class="flex min-h-0 flex-1 flex-col">
+    <div
+      class="flex min-h-0 flex-1 flex-col"
+      onKeyDown={(event) => {
+        // An open confirmation takes Escape first, and a draft is never dropped.
+        if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return
+        event.preventDefault()
+        event.stopPropagation()
+        close()
+      }}
+    >
       <header class="flex shrink-0 items-center gap-2 border-b border-[var(--border-muted)] bg-[var(--panel)] px-4 py-3">
-        <span class="h-2.5 w-2.5 rounded-full bg-[var(--warning)]" aria-hidden="true" />
-        <h1 class="flex-1 text-[16px] font-semibold">Needs you</h1>
-        <button type="button" class="grid h-8 w-8 place-items-center rounded-[7px] text-[var(--text-subtle)] hover:bg-[var(--accent-hover)] hover:text-[var(--text)]" aria-label="Close" onClick={() => companion.closeMain()}>
+        <Icon name="inbox" class={`h-4 w-4 ${needs.total() > 0 ? 'text-[var(--warning)]' : 'text-[var(--text-subtle)]'}`} />
+        <h1 ref={(node) => { title = node }} tabindex={-1} class="flex-1 text-[16px] font-semibold">Needs you</h1>
+        <button type="button" class="grid h-8 w-8 place-items-center rounded-[7px] text-[var(--text-subtle)] hover:bg-[var(--accent-hover)] hover:text-[var(--text)]" aria-label="Close" onClick={close}>
           <Icon name="close" class="h-4 w-4" />
         </button>
       </header>
       <div class="min-h-0 flex-1 overflow-y-auto p-4 scrollbar-thin">
-        <div class="mx-auto max-w-[720px]">
-          <NeedsList questions={questions.cards()} cards={cards()} unsupported={needs()?.status === 'unsupported'} onChanged={() => { void refetch(); void companion.refresh() }} showOwner />
+        <div ref={(node) => { list = node }} class="mx-auto flex max-w-[720px] flex-col gap-2">
+          <NeedsList inbox={inbox()} elsewhere={elsewhere()} showOwner />
+          <For each={inbox().on_host}>
+            {(host) => (
+              <section class="flex flex-wrap items-center gap-2 rounded-[10px] border border-[var(--border-muted)] p-3 text-[13px]" aria-label={`Needs you on ${host.host_label}`}>
+                <p class="min-w-0 flex-1 cursor-text select-text">
+                  {host.count === 1 ? '1 thing needs you' : `${host.count} things need you`} on {host.host_label}.
+                  <span class="block text-[12px] text-[var(--text-muted)]">Its Verde is too old to answer from here.</span>
+                </p>
+                <button type="button" class={BUTTON} onClick={() => store.setNotice(`Open Verde on ${host.host_label} to answer.`)}>Open on host</button>
+              </section>
+            )}
+          </For>
+          <For each={inbox().unreachable}>
+            {(host) => (
+              <p class="cursor-text text-[12px] text-[var(--text-muted)] select-text" role="status">
+                {host.remote ? `Can't reach ${host.host_label} right now. Anything new there is missing here.` : 'Reconnecting. This list may be out of date.'}
+              </p>
+            )}
+          </For>
         </div>
       </div>
     </div>

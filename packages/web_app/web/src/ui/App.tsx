@@ -16,6 +16,7 @@ import { CompanionDock, CompanionHost } from './Companion'
 import { CompanionsHere } from './CompanionChatBits'
 import { CompanionMainArea } from './CompanionMain'
 import { companion } from '../lib/companion_state'
+import { NeedsYouButton, NeedsYouCue } from './NeedsYou'
 import { PrefixBar } from './PrefixBar'
 import { PaneActionsButton, Sidebar } from './Sidebar'
 import { WorkspaceCanvas } from './WorkspaceCanvas'
@@ -123,6 +124,7 @@ export function App() {
             }} />
           </Show>
           <SidePanelSheetButton />
+          <NeedsYouButton variant="icon" />
           <CompanionDock variant="icon" />
           <Show
             when={(focused()?.kind === 'chat' || focused()?.kind === 'terminal') ? focused() : undefined}
@@ -150,6 +152,7 @@ export function App() {
           >
             <Icon name="expand" class="h-4 w-4" />
           </button>
+          <NeedsYouButton variant="floating" />
           <CompanionDock variant="floating" />
         </Show>
         <SidePanelSheet />
@@ -168,6 +171,7 @@ export function App() {
       <DesktopViewer />
       <GitChangesLayer />
       <CompanionHost />
+      <NeedsYouCue />
       <NoticeToast />
     </div>
   )
@@ -183,6 +187,8 @@ function NoticeToast() {
     store.paletteOpen() || store.settingsOpen() || store.workspaceDialogOpen() || historyOpen() || fileViewerOpen() || workspaceFileViewerOpen() ||
     store.issues.pickerWorkspace() !== null
   const composerShows = () => {
+    // The inbox has no composer, and says there why an answer did not go through.
+    if (companion.mainView() === 'needs') return false
     const pane = store.focusedPane()
     return pane?.kind === 'chat' && !isSubagentThreadId(pane.thread_id)
   }

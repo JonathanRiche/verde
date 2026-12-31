@@ -1,4 +1,5 @@
 import type { CrewExchange } from './crew_exchange'
+import type { SystemEvent } from './delegation_event'
 import type { MessageSender } from './message_sender'
 import type { Reaction } from './reactions'
 import type { SkillUse } from './skill_uses'
@@ -38,6 +39,8 @@ export interface Message {
   reactions?: Reaction[]
   /// Skills this tool row opened, decided by the daemon; absent means none.
   skill_uses?: SkillUse[]
+  /// Set on rows Verde wrote itself; see `delegation_event.ts`.
+  system_event?: SystemEvent | null
 }
 
 export type FollowupKind = 'queue' | 'steer'

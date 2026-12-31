@@ -3,6 +3,7 @@
 /// is left is said to the human. Only the daemon decides; nothing here reads
 /// message wording.
 
+import { supersededDelegations } from './delegation_event'
 import type { Message } from './types'
 
 export interface CrewExchange {
@@ -74,7 +75,14 @@ function inLiveExchange(message: Message, live: LiveExchange): boolean {
 export function groupExchanges(messages: Message[], live: LiveExchange | null): Array<Message | ExchangeGroup> {
   const out: Array<Message | ExchangeGroup> = []
   const groups = new Map<string, ExchangeGroup>()
+  // A decision handed over twice keeps only its newest line.
+  const superseded = supersededDelegations(messages)
   for (const message of messages) {
+    // The user's own handover to the companion is not part of crew chatter.
+    if (message.system_event) {
+      if (!superseded.has(message.message_id)) out.push(message)
+      continue
+    }
     const liveRow = !message.crew_exchange && live !== null && inLiveExchange(message, live)
     const exchange = message.crew_exchange ?? (liveRow ? live!.exchange : null)
     if (!exchange) {

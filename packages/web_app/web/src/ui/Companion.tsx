@@ -12,7 +12,8 @@ import {
 import { registerCompanionOpener } from '../lib/companion_nav'
 import { call, companion } from '../lib/companion_state'
 import type { ChatHost } from '../lib/connections'
-import { questions } from '../lib/question_state'
+import { needs as needsYou } from '../lib/needs_state'
+import { countBadge } from '../lib/needs_you'
 import { companionPrefs } from '../lib/companion_prefs'
 import {
   COLOR_SWATCHES, COMPANION_LOOKS, CUBBY_SHAPES, DEFAULT_LOOK, DEFAULT_SHAPE, LOOK_LABELS, SHAPE_LABELS,
@@ -22,7 +23,7 @@ import { composerAskKeyLabel, composerAskShortcut, composerEnterShouldSubmit } f
 import { modelOptionsFor } from '../lib/models'
 import { store } from '../lib/store'
 import type { LivePane, Message } from '../lib/types'
-import { needsYouTotal, showNeedsYouRow, workspacesWorkingIn } from '../lib/companion_r2'
+import { workspacesWorkingIn } from '../lib/companion_r2'
 import type { CompanionState } from '../lib/companionLooks'
 import { useStartedBy } from './CompanionChatBits'
 import { providerLabel } from '../lib/web_actions'
@@ -45,7 +46,7 @@ const CONVERSATION_WINDOW = 50
 
 /// Machine-wide presence derived from real state only.
 function usePresence() {
-  const needs = () => store.needsYou().length
+  const needs = () => needsYou.total()
   const running = () => store.runningChatCount()
   return {
     needs,
@@ -104,7 +105,7 @@ export function CompanionDock(props: { variant: 'sidebar' | 'floating' | 'icon' 
   const badge = () => (
     <Show when={presence.needs() > 0}>
       <span class="grid h-[18px] min-w-[18px] place-items-center rounded-full bg-[var(--warning)] px-1 text-[10px] font-semibold text-black" aria-hidden="true">
-        {presence.needs()}
+        {countBadge(presence.needs())}
       </span>
     </Show>
   )
@@ -130,7 +131,7 @@ export function CompanionDock(props: { variant: 'sidebar' | 'floating' | 'icon' 
           type="button"
           class={`flex min-w-0 items-center gap-2.5 rounded-[10px] border border-[var(--border-muted)] text-left hover:bg-[var(--accent-hover)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] ${
             props.variant === 'floating'
-              ? 'absolute bottom-3 left-14 z-20 hidden max-w-[16rem] bg-[var(--panel)] py-1.5 pr-3 pl-2 shadow-[0_6px_20px_rgba(0,0,0,0.35)] lg:flex'
+              ? 'absolute bottom-3 left-[6.25rem] z-20 hidden max-w-[16rem] bg-[var(--panel)] py-1.5 pr-3 pl-2 shadow-[0_6px_20px_rgba(0,0,0,0.35)] lg:flex'
               : 'w-full bg-[var(--panel-alt)] px-2.5 py-2'
           }`}
           aria-label={label()}
@@ -155,10 +156,13 @@ export function CompanionDock(props: { variant: 'sidebar' | 'floating' | 'icon' 
   )
 }
 
+/// Its cards plus its open question forms, which the daemon counts apart.
+const waiting = (row: Companion) => row.needs_you + row.questions_open
+
 /// Per-companion avatar state for lists: needs you, live crew, or idle.
 export function companionRowState(row: Companion): CompanionState {
   if (!store.connected()) return 'blocked'
-  if (row.needs_you > 0) return 'waiting'
+  if (waiting(row) > 0) return 'waiting'
   return workspacesWorkingIn(companion.crewIndex(), row.id).length > 0 ? 'working' : 'idle'
 }
 
@@ -169,9 +173,7 @@ const [sectionOpen, setSectionOpen] = createSignal(true)
 /// row of its own. Hidden with the "Show Companions in sidebar" pref.
 export function CompanionsSidebarSection() {
   const companions = () => companion.companions()
-  // Open questions include human decisions (also counted in a companion's
-  // `needs_you`), so take the larger total rather than double-counting.
-  const needsTotal = () => Math.max(needsYouTotal(store.needsYou().length, companions()), store.needsYou().length + questions.cards().length)
+  const needsTotal = () => needsYou.total()
   const selected = (id: string) => companion.mainView() === 'companion' && companion.active()?.id === id
   const go = (run: () => void) => {
     store.setDrawerOpen(false)
@@ -179,18 +181,18 @@ export function CompanionsSidebarSection() {
   }
   return (
     <div class="companion-ui">
-      <Show when={showNeedsYouRow(needsTotal())}>
+      <Show when={needsTotal() > 0}>
         <button
           type="button"
           class={`mb-1.5 flex h-10 w-full min-w-0 items-center gap-2.5 rounded-[7px] px-2 text-left lg:h-[32px] ${
             companion.mainView() === 'needs' ? 'bg-[var(--accent-row)]' : 'hover:bg-[var(--accent-hover)]'
           }`}
           aria-label={`Needs you: ${needsTotal()}`}
-          onClick={() => go(() => void companion.openMain('needs'))}
+          onClick={() => needsYou.open()}
         >
           <span class="h-2 w-2 shrink-0 rounded-full bg-[var(--warning)]" aria-hidden="true" />
           <span class="min-w-0 flex-1 truncate text-[14px] font-semibold text-[var(--text)] lg:text-[13px]">Needs you</span>
-          <span class="grid h-[18px] min-w-[18px] place-items-center rounded-full bg-[var(--warning)] px-1 text-[10px] font-semibold text-black" aria-hidden="true">{needsTotal()}</span>
+          <span class="grid h-[18px] min-w-[18px] place-items-center rounded-full bg-[var(--warning)] px-1 text-[10px] font-semibold text-black" aria-hidden="true">{countBadge(needsTotal())}</span>
         </button>
       </Show>
 
@@ -243,7 +245,7 @@ export function CompanionsSidebarSection() {
                           selected(row.id) ? 'bg-[var(--accent-row)]' : 'hover:bg-[var(--accent-hover)]'
                         }`}
                         aria-current={selected(row.id) ? 'page' : undefined}
-                        aria-label={`${row.name}${row.lead ? ', lead' : ''}${row.needs_you > 0 ? `, ${row.needs_you} need you` : ws() > 0 ? `, working in ${ws()} workspaces` : ', idle'}`}
+                        aria-label={`${row.name}${row.lead ? ', lead' : ''}${waiting(row) > 0 ? `, ${waiting(row)} need you` : ws() > 0 ? `, working in ${ws()} workspaces` : ', idle'}`}
                         onClick={() => go(() => void companion.openMain('companion', row.id))}
                       >
                         <CompanionAvatar look={row.look} shape={row.shape} color={row.color} state={companionRowState(row)} class="h-6 w-6" decorations={false} />
@@ -252,10 +254,10 @@ export function CompanionsSidebarSection() {
                           <Show when={row.lead}><span class="ml-1 text-[var(--text-subtle)]" aria-hidden="true">★</span></Show>
                         </span>
                         <Show
-                          when={row.needs_you > 0}
+                          when={waiting(row) > 0}
                           fallback={<span class={`shrink-0 text-[11.5px] ${row.setup_state === 'pending' ? 'text-[var(--accent)]' : 'text-[var(--text-subtle)]'}`} title={row.setup_state === 'pending' ? `Setting up · ${row.name} is getting to know you` : undefined}>{row.setup_state === 'pending' ? 'setting up' : ws() > 0 ? `${ws()} ws` : 'idle'}</span>}
                         >
-                          <span class="grid h-[18px] min-w-[18px] place-items-center rounded-full bg-[var(--warning)] px-1 text-[10px] font-semibold text-black" aria-hidden="true">{row.needs_you}</span>
+                          <span class="grid h-[18px] min-w-[18px] place-items-center rounded-full bg-[var(--warning)] px-1 text-[10px] font-semibold text-black" aria-hidden="true">{waiting(row)}</span>
                         </Show>
                       </button>
                     </li>

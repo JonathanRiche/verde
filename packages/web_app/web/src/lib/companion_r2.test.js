@@ -236,15 +236,6 @@ describe('Revision R5: onboarding and self tools', () => {
   })
 })
 
-test('sidebar Needs you row: shown only with a count', async () => {
-  const { needsYouTotal, showNeedsYouRow } = await import('./companion_r2')
-  expect(needsYouTotal(0, [{ needs_you: 0 }])).toBe(0)
-  expect(showNeedsYouRow(needsYouTotal(0, []))).toBe(false)
-  expect(needsYouTotal(1, [{ needs_you: 2 }, { needs_you: 1 }])).toBe(3)
-  expect(needsYouTotal(4, [{ needs_you: 1 }])).toBe(4)
-  expect(showNeedsYouRow(3)).toBe(true)
-})
-
 describe('companion skills', () => {
   test('parses skill list, opened skill, write/remove results, and problem labels', () => {
     const parsed = parseSkills({

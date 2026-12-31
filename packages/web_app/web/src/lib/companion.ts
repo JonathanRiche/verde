@@ -113,6 +113,8 @@ export interface Companion {
   /// Pending needs-you cards for this companion (approvals on its thread and
   /// crew, routine proposals and workspace requests).
   needs_you: number
+  /// Open question forms, which `needs_you` leaves out; 0 on older daemons.
+  questions_open: number
   /// "May create routines freely" (skip the proposal step).
   routines_freely: boolean
   /// First-run onboarding (Revision R5): 'pending' until the companion calls
@@ -220,6 +222,7 @@ export function parseCompanion(raw: unknown): Companion | null {
     sort_index: int(row.sort_index),
     lead: row.lead === true,
     needs_you: Math.max(0, int(row.needs_you)),
+    questions_open: Math.max(0, int(row.questions_open)),
     routines_freely: row.routines_freely === true,
     setup_state: row.setup_state === 'pending' ? 'pending' : 'done',
     created_at_ms: int(row.created_at_ms),

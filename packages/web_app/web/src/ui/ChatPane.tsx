@@ -28,6 +28,7 @@ import { UsageCard } from './UsageCard'
 import { parseUsageSummary } from '../lib/usage'
 import { interleaveByTime, parseAsk } from '../lib/companion_r2'
 import { groupExchanges, isExchangeGroup, type ExchangeGroup } from '../lib/crew_exchange'
+import { delegationEvent } from '../lib/delegation_event'
 import { attributeRow } from '../lib/message_sender'
 import { annotationTargets, liveTurnPrefix } from '../lib/transcript_anchor'
 import { cardKey, cardOpen, cardRowId, groupCardKey, setCardOpen } from '../lib/opened_cards'
@@ -36,6 +37,7 @@ import { Reactable } from './Reactions'
 import { companion } from '../lib/companion_state'
 import { AskedChips, StartedBy } from './CompanionChatBits'
 import { CrewExchangeRow } from './CrewExchangeRow'
+import { DelegationEventRow } from './DelegationEventRow'
 import { RoutineEventRow } from './RoutineEventRow'
 import { SkillUseChips } from './SkillUseChips'
 import { toolDenied } from '../lib/tool_labels'
@@ -641,7 +643,7 @@ function isShellLikeBody(body: string): boolean {
 }
 
 function isCommandCardRow(message: Message): boolean {
-  if (message.role !== 'system') return false
+  if (message.role !== 'system' || message.system_event) return false
   if (message.tool_call_kind === 'subagent' || message.author === 'Subagent') return true
   if (message.tool_call_kind && message.tool_call_kind !== 'think') return true
   return (
@@ -1027,6 +1029,7 @@ function parseDiffSummary(body: string): DiffFileEntry[] | null {
 }
 
 export function transcriptSearchBody(message: Message): string {
+  if (delegationEvent(message)) return visibleSearchText(message)
   if (isDiffSummaryRow(message)) {
     return (parseDiffSummary(message.body) ?? []).map(file => file.path + '\n' + file.patch).join('\n')
   }
@@ -1165,6 +1168,9 @@ function MarkdownBody(props: { html: string; highlight: boolean }) {
 
 /// `agentName` names the chat behind an agent-sent prompt when it is known.
 export function TranscriptRow(props: { message: Message; pane: LivePane; agentName?: string }) {
+  // Before anything reads the author or the text: these are not the user's words.
+  const event = delegationEvent(props.message)
+  if (event) return <DelegationEventRow event={event} pane={props.pane} />
   if (props.message.message_id.endsWith('-stream')) {
     return <WorkingRow message={props.message} />
   }

@@ -13,6 +13,7 @@ import {
   type WebKeybindConfig,
 } from './keybinds'
 import { parseCrewExchange, type LiveExchange } from './crew_exchange'
+import { delegationEvent, withDelegationEvent } from './delegation_event'
 import { parseSender, tailUserRow } from './message_sender'
 import { parseReactions, type Reaction } from './reactions'
 import { parseSkillUses, updatedSkillUses } from './skill_uses'
@@ -394,7 +395,8 @@ function sameMessage(a: Message, b: Message): boolean {
     a.body === b.body &&
     JSON.stringify(a.images ?? []) === JSON.stringify(b.images ?? []) &&
     JSON.stringify(a.files ?? []) === JSON.stringify(b.files ?? []) &&
-    JSON.stringify(a.skill_uses ?? []) === JSON.stringify(b.skill_uses ?? [])
+    JSON.stringify(a.skill_uses ?? []) === JSON.stringify(b.skill_uses ?? []) &&
+    JSON.stringify(a.system_event ?? null) === JSON.stringify(b.system_event ?? null)
   )
 }
 
@@ -724,7 +726,7 @@ export function mapTranscriptRows(raw: unknown, fallbackId: string): Message[] {
     const images = transcriptAttachments(record)
     const files = transcriptFiles(record)
     const skill_uses = parseSkillUses(record.skill_uses)
-    return {
+    return withDelegationEvent({
       message_id: typeof record.message_id === 'string' && record.message_id.length > 0 ? record.message_id : `${fallbackId}-${record.sort_index ?? index}`,
       sort_index: typeof record.sort_index === 'number' ? record.sort_index : undefined,
       role: String(record.role ?? 'assistant'),
@@ -740,7 +742,7 @@ export function mapTranscriptRows(raw: unknown, fallbackId: string): Message[] {
       ...(parseCrewExchange(record.crew_exchange) ? { crew_exchange: parseCrewExchange(record.crew_exchange) } : {}),
       ...(Array.isArray(record.reactions) && record.reactions.length > 0 ? { reactions: parseReactions(record.reactions) } : {}),
       ...(skill_uses.length > 0 ? { skill_uses } : {}),
-    }
+    } as Message, record.system_event)
   })
 }
 
@@ -2889,11 +2891,15 @@ export function createAppStore() {
     if (kind === 'steer') {
       flushStreamPart(tail)
       const message_id = typeof payload.message_id === 'string' ? payload.message_id : `${tail.turn_id}-steer-${payload.steer_id}`
-      if (!tail.parts.some((row) => row.message_id === message_id)) tail.parts.push({
+      // Only the stored form of the ID tells Verde's own steer from a person's.
+      const event = payload.system_event ?? delegationEvent({
+        message_id: `turn:${tail.turn_id}:steer:${payload.steer_id}`, body: typeof payload.body === 'string' ? payload.body : '',
+      })
+      if (!tail.parts.some((row) => row.message_id === message_id)) tail.parts.push(withDelegationEvent({
         message_id, role: 'user', author: 'You', body: typeof payload.body === 'string' ? payload.body : '',
         images: Array.isArray(payload.images) ? payload.images as Attachment[] : [],
         ...(parseSender(payload.sender) ? { sender: parseSender(payload.sender) } : {}),
-      })
+      }, event))
       return
     }
     if (kind === 'assistant_delta') {
@@ -3071,6 +3077,7 @@ export function createAppStore() {
         user_prompt?: string
         user_sender?: unknown
         user_author?: string
+        system_event?: unknown
         crew_exchange?: unknown
         quiet?: boolean
       }>(response)
@@ -3558,7 +3565,7 @@ export function createAppStore() {
     let overlay = overlays()[key]
     // The tail's prompt row yields to its committed copy.
     const live_user = overlay?.[0]
-    if (live_user?.role === 'user') {
+    if (live_user && (live_user.role === 'user' || live_user.system_event)) {
       for (let index = committed.length - 1; index >= 0; index--) {
         if (committed[index].message_id === live_user.message_id) { overlay = overlay!.slice(1); break }
       }

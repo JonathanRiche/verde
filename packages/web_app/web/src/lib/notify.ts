@@ -65,6 +65,25 @@ export const notifications = {
   },
 }
 
+/// Marks the notification of a new question; a click opens the inbox.
+export const NEEDS_YOU_KEY = 'needs-you'
+
+/// A system notification for new questions. `text` is null while the page is
+/// hidden: a lock screen or a shared desktop must not show what was asked.
+export async function notifyNeedsYou(text: string | null, open: () => void) {
+  if (!enabled() || permissionNow() !== 'granted') return
+  const title = text === null ? 'Verde needs you' : text
+  const options: NotificationOptions = { tag: `verde:${NEEDS_YOU_KEY}`, data: { key: NEEDS_YOU_KEY }, icon: '/icons/icon-192.png' }
+  try {
+    const registration = await navigator.serviceWorker?.getRegistration()
+    if (registration) {
+      try { await registration.showNotification(title, options); return } catch { /* Try the window API. */ }
+    }
+    const notification = new Notification(title, options)
+    notification.onclick = () => { window.focus(); open(); notification.close() }
+  } catch { /* Unsupported/blocked notifications must not interrupt chat. */ }
+}
+
 export function watchNotifications(input: {
   panes: () => Record<string, LivePane[]>
   workspaces: () => Workspace[]

@@ -311,6 +311,10 @@ export interface NeedsCard {
   pane_only?: boolean
   /// Set only when the card's chat lives on another machine.
   host?: ChatHost | null
+  /// 0 when the daemon does not report it.
+  created_at_ms: number
+  /// The workspace's own name, for cards from a machine this client can't list.
+  workspace_label?: string
 }
 
 const NEEDS_KINDS: readonly NeedsKind[] = ['approval', 'routine_proposal', 'workspace_request', 'self_change', 'decision']
@@ -350,16 +354,12 @@ export function parseNeedsCards(result: unknown): NeedsCard[] {
       turn_id: text(row.turn_id),
       call_id: text(row.call_id),
       host: parseChatHost(row),
+      created_at_ms: num(row.created_at_ms),
+      ...(text(row.workspace_label) ? { workspace_label: text(row.workspace_label) } : {}),
     })
   }
   return out
 }
-
-/// With structured questions (`chat.questions.v1`) the daemon projects each
-/// human decision into `chat.question.list`, so its legacy `decision` card
-/// would be a duplicate (Android `visibleCard`, iOS Needs you).
-export const visibleNeeds = (cards: readonly NeedsCard[], structured: boolean): NeedsCard[] =>
-  cards.filter((card) => !(structured && card.kind === 'decision'))
 
 export const fetchNeeds = (call: Call, id?: string) =>
   read(call, 'companion.needs_you.list', id ? { id } : {}, parseNeedsCards)
@@ -1138,14 +1138,3 @@ export function selfToolChip(message: { role: string; author: string; body: stri
 
 export const resolveSelfChange = (call: Call, id: string, request_id: string, approve: boolean) =>
   write(call, 'companion.self_change.resolve', { id, request_id, approve }, 'Could not answer the request')
-
-// ---- Sidebar "Needs you" row ----------------------------------------------------------
-
-/// The sidebar total: approvals the web sees, or the companions' own counts,
-/// whichever is larger (approvals on companion crew are in both).
-export function needsYouTotal(approvals: number, companions: ReadonlyArray<{ needs_you: number }>): number {
-  return Math.max(approvals, companions.reduce((sum, row) => sum + Math.max(0, row.needs_you), 0))
-}
-
-/// The row only exists while something needs the user (no space or tab stop at 0).
-export const showNeedsYouRow = (total: number) => total > 0

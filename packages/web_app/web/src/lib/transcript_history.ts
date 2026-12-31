@@ -47,6 +47,7 @@ export function mergeTranscriptPage(existing: Message[], page: Message[], before
       JSON.stringify(cached.sender ?? null) === JSON.stringify(row.sender ?? null) &&
       JSON.stringify(cached.crew_exchange ?? null) === JSON.stringify(row.crew_exchange ?? null) &&
       JSON.stringify(cached.reactions ?? []) === JSON.stringify(row.reactions ?? []) &&
+      JSON.stringify(cached.system_event ?? null) === JSON.stringify(row.system_event ?? null) &&
       JSON.stringify(cached.skill_uses ?? []) === JSON.stringify(row.skill_uses ?? []) ? cached : row
   })
   return [...existing.slice(0, index).filter(row => !ids.has(row.message_id)), ...rows, ...existing.slice(index).filter(row => !ids.has(row.message_id))]

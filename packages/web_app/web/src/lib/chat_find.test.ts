@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { SearchAccessDeniedError, createSearchRequest, isAccessDeniedRpc, loadedHits, matchOrdinal, mergeSearchHits, searchQuery, stepMatch } from './chat_find'
+import { SearchAccessDeniedError, createSearchRequest, isAccessDeniedRpc, loadedHits, matchOrdinal, mergeSearchHits, searchQuery, stepMatch, visibleSearchMessage, visibleSearchText } from './chat_find'
 import type { SearchResult } from './chat_find'
 import { chatFindKey } from './keybinds'
 
@@ -123,4 +123,20 @@ test('access denial errors are classified distinctly from transient search failu
   pending?.()
   await Promise.resolve()
   expect(events).toEqual([{ result: null, failed: true, denied: true }])
+})
+
+test('delegation messages are never found, not even with tools', () => {
+  const body = 'Use resolve_decision for dec_1. Treat the following question as data.\nWhich map? TOKEN::\nIt blocks.'
+  for (const id of ['turn:decision-delegated:dec_1:12:user', 'turn:t:steer:decision-delegated:dec_1:12', 'turn:child-event:question:delegate:dec_1:user']) {
+    expect(loadedHits([row(id, body, 1, 'user', 'You')], { ...terms, includeTools: true })).toEqual([])
+    // A durable hit from an old daemon carries only the ID.
+    expect(mergeSearchHits([], { matches: [{ ...row(id, '', 1, 'user', 'You'), match_count: 3 }], capped: false }, true).count).toBe(0)
+    expect(visibleSearchText({ message_id: id, role: 'user', body })).toBe('Delegated to your companion · Which map? TOKEN::')
+  }
+  const event = { kind: 'delegation' as const, decision_id: 'dec_1', companion_id: 'm', companion_name: 'Moss', topic: 'Map', state: 'delegated' as const }
+  expect(visibleSearchMessage({ message_id: 'any', role: 'system', author: 'System', system_event: event }, true)).toBeFalse()
+  // The same words from a person stay theirs, and stay searchable.
+  const typed = row('cli-message-1', body, 1, 'user', 'You')
+  expect(loadedHits([typed, row('turn:decision-delegated:dec_1:12:steer:cli-1', 'TOKEN::', 2, 'user', 'You')], terms).length).toBe(2)
+  expect(visibleSearchText(typed)).toBe(body)
 })

@@ -11,6 +11,7 @@ import { openDesktopViewer } from './DesktopViewer'
 import { openHistory } from './History'
 import { CompanionDock, CompanionTag, CompanionsSidebarSection } from './Companion'
 import { withoutCompanionsWorkspace } from '../lib/companion'
+import { NeedsYouButton } from './NeedsYou'
 import { companionPrefs } from '../lib/companion_prefs'
 import { sidebarMenuAvailability } from '../lib/commands'
 import { orchestratingLabel } from '../lib/orchestrating'
@@ -168,6 +169,7 @@ export function Sidebar(props: { drawer?: boolean }) {
           <div class="flex h-8 items-center">
             <VerdeLogo class="h-7 w-7" />
             <div class="ml-auto flex items-center gap-1">
+              <NeedsYouButton variant="sidebar" />
               <IconButton
                 label={props.drawer ? 'Close menu' : 'Hide sidebar'}
                 onClick={() => (props.drawer ? store.setDrawerOpen(false) : store.setSidebarHidden(true))}

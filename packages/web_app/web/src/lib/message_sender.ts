@@ -8,6 +8,9 @@
 /// "(Steering from …)" or delegation trailer); the UI only ever shows the
 /// inner words.
 
+import { withDelegationEvent } from './delegation_event'
+import type { Message } from './types'
+
 export interface CompanionSender {
   kind: 'companion'
   companion_id: string
@@ -138,10 +141,16 @@ export function attributeRow(
 /// because the sending client already shows its own optimistic row. Live rows
 /// carry no timestamp.
 export function tailUserRow(
-  result: { user_message_id?: unknown; user_prompt?: unknown; user_sender?: unknown; user_author?: unknown } | null | undefined,
+  result: { user_message_id?: unknown; user_prompt?: unknown; user_sender?: unknown; user_author?: unknown; system_event?: unknown } | null | undefined,
   turn_id: string,
-): { message_id: string; role: 'user'; author: string; body: string; sender?: MessageSender } | null {
-  if (!result || typeof result.user_prompt !== 'string') return null
+): Message | null {
+  if (!result) return null
+  // A delegation's prompt is Verde's: new daemons mark it and send no text.
+  const prompt = typeof result.user_prompt === 'string' ? result.user_prompt : ''
+  const stored_id = typeof result.user_message_id === 'string' && result.user_message_id ? result.user_message_id : `turn:${turn_id}:user`
+  const delegated = withDelegationEvent<Message>({ message_id: stored_id, role: 'user', author: '', body: prompt }, result.system_event)
+  if (delegated.system_event) return delegated
+  if (typeof result.user_prompt !== 'string') return null
   const sender = parseSender(result.user_sender)
   if (!sender && !isAgentAuthor(result.user_author)) return null
   const message_id = typeof result.user_message_id === 'string' && result.user_message_id ? result.user_message_id : `${turn_id}-user`

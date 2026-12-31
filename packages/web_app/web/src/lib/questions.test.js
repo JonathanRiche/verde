@@ -1,8 +1,9 @@
 import { describe, expect, test } from 'bun:test'
-import { parseNeedsCards, visibleNeeds } from './companion_r2'
+import { parseNeedsCards } from './companion_r2'
 import {
-  actionLabel, actionParams, answerSummary, belongsTo, cardAnswers, choose, companionQuestions, draftAnswer, expectedStatus,
-  initialDraft, listQuestions, offers, parseQuestionCard, parseQuestionList, sendQuestion, showPrompt, supportsQuestions,
+  actionLabel, actionParams, answerSummary, answeredLabel, belongsTo, cardKey, cardAnswers, choose, companionQuestions, draftAnswer, expectedStatus,
+  initialDraft, keepCards, listQuestions, maybeAnswered, offers, parseQuestionCard, parseQuestionList, questionPlace, rememberScope, scopeChanged, sendQuestion, showPrompt,
+  supportsDelegation, supportsQuestions,
 } from './questions'
 
 const ok = (result) => ({ id: 1, ok: true, result })
@@ -127,15 +128,76 @@ describe('question RPCs', () => {
   })
 })
 
+describe('card metadata and "Remember"', () => {
+  const offer = {
+    companion_id: 'cmp', runtime_id: 'rt', workspace_id: 'ws', workspace_label: 'Shovel Builder', decision_type: 'gameplay-defaults',
+    label: 'gameplay defaults', preview: 'Mia · Shovel Builder · gameplay defaults',
+  }
+  const full = {
+    ...decision, created_at_ms: 5, updated_at_ms: 6, origin: 'crew', decision_type: 'gameplay-defaults', escalation_reason: 'material_tradeoff',
+    quiet: true, decided_by: 'companion', remember: offer,
+    source: { workspace_id: 'ws', workspace_label: 'Shovel Builder', thread_id: 'crew', title: 'Level design' },
+  }
+
+  test('new fields parse, and an older daemon leaves them empty', () => {
+    const card = parseQuestionCard(full)
+    expect(card).toMatchObject({ created_at_ms: 5, updated_at_ms: 6, origin: 'crew', quiet: true, decided_by: 'companion', remember: offer, escalation_reason: 'material_tradeoff' })
+    expect(questionPlace(card)).toBe('Shovel Builder · Level design')
+    expect(answeredLabel(card)).toBe('Mia decided')
+    const old = parseQuestionCard(decision)
+    expect(old).toMatchObject({ created_at_ms: 0, quiet: false, remember: null, source: null, decided_by: '' })
+    expect(questionPlace(old, { workspace: 'Verde', chat: 'Plan' })).toBe('Verde · Plan')
+    expect(answeredLabel(old)).toBe('Answered')
+    // An offer the user could not read is no offer; empty runtime_id means this machine.
+    expect(parseQuestionCard({ ...decision, remember: { ...offer, preview: '' } }).remember).toBeNull()
+    expect(parseQuestionCard({ ...decision, remember: { ...offer, runtime_id: '' } }).remember).toMatchObject({ runtime_id: '', workspace_id: 'ws', decision_type: 'gameplay-defaults' })
+  })
+
+  test('remember goes out only when ticked, and only when delegating', async () => {
+    const calls = []
+    const call = async (method, params) => { calls.push(params); return ok({ ...full, status: 'delegated' }) }
+    const card = parseQuestionCard(full)
+    await sendQuestion(call, card, { action: 'delegate' })
+    await sendQuestion(call, card, { action: 'delegate', remember: rememberScope(card.remember) })
+    expect(calls).toEqual([
+      { id: 'dec', answers: [], action: 'delegate' },
+      { id: 'dec', answers: [], action: 'delegate', remember: { runtime_id: 'rt', workspace_id: 'ws', decision_type: 'gameplay-defaults' } },
+    ])
+    expect(actionParams('dec', 'dismiss', rememberScope(card.remember))).toEqual({ id: 'dec', answers: [], action: 'dismiss' })
+  })
+
+  test('a moved scope and an answered card are told apart from other failures', async () => {
+    const fail = async (code) => sendQuestion(async () => ({ id: 1, error: { code, message: 'raw' } }), parseQuestionCard(full), { action: 'delegate' }).catch((error) => error)
+    const moved = await fail('scope_changed')
+    expect(scopeChanged(moved)).toBe(true)
+    expect(moved.message).toContain('Nothing was sent')
+    expect(maybeAnswered(moved)).toBe(false)
+    expect(maybeAnswered(await fail('invalid_state'))).toBe(true)
+    expect(maybeAnswered(await fail('internal'))).toBe(false)
+  })
+
+  test('support, identity and unchanged cards', async () => {
+    expect(supportsDelegation({ runtime_capabilities: ['companion.delegation.v1'] })).toBe(true)
+    expect(supportsDelegation({ runtime_capabilities: ['chat.questions.v1'] })).toBe(false)
+    expect((await listQuestions(async () => ({ id: 1, error: { code: 'forbidden', message: 'x' } }))).status).toBe('unsupported')
+    const card = parseQuestionCard(full)
+    expect(cardKey({ ...card, runtime_id: 'other' })).not.toBe(cardKey(card))
+    const next = keepCards([card], [parseQuestionCard(full), parseQuestionCard({ ...full, id: 'new' })])
+    expect(next[0]).toBe(card)
+    expect(keepCards([card], [parseQuestionCard({ ...full, title: 'Changed' })])[0]).not.toBe(card)
+    // A paired machine's card never lands in the local companion with the same ID.
+    expect(companionQuestions([{ ...card, runtime_id: 'other' }], { id: 'cmp', thread_id: 'home' })).toEqual([])
+  })
+})
+
 describe('legacy Needs-you cards', () => {
-  test('blocked cards are dropped and decisions hide when questions are supported', () => {
+  test('blocked and budget cards are dropped', () => {
     const cards = parseNeedsCards({ cards: [
+      { kind: 'budget', id: 'b0', companion_id: 'juniper', title: 'Spent' },
       { kind: 'blocked', id: 'b1', companion_id: 'juniper', title: 'Stuck' },
       { kind: 'decision', id: 'd1', companion_id: 'juniper', title: 'Ship?' },
       { kind: 'workspace_request', id: 'w1', companion_id: 'juniper', request_id: 'r1' },
     ] })
     expect(cards.map((card) => card.kind)).toEqual(['decision', 'workspace_request'])
-    expect(visibleNeeds(cards, true).map((card) => card.kind)).toEqual(['workspace_request'])
-    expect(visibleNeeds(cards, false).map((card) => card.kind)).toEqual(['decision', 'workspace_request'])
   })
 })

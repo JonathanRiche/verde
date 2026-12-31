@@ -105,6 +105,7 @@ export function Icon(props: { name: string; class?: string }) {
     settings: 'M12 8.4a3.6 3.6 0 1 0 0 7.2 3.6 3.6 0 0 0 0-7.2z M12 4v1.6 M12 18.4V20 M5.2 6.4l1.2.9 M17.6 16.7l1.2.9 M4 12h1.6 M18.4 12H20 M5.2 17.6l1.2-.9 M17.6 7.3l1.2-.9',
     terminal: 'M5 7h14v10H5z M7.5 10l2.2 2-2.2 2 M11.5 14h4',
     chat: 'M6 7h12v8H9l-3 2.4z',
+    inbox: 'M5 13l2.4-7h9.2L19 13v5H5z M5 13h4l1.2 2h3.6l1.2-2h4',
     send: 'M12 16V8.5 M8 12l4-4 4 4',
     history: 'M7 12a5 5 0 1 0 1.4-3.4 M7 7.5V9.8h2.2',
     more: 'M7 12h.01 M12 12h.01 M17 12h.01',

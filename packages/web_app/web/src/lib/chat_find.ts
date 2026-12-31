@@ -1,3 +1,4 @@
+import { delegationEvent, delegationLabel } from './delegation_event'
 import type { Message } from './types'
 
 export const CHAT_SEARCH_CAPABILITY = 'chat.message.search.v1'
@@ -50,7 +51,10 @@ const DECISION_RESOLVED_INTROS = [
 ]
 const DECISION_RESOLVED_FOOTER = 'Continue the waiting work using this decision.'
 
-export function visibleSearchText(row: Pick<Message, 'role' | 'body'>): string {
+export function visibleSearchText(row: Pick<Message, 'role' | 'body'> & Partial<Pick<Message, 'message_id' | 'system_event'>>): string {
+  // Never the instructions behind a delegation, whoever asks for the text.
+  const event = delegationEvent({ message_id: row.message_id ?? '', body: row.body, system_event: row.system_event })
+  if (event) return delegationLabel(event)
   let body = row.body
   if (row.role === 'assistant') {
     const lines = body.split(/\r?\n/)
@@ -84,11 +88,13 @@ export function visibleSearchText(row: Pick<Message, 'role' | 'body'>): string {
   return body
 }
 
-export function visibleSearchMessage(row: Pick<Message, 'role' | 'author' | 'message_id'>, includeTools: boolean, body = ''): boolean {
+export function visibleSearchMessage(row: Pick<Message, 'role' | 'author' | 'message_id' | 'system_event'>, includeTools: boolean, body = ''): boolean {
   if (row.author.startsWith('__verde_') || (row.message_id.endsWith('-stream') && row.author === 'Thinking' && !includeTools)) return false
   if (row.role === 'assistant' && QUIET_ASSISTANT_MARKERS.has(body.trim().toLowerCase())) return false
   if (row.role === 'system' && HIDDEN_SYSTEM_AUTHORS.has(row.author)) return false
   if (!includeTools && (row.role === 'system' || row.role === 'tool')) return false
+  // Verde's own delegation messages; the hit of an old daemon has only the ID.
+  if (delegationEvent({ message_id: row.message_id, body, system_event: row.system_event })) return false
   if (/^turn:child-event:question:(review|delegate):.*:user$/.test(row.message_id)) return false
   return !['[Verde] A crew question is ready for your review.', '[Verde] The user asked you to decide.'].includes(body.trim())
 }
