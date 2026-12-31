@@ -88,11 +88,8 @@ struct RootView: View {
         get { navigation.path }
         nonmutating set { navigation.path = newValue }
     }
-    /// The list's filter, kept across launches. Empty strings mean All.
-    @AppStorage("chatList.device") private var filterDevice = ""
-    @AppStorage("chatList.workspaceHost") private var filterWorkspaceHost = ""
-    @AppStorage("chatList.workspaceID") private var filterWorkspaceID = ""
-    @AppStorage(CompanionShortcuts.key) private var shortcutData = Data()
+    /// Kept across launches. No `@AppStorage` here: it would draw every screen again on changes that aren't the shell's.
+    private let preferences = ShellPreferences.shared
     @State private var listQuery = ""
     @State private var listSearching = false
     /// The width the shell has; drives the layout from outside its geometry reader too.
@@ -101,8 +98,6 @@ struct RootView: View {
     @State private var agentsPanelVisible = false
     /// Bumped when the user explicitly taps Show sidebar while the Agents panel is open.
     @State private var agentsPanelCloseToken = 0
-    /// The user hid the list column (for a full-width diff or terminal).
-    @AppStorage("layout.sidebar.collapsed") private var sidebarCollapsed = false
     @Environment(\.accessibilityReduceMotion) private var reducedMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var monitor = NetworkMonitor()
@@ -151,11 +146,11 @@ struct RootView: View {
     }
 
     private var filterBinding: Binding<ChatListFilter> {
-        Binding(get: { ChatListFilter(stored: filterDevice, workspaceHost: filterWorkspaceHost, workspaceID: filterWorkspaceID) },
+        Binding(get: { ChatListFilter(stored: preferences.filterDevice, workspaceHost: preferences.filterWorkspaceHost, workspaceID: preferences.filterWorkspaceID) },
                 set: { value in
-                    filterDevice = value.device ?? ""
-                    filterWorkspaceHost = value.workspace?.host ?? ""
-                    filterWorkspaceID = value.workspace?.workspace ?? ""
+                    preferences.filterDevice = value.device ?? ""
+                    preferences.filterWorkspaceHost = value.workspace?.host ?? ""
+                    preferences.filterWorkspaceID = value.workspace?.workspace ?? ""
                 })
     }
 
@@ -190,19 +185,19 @@ struct RootView: View {
                         }
                 }
             }
-            .animation(reducedMotion || appearance.reducedMotion ? nil : .easeOut(duration: 0.2), value: sidebarCollapsed)
+            .animation(reducedMotion || appearance.reducedMotion ? nil : .easeOut(duration: 0.2), value: preferences.sidebarCollapsed)
             .environment(\.agentsPanelVisibility, { agentsPanelVisible = $0 })
             .environment(\.agentsPanelCloseToken, agentsPanelCloseToken)
             .environment(\.openWorkspaceDrawer, {
                 if agentsPanelVisible { agentsPanelCloseToken += 1 }
-                sidebarCollapsed = false
+                preferences.sidebarCollapsed = false
             })
             .environment(\.sidebarToggle, panes.tier.docked ? SidebarToggle(visible: panes.showsChats, toggle: {
                 if panes.showsChats {
-                    sidebarCollapsed = true
+                    preferences.sidebarCollapsed = true
                 } else {
                     if agentsPanelVisible { agentsPanelCloseToken += 1 }
-                    sidebarCollapsed = false
+                    preferences.sidebarCollapsed = false
                 }
             }) : nil)
             .background { QuestionInboxes(hosts: hosts) }
@@ -250,13 +245,13 @@ struct RootView: View {
                 companionSurface.retainedSidebarCompanion = next
             }
             .onChange(of: reconciledShortcuts, initial: true) { _, next in
-                if next != CompanionShortcuts.read(shortcutData) { shortcutData = next.data }
+                if next != CompanionShortcuts.read(preferences.shortcutData) { preferences.shortcutData = next.data }
             }
             // A removed device resets the filter to All and drops its routes (no stale screens).
             .onChange(of: hostIDs) { _, ids in hostsChanged(ids) }
             // A scoped workspace its device no longer lists resets the scope.
             .onChange(of: scopeMissing) { _, missing in
-                if missing { filterWorkspaceHost = ""; filterWorkspaceID = "" }
+                if missing { preferences.filterWorkspaceHost = ""; preferences.filterWorkspaceID = "" }
             }
             .background(VerdeTheme.background.ignoresSafeArea())
         }
@@ -275,7 +270,7 @@ struct RootView: View {
         ChatListView(browse: browse, filter: filterBinding, query: $listQuery, searching: $listSearching, selected: path.first,
                      actions: ChatListActions(open: { openRoute($0) }, settings: { settings = true },
                                               manageDevices: { devicesSheet = true }, pair: { pairDevice() },
-                                              hideList: column ? { sidebarCollapsed = true } : nil,
+                                              hideList: column ? { preferences.sidebarCollapsed = true } : nil,
                                               pin: { entry, pinned in
                                                   Task {
                                                       guard let host = hosts.session(entry.host)?.host else { return }
@@ -333,7 +328,7 @@ struct RootView: View {
     /// Starts a new chat on the filtered/scoped/active paired device so New chat stays reachable when the sidebar is collapsed.
     private var openNewChatAction: (() -> Void)? {
         let paired = pairedDeviceIDs(deviceSlices(browse))
-        let stored = ChatListFilter(stored: filterDevice, workspaceHost: filterWorkspaceHost, workspaceID: filterWorkspaceID)
+        let stored = ChatListFilter(stored: preferences.filterDevice, workspaceHost: preferences.filterWorkspaceHost, workspaceID: preferences.filterWorkspaceID)
         let current = effectiveChatListFilter(stored, paired: paired)
         let targetHost = current.workspace?.host ?? current.device ?? hosts.active ?? paired.first
         guard let targetHost else { return nil }
@@ -342,16 +337,16 @@ struct RootView: View {
     }
 
     private var scopeMissing: Bool {
-        guard !filterWorkspaceHost.isEmpty, !filterWorkspaceID.isEmpty else { return false }
-        let state = browse.pinned(filterWorkspaceHost).state
+        guard !preferences.filterWorkspaceHost.isEmpty, !preferences.filterWorkspaceID.isEmpty else { return false }
+        let state = browse.pinned(preferences.filterWorkspaceHost).state
         guard state.hasSynced, let items = state.workspaces?.items else { return false }
-        return !items.contains { $0.workspace_id == filterWorkspaceID }
+        return !items.contains { $0.workspace_id == preferences.filterWorkspaceID }
     }
 
     private func hostsChanged(_ ids: [String]) {
         guard !hosts.loading else { return }
-        if !filterDevice.isEmpty && !ids.contains(filterDevice) { filterDevice = "" }
-        if !filterWorkspaceHost.isEmpty && !ids.contains(filterWorkspaceHost) { filterWorkspaceHost = ""; filterWorkspaceID = "" }
+        if !preferences.filterDevice.isEmpty && !ids.contains(preferences.filterDevice) { preferences.filterDevice = "" }
+        if !preferences.filterWorkspaceHost.isEmpty && !ids.contains(preferences.filterWorkspaceHost) { preferences.filterWorkspaceHost = ""; preferences.filterWorkspaceID = "" }
         if let gone = path.firstIndex(where: { !ids.contains($0.host) }) { path = Array(path.prefix(gone)) }
     }
 
@@ -372,7 +367,7 @@ struct RootView: View {
     }
 
     private var reconciledShortcuts: CompanionShortcuts {
-        let stored = CompanionShortcuts.read(shortcutData)
+        let stored = CompanionShortcuts.read(preferences.shortcutData)
         guard !hosts.loading, !stored.ordered.isEmpty else { return stored }
         return stored.reconciled(with: unifiedHostInputs)
     }
@@ -391,7 +386,7 @@ struct RootView: View {
             }
         return CompanionHeaderEntry(model: companion, voice: companionVoice, live: live,
                                     open: { openSidebarCompanion() }, settings: { companionSettings = true },
-                                    roster: roster, sidebarDisplay: display, shortcuts: .read(shortcutData),
+                                    roster: roster, sidebarDisplay: display, shortcuts: .read(preferences.shortcutData),
                                     openShortcut: openShortcut, openRoster: openRoster,
                                     openCompanion: { hostID, companionID in
                                         openCompanionDirect(hostID: hostID, companionID: companionID, fromList: true)
@@ -521,7 +516,7 @@ struct RootView: View {
     private var companionOnTop: Bool { isCompanionRoute(path.last?.route) }
 
     private func panesFor(width: CGFloat) -> AdaptivePanes {
-        AdaptivePanes(width: width, sidebarCollapsed: sidebarCollapsed || agentsPanelVisible,
+        AdaptivePanes(width: width, sidebarCollapsed: preferences.sidebarCollapsed || agentsPanelVisible,
                       sidebarWidth: adaptiveSidebarWidth(dynamicTypeSize, window: width))
     }
     private var currentPanes: AdaptivePanes { panesFor(width: windowWidth) }

@@ -300,6 +300,27 @@ final class TypingLatencyTests: XCTestCase {
         }
     }
 
+    /// iOS stores settings of its own at any time, and each time every stored value of the app counts as
+    /// written again. That must not draw the conversation; it used to draw every screen.
+    func testStoredSettingsWrittenAgainUnchangedLeaveTheScreensAlone() async throws {
+        let defaults = UserDefaults.standard
+        let collapsed = defaults.bool(forKey: "layout.sidebar.collapsed")
+        defer { defaults.set(collapsed, forKey: "layout.sidebar.collapsed") }
+        _ = try await open(.chat, rows: 140)
+        let keys = ["chatList.device", "chatList.workspaceHost", "chatList.workspaceID"]
+        let again = try await step("settings stored again", count: 3, pace: .milliseconds(500)) { _ in
+            for key in keys { defaults.set(defaults.string(forKey: key) ?? "", forKey: key) }
+            defaults.set(defaults.data(forKey: CompanionShortcuts.key) ?? Data(), forKey: CompanionShortcuts.key)
+            defaults.set(collapsed, forKey: "layout.sidebar.collapsed")
+        }
+        XCTAssertEqual(again.views["RootView"] ?? 0, 0, "the shell")
+        expectRowsLeftAlone(again)
+        let changed = try await step("list column", count: 1, pace: .milliseconds(1000)) { _ in
+            defaults.set(!collapsed, forKey: "layout.sidebar.collapsed")
+        }
+        XCTAssertGreaterThan(changed.views["RootView"] ?? 0, 0, "a different choice does draw it")
+    }
+
     private func measure(_ surface: Surface, rows count: Int) async throws {
         let field = try await open(surface, rows: count)
         let core = try XCTUnwrap(harness?.core), host = try XCTUnwrap(harness?.hosts.session("alpha")?.host)
