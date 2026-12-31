@@ -316,13 +316,17 @@ fn hasChatRow(conn: zqlite.Conn, comptime sql: [:0]const u8, workspace_id: []con
 fn isSyntheticTurnId(turn_id: []const u8) bool {
     return std.mem.startsWith(u8, turn_id, "schedule:") or
         std.mem.startsWith(u8, turn_id, "child-event:") or
-        std.mem.startsWith(u8, turn_id, "remote-child-event:");
+        std.mem.startsWith(u8, turn_id, "remote-child-event:") or
+        std.mem.startsWith(u8, turn_id, "decision:") or
+        std.mem.startsWith(u8, turn_id, "decision-delegated:");
 }
 
 fn isSyntheticMessageId(message_id: []const u8) bool {
     return std.mem.startsWith(u8, message_id, "turn:schedule:") or
         std.mem.startsWith(u8, message_id, "turn:child-event:") or
-        std.mem.startsWith(u8, message_id, "turn:remote-child-event:");
+        std.mem.startsWith(u8, message_id, "turn:remote-child-event:") or
+        std.mem.startsWith(u8, message_id, "turn:decision:") or
+        std.mem.startsWith(u8, message_id, "turn:decision-delegated:");
 }
 
 pub fn isSyntheticPromptBody(body: []const u8) bool {
@@ -971,4 +975,14 @@ test "isHumanInitiated distinguishes human starts from automated, synthetic, rem
     try conn.execNoArgs("insert into chat_turns(turn_id,workspace_id,local_thread_id,status,started_at_ms,provider,user_message_id) values('remote-1','ws','web-thread-remote-cmp','completed',10,'codex','rm-1')");
     try conn.execNoArgs("insert into remote_message_actors(message_id,workspace_id,thread_id,turn_id,device_id,on_behalf_kind,on_behalf_name,origin_runtime_id,origin_label,created_at_ms) values('rm-1','ws','web-thread-remote-cmp','remote-1','host-a','companion','Juniper','rt-a','Host A',10)");
     try std.testing.expect(!isHumanInitiated(conn, "ws", "web-thread-remote-cmp", null));
+
+    // 5e. Legacy synthetic decision / decision-delegated first turn (even with role=0, author='You') is excluded.
+    try env.addThread("ws", "web-thread-decision-delegated");
+    try conn.execNoArgs("insert into chat_turns(turn_id,workspace_id,local_thread_id,status,started_at_ms,provider,user_message_id) values('decision-delegated:dec_1:100','ws','web-thread-decision-delegated','completed',10,'codex','turn:decision-delegated:dec_1:100:user')");
+    try conn.execNoArgs("insert into messages(thread_id,sort_index,role,author,body,message_id) values((select id from threads where local_thread_id='web-thread-decision-delegated'),0,0,'You','Decide for me','turn:decision-delegated:dec_1:100:user')");
+    try std.testing.expect(!isHumanInitiated(conn, "ws", "web-thread-decision-delegated", null));
+
+    try env.addThread("ws", "web-thread-decision-msg-only");
+    try conn.execNoArgs("insert into messages(thread_id,sort_index,role,author,body,message_id) values((select id from threads where local_thread_id='web-thread-decision-msg-only'),0,0,'You','Decision answer','turn:decision:dec_2:user')");
+    try std.testing.expect(!isHumanInitiated(conn, "ws", "web-thread-decision-msg-only", null));
 }

@@ -16338,6 +16338,8 @@ fn stageAcceptedChatTurn(daemon: *Daemon, turn: *ChatTurn) !AcceptanceOwnership 
         else if (is_synthetic_question_turn or
             std.mem.startsWith(u8, turn_id, "child-event:") or
             std.mem.startsWith(u8, turn_id, "remote-child-event:") or
+            std.mem.startsWith(u8, turn_id, "decision:") or
+            std.mem.startsWith(u8, turn_id, "decision-delegated:") or
             chat_origins.isSyntheticPromptBody(user_message.body))
             "automated"
         else if (std.mem.startsWith(u8, turn_id, "schedule:"))
