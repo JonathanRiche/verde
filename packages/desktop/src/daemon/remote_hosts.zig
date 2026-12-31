@@ -46,6 +46,19 @@ pub const AUTH_REPROBE_COOLDOWN_MS: u64 = 2_000;
 pub const PROTOCOL_REPROBE_COOLDOWN_MS: u64 = 5_000;
 /// Minimum interval between idle background watcher polls per host.
 pub const WATCHER_MIN_POLL_INTERVAL_MS: u64 = 2_000;
+/// Pause between two looks at a call in flight. The shared lane is free meanwhile.
+const POLL_INTERVAL_MS: u64 = 20;
+/// Pause before asking a host again whose one RPC slot is taken.
+const BUSY_RETRY_INTERVAL_MS: u64 = 50;
+/// Longest one metadata RPC (`device.self.get`, `core.capabilities`) may take.
+pub const META_RPC_TIMEOUT_MS: u64 = 10_000;
+/// Longest a host listing waits for metadata. A slower host is listed without
+/// it, and its refresh goes on while anything else uses the router.
+pub const META_LIST_WAIT_MS: u64 = 2_500;
+/// Pause before a failed metadata refresh is tried again.
+pub const META_RETRY_DELAY_MS: u64 = 10_000;
+/// Longest a bounded call waits behind earlier calls to the same host.
+pub const QUEUE_WAIT_MS: u64 = 15_000;
 /// Unreachable threshold before a remote crew row shows `unreachable`.
 pub const UNREACHABLE_THRESHOLD_MS: i64 = 60 * 1000;
 
@@ -158,6 +171,11 @@ pub const ResolvedHost = struct {
     scopes: []const []const u8 = &.{},
     scope_mask: u16 = 0,
     access_known: bool = false,
+    /// False until the host has answered `core.capabilities`; an empty list
+    /// then means "not asked yet", not "supports nothing".
+    capabilities_known: bool = false,
+    /// The last metadata refresh got no answer although the host is connected.
+    meta_failed: bool = false,
     preset: ?[]const u8 = null,
     max_access_mode: ?[]const u8 = null,
 };
@@ -177,6 +195,11 @@ pub const ALLOWED_RPC_METHODS = [_][]const u8{
     "device.self.get",
     "provider.models.list",
     "providers.status",
+    // Machine status and usage of B itself. `machines.overview` and
+    // `usage.overview` stay out: B's own machines are not A's to see.
+    "host.metrics",
+    "usage.summary",
+    "providers.usage",
     // Covered read tools
     "workspace.list",
     "chat.thread.list",
@@ -506,6 +529,12 @@ const CachedHostMeta = struct {
     scopes: std.ArrayList([]u8) = .empty,
     scope_mask: u16 = 0,
     access_known: bool = false,
+    capabilities_known: bool = false,
+    /// Set while the last refresh got no answer; the next one waits until then.
+    retry_after_ms: ?u64 = null,
+    /// A listing already waited in vain for this host to connect. Further
+    /// listings do not, until it has been ready again.
+    connect_wait_spent: bool = false,
     preset: ?[]u8 = null,
     max_access_mode: ?[]u8 = null,
     device_id: ?[]u8 = null,
@@ -533,6 +562,8 @@ const CachedHostMeta = struct {
         self.scopes.clearRetainingCapacity();
         self.scope_mask = 0;
         self.access_known = false;
+        self.capabilities_known = false;
+        self.retry_after_ms = null;
         if (self.preset) |value| allocator.free(value);
         self.preset = null;
         if (self.max_access_mode) |value| allocator.free(value);
@@ -613,16 +644,128 @@ const FifoMutex = struct {
     }
 };
 
+/// One RPC to one host as a state machine. It is advanced only under the lane
+/// mutex and never sleeps there, so calls to other hosts go on in between.
+/// Must not move while it is queued.
+const CallTask = struct {
+    profile_id: []const u8,
+    expected_runtime_id: []const u8,
+    expected_instance_id: ?[]const u8 = null,
+    method: []const u8,
+    params: std.json.Value,
+    /// Bounds the call once it is first in line for its host. Null keeps the
+    /// router's own busy-retry and RPC limits only.
+    timeout_ms: ?u64 = null,
+
+    next: ?*CallTask = null,
+    state: State = .new,
+    /// When a bounded call stops waiting behind earlier calls to its host.
+    queue_deadline: u64 = 0,
+    deadline: ?u64 = null,
+    busy_deadline: u64 = 0,
+    stale_bearer_retries: u8 = 0,
+    auth_reprobe_count: u8 = 0,
+    connecting_waits: u8 = 0,
+    not_ready_retries: u8 = 0,
+    result: ?TimedCallError!CallOutcome = null,
+
+    const State = union(enum) {
+        new,
+        queued,
+        /// First in line: look at the host and send, or wait for it.
+        start,
+        /// Retry from `start` at this time.
+        paused: u64,
+        settling: Settling,
+        in_flight: struct { ticket: Service.RpcTicket, deadline: u64 },
+        done,
+    };
+
+    /// Waiting for the host to connect, or to sign in again.
+    const Settling = struct {
+        until: u64,
+        /// After a 401 on the call itself: when the host does not come back,
+        /// the call fails instead of starting over.
+        after_rejected_call: bool = false,
+        reprobed: bool = false,
+    };
+
+    fn isDone(self: *const CallTask) bool {
+        return self.state == .done;
+    }
+
+    fn takeResult(self: *CallTask) TimedCallError!CallOutcome {
+        const result = self.result.?;
+        self.result = null;
+        return result;
+    }
+};
+
+/// Calls to one host run one at a time in arrival order, which is what its one
+/// general RPC slot allows. Calls to different hosts run side by side.
+const HostQueue = struct {
+    head: ?*CallTask = null,
+    tail: ?*CallTask = null,
+    depth: usize = 0,
+    /// An RPC whose caller gave up. It holds the host's slot until its worker
+    /// returns; only calls to this same host wait for that.
+    abandoned: ?Service.RpcTicket = null,
+
+    fn isIdle(self: *const HostQueue) bool {
+        return self.head == null and self.abandoned == null;
+    }
+};
+
+/// `device.self.get` then `core.capabilities` for one host. Owned by the lane
+/// and advanced by whichever thread polls next, so nobody has to wait for it.
+const MetaRefresh = struct {
+    arena: std.heap.ArenaAllocator,
+    profile_id: []const u8,
+    runtime_id: []const u8,
+    stage: enum { access, capabilities } = .access,
+    task: CallTask,
+    /// Listings wait for the answer until here, all of them together.
+    awaited_until: u64,
+    access: Access = .{},
+
+    const Access = struct {
+        known: bool = false,
+        device_id: ?[]const u8 = null,
+        preset: ?[]const u8 = null,
+        max_access_mode: ?[]const u8 = null,
+        scopes: []const []const u8 = &.{},
+        scope_mask: u16 = 0,
+    };
+
+    fn destroy(self: *MetaRefresh, allocator: std.mem.Allocator) void {
+        self.arena.deinit();
+        allocator.destroy(self);
+    }
+};
+
 const Lane = struct {
+    /// Guards everything here, including all use of `service`. Held only for
+    /// short steps, never while waiting for a host.
     mutex: FifoMutex = .{},
     service: ?Service = null,
-    abandoned: ?Service.RpcTicket = null,
+    /// Keyed by `profile_id`; a host is listed only while it has calls or an
+    /// abandoned RPC.
+    hosts: std.StringHashMapUnmanaged(HostQueue) = .empty,
+    /// Metadata refreshes under way, keyed by their own `profile_id`.
+    refreshes: std.StringHashMapUnmanaged(*MetaRefresh) = .empty,
     profiles_refreshed_at: u64 = 0,
 
-    fn deinit(self: *Lane) void {
+    fn deinit(self: *Lane, allocator: std.mem.Allocator) void {
         if (self.service) |*svc| svc.deinit();
         self.service = null;
-        self.abandoned = null;
+        var hosts = self.hosts.keyIterator();
+        while (hosts.next()) |key| allocator.free(key.*);
+        self.hosts.deinit(allocator);
+        self.hosts = .empty;
+        var refreshes = self.refreshes.valueIterator();
+        while (refreshes.next()) |refresh| refresh.*.destroy(allocator);
+        self.refreshes.deinit(allocator);
+        self.refreshes = .empty;
         self.profiles_refreshed_at = 0;
     }
 };
@@ -641,6 +784,14 @@ pub const CallError = error{
     RemoteRequestCanceled,
 };
 
+/// What a bounded call can also end with.
+pub const TimedCallError = CallError || error{
+    /// The host is connected but did not answer in time.
+    HostTimedOut,
+    /// Earlier calls to this host took all the time; it was never asked.
+    HostBusy,
+};
+
 pub const CallOutcome = struct {
     /// Raw JSON-RPC response text from B. Caller frees with allocator.
     json: []u8,
@@ -656,6 +807,46 @@ pub const CallOutcome = struct {
     }
 };
 
+pub const FanOutTarget = struct {
+    profile_id: []const u8,
+    expected_runtime_id: []const u8,
+    expected_instance_id: ?[]const u8 = null,
+    method: []const u8,
+    params: std.json.Value,
+    /// Counts from when the call is first in line for its host.
+    timeout_ms: u64,
+};
+
+/// Receives each answer as soon as it is there, on the thread in `fanOut` and
+/// with no router lock held. Owns the outcome (router allocator).
+pub const FanOutSink = struct {
+    context: *anyopaque,
+    on_result: *const fn (context: *anyopaque, index: usize, result: TimedCallError!CallOutcome) void,
+};
+
+/// One saved profile, without its address or credentials.
+pub const SavedProfile = struct {
+    profile_id: []const u8,
+    label: []const u8,
+    runtime_id: ?[]const u8 = null,
+    /// Reached with an admin token over SSH, which only the desktop app opens.
+    needs_app: bool = false,
+};
+
+pub const ListOptions = struct {
+    force_reload: bool = false,
+    /// Longest wait for connecting hosts; null uses the router's setting.
+    connect_wait_ms: ?u64 = null,
+    meta_wait_ms: u64 = META_LIST_WAIT_MS,
+    /// Ends the waiting early, with whatever is known by then.
+    cancel: ?*const std.atomic.Value(bool) = null,
+
+    fn isCanceled(self: ListOptions) bool {
+        const flag = self.cancel orelse return false;
+        return flag.load(.acquire);
+    }
+};
+
 pub const Router = struct {
     allocator: std.mem.Allocator,
     threaded: std.Io.Threaded,
@@ -665,6 +856,8 @@ pub const Router = struct {
     /// on B's gateway (avoiding `PairCredentialManager` per-device slot eviction).
     /// `lane.mutex` uses FIFO ticket admission so neither newer foreground nor
     /// newer background arrivals can barge ahead of or starve older waiters.
+    /// It is released between polls; order among calls to one host is kept by
+    /// that host's `HostQueue`.
     lane: Lane = .{},
     cache_mutex: FifoMutex = .{},
     meta_by_profile: std.StringHashMapUnmanaged(CachedHostMeta) = .empty,
@@ -684,7 +877,7 @@ pub const Router = struct {
     }
 
     pub fn deinit(self: *Router) void {
-        self.lane.deinit();
+        self.lane.deinit(self.allocator);
         var it = self.meta_by_profile.iterator();
         while (it.next()) |entry| {
             self.allocator.free(entry.key_ptr.*);
@@ -720,7 +913,7 @@ pub const Router = struct {
         self.cache_mutex.lock();
         defer self.cache_mutex.unlock();
 
-        self.lane.deinit();
+        self.lane.deinit(self.allocator);
         var it = self.meta_by_profile.iterator();
         while (it.next()) |entry| {
             self.allocator.free(entry.key_ptr.*);
@@ -843,11 +1036,7 @@ pub const Router = struct {
     /// if never fetched (e.g. after daemon restart before any foreground call).
     pub fn ensureHostMeta(self: *Router, lane_kind: LaneKind, profile_id: []const u8, expected_runtime_id: []const u8) void {
         if (!self.metaNeedsRefresh(profile_id, self.nowMs())) return;
-        const lane = self.lanePtr(lane_kind);
-        lane.mutex.lock();
-        defer lane.mutex.unlock();
-        const service = self.readyServiceLocked(lane, false) catch return;
-        self.refreshHostMetaLocked(service, lane, profile_id, expected_runtime_id) catch {};
+        self.runMetaRefresh(self.lanePtr(lane_kind), profile_id, expected_runtime_id) catch {};
     }
 
     /// Exponential backoff delay (2s, 4s, 8s, 16s, 30s cap) matching reconnectDelayMs shape.
@@ -941,14 +1130,15 @@ pub const Router = struct {
         return &self.lane;
     }
 
-    /// Must be called with `lane.mutex` held.
+    /// Must be called with `lane.mutex` held, and holds it only for as long as
+    /// starting the service or reading the profiles takes: connecting hosts
+    /// are waited for in `settleConnecting`.
     fn readyServiceLocked(self: *Router, lane: *Lane, force_reload: bool) !*Service {
-        const io = self.threaded.io();
         var just_initialized = false;
         if (lane.service == null) {
             const path = try self.resolveProfilePathAlloc();
             defer self.allocator.free(path);
-            lane.service = try Service.init(self.allocator, io, path, self.config.dependencies);
+            lane.service = try Service.init(self.allocator, self.threaded.io(), path, self.config.dependencies);
             lane.profiles_refreshed_at = self.nowMs();
             _ = self.service_init_count.fetchAdd(1, .acq_rel);
             just_initialized = true;
@@ -965,29 +1155,95 @@ pub const Router = struct {
             lane.profiles_refreshed_at = now;
         }
         try service.poll(self.nowMs());
-        if (lane.abandoned) |ticket| {
-            if (try service.takeRpcResult(ticket)) |result| {
-                var owned = result;
-                owned.deinit();
-                lane.abandoned = null;
-            }
-        }
-        const auth_reprobed = self.recoverAuthFailuresLocked(service);
-        const protocol_reprobed = self.recoverProtocolFailuresLocked(service);
-        const reprobed = auth_reprobed or protocol_reprobed;
-        // Give connecting/reconnecting profiles a brief bounded wall-clock window
-        // so list_hosts or a tool call observes freshly connected hosts promptly.
-        if ((just_initialized or reprobed or anyProfileConnecting(service, self.allocator)) and self.config.initial_connect_wait_ms > 0) {
-            const wait_ms = if (reprobed) @max(self.config.initial_connect_wait_ms, 1_500) else self.config.initial_connect_wait_ms;
-            const wait_deadline = self.realNowMs() + wait_ms;
-            while (self.realNowMs() < wait_deadline) {
-                if (!anyProfileConnecting(service, self.allocator)) break;
-                try std.Io.sleep(io, .fromMilliseconds(15), .awake);
-                try service.poll(self.nowMs());
-            }
-        }
+        self.reapAbandonedLocked(lane, service);
+        _ = self.recoverAuthFailuresLocked(service);
+        _ = self.recoverProtocolFailuresLocked(service);
+        self.stepRefreshesLocked(lane, service);
         self.observeSettledSnapshotsLocked(service);
         return service;
+    }
+
+    /// One look at every connection and refresh, for loops that already
+    /// started the service. Null when it went away meanwhile.
+    fn pollLocked(self: *Router, lane: *Lane) ?*Service {
+        const service = if (lane.service) |*service| service else return null;
+        service.poll(self.nowMs()) catch {};
+        self.reapAbandonedLocked(lane, service);
+        self.stepRefreshesLocked(lane, service);
+        return service;
+    }
+
+    fn pause(self: *Router) void {
+        std.Io.sleep(self.threaded.io(), .fromMilliseconds(POLL_INTERVAL_MS), .awake) catch {};
+    }
+
+    /// Gives connecting hosts a short bounded time, so a listing shows freshly
+    /// connected ones. The lane is free between polls, and a host that already
+    /// used up its time is not waited for again until it has been ready.
+    fn settleConnecting(self: *Router, lane: *Lane, wait_ms: u64, options: ListOptions) void {
+        if (wait_ms == 0) return;
+        const deadline = self.realNowMs() + wait_ms;
+        while (true) {
+            {
+                lane.mutex.lock();
+                defer lane.mutex.unlock();
+                const service = self.pollLocked(lane) orelse return;
+                const timed_out = self.realNowMs() >= deadline;
+                const waiting = self.awaitedConnectingLocked(service, timed_out);
+                if (!waiting or timed_out or options.isCanceled()) {
+                    self.observeSettledSnapshotsLocked(service);
+                    return;
+                }
+            }
+            self.pause();
+        }
+    }
+
+    /// Whether a host worth waiting for is still connecting; `spend` marks
+    /// those as waited for in vain.
+    fn awaitedConnectingLocked(self: *Router, service: *const Service, spend: bool) bool {
+        const snaps = service.snapshotsAlloc(self.allocator) catch return false;
+        defer self.allocator.free(snaps);
+        self.cache_mutex.lock();
+        defer self.cache_mutex.unlock();
+        var waiting = false;
+        for (snaps) |snap| {
+            if (!isProfileConnecting(snap)) continue;
+            const meta = self.ensureMetaEntryLocked(snap.profile_id) catch continue;
+            if (meta.connect_wait_spent) continue;
+            if (spend) meta.connect_wait_spent = true;
+            waiting = true;
+        }
+        return waiting;
+    }
+
+    /// Frees the slots of hosts that have finished an RPC nobody waits for.
+    fn reapAbandonedLocked(self: *Router, lane: *Lane, service: *Service) void {
+        restart: while (true) {
+            var it = lane.hosts.iterator();
+            while (it.next()) |entry| {
+                const ticket = entry.value_ptr.abandoned orelse continue;
+                // An unknown ticket belonged to a profile that is gone.
+                const result = service.takeRpcResult(ticket) catch {
+                    entry.value_ptr.abandoned = null;
+                    if (self.dropIdleHostLocked(lane, entry.key_ptr.*)) continue :restart;
+                    continue;
+                } orelse continue;
+                var owned = result;
+                owned.deinit();
+                entry.value_ptr.abandoned = null;
+                if (self.dropIdleHostLocked(lane, entry.key_ptr.*)) continue :restart;
+            }
+            return;
+        }
+    }
+
+    fn dropIdleHostLocked(self: *Router, lane: *Lane, profile_id: []const u8) bool {
+        const queue = lane.hosts.getPtr(profile_id) orelse return false;
+        if (!queue.isIdle()) return false;
+        const removed = lane.hosts.fetchRemove(profile_id) orelse return false;
+        self.allocator.free(removed.key);
+        return true;
     }
 
     fn applyInjectedCredentialsLocked(self: *Router, service: *Service) void {
@@ -1115,6 +1371,7 @@ pub const Router = struct {
                 if (self.meta_by_profile.getPtr(snap.profile_id)) |meta| {
                     meta.last_auth_reprobe_ms = 0;
                     meta.last_protocol_reprobe_ms = null;
+                    meta.connect_wait_spent = false;
                 }
                 self.cache_mutex.unlock();
             } else if (isRecoverableProtocolFailure(snap)) {
@@ -1129,21 +1386,21 @@ pub const Router = struct {
         }
     }
 
-    fn anyProfileConnecting(service: *const Service, allocator: std.mem.Allocator) bool {
-        const snaps = service.snapshotsAlloc(allocator) catch return false;
-        defer allocator.free(snaps);
-        for (snaps) |snap| {
-            if (isProfileConnecting(snap)) return true;
-        }
-        return false;
-    }
-
     /// Forces a profile reload on the specified lane (used when profiles changed on disk).
     pub fn reloadProfiles(self: *Router, lane_kind: LaneKind) !void {
         const lane = self.lanePtr(lane_kind);
-        lane.mutex.lock();
-        defer lane.mutex.unlock();
-        _ = try self.readyServiceLocked(lane, true);
+        {
+            lane.mutex.lock();
+            defer lane.mutex.unlock();
+            _ = try self.readyServiceLocked(lane, true);
+        }
+        self.settleConnecting(lane, self.connectWaitMs(), .{});
+    }
+
+    /// A host that signs in again needs two round trips, not one.
+    fn connectWaitMs(self: *const Router) u64 {
+        if (self.config.initial_connect_wait_ms == 0) return 0;
+        return @max(self.config.initial_connect_wait_ms, 1_500);
     }
 
     /// Lists all paired hosts on A, refreshing cached `device.self.get` and
@@ -1151,41 +1408,81 @@ pub const Router = struct {
     ///
     /// Caller MUST have already verified companion identity and kill switch!
     pub fn listPairedHostsAlloc(self: *Router, arena: std.mem.Allocator, force_reload: bool) ![]ResolvedHost {
+        return self.listHostsAlloc(arena, .{ .force_reload = force_reload });
+    }
+
+    /// `listPairedHostsAlloc` with the caller's own patience. All waiting
+    /// happens with the lane free, so a slow host delays only this listing.
+    pub fn listHostsAlloc(self: *Router, arena: std.mem.Allocator, options: ListOptions) ![]ResolvedHost {
         const lane = &self.lane;
-        lane.mutex.lock();
-        defer lane.mutex.unlock();
-
-        const service = try self.readyServiceLocked(lane, force_reload);
-        const snapshots = try service.snapshotsAlloc(self.allocator);
-        defer self.allocator.free(snapshots);
-
-        // If any host's device_id changed (e.g. re-paired), clear its revocation latch.
-        for (snapshots) |snap| {
-            if (snap.access != .paired_device and snap.access != .connect) continue;
-            self.reconcileDeviceIdChange(snap.profile_id, snap.device_id);
+        {
+            lane.mutex.lock();
+            defer lane.mutex.unlock();
+            _ = try self.readyServiceLocked(lane, options.force_reload);
         }
+        self.settleConnecting(lane, options.connect_wait_ms orelse self.connectWaitMs(), options);
 
-        // Refresh metadata for ready, non-revoked paired hosts whose cache is stale.
-        const now = self.nowMs();
-        for (snapshots) |snap| {
-            if (snap.access != .paired_device and snap.access != .connect) continue;
-            if (!snap.execution_ready or !snap.verified_runtime_matches_pin) continue;
-            const runtime = snap.runtime orelse continue;
-            if (self.isHostRevoked(snap.profile_id)) continue;
-            if (self.metaNeedsRefresh(snap.profile_id, now)) {
-                self.refreshHostMetaLocked(service, lane, snap.profile_id, runtime.runtime_id) catch {};
+        {
+            lane.mutex.lock();
+            defer lane.mutex.unlock();
+            const service = self.pollLocked(lane) orelse return error.RuntimeNotExecutionReady;
+            const snapshots = try service.snapshotsAlloc(self.allocator);
+            defer self.allocator.free(snapshots);
+            const now = self.nowMs();
+            for (snapshots) |snap| {
+                if (snap.access != .paired_device and snap.access != .connect) continue;
+                // If the host's device_id changed (e.g. re-paired), clear its revocation latch.
+                self.reconcileDeviceIdChange(snap.profile_id, snap.device_id);
+                // Refresh metadata for ready, non-revoked hosts whose cache is stale.
+                if (!snap.execution_ready or !snap.verified_runtime_matches_pin) continue;
+                const runtime = snap.runtime orelse continue;
+                if (self.isHostRevoked(snap.profile_id)) continue;
+                if (self.metaNeedsRefresh(snap.profile_id, now)) self.startMetaRefreshLocked(lane, snap.profile_id, runtime.runtime_id) catch {};
             }
         }
 
-        // Re-read snapshots after any metadata calls (which may have detected revocation/offline).
-        const fresh_snapshots = try service.snapshotsAlloc(self.allocator);
-        defer self.allocator.free(fresh_snapshots);
+        const meta_deadline = self.realNowMs() + options.meta_wait_ms;
+        while (true) {
+            {
+                lane.mutex.lock();
+                defer lane.mutex.unlock();
+                const service = self.pollLocked(lane) orelse return error.RuntimeNotExecutionReady;
+                const now = self.realNowMs();
+                if (now >= meta_deadline or options.isCanceled() or !refreshAwaitedLocked(lane, now)) {
+                    // The refreshes may have found a host revoked or gone.
+                    self.observeSettledSnapshotsLocked(service);
+                    const snapshots = try service.snapshotsAlloc(self.allocator);
+                    defer self.allocator.free(snapshots);
+                    var out: std.ArrayList(ResolvedHost) = .empty;
+                    for (snapshots) |snap| {
+                        // Only paired/connect profiles represent paired hosts.
+                        if (snap.access != .paired_device and snap.access != .connect) continue;
+                        try out.append(arena, try self.buildResolvedHost(arena, snap));
+                    }
+                    return out.items;
+                }
+            }
+            self.pause();
+        }
+    }
 
-        var out: std.ArrayList(ResolvedHost) = .empty;
-        for (fresh_snapshots) |snap| {
-            // Only paired/connect profiles represent paired hosts.
-            if (snap.access != .paired_device and snap.access != .connect) continue;
-            try out.append(arena, try self.buildResolvedHost(arena, snap));
+    /// Hosts in the profile document, read without a connection, the keyring
+    /// or the lane. For showing rows before anything has been asked.
+    pub fn savedProfilesAlloc(self: *Router, arena: std.mem.Allocator) ![]SavedProfile {
+        const path = try self.resolveProfilePathAlloc();
+        defer self.allocator.free(path);
+        var loaded = try profiles.loadAtPath(self.allocator, self.threaded.io(), path);
+        defer loaded.deinit(self.allocator);
+        var out: std.ArrayList(SavedProfile) = .empty;
+        for (loaded.items) |item| {
+            // A local profile is this machine.
+            if (item.transport == .local_socket) continue;
+            try out.append(arena, .{
+                .profile_id = try arena.dupe(u8, item.id),
+                .label = try arena.dupe(u8, item.label),
+                .runtime_id = if (item.expected_runtime_id) |id| try arena.dupe(u8, id) else null,
+                .needs_app = item.access == .admin_token,
+            });
         }
         return out.items;
     }
@@ -1212,6 +1509,7 @@ pub const Router = struct {
         defer self.cache_mutex.unlock();
         const meta = self.meta_by_profile.get(profile_id) orelse return true;
         if (meta.revoked) return false;
+        if (meta.retry_after_ms) |retry_after| if (now < retry_after) return false;
         if (meta.fetched_at_ms == 0) return true;
         return now -| meta.fetched_at_ms >= ACCESS_CACHE_TTL_MS;
     }
@@ -1261,6 +1559,8 @@ pub const Router = struct {
         var scopes: std.ArrayList([]const u8) = .empty;
         var scope_mask: u16 = 0;
         var access_known = false;
+        var capabilities_known = false;
+        var meta_failed = false;
         var preset: ?[]const u8 = null;
         var max_access_mode: ?[]const u8 = null;
 
@@ -1269,6 +1569,8 @@ pub const Router = struct {
             for (meta.scopes.items) |sc| try scopes.append(arena, try arena.dupe(u8, sc));
             scope_mask = meta.scope_mask;
             access_known = meta.access_known;
+            capabilities_known = meta.capabilities_known;
+            meta_failed = meta.retry_after_ms != null;
             if (meta.preset) |p| preset = try arena.dupe(u8, p);
             if (meta.max_access_mode) |m| max_access_mode = try arena.dupe(u8, m);
         }
@@ -1290,128 +1592,177 @@ pub const Router = struct {
             .scopes = scopes.items,
             .scope_mask = scope_mask,
             .access_known = access_known,
+            .capabilities_known = capabilities_known,
+            .meta_failed = meta_failed,
             .preset = preset,
             .max_access_mode = max_access_mode,
         };
     }
 
-    /// Calls `device.self.get` and `core.capabilities` on B using the already-locked
-    /// service to refresh the host's cached effective access and capability list.
-    fn refreshHostMetaLocked(
-        self: *Router,
-        service: *Service,
-        lane: *Lane,
-        profile_id: []const u8,
-        expected_runtime_id: []const u8,
-    ) !void {
-        var scratch_arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer scratch_arena.deinit();
-        const arena = scratch_arena.allocator();
+    /// Starts `device.self.get` and `core.capabilities` on B to refresh the
+    /// host's cached effective access and capability list, or joins a refresh
+    /// already under way.
+    fn startMetaRefreshLocked(self: *Router, lane: *Lane, profile_id: []const u8, expected_runtime_id: []const u8) !void {
+        if (lane.refreshes.contains(profile_id)) return;
+        const refresh = try self.allocator.create(MetaRefresh);
+        errdefer self.allocator.destroy(refresh);
+        refresh.arena = .init(self.allocator);
+        errdefer refresh.arena.deinit();
+        const arena = refresh.arena.allocator();
+        const owned_profile = try arena.dupe(u8, profile_id);
+        const owned_runtime = try arena.dupe(u8, expected_runtime_id);
+        refresh.* = .{
+            .arena = refresh.arena,
+            .profile_id = owned_profile,
+            .runtime_id = owned_runtime,
+            .task = self.metaTask(owned_profile, owned_runtime, access_protocol.METHOD_DEVICE_SELF_GET),
+            // Nobody waits again for a host that was silent last time.
+            .awaited_until = if (self.metaWasSilent(profile_id)) 0 else self.realNowMs() + META_LIST_WAIT_MS,
+        };
+        try lane.refreshes.put(self.allocator, owned_profile, refresh);
+        if (lane.service) |*service| self.stepRefreshesLocked(lane, service);
+    }
 
-        // 1. Fetch `device.self.get`
-        var self_scopes: std.ArrayList([]const u8) = .empty;
-        var self_scope_mask: u16 = 0;
-        var self_access_known = false;
-        var self_preset: ?[]const u8 = null;
-        var self_max_mode: ?[]const u8 = null;
-        var self_device_id: ?[]const u8 = null;
-
-        if (self.rawCallServiceLocked(service, lane, profile_id, expected_runtime_id, null, access_protocol.METHOD_DEVICE_SELF_GET, .{ .object = .empty })) |outcome_val| {
-            var outcome = outcome_val;
-            defer outcome.deinit(self.allocator);
-            if (isRevocationErrorCode(outcome.rpc_error_code)) {
-                self.markHostRevoked(profile_id);
-                return;
-            }
-            if (outcome.rpc_error_code == null) {
-                if (std.json.parseFromSliceLeaky(std.json.Value, arena, outcome.json, .{})) |parsed| {
-                    if (parsed == .object) {
-                        if (parsed.object.get("result")) |res| {
-                            if (res == .object) {
-                                const device_obj = if (res.object.get("device")) |d| (if (d == .object) d.object else res.object) else res.object;
-                                if (jsonString(device_obj.get("device_id") orelse .null)) |did| self_device_id = did;
-                                if (jsonString(device_obj.get("preset") orelse .null)) |p| self_preset = p;
-                                if (jsonString(device_obj.get("max_access_mode") orelse .null)) |m| self_max_mode = m;
-                                if (device_obj.get("scopes")) |sc_val| {
-                                    if (sc_val == .array) {
-                                        for (sc_val.array.items) |item| {
-                                            if (item == .string) {
-                                                try self_scopes.append(arena, item.string);
-                                                if (access_protocol.parseScope(item.string)) |parsed_scope| {
-                                                    self_scope_mask |= access_protocol.scopeBit(parsed_scope);
-                                                } else |_| {}
-                                            }
-                                        }
-                                        self_access_known = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } else |_| {}
-            }
-        } else |err| {
-            if (err == error.HostAccessRevoked) {
-                self.markHostRevoked(profile_id);
-                return;
-            }
-        }
-
-        // 2. Fetch `core.capabilities`
-        var caps: std.ArrayList([]const u8) = .empty;
-        if (self.rawCallServiceLocked(service, lane, profile_id, expected_runtime_id, null, "core.capabilities", .{ .object = .empty })) |outcome_val| {
-            var outcome = outcome_val;
-            defer outcome.deinit(self.allocator);
-            if (outcome.rpc_error_code == null) {
-                if (std.json.parseFromSliceLeaky(std.json.Value, arena, outcome.json, .{})) |parsed| {
-                    if (parsed == .object) {
-                        if (parsed.object.get("result")) |res| {
-                            if (res == .object) {
-                                if (res.object.get("runtime_capabilities")) |rc| {
-                                    if (rc == .array) {
-                                        for (rc.array.items) |item| {
-                                            if (item == .string) try caps.append(arena, item.string);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } else |_| {}
-            }
-        } else |_| {}
-
+    fn metaWasSilent(self: *Router, profile_id: []const u8) bool {
         self.cache_mutex.lock();
         defer self.cache_mutex.unlock();
-        const entry = try self.ensureMetaEntryLocked(profile_id);
+        const meta = self.meta_by_profile.get(profile_id) orelse return false;
+        return meta.retry_after_ms != null;
+    }
+
+    fn refreshAwaitedLocked(lane: *const Lane, now: u64) bool {
+        var it = lane.refreshes.valueIterator();
+        while (it.next()) |refresh| if (now < refresh.*.awaited_until) return true;
+        return false;
+    }
+
+    fn metaTask(self: *const Router, profile_id: []const u8, runtime_id: []const u8, method: []const u8) CallTask {
+        return .{
+            .profile_id = profile_id,
+            .expected_runtime_id = runtime_id,
+            .method = method,
+            .params = .{ .object = .empty },
+            .timeout_ms = @min(self.config.rpc_timeout_ms, META_RPC_TIMEOUT_MS),
+        };
+    }
+
+    fn stepRefreshesLocked(self: *Router, lane: *Lane, service: *Service) void {
+        restart: while (true) {
+            var it = lane.refreshes.iterator();
+            while (it.next()) |entry| {
+                const refresh = entry.value_ptr.*;
+                if (!self.stepRefreshLocked(lane, service, refresh)) continue;
+                _ = lane.refreshes.remove(refresh.profile_id);
+                refresh.destroy(self.allocator);
+                continue :restart;
+            }
+            return;
+        }
+    }
+
+    /// Returns true once the refresh is over, with its answers cached.
+    fn stepRefreshLocked(self: *Router, lane: *Lane, service: *Service, refresh: *MetaRefresh) bool {
+        while (true) {
+            self.stepCallLocked(lane, service, &refresh.task);
+            if (!refresh.task.isDone()) return false;
+            if (refresh.task.takeResult()) |outcome_value| {
+                var outcome = outcome_value;
+                defer outcome.deinit(self.allocator);
+                switch (refresh.stage) {
+                    .access => if (outcome.rpc_error_code == null) {
+                        refresh.access = readAccess(refresh.arena.allocator(), outcome.json) catch .{};
+                    },
+                    .capabilities => {
+                        const capabilities: ?[]const []const u8 = if (outcome.rpc_error_code == null)
+                            readCapabilities(refresh.arena.allocator(), outcome.json) catch null
+                        else
+                            null;
+                        self.cacheMeta(refresh, capabilities) catch {};
+                        return true;
+                    },
+                }
+            } else |err| switch (err) {
+                // The latch is set where the rejection was read.
+                error.HostAccessRevoked => return true,
+                // B refused: that is an answer too.
+                error.HostPermissionDenied => {},
+                error.HostTimedOut, error.HostBusy => {
+                    self.noteSilentHost(refresh.profile_id);
+                    return true;
+                },
+                // Not connected (any more): asked again once it is.
+                else => return true,
+            }
+            if (refresh.stage == .capabilities) {
+                self.cacheMeta(refresh, null) catch {};
+                return true;
+            }
+            refresh.stage = .capabilities;
+            refresh.task = self.metaTask(refresh.profile_id, refresh.runtime_id, "core.capabilities");
+        }
+    }
+
+    /// Keeps what is known about the host; a silent host has not changed.
+    fn noteSilentHost(self: *Router, profile_id: []const u8) void {
+        self.cache_mutex.lock();
+        defer self.cache_mutex.unlock();
+        const entry = self.ensureMetaEntryLocked(profile_id) catch return;
+        entry.retry_after_ms = self.nowMs() + META_RETRY_DELAY_MS;
+    }
+
+    fn cacheMeta(self: *Router, refresh: *const MetaRefresh, capabilities: ?[]const []const u8) !void {
+        self.cache_mutex.lock();
+        defer self.cache_mutex.unlock();
+        const entry = try self.ensureMetaEntryLocked(refresh.profile_id);
         entry.clearMetaKeepRevocation(self.allocator);
-        for (caps.items) |cap| try entry.capabilities.append(self.allocator, try self.allocator.dupe(u8, cap));
-        for (self_scopes.items) |sc| try entry.scopes.append(self.allocator, try self.allocator.dupe(u8, sc));
-        entry.scope_mask = self_scope_mask;
-        entry.access_known = self_access_known;
-        if (self_preset) |p| entry.preset = try self.allocator.dupe(u8, p);
-        if (self_max_mode) |m| entry.max_access_mode = try self.allocator.dupe(u8, m);
-        if (self_device_id) |did| {
+        if (capabilities) |names| {
+            for (names) |name| try appendOwned(self.allocator, &entry.capabilities, name);
+            entry.capabilities_known = true;
+        }
+        const access = refresh.access;
+        for (access.scopes) |name| try appendOwned(self.allocator, &entry.scopes, name);
+        entry.scope_mask = access.scope_mask;
+        entry.access_known = access.known;
+        if (access.preset) |value| entry.preset = try self.allocator.dupe(u8, value);
+        if (access.max_access_mode) |value| entry.max_access_mode = try self.allocator.dupe(u8, value);
+        if (access.device_id) |value| {
+            const owned = try self.allocator.dupe(u8, value);
             if (entry.device_id) |old| self.allocator.free(old);
-            entry.device_id = try self.allocator.dupe(u8, did);
+            entry.device_id = owned;
         }
         entry.fetched_at_ms = self.nowMs();
+    }
+
+    /// Runs one host's refresh to its end, with the lane free between polls.
+    fn runMetaRefresh(self: *Router, lane: *Lane, profile_id: []const u8, expected_runtime_id: []const u8) !void {
+        {
+            lane.mutex.lock();
+            defer lane.mutex.unlock();
+            _ = try self.readyServiceLocked(lane, false);
+            try self.startMetaRefreshLocked(lane, profile_id, expected_runtime_id);
+        }
+        while (true) {
+            {
+                lane.mutex.lock();
+                defer lane.mutex.unlock();
+                _ = self.pollLocked(lane) orelse return;
+                if (!lane.refreshes.contains(profile_id)) return;
+            }
+            self.pause();
+        }
     }
 
     /// Forces an immediate refresh of `device.self.get` + `core.capabilities` for
     /// one host (e.g. on a stale-cache pre-check denial or authorization failure).
     pub fn refreshHostMeta(self: *Router, profile_id: []const u8, expected_runtime_id: []const u8) !void {
-        const lane = &self.lane;
-        lane.mutex.lock();
-        defer lane.mutex.unlock();
-        const service = try self.readyServiceLocked(lane, false);
-        try self.refreshHostMetaLocked(service, lane, profile_id, expected_runtime_id);
+        try self.runMetaRefresh(&self.lane, profile_id, expected_runtime_id);
     }
 
     /// Executes an allowlisted JSON-RPC call against a paired host on the chosen lane.
     ///
     /// Re-verifies the pinned `runtime_id` (and optional `expected_instance_id`),
     /// checks the static allowlist, and performs bounded retry on `RuntimeRpcBusy`.
+    /// Waits only behind earlier calls to the same host.
     pub fn call(
         self: *Router,
         lane_kind: LaneKind,
@@ -1421,226 +1772,394 @@ pub const Router = struct {
         method: []const u8,
         params: std.json.Value,
     ) CallError!CallOutcome {
-        if (!self.isEnabled()) return error.RemoteHostsDisabled;
-        if (!isAllowedRpc(method)) return error.UnsupportedRemoteMethod;
-        if (self.isHostRevoked(profile_id)) return error.HostAccessRevoked;
-
-        const lane = self.lanePtr(lane_kind);
-        lane.mutex.lock();
-        defer lane.mutex.unlock();
-
-        const service = self.readyServiceLocked(lane, false) catch |err| return switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            else => error.HostOffline,
+        var tasks = [_]CallTask{.{
+            .profile_id = profile_id,
+            .expected_runtime_id = expected_runtime_id,
+            .expected_instance_id = expected_instance_id,
+            .method = method,
+            .params = params,
+        }};
+        self.admit(&tasks[0]);
+        self.runTasks(self.lanePtr(lane_kind), &tasks, null, null);
+        return tasks[0].takeResult() catch |err| switch (err) {
+            // Callers know a silent host as one that is offline.
+            error.HostTimedOut, error.HostBusy => error.HostOffline,
+            else => |other| other,
         };
-        return self.rawCallServiceLocked(service, lane, profile_id, expected_runtime_id, expected_instance_id, method, params);
     }
 
-    fn rawCallServiceLocked(
+    /// `call` that gives up after `timeout_ms` once it is first in line for
+    /// the host, and after `QUEUE_WAIT_MS` when it never gets there.
+    pub fn callWithTimeout(
         self: *Router,
-        service: *Service,
-        lane: *Lane,
+        lane_kind: LaneKind,
         profile_id: []const u8,
         expected_runtime_id: []const u8,
         expected_instance_id: ?[]const u8,
         method: []const u8,
         params: std.json.Value,
-    ) CallError!CallOutcome {
-        const io = self.threaded.io();
-        const busy_deadline = self.realNowMs() + self.config.busy_retry_budget_ms;
-        var stale_bearer_retries: u8 = 0;
-        var auth_reprobe_count: u8 = 0;
-        var connecting_waits: u8 = 0;
-        var not_ready_retries: u8 = 0;
+        timeout_ms: u64,
+    ) TimedCallError!CallOutcome {
+        var tasks = [_]CallTask{.{
+            .profile_id = profile_id,
+            .expected_runtime_id = expected_runtime_id,
+            .expected_instance_id = expected_instance_id,
+            .method = method,
+            .params = params,
+            .timeout_ms = timeout_ms,
+        }};
+        self.admit(&tasks[0]);
+        self.runTasks(self.lanePtr(lane_kind), &tasks, null, null);
+        return tasks[0].takeResult();
+    }
 
-        call_loop: while (true) {
-            if (lane.abandoned) |ticket| {
-                if (service.takeRpcResult(ticket) catch null) |result| {
-                    var owned = result;
-                    owned.deinit();
-                    lane.abandoned = null;
-                }
-            }
-            if (lane.abandoned != null) {
-                if (self.realNowMs() >= busy_deadline) return error.HostOffline;
-                std.Io.sleep(io, .fromMilliseconds(50), .awake) catch {};
-                service.poll(self.nowMs()) catch {};
-                continue;
-            }
-
-            const snap = service.snapshot(profile_id) orelse return error.UnknownHost;
-            if (snap.failure_reason != null and snap.failure_reason.? == .device_credential_revoked) {
-                self.markHostRevoked(profile_id);
-                return error.HostAccessRevoked;
-            }
-            if (isRecoverableAuthFailure(snap) and auth_reprobe_count < 2 and self.realNowMs() < busy_deadline) {
-                // Non-revoked auth failure (e.g. sibling-process bearer eviction
-                // on a 1-slot gateway): re-probe with the held device credential
-                // to distinguish transient bearer churn from real revocation.
-                auth_reprobe_count += 1;
-                service.retry(profile_id, self.nowMs()) catch {};
-                const probe_deadline = @min(busy_deadline, self.realNowMs() + @max(self.config.initial_connect_wait_ms, 1_500));
-                while (self.realNowMs() < probe_deadline) {
-                    service.poll(self.nowMs()) catch {};
-                    const post = service.snapshot(profile_id) orelse break;
-                    if (post.failure_reason != null and post.failure_reason.? == .device_credential_revoked) {
-                        self.markHostRevoked(profile_id);
-                        return error.HostAccessRevoked;
-                    }
-                    if (post.execution_ready and post.failure == null) break;
-                    if (!isProfileConnecting(post)) break;
-                    std.Io.sleep(io, .fromMilliseconds(15), .awake) catch {};
-                }
-                continue;
-            }
-            if (isProfileConnecting(snap) and connecting_waits < 3 and self.config.initial_connect_wait_ms > 0 and self.realNowMs() < busy_deadline) {
-                // Wait boundedly when the runtime is actively connecting, handshaking,
-                // or completing an in-flight silent bearer re-mint (`phase=.ready`,
-                // `!execution_ready`, `failure=null`) rather than failing immediately.
-                connecting_waits += 1;
-                const connect_deadline = @min(busy_deadline, self.realNowMs() + @max(self.config.initial_connect_wait_ms, 1_500));
-                while (self.realNowMs() < connect_deadline) {
-                    service.poll(self.nowMs()) catch {};
-                    const post = service.snapshot(profile_id) orelse break;
-                    if (post.failure_reason != null and post.failure_reason.? == .device_credential_revoked) {
-                        self.markHostRevoked(profile_id);
-                        return error.HostAccessRevoked;
-                    }
-                    if (post.execution_ready and post.failure == null) break;
-                    if (!isProfileConnecting(post)) break;
-                    std.Io.sleep(io, .fromMilliseconds(15), .awake) catch {};
-                }
-                continue;
-            }
-            if (snap.failure == .identity or (snap.failure_reason != null and snap.failure_reason.? == .identity_changed)) {
-                return error.HostIdentityChanged;
-            }
-            if (!snap.execution_ready or !snap.verified_runtime_matches_pin) {
-                if (snap.failure == .network or snap.failure == .tunnel_spawn or snap.failure == .tunnel_readiness or snap.failure == .tunnel_wait or snap.failure == .tunnel_exited or snap.failure == .authentication) {
-                    return error.HostOffline;
-                }
-                return error.HostNotReady;
-            }
-            const runtime = snap.runtime orelse return error.HostNotReady;
-            if (!std.mem.eql(u8, runtime.runtime_id, expected_runtime_id)) {
-                return error.HostIdentityChanged;
-            }
-            if (expected_instance_id) |exp_inst| {
-                if (exp_inst.len > 0 and !std.mem.eql(u8, runtime.instance_id, exp_inst)) {
-                    return error.HostInstanceChanged;
-                }
-            }
-
-            const ticket = service.beginRpc(profile_id, method, params) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.RuntimeRpcBusy => {
-                    if (self.realNowMs() >= busy_deadline) return error.HostOffline;
-                    std.Io.sleep(io, .fromMilliseconds(50), .awake) catch {};
-                    service.poll(self.nowMs()) catch {};
-                    continue;
-                },
-                error.UnknownRuntimeProfile => return error.UnknownHost,
-                error.RuntimeNotExecutionReady => {
-                    if (not_ready_retries < 3 and self.config.initial_connect_wait_ms > 0 and self.realNowMs() < busy_deadline) {
-                        not_ready_retries += 1;
-                        std.Io.sleep(io, .fromMilliseconds(15), .awake) catch {};
-                        service.poll(self.nowMs()) catch {};
-                        continue;
-                    }
-                    return error.HostNotReady;
-                },
-                else => return error.HostOffline,
+    /// Asks several hosts side by side and hands over each answer as it comes.
+    /// Targets for the same host run in the given order; once that host stays
+    /// silent, its later targets end with `HostTimedOut` without being sent.
+    /// Setting `cancel` ends the rest with `RemoteRequestCanceled`.
+    pub fn fanOut(
+        self: *Router,
+        targets: []const FanOutTarget,
+        sink: FanOutSink,
+        cancel: ?*const std.atomic.Value(bool),
+    ) error{OutOfMemory}!void {
+        if (targets.len == 0) return;
+        const tasks = try self.allocator.alloc(CallTask, targets.len);
+        defer self.allocator.free(tasks);
+        for (targets, tasks) |target, *task| {
+            task.* = .{
+                .profile_id = target.profile_id,
+                .expected_runtime_id = target.expected_runtime_id,
+                .expected_instance_id = target.expected_instance_id,
+                .method = target.method,
+                .params = target.params,
+                .timeout_ms = target.timeout_ms,
             };
-            _ = self.dispatched_rpc_count.fetchAdd(1, .acq_rel);
+            self.admit(task);
+        }
+        self.runTasks(&self.lane, tasks, sink, cancel);
+    }
 
-            var pending = true;
-            errdefer if (pending) {
-                lane.abandoned = ticket;
-            };
-            const deadline = self.realNowMs() + self.config.rpc_timeout_ms;
-            while (self.realNowMs() < deadline) {
-                service.poll(self.nowMs()) catch {};
-                const maybe_result = service.takeRpcResult(ticket) catch return error.HostOffline;
-                if (maybe_result) |result| {
-                    pending = false;
-                    var owned = result;
-                    defer owned.deinit();
-                    return switch (owned) {
-                        .response => |response| try self.parseCallOutcome(profile_id, response.json),
-                        .failed => |failure| blk: {
-                            switch (failure) {
-                                .permission_denied => {
-                                    self.invalidateHostCache(profile_id, false);
-                                    break :blk error.HostPermissionDenied;
-                                },
-                                .authentication => {
-                                    // A 401 on /api/rpc can mean a gateway restart or a sibling
-                                    // local process (e.g. verde-gui) evicting this device's bearer
-                                    // on an older 1-slot gateway. Re-mint and re-probe boundedly;
-                                    // latch `host_access_revoked` ONLY on authoritative
-                                    // `device_credential_revoked` from `/api/access/token`.
-                                    if (stale_bearer_retries < 3 and self.realNowMs() < busy_deadline) {
-                                        stale_bearer_retries += 1;
-                                        var retried_this_attempt = false;
-                                        if (service.snapshot(profile_id)) |cur| {
-                                            if (cur.failure_reason != null and cur.failure_reason.? == .device_credential_revoked) {
-                                                self.markHostRevoked(profile_id);
-                                                return error.HostAccessRevoked;
-                                            }
-                                            if (isRecoverableAuthFailure(cur)) {
-                                                retried_this_attempt = true;
-                                                service.retry(profile_id, self.nowMs()) catch {};
-                                            }
-                                        }
-                                        const remint_deadline = @min(busy_deadline, self.realNowMs() + @max(self.config.initial_connect_wait_ms, 1_500));
-                                        while (self.realNowMs() < remint_deadline) {
-                                            service.poll(self.nowMs()) catch {};
-                                            const post = service.snapshot(profile_id) orelse break;
-                                            if (post.failure_reason != null and post.failure_reason.? == .device_credential_revoked) {
-                                                self.markHostRevoked(profile_id);
-                                                return error.HostAccessRevoked;
-                                            }
-                                            if (post.execution_ready and post.failure == null) break;
-                                            if (!retried_this_attempt and isRecoverableAuthFailure(post)) {
-                                                // Second consecutive bearer 401 exhausted `recoverStaleBearer`;
-                                                // explicitly re-probe device auth to prove whether revoked.
-                                                retried_this_attempt = true;
-                                                service.retry(profile_id, self.nowMs()) catch break;
-                                                std.Io.sleep(io, .fromMilliseconds(15), .awake) catch {};
-                                                continue;
-                                            }
-                                            if (!isProfileConnecting(post)) break;
-                                            std.Io.sleep(io, .fromMilliseconds(15), .awake) catch {};
-                                        }
-                                        if (service.snapshot(profile_id)) |post| {
-                                            if (post.failure_reason != null and post.failure_reason.? == .device_credential_revoked) {
-                                                self.markHostRevoked(profile_id);
-                                                return error.HostAccessRevoked;
-                                            }
-                                            if (post.execution_ready and post.failure == null) continue :call_loop;
-                                        }
-                                    }
-                                    if (service.snapshot(profile_id)) |post| {
-                                        if (post.failure_reason != null and post.failure_reason.? == .device_credential_revoked) {
-                                            self.markHostRevoked(profile_id);
-                                            break :blk error.HostAccessRevoked;
-                                        }
-                                    }
-                                    // Never falsely latch permanent revocation without authoritative
-                                    // device-auth rejection; report retryable offline/auth churn.
-                                    break :blk error.HostOffline;
-                                },
-                                .identity => break :blk error.HostIdentityChanged,
-                                .missing_credential, .unsupported_transport, .protocol => break :blk error.HostNotReady,
-                                else => break :blk error.HostOffline,
-                            }
-                        },
-                        .canceled => error.RemoteRequestCanceled,
-                    };
-                }
-                std.Io.sleep(io, .fromMilliseconds(15), .awake) catch {};
+    /// Ends a call that may not be made at all, before it touches the lane.
+    fn admit(self: *Router, task: *CallTask) void {
+        const refusal: ?CallError = if (!self.isEnabled())
+            error.RemoteHostsDisabled
+        else if (!isAllowedRpc(task.method))
+            error.UnsupportedRemoteMethod
+        else if (self.isHostRevoked(task.profile_id))
+            error.HostAccessRevoked
+        else
+            null;
+        if (refusal) |err| {
+            task.result = err;
+            task.state = .done;
+        }
+    }
+
+    /// lock, poll, advance every call, unlock, sleep: until all are done. With
+    /// a sink, results are handed over; otherwise they stay in the tasks.
+    fn runTasks(self: *Router, lane: *Lane, tasks: []CallTask, sink: ?FanOutSink, cancel: ?*const std.atomic.Value(bool)) void {
+        var started = false;
+        while (true) {
+            if (!allDone(tasks)) {
+                lane.mutex.lock();
+                defer lane.mutex.unlock();
+                const service: ?*Service = if (started) self.pollLocked(lane) else self.readyServiceLocked(lane, false) catch |err| blk: {
+                    if (err == error.OutOfMemory) self.finishAllLocked(lane, tasks, error.OutOfMemory);
+                    break :blk null;
+                };
+                started = true;
+                if (cancel) |flag| if (flag.load(.acquire)) self.finishAllLocked(lane, tasks, error.RemoteRequestCanceled);
+                if (service) |ready| {
+                    for (tasks, 0..) |*task, index| {
+                        if (task.isDone()) continue;
+                        self.stepCallLocked(lane, ready, task);
+                        if (sink != null and task.isDone()) self.endSilentHostLocked(lane, tasks, index);
+                    }
+                } else self.finishAllLocked(lane, tasks, error.HostOffline);
             }
-            return error.HostOffline;
+            if (sink) |out| for (tasks, 0..) |*task, index| {
+                if (task.isDone() and task.result != null) out.on_result(out.context, index, task.takeResult());
+            };
+            if (allDone(tasks)) return;
+            self.pause();
+        }
+    }
+
+    fn allDone(tasks: []const CallTask) bool {
+        for (tasks) |*task| if (!task.isDone()) return false;
+        return true;
+    }
+
+    fn finishAllLocked(self: *Router, lane: *Lane, tasks: []CallTask, err: TimedCallError) void {
+        for (tasks) |*task| if (!task.isDone()) self.giveUpLocked(lane, task, err);
+    }
+
+    fn endSilentHostLocked(self: *Router, lane: *Lane, tasks: []CallTask, index: usize) void {
+        const result = tasks[index].result orelse return;
+        _ = result catch |err| {
+            if (err != error.HostTimedOut) return;
+            for (tasks) |*task| {
+                if (!task.isDone() and std.mem.eql(u8, task.profile_id, tasks[index].profile_id)) self.giveUpLocked(lane, task, err);
+            }
+        };
+    }
+
+    /// Ends a call from outside its own steps. An RPC in flight goes on alone.
+    fn giveUpLocked(self: *Router, lane: *Lane, task: *CallTask, err: TimedCallError) void {
+        if (task.state == .in_flight) self.abandonLocked(lane, task.profile_id, task.state.in_flight.ticket);
+        self.finishLocked(lane, task, err);
+    }
+
+    fn abandonLocked(_: *Router, lane: *Lane, profile_id: []const u8, ticket: Service.RpcTicket) void {
+        // The task that sent it is still queued, so its host is listed.
+        const queue = lane.hosts.getPtr(profile_id) orelse {
+            if (lane.service) |*service| service.abandonRpc(ticket);
+            return;
+        };
+        std.debug.assert(queue.abandoned == null);
+        queue.abandoned = ticket;
+    }
+
+    fn enqueueLocked(self: *Router, lane: *Lane, task: *CallTask) !void {
+        const queue = lane.hosts.getPtr(task.profile_id) orelse blk: {
+            const key = try self.allocator.dupe(u8, task.profile_id);
+            errdefer self.allocator.free(key);
+            try lane.hosts.put(self.allocator, key, .{});
+            break :blk lane.hosts.getPtr(key).?;
+        };
+        if (queue.tail) |tail| tail.next = task else queue.head = task;
+        queue.tail = task;
+        queue.depth += 1;
+    }
+
+    /// Settles the call and lets the next one to the same host go.
+    fn finishLocked(self: *Router, lane: *Lane, task: *CallTask, result: TimedCallError!CallOutcome) void {
+        const was_queued = task.state != .new;
+        task.result = result;
+        task.state = .done;
+        if (!was_queued) return;
+        const queue = lane.hosts.getPtr(task.profile_id) orelse return;
+        var previous: ?*CallTask = null;
+        var cursor = queue.head;
+        while (cursor) |current| : ({
+            previous = current;
+            cursor = current.next;
+        }) {
+            if (current != task) continue;
+            if (previous) |before| before.next = task.next else queue.head = task.next;
+            if (queue.tail == task) queue.tail = previous;
+            queue.depth -= 1;
+            break;
+        }
+        task.next = null;
+        _ = self.dropIdleHostLocked(lane, task.profile_id);
+    }
+
+    /// Calls to one host that are running or waiting for their turn.
+    pub fn queuedCalls(self: *Router, profile_id: []const u8) usize {
+        self.lane.mutex.lock();
+        defer self.lane.mutex.unlock();
+        const queue = self.lane.hosts.get(profile_id) orelse return 0;
+        return queue.depth;
+    }
+
+    /// Moves one call as far as it can go without waiting. The caller polled
+    /// the service just before.
+    fn stepCallLocked(self: *Router, lane: *Lane, service: *Service, task: *CallTask) void {
+        while (true) {
+            const now = self.realNowMs();
+            switch (task.state) {
+                .done => return,
+                .new => {
+                    self.enqueueLocked(lane, task) catch return self.finishLocked(lane, task, error.OutOfMemory);
+                    task.queue_deadline = now + QUEUE_WAIT_MS;
+                    task.state = .queued;
+                },
+                .queued => {
+                    const queue = lane.hosts.getPtr(task.profile_id) orelse return self.finishLocked(lane, task, error.HostOffline);
+                    if (queue.head != task) {
+                        if (task.timeout_ms != null and now >= task.queue_deadline) self.finishLocked(lane, task, error.HostBusy);
+                        return;
+                    }
+                    task.busy_deadline = now + self.config.busy_retry_budget_ms;
+                    if (task.timeout_ms) |timeout_ms| task.deadline = now + timeout_ms;
+                    task.state = .start;
+                },
+                .paused => |until| {
+                    if (now < until) return;
+                    task.state = .start;
+                },
+                .start => {
+                    self.startCallLocked(lane, service, task, now);
+                    if (task.state != .start) return;
+                },
+                .settling => {
+                    self.settleCallLocked(lane, service, task, now);
+                    if (task.state != .start) return;
+                },
+                .in_flight => return self.collectCallLocked(lane, service, task, now),
+            }
+        }
+    }
+
+    fn pastDeadline(task: *const CallTask, now: u64) bool {
+        const deadline = task.deadline orelse return false;
+        return now >= deadline;
+    }
+
+    /// When a wait inside the call ends at the latest.
+    fn waitUntil(self: *const Router, task: *const CallTask, now: u64) u64 {
+        const until = @min(task.busy_deadline, now + @max(self.config.initial_connect_wait_ms, 1_500));
+        return if (task.deadline) |deadline| @min(until, deadline) else until;
+    }
+
+    fn revokedNow(self: *Router, snap: Service.Snapshot) bool {
+        if (snap.failure_reason == null or snap.failure_reason.? != .device_credential_revoked) return false;
+        self.markHostRevoked(snap.profile_id);
+        return true;
+    }
+
+    fn startCallLocked(self: *Router, lane: *Lane, service: *Service, task: *CallTask, now: u64) void {
+        if (lane.hosts.getPtr(task.profile_id)) |queue| if (queue.abandoned != null) {
+            // An earlier RPC still holds this host's slot.
+            if (pastDeadline(task, now) or now >= task.busy_deadline) return self.finishLocked(lane, task, error.HostTimedOut);
+            task.state = .{ .paused = now + BUSY_RETRY_INTERVAL_MS };
+            return;
+        };
+
+        const snap = service.snapshot(task.profile_id) orelse return self.finishLocked(lane, task, error.UnknownHost);
+        if (self.revokedNow(snap)) return self.finishLocked(lane, task, error.HostAccessRevoked);
+        const may_wait = now < task.busy_deadline and !pastDeadline(task, now);
+        if (isRecoverableAuthFailure(snap) and task.auth_reprobe_count < 2 and may_wait) {
+            // Non-revoked auth failure (e.g. sibling-process bearer eviction
+            // on a 1-slot gateway): re-probe with the held device credential
+            // to distinguish transient bearer churn from real revocation.
+            task.auth_reprobe_count += 1;
+            service.retry(task.profile_id, self.nowMs()) catch {};
+            task.state = .{ .settling = .{ .until = self.waitUntil(task, now) } };
+            return;
+        }
+        if (isProfileConnecting(snap) and task.connecting_waits < 3 and self.config.initial_connect_wait_ms > 0 and may_wait) {
+            // Wait boundedly when the runtime is actively connecting, handshaking,
+            // or completing an in-flight silent bearer re-mint (`phase=.ready`,
+            // `!execution_ready`, `failure=null`) rather than failing immediately.
+            task.connecting_waits += 1;
+            task.state = .{ .settling = .{ .until = self.waitUntil(task, now) } };
+            return;
+        }
+        if (snap.failure == .identity or (snap.failure_reason != null and snap.failure_reason.? == .identity_changed)) {
+            return self.finishLocked(lane, task, error.HostIdentityChanged);
+        }
+        if (!snap.execution_ready or !snap.verified_runtime_matches_pin) {
+            const offline = snap.failure == .network or snap.failure == .tunnel_spawn or snap.failure == .tunnel_readiness or
+                snap.failure == .tunnel_wait or snap.failure == .tunnel_exited or snap.failure == .authentication;
+            return self.finishLocked(lane, task, if (offline) error.HostOffline else error.HostNotReady);
+        }
+        const runtime = snap.runtime orelse return self.finishLocked(lane, task, error.HostNotReady);
+        if (!std.mem.eql(u8, runtime.runtime_id, task.expected_runtime_id)) return self.finishLocked(lane, task, error.HostIdentityChanged);
+        if (task.expected_instance_id) |expected| {
+            if (expected.len > 0 and !std.mem.eql(u8, runtime.instance_id, expected)) return self.finishLocked(lane, task, error.HostInstanceChanged);
+        }
+        if (pastDeadline(task, now)) return self.finishLocked(lane, task, error.HostTimedOut);
+
+        const ticket = service.beginRpc(task.profile_id, task.method, task.params) catch |err| switch (err) {
+            error.OutOfMemory => return self.finishLocked(lane, task, error.OutOfMemory),
+            error.RuntimeRpcBusy => {
+                // A heartbeat, for example.
+                if (now >= task.busy_deadline) return self.finishLocked(lane, task, error.HostOffline);
+                task.state = .{ .paused = now + BUSY_RETRY_INTERVAL_MS };
+                return;
+            },
+            error.UnknownRuntimeProfile => return self.finishLocked(lane, task, error.UnknownHost),
+            error.RuntimeNotExecutionReady => {
+                if (task.not_ready_retries < 3 and self.config.initial_connect_wait_ms > 0 and now < task.busy_deadline) {
+                    task.not_ready_retries += 1;
+                    task.state = .{ .paused = now + POLL_INTERVAL_MS };
+                    return;
+                }
+                return self.finishLocked(lane, task, error.HostNotReady);
+            },
+            else => return self.finishLocked(lane, task, error.HostOffline),
+        };
+        _ = self.dispatched_rpc_count.fetchAdd(1, .acq_rel);
+        const rpc_deadline = now + self.config.rpc_timeout_ms;
+        task.state = .{ .in_flight = .{
+            .ticket = ticket,
+            .deadline = if (task.deadline) |deadline| @min(deadline, rpc_deadline) else rpc_deadline,
+        } };
+    }
+
+    /// Watches a host that is connecting or signing in again.
+    fn settleCallLocked(self: *Router, lane: *Lane, service: *Service, task: *CallTask, now: u64) void {
+        const settling = &task.state.settling;
+        const snap = service.snapshot(task.profile_id);
+        if (snap) |current| {
+            if (self.revokedNow(current)) return self.finishLocked(lane, task, error.HostAccessRevoked);
+            if (current.execution_ready and current.failure == null) {
+                task.state = .start;
+                return;
+            }
+            if (now < settling.until) {
+                if (settling.after_rejected_call and !settling.reprobed and isRecoverableAuthFailure(current)) {
+                    // Second consecutive bearer 401 exhausted `recoverStaleBearer`;
+                    // explicitly re-probe device auth to prove whether revoked.
+                    settling.reprobed = true;
+                    if (service.retry(task.profile_id, self.nowMs())) |_| return else |_| {}
+                } else if (isProfileConnecting(current)) return;
+            }
+        }
+        // Never falsely latch permanent revocation without authoritative
+        // device-auth rejection; report retryable offline/auth churn.
+        if (settling.after_rejected_call) return self.finishLocked(lane, task, error.HostOffline);
+        task.state = .start;
+    }
+
+    fn collectCallLocked(self: *Router, lane: *Lane, service: *Service, task: *CallTask, now: u64) void {
+        const flight = task.state.in_flight;
+        const taken = service.takeRpcResult(flight.ticket) catch return self.finishLocked(lane, task, error.HostOffline);
+        var result = taken orelse {
+            if (now < flight.deadline) return;
+            self.abandonLocked(lane, task.profile_id, flight.ticket);
+            return self.finishLocked(lane, task, error.HostTimedOut);
+        };
+        defer result.deinit();
+        const failure = switch (result) {
+            .response => |response| return self.finishLocked(lane, task, self.parseCallOutcome(task.profile_id, response.json)),
+            .canceled => return self.finishLocked(lane, task, error.RemoteRequestCanceled),
+            .failed => |failure| failure,
+        };
+        switch (failure) {
+            .permission_denied => {
+                self.invalidateHostCache(task.profile_id, false);
+                self.finishLocked(lane, task, error.HostPermissionDenied);
+            },
+            .authentication => {
+                // A 401 on /api/rpc can mean a gateway restart or a sibling
+                // local process (e.g. verde-gui) evicting this device's bearer
+                // on an older 1-slot gateway. Re-mint and re-probe boundedly;
+                // latch `host_access_revoked` ONLY on authoritative
+                // `device_credential_revoked` from `/api/access/token`.
+                var reprobed = false;
+                const may_retry = task.stale_bearer_retries < 3 and now < task.busy_deadline and !pastDeadline(task, now);
+                if (service.snapshot(task.profile_id)) |snap| {
+                    if (self.revokedNow(snap)) return self.finishLocked(lane, task, error.HostAccessRevoked);
+                    if (may_retry and isRecoverableAuthFailure(snap)) {
+                        reprobed = true;
+                        service.retry(task.profile_id, self.nowMs()) catch {};
+                    }
+                }
+                if (!may_retry) return self.finishLocked(lane, task, error.HostOffline);
+                task.stale_bearer_retries += 1;
+                task.state = .{ .settling = .{
+                    .until = self.waitUntil(task, now),
+                    .after_rejected_call = true,
+                    .reprobed = reprobed,
+                } };
+            },
+            .identity => self.finishLocked(lane, task, error.HostIdentityChanged),
+            .missing_credential, .unsupported_transport, .protocol => self.finishLocked(lane, task, error.HostNotReady),
+            else => self.finishLocked(lane, task, error.HostOffline),
         }
     }
 
@@ -1714,6 +2233,50 @@ pub fn isRevocationErrorCode(code: ?[]const u8) bool {
         std.mem.eql(u8, value, "authentication_rejected");
 }
 
+fn appendOwned(allocator: std.mem.Allocator, list: *std.ArrayList([]u8), text: []const u8) !void {
+    const owned = try allocator.dupe(u8, text);
+    errdefer allocator.free(owned);
+    try list.append(allocator, owned);
+}
+
+/// The `result` object of a JSON-RPC answer, or null for any other shape.
+fn resultObject(arena: std.mem.Allocator, json: []const u8) !?std.json.ObjectMap {
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{ .allocate = .alloc_always });
+    if (parsed != .object) return null;
+    const result = parsed.object.get("result") orelse return null;
+    return if (result == .object) result.object else null;
+}
+
+fn readAccess(arena: std.mem.Allocator, json: []const u8) !MetaRefresh.Access {
+    const result = (try resultObject(arena, json)) orelse return .{};
+    const device = if (result.get("device")) |value| (if (value == .object) value.object else result) else result;
+    var access: MetaRefresh.Access = .{
+        .device_id = jsonString(device.get("device_id") orelse .null),
+        .preset = jsonString(device.get("preset") orelse .null),
+        .max_access_mode = jsonString(device.get("max_access_mode") orelse .null),
+    };
+    const listed = device.get("scopes") orelse return access;
+    if (listed != .array) return access;
+    var scopes: std.ArrayList([]const u8) = .empty;
+    for (listed.array.items) |item| {
+        const name = jsonString(item) orelse continue;
+        try scopes.append(arena, name);
+        if (access_protocol.parseScope(name)) |scope| access.scope_mask |= access_protocol.scopeBit(scope) else |_| {}
+    }
+    access.scopes = scopes.items;
+    access.known = true;
+    return access;
+}
+
+fn readCapabilities(arena: std.mem.Allocator, json: []const u8) !?[]const []const u8 {
+    const result = (try resultObject(arena, json)) orelse return null;
+    const listed = result.get("runtime_capabilities") orelse return null;
+    if (listed != .array) return null;
+    var names: std.ArrayList([]const u8) = .empty;
+    for (listed.array.items) |item| if (jsonString(item)) |name| try names.append(arena, name);
+    return names.items;
+}
+
 fn jsonString(value: std.json.Value) ?[]const u8 {
     return switch (value) {
         .string => |s| s,
@@ -1731,6 +2294,9 @@ test "remote hosts: static RPC allowlist accepts covered methods and refuses own
         "device.self.get",
         "provider.models.list",
         "providers.status",
+        "host.metrics",
+        "usage.summary",
+        "providers.usage",
         "workspace.list",
         "chat.thread.list",
         "chat.thread.get",
@@ -1769,6 +2335,9 @@ test "remote hosts: static RPC allowlist accepts covered methods and refuses own
         "git.changes.pr_merge",
         "companion.delete",
         "remote.hosts.list",
+        // B would answer about machines A never paired with.
+        "machines.overview",
+        "usage.overview",
     }) |denied| {
         try std.testing.expect(!isAllowedRpc(denied));
     }
@@ -2369,7 +2938,7 @@ test "remote hosts: mixed foreground and background Router calls preserve FIFO f
 
     const deadline = std.Io.Clock.awake.now(io).nanoseconds + 5 * std.time.ns_per_s;
 
-    // 1. Park holder inside `workspace.list` while holding `router.lane.mutex`.
+    // 1. Park holder inside `workspace.list` at the head of its host's queue.
     backend.hold_holder.store(true, .release);
     var holder_err: ?anyerror = null;
     var holder_thread: ?std.Thread = try std.Thread.spawn(.{}, Runner.runHolder, .{ &router, prof.id, &holder_err });
@@ -2390,13 +2959,13 @@ test "remote hosts: mixed foreground and background Router calls preserve FIFO f
         if (std.Io.Clock.awake.now(io).nanoseconds >= deadline) return error.Timeout;
         std.atomic.spinLoopHint();
     }
-    const base_ticket = router.lane.mutex.next_ticket.load(.acquire);
+    // Calls to one host line up in that host's queue; the lane itself is free.
+    try std.testing.expectEqual(@as(usize, 1), router.queuedCalls(prof.id));
 
     // 2. Enroll all 6 mixed background/foreground waiters in exact known arrival order.
     for (&waiters, 0..) |*slot, i| {
         slot.* = try std.Thread.spawn(.{}, Runner.runWaiter, .{ &router, prof.id, specs[i], &waiter_errs[i] });
-        const expected_ticket = base_ticket +% @as(u32, @intCast(i + 1));
-        while (router.lane.mutex.next_ticket.load(.acquire) != expected_ticket) {
+        while (router.queuedCalls(prof.id) != i + 2) {
             if (std.Io.Clock.awake.now(io).nanoseconds >= deadline) return error.Timeout;
             std.atomic.spinLoopHint();
         }
@@ -2404,8 +2973,7 @@ test "remote hosts: mixed foreground and background Router calls preserve FIFO f
 
     // 3. Start a continuous newer foreground/background barge-in contender before releasing the holder.
     barge_thread = try std.Thread.spawn(.{}, Runner.runBargeIn, .{ &router, prof.id, &barge_stop, &barge_done });
-    const expected_barge_ticket = base_ticket +% @as(u32, @intCast(specs.len + 1));
-    while (router.lane.mutex.next_ticket.load(.acquire) != expected_barge_ticket) {
+    while (router.queuedCalls(prof.id) != specs.len + 2) {
         if (std.Io.Clock.awake.now(io).nanoseconds >= deadline) return error.Timeout;
         std.atomic.spinLoopHint();
     }
@@ -2623,4 +3191,347 @@ test "remote hosts: incompatible protocol stays rejected, upgraded peer auto-rec
     var next_out = try router.call(.foreground, prof.id, TEST_RUNTIME_ID, TEST_INSTANCE_ID, "workspace.list", .{ .object = .empty });
     defer next_out.deinit(allocator);
     try std.testing.expect(next_out.rpc_error_code == null);
+}
+
+/// Several paired hosts behind one fake transport. Each answers at once unless
+/// a method is held on it, which is how a host that accepts a request and then
+/// says nothing looks from here. Also used by the tests in fleet.zig.
+pub const FakeFleet = struct {
+    const HOSTS: usize = 3;
+    const CREDENTIAL = &@as([access_protocol.SECRET_HEX_BYTES]u8, @splat('a'));
+
+    const Host = struct {
+        /// Methods this host never answers while `held` is set.
+        held: std.atomic.Value(bool) = .init(false),
+        held_method: []const u8 = "host.metrics",
+        entered: std.atomic.Value(u32) = .init(0),
+        calls: std.atomic.Value(u32) = .init(0),
+        offline: std.atomic.Value(bool) = .init(false),
+        capabilities: []const []const u8 = &.{ "rpc.target.v1", "chat.turns.v1", "host.metrics.v1" },
+    };
+
+    hosts: [HOSTS]Host = @splat(.{}),
+    profile_ids: [HOSTS][]u8 = undefined,
+    path: []u8 = undefined,
+    tmp: std.testing.TmpDir = undefined,
+
+    fn runtimeId(index: usize) []const u8 {
+        return ([HOSTS][]const u8{ &@as([32]u8, @splat('1')), &@as([32]u8, @splat('2')), &@as([32]u8, @splat('3')) })[index];
+    }
+
+    pub fn setUp(self: *FakeFleet, router: *Router, timeout_ms: u64) !void {
+        const profile_mod = @import("../runtime/profile.zig");
+        const allocator = std.testing.allocator;
+        const io = std.testing.io;
+        self.tmp = std.testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        const folder = try self.tmp.dir.realPathFileAlloc(io, ".", allocator);
+        defer allocator.free(folder);
+        self.path = try std.fs.path.join(allocator, &.{ folder, "profiles.json" });
+        errdefer allocator.free(self.path);
+
+        var saved: [HOSTS]profile_mod.Profile = undefined;
+        var count: usize = 0;
+        defer for (saved[0..count]) |*item| item.deinit(allocator);
+        for (&saved, 0..) |*item, index| {
+            const label = ([HOSTS][]const u8{ "alpha", "bravo", "charlie" })[index];
+            const url = ([HOSTS][]const u8{ "https://h0.test", "https://h1.test", "https://h2.test" })[index];
+            item.* = try profile_mod.Profile.createPairedDirect(allocator, io, label, url, null);
+            count += 1;
+            try item.setPairedDevice(allocator, &@as([32]u8, @splat('d')), "verde-runtime/test/fleet");
+            try item.setExpectedIdentity(allocator, runtimeId(index), &@as([32]u8, @splat('e')));
+            item.desired_enabled = true;
+        }
+        try profiles.saveAtPath(allocator, io, self.path, &saved);
+
+        router.* = Router.init(allocator, .{
+            .profile_path = self.path,
+            .enabled_override = true,
+            .initial_connect_wait_ms = 2_000,
+            .busy_retry_budget_ms = 5_000,
+            .rpc_timeout_ms = timeout_ms,
+            .dependencies = .{
+                .rpc_backend = .{ .context = self, .call = rpcCall, .retain_context = keep, .release_context = keep },
+                .access_backend = .{ .context = self, .call = accessCall, .retain_context = keep, .release_context = keep },
+                .durable_credentials = false,
+            },
+        });
+        errdefer router.deinit();
+        for (&self.profile_ids, &saved) |*id, *item| {
+            id.* = try allocator.dupe(u8, item.id);
+            try router.hydrateDeviceCredential(item.id, CREDENTIAL);
+        }
+    }
+
+    /// Releases every held request first, so no worker outlives the test.
+    pub fn tearDown(self: *FakeFleet, router: *Router) void {
+        for (&self.hosts) |*host| host.held.store(false, .release);
+        router.deinit();
+        for (self.profile_ids) |id| std.testing.allocator.free(id);
+        std.testing.allocator.free(self.path);
+        self.tmp.cleanup();
+    }
+
+    fn keep(_: ?*anyopaque) void {}
+
+    fn hostIndex(target: manager_mod.TransportTarget) usize {
+        const url = target.httpsUrl().?;
+        return url["https://h".len] - '0';
+    }
+
+    fn accessCall(_: ?*anyopaque, alloc: std.mem.Allocator, _: manager_mod.TransportTarget, path: []const u8, _: ?[]const u8, _: []const u8) pair_client.Error![]u8 {
+        if (!std.mem.eql(u8, path, access_protocol.HTTP_ACCESS_TOKEN_PATH)) return error.ProtocolRejected;
+        return std.json.Stringify.valueAlloc(alloc, .{
+            .access_protocol_version = access_protocol.ACCESS_PROTOCOL_VERSION,
+            .token_type = access_protocol.ACCESS_TOKEN_TYPE,
+            .access_token = &@as([access_protocol.SECRET_HEX_BYTES]u8, @splat('b')),
+            .expires_at_ms = @as(i64, 9_999_999_999_999),
+            .scopes = &[_][]const u8{ "runtime:read", "chat:read" },
+        }, .{}) catch return error.OutOfMemory;
+    }
+
+    fn rpcCall(raw: ?*anyopaque, alloc: std.mem.Allocator, target: manager_mod.TransportTarget, _: []const u8, body: []const u8) connection.TransportError![]u8 {
+        const self: *FakeFleet = @ptrCast(@alignCast(raw.?));
+        const index = hostIndex(target);
+        const host = &self.hosts[index];
+        if (host.offline.load(.acquire)) return error.NetworkUnavailable;
+        var parsed = headless.parseRequest(alloc, body) catch return error.ProtocolRejected;
+        defer parsed.deinit();
+        const method = parsed.request.method;
+        const id = parsed.request.id;
+        if (std.mem.eql(u8, method, "core.status")) return headless.encodeOkResponse(alloc, id, headless.StatusResult{
+            .runtime_id = runtimeId(index),
+            .instance_id = &@as([32]u8, @splat('e')),
+            .server_version = "1.0.0",
+            .protocol = .{ .major = headless.protocol.RUNTIME_PROTOCOL_MAJOR, .minor = 4 },
+            .runtime_capabilities = &.{ "rpc.target.v1", "chat.turns.v1" },
+            .limits = .{},
+            .headless_protocol_version = headless.HEADLESS_PROTOCOL_VERSION,
+            .min_supported = headless.MIN_SUPPORTED_PROTOCOL_VERSION,
+            .max_supported = headless.MAX_SUPPORTED_PROTOCOL_VERSION,
+            .protocol_version = 26,
+            .pid = 42,
+            .session_count = 0,
+            .chat_turn_count = 0,
+            .capabilities = headless.Capabilities.phase1(),
+        }) catch return error.OutOfMemory;
+        _ = host.calls.fetchAdd(1, .acq_rel);
+        if (std.mem.eql(u8, method, host.held_method)) {
+            _ = host.entered.fetchAdd(1, .acq_rel);
+            var threaded = std.Io.Threaded.init_single_threaded;
+            const give_up = std.Io.Clock.awake.now(threaded.io()).nanoseconds + 20 * std.time.ns_per_s;
+            while (host.held.load(.acquire)) {
+                if (std.Io.Clock.awake.now(threaded.io()).nanoseconds >= give_up) return error.RequestTimedOut;
+                std.Io.sleep(threaded.io(), .fromMilliseconds(2), .awake) catch {};
+            }
+        }
+        if (std.mem.eql(u8, method, access_protocol.METHOD_DEVICE_SELF_GET)) return headless.encodeOkResponse(alloc, id, .{ .device = .{
+            .device_id = &@as([32]u8, @splat('d')),
+            .preset = "monitor",
+            .scopes = &[_][]const u8{ "runtime:read", "chat:read" },
+        } }) catch return error.OutOfMemory;
+        if (std.mem.eql(u8, method, "core.capabilities")) return headless.encodeOkResponse(alloc, id, .{ .runtime_capabilities = host.capabilities }) catch return error.OutOfMemory;
+        return headless.encodeOkResponse(alloc, id, .{
+            .host = runtimeId(index),
+            .method = method,
+            // Enough to read as `host.metrics`.
+            .runtime_id = runtimeId(index),
+            .sampled_at_ms = 1,
+            .os = "linux",
+            .arch = "x86_64",
+        }) catch return error.OutOfMemory;
+    }
+
+    fn waitEntered(self: *FakeFleet, index: usize, count: u32) !void {
+        const deadline = std.Io.Clock.awake.now(std.testing.io).nanoseconds + 5 * std.time.ns_per_s;
+        while (self.hosts[index].entered.load(.acquire) < count) {
+            if (std.Io.Clock.awake.now(std.testing.io).nanoseconds >= deadline) return error.Timeout;
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+        }
+    }
+
+    fn callOnce(self: *FakeFleet, router: *Router, index: usize, method: []const u8, timeout_ms: u64) !void {
+        var outcome = try router.callWithTimeout(.foreground, self.profile_ids[index], runtimeId(index), null, method, .{ .object = .empty }, timeout_ms);
+        defer outcome.deinit(std.testing.allocator);
+        try std.testing.expect(outcome.rpc_error_code == null);
+        try std.testing.expect(std.mem.indexOf(u8, outcome.json, runtimeId(index)) != null);
+    }
+
+    fn warm(router: *Router) !void {
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        for (try router.listPairedHostsAlloc(arena_state.allocator(), false)) |host| {
+            try std.testing.expect(host.ready and host.capabilities_known and !host.meta_failed);
+        }
+    }
+};
+
+fn elapsedMs(since: i96) i64 {
+    return @intCast(@divTrunc(std.Io.Clock.awake.now(std.testing.io).nanoseconds - since, std.time.ns_per_ms));
+}
+
+test "remote hosts: a silent host does not hold up calls or listings of other hosts" {
+    var fleet: FakeFleet = .{};
+    var router: Router = undefined;
+    try fleet.setUp(&router, 8_000);
+    defer fleet.tearDown(&router);
+    try FakeFleet.warm(&router);
+
+    const Hung = struct {
+        fn run(f: *FakeFleet, r: *Router, out: *?anyerror) void {
+            f.callOnce(r, 0, "host.metrics", 6_000) catch |err| {
+                out.* = err;
+            };
+        }
+    };
+    fleet.hosts[0].held.store(true, .release);
+    var hung_error: ?anyerror = null;
+    var hung: ?std.Thread = try std.Thread.spawn(.{}, Hung.run, .{ &fleet, &router, &hung_error });
+    defer if (hung) |thread| {
+        fleet.hosts[0].held.store(false, .release);
+        thread.join();
+    };
+    try fleet.waitEntered(0, 1);
+
+    const started = std.Io.Clock.awake.now(std.testing.io).nanoseconds;
+    // A companion's call to a healthy host, on both kinds of lane.
+    var companion = try router.call(.foreground, fleet.profile_ids[1], FakeFleet.runtimeId(1), null, "workspace.list", .{ .object = .empty });
+    companion.deinit(std.testing.allocator);
+    var watcher = try router.call(.background, fleet.profile_ids[2], FakeFleet.runtimeId(2), null, "chat.turn.tail", .{ .object = .empty });
+    watcher.deinit(std.testing.allocator);
+    // The listing a companion's call starts with.
+    try FakeFleet.warm(&router);
+    try std.testing.expect(elapsedMs(started) < 2_000);
+    // The silent call was still out the whole time.
+    try std.testing.expectEqual(@as(usize, 1), router.queuedCalls(fleet.profile_ids[0]));
+
+    fleet.hosts[0].held.store(false, .release);
+    hung.?.join();
+    hung = null;
+    try std.testing.expectEqual(@as(?anyerror, null), hung_error);
+}
+
+test "remote hosts: a call that gave up blocks only its own host, until that answer is dropped" {
+    var fleet: FakeFleet = .{};
+    var router: Router = undefined;
+    try fleet.setUp(&router, 8_000);
+    defer fleet.tearDown(&router);
+    try FakeFleet.warm(&router);
+
+    // Two hosts at once: each keeps its own abandoned RPC.
+    for ([_]usize{ 0, 1 }) |index| {
+        fleet.hosts[index].held.store(true, .release);
+        try std.testing.expectError(error.HostTimedOut, fleet.callOnce(&router, index, "host.metrics", 80));
+    }
+    router.lane.mutex.lock();
+    try std.testing.expectEqual(@as(usize, 2), router.lane.hosts.count());
+    for ([_]usize{ 0, 1 }) |index| try std.testing.expect(router.lane.hosts.get(fleet.profile_ids[index]).?.abandoned != null);
+    router.lane.mutex.unlock();
+
+    const started = std.Io.Clock.awake.now(std.testing.io).nanoseconds;
+    try fleet.callOnce(&router, 2, "workspace.list", 5_000);
+    try std.testing.expect(elapsedMs(started) < 2_000);
+    // Its one slot is still taken, so the same host is not asked again.
+    const asked = fleet.hosts[0].calls.load(.acquire);
+    try std.testing.expectError(error.HostTimedOut, fleet.callOnce(&router, 0, "workspace.list", 80));
+    try std.testing.expectEqual(asked, fleet.hosts[0].calls.load(.acquire));
+
+    // Host 0 answers late: that answer is dropped and the next call goes through.
+    fleet.hosts[0].held.store(false, .release);
+    try fleet.callOnce(&router, 0, "workspace.list", 5_000);
+    router.lane.mutex.lock();
+    defer router.lane.mutex.unlock();
+    try std.testing.expectEqual(@as(?HostQueue, null), router.lane.hosts.get(fleet.profile_ids[0]));
+    try std.testing.expect(router.lane.hosts.get(fleet.profile_ids[1]).?.abandoned != null);
+}
+
+test "remote hosts: fan-out hands over healthy answers while another host is silent or offline" {
+    var fleet: FakeFleet = .{};
+    var router: Router = undefined;
+    try fleet.setUp(&router, 8_000);
+    defer fleet.tearDown(&router);
+    try FakeFleet.warm(&router);
+
+    const Collected = struct {
+        order: [5]usize = undefined,
+        count: usize = 0,
+        errors: [5]?anyerror = @splat(null),
+        first_ms: i64 = 0,
+        started: i96,
+
+        fn onResult(raw: *anyopaque, index: usize, result: TimedCallError!CallOutcome) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.count == 0) self.first_ms = elapsedMs(self.started);
+            self.order[self.count] = index;
+            self.count += 1;
+            var outcome = result catch |err| {
+                self.errors[index] = err;
+                return;
+            };
+            outcome.deinit(std.testing.allocator);
+        }
+    };
+    fleet.hosts[0].held.store(true, .release);
+    fleet.hosts[2].offline.store(true, .release);
+    var got: Collected = .{ .started = std.Io.Clock.awake.now(std.testing.io).nanoseconds };
+    const empty: std.json.Value = .{ .object = .empty };
+    try router.fanOut(&.{
+        .{ .profile_id = fleet.profile_ids[0], .expected_runtime_id = FakeFleet.runtimeId(0), .method = "host.metrics", .params = empty, .timeout_ms = 400 },
+        // Behind the silent one on the same host.
+        .{ .profile_id = fleet.profile_ids[0], .expected_runtime_id = FakeFleet.runtimeId(0), .method = "usage.summary", .params = empty, .timeout_ms = 5_000 },
+        .{ .profile_id = fleet.profile_ids[1], .expected_runtime_id = FakeFleet.runtimeId(1), .method = "host.metrics", .params = empty, .timeout_ms = 400 },
+        .{ .profile_id = fleet.profile_ids[2], .expected_runtime_id = FakeFleet.runtimeId(2), .method = "host.metrics", .params = empty, .timeout_ms = 400 },
+        .{ .profile_id = fleet.profile_ids[1], .expected_runtime_id = FakeFleet.runtimeId(1), .method = "machines.overview", .params = empty, .timeout_ms = 400 },
+    }, .{ .context = &got, .on_result = Collected.onResult }, null);
+    try std.testing.expect(elapsedMs(got.started) < 3_000);
+    try std.testing.expectEqual(@as(usize, 5), got.count);
+    try std.testing.expect(got.first_ms < 400);
+    try std.testing.expectEqual(@as(?anyerror, error.HostTimedOut), got.errors[0]);
+    try std.testing.expectEqual(@as(?anyerror, error.HostTimedOut), got.errors[1]);
+    try std.testing.expectEqual(@as(?anyerror, null), got.errors[2]);
+    try std.testing.expectEqual(@as(?anyerror, error.HostOffline), got.errors[3]);
+    try std.testing.expectEqual(@as(?anyerror, error.UnsupportedRemoteMethod), got.errors[4]);
+
+    // A caller that shuts down does not wait for the silent host.
+    const canceled: std.atomic.Value(bool) = .init(true);
+    got = .{ .started = std.Io.Clock.awake.now(std.testing.io).nanoseconds };
+    try router.fanOut(&.{
+        .{ .profile_id = fleet.profile_ids[0], .expected_runtime_id = FakeFleet.runtimeId(0), .method = "host.metrics", .params = empty, .timeout_ms = 60_000 },
+    }, .{ .context = &got, .on_result = Collected.onResult }, &canceled);
+    try std.testing.expectEqual(@as(?anyerror, error.RemoteRequestCanceled), got.errors[0]);
+    try std.testing.expect(elapsedMs(got.started) < 2_000);
+}
+
+test "remote hosts: a host silent about its capabilities is listed as unknown and delays only one listing" {
+    var fleet: FakeFleet = .{};
+    fleet.hosts[0].held_method = "core.capabilities";
+    fleet.hosts[0].held.store(true, .release);
+    var router: Router = undefined;
+    try fleet.setUp(&router, 8_000);
+    defer fleet.tearDown(&router);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const first = try router.listPairedHostsAlloc(arena, false);
+    try std.testing.expect(first[0].ready and !first[0].capabilities_known);
+    try std.testing.expect(first[1].capabilities_known and first[2].capabilities_known);
+    const started = std.Io.Clock.awake.now(std.testing.io).nanoseconds;
+    const second = try router.listPairedHostsAlloc(arena, false);
+    try std.testing.expect(!second[0].capabilities_known);
+    try std.testing.expect(elapsedMs(started) < 1_000);
+
+    // Any later use of the router picks the late answer up.
+    fleet.hosts[0].held.store(false, .release);
+    const deadline = std.Io.Clock.awake.now(std.testing.io).nanoseconds + 5 * std.time.ns_per_s;
+    while (!router.hostHasCapability(fleet.profile_ids[0], "host.metrics.v1")) {
+        if (std.Io.Clock.awake.now(std.testing.io).nanoseconds >= deadline) return error.Timeout;
+        _ = try router.listPairedHostsAlloc(arena, false);
+    }
+
+    const saved = try router.savedProfilesAlloc(arena);
+    try std.testing.expectEqual(@as(usize, 3), saved.len);
+    try std.testing.expectEqualStrings("alpha", saved[0].label);
+    try std.testing.expectEqualStrings(FakeFleet.runtimeId(0), saved[0].runtime_id.?);
+    try std.testing.expect(!saved[0].needs_app);
 }

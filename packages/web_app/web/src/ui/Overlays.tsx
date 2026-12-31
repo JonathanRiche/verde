@@ -4,9 +4,11 @@ import type { JSX } from 'solid-js'
 import { fetchRpc, unwrapResult } from '../lib/live'
 import { signOut } from '../lib/session'
 import { store } from '../lib/store'
-import { COMMANDS } from '../lib/commands'
+import { COMMANDS, INSIGHTS_COMMANDS } from '../lib/commands'
 import { companionPaletteCommands } from '../lib/companion'
 import { companionCount, openCompanionPanel } from '../lib/companion_nav'
+import { companion } from '../lib/companion_state'
+import { insights } from '../lib/insights'
 import { companionPrefs } from '../lib/companion_prefs'
 import { notifications } from '../lib/notify'
 import { viewportDiagnostics } from '../lib/pwa'
@@ -105,6 +107,12 @@ export function Palette() {
     }))
     const companions: PaletteItem[] = companionPaletteCommands(companionPrefs.paletteCommands(), companionCount())
       .map((row) => ({ ...row, section: 'app', search: 'companion' }))
+    const insightsItems: PaletteItem[] = INSIGHTS_COMMANDS.map((row) => ({
+      id: row.id,
+      title: row.title,
+      section: row.section,
+      search: row.search,
+    }))
     const history: PaletteItem = { id: HISTORY_COMMAND, title: 'History', section: 'threads', disabled: !has_workspace }
     const panes: PaletteItem[] = [
       ...store.activePanes().map((pane) => ({ pane, hint: 'active' })),
@@ -130,7 +138,7 @@ export function Palette() {
       search: `${workspace.path} closed workspace`,
     }))
     const seen = new Set<string>()
-    const matched = [history, ...commands, ...companions, ...panes, ...workspaces, ...reopen].filter((item) => {
+    const matched = [history, ...commands, ...insightsItems, ...companions, ...panes, ...workspaces, ...reopen].filter((item) => {
       if (seen.has(item.id)) return false
       seen.add(item.id)
       return item.title.toLowerCase().includes(needle) || Boolean(item.search?.toLowerCase().includes(needle))
@@ -157,6 +165,13 @@ export function Palette() {
     if (id === 'companion.new' || id === 'companion.open') {
       close()
       if (!openCompanionPanel(id === 'companion.new' ? 'create' : 'chat')) store.setNotice('Companions are not available yet.')
+      return
+    }
+    if (id === 'app.machines' || id === 'app.usage') {
+      close()
+      store.setDrawerOpen(false)
+      if (companion.mainView()) companion.closeMain()
+      insights.open(id === 'app.usage' ? 'usage' : 'machines')
       return
     }
     if (id.startsWith('pane:')) {
@@ -365,6 +380,24 @@ export function Settings() {
             <p class="mt-2 text-[13px] text-[var(--text-muted)]">
               This client is a live projection of the running desktop daemon.
             </p>
+
+            <SettingsSection title="Machines & Usage" note="Inspect host health, active agents, plan limits, and measured usage.">
+              <div class="flex min-h-[44px] items-center justify-between gap-4 border-b border-[var(--border-muted)] py-2">
+                <span>Overview</span>
+                <button
+                  type="button"
+                  class="min-h-[34px] rounded-[7px] border border-[var(--border-muted)] px-3 text-[12px] text-[var(--text)] hover:bg-[var(--accent-hover)]"
+                  onClick={() => {
+                    store.setSettingsOpen(false)
+                    store.setDrawerOpen(false)
+                    if (companion.mainView()) companion.closeMain()
+                    insights.open('machines')
+                  }}
+                >
+                  Open Machines &amp; Usage
+                </button>
+              </div>
+            </SettingsSection>
 
             <SettingsSection title="Appearance" note="Colors come from the same verde.json / Omarchy path as the desktop app.">
               <Row label="Theme" value={theme()?.active ?? '…'} />

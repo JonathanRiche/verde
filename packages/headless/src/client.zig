@@ -10,6 +10,7 @@ const registry = @import("registry_protocol.zig");
 const store_protocol = @import("store_protocol.zig");
 const changes_protocol = @import("changes_protocol.zig");
 const providers_protocol = @import("providers_protocol.zig");
+const insights_protocol = @import("insights_protocol.zig");
 const access_protocol = @import("access_protocol.zig");
 const connect_protocol = @import("connect_protocol.zig");
 
@@ -416,6 +417,10 @@ pub const Client = struct {
     pub const decodeProviderModelsList = codec.methodsFor(Client).decodeProviderModelsList;
     pub const decodeProviderStatus = codec.methodsFor(Client).decodeProviderStatus;
     pub const decodeProvidersUsage = codec.methodsFor(Client).decodeProvidersUsage;
+    pub const decodeHostMetrics = codec.methodsFor(Client).decodeHostMetrics;
+    pub const decodeUsageSummary = codec.methodsFor(Client).decodeUsageSummary;
+    pub const decodeMachinesOverview = codec.methodsFor(Client).decodeMachinesOverview;
+    pub const decodeUsageOverview = codec.methodsFor(Client).decodeUsageOverview;
     pub const decodeProviderAuthStatus = codec.methodsFor(Client).decodeProviderAuthStatus;
     pub const decodeProviderThreadsList = codec.methodsFor(Client).decodeProviderThreadsList;
     pub const decodeProviderThreadRead = codec.methodsFor(Client).decodeProviderThreadRead;
@@ -602,6 +607,34 @@ pub const Client = struct {
     ) !protocol.ParsedResponse {
         try requireCapabilityChecked(capabilities, .provider_status);
         return try self.call(providers_protocol.METHOD_PROVIDERS_USAGE, request);
+    }
+
+    pub fn callHostMetrics(self: *Client) !protocol.ParsedResponse {
+        return try self.call(
+            insights_protocol.METHOD_HOST_METRICS,
+            insights_protocol.HostMetricsRequest{},
+        );
+    }
+
+    pub fn callUsageSummary(
+        self: *Client,
+        request: insights_protocol.UsageSummaryRequest,
+    ) !protocol.ParsedResponse {
+        return try self.call(insights_protocol.METHOD_USAGE_SUMMARY, request);
+    }
+
+    pub fn callMachinesOverview(
+        self: *Client,
+        request: insights_protocol.MachinesOverviewRequest,
+    ) !protocol.ParsedResponse {
+        return try self.call(insights_protocol.METHOD_MACHINES_OVERVIEW, request);
+    }
+
+    pub fn callUsageOverview(
+        self: *Client,
+        request: insights_protocol.UsageOverviewRequest,
+    ) !protocol.ParsedResponse {
+        return try self.call(insights_protocol.METHOD_USAGE_OVERVIEW, request);
     }
 
     pub fn callProviderModelsList(

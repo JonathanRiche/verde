@@ -127,6 +127,9 @@ test {
     _ = @import("ui/file_viewer.zig");
     _ = @import("ui/companion_chat_bits.zig");
     _ = @import("ui/needs_you_view.zig");
+    _ = @import("state/insights.zig");
+    _ = @import("ui/insights_widgets.zig");
+    _ = @import("ui/insights_view.zig");
     _ = @import("state/questions.zig");
     _ = @import("state/needs_cue.zig");
     _ = @import("state/remote_needs.zig");

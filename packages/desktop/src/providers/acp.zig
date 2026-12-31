@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const headless_provider_types = @import("headless").provider_types;
 const provider_diagnostics = @import("diagnostics.zig");
 const platform_process = @import("../platform/process.zig");
 const agent_runs = @import("../platform/agent_runs.zig");
@@ -46,6 +47,17 @@ pub const Harness = struct {
     /// When true, `agent_thought_chunk` text is streamed as `.output` on the
     /// `.think` tool row instead of emitting only a content-less liveness pulse.
     stream_thought_text: bool = false,
+    /// Verified semantics of ACP `session/prompt` result `usage` for this
+    /// harness. Stays `.none` until a captured fixture and unit test verify
+    /// whether the agent reports per-turn or session-cumulative counts.
+    /// `usage_update.used` is context occupancy and is NEVER fed to `on_usage`.
+    usage_semantics: UsageSemantics = .none,
+};
+
+pub const UsageSemantics = enum {
+    none,
+    per_turn,
+    session_cumulative,
 };
 
 const Mutex = struct {
@@ -3614,6 +3626,49 @@ test "usage_update and prompt token counts do not emit a Usage transcript row" {
     try std.testing.expectEqual(SendLineAction.continue_reading, try handleSendPromptLine(std.testing.allocator, TEST_HARNESS, usage_update, request, &state, null));
     try std.testing.expectEqual(SendLineAction.prompt_done, try handleSendPromptLine(std.testing.allocator, TEST_HARNESS, done, request, &state, null));
     try std.testing.expectEqual(@as(usize, 0), capture.count);
+}
+
+test "ACP usage_update.used never calls on_usage and unverified harnesses stay on usage_semantics .none" {
+    try std.testing.expectEqual(UsageSemantics.none, TEST_HARNESS.usage_semantics);
+
+    const UsageCapture = struct {
+        usage_calls: usize = 0,
+        input_tokens: i64 = 0,
+        fn onUsage(context: ?*anyopaque, _: headless_provider_types.TurnUsage) void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.usage_calls += 1;
+        }
+        fn onInputTokens(context: ?*anyopaque, tokens: i64) void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.input_tokens = tokens;
+        }
+    };
+    var capture: UsageCapture = .{};
+    var state: SendPromptState = .{ .prompt_submitted = true };
+    defer state.deinit(std.testing.allocator);
+    const request = provider_types.SendPromptRequest{
+        .prompt = "hi",
+        .stream_context = &capture,
+        .on_input_tokens = UsageCapture.onInputTokens,
+        .on_usage = UsageCapture.onUsage,
+    };
+
+    const usage_update =
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"usage_update","used":11202,"size":1048576,"cost":{"amount":0.01,"currency":"USD"}}}}
+    ;
+    const done =
+        \\{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","usage":{"inputTokens":11151,"outputTokens":51}}}
+    ;
+    // Even if a harness later opts into per_turn, `usage_update.used` is context occupancy and must NEVER call `on_usage`.
+    var per_turn_harness = TEST_HARNESS;
+    per_turn_harness.usage_semantics = .per_turn;
+    try std.testing.expectEqual(SendLineAction.continue_reading, try handleSendPromptLine(std.testing.allocator, per_turn_harness, usage_update, request, &state, null));
+    try std.testing.expectEqual(@as(i64, 11202), capture.input_tokens);
+    try std.testing.expectEqual(@as(usize, 0), capture.usage_calls);
+
+    // Default `.none` harness never emits `on_usage` on prompt completion either.
+    try std.testing.expectEqual(SendLineAction.prompt_done, try handleSendPromptLine(std.testing.allocator, TEST_HARNESS, done, request, &state, null));
+    try std.testing.expectEqual(@as(usize, 0), capture.usage_calls);
 }
 
 test "parseCapabilities and session setup gate additionalDirectories, close, and logout" {

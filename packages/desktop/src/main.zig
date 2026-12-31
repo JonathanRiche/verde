@@ -26,6 +26,7 @@ const utils = @import("utils.zig");
 const ui_layout = @import("ui/layout.zig");
 const companion_ui = @import("ui/companion.zig");
 const needs_you_view = @import("ui/needs_you_view.zig");
+const insights_view = @import("ui/insights_view.zig");
 const companion_art = @import("ui/companion_art.zig");
 const onboarding_ui = @import("ui/onboarding_modal.zig");
 const workspace_panes_ui = @import("ui/workspace_panes.zig");
@@ -547,6 +548,7 @@ fn mainInner(init: std.process.Init) !void {
                 if (@hasDecl(AppState, "pollFileViewer")) app_state.pollFileViewer();
                 native_state.media_previews.poll(app_state, platform_runtime.unixTimestampMs());
                 app_state.pollUpdateCheck();
+                app_state.pollInsights();
                 app_state.pollInterruptedChatResume();
             }
         }.run, .{&state});
@@ -900,6 +902,14 @@ fn syncMouseCursor(state: *AppState, cache: *CursorState) void {
     if (state.modalSystemCursorAt()) |cursor| {
         applySystemCursor(cache, cursor);
         return;
+    }
+    // Machines & Usage covers the panes, so nothing beneath it (toast cards,
+    // the find bar, terminals) may lend it a cursor.
+    if (state.insights.open and !modalHitAtMouse(state)) {
+        if (ui_layout.companionSystemCursorAt(state, mouse_x, mouse_y)) |cursor| {
+            applySystemCursor(cache, cursor);
+            return;
+        }
     }
     if (!modalHitAtMouse(state) and toastMayOwnPointer(state)) {
         if (ui_layout.questionCueSystemCursorAt(mouse_x, mouse_y) orelse ui_layout.providerUpdateToastSystemCursorAt(mouse_x, mouse_y)) |cursor| {
@@ -2065,6 +2075,11 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
                 syncWindowTextInput(window, state);
                 return true;
             }
+            if (insightsOwnKeyboard(state) and insights_view.handleKeyDown(state, key_event)) {
+                transient_keys.capture(key_event);
+                syncWindowTextInput(window, state);
+                return true;
+            }
             if (state.isCompanionEnabled() and state.companion_controller.menu != .none) companion_keys: {
                 // True Palette modals remain above an open Companion menu.
                 if (ui_layout.handlePaletteKeyDown(state, key_event)) {
@@ -2529,6 +2544,9 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
                 syncWindowTextInput(window, state);
                 return true;
             }
+            // Machines & Usage has no text field; typing never reaches the
+            // composer or terminal it covers.
+            if (insightsOwnKeyboard(state)) return true;
             if (companion_ui.handleInspectorTextInput(state, text_input)) {
                 syncWindowTextInput(window, state);
                 return true;
@@ -3834,6 +3852,16 @@ fn routeTransientMenuKey(state: *AppState, event: *const palette.event.KeyEvent)
     if (terminal_panel_ui.workspaceMenuOpen()) return terminal_panel_ui.handlePaletteKeyDown(state, event);
     if (browser_ui.menuOpen(state)) return browser_ui.handlePaletteKeyDown(state, event);
     return false;
+}
+
+/// Plain keys go to the open Machines & Usage page unless something drawn
+/// above it (a Companion popover, its composer, its find bar, the ask-agent
+/// popover) or a leader sequence is using the keyboard.
+fn insightsOwnKeyboard(state: *const AppState) bool {
+    if (!state.insights.open or state.prefix_armed or state.prefix_navigate) return false;
+    const menu = state.companion_controller.menu;
+    return (menu == .none or menu.isSheet()) and !state.companion_composer.focused and
+        !agent_prompt_popover_ui.isOpen() and !chat_find_ui.isFocused();
 }
 
 fn isEscapeKey(event: *const palette.event.KeyEvent) bool {

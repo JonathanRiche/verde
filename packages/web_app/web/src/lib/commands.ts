@@ -44,6 +44,24 @@ export const COMMANDS = [
 
 export type NativeCommandId = typeof COMMANDS[number]['id']
 export type CommandHandlers = Record<NativeCommandId, () => unknown | Promise<unknown>>
+
+/** Palette entries for the Machines & Usage full-canvas view. */
+export const INSIGHTS_COMMANDS = [
+  {
+    id: 'app.machines',
+    title: 'Machines & Usage',
+    section: 'app' as const,
+    search: 'machines hosts cpu memory disk agents insights',
+  },
+  {
+    id: 'app.usage',
+    title: 'Usage & Plan Limits',
+    section: 'app' as const,
+    search: 'usage limits tokens cost providers resets quota insights',
+  },
+] as const
+
+export type InsightsCommandId = typeof INSIGHTS_COMMANDS[number]['id']
 const ALIASES: Record<string, string> = {
   'new-thread': 'thread.new', 'new-terminal': 'pane.terminal',
   'toggle-sidebar': 'app.sidebar', settings: 'app.settings', maximize: 'pane.zoom',

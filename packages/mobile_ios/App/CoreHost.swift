@@ -392,7 +392,9 @@ actor CoreHost {
              // Reactions: e.g. `invalid_reaction`; the core rolls its optimistic update back.
              .chat_react,
              // Scheduled tasks: e.g. a malformed target or repeat.
-             .schedule_refresh, .schedule_create, .schedule_update, .schedule_delete, .schedule_run: return true
+             .schedule_refresh, .schedule_create, .schedule_update, .schedule_delete, .schedule_run,
+             // Machines & Usage: e.g. offline host or unsupported capability.
+             .insights_refresh: return true
         default: return false
         }
     }

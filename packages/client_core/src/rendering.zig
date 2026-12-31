@@ -9,6 +9,9 @@ pub const diff_comment = @import("verde_remote").diff_comment;
 /// Shared `@`-mention search, ranking, and token format/parser.
 pub const mentions = @import("verde_remote").mentions;
 const signin = @import("signin.zig");
+const headless = @import("headless");
+const insights_protocol = headless.insights_protocol;
+const usage_view = headless.usage_view;
 const syntax = @import("zig_dif").syntax;
 const A = std.mem.Allocator;
 const V = std.json.Value;
@@ -19,6 +22,15 @@ pub const MAX_INDEX_TEXT = host.MAX_INPUT;
 pub const MAX_OUTPUT = 1024 * 1024;
 pub const Span = struct { start: usize, end: usize, kind: []const u8 };
 pub const Highlight = struct { spans: []const Span };
+pub const InsightsMergeRequest = struct {
+    utility: []const u8 = "insights_merge",
+    now_ms: i64,
+    range: []const u8 = insights_protocol.UsageRange.d7,
+    provider: ?[]const u8 = null,
+    model: ?[]const u8 = null,
+    restricted: bool = false,
+    hosts: []const usage_view.HostUsageInput = &.{},
+};
 pub const Result = struct { data: V = .null, failure: ?host.LocalError = null };
 pub const JsonResult = struct { data_json: ?[]const u8 = null, failure: ?host.LocalError = null };
 pub const Error = error{ OutOfMemory, InvalidInput, ResourceLimit };
@@ -129,6 +141,20 @@ fn queryInnerBytes(a: A, request: V) Error!JsonResult {
             else => error.InvalidInput,
         };
         return .{ .data_json = try encode(a, signin.resolveLink(parsed)) };
+    }
+    if (eq(utility, "insights_merge")) {
+        const parsed = std.json.parseFromValueLeaky(InsightsMergeRequest, a, request, .{ .ignore_unknown_fields = true }) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.InvalidInput,
+        };
+        const merged = try usage_view.mergeUsage(a, parsed.hosts, .{
+            .now_ms = parsed.now_ms,
+            .range = parsed.range,
+            .provider_filter = parsed.provider,
+            .model_filter = parsed.model,
+            .restricted = parsed.restricted,
+        });
+        return .{ .data_json = try encode(a, merged) };
     }
     if (!eq(utility, "markdown") and !eq(utility, "highlight") and !eq(utility, "diff") and !eq(utility, "diff_index"))
         return .{ .failure = .{ .code = "unsupported", .message = "Unknown rendering utility." } };

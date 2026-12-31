@@ -10,6 +10,8 @@ import { GitChangesDot } from './GitChanges'
 import { openDesktopViewer } from './DesktopViewer'
 import { openHistory } from './History'
 import { CompanionDock, CompanionTag, CompanionsSidebarSection } from './Companion'
+import { companion } from '../lib/companion_state'
+import { insights } from '../lib/insights'
 import { withoutCompanionsWorkspace } from '../lib/companion'
 import { NeedsYouButton } from './NeedsYou'
 import { companionPrefs } from '../lib/companion_prefs'
@@ -271,6 +273,23 @@ export function Sidebar(props: { drawer?: boolean }) {
 
         <div class="shrink-0 px-4 pb-2">
           <CompanionDock variant="sidebar" />
+          <button
+            type="button"
+            class={`mt-1.5 flex h-10 w-full items-center gap-2.5 rounded-[7px] px-2.5 text-left text-[14px] lg:h-[34px] lg:text-[13px] ${
+              insights.isOpen()
+                ? 'bg-[var(--accent-row)] text-[var(--text)]'
+                : 'text-[var(--text-muted)] hover:bg-[var(--accent-hover)] hover:text-white'
+            }`}
+            aria-current={insights.isOpen() ? 'page' : undefined}
+            onClick={() => {
+              store.setDrawerOpen(false)
+              if (companion.mainView()) companion.closeMain()
+              insights.open('machines')
+            }}
+          >
+            <Icon name="gauge" class="h-4 w-4 shrink-0" />
+            <span class="min-w-0 flex-1 truncate">Machines &amp; Usage</span>
+          </button>
         </div>
         <div class="flex h-14 shrink-0 items-center justify-end border-t border-[var(--border-muted)] px-4">
           <div class="mr-auto truncate text-[11px] text-[var(--text-subtle)]">

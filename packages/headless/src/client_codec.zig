@@ -10,6 +10,7 @@ const registry = @import("registry_protocol.zig");
 const store_protocol = @import("store_protocol.zig");
 const changes_protocol = @import("changes_protocol.zig");
 const providers_protocol = @import("providers_protocol.zig");
+const insights_protocol = @import("insights_protocol.zig");
 const access_protocol = @import("access_protocol.zig");
 const connect_protocol = @import("connect_protocol.zig");
 
@@ -277,6 +278,22 @@ pub fn methodsFor(comptime Self: type) type {
         /// Decode per-provider plan usage (`providers.usage`).
         pub fn decodeProvidersUsage(self: *Self, parsed: *const protocol.ParsedResponse) !providers_protocol.UsageResult {
             return try decodeResult(self, providers_protocol.UsageResult, parsed);
+        }
+
+        pub fn decodeHostMetrics(self: *Self, parsed: *const protocol.ParsedResponse) !insights_protocol.HostMetrics {
+            return try decodeResult(self, insights_protocol.HostMetrics, parsed);
+        }
+
+        pub fn decodeUsageSummary(self: *Self, parsed: *const protocol.ParsedResponse) !insights_protocol.UsageSummaryResult {
+            return try decodeResult(self, insights_protocol.UsageSummaryResult, parsed);
+        }
+
+        pub fn decodeMachinesOverview(self: *Self, parsed: *const protocol.ParsedResponse) !insights_protocol.MachinesOverviewResult {
+            return try decodeResult(self, insights_protocol.MachinesOverviewResult, parsed);
+        }
+
+        pub fn decodeUsageOverview(self: *Self, parsed: *const protocol.ParsedResponse) !insights_protocol.UsageOverviewResult {
+            return try decodeResult(self, insights_protocol.UsageOverviewResult, parsed);
         }
 
         pub fn decodeProviderAuthStatus(self: *Self, parsed: *const protocol.ParsedResponse) !providers_protocol.AuthStatusResult {

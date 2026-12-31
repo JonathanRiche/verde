@@ -11,6 +11,7 @@ const runtime_profiles_cli = @import("runtime_profiles.zig");
 const lease_run = @import("lease_run.zig");
 const links = @import("links.zig");
 const bug_report = @import("bug_report.zig");
+const insights_cli = @import("insights.zig");
 const workspace_process_poll = @import("workspace_process_poll.zig");
 const herdr = @import("../workspace/herdr.zig");
 const platform_ipc = @import("../platform/ipc.zig");
@@ -180,6 +181,14 @@ fn dispatchArgs(allocator: std.mem.Allocator, io: std.Io, argv: []const []const 
         try handleSchedule(allocator, out, io, parsed.rest);
         return .handled;
     }
+    if (std.mem.eql(u8, parsed.command, "machines")) {
+        try handleMachines(allocator, out, io, parsed.rest);
+        return .handled;
+    }
+    if (std.mem.eql(u8, parsed.command, "usage")) {
+        try handleUsage(allocator, out, io, parsed.rest);
+        return .handled;
+    }
     if (std.mem.eql(u8, parsed.command, "daemon")) {
         try handleDaemon(allocator, out, io, argv[0], parsed.rest);
         return .handled;
@@ -262,6 +271,8 @@ fn printHelp(out: output.Output) !void {
         \\  verde core <command>          Query the session daemon headless core
         \\  verde daemon <command>        Show or restart the background service (session daemon)
         \\  verde schedule <command>      Manage scheduled tasks (prompts sent later or on a repeat)
+        \\  verde machines [command]      Show local and paired machine health, resources, and active agents
+        \\  verde usage [view]            Show provider plan limits, reset windows, measured tokens, and costs
         \\  verde bug-report [command]    Draft a bug report from recent Verde logs, review it, and
         \\                                submit it to Verde's GitHub issues (works with the app closed)
         \\  verde live <command>          Talk to the running app
@@ -780,6 +791,8 @@ fn printCapabilities(allocator: std.mem.Allocator, out: output.Output, json: boo
             .theme = spec.theme_commands[0..],
             .session = spec.session_commands[0..],
             .schedule = spec.schedule_commands[0..],
+            .machines = spec.machines_commands[0..],
+            .usage = spec.usage_commands[0..],
             .core = CORE_COMMANDS[0..],
             .daemon = spec.daemon_commands[0..],
             .bug_report = spec.bug_report_commands[0..],
@@ -813,6 +826,8 @@ fn printCapabilities(allocator: std.mem.Allocator, out: output.Output, json: boo
         \\  theme: import, validate, export, reset
         \\  session: list, inspect, new, attach, write, tail, screen, kill, cleanup
         \\  schedule: list, show, add, enable, disable, remove, run, access
+        \\  machines: list, show
+        \\  usage: limits, tokens, cost
         \\  core: status, capabilities, snapshot, changes
         \\  bug-report: draft, show, list, submit
         \\  live: status, workspaces, panes, pane control, chat control, terminal text/key/process/agent control
@@ -851,6 +866,188 @@ fn printScheduleHelp(out: output.Output) !void {
         \\--workspace defaults to VERDE_WORKSPACE_ID.
         \\
     , .{});
+}
+
+fn handleMachines(allocator: std.mem.Allocator, out: output.Output, io: std.Io, argv: []const []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const parsed = insights_cli.parseMachinesArgs(arena, argv) catch {
+        try out.stderr("Invalid `verde machines` arguments.\n\n", .{});
+        try insights_cli.printMachinesHelp(out);
+        std.process.exit(2);
+    };
+    if (parsed.help) {
+        try insights_cli.printMachinesHelp(out);
+        return;
+    }
+
+    var target_ids: []const []const u8 = &.{};
+    if (parsed.hosts.len > 0) {
+        const discovery = try callMachinesOverviewOrExit(arena, io, out, .{
+            .refresh = false,
+            .wait_ms = 0,
+        });
+        switch (try insights_cli.resolveHostSelectors(arena, discovery.hosts, parsed.hosts)) {
+            .matched => |ids| target_ids = ids,
+            .unknown => |sel| {
+                try out.stderr("Unknown host: {s}\n", .{sel});
+                std.process.exit(2);
+            },
+            .ambiguous => |amb| {
+                try out.stderr("Ambiguous host `{s}`. Matching candidates:\n", .{amb.selector});
+                for (amb.candidates) |c| {
+                    try out.stderr("  - {s} (runtime_id={s})\n", .{ c.label, c.runtime_id orelse "unknown" });
+                }
+                std.process.exit(2);
+            },
+        }
+    }
+
+    const overview = try callMachinesOverviewOrExit(arena, io, out, .{
+        .refresh = parsed.refresh,
+        .wait_ms = insights_cli.DEFAULT_WAIT_MS,
+        .hosts = target_ids,
+    });
+    if (parsed.json) {
+        try out.jsonValue(allocator, overview);
+        return;
+    }
+    const now_ms = platform_runtime.unixTimestampMs();
+    if (parsed.subcommand == .show) {
+        if (overview.hosts.len == 0) {
+            try out.stderr("Host not found.\n", .{});
+            std.process.exit(2);
+        }
+        const text = try insights_cli.formatMachineDetailAlloc(allocator, overview.hosts[0], now_ms);
+        defer allocator.free(text);
+        try out.stdout("{s}", .{text});
+        return;
+    }
+    const table = try insights_cli.formatMachinesTableAlloc(allocator, overview, now_ms);
+    defer allocator.free(table);
+    try out.stdout("{s}", .{table});
+}
+
+fn handleUsage(allocator: std.mem.Allocator, out: output.Output, io: std.Io, argv: []const []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const parsed = insights_cli.parseUsageArgs(arena, argv) catch {
+        try out.stderr("Invalid `verde usage` arguments.\n\n", .{});
+        try insights_cli.printUsageHelp(out);
+        std.process.exit(2);
+    };
+    if (parsed.help) {
+        try insights_cli.printUsageHelp(out);
+        return;
+    }
+
+    var target_ids: []const []const u8 = &.{};
+    if (parsed.hosts.len > 0) {
+        const discovery = try callMachinesOverviewOrExit(arena, io, out, .{
+            .refresh = false,
+            .wait_ms = 0,
+        });
+        switch (try insights_cli.resolveHostSelectors(arena, discovery.hosts, parsed.hosts)) {
+            .matched => |ids| target_ids = ids,
+            .unknown => |sel| {
+                try out.stderr("Unknown host: {s}\n", .{sel});
+                std.process.exit(2);
+            },
+            .ambiguous => |amb| {
+                try out.stderr("Ambiguous host `{s}`. Matching candidates:\n", .{amb.selector});
+                for (amb.candidates) |c| {
+                    try out.stderr("  - {s} (runtime_id={s})\n", .{ c.label, c.runtime_id orelse "unknown" });
+                }
+                std.process.exit(2);
+            },
+        }
+    }
+
+    const parts = switch (parsed.view) {
+        .limits => headless.insights_protocol.UsageParts.limits,
+        .tokens, .cost => headless.insights_protocol.UsageParts.measured,
+    };
+    const overview = try callUsageOverviewOrExit(arena, io, out, .{
+        .refresh = parsed.refresh,
+        .wait_ms = insights_cli.DEFAULT_WAIT_MS,
+        .hosts = target_ids,
+        .range = parsed.range,
+        .provider = parsed.provider,
+        .model = parsed.model,
+        .parts = parts,
+    });
+    if (parsed.json) {
+        try out.jsonValue(allocator, overview);
+        return;
+    }
+    const text = try insights_cli.formatUsageHumanAlloc(allocator, overview, parsed.view, platform_runtime.unixTimestampMs());
+    defer allocator.free(text);
+    try out.stdout("{s}", .{text});
+}
+
+fn callMachinesOverviewOrExit(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    out: output.Output,
+    req: headless.insights_protocol.MachinesOverviewRequest,
+) !headless.insights_protocol.MachinesOverviewResult {
+    const raw = chatDaemonCallEnvelopeAlloc(arena, io, headless.insights_protocol.METHOD_MACHINES_OVERVIEW, req) catch |err| {
+        try out.stderr("Could not reach the Verde daemon ({s}).\n", .{@errorName(err)});
+        std.process.exit(3);
+    };
+    return decodeInsightsEnvelope(arena, headless.insights_protocol.MachinesOverviewResult, raw) catch |err| {
+        if (err == error.OlderDaemon) {
+            try out.stderr("The running Verde background service is older and does not support `machines.overview`. Relaunch Verde to update it.\n", .{});
+            std.process.exit(4);
+        }
+        try out.stderr("Verde daemon returned an error for `machines.overview` ({s}).\n", .{@errorName(err)});
+        std.process.exit(4);
+    };
+}
+
+fn callUsageOverviewOrExit(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    out: output.Output,
+    req: headless.insights_protocol.UsageOverviewRequest,
+) !headless.insights_protocol.UsageOverviewResult {
+    const raw = chatDaemonCallEnvelopeAlloc(arena, io, headless.insights_protocol.METHOD_USAGE_OVERVIEW, req) catch |err| {
+        try out.stderr("Could not reach the Verde daemon ({s}).\n", .{@errorName(err)});
+        std.process.exit(3);
+    };
+    return decodeInsightsEnvelope(arena, headless.insights_protocol.UsageOverviewResult, raw) catch |err| {
+        if (err == error.OlderDaemon) {
+            try out.stderr("The running Verde background service is older and does not support `usage.overview`. Relaunch Verde to update it.\n", .{});
+            std.process.exit(4);
+        }
+        try out.stderr("Verde daemon returned an error for `usage.overview` ({s}).\n", .{@errorName(err)});
+        std.process.exit(4);
+    };
+}
+
+fn decodeInsightsEnvelope(arena: std.mem.Allocator, comptime T: type, raw: []const u8) !T {
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{});
+    if (parsed != .object) return error.InvalidResponse;
+    if (parsed.object.get("ok")) |ok_val| {
+        if (ok_val == .bool and !ok_val.bool) {
+            if (parsed.object.get("error")) |err_obj| {
+                if (err_obj == .object) {
+                    if (err_obj.object.get("code")) |code| {
+                        if (code == .string and std.mem.eql(u8, code.string, "method_not_found")) {
+                            return error.OlderDaemon;
+                        }
+                    }
+                }
+            }
+            return error.DaemonRequestFailed;
+        }
+    }
+    const result_val = parsed.object.get("result") orelse return error.InvalidResponse;
+    return try std.json.parseFromValueLeaky(T, arena, result_val, .{ .ignore_unknown_fields = true });
 }
 
 fn handleSchedule(allocator: std.mem.Allocator, out: output.Output, io: std.Io, argv: []const []const u8) !void {
@@ -6949,6 +7146,20 @@ fn mcpToolsList(allocator: std.mem.Allocator, out: output.Output, id_value: std.
     try writeMcpTypedTool(&s, "list_hosts", "List this machine and paired remote Verde hosts available to companions, with readiness, effective access scopes, and usable tools.", &.{
         .{ .name = "caller_token", .type_name = "string", .description = "Companions: your caller token from your instructions. Others omit it." },
     });
+    try writeMcpTypedTool(&s, "list_machines", "Read-only: compact status and hardware metrics (CPU, memory, disk free/total, active agent counts, freshness/offline state) for this machine and authorized paired hosts. Ordinary agents see this machine only; companions pass caller_token.", &.{
+        .{ .name = "host", .type_name = "string", .description = "Optional machine label, runtime_id, profile_id, or \"local\" to filter results." },
+        .{ .name = "refresh", .type_name = "boolean", .description = "Force a fresh sample instead of reading the short cache." },
+        .{ .name = "caller_token", .type_name = "string", .description = "Companions: your caller token from your instructions. Others omit it." },
+    });
+    try writeMcpTypedTool(&s, "get_usage", "Read-only: compact provider plan limits/resets or measured token and cost summaries with explicit coverage and honesty notes. Never sums account limits across machines or combines reported and estimated costs.", &.{
+        .{ .name = "view", .type_name = "string", .description = "Summary view: limits (default), tokens, or cost." },
+        .{ .name = "range", .type_name = "string", .description = "Measured usage range: 24h, 7d (default), 30d, or all." },
+        .{ .name = "provider", .type_name = "string", .description = "Optional provider filter (e.g. claude, codex, antigravity, opencode, pi, fx, grok)." },
+        .{ .name = "model", .type_name = "string", .description = "Optional model ID filter for tokens/cost views." },
+        .{ .name = "host", .type_name = "string", .description = "Optional machine label, runtime_id, profile_id, or \"local\" filter." },
+        .{ .name = "refresh", .type_name = "boolean", .description = "Force a fresh read instead of using the short cache." },
+        .{ .name = "caller_token", .type_name = "string", .description = "Companions: your caller token from your instructions. Others omit it." },
+    });
     try writeMcpTypedTool(&s, "get_client_info", "Read-only: which Verde phone app (platform, version, build, OS, model, locale) sent the latest message in your conversation, plus troubleshooting settings (notification permission, push registered, app lock, background/battery limits, companion bubble). all: true lists every paired device with status current, stale or unknown (never reported: an older app).", &.{
         .{ .name = "caller_token", .type_name = "string", .description = "Companions: your caller token from your instructions (needed unless all is true)." },
         .{ .name = "all", .type_name = "boolean", .description = "true: every paired device of this computer instead of the one behind this conversation." },
@@ -7524,6 +7735,7 @@ const TERMINAL_KEY_MCP_INPUTS = [_]McpToolInput{
 };
 
 const CLIENT_INFO_OLDER_HOST = "{\"ok\":true,\"result\":{\"status\":\"unknown\",\"note\":\"This Verde host is older and does not record which phone app sent a message. Update Verde on this computer.\"}}";
+const INSIGHTS_OLDER_HOST = "{\"ok\":true,\"result\":{\"status\":\"needs_update\",\"note\":\"The running Verde background service is older and does not support Machines & Usage overview RPCs yet. Relaunch Verde to update it.\"}}";
 
 fn writeMcpTypedTool(s: *std.json.Stringify, name: []const u8, description: []const u8, inputs: []const McpToolInput) !void {
     try s.beginObject();
@@ -10983,6 +11195,100 @@ fn mcpToolsCall(
             defer allocator.free(response);
             return try mcpToolTextResult(allocator, out, id_value, response, tool_name);
         }
+        if (std.mem.eql(u8, tool_name, "list_machines")) {
+            if (mcpArgIsNonNull(arguments, "refresh") and mcpArgBool(arguments, "refresh") == null)
+                return try mcpError(allocator, out, id_value, -32602, "refresh must be a boolean");
+            if (mcpArgIsNonNull(arguments, "host") and mcpArgString(arguments, "host") == null)
+                return try mcpError(allocator, out, id_value, -32602, "host must be a string");
+            var arena_state = std.heap.ArenaAllocator.init(allocator);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            const caller_tok = mcpCallerToken(arguments);
+            var filter_ids: []const []const u8 = &.{};
+            if (mcpArgString(arguments, "host")) |host_sel| {
+                const disc_raw = chatDaemonCallEnvelopeAlloc(arena, io, headless.insights_protocol.METHOD_MACHINES_OVERVIEW, headless.insights_protocol.MachinesOverviewRequest{
+                    .refresh = false,
+                    .wait_ms = 0,
+                    .caller_token = caller_tok,
+                }) catch |err| return try mcpChatDaemonError(allocator, out, id_value, err);
+                if (liveResponseErrorCodeEquals(arena, disc_raw, "method_not_found"))
+                    return try mcpToolTextResult(allocator, out, id_value, INSIGHTS_OLDER_HOST, tool_name);
+                const disc = decodeInsightsEnvelope(arena, headless.insights_protocol.MachinesOverviewResult, disc_raw) catch
+                    return try mcpToolTextResult(allocator, out, id_value, disc_raw, tool_name);
+                switch (try insights_cli.resolveHostSelectors(arena, disc.hosts, &.{host_sel})) {
+                    .matched => |ids| filter_ids = ids,
+                    .unknown => return try mcpError(allocator, out, id_value, -32602, "unknown host filter"),
+                    .ambiguous => return try mcpError(allocator, out, id_value, -32602, "ambiguous host filter; pass a runtime_id"),
+                }
+            }
+            const raw = chatDaemonCallEnvelopeAlloc(arena, io, headless.insights_protocol.METHOD_MACHINES_OVERVIEW, headless.insights_protocol.MachinesOverviewRequest{
+                .refresh = mcpArgBool(arguments, "refresh") orelse false,
+                .wait_ms = insights_cli.DEFAULT_WAIT_MS,
+                .hosts = filter_ids,
+                .caller_token = caller_tok,
+            }) catch |err| return try mcpChatDaemonError(allocator, out, id_value, err);
+            if (liveResponseErrorCodeEquals(arena, raw, "method_not_found"))
+                return try mcpToolTextResult(allocator, out, id_value, INSIGHTS_OLDER_HOST, tool_name);
+            const overview = decodeInsightsEnvelope(arena, headless.insights_protocol.MachinesOverviewResult, raw) catch
+                return try mcpToolTextResult(allocator, out, id_value, raw, tool_name);
+            const compact = try insights_cli.compactMachinesMcpAlloc(allocator, overview);
+            defer allocator.free(compact);
+            return try mcpToolTextResult(allocator, out, id_value, compact, tool_name);
+        }
+        if (std.mem.eql(u8, tool_name, "get_usage")) {
+            if (mcpArgIsNonNull(arguments, "refresh") and mcpArgBool(arguments, "refresh") == null)
+                return try mcpError(allocator, out, id_value, -32602, "refresh must be a boolean");
+            if (mcpArgIsNonNull(arguments, "host") and mcpArgString(arguments, "host") == null)
+                return try mcpError(allocator, out, id_value, -32602, "host must be a string");
+            const view_str = mcpArgString(arguments, "view") orelse "limits";
+            const view = insights_cli.UsageView.parse(view_str) orelse
+                return try mcpError(allocator, out, id_value, -32602, "view must be limits, tokens, or cost");
+            const range = mcpArgString(arguments, "range") orelse headless.insights_protocol.UsageRange.d7;
+            if (!insights_cli.isValidRange(range))
+                return try mcpError(allocator, out, id_value, -32602, "range must be 24h, 7d, 30d, or all");
+            var arena_state = std.heap.ArenaAllocator.init(allocator);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            const caller_tok = mcpCallerToken(arguments);
+            var filter_ids: []const []const u8 = &.{};
+            if (mcpArgString(arguments, "host")) |host_sel| {
+                const disc_raw = chatDaemonCallEnvelopeAlloc(arena, io, headless.insights_protocol.METHOD_MACHINES_OVERVIEW, headless.insights_protocol.MachinesOverviewRequest{
+                    .refresh = false,
+                    .wait_ms = 0,
+                    .caller_token = caller_tok,
+                }) catch |err| return try mcpChatDaemonError(allocator, out, id_value, err);
+                if (liveResponseErrorCodeEquals(arena, disc_raw, "method_not_found"))
+                    return try mcpToolTextResult(allocator, out, id_value, INSIGHTS_OLDER_HOST, tool_name);
+                const disc = decodeInsightsEnvelope(arena, headless.insights_protocol.MachinesOverviewResult, disc_raw) catch
+                    return try mcpToolTextResult(allocator, out, id_value, disc_raw, tool_name);
+                switch (try insights_cli.resolveHostSelectors(arena, disc.hosts, &.{host_sel})) {
+                    .matched => |ids| filter_ids = ids,
+                    .unknown => return try mcpError(allocator, out, id_value, -32602, "unknown host filter"),
+                    .ambiguous => return try mcpError(allocator, out, id_value, -32602, "ambiguous host filter; pass a runtime_id"),
+                }
+            }
+            const parts = switch (view) {
+                .limits => headless.insights_protocol.UsageParts.limits,
+                .tokens, .cost => headless.insights_protocol.UsageParts.measured,
+            };
+            const raw = chatDaemonCallEnvelopeAlloc(arena, io, headless.insights_protocol.METHOD_USAGE_OVERVIEW, headless.insights_protocol.UsageOverviewRequest{
+                .refresh = mcpArgBool(arguments, "refresh") orelse false,
+                .wait_ms = insights_cli.DEFAULT_WAIT_MS,
+                .hosts = filter_ids,
+                .range = range,
+                .provider = mcpArgString(arguments, "provider"),
+                .model = mcpArgString(arguments, "model"),
+                .parts = parts,
+                .caller_token = caller_tok,
+            }) catch |err| return try mcpChatDaemonError(allocator, out, id_value, err);
+            if (liveResponseErrorCodeEquals(arena, raw, "method_not_found"))
+                return try mcpToolTextResult(allocator, out, id_value, INSIGHTS_OLDER_HOST, tool_name);
+            const overview = decodeInsightsEnvelope(arena, headless.insights_protocol.UsageOverviewResult, raw) catch
+                return try mcpToolTextResult(allocator, out, id_value, raw, tool_name);
+            const compact = try insights_cli.compactUsageMcpAlloc(allocator, overview, view);
+            defer allocator.free(compact);
+            return try mcpToolTextResult(allocator, out, id_value, compact, tool_name);
+        }
         if (std.mem.eql(u8, tool_name, "get_client_info")) {
             if (mcpArgIsNonNull(arguments, "all") and mcpArgBool(arguments, "all") == null)
                 return try mcpError(allocator, out, id_value, -32602, "all must be a boolean");
@@ -11534,6 +11840,14 @@ fn chatDaemonCallEnvelopeOnceAlloc(
         .pref_path = pref_path,
     };
     if (std.mem.eql(u8, method, "chat.tasks.watch") or std.mem.startsWith(u8, method, "remote.hosts.")) transport.timeout_ms = 35_000;
+    if (std.mem.eql(u8, method, headless.insights_protocol.METHOD_MACHINES_OVERVIEW) or
+        std.mem.eql(u8, method, headless.insights_protocol.METHOD_USAGE_OVERVIEW) or
+        std.mem.eql(u8, method, headless.insights_protocol.METHOD_HOST_METRICS) or
+        std.mem.eql(u8, method, headless.insights_protocol.METHOD_USAGE_SUMMARY) or
+        std.mem.eql(u8, method, headless.providers_protocol.METHOD_PROVIDERS_USAGE))
+    {
+        transport.timeout_ms = insights_cli.RPC_TIMEOUT_MS;
+    }
     var client = daemon_client.headlessClient(arena, &transport);
     try chatDaemonRequireCapability(&client);
 
@@ -16202,7 +16516,14 @@ test "MCP tools/list exposes list_hosts and optional host on exactly the covered
         "list_schedules",
     };
 
+    const fleet_filter_tools = [_][]const u8{
+        "list_machines",
+        "get_usage",
+    };
+
     var saw_list_hosts = false;
+    var saw_list_machines = false;
+    var saw_get_usage = false;
     var host_tool_count: usize = 0;
     for (tools) |tool| {
         const name = tool.object.get("name").?.string;
@@ -16215,12 +16536,23 @@ test "MCP tools/list exposes list_hosts and optional host on exactly the covered
             try std.testing.expect(tool.object.get("annotations").?.object.get("readOnlyHint").?.bool);
             try std.testing.expect(!has_host);
         }
+        if (std.mem.eql(u8, name, "list_machines")) {
+            saw_list_machines = true;
+            try std.testing.expect(tool.object.get("annotations").?.object.get("readOnlyHint").?.bool);
+        }
+        if (std.mem.eql(u8, name, "get_usage")) {
+            saw_get_usage = true;
+            try std.testing.expect(tool.object.get("annotations").?.object.get("readOnlyHint").?.bool);
+        }
 
         const is_covered = for (covered) |c| {
             if (std.mem.eql(u8, c, name)) break true;
         } else false;
+        const is_fleet_filter = for (fleet_filter_tools) |c| {
+            if (std.mem.eql(u8, c, name)) break true;
+        } else false;
 
-        try std.testing.expectEqual(is_covered, has_host);
+        try std.testing.expectEqual(is_covered or is_fleet_filter, has_host);
         if (has_host) {
             host_tool_count += 1;
             // `host` must always be optional, never required.
@@ -16230,7 +16562,9 @@ test "MCP tools/list exposes list_hosts and optional host on exactly the covered
         }
     }
     try std.testing.expect(saw_list_hosts);
-    try std.testing.expectEqual(covered.len, host_tool_count);
+    try std.testing.expect(saw_list_machines);
+    try std.testing.expect(saw_get_usage);
+    try std.testing.expectEqual(covered.len + fleet_filter_tools.len, host_tool_count);
 }
 
 test "MCP tools/list exposes list_models read-only and bounded read_chat_thread inputs" {
@@ -16530,4 +16864,8 @@ test "what the app answers an agent loses its text, never the outcome" {
     }
     // No daemon at all, and the bridge in a daemon that found no mark.
     try std.testing.expect(try withoutPrivateChatsAlloc(allocator, pref_path, from_app) == null);
+}
+
+test {
+    _ = insights_cli;
 }

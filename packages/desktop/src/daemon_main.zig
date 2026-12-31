@@ -2424,6 +2424,10 @@ test {
     _ = @import("daemon/gh_cli.zig");
     _ = @import("daemon/issues.zig");
     _ = @import("daemon/provider_usage.zig");
+    _ = @import("daemon/turn_usage.zig");
+    _ = @import("daemon/fleet.zig");
+    _ = @import("daemon/insights_rpc.zig");
+    _ = @import("platform/host_metrics.zig");
     _ = @import("providers/acp.zig");
     _ = @import("providers/claude.zig");
     _ = @import("providers/chat_temp.zig");

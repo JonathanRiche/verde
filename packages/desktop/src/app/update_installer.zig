@@ -21,6 +21,7 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 const platform_paths = @import("platform_paths");
 const platform_runtime = @import("platform_runtime");
+const host_metrics = @import("../platform/host_metrics.zig");
 const process_env = @import("../platform/env.zig");
 const state_sync = @import("../state/sync.zig");
 const update_download = @import("update_download.zig");
@@ -668,67 +669,14 @@ const posix_fs = if (builtin.os.tag != .windows) struct {
     const RENAME_EXCHANGE: u32 = 2; // Linux <linux/fs.h>
     const MACOS_F_FULLFSYNC: c_int = 51; // macOS <sys/fcntl.h>
 
-    const Statvfs = if (builtin.os.tag == .macos) extern struct {
-        f_bsize: c_ulong = 0,
-        f_frsize: c_ulong = 0,
-        f_blocks: u32 = 0,
-        f_bfree: u32 = 0,
-        f_bavail: u32 = 0,
-        f_files: u32 = 0,
-        f_ffree: u32 = 0,
-        f_favail: u32 = 0,
-        f_fsid: c_ulong = 0,
-        f_flag: c_ulong = 0,
-        f_namemax: c_ulong = 0,
-        _pad: [16]u64 = @splat(0),
-    } else extern struct {
-        f_bsize: c_ulong = 0,
-        f_frsize: c_ulong = 0,
-        f_blocks: u64 = 0,
-        f_bfree: u64 = 0,
-        f_bavail: u64 = 0,
-        f_files: u64 = 0,
-        f_ffree: u64 = 0,
-        f_favail: u64 = 0,
-        f_fsid: c_ulong = 0,
-        f_flag: c_ulong = 0,
-        f_namemax: c_ulong = 0,
-        _pad: [16]u64 = @splat(0),
-    };
-
     extern "c" fn open(path: [*:0]const u8, flags: c_int, ...) c_int;
     extern "c" fn flock(fd: c_int, operation: c_int) c_int;
     extern "c" fn fsync(fd: c_int) c_int;
     extern "c" fn fcntl(fd: c_int, cmd: c_int, ...) c_int;
-    extern "c" fn statvfs(path: [*:0]const u8, buf: *Statvfs) c_int;
     extern "c" fn renamex_np(from: [*:0]const u8, to: [*:0]const u8, flags: c_uint) c_int;
-} else struct {
-    extern "kernel32" fn GetDiskFreeSpaceExW(
-        lpDirectoryName: ?[*:0]const u16,
-        lpFreeBytesAvailableToCaller: ?*u64,
-        lpTotalNumberOfBytes: ?*u64,
-        lpTotalNumberOfFreeBytes: ?*u64,
-    ) callconv(.winapi) std.os.windows.BOOL;
-};
+} else struct {};
 
 const MIN_UPDATE_FREE_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB minimum headroom
-
-/// Returns available free bytes for unprivileged writes in `dir_path`, or null if unavailable.
-pub fn availableDiskBytes(allocator: std.mem.Allocator, dir_path: []const u8) ?u64 {
-    if (builtin.os.tag == .windows) {
-        const path_w = std.unicode.utf8ToUtf16LeAllocZ(allocator, dir_path) catch return null;
-        defer allocator.free(path_w);
-        var avail: u64 = 0;
-        if (posix_fs.GetDiskFreeSpaceExW(path_w.ptr, &avail, null, null) == .FALSE) return null;
-        return avail;
-    }
-    const path_z = allocator.dupeSentinel(u8, dir_path, 0) catch return null;
-    defer allocator.free(path_z);
-    var st: posix_fs.Statvfs = .{};
-    if (posix_fs.statvfs(path_z.ptr, &st) != 0) return null;
-    const block_size: u64 = if (st.f_frsize > 0) @intCast(st.f_frsize) else @intCast(st.f_bsize);
-    return std.math.mul(u64, @as(u64, st.f_bavail), block_size) catch std.math.maxInt(u64);
-}
 
 /// Validates that a release archive filename is a plain basename with no path separators or traversal.
 pub fn validateAssetFileName(name: []const u8) !void {
@@ -1060,7 +1008,7 @@ fn executeSelfUpdate(self: *SelfUpdate, allocator: std.mem.Allocator, req: Updat
     }
 
     const min_free = req.test_min_free_bytes_override orelse MIN_UPDATE_FREE_BYTES;
-    if (availableDiskBytes(allocator, abs_root)) |free_bytes| {
+    if (host_metrics.availableDiskBytes(allocator, abs_root)) |free_bytes| {
         if (free_bytes < min_free) return error.NoSpaceLeft;
     }
 
@@ -3974,7 +3922,7 @@ test "self-update security re-check: B1 full-disk copy, B2 emptied files, B3 sta
     const io = threaded.io();
 
     // Free space probe returns a sane non-zero value on Linux.
-    const free_now = availableDiskBytes(alloc, ".") orelse return error.TestUnexpectedResult;
+    const free_now = host_metrics.availableDiskBytes(alloc, ".") orelse return error.TestUnexpectedResult;
     try std.testing.expect(free_now > 0);
 
     // Download asset name with path traversal/separators must be rejected.

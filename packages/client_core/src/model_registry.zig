@@ -14,6 +14,11 @@ const downloads = @import("downloads.zig");
 const explorer = @import("workspace_explorer.zig");
 const companion = @import("companion.zig");
 const schedules = @import("schedules.zig");
+const insights = @import("insights.zig");
+const headless = @import("headless");
+const insights_protocol = headless.insights_protocol;
+const providers_protocol = headless.providers_protocol;
+const usage_view = headless.usage_view;
 const voice = @import("voice.zig");
 const attachments = @import("attachments.zig");
 const opened_skill = @import("opened_skill.zig");
@@ -293,6 +298,31 @@ pub const types = .{
     .{ "ScheduleRun", schedules.Run },
     .{ "SchedulesView", schedules.View },
     .{ "SchedulesQuery", wire.Query(schedules.View) },
+    .{ "InsightsCpuMetrics", insights_protocol.CpuMetrics },
+    .{ "InsightsMemoryMetrics", insights_protocol.MemoryMetrics },
+    .{ "InsightsDiskMetrics", insights_protocol.DiskMetrics },
+    .{ "InsightsAgentCounts", insights_protocol.AgentCounts },
+    .{ "InsightsHostMetrics", insights_protocol.HostMetrics },
+    .{ "InsightsCostAmount", insights_protocol.CostAmount },
+    .{ "InsightsUsageTotals", insights_protocol.UsageTotals },
+    .{ "InsightsModelUsageRow", insights_protocol.ModelUsageRow },
+    .{ "InsightsUsageSeriesPoint", insights_protocol.UsageSeriesPoint },
+    .{ "InsightsUsageSummary", insights_protocol.UsageSummaryResult },
+    .{ "InsightsUsageWindow", providers_protocol.UsageWindow },
+    .{ "InsightsUsageCredits", providers_protocol.UsageCredits },
+    .{ "InsightsProviderUsage", providers_protocol.ProviderUsage },
+    .{ "InsightsSupported", insights.Supported },
+    .{ "InsightsView", insights.View },
+    .{ "InsightsQuery", wire.Query(insights.View) },
+    .{ "InsightsMergeHost", usage_view.HostUsageInput },
+    .{ "InsightsMergeRequest", rendering.InsightsMergeRequest },
+    .{ "InsightsMergedAccountLimit", insights_protocol.MergedAccountLimit },
+    .{ "InsightsProviderUsageRow", insights_protocol.ProviderUsageRow },
+    .{ "InsightsMachineUsageRow", insights_protocol.MachineUsageRow },
+    .{ "InsightsMeasuredOverview", insights_protocol.MeasuredOverview },
+    .{ "InsightsUsageHostStatus", insights_protocol.UsageOverviewHostStatus },
+    .{ "InsightsUsageOverview", insights_protocol.UsageOverviewResult },
+    .{ "InsightsMergeQuery", wire.Query(insights_protocol.UsageOverviewResult) },
     .{ "VoiceOption", voice.VoiceOption },
     .{ "VoiceProvider", voice.Provider },
     .{ "VoiceTool", voice.Tool },

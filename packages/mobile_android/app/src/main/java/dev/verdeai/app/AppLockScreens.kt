@@ -122,7 +122,13 @@ internal fun LockScreen(state: AppLockState, onUnlock: () -> Unit) {
 /** Settings → App lock & privacy. Changes apply immediately and persist in the credential store. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun SecuritySettingsScreen(model: AppLockModel, auth: DeviceAuth, onHosts: (() -> Unit)? = null, onBack: () -> Unit) {
+internal fun SecuritySettingsScreen(
+    model: AppLockModel,
+    auth: DeviceAuth,
+    onHosts: (() -> Unit)? = null,
+    onInsights: (() -> Unit)? = null,
+    onBack: () -> Unit,
+) {
     val state by model.state.collectAsState()
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -187,10 +193,15 @@ internal fun SecuritySettingsScreen(model: AppLockModel, auth: DeviceAuth, onHos
                 HorizontalDivider(color = VerdeColors.Border)
                 GitCommitSettingsSection(git.settings)
             }
-            if (onHosts != null) {
+            if (onHosts != null || onInsights != null) {
                 HorizontalDivider()
                 VerdeSection("Devices")
-                SettingLink("Manage devices", "Pair, rename or sign out of the computers this phone uses.", onHosts)
+                if (onInsights != null) {
+                    SettingLink("Machines & Usage", "CPU, memory, disk, plan limits and measured usage across paired machines.", onInsights)
+                }
+                if (onHosts != null) {
+                    SettingLink("Manage devices", "Pair, rename or sign out of the computers this phone uses.", onHosts)
+                }
             }
             HorizontalDivider()
             VerdeSection("About")

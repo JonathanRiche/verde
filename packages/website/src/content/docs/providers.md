@@ -518,6 +518,26 @@ The last command launches or restarts a Codex agent declared in your
 `verde.toml` `[agents.<name>]` table. See [Configuration & state](/docs/config) for the
 stack schema and the [CLI reference](/docs/cli) for the full command surface.
 
+## Usage and plan-limit coverage
+
+Verde separates **account plan limits** (read turn-free when a provider exposes
+them) from **local measured usage** (tokens and costs reported by Verde chat
+turns on each machine). Terminal sessions are not included in measured totals,
+and Verde never invents prices for providers that do not report cost.
+
+| Provider    | Plan limits & resets | Measured tokens per turn | Cost reporting |
+| ----------- | -------------------- | ------------------------ | -------------- |
+| Claude Code | Yes (5-hour, weekly, model-scoped, extra usage, pace) | Yes | Estimated |
+| Codex       | Yes (primary/secondary, extra meters, credits) | Yes | Not reported |
+| OpenCode    | Not supported | Yes | Estimated |
+| Pi          | Not supported | Yes | Estimated |
+| Antigravity | Yes (buckets & tier) | Unavailable | Unavailable |
+| FX          | Yes (AI Gateway, ChatGPT plan via FX, Grok) | Unavailable | Unavailable |
+| Grok Build  | Plan tier only | Unavailable | Unavailable |
+| Muse Code   | Not supported | Unavailable | Unavailable |
+| Cursor      | Not supported | Unavailable | Unavailable |
+| Custom ACP  | Not supported | Unavailable | Unavailable |
+
 ## Troubleshooting provider auth
 
 If prompt sending fails, check in this order:

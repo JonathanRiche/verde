@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const headless_provider_types = @import("headless").provider_types;
 const provider_diagnostics = @import("diagnostics.zig");
 const chat_temp = @import("chat_temp.zig");
 const codex_agents = @import("codex_agents.zig");
@@ -3212,6 +3213,7 @@ pub const Client = struct {
         var last_delta_item_id: ?[]u8 = null;
         defer if (last_delta_item_id) |id| allocator.free(id);
         var had_non_text_item_since_delta = false;
+        var turn_usage_tracker: CodexTurnUsageTracker = .{};
 
         while (true) {
             const wait: ReadWait = .{
@@ -3290,6 +3292,8 @@ pub const Client = struct {
                     }
                 }
             }
+
+            turn_usage_tracker.observe(root, thread_id, started_turn_id, request);
 
             try running_commands.observe(root, thread_id, platform_runtime.unixTimestampMs());
 
@@ -6109,6 +6113,116 @@ fn extractNotificationInputTokens(root: std.json.Value) ?i64 {
     return null;
 }
 
+const CodexTokenBreakdown = struct {
+    input: ?i64 = null,
+    cached: ?i64 = null,
+    output: ?i64 = null,
+    reasoning: ?i64 = null,
+};
+
+/// Tracks `thread/tokenUsage/updated` `{total, last}` for one active Codex turn.
+///
+/// At the first matching update of the turn, `baseline = total - last`; every
+/// update then computes `turn = total - baseline` (never summing `last`, because
+/// updates may repeat). Foreign `turnId`s (e.g. replayed on resume) are ignored.
+const CodexTurnUsageTracker = struct {
+    has_baseline: bool = false,
+    baseline: CodexTokenBreakdown = .{},
+
+    fn observe(
+        self: *CodexTurnUsageTracker,
+        root: std.json.Value,
+        active_thread_id: []const u8,
+        active_turn_id: ?[]const u8,
+        request: provider_types.SendPromptRequest,
+    ) void {
+        const on_usage = request.on_usage orelse return;
+        const method = getOptionalObjectString(root, "method") orelse return;
+        if (!std.mem.eql(u8, method, "thread/tokenUsage/updated")) return;
+
+        const expected_turn_id = active_turn_id orelse return;
+        const params = getObjectField(root, "params") orelse return;
+        if (params != .object) return;
+
+        if (getOptionalObjectString(params, "threadId") orelse getOptionalObjectString(params, "thread_id")) |tid| {
+            if (active_thread_id.len > 0 and !std.mem.eql(u8, tid, active_thread_id)) return;
+        }
+        const turn_id = getOptionalObjectString(params, "turnId") orelse getOptionalObjectString(params, "turn_id") orelse return;
+        if (!std.mem.eql(u8, turn_id, expected_turn_id)) return;
+
+        const token_usage = getObjectField(params, "tokenUsage") orelse return;
+        if (token_usage != .object) return;
+        const total_val = getObjectField(token_usage, "total") orelse return;
+        if (total_val != .object) return;
+        const total = parseCodexTokenBreakdown(total_val);
+
+        if (!self.has_baseline) {
+            const last_val = getObjectField(token_usage, "last") orelse return;
+            if (last_val != .object) return;
+            const last = parseCodexTokenBreakdown(last_val);
+            self.baseline = .{
+                .input = subNonNeg(total.input, last.input),
+                .cached = subNonNeg(total.cached, last.cached),
+                .output = subNonNeg(total.output, last.output),
+                .reasoning = subNonNeg(total.reasoning, last.reasoning),
+            };
+            self.has_baseline = true;
+        }
+
+        const raw_input = subNonNeg(total.input, self.baseline.input);
+        const cached = subNonNeg(total.cached, self.baseline.cached);
+        const output = subNonNeg(total.output, self.baseline.output);
+        var reasoning = subNonNeg(total.reasoning, self.baseline.reasoning);
+        if (reasoning != null and output != null and reasoning.? > output.?) {
+            reasoning = null;
+        }
+
+        // Codex `inputTokens` includes cached input: subtract cached (null if impossible).
+        const uncached_input: ?i64 = if (raw_input != null and cached != null)
+            (if (raw_input.? >= cached.?) raw_input.? - cached.? else null)
+        else
+            raw_input;
+
+        on_usage(request.stream_context, .{
+            .mode = .turn_total,
+            .model = request.model orelse "",
+            .input = uncached_input,
+            .output = output,
+            .cache_read = cached,
+            .cache_write = null,
+            .reasoning = reasoning,
+            .cost_micros = null,
+            .currency = "USD",
+            .cost_basis = .unavailable,
+            .coverage = .all_models,
+        });
+    }
+
+    fn parseCodexTokenBreakdown(obj: std.json.Value) CodexTokenBreakdown {
+        return .{
+            .input = optionalNonNegInt(obj, "inputTokens") orelse optionalNonNegInt(obj, "input_tokens"),
+            .cached = optionalNonNegInt(obj, "cachedInputTokens") orelse optionalNonNegInt(obj, "cached_input_tokens"),
+            .output = optionalNonNegInt(obj, "outputTokens") orelse optionalNonNegInt(obj, "output_tokens"),
+            .reasoning = optionalNonNegInt(obj, "reasoningOutputTokens") orelse optionalNonNegInt(obj, "reasoning_output_tokens"),
+        };
+    }
+
+    fn optionalNonNegInt(obj: std.json.Value, field: []const u8) ?i64 {
+        const val = getObjectField(obj, field) orelse return null;
+        return switch (val) {
+            .integer => |n| if (n >= 0) n else null,
+            else => null,
+        };
+    }
+
+    fn subNonNeg(a: ?i64, b: ?i64) ?i64 {
+        const lhs = a orelse return null;
+        const rhs = b orelse return null;
+        if (lhs < 0 or rhs < 0 or lhs < rhs) return null;
+        return lhs - rhs;
+    }
+};
+
 fn extractNotificationDelta(root: std.json.Value) ?[]const u8 {
     const method = getOptionalObjectString(root, "method") orelse return null;
     if (!std.mem.eql(u8, method, "item/agentMessage/delta")) {
@@ -8752,6 +8866,102 @@ test "codex extracts input token counts from tokenUsage and turn completion noti
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, payload, .{});
     defer parsed.deinit();
     try std.testing.expectEqual(@as(?i64, 48200), extractNotificationInputTokens(parsed.value));
+}
+
+test "codex turn usage tracker baselines total-last, ignores foreign turnIds, handles repeats, and subtracts cached input" {
+    const allocator = std.testing.allocator;
+    const Capture = struct {
+        latest: ?headless_provider_types.TurnUsage = null,
+        count: usize = 0,
+        fn onUsage(context: ?*anyopaque, usage: headless_provider_types.TurnUsage) void {
+            const self: *@This() = @ptrCast(@alignCast(context orelse return));
+            self.latest = usage;
+            self.count += 1;
+        }
+    };
+    var capture: Capture = .{};
+    const req: provider_types.SendPromptRequest = .{
+        .prompt = "hi",
+        .model = "gpt-5.3-codex",
+        .stream_context = &capture,
+        .on_usage = Capture.onUsage,
+    };
+
+    var tracker: CodexTurnUsageTracker = .{};
+
+    // Foreign turnId (e.g. replayed on resume) must be ignored.
+    {
+        var p = try std.json.parseFromSlice(std.json.Value, allocator,
+            \\{"method":"thread/tokenUsage/updated","params":{"threadId":"thr-1","turnId":"turn-old","tokenUsage":{"total":{"inputTokens":5000,"cachedInputTokens":1000,"outputTokens":500,"reasoningOutputTokens":100},"last":{"inputTokens":5000,"cachedInputTokens":1000,"outputTokens":500,"reasoningOutputTokens":100}}}}
+        , .{});
+        defer p.deinit();
+        tracker.observe(p.value, "thr-1", "turn-2", req);
+        try std.testing.expectEqual(@as(usize, 0), capture.count);
+    }
+
+    // First matching update on resumed thread: prior total was (5000 in, 1000 cached, 500 out, 100 reas).
+    // Step 1 adds (2000 in incl 800 cached, 300 out incl 50 reas).
+    {
+        var p = try std.json.parseFromSlice(std.json.Value, allocator,
+            \\{"method":"thread/tokenUsage/updated","params":{"threadId":"thr-1","turnId":"turn-2","tokenUsage":{"total":{"inputTokens":7000,"cachedInputTokens":1800,"outputTokens":800,"reasoningOutputTokens":150},"last":{"inputTokens":2000,"cachedInputTokens":800,"outputTokens":300,"reasoningOutputTokens":50}}}}
+        , .{});
+        defer p.deinit();
+        tracker.observe(p.value, "thr-1", "turn-2", req);
+        try std.testing.expectEqual(@as(usize, 1), capture.count);
+        const u = capture.latest.?;
+        try std.testing.expectEqual(headless_provider_types.TurnUsage.Mode.turn_total, u.mode);
+        try std.testing.expectEqualStrings("gpt-5.3-codex", u.model);
+        // Uncached input = 2000 - 800 = 1200.
+        try std.testing.expectEqual(@as(?i64, 1200), u.input);
+        try std.testing.expectEqual(@as(?i64, 800), u.cache_read);
+        try std.testing.expectEqual(@as(?i64, 300), u.output);
+        try std.testing.expectEqual(@as(?i64, 50), u.reasoning);
+        try std.testing.expectEqual(@as(?i64, null), u.cost_micros);
+        try std.testing.expectEqual(headless_provider_types.TurnCostBasis.unavailable, u.cost_basis);
+    }
+
+    // Repeated notification with identical total (and non-zero last) must NOT double-count.
+    {
+        var p = try std.json.parseFromSlice(std.json.Value, allocator,
+            \\{"method":"thread/tokenUsage/updated","params":{"threadId":"thr-1","turnId":"turn-2","tokenUsage":{"total":{"inputTokens":7000,"cachedInputTokens":1800,"outputTokens":800,"reasoningOutputTokens":150},"last":{"inputTokens":2000,"cachedInputTokens":800,"outputTokens":300,"reasoningOutputTokens":50}}}}
+        , .{});
+        defer p.deinit();
+        tracker.observe(p.value, "thr-1", "turn-2", req);
+        const u = capture.latest.?;
+        try std.testing.expectEqual(@as(?i64, 1200), u.input);
+        try std.testing.expectEqual(@as(?i64, 800), u.cache_read);
+        try std.testing.expectEqual(@as(?i64, 300), u.output);
+    }
+
+    // Second step in same turn advances total by (+1500 in incl +500 cached, +200 out incl +40 reas).
+    {
+        var p = try std.json.parseFromSlice(std.json.Value, allocator,
+            \\{"method":"thread/tokenUsage/updated","params":{"threadId":"thr-1","turnId":"turn-2","tokenUsage":{"total":{"inputTokens":8500,"cachedInputTokens":2300,"outputTokens":1000,"reasoningOutputTokens":190},"last":{"inputTokens":1500,"cachedInputTokens":500,"outputTokens":200,"reasoningOutputTokens":40}}}}
+        , .{});
+        defer p.deinit();
+        tracker.observe(p.value, "thr-1", "turn-2", req);
+        const u = capture.latest.?;
+        // Total turn raw input = 3500, cached = 1300 -> uncached input = 2200.
+        try std.testing.expectEqual(@as(?i64, 2200), u.input);
+        try std.testing.expectEqual(@as(?i64, 1300), u.cache_read);
+        try std.testing.expectEqual(@as(?i64, 500), u.output);
+        try std.testing.expectEqual(@as(?i64, 90), u.reasoning);
+    }
+
+    // Impossible cachedInputTokens > inputTokens yields null input (never clamped to 0).
+    var bad_tracker: CodexTurnUsageTracker = .{};
+    {
+        var p = try std.json.parseFromSlice(std.json.Value, allocator,
+            \\{"method":"thread/tokenUsage/updated","params":{"threadId":"thr-1","turnId":"turn-bad","tokenUsage":{"total":{"inputTokens":100,"cachedInputTokens":250,"outputTokens":40,"reasoningOutputTokens":60},"last":{"inputTokens":100,"cachedInputTokens":250,"outputTokens":40,"reasoningOutputTokens":60}}}}
+        , .{});
+        defer p.deinit();
+        bad_tracker.observe(p.value, "thr-1", "turn-bad", req);
+        const u = capture.latest.?;
+        try std.testing.expectEqual(@as(?i64, null), u.input);
+        try std.testing.expectEqual(@as(?i64, 250), u.cache_read);
+        try std.testing.expectEqual(@as(?i64, 40), u.output);
+        try std.testing.expectEqual(@as(?i64, null), u.reasoning);
+    }
 }
 
 test "codex serviceTier override writes explicit null for standard mode on thread start, resume, and turn start" {

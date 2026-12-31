@@ -115,6 +115,9 @@ const remote_hosts_store = @import("../daemon/remote_hosts_store.zig");
 const schedules = @import("../daemon/schedules.zig");
 const voice = @import("../daemon/voice.zig");
 const provider_usage = @import("../daemon/provider_usage.zig");
+const turn_usage = @import("../daemon/turn_usage.zig");
+const fleet = @import("../daemon/fleet.zig");
+const insights_rpc = @import("../daemon/insights_rpc.zig");
 const attachment_store = @import("../daemon/attachment_store.zig");
 const image_type = @import("../chat/image_type.zig");
 const browser_history = @import("../daemon/browser_history.zig");
@@ -2509,6 +2512,8 @@ const ChatTurn = struct {
     checkpoint_outcome: CheckpointOutcome = .untracked,
     /// Claude prompt uuid Verde assigned at acceptance (rewind target).
     provider_turn_ref: ?[]u8 = null,
+    /// Measured token/cost usage accumulated for this run and flushed to `turn_usage`.
+    usage: turn_usage.TurnUsageAccumulator = .{},
 
     fn deinit(self: *ChatTurn, allocator: std.mem.Allocator) void {
         if (self.worker_thread) |worker_thread| {
@@ -2580,6 +2585,7 @@ const ChatTurn = struct {
         if (self.git_start_snapshot) |*snapshot| snapshot.deinit();
         if (self.pending_checkpoint) |pending| pending.destroy(allocator);
         if (self.provider_turn_ref) |value| allocator.free(value);
+        self.usage.deinit(allocator);
         allocator.destroy(self);
     }
 
@@ -3606,6 +3612,8 @@ pub const Daemon = struct {
     turn_events_signal: std.atomic.Value(u32) = .init(0),
     /// Lazy paired-host router for companion remote host discovery and RPCs.
     remote_hosts: remote_hosts.Router,
+    /// Single-flight cache and fan-out coordinator for Machines & Usage overviews.
+    insights_fleet: fleet.Fleet,
     /// True only while at least one non-terminal remote task exists (lock-free idle gate).
     remote_active_tasks: std.atomic.Value(bool) = .init(false),
     /// Monotonic generation bumped when any remote task is inserted/recovered/updated.
@@ -3681,6 +3689,7 @@ pub const Daemon = struct {
             .rewind = .init(allocator),
             .issue_cache = .init(allocator),
             .remote_hosts = remote_hosts.Router.init(allocator, .{}),
+            .insights_fleet = .{ .allocator = allocator },
         };
     }
 
@@ -3719,6 +3728,7 @@ pub const Daemon = struct {
         self.journal.deinit(self.allocator);
         self.pairing_requests.deinit();
         self.signin_requests.deinit();
+        self.insights_fleet.deinit();
         self.remote_hosts.deinit();
         var refused_sends = self.refused_remote_sends.keyIterator();
         while (refused_sends.next()) |turn_id| self.allocator.free(turn_id.*);
@@ -4503,6 +4513,19 @@ pub const Daemon = struct {
         if (std.mem.eql(u8, method, "provider.models.list")) return try self.providerModelsListResponse(id_value, params);
         if (std.mem.eql(u8, method, headless.providers_protocol.METHOD_PROVIDERS_STATUS)) return try self.providerStatusResponse(id_value, params);
         if (std.mem.eql(u8, method, headless.providers_protocol.METHOD_PROVIDERS_USAGE)) return try self.providersUsageResponse(id_value, params);
+        if (insights_rpc.isMethod(method)) {
+            const from_agent = caller_beside != null or (params == .object and isMarkedCaller(params.object));
+            return try insights_rpc.handle(self.allocator, .{
+                .context = self,
+                .runtime_id = self.runtime_id,
+                .server_version = self.reported_identity.version(),
+                .fleet = &self.insights_fleet,
+                .remote = fleet.routerSource(&self.remote_hosts),
+                .count_agents = insightsAgentsCallback,
+                .usage_summary = insightsSummaryCallback,
+                .companion_policy = insightsPolicyCallback,
+            }, id_value, method, params, from_agent);
+        }
         if (std.mem.eql(u8, method, headless.providers_protocol.METHOD_PROVIDER_AUTH_STATUS)) return try self.providerAuthStatusResponse(id_value, params);
         if (std.mem.eql(u8, method, headless.providers_protocol.METHOD_PROVIDER_THREADS_LIST)) return try self.providerThreadsListResponse(id_value, params);
         if (std.mem.eql(u8, method, headless.providers_protocol.METHOD_PROVIDER_THREAD_SYNC)) return try self.providerThreadSyncResponse(id_value, params);
@@ -13941,7 +13964,7 @@ pub const Daemon = struct {
         };
         var arena_state = std.heap.ArenaAllocator.init(self.allocator);
         defer arena_state.deinit();
-        const providers = provider_usage.daemonService().collect(arena_state.allocator(), request.refresh) catch |err|
+        const providers = provider_usage.daemonService().collectWithin(arena_state.allocator(), request.refresh, request.wait_ms) catch |err|
             return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_PROVIDER_UNAVAILABLE, @errorName(err));
         return try okValueResponse(self.allocator, id_value, headless.providers_protocol.UsageResult{
             .runtime_id = self.runtime_id,
@@ -19844,6 +19867,7 @@ fn methodRunsUnlocked(method: []const u8) bool {
         // Remote host discovery and calls run over paired gateways without
         // holding lockDaemon.
         std.mem.startsWith(u8, method, "remote.hosts.") or
+        insights_rpc.isMethod(method) or
         // Scheduled tasks are short store work plus, for schedule.run, a chat
         // turn start that owns its own lock windows.
         std.mem.startsWith(u8, method, "schedule.") or
@@ -37814,6 +37838,7 @@ fn chatTurnThread(daemon: *Daemon, turn: *ChatTurn) void {
             .on_stream_event = chatSinkEvent,
             .on_answer_ready = chatSinkAnswerReady,
             .on_input_tokens = chatSinkInputTokens,
+            .on_usage = chatSinkUsage,
             .on_failure = chatSinkFailure,
             .on_should_stop = chatSinkShouldStop,
             .on_user_stop = chatSinkUserStop,
@@ -37872,6 +37897,7 @@ fn chatTurnThread(daemon: *Daemon, turn: *ChatTurn) void {
         turn.mutex.unlock();
     }
 
+    flushChatTurnUsage(daemon, turn);
     lockTurn(turn);
     const suspend_after_provider = turn.suspend_requested;
     turn.mutex.unlock();
@@ -39996,6 +40022,18 @@ fn runStubChatTurn(allocator: std.mem.Allocator, turn: *ChatTurn) void {
         // Keep the stall short enough for IT budgets but long enough to race a kill.
         platform_runtime.sleepMillis(if (std.mem.indexOf(u8, prompt, "steer target") != null) 1_500 else 400);
     }
+    if (std.mem.indexOf(u8, prompt, "emit stub usage") != null) {
+        chatSinkUsage(turn, .{
+            .mode = .turn_total,
+            .model = turn.request.model_ref orelse "stub-model",
+            .input = 1200,
+            .output = 450,
+            .cache_read = 300,
+            .cost_micros = 4200,
+            .currency = "USD",
+            .cost_basis = .estimated,
+        });
+    }
     lockTurn(turn);
     defer turn.mutex.unlock();
     if (turn.suspend_requested) return;
@@ -40185,6 +40223,175 @@ fn chatSinkDelta(context: ?*anyopaque, delta: []const u8) void {
         );
     }
     turn.appendAnswerDelta(allocator, delta);
+}
+
+fn chatSinkUsage(context: ?*anyopaque, measured: harness.types.TurnUsage) void {
+    const turn = chatTurnFromContext(context) orelse return;
+    const daemon = turn.daemon orelse return;
+    turn.usage.record(daemon.allocator, measured);
+}
+
+fn flushChatTurnUsage(daemon: *Daemon, turn: *ChatTurn) void {
+    lockDaemon(daemon);
+    const service = daemon.store_service;
+    if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
+    const runtime_id = daemon.allocator.dupe(u8, daemon.runtime_id) catch {
+        if (service) |svc| _ = svc.in_flight.fetchSub(1, .monotonic);
+        daemon.mutex.unlock();
+        return;
+    };
+    daemon.mutex.unlock();
+    defer daemon.allocator.free(runtime_id);
+    const svc = service orelse return;
+    defer _ = svc.in_flight.fetchSub(1, .monotonic);
+
+    var arena_state = std.heap.ArenaAllocator.init(daemon.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    lockTurn(turn);
+    const turn_id = arena.dupe(u8, turn.turn_id) catch {
+        turn.mutex.unlock();
+        return;
+    };
+    const workspace_id = arena.dupe(u8, turn.workspace_id) catch {
+        turn.mutex.unlock();
+        return;
+    };
+    const local_thread_id = arena.dupe(u8, turn.local_thread_id) catch {
+        turn.mutex.unlock();
+        return;
+    };
+    const provider_thread_id: ?[]const u8 = if (turn.provider_thread_id) |ptid|
+        arena.dupe(u8, ptid) catch null
+    else if (turn.request.provider_thread_id) |ptid|
+        arena.dupe(u8, ptid) catch null
+    else
+        null;
+    const was_resumed = turn.request.provider_thread_id != null;
+    const is_resume_run = turn.resume_prompt != null;
+    const provider_name = @tagName(turn.request.provider);
+    const default_model: []const u8 = if (turn.request.model_ref) |m| arena.dupe(u8, m) catch "" else "";
+    const started_at_ms = turn.started_at_ms;
+    const finished_at_ms = turn.finished_at_ms orelse nowMs();
+    const status_str: []const u8 = if (turn.suspend_requested) "interrupted" else @tagName(turn.status);
+    turn.mutex.unlock();
+
+    lockStoreService(svc);
+    defer svc.mutex.unlock();
+    var run_num: i64 = 1;
+    if (is_resume_run) {
+        if (svc.store.conn.row("select coalesce(max(run), 0) from turn_usage where turn_id = ?1", .{turn_id}) catch null) |row| {
+            defer row.deinit();
+            run_num = row.int(0) + 1;
+        }
+    }
+    turn_usage.recordTurnRunBestEffort(svc.store.conn, daemon.allocator, &turn.usage, .{
+        .turn_id = turn_id,
+        .run = run_num,
+        .origin_runtime_id = runtime_id,
+        .provider = provider_name,
+        .workspace_id = workspace_id,
+        .local_thread_id = local_thread_id,
+        .provider_thread_id = provider_thread_id,
+        .was_resumed = was_resumed,
+        .default_model = default_model,
+        .started_at_ms = started_at_ms,
+        .finished_at_ms = finished_at_ms,
+        .status = status_str,
+    });
+}
+
+fn insightsSummaryCallback(
+    context: *anyopaque,
+    arena: std.mem.Allocator,
+    request: headless.insights_protocol.UsageSummaryRequest,
+) anyerror!headless.insights_protocol.UsageSummaryResult {
+    const self: *Daemon = @ptrCast(@alignCast(context));
+    lockDaemon(self);
+    const service = self.store_service;
+    if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
+    const runtime_id = try arena.dupe(u8, self.runtime_id);
+    self.mutex.unlock();
+    const svc = service orelse return error.StoreUnavailable;
+    defer _ = svc.in_flight.fetchSub(1, .monotonic);
+
+    lockStoreService(svc);
+    defer svc.mutex.unlock();
+    return try turn_usage.querySummary(svc.store.conn, arena, runtime_id, request, nowMs());
+}
+
+fn insightsPolicyCallback(
+    context: *anyopaque,
+    arena: std.mem.Allocator,
+    token: []const u8,
+) anyerror!?fleet.HostAccessPolicy {
+    const self: *Daemon = @ptrCast(@alignCast(context));
+    lockDaemon(self);
+    const service = self.store_service;
+    if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
+    self.mutex.unlock();
+    const svc = service orelse return null;
+    defer _ = svc.in_flight.fetchSub(1, .monotonic);
+
+    const companion = (try verifyCompanionCaller(svc, arena, token)) orelse return null;
+    lockStoreService(svc);
+    defer svc.mutex.unlock();
+    return try remote_hosts_store.loadHostAccess(svc.store.conn, arena, companion.id);
+}
+
+fn insightsAgentsCallback(
+    context: *anyopaque,
+    arena: std.mem.Allocator,
+) anyerror!headless.insights_protocol.AgentCounts {
+    const self: *Daemon = @ptrCast(@alignCast(context));
+    var counter: insights_rpc.AgentCounter = .{ .arena = arena };
+
+    lockDaemon(self);
+    const service = self.store_service;
+    if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
+    self.mutex.unlock();
+
+    var surface_statuses: std.StringHashMapUnmanaged(i64) = .empty;
+    if (service) |svc| {
+        defer _ = svc.in_flight.fetchSub(1, .monotonic);
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+
+        const questions = chat_questions.list(svc.store.conn, arena, null) catch &.{};
+        for (questions) |q| {
+            try counter.addQuestion(q.workspace_id, q.thread_id);
+        }
+        if (svc.store.conn.rows("select session_id, status from surface_completions", .{}) catch null) |rows_val| {
+            var rows = rows_val;
+            defer rows.deinit();
+            while (rows.next()) |row| {
+                const sid = try arena.dupe(u8, row.text(0));
+                try surface_statuses.put(arena, sid, row.int(1));
+            }
+        }
+    }
+
+    lockDaemon(self);
+    defer self.mutex.unlock();
+    for (self.chat_turns.items) |turn| {
+        lockTurn(turn);
+        const st = turn.status;
+        turn.mutex.unlock();
+        if (st == .running) {
+            try counter.addTurn(turn.workspace_id, turn.local_thread_id, .working);
+        } else if (st == .waiting_approval) {
+            try counter.addTurn(turn.workspace_id, turn.local_thread_id, .waiting);
+        }
+    }
+    counter.addQueued(@intCast(self.queued_agent_prompts.items.len));
+    for (self.sessions.items) |session| {
+        if (!session.running) continue;
+        const code = surface_statuses.get(session.session_id) orelse continue;
+        const activity = insights_rpc.AgentCounter.Activity.fromSurfaceStatus(code) orelse continue;
+        counter.addTerminal(activity, session.foregroundProcessGroup());
+    }
+    return counter.counts();
 }
 
 /// Muse (and similar hosts) may finish the visible answer before the provider

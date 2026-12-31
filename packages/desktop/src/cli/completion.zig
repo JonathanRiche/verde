@@ -67,6 +67,8 @@ fn writePowerShell(w: *std.Io.Writer) !void {
     try writePowerShellRoute(w, "integrations disable", &spec.integration_providers);
     try writePowerShellRoute(w, "session", &spec.session_commands);
     try writePowerShellRoute(w, "schedule", &spec.schedule_commands);
+    try writePowerShellRoute(w, "machines", &spec.machines_commands);
+    try writePowerShellRoute(w, "usage", &spec.usage_commands);
     try writePowerShellRoute(w, "bug-report", &spec.bug_report_commands);
     try writePowerShellRoute(w, "core", &spec.core_commands);
     try writePowerShellRoute(w, "daemon", &spec.daemon_commands);
@@ -94,6 +96,7 @@ fn writePowerShell(w: *std.Io.Writer) !void {
     try writePowerShellRoute(w, "--direction", &spec.direction_values);
     try writePowerShellRoute(w, "--decision", &spec.decision_values);
     try writePowerShellRoute(w, "--provider", &spec.provider_values);
+    try writePowerShellRoute(w, "--range", &spec.usage_range_values);
     try writePowerShellRoute(w, "--reasoning", &spec.reasoning_values);
     try writePowerShellRoute(w, "--mode", &spec.inspector_mode_values);
     try writePowerShellRoute(w, "--key", &spec.terminal_key_values);
@@ -169,6 +172,12 @@ fn writeBash(w: *std.Io.Writer) !void {
     try writeWords(w, &spec.session_commands);
     try w.writeAll("\"\n  local schedule=\"");
     try writeWords(w, &spec.schedule_commands);
+    try w.writeAll("\"\n  local machines=\"");
+    try writeWords(w, &spec.machines_commands);
+    try w.writeAll("\"\n  local usage=\"");
+    try writeWords(w, &spec.usage_commands);
+    try w.writeAll("\"\n  local usage_range_values=\"");
+    try writeWords(w, &spec.usage_range_values);
     try w.writeAll("\"\n  local schedule_add_flags=\"");
     try writeWords(w, &spec.schedule_add_flags);
     try w.writeAll("\"\n  local core=\"");
@@ -298,6 +307,7 @@ fn writeBash(w: *std.Io.Writer) !void {
         \\    --direction) COMPREPLY=( $(compgen -W "$direction_values" -- "$cur") ); return 0 ;;
         \\    --decision) COMPREPLY=( $(compgen -W "$decision_values" -- "$cur") ); return 0 ;;
         \\    --provider) COMPREPLY=( $(compgen -W "$provider_values" -- "$cur") ); return 0 ;;
+        \\    --range) COMPREPLY=( $(compgen -W "$usage_range_values" -- "$cur") ); return 0 ;;
         \\    --reasoning) COMPREPLY=( $(compgen -W "$reasoning_values" -- "$cur") ); return 0 ;;
         \\    --mode) COMPREPLY=( $(compgen -W "$inspector_mode_values" -- "$cur") ); return 0 ;;
         \\    --key) COMPREPLY=( $(compgen -W "$terminal_key_values" -- "$cur") ); return 0 ;;
@@ -461,6 +471,8 @@ fn writeBash(w: *std.Io.Writer) !void {
         \\    2:integrations:*) COMPREPLY=( $(compgen -W "$integrations" -- "$cur") ) ;;
         \\    2:session:*) COMPREPLY=( $(compgen -W "$session" -- "$cur") ) ;;
         \\    2:schedule:*) COMPREPLY=( $(compgen -W "$schedule" -- "$cur") ) ;;
+        \\    2:machines:*) COMPREPLY=( $(compgen -W "$machines" -- "$cur") ) ;;
+        \\    2:usage:*) COMPREPLY=( $(compgen -W "$usage" -- "$cur") ) ;;
         \\    2:core:*) COMPREPLY=( $(compgen -W "$core" -- "$cur") ) ;;
         \\    2:daemon:*) COMPREPLY=( $(compgen -W "$daemon" -- "$cur") ) ;;
         \\    2:mcp:*) COMPREPLY=( $(compgen -W "$mcp" -- "$cur") ) ;;
@@ -521,6 +533,12 @@ fn writeZsh(w: *std.Io.Writer) !void {
     try writeWords(w, &spec.session_commands);
     try w.writeAll("\"\n  local schedule=\"");
     try writeWords(w, &spec.schedule_commands);
+    try w.writeAll("\"\n  local machines=\"");
+    try writeWords(w, &spec.machines_commands);
+    try w.writeAll("\"\n  local usage=\"");
+    try writeWords(w, &spec.usage_commands);
+    try w.writeAll("\"\n  local usage_range_values=\"");
+    try writeWords(w, &spec.usage_range_values);
     try w.writeAll("\"\n  local schedule_add_flags=\"");
     try writeWords(w, &spec.schedule_add_flags);
     try w.writeAll("\"\n  local core=\"");
@@ -650,6 +668,7 @@ fn writeZsh(w: *std.Io.Writer) !void {
         \\    --direction) compadd -- ${(s: :)direction_values}; return ;;
         \\    --decision) compadd -- ${(s: :)decision_values}; return ;;
         \\    --provider) compadd -- ${(s: :)provider_values}; return ;;
+        \\    --range) compadd -- ${(s: :)usage_range_values}; return ;;
         \\    --reasoning) compadd -- ${(s: :)reasoning_values}; return ;;
         \\    --mode) compadd -- ${(s: :)inspector_mode_values}; return ;;
         \\    --key) compadd -- ${(s: :)terminal_key_values}; return ;;
@@ -813,6 +832,8 @@ fn writeZsh(w: *std.Io.Writer) !void {
         \\    3:integrations:*) compadd -- ${(s: :)integrations} ;;
         \\    3:session:*) compadd -- ${(s: :)session} ;;
         \\    3:schedule:*) compadd -- ${(s: :)schedule} ;;
+        \\    3:machines:*) compadd -- ${(s: :)machines} ;;
+        \\    3:usage:*) compadd -- ${(s: :)usage} ;;
         \\    3:core:*) compadd -- ${(s: :)core} ;;
         \\    3:daemon:*) compadd -- ${(s: :)daemon} ;;
         \\    3:mcp:*) compadd -- ${(s: :)mcp} ;;
@@ -885,6 +906,10 @@ fn writeFish(w: *std.Io.Writer) !void {
     try writeWords(w, &spec.session_commands);
     try w.writeAll("'\ncomplete -c verde -n '__verde_complete_after schedule' -a '");
     try writeWords(w, &spec.schedule_commands);
+    try w.writeAll("'\ncomplete -c verde -n '__verde_complete_after machines' -a '");
+    try writeWords(w, &spec.machines_commands);
+    try w.writeAll("'\ncomplete -c verde -n '__verde_complete_after usage' -a '");
+    try writeWords(w, &spec.usage_commands);
     try w.writeAll("'\ncomplete -c verde -n '__verde_complete_after core' -a '");
     try writeWords(w, &spec.core_commands);
     try w.writeAll("'\ncomplete -c verde -n '__verde_complete_after daemon' -a '");
@@ -983,6 +1008,8 @@ fn writeFish(w: *std.Io.Writer) !void {
     try writeWords(w, &spec.decision_values);
     try w.writeAll("'\ncomplete -c verde -n '__verde_prev_is --provider' -a '");
     try writeWords(w, &spec.provider_values);
+    try w.writeAll("'\ncomplete -c verde -n '__verde_prev_is --range' -a '");
+    try writeWords(w, &spec.usage_range_values);
     try w.writeAll("'\ncomplete -c verde -n '__verde_prev_is --reasoning' -a '");
     try writeWords(w, &spec.reasoning_values);
     try w.writeAll("'\ncomplete -c verde -n '__verde_prev_is --mode' -a '");

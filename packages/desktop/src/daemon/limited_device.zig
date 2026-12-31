@@ -295,6 +295,9 @@ pub fn agentUse(method: []const u8, params: std.json.Value) AgentUse {
         "workspace.releaseLease",    "daemon.client.heartbeat",  "daemon.client.close",           "daemon.notifications",        "core.subscribe",
         "core.unsubscribe",          "surface.upsert",           "surface.clear",                 "surface.completion.observe",  "surface.commitProof.classify",
     }) |name| if (std.mem.eql(u8, method, name)) return .as_today;
+    // Machines and usage, read-only. No paired device may call them, and the
+    // daemon shows an agent only the machine it runs on.
+    for ([_][]const u8{ "machines.overview", "usage.overview" }) |name| if (std.mem.eql(u8, method, name)) return .as_today;
     for ([_][]const u8{
         "chat.turn.start", "chat.turn.steer",    "chat.turn.mid_task_reply", "chat.followup", "chat.thread.upsert",
         "companion.ask",   "chat.subagent.open", "chat.tasks.resume",
@@ -314,6 +317,8 @@ pub fn agentUse(method: []const u8, params: std.json.Value) AgentUse {
 /// can't tell for whom, so the bridge asks before it runs one that isn't
 /// allowed here. `null` for a tool nobody decided about, which is refused.
 pub fn agentMayUseTool(tool: []const u8) ?bool {
+    // Read-only, and limited to this machine by the daemon.
+    for ([_][]const u8{ "list_machines", "get_usage" }) |name| if (std.mem.eql(u8, tool, name)) return true;
     for ([_][]const u8{
         // Reading.
         "list_hosts",            "get_client_info",  "list_models",        "list_workspaces",     "list_chat_threads",   "read_chat_thread",
@@ -635,6 +640,10 @@ test "an agent that works for a limited device reads, answers for itself and han
         .{ "null", .refused },
     }) |case| try std.testing.expectEqual(case[1], agentUse("remote.hosts.call", try (TestCase{ .arena = arena }).parse(case[0])));
     try std.testing.expect(agentMayUseTool("a_tool_of_tomorrow") == null);
+    // Machines and usage are read-only; an agent sees only this machine there.
+    for ([_][]const u8{ "machines.overview", "usage.overview", "host.metrics", "usage.summary", "providers.usage" }) |method|
+        try std.testing.expectEqual(AgentUse.as_today, agentUse(method, .null));
+    for ([_][]const u8{ "list_machines", "get_usage" }) |tool| try std.testing.expectEqual(@as(?bool, true), agentMayUseTool(tool));
 }
 
 /// As the daemon asks, with `saved` for what it finds.

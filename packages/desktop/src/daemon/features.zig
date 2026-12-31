@@ -25,6 +25,8 @@ pub const Feature = enum {
     companion_files,
     message_search,
     companion_delegation,
+    /// Machines & Usage: `machines.overview` and `usage.overview`.
+    fleet,
 
     pub fn capabilityName(self: Feature) []const u8 {
         return switch (self) {
@@ -40,12 +42,13 @@ pub const Feature = enum {
             .companion_files => protocol.COMPANION_FILES_CAPABILITY,
             .message_search => protocol.CHAT_MESSAGE_SEARCH_CAPABILITY,
             .companion_delegation => protocol.COMPANION_DELEGATION_CAPABILITY,
+            .fleet => protocol.FLEET_OVERVIEW_CAPABILITY,
         };
     }
 
     /// Advertised only while the durable store is attached.
     fn storeBacked(self: Feature) bool {
-        return self != .usage;
+        return self != .usage and self != .fleet;
     }
 };
 
@@ -77,6 +80,7 @@ pub const Availability = struct {
     companion_files: bool = false,
     message_search: bool = false,
     companion_delegation: bool = false,
+    fleet: bool = false,
 
     pub fn fromRuntimeCapabilities(names: []const []const u8) Availability {
         if (!contains(names, BASE_MARKER)) return .{};
@@ -95,6 +99,7 @@ pub const Availability = struct {
             .companion_files = contains(names, Feature.companion_files.capabilityName()),
             .message_search = contains(names, Feature.message_search.capabilityName()),
             .companion_delegation = contains(names, Feature.companion_delegation.capabilityName()),
+            .fleet = contains(names, Feature.fleet.capabilityName()),
         };
     }
 
@@ -114,6 +119,7 @@ pub const Availability = struct {
             .companion_files => self.companion_files,
             .message_search => self.message_search,
             .companion_delegation => self.companion_delegation,
+            .fleet => self.fleet,
         };
     }
 
@@ -138,6 +144,7 @@ pub const Availability = struct {
         if (self.companion_files) bits |= 1 << 11;
         if (self.message_search) bits |= 1 << 12;
         if (self.companion_delegation) bits |= 1 << 13;
+        if (self.fleet) bits |= 1 << 14;
         return bits;
     }
 
@@ -157,6 +164,7 @@ pub const Availability = struct {
             .companion_files = bits & (1 << 11) != 0,
             .message_search = bits & (1 << 12) != 0,
             .companion_delegation = bits & (1 << 13) != 0,
+            .fleet = bits & (1 << 14) != 0,
         };
     }
 };
@@ -224,10 +232,12 @@ test "the current daemon offers every gated feature" {
     inline for (@typeInfo(Feature).@"enum".field_values) |field_value| {
         try std.testing.expect(now.allows(@fromBackingInt(@intCast(field_value))));
     }
-    // Without the store only usage is advertised; store-backed features are
+    // Without the store only the usage and fleet reads are advertised;
+    // store-backed features are
     // not blamed on the daemon version.
     const store_less = Availability.fromRuntimeCapabilities(&protocol.RUNTIME_CAPABILITY_NAMES_BASE);
     try std.testing.expect(store_less.allows(.usage));
+    try std.testing.expect(store_less.allows(.fleet));
     try std.testing.expect(store_less.allows(.rewind));
     try std.testing.expect(store_less.allows(.issues));
 }

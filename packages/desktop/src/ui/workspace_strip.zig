@@ -59,6 +59,7 @@ const NF_COD_CHEVRON_RIGHT = "\u{EAB6}";
 const NF_COD_TERMINAL = "\u{EA85}";
 const NF_COD_SEARCH = "\u{EA6D}";
 const NF_COD_GEAR = "\u{EB51}";
+const NF_COD_DASHBOARD = "\u{EACD}";
 const NF_COD_HUBOT = "\u{EB08}";
 const NF_COD_BELL = "\u{EAA2}";
 /// Adjacent tabs are separated by a hairline gap instead of a border so they
@@ -102,6 +103,8 @@ pub const HitKind = enum {
     needs_you,
     update_pill,
     update_dismiss,
+    /// Machines & Usage page.
+    insights,
     settings,
     side_panel_toggle,
     close_tab,
@@ -571,6 +574,7 @@ pub fn renderBesideSidebar(state: *runtime.AppState, strip: palette.Rect, sideba
         0.0;
 
     var right_cluster_w: f32 = btn_w; // side_panel_toggle
+    right_cluster_w += btn_w + gap; // machines & usage
     if (show_settings_btn) right_cluster_w += btn_w + gap;
     if (show_companion_btn) right_cluster_w += comp_btn_w + gap;
     right_cluster_w += (btn_w + gap) * 2.0; // search and Needs you
@@ -750,7 +754,7 @@ pub fn renderBesideSidebar(state: *runtime.AppState, strip: palette.Rect, sideba
         drop_project_index = project_index;
     }
 
-    // ---- 4. Right cluster: | [Update] [🔍] [Needs you (N)] [Companion] [⚙] [◨] --------
+    // ---- 4. Right cluster: | [Update] [🔍] [Needs you (N)] [Companion] [Usage] [⚙] [◨] --
     queueVerticalDivider(state, right_sep_x, strip);
     var rx = right_cluster_left;
     if (show_update_pill) {
@@ -776,6 +780,12 @@ pub fn renderBesideSidebar(state: *runtime.AppState, strip: palette.Rect, sideba
         offerStripTooltip(state, comp_rect, sidebar.shortcutTooltip(state, if (in_companion) "Return to workspace" else "Open companion", "companion"));
         rx += comp_btn_w + gap;
     }
+
+    const insights_rect = tabRect(strip, rx, btn_w);
+    renderIconChip(state, insights_rect, strip, NF_COD_DASHBOARD, true, hovered_hit == strip_hit_count, state.insights.open);
+    addHit(insights_rect, .insights, project_index, 0);
+    offerStripTooltip(state, insights_rect, "Machines & Usage");
+    rx += btn_w + gap;
 
     if (show_settings_btn) {
         const settings_rect = tabRect(strip, rx, btn_w);
@@ -1826,6 +1836,7 @@ pub fn activateHit(state: *runtime.AppState, hit: StripHit) void {
                 settings_controller.dismissUpdateNotice(state);
             }
         },
+        .insights => state.toggleInsights(),
         .settings => state.openSettingsModal(),
         .side_panel_toggle => state.toggleSidePanel(),
         .close_tab => {
@@ -2177,6 +2188,7 @@ test "top navigation bar is default with sidebar closed, handles narrow overflow
     var saw_add_term = false;
     var saw_search = false;
     var saw_companion = false;
+    var saw_insights = false;
     var saw_settings = false;
     var saw_inspector = false;
     var saw_overflow = false;
@@ -2191,14 +2203,24 @@ test "top navigation bar is default with sidebar closed, handles narrow overflow
             .add_terminal => saw_add_term = true,
             .search => saw_search = true,
             .companion_tab => saw_companion = true,
+            .insights => saw_insights = true,
             .settings => saw_settings = true,
             .side_panel_toggle => saw_inspector = true,
             .scroll_left, .scroll_right => saw_overflow = true,
             else => {},
         }
     }
-    try std.testing.expect(saw_switcher and saw_add_chat and saw_add_term and saw_search and saw_companion and saw_settings and saw_inspector);
+    try std.testing.expect(saw_switcher and saw_add_chat and saw_add_term and saw_search and saw_companion and saw_insights and saw_settings and saw_inspector);
     try std.testing.expect(saw_overflow);
+
+    // The gauge opens Machines & Usage while the sidebar is hidden, and closes it.
+    for ([_]bool{ true, false }) |open| {
+        for (strip_hits[0..strip_hit_count]) |hit| if (hit.kind == .insights) {
+            _ = activateHit(&state, hit);
+            break;
+        };
+        try std.testing.expectEqual(open, state.insights.open);
+    }
 
     // Shift+F6 enters top-bar keyboard focus when sidebar is closed; Right/Tab walk controls; Enter activates.
     var enter_key = palette.event.KeyEvent{ .key = .f6, .down = true, .mod = .{ .shift = true } };

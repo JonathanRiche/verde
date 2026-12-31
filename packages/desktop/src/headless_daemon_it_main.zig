@@ -319,6 +319,10 @@ pub fn main(init: std.process.Init) !void {
         try runScheduleScenario(allocator, io);
         return;
     };
+    if (scenario) |value| if (std.mem.eql(u8, value, "insights")) {
+        try runInsightsScenario(allocator, io);
+        return;
+    };
     if (scenario) |value| if (std.mem.eql(u8, value, "connect")) {
         try runConnectUnlinkLogoutScenario(allocator, io);
         return;
@@ -12041,6 +12045,121 @@ fn runScheduleScenario(allocator: std.mem.Allocator, io: std.Io) !void {
     var missing = try client.call("schedule.delete", .{ .id = id });
     if (missing.response.isOk() or !std.mem.eql(u8, missing.response.err.?.code, "not_found")) return error.ScheduleDeleteNotFound;
     std.debug.print("headless-daemon-it: schedule scenario ok\n", .{});
+}
+
+fn runInsightsScenario(allocator: std.mem.Allocator, io: std.Io) !void {
+    const pref = try makePrefPath(allocator, "insights");
+    defer allocator.free(pref);
+    defer std.Io.Dir.cwd().deleteTree(io, pref) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, pref);
+    var isolation = try EndpointIsolation.install(allocator, pref);
+    defer isolation.deinit(allocator);
+    const exe = try std.process.executablePathAlloc(io, allocator);
+    defer allocator.free(exe);
+    var daemon = try spawnIsolatedDaemonWithEnv(allocator, io, exe, pref, .{ .store_dir = pref, .chat_stub = true });
+    defer daemon.kill(io);
+
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var transport: sessionizer.HeadlessTransport = .{ .allocator = arena, .pref_path = pref, .timeout_ms = 15_000 };
+    var client = sessionizer.headlessClient(arena, &transport);
+
+    // 1. Capabilities advertised.
+    var caps_resp = try client.call("core.capabilities", @as(struct {}, .{}));
+    if (!caps_resp.response.isOk()) return error.InsightsCapsFailed;
+    const caps = try client.decodeCapabilities(&caps_resp);
+    for ([_][]const u8{
+        headless.protocol.HOST_METRICS_CAPABILITY,
+        headless.protocol.USAGE_SUMMARY_CAPABILITY,
+        headless.protocol.FLEET_OVERVIEW_CAPABILITY,
+        headless.protocol.PROVIDERS_USAGE_CAPABILITY,
+    }) |req_cap| {
+        const found = for (caps.runtime_capabilities) |cap_name| {
+            if (std.mem.eql(u8, cap_name, req_cap)) break true;
+        } else false;
+        if (!found) return error.InsightsMissingCapability;
+    }
+
+    // 2. Local host.metrics works and exposes no raw filesystem paths in disk labels.
+    var metrics_resp = try client.callHostMetrics();
+    if (!metrics_resp.response.isOk()) return error.InsightsMetricsFailed;
+    const metrics = try client.decodeHostMetrics(&metrics_resp);
+    if (metrics.runtime_id.len == 0 or metrics.os.len == 0 or metrics.arch.len == 0) return error.InsightsMetricsEmpty;
+    for (metrics.disks) |d| {
+        if (std.mem.indexOfScalar(u8, d.label, '/') != null) return error.InsightsDiskPathLeak;
+    }
+
+    // 3. Create workspace + thread and run one stub turn emitting measured usage.
+    var registered = try client.call(headless.registry.METHOD_DAEMON_CLIENT_REGISTER, .{ .persistent = false });
+    const client_id = (try client.decodeClientRegister(&registered)).client_id;
+    var ws = try client.call(headless.store.METHOD_WORKSPACE_UPSERT, headless.store.WorkspaceUpsertRequest{
+        .mutation = .{ .request_key = "ins-ws", .client_id = client_id },
+        .workspace = .{ .workspace_id = "ins-ws", .label = "Insights", .path = pref },
+    });
+    if (!ws.response.isOk()) return error.InsightsWorkspaceFailed;
+    var thr = try client.call(headless.store.METHOD_CHAT_THREAD_UPSERT, headless.store.ThreadUpsertRequest{
+        .mutation = .{ .request_key = "ins-thr", .client_id = client_id },
+        .workspace_id = "ins-ws",
+        .thread = .{ .local_thread_id = "ins-thr", .title = "Usage Check", .provider = "claude", .harness = "local_cli", .model_ref = "opus" },
+    });
+    if (!thr.response.isOk()) return error.InsightsThreadFailed;
+
+    var started = try client.call("chat.turn.start", .{
+        .turn_id = "ins-turn-1",
+        .workspace_id = "ins-ws",
+        .local_thread_id = "ins-thr",
+        .prompt = "emit stub usage",
+        .project_path = pref,
+        .thread_title = "Usage Check",
+        .provider = "claude",
+        .harness = "local_cli",
+        .model_ref = "opus",
+        .message_id = "ins-msg-1",
+        .test_stub = true,
+    });
+    if (!started.response.isOk()) {
+        std.debug.print("insights chat.turn.start failed: {any}\n", .{started.response.err});
+        return error.InsightsTurnStartFailed;
+    }
+    const turn_id = "ins-turn-1";
+    try waitChatTurnTerminal(io, &client, turn_id, true);
+
+    // 4. Compare usage.summary and usage.overview for exact numerical consistency.
+    var summary_resp = try client.callUsageSummary(.{ .range = "7d" });
+    if (!summary_resp.response.isOk()) return error.InsightsSummaryFailed;
+    const summary = try client.decodeUsageSummary(&summary_resp);
+    if (summary.totals.turns != 1 or summary.totals.turns_measured != 1) return error.InsightsSummaryTurns;
+    if (summary.totals.input != 1200 or summary.totals.output != 450 or summary.totals.cache_read != 300) return error.InsightsSummaryTokens;
+    if (summary.totals.cost.len != 1 or summary.totals.cost[0].micros != 4200) return error.InsightsSummaryCost;
+    if (!std.mem.eql(u8, summary.totals.cost[0].basis, "estimated")) return error.InsightsSummaryCostBasis;
+
+    var overview_resp = try client.callUsageOverview(.{
+        .range = "7d",
+        .parts = "measured",
+        .wait_ms = 5_000,
+    });
+    if (!overview_resp.response.isOk()) return error.InsightsOverviewFailed;
+    const overview = try client.decodeUsageOverview(&overview_resp);
+    if (overview.restricted) return error.InsightsOwnerRestricted;
+    if (overview.measured.totals.input != summary.totals.input or
+        overview.measured.totals.output != summary.totals.output or
+        overview.measured.totals.cache_read != summary.totals.cache_read or
+        overview.measured.totals.turns != summary.totals.turns)
+    {
+        return error.InsightsOverviewMismatch;
+    }
+
+    // 5. Ordinary agent mark (`via_agent: true`) sees local only with `restricted = true`.
+    var agent_machines = try client.call(headless.insights_protocol.METHOD_MACHINES_OVERVIEW, .{
+        .wait_ms = 5_000,
+        .via_agent = true,
+    });
+    if (!agent_machines.response.isOk()) return error.InsightsAgentMachinesFailed;
+    const agent_m = try client.decodeMachinesOverview(&agent_machines);
+    if (!agent_m.restricted or agent_m.hosts.len != 1 or !agent_m.hosts[0].local) return error.InsightsAgentNotRestricted;
+
+    std.debug.print("headless-daemon-it: insights scenario ok\n", .{});
 }
 
 fn runRemoteHostsScenario(allocator: std.mem.Allocator, io: std.Io) !void {

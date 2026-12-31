@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs, { readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, posix } from 'node:path';
@@ -17,7 +18,7 @@ function bridge() {
   // An empty disk: a test that needs files brings its own.
   const missing = () => { throw new Error('ENOENT'); };
   const disk = { basename: posix.basename, dirname: posix.dirname, join: posix.join, resolvePath: posix.resolve, homedir: () => '/home/u', existsSync: () => false, realpathSync: path => path, statSync: missing, readdirSync: missing };
-  const context = vm.createContext({ ...disk, setTimeout, execFile: (_file, _args, _options, done) => done(null, context.processTable?.() ?? ''), process: { pid: 1, env: {}, cwd: () => '/work', stdout: { write: line => events.push(JSON.parse(line)) } } });
+  const context = vm.createContext({ ...disk, createHash, setTimeout, execFile: (_file, _args, _options, done) => done(null, context.processTable?.() ?? ''), process: { pid: 1, env: {}, cwd: () => '/work', stdout: { write: line => events.push(JSON.parse(line)) } } });
   vm.runInContext(source, context);
   return { context, events };
 }
@@ -548,7 +549,7 @@ for (const [label, info, expected] of [
     // An empty disk: a test that needs files brings its own.
   const missing = () => { throw new Error('ENOENT'); };
   const disk = { basename: posix.basename, dirname: posix.dirname, join: posix.join, resolvePath: posix.resolve, homedir: () => '/home/u', existsSync: () => false, realpathSync: path => path, statSync: missing, readdirSync: missing };
-  const context = vm.createContext({ ...disk, setTimeout, clearTimeout, process: { env: {}, stdout: { write: line => events.push(JSON.parse(line)) } } });
+  const context = vm.createContext({ ...disk, createHash, setTimeout, clearTimeout, process: { env: {}, stdout: { write: line => events.push(JSON.parse(line)) } } });
     vm.runInContext(source, context);
     let options = null;
     let promptYielded = false;
@@ -684,7 +685,7 @@ function usageBridge() {
   // An empty disk: a test that needs files brings its own.
   const missing = () => { throw new Error('ENOENT'); };
   const disk = { basename: posix.basename, dirname: posix.dirname, join: posix.join, resolvePath: posix.resolve, homedir: () => '/home/u', existsSync: () => false, realpathSync: path => path, statSync: missing, readdirSync: missing };
-  const context = vm.createContext({ ...disk, setTimeout, clearTimeout, process: { env: {}, stdout: { write: line => events.push(JSON.parse(line)) } } });
+  const context = vm.createContext({ ...disk, createHash, setTimeout, clearTimeout, process: { env: {}, stdout: { write: line => events.push(JSON.parse(line)) } } });
   vm.runInContext(source, context);
   return { context, events };
 }
@@ -698,8 +699,8 @@ test('live Claude usage normalizes to server rows, plan, and extra usage in majo
     status: 'ok',
     plan: 'Max',
     windows: [
-      { id: 'weekly_all', label: 'Weekly', used_percent: 3, resets_at_ms: 1796230800195, severity: 'normal', active: true },
-      { id: 'weekly_scoped:fable', label: 'Weekly · Fable', used_percent: 2, resets_at_ms: 1796230800196, severity: 'normal', active: false },
+      { id: 'weekly_all', label: 'Weekly', used_percent: 3, resets_at_ms: 1796230800195, window_minutes: 10080, severity: 'normal', active: true },
+      { id: 'weekly_scoped:fable', label: 'Weekly · Fable', used_percent: 2, resets_at_ms: 1796230800196, window_minutes: 10080, severity: 'normal', active: false },
     ],
     credits: { label: 'Extra usage', enabled: false, used: 0, limit: 200, currency: 'CAD', used_percent: 0, note: 'Out of credits' },
   });
@@ -1983,4 +1984,149 @@ test('requestToolApproval forwards Claude ask-forcing rule and policy fields to 
   assert.equal(plainAsked.server_policy_ask_only, undefined);
   assert.equal(plainAsked.plan_floor_ask_only, undefined);
   assert.equal(plainAsked.checked_call_ask_only, undefined);
+});
+
+test('Claude limits[] sets window_minutes (300 matched session / 10080 weekly) and prefers utilization_precise', () => {
+  const { context } = bridge();
+  const matched = plain(context.claudeUsageWindows({
+    five_hour: { utilization: 60, resets_at: '2026-12-01T03:00:10Z' },
+    limits: [
+      { kind: 'session', group: 'session', percent: 60, utilization_precise: 60.42, resets_at: '2026-12-01T03:00:00Z', severity: 'warning', is_active: true },
+      { kind: 'weekly_all', group: 'weekly', percent: 14, utilization_precise: 14.75, resets_at: '2026-12-07T00:00:00Z', severity: 'normal', is_active: false },
+      { kind: 'monthly_spend', group: 'monthly_spend', percent: 5 },
+    ],
+  }));
+  assert.equal(matched[0].label, '5-hour');
+  assert.equal(matched[0].window_minutes, 300);
+  assert.equal(matched[0].used_percent, 60.42);
+  assert.equal(matched[1].label, 'Weekly');
+  assert.equal(matched[1].window_minutes, 10080);
+  assert.equal(matched[1].used_percent, 14.75);
+  assert.equal(matched[2].window_minutes, undefined);
+
+  // Session row without a matching five_hour reset must NOT get window_minutes.
+  const unmatched = plain(context.claudeUsageWindows({
+    limits: [{ kind: 'session', group: 'session', percent: 25, resets_at: '2026-12-01T03:00:00Z' }],
+  }));
+  assert.equal(unmatched[0].label, 'Session');
+  assert.equal(unmatched[0].window_minutes, undefined);
+});
+
+test('Claude usage hashes account_key with domain separation and never leaks raw email or org', () => {
+  const { context } = bridge();
+  const usage = plain(context.normalizeClaudeUsage({
+    usage: LIVE_CLAUDE_USAGE,
+    account: { email: 'Alice@Example.COM', organization: 'Acme Corp', tokenSource: 'claude.ai', apiProvider: 'firstParty' },
+  }));
+  const expected = createHash('sha256')
+    .update('verde.usage.account.v1\0claude\0alice@example.com\0acme corp')
+    .digest('hex')
+    .slice(0, 32);
+  assert.equal(usage.account_key, expected);
+  const serialized = JSON.stringify(usage).toLowerCase();
+  assert.equal(serialized.includes('alice@example.com'), false);
+  assert.equal(serialized.includes('acme corp'), false);
+});
+
+test('Claude sendPrompt emits usage on normal, steered, stopped, and error turns with pre-turn lastModified', { timeout: 2000 }, async () => {
+  // 1. Normal + steered turn with pre-turn getSessionInfo.lastModified
+  {
+    const { context, events } = bridge();
+    const sdk = {
+      getSessionInfo: async () => ({ lastModified: 1700000005000 }),
+      async *query({ prompt }) {
+        const input = prompt[Symbol.asyncIterator]();
+        await input.next();
+        yield state('running');
+        context.handleInputLine(JSON.stringify({ type: 'steer_prompt', request_id: 1, prompt: 'more' }));
+        yield {
+          type: 'result',
+          subtype: 'success',
+          result: 'part 1',
+          total_cost_usd: 0.01,
+          modelUsage: { 'claude-opus-5-6': { inputTokens: 100, outputTokens: 20, costUSD: 0.01 } },
+          usage: { input_tokens: 100, output_tokens: 20 },
+        };
+        await input.next();
+        yield {
+          type: 'result',
+          subtype: 'success',
+          result: 'part 2',
+          total_cost_usd: 0.03,
+          modelUsage: { 'claude-opus-5-6': { inputTokens: 300, outputTokens: 60, costUSD: 0.03 } },
+          usage: { input_tokens: 200, output_tokens: 40 },
+        };
+        yield state('idle');
+      },
+    };
+    await context.handleClaudeSendPrompt(sdk, { prompt: 'hi', thread_id: 'ses-1' });
+    const usageEvents = events.filter(e => e.type === 'usage');
+    assert.equal(usageEvents.length, 2);
+    assert.equal(usageEvents[0].seq, 1);
+    assert.equal(usageEvents[1].seq, 2);
+    assert.equal(usageEvents[1].cost_basis, 'estimated');
+    assert.equal(usageEvents[1].session_last_modified_ms, 1700000005000);
+    assert.equal(usageEvents[1].models[0].input_tokens, 300);
+    assert.equal(usageEvents[1].turn_usage.input_tokens, 200);
+  }
+
+  // 2. Stopped (interrupted) turn still emits usage before interrupt continue
+  {
+    const { context, events } = bridge();
+    let releaseInterrupt;
+    const interrupted = new Promise(resolve => { releaseInterrupt = resolve; });
+    const run = (async function* ({ prompt }) {
+      const input = prompt[Symbol.asyncIterator]();
+      await input.next();
+      yield state('running');
+      context.handleInputLine(JSON.stringify({ type: 'interrupt' }));
+      await interrupted;
+      yield {
+        type: 'result',
+        subtype: 'success',
+        result: '',
+        total_cost_usd: 0,
+        costBasis: 'unknown',
+        modelUsage: { 'claude-opus-5-6': { inputTokens: 150, outputTokens: 30, costUSD: 0 } },
+        usage: { input_tokens: 150, output_tokens: 30 },
+      };
+      yield state('idle');
+    });
+    await context.handleClaudeSendPrompt({
+      query(args) {
+        const gen = run(args);
+        gen.interrupt = async () => { releaseInterrupt(); };
+        return gen;
+      },
+    }, { prompt: 'hi' });
+    const usageEvents = events.filter(e => e.type === 'usage');
+    assert.equal(usageEvents.length, 1);
+    assert.equal(usageEvents[0].cost_basis, 'unavailable');
+    assert.equal(usageEvents[0].models[0].input_tokens, 150);
+  }
+
+  // 3. Error turn (is_error: true) still emits usage before throwing
+  {
+    const { context, events } = bridge();
+    await assert.rejects(
+      context.handleClaudeSendPrompt({
+        async *query() {
+          yield {
+            type: 'result',
+            subtype: 'error_during_execution',
+            is_error: true,
+            errors: ['tool crashed'],
+            total_cost_usd: 0.02,
+            modelUsage: { 'claude-opus-5-6': { inputTokens: 250, outputTokens: 45, costUSD: 0.02 } },
+            usage: { input_tokens: 250, output_tokens: 45 },
+          };
+        },
+      }, { prompt: 'hi' }),
+      /tool crashed/,
+    );
+    const usageEvents = events.filter(e => e.type === 'usage');
+    assert.equal(usageEvents.length, 1);
+    assert.equal(usageEvents[0].cost_basis, 'estimated');
+    assert.equal(usageEvents[0].models[0].input_tokens, 250);
+  }
 });

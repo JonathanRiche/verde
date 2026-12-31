@@ -509,6 +509,7 @@ struct ChatListActions {
     var open: (HostRoute) -> Void
     var settings: () -> Void
     var manageDevices: () -> Void
+    var insights: (() -> Void)? = nil
     var pair: () -> Void
     /// Hides the list column (700 points and up); nil when the list is the stack's root.
     var hideList: (() -> Void)? = nil
@@ -720,6 +721,9 @@ struct ChatListView: View {
                 }
             }
             Section {
+                if let insights = actions.insights {
+                    Button(action: insights) { Label("Machines & Usage", systemImage: "gauge.with.dots.needle.33percent") }
+                }
                 Button(action: actions.pair) { Label("Pair a device…", systemImage: "plus") }
                     .disabled(browse.hosts.rows.count >= HostsModel.maxHosts)
                 Button(action: actions.manageDevices) { Label("Manage devices…", systemImage: "desktopcomputer") }
@@ -790,6 +794,9 @@ struct ChatListView: View {
         Menu {
             if let companionEntry {
                 Button(action: companionEntry.openRoster) { Label("Companions", systemImage: "person.2") }
+            }
+            if let insights = actions.insights {
+                Button(action: insights) { Label("Machines & Usage", systemImage: "gauge.with.dots.needle.33percent") }
             }
             Button { chooseDevice(.history, current: current, slices: slices) } label: { Label("All chats", systemImage: "clock") }
             Button { chooseDevice(.newTerminal, current: current, slices: slices) } label: { Label("New terminal", systemImage: "terminal") }

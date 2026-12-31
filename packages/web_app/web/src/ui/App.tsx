@@ -17,6 +17,8 @@ import { CompanionsHere } from './CompanionChatBits'
 import { CompanionMainArea } from './CompanionMain'
 import { companion } from '../lib/companion_state'
 import { NeedsYouButton, NeedsYouCue } from './NeedsYou'
+import { InsightsView } from './Insights'
+import { insights } from '../lib/insights'
 import { PrefixBar } from './PrefixBar'
 import { PaneActionsButton, Sidebar } from './Sidebar'
 import { WorkspaceCanvas } from './WorkspaceCanvas'
@@ -36,7 +38,7 @@ export function App() {
         const overlay = store.drawerOpen() || store.paletteOpen() || store.prefixMode() ||
           document.querySelector('[aria-modal="true"]:not([data-companion-drawer]), dialog[open]') ||
           target?.closest('[role="menu"], [role="dialog"]:not([data-companion-drawer]), [data-terminal-pane]')
-        if (!overlay) {
+        if (!overlay && !insights.isOpen()) {
           const pane = store.focusedPane()
           const key = companion.panelOpen() ? DRAWER_CHAT_FIND :
             companion.mainView() === 'companion' ? MAIN_CHAT_FIND :
@@ -65,9 +67,20 @@ export function App() {
   onCleanup(() => clearTimeout(drawerExitTimer))
 
   const focused = () => store.focusedPane()
-  // Picking a workspace or pane leaves the full companion view.
+  // Picking a workspace or pane leaves full-canvas views (companion or insights).
   createEffect(on(() => [store.workspaceId(), store.focusedPaneId()], () => {
     if (companion.mainView()) companion.closeMain()
+    if (insights.isOpen()) insights.close()
+  }, { defer: true }))
+  // Keep full-canvas companion and insights views mutually exclusive.
+  createEffect(on(() => companion.mainView(), (view) => {
+    if (view && insights.isOpen()) insights.close()
+  }, { defer: true }))
+  createEffect(on(() => insights.isOpen(), (open) => {
+    if (open) {
+      store.setDrawerOpen(false)
+      if (companion.mainView()) companion.closeMain()
+    }
   }, { defer: true }))
 
   return (
@@ -112,22 +125,32 @@ export function App() {
             <Icon name="menu" />
           </button>
           <div class="min-w-0 flex-1 truncate text-[14px] font-medium">
-            {companion.mainView() === 'needs' ? 'Needs you' : companion.mainView() ? (companion.active()?.name ?? 'Companions') : focused() ? store.paneTitle(focused()!) : (store.workspace()?.label ?? 'Verde')}
+            {insights.isOpen()
+              ? 'Machines & Usage'
+              : companion.mainView() === 'needs'
+                ? 'Needs you'
+                : companion.mainView()
+                  ? (companion.active()?.name ?? 'Companions')
+                  : focused()
+                    ? store.paneTitle(focused()!)
+                    : (store.workspace()?.label ?? 'Verde')}
           </div>
-          <Show when={focused()?.kind === 'chat' ? focused() : undefined} keyed>
+          <Show when={!insights.isOpen() && focused()?.kind === 'chat' ? focused() : undefined} keyed>
             {(pane) => <><IssueBadges pane={pane} /><GitChangesChip pane={pane} /></>}
           </Show>
-          <Show when={!companion.mainView() && focused()?.kind === 'chat' && focused()?.thread_id}>
+          <Show when={!insights.isOpen() && !companion.mainView() && focused()?.kind === 'chat' && focused()?.thread_id}>
             <ChatSearchButton onClick={button => {
               const pane = focused()
               if (pane) mountedChatFind(paneFindKey(pane))?.show(button)
             }} />
           </Show>
-          <SidePanelSheetButton />
+          <Show when={!insights.isOpen()}>
+            <SidePanelSheetButton />
+          </Show>
           <NeedsYouButton variant="icon" />
           <CompanionDock variant="icon" />
           <Show
-            when={(focused()?.kind === 'chat' || focused()?.kind === 'terminal') ? focused() : undefined}
+            when={!insights.isOpen() && (focused()?.kind === 'chat' || focused()?.kind === 'terminal') ? focused() : undefined}
             keyed
           >
             {(pane) => <PaneActionsButton pane={pane} mobile />}
@@ -135,23 +158,41 @@ export function App() {
         </div>
 
         <Show
-          when={!companion.mainView()}
-          fallback={<CompanionMainArea />}
+          when={!insights.isOpen()}
+          fallback={<InsightsView />}
         >
-          <CompanionsHere workspace_id={store.workspace()?.workspace_id} />
-          <WorkspaceCanvas />
+          <Show
+            when={!companion.mainView()}
+            fallback={<CompanionMainArea />}
+          >
+            <CompanionsHere workspace_id={store.workspace()?.workspace_id} />
+            <WorkspaceCanvas />
+          </Show>
         </Show>
         <PrefixBar />
         <Show when={store.sidebarHidden()}>
-          <button
-            type="button"
-            class="absolute bottom-3 left-3 z-20 hidden h-8 w-8 place-items-center rounded-[7px] border border-[var(--border-muted)] bg-[var(--panel)] text-[var(--text-subtle)] shadow-[0_6px_20px_rgba(0,0,0,0.35)] hover:text-white lg:grid"
-            aria-label="Show sidebar"
-            title="Show sidebar (Ctrl+S)"
-            onClick={() => store.setSidebarHidden(false)}
-          >
-            <Icon name="expand" class="h-4 w-4" />
-          </button>
+          <div class="absolute bottom-3 left-3 z-20 hidden items-center gap-1.5 lg:flex">
+            <button
+              type="button"
+              class="grid h-8 w-8 place-items-center rounded-[7px] border border-[var(--border-muted)] bg-[var(--panel)] text-[var(--text-subtle)] shadow-[0_6px_20px_rgba(0,0,0,0.35)] hover:text-white"
+              aria-label="Show sidebar"
+              title="Show sidebar (Ctrl+S)"
+              onClick={() => store.setSidebarHidden(false)}
+            >
+              <Icon name="expand" class="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              class={`grid h-8 w-8 place-items-center rounded-[7px] border border-[var(--border-muted)] bg-[var(--panel)] shadow-[0_6px_20px_rgba(0,0,0,0.35)] hover:text-white ${
+                insights.isOpen() ? 'text-[var(--accent)]' : 'text-[var(--text-subtle)]'
+              }`}
+              aria-label="Machines and Usage"
+              title="Machines & Usage"
+              onClick={() => (insights.isOpen() ? insights.close() : insights.open('machines'))}
+            >
+              <Icon name="gauge" class="h-4 w-4" />
+            </button>
+          </div>
           <NeedsYouButton variant="floating" />
           <CompanionDock variant="floating" />
         </Show>

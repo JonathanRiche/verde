@@ -3,6 +3,7 @@
 import readline from "node:readline";
 import { Buffer } from "node:buffer";
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { closeSync, constants as fsConstants, existsSync, fstatSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve as resolvePath } from "node:path";
@@ -2083,20 +2084,24 @@ function claudeUsageWindows(rateLimits) {
       const kind = nonEmptyString(row.kind) ?? "";
       const scope = nonEmptyString(row.scope?.model?.display_name) ?? nonEmptyString(row.scope?.surface?.display_name);
       const resetsAtMs = isoToMs(row.resets_at);
+      const fiveHourMatched = kind === "session" && fiveHourResetMs !== null && resetsAtMs !== null && Math.abs(fiveHourResetMs - resetsAtMs) < 60_000;
       let base;
       if (kind === "session") {
         // "5-hour" only when the named five_hour window agrees; else the server's term.
-        base = fiveHourResetMs !== null && resetsAtMs !== null && Math.abs(fiveHourResetMs - resetsAtMs) < 60_000 ? "5-hour" : "Session";
-      } else if (kind === "weekly_all" || kind === "weekly_scoped") {
+        base = fiveHourMatched ? "5-hour" : "Session";
+      } else if (kind === "weekly_all" || kind === "weekly_scoped" || kind.startsWith("weekly_")) {
         base = "Weekly";
       } else {
         base = humanizeKey(row.group) ?? humanizeKey(kind) ?? "Limit";
       }
+      const windowMinutes = fiveHourMatched ? 300 : (kind.startsWith("weekly_") ? 10080 : undefined);
+      const usedPercent = finiteNumber(row.utilization_precise) ?? finiteNumber(row.percent);
       add({
         id: scope ? `${kind || "limit"}:${scope.toLowerCase()}` : (kind || "limit"),
         label: scope ? `${base} · ${scope}` : base,
-        used_percent: finiteNumber(row.percent),
+        used_percent: usedPercent,
         resets_at_ms: resetsAtMs,
+        ...(windowMinutes !== undefined ? { window_minutes: windowMinutes } : {}),
         severity: nonEmptyString(row.severity),
         active: row.is_active === true,
       });
@@ -2113,12 +2118,12 @@ function claudeUsageWindows(rateLimits) {
   for (const [key, label, minutes] of named) {
     const window = rateLimits[key];
     if (!window || typeof window !== "object") continue;
-    add({ id: key, label, used_percent: finiteNumber(window.utilization), resets_at_ms: isoToMs(window.resets_at), window_minutes: minutes });
+    add({ id: key, label, used_percent: finiteNumber(window.utilization_precise) ?? finiteNumber(window.utilization), resets_at_ms: isoToMs(window.resets_at), window_minutes: minutes });
   }
   for (const window of Array.isArray(rateLimits.model_scoped) ? rateLimits.model_scoped : []) {
     const name = nonEmptyString(window?.display_name);
     if (!name) continue;
-    add({ id: `model_scoped:${name.toLowerCase()}`, label: `Weekly · ${name}`, used_percent: finiteNumber(window.utilization), resets_at_ms: isoToMs(window.resets_at) });
+    add({ id: `model_scoped:${name.toLowerCase()}`, label: `Weekly · ${name}`, used_percent: finiteNumber(window.utilization_precise) ?? finiteNumber(window.utilization), resets_at_ms: isoToMs(window.resets_at) });
   }
   return windows;
 }
@@ -2152,6 +2157,24 @@ function claudeAccountSignedOut(info) {
   return !nonEmptyString(info.apiKeySource) && !nonEmptyString(info.subscriptionType);
 }
 
+// Domain-separated opaque account key matching `headless/src/usage_view.zig`.
+// Raw email and organization never leave the bridge.
+const ACCOUNT_KEY_DOMAIN = "verde.usage.account.v1";
+
+function claudeAccountKey(info) {
+  if (!info || typeof info !== "object") return null;
+  const email = nonEmptyString(info.email)?.toLowerCase() ?? null;
+  if (!email) return null;
+  const org = (nonEmptyString(info.organization) ?? nonEmptyString(info.organizationUuid))?.toLowerCase() ?? null;
+  const rawId = org ? `${email}\0${org}` : email;
+  return createHash("sha256")
+    .update(ACCOUNT_KEY_DOMAIN)
+    .update("\0claude\0")
+    .update(rawId)
+    .digest("hex")
+    .slice(0, 32);
+}
+
 // The account's display name ("Claude Ultra") beats the usage read's id ("max").
 function claudeAccountPlan(info) {
   const name = nonEmptyString(info?.subscriptionType);
@@ -2169,16 +2192,28 @@ function normalizeClaudeUsage(read) {
     return { status: "error", message: read?.failure ? `Claude usage read failed: ${oneLine(read.failure)}` : "Claude returned no usage data." };
   }
   const plan = claudeAccountPlan(read?.account) ?? claudePlanLabel(usage.subscription_type);
+  const accountKey = claudeAccountKey(read?.account);
   const limits = usage.rate_limits;
   if (!limits || typeof limits !== "object") {
     if (signedOut) return notSignedIn;
     if (usage.rate_limits_available === false) {
-      return { status: "unavailable", plan, message: "Plan limits apply to Claude subscription sign-ins, not API keys or cloud providers." };
+      return {
+        status: "unavailable",
+        plan,
+        ...(accountKey ? { account_key: accountKey } : {}),
+        message: "Plan limits apply to Claude subscription sign-ins, not API keys or cloud providers.",
+      };
     }
     return { status: "error", plan, message: "Claude could not load plan limits right now." };
   }
   const windows = claudeUsageWindows(limits);
-  const result = { status: "ok", plan, windows, credits: claudeExtraUsage(limits.extra_usage) };
+  const result = {
+    status: "ok",
+    plan,
+    ...(accountKey ? { account_key: accountKey } : {}),
+    windows,
+    credits: claudeExtraUsage(limits.extra_usage),
+  };
   if (windows.length === 0) result.message = "Claude reported no limit windows for this account.";
   return result;
 }
@@ -2692,6 +2727,106 @@ async function handleClaudeDispatchSlashCommand(sdk, request) {
   }
 }
 
+function nonNegativeInt(value) {
+  const n = finiteNumber(value);
+  return n !== null && n >= 0 ? Math.round(n) : null;
+}
+
+// Reads the session's pre-turn `lastModified` timestamp before `sdk.query()`
+// writes to it, so the daemon can detect whether the resumed session was used
+// outside Verde since its last recorded baseline. Best-effort; never throws.
+async function readClaudeSessionLastModifiedMs(sdk, request) {
+  const sessionId = nonEmptyString(request?.thread_id);
+  if (!sessionId) return null;
+  const parseMod = (entry) => {
+    if (!entry || typeof entry !== "object") return null;
+    const raw = entry.lastModified ?? entry.last_modified ?? entry.updatedAt ?? entry.updated_at;
+    const num = finiteNumber(raw);
+    if (num !== null) return Math.round(num);
+    return isoToMs(raw);
+  };
+  try {
+    if (typeof sdk?.getSessionInfo === "function") {
+      let info = await sdk.getSessionInfo(sessionId, { dir: request.cwd ?? undefined });
+      if (!info && request.cwd) info = await sdk.getSessionInfo(sessionId, {});
+      const ms = parseMod(info);
+      if (ms !== null) return ms;
+    }
+    if (typeof sdk?.listSessions === "function") {
+      const sessions = await sdk.listSessions({ dir: request.cwd ?? undefined, limit: 100 });
+      const match = (sessions ?? []).find((s) => (s?.sessionId ?? s?.session_id ?? s?.id) === sessionId);
+      const ms = parseMod(match);
+      if (ms !== null) return ms;
+    }
+  } catch {
+    // Missing session info must never fail or delay a turn.
+  }
+  return null;
+}
+
+// Builds a structured `usage` event from a Claude SDK `result` message.
+// Emitted at the top of the `result` branch so stopped and failed turns still
+// report measured usage; consumers keep only the latest `seq` per run.
+function buildClaudeResultUsageEvent(message, seq, sessionLastModifiedMs) {
+  if (!message || typeof message !== "object") return null;
+  const hasModelUsage = isRecord(message.modelUsage);
+  const hasTurnUsage = isRecord(message.usage);
+  const totalCostUsd = finiteNumber(message.total_cost_usd);
+  if (!hasModelUsage && !hasTurnUsage && totalCostUsd === null) return null;
+
+  const rawBasis = nonEmptyString(message.costBasis ?? message.cost_basis)?.toLowerCase() ?? null;
+  const basisExplicitlyUnknown = rawBasis === "unknown" || rawBasis === "unavailable";
+
+  const models = [];
+  if (hasModelUsage) {
+    for (const [modelName, entry] of Object.entries(message.modelUsage)) {
+      if (!isRecord(entry)) continue;
+      const costUsd = finiteNumber(entry.costUSD ?? entry.cost_usd);
+      models.push({
+        model: modelName,
+        input_tokens: nonNegativeInt(entry.inputTokens ?? entry.input_tokens),
+        output_tokens: nonNegativeInt(entry.outputTokens ?? entry.output_tokens),
+        cache_read_tokens: nonNegativeInt(entry.cacheReadInputTokens ?? entry.cache_read_input_tokens),
+        cache_write_tokens: nonNegativeInt(entry.cacheCreationInputTokens ?? entry.cache_creation_input_tokens),
+        cost_usd: costUsd !== null && costUsd >= 0 ? costUsd : null,
+      });
+    }
+  }
+
+  const anyModelCost = models.some((m) => m.cost_usd !== null && m.cost_usd > 0);
+  const hasPositiveCost = (totalCostUsd !== null && totalCostUsd > 0) || anyModelCost;
+  const costBasis = basisExplicitlyUnknown || !hasPositiveCost ? "unavailable" : "estimated";
+
+  let turnUsage = null;
+  if (hasTurnUsage) {
+    const u = message.usage;
+    const inputTokens = nonNegativeInt(u.input_tokens ?? u.inputTokens);
+    const outputTokens = nonNegativeInt(u.output_tokens ?? u.outputTokens);
+    const cacheReadTokens = nonNegativeInt(u.cache_read_input_tokens ?? u.cacheReadInputTokens);
+    const cacheWriteTokens = nonNegativeInt(u.cache_creation_input_tokens ?? u.cacheCreationInputTokens);
+    if (inputTokens !== null || outputTokens !== null || cacheReadTokens !== null || cacheWriteTokens !== null) {
+      turnUsage = {
+        input_tokens: inputTokens,
+        output_tokens: outputTokens,
+        cache_read_tokens: cacheReadTokens,
+        cache_write_tokens: cacheWriteTokens,
+      };
+    }
+  }
+
+  const event = {
+    type: "usage",
+    seq,
+    models,
+    has_model_usage: hasModelUsage,
+    total_cost_usd: totalCostUsd !== null && totalCostUsd >= 0 ? totalCostUsd : null,
+    cost_basis: costBasis,
+    turn_usage: turnUsage,
+  };
+  if (sessionLastModifiedMs !== null) event.session_last_modified_ms = sessionLastModifiedMs;
+  return event;
+}
+
 async function handleClaudeSendPrompt(sdk, request) {
   const stderrChunks = [];
   const commandByToolUseId = new Map();
@@ -2717,6 +2852,9 @@ async function handleClaudeSendPrompt(sdk, request) {
   }
   const ownServersLeftOut = await addClaudeOwnProjectServers(options, request);
   let notice = claudeSupervisedNotice(options, request, ownServersLeftOut);
+  // Read pre-turn session lastModified for resumed threads right before
+  // `sdk.query()` modifies the session file, without adding an await for fresh turns.
+  const sessionLastModifiedMs = request.thread_id ? await readClaudeSessionLastModifiedMs(sdk, request) : null;
   const query = sdk.query({
     // A string prompt makes the SDK close stdin after Claude's first result,
     // which stops any background tasks before their completion notification.
@@ -2734,6 +2872,7 @@ async function handleClaudeSendPrompt(sdk, request) {
     let streamedText = "";
     let emittedText = "";
     let pendingBlockSeparator = "";
+    let usageSeq = 0;
     const backgroundState = { trackedToolUseIds: new Set(), scheduledToolUseIds: new Set(), pendingBackgrounds: [], taskToolUseIds: new Map(), liveBackgroundTasks: [], resumedSubagentIds: new Set(), subagentTitles: new Map() };
     activeClaudeBackground = backgroundState;
     const backgroundWorkDone = () => backgroundState.trackedToolUseIds.size === 0 && backgroundState.liveBackgroundTasks.length === 0;
@@ -2749,7 +2888,13 @@ async function handleClaudeSendPrompt(sdk, request) {
       }
       // Before the Stop check: a skill that had loaded still ends its row.
       settleClaudeSkills(message, skillState);
-      if (message?.type === "result") claudeTurnEnded = true;
+      if (message?.type === "result") {
+        claudeTurnEnded = true;
+        // Emit before interrupt `continue` and `is_error` throw so stopped and
+        // failed runs still record measured usage.
+        const usageEvent = buildClaudeResultUsageEvent(message, ++usageSeq, sessionLastModifiedMs);
+        if (usageEvent) write(usageEvent);
+      }
       if (message?.type === "system" && message?.subtype === "session_state_changed") claudeTurnEnded = message.state === "idle";
       if (claudeInterruptSettled) {
         // The turn is being stopped: its result is not a failure, and closing

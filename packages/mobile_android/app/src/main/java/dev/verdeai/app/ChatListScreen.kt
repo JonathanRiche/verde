@@ -83,6 +83,8 @@ internal class ChatListActions(
     val onHistory: () -> Unit,
     val onNewTerminal: () -> Unit,
     val onSettings: (() -> Unit)?,
+    /** ⋯ and Device menu > Machines & Usage. */
+    val onInsights: (() -> Unit)? = null,
     /** ⋯ > Companions: every companion, full size (null before the host has companions). */
     val onCompanions: (() -> Unit)? = null,
     val onPinChat: ((ListRow, Boolean) -> Unit)? = null,
@@ -419,6 +421,9 @@ private fun DeviceMenu(state: DevicesState, filter: ListFilter, onFilter: (ListF
                     })
             }
             HorizontalDivider(color = VerdeColors.Border)
+            actions.onInsights?.let { insights ->
+                DropdownMenuItem(text = { Text("Machines & Usage") }, onClick = { open = false; insights() })
+            }
             DropdownMenuItem(text = { Text("Pair a device…") }, leadingIcon = { Icon(Icons.Filled.Add, null, Modifier.size(20.dp)) },
                 onClick = { open = false; actions.onPairDevice() })
             DropdownMenuItem(text = { Text("Manage devices…") }, onClick = { open = false; actions.onManageDevices() })
@@ -509,6 +514,7 @@ private fun MoreMenu(actions: ChatListActions, onCollapse: (() -> Unit)? = null)
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
             LiveOverMenu()
             actions.onCompanions?.let { companions -> DropdownMenuItem(text = { Text("Companions") }, onClick = { open = false; companions() }) }
+            actions.onInsights?.let { insights -> DropdownMenuItem(text = { Text("Machines & Usage") }, onClick = { open = false; insights() }) }
             DropdownMenuItem(text = { Text("All chats") }, onClick = { open = false; actions.onHistory() })
             DropdownMenuItem(text = { Text("New terminal") }, onClick = { open = false; actions.onNewTerminal() })
             actions.onSettings?.let { settings -> DropdownMenuItem(text = { Text("Settings") }, onClick = { open = false; settings() }) }

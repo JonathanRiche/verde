@@ -353,6 +353,13 @@ fn addModelSteps(b: *std.Build, options: *std.Build.Step.Options) void {
         run.has_side_effects = true;
         b.step(b.fmt("models-{s}", .{mode}), b.fmt("{s} committed Kotlin and Swift models", .{mode})).dependOn(&run.step);
     }
+    const gen_kotlin = b.addSystemCommand(&.{"bash"});
+    gen_kotlin.addFileArg(b.path("scripts/models.sh"));
+    gen_kotlin.addArg("generate");
+    gen_kotlin.addFileArg(kotlin);
+    gen_kotlin.addArg(b.root.joinString(b.allocator, "../mobile_android/app/src/main/java/dev/verdeai/core/CoreModels.kt") catch @panic("OOM"));
+    gen_kotlin.has_side_effects = true;
+    b.step("models-generate-kotlin", "generate committed Kotlin models only").dependOn(&gen_kotlin.step);
 }
 
 /// Zig 0.17 caches the build configuration without hashing the environment,

@@ -16,6 +16,7 @@ const updater = @import("../app/updater.zig");
 const theme = @import("theme.zig");
 const runtime = @import("runtime.zig");
 const text_measure = @import("text_measure.zig");
+const insights_widgets = @import("insights_widgets.zig");
 const tooltip = @import("tooltip.zig");
 const chat_markdown = @import("chat_markdown.zig");
 const utils = @import("../utils.zig");
@@ -122,6 +123,9 @@ pub const Control = enum(u8) {
     navigation_forward_record,
     navigation_forward_reset,
     usage_refresh,
+    /// Open the Machines & Usage page on one of its sections.
+    usage_open_insights,
+    machines_open_insights,
     // One per settings_controller.PROVIDER_OPTIONS row. Each group stays contiguous.
     provider_update_first,
     provider_update_1,
@@ -2736,6 +2740,8 @@ pub fn applyControl(state: *runtime.AppState, control_index: usize) void {
             state.refreshProviderUsage();
             return;
         },
+        .usage_open_insights => return state.openInsights(.usage),
+        .machines_open_insights => return state.openInsights(.machines),
         .provider_update_first, .provider_update_1, .provider_update_2, .provider_update_3, .provider_update_4, .provider_update_5, .provider_update_6, .provider_update_7, .provider_update_last => {
             const row = providerUpdateRowForControl(control).?;
             const provider = settings_controller.settingsProviderForRow(row);
@@ -4555,11 +4561,15 @@ fn closeAccountTile(account: *RuntimeRowPlan, cursor_y: f32, m: Metrics) f32 {
 /// Card title, helper and Add connection, then the card's last notice.
 fn runtimeCardHeader(pass: *ConnPass) void {
     const m = metrics();
-    pass.header("Runtimes & connections", RUNTIME_SUBTITLE, &.{.{
+    pass.header("Runtimes & connections", RUNTIME_SUBTITLE, &.{ .{
+        .label = OPEN_INSIGHTS_LABEL,
+        .action = .settings_control,
+        .index = @backingInt(Control.machines_open_insights),
+    }, .{
         .label = ADD_CONNECTION_LABEL,
         .action = .settings_runtime_action,
         .index = runtime_connections.encodeRowAction(0, .add_connection),
-    }});
+    } });
     const notice = pass.state.runtime_connections.cardNotice();
     if (notice.len > 0) {
         pass.y += m.inner_gap;
@@ -5204,7 +5214,12 @@ const ConnPass = struct {
     fn control(self: *ConnPass, rect: palette.Rect, spec: ConnButton) void {
         const hover_key = if (spec.action == .settings_phone_action) spec.index | PHONE_HOVER_BIT else spec.index;
         const live = spec.enabled and spec.style != .disabled;
-        const hovered = live and self.state.settings_controller.hover_runtime_action == hover_key;
+        const settings = &self.state.settings_controller;
+        const under_pointer = if (spec.action == .settings_control)
+            (if (settings.hover_control) |hovered_index| hovered_index == spec.index else false)
+        else
+            settings.hover_runtime_action == hover_key;
+        const hovered = live and under_pointer;
         if (self.draw) {
             if (spec.disclosure) |open| {
                 drawDisclosure(self.state, rect, spec.label, open, hovered, self.clip);
@@ -7151,7 +7166,8 @@ fn phoneCardPass(state: *runtime.AppState, rect: palette.Rect, clip: palette.Rec
 // registered, and drawn by the same `ConnPass` walk so they cannot disagree.
 
 const USAGE_HELPER = "Plan limits as each provider reports them, read without running a turn.";
-const USAGE_FOOTNOTE = "Verde shows only the numbers providers report. Bars turn amber at 75% and red at 90% used unless the provider grades a window itself.";
+const USAGE_FOOTNOTE = "Verde shows only the numbers providers report. Bars show what is left, with a mark where even pace would be. They turn amber at 25% and red at 10% left unless the provider grades a window itself.";
+const OPEN_INSIGHTS_LABEL = "Open Machines & Usage";
 const USAGE_REFRESH_LABEL = "Refresh";
 const USAGE_REFRESHING_LABEL = "Refreshing\u{2026}";
 /// Selectable-text blocks. Page lines use fixed ids; each provider owns
@@ -7163,7 +7179,9 @@ const USAGE_EMPTY_BLOCK: u32 = 0x6F02;
 const USAGE_FOOTNOTE_BLOCK: u32 = 0x6F03;
 const USAGE_BLOCK_BASE: u32 = 0x7000;
 const USAGE_RESET_BLOCK_BASE: u32 = 0xA000;
-const USAGE_BLOCK_STRIDE: u32 = 32;
+const USAGE_BLOCK_STRIDE: u32 = 64;
+/// Pace lines follow the reset lines inside a provider's reset block range.
+const USAGE_PACE_OFFSET: u32 = 32;
 const USAGE_BAR_H_UI: f32 = 6.0;
 
 fn usageCard(state: *runtime.AppState, rect: palette.Rect, clip: palette.Rect, draw: bool, queue_hit: ?QueueHitFn) f32 {
@@ -7186,6 +7204,10 @@ fn usageCardPass(state: *runtime.AppState, rect: palette.Rect, clip: palette.Rec
     // Refresh stays a Tab stop while loading; a click then is a no-op.
     const button_w = @max(buttonWidth(USAGE_REFRESH_LABEL), buttonWidth(USAGE_REFRESHING_LABEL));
     const button: palette.Rect = .{ .x = pass.x + pass.w - button_w, .y = pass.y + (m.title_h - cm.button_h) * 0.5, .w = button_w, .h = cm.button_h };
+    // The link sits beside Refresh when both fit, else under the helper line.
+    const link: ConnButton = .{ .label = OPEN_INSIGHTS_LABEL, .action = .settings_control, .index = @backingInt(Control.usage_open_insights) };
+    const link_beside = connTextWidth(theme.scaledUi(15.0), "Usage") + m.row_gap + link.width() + m.inner_gap + button_w <= pass.w;
+    if (link_beside) pass.control(.{ .x = button.x - m.inner_gap - link.width(), .y = button.y, .w = link.width(), .h = cm.button_h }, link);
     if (draw) {
         queueFittedText(state, .{ .x = pass.x, .y = pass.y, .w = @max(button.x - m.row_gap - pass.x, 0.0), .h = m.title_h }, "Usage", paletteColor(theme.COLOR_WHITE), theme.scaledUi(15.0), clip);
         drawActionButton(state, button, if (usage.loading()) USAGE_REFRESHING_LABEL else USAGE_REFRESH_LABEL, .secondary, isControlHovered(state, .usage_refresh), clip);
@@ -7193,6 +7215,10 @@ fn usageCardPass(state: *runtime.AppState, rect: palette.Rect, clip: palette.Rec
     if (queue_hit) |queue| queueControlHit(state, button, clip, .usage_refresh, queue);
     pass.y = @max(pass.y + m.title_h, button.y + button.h) + theme.scaledUi(4.0);
     pass.text(USAGE_HELPER, textHint(), font, null);
+    if (!link_beside) {
+        pass.y += m.inner_gap;
+        pass.buttonRow(&.{link});
+    }
 
     var buf: [256]u8 = undefined;
     const generated = usage.generatedAt();
@@ -7216,7 +7242,7 @@ fn usageCardPass(state: *runtime.AppState, rect: palette.Rect, clip: palette.Rec
         pass.status(.neutral, "No provider CLIs are installed on this machine.", textLabel(), font, USAGE_EMPTY_BLOCK);
     }
     for (rows, 0..) |row, index| {
-        const slot = @as(u32, @intCast(@min(index, 255))) * USAGE_BLOCK_STRIDE;
+        const slot = @as(u32, @intCast(@min(index, 127))) * USAGE_BLOCK_STRIDE;
         usageProviderSection(&pass, row, now_ms, USAGE_BLOCK_BASE + slot, USAGE_RESET_BLOCK_BASE + slot);
     }
     if (rows.len > 0) {
@@ -7271,20 +7297,17 @@ fn usageProviderSection(pass: *ConnPass, row: provider_usage.ProviderUsage, now_
     }
 }
 
-/// Label and "N% used" on one line, the bar, then "resets in …" with the
-/// absolute local time as secondary text.
+/// Label and "N% left" on one line, the bar with its even-pace mark, then the
+/// pace and "Resets in …" lines. Words, bar, and colour come from
+/// `insights_widgets`, so this page and Machines & Usage never disagree.
 fn usageWindowRow(pass: *ConnPass, window: provider_usage.UsageWindow, now_ms: i64, block: u32, reset_block: u32) void {
     const cm = ConnMetrics.init();
     const font = cm.status_font;
     const line_h = connLineHeight(font);
-    const tone = provider_usage.windowTone(window);
-    const tone_color = switch (tone) {
-        .normal => theme.accent(),
-        .warning => theme.warning(),
-        .critical => theme.danger(),
-    };
+    const tone = insights_widgets.windowTone(window);
+    const tone_color = insights_widgets.toneColor(tone);
     var percent_buf: [32]u8 = undefined;
-    const percent = provider_usage.percentText(&percent_buf, window);
+    const percent = insights_widgets.leftText(&percent_buf, window, now_ms);
     const percent_w = connTextWidth(font, percent);
     if (pass.draw) {
         const label_rect: palette.Rect = .{ .x = pass.x, .y = pass.y, .w = @max(pass.w - percent_w - theme.scaledUi(8.0), 1.0), .h = line_h };
@@ -7296,29 +7319,16 @@ fn usageWindowRow(pass: *ConnPass, window: provider_usage.UsageWindow, now_ms: i
     }
     pass.y += line_h + theme.scaledUi(4.0);
 
-    // Track and fill on whole pixels; the fill never shrinks below its own
-    // rounded ends so tiny percentages still read as a sliver.
     const bar_h = @round(theme.scaledUi(USAGE_BAR_H_UI));
-    if (pass.draw) {
-        const track: palette.Rect = .{ .x = @round(pass.x), .y = @round(pass.y), .w = @round(pass.w), .h = bar_h };
-        queueRoundedRectClipped(pass.state, track, paletteColor(controlSurface()), bar_h * 0.5, pass.clip);
-        const fraction = provider_usage.fillFraction(window);
-        if (fraction > 0.0) {
-            const fill_w = @round(@max(track.w * fraction, bar_h));
-            queueRoundedRectClipped(pass.state, .{ .x = track.x, .y = track.y, .w = @min(fill_w, track.w), .h = bar_h }, paletteColor(tone_color), bar_h * 0.5, pass.clip);
-        }
-    }
-    pass.y += bar_h + theme.scaledUi(4.0);
+    pass.y += theme.scaledUi(3.0);
+    if (pass.draw) insights_widgets.drawWindowBar(pass.state, .{ .x = pass.x, .y = pass.y, .w = pass.w, .h = bar_h }, window, now_ms, pass.clip);
+    pass.y += bar_h + theme.scaledUi(7.0);
 
-    if (window.resets_at_ms) |resets_at| {
-        var countdown_buf: [48]u8 = undefined;
-        var absolute_buf: [48]u8 = undefined;
-        var line_buf: [128]u8 = undefined;
-        const countdown = provider_usage.resetCountdown(&countdown_buf, now_ms, resets_at);
-        const absolute = provider_usage.absoluteTime(&absolute_buf, resets_at);
-        const line = std.fmt.bufPrint(&line_buf, "{s} \u{00B7} {s}", .{ countdown, absolute }) catch countdown;
-        pass.text(line, textHint(), font, reset_block);
-    }
+    var line_buf: [192]u8 = undefined;
+    const pace = insights_widgets.paceText(&line_buf, window, now_ms);
+    if (pace.len > 0) pass.text(pace, textLabel(), font, reset_block + USAGE_PACE_OFFSET);
+    const reset = insights_widgets.resetText(&line_buf, window, now_ms);
+    if (reset.len > 0) pass.text(reset, textHint(), font, reset_block);
     pass.y += theme.scaledUi(8.0);
 }
 

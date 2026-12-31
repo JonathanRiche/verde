@@ -186,6 +186,7 @@ pub const Event = union(enum) {
     schedule_update: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, id: []const u8, name: ?[]const u8 = null, prompt: ?[]const u8 = null, target: ?schedules.Target = null, repeat: ?schedules.Repeat = null, enabled: ?bool = null },
     schedule_delete: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, id: []const u8 },
     schedule_run: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, id: []const u8 },
+    insights_refresh: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, parts: []const u8 = "all", range: ?[]const u8 = null, provider: ?[]const u8 = null, model: ?[]const u8 = null, tz_offset_min: ?i32 = null, refresh: bool = false },
     push_received: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, workspace_id: []const u8, thread_id: []const u8, turn_id: []const u8, kind: []const u8 },
     terminal_input: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, terminal_id: []const u8, vt_modes: VtModes, input: struct { kind: enum { text, key, paste }, text: ?[]const u8 = null, key: ?[]const u8 = null, ctrl: bool, alt: bool, shift: bool } },
 };

@@ -26,6 +26,7 @@ const terminal_panel = @import("terminal_panel.zig");
 const agent_prompt_popover = @import("agent_prompt_popover.zig");
 const companion = @import("companion.zig");
 const needs_you_view = @import("needs_you_view.zig");
+const insights_view = @import("insights_view.zig");
 const approval_card = @import("approval_card.zig");
 const companion_chat_bits = @import("companion_chat_bits.zig");
 const companion_transcript = @import("companion_transcript.zig");
@@ -157,10 +158,19 @@ pub fn handleCommandPaletteWheel(state: *runtime.AppState, width: f32, height: f
 pub fn handleCompanionMouseButton(state: *runtime.AppState, x: f32, y: f32, button: u8, down: bool, clicks: u8) bool {
     // The inspector's open More menu covers the companion panel.
     if (down and side_panel.companionMoreMenuOpen(state)) return false;
+    if (insightsFirst(state) and insights_view.handleMouseButton(state, x, y, button, down, clicks)) return true;
     // The main-area Needs-you list sits under the Companion surface. The
     // Rules tab's selectable text sits on the panel's body hit, so it goes first.
     return companion_rules_panel.handleMouseButton(state, x, y, button, down, clicks) or companion_delegations_panel.handleMouseButton(state, x, y, button, down, clicks) or companion.handleMouseButton(state, x, y, button, down, clicks) or reaction_picker.handleMouseButton(state, x, y, button, down) or needs_you_view.handleMouseButton(state, x, y, button, down, clicks) or
         companion_transcript.handleMouseButton(state, x, y, button, down, clicks);
+}
+
+/// Machines & Usage covers the panes, the side panel, and the companion main
+/// view, so it answers before their hits. An open Companion popover is drawn
+/// above the page and stays first.
+fn insightsFirst(state: *const runtime.AppState) bool {
+    const menu = state.companion_controller.menu;
+    return insights_view.isOpen(state) and (menu == .none or menu.isSheet());
 }
 
 /// Copy / select-all shortcuts for the Companion conversation text.
@@ -171,12 +181,20 @@ pub fn handleCompanionTextShortcut(state: *runtime.AppState, event: *const palet
 
 /// Routes pointer motion to the visible Companion surface only.
 pub fn handleCompanionMouseMotion(state: *runtime.AppState, x: f32, y: f32, dragging: bool) bool {
+    if (insightsFirst(state) and insights_view.handleMouseMotion(state, x, y, dragging)) {
+        // The page ends the motion here; the bars beside it still drop a
+        // hover the pointer has left.
+        workspace_strip.handlePaletteMouseMotion(state, x, y);
+        sidebar.handlePaletteMouseMotion(state, x, y);
+        return true;
+    }
     return companion_rules_panel.handleMouseMotion(state, x, y) or companion_delegations_panel.handleMouseMotion(state, x, y) or companion.handleMouseMotion(state, x, y, dragging) or needs_you_view.handleMouseMotion(state, x, y, dragging) or
         companion_transcript.handleMouseMotion(state, x, y, dragging);
 }
 
 /// Routes wheel input to the sidecar without occluding outside content.
 pub fn handleCompanionWheel(state: *runtime.AppState, x: f32, y: f32, wheel_y: f32) bool {
+    if (insightsFirst(state) and insights_view.handleWheel(state, x, y, wheel_y)) return true;
     return companion.handleWheel(state, x, y, wheel_y) or needs_you_view.handleWheel(state, x, y, wheel_y) or
         companion_transcript.handleWheel(state, x, y, wheel_y);
 }
@@ -204,6 +222,7 @@ pub fn companionHitAt(state: *const runtime.AppState, x: f32, y: f32) ?companion
 
 /// OS cursor for the Companion surface under (x, y), null when not hit.
 pub fn companionSystemCursorAt(state: *runtime.AppState, x: f32, y: f32) ?palette.platform.CursorShape {
+    if (insightsFirst(state)) if (insights_view.systemCursorAt(state, x, y)) |cursor| return cursor;
     return companion_rules_panel.systemCursorAt(state, x, y) orelse companion_delegations_panel.systemCursorAt(state, x, y) orelse companion.systemCursorAt(state, x, y) orelse reaction_picker.systemCursorAt(x, y) orelse needs_you_view.systemCursorAt(x, y) orelse companion_transcript.systemCursorAt(state, x, y);
 }
 
@@ -283,6 +302,8 @@ pub fn renderRoot(state: *runtime.AppState, width: f32, height: f32) void {
     needs_you_button = workspace_strip.renderNeedsYouOverlay(state, toastArea(state, content_rect), chat_panel.paneHeaderHeight(content_rect));
     // Needs-you list (sidebar "Needs you"): over the panes, under the Companion.
     needs_you_view.render(state, content_rect);
+    // Machines & Usage: same layer, never both.
+    insights_view.render(state, content_rect);
     // R8 reaction picker: over the panes.
     reaction_picker.render(state);
     const companion_z = state.palette_overlay_batch.setZIndex(COMPANION_Z);
@@ -437,7 +458,8 @@ fn renderToasts(state: *runtime.AppState, area: palette.Rect, width: f32, height
     // Notices and git results report actions taken inside modals (Settings,
     // provider setup, folder browser): while a modal is open they draw above
     // it and its backdrop; otherwise they stay under menus and popovers.
-    const notice_z = state.palette_overlay_batch.setZIndex(if (hasPaletteModal(state)) NOTICE_TOAST_Z else TOAST_Z);
+    // Machines & Usage reports through them too ("Copied selection.").
+    const notice_z = state.palette_overlay_batch.setZIndex(if (hasPaletteModal(state)) NOTICE_TOAST_Z else if (insights_view.isOpen(state)) insights_view.NOTICE_Z else TOAST_Z);
     // The floating Needs-you button keeps the corner; cards go below it.
     if (needs_you_button) |button| {
         const below = button.y + button.h + theme.scaledUi(TOAST_STACK_GAP_UI);

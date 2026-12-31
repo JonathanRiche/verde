@@ -94,6 +94,7 @@ const project_controller = @import("state/project_controller.zig");
 const file_search_controller = @import("state/file_search_controller.zig");
 const mentions = @import("verde_remote").mentions;
 const composer_mentions = @import("state/composer_mentions.zig");
+const insights_mod = @import("state/insights.zig");
 const file_viewer_controller = @import("state/file_viewer_controller.zig");
 pub const media_previews = @import("state/media_previews.zig");
 const herdr_controller = @import("state/herdr_controller.zig");
@@ -5580,6 +5581,8 @@ pub const AppState = struct {
     prefix_help_selected: usize,
     composer_controller: ComposerControllerState,
     questions: @import("state/questions.zig").State = .{},
+    /// Machines & Usage page (`ui/insights_view.zig`).
+    insights: insights_mod.State = .{},
     companion_controller: companion_controller,
     /// Machine-wide Companion roster, mirrored from the daemon's `companion.list`.
     companion_roster: companion_roster_mod = .{},
@@ -6093,6 +6096,7 @@ pub const AppState = struct {
         waiting_messages.load(&state);
         state.loadSidebarScope();
         state.loadSidebarPins();
+        state.insights.loadFilters(storage.pref_path);
         state.loadTiledWebThreads();
         state.sidebar_reviews.load(allocator, storage.pref_path) catch |err| {
             log.warn("failed to load sidebar reviews: {s}", .{@errorName(err)});
@@ -11345,6 +11349,52 @@ pub const AppState = struct {
         self.composer_controller.focused = false;
     }
 
+    /// Opens Machines & Usage over the panes. `tab` picks the section narrow
+    /// windows start on; null keeps the last one.
+    pub fn openInsights(self: *AppState, tab: ?insights_mod.Tab) void {
+        self.closeSidebarContextMenu();
+        // One full-page overlay at a time.
+        composer_mentions.setNeedsListOpen(false);
+        if (self.settings_controller.modal_visible) settings_controller.cancelSettingsModal(self);
+        const companion = &self.companion_controller;
+        if (companion.visibility == .sidecar_open and companion.expanded) {
+            companion.collapse();
+            self.blurCompanionComposer();
+        }
+        if (!self.insights.open) {
+            self.insights.return_focus = if (self.terminal_controller.focused) .terminal else if (self.composer_controller.focused) .composer else .none;
+        }
+        self.blurPaletteComposer();
+        self.terminal_controller.focused = false;
+        self.unfocusBrowserPane();
+        self.insights.show(tab);
+        self.markDirty();
+    }
+
+    /// Closes the page and hands the keyboard back to the input that had it.
+    pub fn closeInsights(self: *AppState) void {
+        if (!self.insights.open) return;
+        self.insights.hide();
+        switch (self.insights.return_focus) {
+            .terminal => self.terminal_controller.focused = true,
+            .composer => self.restoreComposerFocus(),
+            .none => {},
+        }
+        self.insights.return_focus = .none;
+        self.markDirty();
+    }
+
+    pub fn toggleInsights(self: *AppState) void {
+        if (self.insights.open) self.closeInsights() else self.openInsights(null);
+    }
+
+    /// Main-loop tick: reads run only while the page is open and this window
+    /// has the user's attention.
+    pub fn pollInsights(self: *AppState) void {
+        const visible = self.window_input_focus and !self.settings_controller.modal_visible;
+        if (self.insights.poll(self.storage.pref_path, platform_runtime.unixTimestampMs(), visible)) self.markDirty();
+    }
+
     pub fn closeSidebarContextMenu(self: *AppState) void {
         if (!self.sidebar_context_menu_open) return;
         self.sidebar_context_menu_open = false;
@@ -12868,7 +12918,13 @@ pub const AppState = struct {
     pub const syncBrowserPaneBoundsToBackend = browser_controller.syncBrowserPaneBoundsToBackend;
     pub const restoreBrowserSurfaceForRenderedLayout = browser_controller.restoreBrowserSurfaceForRenderedLayout;
     pub const syncBrowserSurfaceOcclusion = browser_controller.syncBrowserSurfaceOcclusion;
-    pub const browserBlockedByPaletteOverlay = browser_controller.browserBlockedByPaletteOverlay;
+
+    /// A native web view draws above every Palette pixel, so the full-page
+    /// Machines & Usage overlay hides it like any other covering surface.
+    pub fn browserBlockedByPaletteOverlay(self: *const AppState) bool {
+        return self.insights.open or browser_controller.browserBlockedByPaletteOverlay(self);
+    }
+
     pub const suppressNextBrowserClosedEvent = browser_controller.suppressNextBrowserClosedEvent;
     pub const consumeSuppressedBrowserClosedEvent = browser_controller.consumeSuppressedBrowserClosedEvent;
     pub const unfocusBrowserPane = browser_controller.unfocusBrowserPane;
@@ -16402,7 +16458,7 @@ pub const AppState = struct {
     /// Highlight the pane actually displayed, independently of the workspace
     /// remembered for the companion's return navigation.
     pub fn sidebarPaneSelected(self: *const AppState, project_index: usize, pane_id: WorkspacePaneId) bool {
-        if (composer_mentions.needsListOpen()) return false;
+        if (composer_mentions.needsListOpen() or self.insights.open) return false;
         const projects = self.project_controller.projects.items;
         if (project_index >= projects.len or project_index != self.project_controller.selected_index) return false;
         if (isCompanionsWorkspace(&projects[project_index])) return false;
@@ -20058,6 +20114,7 @@ pub const AppState = struct {
     pub fn deinit(self: *AppState) void {
         runtime_log.diagnostic("AppState.deinit begin", .{});
         self.questions.deinit(self.allocator);
+        self.insights.deinit();
         self.pairing_approvals.deinit();
         self.folder_browser.deinit(self.allocator);
         self.settings_controller.provider_setup.deinit(self.allocator);

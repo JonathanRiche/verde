@@ -6,6 +6,7 @@
 //! pi's session UUID, resumed with `--session-id`.
 
 const std = @import("std");
+const headless_provider_types = @import("headless").provider_types;
 const provider_diagnostics = @import("diagnostics.zig");
 const platform_process = @import("../platform/process.zig");
 const platform_runtime = @import("platform_runtime");
@@ -584,7 +585,7 @@ pub const Client = struct {
         const kind = getOptionalObjectString(root, "type") orelse return;
         if (std.mem.eql(u8, kind, "response")) return self.handleRpcResponse(root, request, child, turn);
         if (std.mem.eql(u8, kind, "message_update")) return self.handleMessageUpdate(root, request, turn);
-        if (std.mem.eql(u8, kind, "message_end")) return self.handleMessageEnd(root, turn);
+        if (std.mem.eql(u8, kind, "message_end")) return self.handleMessageEnd(root, request, turn);
         if (std.mem.eql(u8, kind, "tool_execution_start")) return self.handleToolExecutionStart(root, request, turn);
         if (std.mem.eql(u8, kind, "tool_execution_end")) return self.handleToolExecutionEnd(root, request, turn);
         if (std.mem.eql(u8, kind, "agent_settled")) {
@@ -633,14 +634,94 @@ pub const Client = struct {
     // an assistant message_end with stopReason "error" while the prompt
     // response stays success:true, so the turn must fail from the message
     // itself or it would complete as an empty successful reply.
-    fn handleMessageEnd(self: *Client, root: std.json.Value, turn: *TurnState) !void {
+    fn handleMessageEnd(
+        self: *Client,
+        root: std.json.Value,
+        request: provider_types.SendPromptRequest,
+        turn: *TurnState,
+    ) !void {
         const message = getObjectField(root, "message") orelse return;
         const role = getOptionalObjectString(message, "role") orelse return;
         if (!std.mem.eql(u8, role, "assistant")) return;
-        const stop_reason = getOptionalObjectString(message, "stopReason") orelse return;
-        if (!std.mem.eql(u8, stop_reason, "error")) return;
-        const error_message = getOptionalObjectString(message, "errorMessage") orelse "Pi reported a model error.";
-        try turn.replaceError(self.allocator, error_message);
+        const stop_reason = getOptionalObjectString(message, "stopReason");
+        emitAssistantMessageUsage(message, stop_reason, request);
+        if (stop_reason) |reason| {
+            if (std.mem.eql(u8, reason, "error")) {
+                const error_message = getOptionalObjectString(message, "errorMessage") orelse "Pi reported a model error.";
+                try turn.replaceError(self.allocator, error_message);
+            }
+        }
+    }
+
+    fn emitAssistantMessageUsage(
+        message: std.json.Value,
+        stop_reason: ?[]const u8,
+        request: provider_types.SendPromptRequest,
+    ) void {
+        const on_usage = request.on_usage orelse return;
+        const usage = getObjectField(message, "usage") orelse return;
+        if (usage != .object) return;
+
+        const input = getOptionalNonNegInt(usage, "input");
+        // Pi already includes reasoning inside `output`.
+        const output = getOptionalNonNegInt(usage, "output");
+        const cache_read = getOptionalNonNegInt(usage, "cacheRead") orelse getOptionalNonNegInt(usage, "cache_read");
+        const cache_write = getOptionalNonNegInt(usage, "cacheWrite") orelse getOptionalNonNegInt(usage, "cache_write");
+        var reasoning = getOptionalNonNegInt(usage, "reasoning");
+        if (reasoning != null and output != null and reasoning.? > output.?) reasoning = null;
+
+        var cost_micros: ?i64 = null;
+        var cost_basis: headless_provider_types.TurnCostBasis = .unavailable;
+        if (getObjectField(usage, "cost")) |cost| if (cost == .object) {
+            if (getOptionalNonNegFloat(cost, "total")) |total_usd| {
+                if (total_usd > 0.0) {
+                    const scaled = total_usd * 1_000_000.0;
+                    if (std.math.isFinite(scaled) and scaled <= 9.0e15) {
+                        const micros: i64 = @intFromFloat(@round(scaled));
+                        if (micros > 0) {
+                            cost_micros = micros;
+                            cost_basis = .estimated;
+                        }
+                    }
+                }
+            }
+        };
+
+        const has_any = input != null or output != null or cache_read != null or cache_write != null or cost_micros != null;
+        if (!has_any) return;
+        const is_error = if (stop_reason) |r| std.mem.eql(u8, r, "error") else false;
+        const all_zero = (input orelse 0) == 0 and (output orelse 0) == 0 and
+            (cache_read orelse 0) == 0 and (cache_write orelse 0) == 0 and
+            (cost_micros orelse 0) == 0;
+        if (is_error and all_zero) return;
+
+        var model_buf: [256]u8 = undefined;
+        const model: []const u8 = blk: {
+            if (getOptionalObjectString(message, "model")) |m| if (m.len > 0) {
+                if (getOptionalObjectString(message, "provider")) |p| {
+                    if (p.len > 0 and std.mem.indexOfScalar(u8, m, '/') == null) {
+                        break :blk std.fmt.bufPrint(&model_buf, "{s}/{s}", .{ p, m }) catch m;
+                    }
+                }
+                break :blk m;
+            };
+            break :blk request.model orelse "";
+        };
+
+        on_usage(request.stream_context, .{
+            .mode = .add,
+            .key = getOptionalObjectString(message, "id") orelse "",
+            .model = model,
+            .input = input,
+            .output = output,
+            .cache_read = cache_read,
+            .cache_write = cache_write,
+            .reasoning = reasoning,
+            .cost_micros = cost_micros,
+            .currency = "USD",
+            .cost_basis = cost_basis,
+            .coverage = .all_models,
+        });
     }
 
     fn handleMessageUpdate(
@@ -1402,6 +1483,24 @@ fn getOptionalObjectBool(value: std.json.Value, field: []const u8) ?bool {
     };
 }
 
+fn getOptionalNonNegInt(value: std.json.Value, field: []const u8) ?i64 {
+    const field_value = getObjectField(value, field) orelse return null;
+    return switch (field_value) {
+        .integer => |n| if (n >= 0) n else null,
+        else => null,
+    };
+}
+
+fn getOptionalNonNegFloat(value: std.json.Value, field: []const u8) ?f64 {
+    const field_value = getObjectField(value, field) orelse return null;
+    const f: f64 = switch (field_value) {
+        .integer => |n| @floatFromInt(n),
+        .float => |n| n,
+        else => return null,
+    };
+    return if (std.math.isFinite(f) and f >= 0.0) f else null;
+}
+
 const PiTestStreamCapture = struct {
     delta_buffer: [512]u8 = undefined,
     delta_len: usize = 0,
@@ -1705,4 +1804,67 @@ test "pi says in a supervised chat that it doesn't ask" {
         try std.testing.expectEqualStrings("s1", turn.thread_id.?);
     }
     try std.testing.expectEqual(@as(usize, 1), capture.notices);
+}
+
+test "pi assistant message_end emits measured usage with estimated cost when cost.total > 0" {
+    var client = try Client.init(std.testing.allocator, .{});
+    defer client.deinit();
+    var turn: TurnState = .{};
+    defer turn.deinit(std.testing.allocator);
+
+    const Capture = struct {
+        items: [4]headless_provider_types.TurnUsage = undefined,
+        models: [4][128]u8 = undefined,
+        model_lens: [4]usize = @splat(0),
+        count: usize = 0,
+        fn onUsage(context: ?*anyopaque, usage: headless_provider_types.TurnUsage) void {
+            const self: *@This() = @ptrCast(@alignCast(context orelse return));
+            if (self.count >= self.items.len) return;
+            const idx = self.count;
+            self.items[idx] = usage;
+            const len = @min(self.models[idx].len, usage.model.len);
+            @memcpy(self.models[idx][0..len], usage.model[0..len]);
+            self.model_lens[idx] = len;
+            self.count += 1;
+        }
+    };
+    var capture: Capture = .{};
+    const request: provider_types.SendPromptRequest = .{
+        .prompt = "hi",
+        .stream_context = &capture,
+        .on_usage = Capture.onUsage,
+    };
+
+    // User message_end is ignored.
+    try testHandleLine(&client, &turn, request,
+        \\{"type":"message_end","message":{"role":"user","usage":{"input":10,"output":0}}}
+    );
+    try std.testing.expectEqual(@as(usize, 0), capture.count);
+
+    // Assistant message with positive cost.total -> estimated.
+    try testHandleLine(&client, &turn, request,
+        \\{"type":"message_end","message":{"role":"assistant","provider":"anthropic","model":"claude-sonnet-4-5","stopReason":"stop","usage":{"input":1200,"output":350,"cacheRead":500,"cacheWrite":100,"cost":{"total":0.009375}}}}
+    );
+    // Assistant message with zero cost.total -> unavailable.
+    try testHandleLine(&client, &turn, request,
+        \\{"type":"message_end","message":{"role":"assistant","provider":"openai","model":"gpt-5","stopReason":"stop","usage":{"input":400,"output":120,"cost":{"total":0}}}}
+    );
+    // Auth error with all-zero usage must not emit a bogus measured row.
+    try testHandleLine(&client, &turn, request,
+        \\{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"auth expired","usage":{"input":0,"output":0,"cost":{"total":0}}}}
+    );
+
+    try std.testing.expectEqual(@as(usize, 2), capture.count);
+    try std.testing.expectEqual(headless_provider_types.TurnUsage.Mode.add, capture.items[0].mode);
+    try std.testing.expectEqualStrings("anthropic/claude-sonnet-4-5", capture.models[0][0..capture.model_lens[0]]);
+    try std.testing.expectEqual(@as(?i64, 1200), capture.items[0].input);
+    try std.testing.expectEqual(@as(?i64, 350), capture.items[0].output);
+    try std.testing.expectEqual(@as(?i64, 500), capture.items[0].cache_read);
+    try std.testing.expectEqual(@as(?i64, 100), capture.items[0].cache_write);
+    try std.testing.expectEqual(@as(?i64, 9_375), capture.items[0].cost_micros);
+    try std.testing.expectEqual(headless_provider_types.TurnCostBasis.estimated, capture.items[0].cost_basis);
+
+    try std.testing.expectEqualStrings("openai/gpt-5", capture.models[1][0..capture.model_lens[1]]);
+    try std.testing.expectEqual(@as(?i64, null), capture.items[1].cost_micros);
+    try std.testing.expectEqual(headless_provider_types.TurnCostBasis.unavailable, capture.items[1].cost_basis);
 }

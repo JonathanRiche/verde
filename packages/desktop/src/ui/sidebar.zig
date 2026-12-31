@@ -107,6 +107,8 @@ const SidebarHitKind = enum {
     /// Search trigger pill; opens the command palette unscoped.
     command_palette,
     settings,
+    /// Machines & Usage page (footer, only while the top strip is off).
+    insights,
     /// "Needs you" row atop the COMPANIONS section: the main view's Needs-you tab.
     companions,
     /// COMPANIONS caption: folds the list.
@@ -615,7 +617,7 @@ fn focusBand(kind: SidebarHitKind) u8 {
         .collapse, .companions, .companions_toggle, .companions_add, .companion_row, .companion_here, .workspace_switcher, .add_workspace, .command_palette, .new_thread, .new_terminal => 0,
         .open_pane => 1, // legacy ACTIVE cluster rows
         .open_pane_reorder, .activity_thread, .activity_terminal, .pin_thread, .mark_reviewed, .review_search, .done_section_toggle => 2, // Activity list rows
-        .settings => 3,
+        .settings, .insights => 3,
     };
 }
 
@@ -1069,7 +1071,7 @@ pub fn handlePaletteMouseMotion(state: *runtime.AppState, x: f32, y: f32) void {
                 .settings => new_settings_hover = true,
                 .done_section_toggle => new_done_toggle_hover = true,
                 .activity_thread, .activity_terminal => new_row_hover = .{ .kind = hit.kind, .project_index = hit.project_index, .thread_index = hit.thread_index },
-                .pin_thread, .mark_reviewed, .review_search => new_action_hover = .{ .kind = hit.kind, .project_index = hit.project_index, .thread_index = hit.thread_index },
+                .pin_thread, .mark_reviewed, .review_search, .insights => new_action_hover = .{ .kind = hit.kind, .project_index = hit.project_index, .thread_index = hit.thread_index },
                 .companions, .companions_toggle, .companions_add, .companion_row, .companion_here => {
                     if (new_companions_hover == null) new_companions_hover = .{ .kind = hit.kind, .project_index = hit.project_index, .thread_index = 0 };
                 },
@@ -1199,6 +1201,7 @@ fn activatePaletteHit(state: *runtime.AppState, hit: SidebarHit) void {
         .settings => {
             state.openSettingsModal();
         },
+        .insights => state.toggleInsights(),
         .companions => @import("needs_you_view.zig").openNeedsYouList(state), // companions-v2 @mention agent: main-area Needs-you list
         .companions_toggle => switch (state.companion_roster.sidebarAction()) {
             .direct_open => |idx| companion_ui.openFullView(state, idx, null),
@@ -2919,6 +2922,11 @@ fn renderPaletteExpandedSidebar(state: *runtime.AppState, rect: palette.Rect) vo
             .w = btn,
             .h = btn,
         };
+        var insights_rect = btn_rect;
+        insights_rect.x -= btn + theme.scaledUi(4.0);
+        renderPaletteSidebarActionIcon(state, insights_rect, NF_COD_DASHBOARD, null, footer_rect);
+        addPaletteHit(insights_rect, .insights, 0, 0);
+        offerTooltip(state, insights_rect, "Machines & Usage");
         renderPaletteSettingsButton(state, btn_rect, footer_rect);
     }
 
@@ -5318,6 +5326,7 @@ const NF_COD_CHEVRON_DOWN = "\u{EAB4}";
 const NF_COD_ADD = "\u{EA60}";
 const NF_COD_EDIT = "\u{EA73}";
 const NF_COD_GEAR = "\u{EB51}";
+const NF_COD_DASHBOARD = "\u{EACD}";
 const NF_COD_TERMINAL = "\u{EA85}";
 const NF_COD_HISTORY = "\u{EA82}";
 const NF_COD_SEARCH = "\u{EA6D}";

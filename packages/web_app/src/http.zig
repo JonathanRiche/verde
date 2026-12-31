@@ -4707,6 +4707,23 @@ test "paired gateway dispatches every allowlisted RPC and binds process ownershi
     try std.testing.expect(daemon.calls >= access.PAIRED_RPC_METHODS.len);
 }
 
+test "machine and usage reads work for paired devices, and the overviews of other machines only for the owner" {
+    const access = headless.access_protocol;
+    const runtime_read = access.scopeBit(.runtime_read);
+    for ([_][]const u8{ "host.metrics", "usage.summary", "providers.usage" }) |method| {
+        try std.testing.expect(!blockedRpcMethod(method));
+        try std.testing.expectEqual(PairedRpcPolicy{ .authorize = runtime_read }, pairedRpcPolicy(method, runtime_read));
+        try std.testing.expectEqual(PairedRpcPolicy.insufficient_scope, pairedRpcPolicy(method, access.scopeBit(.chat_read)));
+    }
+    for ([_][]const u8{ "machines.overview", "usage.overview" }) |method| {
+        // An owner session forwards every method that is not blocked.
+        try std.testing.expect(!blockedRpcMethod(method));
+        // No set of scopes lets a paired device see this computer's machines.
+        try std.testing.expectEqual(PairedRpcPolicy.forbidden, pairedRpcPolicy(method, 0xffff));
+        for (access.PAIRED_RPC_METHODS) |entry| try std.testing.expect(!std.mem.eql(u8, entry.method, method));
+    }
+}
+
 test "delta opt-in validates params and resumes from explicit or snapshot cursor" {
     const allocator = std.testing.allocator;
     var feed: ChangeFeed = .{ .snapshot_cursor = 18 };

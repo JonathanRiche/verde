@@ -20,6 +20,8 @@ pub const top_level_commands = [_][]const u8{
     "integrations",
     "session",
     "schedule",
+    "machines",
+    "usage",
     "core",
     "daemon",
     "bug-report",
@@ -105,6 +107,24 @@ pub const schedule_commands = [_][]const u8{
     "remove",
     "run",
     "access",
+};
+
+pub const machines_commands = [_][]const u8{
+    "list",
+    "show",
+};
+
+pub const usage_commands = [_][]const u8{
+    "limits",
+    "tokens",
+    "cost",
+};
+
+pub const usage_range_values = [_][]const u8{
+    "24h",
+    "7d",
+    "30d",
+    "all",
 };
 
 pub const core_commands = [_][]const u8{
@@ -273,6 +293,8 @@ pub const mcp_chat_tools = [_][]const u8{
     "unpublish_link",
     "list_links",
     "list_hosts",
+    "list_machines",
+    "get_usage",
     "list_models",
     "get_client_info",
     "open_chat",
@@ -504,6 +526,7 @@ pub const all_flags = [_][]const u8{
     "--state",
     "--limit",
     "--refresh",
+    "--range",
     "--describe",
     "--since",
     "--no-triage",

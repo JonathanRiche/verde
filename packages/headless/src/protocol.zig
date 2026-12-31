@@ -436,6 +436,8 @@ pub const RUNTIME_CAPABILITY_NAMES_BASE = [_][]const u8{
     "providers.status.v1",
     "repositories.compat.v1",
     PROVIDERS_USAGE_CAPABILITY,
+    HOST_METRICS_CAPABILITY,
+    FLEET_OVERVIEW_CAPABILITY,
     PROVIDER_TRIAGE_CAPABILITY,
     CHAT_HELD_SUPERVISED_CAPABILITY,
     CHAT_ALLOW_REST_CAPABILITY,
@@ -476,6 +478,7 @@ pub const RUNTIME_CAPABILITY_NAMES = RUNTIME_CAPABILITY_NAMES_BASE ++
         CHAT_OPENER_ACCESS_CAPABILITY,
         CHAT_MESSAGE_SEARCH_CAPABILITY,
         COMPANION_DELEGATION_CAPABILITY,
+        USAGE_SUMMARY_CAPABILITY,
     };
 
 // Mobile capability names. Advertising a name promises the feature works;
@@ -483,6 +486,12 @@ pub const RUNTIME_CAPABILITY_NAMES = RUNTIME_CAPABILITY_NAMES_BASE ++
 
 /// `providers.usage`: per-provider plan limits read without a model turn.
 pub const PROVIDERS_USAGE_CAPABILITY: []const u8 = "providers.usage.v1";
+/// `host.metrics`: read-only local host CPU, memory, disk, and active agent counts.
+pub const HOST_METRICS_CAPABILITY: []const u8 = "host.metrics.v1";
+/// `usage.summary`: read-only local measured token/cost ledger summary; store-backed.
+pub const USAGE_SUMMARY_CAPABILITY: []const u8 = "usage.summary.v1";
+/// `machines.overview` and `usage.overview`: owner-only fleet aggregation.
+pub const FLEET_OVERVIEW_CAPABILITY: []const u8 = "fleet.overview.v1";
 /// `chat.turn.allow_rest` and `chat.turn.ask_again`: allow covered Claude
 /// actions for the rest of one supervised turn.
 pub const CHAT_ALLOW_REST_CAPABILITY: []const u8 = "chat.turn.allow_rest.v1";

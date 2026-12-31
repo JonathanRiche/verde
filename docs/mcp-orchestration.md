@@ -639,3 +639,8 @@ exercises the real task tool adapter and daemon with an isolated database and
 stub providers. It covers parent continuation, approval replies, blocked reports,
 cancellation, restart recovery, clearing links, cycle rejection, live SSE delivery,
 and reconnect snapshots. No live providers, user daemon, or GUI restart is involved.
+
+## Machines & Usage MCP tools
+
+- `list_machines({ host?, refresh?, caller_token? })`: read-only compact status and hardware metrics (CPU, memory, disk free/total, active agent counts, freshness/offline state) for this machine and authorized paired hosts. Ordinary agents receive local-only results (`restricted: true`); companions with a verified `caller_token` see hosts allowed by their `host_access` policy.
+- `get_usage({ view?: "limits"|"tokens"|"cost", range?, provider?, model?, host?, refresh?, caller_token? })`: read-only compact summary of provider plan limits/resets (sorted by least remaining %, capped at 20) or measured token/cost totals (models capped at 10, no time-series), with explicit `coverage` and honesty `notes`. Never exposes secrets or transcript contents, never sums account limits across machines, and keeps reported vs. estimated costs separate. See [Machines & Usage](machines-and-usage.md).

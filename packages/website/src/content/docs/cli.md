@@ -31,6 +31,8 @@ verde bug-report [command]    # Draft, review, and submit a bug report for Verde
 verde mcp                     # Run Verde's stdio MCP bridge
 verde herdr <command>         # Open or inspect local Herdr-backed workspaces
 verde runtime <command>       # Manage non-secret runtime connection profiles
+verde machines [command]      # Show local and paired machine health, resources, and active agents
+verde usage [view]            # Show provider plan limits, resets, measured tokens, and costs
 verde live <command>          # Control or inspect the running app
 ```
 
@@ -69,6 +71,30 @@ if neither helper is installed, install one before running the suggested
 
 The card also shows the installed version, release notes, **Check now**, and
 the **Check automatically** preference.
+
+## Machines and usage
+
+Read-only fleet commands query the local session daemon for machine health and
+provider usage without launching a window or running a model turn.
+
+```bash
+verde machines [list]       [--host <name|id>]... [--refresh] [--json]
+verde machines show <host>  [--refresh] [--json]
+verde usage [limits]        [--host <name|id>]... [--provider <name>] [--refresh] [--json]
+verde usage tokens          [--host <name|id>]... [--provider <name>] [--model <id>] [--range 24h|7d|30d|all] [--refresh] [--json]
+verde usage cost            [--host <name|id>]... [--provider <name>] [--model <id>] [--range 24h|7d|30d|all] [--refresh] [--json]
+```
+
+- `machines` reports CPU, memory, disk free/total, and active agent counts for
+  this machine and authorized paired hosts. Offline, stale, and older hosts are
+  shown explicitly without failing healthy rows.
+- `usage limits` shows turn-free provider plan limits, remaining percentages,
+  reset times, and pace indicators where supported.
+- `usage tokens` and `usage cost` summarize measured Verde chat turns since
+  tracking began (terminal sessions are not included). Reported and estimated
+  costs stay separate and are never presented as a billing statement.
+- `--host` matches a machine label, `runtime_id`, `profile_id`, or `local`
+  (ambiguous labels exit `2` with candidates).
 
 ## Runtime connection profiles
 

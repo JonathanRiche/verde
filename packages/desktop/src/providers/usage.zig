@@ -273,6 +273,7 @@ pub fn fxUsage(arena: std.mem.Allocator, usage_payload: ?[]const u8, credits_pay
         }
 
         if (std.mem.eql(u8, source, "chatgpt")) {
+            result.label = "ChatGPT plan via FX";
             if (u.object.get("codex")) |codex_val| if (codex_val == .object) {
                 if (stringField(codex_val, "plan")) |plan_raw| {
                     result.plan = try planLabelAlloc(arena, plan_raw);
@@ -476,8 +477,12 @@ pub fn planLabelAlloc(arena: std.mem.Allocator, raw_value: []const u8) !?[]const
 /// tolerated; a missing rate-limit payload is an `error` row.
 pub fn codexUsage(arena: std.mem.Allocator, rate_payload: ?[]const u8, account_payload: ?[]const u8, fetched_at_ms: i64) !ProviderUsage {
     var usage: ProviderUsage = .{ .provider = "codex", .label = "Codex", .status = Status.ok, .fetched_at_ms = fetched_at_ms };
+    var account_id: ?[]const u8 = null;
 
     if (account_payload) |bytes| if (resultRoot(parseLoose(arena, bytes))) |root| {
+        if (stringField(root, "accountId")) |id| if (id.len > 0) {
+            account_id = id;
+        };
         if (root.object.get("account")) |account| switch (account) {
             .null => {
                 usage.status = Status.not_signed_in;
@@ -485,6 +490,9 @@ pub fn codexUsage(arena: std.mem.Allocator, rate_payload: ?[]const u8, account_p
                 return usage;
             },
             .object => {
+                if (stringField(account, "accountId") orelse stringField(account, "id")) |id| if (id.len > 0) {
+                    account_id = id;
+                };
                 if (stringField(account, "planType")) |plan| usage.plan = try planLabelAlloc(arena, plan);
                 if (stringField(account, "type")) |kind| if (std.ascii.eqlIgnoreCase(kind, "apiKey")) {
                     usage.status = Status.unavailable;
@@ -503,16 +511,30 @@ pub fn codexUsage(arena: std.mem.Allocator, rate_payload: ?[]const u8, account_p
         return usage;
     };
 
+    if (stringField(rate_root, "accountId")) |id| if (id.len > 0) {
+        account_id = id;
+    };
+
     var windows: std.ArrayList(UsageWindow) = .empty;
     const main = rate_root.object.get("rateLimits") orelse .null;
     var main_id: ?[]const u8 = null;
     if (main == .object) {
+        if (stringField(main, "accountId")) |id| if (id.len > 0) {
+            account_id = id;
+        };
         main_id = stringField(main, "limitId");
         if (usage.plan == null) if (stringField(main, "planType")) |plan| {
             usage.plan = try planLabelAlloc(arena, plan);
         };
         try appendCodexSnapshot(arena, &windows, main, null, "");
-        usage.credits = codexCredits(main);
+        usage.credits = codexCredits(main) orelse try codexIndividualLimit(arena, main);
+    }
+    if (account_id) |raw_id| {
+        const trimmed = std.mem.trim(u8, raw_id, " \t\r\n");
+        if (trimmed.len > 0) {
+            const hashed = headless.usage_view.accountKeyHex("codex", trimmed);
+            usage.account_key = try arena.dupe(u8, &hashed);
+        }
     }
     // Extra meters (e.g. a model-specific limit) beside the default `codex` one.
     if (rate_root.object.get("rateLimitsByLimitId")) |by_id| if (by_id == .object) {
@@ -572,6 +594,49 @@ fn codexCredits(snapshot: std.json.Value) ?UsageCredits {
     };
 }
 
+/// Parses Codex `individualLimit` spend cap as `UsageCredits` when present.
+fn codexIndividualLimit(arena: std.mem.Allocator, snapshot: std.json.Value) !?UsageCredits {
+    const ind = snapshot.object.get("individualLimit") orelse return null;
+    if (ind != .object) return null;
+    const used_cents = numberField(ind, "usedCents") orelse numberField(ind, "used_cents");
+    const limit_cents = numberField(ind, "limitCents") orelse numberField(ind, "limit_cents");
+    const used = numberField(ind, "used") orelse
+        numberField(ind, "usedAmount") orelse
+        numberField(ind, "spent") orelse
+        (if (used_cents) |c| c / 100.0 else null);
+    const limit = numberField(ind, "limit") orelse
+        numberField(ind, "limitAmount") orelse
+        numberField(ind, "cap") orelse
+        numberField(ind, "max") orelse
+        (if (limit_cents) |c| c / 100.0 else null);
+    const balance = numberField(ind, "balance") orelse
+        numberField(ind, "remaining") orelse
+        numberField(ind, "remainingAmount") orelse
+        (if (limit != null and used != null) @max(0.0, limit.? - used.?) else null);
+    const used_percent = numberField(ind, "usedPercent") orelse
+        numberField(ind, "used_percent") orelse
+        (if (limit != null and used != null and limit.? > 0.0) (used.? / limit.?) * 100.0 else null);
+    if (used == null and limit == null and balance == null and used_percent == null) return null;
+
+    const currency: ?[]const u8 = if (stringField(ind, "currency")) |cur|
+        try oneLineAlloc(arena, cur)
+    else if (used_cents != null or limit_cents != null)
+        "USD"
+    else
+        null;
+    const reached = boolField(ind, "reached") orelse boolField(snapshot, "spendControlReached") orelse false;
+    return .{
+        .label = "Spend cap",
+        .enabled = boolField(ind, "enabled"),
+        .used = used,
+        .limit = limit,
+        .balance = balance,
+        .currency = currency,
+        .used_percent = used_percent,
+        .note = if (reached) "Spend cap reached" else null,
+    };
+}
+
 // Claude and any future provider whose reader already emits the neutral
 // shape (the provider bridge normalizes Claude's experimental SDK answer).
 
@@ -592,6 +657,10 @@ pub fn normalizedUsage(arena: std.mem.Allocator, provider: Provider, payload: []
     if (stringField(value, "message")) |message| usage.message = try oneLineAlloc(arena, message);
     if (std.mem.eql(u8, usage.status, Status.@"error") and usage.message == null) usage.message = "The provider reported an unknown usage state.";
     if (stringField(value, "plan")) |plan| usage.plan = try oneLineAlloc(arena, plan);
+    if (stringField(value, "account_key")) |raw_key| {
+        const clean = try oneLineAlloc(arena, raw_key);
+        if (clean.len > 0) usage.account_key = clean;
+    }
 
     var windows: std.ArrayList(UsageWindow) = .empty;
     if (value.object.get("windows")) |list| if (list == .array) for (list.array.items) |item| {
@@ -910,6 +979,7 @@ test "fx usage reads AI Gateway Token Pass, Codex limits, Grok limits, and sign-
     ;
     const cx = try fxUsage(arena, codex_usage_json, null, 500);
     try std.testing.expectEqualStrings(Status.ok, cx.status);
+    try std.testing.expectEqualStrings("ChatGPT plan via FX", cx.label);
     try std.testing.expectEqualStrings("Plus", cx.plan.?);
     try std.testing.expectEqual(@as(usize, 1), cx.windows.len);
     try std.testing.expectEqualStrings("5-hour", cx.windows[0].label);
@@ -990,6 +1060,46 @@ test "antigravity usage parses agy usage --json buckets and grok usage reads pla
 
     const gk_none = try grokUsage(arena, null, 99);
     try std.testing.expectEqualStrings(Status.not_supported, gk_none.status);
+}
+
+test "codex usage hashes accountId into account_key and maps individualLimit spend cap as credits" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const payload =
+        \\{"result":{"accountId":"acct_987654","rateLimits":{"limitId":"codex","primary":{"usedPercent":25,"windowDurationMins":300,"resetsAt":1000},
+        \\"credits":{"hasCredits":false,"unlimited":false},"individualLimit":{"enabled":true,"used":40.5,"limit":100.0,"currency":"USD"},
+        \\"spendControlReached":false,"planType":"team"}}}
+    ;
+    const usage = try codexUsage(arena, payload, null, 123);
+    const expected_key = headless.usage_view.accountKeyHex("codex", "acct_987654");
+    try std.testing.expectEqualStrings(&expected_key, usage.account_key.?);
+    // Raw accountId must never leak into account_key.
+    try std.testing.expect(!std.mem.eql(u8, "acct_987654", usage.account_key.?));
+
+    const cap = usage.credits.?;
+    try std.testing.expectEqualStrings("Spend cap", cap.label);
+    try std.testing.expectEqual(true, cap.enabled.?);
+    try std.testing.expectEqual(@as(f64, 40.5), cap.used.?);
+    try std.testing.expectEqual(@as(f64, 100.0), cap.limit.?);
+    try std.testing.expectEqual(@as(f64, 59.5), cap.balance.?);
+    try std.testing.expectEqualStrings("USD", cap.currency.?);
+    try std.testing.expectEqual(@as(f64, 40.5), cap.used_percent.?);
+}
+
+test "normalized usage preserves bridge hashed account_key and window_minutes" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const payload =
+        \\{"type":"result","usage":{"status":"ok","plan":"Max","account_key":"0123456789abcdef0123456789abcdef",
+        \\"windows":[{"id":"weekly_all","label":"Weekly","used_percent":12.5,"resets_at_ms":1796230800000,"window_minutes":10080,"active":true}]}}
+    ;
+    const usage = try normalizedUsage(arena, .claude, payload, 99);
+    try std.testing.expectEqualStrings("0123456789abcdef0123456789abcdef", usage.account_key.?);
+    try std.testing.expectEqual(@as(?i64, 10080), usage.windows[0].window_minutes);
 }
 
 /// Comptime replacement for the `**` string repetition removed in Zig 0.17.

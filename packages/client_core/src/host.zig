@@ -18,6 +18,7 @@ pub const downloads = @import("downloads.zig");
 pub const explorer = @import("workspace_explorer.zig");
 pub const companion = @import("companion.zig");
 pub const schedules = @import("schedules.zig");
+pub const insights = @import("insights.zig");
 pub const voice = @import("voice.zig");
 pub const attachments = @import("attachments.zig");
 pub const opened_skill = @import("opened_skill.zig");
@@ -98,6 +99,7 @@ pub const State = struct {
     explorer: explorer.State = .{},
     companion: companion.State = .{},
     schedules: schedules.State = .{},
+    insights: insights.State = .{},
     voice: voice.State = .{},
     attachments: attachments.State = .{},
     opened_skill: opened_skill.State = .{},
@@ -167,6 +169,8 @@ pub const Host = struct {
         try companion.pump(&tx);
         schedules.observe(&tx);
         try schedules.pump(&tx);
+        insights.observe(&tx);
+        try insights.pump(&tx);
         voice.observe(&tx);
         try voice.pump(&tx);
         try attachments.observe(&tx);
@@ -216,6 +220,8 @@ pub const Host = struct {
             data = companion_view;
         } else if (try schedules.query(a, s, selector)) |schedules_view| {
             data = schedules_view;
+        } else if (try insights.query(a, s, selector)) |insights_view| {
+            data = insights_view;
         } else if (try voice.query(a, s, selector)) |voice_view| {
             data = voice_view;
         } else if (try attachments.query(a, s, &self.blobs, selector)) |attachments_view| {
@@ -512,6 +518,7 @@ pub const Transaction = struct {
             try explorer.intent(self, tag, event);
             try companion.intent(self, tag, event);
             try schedules.intent(self, tag, event);
+            try insights.intent(self, tag, event);
             try voice.intent(self, tag, event);
             try attachments.intent(self, tag, event);
             try opened_skill.intent(self, tag, event);
@@ -892,7 +899,7 @@ fn changedScopes(tx: *Transaction, before: *const State) ApiError![]const []cons
     // Terminal receipts/output invalidate terminals and operations, not every
     // cached transcript and workspace. Querying those on each key overwhelms
     // the platform's serial core executor even when network RTT is tiny.
-    const git_scopes = try std.mem.concat(a, []const u8, &.{ try git.scopes(a, before, &tx.state), try downloads.scopes(a, before, &tx.state), try explorer.scopes(a, before, &tx.state), try companion.scopes(a, before, &tx.state, host_changed), schedules.scopes(before, &tx.state, host_changed), voice.scopes(before, &tx.state), attachments.scopes(before, &tx.state), opened_skill.scopes(before, &tx.state), peer_intro.scopes(before, &tx.state, host_changed), signin.scopes(before, &tx.state) });
+    const git_scopes = try std.mem.concat(a, []const u8, &.{ try git.scopes(a, before, &tx.state), try downloads.scopes(a, before, &tx.state), try explorer.scopes(a, before, &tx.state), try companion.scopes(a, before, &tx.state, host_changed), schedules.scopes(before, &tx.state, host_changed), insights.scopes(before, &tx.state, host_changed), voice.scopes(before, &tx.state), attachments.scopes(before, &tx.state), opened_skill.scopes(before, &tx.state), peer_intro.scopes(before, &tx.state, host_changed), signin.scopes(before, &tx.state) });
     if (!otherViewsChanged(before, &tx.state, host_changed)) return std.mem.concat(a, []const u8, &.{ own, git_scopes });
     const shared: []const []const u8 = if (sharedViewsChanged(before, &tx.state, host_changed)) &.{ "home", "workspaces", "attention", "manage" } else &.{};
     return std.mem.concat(a, []const u8, &.{ own, try chat.scopes(tx, before, host_changed), shared, git_scopes });
@@ -1018,7 +1025,7 @@ fn append(comptime T: type, a: A, slice: *[]const T, item: T) ApiError!void {
     next[slice.len] = item;
     slice.* = next;
 }
-const intents = [_][]const u8{ "git_status_refresh", "git_push", "git_retry", "git_summary_refresh", "git_review_open", "git_message_generate", "git_commit", "git_pull_push", "git_config_set", "git_pr_prepare", "git_pr_message", "git_pr_create", "git_pr_close", "sign_out", "forget_host", "pair", "trust_decision", "retry_connection", "question_list", "question_answer", "chat_react", "chat_watch", "focus", "thread_open", "thread_load_older", "thread_load_newer", "jump_to_latest", "chat_find_open", "chat_find_query", "chat_find_step", "chat_find_close", "history_search", "history_load_more", "draft_set", "composer_select", "composer_reply", "send", "turn_cancel", "turn_ask_again", "followup_submit", "followup_retry", "followup_send_again", "followup_dismiss", "followup_pull_back", "followup_cancel", "approval_decide", "approval_text", "shell_prepare", "shell_confirm", "slash_search", "slash_run", "mention_search", "terminal_create", "terminal_attach", "terminal_detach", "terminal_input", "terminal_resize", "terminal_kill", "push_register", "thread_rename", "thread_pin", "thread_review", "thread_close", "thread_sync", "thread_create", "new_chat_select", "links_open", "workspace_create", "workspace_rename", "workspace_identity", "workspace_archive", "workspace_close", "directory_list", "file_open", "download_start", "download_retry", "download_cancel", "download_dismiss", "workspace_files_list", "workspace_file_read", "workspace_preview_close", "workspace_changes_open", "workspace_changes_close", "workspace_file_patch", "workspace_file_save", "companion_refresh", "companion_create", "companion_update", "companion_delete", "companion_set_active", "companion_new_conversation", "companion_activity_refresh", "companion_memory_refresh", "companion_needs_you_refresh", "companion_crew_index_refresh", "companion_memory_write", "companion_memory_undo", "companion_skills_refresh", "companion_skill_open", "companion_skill_write", "companion_skill_remove", "companion_files_refresh", "companion_files_more", "companion_routine_resolve", "companion_access_resolve", "companion_self_change_resolve", "companion_decision_update", "companion_ask", "companion_rules_load", "companion_rule_upsert", "companion_rule_delete", "companion_commitments_load", "companion_commitment_update", "companion_delegations", "companion_delegation_upsert", "companion_delegation_delete", "companion_decision_audit", "companion_change_load", "companion_crew_refresh", "companion_transcript_save", "companion_brain_switch", "schedule_refresh", "schedule_create", "schedule_update", "schedule_delete", "schedule_run", "voice_providers_refresh", "voice_provider_configure", "voice_session_create", "voice_request_submit", "voice_request_cancel", "attachment_fetch", "attachment_release", "skill_open", "skill_close", "peer_intro_status", "peer_intro_grant", "peer_intro_accept", "peer_intro_clear_grant", "signin_refresh", "signin_decide", "signin_revoke" };
+const intents = [_][]const u8{ "git_status_refresh", "git_push", "git_retry", "git_summary_refresh", "git_review_open", "git_message_generate", "git_commit", "git_pull_push", "git_config_set", "git_pr_prepare", "git_pr_message", "git_pr_create", "git_pr_close", "sign_out", "forget_host", "pair", "trust_decision", "retry_connection", "question_list", "question_answer", "chat_react", "chat_watch", "focus", "thread_open", "thread_load_older", "thread_load_newer", "jump_to_latest", "chat_find_open", "chat_find_query", "chat_find_step", "chat_find_close", "history_search", "history_load_more", "draft_set", "composer_select", "composer_reply", "send", "turn_cancel", "turn_ask_again", "followup_submit", "followup_retry", "followup_send_again", "followup_dismiss", "followup_pull_back", "followup_cancel", "approval_decide", "approval_text", "shell_prepare", "shell_confirm", "slash_search", "slash_run", "mention_search", "terminal_create", "terminal_attach", "terminal_detach", "terminal_input", "terminal_resize", "terminal_kill", "push_register", "thread_rename", "thread_pin", "thread_review", "thread_close", "thread_sync", "thread_create", "new_chat_select", "links_open", "workspace_create", "workspace_rename", "workspace_identity", "workspace_archive", "workspace_close", "directory_list", "file_open", "download_start", "download_retry", "download_cancel", "download_dismiss", "workspace_files_list", "workspace_file_read", "workspace_preview_close", "workspace_changes_open", "workspace_changes_close", "workspace_file_patch", "workspace_file_save", "companion_refresh", "companion_create", "companion_update", "companion_delete", "companion_set_active", "companion_new_conversation", "companion_activity_refresh", "companion_memory_refresh", "companion_needs_you_refresh", "companion_crew_index_refresh", "companion_memory_write", "companion_memory_undo", "companion_skills_refresh", "companion_skill_open", "companion_skill_write", "companion_skill_remove", "companion_files_refresh", "companion_files_more", "companion_routine_resolve", "companion_access_resolve", "companion_self_change_resolve", "companion_decision_update", "companion_ask", "companion_rules_load", "companion_rule_upsert", "companion_rule_delete", "companion_commitments_load", "companion_commitment_update", "companion_delegations", "companion_delegation_upsert", "companion_delegation_delete", "companion_decision_audit", "companion_change_load", "companion_crew_refresh", "companion_transcript_save", "companion_brain_switch", "schedule_refresh", "schedule_create", "schedule_update", "schedule_delete", "schedule_run", "insights_refresh", "voice_providers_refresh", "voice_provider_configure", "voice_session_create", "voice_request_submit", "voice_request_cancel", "attachment_fetch", "attachment_release", "skill_open", "skill_close", "peer_intro_status", "peer_intro_grant", "peer_intro_accept", "peer_intro_clear_grant", "signin_refresh", "signin_decide", "signin_revoke" };
 fn isIntent(tag: []const u8) bool {
     for (intents) |intent| if (eq(tag, intent)) return true;
     return false;
@@ -1057,6 +1064,8 @@ fn validateIntent(a: A, tag: []const u8, event: V) ApiError!void {
         try companion.validate(a, tag, event);
     } else if (schedules.owns(tag)) {
         try schedules.validate(a, tag, event);
+    } else if (insights.owns(tag)) {
+        try insights.validate(a, tag, event);
     } else if (voice.owns(tag)) {
         try voice.validate(a, tag, event);
     } else if (attachments.owns(tag)) {
@@ -1209,6 +1218,7 @@ fn receiptField(context: []const u8, key: []const u8, top: bool) bool {
         if (explorer.receiptFields(context)) |fields| break :blk fields;
         if (companion.receiptFields(context)) |fields| break :blk fields;
         if (schedules.receiptFields(context)) |fields| break :blk fields;
+        if (insights.receiptFields(context)) |fields| break :blk fields;
         if (voice.receiptFields(context)) |fields| break :blk fields;
         if (attachments.receiptFields(context)) |fields| break :blk fields;
         if (opened_skill.receiptFields(context)) |fields| break :blk fields;

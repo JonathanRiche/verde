@@ -26,6 +26,9 @@ pub const DEADLINE_MS: i64 = 15_000;
 /// A read still running this long is abandoned: its late answer is dropped
 /// and the next request starts a fresh one.
 pub const ABANDON_AFTER_MS: i64 = 120_000;
+/// A forced refresh this soon after a good answer returns that answer, so
+/// several open screens (or paired devices) cannot hammer a provider.
+pub const FORCED_REFRESH_COOLDOWN_MS: i64 = 10_000;
 const POLL_MS: u64 = 25;
 /// Shutdown waits this long for reads to finish before leaving them be.
 const DEINIT_WAIT_MS: u64 = 2_000;
@@ -42,6 +45,7 @@ pub const Options = struct {
     cache_ttl_ms: i64 = CACHE_TTL_MS,
     deadline_ms: i64 = DEADLINE_MS,
     abandon_after_ms: i64 = ABANDON_AFTER_MS,
+    forced_refresh_cooldown_ms: i64 = FORCED_REFRESH_COOLDOWN_MS,
     poll_ms: u64 = POLL_MS,
 };
 
@@ -105,7 +109,15 @@ pub const Service = struct {
     /// One row per installed provider in display order, copied into `arena`.
     /// `refresh` ignores cached answers; reads already running are joined.
     pub fn collect(self: *Service, arena: std.mem.Allocator, refresh: bool) ![]ProviderUsage {
+        return self.collectWithin(arena, refresh, null);
+    }
+
+    /// `collect` for a caller with its own patience. `wait_ms_override`
+    /// shortens the wait (0 answers with what is ready now); it never extends
+    /// it past the service's own deadline.
+    pub fn collectWithin(self: *Service, arena: std.mem.Allocator, refresh: bool, wait_ms_override: ?u32) ![]ProviderUsage {
         const started = self.options.now_ms();
+        const wait_limit_ms = if (wait_ms_override) |wait_ms| @min(@as(i64, wait_ms), self.options.deadline_ms) else self.options.deadline_ms;
         const order = usage.display_order;
         var installed: [order.len]bool = undefined;
         for (order, &installed) |provider, *flag| flag.* = self.options.installed(provider);
@@ -121,6 +133,7 @@ pub const Service = struct {
             }
             const fresh = if (slot.latest) |entry| started - entry.usage.fetched_at_ms < self.options.cache_ttl_ms else false;
             if (fresh and !refresh) continue;
+            if (refresh and self.coolingDown(slot, started)) continue;
             self.startLocked(provider, slot, started) catch |err| {
                 log.warn("could not start {s} usage read: {s}", .{ @tagName(provider), @errorName(err) });
                 continue;
@@ -130,7 +143,7 @@ pub const Service = struct {
         self.unlock();
 
         while (self.anyInFlight(&waiting)) {
-            if (self.options.now_ms() - started >= self.options.deadline_ms) break;
+            if (self.options.now_ms() - started >= wait_limit_ms) break;
             platform_runtime.sleepMillis(self.options.poll_ms);
         }
 
@@ -143,9 +156,27 @@ pub const Service = struct {
                 try rows.append(arena, usage.unsupported(provider));
                 continue;
             }
-            try rows.append(arena, try self.rowLocked(arena, provider));
+            try rows.append(arena, try self.rowLocked(arena, provider, wait_limit_ms));
         }
         return rows.items;
+    }
+
+    /// Whether a read is still running, so an answer given now is not final.
+    pub fn anyRunning(self: *Service) bool {
+        self.lock();
+        defer self.unlock();
+        const now = self.options.now_ms();
+        for (&self.slots.values) |*slot| {
+            if (slot.in_flight and now - slot.started_ms < self.options.abandon_after_ms) return true;
+        }
+        return false;
+    }
+
+    /// Only a good latest answer holds a refresh back; after a failure the
+    /// user may retry at once.
+    fn coolingDown(self: *const Service, slot: *const Slot, now_ms: i64) bool {
+        const latest = slot.latest orelse return false;
+        return !latest.failed() and now_ms - latest.usage.fetched_at_ms < self.options.forced_refresh_cooldown_ms;
     }
 
     fn lock(self: *Service) void {
@@ -220,14 +251,14 @@ pub const Service = struct {
         }
     }
 
-    fn rowLocked(self: *Service, arena: std.mem.Allocator, provider: Provider) !ProviderUsage {
+    fn rowLocked(self: *Service, arena: std.mem.Allocator, provider: Provider, waited_ms: i64) !ProviderUsage {
         const slot = self.slots.getPtr(provider);
         var buf: [160]u8 = undefined;
         if (slot.in_flight) {
             // Past the deadline: last good numbers, marked stale, or a timeout.
             const message = std.fmt.bufPrint(&buf, "{s} is still answering; try Refresh in a moment.", .{usage.providerLabel(provider)}) catch "Still answering.";
             if (slot.good) |good| return staleCopy(arena, good.usage, message);
-            const timeout = std.fmt.bufPrint(&buf, "{s} did not answer within {d} s.", .{ usage.providerLabel(provider), @divTrunc(self.options.deadline_ms + 999, 1000) }) catch "No answer in time.";
+            const timeout = std.fmt.bufPrint(&buf, "{s} did not answer within {d} s.", .{ usage.providerLabel(provider), @divTrunc(waited_ms + 999, 1000) }) catch "No answer in time.";
             return usage.failure(arena, provider, timeout, 0);
         }
         const latest = slot.latest orelse return usage.failure(arena, provider, "Could not start the usage read.", 0);
@@ -346,12 +377,14 @@ fn cloneUsage(arena: std.mem.Allocator, source: ProviderUsage) !ProviderUsage {
     copy.status = try arena.dupe(u8, source.status);
     copy.message = try dupeOptional(arena, source.message);
     copy.plan = try dupeOptional(arena, source.plan);
+    copy.account_key = try dupeOptional(arena, source.account_key);
     const windows = try arena.alloc(usage.UsageWindow, source.windows.len);
     for (windows, source.windows) |*dst, src| {
         dst.* = src;
         dst.id = try arena.dupe(u8, src.id);
         dst.label = try arena.dupe(u8, src.label);
         dst.severity = try dupeOptional(arena, src.severity);
+        dst.pace = try dupeOptional(arena, src.pace);
     }
     copy.windows = windows;
     if (source.credits) |credits| {
@@ -402,7 +435,7 @@ const Fake = struct {
         if (provider == .codex and fail_codex.load(.acquire)) return error.ConnectionRefused;
         const windows = try arena.alloc(usage.UsageWindow, 1);
         windows[0] = .{ .id = "weekly", .label = "Weekly", .used_percent = @floatFromInt(@rem(now_ms, 100)) };
-        return .{ .provider = @tagName(provider), .label = usage.providerLabel(provider), .status = usage.Status.ok, .windows = windows, .fetched_at_ms = now_ms };
+        return .{ .provider = @tagName(provider), .label = usage.providerLabel(provider), .status = usage.Status.ok, .windows = windows, .fetched_at_ms = now_ms, .account_key = try arena.dupe(u8, "account-key") };
     }
 };
 
@@ -420,6 +453,7 @@ fn testService() Service {
         .now_ms = Fake.now,
         .deadline_ms = 2_000,
         .poll_ms = 1,
+        .forced_refresh_cooldown_ms = 0,
     } };
 }
 
@@ -548,4 +582,59 @@ test "usage: an abandoned read's late answer is dropped" {
     try testing.expectEqual(@as(usize, 0), service.workers.load(.acquire));
     try testing.expect(!service.slots.getPtr(.claude).in_flight);
     try testing.expectEqual(Fake.now(), service.slots.getPtr(.claude).latest.?.usage.fetched_at_ms);
+}
+
+test "usage: a caller's shorter wait answers with what is ready, and a longer one keeps the deadline" {
+    var service = testService();
+    service.options.now_ms = platform_runtime.unixTimestampMs;
+    defer service.deinit();
+    defer Fake.hold.store(false, .release);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    Fake.hold.store(true, .release);
+    service.options.deadline_ms = 60_000;
+    const started = platform_runtime.unixTimestampMs();
+    const rows = try service.collectWithin(arena, false, 0);
+    try testing.expect(platform_runtime.unixTimestampMs() - started < 5_000);
+    try testing.expectEqualStrings(usage.Status.@"error", rows[0].status);
+    try testing.expect(service.anyRunning());
+
+    service.options.deadline_ms = 60;
+    const capped = platform_runtime.unixTimestampMs();
+    _ = try service.collectWithin(arena, false, 60_000);
+    try testing.expect(platform_runtime.unixTimestampMs() - capped < 5_000);
+
+    Fake.hold.store(false, .release);
+    var spins: usize = 0;
+    while (service.anyRunning() and spins < 4_000) : (spins += 1) platform_runtime.sleepMillis(1);
+    try testing.expect(!service.anyRunning());
+    const later = try service.collectWithin(arena, false, 0);
+    try testing.expectEqualStrings(usage.Status.ok, later[0].status);
+    try testing.expectEqualStrings("account-key", later[0].account_key.?);
+}
+
+test "usage: forced refreshes keep 10 s between good reads, but a failure may be retried at once" {
+    var service = testService();
+    service.options.forced_refresh_cooldown_ms = FORCED_REFRESH_COOLDOWN_MS;
+    defer service.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    Fake.fail_codex.store(true, .release);
+    _ = try service.collect(arena, true);
+    try testing.expectEqual(@as(u32, 2), Fake.reads.load(.acquire));
+    // Claude answered and cools down; Codex failed and is read again.
+    Fake.fail_codex.store(false, .release);
+    _ = Fake.clock_ms.fetchAdd(1, .acq_rel);
+    const rows = try service.collect(arena, true);
+    try testing.expectEqual(@as(u32, 3), Fake.reads.load(.acquire));
+    try testing.expectEqualStrings(usage.Status.ok, rows[1].status);
+    _ = try service.collect(arena, true);
+    try testing.expectEqual(@as(u32, 3), Fake.reads.load(.acquire));
+    _ = Fake.clock_ms.fetchAdd(FORCED_REFRESH_COOLDOWN_MS, .acq_rel);
+    _ = try service.collect(arena, true);
+    try testing.expectEqual(@as(u32, 5), Fake.reads.load(.acquire));
 }

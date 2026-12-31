@@ -182,6 +182,8 @@ struct AppSettings: View {
     let lock: AppLock
     let browse: BrowseModel
     let push: PushRegistry
+    var insights: InsightsModel? = nil
+    var onOpenChats: ((String) -> Void)? = nil
     /// In the content pane beside the sidebar (I11-6): no Done, the sidebar is the way out.
     var embedded = false
     @Environment(\.dismiss) private var dismiss
@@ -253,6 +255,10 @@ struct AppSettings: View {
                 .accessibilityAddTraits(current ? [.isButton, .isSelected] : .isButton)
                 .accessibilityHint(current ? "" : "Makes this your main device.")
             }
+            NavigationLink {
+                SettingsInsightsDestination(hosts: hosts, shared: insights, onOpenChats: onOpenChats)
+            } label: { Text("Machines & Usage") }
+                .accessibilityIdentifier("settings-insights")
             NavigationLink { HostsScreenList(model: hosts) } label: { Text("Manage devices") }
                 .accessibilityIdentifier("settings-devices")
         } header: { SectionTitle("Devices") } footer: {

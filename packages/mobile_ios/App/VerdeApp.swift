@@ -12,6 +12,7 @@ struct VerdeApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @State private var hosts: HostsModel
     @State private var browse: BrowseModel
+    @State private var insights: InsightsModel
     @State private var push: PushRegistry
     @State private var companion: CompanionModel
     /// Companion voice (speech-to-text and spoken replies), shared by the bubble and the sheet.
@@ -41,6 +42,7 @@ struct VerdeApp: App {
         _signIn = State(initialValue: SignInModel(hosts: hosts))
         let browse = BrowseModel(hosts: hosts, cache: hosts.cache)
         _browse = State(initialValue: browse)
+        _insights = State(initialValue: InsightsModel(hosts: hosts))
         let companion = CompanionModel(browse: browse)
         let voice = CompanionVoice()
         _companion = State(initialValue: companion)
@@ -50,7 +52,7 @@ struct VerdeApp: App {
     }
 
     var body: some Scene {
-        WindowGroup { RootView(hosts: hosts, browse: browse, push: push, companion: companion, companionVoice: companionVoice, live: live, signIn: signIn) }
+        WindowGroup { RootView(hosts: hosts, browse: browse, push: push, companion: companion, companionVoice: companionVoice, live: live, insights: insights, signIn: signIn) }
     }
 }
 
@@ -84,6 +86,7 @@ struct RootView: View {
     let live: LiveVoice
     /// Browser sign-ins; nil in tests that don't look at them.
     let signIn: SignInModel?
+    @State private var insights: InsightsModel
     @State private var inbox = PushInbox.shared
     @Environment(\.scenePhase) private var scenePhase
     /// The content stack (each entry names the host that owns it) and the companion's surface.
@@ -112,6 +115,8 @@ struct RootView: View {
     @State private var settings = false
     /// Settings › Devices on its own ("Manage devices…").
     @State private var devicesSheet = false
+    /// Machines & Usage multi-host overview sheet.
+    @State private var insightsSheet = false
     /// Names a new device before its pairing sheet.
     @State private var addingDevice = false
     @State private var openLink: PendingVerdeLink?
@@ -136,7 +141,7 @@ struct RootView: View {
 
     @MainActor
     init(hosts: HostsModel, browse: BrowseModel, push: PushRegistry, companion: CompanionModel, companionVoice: CompanionVoice,
-         live: LiveVoice, navigation: AppNavigation? = nil, lock: AppLock? = nil, signIn: SignInModel? = nil) {
+         live: LiveVoice, insights: InsightsModel? = nil, navigation: AppNavigation? = nil, lock: AppLock? = nil, signIn: SignInModel? = nil) {
         self.hosts = hosts
         self.browse = browse
         self.push = push
@@ -144,6 +149,7 @@ struct RootView: View {
         self.companionVoice = companionVoice
         self.live = live
         self.signIn = signIn
+        _insights = State(initialValue: insights ?? InsightsModel(hosts: hosts))
         _navigation = State(initialValue: navigation ?? AppNavigation())
         // Tests pass a lock over temporary storage: the simulator keychain can refuse the read,
         // and the lock then fails closed (covered, hosts in the background).
@@ -277,7 +283,9 @@ struct RootView: View {
     private func chatList(column: Bool) -> some View {
         ChatListView(browse: browse, filter: filterBinding, query: $listQuery, searching: $listSearching, selected: path.first,
                      actions: ChatListActions(open: { openRoute($0) }, settings: { settings = true },
-                                              manageDevices: { devicesSheet = true }, pair: { pairDevice() },
+                                              manageDevices: { devicesSheet = true },
+                                              insights: { insightsSheet = true },
+                                              pair: { pairDevice() },
                                               hideList: column ? { preferences.sidebarCollapsed = true } : nil,
                                               pin: { entry, pinned in
                                                   Task {
@@ -666,9 +674,25 @@ struct RootView: View {
         .background(LiveCallBar(live: live, companion: companion, pill: livePill, companionOnTop: companionOnTop,
                                 call: live.active || (live.failure != nil && !companionOnTop), covered: lock.covered,
                                 prepare: prepareLiveTarget, present: presentLiveTarget).frame(width: 0, height: 0))
-        .accessibleSheet(isPresented: $settings) { AppSettings(lock: lock, browse: browse, push: push) }
+        .accessibleSheet(isPresented: $settings) {
+            AppSettings(lock: lock, browse: browse, push: push, insights: insights, onOpenChats: { hostID in
+                settings = false
+                openChatsForHost(hostID)
+            })
+        }
         .accessibleSheet(isPresented: $devicesSheet) {
             HostsScreen(model: hosts, onDone: { devicesSheet = false }).preferredColorScheme(appearance.resolvedScheme)
+        }
+        .accessibleSheet(isPresented: $insightsSheet) {
+            InsightsScreen(
+                model: insights,
+                hosts: hosts,
+                onOpenChats: { hostID in
+                    insightsSheet = false
+                    openChatsForHost(hostID)
+                },
+                onDone: { insightsSheet = false }
+            ).preferredColorScheme(appearance.resolvedScheme)
         }
         .accessibleSheet(isPresented: $companionCreating) {
             CompanionCreateSheet(
@@ -751,10 +775,21 @@ struct RootView: View {
         if up { grace.end() } else if background { grace.begin(hosts) }
     }
 
+    /// Focuses the chat list on one paired host (used from Machine drilldown "Open chats").
+    private func openChatsForHost(_ hostID: String) {
+        if hosts.active != hostID { _ = hosts.select(hostID) }
+        filterDevice = hostID
+        if filterWorkspaceHost != hostID {
+            filterWorkspaceHost = ""
+            filterWorkspaceID = ""
+        }
+        path = []
+    }
+
     /// The chats on screen (`host/workspace/thread`) for foreground notification suppression.
     private var visibleThreads: [String] {
         var keys: [String] = []
-        guard !settings, !devicesSheet, let top = path.last else { return keys }
+        guard !settings, !devicesSheet, !insightsSheet, let top = path.last else { return keys }
         // The companion's screen shows its own chat.
         if isCompanionRoute(top.route) {
             if let key = companion.visibleKey() { keys.append(key) }
@@ -777,6 +812,7 @@ struct RootView: View {
             // The companion's screen is part of the app's main content, so everything over the app closes.
             settings = false
             devicesSheet = false
+            insightsSheet = false
             companionSettings = false
             if hosts.pairing != nil { hosts.showPairing(nil) }
             livePill.closeSheetChildren()
@@ -785,6 +821,7 @@ struct RootView: View {
         if target == .voiceSettings && companionSettings { return .handled }
         settings = false
         devicesSheet = false
+        insightsSheet = false
         companionSettings = false
         if hosts.pairing != nil { hosts.showPairing(nil) }
         return .app
@@ -811,6 +848,7 @@ struct RootView: View {
         if isCompanionHostRevoked(hostRow.view) { return }
         settings = false
         devicesSheet = false
+        insightsSheet = false
         companionSettings = false
         let roster = unifiedRoster
         // R9.4: shown as a companion (its own turn, or a crew chat reporting to it), so the tap
@@ -850,6 +888,7 @@ struct RootView: View {
         guard !hosts.loading, inbox.download != nil, let target = inbox.takeDownload(), downloadPath(target) != nil else { return }
         settings = false
         devicesSheet = false
+        insightsSheet = false
         companionSettings = false
         companionCreating = false
         hosts.showPairing(nil)
@@ -937,6 +976,7 @@ struct RootView: View {
             if let batch = SharedShareQueue.loadBatch(id: shareID) {
                 settings = false
                 devicesSheet = false
+                insightsSheet = false
                 companionSettings = false
                 companionCreating = false
                 hosts.showPairing(nil)
@@ -949,6 +989,7 @@ struct RootView: View {
             if let slug = verdeLinkSlug(url) {
                 settings = false
                 devicesSheet = false
+                insightsSheet = false
                 companionSettings = false
                 companionCreating = false
                 hosts.showPairing(nil)
@@ -996,8 +1037,8 @@ struct RootView: View {
         .onContinueUserActivity(NSUserActivityTypeBrowsingWeb) { activity in
             if let url = activity.webpageURL, !openDeepLink(url) { hosts.open(url: url) }
         }
-        // Settings and Devices show the pairing sheet over themselves.
-        .accessibleSheet(item: Binding(get: { settings || devicesSheet ? nil : hosts.pairing.map(PairingSheet.init) },
+        // Settings, Devices and Machines & Usage show pairing over themselves.
+        .accessibleSheet(item: Binding(get: { settings || devicesSheet || insightsSheet ? nil : hosts.pairing.map(PairingSheet.init) },
                              set: { hosts.showPairing($0?.id) })) { sheet in
             if let session = hosts.session(sheet.id) {
                 PairingView(model: session) { hosts.showPairing(nil) }

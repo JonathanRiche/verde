@@ -8,6 +8,7 @@
 //! workspace through the `location[directory]` query parameter.
 
 const std = @import("std");
+const headless_provider_types = @import("headless").provider_types;
 const platform_process = @import("../platform/process.zig");
 const platform_runtime = @import("platform_runtime");
 const process_env = @import("../platform/env.zig");
@@ -1926,6 +1927,9 @@ const EventStreamContext = struct {
     /// Child session id → the parent subagent call its activity streams into.
     /// Only the SSE worker touches this, so it needs no lock.
     child_subagents: std.StringHashMapUnmanaged(ChildSubagent) = .empty,
+    /// Dedup keys (`assistantMessageID:eventID`) for `session.step.ended` usage
+    /// events already forwarded to `on_usage`. Only touched by the SSE worker.
+    emitted_usage_keys: std.StringHashMapUnmanaged(void) = .empty,
     mutex: Mutex = .{},
     condition: Condition = .{},
     open_state: EventStreamOpenState = .starting,
@@ -1952,6 +1956,9 @@ const EventStreamContext = struct {
             entry.value_ptr.deinit(self.allocator);
         }
         self.child_subagents.deinit(self.allocator);
+        var usage_it = self.emitted_usage_keys.keyIterator();
+        while (usage_it.next()) |key| self.allocator.free(key.*);
+        self.emitted_usage_keys.deinit(self.allocator);
     }
 };
 
@@ -2541,7 +2548,7 @@ fn assistantMessageHasError(value: std.json.Value) bool {
 // Event stream ----------------------------------------------------------------
 
 fn startEventStream(self: *Client, allocator: std.mem.Allocator, session_id: []const u8, request: provider_types.SendPromptRequest) !?EventStreamHandle {
-    if (request.on_stream_delta == null and request.on_stream_event == null) return null;
+    if (request.on_stream_delta == null and request.on_stream_event == null and request.on_usage == null) return null;
 
     const owned_session_id = try allocator.dupe(u8, session_id);
     errdefer allocator.free(owned_session_id);
@@ -2766,13 +2773,15 @@ fn processEventStreamMessage(context: *EventStreamContext, raw_event_name: []con
         // Task children run in their own session on the same global stream.
         // They must never produce parent rows or end the parent's turn.
         if (getOptionalObjectString(properties, "sessionID")) |child_session_id| {
-            try handleChildSessionEvent(context, child_session_id, event_type, properties);
+            try handleChildSessionEvent(context, child_session_id, event_type, envelope.event_id, properties);
         }
         return;
     }
 
     if (eventTypeIs(event_type, "session.text.delta")) {
         try handleTextDelta(context, properties);
+    } else if (eventTypeIs(event_type, "session.step.ended")) {
+        try handleStepEnded(context, envelope.event_id, properties);
     } else if (eventTypeIs(event_type, "session.tool.input.started")) {
         try handleToolInputStarted(context, properties);
     } else if (eventTypeIs(event_type, "session.tool.called")) {
@@ -2883,6 +2892,7 @@ fn eventStreamReachedTerminal(context: *EventStreamContext) bool {
 
 const EventEnvelope = struct {
     event_type: []const u8,
+    event_id: ?[]const u8 = null,
     properties: std.json.Value,
 };
 
@@ -2890,9 +2900,11 @@ const EventEnvelope = struct {
 fn parseEventEnvelope(root: std.json.Value, event_name: []const u8) ?EventEnvelope {
     if (root == .object) {
         if (getOptionalObjectString(root, "type")) |root_type| {
+            const props = getObjectField(root, "data") orelse getObjectField(root, "properties") orelse root;
             return .{
                 .event_type = root_type,
-                .properties = getObjectField(root, "data") orelse getObjectField(root, "properties") orelse root,
+                .event_id = getOptionalObjectString(root, "id") orelse getOptionalObjectString(props, "id"),
+                .properties = props,
             };
         }
     }
@@ -2900,6 +2912,7 @@ fn parseEventEnvelope(root: std.json.Value, event_name: []const u8) ?EventEnvelo
     if (event_name.len == 0) return null;
     return .{
         .event_type = event_name,
+        .event_id = getOptionalObjectString(root, "id"),
         .properties = root,
     };
 }
@@ -3171,14 +3184,138 @@ const MAX_CHILD_TRANSCRIPT_OUTPUT_BYTES = 4000;
 /// append-only `transcript`. Events for sessions Verde has not linked to a
 /// running task call are dropped, so unrelated sessions on the shared stream
 /// stay out of this turn entirely.
+fn jsonFloat(value: ?std.json.Value) ?f64 {
+    const actual = value orelse return null;
+    const f: f64 = switch (actual) {
+        .integer => |number| @floatFromInt(number),
+        .float => |number| number,
+        .number_string => |text| std.fmt.parseFloat(f64, text) catch return null,
+        else => return null,
+    };
+    return if (std.math.isFinite(f)) f else null;
+}
+
+fn jsonNonNegInt(value: ?std.json.Value) ?i64 {
+    const n = jsonInteger(value) orelse return null;
+    return if (n >= 0) n else null;
+}
+
+fn jsonIsNegative(value: ?std.json.Value) bool {
+    const n = jsonInteger(value) orelse return false;
+    return n < 0;
+}
+
+/// Captures per-step token and cost usage from `session.step.ended` /
+/// `session.next.step.ended` (for both parent and linked child sessions).
+/// Dedupes by `assistantMessageID` + event `id` and folds `reasoning` into `output`.
+fn handleStepEnded(context: *EventStreamContext, event_id: ?[]const u8, properties: std.json.Value) !void {
+    const on_usage = context.request.on_usage orelse return;
+
+    const msg_id = getOptionalObjectString(properties, "assistantMessageID") orelse
+        getOptionalObjectString(properties, "messageID") orelse "";
+    const evt_id = event_id orelse getOptionalObjectString(properties, "id") orelse "";
+
+    var key_buf: [256]u8 = undefined;
+    const dedup_key: []const u8 = if (msg_id.len > 0 or evt_id.len > 0)
+        std.fmt.bufPrint(&key_buf, "{s}:{s}", .{ msg_id, evt_id }) catch ""
+    else
+        "";
+
+    if (dedup_key.len > 0) {
+        if (context.emitted_usage_keys.contains(dedup_key)) return;
+        const owned_key = try context.allocator.dupe(u8, dedup_key);
+        errdefer context.allocator.free(owned_key);
+        try context.emitted_usage_keys.put(context.allocator, owned_key, {});
+    }
+
+    var input: ?i64 = null;
+    var output: ?i64 = null;
+    var cache_read: ?i64 = null;
+    var cache_write: ?i64 = null;
+    var reasoning: ?i64 = null;
+
+    if (getObjectField(properties, "tokens")) |tokens| if (tokens == .object) {
+        input = jsonNonNegInt(getObjectField(tokens, "input"));
+        const raw_out_val = getObjectField(tokens, "output");
+        const raw_reas_val = getObjectField(tokens, "reasoning");
+        const raw_out = jsonNonNegInt(raw_out_val);
+        reasoning = jsonNonNegInt(raw_reas_val);
+        // OpenCode reports reasoning separately from output: fold it into output.
+        if (jsonIsNegative(raw_out_val) or jsonIsNegative(raw_reas_val)) {
+            output = null;
+        } else if (raw_out != null and reasoning != null) {
+            output = raw_out.? +| reasoning.?;
+        } else {
+            output = raw_out orelse reasoning;
+        }
+        if (getObjectField(tokens, "cache")) |cache| if (cache == .object) {
+            cache_read = jsonNonNegInt(getObjectField(cache, "read"));
+            cache_write = jsonNonNegInt(getObjectField(cache, "write"));
+        };
+        if (cache_read == null) cache_read = jsonNonNegInt(getObjectField(tokens, "cacheRead") orelse getObjectField(tokens, "cache_read"));
+        if (cache_write == null) cache_write = jsonNonNegInt(getObjectField(tokens, "cacheWrite") orelse getObjectField(tokens, "cache_write"));
+    };
+
+    var cost_micros: ?i64 = null;
+    var cost_basis: headless_provider_types.TurnCostBasis = .unavailable;
+    if (jsonFloat(getObjectField(properties, "cost"))) |cost_usd| {
+        if (cost_usd > 0.0) {
+            const scaled = cost_usd * 1_000_000.0;
+            if (std.math.isFinite(scaled) and scaled <= 9.0e15) {
+                const micros: i64 = @intFromFloat(@round(scaled));
+                if (micros > 0) {
+                    cost_micros = micros;
+                    cost_basis = .estimated;
+                }
+            }
+        }
+    }
+
+    if (input == null and output == null and cache_read == null and cache_write == null and cost_micros == null) return;
+
+    var model_buf: [256]u8 = undefined;
+    const model: []const u8 = blk: {
+        const mid = getOptionalObjectString(properties, "modelID") orelse getOptionalObjectString(properties, "model");
+        if (mid) |m| if (m.len > 0) {
+            if (getOptionalObjectString(properties, "providerID")) |pid| {
+                if (pid.len > 0 and std.mem.indexOfScalar(u8, m, '/') == null) {
+                    break :blk std.fmt.bufPrint(&model_buf, "{s}/{s}", .{ pid, m }) catch m;
+                }
+            }
+            break :blk m;
+        };
+        break :blk context.request.model orelse "";
+    };
+
+    on_usage(context.request.stream_context, .{
+        .mode = .add,
+        .key = dedup_key,
+        .model = model,
+        .input = input,
+        .output = output,
+        .cache_read = cache_read,
+        .cache_write = cache_write,
+        .reasoning = reasoning,
+        .cost_micros = cost_micros,
+        .currency = "USD",
+        .cost_basis = cost_basis,
+        .coverage = .all_models,
+    });
+}
+
 fn handleChildSessionEvent(
     context: *EventStreamContext,
     child_session_id: []const u8,
     event_type: []const u8,
+    event_id: ?[]const u8,
     properties: std.json.Value,
 ) !void {
     const child = context.child_subagents.getPtr(child_session_id) orelse return;
 
+    if (eventTypeIs(event_type, "session.step.ended")) {
+        try handleStepEnded(context, event_id, properties);
+        return;
+    }
     if (eventTypeIs(event_type, "session.tool.input.started")) {
         const call_id = toolCallIdOf(properties) orelse return;
         const tool_name = toolNameOf(properties) orelse return;
@@ -4764,4 +4901,76 @@ test "OpenCode event stream signals failure when worker fails before spawn" {
 
     runEventStream(&context);
     try std.testing.expectEqual(EventStreamOpenState.failed, context.open_state);
+}
+
+test "OpenCode step.ended captures usage across both spellings, dedupes, folds reasoning into output, and includes linked children" {
+    const allocator = std.testing.allocator;
+    const Capture = struct {
+        items: [4]headless_provider_types.TurnUsage = undefined,
+        count: usize = 0,
+        fn onUsage(context: ?*anyopaque, usage: headless_provider_types.TurnUsage) void {
+            const self: *@This() = @ptrCast(@alignCast(context orelse return));
+            if (self.count >= self.items.len) return;
+            self.items[self.count] = usage;
+            self.count += 1;
+        }
+    };
+    var capture: Capture = .{};
+    var ctx: EventStreamContext = .{
+        .allocator = allocator,
+        .base_url = "http://127.0.0.1:1",
+        .username = null,
+        .password = null,
+        .working_directory = null,
+        .session_id = try allocator.dupe(u8, "ses_parent"),
+        .request = .{
+            .prompt = "hi",
+            .model = "anthropic/claude-sonnet-4-5",
+            .stream_context = &capture,
+            .on_usage = Capture.onUsage,
+        },
+    };
+    defer ctx.deinit();
+
+    // Link one child session directly into child_subagents.
+    try ctx.child_subagents.put(allocator, try allocator.dupe(u8, "ses_child"), .{
+        .call_id = try allocator.dupe(u8, "call_sub_1"),
+    });
+
+    // 1. Canonical spelling `session.step.ended` with reasoning folded into output and positive cost.
+    const step1 =
+        \\{"id":"evt_1","type":"session.step.ended","data":{"sessionID":"ses_parent","assistantMessageID":"msg_1","cost":0.0125,"tokens":{"input":1000,"output":200,"reasoning":50,"cache":{"read":400,"write":100}}}}
+    ;
+    try processEventStreamMessage(&ctx, "", step1);
+    // Duplicate (same assistantMessageID + event id) must be ignored.
+    try processEventStreamMessage(&ctx, "", step1);
+
+    // 2. `session.next.step.ended` spelling on linked child session with zero cost -> unavailable.
+    const child_step =
+        \\{"id":"evt_2","type":"session.next.step.ended","data":{"sessionID":"ses_child","assistantMessageID":"msg_c1","cost":0,"tokens":{"input":300,"output":80,"reasoning":20,"cache":{"read":50,"write":0}}}}
+    ;
+    try processEventStreamMessage(&ctx, "", child_step);
+
+    // 3. Unrelated session on global SSE stream must be ignored.
+    const unrelated =
+        \\{"id":"evt_3","type":"session.next.step.ended","data":{"sessionID":"ses_stranger","assistantMessageID":"msg_x","cost":1.0,"tokens":{"input":9999,"output":9999}}}
+    ;
+    try processEventStreamMessage(&ctx, "", unrelated);
+
+    try std.testing.expectEqual(@as(usize, 2), capture.count);
+    try std.testing.expectEqual(headless_provider_types.TurnUsage.Mode.add, capture.items[0].mode);
+    try std.testing.expectEqual(@as(?i64, 1000), capture.items[0].input);
+    // output (200) + reasoning (50) = 250
+    try std.testing.expectEqual(@as(?i64, 250), capture.items[0].output);
+    try std.testing.expectEqual(@as(?i64, 50), capture.items[0].reasoning);
+    try std.testing.expectEqual(@as(?i64, 400), capture.items[0].cache_read);
+    try std.testing.expectEqual(@as(?i64, 100), capture.items[0].cache_write);
+    try std.testing.expectEqual(@as(?i64, 12_500), capture.items[0].cost_micros);
+    try std.testing.expectEqual(headless_provider_types.TurnCostBasis.estimated, capture.items[0].cost_basis);
+
+    try std.testing.expectEqual(@as(?i64, 300), capture.items[1].input);
+    try std.testing.expectEqual(@as(?i64, 100), capture.items[1].output);
+    try std.testing.expectEqual(@as(?i64, 20), capture.items[1].reasoning);
+    try std.testing.expectEqual(@as(?i64, null), capture.items[1].cost_micros);
+    try std.testing.expectEqual(headless_provider_types.TurnCostBasis.unavailable, capture.items[1].cost_basis);
 }

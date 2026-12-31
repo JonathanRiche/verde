@@ -22,6 +22,7 @@ const limited_device = @import("limited_device.zig");
 const schedules = @import("schedules.zig");
 const connect_store = @import("connect_store.zig");
 const skill_uses = @import("skill_uses.zig");
+const turn_usage = @import("turn_usage.zig");
 const transcript_apply = @import("../chat/transcript_apply.zig");
 const workspace_layout = @import("../state/workspace_layout.zig");
 const platform_runtime = @import("platform_runtime");
@@ -531,6 +532,7 @@ pub const Store = struct {
         @import("peer_intro_store.zig").initialize(conn) catch |err| return mapOpenError(err);
         @import("agent_prompt_queue.zig").initialize(conn) catch |err| return mapOpenError(err);
         schedules.initialize(conn) catch |err| return mapOpenError(err);
+        turn_usage.initialize(conn) catch |err| return mapOpenError(err);
         @import("connection_approvals.zig").initialize(conn) catch |err| return mapOpenError(err);
         if (runtime_identity) |identity| {
             connect_store.initialize(conn, identity.runtime_id, identity.instance_id) catch |err|

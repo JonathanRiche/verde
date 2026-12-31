@@ -110,7 +110,7 @@ pub const Router = struct {
 };
 
 pub fn allowedMethod(method: []const u8) bool {
-    inline for (.{ "chat.turn.start", "chat.turn.list", "chat.turn.tail", "chat.turn.cancel", "chat.turn.approve", "chat.turn.steer", "chat.followup", "chat.thread.get", "chat.thread.list", "companion.list", "workspace.list", "workspace.repository.manifest.get", "workspace.files.search", "workspace.files.list", "workspace.files.read", "workspace.directory.list", "workspace.create", "links.open", "workspace.close", "chat.subagent.open", "provider.models.list", "providers.status", "providers.usage", "chat.message.list", "chat.message.search", "chat.skill.read", "provider.slash.list", "provider.slash.run", "provider.thread.sync", "chat.shell.run", "chat.attachment.create", "chat.attachment.append", "chat.attachment.commit", "git.changes.review", "git.changes.status", "git.changes.commit_message", "git.changes.commit", "git.changes.push", "git.changes.pull_push", "git.changes.workspace", "git.changes.file_patch", "git.changes.pr_prepare", "git.changes.pr_message", "git.changes.pr_create", "git.changes.pr_status", "git.changes.pr_merge", "git.changes.pr_ready", "issue.list", "issue.view", "chat.issue.link", "chat.rewind.preview", "chat.question.list", "chat.question.answer", "companion.needs_you.list", "companion.delegation.list", "companion.delegation.upsert", "companion.delegation.delete", "companion.decision.audit.list" }) |allowed| {
+    inline for (.{ "chat.turn.start", "chat.turn.list", "chat.turn.tail", "chat.turn.cancel", "chat.turn.approve", "chat.turn.steer", "chat.followup", "chat.thread.get", "chat.thread.list", "companion.list", "workspace.list", "workspace.repository.manifest.get", "workspace.files.search", "workspace.files.list", "workspace.files.read", "workspace.directory.list", "workspace.create", "links.open", "workspace.close", "chat.subagent.open", "provider.models.list", "providers.status", "providers.usage", "host.metrics", "usage.summary", "chat.message.list", "chat.message.search", "chat.skill.read", "provider.slash.list", "provider.slash.run", "provider.thread.sync", "chat.shell.run", "chat.attachment.create", "chat.attachment.append", "chat.attachment.commit", "git.changes.review", "git.changes.status", "git.changes.commit_message", "git.changes.commit", "git.changes.push", "git.changes.pull_push", "git.changes.workspace", "git.changes.file_patch", "git.changes.pr_prepare", "git.changes.pr_message", "git.changes.pr_create", "git.changes.pr_status", "git.changes.pr_merge", "git.changes.pr_ready", "issue.list", "issue.view", "chat.issue.link", "chat.rewind.preview", "chat.question.list", "chat.question.answer", "companion.needs_you.list", "companion.delegation.list", "companion.delegation.upsert", "companion.delegation.delete", "companion.decision.audit.list" }) |allowed| {
         if (std.mem.eql(u8, method, allowed)) return true;
     }
     return false;
@@ -148,6 +148,12 @@ test "web runtime routing exposes only chat execution and repository inspection"
     try std.testing.expect(allowedMethod("chat.issue.link"));
     // Plan limits are read-only, like providers.status (runtime_read when paired).
     try std.testing.expect(allowedMethod("providers.usage"));
+    // Machine status and measured usage are read-only too. The two overviews
+    // are refused by a remote gateway unless this connection is its owner.
+    try std.testing.expect(allowedMethod("host.metrics"));
+    try std.testing.expect(allowedMethod("usage.summary"));
+    try std.testing.expect(allowedMethod("machines.overview"));
+    try std.testing.expect(allowedMethod("usage.overview"));
     try std.testing.expect(!allowedMethod("config.commit.set"));
     try std.testing.expect(!allowedMethod("access.pairing.create"));
     try std.testing.expect(!allowedMethod("workspace.repository.binding.upsert"));

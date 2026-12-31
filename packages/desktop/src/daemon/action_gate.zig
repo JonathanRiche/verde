@@ -150,7 +150,8 @@ const Tool = struct { []const u8, Use };
 /// What each may do was decided with the person who runs the project.
 const TOOLS = [_]Tool{
     // Lists, and what a chat says about itself or its own work.
-    .{ "list_hosts", .run },                             .{ "list_models", .run },
+    .{ "list_hosts", .run },                             .{ "list_machines", .run },
+    .{ "get_usage", .run },                              .{ "list_models", .run },
     .{ "list_workspaces", .run },                        .{ "list_chat_threads", .run },
     .{ "list_panes", .run },                             .{ "list_linked_chats", .run },
     .{ "list_issues", .run },                            .{ "list_schedules", .run },

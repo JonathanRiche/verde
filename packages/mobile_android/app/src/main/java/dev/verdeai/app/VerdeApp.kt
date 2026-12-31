@@ -64,6 +64,7 @@ internal object Routes {
     const val HOSTS = "hosts"
     /** Everything that needs the user, on every paired computer. */
     const val NEEDS_YOU = "needs-you"
+    const val INSIGHTS = "insights"
     /** R2.3: the Companions tab and one companion's full screen (host-qualified and legacy single-host). */
     const val COMPANIONS = "companions"
     const val COMPANION = "companion/{id}"
@@ -251,7 +252,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
         val openingCompanion = switchingToCompanionHost != null && switchingToCompanionHost == active
         val restoringThread = curThreadHost != null && curThreadHost == active
         if (!openingCompanion && !restoringThread && contentHost != active &&
-            curRoute !in setOf(Routes.HOME, Routes.HOSTS, Routes.SECURITY, Routes.BROWSER_SIGN_IN, Routes.COMPANIONS, Routes.NEEDS_YOU) && curCompanionHost != active) {
+            curRoute !in setOf(Routes.HOME, Routes.HOSTS, Routes.SECURITY, Routes.BROWSER_SIGN_IN, Routes.COMPANIONS, Routes.NEEDS_YOU, Routes.INSIGHTS) && curCompanionHost != active) {
             nav.popBackStack(Routes.HOME, inclusive = false)
         }
         if (openingCompanion) switchingToCompanionHost = null
@@ -1011,6 +1012,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
         },
         onNewTerminal = { onDevice("New terminal on which device?") { h -> workspaceOn(h)?.let { openOn(h, Routes.newTerminal(it)) } } },
         onSettings = settings,
+        onInsights = { open(Routes.INSIGHTS) },
         // Every companion across connected devices, full size, from ⋯.
         onCompanions = if (quickAccess.pins.isNotEmpty() || unifiedRoster.anySupported || unifiedRoster.entries.isNotEmpty() || unifiedRoster.anyLoading || companionState.available)
             ::openRoster else null,
@@ -1136,7 +1138,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
                     LocalCompanionMentions provides companionState.companions.orEmpty(), LocalCompanionOrigin provides companionOrigin,
                     LocalCompanionAsk provides (if (companionState.available) companion::ask else null), LocalCompanionAsked provides companionAskedChips,
                     LocalBubbleReserve provides (if (bubbleShown) BUBBLE_RESERVE else 0.dp), LocalBackVisible provides backVisible) {
-                    Graph(nav, hosts, browse, manage, signIn, devices.devices, companionsTab, companionScreen,
+                    Graph(nav, hosts, browse, manage, signIn, devices.devices, devices.networkAvailable, companionsTab, companionScreen,
                         openCitation = openCitation,
                         openMention = openMentionTarget,
                         openAgent = { agent, host -> openLinkedChat(agent.host, agent.workspace_id, agent.local_thread_id, host) },
@@ -1279,6 +1281,7 @@ internal fun HeldChatHeader(live: Boolean, content: @Composable () -> Unit) {
 @Composable
 private fun Graph(nav: NavHostController, hosts: HostsModel, browse: BrowseModel, manage: ManageModel, signIn: SignInModel,
     devices: List<DeviceProjection>,
+    networkAvailable: Boolean,
     companionsTab: @Composable () -> Unit, companionScreen: @Composable (String?, String) -> Unit,
     openCitation: (String?, String, FileCitation) -> Unit,
     openMention: (MentionRef, String?) -> Unit,
@@ -1339,7 +1342,26 @@ private fun Graph(nav: NavHostController, hosts: HostsModel, browse: BrowseModel
                 onLink = { signIn.open(SignInOpen(link = it)) }, onRetry = { signIn.refresh(id) }, onBack = back)
         }
         composable(Routes.SECURITY) {
-            LocalAppLockControls.current?.let { SecuritySettingsScreen(it.model, it.auth, onHosts = showHosts, onBack = back) }
+            LocalAppLockControls.current?.let {
+                SecuritySettingsScreen(
+                    it.model,
+                    it.auth,
+                    onHosts = showHosts,
+                    onInsights = { nav.navigate(Routes.INSIGHTS) { launchSingleTop = true } },
+                    onBack = back,
+                )
+            }
+        }
+        composable(Routes.INSIGHTS) {
+            InsightsRoute(
+                hosts = hosts,
+                networkAvailable = networkAvailable,
+                onOpenChats = { hostId ->
+                    hosts.select(hostId) { nav.popBackStack(Routes.HOME, inclusive = false) }
+                },
+                onManageDevices = showHosts,
+                onBack = back,
+            )
         }
         composable(Routes.WORKSPACE) { entry ->
             val ws = entry.arguments?.getString("ws").orEmpty()

@@ -41,6 +41,14 @@ A Verde companion running on machine **A** (the origin daemon) can discover mach
 
 Remote `send_chat_message` reads the chat's settings on B first and sends its access level along. If B can't read the chat, nothing is sent, because B would run a message without a level with full access. What a supervised companion sends without the user's yes carries `_held_to_supervised: true`: B runs it supervised, whatever level the chat has by the time it goes out. The mark can only lower what a message gets there. A asks B with `core.capabilities` before each such message, also before it sends one again. If B doesn't advertise `chat.held_supervised.v1`, nothing is sent: the call fails with `not_supported_on_host` and "Update Verde on ...", or the waiting task ends as failed with that text. It resolves the working directory on B from B's workspace/repository binding and rejects A-local `project_path` values.
 
+### Fleet observability tools (`list_machines`, `get_usage`)
+
+`list_machines` and `get_usage` are read-only MCP tools backed by the local daemon's `machines.overview` and `usage.overview` fleet RPCs (`fleet.overview.v1`). Their optional `host` input filters fleet results rather than forwarding a single remote tool call:
+
+- Ordinary agents (without a verified companion `caller_token`) see only this machine (`restricted: true`).
+- Verified companions see this machine plus paired hosts permitted by their `host_access` policy; machine A fans out per-host `host.metrics`, `usage.summary`, and `providers.usage` (`runtime:read`) over the shared non-blocking router lane.
+- See [Machines & Usage](machines-and-usage.md) for full contract, coverage, and accounting rules.
+
 ### Tools NOT host-qualified
 
 The following tools require the destination's desktop UI or have no paired RPC and remain local-only with unchanged schemas: `list_panes`, `close_pane`, `add_workspace_tab`, `present_chat`, `queue_chat_followup`, `get_chat_draft`, `set_chat_draft`, `create_schedule`, `update_schedule`, `delete_schedule`, `run_schedule`, all terminal surface tools, all browser tools, all process/lease tools, and `pair_runtime` / `runtime_pair_status`.

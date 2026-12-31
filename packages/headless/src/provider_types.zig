@@ -443,6 +443,35 @@ pub const StreamEvent = union(enum) {
 /// The access a chat has, as saved. Unknown counts as supervised.
 pub const ChatAccess = enum { full_access, supervised, unknown };
 
+pub const TurnCostBasis = enum {
+    reported,
+    estimated,
+    unavailable,
+};
+
+pub const TurnUsage = struct {
+    pub const Mode = enum { add, turn_total, session_total };
+    pub const Coverage = enum { all_models, main_only };
+
+    mode: Mode,
+    /// Dedup key inside one run (message or step id); empty when none.
+    key: []const u8 = "",
+    model: []const u8 = "",
+    /// Uncached prompt tokens.
+    input: ?i64 = null,
+    /// Output tokens (includes reasoning tokens when both are reported).
+    output: ?i64 = null,
+    cache_read: ?i64 = null,
+    cache_write: ?i64 = null,
+    /// Reasoning tokens (subset of `output`, informational).
+    reasoning: ?i64 = null,
+    /// Cost in micro-units of `currency` (e.g. 1_000_000 = $1.00 USD).
+    cost_micros: ?i64 = null,
+    currency: []const u8 = "USD",
+    cost_basis: TurnCostBasis = .unavailable,
+    coverage: Coverage = .all_models,
+};
+
 pub const SendPromptRequest = struct {
     mid_task_reply: bool = false,
     /// Canonical workspace roots, resolved by the execution runtime.
@@ -484,6 +513,8 @@ pub const SendPromptRequest = struct {
     /// Optional provider-reported input token count for this turn, used by
     /// companion prompt tiering to detect silent context compaction.
     on_input_tokens: ?*const fn (?*anyopaque, i64) void = null,
+    /// Optional per-turn or per-step measured usage for the durable usage ledger.
+    on_usage: ?*const fn (?*anyopaque, TurnUsage) void = null,
     on_failure: ?*const fn (?*anyopaque, []const u8) void = null,
     on_should_stop: ?*const fn (?*anyopaque) bool = null,
     /// True when `on_should_stop` is a user's Stop, not a turn that is

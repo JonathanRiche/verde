@@ -186,9 +186,10 @@ const STATIC_COMMANDS = [_]Command{
     .{ .id = "app.navigate_forward", .title = "Go forward", .keywords = "next history navigate recent chat workspace mouse", .section = .app, .keybind = .navigate_forward, .run = runNavigateForward, .enabled = canNavigateForward },
     .{ .id = "app.history", .title = "History: This workspace", .keywords = "saved chats threads search recent", .section = .app, .run = runHistoryThisWorkspace, .enabled = hasProjects, .keeps_open = true },
     .{ .id = "app.settings", .title = "Open settings", .keywords = "preferences config options", .section = .app, .keybind = .settings, .run = runSettings },
-    .{ .id = "app.machines", .title = "Open Machines settings", .keywords = "connections paired devices remote access runtimes phone pair", .section = .app, .run = runShowMachines },
+    .{ .id = "app.machines", .title = "Open Machines & Usage", .keywords = "machines status cpu memory disk agents fleet monitor dashboard hosts", .section = .app, .run = runShowMachines },
+    .{ .id = "app.machines_settings", .title = "Open Machines settings", .keywords = "connections paired devices remote access runtimes phone pair", .section = .app, .run = runOpenMachinesSettings },
     .{ .id = "app.restart_background_service", .title = "Restart background service now (ends running terminals and turns)", .keywords = "daemon update upgrade new features restart session service", .section = .app, .run = runRestartBackgroundService, .enabled = backgroundServiceRestartAvailable },
-    .{ .id = "app.usage", .title = "Show usage", .keywords = "plan limits quota rate reset credits claude codex providers", .section = .app, .run = runShowUsage },
+    .{ .id = "app.usage", .title = "Show usage", .keywords = "plan limits quota rate reset credits tokens cost spend claude codex providers", .section = .app, .run = runShowUsage },
     .{ .id = "app.report_bug", .title = "Report a bug\u{2026}", .keywords = "issue feedback problem crash logs triage github support diagnose", .section = .app, .run = runReportBug },
     .{ .id = "app.sidebar", .title = "Toggle sidebar", .keywords = "rail collapse", .section = .app, .keybind = .toggle_sidebar, .run = runToggleSidebar },
 };
@@ -2133,12 +2134,16 @@ fn runRestartBackgroundService(state: *runtime.AppState) void {
 
 /// Settings > Machines: paired devices, remote access, and remote runtimes.
 fn runShowMachines(state: *runtime.AppState) void {
+    state.openInsights(.machines);
+}
+
+fn runOpenMachinesSettings(state: *runtime.AppState) void {
     state.openSettingsToCategory(.connections);
 }
 
-/// Settings > Usage: every provider's plan limits at once.
+/// Every account's plan limits, tokens, and cost across machines.
 fn runShowUsage(state: *runtime.AppState) void {
-    state.openSettingsToCategory(.usage);
+    state.openInsights(.usage);
 }
 
 fn runReportBug(state: *runtime.AppState) void {
@@ -4083,7 +4088,7 @@ test "sidebar review filters preserve pins and separate reading from review" {
     try std.testing.expectEqual(@as(usize, 0), result_count);
 }
 
-test "searching command palette for connections or machines opens Machines settings" {
+test "searching command palette for connections or machines offers the page and Machines settings" {
     const storage_mod = @import("../state/storage.zig");
     const settings_controller = @import("../state/settings_controller.zig");
     const allocator = std.testing.allocator;
@@ -4103,7 +4108,7 @@ test "searching command palette for connections or machines opens Machines setti
 
     var machines_index: ?usize = null;
     for (STATIC_COMMANDS, 0..) |command, index| {
-        if (std.mem.eql(u8, command.id, "app.machines")) {
+        if (std.mem.eql(u8, command.id, "app.machines_settings")) {
             machines_index = index;
             break;
         }
@@ -4131,6 +4136,16 @@ test "searching command palette for connections or machines opens Machines setti
     try std.testing.expect(state.settings_controller.modal_visible);
     try std.testing.expectEqual(settings_controller.Category.connections, state.settings_controller.active_category);
     settings_controller.cancelSettingsModal(&state);
+    state.settings_controller.modal_visible = false;
+
+    // The plain commands open the page on their own section instead.
+    try std.testing.expectEqual(RunStaticCommandResult.ran, runStaticCommandById(&state, "app.machines"));
+    try std.testing.expect(state.insights.open);
+    try std.testing.expectEqual(.machines, state.insights.active_tab);
+    try std.testing.expect(!state.settings_controller.modal_visible);
+    try std.testing.expectEqual(RunStaticCommandResult.ran, runStaticCommandById(&state, "app.usage"));
+    try std.testing.expect(state.insights.open);
+    try std.testing.expectEqual(.usage, state.insights.active_tab);
     result_count = 0;
 }
 

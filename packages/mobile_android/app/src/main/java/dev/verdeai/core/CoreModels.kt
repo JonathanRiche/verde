@@ -2526,6 +2526,21 @@ data class EventScheduleRun(
 ) : Event()
 
 @Serializable
+@SerialName("insights_refresh")
+data class EventInsightsRefresh(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `parts`: String = "all",
+    val `range`: String? = null,
+    val `provider`: String? = null,
+    val `model`: String? = null,
+    val `tz_offset_min`: Long? = null,
+    val `refresh`: Boolean = false,
+) : Event()
+
+@Serializable
 @SerialName("push_received")
 data class EventPushReceived(
     val `api_version`: Long = 1,
@@ -4906,6 +4921,288 @@ data class SchedulesQuery(
     val `api_version`: Long,
     val `revision`: String,
     val `data`: SchedulesView?,
+    val `error`: LocalError?,
+)
+
+@Serializable
+data class InsightsCpuMetrics(
+    val `used_percent`: Double,
+    val `cores`: Long,
+)
+
+@Serializable
+data class InsightsMemoryMetrics(
+    val `used_bytes`: ULong,
+    val `total_bytes`: ULong,
+    val `available_bytes`: ULong? = null,
+    val `limited`: Boolean = false,
+)
+
+@Serializable
+data class InsightsDiskMetrics(
+    val `id`: String,
+    val `label`: String,
+    val `available_bytes`: ULong,
+    val `total_bytes`: ULong,
+)
+
+@Serializable
+data class InsightsAgentCounts(
+    val `working`: Long = 0,
+    val `waiting`: Long = 0,
+    val `queued`: Long = 0,
+    val `terminal_known`: Boolean = true,
+)
+
+@Serializable
+data class InsightsHostMetrics(
+    val `runtime_id`: String,
+    val `sampled_at_ms`: Long,
+    val `os`: String,
+    val `arch`: String,
+    val `server_version`: String = "",
+    val `cpu`: InsightsCpuMetrics? = null,
+    val `memory`: InsightsMemoryMetrics? = null,
+    val `disks`: List<InsightsDiskMetrics> = emptyList(),
+    val `agents`: InsightsAgentCounts = InsightsAgentCounts(`working` = 0, `waiting` = 0, `queued` = 0, `terminal_known` = true),
+)
+
+@Serializable
+data class InsightsCostAmount(
+    val `basis`: String,
+    val `currency`: String,
+    val `micros`: Long,
+)
+
+@Serializable
+data class InsightsUsageTotals(
+    val `turns`: ULong = 0uL,
+    val `turns_measured`: ULong = 0uL,
+    val `turns_partial`: ULong = 0uL,
+    val `turns_with_cost`: ULong = 0uL,
+    val `input`: ULong = 0uL,
+    val `output`: ULong = 0uL,
+    val `cache_read`: ULong = 0uL,
+    val `cache_write`: ULong = 0uL,
+    val `reasoning`: ULong = 0uL,
+    val `cost`: List<InsightsCostAmount> = emptyList(),
+)
+
+@Serializable
+data class InsightsModelUsageRow(
+    val `provider`: String,
+    val `model`: String,
+    val `totals`: InsightsUsageTotals = InsightsUsageTotals(`turns` = 0uL, `turns_measured` = 0uL, `turns_partial` = 0uL, `turns_with_cost` = 0uL, `input` = 0uL, `output` = 0uL, `cache_read` = 0uL, `cache_write` = 0uL, `reasoning` = 0uL, `cost` = emptyList()),
+)
+
+@Serializable
+data class InsightsUsageSeriesPoint(
+    val `start_ms`: Long,
+    val `provider`: String,
+    val `tokens`: ULong = 0uL,
+    val `cost_estimated_micros`: Long = 0,
+    val `cost_reported_micros`: Long = 0,
+)
+
+@Serializable
+data class InsightsUsageSummary(
+    val `runtime_id`: String,
+    val `generated_at_ms`: Long,
+    val `since_ms`: Long,
+    val `from_ms`: Long? = null,
+    val `to_ms`: Long,
+    val `totals`: InsightsUsageTotals = InsightsUsageTotals(`turns` = 0uL, `turns_measured` = 0uL, `turns_partial` = 0uL, `turns_with_cost` = 0uL, `input` = 0uL, `output` = 0uL, `cache_read` = 0uL, `cache_write` = 0uL, `reasoning` = 0uL, `cost` = emptyList()),
+    val `models`: List<InsightsModelUsageRow> = emptyList(),
+    val `series`: List<InsightsUsageSeriesPoint> = emptyList(),
+)
+
+@Serializable
+data class InsightsUsageWindow(
+    val `id`: String,
+    val `label`: String,
+    val `used_percent`: Double? = null,
+    val `resets_at_ms`: Long? = null,
+    val `window_minutes`: Long? = null,
+    val `severity`: String? = null,
+    val `active`: Boolean = false,
+    val `elapsed_percent`: Double? = null,
+    val `pace`: String? = null,
+)
+
+@Serializable
+data class InsightsUsageCredits(
+    val `label`: String,
+    val `enabled`: Boolean? = null,
+    val `used`: Double? = null,
+    val `limit`: Double? = null,
+    val `balance`: Double? = null,
+    val `currency`: String? = null,
+    val `used_percent`: Double? = null,
+    val `unlimited`: Boolean = false,
+    val `note`: String? = null,
+)
+
+@Serializable
+data class InsightsProviderUsage(
+    val `provider`: String,
+    val `label`: String,
+    val `status`: String,
+    val `message`: String? = null,
+    val `plan`: String? = null,
+    val `windows`: List<InsightsUsageWindow> = emptyList(),
+    val `credits`: InsightsUsageCredits? = null,
+    val `fetched_at_ms`: Long = 0,
+    val `stale`: Boolean = false,
+    val `account_key`: String? = null,
+)
+
+@Serializable
+data class InsightsSupported(
+    val `metrics`: Boolean = false,
+    val `limits`: Boolean = false,
+    val `measured`: Boolean = false,
+)
+
+@Serializable
+data class InsightsView(
+    val `supported`: InsightsSupported = InsightsSupported(`metrics` = false, `limits` = false, `measured` = false),
+    val `can_read`: Boolean = false,
+    val `metrics`: InsightsHostMetrics? = null,
+    val `metrics_fetched_at_ms`: Long = 0,
+    val `metrics_stale`: Boolean = false,
+    val `metrics_pending`: Boolean = false,
+    val `metrics_failure`: LocalError? = null,
+    val `limits`: List<InsightsProviderUsage> = emptyList(),
+    val `limits_fetched_at_ms`: Long = 0,
+    val `limits_stale`: Boolean = false,
+    val `limits_pending`: Boolean = false,
+    val `limits_failure`: LocalError? = null,
+    val `measured`: InsightsUsageSummary? = null,
+    val `measured_fetched_at_ms`: Long = 0,
+    val `measured_stale`: Boolean = false,
+    val `measured_pending`: Boolean = false,
+    val `measured_failure`: LocalError? = null,
+    val `measured_range`: String = "7d",
+    val `measured_provider`: String? = null,
+    val `measured_model`: String? = null,
+)
+
+@Serializable
+data class InsightsQuery(
+    val `api_version`: Long,
+    val `revision`: String,
+    val `data`: InsightsView?,
+    val `error`: LocalError?,
+)
+
+@Serializable
+data class InsightsMergeHost(
+    val `runtime_id`: String? = null,
+    val `profile_id`: String? = null,
+    val `label`: String,
+    val `local`: Boolean = false,
+    val `limits_state`: String = "ok",
+    val `limits_message`: String? = null,
+    val `limits_pending`: Boolean = false,
+    val `limits_stale`: Boolean = false,
+    val `limits_fetched_at_ms`: Long = 0,
+    val `limits`: List<InsightsProviderUsage> = emptyList(),
+    val `measured_state`: String = "ok",
+    val `measured_message`: String? = null,
+    val `measured_pending`: Boolean = false,
+    val `measured_stale`: Boolean = false,
+    val `measured`: InsightsUsageSummary? = null,
+    val `last_ok_ms`: Long? = null,
+)
+
+@Serializable
+data class InsightsMergeRequest(
+    val `utility`: String = "insights_merge",
+    val `now_ms`: Long,
+    val `range`: String = "7d",
+    val `provider`: String? = null,
+    val `model`: String? = null,
+    val `restricted`: Boolean = false,
+    val `hosts`: List<InsightsMergeHost> = emptyList(),
+)
+
+@Serializable
+data class InsightsMergedAccountLimit(
+    val `account_id`: String,
+    val `provider`: String,
+    val `label`: String,
+    val `status`: String,
+    val `message`: String? = null,
+    val `plan`: String? = null,
+    val `windows`: List<InsightsUsageWindow> = emptyList(),
+    val `credits`: InsightsUsageCredits? = null,
+    val `fetched_at_ms`: Long = 0,
+    val `stale`: Boolean = false,
+    val `shared_uncertain`: Boolean = false,
+    val `machines`: List<String> = emptyList(),
+    val `machine_labels`: List<String> = emptyList(),
+)
+
+@Serializable
+data class InsightsProviderUsageRow(
+    val `provider`: String,
+    val `totals`: InsightsUsageTotals = InsightsUsageTotals(`turns` = 0uL, `turns_measured` = 0uL, `turns_partial` = 0uL, `turns_with_cost` = 0uL, `input` = 0uL, `output` = 0uL, `cache_read` = 0uL, `cache_write` = 0uL, `reasoning` = 0uL, `cost` = emptyList()),
+)
+
+@Serializable
+data class InsightsMachineUsageRow(
+    val `runtime_id`: String,
+    val `label`: String,
+    val `local`: Boolean = false,
+    val `totals`: InsightsUsageTotals = InsightsUsageTotals(`turns` = 0uL, `turns_measured` = 0uL, `turns_partial` = 0uL, `turns_with_cost` = 0uL, `input` = 0uL, `output` = 0uL, `cache_read` = 0uL, `cache_write` = 0uL, `reasoning` = 0uL, `cost` = emptyList()),
+)
+
+@Serializable
+data class InsightsMeasuredOverview(
+    val `since_ms`: Long = 0,
+    val `from_ms`: Long? = null,
+    val `to_ms`: Long = 0,
+    val `hosts_reporting`: Long = 0,
+    val `hosts_total`: Long = 0,
+    val `totals`: InsightsUsageTotals = InsightsUsageTotals(`turns` = 0uL, `turns_measured` = 0uL, `turns_partial` = 0uL, `turns_with_cost` = 0uL, `input` = 0uL, `output` = 0uL, `cache_read` = 0uL, `cache_write` = 0uL, `reasoning` = 0uL, `cost` = emptyList()),
+    val `by_provider`: List<InsightsProviderUsageRow> = emptyList(),
+    val `by_model`: List<InsightsModelUsageRow> = emptyList(),
+    val `by_machine`: List<InsightsMachineUsageRow> = emptyList(),
+    val `series`: List<InsightsUsageSeriesPoint> = emptyList(),
+)
+
+@Serializable
+data class InsightsUsageHostStatus(
+    val `runtime_id`: String? = null,
+    val `profile_id`: String? = null,
+    val `label`: String,
+    val `local`: Boolean = false,
+    val `limits_state`: String,
+    val `limits_message`: String? = null,
+    val `limits_pending`: Boolean = false,
+    val `limits_stale`: Boolean = false,
+    val `measured_state`: String,
+    val `measured_message`: String? = null,
+    val `measured_pending`: Boolean = false,
+    val `measured_stale`: Boolean = false,
+    val `last_ok_ms`: Long? = null,
+)
+
+@Serializable
+data class InsightsUsageOverview(
+    val `generated_at_ms`: Long,
+    val `restricted`: Boolean = false,
+    val `range`: String = "7d",
+    val `hosts`: List<InsightsUsageHostStatus> = emptyList(),
+    val `limits`: List<InsightsMergedAccountLimit> = emptyList(),
+    val `measured`: InsightsMeasuredOverview = InsightsMeasuredOverview(`since_ms` = 0, `from_ms` = null, `to_ms` = 0, `hosts_reporting` = 0, `hosts_total` = 0, `totals` = InsightsUsageTotals(`turns` = 0uL, `turns_measured` = 0uL, `turns_partial` = 0uL, `turns_with_cost` = 0uL, `input` = 0uL, `output` = 0uL, `cache_read` = 0uL, `cache_write` = 0uL, `reasoning` = 0uL, `cost` = emptyList()), `by_provider` = emptyList(), `by_model` = emptyList(), `by_machine` = emptyList(), `series` = emptyList()),
+)
+
+@Serializable
+data class InsightsMergeQuery(
+    val `api_version`: Long,
+    val `revision`: String,
+    val `data`: InsightsUsageOverview?,
     val `error`: LocalError?,
 )
 

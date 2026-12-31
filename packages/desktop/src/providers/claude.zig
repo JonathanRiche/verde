@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const headless_provider_types = @import("headless").provider_types;
 const agent_origin = @import("../platform/agent_origin.zig");
 const provider_diagnostics = @import("diagnostics.zig");
 const platform_process = @import("../platform/process.zig");
@@ -784,6 +785,13 @@ pub const Client = struct {
             parsed.deinit();
             return;
         }
+        if (std.mem.eql(u8, kind, "usage")) {
+            if (stream_request) |request| {
+                emitBridgeUsageEvent(parsed.value, request);
+            }
+            parsed.deinit();
+            return;
+        }
         if (std.mem.eql(u8, kind, "approval_request")) {
             if (stream_request) |request| {
                 if (request.on_approval_request) |on_approval_request| {
@@ -1207,6 +1215,124 @@ fn getOptionalObjectInt(value: std.json.Value, field: []const u8) ?i64 {
     };
 }
 
+fn getOptionalNonNegInt(value: std.json.Value, field: []const u8) ?i64 {
+    const field_value = getObjectField(value, field) orelse return null;
+    const raw: i64 = switch (field_value) {
+        .integer => |int| int,
+        .float => |float| if (std.math.isFinite(float) and float >= 0 and float < 9.0e15) @intFromFloat(@round(float)) else return null,
+        else => return null,
+    };
+    return if (raw >= 0) raw else null;
+}
+
+fn getOptionalUsdMicros(value: std.json.Value, field: []const u8) ?i64 {
+    const field_value = getObjectField(value, field) orelse return null;
+    const usd: f64 = switch (field_value) {
+        .integer => |int| @floatFromInt(int),
+        .float => |float| float,
+        else => return null,
+    };
+    if (!std.math.isFinite(usd) or usd < 0.0) return null;
+    const scaled = usd * 1_000_000.0;
+    if (!std.math.isFinite(scaled) or scaled > 9.0e15) return null;
+    return @intFromFloat(@round(scaled));
+}
+
+fn parseCostBasis(raw: ?[]const u8) headless_provider_types.TurnCostBasis {
+    const text = raw orelse return .unavailable;
+    if (std.mem.eql(u8, text, "reported")) return .reported;
+    if (std.mem.eql(u8, text, "estimated")) return .estimated;
+    return .unavailable;
+}
+
+fn emitBridgeUsageEvent(root: std.json.Value, request: provider_types.SendPromptRequest) void {
+    const on_usage = request.on_usage orelse return;
+    const seq = getOptionalObjectInt(root, "seq") orelse 1;
+    const session_last_modified_ms = getOptionalObjectInt(root, "session_last_modified_ms");
+
+    var key_buf: [96]u8 = undefined;
+    const key: []const u8 = if (session_last_modified_ms) |lm| blk: {
+        if (lm > 0) break :blk std.fmt.bufPrint(&key_buf, "claude:{d};lm={d}", .{ seq, lm }) catch "claude";
+        break :blk std.fmt.bufPrint(&key_buf, "claude:{d}", .{seq}) catch "claude";
+    } else std.fmt.bufPrint(&key_buf, "claude:{d}", .{seq}) catch "claude";
+
+    const cost_basis = parseCostBasis(getOptionalObjectString(root, "cost_basis"));
+    const total_cost_micros = getOptionalUsdMicros(root, "total_cost_usd");
+    const has_model_usage = getOptionalObjectBool(root, "has_model_usage") orelse false;
+
+    var single_model_name: ?[]const u8 = null;
+    var emitted_model_count: usize = 0;
+
+    if (getObjectField(root, "models")) |models_val| if (models_val == .array) {
+        const count = models_val.array.items.len;
+        for (models_val.array.items) |entry| {
+            if (entry != .object) continue;
+            const model_name = getOptionalObjectString(entry, "model") orelse "";
+            if (count == 1 and model_name.len > 0) single_model_name = model_name;
+            const model_cost = getOptionalUsdMicros(entry, "cost_usd") orelse
+                (if (count == 1) total_cost_micros else null);
+            const eff_basis: headless_provider_types.TurnCostBasis = if (cost_basis == .unavailable or model_cost == null or model_cost.? <= 0)
+                .unavailable
+            else
+                cost_basis;
+            on_usage(request.stream_context, .{
+                .mode = .session_total,
+                .key = key,
+                .model = model_name,
+                .input = getOptionalNonNegInt(entry, "input_tokens"),
+                .output = getOptionalNonNegInt(entry, "output_tokens"),
+                .cache_read = getOptionalNonNegInt(entry, "cache_read_tokens"),
+                .cache_write = getOptionalNonNegInt(entry, "cache_write_tokens"),
+                .cost_micros = if (eff_basis == .unavailable) null else model_cost,
+                .currency = "USD",
+                .cost_basis = eff_basis,
+                .coverage = .all_models,
+            });
+            emitted_model_count += 1;
+        }
+    };
+
+    // An empty `modelUsage: {}` (e.g. crash result) still emits an all-zero
+    // `.session_total` marker so the accumulator preserves any prior baseline.
+    if (emitted_model_count == 0 and has_model_usage) {
+        on_usage(request.stream_context, .{
+            .mode = .session_total,
+            .key = key,
+            .model = request.model orelse "",
+            .input = 0,
+            .output = 0,
+            .cache_read = 0,
+            .cache_write = 0,
+            .cost_micros = 0,
+            .currency = "USD",
+            .cost_basis = .unavailable,
+            .coverage = .all_models,
+        });
+    }
+
+    if (getObjectField(root, "turn_usage")) |tu| if (tu == .object) {
+        const input = getOptionalNonNegInt(tu, "input_tokens");
+        const output = getOptionalNonNegInt(tu, "output_tokens");
+        const cache_read = getOptionalNonNegInt(tu, "cache_read_tokens");
+        const cache_write = getOptionalNonNegInt(tu, "cache_write_tokens");
+        if (input != null or output != null or cache_read != null or cache_write != null) {
+            on_usage(request.stream_context, .{
+                .mode = .turn_total,
+                .key = key,
+                .model = single_model_name orelse (request.model orelse ""),
+                .input = input,
+                .output = output,
+                .cache_read = cache_read,
+                .cache_write = cache_write,
+                .cost_micros = null,
+                .currency = "USD",
+                .cost_basis = .unavailable,
+                .coverage = .main_only,
+            });
+        }
+    };
+}
+
 fn bridgeToolCallKind(value: []const u8) provider_types.ToolCallKind {
     if (std.mem.eql(u8, value, "mcp")) return .mcp;
     if (std.mem.eql(u8, value, "subagent")) return .subagent;
@@ -1596,4 +1722,57 @@ test "approvalDetails marks sub-agent origin from agent_id" {
     const details = try approvalDetails(arena, parsed);
     try std.testing.expectEqual(provider_types.ApprovalOrigin.sub_agent, details.from);
     try std.testing.expectEqualStrings("npm test", details.command.?);
+}
+
+test "Claude bridge usage event forwards per-model session_total, lastModified key, and main_only fallback" {
+    const Capture = struct {
+        items: [4]headless_provider_types.TurnUsage = undefined,
+        keys: [4][96]u8 = undefined,
+        key_lens: [4]usize = @splat(0),
+        count: usize = 0,
+
+        fn onUsage(context: ?*anyopaque, usage: headless_provider_types.TurnUsage) void {
+            const self: *@This() = @ptrCast(@alignCast(context orelse return));
+            if (self.count >= self.items.len) return;
+            const idx = self.count;
+            self.items[idx] = usage;
+            const klen = @min(self.keys[idx].len, usage.key.len);
+            @memcpy(self.keys[idx][0..klen], usage.key[0..klen]);
+            self.key_lens[idx] = klen;
+            self.count += 1;
+        }
+    };
+
+    const payload =
+        \\{"type":"usage","seq":2,"has_model_usage":true,"total_cost_usd":0.055,"cost_basis":"estimated","session_last_modified_ms":1700000005000,
+        \\"models":[{"model":"claude-opus-5-6","input_tokens":1000,"output_tokens":200,"cache_read_tokens":500,"cache_write_tokens":100,"cost_usd":0.05},
+        \\{"model":"claude-haiku-4-5","input_tokens":300,"output_tokens":50,"cost_usd":0.005}],
+        \\"turn_usage":{"input_tokens":400,"output_tokens":80,"cache_read_tokens":100,"cache_write_tokens":0}}
+    ;
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, payload, .{});
+    defer parsed.deinit();
+
+    var capture: Capture = .{};
+    emitBridgeUsageEvent(parsed.value, .{
+        .prompt = "",
+        .stream_context = &capture,
+        .on_usage = Capture.onUsage,
+    });
+
+    try std.testing.expectEqual(@as(usize, 3), capture.count);
+    try std.testing.expectEqual(headless_provider_types.TurnUsage.Mode.session_total, capture.items[0].mode);
+    try std.testing.expectEqualStrings("claude:2;lm=1700000005000", capture.keys[0][0..capture.key_lens[0]]);
+    try std.testing.expectEqualStrings("claude-opus-5-6", capture.items[0].model);
+    try std.testing.expectEqual(@as(?i64, 1000), capture.items[0].input);
+    try std.testing.expectEqual(@as(?i64, 50_000), capture.items[0].cost_micros);
+    try std.testing.expectEqual(headless_provider_types.TurnCostBasis.estimated, capture.items[0].cost_basis);
+
+    try std.testing.expectEqual(headless_provider_types.TurnUsage.Mode.session_total, capture.items[1].mode);
+    try std.testing.expectEqualStrings("claude-haiku-4-5", capture.items[1].model);
+    try std.testing.expectEqual(@as(?i64, 5_000), capture.items[1].cost_micros);
+
+    try std.testing.expectEqual(headless_provider_types.TurnUsage.Mode.turn_total, capture.items[2].mode);
+    try std.testing.expectEqual(headless_provider_types.TurnUsage.Coverage.main_only, capture.items[2].coverage);
+    try std.testing.expectEqual(@as(?i64, 400), capture.items[2].input);
+    try std.testing.expectEqual(headless_provider_types.TurnCostBasis.unavailable, capture.items[2].cost_basis);
 }

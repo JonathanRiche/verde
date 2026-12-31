@@ -399,6 +399,8 @@ pub const METHOD_PROVIDERS_USAGE: []const u8 = "providers.usage";
 /// joined rather than repeated.
 pub const UsageRequest = struct {
     refresh: bool = false,
+    /// Optional bounded wait budget in milliseconds; ignored by older hosts.
+    wait_ms: ?u32 = null,
 };
 
 /// Per-provider outcome. A string on the wire so an older client tolerates a
@@ -432,6 +434,10 @@ pub const UsageWindow = struct {
     severity: ?[]const u8 = null,
     /// The provider's headline window, if it picks one.
     active: bool = false,
+    /// Share of the window elapsed at generation time (0-100), when known.
+    elapsed_percent: ?f64 = null,
+    /// Pace indicator (`on_pace`, `ahead`, `under`, `just_started`, `reset_due`).
+    pace: ?[]const u8 = null,
 };
 
 /// Extra usage / credits, only when the provider exposes them.
@@ -465,6 +471,8 @@ pub const ProviderUsage = struct {
     /// True when a refresh failed or timed out and these are the last good
     /// numbers.
     stale: bool = false,
+    /// Opaque hashed account key used to merge shared accounts across hosts.
+    account_key: ?[]const u8 = null,
 };
 
 pub const UsageResult = struct {
