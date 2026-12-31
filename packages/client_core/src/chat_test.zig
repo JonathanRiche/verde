@@ -5647,6 +5647,43 @@ test "chat find follows next_cursor across capped pages, clears on focus switch,
     try expect(p.get(view, "find") == .null);
 }
 
+test "chat find window success and failure preserve turn reliability errors" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    {
+        var tx = try h.Transaction.init(&f.host);
+        defer tx.deinit();
+        tx.state.rpc.runtime_capabilities = &.{@import("headless").protocol.CHAT_MESSAGE_SEARCH_CAPABILITY};
+        tx.state.chat.threads[0].@"error" = .{ .domain = "chat", .code = "reply_save_failed", .message = "Reply could not be saved.", .retryable = true };
+        _ = try tx.commit(&f.host, f.a());
+    }
+    _ = try f.intent("chat_find_query", .{ .query = "needle" });
+    try fireFindTimer(&f);
+    try f.reply("chat.message.search", .{
+        .matches = .{
+            .{ .message_id = "hit-1", .sort_index = 10, .match_count = 1 },
+            .{ .message_id = "hit-2", .sort_index = 250, .match_count = 1 },
+        },
+        .total_occurrences = 2,
+        .capped = false,
+    });
+    // 1) Successful centered window load preserves reply_save_failed.
+    try f.reply("chat.message.list", .{
+        .messages = .{.{ .message_id = "hit-2", .sort_index = 250, .role = "assistant", .author = "Agent", .body = "needle" }},
+        .older_cursor = "b:250",
+        .newer_cursor = "f:250",
+    });
+    var view = p.get(try f.query("thread"), "data");
+    try eql("reply_save_failed", p.s(p.get(view, "error"), "code"));
+
+    // 2) Failed history window RPC also preserves reply_save_failed (does not overwrite with could_not_load_history).
+    _ = try f.intent("chat_find_step", .{ .direction = "older" });
+    _ = try f.response("chat.message.list", .null, .{ .code = "store_unavailable", .message = "busy" });
+    view = p.get(try f.query("thread"), "data");
+    try eql("reply_save_failed", p.s(p.get(view, "error"), "code"));
+}
+
 fn fireFindTimer(f: *Fixture) !void {
     f.now += 200;
     for (f.host.state.pending) |pending| {

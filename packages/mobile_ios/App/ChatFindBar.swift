@@ -297,20 +297,27 @@ private func chatFindBody(_ row: ChatRow, tools: Bool) -> String? {
     return rawBody
 }
 
-private let chatFindQuietMarkers: Set<String> = ["<no_reply/>", "<no_reply />", "[no_reply]", "<silent/>", "<silent />", "no_reply"]
+private let chatFindTrailingQuietMarkers: Set<String> = ["<no_reply/>", "<no_reply />", "[no_reply]", "<silent/>", "<silent />"]
 
 private func stripTrailingQuietMarkers(_ body: String) -> String {
-    let lines = body.split(separator: "\n", omittingEmptySubsequences: false)
-    var end = lines.count
+    let bytes = Array(body.utf8)
+    var end = bytes.count
     while end > 0 {
-        let trimmed = lines[end - 1].trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty || chatFindQuietMarkers.contains(trimmed.lowercased()) {
+        while end > 0 && (bytes[end - 1] == 0x0A || bytes[end - 1] == 0x0D || bytes[end - 1] == 0x20 || bytes[end - 1] == 0x09) {
             end -= 1
+        }
+        guard end > 0 else { return "" }
+        let lineStart = bytes[..<end].lastIndex(where: { $0 == 0x0A || $0 == 0x0D }).map { $0 + 1 } ?? 0
+        let line = String(decoding: bytes[lineStart..<end], as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if chatFindTrailingQuietMarkers.contains(line) {
+            end = lineStart
             continue
         }
-        break
+        return String(decoding: bytes[..<end], as: UTF8.self)
     }
-    return lines[..<end].joined(separator: "\n")
+    return ""
 }
 
 private func extractDiffV2Text(_ rest: String) -> String {

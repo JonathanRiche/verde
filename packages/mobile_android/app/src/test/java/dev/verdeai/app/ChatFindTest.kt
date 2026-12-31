@@ -102,10 +102,13 @@ class ChatFindTest {
         assertEquals(0L, find.view(listOf(diffRow))?.total_occurrences)
         find.update("example.swift", true, true)
         assertEquals(1L, find.view(listOf(diffRow))?.total_occurrences)
-        val trailingRow = ChatRow(id = "q", role = "assistant", body = "Done!\n\n<no_reply/>")
+        val trailingRow = ChatRow(id = "q", role = "assistant", body = "Done!\r\n\r\n<no_reply/>")
         find.update("no_reply", false, false)
         assertEquals(0L, find.view(listOf(trailingRow))?.total_occurrences)
         find.update("Done", false, false)
         assertEquals(1L, find.view(listOf(trailingRow))?.total_occurrences)
+        val bareProseRow = ChatRow(id = "p", role = "assistant", body = "Return token:\nno_reply")
+        find.update("no_reply", false, false)
+        assertEquals(1L, find.view(listOf(bareProseRow))?.total_occurrences)
     }
 }

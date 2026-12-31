@@ -2242,7 +2242,7 @@ fn receivePage(tx: *h.Transaction, request: Request, result: V) E!void {
         }
         t.reconcile = false;
     }
-    if (t.retry_at != std.math.maxInt(i64)) t.@"error" = null;
+    if (t.retry_at != std.math.maxInt(i64) and !((request.kind == .window or request.kind == .newer or request.kind == .latest) and isTurnReliabilityError(t.@"error"))) t.@"error" = null;
     if (t.saved.followup) |f| if (eq(f.delivery, "uncertain") and eq(f.kind, "steer")) {
         for (t.rows) |row| if (isSteerRowFor(row, f.steer_id)) {
             try confirmSteerAccepted(tx, request.thread, t.followup_intent);
@@ -2545,8 +2545,9 @@ fn failed(tx: *h.Transaction, request: Request, failure: h.LocalError, fallback:
     const t = &tx.state.chat.threads[request.thread];
     if (request.kind == .window or request.kind == .newer or request.kind == .latest) {
         t.loading = false;
-        if (!rpc.cancelled(failure)) t.@"error" = err("could_not_load_history");
-        operation(tx, request.intent, "failed", if (rpc.cancelled(failure)) null else t.@"error");
+        const failure_err = if (rpc.cancelled(failure)) null else err("could_not_load_history");
+        if (failure_err != null and !isTurnReliabilityError(t.@"error")) t.@"error" = failure_err;
+        operation(tx, request.intent, "failed", failure_err);
         return;
     }
     if (request.kind == .react) {

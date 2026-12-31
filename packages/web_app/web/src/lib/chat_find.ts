@@ -35,6 +35,7 @@ export function* occurrences(text: string, options: Pick<SearchOptions, 'query' 
 }
 
 const QUIET_ASSISTANT_MARKERS = new Set(['<no_reply/>', '<no_reply />', '[no_reply]', '<silent/>', '<silent />', 'no_reply'])
+const TRAILING_QUIET_MARKERS = new Set(['<no_reply/>', '<no_reply />', '[no_reply]', '<silent/>', '<silent />'])
 const HIDDEN_SYSTEM_AUTHORS = new Set([
   'Background command',
   'Backgrounded command',
@@ -57,7 +58,7 @@ export function visibleSearchText(row: Pick<Message, 'role' | 'body'>): string {
     while (end > 0) {
       const trimmed = lines[end - 1].trim()
       if (!trimmed) { end--; continue }
-      if (QUIET_ASSISTANT_MARKERS.has(trimmed.toLowerCase())) { end--; continue }
+      if (TRAILING_QUIET_MARKERS.has(trimmed.toLowerCase())) { end--; continue }
       break
     }
     body = lines.slice(0, end).join('\n')

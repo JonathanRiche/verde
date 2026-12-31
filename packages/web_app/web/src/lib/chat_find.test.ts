@@ -44,11 +44,13 @@ test('literal local search honors case and revealable tools without internal row
   expect(loadedHits([row('quiet', '<no_reply/>', 5, 'assistant', 'Agent')], { query: 'no_reply', caseSensitive: false, includeTools: true }))
     .toEqual([])
   expect(loadedHits([
-    row('trailing', 'Done!\n\n<no_reply/>', 7, 'assistant', 'Agent'),
+    row('trailing', 'Done!\r\n\r\n<no_reply/>', 7, 'assistant', 'Agent'),
+    row('bare', 'Return token:\nno_reply', 10, 'assistant', 'Agent'),
     row('decision', '[Verde decision resolved: Pick color (dec_123)]\nThe user answered this pending decision:\n- Blue\nContinue the waiting work using this decision.', 8, 'user', 'You'),
     row('dump', 'Tool:\nRun\nTranscript:\nsecret child line', 9, 'system', 'Execute'),
   ], { query: 'no_reply', caseSensitive: false, includeTools: true })).toEqual([
     { message_id: 'trailing', sort_index: 7, match_count: 0 },
+    { message_id: 'bare', sort_index: 10, match_count: 1 },
     { message_id: 'decision', sort_index: 8, match_count: 0 },
     { message_id: 'dump', sort_index: 9, match_count: 0 },
   ])

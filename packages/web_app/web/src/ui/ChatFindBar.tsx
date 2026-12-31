@@ -88,7 +88,8 @@ export function createChatFind(config: {
   })
   const local = createMemo(() => query() ? loadedHits(rows(), search(), config.bodyFor, hitCache()) : [])
   const index = createMemo(() => mergeSearchHits(local().map(hit => ({
-    ...hit, match_count: domCounts().get(hit.message_id) ?? hit.match_count,
+    ...hit,
+    match_count: hit.match_count === 0 ? 0 : (domCounts().get(hit.message_id) ?? hit.match_count),
   })), durable(), options().includeTools))
   const ordinal = () => matchOrdinal(index(), active())
   const displayed = () => {
@@ -115,16 +116,17 @@ export function createChatFind(config: {
     let activeRange: Range | undefined
     let activeRow: HTMLElement | undefined
     const counts = new Map<string, number>()
+    const clearCounts = new Set<string>()
     for (const row of mountedRows()) {
       const id = row.dataset.transcriptItem!.slice(2)
       const message = known.get(id)
-      if (!message || !visibleSearchMessage(message, search().includeTools, message.body)) continue
+      if (!message || !visibleSearchMessage(message, search().includeTools, message.body)) { clearCounts.add(id); continue }
       const loadedCount = localCounts.get(id) ?? 0
-      if (loadedCount === 0) continue
+      if (loadedCount === 0) { clearCounts.add(id); continue }
       const occurrence = selected?.id === id ? selected.occurrence : -1
       const hits = textRanges(row, search(), occurrence)
       if (row.querySelector('[data-find-complete]')) counts.set(id, Math.min(hits.count, loadedCount))
-      else if (hits.count > 0 && hits.count < loadedCount) counts.set(id, hits.count)
+      else clearCounts.add(id)
       passive.push(...hits.passive)
       if (occurrence >= 0 && (hits.count || !counts.has(id))) { activeRange = hits.current; activeRow = row }
     }
@@ -144,6 +146,7 @@ export function createChatFind(config: {
     }
     const previous = domCounts()
     const merged = new Map(previous)
+    for (const id of clearCounts) merged.delete(id)
     for (const [id, count] of counts) merged.set(id, count)
     if (previous.size !== merged.size || [...merged].some(([id, count]) => previous.get(id) !== count)) setDomCounts(merged)
     observer ??= new MutationObserver(queuePaint)
@@ -281,13 +284,17 @@ export function createChatFind(config: {
     onCleanup(() => clearTimeout(timer))
   }))
   createEffect(on(index, (matches) => {
-    if (!query() || !matches.count) return
+    if (!query() || !matches.count) {
+      if (untrack(active)) setActive(undefined)
+      return
+    }
     const prior = untrack(active)
     if (prior && matchOrdinal(matches, prior)) {
       const row = matches.hits.find(hit => hit.message_id === prior.id)!
       if (prior.occurrence >= row.match_count) setActive({ id: prior.id, occurrence: row.match_count - 1 })
       return
     }
+    if (prior) setActive(undefined)
     if (manual) return
     let next: FindPosition | undefined
     if (startNearViewport) {

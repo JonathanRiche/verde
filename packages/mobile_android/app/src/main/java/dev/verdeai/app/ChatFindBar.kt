@@ -298,14 +298,14 @@ private fun localSearchBody(row: ChatRow, tools: Boolean): String? {
     return rawBody.substringBefore("\nTranscript:\n")
 }
 
-private val QUIET_MARKERS = setOf("<no_reply/>", "<no_reply />", "[no_reply]", "<silent/>", "<silent />", "no_reply")
+private val TRAILING_QUIET_MARKERS = setOf("<no_reply/>", "<no_reply />", "[no_reply]", "<silent/>", "<silent />")
 
 private fun stripTrailingQuietMarkers(body: String): String {
     val lines = body.split('\n')
     var end = lines.size
     while (end > 0) {
         val trimmed = lines[end - 1].trim()
-        if (trimmed.isEmpty() || trimmed.lowercase() in QUIET_MARKERS) {
+        if (trimmed.isEmpty() || trimmed.lowercase() in TRAILING_QUIET_MARKERS) {
             end--
             continue
         }

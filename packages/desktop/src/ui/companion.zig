@@ -31,6 +31,7 @@ const companion_chat_bits = @import("companion_chat_bits.zig");
 const skill_use_chips = @import("skill_use_chips.zig");
 const skill_uses = @import("../state/skill_uses.zig");
 const chat_types = @import("../state/chat_types.zig");
+const quiet_markers = @import("../chat/quiet_markers.zig");
 const chat_find = @import("chat_find.zig");
 const file_icons = @import("file_icons.zig");
 const mentions = @import("verde_remote").mentions;
@@ -4155,16 +4156,22 @@ fn copyConversationSelection(state: *runtime.AppState) void {
 /// Highlights the selected part of each line of one item.
 fn renderFindHighlights(state: *runtime.AppState, item_index: usize, layout: *const ItemTextLayout, conversation: palette.Rect) void {
     const hl = chat_find.companionItemHighlight(item_index) orelse return;
-    if (hl.query.len == 0 or layout.text.len < hl.query.len) return;
+    const frame = &state.companion_controller.presentation;
+    const scan_text = if (item_index < frame.activity_count and
+        (frame.activity[item_index].kind == .assistant or frame.activity[item_index].kind == .streaming))
+        quiet_markers.stripAssistantQuietMarker(layout.text, frame.activity[item_index].kind == .streaming)
+    else
+        layout.text;
+    if (hl.query.len == 0 or scan_text.len < hl.query.len) return;
     const passive_fill = color(theme.withAlpha(theme.warning(), if (theme.isLightPalette()) 84 else 68));
     const active_fill = color(theme.withAlpha(theme.warning(), if (theme.isLightPalette()) 185 else 170));
     var occ: usize = 0;
     var pos: usize = 0;
-    while (pos + hl.query.len <= layout.text.len and occ < 64) {
+    while (pos + hl.query.len <= scan_text.len and occ < 64) {
         const found = if (hl.case_sensitive)
-            std.mem.find(u8, layout.text[pos..], hl.query)
+            std.mem.find(u8, scan_text[pos..], hl.query)
         else
-            std.ascii.findIgnoreCase(layout.text[pos..], hl.query);
+            std.ascii.findIgnoreCase(scan_text[pos..], hl.query);
         const rel = found orelse break;
         const from = pos + rel;
         const to = from + hl.query.len;

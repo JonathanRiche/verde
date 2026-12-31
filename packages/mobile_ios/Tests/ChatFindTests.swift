@@ -12,13 +12,15 @@ final class ChatFindTests: XCTestCase {
         var find = LocalChatFind()
         find.open()
         let rows = [
-            ChatRow(id: "message", role: "assistant", body: "TARGET target\n\n<no_reply/>"),
+            ChatRow(id: "message", role: "assistant", body: "TARGET target\r\n\r\n<no_reply/>"),
             ChatRow(id: "hidden", role: "system", author: "__verde_snapshot", body: "target"),
             ChatRow(id: "prompt", role: "user", body: "[Verde] The user asked you to decide."),
             ChatRow(id: "tool", role: "system", body: "VERDE_DIFF_V2\nFILE\t11\t1\t0\t6\nsrc/a.swifttarget")
         ]
         find.update("no_reply", false, true)
         XCTAssertEqual(find.view(rows)?.total_occurrences, 0)
+        find.update("no_reply", false, false)
+        XCTAssertEqual(find.view([ChatRow(id: "prose", role: "assistant", body: "Return token:\nno_reply")])?.total_occurrences, 1)
         find.update("target", false, false)
         XCTAssertEqual(find.view(rows)?.matches.map(\.message_id), ["message"])
         XCTAssertEqual(find.view(rows)?.active_occurrence_index, 2)
