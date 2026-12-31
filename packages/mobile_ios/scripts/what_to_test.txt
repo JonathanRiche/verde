@@ -1,5 +1,5 @@
-Typing in long chats should feel faster, and verde now tells you when updates are delayed or a reply couldn't be saved.
+New: search inside a chat. Open a chat, choose Find, and step through the matches. If verde on your computer is older, search covers only the messages already loaded on your phone and says so.
 
-Also new since the first public build: pinned chats, @-mentions, photos and videos in chats, sharing images and PDFs to verde from other apps, and downloads that continue after you leave the file.
+Typing in long chats should also feel faster, and verde tells you when updates are delayed or a reply couldn't be saved.
 
-Please tell us about typing lag, messages that don't send or stop updating, and anything that closes the app.
+Please tell us about matches that are missing or wrong, search losing your place in the chat, typing lag, messages that don't send or stop updating, and anything that closes the app.
