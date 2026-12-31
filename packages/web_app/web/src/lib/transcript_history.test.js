@@ -239,6 +239,36 @@ test('access denial on centered history jump short-circuits and propagates Searc
   }, args, undefined, { around: 5 })).rejects.toBeInstanceOf(SearchAccessDeniedError)
   expect(calls).toBe(1)
 
+  // Plain string gateway error uses history-specific copy rather than search-only copy.
+  await expect(fetchTranscriptPage(async () => ({ ok: false, error: 'insufficient_scope' }), args, 'opaque-1'))
+    .rejects.toThrow('You do not have access to this chat.')
+
   const f = fixture(async () => { throw new SearchAccessDeniedError('private chat') })
   await expect(f.api.jump(f.context(), 5, 'm-5', () => true)).rejects.toBeInstanceOf(SearchAccessDeniedError)
+})
+
+test('access denial on loadOlder and detached loadNewer marks history accessDenied until a fresh load succeeds', async () => {
+  let deny = false
+  const f = fixture(async (cursor, options) => {
+    if (deny) throw new SearchAccessDeniedError('You do not have access to this chat.')
+    if (options?.around != null) return { messages: [message('m-5', 'five')], cursor: 'opaque-b-5', newerCursor: 'opaque-f-5' }
+    if (!cursor) return { messages: [message('m-9', 'nine')], cursor: 'opaque-b-9' }
+    return { messages: [message('m-1', 'one')], cursor: null }
+  })
+  await f.api.load(f.context())
+  expect(f.state().accessDenied).toBeFalse()
+
+  deny = true
+  await f.api.loadOlder(f.context())
+  expect(f.state()).toMatchObject({ accessDenied: true, olderError: 'You do not have access to this chat.' })
+
+  deny = false
+  await f.api.load(f.context(), true)
+  expect(f.state().accessDenied).toBeFalse()
+  expect(await f.api.jump(f.context(), 5, 'm-5', () => true)).toBeTrue()
+  expect(f.state()).toMatchObject({ detached: true, accessDenied: false })
+
+  deny = true
+  await f.api.loadNewer(f.context())
+  expect(f.state()).toMatchObject({ accessDenied: true, newerError: 'You do not have access to this chat.' })
 })

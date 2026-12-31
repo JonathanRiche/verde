@@ -510,12 +510,14 @@ fn isHistoryBrowseRequest(request: Request) bool {
         (request.kind == .page and request.cursor != null);
 }
 
-fn isAccessDenial(failure: h.LocalError) bool {
+pub fn isAccessDenial(failure: h.LocalError) bool {
     const rpc_code = failure.rpc_code orelse "";
     return eq(rpc_code, "access_denied") or eq(rpc_code, "permission_denied") or
         eq(rpc_code, "forbidden") or eq(rpc_code, "insufficient_scope") or eq(rpc_code, "scope_denied") or
+        eq(rpc_code, "paired_privacy_unavailable") or
         eq(failure.code, "access_denied") or eq(failure.code, "permission_denied") or
-        eq(failure.code, "forbidden") or eq(failure.code, "insufficient_scope") or eq(failure.code, "scope_denied");
+        eq(failure.code, "forbidden") or eq(failure.code, "insufficient_scope") or eq(failure.code, "scope_denied") or
+        eq(failure.code, "paired_privacy_unavailable");
 }
 
 fn firstSortIndex(sorts: []const ?usize) ?usize {
@@ -523,10 +525,10 @@ fn firstSortIndex(sorts: []const ?usize) ?usize {
     return null;
 }
 
-fn pruneSeenCursors(a: A, seen: []const []const u8, prefix: []const u8) E![]const []const u8 {
-    var kept: []const []const u8 = &.{};
-    for (seen) |item| if (!std.mem.startsWith(u8, item, prefix)) try add([]const u8, a, &kept, item);
-    return kept;
+fn edgeAnchorSortIndex(sorts: []const ?usize) ?usize {
+    if (sorts.len == 0) return null;
+    if (sorts[sorts.len / 2]) |pos| return pos;
+    return firstSortIndex(sorts);
 }
 
 pub fn jumpLatest(tx: *h.Transaction, i: usize, intent_id: []const u8) E!void {
@@ -2190,6 +2192,7 @@ fn receivePage(tx: *h.Transaction, request: Request, result: V) E!void {
         }
     }
     const raw_first_sort = firstSortIndex(next_sorts.items);
+    const edge_anchor = edgeAnchorSortIndex(next_sorts.items);
     // Fresh server rows replace matching IDs without reversing older history.
     var unmatched_list: std.ArrayList(m.Row) = .empty;
     var unmatched_sorts: std.ArrayList(?usize) = .empty;
@@ -2259,37 +2262,13 @@ fn receivePage(tx: *h.Transaction, request: Request, result: V) E!void {
         t.saved_live_cursor = null;
         t.saved_live_oldest_sort = null;
     }
-    var bounded_next: []const m.Row = next;
-    var bounded_sorts: []const ?usize = merged_sorts;
-    var rebased_older_cursor: ?[]const u8 = null;
-    var rebased_newer_cursor: ?[]const u8 = null;
-    var trimmed_front = false;
-    if (will_detach and next.len > MAX_DETACHED_ROWS) {
-        if (request.kind == .newer) {
-            const trim_start = next.len - MAX_DETACHED_ROWS;
-            if (merged_sorts[trim_start]) |edge_sort| {
-                bounded_next = next[trim_start..];
-                bounded_sorts = merged_sorts[trim_start..];
-                rebased_older_cursor = try std.fmt.allocPrint(tx.allocator(), "b:{d}", .{edge_sort});
-                trimmed_front = true;
-            }
-        } else {
-            if (merged_sorts[MAX_DETACHED_ROWS - 1]) |edge_sort| {
-                bounded_next = next[0..MAX_DETACHED_ROWS];
-                bounded_sorts = merged_sorts[0..MAX_DETACHED_ROWS];
-                rebased_newer_cursor = try std.fmt.allocPrint(tx.allocator(), "f:{d}", .{edge_sort});
-            }
-        }
-    }
-    if (trimmed_front) {
-        t.oldest_sort_index = firstSortIndex(bounded_sorts);
-    } else if (raw_first_sort) |position| {
+    if (raw_first_sort) |position| {
         t.oldest_sort_index = if (replacing) position else @min(t.oldest_sort_index orelse position, position);
     } else if (replacing) {
         t.oldest_sort_index = null;
     }
-    t.rows = bounded_next;
-    t.row_sort_indices = bounded_sorts;
+    t.rows = next;
+    t.row_sort_indices = merged_sorts;
     t.retry_count = 0;
     // The page is the host's current reaction state; keep only overrides a pending react still owns.
     var kept: []const ReactionOverride = &.{};
@@ -2299,19 +2278,17 @@ fn receivePage(tx: *h.Transaction, request: Request, result: V) E!void {
     };
     t.reaction_overrides = kept;
     if (request.kind != .newer) t.cursor = if (cursor == .string) cursor.string else null;
-    if (rebased_older_cursor) |rebased| {
-        t.cursor = rebased;
-        t.seen_cursors = try pruneSeenCursors(tx.allocator(), t.seen_cursors, "b:");
-    }
     if (replacing or request.kind == .newer) {
         t.newer_cursor = if (newer == .string) newer.string else null;
         t.detached_from_tail = t.newer_cursor != null;
     }
-    if (rebased_newer_cursor) |rebased| {
-        t.newer_cursor = rebased;
-        t.detached_from_tail = true;
-        t.seen_cursors = try pruneSeenCursors(tx.allocator(), t.seen_cursors, "f:");
-    }
+    // Keep server-supplied cursors strictly opaque: when detached paging grows past
+    // MAX_DETACHED_ROWS, request a bounded centered window around the newly loaded edge
+    // so the host issues fresh opaque older/newer cursors without skipping rows.
+    const rebase_anchor: ?usize = if (will_detach and request.kind != .window and next.len > MAX_DETACHED_ROWS and !t.return_to_latest and canRead(tx))
+        edge_anchor
+    else
+        null;
     if (request.cursor == null) t.page_refresh = false;
     if (request.reconcile) {
         try chat_find.refresh(tx, t);
@@ -2331,6 +2308,9 @@ fn receivePage(tx: *h.Transaction, request: Request, result: V) E!void {
             break;
         };
     };
+    if (rebase_anchor) |anchor| {
+        try windowPage(tx, request.thread, .window, anchor, null, "");
+    }
 }
 fn approvalIs(t: *const Thread, turn_id: []const u8, call_id: []const u8) bool {
     const approval = t.approval orelse return false;

@@ -446,6 +446,7 @@ pub fn openForChatPane(state: *AppState, pane_id: ?runtime.WorkspacePaneId, pref
     const same_thread = find.open and find.target == .chat_pane and
         std.mem.eql(u8, find.workspaceId(), project.id) and
         std.mem.eql(u8, find.threadId(), thread.local_thread_id);
+    if (!same_thread) resetTargetFlags();
 
     find.open = true;
     find.focused = true;
@@ -479,6 +480,7 @@ pub fn openForCompanionSidecar(state: *AppState, prefill: ?[]const u8) void {
     state.blurPaletteComposer();
     state.blurCompanionComposer();
 
+    resetTargetFlags();
     find.open = true;
     find.focused = true;
     find.keyboard_focus = false;
@@ -1763,12 +1765,20 @@ test "chat_find chronological stepping wraps older and newer" {
     try std.testing.expectEqual(@as(usize, 2), find.active_occurrence);
 }
 
+fn resetTargetFlags() void {
+    find.refused = false;
+    find.loaded_only = false;
+    find.capped = false;
+    find.daemon_cursor_active = false;
+}
+
 fn isAccessDenialCode(code: []const u8) bool {
     return std.mem.eql(u8, code, "access_denied") or
         std.mem.eql(u8, code, "permission_denied") or
         std.mem.eql(u8, code, "forbidden") or
         std.mem.eql(u8, code, "insufficient_scope") or
-        std.mem.eql(u8, code, "scope_denied");
+        std.mem.eql(u8, code, "scope_denied") or
+        std.mem.eql(u8, code, "paired_privacy_unavailable");
 }
 
 fn handleDaemonError(code: []const u8) void {
@@ -1815,4 +1825,11 @@ test "chat_find daemon access denial clears cached local hits while unknown_meth
     try std.testing.expectEqual(@as(u32, 0), find.total_occurrences);
     try std.testing.expectEqual(@as(usize, 0), find.hits.items.len);
     try std.testing.expect(!messageHasMatch("ws-1", "th-1", "m-1", 0));
+
+    // Retargeting an open Find bar (e.g., to Companion sidecar or another chat) clears refusal flags.
+    resetTargetFlags();
+    try std.testing.expect(!find.refused);
+    handleDaemonError("paired_privacy_unavailable");
+    try std.testing.expect(find.refused);
+    try std.testing.expectEqual(@as(u32, 0), find.total_occurrences);
 }

@@ -692,13 +692,13 @@ export async function fetchTranscriptPage(
       return { messages, cursor: messageListCursor(response) ?? null }
     }
     if (isAccessDeniedRpc(response)) {
-      throw new SearchAccessDeniedError(typeof response.error === 'string' ? undefined : response.error?.message)
+      throw new SearchAccessDeniedError(typeof response.error === 'string' ? 'You do not have access to this chat.' : (response.error?.message || 'You do not have access to this chat.'))
     }
     if (methodUnavailable(response) && !cursor && !options) {
       // Compatibility only: older daemons have no paginated endpoint.
       const legacy = await call('chat.thread.get', args)
       if (isAccessDeniedRpc(legacy)) {
-        throw new SearchAccessDeniedError(typeof legacy.error === 'string' ? undefined : legacy.error?.message)
+        throw new SearchAccessDeniedError(typeof legacy.error === 'string' ? 'You do not have access to this chat.' : (legacy.error?.message || 'You do not have access to this chat.'))
       }
       if (rpcFailed(legacy)) throw new Error(legacy.error?.message ?? 'Could not load messages.')
       return { messages: mapTranscriptRows(legacy, args.local_thread_id), cursor: null }

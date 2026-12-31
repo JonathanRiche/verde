@@ -141,7 +141,14 @@ export function stepMatch(index: SearchIndex, active: FindPosition | undefined, 
   return { id: hit.message_id, occurrence: offset - hit.start }
 }
 
-const ACCESS_DENIED_CODES = new Set(['access_denied', 'permission_denied', 'forbidden', 'insufficient_scope', 'scope_denied'])
+const ACCESS_DENIED_CODES = new Set([
+  'access_denied',
+  'permission_denied',
+  'forbidden',
+  'insufficient_scope',
+  'scope_denied',
+  'paired_privacy_unavailable',
+])
 
 export class SearchAccessDeniedError extends Error {
   constructor(message = 'Search is not available for this chat.') {

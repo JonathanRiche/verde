@@ -109,17 +109,18 @@ test('access denial errors are classified distinctly from transient search failu
   expect(isAccessDeniedRpc({ error: { code: 'access_denied', message: 'private' } })).toBeTrue()
   expect(isAccessDeniedRpc({ error: { code: 'permission_denied', message: 'private' } })).toBeTrue()
   expect(isAccessDeniedRpc({ error: { code: 'insufficient_scope', message: 'missing' } })).toBeTrue()
+  expect(isAccessDeniedRpc({ error: { code: 'paired_privacy_unavailable', message: 'unavailable' } })).toBeTrue()
   expect(isAccessDeniedRpc({ error: 'insufficient_scope' })).toBeTrue()
   expect(isAccessDeniedRpc({ error: { code: 'store_unavailable', message: 'busy' } })).toBeFalse()
 
-  const events: Array<{ failed: boolean; denied: boolean | undefined }> = []
+  const events: Array<{ result: SearchResult | null; failed: boolean; denied: boolean | undefined }> = []
   let pending: (() => void) | undefined
-  const req = createSearchRequest((_res, failed, denied) => events.push({ failed, denied }), (cb) => {
+  const req = createSearchRequest((res, failed, denied) => events.push({ result: res, failed, denied }), (cb) => {
     pending = cb
     return 1 as unknown as ReturnType<typeof setTimeout>
   }, () => { pending = undefined })
   req.run(false, async () => { throw new SearchAccessDeniedError('private chat') })
   pending?.()
   await Promise.resolve()
-  expect(events).toEqual([{ failed: true, denied: true }])
+  expect(events).toEqual([{ result: null, failed: true, denied: true }])
 })

@@ -78,7 +78,7 @@ export function createChatFind(config: {
       setLoading(false)
       if (result) setRefused(false)
       setDurable(result)
-      setNotice(result ? '' : failed ? 'History search unavailable. Showing loaded messages.' : 'Searching loaded messages only.')
+      setNotice(result ? '' : untrack(refused) ? 'Search is not available for this chat.' : failed ? 'History search unavailable. Showing loaded messages.' : 'Searching loaded messages only.')
     })
   })
   const identity = createMemo(() => {
@@ -88,6 +88,10 @@ export function createChatFind(config: {
   const latestEpoch = createMemo(() => {
     const pane = config.pane()
     return pane ? store.transcriptState(pane).latestEpoch : 0
+  })
+  const historyDenied = createMemo(() => {
+    const pane = config.pane()
+    return pane ? store.transcriptState(pane).accessDenied : false
   })
   const revision = createMemo(() => {
     const pane = config.pane()
@@ -299,6 +303,7 @@ export function createChatFind(config: {
     }
   }, { defer: true }))
   createEffect(on(latestEpoch, () => { navigation++; scrollTarget = undefined; manual = true }, { defer: true }))
+  createEffect(on([open, historyDenied], ([opened, denied]) => { if (opened && denied) denySearch() }))
   createEffect(on([open, search], ([opened, terms]) => {
     navigation++
     manual = false

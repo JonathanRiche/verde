@@ -169,7 +169,9 @@ pub fn receive(tx: *h.Transaction, result: rpc.Result) h.ApiError!bool {
                 t.find.needs_search = true;
                 return true;
             }
-            if (eq(failure.rpc_code orelse "", "unknown_method") or eq(failure.rpc_code orelse "", "method_not_found") or failure.retryable) {
+            if (chat.isAccessDenial(failure)) {
+                try refuse(tx, t);
+            } else if (eq(failure.rpc_code orelse "", "unknown_method") or eq(failure.rpc_code orelse "", "method_not_found") or failure.retryable) {
                 t.find.remote = null;
             } else {
                 // A refusal cannot grant access to search data.

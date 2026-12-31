@@ -5759,12 +5759,45 @@ test "chat find centered reveal denial clears cached hits and stays refused acro
     try std.testing.expectEqual(@as(usize, 0), p.rows(p.get(p.get(view, "find"), "matches")).len);
 }
 
+test "chat find capped page 2 paired_privacy_unavailable refusal clears page 1 hits" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    {
+        var tx = try h.Transaction.init(&f.host);
+        defer tx.deinit();
+        tx.state.rpc.runtime_capabilities = &.{@import("headless").protocol.CHAT_MESSAGE_SEARCH_CAPABILITY};
+        _ = try tx.commit(&f.host, f.a());
+    }
+    _ = try f.intent("chat_find_query", .{ .query = "secret" });
+    try fireFindTimer(&f);
+    // Page 1 returns a capped hit and opaque continuation cursor.
+    try f.reply("chat.message.search", .{
+        .matches = .{.{ .message_id = "p1-hit", .sort_index = 1, .match_count = 2 }},
+        .total_occurrences = 2,
+        .capped = true,
+        .next_cursor = "opaque-search-p2",
+    });
+    var view = p.get(try f.query("thread"), "data");
+    try std.testing.expectEqual(@as(i64, 2), p.num(p.get(p.get(view, "find"), "total_occurrences")).?);
+    try eql("opaque-search-p2", p.s(try f.params("chat.message.search"), "cursor"));
+
+    // Page 2 is refused with paired_privacy_unavailable -> page-1 hits are cleared and refusal stays sticky.
+    _ = try f.response("chat.message.search", .null, .{ .code = "paired_privacy_unavailable", .message = "privacy store unavailable" });
+    view = p.get(try f.query("thread"), "data");
+    try std.testing.expectEqual(@as(i64, 0), p.num(p.get(p.get(view, "find"), "total_occurrences")).?);
+    try std.testing.expectEqual(@as(usize, 0), p.rows(p.get(p.get(view, "find"), "matches")).len);
+    _ = try f.intent("chat_find_query", .{ .query = "hello" });
+    view = p.get(try f.query("thread"), "data");
+    try std.testing.expectEqual(@as(i64, 0), p.num(p.get(p.get(view, "find"), "total_occurrences")).?);
+}
+
 test "detached history trimming rebases cursors in both directions and offline latest keeps live oldest index" {
     var f = try Fixture.init();
     defer f.deinit();
     _ = try f.intent("thread_open", .{});
     _ = try f.storage(null, false);
-    // Seed live tail starting at sort_index 900 with cursor b:900.
+    // Seed live tail starting at sort_index 900 with an opaque cursor.
     {
         var tx = try h.Transaction.init(&f.host);
         defer tx.deinit();
@@ -5776,7 +5809,7 @@ test "detached history trimming rebases cursors in both directions and offline l
             .{ .message_id = "live-900", .sort_index = 900, .role = "assistant", .author = "Agent", .body = "tail" },
             .{ .message_id = "live-901", .sort_index = 901, .role = "assistant", .author = "Agent", .body = "tail end" },
         },
-        .next_cursor = "b:900",
+        .next_cursor = "opaque-live-900",
     });
     if (@import("chat_catalogs.zig").supportsModelDiscovery(f.host.state.chat.threads[0].metadata.provider)) try f.reply("provider.models.list", .{ .models = .{} });
     try std.testing.expectEqual(@as(?usize, 900), f.host.state.chat.threads[0].oldest_sort_index);
@@ -5801,13 +5834,13 @@ test "detached history trimming rebases cursors in both directions and offline l
     }
     try f.reply("chat.message.list", .{
         .messages = window_msgs,
-        .older_cursor = "b:200",
-        .newer_cursor = "f:219",
+        .older_cursor = "opaque-b-200",
+        .newer_cursor = "opaque-f-219",
     });
     try std.testing.expectEqual(@as(?usize, 900), f.host.state.chat.threads[0].saved_live_oldest_sort);
     try std.testing.expectEqual(@as(?usize, 200), f.host.state.chat.threads[0].oldest_sort_index);
 
-    // Page forward past 400 rows (10 pages x 40 rows = 420 total -> trims 200..219, rebasing cursor to b:220).
+    // Page forward past 400 rows (10 pages x 40 rows = 420 total -> triggers centered .window rebase around edge).
     var next_start: usize = 220;
     for (0..10) |_| {
         _ = try f.intent("thread_load_newer", .{});
@@ -5821,21 +5854,58 @@ test "detached history trimming rebases cursors in both directions and offline l
                 .body = "row",
             };
         }
-        const newer_cur = try std.fmt.allocPrint(f.a(), "f:{d}", .{next_start + 39});
+        const newer_cur = try std.fmt.allocPrint(f.a(), "opaque-f-{d}", .{next_start + 39});
         try f.reply("chat.message.list", .{ .messages = batch, .next_cursor = newer_cur });
         next_start += 40;
     }
-    try std.testing.expectEqual(@as(usize, 400), f.host.state.chat.threads[0].rows.len);
-    try eql("b:220", f.host.state.chat.threads[0].cursor.?);
-    try std.testing.expectEqual(@as(?usize, 220), f.host.state.chat.threads[0].oldest_sort_index);
-
-    // Reversing to load older uses the rebased cursor b:220, trims the newest 40 rows (580..619),
-    // and rebases newer_cursor to f:579 without repeated_cursor errors.
-    _ = try f.intent("thread_load_older", .{});
-    try eql("b:220", p.s(try f.params("chat.message.list"), "cursor"));
-    var back_batch: [40]struct { message_id: []const u8, sort_index: usize, role: []const u8, author: []const u8, body: []const u8 } = undefined;
+    // Centered rebase request uses midpoint sort_index 600 of newly fetched 580..619 and server returns opaque cursors.
+    try std.testing.expectEqual(@as(?i64, 600), p.num(p.get(try f.params("chat.message.list"), "around_sort_index")));
+    var rebased_fwd: [40]struct { message_id: []const u8, sort_index: usize, role: []const u8, author: []const u8, body: []const u8 } = undefined;
     for (0..40) |k| {
-        back_batch[k] = .{
+        rebased_fwd[k] = .{
+            .message_id = try std.fmt.allocPrint(f.a(), "m-{d}", .{580 + k}),
+            .sort_index = 580 + k,
+            .role = "assistant",
+            .author = "Agent",
+            .body = "row",
+        };
+    }
+    try f.reply("chat.message.list", .{
+        .messages = rebased_fwd,
+        .older_cursor = "opaque-b-580",
+        .newer_cursor = "opaque-f-619",
+    });
+    try std.testing.expectEqual(@as(usize, 40), f.host.state.chat.threads[0].rows.len);
+    try eql("opaque-b-580", f.host.state.chat.threads[0].cursor.?);
+    try eql("opaque-f-619", f.host.state.chat.threads[0].newer_cursor.?);
+    try std.testing.expectEqual(@as(?usize, 580), f.host.state.chat.threads[0].oldest_sort_index);
+    try std.testing.expectEqual(@as(?usize, 900), f.host.state.chat.threads[0].saved_live_oldest_sort);
+
+    // Reverse direction: page backward 10 pages (400 -> 440 total) using server's opaque older cursors,
+    // triggering centered .window rebase around the backward edge and preserving reversal back to newer.
+    var prev_end: usize = 580;
+    for (0..10) |_| {
+        _ = try f.intent("thread_load_older", .{});
+        const expected_cur = try std.fmt.allocPrint(f.a(), "opaque-b-{d}", .{prev_end});
+        try eql(expected_cur, p.s(try f.params("chat.message.list"), "cursor"));
+        prev_end -= 40;
+        var back_batch: [40]struct { message_id: []const u8, sort_index: usize, role: []const u8, author: []const u8, body: []const u8 } = undefined;
+        for (0..40) |k| {
+            back_batch[k] = .{
+                .message_id = try std.fmt.allocPrint(f.a(), "m-{d}", .{prev_end + k}),
+                .sort_index = prev_end + k,
+                .role = "assistant",
+                .author = "Agent",
+                .body = "row",
+            };
+        }
+        const older_cur = try std.fmt.allocPrint(f.a(), "opaque-b-{d}", .{prev_end});
+        try f.reply("chat.message.list", .{ .messages = back_batch, .next_cursor = older_cur });
+    }
+    try std.testing.expectEqual(@as(?i64, 200), p.num(p.get(try f.params("chat.message.list"), "around_sort_index")));
+    var rebased_back: [40]struct { message_id: []const u8, sort_index: usize, role: []const u8, author: []const u8, body: []const u8 } = undefined;
+    for (0..40) |k| {
+        rebased_back[k] = .{
             .message_id = try std.fmt.allocPrint(f.a(), "m-{d}", .{180 + k}),
             .sort_index = 180 + k,
             .role = "assistant",
@@ -5843,18 +5913,96 @@ test "detached history trimming rebases cursors in both directions and offline l
             .body = "row",
         };
     }
-    try f.reply("chat.message.list", .{ .messages = back_batch, .next_cursor = "b:180" });
-    try std.testing.expectEqual(@as(usize, 400), f.host.state.chat.threads[0].rows.len);
-    try eql("b:180", f.host.state.chat.threads[0].cursor.?);
-    try eql("f:579", f.host.state.chat.threads[0].newer_cursor.?);
-    try std.testing.expectEqual(@as(?usize, 180), f.host.state.chat.threads[0].oldest_sort_index);
+    try f.reply("chat.message.list", .{
+        .messages = rebased_back,
+        .older_cursor = "opaque-b-180",
+        .newer_cursor = "opaque-f-219",
+    });
+    try std.testing.expectEqual(@as(usize, 40), f.host.state.chat.threads[0].rows.len);
+    try eql("opaque-b-180", f.host.state.chat.threads[0].cursor.?);
+    try eql("opaque-f-219", f.host.state.chat.threads[0].newer_cursor.?);
+    // Reversing back to newer uses the exact server-supplied opaque newer_cursor.
+    _ = try f.intent("thread_load_newer", .{});
+    try eql("opaque-f-219", p.s(try f.params("chat.message.list"), "cursor"));
+    try f.reply("chat.message.list", .{
+        .messages = .{.{ .message_id = "m-220", .sort_index = 220, .role = "assistant", .author = "Agent", .body = "row" }},
+        .next_cursor = "opaque-f-220",
+    });
 
-    // Offline Jump to Latest restores the live tail AND its saved oldest_sort_index (900).
+    // Offline Jump to Latest restores the live tail, its opaque cursor, AND its saved oldest_sort_index (900).
     f.host.state.network_available = false;
     _ = try f.intent("jump_to_latest", .{});
     try expect(!f.host.state.chat.threads[0].detached_from_tail);
     try std.testing.expectEqual(@as(?usize, 900), f.host.state.chat.threads[0].oldest_sort_index);
-    try eql("b:900", f.host.state.chat.threads[0].cursor.?);
+    try eql("opaque-live-900", f.host.state.chat.threads[0].cursor.?);
+}
+
+test "detached history with limit 1 and sparse sort indices advances and reverses with opaque cursors" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    // Seed a 400-row detached window ending at sparse sort_index 1000 with max_page_items = 1.
+    {
+        var tx = try h.Transaction.init(&f.host);
+        defer tx.deinit();
+        tx.state.rpc.limits.max_page_items = 1;
+        var rows: [400]m.Row = undefined;
+        var sorts: [400]?usize = undefined;
+        for (0..400) |k| {
+            rows[k] = .{
+                .id = try std.fmt.allocPrint(tx.allocator(), "s-{d}", .{k * 2 + 202}),
+                .role = "assistant",
+                .author = "Agent",
+                .body = "sparse",
+            };
+            sorts[k] = k * 2 + 202;
+        }
+        const t = &tx.state.chat.threads[0];
+        t.rows = try tx.allocator().dupe(m.Row, &rows);
+        t.row_sort_indices = try tx.allocator().dupe(?usize, &sorts);
+        t.oldest_sort_index = 202;
+        t.cursor = "tok-old-202";
+        t.newer_cursor = "tok-new-1000";
+        t.detached_from_tail = true;
+        _ = try tx.commit(&f.host, f.a());
+    }
+    // Step forward with limit=1 to sparse sort_index 1050 (gap of 50) -> exceeds 400 rows -> centered rebase at 1050.
+    _ = try f.intent("thread_load_newer", .{});
+    const fwd_params = try f.params("chat.message.list");
+    try eql("tok-new-1000", p.s(fwd_params, "cursor"));
+    try std.testing.expectEqual(@as(?i64, 1), p.num(p.get(fwd_params, "limit")));
+    try f.reply("chat.message.list", .{
+        .messages = .{.{ .message_id = "s-1050", .sort_index = 1050, .role = "assistant", .author = "Agent", .body = "sparse-1050" }},
+        .next_cursor = "tok-new-1050",
+    });
+    const rebase_params = try f.params("chat.message.list");
+    try std.testing.expectEqual(@as(?i64, 1050), p.num(p.get(rebase_params, "around_sort_index")));
+    try std.testing.expectEqual(@as(?i64, 1), p.num(p.get(rebase_params, "limit")));
+    try f.reply("chat.message.list", .{
+        .messages = .{.{ .message_id = "s-1050", .sort_index = 1050, .role = "assistant", .author = "Agent", .body = "sparse-1050" }},
+        .older_cursor = "tok-old-1050",
+        .newer_cursor = "tok-new-1050-r",
+    });
+    try std.testing.expectEqual(@as(usize, 1), f.host.state.chat.threads[0].rows.len);
+    try eql("tok-old-1050", f.host.state.chat.threads[0].cursor.?);
+    try eql("tok-new-1050-r", f.host.state.chat.threads[0].newer_cursor.?);
+
+    // Continuing newer advances to sparse sort_index 1200 using server's opaque cursor.
+    _ = try f.intent("thread_load_newer", .{});
+    try eql("tok-new-1050-r", p.s(try f.params("chat.message.list"), "cursor"));
+    try f.reply("chat.message.list", .{
+        .messages = .{.{ .message_id = "s-1200", .sort_index = 1200, .role = "assistant", .author = "Agent", .body = "sparse-1200" }},
+        .next_cursor = "tok-new-1200",
+    });
+    // Reversing older fetches sparse sort_index 1000 using server's opaque cursor without skips.
+    _ = try f.intent("thread_load_older", .{});
+    try eql("tok-old-1050", p.s(try f.params("chat.message.list"), "cursor"));
+    try f.reply("chat.message.list", .{
+        .messages = .{.{ .message_id = "s-1000", .sort_index = 1000, .role = "assistant", .author = "Agent", .body = "sparse-1000" }},
+        .next_cursor = "tok-old-1000",
+    });
+    try std.testing.expectEqual(@as(usize, 3), f.host.state.chat.threads[0].rows.len);
+    try std.testing.expectEqual(@as(?usize, 1000), f.host.state.chat.threads[0].oldest_sort_index);
 }
 
 fn fireFindTimer(f: *Fixture) !void {

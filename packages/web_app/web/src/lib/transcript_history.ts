@@ -15,6 +15,7 @@ export interface TranscriptState {
   loadingNewer: boolean
   newerError: string | null
   latestEpoch: number
+  accessDenied: boolean
 }
 interface History extends TranscriptState { identity: string; cursor: string | null; window?: TranscriptPage }
 export interface TranscriptContext {
@@ -25,7 +26,7 @@ export interface TranscriptContext {
 }
 const EMPTY: TranscriptState = {
   loaded: false, loading: false, loadingOlder: false, hasOlder: false, error: null, olderError: null,
-  detached: false, loadingNewer: false, newerError: null, latestEpoch: 0,
+  detached: false, loadingNewer: false, newerError: null, latestEpoch: 0, accessDenied: false,
 }
 
 /// Inserts an older page ahead of a known newer boundary, keeping cached row
@@ -130,10 +131,13 @@ export function createTranscriptHistory(options: {
           received = mergeTranscriptPage(received, page.messages, received[0]?.message_id)
         }
         options.write(context.key, mergeTranscriptPage(reconcileOptimisticMessages(options.read(context.key), received, previous), received))
-        update(context, { loaded: true, cursor: hadHistory ? olderCursor : page.cursor, hasOlder: hadHistory ? !!olderCursor : !!page.cursor })
+        update(context, { loaded: true, accessDenied: false, cursor: hadHistory ? olderCursor : page.cursor, hasOlder: hadHistory ? !!olderCursor : !!page.cursor })
         if (hadHistory && previous.length && !overlaps && !page.cursor) update(context, { cursor: null, hasOlder: false })
       } catch (error) {
-        update(context, { error: error instanceof Error ? error.message : 'Could not load messages.' })
+        update(context, {
+          error: error instanceof Error ? error.message : 'Could not load messages.',
+          ...(error instanceof SearchAccessDeniedError ? { accessDenied: true } : {}),
+        })
       } finally { update(context, { loading: false }) }
     })()
     const entry = { kind: 'load' as const, promise: job }
@@ -155,9 +159,12 @@ export function createTranscriptHistory(options: {
         if (page.cursor === cursor) throw new Error('Transcript pagination did not advance.')
         const existing = options.read(context.key)
         options.write(context.key, mergeTranscriptPage(existing, page.messages, existing[0]?.message_id))
-        update(context, { cursor: page.cursor, hasOlder: !!page.cursor })
+        update(context, { cursor: page.cursor, hasOlder: !!page.cursor, accessDenied: false })
       } catch (error) {
-        update(context, { olderError: error instanceof Error ? error.message : 'Could not load older messages.' })
+        update(context, {
+          olderError: error instanceof Error ? error.message : 'Could not load older messages.',
+          ...(error instanceof SearchAccessDeniedError ? { accessDenied: true } : {}),
+        })
       } finally { update(context, { loadingOlder: false }) }
     })()
     const entry = { kind: 'older' as const, promise: job }
@@ -190,7 +197,7 @@ export function createTranscriptHistory(options: {
   function publishWindow(context: TranscriptContext, page: TranscriptPage) {
     batch(() => {
       if (page.newerCursor) {
-        update(context, { window: page, detached: true, loadingOlder: false, loadingNewer: false, olderError: null, newerError: null })
+        update(context, { window: page, detached: true, accessDenied: false, loadingOlder: false, loadingNewer: false, olderError: null, newerError: null })
       } else {
         const tail = options.read(context.key)
         const ids = new Set(page.messages.map(row => row.message_id))
@@ -200,7 +207,7 @@ export function createTranscriptHistory(options: {
         const newer = tail.slice(lastOverlap + 1).filter(row =>
           row.sort_index == null ? row.message_id.startsWith('local-user-') : end != null && row.sort_index > end)
         options.write(context.key, [...page.messages, ...newer])
-        update(context, { window: undefined, detached: false, loaded: true, cursor: page.cursor, hasOlder: !!page.cursor,
+        update(context, { window: undefined, detached: false, accessDenied: false, loaded: true, cursor: page.cursor, hasOlder: !!page.cursor,
           loadingOlder: false, loadingNewer: false, olderError: null, newerError: null, error: null })
       }
     })
@@ -225,8 +232,15 @@ export function createTranscriptHistory(options: {
         cursor: older ? page.cursor : window.cursor,
         newerCursor: older ? window.newerCursor : page.cursor,
       })
-    } catch {
-      if (current()) update(context, older ? { olderError: 'Could not load earlier messages.' } : { newerError: 'Could not load newer messages.' })
+    } catch (error) {
+      if (current()) {
+        const denied = error instanceof SearchAccessDeniedError
+        const message = denied ? error.message : (older ? 'Could not load earlier messages.' : 'Could not load newer messages.')
+        update(context, {
+          ...(older ? { olderError: message } : { newerError: message }),
+          ...(denied ? { accessDenied: true } : {}),
+        })
+      }
     } finally {
       if (current()) update(context, older ? { loadingOlder: false } : { loadingNewer: false })
       if (windows.get(key) === request) windows.delete(key)
