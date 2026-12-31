@@ -20,7 +20,7 @@ const eq = h.eq;
 const add = c.append;
 const A = std.mem.Allocator;
 const Kind = enum { page, window, newer, latest, legacy, tail, followup_tail, followup_page, followup_legacy, register, upsert_read, upsert, create, append, commit, start, cancel, approve, ask_again, steer, ask, approval_text, shell, slash_list, slash_run, access_register, access_read, access_save, model_list, mentions, history, react, question_list, question_answer };
-const Request = struct { id: u64, thread: usize, kind: Kind, intent: []const u8 = "", cursor: ?[]const u8 = null, reconcile: bool = false, epoch: u64 = 0, turn_id: []const u8 = "", call_id: []const u8 = "" };
+const Request = struct { id: u64, thread: usize, kind: Kind, intent: []const u8 = "", cursor: ?[]const u8 = null, reconcile: bool = false, background_rebase: bool = false, epoch: u64 = 0, turn_id: []const u8 = "", call_id: []const u8 = "" };
 /// `orchestration_note` for a `send`/queued follow-up with `voice: true` (exact text is a
 /// cross-platform contract; the daemon appends it to the provider prompt only).
 pub const VOICE_NOTE = @import("headless").protocol.VOICE_TURN_NOTE;
@@ -525,10 +525,20 @@ fn firstSortIndex(sorts: []const ?usize) ?usize {
     return null;
 }
 
-fn edgeAnchorSortIndex(sorts: []const ?usize) ?usize {
-    if (sorts.len == 0) return null;
-    if (sorts[sorts.len / 2]) |pos| return pos;
-    return firstSortIndex(sorts);
+fn lastSortIndex(sorts: []const ?usize) ?usize {
+    var idx = sorts.len;
+    while (idx > 0) {
+        idx -= 1;
+        if (sorts[idx]) |pos| return pos;
+    }
+    return null;
+}
+
+/// Anchors a detached 400-row centered rebase at the boundary of the newly
+/// loaded page so ~half the centered window overlaps already-visible rows
+/// (preventing a viewport scroll jump) while still advancing at `limit = 1`.
+fn rebaseAnchorSortIndex(sorts: []const ?usize, is_newer: bool) ?usize {
+    return if (is_newer) firstSortIndex(sorts) else lastSortIndex(sorts);
 }
 
 pub fn jumpLatest(tx: *h.Transaction, i: usize, intent_id: []const u8) E!void {
@@ -2165,7 +2175,7 @@ fn receivePage(tx: *h.Transaction, request: Request, result: V) E!void {
     const t = &tx.state.chat.threads[request.thread];
     const source = if (request.kind == .legacy) p.get(result, "thread") else result;
     if (p.get(source, "messages") != .array) {
-        t.@"error" = err("invalid_transcript");
+        if (!request.background_rebase) t.@"error" = err("invalid_transcript");
         return;
     }
     const raw_messages = p.rows(p.get(source, "messages"));
@@ -2192,7 +2202,7 @@ fn receivePage(tx: *h.Transaction, request: Request, result: V) E!void {
         }
     }
     const raw_first_sort = firstSortIndex(next_sorts.items);
-    const edge_anchor = edgeAnchorSortIndex(next_sorts.items);
+    const edge_anchor = rebaseAnchorSortIndex(next_sorts.items, request.kind == .newer);
     // Fresh server rows replace matching IDs without reversing older history.
     var unmatched_list: std.ArrayList(m.Row) = .empty;
     var unmatched_sorts: std.ArrayList(?usize) = .empty;
@@ -2229,12 +2239,12 @@ fn receivePage(tx: *h.Transaction, request: Request, result: V) E!void {
     const cursor = if (request.kind == .window) p.get(result, "older_cursor") else p.get(result, "next_cursor");
     const newer = if (request.kind == .window) p.get(result, "newer_cursor") else if (request.kind == .newer) cursor else .null;
     if (newer != .null and (newer != .string or newer.string.len == 0 or (request.cursor != null and eq(newer.string, request.cursor.?)))) {
-        t.@"error" = err("invalid_cursor");
+        if (!request.background_rebase) t.@"error" = err("invalid_cursor");
         return;
     }
     if (cursor != .null) {
         if (cursor != .string or cursor.string.len == 0) {
-            t.@"error" = err("invalid_cursor");
+            if (!request.background_rebase) t.@"error" = err("invalid_cursor");
             return;
         }
         if (request.cursor != null and !replacing) for (t.seen_cursors) |seen| if (eq(seen, cursor.string)) {
@@ -2310,6 +2320,10 @@ fn receivePage(tx: *h.Transaction, request: Request, result: V) E!void {
     };
     if (rebase_anchor) |anchor| {
         try windowPage(tx, request.thread, .window, anchor, null, "");
+        if (tx.state.chat.requests.len > 0) {
+            const last_req = @constCast(&tx.state.chat.requests[tx.state.chat.requests.len - 1]);
+            if (last_req.thread == request.thread and last_req.kind == .window) last_req.background_rebase = true;
+        }
     }
 }
 fn approvalIs(t: *const Thread, turn_id: []const u8, call_id: []const u8) bool {
@@ -2609,7 +2623,12 @@ fn failed(tx: *h.Transaction, request: Request, failure: h.LocalError, fallback:
         t.loading = false;
         const denied = !rpc.cancelled(failure) and isAccessDenial(failure);
         if (denied) try chat_find.refuse(tx, t);
-        const failure_err = if (rpc.cancelled(failure)) null else if (denied) failure else err("could_not_load_history");
+        const failure_err = if (rpc.cancelled(failure) or (request.background_rebase and !denied))
+            null
+        else if (denied)
+            failure
+        else
+            err("could_not_load_history");
         if (failure_err != null and (denied or !isTurnReliabilityError(t.@"error"))) t.@"error" = failure_err;
         operation(tx, request.intent, "failed", failure_err);
         return;
