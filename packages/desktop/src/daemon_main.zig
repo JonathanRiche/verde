@@ -2391,6 +2391,10 @@ test {
     _ = @import("daemon/skill_uses.zig");
     _ = @import("daemon/companion_rules.zig");
     _ = @import("daemon/companion_decisions.zig");
+    _ = @import("daemon/companion_delegation.zig");
+    _ = @import("daemon/companion_escalation.zig");
+    _ = @import("daemon/card_details.zig");
+    _ = @import("daemon/delegation_rows.zig");
     _ = @import("daemon/companion_changes.zig");
     _ = @import("daemon/remote_hosts.zig");
     _ = @import("daemon/remote_hosts_store.zig");

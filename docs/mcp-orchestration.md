@@ -475,7 +475,8 @@ answer replaces the selection for single choice and can accompany a multi
 selection. After an error or a cut connection, ask again with the same form:
 the wait goes on with the same card, also when the person answered in between. The
 same form means the same title, `ask`, `why` and questions; anything else is a new
-question, and so is the same form once its answer was read. Stopping the turn
+question, and so is the same form once its answer was read. Asked again in a later
+turn while it is still open, it keeps its card and its age. Stopping the turn
 closes the wait.
 
 The call may take as long as the person does. Over HTTP it answers at once with
@@ -503,8 +504,9 @@ over, unless you stopped that turn.
 Crew forms go first to the owning companion. Call `answer_question` with
 the companion's `caller_token`, card `id` and `answers` only within previously
 granted authority. For a human decision, pass `escalate: true` in place of
-`answers` and supply a short `title`, plain-language `ask` and one or two
-sentences of `why`. A supervised companion can't answer for a chat with full
+`answers` and supply an `escalation_reason`, a short `title`, plain-language `ask`
+and one or two sentences of `why`. With `answers`, a `decision_summary`
+tells the person later what was decided. A supervised companion can't answer for a chat with full
 access and escalates its questions. Where the user chose "You decide", it picks
 one of the offered answers or gives the question back with `escalate: true`.
 Only an explicit escalation puts a crew question in Needs you. A timeout or idle
@@ -531,6 +533,39 @@ and `context_message_id`. A request stays open when the crew's turn ends or
 another one starts, until it is answered, dismissed or retired. Unlinking the
 chat retires it; clearing finished chats keeps a chat with an open request.
 If the crew chat can't get the answer, the companion's chat does.
+
+### When a companion may ask
+
+The daemon checks why a companion asks the person, in `ask_user` from its own
+chat, `answer_question` with `escalate: true` and `record_decision`. Other chats
+are never checked.
+
+| `escalation_reason` | autonomous | steady | careful |
+| --- | --- | --- | --- |
+| `user_fact`, `explicit_rule` (with `rule_id`), `irreversible`, `external_effect`, `required_approval`, `not_permitted`, `user_asked` | asks | asks | asks |
+| `material_tradeoff` | decides | asks | asks |
+| `uncertain` | decides | asks with `evidence` | asks |
+
+A refusal is a tool error that says what to do instead: `reason_required`,
+`rule_not_found`, `already_decided` (repeat it with `what_changed`),
+`delegated_by_preference`, `evidence_required` or `autonomy_decide`. Nothing
+reaches the person, and a crew form stays with the companion. A supervised companion
+and one that is still being set up may always ask. The daemon checks the form of a
+reason, not whether it is true.
+
+A narrow `decision_type` such as `gameplay-defaults` lets the person leave
+decisions of that kind to the companion, in one workspace. Broad words and
+anything about releases, access, money, accounts, rules or deletion can't be
+remembered. A preference never grants an approval. For a choice the companion made without a card, call
+`record_decision` with `outcome: "decided"`, a `title` and a `decision_summary`:
+it goes to the log only.
+
+Clients check `companion.delegation.v1` before they call
+`companion.delegation.list`, `upsert` or `delete`, read
+`companion.decision.audit.list`, or send `remember` with `action: "delegate"`.
+`remember` repeats `runtime_id`, `workspace_id` and `decision_type` of the
+card's own offer. If that has changed, the answer is refused with `scope_changed`
+and the card stays open.
 
 For actions advertised by a card, submit `{id, answers: [], action}`.
 `snooze` hides the card for two hours. `dismiss` ends a request without

@@ -11,6 +11,7 @@ const caller_token = @import("caller_token.zig");
 const access_level = @import("access_level.zig");
 const companion_changes = @import("companion_changes.zig");
 const companion_decisions = @import("companion_decisions.zig");
+const chat_questions = @import("chat_questions.zig");
 const companion_log = @import("companion_log.zig");
 const companion_skills = @import("companion_skills.zig");
 const schedules = @import("schedules.zig");
@@ -90,13 +91,50 @@ pub const View = struct {
     now_ms: i64 = 0,
 };
 
-/// Fills `needs_you` for one companion.
+/// Fills `needs_you` and `questions_open` for one companion.
 pub fn decorate(conn: zqlite.Conn, arena: std.mem.Allocator, companion: *Companion, view: View) !void {
-    companion.needs_you = @intCast((try needsYou(conn, arena, view, companion.id)).len);
+    return decorateAll(conn, arena, companion[0..1], view);
 }
 
 pub fn decorateAll(conn: zqlite.Conn, arena: std.mem.Allocator, list: []Companion, view: View) !void {
-    for (list) |*companion| try decorate(conn, arena, companion, view);
+    const forms = try chat_questions.list(conn, arena, null);
+    for (list) |*companion| {
+        companion.needs_you = @intCast((try needsYou(conn, arena, view, companion.id)).len);
+        companion.questions_open = @intCast(formsOf(forms, companion.id));
+    }
+}
+
+fn formsOf(forms: []const chat_questions.Card, companion_id: ?[]const u8) usize {
+    const id = companion_id orelse return forms.len;
+    var count: usize = 0;
+    for (forms) |form| {
+        if (std.mem.eql(u8, form.companion_id orelse continue, id)) count += 1;
+    }
+    return count;
+}
+
+/// What waits for the person, by how it is answered. `questions` are forms from
+/// `chat.question.list`; the rest are `needsYou` cards.
+pub const Counts = struct {
+    approvals: usize = 0,
+    requests: usize = 0,
+    decisions: usize = 0,
+    questions: usize = 0,
+    total: usize = 0,
+};
+
+/// `cards` is what `needsYou` gave for the same companion.
+pub fn countsFor(conn: zqlite.Conn, arena: std.mem.Allocator, cards: []const Card, companion_id: ?[]const u8) !Counts {
+    var counts: Counts = .{ .questions = formsOf(try chat_questions.list(conn, arena, null), companion_id) };
+    for (cards) |card| {
+        if (std.mem.eql(u8, card.kind, "approval")) {
+            counts.approvals += 1;
+        } else if (std.mem.eql(u8, card.kind, "decision")) {
+            counts.decisions += 1;
+        } else counts.requests += 1;
+    }
+    counts.total = cards.len + counts.questions;
+    return counts;
 }
 
 // ---- crew -----------------------------------------------------------------------

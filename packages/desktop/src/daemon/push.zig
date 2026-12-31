@@ -214,7 +214,7 @@ pub fn enqueueQuestion(conn: zqlite.Conn, arena: std.mem.Allocator, io: std.Io, 
     }
     if (direct) |id| {
         const settings = try @import("companion_decisions.zig").getSettings(conn, arena, id, null);
-        if (!settings.reminders_enabled or !settings.push_reminders_enabled or settings.inQuietHours(local_minute)) return;
+        if (settings.silent(local_minute)) return;
     }
     var payload: Payload = .{
         .runtime_id = runtime_id,

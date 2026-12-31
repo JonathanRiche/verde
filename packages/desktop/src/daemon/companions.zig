@@ -22,6 +22,7 @@ const message_files = @import("message_files.zig");
 const skill_uses = @import("skill_uses.zig");
 const companion_rules = @import("companion_rules.zig");
 const companion_decisions = @import("companion_decisions.zig");
+const companion_delegation = @import("companion_delegation.zig");
 const companion_changes = @import("companion_changes.zig");
 const companion_prompt = @import("companion_prompt.zig");
 const chat_private = @import("chat_private.zig");
@@ -209,6 +210,7 @@ pub fn initialize(conn: zqlite.Conn) !bool {
     try skill_uses.initialize(conn);
     try companion_rules.initialize(conn);
     try companion_decisions.initialize(conn);
+    try companion_delegation.initialize(conn);
     try companion_changes.initialize(conn);
     try companion_prompt.initialize(conn);
     if (reset_done) {
@@ -372,6 +374,9 @@ pub const Companion = struct {
     setup_state: []const u8 = "done",
     /// Open needs-you cards; filled by `companion_ops.decorate`.
     needs_you: i64 = 0,
+    /// Open questions with choices that wait for the person; not in
+    /// `needs_you`. Filled with it.
+    questions_open: i64 = 0,
     /// Optional per-companion remote host access: "all" (default) | "selected" | "none".
     host_access: []const u8 = "all",
     /// Allowed host `runtime_id`s when `host_access` is "selected".
@@ -1177,6 +1182,8 @@ pub fn delete(store: *Store, io: std.Io, arena: std.mem.Allocator, pref_path: []
     try companion_rules.purgeCompanion(conn, id);
     // Durable pending user decisions.
     try companion_decisions.purgeCompanion(conn, id);
+    // What the user left to it, and the record of its decisions.
+    try companion_delegation.purgeCompanion(conn, id);
     // Change-chip history (contract R10).
     try companion_changes.purgeCompanion(conn, id);
     if (try tableExists(conn, "remote_tasks")) {
@@ -1299,6 +1306,8 @@ pub fn recordHandoff(conn: zqlite.Conn, companion_id: []const u8, from_brain: []
     );
 }
 
+const NOT_VERDES = @import("delegation_rows.zig").SQL_NOT_OURS;
+
 /// Character budget for replayed history (the newest turns win).
 const HANDOFF_HISTORY_BUDGET: usize = 24 * 1024;
 const HANDOFF_MESSAGE_CAP: usize = 4 * 1024;
@@ -1330,7 +1339,7 @@ pub fn handoffContextAlloc(conn: zqlite.Conn, allocator: std.mem.Allocator, comp
     var used: usize = 0;
     var omitted: usize = 0;
     {
-        var rows = try conn.rows("select role,body from messages where thread_id=? and tool_call_id is null and role in (0,1) order by sort_index desc", .{session.id});
+        var rows = try conn.rows("select m.role,m.body from messages m where m.thread_id=? and m.tool_call_id is null and m.role in (0,1)" ++ NOT_VERDES ++ " order by m.sort_index desc", .{session.id});
         defer rows.deinit();
         while (rows.next()) |row| {
             const body = std.mem.trim(u8, row.text(1), " \t\r\n");
@@ -1389,7 +1398,7 @@ pub fn voiceContextAlloc(conn: zqlite.Conn, allocator: std.mem.Allocator, worksp
     }
     var rows = try conn.rows(
         "select m.role,m.body from messages m join threads t on t.id=m.thread_id join workspaces w on w.id=t.workspace_id " ++
-            "where w.workspace_id=? and t.local_thread_id=? and m.role in (0,1) and m.tool_call_id is null order by m.sort_index desc limit 8",
+            "where w.workspace_id=? and t.local_thread_id=? and m.role in (0,1) and m.tool_call_id is null" ++ NOT_VERDES ++ " order by m.sort_index desc limit 8",
         .{ workspace_id, thread_id },
     );
     defer rows.deinit();
@@ -1846,7 +1855,7 @@ test "voice context is bounded chronological scoped and excludes tool output" {
     defer conn.close();
     try conn.execNoArgs("create table workspaces (id integer primary key, workspace_id text unique, label text)");
     try conn.execNoArgs("create table threads (id integer primary key, workspace_id integer, local_thread_id text, provider_thread_id text)");
-    try conn.execNoArgs("create table messages (id integer primary key, thread_id integer, sort_index integer, role integer, author text, body text, tool_call_id text)");
+    try conn.execNoArgs("create table messages (id integer primary key, thread_id integer, sort_index integer, role integer, author text, body text, tool_call_id text, message_id text)");
     try conn.execNoArgs("insert into workspaces values(1,'ws','Workspace'); insert into threads values(1,1,'moss',null); insert into threads values(2,1,'other',null)");
     for (0..12) |i| {
         const body = try std.fmt.allocPrint(a, "line-{d}", .{i});

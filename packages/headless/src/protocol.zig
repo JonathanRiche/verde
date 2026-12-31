@@ -475,6 +475,7 @@ pub const RUNTIME_CAPABILITY_NAMES = RUNTIME_CAPABILITY_NAMES_BASE ++
         CHAT_SKILL_USES_CAPABILITY,
         CHAT_OPENER_ACCESS_CAPABILITY,
         CHAT_MESSAGE_SEARCH_CAPABILITY,
+        COMPANION_DELEGATION_CAPABILITY,
     };
 
 // Mobile capability names. Advertising a name promises the feature works;
@@ -510,6 +511,10 @@ pub const PR_CHECKS_CAPABILITY: []const u8 = "git.changes.pr_checks.v1";
 pub const COMPANION_REMOTE_HOSTS_CAPABILITY: []const u8 = "companion.remote_hosts.v1";
 /// Companion durable pending user decisions (`companion.decision.*` and Needs you `decision` cards).
 pub const COMPANION_DECISIONS_CAPABILITY: []const u8 = "companion.decisions.v1";
+/// What the user leaves to a companion for good (`companion.delegation.*`), the
+/// log of its decisions (`companion.decision.audit.*`) and `remember` on
+/// `chat.question.answer`; store-backed.
+pub const COMPANION_DELEGATION_CAPABILITY: []const u8 = "companion.delegation.v1";
 /// A companion's private skills (`companion.skill.list|read|write|remove`); store-backed.
 pub const COMPANION_SKILLS_CAPABILITY: []const u8 = "companion.skills.v1";
 /// The files and media shared in a companion's chat (`companion.file.list`); store-backed.

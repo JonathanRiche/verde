@@ -7,6 +7,8 @@
 const std = @import("std");
 const zqlite = @import("zqlite");
 const headless = @import("headless");
+/// A chat isn't named after what Verde wrote for the user.
+const NOT_VERDES = @import("delegation_rows.zig").SQL_NOT_OURS;
 
 const background_tasks = @import("../chat/background_tasks.zig");
 const chat_threads = @import("../chat/threads.zig");
@@ -2408,6 +2410,7 @@ pub const Store = struct {
         var row = message;
         row.skill_uses = &.{};
         row.crew_exchange = null;
+        row.system_event = null;
         return fingerprintValueBuf(row);
     }
 
@@ -5025,7 +5028,7 @@ pub const Store = struct {
         self.conn.exec(
             "update threads set title = ?1 where workspace_id = (select id from workspaces where workspace_id = ?2) " ++
                 "and local_thread_id = ?3 and title = ?4 " ++
-                "and (select count(*) from messages m where m.thread_id = threads.id and m.role = 0) = 1",
+                "and (select count(*) from messages m where m.thread_id = threads.id and m.role = 0" ++ NOT_VERDES ++ ") = 1",
             .{ generated_title, workspace_id, local_thread_id, expected_title },
         ) catch |err| return mapStoreError(err);
         if (self.conn.changes() == 0) return null;
@@ -5584,7 +5587,7 @@ pub const Store = struct {
         const row = self.conn.row(
             "select count(*) from threads t join workspaces w on w.id = t.workspace_id " ++
                 "where w.workspace_id = ?1 and t.local_thread_id = ?2 and t.title = ?3 " ++
-                "and (select count(*) from messages m where m.thread_id = t.id and m.role = 0) = 1",
+                "and (select count(*) from messages m where m.thread_id = t.id and m.role = 0" ++ NOT_VERDES ++ ") = 1",
             .{ workspace_id, local_thread_id, expected_title },
         ) catch |err| return mapStoreError(err);
         const result = row orelse return error.StoreCorrupt;
@@ -7146,7 +7149,7 @@ fn backfillThreadTitles(allocator: std.mem.Allocator, conn: zqlite.Conn) !void {
     var last_id: i64 = 0;
     var changed = false;
     while (try conn.row(
-        "select t.id, (select m.body from messages m where m.thread_id = t.id and m.role = 0 " ++
+        "select t.id, (select m.body from messages m where m.thread_id = t.id and m.role = 0" ++ NOT_VERDES ++ " " ++
             "order by m.sort_index limit 1) from threads t where t.id > ?1 " ++
             "and t.title in ('New Chat', 'New chat', 'New thread', '') order by t.id limit 1",
         .{last_id},

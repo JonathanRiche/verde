@@ -173,6 +173,20 @@ pub fn initialize(conn: zqlite.Conn) !void {
     if (!try hasColumn(conn, "companion_decisions", "continuation_next_retry_at_ms")) {
         try conn.execNoArgs("alter table companion_decisions add column continuation_next_retry_at_ms integer");
     }
+    // What the companion said about passing it on, and what it is about.
+    inline for (.{
+        .{ "decision_type", "text not null default ''" },
+        .{ "escalation_reason", "text not null default ''" },
+        .{ "escalation_rule_id", "text" },
+        .{ "about_runtime_id", "text not null default ''" },
+        .{ "about_workspace_id", "text not null default ''" },
+        .{ "delegation_id", "text" },
+        // A form as its agent worded it (`chat_questions.askKeyAlloc`).
+        .{ "ask_key", "text not null default ''" },
+    }) |column| {
+        if (!try hasColumn(conn, "companion_decisions", column[0]))
+            try conn.execNoArgs("alter table companion_decisions add column " ++ column[0] ++ " " ++ column[1]);
+    }
     try conn.execNoArgs("create index if not exists companion_questions_idx on companion_decisions(thread_id,turn_id,status) where origin_kind='question'");
     try conn.execNoArgs("create index if not exists companion_decisions_continuation_idx on companion_decisions(status, continuation_state, continuation_next_retry_at_ms)");
     // Normalize pre-migration dispatched rows so retry sweeps never treat them as pending.
@@ -267,6 +281,11 @@ pub const Settings = struct {
     min_reminder_interval_ms: i64 = DEFAULT_MIN_REMINDER_INTERVAL_MS,
     min_intervening_turns: i64 = DEFAULT_MIN_INTERVENING_TURNS,
     updated_at_ms: i64 = 0,
+
+    /// Whether a new question stays without a push or cue. It still counts.
+    pub fn silent(self: Settings, local_minute_of_day: ?u16) bool {
+        return !self.reminders_enabled or !self.push_reminders_enabled or self.inQuietHours(local_minute_of_day);
+    }
 
     pub fn inQuietHours(self: Settings, local_minute_of_day: ?u16) bool {
         if (!self.quiet_hours_enabled) return false;
@@ -592,17 +611,18 @@ fn projectTimedOutQuestion(arena: std.mem.Allocator, d: Decision) !Decision {
     return out;
 }
 
-fn timedOutQuestionOwned(conn: zqlite.Conn, arena: std.mem.Allocator, d: Decision, companion_id: []const u8, companion_thread: []const u8) !bool {
+fn timedOutQuestionOwned(conn: zqlite.Conn, arena: std.mem.Allocator, d: Decision, companion_id: []const u8) !bool {
     const ws = d.workspace_id orelse return false;
     const thread = d.thread_id orelse return false;
-    if (std.mem.eql(u8, ws, HOME)) return std.mem.eql(u8, thread, companion_thread);
+    // Its own question stays its own in a new conversation.
+    if (std.mem.eql(u8, ws, HOME)) return true;
     const parent = (try @import("chat_questions.zig").crewOwner(conn, arena, ws, thread)) orelse return false;
     return std.mem.eql(u8, parent.id, companion_id);
 }
 
 fn findTimedOutQuestionDecision(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id: []const u8, user_scope: []const u8, id: []const u8) !?Decision {
     var row = (try conn.row(
-        "select " ++ DECISION_COLUMNS ++ ",c.thread_id " ++
+        "select " ++ DECISION_COLUMNS ++ " " ++
             "from companion_decisions d " ++
             "join chat_turns t on t.turn_id=d.turn_id and t.local_thread_id=d.thread_id and t.workspace_id=d.workspace_id " ++
             "join workspaces w on w.workspace_id=d.workspace_id " ++
@@ -611,13 +631,12 @@ fn findTimedOutQuestionDecision(conn: zqlite.Conn, arena: std.mem.Allocator, com
             "where d.origin_kind='question' and d.companion_id=? and d.user_scope=? and d.id=? " ++
             "and d.topic_key in ('human','escalated') " ++
             "and t.status not in ('running','waiting_approval','aborted') " ++
-            "and (d.status<>'open' or (h.archived=0 and w.archived=0 and not exists(select 1 from chat_turn_recovery r where r.turn_id=t.turn_id and r.cancelled=1)))",
+            "and (d.status<>'open' or ((h.archived=0 or d.workspace_id='" ++ HOME ++ "') and w.archived=0 and not exists(select 1 from chat_turn_recovery r where r.turn_id=t.turn_id and r.cancelled=1)))",
         .{ companion_id, user_scope, id },
     )) orelse return null;
     defer row.deinit();
     const d = try readDecision(arena, row);
-    const companion_thread = try arena.dupe(u8, row.text(35));
-    if (d.isActive() and !try timedOutQuestionOwned(conn, arena, d, companion_id, companion_thread)) return null;
+    if (d.isActive() and !try timedOutQuestionOwned(conn, arena, d, companion_id)) return null;
     return try projectTimedOutQuestion(arena, d);
 }
 
@@ -659,7 +678,7 @@ pub fn listDecisions(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id: 
     if (filter.include_timed_out_questions and (filter.limit == 0 or out.items.len < filter.limit)) {
         const remaining: i64 = if (filter.limit == 0) -1 else @intCast(filter.limit - out.items.len);
         var qrows = try conn.rows(
-            "select " ++ DECISION_COLUMNS ++ ",c.thread_id " ++
+            "select " ++ DECISION_COLUMNS ++ " " ++
                 "from companion_decisions d " ++
                 "join chat_turns t on t.turn_id=d.turn_id and t.local_thread_id=d.thread_id and t.workspace_id=d.workspace_id " ++
                 "join workspaces w on w.workspace_id=d.workspace_id " ++
@@ -669,7 +688,7 @@ pub fn listDecisions(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id: 
                 "and d.topic_key in ('human','escalated') " ++
                 "and t.status not in ('running','waiting_approval','aborted') " ++
                 "and (? or d.status='open') " ++
-                "and (d.status<>'open' or (h.archived=0 and w.archived=0 and not exists(select 1 from chat_turn_recovery r where r.turn_id=t.turn_id and r.cancelled=1))) " ++
+                "and (d.status<>'open' or ((h.archived=0 or d.workspace_id='" ++ HOME ++ "') and w.archived=0 and not exists(select 1 from chat_turn_recovery r where r.turn_id=t.turn_id and r.cancelled=1))) " ++
                 "and (? or d.snoozed_until_ms is null or d.snoozed_until_ms <= ?) " ++
                 "and (? is null or d.workspace_id=?) " ++
                 "and (? is null or d.thread_id=?) " ++
@@ -690,8 +709,7 @@ pub fn listDecisions(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id: 
         defer qrows.deinit();
         while (qrows.next()) |qrow| {
             const d = try readDecision(arena, qrow);
-            const companion_thread = try arena.dupe(u8, qrow.text(35));
-            if (d.isActive() and !try timedOutQuestionOwned(conn, arena, d, companion_id, companion_thread)) continue;
+            if (d.isActive() and !try timedOutQuestionOwned(conn, arena, d, companion_id)) continue;
             try out.append(arena, try projectTimedOutQuestion(arena, d));
         }
         if (qrows.err) |err| return err;
@@ -793,6 +811,24 @@ pub fn hasTrackedCrewDecision(conn: zqlite.Conn, companion_id: []const u8, works
     return true;
 }
 
+/// Whether this question is on a card already, or was settled before: left to
+/// the companion or answered.
+pub fn sameQuestion(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id: []const u8, input: CreateInput) !struct { open: bool = false, earlier: ?@import("companion_delegation.zig").Earlier = null } {
+    const user_scope = try normalizeUserScope(input.user_scope);
+    const title = try cleanText(input.title, MAX_TITLE_BYTES, false, false);
+    const question = try cleanText(input.question, MAX_QUESTION_BYTES, true, false);
+    const row = (try conn.row(
+        "select id,case when status='resolved' then resolution_answer end,status in ('open','clarifying') and delegated_at_ms is null from companion_decisions " ++
+            "where origin_kind<>'question' and companion_id=? and user_scope=? and (status in ('open','clarifying','resolved')) " ++
+            "and lower(title)=lower(?) and lower(question)=lower(?) and workspace_id is ? and thread_id is ? " ++
+            "order by status in ('open','clarifying') desc,rowid desc limit 1",
+        .{ companion_id, user_scope, title, question, try cleanOptionalId(input.workspace_id), try cleanOptionalId(input.thread_id) },
+    )) orelse return .{};
+    defer row.deinit();
+    if (row.int(2) != 0) return .{ .open = true };
+    return .{ .earlier = .{ .id = try arena.dupe(u8, row.text(0)), .answer = try dupeOpt(arena, row.nullableText(1)) } };
+}
+
 /// Records an open pending user decision, deduplicating identical active items
 /// for the same companion, user scope, target chat and title+question.
 pub fn createDecision(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id: []const u8, input: CreateInput, now_ms: i64) !CreatedDecision {
@@ -878,6 +914,15 @@ pub fn createDecision(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id:
         },
     );
     return .{ .decision = (try findDecision(conn, arena, companion_id, user_scope, id)).?, .created = true };
+}
+
+/// A delegation that never reached the companion. `turn_id` names it by its
+/// time, so a later one stays.
+pub fn returnUndelivered(conn: zqlite.Conn, id: []const u8, turn_id: []const u8, now_ms: i64) !bool {
+    const colon = std.mem.findScalarLast(u8, turn_id, ':') orelse return false;
+    const at = std.fmt.parseInt(i64, turn_id[colon + 1 ..], 10) catch return false;
+    try conn.exec("update companion_decisions set delegated_at_ms=null,updated_at_ms=? where id=? and delegated_at_ms=? and origin_kind<>'question' and status in ('open','clarifying')", .{ now_ms, id, at });
+    return conn.changes() == 1;
 }
 
 /// Mutates an active decision: snooze, unsnooze, dismiss, clarify, retire/obsolete, edit, mark_reminded.
@@ -1215,7 +1260,7 @@ pub fn hasPendingContinuationsDue(conn: zqlite.Conn, now_ms: i64) !bool {
     return true;
 }
 
-fn formatQuestionAnswersAlloc(arena: std.mem.Allocator, questions_json: []const u8, answers_json: []const u8) !?[]u8 {
+pub fn formatQuestionAnswersAlloc(arena: std.mem.Allocator, questions_json: []const u8, answers_json: []const u8) !?[]u8 {
     const qs = std.json.parseFromSliceLeaky(std.json.Value, arena, questions_json, .{}) catch return null;
     const ans = std.json.parseFromSliceLeaky(std.json.Value, arena, answers_json, .{}) catch return null;
     if (qs != .array or ans != .array or ans.array.items.len == 0) return null;
@@ -1292,16 +1337,35 @@ pub fn formatContinuationPromptAlloc(arena: std.mem.Allocator, decision: Decisio
     );
 }
 
-/// Retires active decisions linked to an unlinked crew chat so obsolete items
-/// do not keep resurfacing.
-pub fn retireUnlinkedCrewDecisions(conn: zqlite.Conn, companion_id: []const u8, workspace_id: []const u8, thread_id: []const u8, now_ms: i64) !usize {
-    try conn.exec(
+/// Closes what waits on a crew chat that its companion no longer has, however
+/// deep the chat was linked, so obsolete items do not keep resurfacing. A chat
+/// that was never linked, or whose owner is ambiguous, stays as it is.
+pub fn retireUnlinkedCrewDecisions(conn: zqlite.Conn, arena: std.mem.Allocator, now_ms: i64) !usize {
+    var gone: std.ArrayList([]const u8) = .empty;
+    {
+        var rows = try conn.rows(
+            "select d.id,d.companion_id,d.workspace_id,d.thread_id from companion_decisions d " ++
+                "where d.runtime_id is null and d.origin_kind in ('crew','question') and d.status in ('open','clarifying') and d.companion_id<>'' and d.workspace_id<>? " ++
+                "and exists(select 1 from chat_links l where l.workspace_id=d.workspace_id and l.local_thread_id=d.thread_id)",
+            .{HOME},
+        );
+        defer rows.deinit();
+        while (rows.next()) |row| {
+            const owner = @import("chat_questions.zig").resolveOwner(conn, arena, row.text(2), row.text(3)) catch |err| switch (err) {
+                error.InvalidState => continue,
+                else => return err,
+            };
+            if (owner) |one| if (std.mem.eql(u8, one.id, row.text(1))) continue;
+            try gone.append(arena, try arena.dupe(u8, row.text(0)));
+        }
+        if (rows.err) |err| return err;
+    }
+    for (gone.items) |id| try conn.exec(
         "update companion_decisions set status='obsolete', snoozed_until_ms=null, resolved_at_ms=?, updated_at_ms=?, " ++
-            "clarification_note=coalesce(clarification_note, 'Linked crew chat was cleared') " ++
-            "where companion_id=? and workspace_id=? and thread_id=? and runtime_id is null and origin_kind in ('crew','question') and status in ('open','clarifying')",
-        .{ now_ms, now_ms, companion_id, workspace_id, thread_id },
+            "clarification_note=coalesce(clarification_note, 'Linked crew chat was cleared') where id=?",
+        .{ now_ms, now_ms, id },
     );
-    return @intCast(@max(0, conn.changes()));
+    return gone.items.len;
 }
 
 // ---- resurfacing policy ---------------------------------------------------------
@@ -1378,7 +1442,8 @@ pub fn planResurface(
     var quiet: std.ArrayList(Decision) = .empty;
     var snoozed_count: usize = 0;
 
-    const is_child_event = std.mem.startsWith(u8, input.turn_id, "child-event:") or std.mem.startsWith(u8, input.turn_id, "remote-child-event:");
+    const is_child_event = std.mem.startsWith(u8, input.turn_id, "child-event:") or std.mem.startsWith(u8, input.turn_id, "remote-child-event:") or
+        std.mem.startsWith(u8, input.turn_id, @import("headless").delegation_event.TURN_PREFIX);
     const is_recap = !is_child_event and isStatusRecapPrompt(input.incoming_prompt);
     const in_quiet = settings.inQuietHours(input.local_minute_of_day);
     const proactive_allowed = settings.reminders_enabled and input.notifications_enabled and !in_quiet;
@@ -1867,6 +1932,29 @@ test "companion decisions: unanswered A, intervening B/C, restart, reminder, lat
     }, true);
     defer std.testing.allocator.free(after_res_block);
     try std.testing.expectEqual(@as(usize, 0), after_res_block.len);
+}
+
+test "companion decisions: a database from before escalation reasons opens twice and keeps its cards" {
+    var db: TestDb = undefined;
+    try db.init();
+    defer db.deinit();
+    const juniper = try db.companion("Juniper");
+    const conn = db.store.conn;
+    const id = (try createDecision(conn, db.arena(), juniper.id, .{ .title = "Old", .question = "Which one?" }, 1)).decision.id;
+    const added = [_][]const u8{ "decision_type", "escalation_reason", "escalation_rule_id", "about_runtime_id", "about_workspace_id", "delegation_id", "ask_key" };
+    inline for (added) |name| try conn.execNoArgs("alter table companion_decisions drop column " ++ name);
+    // As the version before writes it, before and after this one opened it.
+    const old_insert = "insert into companion_decisions(id,companion_id,title,question,created_at_ms,updated_at_ms) values(?,?,'T','Q',2,2)";
+    try conn.exec(old_insert, .{ "dec_old1", juniper.id });
+    for (0..2) |_| try initialize(conn);
+    try conn.exec(old_insert, .{ "dec_old2", juniper.id });
+    for ([_][]const u8{ id, "dec_old1", "dec_old2" }) |one| {
+        const kept = (try findDecisionRow(conn, db.arena(), juniper.id, null, one)).?;
+        try std.testing.expect(kept.isActive());
+    }
+    var row = (try conn.row("select count(*) from companion_decisions where decision_type='' and escalation_reason='' and about_workspace_id='' and delegation_id is null", .{})).?;
+    defer row.deinit();
+    try std.testing.expectEqual(@as(i64, 3), row.int(0));
 }
 
 test "companion decisions: parallel items grouping, snooze, dismiss, quiet hours, notification settings, and scoping" {

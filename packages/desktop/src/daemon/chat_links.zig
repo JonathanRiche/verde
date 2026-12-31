@@ -465,6 +465,18 @@ pub fn writeLinks(conn: zqlite.Conn, s: *std.json.Stringify, workspace: []const 
     try s.endObject();
 }
 
+/// Chats with a decision that is with the user (or that the user left to the
+/// companion), and the chats that link the companion to them.
+const WAITING_CHATS_SQL =
+    \\with recursive waiting(ws,id) as (
+    \\ select d.workspace_id,d.thread_id from companion_decisions d where d.runtime_id is null and
+    \\  ((d.origin_kind='crew' and d.status in ('open','clarifying')) or (d.origin_kind='question' and d.status='open' and d.topic_key in ('escalated','delegated')))
+    \\ union select coalesce(l.parent_workspace_id,l.workspace_id),l.parent_thread_id from chat_links l
+    \\  join waiting on l.workspace_id=waiting.ws and l.local_thread_id=waiting.id where l.hidden=0
+    \\)
+    \\
+;
+
 /// `completed_only` keeps a chat whose decision still waits for the user:
 /// clearing its link would close that decision.
 pub fn clear(conn: zqlite.Conn, workspace: []const u8, parent: []const u8, link_id: ?[]const u8, completed_only: bool) !void {
@@ -474,10 +486,7 @@ pub fn clear(conn: zqlite.Conn, workspace: []const u8, parent: []const u8, link_
     ;
     const args = .{ workspace, parent, link_id, link_id, completed_only };
     if (completed_only and hasTable(conn, "companion_decisions")) {
-        try conn.exec(sql ++
-            \\ and not exists(select 1 from companion_decisions d where d.origin_kind='crew' and d.status in ('open','clarifying') and d.runtime_id is null
-            \\ and d.workspace_id=chat_links.workspace_id and d.thread_id=chat_links.local_thread_id)
-        , args);
+        try conn.exec(WAITING_CHATS_SQL ++ sql ++ " and not exists(select 1 from waiting where waiting.ws=chat_links.workspace_id and waiting.id=chat_links.local_thread_id)", args);
     } else try conn.exec(sql, args);
     // Removing a child from the panel unlinks it: queued results are dropped
     // and it stops notifying the parent until the parent delegates to it again.

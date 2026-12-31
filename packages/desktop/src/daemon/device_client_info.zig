@@ -190,7 +190,7 @@ pub fn currentOrigin(conn: zqlite.Conn, arena: std.mem.Allocator, workspace_id: 
     return if (turn_started != null) .local else .none;
 }
 
-const HUMAN_TURN_FILTER = "and turn_id not like 'child-event:%' and turn_id not like 'remote-child-event:%' and turn_id not like 'schedule:%'";
+const HUMAN_TURN_FILTER = "and turn_id not like 'child-event:%' and turn_id not like 'remote-child-event:%' and turn_id not like 'schedule:%' and turn_id not like 'decision-delegated:%'";
 
 pub const Request = struct {
     all: bool = false,

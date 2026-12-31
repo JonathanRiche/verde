@@ -356,15 +356,19 @@ pub const Message = struct {
     /// which clients fold into one line. Values sent by a client are ignored.
     /// Omitted when absent.
     crew_exchange: ?CrewExchange = null,
+    /// Set by the daemon while reading: this row is Verde's own note that the
+    /// user left a decision to a companion, never the user's words. Values
+    /// sent by a client are ignored. Omitted when absent.
+    system_event: ?SystemEvent = null,
 
     /// Same JSON as the default struct encoding, except that a null `sender`,
-    /// `reply_to` or `crew_exchange` and empty `reactions`, `files` or `skill_uses` are
+    /// `reply_to`, `crew_exchange` or `system_event` and empty `reactions`, `files` or `skill_uses` are
     /// omitted, so message fingerprints from before R6 still match.
     pub fn jsonStringify(self: Message, s: anytype) !void {
         try s.beginObject();
         inline for (@typeInfo(Message).@"struct".field_names, @typeInfo(Message).@"struct".field_types) |field_name, field_type| {
             const value = @field(self, field_name);
-            const skip = if (comptime std.mem.eql(u8, field_name, "sender") or std.mem.eql(u8, field_name, "reply_to") or std.mem.eql(u8, field_name, "crew_exchange"))
+            const skip = if (comptime std.mem.eql(u8, field_name, "sender") or std.mem.eql(u8, field_name, "reply_to") or std.mem.eql(u8, field_name, "crew_exchange") or std.mem.eql(u8, field_name, "system_event"))
                 value == null
             else if (comptime std.mem.eql(u8, field_name, "reactions") or std.mem.eql(u8, field_name, "files") or std.mem.eql(u8, field_name, "skill_uses"))
                 value.len == 0
@@ -413,7 +417,40 @@ test "message JSON omits a null sender and keeps the pre-R6 encoding" {
     const used = try encode(allocator, Message{ .message_id = "m", .role = "system", .author = "Read", .body = "x", .skill_uses = &uses });
     defer allocator.free(used);
     try std.testing.expect(std.mem.endsWith(u8, used, ",\"skill_uses\":[{\"name\":\"tiny\",\"path\":\"/s/tiny/SKILL.md\",\"companion_id\":\"\",\"open\":\"file\"}]}"));
+    const left = try encode(allocator, Message{ .message_id = "m", .role = "system", .author = "System", .body = "x", .system_event = .{ .kind = "delegation", .decision_id = "dec_1", .companion_id = "cmp_1", .companion_name = "Juniper", .state = "delegated" } });
+    defer allocator.free(left);
+    try std.testing.expect(std.mem.endsWith(u8, left, ",\"system_event\":{\"kind\":\"delegation\",\"decision_id\":\"dec_1\",\"companion_id\":\"cmp_1\",\"companion_name\":\"Juniper\",\"state\":\"delegated\"}}"));
 }
+
+/// What a row of Verde's own stands for (`delegation_event`). Also on the tail
+/// of the turn it started.
+pub const SystemEvent = struct {
+    /// "delegation"; a client leaves out what it doesn't know.
+    kind: []const u8,
+    decision_id: []const u8,
+    companion_id: []const u8 = "",
+    companion_name: []const u8 = "",
+    /// Absent for a private chat's question.
+    topic: ?[]const u8 = null,
+    /// "delegated" (the companion still decides) | "decided" | "returned" (it
+    /// waits for the user again) | "closed".
+    state: []const u8,
+
+    pub fn jsonStringify(self: SystemEvent, s: anytype) !void {
+        try s.beginObject();
+        inline for (.{ "kind", "decision_id", "companion_id", "companion_name" }) |name| {
+            try s.objectField(name);
+            try s.write(@field(self, name));
+        }
+        if (self.topic) |topic| {
+            try s.objectField("topic");
+            try s.write(topic);
+        }
+        try s.objectField("state");
+        try s.write(self.state);
+        try s.endObject();
+    }
+};
 
 /// One skill a tool call opened (`chat.skill_uses.v1`): the same object on
 /// stored rows and in the live `tool_call` event's `skill_uses`.

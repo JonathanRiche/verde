@@ -4,6 +4,7 @@ const std = @import("std");
 const zqlite = @import("zqlite");
 const decisions = @import("companion_decisions.zig");
 const chat_private = @import("chat_private.zig");
+const delegation = @import("companion_delegation.zig");
 const companions = @import("companions.zig");
 const form = @import("question_form.zig");
 const Value = std.json.Value;
@@ -27,11 +28,47 @@ pub const Card = struct {
     companion_thread_id: ?String = null,
     context_message_id: ?String = null,
     actions: ?[]const String = null,
+    // What a list of cards says about each (`card_details.fill`). Absent on the
+    // reply to the agent that asks.
+    created_at_ms: ?i64 = null,
+    updated_at_ms: ?i64 = null,
+    /// "companion" | "crew" | "chat": who asks.
+    origin: ?String = null,
+    /// The chat that waits for the answer. Absent when it is private.
+    source: ?Source = null,
+    decision_type: ?String = null,
+    escalation_reason: ?String = null,
+    /// The card itself still counts; only cues and pushes stay silent.
+    quiet: ?bool = null,
+    /// What "remember for similar decisions" would remember.
+    remember: ?RememberOffer = null,
+    /// "user" | "companion", once it is resolved.
+    decided_by: ?String = null,
+};
+
+pub const Source = struct {
+    workspace_id: String,
+    workspace_label: String,
+    thread_id: String,
+    title: String,
+    /// Of a chat on a paired machine.
+    runtime_id: ?String = null,
+};
+
+pub const RememberOffer = struct {
+    companion_id: String,
+    /// "" is this machine.
+    runtime_id: String,
+    workspace_id: String,
+    workspace_label: String,
+    decision_type: String,
+    label: String,
+    preview: String,
 };
 
 // Structured decisions use topic_key for the respondent. Never clear the owner
 // or change the original target on escalation. Only the wire card is projected.
-const Route = enum { human, crew, escalated, delegated };
+pub const Route = enum { human, crew, escalated, delegated };
 
 pub const Entry = struct {
     card: Card,
@@ -48,6 +85,8 @@ pub const Entry = struct {
     held: bool = false,
     notify: bool = false,
     dispatch_continuation: bool = false,
+    /// How often the companion was asked again to look at an open form.
+    reminders: i64 = 0,
 
     fn human(self: Entry) bool {
         return self.route == .human or self.route == .escalated;
@@ -57,7 +96,8 @@ pub const Entry = struct {
 // Keep closed history and open forms even after their originating turn finishes
 // (e.g. an MCP tool timeout) until answered, dismissed, or retired. Only an
 // explicitly aborted/cancelled turn, archived thread/workspace, or cleared crew
-// link hides an open form.
+// link hides an open form. A companion's own question outlives its conversation:
+// its owner is still there to get the answer.
 const select =
     \\select d.id,d.thread_id,d.workspace_id,d.turn_id,d.title,d.status,d.question,d.resolution_answer,d.companion_id,
     \\ d.topic_key,d.waiting_on,d.relevance,
@@ -65,12 +105,14 @@ const select =
     \\ coalesce(d.snoozed_until_ms,0),c.name,c.thread_id,
     \\ case when d.continuation_state='pending' then coalesce(d.continuation_next_retry_at_ms,0) end,
     \\ t.status,exists(select 1 from chat_turns a where a.turn_id='child-event:question:delegate:' || d.id),
-    \\ d.status='resolved' and d.continuation_state='not_sent'
+    \\ d.status='resolved' and d.continuation_state='not_sent',d.continuation_attempts
     \\from companion_decisions d join chat_turns t on t.turn_id=d.turn_id and t.local_thread_id=d.thread_id and t.workspace_id=d.workspace_id
     \\join workspaces w on w.workspace_id=d.workspace_id join threads h on h.workspace_id=w.id and h.local_thread_id=d.thread_id
     \\left join companions c on c.id=d.companion_id
     \\where d.origin_kind='question' and (d.status in ('resolved','dismissed') or
-    \\ (d.status='open' and t.status<>'aborted' and h.archived=0 and w.archived=0
+    \\ (d.status='open' and t.status<>'aborted' and (h.archived=0 or (d.workspace_id='
+++ HOME ++
+    \\' and c.id is not null)) and w.archived=0
     \\ and not exists(select 1 from chat_turn_recovery r where r.turn_id=t.turn_id and r.cancelled=1)))
 ;
 
@@ -109,7 +151,7 @@ fn read(conn: zqlite.Conn, arena: Allocator, row: anytype) !?Entry {
         if (crew) {
             const parent = (try crewOwner(conn, arena, workspace, thread)) orelse return null;
             if (!std.mem.eql(u8, owner, parent.id)) return null;
-        } else if (!std.mem.eql(u8, thread, current)) return null;
+        } else if (current.len == 0) return null;
     } else if (open and row.text(9).len == 0 and try hasLink(conn, workspace, thread)) return null;
 
     const questions = try decode(arena, row.text(6));
@@ -150,6 +192,7 @@ fn read(conn: zqlite.Conn, arena: Allocator, row: anytype) !?Entry {
         .turn_running = turn_running,
         .turn_stopped = std.mem.eql(u8, turn_status, "aborted"),
         .not_sent = row.int(19) != 0,
+        .reminders = if (open) row.int(20) else 0,
     };
 }
 
@@ -163,6 +206,9 @@ pub fn list(conn: zqlite.Conn, arena: Allocator, thread: ?String) ![]Card {
     var cards: std.ArrayList(Card) = .empty;
     while (rows.next()) |row| {
         const entry = (try read(conn, arena, row)) orelse continue;
+        // What was settled in an older conversation is history of that one.
+        const elsewhere = std.mem.eql(u8, entry.source_workspace, HOME) and !std.mem.eql(u8, entry.source_thread, entry.card.thread_id);
+        if (elsewhere and !std.mem.eql(u8, entry.card.status, "open")) continue;
         if (entry.human() and entry.snoozed_until_ms <= now) try cards.append(arena, entry.card);
     }
     if (rows.err) |err| return err;
@@ -190,7 +236,7 @@ pub fn required(params: Value, key: String) !String {
     return v.string;
 }
 
-fn text(params: Value, key: String, limit: usize) !?String {
+pub fn text(params: Value, key: String, limit: usize) !?String {
     if ((params.object.get(key) orelse .null) == .null) return null;
     const value = std.mem.trim(u8, try required(params, key), &std.ascii.whitespace);
     if (value.len == 0 or value.len > limit or std.mem.indexOfAny(u8, value, "\r\n\x00") != null) return error.InvalidParams;
@@ -220,7 +266,7 @@ pub fn get(conn: zqlite.Conn, arena: Allocator, params: Value, now: i64) !Entry 
     } else try markRead(conn, &entry, now, false);
     // A directly asking companion is already waiting in this call. Returning
     // delegation to that same turn avoids waiting for a second idle turn.
-    if (entry.route == .delegated and entry.card.answers == null and std.mem.eql(u8, entry.source_thread, entry.card.thread_id)) entry.card.status = "delegated";
+    if (entry.route == .delegated and entry.card.answers == null and std.mem.eql(u8, entry.source_workspace, HOME)) entry.card.status = "delegated";
     return entry;
 }
 
@@ -297,7 +343,8 @@ pub fn crewOwner(conn: zqlite.Conn, arena: Allocator, workspace: String, thread:
     };
 }
 
-fn resolveOwner(conn: zqlite.Conn, arena: Allocator, workspace: String, thread: String) !?Owner {
+/// `error.InvalidState` when more than one companion could be meant.
+pub fn resolveOwner(conn: zqlite.Conn, arena: Allocator, workspace: String, thread: String) !?Owner {
     if (std.mem.eql(u8, workspace, HOME)) return null;
     var row = (try conn.row(
         \\with recursive ancestors(ws,id) as (
@@ -320,33 +367,133 @@ pub const Created = struct {
     companion_thread: ?String = null,
 };
 
-pub fn create(conn: zqlite.Conn, arena: Allocator, params: Value, now: i64) !Created {
-    const thread = try required(params, "thread_id");
-    const turn = try required(params, "turn_id");
-    const title = try text(params, "title", decisions.MAX_TITLE_BYTES) orelse return error.InvalidParams;
-    const ask = try text(params, "ask", decisions.MAX_QUESTION_BYTES) orelse "";
-    const why = try text(params, "why", decisions.MAX_QUESTION_BYTES) orelse "";
-    const workspace = blk: {
-        var row = (try conn.row("select workspace_id from chat_turns where turn_id=? and local_thread_id=? and status='running'", .{ turn, thread })) orelse return error.ResourceNotFound;
+/// A question as its agent worded it.
+const Asked = struct {
+    thread: String,
+    turn: String,
+    workspace: String,
+    title: String,
+    ask: String,
+    why: String,
+    /// The normalized form.
+    encoded: String,
+    key: String,
+
+    fn read(conn: zqlite.Conn, arena: Allocator, params: Value) !Asked {
+        const thread = try required(params, "thread_id");
+        const turn = try required(params, "turn_id");
+        const title = try text(params, "title", decisions.MAX_TITLE_BYTES) orelse return error.InvalidParams;
+        const ask = try text(params, "ask", decisions.MAX_QUESTION_BYTES) orelse "";
+        const why = try text(params, "why", decisions.MAX_QUESTION_BYTES) orelse "";
+        const workspace = blk: {
+            var row = (try conn.row("select workspace_id from chat_turns where turn_id=? and local_thread_id=? and status='running'", .{ turn, thread })) orelse return error.ResourceNotFound;
+            defer row.deinit();
+            break :blk try arena.dupe(u8, row.text(0));
+        };
+        return .{
+            .thread = thread,
+            .turn = turn,
+            .workspace = workspace,
+            .title = title,
+            .ask = ask,
+            .why = why,
+            .encoded = try std.json.Stringify.valueAlloc(arena, try form.normalize(arena, params), .{}),
+            .key = try askKeyAlloc(arena, title, ask, why),
+        };
+    }
+
+    /// The same question is the same card: the tool asks again when it never got
+    /// an answer to its first request, and an agent when its call was cut off.
+    /// An answer that arrived in between still waits to be read (see `get`).
+    /// Title, ask and why belong to it: "Go on?" about another step must not get
+    /// the yes that was meant for this one. Only a companion that passes a
+    /// question on puts these into words of its own.
+    fn inThisTurn(self: Asked, conn: zqlite.Conn, arena: Allocator) !?Entry {
+        var row = (try conn.row(select ++
+            \\ and d.thread_id=? and d.turn_id=? and d.question=?
+            \\ and (d.topic_key='escalated' or (d.title=? and d.waiting_on=? and d.relevance=?))
+            \\ and (d.status='open' or (d.continuation_dispatched_at_ms is null
+            \\ and (d.status='dismissed' or d.continuation_state in ('none','held')))) order by d.rowid desc limit 1
+        , .{ self.thread, self.turn, self.encoded, self.title, self.ask, self.why })) orelse return null;
         defer row.deinit();
-        break :blk try arena.dupe(u8, row.text(0));
+        return (try chat_questions.read(conn, arena, row)) orelse error.ResourceNotFound;
+    }
+
+    /// The same question from an earlier turn that nobody has settled yet. An
+    /// answer is never taken over: it was given to what was going on then.
+    fn stillOpen(self: Asked, conn: zqlite.Conn, arena: Allocator) !?Entry {
+        var row = (try conn.row(select ++
+            \\ and d.thread_id=? and d.workspace_id=? and d.turn_id<>? and d.status='open' and d.question=?
+            \\ and (d.ask_key=? or (d.ask_key='' and d.topic_key not in ('escalated','delegated') and d.title=? and d.waiting_on=? and d.relevance=?))
+            \\ order by d.rowid desc limit 1
+        , .{ self.thread, self.workspace, self.turn, self.encoded, self.key, self.title, self.ask, self.why })) orelse return null;
+        defer row.deinit();
+        return try chat_questions.read(conn, arena, row);
+    }
+};
+
+const chat_questions = @This();
+
+/// Tells two questions with the same form apart. The words themselves can't:
+/// a companion that passes one on replaces them.
+fn askKeyAlloc(arena: Allocator, title: String, ask: String, why: String) !String {
+    var hasher = std.hash.Wyhash.init(0);
+    for ([_]String{ title, ask, why }) |part| {
+        hasher.update(part);
+        hasher.update("\x00");
+    }
+    return std.fmt.allocPrint(arena, "{x:0>16}", .{hasher.final()});
+}
+
+/// Whether `create` with these params would find a card instead of adding one.
+pub fn isAsked(conn: zqlite.Conn, arena: Allocator, params: Value) !bool {
+    const asked = try Asked.read(conn, arena, params);
+    return try asked.inThisTurn(conn, arena) != null or try asked.stillOpen(conn, arena) != null;
+}
+
+/// What became of the same question from the same chat before, for `judge`.
+pub fn decidedBefore(conn: zqlite.Conn, arena: Allocator, companion_id: String, params: Value) !?delegation.Earlier {
+    const asked = try Asked.read(conn, arena, params);
+    return earlier(conn, arena, companion_id, asked.workspace, asked.thread, asked.encoded, asked.key, "");
+}
+
+/// The same for a crew form that its companion wants to pass on.
+pub fn cardDecidedBefore(conn: zqlite.Conn, arena: Allocator, companion_id: String, id: String) !?delegation.Earlier {
+    var row = (try conn.row("select workspace_id,thread_id,question,ask_key from companion_decisions where id=? and origin_kind='question'", .{id})) orelse return null;
+    defer row.deinit();
+    return earlier(conn, arena, companion_id, row.text(0), row.text(1), row.text(2), row.text(3), id);
+}
+
+fn earlier(conn: zqlite.Conn, arena: Allocator, companion_id: String, workspace: String, thread: String, question: String, key: String, except: String) !?delegation.Earlier {
+    if (key.len == 0) return null;
+    var row = (try conn.row(
+        \\select id,case when status='resolved' then resolution_answer end from companion_decisions
+        \\where origin_kind='question' and companion_id=? and workspace_id=? and thread_id=? and question=? and ask_key=? and id<>?
+        \\ and (status='resolved' or (status='open' and topic_key='delegated')) order by rowid desc limit 1
+    , .{ companion_id, workspace, thread, question, key, except })) orelse return null;
+    defer row.deinit();
+    const answered = row.nullableText(1);
+    return .{
+        .id = try arena.dupe(u8, row.text(0)),
+        .answer = if (answered) |raw| (try decisions.formatQuestionAnswersAlloc(arena, question, raw)) orelse try arena.dupe(u8, raw) else null,
     };
-    const questions = try form.normalize(arena, params);
-    const encoded = try std.json.Stringify.valueAlloc(arena, questions, .{});
-    // The same question is the same card: the tool asks again when it never got
-    // an answer to its first request, and an agent when its call was cut off.
-    // An answer that arrived in between still waits to be read (see `get`).
-    // Title, ask and why belong to it: "Go on?" about another step must not get
-    // the yes that was meant for this one. Only a companion that passes a
-    // question on puts these into words of its own.
-    if (try conn.row(select ++
-        \\ and d.thread_id=? and d.turn_id=? and d.question=?
-        \\ and (d.topic_key='escalated' or (d.title=? and d.waiting_on=? and d.relevance=?))
-        \\ and (d.status='open' or (d.continuation_dispatched_at_ms is null
-        \\ and (d.status='dismissed' or d.continuation_state in ('none','held')))) order by d.rowid desc limit 1
-    , .{ thread, turn, encoded, title, ask, why })) |row| {
-        defer row.deinit();
-        return .{ .entry = (try read(conn, arena, row)) orelse return error.ResourceNotFound, .inserted = false };
+}
+
+/// Keeps what the companion said about the card it made or passed on.
+pub fn noteClaim(conn: zqlite.Conn, id: String, claim: delegation.Claim, reason: String) !void {
+    try conn.exec(
+        "update companion_decisions set decision_type=?,escalation_reason=?,escalation_rule_id=?,about_runtime_id=?,about_workspace_id=? where id=?",
+        .{ claim.decision_type, reason, if (claim.rule_id.len > 0) claim.rule_id else null, claim.about_runtime_id, claim.about_workspace_id, id },
+    );
+}
+
+pub fn create(conn: zqlite.Conn, arena: Allocator, params: Value, now: i64) !Created {
+    const asked = try Asked.read(conn, arena, params);
+    const thread, const turn, const workspace = .{ asked.thread, asked.turn, asked.workspace };
+    if (try asked.inThisTurn(conn, arena)) |entry| return .{ .entry = entry, .inserted = false };
+    if (try asked.stillOpen(conn, arena)) |entry| {
+        try conn.exec("update companion_decisions set turn_id=?,updated_at_ms=? where id=? and status='open'", .{ turn, now, entry.card.id });
+        return .{ .entry = try find(conn, arena, entry.card.id), .inserted = false };
     }
     const linked = try resolveOwner(conn, arena, workspace, thread);
     // A link is not ownership: a private chat asks the person instead.
@@ -368,10 +515,29 @@ pub fn create(conn: zqlite.Conn, arena: Allocator, params: Value, now: i64) !Cre
     const route: Route = if (owner != null) .crew else .human;
     try conn.exec(
         \\insert into companion_decisions(id,companion_id,origin_kind,title,question,workspace_id,thread_id,turn_id,blocking,created_at_ms,updated_at_ms,
-        \\ topic_key,waiting_on,relevance,continuation_state,source_message_id)
-        \\values (?,?,'question',?,?,?,?,?,1,?,?,?,?,?,?,(select user_message_id from chat_turns where turn_id=? and ?='human'))
-    , .{ id, if (owner) |parent| parent.id else direct orelse "", title, encoded, workspace, thread, turn, now, now, @tagName(route), ask, why, if (owner != null) "pending" else "none", turn, @tagName(route) });
+        \\ topic_key,waiting_on,relevance,continuation_state,ask_key,source_message_id)
+        \\values (?,?,'question',?,?,?,?,?,1,?,?,?,?,?,?,?,(select user_message_id from chat_turns where turn_id=? and ?='human'))
+    , .{ id, if (owner) |parent| parent.id else direct orelse "", asked.title, asked.encoded, workspace, thread, turn, now, now, @tagName(route), asked.ask, asked.why, if (owner != null) "pending" else "none", asked.key, turn, @tagName(route) });
     return .{ .entry = try find(conn, arena, id), .inserted = true, .companion_thread = if (owner) |parent| parent.thread_id else null };
+}
+
+/// Who has to answer a form that is still open.
+pub fn openRoute(conn: zqlite.Conn, arena: Allocator, params: Value) !?Route {
+    const entry = try find(conn, arena, try required(params, "id"));
+    return if (std.mem.eql(u8, entry.card.status, "open")) entry.route else null;
+}
+
+/// The card a companion wants to pass on, if it may. Otherwise `answer` says
+/// what is wrong.
+pub fn escalating(conn: zqlite.Conn, arena: Allocator, params: Value, caller: String, now: i64) !?Entry {
+    const wants = params.object.get("escalate") orelse return null;
+    if (wants != .bool or !wants.bool) return null;
+    for ([_]String{ "answers", "action" }) |name| if ((params.object.get(name) orelse .null) != .null) return null;
+    const entry = try find(conn, arena, try required(params, "id"));
+    if (entry.human() or !std.mem.eql(u8, entry.card.companion_id orelse return null, caller)) return null;
+    if (!std.mem.eql(u8, entry.card.status, "open") or entry.snoozed_until_ms > now) return null;
+    const returned = entry.route == .delegated and @import("action_gate.zig").isHeld(params);
+    return if (entry.route == .crew or returned) entry else null;
 }
 
 /// A deferred wake stays private. A paced MCP poll can retry admission after
@@ -395,6 +561,47 @@ pub fn finishDelivery(conn: zqlite.Conn, entry: Entry, turn_id: ?String, now: i6
     } else {
         try conn.exec("update companion_decisions set continuation_next_retry_at_ms=? where id=? and topic_key=? and continuation_state='pending'", .{ now + 5_000, entry.card.id, @tagName(entry.route) });
     }
+}
+
+/// An older form's chat has long gone on without it.
+const REMIND_WITHIN_MS = std.time.ms_per_day;
+const REVIEW_TURN = "child-event:question:review:";
+
+/// The companion's turn that looks at a crew form. `again` for the one reminder.
+pub fn reviewTurnIdAlloc(arena: Allocator, id: String, again: bool) !String {
+    return std.fmt.allocPrint(arena, REVIEW_TURN ++ "{s}{s}", .{ id, if (again) ":2" else "" });
+}
+
+/// Crew forms whose companion looked and then neither answered nor asked the
+/// user. It is asked once more; after that the form stays with it, since its
+/// text is the crew's and not for the user. Returns the ones that nobody looks
+/// at any more; `again` says that a delivery is due. Nobody is reminded after
+/// the user stopped the turn.
+pub fn stalledReviews(conn: zqlite.Conn, arena: Allocator, now: i64, again: *bool) ![]const String {
+    const Ended = struct { id: String, reminders: i64, stopped: bool };
+    var ended: std.ArrayList(Ended) = .empty;
+    {
+        var rows = try conn.rows(
+            \\select d.id,d.continuation_attempts,t.status='aborted' from companion_decisions d
+            \\join chat_turns t on t.turn_id='child-event:question:review:' || d.id || case when d.continuation_attempts>0 then ':2' else '' end
+            \\where d.origin_kind='question' and d.status='open' and d.topic_key='crew' and d.continuation_state='dispatched'
+            \\ and t.status not in ('running','waiting_approval') and d.created_at_ms>?
+        , .{now - REMIND_WITHIN_MS});
+        defer rows.deinit();
+        while (rows.next()) |row| try ended.append(arena, .{ .id = try arena.dupe(u8, row.text(0)), .reminders = row.int(1), .stopped = row.int(2) != 0 });
+        if (rows.err) |err| return err;
+    }
+    var gone: std.ArrayList(String) = .empty;
+    for (ended.items) |one| {
+        if (one.reminders == 0 and !one.stopped) {
+            try conn.exec("update companion_decisions set continuation_state='pending',continuation_attempts=1,continuation_next_retry_at_ms=? where id=?", .{ now, one.id });
+            again.* = true;
+        } else {
+            try conn.exec("update companion_decisions set continuation_state='none',continuation_next_retry_at_ms=null where id=?", .{one.id});
+            try gone.append(arena, one.id);
+        }
+    }
+    return gone.items;
 }
 
 pub fn listDuePendingDeliveries(conn: zqlite.Conn, arena: Allocator, now: i64, limit: usize) ![]Entry {

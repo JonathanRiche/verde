@@ -10,6 +10,7 @@ pub const runtime_identity = @import("runtime_identity.zig");
 pub const pagination = @import("pagination.zig");
 pub const registry = @import("registry_protocol.zig");
 pub const store_protocol = @import("store_protocol.zig");
+pub const delegation_event = @import("delegation_event.zig");
 pub const changes_protocol = @import("changes_protocol.zig");
 pub const provider_types = @import("provider_types.zig");
 pub const provider_install = @import("provider_install.zig");

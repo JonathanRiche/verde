@@ -110,7 +110,7 @@ pub const Router = struct {
 };
 
 pub fn allowedMethod(method: []const u8) bool {
-    inline for (.{ "chat.turn.start", "chat.turn.list", "chat.turn.tail", "chat.turn.cancel", "chat.turn.approve", "chat.turn.steer", "chat.followup", "chat.thread.get", "chat.thread.list", "companion.list", "workspace.list", "workspace.repository.manifest.get", "workspace.files.search", "workspace.files.list", "workspace.files.read", "workspace.directory.list", "workspace.create", "links.open", "workspace.close", "chat.subagent.open", "provider.models.list", "providers.status", "providers.usage", "chat.message.list", "chat.message.search", "chat.skill.read", "provider.slash.list", "provider.slash.run", "provider.thread.sync", "chat.shell.run", "chat.attachment.create", "chat.attachment.append", "chat.attachment.commit", "git.changes.review", "git.changes.status", "git.changes.commit_message", "git.changes.commit", "git.changes.push", "git.changes.pull_push", "git.changes.workspace", "git.changes.file_patch", "git.changes.pr_prepare", "git.changes.pr_message", "git.changes.pr_create", "git.changes.pr_status", "git.changes.pr_merge", "git.changes.pr_ready", "issue.list", "issue.view", "chat.issue.link", "chat.rewind.preview" }) |allowed| {
+    inline for (.{ "chat.turn.start", "chat.turn.list", "chat.turn.tail", "chat.turn.cancel", "chat.turn.approve", "chat.turn.steer", "chat.followup", "chat.thread.get", "chat.thread.list", "companion.list", "workspace.list", "workspace.repository.manifest.get", "workspace.files.search", "workspace.files.list", "workspace.files.read", "workspace.directory.list", "workspace.create", "links.open", "workspace.close", "chat.subagent.open", "provider.models.list", "providers.status", "providers.usage", "chat.message.list", "chat.message.search", "chat.skill.read", "provider.slash.list", "provider.slash.run", "provider.thread.sync", "chat.shell.run", "chat.attachment.create", "chat.attachment.append", "chat.attachment.commit", "git.changes.review", "git.changes.status", "git.changes.commit_message", "git.changes.commit", "git.changes.push", "git.changes.pull_push", "git.changes.workspace", "git.changes.file_patch", "git.changes.pr_prepare", "git.changes.pr_message", "git.changes.pr_create", "git.changes.pr_status", "git.changes.pr_merge", "git.changes.pr_ready", "issue.list", "issue.view", "chat.issue.link", "chat.rewind.preview", "chat.question.list", "chat.question.answer", "companion.needs_you.list", "companion.delegation.list", "companion.delegation.upsert", "companion.delegation.delete", "companion.decision.audit.list" }) |allowed| {
         if (std.mem.eql(u8, method, allowed)) return true;
     }
     return false;
@@ -125,6 +125,11 @@ test "web runtime routing exposes only chat execution and repository inspection"
     try std.testing.expect(allowedMethod("chat.message.search"));
     try std.testing.expect(allowedMethod("chat.skill.read"));
     try std.testing.expect(allowedMethod("chat.rewind.preview"));
+    // Needs you: a remote host's questions, and what is left to its companions.
+    inline for (.{ "chat.question.list", "chat.question.answer", "companion.needs_you.list", "companion.delegation.list", "companion.delegation.upsert", "companion.delegation.delete", "companion.decision.audit.list" }) |method|
+        try std.testing.expect(allowedMethod(method));
+    // Only the companion itself writes its log.
+    try std.testing.expect(!allowedMethod("companion.decision.audit.record"));
     try std.testing.expect(!allowedMethod("chat.rewind.apply"));
     try std.testing.expect(!allowedMethod("chat.rewind.undo"));
     try std.testing.expect(allowedMethod("workspace.files.read"));

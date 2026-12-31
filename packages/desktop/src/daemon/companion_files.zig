@@ -257,7 +257,8 @@ const Attached = struct { path: []const u8, name: []const u8, mime: []const u8 }
 /// kept as a system row under this author (`publishSteerAudit`). `role` and
 /// `author` come before `body` in the table, so SQLite never reads the long
 /// bodies of tool rows.
-const SPOKEN = "(role in (0,1) or (role=2 and author='Steering current turn'))";
+/// What Verde itself sent into the turn is nobody's.
+const SPOKEN = "(role in (0,1) or (role=2 and author='Steering current turn' and coalesce(message_id,'') not glob 'turn:*:steer:decision-delegated:*'))";
 const TIME = "coalesce(created_at_ms,updated_at_ms)";
 
 /// The next messages before `before`, newest first; none at the end.

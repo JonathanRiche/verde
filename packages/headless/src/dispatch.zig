@@ -49,6 +49,10 @@ const MUTATING_METHODS = [_][]const u8{
     "companion.decision.update",
     "companion.decision.resolve",
     "companion.decision.settings.set",
+    // What the user leaves to a companion, and the log of its decisions.
+    "companion.delegation.upsert",
+    "companion.delegation.delete",
+    "companion.decision.audit.record",
     // Companion private skills.
     "companion.skill.write",
     "companion.skill.remove",

@@ -426,7 +426,7 @@ pub fn limitedAgentRefusal(provider: ?[]const u8) []const u8 {
 pub const ANSWERED_BY = "answered_by";
 /// What Verde names its own messages by. `decision:` is missing, because
 /// another computer sends its answers so; the daemon knows its own.
-pub const OWN_MESSAGE_IDS = [_][]const u8{ "child-event:", "remote-child-event:", "auto-resume:", "resume:", "schedule:" };
+pub const OWN_MESSAGE_IDS = [_][]const u8{ "child-event:", "remote-child-event:", "auto-resume:", "resume:", "schedule:", "decision-delegated:" };
 
 /// Whether the call is an agent's. Anything but absent, null or false is a
 /// mark: a garbled one must not turn an agent into a person, and nor may a
@@ -592,6 +592,9 @@ pub const PAIRED_RPC_METHODS = [_]PairedRpcMethod{
     // Pending user decisions (missed-decision follow-up).
     .{ .method = "companion.decision.list", .scope_mask = CHAT_READ, .limited = .read },
     .{ .method = "companion.decision.settings.get", .scope_mask = CHAT_READ, .limited = .read },
+    // What the user leaves to a companion, and the log of its decisions.
+    .{ .method = "companion.delegation.list", .scope_mask = CHAT_READ, .limited = .read },
+    .{ .method = "companion.decision.audit.list", .scope_mask = CHAT_READ, .limited = .read },
     // A companion's private skills.
     .{ .method = "companion.skill.list", .scope_mask = CHAT_READ, .limited = .read },
     .{ .method = "companion.skill.read", .scope_mask = CHAT_READ, .limited = .read },
@@ -659,6 +662,10 @@ pub const PAIRED_RPC_METHODS = [_]PairedRpcMethod{
     } } },
     .{ .method = "companion.decision.resolve", .scope_mask = CHAT_WRITE, .limited = .refused },
     .{ .method = "companion.decision.settings.set", .scope_mask = CHAT_WRITE, .limited = .refused },
+    // Leaving less to a companion is always allowed: it only takes authority away.
+    .{ .method = "companion.delegation.upsert", .scope_mask = CHAT_WRITE, .limited = .refused },
+    .{ .method = "companion.delegation.delete", .scope_mask = CHAT_WRITE, .limited = .{ .fields = &.{ "companion_id", "id" } } },
+    .{ .method = "companion.decision.audit.record", .scope_mask = CHAT_WRITE, .limited = .refused },
     // A companion's private skills: the user's edits and its own tools.
     .{ .method = "companion.skill.write", .scope_mask = CHAT_WRITE, .limited = .refused },
     .{ .method = "companion.skill.remove", .scope_mask = CHAT_WRITE, .limited = .refused },
@@ -1450,11 +1457,23 @@ test "every paired method decides what a device limited to supervised work may d
         .{ "companion.routine.resolve", "[]", true },
         .{ "companion.access.resolve", "{\"action\":\"deny\"}", false },
         .{ "companion.access.resolve", "{\"action\":\"add\"}", true },
+        .{ "companion.delegation.delete", "{\"companion_id\":\"cmp_1\",\"id\":\"del_1\"}", false },
+        .{ "companion.delegation.upsert", "{\"companion_id\":\"cmp_1\"}", true },
     }) |case| {
         var params = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, case[1], .{});
         defer params.deinit();
         try std.testing.expectEqual(case[2], refusedForLimited(case[0], params.value));
     }
+}
+
+test "a limited device never leaves decisions to a companion for good" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const sent = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"id\":\"dec_1\",\"action\":\"delegate\",\"remember\":{\"workspace_id\":\"ws\"}}", .{});
+    const kept = (try keptAlloc(arena, limitedUse("chat.question.answer").supervised, sent.object)).?;
+    try std.testing.expect(!kept.contains("remember"));
+    try std.testing.expect(kept.contains("action"));
 }
 
 test "paired RPC scope policy is exact and fails closed" {
@@ -1494,6 +1513,15 @@ test "paired RPC scope policy is exact and fails closed" {
     try std.testing.expectEqual(scopeBit(.repository_read), requiredScopeMaskForRpc("issue.list").?);
     try std.testing.expectEqual(scopeBit(.repository_read), requiredScopeMaskForRpc("issue.view").?);
     try std.testing.expectEqual(scopeBit(.chat_write), requiredScopeMaskForRpc("chat.issue.link").?);
+    // Decisions left to a companion: read with the chats, changed like them.
+    inline for (.{ "companion.delegation.list", "companion.decision.audit.list" }) |method| {
+        try std.testing.expectEqual(scopeBit(.chat_read), requiredScopeMaskForRpc(method).?);
+        try std.testing.expectEqual(LimitedUse.read, limitedUse(method));
+    }
+    inline for (.{ "companion.delegation.upsert", "companion.delegation.delete", "companion.decision.audit.record" }) |method|
+        try std.testing.expectEqual(scopeBit(.chat_write), requiredScopeMaskForRpc(method).?);
+    try std.testing.expectEqual(LimitedUse.refused, limitedUse("companion.delegation.upsert"));
+    try std.testing.expectEqual(LimitedUse.refused, limitedUse("companion.decision.audit.record"));
     try std.testing.expect(requiredScopeMaskForRpc("daemon.stop") == null);
     try std.testing.expect(requiredScopeMaskForRpc("future.method") == null);
     try std.testing.expect(requiredScopeMaskForRpc(METHOD_DAEMON_DEVICE_AUTHORIZE) == null);

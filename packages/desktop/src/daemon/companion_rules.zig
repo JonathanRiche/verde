@@ -308,11 +308,12 @@ pub fn actingCompanionId(conn: zqlite.Conn, arena: std.mem.Allocator, token: ?[]
     return try companions.idForThread(conn, arena, parent_workspace_id orelse HOME, parent);
 }
 
-/// The latest user message on a companion's own thread (default source).
+/// The latest user message on a companion's own thread (default source). What
+/// Verde wrote there for the user is not theirs.
 pub fn latestUserMessageId(conn: zqlite.Conn, arena: std.mem.Allocator, thread_id: []const u8) !?[]const u8 {
     var row = (try conn.row(
         "select m.message_id from messages m join threads t on t.id=m.thread_id join workspaces w on w.id=t.workspace_id " ++
-            "where w.workspace_id=? and t.local_thread_id=? and m.role=0 and m.message_id is not null and m.message_id<>'' order by m.sort_index desc limit 1",
+            "where w.workspace_id=? and t.local_thread_id=? and m.role=0 and m.message_id is not null and m.message_id<>''" ++ @import("delegation_rows.zig").SQL_NOT_OURS ++ " order by m.sort_index desc limit 1",
         .{ HOME, thread_id },
     )) orelse return null;
     defer row.deinit();

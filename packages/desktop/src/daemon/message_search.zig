@@ -52,12 +52,8 @@ pub fn isHiddenInternalMessage(
             if (std.mem.eql(u8, author, hidden_author)) return true;
         }
     }
-    if (std.mem.endsWith(u8, message_id, ":user") and
-        (std.mem.startsWith(u8, message_id, "turn:child-event:question:review:") or
-            std.mem.startsWith(u8, message_id, "turn:child-event:question:delegate:")))
-    {
-        return true;
-    }
+    if (headless.delegation_event.parse(message_id) != null) return true;
+    if (std.mem.endsWith(u8, message_id, ":user") and std.mem.startsWith(u8, message_id, "turn:child-event:question:review:")) return true;
     if (role == .user or role == .system) {
         const trimmed = std.mem.trim(u8, body, " \t\r\n");
         for (SYNTHETIC_QUESTION_PROMPTS) |prompt| {
@@ -340,6 +336,9 @@ test "hidden internal messages and diff headers are excluded" {
     try std.testing.expect(isHiddenInternalMessage(.user, "You", "turn:child-event:question:review:123:user", "hello"));
     try std.testing.expect(isHiddenInternalMessage(.user, "You", "m2", "[Verde] A crew question is ready for your review."));
     try std.testing.expect(!isHiddenInternalMessage(.user, "You", "m3", "Normal user question"));
+    for ([_][]const u8{ "turn:decision-delegated:dec_1:12:user", "turn:t:steer:decision-delegated:dec_1:12", "turn:child-event:question:delegate:dec_1:user" }) |id|
+        try std.testing.expect(isHiddenInternalMessage(.user, "You", id, "Use resolve_decision for dec_1."));
+    try std.testing.expect(!isHiddenInternalMessage(.system, "Steering current turn", "turn:decision-delegated:dec_1:12:steer:mine", "Take the big one"));
     try std.testing.expectEqualStrings("path/a.zig", visibleSearchBody("VERDE_DIFF_V2\npath/a.zig"));
     try std.testing.expectEqualStrings("path/b.zig", visibleSearchBody("EDITORTS_DIFF_V1\npath/b.zig"));
     try std.testing.expectEqualStrings("plain", visibleSearchBody("plain"));

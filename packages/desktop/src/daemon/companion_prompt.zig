@@ -16,6 +16,7 @@ const companion_ops = @import("companion_ops.zig");
 const companion_rules = @import("companion_rules.zig");
 const companion_decisions = @import("companion_decisions.zig");
 const companion_skills = @import("companion_skills.zig");
+const delegation_event = @import("headless").delegation_event;
 
 const log = std.log.scoped(.companion_prompt);
 
@@ -402,22 +403,25 @@ fn autonomyClause(autonomy: []const u8) []const u8 {
     if (std.mem.eql(u8, autonomy, "careful")) return
     \\Autonomy: careful. Propose a short plan and get a yes before you open more than one chat,
     \\touch shared resources, or do anything hard to undo. Small read-only checks need no approval.
+    \\Ask with an escalation_reason; what they left to you is yours to decide.
     ;
     if (std.mem.eql(u8, autonomy, "autonomous")) return
     \\Autonomy: autonomous. Move fast, run independent work in parallel, and resolve routine
     \\blockers yourself. Interrupt the user only for real decisions, failures, or approvals.
+    \\Verde refuses routine questions: decide them, and log a notable choice with record_decision outcome="decided".
     ;
     return
     \\Autonomy: steady. Act on clear requests without asking: delegate, monitor, and restart what
     \\crashed. Ask first only for destructive, expensive, or ambiguous work. Finish with a concise summary.
+    \\Ask with an escalation_reason, and with evidence when you are uncertain; decide the rest yourself.
     ;
 }
 
 /// The compact block's autonomy one-liner.
-fn autonomyLine(autonomy: []const u8) []const u8 {
-    if (std.mem.eql(u8, autonomy, "careful")) return "Autonomy: careful (propose a plan and get a yes before acting beyond small read-only checks).";
-    if (std.mem.eql(u8, autonomy, "autonomous")) return "Autonomy: autonomous (move fast, resolve routine blockers yourself, interrupt only for real decisions).";
-    return "Autonomy: steady (act on clear requests; ask first only for destructive, expensive or ambiguous work).";
+pub fn autonomyLine(autonomy: []const u8) []const u8 {
+    if (std.mem.eql(u8, autonomy, "careful")) return "Autonomy: careful (propose a plan and get a yes before acting beyond small read-only checks; decide what the user left to you).";
+    if (std.mem.eql(u8, autonomy, "autonomous")) return "Autonomy: autonomous (move fast, decide routine questions yourself, interrupt only for what only the user can settle).";
+    return "Autonomy: steady (act on clear requests; ask first only for destructive, expensive or ambiguous work, and say why).";
 }
 
 fn writeProfileFile(w: *std.Io.Writer, tag: []const u8, file_name: []const u8, memory_dir: []const u8, body_raw: []const u8, cap: usize) !void {
@@ -511,7 +515,7 @@ fn writeRulesAndCommitments(w: *std.Io.Writer, context: ContextText, include_rul
 }
 
 pub const CREW_BLOCKER_GUIDANCE =
-    \\Keep crew blockers private. Resolve them with send_chat_message when authorized. Only if the human must decide, rewrite the issue in plain language and call record_decision with title, ask, why, origin_kind="crew", workspace_id, thread_id and turn_id from the report (also runtime_id for remote work). Make the choice and its consequences clear without opening another chat. Never quote the raw report, ask again in prose, escalate on timeout, or substitute a decision for a provider approval. For an existing form use answer_question instead.
+    \\Keep crew blockers private. Resolve them with send_chat_message when authorized. Only if the human must decide, rewrite the issue in plain language and call record_decision with title, ask, why, origin_kind="crew", workspace_id, thread_id and turn_id from the report (also runtime_id for remote work). Make the choice and its consequences clear without opening another chat. Never quote the raw report, ask again in prose, escalate on timeout, or substitute a decision for a provider approval. For an existing form use answer_question instead. To ask the human you need an escalation_reason: a fact only they know, a standing rule (with rule_id), irreversible or external risk, or a required approval. Decide the rest yourself; Verde refuses what your autonomy or the user left to you.
 ;
 
 /// The session-start block. The tool list itself comes from the Verde MCP
@@ -797,7 +801,8 @@ pub fn noteForTurnAlloc(conn: zqlite.Conn, allocator: std.mem.Allocator, pref_pa
     // Also consumes a pending handoff once the new provider has a session.
     const handoff = try companions.handoffContextAlloc(conn, arena, inputs.companion.id, inputs.companion.name, workspace_id, thread_id);
     const is_automated_wake = std.mem.startsWith(u8, options.turn_id, "child-event:") or
-        std.mem.startsWith(u8, options.turn_id, "remote-child-event:");
+        std.mem.startsWith(u8, options.turn_id, "remote-child-event:") or
+        std.mem.startsWith(u8, options.turn_id, delegation_event.TURN_PREFIX);
     if (!is_automated_wake or tier == .session_start) {
         try advanceWithRulesHash(conn, workspace_id, thread_id, state, reason, session_id, options.provider, current_hashes, options.now_ms);
     } else if (inputs.include_rules_and_commitments or inputs.skills_note != .omit) {

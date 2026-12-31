@@ -403,6 +403,8 @@ fn loadRange(arena: std.mem.Allocator, conn: zqlite.Conn, request: protocol.Prev
     const provider_thread_id: ?[]const u8 = if (thread.nullableText(1)) |value| try arena.dupe(u8, value) else null;
     const cwd = try arena.dupe(u8, thread.text(2));
 
+    // Verde wrote it for the user, so there is no message of theirs to edit.
+    if (headless.delegation_event.parse(request.message_id) != null) return error.NotFound;
     var message = (try conn.row(
         "select sort_index, body from messages where thread_id = ?1 and message_id = ?2 and role = 0",
         .{ thread_row_id, request.message_id },

@@ -24,6 +24,7 @@ pub const Feature = enum {
     companion_skills,
     companion_files,
     message_search,
+    companion_delegation,
 
     pub fn capabilityName(self: Feature) []const u8 {
         return switch (self) {
@@ -38,6 +39,7 @@ pub const Feature = enum {
             .companion_skills => protocol.COMPANION_SKILLS_CAPABILITY,
             .companion_files => protocol.COMPANION_FILES_CAPABILITY,
             .message_search => protocol.CHAT_MESSAGE_SEARCH_CAPABILITY,
+            .companion_delegation => protocol.COMPANION_DELEGATION_CAPABILITY,
         };
     }
 
@@ -74,6 +76,7 @@ pub const Availability = struct {
     companion_skills: bool = false,
     companion_files: bool = false,
     message_search: bool = false,
+    companion_delegation: bool = false,
 
     pub fn fromRuntimeCapabilities(names: []const []const u8) Availability {
         if (!contains(names, BASE_MARKER)) return .{};
@@ -91,6 +94,7 @@ pub const Availability = struct {
             .companion_skills = contains(names, Feature.companion_skills.capabilityName()),
             .companion_files = contains(names, Feature.companion_files.capabilityName()),
             .message_search = contains(names, Feature.message_search.capabilityName()),
+            .companion_delegation = contains(names, Feature.companion_delegation.capabilityName()),
         };
     }
 
@@ -109,6 +113,7 @@ pub const Availability = struct {
             .companion_skills => self.companion_skills,
             .companion_files => self.companion_files,
             .message_search => self.message_search,
+            .companion_delegation => self.companion_delegation,
         };
     }
 
@@ -132,6 +137,7 @@ pub const Availability = struct {
         if (self.companion_skills) bits |= 1 << 10;
         if (self.companion_files) bits |= 1 << 11;
         if (self.message_search) bits |= 1 << 12;
+        if (self.companion_delegation) bits |= 1 << 13;
         return bits;
     }
 
@@ -150,6 +156,7 @@ pub const Availability = struct {
             .companion_skills = bits & (1 << 10) != 0,
             .companion_files = bits & (1 << 11) != 0,
             .message_search = bits & (1 << 12) != 0,
+            .companion_delegation = bits & (1 << 13) != 0,
         };
     }
 };
