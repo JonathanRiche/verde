@@ -278,12 +278,12 @@ describe('mergeThreadCatalogSettings', () => {
 describe('requestTerminalOpen', () => {
   const workspace = { workspace_id: 'workspace-1', path: '/workspace' }
 
-  test('falls back to a daemon session only when terminal.open is unavailable', async () => {
+  test.each(['method_not_found', 'forbidden'])('falls back to a daemon session when terminal.open is %s', async (code) => {
     const calls = []
     const result = await requestTerminalOpen(async (method, params) => {
       calls.push({ method, params })
       if (method === 'terminal.open') {
-        return { id: 1, error: { code: 'method_not_found', message: method } }
+        return { id: 1, error: { code, message: method } }
       }
       return { id: 2, result: { created: true } }
     }, workspace, 'fallback-session')

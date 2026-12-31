@@ -79,6 +79,9 @@ If no desktop app is open on the other machine, the request shows as a
 notification when it next opens, until it expires. Headless machines use the
 link or code flow.
 
+A browser signs in the same way and gets a session that ends by itself: see
+[Web sign-in by approval](web-sign-in.md).
+
 ## 3. Connection options audit
 
 Every Add connection path must work end to end and say clearly what it is:

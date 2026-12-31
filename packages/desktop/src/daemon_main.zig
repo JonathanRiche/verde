@@ -2403,6 +2403,7 @@ test {
     _ = @import("chat/image_type.zig");
     _ = @import("daemon/change_journal.zig");
     _ = @import("daemon/pairing_requests.zig");
+    _ = @import("daemon/signin_requests.zig");
     _ = @import("daemon/connection_approval_text.zig");
     _ = @import("daemon/approval_request.zig");
     _ = @import("daemon/connection_approvals.zig");

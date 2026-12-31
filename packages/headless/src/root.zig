@@ -16,6 +16,7 @@ pub const provider_install = @import("provider_install.zig");
 pub const providers_protocol = @import("providers_protocol.zig");
 pub const session_protocol = @import("session_protocol.zig");
 pub const access_protocol = @import("access_protocol.zig");
+pub const signin_protocol = @import("signin_protocol.zig");
 pub const connect_protocol = @import("connect_protocol.zig");
 pub const connection_approval_protocol = @import("connection_approval_protocol.zig");
 pub const attachment_protocol = @import("attachment_protocol.zig");

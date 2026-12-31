@@ -13,6 +13,7 @@ const slice_queue = @import("slice_queue.zig");
 const file_response = @import("file_response.zig");
 const theme_mod = @import("theme.zig");
 const desktop_mod = @import("desktop.zig");
+const signin = @import("signin.zig");
 const loopback_listener = @import("web_runtime").loopback_listener;
 
 const log = std.log.scoped(.web_http);
@@ -39,76 +40,7 @@ const CSP = "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ances
 /// PDF bytes are not HTML. `default-src 'none'` here blanks Safari's viewer.
 const FILE_FRAME_CSP = "frame-ancestors 'self'";
 
-const LOGIN_HTML =
-    \\<!doctype html>
-    \\<html lang="en">
-    \\<head>
-    \\  <meta charset="utf-8">
-    \\  <meta name="viewport" content="width=device-width, initial-scale=1">
-    \\  <title>Sign in to Verde</title>
-    \\  <style>
-    \\    :root { color-scheme: dark; font-family: ui-sans-serif, system-ui, sans-serif; }
-    \\    body { min-height: 100vh; margin: 0; display: grid; place-items: center; background: #0d1213; color: #e7ece8; }
-    \\    main { width: min(28rem, calc(100% - 2rem)); }
-    \\    form { display: grid; gap: 1rem; padding: 2rem; border: 1px solid #263230; border-radius: 1rem; background: #141c1d; }
-    \\    h1 { margin: 0; font-size: 1.5rem; font-weight: 600; }
-    \\    p { margin: 0; color: #aebbb6; line-height: 1.5; }
-    \\    label { display: grid; gap: .5rem; }
-    \\    input, button { box-sizing: border-box; width: 100%; min-height: 2.75rem; border-radius: .6rem; font: inherit; }
-    \\    input { border: 1px solid #3a4a47; padding: .65rem .8rem; background: #0b1011; color: inherit; }
-    \\    button { border: 0; padding: .65rem .8rem; background: #50c878; color: #06210f; font-weight: 700; cursor: pointer; }
-    \\    button:disabled { opacity: .6; cursor: wait; }
-    \\    #error { min-height: 1.5rem; color: #ff9b96; }
-    \\  </style>
-    \\  <script src="/login.js" defer></script>
-    \\</head>
-    \\<body>
-    \\  <main>
-    \\    <form id="login" method="post" action="/auth/session">
-    \\      <h1>Sign in to Verde</h1>
-    \\      <p>Enter the token stored on the remote Verde host. It is exchanged for an HttpOnly browser session and is never put in the URL or browser storage.</p>
-    \\      <label>Access token<input id="token" name="token" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" required autofocus></label>
-    \\      <button type="submit">Continue</button>
-    \\      <p id="error" role="alert" aria-live="polite"></p>
-    \\    </form>
-    \\  </main>
-    \\</body>
-    \\</html>
-;
-
-const LOGIN_JS =
-    \\(() => {
-    \\  'use strict';
-    \\  const form = document.querySelector('#login');
-    \\  const input = document.querySelector('#token');
-    \\  const button = form.querySelector('button');
-    \\  const error = document.querySelector('#error');
-    \\  form.addEventListener('submit', async (event) => {
-    \\    event.preventDefault();
-    \\    button.disabled = true;
-    \\    error.textContent = '';
-    \\    const token = input.value;
-    \\    input.value = '';
-    \\    try {
-    \\      const response = await fetch('/auth/session', {
-    \\        method: 'POST',
-    \\        credentials: 'same-origin',
-    \\        headers: { 'content-type': 'application/json' },
-    \\        body: JSON.stringify({ token }),
-    \\      });
-    \\      if (!response.ok) throw new Error(response.status === 429 ? 'Too many attempts. Try again later.' : 'The access token was not accepted.');
-    \\      window.location.replace('/');
-    \\    } catch (reason) {
-    \\      error.textContent = reason instanceof Error ? reason.message : 'Unable to sign in.';
-    \\      input.focus();
-    \\    } finally {
-    \\      button.disabled = false;
-    \\    }
-    \\  });
-    \\})();
-;
-
-const BASE_SECURITY_HEADERS = [_]std.http.Header{
+pub const BASE_SECURITY_HEADERS = [_]std.http.Header{
     .{ .name = "content-security-policy", .value = CSP },
     .{ .name = "x-content-type-options", .value = "nosniff" },
     .{ .name = "referrer-policy", .value = "no-referrer" },
@@ -440,9 +372,14 @@ fn handleWebSocketUpgrade(
         try respondJson(request, .not_found, "{\"ok\":false,\"error\":\"websocket_not_found\"}");
         return;
     }
-    var auth_context = if (try authenticate(auth, io, request)) |owner|
-        try webSocketAuthenticationFromOwner(owner)
-    else pair: {
+    var auth_context = if (try authenticate(auth, io, request)) |known| switch (known) {
+        .owner_bearer, .owner_session => try webSocketAuthenticationFromOwner(known),
+        .pair => |claims| browser: {
+            const bootstrap_mask = headless.access_protocol.webSocketBootstrapScopeMask();
+            if (!try authorizeApiContext(allocator, daemon, auth, known, bootstrap_mask, request)) return;
+            break :browser WsAuthentication{ .pair = claims };
+        },
+    } else pair: {
         const now_ms = auth_mod.nowMillis(io);
         if (try auth.ticketPreflight(io, client_key, now_ms) == .rate_limited) {
             try respondJson(request, .too_many_requests, "{\"ok\":false,\"error\":\"ticket_auth_rate_limited\"}");
@@ -476,7 +413,7 @@ fn handleWebSocketUpgrade(
         break :pair WsAuthentication{ .pair = claims };
     };
     defer auth_context.clear();
-    if (!requestOriginAllowed(config, request_envelope, request, auth_context == .owner_session)) {
+    if (!requestOriginAllowed(config, request_envelope, request, auth_context.usesCookie())) {
         try respondJson(request, .forbidden, "{\"ok\":false,\"error\":\"origin_forbidden\"}");
         return;
     }
@@ -498,7 +435,7 @@ fn handleWebSocketUpgrade(
     };
     var socket = try request.respondWebSocket(.{
         .key = key,
-        .extra_headers = if (auth_context == .pair) &pair_headers else &owner_headers,
+        .extra_headers = if (auth_context == .pair and !auth_context.pair.browser) &pair_headers else &owner_headers,
     });
     try socket.flush();
 
@@ -546,6 +483,20 @@ fn handleRequest(
         return;
     }
 
+    if (signin.routeFor(split.path)) |route| {
+        if (request.head.method != .POST) return respondMethodNotAllowed(request);
+        // These act on cookies, so a page of another origin may not send them.
+        if (!requestOriginAllowed(config, request_envelope, request, true)) {
+            try respondJson(request, .forbidden, "{\"ok\":false,\"error\":\"origin_forbidden\"}");
+            return;
+        }
+        const browser: signin.Browser = .{ .allocator = allocator, .io = io, .daemon = daemon, .auth = auth, .client_key = client_key, .request = request };
+        // Leaving works however the browser came in.
+        if (route == .sign_out) return browser.signOut();
+        const requester = try tailscaleRequester(config, request_envelope, request) orelse return;
+        return browser.handle(route, requester, config.trusted_proxy_origin);
+    }
+
     if (std.mem.eql(u8, split.path, headless.access_protocol.HTTP_RUNTIME_METADATA_PATH)) {
         if (request.head.method != .GET) return respondMethodNotAllowed(request);
         if (config.trustedProxyAuthority() == null) {
@@ -584,26 +535,7 @@ fn handleRequest(
         std.mem.eql(u8, split.path, headless.access_protocol.HTTP_PAIR_REQUEST_STATUS_PATH))
     {
         if (request.head.method != .POST) return respondMethodNotAllowed(request);
-        const requester = switch (pairRequestGate(
-            config.trustedProxyAuthority() != null,
-            request_envelope,
-            uniqueHeaderValue(request, TAILSCALE_USER_LOGIN_HEADER),
-            uniqueHeaderValue(request, TAILSCALE_USER_NAME_HEADER),
-        )) {
-            .not_found => {
-                try respondJson(request, .not_found, "{\"ok\":false,\"error\":\"not_found\"}");
-                return;
-            },
-            .serve_required => {
-                try respondJson(request, .forbidden, "{\"ok\":false,\"error\":\"tailscale_serve_required\"}");
-                return;
-            },
-            .identity_required => {
-                try respondJson(request, .forbidden, "{\"ok\":false,\"error\":\"tailscale_identity_required\"}");
-                return;
-            },
-            .allowed => |identity| identity,
-        };
+        const requester = try tailscaleRequester(config, request_envelope, request) orelse return;
         if (!requestOriginAllowed(config, request_envelope, request, false)) {
             try respondJson(request, .forbidden, "{\"ok\":false,\"error\":\"origin_forbidden\"}");
             return;
@@ -638,13 +570,19 @@ fn handleRequest(
 
     if (std.mem.eql(u8, split.path, "/login")) {
         if (request.head.method != .GET and request.head.method != .HEAD) return respondMethodNotAllowed(request);
-        try respondAuthAsset(request, "text/html; charset=utf-8", LOGIN_HTML);
+        const approval = pairRequestGate(
+            config.trustedProxyAuthority() != null,
+            request_envelope,
+            uniqueHeaderValue(request, TAILSCALE_USER_LOGIN_HEADER),
+            uniqueHeaderValue(request, TAILSCALE_USER_NAME_HEADER),
+        ) == .allowed;
+        try respondAuthAsset(request, "text/html; charset=utf-8", if (approval) signin.APPROVAL_HTML else signin.TOKEN_HTML);
         return;
     }
 
     if (std.mem.eql(u8, split.path, "/login.js")) {
         if (request.head.method != .GET and request.head.method != .HEAD) return respondMethodNotAllowed(request);
-        try respondAuthAsset(request, "text/javascript; charset=utf-8", LOGIN_JS);
+        try respondAuthAsset(request, "text/javascript; charset=utf-8", signin.LOGIN_JS);
         return;
     }
 
@@ -654,7 +592,7 @@ fn handleRequest(
             return;
         };
         const state_changing = request.head.method != .GET and request.head.method != .HEAD;
-        if (!requestOriginAllowed(config, request_envelope, request, state_changing and auth_context == .owner_session)) {
+        if (!requestOriginAllowed(config, request_envelope, request, state_changing and auth_context.usesCookie())) {
             try respondJson(request, .forbidden, "{\"ok\":false,\"error\":\"origin_forbidden\"}");
             return;
         }
@@ -1020,7 +958,7 @@ const TAILSCALE_USER_LOGIN_HEADER = "tailscale-user-login";
 const TAILSCALE_USER_NAME_HEADER = "tailscale-user-name";
 
 /// Tailnet identity Tailscale Serve attached to a proxied request.
-const TailscaleRequester = struct {
+pub const TailscaleRequester = struct {
     login: []const u8,
     name: ?[]const u8,
 };
@@ -1035,6 +973,22 @@ const PairRequestGate = union(enum) {
     identity_required,
     allowed: TailscaleRequester,
 };
+
+/// Who asks, or null when the request can't ask for approval and was answered.
+fn tailscaleRequester(config: config_mod, envelope: RequestEnvelope, request: *std.http.Server.Request) !?TailscaleRequester {
+    switch (pairRequestGate(
+        config.trustedProxyAuthority() != null,
+        envelope,
+        uniqueHeaderValue(request, TAILSCALE_USER_LOGIN_HEADER),
+        uniqueHeaderValue(request, TAILSCALE_USER_NAME_HEADER),
+    )) {
+        .not_found => try respondJson(request, .not_found, "{\"ok\":false,\"error\":\"not_found\"}"),
+        .serve_required => try respondJson(request, .forbidden, "{\"ok\":false,\"error\":\"tailscale_serve_required\"}"),
+        .identity_required => try respondJson(request, .forbidden, "{\"ok\":false,\"error\":\"tailscale_identity_required\"}"),
+        .allowed => |identity| return identity,
+    }
+    return null;
+}
 
 /// Approval pairing is unauthenticated, so it is accepted only from the exact
 /// Tailscale Serve envelope with exactly one valid user login. Serve replaces
@@ -1361,6 +1315,13 @@ fn handleAccessToken(
         !std.mem.eql(u8, authorized.value.device_id, device_auth.device_id))
     {
         try respondDaemonUnavailable(request);
+        return;
+    }
+    // A browser's credential is only good for its session cookie: a token would
+    // work without the page's origin and without what browsers may not do.
+    if (authorized.value.kind != null) {
+        _ = try auth.recordDeviceAttempt(io, client_key, false, now_ms);
+        try respondUnauthorized(request);
         return;
     }
     const scope_mask = headless.access_protocol.scopeMask(authorized.value.scopes) catch {
@@ -2330,7 +2291,7 @@ fn handleRpc(
         return;
     }
 
-    if (auth_context != .pair and ownerBlockedRpcMethod(parsed.request.method)) {
+    if (auth_context.isBrowserSignIn() and browserBlockedRpcMethod(parsed.request.method)) {
         const forbidden = try headless.encodeErrorResponse(
             allocator,
             parsed.request.id,
@@ -2376,7 +2337,7 @@ fn respondDaemonStatus(
     );
 }
 
-fn respondDaemonUnavailable(request: *std.http.Server.Request) !void {
+pub fn respondDaemonUnavailable(request: *std.http.Server.Request) !void {
     try respondJson(
         request,
         .service_unavailable,
@@ -2396,7 +2357,7 @@ fn rpcErrorIs(allocator: std.mem.Allocator, json: []const u8, code: []const u8) 
     return std.mem.eql(u8, rpcErrorCode(parsed.response.err) orelse "", code);
 }
 
-fn callMethodTargetedAfterBootstrap(
+pub fn callMethodTargetedAfterBootstrap(
     allocator: std.mem.Allocator,
     daemon: *daemon_mod.Daemon,
     method: []const u8,
@@ -2406,7 +2367,7 @@ fn callMethodTargetedAfterBootstrap(
     return daemon.callMethodTargeted(method, params, target.borrowed());
 }
 
-fn callPairingExchangeTargetedAfterBootstrap(
+pub fn callPairingExchangeTargetedAfterBootstrap(
     allocator: std.mem.Allocator,
     daemon: *daemon_mod.Daemon,
     request: headless.access_protocol.PairingGrantExchangeRequest,
@@ -2415,7 +2376,7 @@ fn callPairingExchangeTargetedAfterBootstrap(
     return daemon.callPairingExchangeTargeted(request, target.borrowed());
 }
 
-fn callDeviceAuthenticateTargetedAfterBootstrap(
+pub fn callDeviceAuthenticateTargetedAfterBootstrap(
     allocator: std.mem.Allocator,
     daemon: *daemon_mod.Daemon,
     request: headless.access_protocol.DeviceAuthenticateRequest,
@@ -2768,7 +2729,7 @@ fn serveWebSocket(
                     continue;
                 }
 
-                if (session.authentication != .pair and ownerBlockedRpcMethod(parsed.request.method)) {
+                if (session.authentication.isBrowserSignIn() and browserBlockedRpcMethod(parsed.request.method)) {
                     const encoded = try headless.encodeErrorResponse(
                         allocator,
                         parsed.request.id,
@@ -2993,7 +2954,28 @@ const AuthContext = union(enum) {
     owner_bearer,
     owner_session: []const u8,
     pair: auth_mod.PairClaims,
+
+    /// The browser sends the credential by itself, so the request's origin counts.
+    fn usesCookie(self: AuthContext) bool {
+        return switch (self) {
+            .owner_bearer => false,
+            .owner_session => true,
+            .pair => |claims| claims.browser,
+        };
+    }
+
+    fn isBrowserSignIn(self: AuthContext) bool {
+        return self != .pair or self.pair.browser;
+    }
 };
+
+fn authenticateSession(auth: *auth_mod.Service, io: std.Io, request: *const std.http.Server.Request) !?AuthContext {
+    const session_id = requestCookie(request, auth_mod.SESSION_COOKIE_NAME) orelse return null;
+    return switch (try auth.sessions.identify(io, session_id, auth_mod.nowMillis(io)) orelse return null) {
+        .owner => .{ .owner_session = session_id },
+        .browser => |claims| .{ .pair = claims },
+    };
+}
 
 fn authenticate(
     auth: *auth_mod.Service,
@@ -3018,11 +3000,7 @@ fn authenticate(
         .none => {},
     }
 
-    const session_id = requestSessionCookie(request) orelse return null;
-    return if (try auth.verifySession(io, session_id, auth_mod.nowMillis(io)))
-        .{ .owner_session = session_id }
-    else
-        null;
+    return authenticateSession(auth, io, request);
 }
 
 fn authenticateApi(
@@ -3053,17 +3031,21 @@ fn authenticateApi(
         .none => {},
     }
 
-    const session_id = requestSessionCookie(request) orelse return null;
-    return if (try auth.verifySession(io, session_id, auth_mod.nowMillis(io)))
-        .{ .owner_session = session_id }
-    else
-        null;
+    return authenticateSession(auth, io, request);
 }
 
 const WsAuthentication = union(enum) {
     owner_bearer,
     owner_session: [auth_mod.SESSION_ID_BYTES]u8,
     pair: auth_mod.PairClaims,
+
+    fn usesCookie(self: WsAuthentication) bool {
+        return self == .owner_session or (self == .pair and self.pair.browser);
+    }
+
+    fn isBrowserSignIn(self: WsAuthentication) bool {
+        return self != .pair or self.pair.browser;
+    }
 
     fn clear(self: *WsAuthentication) void {
         switch (self.*) {
@@ -3130,7 +3112,8 @@ fn callPairedRpc(
 fn clearRevokedDevice(allocator: std.mem.Allocator, daemon: anytype, auth: *auth_mod.Service, method: []const u8, raw: []const u8) !void {
     const access = headless.access_protocol;
     if (!std.mem.eql(u8, method, access.METHOD_DEVICE_SELF_REVOKE) and
-        !std.mem.eql(u8, method, access.METHOD_DEVICE_REVOKE)) return;
+        !std.mem.eql(u8, method, access.METHOD_DEVICE_REVOKE) and
+        !std.mem.eql(u8, method, headless.signin_protocol.METHOD_REVOKE)) return;
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
     defer parsed.deinit();
     if (parsed.value != .object or parsed.value.object.contains("error")) return;
@@ -3141,7 +3124,7 @@ fn clearRevokedDevice(allocator: std.mem.Allocator, daemon: anytype, auth: *auth
     const device = result.object.get("device_id") orelse return;
     if (device != .string) return;
     access.validateDeviceId(device.string) catch return;
-    try auth.pair_credentials.clearDeviceCredentials(daemon.io, device.string);
+    try auth.clearDevice(daemon.io, device.string);
     auth.paired_clients.closeDevice(allocator, daemon.io, daemon, device.string) catch |err| {
         if (err == error.Canceled) return error.Canceled;
     };
@@ -3241,7 +3224,7 @@ fn checkPairedDevice(
     var status = deviceAuthorizationStatus(allocator, result.json, device_id, required_mask);
     if (status == .authorized) status.authorized.daemon_limits = runtime.limits_devices;
     if (status == .rejected) {
-        auth.pair_credentials.clearDeviceCredentials(daemon.io, device_id) catch {};
+        auth.clearDevice(daemon.io, device_id) catch {};
         auth.paired_clients.closeDevice(allocator, daemon.io, daemon, device_id) catch |err| {
             if (err == error.Canceled) daemon.io.recancel();
         };
@@ -3440,7 +3423,7 @@ fn headerIsNone(value: HeaderValue) bool {
     };
 }
 
-fn uniqueHeaderValue(request: *const std.http.Server.Request, name: []const u8) HeaderValue {
+pub fn uniqueHeaderValue(request: *const std.http.Server.Request, name: []const u8) HeaderValue {
     var found: ?[]const u8 = null;
     var headers = request.iterateHeaders();
     while (headers.next()) |header| {
@@ -3482,12 +3465,12 @@ fn parseBearer(value: []const u8) ?[]const u8 {
     return token;
 }
 
-fn requestSessionCookie(request: *const std.http.Server.Request) ?[]const u8 {
+pub fn requestCookie(request: *const std.http.Server.Request, name: []const u8) ?[]const u8 {
     var result: ?[]const u8 = null;
     var headers = request.iterateHeaders();
     while (headers.next()) |header| {
         if (!std.ascii.eqlIgnoreCase(header.name, "cookie")) continue;
-        const candidate = cookieValue(header.value, auth_mod.SESSION_COOKIE_NAME) orelse continue;
+        const candidate = cookieValue(header.value, name) orelse continue;
         if (result != null) return null;
         result = candidate;
     }
@@ -3547,9 +3530,10 @@ fn isApiPath(path: []const u8) bool {
     return std.mem.eql(u8, path, "/api") or std.mem.startsWith(u8, path, "/api/");
 }
 
-/// Refuses RPCs that are not available through a browser sign-in.
-fn ownerBlockedRpcMethod(method: []const u8) bool {
-    return std.mem.eql(u8, method, "chat.turn.allow_rest");
+/// Refuses RPCs that are not available through a browser sign-in, whether it was
+/// approved or used the host token. A browser never lets another one in.
+fn browserBlockedRpcMethod(method: []const u8) bool {
+    return std.mem.eql(u8, method, "chat.turn.allow_rest") or headless.signin_protocol.isPersonMethod(method);
 }
 
 fn blockedRpcMethod(method: []const u8) bool {
@@ -3557,6 +3541,7 @@ fn blockedRpcMethod(method: []const u8) bool {
         // Answers with a host path; clients use GET /api/attachment/video.
         std.mem.eql(u8, method, headless.attachment_protocol.METHOD_CHAT_ATTACHMENT_VIDEO) or
         headless.connect_protocol.isMethod(method) or
+        headless.signin_protocol.isGatewayMethod(method) or
         // Only the person at the host answers these, never through a gateway.
         headless.connection_approval_protocol.isMethod(method) or
         std.mem.eql(u8, method, headless.access_protocol.METHOD_DAEMON_PAIRING_GRANT_CREATE) or
@@ -3647,7 +3632,7 @@ fn attachmentDisposition(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     return try writer.toOwnedSlice();
 }
 
-fn requestContentType(request: *const std.http.Server.Request) ?[]const u8 {
+pub fn requestContentType(request: *const std.http.Server.Request) ?[]const u8 {
     var headers = request.iterateHeaders();
     while (headers.next()) |header| {
         if (!std.ascii.eqlIgnoreCase(header.name, "content-type")) continue;
@@ -3660,7 +3645,7 @@ fn requestContentType(request: *const std.http.Server.Request) ?[]const u8 {
     return null;
 }
 
-fn contentTypeIsJson(value: ?[]const u8) bool {
+pub fn contentTypeIsJson(value: ?[]const u8) bool {
     return if (value) |mime| std.ascii.eqlIgnoreCase(mime, "application/json") else false;
 }
 
@@ -3874,7 +3859,7 @@ fn respondAuthAsset(
     });
 }
 
-fn respondJson(request: *std.http.Server.Request, status: std.http.Status, body: []const u8) !void {
+pub fn respondJson(request: *std.http.Server.Request, status: std.http.Status, body: []const u8) !void {
     const headers = BASE_SECURITY_HEADERS ++ [_]std.http.Header{
         .{ .name = "content-type", .value = "application/json; charset=utf-8" },
         .{ .name = "cache-control", .value = "no-store" },
@@ -4071,7 +4056,7 @@ fn eraseQueryCredentials(query: []const u8) bool {
     return found;
 }
 
-fn readBoundedSecretBody(
+pub fn readBoundedSecretBody(
     allocator: std.mem.Allocator,
     request: *std.http.Server.Request,
     limit: usize,
@@ -4084,11 +4069,11 @@ fn readBoundedSecretBody(
     };
 }
 
-fn rpcErrorCode(value: ?headless.protocol.Error) ?[]const u8 {
+pub fn rpcErrorCode(value: ?headless.protocol.Error) ?[]const u8 {
     return if (value) |rpc_error| rpc_error.code else null;
 }
 
-fn eraseJsonStringField(value: std.json.Value, field: []const u8) void {
+pub fn eraseJsonStringField(value: std.json.Value, field: []const u8) void {
     if (value != .object) return;
     const candidate = value.object.get(field) orelse return;
     if (candidate == .string) std.crypto.secureZero(u8, @constCast(candidate.string));
@@ -4885,9 +4870,11 @@ fn handleDesktopUpgrade(
 ) !void {
     // No pairing-ticket fallback: existing device grants do not authorize the desktop.
     const owner = (try authenticate(auth, io, request)) orelse return respondUnauthorized(request);
-    if (!requestOriginAllowed(config, envelope, request, owner == .owner_session)) {
+    if (!requestOriginAllowed(config, envelope, request, owner.usesCookie())) {
         return respondJson(request, .forbidden, "{\"ok\":false,\"error\":\"origin_forbidden\"}");
     }
+    // An approved browser is a device too.
+    if (owner == .pair) return respondJson(request, .forbidden, "{\"ok\":false,\"error\":\"owner_required\"}");
     if (!desktop_mod.enabled(config)) return respondJson(request, .not_found, "{\"ok\":false,\"error\":\"desktop_disabled\"}");
     if (runtime.desktop_active.swap(true, .acq_rel)) {
         return respondJson(request, .conflict, "{\"ok\":false,\"error\":\"desktop_in_use\"}");
@@ -5543,6 +5530,381 @@ test "a ticket or RPC answers 503 while the daemon gives no verdict and 403 once
     for ([_]Route{ .ticket, .rpc }) |route| try @call(.auto, Phone.expect, .{ phone, route, granted, false } ++ refused ++ .{false});
 }
 
+/// Stands in for the daemon's part of a browser sign-in.
+const SignInDaemon = struct {
+    const io = std.testing.io;
+    const access = headless.access_protocol;
+    const protocol = headless.signin_protocol;
+    const DEVICE: [32]u8 = @splat('b');
+    const CREDENTIAL: [64]u8 = @splat('c');
+    const TOKEN: [64]u8 = @splat('d');
+
+    listener: std.Io.net.Server,
+    group: std.Io.Group = .init,
+    arena: std.mem.Allocator,
+    mutex: std.Io.Mutex = .init,
+    status: protocol.Status = .pending,
+    remember: bool = true,
+    paired: bool = false,
+    exchange_fails: bool = false,
+    down: bool = false,
+    /// A device that this browser was before.
+    earlier: ?[32]u8 = null,
+    registered: usize = 0,
+    submitted: ?protocol.SubmitRequest = null,
+    withdrawn: usize = 0,
+    forwarded: usize = 0,
+
+    fn run(self: *SignInDaemon) void {
+        while (self.listener.accept(io)) |stream| {
+            self.group.concurrent(io, answer, .{ self, stream }) catch stream.close(io);
+        } else |_| {}
+    }
+
+    fn answer(self: *SignInDaemon, stream: std.Io.net.Stream) void {
+        defer stream.close(io);
+        self.reply(stream) catch {};
+    }
+
+    fn reply(self: *SignInDaemon, stream: std.Io.net.Stream) !void {
+        var in: [16 * 1024]u8 = undefined;
+        var out: [4096]u8 = undefined;
+        var reader = stream.reader(io, &in);
+        var writer = stream.writer(io, &out);
+        const line = try reader.interface.takeDelimiter('\n') orelse return;
+        try self.mutex.lock(io);
+        defer self.mutex.unlock(io);
+        const call = try std.json.parseFromSliceLeaky(struct { id: u64, method: []const u8, params: std.json.Value = .null }, self.arena, line, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+        const text = if (self.resultFor(call.method, call.params)) |result|
+            try std.fmt.allocPrint(self.arena, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{s}}}\n", .{ call.id, result })
+        else |err|
+            try std.fmt.allocPrint(self.arena, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":\"{s}\",\"message\":\"no\"}}}}\n", .{ call.id, @errorName(err) });
+        try writer.interface.writeAll(text);
+        try writer.interface.flush();
+    }
+
+    fn resultFor(self: *SignInDaemon, method: []const u8, params: std.json.Value) ![]const u8 {
+        const is = struct {
+            fn is(a: []const u8, b: []const u8) bool {
+                return std.mem.eql(u8, a, b);
+            }
+        }.is;
+        if (self.down) return error.store_unavailable;
+        if (is(method, "core.status")) return "{\"runtime_id\":\"" ++ @as([32]u8, @splat('1')) ++ "\",\"instance_id\":\"" ++ @as([32]u8, @splat('2')) ++ "\",\"runtime_capabilities\":[\"rpc.target.v1\",\"" ++ headless.protocol.ACCESS_DEVICE_LIMIT_CAPABILITY ++ "\"]}";
+        if (is(method, protocol.METHOD_SUBMIT)) {
+            self.submitted = try std.json.parseFromValueLeaky(protocol.SubmitRequest, self.arena, params, .{});
+            return "{\"access_protocol_version\":1,\"runtime_id\":\"" ++ @as([32]u8, @splat('1')) ++ "\",\"match_code\":\"K7QD\",\"expires_in_ms\":180000}";
+        }
+        if (is(method, protocol.METHOD_POLL) or is(method, protocol.METHOD_CANCEL)) {
+            const asked = try std.json.parseFromValueLeaky(protocol.PollRequest, self.arena, params, .{});
+            const own = self.submitted orelse return error.unknown_sign_in;
+            const same = is(asked.request_id, own.request_id) and is(asked.secret_digest, own.secret_digest) and
+                is(asked.requester_login, own.requester_login);
+            if (is(method, protocol.METHOD_CANCEL)) {
+                if (same) self.submitted = null;
+                self.withdrawn += @intFromBool(same);
+                return "{\"access_protocol_version\":1,\"cancelled\":true}";
+            }
+            if (!same) return error.unknown_sign_in;
+            if (self.status != .approved) return std.fmt.allocPrint(self.arena, "{{\"access_protocol_version\":1,\"status\":\"{s}\",\"expires_in_ms\":1000}}", .{@tagName(self.status)});
+            self.submitted = null;
+            return std.fmt.allocPrint(self.arena, "{{\"access_protocol_version\":1,\"status\":\"approved\",\"grant_id\":\"{s}\",\"pairing_token\":\"{s}\",\"browser\":\"Chrome on Android\",\"remember\":{}}}", .{ @as([32]u8, @splat('e')), TOKEN, self.remember });
+        }
+        if (is(method, access.METHOD_DAEMON_PAIRING_EXCHANGE)) {
+            if (self.exchange_fails or !is(params.object.get("pairing_token").?.string, &TOKEN)) return error.authentication_rejected;
+            self.paired = true;
+            return std.fmt.allocPrint(self.arena, "{{\"access_protocol_version\":1,\"preset\":\"full\",\"runtime_id\":\"{s}\",\"instance_id\":\"{s}\",\"device_id\":\"{s}\",\"device_credential\":\"{s}\",\"scopes\":{f}}}", .{
+                @as([32]u8, @splat('1')), @as([32]u8, @splat('2')), DEVICE, CREDENTIAL, std.json.fmt(access.PairingPreset.full.scopes(), .{}),
+            });
+        }
+        if (is(method, protocol.METHOD_REVOKE)) {
+            if (self.earlier) |id| if (is(params.object.get("device_id").?.string, &id)) {
+                self.earlier = null;
+                return std.fmt.allocPrint(self.arena, "{{\"access_protocol_version\":1,\"revoked\":true,\"device_id\":\"{s}\"}}", .{id});
+            };
+            self.paired = false;
+            return std.fmt.allocPrint(self.arena, "{{\"access_protocol_version\":1,\"revoked\":true,\"device_id\":\"{s}\"}}", .{DEVICE});
+        }
+        const authenticates = is(method, access.METHOD_DAEMON_DEVICE_AUTHENTICATE);
+        if (authenticates or is(method, access.METHOD_DAEMON_DEVICE_AUTHORIZE)) {
+            const id = params.object.get("device_id").?.string;
+            const known = if (self.earlier) |one| is(id, &one) else false;
+            if (!known and (!self.paired or !is(id, &DEVICE))) return error.authentication_rejected;
+            if (authenticates and !is(params.object.get("device_credential").?.string, &CREDENTIAL)) return error.authentication_rejected;
+            const scopes = params.object.get(if (authenticates) "requested_scopes" else "required_scopes").?;
+            return std.fmt.allocPrint(self.arena, "{{\"access_protocol_version\":1,\"preset\":\"full\",{s}\"device_id\":\"{s}\",\"scopes\":{f}}}", .{ if (authenticates) "\"kind\":\"browser\"," else "", id, std.json.fmt(scopes, .{}) });
+        }
+        if (is(method, "daemon.client.register")) {
+            self.registered += 1;
+            return "{\"client_id\":\"client-1\",\"persistent\":false}";
+        }
+        self.forwarded += 1;
+        return "{}";
+    }
+};
+
+test "a browser signs in by approval, with its secrets only in cookies, and stays a device" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const io = t.io;
+    const protocol = headless.signin_protocol;
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "token", .data = "test-only-gateway-token-01234567890123456789", .flags = .{ .permissions = .fromMode(0o600) } });
+    const socket_path = try std.fmt.allocPrint(a, "/tmp/verde-web-test-{x}.sock", .{std.mem.readInt(u64, tmp.sub_path[0..8], .little)});
+    std.Io.Dir.deleteFileAbsolute(io, socket_path) catch {};
+    defer std.Io.Dir.deleteFileAbsolute(io, socket_path) catch {};
+    const address = try std.Io.net.UnixAddress.init(socket_path);
+    var fake_arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer fake_arena.deinit();
+    var fake: SignInDaemon = .{ .listener = try address.listen(io, .{}), .arena = fake_arena.allocator() };
+    defer fake.listener.deinit(io);
+    defer fake.group.cancel(io);
+    try fake.group.concurrent(io, SignInDaemon.run, .{&fake});
+    const origin = "https://computer.example.ts.net";
+    const config: config_mod = .{ .sessionizer_endpoint = socket_path, .trusted_proxy_origin = origin };
+    var auth = try auth_mod.Service.initFromTokenFile(t.allocator, io, try tmp.dir.realPathFileAlloc(io, "token", a), .{}, .{});
+    defer auth.deinit();
+    var daemon = daemon_mod.Daemon.init(t.allocator, io, config);
+    defer daemon.deinit();
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+
+    const Page = struct {
+        arena: std.mem.Allocator,
+        config: config_mod,
+        daemon: *daemon_mod.Daemon,
+        auth: *auth_mod.Service,
+        env: *std.process.Environ.Map,
+        origin: ?[]const u8 = origin,
+        login: ?[]const u8 = "jonathan@example.com",
+        client: []const u8 = "100.64.0.7",
+        proxied: bool = true,
+        authorization: ?[]const u8 = null,
+
+        const Answer = struct {
+            text: []const u8,
+
+            fn is(self: @This(), status: []const u8, part: []const u8) !void {
+                errdefer std.debug.print("{s}\n", .{self.text});
+                try t.expect(std.mem.startsWith(u8, self.text["HTTP/1.1 ".len..], status));
+                try t.expect(std.mem.indexOf(u8, self.body(), part) != null);
+            }
+            fn body(self: @This()) []const u8 {
+                return self.text[std.mem.indexOf(u8, self.text, "\r\n\r\n").? + 4 ..];
+            }
+            /// The whole `Set-Cookie` value of this name.
+            fn cookie(self: @This(), name: []const u8) ?[]const u8 {
+                var lines = std.mem.splitSequence(u8, self.text, "\r\n");
+                while (lines.next()) |line| {
+                    const value = if (std.mem.startsWith(u8, line, "set-cookie: ")) line["set-cookie: ".len..] else continue;
+                    if (std.mem.startsWith(u8, value, name) and value[name.len] == '=') return value;
+                }
+                return null;
+            }
+            /// What a browser would send back.
+            fn pair(self: @This(), name: []const u8) []const u8 {
+                const value = self.cookie(name).?;
+                return value[0..std.mem.indexOfScalar(u8, value, ';').?];
+            }
+        };
+
+        fn send(self: @This(), method: []const u8, target: []const u8, cookies: []const u8, body: []const u8) !Answer {
+            var head: std.Io.Writer.Allocating = .init(self.arena);
+            const w = &head.writer;
+            try w.print("{s} {s} HTTP/1.1\r\nHost: 127.0.0.1:6783\r\nUser-Agent: Mozilla/5.0 (Linux; Android 17; K) Chrome/150.0.0.0 Mobile Safari/537.36\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n", .{ method, target, body.len });
+            if (self.proxied) try w.print("X-Forwarded-Proto: https\r\nX-Forwarded-Host: computer.example.ts.net\r\nX-Forwarded-For: {s}\r\n", .{self.client});
+            if (self.login) |login| try w.print("Tailscale-User-Login: {s}\r\n", .{login});
+            if (self.origin) |value| try w.print("Origin: {s}\r\n", .{value});
+            if (self.authorization) |value| try w.print("Authorization: {s}\r\n", .{value});
+            if (cookies.len > 0) try w.print("Cookie: {s}\r\n", .{cookies});
+            try w.print("\r\n{s}", .{body});
+            var input = std.Io.Reader.fixed(head.written());
+            var output: std.Io.Writer.Allocating = .init(self.arena);
+            var server = std.http.Server.init(&input, &output.writer);
+            var request = try server.receiveHead();
+            const envelope = classifyRequestEnvelope(self.config, &request).?;
+            try handleRequest(t.allocator, io, self.config, envelope, self.daemon, self.auth, self.env, requestClientKey(envelope, &request, "loopback"), &request);
+            return .{ .text = output.written() };
+        }
+
+        fn rpc(self: @This(), cookies: []const u8, method: []const u8) !Answer {
+            return self.send("POST", "/api/rpc", cookies, try std.fmt.allocPrint(self.arena, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"{s}\",\"params\":{{}},\"target\":{{\"runtime_id\":\"{s}\",\"instance_id\":\"{s}\"}}}}", .{ method, @as([32]u8, @splat('1')), @as([32]u8, @splat('2')) }));
+        }
+    };
+    const page: Page = .{ .arena = a, .config = config, .daemon = &daemon, .auth = &auth, .env = &env };
+
+    // Only the page itself may ask, through Tailscale, for a known person.
+    {
+        var other = page;
+        for ([_]?[]const u8{ null, "https://evil.example.com" }) |from| {
+            other.origin = from;
+            for ([_][]const u8{ "request", "status", "cancel", "resume" }) |what|
+                try (try other.send("POST", try std.fmt.allocPrint(a, "/auth/signin/{s}", .{what}), "", "{}")).is("403 ", "origin_forbidden");
+            try (try other.send("POST", protocol.HTTP_SIGN_OUT_PATH, "", "{}")).is("403 ", "origin_forbidden");
+        }
+        other = page;
+        other.login = null;
+        try (try other.send("POST", protocol.HTTP_REQUEST_PATH, "", "{}")).is("403 ", "tailscale_identity_required");
+        try (try other.send("GET", "/login", "", "")).is("200 ", "data-approval=\"no\"");
+        other.proxied = false;
+        other.origin = "http://127.0.0.1:6783";
+        try (try other.send("POST", protocol.HTTP_REQUEST_PATH, "", "{}")).is("403 ", "tailscale_serve_required");
+        try (try page.send("GET", "/login", "", "")).is("200 ", "data-approval=\"yes\"");
+        try (try page.send("GET", protocol.HTTP_REQUEST_PATH, "", "")).is("405 ", "");
+        try (try page.send("POST", protocol.HTTP_REQUEST_PATH, "", "{\"remember\":true,\"browser\":\"x\"}")).is("400 ", "invalid_sign_in");
+        try t.expect(fake.submitted == null);
+    }
+
+    const asked = try page.send("POST", protocol.HTTP_REQUEST_PATH, "", "{\"remember\":true}");
+    try asked.is("202 ", "\"match_code\":\"K7QD\"");
+    try t.expect(std.mem.endsWith(u8, asked.cookie("verde_signin").?, "; Path=/auth/signin; HttpOnly; Secure; SameSite=Strict; Max-Age=300"));
+    const waiting = asked.pair("verde_signin");
+    const mine = auth_mod.parseCookiePair(waiting["verde_signin=".len..]).?;
+    try t.expect(std.mem.indexOf(u8, asked.body(), mine.secret) == null);
+    try t.expectEqualStrings(&auth_mod.secretDigestHex(mine.secret), fake.submitted.?.secret_digest);
+    try t.expectEqualStrings("Chrome on Android", fake.submitted.?.browser);
+    try t.expectEqualStrings(origin, fake.submitted.?.origin);
+    try t.expectEqualStrings("jonathan@example.com", fake.submitted.?.requester_login);
+    try t.expectEqualStrings("100.64.0.7", fake.submitted.?.requester_address);
+    try t.expect(fake.submitted.?.remember);
+    try asked.is("202 ", try std.fmt.allocPrint(a, "verde://signin?runtime_id={s}&request_id={s}", .{ @as([32]u8, @splat('1')), mine.id }));
+
+    // Nobody else gets the answer, and nothing is open before it.
+    try (try page.send("POST", protocol.HTTP_STATUS_PATH, "", "{}")).is("404 ", "unknown_sign_in");
+    try (try page.send("POST", protocol.HTTP_STATUS_PATH, try std.fmt.allocPrint(a, "verde_signin={s}.{s}", .{ mine.id, @as([64]u8, @splat('0')) }), "{}")).is("404 ", "unknown_sign_in");
+    try (try page.send("POST", protocol.HTTP_STATUS_PATH, waiting, "{}")).is("200 ", "\"status\":\"pending\"");
+    try (try page.rpc(waiting, "core.snapshot")).is("401 ", "unauthorized");
+    fake.status = .denied;
+    const denied = try page.send("POST", protocol.HTTP_STATUS_PATH, waiting, "{}");
+    try denied.is("200 ", "\"status\":\"denied\"");
+    try t.expect(denied.cookie("verde_session") == null);
+    try t.expectEqualStrings(auth_mod.CLEAR_SIGN_IN_COOKIE, denied.cookie("verde_signin").?);
+
+    // Asking again takes the old request back.
+    const again = (try page.send("POST", protocol.HTTP_REQUEST_PATH, waiting, "{\"remember\":true}")).pair("verde_signin");
+    try t.expectEqual(@as(usize, 1), fake.withdrawn);
+    fake.status = .approved;
+    const in = try page.send("POST", protocol.HTTP_STATUS_PATH, again, "{}");
+    try in.is("200 ", "{\"ok\":true,\"status\":\"approved\"}");
+    try t.expect(std.mem.endsWith(u8, in.cookie("verde_session").?, "; Path=/; HttpOnly; SameSite=Lax; Max-Age=28800; Secure"));
+    try t.expect(std.mem.endsWith(u8, in.cookie("verde_browser").?, "; Path=/auth; HttpOnly; Secure; SameSite=Strict; Max-Age=2592000"));
+    try t.expectEqualStrings(auth_mod.CLEAR_SIGN_IN_COOKIE, in.cookie("verde_signin").?);
+    const session = in.pair("verde_session");
+    const kept = in.pair("verde_browser");
+    // Delivered once.
+    try (try page.send("POST", protocol.HTTP_STATUS_PATH, again, "{}")).is("404 ", "unknown_sign_in");
+
+    // A device, not the owner: no other browsers, no saved connections, no screen.
+    try (try page.rpc(session, "core.snapshot")).is("200 ", "\"result\"");
+    {
+        var other = page;
+        other.origin = null;
+        try (try other.rpc(session, "core.snapshot")).is("403 ", "origin_forbidden");
+    }
+    const forwarded = fake.forwarded;
+    for ([_][]const u8{ protocol.METHOD_LIST, protocol.METHOD_DECIDE, protocol.METHOD_REVOKE, "chat.turn.allow_rest", "device.list", "device.revoke" }) |method|
+        try (try page.rpc(session, method)).is("403 ", "forbidden");
+    for ([_][]const u8{ protocol.METHOD_SUBMIT, protocol.METHOD_POLL, protocol.METHOD_CANCEL }) |method|
+        try (try page.rpc(session, method)).is("501 ", "unsupported");
+    try (try page.send("GET", "/api/chat-connections", session, "")).is("403 ", "Owner login required");
+    try (try page.send("GET", "/api/desktop", session, "")).is("403 ", "owner_required");
+    {
+        // Nor does the host token let another browser in.
+        const owner = try page.send("POST", "/auth/session", "", "{\"token\":\"test-only-gateway-token-01234567890123456789\"}");
+        try (try page.rpc(owner.pair("verde_session"), protocol.METHOD_DECIDE)).is("403 ", "not available from a browser session");
+        var wire = std.Io.Reader.fixed(try std.fmt.allocPrint(a, "GET /ws/desktop HTTP/1.1\r\nHost: 127.0.0.1:6783\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: computer.example.ts.net\r\nX-Forwarded-For: 100.64.0.7\r\nOrigin: " ++ origin ++ "\r\nCookie: {s}\r\n\r\n", .{session}));
+        var output: std.Io.Writer.Allocating = .init(a);
+        var server = std.http.Server.init(&wire, &output.writer);
+        var request = try server.receiveHead();
+        try handleDesktopUpgrade(t.allocator, io, &auth, undefined, config, .trusted_proxy, &request, null);
+        try (Page.Answer{ .text = output.written() }).is("403 ", "owner_required");
+    }
+    try t.expectEqual(forwarded, fake.forwarded);
+
+    {
+        // What the cookie holds is no phone's credential.
+        var other = page;
+        other.origin = null;
+        other.authorization = try std.fmt.allocPrint(a, headless.access_protocol.DEVICE_AUTHORIZATION_SCHEME ++ " {s}.{s}", .{ SignInDaemon.DEVICE, SignInDaemon.CREDENTIAL });
+        try (try other.send("POST", headless.access_protocol.HTTP_ACCESS_TOKEN_PATH, "", "{\"access_protocol_version\":1,\"requested_scopes\":[\"chat:read\"]}")).is("401 ", "unauthorized");
+    }
+
+    // Kept: back without asking. Other tabs keep their session, and all of them
+    // are one client of the daemon.
+    const back = try page.send("POST", protocol.HTTP_RESUME_PATH, kept, "{}");
+    try back.is("200 ", "\"signed_in\":true");
+    for ([_][]const u8{ session, back.pair("verde_session") }) |tab| {
+        try (try page.rpc(tab, "core.snapshot")).is("200 ", "\"result\"");
+        try (try page.rpc(tab, "daemon.client.register")).is("200 ", "client-1");
+    }
+    try t.expectEqual(@as(usize, 1), fake.registered);
+    try (try page.send("POST", protocol.HTTP_RESUME_PATH, "", "{}")).is("200 ", "\"signed_in\":false");
+    const forged = try page.send("POST", protocol.HTTP_RESUME_PATH, try std.fmt.allocPrint(a, "verde_browser={s}.{s}", .{ SignInDaemon.DEVICE, @as([64]u8, @splat('0')) }), "{}");
+    try forged.is("200 ", "\"signed_in\":false");
+    try t.expectEqualStrings(auth_mod.CLEAR_BROWSER_COOKIE, forged.cookie("verde_browser").?);
+
+    // Removed in Verde: refused at once, then signed out.
+    fake.paired = false;
+    try (try page.rpc(back.pair("verde_session"), "core.snapshot")).is("403 ", "insufficient_scope");
+    try (try page.rpc(back.pair("verde_session"), "core.snapshot")).is("401 ", "unauthorized");
+    try (try page.send("POST", protocol.HTTP_RESUME_PATH, kept, "{}")).is("200 ", "\"signed_in\":false");
+
+    // Signing out ends the device, also when only the kept credential is left.
+    fake.paired = true;
+    for ([_][]const u8{ (try page.send("POST", protocol.HTTP_RESUME_PATH, kept, "{}")).pair("verde_session"), kept }) |with| {
+        fake.paired = true;
+        // Not while it can't be done: it would look signed out and not be.
+        fake.down = true;
+        const not_yet = try page.send("POST", protocol.HTTP_SIGN_OUT_PATH, with, "{}");
+        try not_yet.is("503 ", "daemon_unavailable");
+        try t.expect(not_yet.cookie("verde_browser") == null and not_yet.cookie("verde_session") == null);
+        fake.down = false;
+        const out = try page.send("POST", protocol.HTTP_SIGN_OUT_PATH, with, "{}");
+        try out.is("200 ", "{\"ok\":true}");
+        try t.expectEqualStrings(auth_mod.CLEAR_BROWSER_COOKIE, out.cookie("verde_browser").?);
+        try t.expect(std.mem.endsWith(u8, out.cookie("verde_session").?, "Max-Age=0"));
+        try t.expect(!fake.paired);
+    }
+
+    {
+        // The host token's session of a kept browser: all of it ends, or nothing.
+        fake.paired = true;
+        const owner = (try page.send("POST", "/auth/session", "", "{\"token\":\"test-only-gateway-token-01234567890123456789\"}")).pair("verde_session");
+        const both = try std.fmt.allocPrint(a, "{s}; {s}", .{ owner, kept });
+        fake.down = true;
+        try (try page.send("POST", protocol.HTTP_SIGN_OUT_PATH, both, "{}")).is("503 ", "daemon_unavailable");
+        fake.down = false;
+        try (try page.rpc(owner, "core.snapshot")).is("200 ", "\"result\"");
+        try (try page.send("POST", protocol.HTTP_SIGN_OUT_PATH, both, "{}")).is("200 ", "{\"ok\":true}");
+        try (try page.rpc(owner, "core.snapshot")).is("401 ", "unauthorized");
+        try t.expect(!fake.paired);
+    }
+
+    // Not kept, and an approval that can't be finished.
+    fake.remember = false;
+    const once = (try page.send("POST", protocol.HTTP_REQUEST_PATH, "", "{}")).pair("verde_signin");
+    // What it was before is over: nobody could sign that out any more.
+    fake.earlier = @splat('9');
+    const was = try std.fmt.allocPrint(a, "{s}; verde_browser={s}.{s}", .{ once, @as([32]u8, @splat('9')), SignInDaemon.CREDENTIAL });
+    try t.expectEqualStrings(auth_mod.CLEAR_BROWSER_COOKIE, (try page.send("POST", protocol.HTTP_STATUS_PATH, was, "{}")).cookie("verde_browser").?);
+    try t.expect(fake.earlier == null and fake.paired);
+    fake.exchange_fails = true;
+    const failing = (try page.send("POST", protocol.HTTP_REQUEST_PATH, "", "{}")).pair("verde_signin");
+    const unfinished = try page.send("POST", protocol.HTTP_STATUS_PATH, failing, "{}");
+    try unfinished.is("502 ", "sign_in_unfinished");
+    try t.expect(unfinished.cookie("verde_session") == null);
+
+    // Five requests in five minutes from one address, others go on.
+    var crowd = page;
+    crowd.client = "100.64.0.8";
+    for (0..5) |_| try (try crowd.send("POST", protocol.HTTP_REQUEST_PATH, "", "{}")).is("202 ", "");
+    try (try crowd.send("POST", protocol.HTTP_REQUEST_PATH, "", "{}")).is("429 ", "sign_in_rate_limited");
+}
+
 test "an approval request names the person Tailscale Serve identified" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const t = std.testing;
@@ -5856,8 +6218,8 @@ test "attached video route serves only stored video bytes by id" {
     }
     // The host-path lookup never crosses the generic RPC forwarders.
     try t.expect(blockedRpcMethod(headless.attachment_protocol.METHOD_CHAT_ATTACHMENT_VIDEO));
-    try t.expect(ownerBlockedRpcMethod("chat.turn.allow_rest"));
-    try t.expect(!ownerBlockedRpcMethod("chat.turn.ask_again"));
+    try t.expect(browserBlockedRpcMethod("chat.turn.allow_rest"));
+    try t.expect(!browserBlockedRpcMethod("chat.turn.ask_again"));
     try t.expect(!blockedRpcMethod("chat.turn.allow_rest"));
     try t.expect(!blockedRpcMethod("chat.turn.ask_again"));
     const all = try headless.access_protocol.scopeMask(&headless.access_protocol.DEFAULT_SCOPE_NAMES);

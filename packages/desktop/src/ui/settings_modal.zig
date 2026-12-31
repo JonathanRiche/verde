@@ -5429,6 +5429,14 @@ fn deviceTone(last_used_at_ms: ?i64, revoked_at_ms: ?i64, now_ms: i64) ConnTone 
     return if (now_ms - last <= DEVICE_ACTIVE_WINDOW_MS) .good else .neutral;
 }
 
+/// "Browser · Full access for 30 days": a browser's access has an end.
+fn browserAccessText(buf: []u8, access: []const u8, ends_at_ms: ?i64, now_ms: i64) []const u8 {
+    const ends = ends_at_ms orelse return access;
+    const left_h = @divFloor(@max(ends - now_ms, 0) + 59 * 60 * 1000, 60 * 60 * 1000);
+    if (left_h <= 48) return std.fmt.bufPrint(buf, "Browser \u{00B7} {s} for {d} h", .{ access, left_h }) catch access;
+    return std.fmt.bufPrint(buf, "Browser \u{00B7} {s} for {d} days", .{ access, @divFloor(left_h + 12, 24) }) catch access;
+}
+
 /// "Full access · Last seen 10 h ago", "Revoked 3 d ago · Chat access", …
 fn deviceStatusText(buf: []u8, access: []const u8, last_used_at_ms: ?i64, revoked_at_ms: ?i64, now_ms: i64) []const u8 {
     var ago_buf: [32]u8 = undefined;
@@ -5438,6 +5446,15 @@ fn deviceStatusText(buf: []u8, access: []const u8, last_used_at_ms: ?i64, revoke
     const last = last_used_at_ms orelse return std.fmt.bufPrint(buf, "{s} \u{00B7} Not used yet", .{access}) catch access;
     if (now_ms - last <= DEVICE_ACTIVE_WINDOW_MS) return std.fmt.bufPrint(buf, "{s} \u{00B7} Active now", .{access}) catch access;
     return std.fmt.bufPrint(buf, "{s} \u{00B7} Last seen {s}", .{ access, humanizeAgo(&ago_buf, secondsSince(now_ms, last)) }) catch access;
+}
+
+test "a browser's row says how long it still has access" {
+    var buf: [96]u8 = undefined;
+    const hour = 60 * 60 * 1000;
+    try std.testing.expectEqualStrings("Full access", browserAccessText(&buf, "Full access", null, 0));
+    try std.testing.expectEqualStrings("Browser \u{00B7} Full access for 8 h", browserAccessText(&buf, "Full access", 8 * hour, 1000));
+    try std.testing.expectEqualStrings("Browser \u{00B7} Chat access for 1 h", browserAccessText(&buf, "Chat access", 90 * 1000, 0));
+    try std.testing.expectEqualStrings("Browser \u{00B7} Full access for 30 days", browserAccessText(&buf, "Full access", 30 * 24 * hour, 5000));
 }
 
 test "connections ages read as short human phrases" {
@@ -7047,7 +7064,8 @@ fn pairedDeviceRow(card: *ConnPass, device: anytype, index: usize, idle: bool) v
         queueFittedText(state, .{ .x = card.x, .y = top, .w = text_w, .h = cm.title_h }, name, paletteColor(theme.COLOR_WHITE), cm.title_font, card.clip);
         var access_buf: [64]u8 = undefined;
         var status_buf: [160]u8 = undefined;
-        const access = deviceAccessSummary(&access_buf, device.preset, device.scopes.len);
+        var browser_buf: [96]u8 = undefined;
+        const access = browserAccessText(&browser_buf, deviceAccessSummary(&access_buf, device.preset, device.scopes.len), if (revoked) null else state.pairing_approvals.browserEnd(device.device_id), now_ms);
         const status = deviceStatusText(&status_buf, access, device.last_used_at_ms, device.revoked_at_ms, now_ms);
         drawStatusLine(state, card.x, top + cm.title_h + cm.line_gap, text_w, cm.status_h, deviceTone(device.last_used_at_ms, device.revoked_at_ms, now_ms), status, card.clip);
     }

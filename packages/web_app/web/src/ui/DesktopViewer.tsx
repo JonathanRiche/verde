@@ -134,7 +134,13 @@ function DesktopSession(props: { onClose: () => void }) {
     const abort = new AbortController()
     void fetch('/api/desktop', { credentials: 'same-origin', cache: 'no-store', signal: abort.signal })
       .then(async (response) => {
-        if (!response.ok) throw new Error('Owner login is required to access the host desktop.')
+        if (response.status === 403) {
+          if (abort.signal.aborted) return
+          setState('error')
+          setMessage('The host desktop needs the host token. Sign out in Settings, then sign in under Advanced.')
+          return
+        }
+        if (!response.ok) throw new Error('Desktop availability could not be checked.')
         const status = await response.json() as { enabled: boolean; target: string }
         if (abort.signal.aborted) return
         setState(status.enabled ? 'ready' : 'disabled')
@@ -145,7 +151,7 @@ function DesktopSession(props: { onClose: () => void }) {
       .catch(() => {
         if (abort.signal.aborted) return
         setState('error')
-        setMessage('Desktop availability could not be checked. An owner login is required.')
+        setMessage('Desktop availability could not be checked. Try again in a moment.')
       })
     onCleanup(() => {
       abort.abort()

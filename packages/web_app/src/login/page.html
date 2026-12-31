@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sign in to Verde</title>
+  <style>
+    :root { color-scheme: dark; font-family: ui-sans-serif, system-ui, sans-serif; }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body { min-height: 100vh; min-height: 100dvh; margin: 0; padding: 1rem; display: grid; place-items: center; background: #0d1213; color: #e7ece8; }
+    main, section, form { display: grid; gap: 1rem; }
+    main { width: min(28rem, 100%); padding: clamp(1.25rem, 6vw, 2rem); border: 1px solid #263230; border-radius: 1rem; background: #141c1d; }
+    main[data-approval="no"] #ask, main[data-approval="no"] summary, main[data-approval="yes"] #where { display: none; }
+    main[data-approval="no"] details#advanced { border: 0; padding: 0; }
+    h1 { margin: 0; font-size: 1.5rem; font-weight: 600; }
+    h2 { margin: 0; font-size: 1rem; font-weight: 600; }
+    p { margin: 0; color: #aebbb6; line-height: 1.5; overflow-wrap: anywhere; }
+    label { display: grid; gap: .5rem; }
+    label.check { grid-template-columns: auto 1fr; align-items: center; min-height: 2.75rem; gap: .75rem; cursor: pointer; }
+    label.check input { width: 1.25rem; height: 1.25rem; margin: 0; accent-color: #50c878; cursor: pointer; }
+    button, .button, input[type="password"] { width: 100%; min-height: 2.75rem; padding: .65rem .8rem; border-radius: .6rem; font: inherit; }
+    input[type="password"] { border: 1px solid #3a4a47; background: #0b1011; color: inherit; }
+    button, .button { border: 0; background: #50c878; color: #06210f; font-weight: 700; text-align: center; text-decoration: none; cursor: pointer; }
+    .button { display: grid; place-items: center; }
+    button.quiet { border: 1px solid #3a4a47; background: transparent; color: #e7ece8; font-weight: 500; }
+    button:disabled { opacity: .6; cursor: wait; }
+    :focus-visible { outline: 2px solid #8be8a8; outline-offset: 2px; }
+    #code { font: 600 2.25rem/1.2 ui-monospace, monospace; letter-spacing: .3em; padding-left: .3em; text-align: center; color: #e7ece8; }
+    #left { text-align: center; font-variant-numeric: tabular-nums; }
+    #qr { width: min(13rem, 100%); aspect-ratio: 1; margin: .75rem auto 0; display: block; border-radius: .6rem; background: #fff; }
+    #status:empty { display: none; }
+    #status { color: #ffb4af; }
+    details { border-top: 1px solid #263230; padding-top: 1rem; }
+    summary { min-height: 1.75rem; color: #aebbb6; cursor: pointer; }
+    details form { margin-top: 1rem; }
+    main[data-approval="no"] details form { margin-top: 0; }
+  </style>
+  <script src="/login.js" defer></script>
+</head>
+<body>
+  <main data-approval="@APPROVAL@">
+    <h1>Sign in to Verde</h1>
+    <section id="ask">
+      <p>Approve this browser in Verde, on a paired phone or on the computer itself.</p>
+      <label class="check"><input id="remember" type="checkbox"><span>Keep this browser signed in for 30 days</span></label>
+      <button id="start" type="button">Approve in Verde</button>
+    </section>
+    <section id="wait" hidden>
+      <h2 id="waiting" tabindex="-1">Waiting for approval</h2>
+      <p>Allow it only if Verde shows this code:</p>
+      <p id="code"></p>
+      <p id="left"></p>
+      <a id="open" class="button" hidden>Open Verde on this phone</a>
+      <details id="scan">
+        <summary>Use a QR code</summary>
+        <svg id="qr" role="img" aria-label="QR code that opens this sign-in in Verde" shape-rendering="crispEdges"><path fill="#000"></path></svg>
+        <p>Scan it with a paired phone.</p>
+      </details>
+      <p>No prompt? In Verde on a phone, open Settings → Browser sign-in and choose the request with this code.</p>
+      <button id="cancel" class="quiet" type="button">Cancel</button>
+    </section>
+    <p id="status" role="status" aria-live="polite"></p>
+    <details id="advanced">
+      <summary>Advanced: use the host token</summary>
+      <form id="login" method="post" action="/auth/session">
+        <p>Enter the token stored on the computer that runs Verde. This page doesn't save it.</p>
+        <label>Host token<input id="token" name="token" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" required></label>
+        <button type="submit">Sign in</button>
+        <p id="where">To sign in without the token, open Verde at this computer's Tailscale address.</p>
+      </form>
+    </details>
+  </main>
+</body>
+</html>

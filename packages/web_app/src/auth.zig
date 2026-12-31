@@ -12,6 +12,8 @@ pub const SESSION_ENTROPY_BYTES: usize = 32;
 pub const SESSION_ID_BYTES: usize = SESSION_ENTROPY_BYTES * 2;
 pub const MAX_SESSIONS: usize = 128;
 pub const DEFAULT_MAX_SESSIONS: usize = 64;
+/// Tabs that come back together each get one, and none may end another's.
+pub const MAX_SESSIONS_PER_BROWSER: usize = 3;
 pub const DEFAULT_SESSION_TTL_MS: i64 = 8 * 60 * 60 * 1000;
 pub const SESSION_COOKIE_NAME = "verde_session";
 pub const SESSION_COOKIE_ATTRIBUTES = "Path=/; HttpOnly; SameSite=Lax";
@@ -141,7 +143,12 @@ pub const SessionManager = struct {
         active: bool = false,
         digest: Digest = @splat(0),
         expires_at_ms: i64 = 0,
+        /// The browser a person approved; null after a sign-in with the host token.
+        browser: ?PairClaims = null,
     };
+
+    /// Whose session a cookie names.
+    pub const Holder = union(enum) { owner, browser: PairClaims };
 
     mutex: std.Io.Mutex = .init,
     entries: [MAX_SESSIONS]Entry = @as([MAX_SESSIONS]Entry, @splat(.{})),
@@ -164,10 +171,22 @@ pub const SessionManager = struct {
     }
 
     pub fn create(self: *SessionManager, io: std.Io, now_ms: i64) !IssuedSession {
+        return self.createFor(io, null, now_ms);
+    }
+
+    /// A session for an approved browser. The daemon is still asked about the
+    /// device on every use.
+    pub fn createForBrowser(self: *SessionManager, io: std.Io, device_id: *const [32]u8, scope_mask: u16, now_ms: i64) !IssuedSession {
+        if (scope_mask == 0) return error.InvalidPairClaims;
+        return self.createFor(io, .{ .device_id = device_id.*, .scope_mask = scope_mask, .deadline_ms = saturatingAdd(now_ms, self.ttl_ms), .browser = true }, now_ms);
+    }
+
+    fn createFor(self: *SessionManager, io: std.Io, browser: ?PairClaims, now_ms: i64) !IssuedSession {
         try self.mutex.lock(io);
         defer self.mutex.unlock(io);
 
         _ = self.pruneLocked(now_ms);
+        if (browser) |claims| self.makeRoomLocked(&claims.device_id);
         const slot = self.availableSlot() orelse return error.TooManySessions;
 
         var entropy: [SESSION_ENTROPY_BYTES]u8 = undefined;
@@ -187,6 +206,7 @@ pub const SessionManager = struct {
                     .active = true,
                     .digest = candidate,
                     .expires_at_ms = expires_at_ms,
+                    .browser = browser,
                 };
                 return issued;
             }
@@ -200,14 +220,54 @@ pub const SessionManager = struct {
         presented_id: []const u8,
         now_ms: i64,
     ) !bool {
-        if (presented_id.len != SESSION_ID_BYTES) return false;
+        return (try self.identify(io, presented_id, now_ms)) != null;
+    }
+
+    /// Whose live session this is.
+    pub fn identify(self: *SessionManager, io: std.Io, presented_id: []const u8, now_ms: i64) !?Holder {
+        if (presented_id.len != SESSION_ID_BYTES) return null;
         var candidate = digestSecret(presented_id);
         defer std.crypto.secureZero(u8, candidate[0..]);
 
         try self.mutex.lock(io);
         defer self.mutex.unlock(io);
         _ = self.pruneLocked(now_ms);
-        return self.containsDigest(candidate);
+        var found: ?Holder = null;
+        for (self.entries[0..self.max_sessions]) |entry| {
+            if (entry.active and std.crypto.timing_safe.eql(Digest, entry.digest, candidate))
+                found = if (entry.browser) |claims| .{ .browser = claims } else .owner;
+        }
+        return found;
+    }
+
+    /// Ends the sessions of an approved browser.
+    pub fn clearDevice(self: *SessionManager, io: std.Io, device_id: []const u8) !void {
+        try self.mutex.lock(io);
+        defer self.mutex.unlock(io);
+        self.clearDeviceLocked(device_id);
+    }
+
+    /// Ends the oldest sessions of a device that has as many as it may.
+    fn makeRoomLocked(self: *SessionManager, device_id: []const u8) void {
+        while (true) {
+            var held: usize = 0;
+            var oldest: ?*Entry = null;
+            for (self.entries[0..self.max_sessions]) |*entry| {
+                const claims = entry.browser orelse continue;
+                if (!entry.active or !std.mem.eql(u8, &claims.device_id, device_id)) continue;
+                held += 1;
+                if (oldest == null or entry.expires_at_ms < oldest.?.expires_at_ms) oldest = entry;
+            }
+            if (held < MAX_SESSIONS_PER_BROWSER) return;
+            clearEntry(oldest.?);
+        }
+    }
+
+    fn clearDeviceLocked(self: *SessionManager, device_id: []const u8) void {
+        for (self.entries[0..self.max_sessions]) |*entry| {
+            const claims = entry.browser orelse continue;
+            if (std.mem.eql(u8, &claims.device_id, device_id)) clearEntry(entry);
+        }
     }
 
     pub fn revoke(
@@ -291,6 +351,14 @@ pub const PAIR_REQUEST_RATE_LIMIT: RateLimitOptions = .{
     .max_failures = 3,
     .window_ms = 5 * 60 * 1000,
     .block_ms = 10 * 60 * 1000,
+};
+
+/// Sign-ins a browser asks a person to approve. Every one counts, as each can
+/// raise a prompt: five in five minutes, then a five-minute block.
+pub const SIGN_IN_RATE_LIMIT: RateLimitOptions = .{
+    .max_failures = 5,
+    .window_ms = 5 * 60 * 1000,
+    .block_ms = 5 * 60 * 1000,
 };
 
 pub const RateLimitOptions = struct {
@@ -450,6 +518,8 @@ pub const PairClaims = struct {
     device_id: [32]u8,
     scope_mask: u16,
     deadline_ms: i64,
+    /// An approved browser, known by its session cookie instead of a bearer.
+    browser: bool = false,
 
     pub fn clear(self: *PairClaims) void {
         std.crypto.secureZero(u8, self.device_id[0..]);
@@ -797,6 +867,10 @@ pub const Service = struct {
     /// unknown request id (failures only).
     pair_request_rate_limiter: LoginRateLimiter = .{ .options = PAIR_REQUEST_RATE_LIMIT },
     pair_poll_rate_limiter: LoginRateLimiter = .{ .options = .{} },
+    /// Sign-ins to approve (every one counts), and polls and kept browsers that
+    /// weren't known (failures only).
+    sign_in_rate_limiter: LoginRateLimiter = .{ .options = SIGN_IN_RATE_LIMIT },
+    sign_in_miss_rate_limiter: LoginRateLimiter = .{ .options = .{} },
     pair_credentials: PairCredentialManager,
     paired_clients: @import("paired_clients.zig").Manager = .{},
 
@@ -825,6 +899,8 @@ pub const Service = struct {
 
     pub fn deinit(self: *Service) void {
         self.pair_credentials.deinit();
+        self.sign_in_miss_rate_limiter.deinit();
+        self.sign_in_rate_limiter.deinit();
         self.pair_poll_rate_limiter.deinit();
         self.pair_request_rate_limiter.deinit();
         self.ticket_rate_limiter.deinit();
@@ -854,13 +930,21 @@ pub const Service = struct {
         return .{ .session = try self.sessions.create(io, now_ms) };
     }
 
+    /// Whether this is a session signed in with the host token. An approved
+    /// browser is never one: it is a paired device.
     pub fn verifySession(
         self: *Service,
         io: std.Io,
         session_id: []const u8,
         now_ms: i64,
     ) !bool {
-        return self.sessions.validate(io, session_id, now_ms);
+        return (try self.sessions.identify(io, session_id, now_ms) orelse return false) == .owner;
+    }
+
+    /// Forget everything a device holds here, once the daemon no longer accepts it.
+    pub fn clearDevice(self: *Service, io: std.Io, device_id: []const u8) !void {
+        try self.sessions.clearDevice(io, device_id);
+        try self.pair_credentials.clearDeviceCredentials(io, device_id);
     }
 
     pub fn logout(self: *Service, io: std.Io, session_id: []const u8) !bool {
@@ -950,6 +1034,38 @@ pub fn formatSessionCookie(buffer: []u8, issued: *const IssuedSession, secure: b
         SESSION_COOKIE_NAME ++ "={s}; " ++ SESSION_COOKIE_ATTRIBUTES ++ "; Max-Age={d}{s}",
         .{ issued.id[0..], issued.max_age_seconds, if (secure) "; Secure" else "" },
     );
+}
+
+/// The browser's side of a sign-in that waits for approval: `<request>.<secret>`.
+pub const SIGN_IN_COOKIE_NAME = "verde_signin";
+/// What a kept browser comes back with: `<device>.<credential>`.
+pub const BROWSER_COOKIE_NAME = "verde_browser";
+const SIGN_IN_COOKIE_ATTRIBUTES = "Path=/auth/signin; HttpOnly; Secure; SameSite=Strict";
+const BROWSER_COOKIE_ATTRIBUTES = "Path=/auth; HttpOnly; Secure; SameSite=Strict";
+pub const COOKIE_PAIR_BYTES: usize = 32 + 1 + PAIR_TOKEN_BYTES;
+pub const CLEAR_SIGN_IN_COOKIE = SIGN_IN_COOKIE_NAME ++ "=; " ++ SIGN_IN_COOKIE_ATTRIBUTES ++ "; Max-Age=0";
+pub const CLEAR_BROWSER_COOKIE = BROWSER_COOKIE_NAME ++ "=; " ++ BROWSER_COOKIE_ATTRIBUTES ++ "; Max-Age=0";
+
+pub const CookiePair = struct { id: *const [32]u8, secret: *const [PAIR_TOKEN_BYTES]u8 };
+
+pub fn formatSignInCookie(buffer: []u8, pair: CookiePair, max_age_seconds: i64) ![]const u8 {
+    return std.fmt.bufPrint(buffer, SIGN_IN_COOKIE_NAME ++ "={s}.{s}; " ++ SIGN_IN_COOKIE_ATTRIBUTES ++ "; Max-Age={d}", .{ pair.id, pair.secret, max_age_seconds });
+}
+
+pub fn formatBrowserCookie(buffer: []u8, pair: CookiePair, max_age_seconds: i64) ![]const u8 {
+    return std.fmt.bufPrint(buffer, BROWSER_COOKIE_NAME ++ "={s}.{s}; " ++ BROWSER_COOKIE_ATTRIBUTES ++ "; Max-Age={d}", .{ pair.id, pair.secret, max_age_seconds });
+}
+
+/// Both halves of a cookie written above, or null when it is anything else.
+pub fn parseCookiePair(value: []const u8) ?CookiePair {
+    if (value.len != COOKIE_PAIR_BYTES or value[32] != '.') return null;
+    for (value, 0..) |byte, at| if (at != 32 and !std.ascii.isDigit(byte) and (byte < 'a' or byte > 'f')) return null;
+    return .{ .id = value[0..32], .secret = value[33..COOKIE_PAIR_BYTES] };
+}
+
+/// SHA-256 in hex, how the daemon knows a sign-in's browser.
+pub fn secretDigestHex(secret: []const u8) [Sha256.digest_length * 2]u8 {
+    return std.fmt.bytesToHex(digestSecret(secret), .lower);
 }
 
 pub fn formatClearSessionCookie(buffer: []u8) ![]const u8 {
@@ -1418,4 +1534,55 @@ test "file passes open one path for an hour, stay bounded and end with their dev
     }
     try t.expectError(error.TooManyFilePasses, manager.issueFilePass(io, &phone, "/w/app.apk", "v1", 51));
     try t.expect((try manager.validateFilePass(io, &other, "/w/app.apk", 51)) != null);
+}
+
+test "an approved browser's sessions are a device's, few at a time, and end with the device" {
+    const t = std.testing;
+    const io = t.io;
+    var sessions = try SessionManager.init(.{});
+    defer sessions.deinit();
+    const browser: [32]u8 = @splat('a');
+    const other: [32]u8 = @splat('b');
+    var owner = try sessions.create(io, 1000);
+    defer owner.clear();
+    var first = try sessions.createForBrowser(io, &browser, 5, 1000);
+    defer first.clear();
+    var second = try sessions.createForBrowser(io, &browser, 5, 1000);
+    defer second.clear();
+    var elsewhere = try sessions.createForBrowser(io, &other, 5, 1000);
+    defer elsewhere.clear();
+    try t.expect((try sessions.identify(io, &first.id, 1001)) != null);
+    for (2..5) |later| {
+        var more = try sessions.createForBrowser(io, &browser, 5, @intCast(1000 + later));
+        more.clear();
+    }
+    try t.expect((try sessions.identify(io, &first.id, 1005)) == null);
+    try t.expect((try sessions.identify(io, &second.id, 1005)) == null);
+    second = try sessions.createForBrowser(io, &browser, 5, 1005);
+    const claims = (try sessions.identify(io, &second.id, 1001)).?.browser;
+    try t.expect(claims.browser);
+    try t.expectEqual(browser, claims.device_id);
+    try t.expectEqual(@as(u16, 5), claims.scope_mask);
+    try t.expect((try sessions.identify(io, &owner.id, 1001)).? == .owner);
+    try sessions.clearDevice(io, &browser);
+    try t.expect((try sessions.identify(io, &second.id, 1001)) == null);
+    try t.expect((try sessions.identify(io, &elsewhere.id, 1001)) != null);
+    try t.expect((try sessions.identify(io, &owner.id, 1001)) != null);
+    try t.expect((try sessions.identify(io, &elsewhere.id, 1000 + DEFAULT_SESSION_TTL_MS)) == null);
+}
+
+test "sign-in cookies keep to their paths and are read back exactly" {
+    const id: [32]u8 = @splat('a');
+    const secret: [PAIR_TOKEN_BYTES]u8 = @splat('0');
+    var buffer: [256]u8 = undefined;
+    const waiting = try formatSignInCookie(&buffer, .{ .id = &id, .secret = &secret }, 180);
+    try std.testing.expectEqualStrings("verde_signin=" ++ @as([32]u8, @splat('a')) ++ "." ++ @as([64]u8, @splat('0')) ++ "; Path=/auth/signin; HttpOnly; Secure; SameSite=Strict; Max-Age=180", waiting);
+    const kept = try formatBrowserCookie(&buffer, .{ .id = &id, .secret = &secret }, 60);
+    try std.testing.expect(std.mem.endsWith(u8, kept, "; Path=/auth; HttpOnly; Secure; SameSite=Strict; Max-Age=60"));
+    const value = kept["verde_browser=".len..][0..COOKIE_PAIR_BYTES];
+    const pair = parseCookiePair(value).?;
+    try std.testing.expectEqualStrings(&id, pair.id);
+    try std.testing.expectEqualStrings(&secret, pair.secret);
+    for ([_][]const u8{ "", value[1..], @as([32]u8, @splat('a')) ++ "-" ++ @as([64]u8, @splat('0')), @as([32]u8, @splat('A')) ++ "." ++ @as([64]u8, @splat('0')) }) |bad|
+        try std.testing.expect(parseCookiePair(bad) == null);
 }

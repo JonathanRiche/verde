@@ -1,4 +1,5 @@
 import { createSignal } from 'solid-js'
+import { checkSession, renewSession } from './session'
 import type { Attachment, RpcEnvelope, Source } from './types'
 
 export type EventHandler = (message: RpcEnvelope) => void
@@ -88,6 +89,8 @@ export class LiveClient {
     stripLegacyTokenCredential()
     const socket = new WebSocket(webSocketEndpoint(location.href))
     this.ws = socket
+    // Not when it opens: a proxy can accept it before the gateway refuses it.
+    let greeted = false
 
     socket.addEventListener('open', () => {
       if (this.ws !== socket) return
@@ -98,6 +101,7 @@ export class LiveClient {
       const parsed = parseEnvelope(String(event.data))
       if (!parsed) return
       if (parsed.method === 'core.hello') {
+        greeted = true
         const params = parsed.params as { source?: Source; status_envelope?: RpcEnvelope } | undefined
         if (params?.source) this.source = params.source
         try {
@@ -127,6 +131,8 @@ export class LiveClient {
       this.connected = false
       this.resolvePendingAsClosed()
       this.scheduleReconnect()
+      // Refused, perhaps because the sign-in is over. The next try uses a renewed one.
+      if (!greeted && !this.closed) void checkSession()
     })
   }
 
@@ -197,7 +203,7 @@ async function fetchRpcRaw(
   params: unknown,
   target?: Readonly<RuntimeRequestTarget>,
 ): Promise<RpcEnvelope> {
-  const response = await fetch('/api/rpc', {
+  const send = () => fetch('/api/rpc', {
     method: 'POST',
     credentials: 'same-origin',
     headers: { 'content-type': 'application/json' },
@@ -205,6 +211,9 @@ async function fetchRpcRaw(
       ? { id: Date.now(), method, params, target }
       : { id: Date.now(), method, params }),
   })
+  let response = await send()
+  // Nothing was done: an unauthorized call never reaches the daemon.
+  if (response.status === 401 && await renewSession()) response = await send()
   return (await response.json()) as RpcEnvelope
 }
 

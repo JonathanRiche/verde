@@ -107,6 +107,7 @@ Do not start duplicate gateway or Vite processes. Inspect `ss -ltnp | rg ':(6783
 - `GET /healthz` reports gateway liveness without daemon inventory.
 - `GET /login` and `GET /login.js` provide the public, no-store login flow; unauthenticated app navigation redirects there.
 - `POST /auth/session` verifies the token and issues the browser session cookie.
+- `POST /auth/signin/request`, `/status`, `/cancel` and `/resume` sign a browser in by approval, and `POST /auth/signout` signs it out. They need the page's own `Origin`; all but signing out also need Tailscale Serve with a user identity. See [Web sign-in by approval](../../docs/web-sign-in.md).
 - `POST /api/rpc` forwards one bounded JSON-RPC envelope to the headless session daemon.
 - `GET /api/status` and `GET /api/snapshot` are authenticated convenience wrappers over `core.status` and `core.snapshot`.
 - Exact `GET /ws` upgrades to the authenticated WebSocket projection. It sends the initial snapshot, pushes bounded `core.changes`, and accepts client RPC calls.

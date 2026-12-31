@@ -44,6 +44,7 @@ const workspace_folders = @import("../workspace/folders.zig");
 const browser_cookie_import = @import("../daemon/browser_cookie_import.zig");
 const access_store = @import("../daemon/access_store.zig");
 const pairing_requests = @import("../daemon/pairing_requests.zig");
+const signin_requests = @import("../daemon/signin_requests.zig");
 const connect_auth = @import("../daemon/connect_auth.zig");
 const connect_client = @import("../daemon/connect_client.zig");
 const connect_grants = @import("../daemon/connect_grants.zig");
@@ -146,6 +147,7 @@ const store_protocol = headless.store;
 const changes_protocol = headless.changes_protocol;
 const access_protocol = headless.access_protocol;
 const connect_protocol = headless.connect_protocol;
+const signin_protocol = headless.signin_protocol;
 const change_journal = @import("../daemon/change_journal.zig");
 
 pub const SOCKET_NAME = "verde-sessionizer.sock";
@@ -3544,6 +3546,9 @@ pub const Daemon = struct {
     /// Nothing takes it while holding the store or daemon locks.
     pairing_requests: pairing_requests.Queue = .{},
     pairing_requests_mutex: ParkingMutex = .{},
+    /// Browsers that ask to be let in. The same rules for the lock.
+    signin_requests: signin_requests.Queue = .{},
+    signin_requests_mutex: ParkingMutex = .{},
     connection_approvals: connection_approvals.Book = .{},
     /// M5-P3 long-poll park state. `changes_signal` is a futex word bumped by
     /// every journal append (after the leaf lock is RELEASED) and by drain;
@@ -3707,6 +3712,7 @@ pub const Daemon = struct {
         self.registry.deinit(self.allocator);
         self.journal.deinit(self.allocator);
         self.pairing_requests.deinit();
+        self.signin_requests.deinit();
         self.remote_hosts.deinit();
         var refused_sends = self.refused_remote_sends.keyIterator();
         while (refused_sends.next()) |turn_id| self.allocator.free(turn_id.*);
@@ -4388,7 +4394,15 @@ pub const Daemon = struct {
         if (isClientInfoMethod(method)) return try self.handleClientInfoRequest(id_value, method, params);
         if (isPeerIntroMethod(method)) return try self.handlePeerIntroRequest(id_value, method, params);
         if (isPairingRequestMethod(method)) return try self.handlePairingRequest(id_value, method, params);
-        if (isAccessMethod(method)) return try self.handleAccessRequest(id_value, method, params);
+        if (isSignInMethod(method)) return try self.handleSignIn(id_value, method, params);
+        if (isAccessMethod(method)) {
+            // A browser may have got in or been removed this way too.
+            defer for ([_][]const u8{
+                access_protocol.METHOD_DAEMON_PAIRING_EXCHANGE, access_protocol.METHOD_DAEMON_DEVICE_REVOKE,
+                access_protocol.METHOD_DEVICE_REVOKE,           access_protocol.METHOD_DEVICE_SELF_REVOKE,
+            }) |changes| if (std.mem.eql(u8, method, changes)) self.publishSignInsChanged();
+            return try self.handleAccessRequest(id_value, method, params);
+        }
         if (isConnectMethod(method)) return try self.handleConnectRequest(id_value, method, params);
         // chat.turn.start owns its drain check under lockDaemon (unlocked serve
         // path); other mutators still gate here under the `.normal` outer lock.
@@ -4987,6 +5001,9 @@ pub const Daemon = struct {
             defer svc.mutex.unlock();
             _ = access_store.authorizeDevice(svc.store.conn, device, &.{"device:read"}) catch
                 return errorResponseAlloc(self.allocator, id_value, "device_authorization_rejected", "device authorization rejected");
+            // The report is what makes a device a phone.
+            if (access_store.isBrowser(svc.store.conn, device) catch true)
+                return errorResponseAlloc(self.allocator, id_value, "device_authorization_rejected", "a browser has no client info");
             device_client_info.record(svc.store.conn, self.allocator, device, report, nowMs()) catch |err| {
                 log.warn("client info not stored: {s}", .{@errorName(err)});
                 return errorResponseAlloc(self.allocator, id_value, "store_unavailable", "client info could not be stored");
@@ -5626,15 +5643,7 @@ pub const Daemon = struct {
                 var device = access_store.getDevice(self.allocator, service.store.conn, authenticate_request.device_id) catch |err|
                     return try accessAdminErrorResponse(self.allocator, id_value, err);
                 defer device.deinit(self.allocator);
-                const result: access_protocol.DeviceAuthorizationResult = .{
-                    .preset = device.preset,
-                    .max_access_mode = device.max_access_mode,
-                    .access_protocol_version = access_protocol.ACCESS_PROTOCOL_VERSION,
-                    .device_id = authenticate_request.device_id,
-                    .scopes = access_protocol.scopeNamesAlloc(arena, scope_mask) catch |err|
-                        return try accessAdminErrorResponse(self.allocator, id_value, err),
-                };
-                break :response try okValueResponse(self.allocator, id_value, result);
+                break :response try deviceAuthorizationResponse(self.allocator, arena, id_value, device, authenticate_request.device_id, scope_mask);
             },
             .device_authorize => |authorize_request| response: {
                 const scope_mask = access_store.authorizeDevice(
@@ -5645,15 +5654,7 @@ pub const Daemon = struct {
                 var device = access_store.getDevice(self.allocator, service.store.conn, authorize_request.device_id) catch |err|
                     return try accessAdminErrorResponse(self.allocator, id_value, err);
                 defer device.deinit(self.allocator);
-                const result: access_protocol.DeviceAuthorizationResult = .{
-                    .preset = device.preset,
-                    .max_access_mode = device.max_access_mode,
-                    .access_protocol_version = access_protocol.ACCESS_PROTOCOL_VERSION,
-                    .device_id = authorize_request.device_id,
-                    .scopes = access_protocol.scopeNamesAlloc(arena, scope_mask) catch |err|
-                        return try accessAdminErrorResponse(self.allocator, id_value, err),
-                };
-                break :response try okValueResponse(self.allocator, id_value, result);
+                break :response try deviceAuthorizationResponse(self.allocator, arena, id_value, device, authorize_request.device_id, scope_mask);
             },
         };
     }
@@ -5744,6 +5745,7 @@ pub const Daemon = struct {
             }
         }
         // METHOD_DAEMON_PAIRING_REQUEST_DECIDE
+        if (!mayBePerson()) return try errorResponseAlloc(self.allocator, id_value, access_level.REFUSAL_CODE, action_gate.PERSONS_ANSWER);
         const request = std.json.parseFromValueLeaky(access_protocol.PairingRequestDecideRequest, arena, params, .{}) catch
             return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, invalid);
         if (request.access_protocol_version != access_protocol.ACCESS_PROTOCOL_VERSION) return try pairingRequestIncompatible(self.allocator, id_value);
@@ -5787,6 +5789,244 @@ pub const Daemon = struct {
             .request_id = request.request_id,
             .status = status,
         });
+    }
+
+    /// Web sign-in by approval (docs/web-sign-in.md). The gateway asks and polls
+    /// for a browser; a person answers in the app here or on a phone with full
+    /// access. Agents in Verde's chats were refused before this
+    /// (`action_gate.agentRefusal`); here every other agent and command is, also
+    /// one that says a phone sent it.
+    fn handleSignIn(self: *Daemon, id_value: std.json.Value, method: []const u8, given: std.json.Value) ![]u8 {
+        var arena_state: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        // Not a field of any request: only the gateway writes it.
+        var params = given;
+        if (given == .object) params = .{ .object = try given.object.clone(arena) };
+        const actor: ?std.json.Value = if (params == .object) if (params.object.fetchOrderedRemove("_gateway_actor")) |entry| entry.value else null else null;
+        // A sign-out comes from the gateway and only takes access away.
+        if (!std.mem.eql(u8, method, signin_protocol.METHOD_REVOKE) and !mayBePerson())
+            return try errorResponseAlloc(self.allocator, id_value, access_level.REFUSAL_CODE, action_gate.PERSONS_ANSWER);
+        const service = pinStoreService(self) orelse return storeErrorResponse(self.allocator, id_value, error.StoreUnavailable);
+        defer _ = service.lifetime_pins.fetchSub(1, .monotonic);
+        if (signin_protocol.isGatewayMethod(method)) {
+            if (actor != null) return try errorResponseAlloc(self.allocator, id_value, access_level.REFUSAL_CODE, action_gate.DEVICES_OWN);
+            return self.signInForBrowser(arena, service, id_value, method, params);
+        }
+        const approver: ?access_store.Approver = if (actor) |value| approver: {
+            const device_id = jsonString(if (value == .object) value.object.get("device_id") orelse .null else .null) orelse "";
+            lockStoreService(service);
+            defer service.mutex.unlock();
+            const label = (access_store.signInApproverAlloc(arena, service.store.conn, device_id) catch |err|
+                return try accessAdminErrorResponse(self.allocator, id_value, err)) orelse
+                return try errorResponseAlloc(self.allocator, id_value, access_level.REFUSAL_CODE, "Only this computer, or a phone with full access to it, can let a browser in. Nothing was changed.");
+            break :approver .{ .device_id = device_id, .label = label };
+        } else null;
+        const invalid = "invalid sign-in params";
+        if (std.mem.eql(u8, method, signin_protocol.METHOD_LIST)) {
+            const request = std.json.parseFromValueLeaky(struct { access_protocol_version: u32 }, arena, params, .{}) catch
+                return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, invalid);
+            if (request.access_protocol_version != access_protocol.ACCESS_PROTOCOL_VERSION) return try pairingRequestIncompatible(self.allocator, id_value);
+            const now_ms = nowMs();
+            const browsers = browsers: {
+                lockStoreService(service);
+                defer service.mutex.unlock();
+                break :browsers access_store.listBrowsers(arena, service.store.conn, now_ms) catch |err|
+                    return try accessAdminErrorResponse(self.allocator, id_value, err);
+            };
+            const shown = try arena.alloc(signin_protocol.Browser, browsers.len);
+            for (browsers, shown) |browser, *out| out.* = .{
+                .device_id = browser.device_id,
+                .label = browser.label,
+                .preset = browser.preset,
+                .created_at_ms = browser.created_at_ms,
+                .last_used_at_ms = browser.last_used_at_ms,
+                .expires_at_ms = browser.expires_at_ms,
+                .approved_by = browser.approved_by,
+            };
+            const host = localHostLabelAlloc(arena);
+            // The records point into the queue until they are written out.
+            self.signin_requests_mutex.lock();
+            defer self.signin_requests_mutex.unlock();
+            var records: [signin_protocol.MAX_PENDING]signin_protocol.Record = undefined;
+            return try okValueResponseOmitNull(self.allocator, id_value, signin_protocol.ListResult{
+                .access_protocol_version = access_protocol.ACCESS_PROTOCOL_VERSION,
+                .now_ms = now_ms,
+                .host = host,
+                .requests = self.signin_requests.pending(now_ms, &records),
+                .browsers = shown,
+            });
+        }
+        if (!self.pairingRequestsAccepting()) return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_CAPABILITY_UNAVAILABLE, "store capability is unavailable");
+        if (std.mem.eql(u8, method, signin_protocol.METHOD_REVOKE)) {
+            const request = std.json.parseFromValueLeaky(signin_protocol.RevokeRequest, arena, params, .{}) catch
+                return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, invalid);
+            if (request.access_protocol_version != access_protocol.ACCESS_PROTOCOL_VERSION) return try pairingRequestIncompatible(self.allocator, id_value);
+            const revoked = revoked: {
+                lockStoreService(service);
+                defer service.mutex.unlock();
+                // Phones and computers have their own way out (`device.revoke`).
+                const browser = access_store.isBrowser(service.store.conn, request.device_id) catch |err|
+                    return try accessAdminErrorResponse(self.allocator, id_value, err);
+                if (!browser) break :revoked false;
+                const now_ms = nowMs();
+                const ended = access_store.revokeDevice(service.store.conn, request.device_id, now_ms) catch |err|
+                    return try accessAdminErrorResponse(self.allocator, id_value, err);
+                if (ended) _ = peer_intro_store.onDeviceRevoked(service.store.conn, request.device_id, now_ms) catch {};
+                break :revoked ended;
+            };
+            if (revoked) self.publishSignInsChanged();
+            return try okValueResponse(self.allocator, id_value, signin_protocol.RevokeResult{
+                .access_protocol_version = access_protocol.ACCESS_PROTOCOL_VERSION,
+                .revoked = revoked,
+                .device_id = request.device_id,
+            });
+        }
+        const request = std.json.parseFromValueLeaky(signin_protocol.DecideRequest, arena, params, .{}) catch
+            return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, invalid);
+        if (request.access_protocol_version != access_protocol.ACCESS_PROTOCOL_VERSION) return try pairingRequestIncompatible(self.allocator, id_value);
+        const status: signin_protocol.Status = status: {
+            self.signin_requests_mutex.lock();
+            defer self.signin_requests_mutex.unlock();
+            const now_ms = nowMs();
+            const entry = self.signin_requests.answering(request.request_id, request.match_code, now_ms) catch |err|
+                return try signInErrorResponse(self.allocator, id_value, err);
+            if (!request.allow) {
+                signin_requests.Queue.deny(entry, now_ms);
+                break :status .denied;
+            }
+            lockStoreService(service);
+            defer service.mutex.unlock();
+            // The phone may have lost its access since it was looked up.
+            if (approver) |phone| {
+                _ = (access_store.signInApproverAlloc(arena, service.store.conn, phone.device_id) catch |err|
+                    return try accessAdminErrorResponse(self.allocator, id_value, err)) orelse
+                    return try errorResponseAlloc(self.allocator, id_value, access_level.REFUSAL_CODE, "This phone's access ended. Nothing was changed.");
+            }
+            const remember = request.remember and entry.remember;
+            var threaded = std.Io.Threaded.init_single_threaded;
+            var issued = access_store.createBrowserGrant(threaded.io(), service.store.conn, .{
+                .access_protocol_version = access_protocol.ACCESS_PROTOCOL_VERSION,
+                .label = entry.browser.slice(),
+                .ttl_seconds = access_protocol.PAIR_REQUEST_GRANT_TTL_SECONDS,
+                .preset = request.preset,
+            }, .{
+                .ttl_ms = if (remember) signin_protocol.REMEMBER_TTL_MS else signin_protocol.SESSION_TTL_MS,
+                .approved_by = approver,
+            }, now_ms) catch |err| return try accessAdminErrorResponse(self.allocator, id_value, err);
+            defer issued.clear();
+            signin_requests.Queue.allow(entry, issued.grant_id, &issued.pairing_token, remember, issued.expires_at_ms);
+            break :status .approved;
+        };
+        self.publishSignInsChanged();
+        return try okValueResponse(self.allocator, id_value, signin_protocol.DecideResult{
+            .access_protocol_version = access_protocol.ACCESS_PROTOCOL_VERSION,
+            .request_id = request.request_id,
+            .status = status,
+        });
+    }
+
+    fn signInForBrowser(self: *Daemon, arena: std.mem.Allocator, service: *StoreService, id_value: std.json.Value, method: []const u8, params: std.json.Value) ![]u8 {
+        const invalid = "invalid sign-in params";
+        if (std.mem.eql(u8, method, signin_protocol.METHOD_SUBMIT)) {
+            const request = std.json.parseFromValueLeaky(signin_protocol.SubmitRequest, arena, params, .{}) catch
+                return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, invalid);
+            if (request.access_protocol_version != access_protocol.ACCESS_PROTOCOL_VERSION) return try pairingRequestIncompatible(self.allocator, id_value);
+            if (!self.pairingRequestsAccepting()) return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_INVALID_STATE, "daemon is not accepting sign-ins");
+            var threaded = std.Io.Threaded.init_single_threaded;
+            var code: [access_protocol.PAIR_MATCH_CODE_LEN]u8 = undefined;
+            var random: [32]u8 = undefined;
+            while (true) {
+                std.Io.randomSecure(threaded.io(), &random) catch
+                    return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_INTERNAL, "secure randomness unavailable");
+                if (access_protocol.matchCodeFromRandom(&random, &code)) break;
+            }
+            const now_ms = nowMs();
+            {
+                self.signin_requests_mutex.lock();
+                defer self.signin_requests_mutex.unlock();
+                _ = self.signin_requests.submit(request, code, now_ms) catch |err| return try signInErrorResponse(self.allocator, id_value, err);
+            }
+            self.publishSignInsChanged();
+            self.pushSignIn(arena, service, request.request_id);
+            return try okValueResponse(self.allocator, id_value, signin_protocol.SubmitResult{
+                .access_protocol_version = access_protocol.ACCESS_PROTOCOL_VERSION,
+                .runtime_id = self.runtime_id,
+                .match_code = &code,
+                .expires_in_ms = signin_protocol.REQUEST_TTL_MS,
+            });
+        }
+        const request = std.json.parseFromValueLeaky(signin_protocol.PollRequest, arena, params, .{}) catch
+            return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, invalid);
+        if (request.access_protocol_version != access_protocol.ACCESS_PROTOCOL_VERSION) return try pairingRequestIncompatible(self.allocator, id_value);
+        const now_ms = nowMs();
+        if (std.mem.eql(u8, method, signin_protocol.METHOD_CANCEL)) {
+            const cancelled = cancelled: {
+                self.signin_requests_mutex.lock();
+                defer self.signin_requests_mutex.unlock();
+                break :cancelled self.signin_requests.cancel(request, now_ms);
+            };
+            if (cancelled) |gone| {
+                if (gone.grant_id) |grant_id| {
+                    lockStoreService(service);
+                    defer service.mutex.unlock();
+                    // Its secret is wiped already, and it ends in two minutes.
+                    _ = access_store.revokePairingGrant(service.store.conn, &grant_id, now_ms) catch |err| log.warn("unused sign-in grant stays until it expires: {s}", .{@errorName(err)});
+                }
+                self.publishSignInsChanged();
+            }
+            return try okValueResponse(self.allocator, id_value, signin_protocol.CancelResult{
+                .access_protocol_version = access_protocol.ACCESS_PROTOCOL_VERSION,
+                .cancelled = cancelled != null,
+            });
+        }
+        var outcome = outcome: {
+            self.signin_requests_mutex.lock();
+            defer self.signin_requests_mutex.unlock();
+            break :outcome self.signin_requests.poll(request, now_ms);
+        };
+        switch (outcome) {
+            .unknown => return try errorResponseAlloc(self.allocator, id_value, "unknown_sign_in", "unknown sign-in request"),
+            .waiting => |waiting| return try okValueResponseOmitNull(self.allocator, id_value, signin_protocol.PollResult{
+                .access_protocol_version = access_protocol.ACCESS_PROTOCOL_VERSION,
+                .status = waiting.status,
+                .expires_in_ms = @max(0, waiting.expires_at_ms - now_ms),
+            }),
+            .approved => |*delivered| {
+                defer delivered.clear();
+                return try signInApprovedResponse(self.allocator, id_value, delivered);
+            },
+        }
+    }
+
+    /// Tells phones that may answer. It names no code, address or person, as it
+    /// can stand on a lock screen.
+    fn pushSignIn(self: *Daemon, arena: std.mem.Allocator, service: *StoreService, request_id: []const u8) void {
+        var threaded: std.Io.Threaded = .init(self.allocator, .{});
+        defer threaded.deinit();
+        const title = std.fmt.allocPrint(arena, "Sign in to Verde on {s}?", .{localHostLabelAlloc(arena)}) catch return;
+        {
+            lockStoreService(service);
+            defer service.mutex.unlock();
+            push.enqueueAttention(service.store.conn, arena, threaded.io(), .{
+                .runtime_id = self.runtime_id,
+                .kind = signin_protocol.PUSH_KIND,
+                .title = title,
+                .snippet = "A browser is asking. Open Verde to review it.",
+                .sign_in_request_id = request_id,
+            }, nowMs()) catch |err| {
+                log.warn("sign-in push failed: {s}", .{@errorName(err)});
+                return;
+            };
+        }
+        notePushOutboxEnqueued(self);
+    }
+
+    /// Tell `core.changes` clients to read the sign-ins again.
+    fn publishSignInsChanged(self: *Daemon) void {
+        lockDaemon(self);
+        defer self.mutex.unlock();
+        self.bumpRegistryRevision(.{ .topic = .notification, .resource_id = signin_protocol.CHANGE_RESOURCE });
     }
 
     fn pairingRequestsAccepting(self: *Daemon) bool {
@@ -19000,6 +19240,71 @@ fn isPairingRequestMethod(method: []const u8) bool {
         std.mem.eql(u8, method, access_protocol.METHOD_DAEMON_PAIRING_REQUEST_DECIDE);
 }
 
+fn isSignInMethod(method: []const u8) bool {
+    return signin_protocol.isPersonMethod(method) or signin_protocol.isGatewayMethod(method);
+}
+
+fn signInErrorResponse(allocator: std.mem.Allocator, id_value: std.json.Value, err: signin_requests.Error) ![]u8 {
+    return switch (err) {
+        error.InvalidSignIn, error.DuplicateSignIn => errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "invalid sign-in request"),
+        error.SignInQueueFull => errorResponseAlloc(allocator, id_value, "sign_in_queue_full", "too many browsers are waiting"),
+        error.TooManySignIns => errorResponseAlloc(allocator, id_value, "too_many_sign_ins", "this person already has browsers waiting"),
+        error.UnknownSignIn => errorResponseAlloc(allocator, id_value, "unknown_sign_in", "This sign-in request isn't there any more."),
+        error.SignInNotPending => errorResponseAlloc(allocator, id_value, "sign_in_not_pending", "This sign-in request was already answered or has expired."),
+        error.SignInCodeMismatch => errorResponseAlloc(allocator, id_value, "sign_in_code_mismatch", "The code doesn't match this sign-in request. Nothing was changed."),
+    };
+}
+
+/// The only answer with a browser's grant in it. The gateway wipes its copy.
+fn signInApprovedResponse(allocator: std.mem.Allocator, id_value: std.json.Value, delivered: *const signin_requests.Delivered) ![]u8 {
+    var writer: std.Io.Writer.Allocating = .init(allocator);
+    errdefer {
+        std.crypto.secureZero(u8, writer.written());
+        writer.deinit();
+    }
+    var json: std.json.Stringify = .{ .writer = &writer.writer, .options = .{} };
+    try beginOk(&json, id_value);
+    try json.objectField("result");
+    try json.beginObject();
+    try json.objectField("access_protocol_version");
+    try json.write(access_protocol.ACCESS_PROTOCOL_VERSION);
+    try json.objectField("status");
+    try json.write(signin_protocol.Status.approved);
+    try json.objectField("grant_id");
+    try json.write(delivered.grant_id[0..]);
+    try json.objectField("pairing_token");
+    try json.write(delivered.pairing_token[0..]);
+    try json.objectField("browser");
+    try json.write(delivered.browser.slice());
+    try json.objectField("remember");
+    try json.write(delivered.remember);
+    try json.endObject();
+    try json.endObject();
+    return try writer.toOwnedSlice();
+}
+
+/// `DeviceAuthorizationResult`. Its `kind` is written for a browser only: older
+/// gateways refuse a whole answer with a field they don't know.
+fn deviceAuthorizationResponse(allocator: std.mem.Allocator, arena: std.mem.Allocator, id_value: std.json.Value, device: anytype, device_id: []const u8, scope_mask: u16) ![]u8 {
+    const scopes = access_protocol.scopeNamesAlloc(arena, scope_mask) catch |err| return try accessAdminErrorResponse(allocator, id_value, err);
+    const version = access_protocol.ACCESS_PROTOCOL_VERSION;
+    if (device.kind == .browser) return try okValueResponse(allocator, id_value, access_protocol.DeviceAuthorizationResult{
+        .preset = device.preset,
+        .max_access_mode = device.max_access_mode,
+        .access_protocol_version = version,
+        .device_id = device_id,
+        .scopes = scopes,
+        .kind = .browser,
+    });
+    return try okValueResponse(allocator, id_value, .{
+        .preset = device.preset,
+        .max_access_mode = device.max_access_mode,
+        .access_protocol_version = version,
+        .device_id = device_id,
+        .scopes = scopes,
+    });
+}
+
 fn pairingRequestIncompatible(allocator: std.mem.Allocator, id_value: std.json.Value) ![]u8 {
     return errorResponseAlloc(allocator, id_value, headless.protocol.ERR_PROTOCOL_INCOMPATIBLE, "access protocol version is incompatible");
 }
@@ -19571,6 +19876,7 @@ fn methodRunsUnlocked(method: []const u8) bool {
         isClientInfoMethod(method) or
         isPeerIntroMethod(method) or
         isPairingRequestMethod(method) or
+        isSignInMethod(method) or
         isAccessMethod(method) or
         // Connect owns bounded filesystem/network work and takes the SQLite
         // mutex only for its short durable transitions.
@@ -24389,21 +24695,26 @@ fn isMarkedCaller(params: std.json.ObjectMap) bool {
 /// Platform switch for "Allow the rest of this turn": disabled on Windows.
 const ALLOW_REST_ENABLED_ON_PLATFORM = builtin.os.tag != .windows;
 
+/// False when the process behind the request is an agent, a command or one that
+/// hides, whatever the request says. The app without its key and the gateway are
+/// `not_registered`, and everybody is `no_answer` where the system can't say.
+fn mayBePerson() bool {
+    return switch (caller_check.current()) {
+        .agent, .own_agent, .program => false,
+        .unclear => |why| switch (why) {
+            .gone, .too_deep, .unreadable, .hidden, .unconfirmed, .detached => false,
+            .no_answer, .other_system, .own_daemon, .network, .not_registered, .passed_on, .no_request => true,
+        },
+        .device, .app, .person => true,
+    };
+}
+
 /// Single check for who may see or press "Allow the rest of this turn".
 /// Keeps the entire caller decision in one place so a stricter caller-identity
 /// check can replace this body directly.
 fn mayAllowRest(daemon: *Daemon, arena: std.mem.Allocator, params: std.json.ObjectMap) error{OutOfMemory}!bool {
     if (!ALLOW_REST_ENABLED_ON_PLATFORM) return false;
-    // Whatever the request says. The app without its key and the gateway are
-    // `not_registered`, and everybody is `no_answer` where the system can't say.
-    switch (caller_check.current()) {
-        .agent, .own_agent, .program => return false,
-        .unclear => |why| switch (why) {
-            .gone, .too_deep, .unreadable, .hidden, .unconfirmed, .detached => return false,
-            .no_answer, .other_system, .own_daemon, .network, .not_registered, .passed_on, .no_request => {},
-        },
-        .device, .app, .person => {},
-    }
+    if (!mayBePerson()) return false;
     if (caller_beside != null) return false;
     if (try approvalCaller(daemon, arena, params) != .person) return false;
     if (hasRunNumberOrAgentField(params)) return false;
@@ -47465,6 +47776,268 @@ test "a supervised chat changes nothing about which devices get in, and no agent
     try std.testing.expect(std.mem.indexOf(u8, try T.stands(daemon, arena), paired.get("device_id").?.string) != null);
 }
 
+/// Browsers that ask to be let in, as the gateway sends them.
+const SignInTest = struct {
+    const P = signin_protocol;
+    const SECRET = &@as([64]u8, @splat('5'));
+    var number: usize = 0;
+
+    fn asks(a: std.mem.Allocator, remember: bool) !P.SubmitRequest {
+        number += 1;
+        return .{
+            .access_protocol_version = 1,
+            .request_id = try a.print("{x:0>32}", .{number}),
+            .secret_digest = SECRET,
+            .browser = "Chrome on Android",
+            .origin = "https://lightning.example.ts.net",
+            .remember = remember,
+            .requester_login = try a.print("person{d}@example.com", .{number}),
+            .requester_name = "Someone",
+            .requester_address = "100.64.0.7",
+        };
+    }
+    fn waits(d: *Daemon, a: std.mem.Allocator, remember: bool) !P.SubmitRequest {
+        const request = try asks(a, remember);
+        _ = try testIssueResult(try testPrRpc(d, a, P.METHOD_SUBMIT, request));
+        return request;
+    }
+    fn polls(request: P.SubmitRequest) P.PollRequest {
+        return .{ .access_protocol_version = 1, .request_id = request.request_id, .secret_digest = request.secret_digest, .requester_login = request.requester_login };
+    }
+    fn code(d: *Daemon, a: std.mem.Allocator, request: P.SubmitRequest) ![]const u8 {
+        const listed = try testIssueResult(try testPrRpc(d, a, P.METHOD_LIST, .{ .access_protocol_version = 1 }));
+        for (listed.get("requests").?.array.items) |item|
+            if (std.mem.eql(u8, item.object.get("request_id").?.string, request.request_id)) return item.object.get("match_code").?.string;
+        return error.NotWaiting;
+    }
+    fn answer(d: *Daemon, a: std.mem.Allocator, request: P.SubmitRequest, allow: bool, remember: bool, preset: access_protocol.PairingPreset) !P.DecideRequest {
+        return .{ .access_protocol_version = 1, .request_id = request.request_id, .match_code = try code(d, a, request), .allow = allow, .remember = remember, .preset = preset };
+    }
+    /// What the gateway does with an allowed request: the device it becomes.
+    fn enters(d: *Daemon, a: std.mem.Allocator, request: P.SubmitRequest) !std.json.ObjectMap {
+        const polled = try testIssueResult(try testPrRpc(d, a, P.METHOD_POLL, polls(request)));
+        try std.testing.expectEqualStrings("approved", polled.get("status").?.string);
+        return testIssueResult(try testPrRpc(d, a, access_protocol.METHOD_DAEMON_PAIRING_EXCHANGE, .{
+            .access_protocol_version = 1,
+            .grant_id = polled.get("grant_id").?.string,
+            .pairing_token = polled.get("pairing_token").?.string,
+            .device_label = polled.get("browser").?.string,
+        }));
+    }
+    fn execute(d: *Daemon, sql: []const u8, args: anytype) !void {
+        const svc = d.store_service.?;
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        try svc.store.conn.exec(sql, args);
+    }
+    /// A phone that has told what app it is.
+    fn phone(d: *Daemon, a: std.mem.Allocator, most: ?access_protocol.AccessMode) ![]const u8 {
+        const id = try AccessTest.device(d, a, most);
+        try execute(d, "insert into device_client_info(device_id,platform,report_json,reported_at_ms) values(?1,'android','{}',1)", .{id});
+        return id;
+    }
+    fn authorized(d: *Daemon, a: std.mem.Allocator, device_id: []const u8) !bool {
+        const reply = try testPrRpc(d, a, access_protocol.METHOD_DAEMON_DEVICE_AUTHORIZE, .{ .access_protocol_version = 1, .device_id = device_id, .required_scopes = &[_][]const u8{"chat:read"} });
+        return testPrErrorCode(reply).len == 0;
+    }
+};
+
+test "a browser gets in when a person allows it, once and for its time only" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: SwitchTest = undefined;
+    try t.start();
+    defer t.stop();
+    const daemon = &t.daemon;
+    const T = SignInTest;
+    const P = signin_protocol;
+    const phone = try T.phone(daemon, arena, null);
+
+    inline for (.{ false, true }) |keep| {
+        const request = try T.waits(daemon, arena, true);
+        const polled = try testIssueResult(try testPrRpc(daemon, arena, P.METHOD_POLL, T.polls(request)));
+        try std.testing.expectEqualStrings("pending", polled.get("status").?.string);
+        try std.testing.expect(polled.get("pairing_token") == null);
+
+        var wrong = try T.answer(daemon, arena, request, true, keep, .full);
+        const right = wrong.match_code;
+        wrong.match_code = if (std.mem.eql(u8, right, "2222")) "3333" else "2222";
+        try std.testing.expectEqualStrings("sign_in_code_mismatch", testPrErrorCode(try AccessTest.from(daemon, arena, phone, P.METHOD_DECIDE, wrong)));
+        const decision = try T.answer(daemon, arena, request, true, keep, .full);
+        const decided = try testIssueResult(try AccessTest.from(daemon, arena, phone, P.METHOD_DECIDE, decision));
+        try std.testing.expectEqualStrings("approved", decided.get("status").?.string);
+        try std.testing.expect(decided.get("pairing_token") == null);
+        try std.testing.expectEqualStrings("sign_in_not_pending", testPrErrorCode(try AccessTest.from(daemon, arena, phone, P.METHOD_DECIDE, decision)));
+
+        // Somebody with the request's number, but not the browser's secret.
+        var other = T.polls(request);
+        other.secret_digest = &@as([64]u8, @splat('6'));
+        try std.testing.expectEqualStrings("unknown_sign_in", testPrErrorCode(try testPrRpc(daemon, arena, P.METHOD_POLL, other)));
+        const device = try T.enters(daemon, arena, request);
+        const id = device.get("device_id").?.string;
+        const again = try testIssueResult(try testPrRpc(daemon, arena, P.METHOD_POLL, T.polls(request)));
+        try std.testing.expectEqualStrings("expired", again.get("status").?.string);
+
+        const listed = try testIssueResult(try AccessTest.from(daemon, arena, phone, P.METHOD_LIST, .{ .access_protocol_version = 1 }));
+        const browser = for (listed.get("browsers").?.array.items) |item| {
+            if (std.mem.eql(u8, item.object.get("device_id").?.string, id)) break item.object;
+        } else return error.BrowserMissing;
+        try std.testing.expectEqualStrings("Chrome on Android", browser.get("label").?.string);
+        try std.testing.expectEqualStrings("Phone", browser.get("approved_by").?.string);
+        const lasts = browser.get("expires_at_ms").?.integer - browser.get("created_at_ms").?.integer;
+        try std.testing.expectEqual(if (keep) P.REMEMBER_TTL_MS else P.SESSION_TTL_MS, lasts);
+
+        // It is a device like the phone, but answers no other browser.
+        try std.testing.expect(try T.authorized(daemon, arena, id));
+        const next = try T.waits(daemon, arena, false);
+        try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(try AccessTest.from(daemon, arena, id, P.METHOD_DECIDE, try T.answer(daemon, arena, next, true, false, .full))));
+        try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(try AccessTest.from(daemon, arena, id, P.METHOD_LIST, .{ .access_protocol_version = 1 })));
+        _ = try testIssueResult(try testPrRpc(daemon, arena, P.METHOD_CANCEL, T.polls(next)));
+
+        // Its time is over, or a person ends it. Both hold at once.
+        const signs_in = .{
+            .access_protocol_version = 1,
+            .device_id = id,
+            .device_credential = device.get("device_credential").?.string,
+            .requested_scopes = &[_][]const u8{"chat:read"},
+        };
+        const known = try testIssueResult(try testPrRpc(daemon, arena, access_protocol.METHOD_DAEMON_DEVICE_AUTHENTICATE, signs_in));
+        try std.testing.expectEqualStrings("browser", known.get("kind").?.string);
+        const phones = try testIssueResult(try testPrRpc(daemon, arena, access_protocol.METHOD_DAEMON_DEVICE_AUTHORIZE, .{ .access_protocol_version = 1, .device_id = phone, .required_scopes = &[_][]const u8{"chat:read"} }));
+        try std.testing.expect(phones.get("kind") == null);
+        if (keep) {
+            const revoked = try testIssueResult(try AccessTest.from(daemon, arena, phone, P.METHOD_REVOKE, .{ .access_protocol_version = 1, .device_id = id }));
+            try std.testing.expect(revoked.get("revoked").?.bool);
+        } else try T.execute(daemon, "update runtime_devices set expires_at_ms = ?2 where device_id = ?1", .{ id, nowMs() - 1 });
+        try std.testing.expect(!try T.authorized(daemon, arena, id));
+        try std.testing.expectEqualStrings("authentication_rejected", testPrErrorCode(try testPrRpc(daemon, arena, access_protocol.METHOD_DAEMON_DEVICE_AUTHENTICATE, signs_in)));
+    }
+    // The way out for browsers doesn't end a phone.
+    const phones = try testIssueResult(try testPrRpc(daemon, arena, P.METHOD_REVOKE, .{ .access_protocol_version = 1, .device_id = phone }));
+    try std.testing.expect(!phones.get("revoked").?.bool);
+    try std.testing.expect(try T.authorized(daemon, arena, phone));
+}
+
+test "nobody but a person lets a browser in, and denied is denied" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: SwitchTest = undefined;
+    try t.start();
+    defer t.stop();
+    const daemon = &t.daemon;
+    const T = SignInTest;
+    const G = GateTest;
+    const P = signin_protocol;
+    const own = try t.works(arena, "own", .claude, .full_access, "full_access");
+    defer G.ends(own);
+    const work = try t.works(arena, "work", .claude, .supervised, "supervised");
+    defer G.ends(work);
+    const own_key = try G.keyed(daemon, arena, own);
+    const work_key = try G.keyed(daemon, arena, work);
+
+    const request = try T.waits(daemon, arena, true);
+    const decision = try T.answer(daemon, arena, request, true, true, .full);
+    // Agents, also with full access and whatever they were allowed before.
+    for ([_][]const u8{ own_key, work_key, G.no_key, G.command, "{}" }) |caller| {
+        errdefer std.debug.print("{s}\n", .{caller});
+        for ([_][]const u8{ P.METHOD_DECIDE, P.METHOD_LIST, P.METHOD_REVOKE }) |method|
+            try std.testing.expectEqualStrings(action_gate.PERSONS_ANSWER, G.says(try G.asks(daemon, arena, method, decision, caller)));
+        try std.testing.expectEqualStrings(action_gate.DEVICES_OWN, G.says(try G.asks(daemon, arena, P.METHOD_SUBMIT, try T.asks(arena, false), caller)));
+        for ([_][]const u8{ P.METHOD_POLL, P.METHOD_CANCEL }) |method|
+            try std.testing.expectEqualStrings(action_gate.DEVICES_OWN, G.says(try G.asks(daemon, arena, method, T.polls(request), caller)));
+    }
+    // Devices without everything, one nobody knows, and another computer, where
+    // an agent may be the one that asks.
+    const limited = try T.phone(daemon, arena, .supervised);
+    const monitor = try T.phone(daemon, arena, null);
+    try T.execute(daemon, "update runtime_devices set scopes = ?2, preset = 'monitor' where device_id = ?1", .{ monitor, @as(i64, try access_protocol.scopeMask(access_protocol.PairingPreset.monitor.scopes())) });
+    const computer = try AccessTest.device(daemon, arena, null);
+    for ([_][]const u8{ limited, monitor, computer, &@as([32]u8, @splat('f')), "nonsense" }) |device| {
+        errdefer std.debug.print("{s}\n", .{device});
+        for ([_][]const u8{ P.METHOD_DECIDE, P.METHOD_LIST, P.METHOD_REVOKE }) |method|
+            try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(try AccessTest.from(daemon, arena, device, method, decision)));
+    }
+    // A computer that says it is a phone, but was introduced by one. And a browser
+    // can't say so in the first place.
+    const posing = try T.phone(daemon, arena, null);
+    try T.execute(daemon, "insert into peer_devices (device_id, peer_runtime_id, introduced_by_device_id, created_at_ms) values (?1, ?1, ?1, 1)", .{posing});
+    try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(try AccessTest.from(daemon, arena, posing, P.METHOD_DECIDE, decision)));
+    try T.execute(daemon, "update runtime_devices set kind = 'browser' where device_id = ?1", .{computer});
+    try std.testing.expectEqualStrings("device_authorization_rejected", testPrErrorCode(try testPrRpc(daemon, arena, device_client_info.METHOD_REPORT, .{ .device_id = computer, .platform = "android", .app_version = "1", .build = "1" })));
+
+    // Agents and commands that Verde didn't start, and what hides, also when they
+    // write what the gateway would. The gateway itself and the app are neither.
+    {
+        defer caller_check.end();
+        const phone = try T.phone(daemon, arena, null);
+        const others = [_]caller_check.Caller{ .own_agent, .program, .{ .unclear = .gone }, .{ .unclear = .hidden }, .{ .unclear = .detached }, .{ .unclear = .unreadable } };
+        for (others) |who| {
+            errdefer std.debug.print("{any}\n", .{who});
+            for ([_][]const u8{ P.METHOD_DECIDE, P.METHOD_LIST }) |method| {
+                caller_check.beginForTest(.{ .caller = who });
+                try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(try testPrRpc(daemon, arena, method, decision)));
+                caller_check.beginForTest(.{ .caller = who });
+                try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(try AccessTest.from(daemon, arena, phone, method, decision)));
+            }
+            caller_check.beginForTest(.{ .caller = who });
+            try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(try testPrRpc(daemon, arena, P.METHOD_SUBMIT, try T.asks(arena, false))));
+            caller_check.beginForTest(.{ .caller = who });
+            try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(try testPrRpc(daemon, arena, access_protocol.METHOD_DAEMON_PAIRING_REQUEST_DECIDE, .{ .access_protocol_version = 1, .request_id = request.request_id, .allow = true })));
+        }
+        for ([_]caller_check.Caller{ .person, .{ .unclear = .not_registered }, .{ .unclear = .no_answer } }) |who| {
+            caller_check.beginForTest(.{ .caller = who });
+            _ = try testIssueResult(try testPrRpc(daemon, arena, P.METHOD_LIST, .{ .access_protocol_version = 1 }));
+        }
+    }
+    // No device speaks for the gateway.
+    try std.testing.expectEqualStrings(action_gate.DEVICES_OWN, G.says(try AccessTest.from(daemon, arena, computer, P.METHOD_POLL, T.polls(request))));
+    // A request can't name its own rights or skip a field.
+    try std.testing.expectEqualStrings(headless.protocol.ERR_INVALID_PARAMS, testPrErrorCode(try testPrRpc(daemon, arena, P.METHOD_SUBMIT, .{ .access_protocol_version = 1, .preset = "full" })));
+
+    const still = try testIssueResult(try testPrRpc(daemon, arena, P.METHOD_POLL, T.polls(request)));
+    try std.testing.expectEqualStrings("pending", still.get("status").?.string);
+    var no = decision;
+    no.allow = false;
+    const denied = try testIssueResult(try testPrRpc(daemon, arena, P.METHOD_DECIDE, no));
+    try std.testing.expectEqualStrings("denied", denied.get("status").?.string);
+    try std.testing.expectEqualStrings("sign_in_not_pending", testPrErrorCode(try testPrRpc(daemon, arena, P.METHOD_DECIDE, decision)));
+    const told = try testIssueResult(try testPrRpc(daemon, arena, P.METHOD_POLL, T.polls(request)));
+    try std.testing.expectEqualStrings("denied", told.get("status").?.string);
+    try std.testing.expect(told.get("grant_id") == null);
+}
+
+test "a sign-in alert goes to phones that may answer, without who or what code" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: SwitchTest = undefined;
+    try t.start();
+    defer t.stop();
+    const daemon = &t.daemon;
+    const T = SignInTest;
+    const may = try T.phone(daemon, arena, null);
+    const limited = try T.phone(daemon, arena, .supervised);
+    const pair = std.crypto.dh.X25519.KeyPair.generate(std.testing.io);
+    var public: [43]u8 = undefined;
+    _ = std.base64.url_safe_no_pad.Encoder.encode(&public, &pair.public_key);
+    for ([_][]const u8{ may, limited }) |device| {
+        const svc = daemon.store_service.?;
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        try push.register(svc.store.conn, arena, std.testing.io, device, "android", "send-token", &public);
+    }
+    const request = try T.waits(daemon, arena, false);
+    const svc = daemon.store_service.?;
+    lockStoreService(svc);
+    defer svc.mutex.unlock();
+    var rows = try svc.store.conn.rows("select device_id from device_push_outbox where dedupe_key = ?1", .{try arena.print("sign_in:{s}", .{request.request_id})});
+    defer rows.deinit();
+    try std.testing.expectEqualStrings(may, (rows.next() orelse return error.NoAlert).text(0));
+    try std.testing.expect(rows.next() == null);
+}
+
 test "a device has the rights its code or the person's decision gave it, and they stay" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -56304,6 +56877,8 @@ test "behind an older gateway a limited device writes, answers and stops as befo
         "chat.turn.cancel",     "chat.turn.steer",   "chat.turn.mid_task_reply", "chat.followup",
     };
     for (access_protocol.PAIRED_RPC_METHODS) |entry| {
+        // It passes none of these on: they are newer than it.
+        if (signin_protocol.isPersonMethod(entry.method)) continue;
         const is_named = for (named) |method| {
             if (std.mem.eql(u8, method, entry.method)) break true;
         } else false;

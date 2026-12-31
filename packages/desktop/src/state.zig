@@ -2741,6 +2741,8 @@ pub const PaletteModalAction = enum {
     pairing_approval_deny,
     /// index = `pairing_approvals.PRESETS` position.
     pairing_approval_preset,
+    /// Keep the browser that asks signed in.
+    pairing_approval_remember,
     modal_dismiss,
     modal_block,
     project_rename_input,
@@ -9603,6 +9605,11 @@ pub const AppState = struct {
     /// Allow or Deny the visible pairing request on this machine.
     pub fn decidePairingApproval(self: *AppState, allow: bool) void {
         self.pairing_approvals.decide(self.storage.pref_path, allow);
+        self.markDirty();
+    }
+
+    pub fn togglePairingApprovalRemember(self: *AppState) void {
+        self.pairing_approvals.remember = !self.pairing_approvals.remember;
         self.markDirty();
     }
     pub const selectRuntimeWizardConnectRuntime = runtime_connections_controller.selectRuntimeWizardConnectRuntime;
@@ -18754,6 +18761,7 @@ pub const AppState = struct {
                 .pairing_approval_allow,
                 .pairing_approval_deny,
                 .pairing_approval_preset,
+                .pairing_approval_remember,
                 .settings_control,
                 .settings_category,
                 .settings_open_option,

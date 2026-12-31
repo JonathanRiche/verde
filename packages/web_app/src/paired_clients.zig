@@ -368,8 +368,13 @@ pub const Manager = struct {
             };
             if (entry.len == 0) {
                 available = entry;
-            } else if (entry.deadline_ms == claims.deadline_ms and std.mem.eql(u8, &entry.device_id, &claims.device_id) and std.mem.eql(u8, &entry.target_digest, &target_digest)) {
+            } else if (std.mem.eql(u8, &entry.device_id, &claims.device_id) and std.mem.eql(u8, &entry.target_digest, &target_digest) and
+                (entry.deadline_ms == claims.deadline_ms or (claims.browser and entry.deadline_ms > now)))
+            {
                 current = entry;
+                // A browser has one, whichever of its sessions asks: else each
+                // session it ever had would keep a slot until its own end.
+                if (claims.browser) entry.deadline_ms = @max(entry.deadline_ms, claims.deadline_ms);
             }
         }
         const entry = current orelse available orelse return error.TooManyPairedClients;

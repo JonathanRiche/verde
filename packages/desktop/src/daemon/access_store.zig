@@ -9,6 +9,7 @@ const zqlite = @import("zqlite");
 const headless = @import("headless");
 
 const access = headless.access_protocol;
+const device_client_info = @import("device_client_info.zig");
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const Digest = [Sha256.digest_length]u8;
 
@@ -33,6 +34,7 @@ pub fn initialize(conn: zqlite.Conn) !void {
     try conn.execNoArgs(ACCESS_SCHEMA);
     try migrateScopeConstraints(conn);
     try migratePresetColumns(conn);
+    try migrateBrowserColumns(conn);
 }
 
 // Nullable columns preserve the exact authority of existing devices and grants.
@@ -44,6 +46,31 @@ fn migratePresetColumns(conn: zqlite.Conn) !void {
         }
     }
 }
+
+/// What a browser let in by approval has besides (docs/web-sign-in.md). Empty
+/// for every other device, which stays until it is revoked.
+fn migrateBrowserColumns(conn: zqlite.Conn) !void {
+    inline for (.{
+        .{ "runtime_pairing_grants", "device_kind text" },
+        .{ "runtime_pairing_grants", "device_ttl_ms integer" },
+        .{ "runtime_pairing_grants", "approved_by text" },
+        .{ "runtime_pairing_grants", "approved_by_device text" },
+        .{ "runtime_devices", "kind text" },
+        .{ "runtime_devices", "expires_at_ms integer" },
+        .{ "runtime_devices", "approved_by text" },
+        .{ "runtime_devices", "approved_by_device text" },
+    }) |column| {
+        const name = comptime column[1][0..std.mem.indexOfScalar(u8, column[1], ' ').?];
+        var row = try conn.row("select name from pragma_table_info('" ++ column[0] ++ "') where name = ?1", .{@as([]const u8, name)});
+        if (row) |*found| found.deinit() else try conn.execNoArgs("alter table " ++ column[0] ++ " add column " ++ column[1]);
+    }
+}
+
+pub const DeviceKind = enum { browser };
+
+/// True for a row of `runtime_devices` whose time isn't over. By the real
+/// clock, so that no caller can forget to pass one.
+const NOT_EXPIRED = "(expires_at_ms is null or expires_at_ms > cast((julianday('now') - 2440587.5) * 86400000 as integer))";
 
 fn storedEnum(comptime T: type, value: ?[]const u8) !?T {
     return if (value) |text| std.meta.stringToEnum(T, text) orelse return error.AccessStoreCorrupt else null;
@@ -281,6 +308,42 @@ pub fn createPairingGrant(
     request: access.PairingGrantCreateRequest,
     now_ms: i64,
 ) !IssuedPairingGrant {
+    return createGrant(io, conn, request, null, now_ms);
+}
+
+pub const BrowserGrant = struct {
+    /// How long the browser stays signed in once it is.
+    ttl_ms: i64,
+    /// The device that allowed it; null for this computer. The browser goes
+    /// when that device does.
+    approved_by: ?Approver,
+};
+
+pub const Approver = struct { device_id: []const u8, label: []const u8 };
+
+/// The same, for a browser that a person let in.
+pub fn createBrowserGrant(
+    io: std.Io,
+    conn: zqlite.Conn,
+    request: access.PairingGrantCreateRequest,
+    browser: BrowserGrant,
+    now_ms: i64,
+) !IssuedPairingGrant {
+    if (browser.ttl_ms <= 0) return error.InvalidAccessTimestamp;
+    if (browser.approved_by) |approver| {
+        try access.validateDeviceId(approver.device_id);
+        try access.validateDeviceLabel(approver.label);
+    }
+    return createGrant(io, conn, request, browser, now_ms);
+}
+
+fn createGrant(
+    io: std.Io,
+    conn: zqlite.Conn,
+    request: access.PairingGrantCreateRequest,
+    browser: ?BrowserGrant,
+    now_ms: i64,
+) !IssuedPairingGrant {
     try validateNow(now_ms);
     if (request.access_protocol_version != access.ACCESS_PROTOCOL_VERSION) {
         return error.IncompatibleAccessProtocol;
@@ -333,8 +396,9 @@ pub fn createPairingGrant(
 
     try conn.exec(
         \\insert into runtime_pairing_grants
-        \\    (grant_id, verifier, label, scopes, created_at_ms, expires_at_ms, preset, max_access_mode)
-        \\values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+        \\    (grant_id, verifier, label, scopes, created_at_ms, expires_at_ms, preset, max_access_mode,
+        \\     device_kind, device_ttl_ms, approved_by, approved_by_device)
+        \\values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
     , .{
         issued.grant_id[0..],
         zqlite.blob(verifier[0..]),
@@ -344,6 +408,10 @@ pub fn createPairingGrant(
         issued.expires_at_ms,
         enumName(preset),
         enumName(cap),
+        if (browser != null) @as(?[]const u8, @tagName(DeviceKind.browser)) else null,
+        if (browser) |b| @as(?i64, b.ttl_ms) else null,
+        if (browser) |b| if (b.approved_by) |approver| @as(?[]const u8, approver.label) else null else null,
+        if (browser) |b| if (b.approved_by) |approver| @as(?[]const u8, approver.device_id) else null else null,
     });
     try conn.commit();
     transaction_open = false;
@@ -485,8 +553,10 @@ pub fn exchangePairingGrant(
     defer std.crypto.secureZero(u8, device_verifier[0..]);
     try conn.exec(
         \\insert into runtime_devices
-        \\    (device_id, grant_id, credential_verifier, label, scopes, created_at_ms, preset, max_access_mode)
-        \\values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+        \\    (device_id, grant_id, credential_verifier, label, scopes, created_at_ms, preset, max_access_mode,
+        \\     kind, expires_at_ms, approved_by, approved_by_device)
+        \\select ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, device_kind, ?6 + device_ttl_ms, approved_by, approved_by_device
+        \\from runtime_pairing_grants where grant_id = ?2
     , .{
         issued.device_id[0..],
         request.grant_id,
@@ -593,7 +663,9 @@ pub fn authenticateDevice(
     var row = (try conn.row(
         \\select credential_verifier, scopes, revoked_at_ms, source from (
         \\    select credential_verifier, scopes, revoked_at_ms, 'pair' as source
-        \\    from runtime_devices where device_id = ?1
+        \\    from runtime_devices where device_id = ?1 and
+    ++ " " ++ NOT_EXPIRED ++
+        \\
         \\    union all
         \\    select credential_verifier, scopes, revoked_at_ms, 'connect' as source
         \\    from runtime_connect_devices where device_id = ?1
@@ -645,7 +717,9 @@ pub fn authorizeDevice(
         return error.DeviceAuthorizationRejected;
     var row = (try conn.row(
         \\select scopes, revoked_at_ms from (
-        \\    select scopes, revoked_at_ms from runtime_devices where device_id = ?1
+        \\    select scopes, revoked_at_ms from runtime_devices where device_id = ?1 and
+    ++ " " ++ NOT_EXPIRED ++
+        \\
         \\    union all
         \\    select scopes, revoked_at_ms from runtime_connect_devices where device_id = ?1
         \\)
@@ -686,6 +760,8 @@ pub fn revokePairingGrant(conn: zqlite.Conn, grant_id: []const u8, now_ms: i64) 
 /// revoked devices are not retained. Authentication of an unknown device id
 /// fails closed exactly like a revoked one. Pair replay stays blocked by the
 /// consumed grant; Connect replay by the bootstrap JWT's short expiry.
+/// Browsers that the device let in go with it: whoever holds a lost phone may
+/// have let in more than one.
 /// No credential material is accepted here.
 pub fn revokeDevice(conn: zqlite.Conn, device_id: []const u8, now_ms: i64) !bool {
     try access.validateDeviceId(device_id);
@@ -697,6 +773,10 @@ pub fn revokeDevice(conn: zqlite.Conn, device_id: []const u8, now_ms: i64) !bool
     var changed = conn.changes();
     try conn.exec("delete from runtime_connect_devices where device_id = ?1", .{device_id});
     changed += conn.changes();
+    if (changed > 0) {
+        try conn.exec("delete from runtime_devices where kind = 'browser' and approved_by_device = ?1", .{device_id});
+        try conn.exec("delete from runtime_pairing_grants where approved_by_device = ?1 and consumed_at_ms is null", .{device_id});
+    }
     try conn.commit();
     transaction_open = false;
     return changed > 0;
@@ -748,6 +828,7 @@ pub fn listPairingGrants(
 pub const OwnedSelfDevice = struct {
     preset: ?access.PairingPreset = null,
     max_access_mode: ?access.AccessMode = null,
+    kind: ?DeviceKind = null,
     device_id: []u8,
     label: []u8,
     scope_mask: u16,
@@ -765,10 +846,12 @@ pub const OwnedSelfDevice = struct {
 pub fn getDevice(allocator: std.mem.Allocator, conn: zqlite.Conn, device_id: []const u8) !OwnedSelfDevice {
     try access.validateDeviceId(device_id);
     var row = (try conn.row(
-        \\select label, scopes, created_at_ms, last_used_at_ms, preset, max_access_mode from (
-        \\ select device_id, label, scopes, created_at_ms, last_used_at_ms, revoked_at_ms, preset, max_access_mode from runtime_devices
+        \\select label, scopes, created_at_ms, last_used_at_ms, preset, max_access_mode, kind from (
+        \\ select device_id, label, scopes, created_at_ms, last_used_at_ms, revoked_at_ms, preset, max_access_mode, kind from runtime_devices where
+    ++ " " ++ NOT_EXPIRED ++
+        \\
         \\ union all
-        \\ select device_id, label, scopes, created_at_ms, last_used_at_ms, revoked_at_ms, preset, max_access_mode from runtime_connect_devices
+        \\ select device_id, label, scopes, created_at_ms, last_used_at_ms, revoked_at_ms, preset, max_access_mode, null from runtime_connect_devices
         \\) where device_id = ?1 and revoked_at_ms is null
     , .{device_id})) orelse return error.DeviceAuthorizationRejected;
     defer row.deinit();
@@ -784,7 +867,69 @@ pub fn getDevice(allocator: std.mem.Allocator, conn: zqlite.Conn, device_id: []c
         .last_used_at_ms = row.nullableInt(3),
         .preset = try storedEnum(access.PairingPreset, row.nullableText(4)),
         .max_access_mode = try storedEnum(access.AccessMode, row.nullableText(5)),
+        .kind = try storedEnum(DeviceKind, row.nullableText(6)),
     };
+}
+
+pub const Browser = struct {
+    device_id: []const u8,
+    label: []const u8,
+    preset: ?access.PairingPreset,
+    created_at_ms: i64,
+    last_used_at_ms: ?i64,
+    expires_at_ms: i64,
+    approved_by: ?[]const u8,
+};
+
+/// The browsers that are signed in by approval, newest first.
+pub fn listBrowsers(arena: std.mem.Allocator, conn: zqlite.Conn, now_ms: i64) ![]const Browser {
+    _ = try prune(conn, now_ms, DEFAULT_RETENTION_MS);
+    var items: std.ArrayList(Browser) = .empty;
+    var rows = try conn.rows(
+        \\select device_id, label, preset, created_at_ms, last_used_at_ms, expires_at_ms, approved_by
+        \\from runtime_devices where kind = 'browser' and revoked_at_ms is null and expires_at_ms > ?1
+        \\order by created_at_ms desc, device_id
+    , .{now_ms});
+    defer rows.deinit();
+    while (rows.next()) |row| try items.append(arena, .{
+        .device_id = try arena.dupe(u8, row.text(0)),
+        .label = try arena.dupe(u8, row.text(1)),
+        .preset = try storedEnum(access.PairingPreset, row.nullableText(2)),
+        .created_at_ms = row.int(3),
+        .last_used_at_ms = row.nullableInt(4),
+        .expires_at_ms = row.int(5),
+        .approved_by = if (row.nullableText(6)) |text| try arena.dupe(u8, text) else null,
+    });
+    if (rows.err) |err| return err;
+    return items.items;
+}
+
+/// Whether the device is a browser that was let in by approval.
+pub fn isBrowser(conn: zqlite.Conn, device_id: []const u8) !bool {
+    try access.validateDeviceId(device_id);
+    var row = (try conn.row("select kind from runtime_devices where device_id = ?1", .{device_id})) orelse return false;
+    defer row.deinit();
+    return (try storedEnum(DeviceKind, row.nullableText(0))) == .browser;
+}
+
+/// The label of a device that may let a browser in, or null: one that says it is
+/// a phone (`device_client_info.isReportedPhone`), with everything `full` gives
+/// and no limit. No browser and no computer that a phone introduced, whatever
+/// it says: on a computer an agent may be the one that asks.
+pub fn signInApproverAlloc(allocator: std.mem.Allocator, conn: zqlite.Conn, device_id: []const u8) !?[]u8 {
+    var device = getDevice(allocator, conn, device_id) catch |err| switch (err) {
+        error.DeviceAuthorizationRejected, error.InvalidDeviceId => return null,
+        else => return err,
+    };
+    defer device.deinit(allocator);
+    if (device.kind != null or device.max_access_mode != null) return null;
+    if (!access.scopeMaskContains(device.scope_mask, try access.scopeMask(access.PairingPreset.full.scopes()))) return null;
+    if (!device_client_info.isReportedPhone(conn, device_id)) return null;
+    if (try conn.row("select 1 from peer_devices where device_id = ?1", .{device_id})) |computer| {
+        computer.deinit();
+        return null;
+    }
+    return try allocator.dupe(u8, device.label);
 }
 
 /// List only non-secret device metadata for local administration.
@@ -902,6 +1047,9 @@ fn pruneLockedToLimits(
     // deletes immediately; this also purges rows left by older builds.
     try conn.execNoArgs("delete from runtime_devices where revoked_at_ms is not null");
     var devices_removed = conn.changes();
+    // A browser whose time is over leaves like a revoked one.
+    try conn.exec("delete from runtime_devices where expires_at_ms <= ?1", .{now_ms});
+    devices_removed += conn.changes();
     try conn.execNoArgs("delete from runtime_connect_devices where revoked_at_ms is not null");
     devices_removed += conn.changes();
     var device_excess = @max(@as(i64, 0), try countAllDevices(conn) - device_limit);
@@ -984,7 +1132,9 @@ fn countAllDevices(conn: zqlite.Conn) !i64 {
 fn countActiveDevices(conn: zqlite.Conn) !i64 {
     var row = (try conn.row(
         \\select
-        \\    (select count(*) from runtime_devices where revoked_at_ms is null) +
+        \\    (select count(*) from runtime_devices where revoked_at_ms is null and
+    ++ " " ++ NOT_EXPIRED ++
+        \\) +
         \\    (select count(*) from runtime_connect_devices where revoked_at_ms is null)
     , .{})).?;
     defer row.deinit();
@@ -1381,6 +1531,7 @@ test "push scope migration preserves legacy credentials retries and masks while 
     const legacy_z = try a.dupeSentinel(u8, legacy_sql, 0);
     defer a.free(legacy_z);
     try conn.execNoArgs(legacy_z);
+    try migrateBrowserColumns(conn); // Written with today's statements.
     var grant = try createPairingGrant(std.testing.io, conn, .{ .access_protocol_version = access.ACCESS_PROTOCOL_VERSION, .ttl_seconds = 60, .scopes = &.{"runtime:read"} }, 1000);
     defer grant.clear();
     const request: access.PairingGrantExchangeRequest = .{ .access_protocol_version = access.ACCESS_PROTOCOL_VERSION, .grant_id = &grant.grant_id, .pairing_token = .{ .bytes = &grant.pairing_token }, .device_label = "Legacy", .client_nonce = &@as([32]u8, @splat('a')) };
@@ -1530,4 +1681,52 @@ test "pairing defaults: new pairings default to Full, explicit presets preserved
     try std.testing.expectEqual(@as(?access.PairingPreset, .monitor), stored_monitor.preset);
     try std.testing.expectEqual(try access.scopeMask(access.PairingPreset.monitor.scopes()), stored_monitor.scope_mask);
     try std.testing.expect((stored_monitor.scope_mask & access.scopeBit(.chat_write)) == 0);
+}
+
+test "a database from before browsers takes them, and they end by their date or with who let them in" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(std.testing.io, &buffer);
+    const path = try std.fs.path.joinZ(a, &.{ buffer[0..len], "browsers.sqlite" });
+    defer a.free(path);
+    const conn = try zqlite.open(path, zqlite.OpenFlags.Create | zqlite.OpenFlags.EXResCode);
+    defer conn.close();
+    try conn.execNoArgs(ACCESS_SCHEMA);
+    const phone: [32]u8 = @splat('b');
+    try conn.exec("insert into runtime_pairing_grants (grant_id, verifier, scopes, created_at_ms, expires_at_ms) values (?1, ?2, 255, 1000, 60000)", .{ &@as([32]u8, @splat('a')), zqlite.blob(&(@as([32]u8, @splat(1)))) });
+    try conn.exec("insert into runtime_devices (device_id, grant_id, credential_verifier, label, scopes, created_at_ms) values (?1, ?2, ?3, 'Phone', 255, 2000)", .{ &phone, &@as([32]u8, @splat('a')), zqlite.blob(&(@as([32]u8, @splat(2)))) });
+    try initialize(conn);
+    try initialize(conn);
+    try std.testing.expect(!try isBrowser(conn, &phone));
+    _ = try authorizeDevice(conn, &phone, &.{"chat:read"});
+
+    var row = (try conn.row("select cast((julianday('now') - 2440587.5) * 86400000 as integer)", .{})).?;
+    const now_ms = row.int(0);
+    row.deinit();
+    const Enter = struct {
+        fn browser(c: zqlite.Conn, approver: ?Approver, ttl_ms: i64, at_ms: i64) !IssuedDevice {
+            var grant = try createBrowserGrant(std.testing.io, c, .{ .access_protocol_version = 1, .preset = .full }, .{ .ttl_ms = ttl_ms, .approved_by = approver }, at_ms);
+            defer grant.clear();
+            return exchangePairingGrant(std.testing.io, c, .{ .access_protocol_version = 1, .grant_id = &grant.grant_id, .pairing_token = .{ .bytes = &grant.pairing_token }, .device_label = "Chrome on Android" }, at_ms);
+        }
+    };
+    var by_phone = try Enter.browser(conn, .{ .device_id = &phone, .label = "Phone" }, 60_000, now_ms);
+    defer by_phone.clear();
+    var by_computer = try Enter.browser(conn, null, 60_000, now_ms);
+    defer by_computer.clear();
+    var over = try Enter.browser(conn, null, 1, now_ms - 60_000);
+    defer over.clear();
+    try std.testing.expect(try isBrowser(conn, &by_phone.device_id));
+    try std.testing.expectError(error.DeviceAuthorizationRejected, authorizeDevice(conn, &over.device_id, &.{"chat:read"}));
+    // Its own way out ends no other browser.
+    try std.testing.expect(try revokeDevice(conn, &by_computer.device_id, now_ms));
+    _ = try authorizeDevice(conn, &by_phone.device_id, &.{"chat:read"});
+    // An approval that wasn't used yet goes too.
+    var unused = try createBrowserGrant(std.testing.io, conn, .{ .access_protocol_version = 1, .preset = .full }, .{ .ttl_ms = 60_000, .approved_by = .{ .device_id = &phone, .label = "Phone" } }, now_ms);
+    defer unused.clear();
+    try std.testing.expect(try revokeDevice(conn, &phone, now_ms));
+    try std.testing.expectError(error.DeviceAuthorizationRejected, authorizeDevice(conn, &by_phone.device_id, &.{"chat:read"}));
+    try std.testing.expectError(error.PairingGrantRejected, exchangePairingGrant(std.testing.io, conn, .{ .access_protocol_version = 1, .grant_id = &unused.grant_id, .pairing_token = .{ .bytes = &unused.pairing_token }, .device_label = "Chrome on Android" }, now_ms));
 }

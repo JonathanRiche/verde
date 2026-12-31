@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const attachment_protocol = @import("attachment_protocol.zig");
+const signin = @import("signin_protocol.zig");
 const Provider = @import("provider_types.zig").Provider;
 
 pub const ACCESS_PROTOCOL_VERSION: u32 = 1;
@@ -325,11 +326,13 @@ pub const PairedRpcMethod = struct {
 /// gateway's stamp only serves `LimitedUse`, and the daemon takes it off again.
 pub fn readsDevice(method: []const u8) bool {
     for ([_][]const u8{
-        "links.open",           "chat.turn.start",   "chat.thread.upsert",       "chat.subagent.open",
-        "chat.question.answer", "chat.turn.approve", "chat.turn.allow_rest",     "chat.turn.tail",
-        "chat.turn.cancel",     "chat.turn.steer",   "chat.turn.mid_task_reply", "chat.followup",
+        "links.open",           "chat.turn.start",    "chat.thread.upsert",       "chat.subagent.open",
+        "chat.question.answer", "chat.turn.approve",  "chat.turn.allow_rest",     "chat.turn.tail",
+        "chat.turn.cancel",     "chat.turn.steer",    "chat.turn.mid_task_reply", "chat.followup",
+        signin.METHOD_LIST,     signin.METHOD_DECIDE, signin.METHOD_REVOKE,
     }) |name| if (std.mem.eql(u8, method, name)) return true;
-    return false;
+    // Those of the gateway itself, which refuse every device.
+    return signin.isGatewayMethod(method);
 }
 
 /// How a device whose limit is supervised may use a method. The daemon applies
@@ -795,6 +798,11 @@ pub const PAIRED_RPC_METHODS = [_]PairedRpcMethod{
     .{ .method = METHOD_DEVICE_SELF_REVOKE, .scope_mask = scopeBit(.device_read), .limited = .read },
     // Describes only the calling device, like self-service; legacy grants have device:read.
     .{ .method = METHOD_DEVICE_CLIENT_INFO_REPORT, .scope_mask = scopeBit(.device_read), .limited = .read },
+    // A person's answer to a browser that wants in. The daemon also asks for
+    // everything that `full` has, and that the device isn't a browser itself.
+    .{ .method = signin.METHOD_LIST, .scope_mask = scopeBit(.device_write), .limited = .refused },
+    .{ .method = signin.METHOD_DECIDE, .scope_mask = scopeBit(.device_write), .limited = .refused },
+    .{ .method = signin.METHOD_REVOKE, .scope_mask = scopeBit(.device_write), .limited = .refused },
     .{ .method = "device.push.register", .scope_mask = scopeBit(.device_write), .limited = .read },
     .{ .method = "device.push.unregister", .scope_mask = scopeBit(.device_write), .limited = .read },
     .{ .method = "device.push.test", .scope_mask = scopeBit(.device_write), .limited = .read },
@@ -1293,6 +1301,10 @@ pub const DeviceAuthorizationResult = struct {
     access_protocol_version: u32,
     device_id: []const u8,
     scopes: []const []const u8,
+    /// Only for a browser that was let in by approval (docs/web-sign-in.md): it
+    /// gets a session cookie and never a bearer token. Left out for all others,
+    /// as older gateways take no field they don't know.
+    kind: ?enum { browser } = null,
 };
 
 test "access scopes use frozen names and reject aliases or duplicates" {

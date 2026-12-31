@@ -7,6 +7,7 @@ const std = @import("std");
 const protocol = @import("protocol.zig");
 const access_protocol = @import("access_protocol.zig");
 const connect_protocol = @import("connect_protocol.zig");
+const signin_protocol = @import("signin_protocol.zig");
 const attachment_protocol = @import("attachment_protocol.zig");
 
 /// Methods that must be refused once the daemon has entered its drain phase.
@@ -156,6 +157,8 @@ const MUTATING_METHODS = [_][]const u8{
     access_protocol.METHOD_DEVICE_LIST,
     access_protocol.METHOD_DEVICE_REVOKE,
     access_protocol.METHOD_DEVICE_SELF_REVOKE,
+    signin_protocol.METHOD_DECIDE,
+    signin_protocol.METHOD_REVOKE,
     connect_protocol.METHOD_LOGIN,
     connect_protocol.METHOD_LINK,
     connect_protocol.METHOD_UNLINK,

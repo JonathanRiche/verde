@@ -131,6 +131,9 @@ pub const Payload = struct {
     /// Structured input needs a separate alert for each card within a turn.
     question_id: ?[]const u8 = null,
     quick_answers: ?[]const seal.QuickAnswer = null,
+    /// The browser sign-in to open (docs/web-sign-in.md). Goes only to phones
+    /// that may answer it.
+    sign_in_request_id: ?[]const u8 = null,
     /// "companion" whenever `companion` is set: a tap opens that companion's
     /// chat (Companions tab), never the thread above, which for a crew push is
     /// the crew child (secondary info). Null for ordinary notifications.
@@ -233,6 +236,8 @@ pub fn enqueueQuestion(conn: zqlite.Conn, arena: std.mem.Allocator, io: std.Io, 
 pub fn enqueueAttention(conn: zqlite.Conn, allocator: std.mem.Allocator, io: std.Io, payload: Payload, now_ms: i64) !void {
     const dedupe = if (payload.question_id) |id|
         try std.fmt.allocPrint(allocator, "question:{s}", .{id})
+    else if (payload.sign_in_request_id) |id|
+        try std.fmt.allocPrint(allocator, "sign_in:{s}", .{id})
     else if (payload.approval) |approval| blk: {
         // The id is the agent's own, of any length.
         var digest: [32]u8 = undefined;
@@ -252,6 +257,8 @@ pub fn enqueueAttention(conn: zqlite.Conn, allocator: std.mem.Allocator, io: std
     defer rows.deinit();
     while (rows.next()) |row| {
         var device_payload = payload;
+        if (payload.sign_in_request_id != null)
+            allocator.free((try access_store.signInApproverAlloc(allocator, conn, row.text(0))) orelse continue);
         if (payload.question_id != null) {
             const access = headless.access_protocol;
             const scopes = row.int(1);

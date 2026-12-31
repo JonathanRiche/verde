@@ -2757,6 +2757,11 @@ pub fn handlePaletteMouseButton(state: *runtime.AppState, x: f32, y: f32, down: 
                 state.pairing_approvals.selectPreset(pairing_approvals.PRESETS[@min(hit.index, pairing_approvals.PRESETS.len - 1)]);
                 state.markDirty();
             },
+            .pairing_approval_remember => {
+                state.pairing_approvals.focus = .remember;
+                state.pairing_approvals.focus_visible = false;
+                state.togglePairingApprovalRemember();
+            },
             .runtime_wizard_input => focusModalInput(state, runtimeWizardFocusForIndex(hit.index), hit.rect, x, clicks),
             .settings_runtime_action => settings_modal.applyRuntimeAction(state, hit.index),
             .settings_phone_action => settings_modal.applyPhoneAction(state, hit.index),
@@ -4307,32 +4312,42 @@ fn renderWizardApprovalWait(state: *runtime.AppState, layout: WizardLayout) void
 // ---------------------------------------------------------------------------
 // Pairing approval prompt (this machine is being reached): "lightning
 // (j.riche64@) wants to connect · Allow / Deny", the permission preset, and
-// the match code the requesting computer shows. Topmost modal.
+// the match code the requesting computer shows. Topmost modal. A browser that
+// signs in (docs/web-sign-in.md) asks here too, with one line more on who asks
+// and one on how long it stays signed in.
 // ---------------------------------------------------------------------------
 
 const PairingApprovalLayout = struct {
     modal: palette.Rect,
     pad: f32,
     content_w: f32,
+    /// How much lower everything under the introduction is.
+    shift: f32,
     presets: [pairing_approvals.PRESETS.len]palette.Rect,
+    /// The line on how long a browser stays; a switch when it asked to be kept.
+    lasts: ?palette.Rect,
     deny: palette.Rect,
     allow: palette.Rect,
 };
 
-fn pairingApprovalLayout(width: f32, height: f32) PairingApprovalLayout {
+fn pairingApprovalLayout(width: f32, height: f32, kind: pairing_approvals.Kind) PairingApprovalLayout {
     const pad = theme.scaledUi(20.0);
     const modal_w = @min(theme.clampf(width * 0.40, theme.scaledUi(440.0), theme.scaledUi(560.0)), @max(width - pad * 2.0, theme.scaledUi(320.0)));
-    const modal_h = @min(theme.scaledUi(332.0), height - pad * 2.0);
+    const shift = theme.scaledUi(if (kind == .browser) 22.0 else 0.0);
+    const lasts_h = theme.scaledUi(if (kind == .browser) 36.0 else 0.0);
+    const modal_h = @min(theme.scaledUi(332.0) + shift + lasts_h, height - pad * 2.0);
     const modal: palette.Rect = .{ .x = @round((width - modal_w) * 0.5), .y = @round((height - modal_h) * 0.5), .w = @round(modal_w), .h = @round(modal_h) };
     const content_w = modal.w - pad * 2.0;
     var layout: PairingApprovalLayout = undefined;
     layout.modal = modal;
     layout.pad = pad;
     layout.content_w = content_w;
+    layout.shift = shift;
+    layout.lasts = if (kind == .browser) .{ .x = modal.x + pad, .y = modal.y + shift + theme.scaledUi(242.0), .w = content_w, .h = theme.scaledUi(28.0) } else null;
     const chip_gap = theme.scaledUi(8.0);
     const chip_w = (content_w - chip_gap * @as(f32, @floatFromInt(pairing_approvals.PRESETS.len - 1))) / @as(f32, @floatFromInt(pairing_approvals.PRESETS.len));
     for (&layout.presets, 0..) |*rect, index| {
-        rect.* = .{ .x = modal.x + pad + @as(f32, @floatFromInt(index)) * (chip_w + chip_gap), .y = modal.y + theme.scaledUi(178.0), .w = chip_w, .h = theme.scaledUi(32.0) };
+        rect.* = .{ .x = modal.x + pad + @as(f32, @floatFromInt(index)) * (chip_w + chip_gap), .y = modal.y + shift + theme.scaledUi(178.0), .w = chip_w, .h = theme.scaledUi(32.0) };
     }
     const button_h = theme.scaledUi(36.0);
     const gap = theme.scaledUi(10.0);
@@ -4348,11 +4363,12 @@ fn pairingApprovalOpen(state: *const runtime.AppState) bool {
 }
 
 fn registerPairingApprovalHits(state: *runtime.AppState, width: f32, height: f32) void {
-    if (!pairingApprovalOpen(state)) return;
-    const layout = pairingApprovalLayout(width, height);
+    const request = state.pairing_approvals.current(platform_runtime.unixTimestampMs()) orelse return;
+    const layout = pairingApprovalLayout(width, height, request.kind);
     // Not dismissible from the scrim: a stray click must not answer it.
     registerModalChromeHits(state, width, height, layout.modal, false);
     for (layout.presets, 0..) |rect, index| queueModalHit(state, rect, .pairing_approval_preset, index);
+    if (request.remember) if (layout.lasts) |rect| queueModalHit(state, rect, .pairing_approval_remember, 0);
     queueModalHit(state, layout.deny, .pairing_approval_deny, 0);
     queueModalHit(state, layout.allow, .pairing_approval_allow, 0);
 }
@@ -4361,19 +4377,28 @@ fn renderPairingApprovalModal(state: *runtime.AppState, width: f32, height: f32)
     const now_ms = platform_runtime.unixTimestampMs();
     const request = state.pairing_approvals.current(now_ms) orelse return;
     const approvals = &state.pairing_approvals;
-    const layout = pairingApprovalLayout(width, height);
+    const layout = pairingApprovalLayout(width, height, request.kind);
     const modal = layout.modal;
+    const browser = request.kind == .browser;
     const pad = layout.pad;
     const x = modal.x + pad;
     drawModalChromeVisual(state, width, height, modal);
     var heading_buf: [256]u8 = undefined;
     queuePaletteText(state, .{ .x = x, .y = modal.y + pad, .w = layout.content_w, .h = theme.scaledUi(24.0) }, request.headline(&heading_buf), paletteColor(theme.COLOR_WHITE), theme.scaledUi(18.0), modal);
-    var sub_buf: [256]u8 = undefined;
-    const sub = std.fmt.bufPrint(&sub_buf, "Signed in to Tailscale as {s}. Allow it to run chats on this computer?", .{request.requester_login.slice()}) catch "Allow it to run chats on this computer?";
+    var sub_buf: [pairing_approvals.MAX_IDENTITY_BYTES + 96]u8 = undefined;
+    const sub = if (browser)
+        std.fmt.bufPrint(&sub_buf, "{s} at {s}, says Tailscale.", .{ request.requester_login.slice(), request.address.slice() }) catch ""
+    else
+        std.fmt.bufPrint(&sub_buf, "Signed in to Tailscale as {s}. Allow it to run chats on this computer?", .{request.requester_login.slice()}) catch "Allow it to run chats on this computer?";
     queuePaletteText(state, .{ .x = x, .y = modal.y + pad + theme.scaledUi(32.0), .w = layout.content_w, .h = theme.scaledUi(20.0) }, sub, paletteColor(theme.COLOR_TEXT_MUTED), theme.scaledUi(12.5), modal);
+    if (browser) {
+        const ask = std.fmt.bufPrint(&sub_buf, "Allow it to use Verde on this computer ({s})?", .{approvals.host.slice()}) catch "Allow it to use Verde on this computer?";
+        queuePaletteText(state, .{ .x = x, .y = modal.y + pad + theme.scaledUi(54.0), .w = layout.content_w, .h = theme.scaledUi(20.0) }, ask, paletteColor(theme.COLOR_TEXT_MUTED), theme.scaledUi(12.5), modal);
+    }
 
-    queuePaletteText(state, .{ .x = x, .y = modal.y + theme.scaledUi(86.0), .w = layout.content_w, .h = theme.scaledUi(16.0) }, "MATCH CODE ON THE OTHER COMPUTER", paletteColor(theme.COLOR_TEXT_SUBTLE), theme.scaledUi(11.0), modal);
-    const box: palette.Rect = .{ .x = x, .y = modal.y + theme.scaledUi(106.0), .w = theme.scaledUi(132.0), .h = theme.scaledUi(46.0) };
+    const y = modal.y + layout.shift;
+    queuePaletteText(state, .{ .x = x, .y = y + theme.scaledUi(86.0), .w = layout.content_w, .h = theme.scaledUi(16.0) }, if (browser) "MATCH CODE IN THE BROWSER" else "MATCH CODE ON THE OTHER COMPUTER", paletteColor(theme.COLOR_TEXT_SUBTLE), theme.scaledUi(11.0), modal);
+    const box: palette.Rect = .{ .x = x, .y = y + theme.scaledUi(106.0), .w = theme.scaledUi(132.0), .h = theme.scaledUi(46.0) };
     queuePaletteRoundedRect(state, box, paletteColor(theme.COLOR_PANEL_ALT), theme.scaledUi(8.0));
     queuePaletteBorder(state, box, paletteColor(theme.accent()), theme.scaledUi(8.0), theme.scaledUi(1.0));
     queuePaletteText(state, .{ .x = box.x + theme.scaledUi(18.0), .y = box.y + theme.scaledUi(8.0), .w = box.w - theme.scaledUi(24.0), .h = theme.scaledUi(30.0) }, &request.match_code, paletteColor(theme.COLOR_WHITE), theme.scaledUi(24.0), modal);
@@ -4386,7 +4411,7 @@ fn renderPairingApprovalModal(state: *runtime.AppState, width: f32, height: f32)
         std.fmt.bufPrint(&expiry_buf, "Expires in {d}s", .{seconds_left}) catch "";
     queuePaletteText(state, .{ .x = box.x + box.w + theme.scaledUi(16.0), .y = box.y + theme.scaledUi(14.0), .w = layout.content_w - box.w - theme.scaledUi(16.0), .h = theme.scaledUi(18.0) }, expiry, paletteColor(theme.COLOR_TEXT_SUBTLE), theme.scaledUi(12.0), modal);
 
-    queuePaletteText(state, .{ .x = x, .y = modal.y + theme.scaledUi(158.0), .w = layout.content_w, .h = theme.scaledUi(16.0) }, "PERMISSIONS", paletteColor(theme.COLOR_TEXT_SUBTLE), theme.scaledUi(11.0), modal);
+    queuePaletteText(state, .{ .x = x, .y = y + theme.scaledUi(158.0), .w = layout.content_w, .h = theme.scaledUi(16.0) }, "PERMISSIONS", paletteColor(theme.COLOR_TEXT_SUBTLE), theme.scaledUi(11.0), modal);
     for (layout.presets, pairing_approvals.PRESETS) |rect, preset| {
         const selected = approvals.preset == preset;
         const hovered = pointInRect(state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y, rect);
@@ -4395,9 +4420,22 @@ fn renderPairingApprovalModal(state: *runtime.AppState, width: f32, height: f32)
         queuePaletteText(state, .{ .x = rect.x + theme.scaledUi(12.0), .y = rect.y + theme.scaledUi(7.0), .w = rect.w - theme.scaledUi(24.0), .h = theme.scaledUi(18.0) }, pairing_approvals.presetLabel(preset), paletteColor(theme.COLOR_WHITE), theme.scaledUi(13.0), rect);
         if (selected and approvals.focus_visible and approvals.focus == .presets) drawWizardFocusRing(state, rect);
     }
-    queuePaletteText(state, .{ .x = x, .y = modal.y + theme.scaledUi(218.0), .w = layout.content_w, .h = theme.scaledUi(18.0) }, pairing_approvals.presetDescription(approvals.preset), paletteColor(theme.COLOR_TEXT_MUTED), theme.scaledUi(12.0), modal);
+    queuePaletteText(state, .{ .x = x, .y = y + theme.scaledUi(218.0), .w = layout.content_w, .h = theme.scaledUi(18.0) }, pairing_approvals.presetDescription(approvals.preset), paletteColor(theme.COLOR_TEXT_MUTED), theme.scaledUi(12.0), modal);
+    if (layout.lasts) |rect| {
+        const text_y = @round(rect.y + (rect.h - theme.scaledUi(18.0)) * 0.5);
+        if (request.remember) {
+            const side = @round(theme.scaledUi(16.0));
+            const check: palette.Rect = .{ .x = rect.x, .y = @round(rect.y + (rect.h - side) * 0.5), .w = side, .h = side };
+            queuePaletteRoundedRect(state, check, paletteColor(if (approvals.remember) theme.accent() else theme.COLOR_PANEL_ALT), theme.scaledUi(4.0));
+            queuePaletteBorder(state, check, paletteColor(if (approvals.remember) theme.accent() else theme.COLOR_TEXT_SUBTLE), theme.scaledUi(4.0), theme.scaledUi(1.0));
+            if (approvals.remember) queuePaletteText(state, .{ .x = check.x + theme.scaledUi(3.0), .y = check.y, .w = side, .h = side }, "\u{2713}", paletteColor(theme.COLOR_PANEL), theme.scaledUi(12.0), modal);
+            const left = side + theme.scaledUi(10.0);
+            queuePaletteText(state, .{ .x = rect.x + left, .y = text_y, .w = rect.w - left, .h = theme.scaledUi(18.0) }, "Keep it signed in for 30 days, not 8 hours", paletteColor(theme.COLOR_WHITE), theme.scaledUi(12.5), modal);
+            if (approvals.focus_visible and approvals.focus == .remember) drawWizardFocusRing(state, rect);
+        } else queuePaletteText(state, .{ .x = rect.x, .y = text_y, .w = rect.w, .h = theme.scaledUi(18.0) }, "It stays signed in for 8 hours.", paletteColor(theme.COLOR_TEXT_MUTED), theme.scaledUi(12.0), modal);
+    }
     if (approvals.notice.len > 0) {
-        queuePaletteText(state, .{ .x = x, .y = modal.y + theme.scaledUi(242.0), .w = layout.content_w, .h = theme.scaledUi(18.0) }, approvals.notice, paletteColor(theme.COLOR_YELLOW), theme.scaledUi(12.0), modal);
+        queuePaletteText(state, .{ .x = x, .y = if (layout.lasts) |rect| rect.y + rect.h else y + theme.scaledUi(242.0), .w = layout.content_w, .h = theme.scaledUi(18.0) }, approvals.notice, paletteColor(theme.COLOR_YELLOW), theme.scaledUi(12.0), modal);
     }
     drawActionButton(state, layout.deny, "Deny", theme.COLOR_PANEL_ALT);
     drawActionButton(state, layout.allow, "Allow", theme.accent());
@@ -4420,6 +4458,7 @@ fn handlePairingApprovalKeyDown(state: *runtime.AppState, event: *const palette.
         .@"return", .kp_enter, .space => switch (approvals.focus) {
             .allow => state.decidePairingApproval(true),
             .deny => state.decidePairingApproval(false),
+            .remember => state.togglePairingApprovalRemember(),
             .presets, .none => {},
         },
         // Closing the prompt fails the request on the requesting side.

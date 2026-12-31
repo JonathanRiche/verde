@@ -337,10 +337,11 @@ export async function requestTerminalOpen(
   launch: TerminalLaunch = {},
 ): Promise<{ response: RpcEnvelope; native: boolean }> {
   // A plain shell prefers the desktop's native terminal.open when a desktop
-  // is attached; launches with a command always go straight to the daemon.
+  // is attached; launches with a command always go straight to the daemon. The
+  // desktop's is the owner's only: a browser that was approved gets a daemon one.
   if (!launch.command) {
     const opened = await call('terminal.open', { workspace_id: workspace.workspace_id })
-    if (!(opened.error || opened.ok === false) || !methodUnavailable(opened)) {
+    if (!(opened.error || opened.ok === false) || !(methodUnavailable(opened) || opened.error?.code === 'forbidden')) {
       return { response: opened, native: true }
     }
   }

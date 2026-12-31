@@ -2,6 +2,7 @@ import { For, Show, createEffect, createMemo, createResource, createSignal, onCl
 import type { JSX } from 'solid-js'
 
 import { fetchRpc, unwrapResult } from '../lib/live'
+import { signOut } from '../lib/session'
 import { store } from '../lib/store'
 import { COMMANDS } from '../lib/commands'
 import { companionPaletteCommands } from '../lib/companion'
@@ -375,6 +376,7 @@ export function Settings() {
             <WorkspaceSettings />
             <CommitMessageSettings />
             <PairedDevicesSettings />
+            <BrowserSignOut />
 
             <SettingsSection title="Notifications">
               <div class="flex min-h-[44px] items-center justify-between gap-4 border-b border-[var(--border-muted)] py-2">
@@ -425,6 +427,26 @@ export function Settings() {
         </div>
       </div>
     </Show>
+  )
+}
+
+function BrowserSignOut() {
+  const [state, setState] = createSignal<'idle' | 'leaving' | 'failed'>('idle')
+  const leave = async () => {
+    setState('leaving')
+    await signOut().catch(() => setState('failed'))
+  }
+  return (
+    <SettingsSection title="This browser">
+      <div class="flex items-center justify-between gap-4 py-2">
+        <p class="text-[12px] text-[var(--text-muted)]">Signing out also ends this browser's access, if it was approved in Verde.</p>
+        <button type="button" disabled={state() === 'leaving'} onClick={() => void leave()}
+          class="min-h-[44px] shrink-0 rounded-[7px] border border-[var(--border-muted)] px-3 text-[12px] hover:bg-[var(--accent-hover)] disabled:opacity-40">
+          {state() === 'leaving' ? 'Signing out…' : 'Sign out'}
+        </button>
+      </div>
+      <Show when={state() === 'failed'}><p role="alert" class="mt-2 text-[var(--warning)]">Couldn't sign out. Try again.</p></Show>
+    </SettingsSection>
   )
 }
 

@@ -400,12 +400,15 @@ pub const PERSONS_ANSWER = "Only the user can answer this, in Verde itself, so n
 
 /// Answers that the app, the web and the phones give for the user. No tool and
 /// no command does.
-const PERSONS_ANSWERS = [_][]const u8{"daemon.access.pairing.request.decide"};
+const PERSONS_ANSWERS = [_][]const u8{ "daemon.access.pairing.request.decide", "access.signin.list", "access.signin.decide", "access.signin.revoke" };
 
 /// To what a new device does to get in, which Verde's gateway passes on.
 pub const DEVICES_OWN = "Only the device that is being paired can do this, through Verde's gateway. Nothing was done.";
 
-const DEVICES_CALLS = [_][]const u8{ "daemon.access.pairing.exchange", "daemon.access.pairing.request.poll", "daemon.connect.bootstrap.consume" };
+const DEVICES_CALLS = [_][]const u8{
+    "daemon.access.pairing.exchange", "daemon.access.pairing.request.poll", "daemon.connect.bootstrap.consume",
+    "daemon.access.signin.submit",    "daemon.access.signin.poll",          "daemon.access.signin.cancel",
+};
 
 /// To what the user changes in the app, on the web or on a phone.
 pub const ONLY_APP = "Only the user can change this, in Verde itself, so nothing was changed. Tell them what you would change and why.";
