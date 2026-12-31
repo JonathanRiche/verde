@@ -1394,7 +1394,15 @@ private struct ComposerText: UIViewRepresentable {
         RenderProbe.hit("ComposerText")
         context.coordinator.parent = self
         (view as? MeasuredTextView)?.ask = ask
-        if view.isEditable != editable { view.isEditable = editable }
+        // After this update, never in it: a field that stops being editable (a send) gives up the
+        // keyboard, whose animation draws this same screen again. Inside SwiftUI's update that could
+        // go round for ever and freeze the app.
+        if view.isEditable != editable {
+            DispatchQueue.main.async { [coordinator = context.coordinator] in
+                let editable = coordinator.parent.editable
+                if view.isEditable != editable { view.isEditable = editable }
+            }
+        }
         if focusRequest != context.coordinator.focusRequest {
             context.coordinator.focusRequest = focusRequest
             // After this update, so the appended text is in place first.

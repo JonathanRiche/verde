@@ -267,6 +267,39 @@ final class TypingLatencyTests: XCTestCase {
         }
     }
 
+    /// A send makes the field read-only, which takes the keyboard down. UIKit draws the screen again for
+    /// that, so it must not happen inside the SwiftUI update that brought the change: now and then the
+    /// app never came out of it.
+    func testASendTakesTheKeyboardDownAfterTheUpdateNotDuringIt() async throws {
+        final class Stacks: @unchecked Sendable { var all: [[String]] = [] }
+        for surface in [Surface.chat, .companion] {
+            let field = try await open(surface, rows: 4)
+            let conversation = try XCTUnwrap(harness)
+            field.insertText("hello")
+            let sender = TranscriptModel(browse: conversation.browse, workspaceID: chatWS, threadID: chatThread)
+            sender.start()
+            try await waitUntil("saved, ready to send") { sender.input.text == "hello" && sender.input.canSubmit }
+            XCTAssertTrue(field.isFirstResponder)
+            // Posted on the main thread while the field gives up the keyboard.
+            let ended = Stacks()
+            let observer = NotificationCenter.default.addObserver(forName: UITextView.textDidEndEditingNotification, object: field, queue: nil) { _ in
+                ended.all.append(Thread.callStackSymbols)
+            }
+            defer { NotificationCenter.default.removeObserver(observer) }
+            sender.input.submit()
+            try await waitUntil("read-only while sending") { !field.isEditable && !ended.all.isEmpty }
+            // The work put off until later is a closure of `updateUIView` ("U_", "U0_"… in its symbol), so its own
+            // frame carries the name too; a frame of the function itself is the update still running.
+            let named = ended.all.joined().filter { $0.contains("updateUIView") }
+            XCTAssertFalse(named.isEmpty, "the stacks name the app's functions, or the next check proves nothing")
+            XCTAssertEqual(named.filter { $0.range(of: "U[0-9]*_", options: .regularExpression) == nil }, [], "the keyboard went down inside a SwiftUI update")
+            conversation.deliver { $0.completeSend() }
+            try await waitUntil("editable after the send") { field.isEditable && field.text.isEmpty }
+            sender.stop()
+            try await close()
+        }
+    }
+
     private func measure(_ surface: Surface, rows count: Int) async throws {
         let field = try await open(surface, rows: count)
         let core = try XCTUnwrap(harness?.core), host = try XCTUnwrap(harness?.hosts.session("alpha")?.host)
