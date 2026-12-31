@@ -50,3 +50,8 @@ and [core toolchain](../client_core/docs/ios-toolchain.md).
   Ask for notification permission after a pair or from Settings, never at
   launch. APNs tokens, `send_token`s, keys and decrypted content are never logged.
 - Tests use temporary state and finite deadlines, never a live host or provider.
+- Running `mobile-ios.yml` on master without inputs reaches people outside the team: after the
+  internal upload it submits the build for beta review and adds it to the external TestFlight
+  "Public Beta" group (`ios-public-beta.yml`, `scripts/public_beta.py`). Clear open review findings
+  and update `scripts/what_to_test.txt` first. For tests only, set any input. If the public step
+  stops, fix the cause and run `ios-public-beta.yml` with that build number; never upload again.

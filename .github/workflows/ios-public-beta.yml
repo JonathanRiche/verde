@@ -1,0 +1,57 @@
+name: iOS Public Beta
+
+# Gives a build that is already on TestFlight to the existing external "Public Beta" group.
+# mobile-ios.yml calls this after every full upload. Run it by hand to read a build's state, or
+# to release again after a review ended or Apple refused; repeating it is safe.
+on:
+  workflow_dispatch:
+    inputs:
+      build:
+        description: Build number already on TestFlight
+        type: string
+        required: true
+      action:
+        description: status only reads; release submits for beta review and adds the build to the group
+        type: choice
+        options: [status, release]
+        default: status
+  workflow_call:
+    inputs:
+      build:
+        type: string
+        required: true
+      action:
+        type: string
+        required: true
+    secrets:
+      ASC_KEY_ID:
+        required: true
+      ASC_ISSUER_ID:
+        required: true
+      ASC_KEY_P8:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  public-beta:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    concurrency:
+      group: ios-public-beta
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - name: Test the release script
+        run: python3 packages/mobile_ios/scripts/test_public_beta.py
+      - name: Public Beta
+        env:
+          ACTION: ${{ inputs.action }}
+          BUILD: ${{ inputs.build }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: python3 packages/mobile_ios/scripts/public_beta.py "$ACTION" "$BUILD"

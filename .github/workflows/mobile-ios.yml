@@ -1,6 +1,7 @@
 name: iOS TestFlight
 on:
-  # Without inputs this tests, signs and uploads the workflow's own commit. Setting any
+  # Without inputs this tests, signs and uploads the workflow's own commit, and on master also
+  # sends it to the external Public Beta group. Setting any
   # of them runs only the `test` job, which has no secrets; `upload` never reads an input's value.
   workflow_dispatch:
     inputs:
@@ -288,3 +289,17 @@ jobs:
         run: |
           rm -f "$RUNNER_TEMP"/AuthKey_*.p8 || true
           security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
+
+  # Outside testers get the same build as internal ones. Only after a full upload from master or a
+  # release tag: test-only runs skip `upload`, which skips this too.
+  public-beta:
+    needs: upload
+    if: ${{ needs.upload.result == 'success' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/mobile-ios-v')) }}
+    uses: ./.github/workflows/ios-public-beta.yml
+    with:
+      build: ${{ github.run_number }}
+      action: release
+    secrets:
+      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+      ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
