@@ -1,7 +1,9 @@
-New: search inside a chat. Open a chat, tap the magnifying glass, and step through the matches. If verde on your computer is older, search covers only the messages already loaded on your phone and says so.
+New: approve a Verde Web sign-in from your phone. When a browser asks to sign in, verde shows which browser and computer it is and a code to compare, and you allow or deny it. You can also scan the browser's QR code, and see or remove browsers under Settings, Browser sign-in. This needs a newer verde on your computer. Until that is installed, you won't see it on your phone.
+
+Also new: search inside a chat. Open a chat, tap the magnifying glass, and step through the matches. If verde on your computer is older, search covers only the messages already loaded on your phone and says so.
 
 "To review" now shows only chats a person started. Chats started by companions, agents or schedules go straight to Done and don't send a notification when they finish.
 
 Typing in long chats should also feel faster, and verde tells you when updates are delayed or a reply couldn't be saved. We also fixed a freeze that could happen when you sent a message with the keyboard open.
 
-Please tell us about chats missing from "To review" or shown there by mistake, matches that are missing or wrong, search losing your place in the chat, messages skipped while you scroll, typing lag, messages that don't send or stop updating, and anything that closes the app.
+Please tell us about sign-in requests that don't appear or show the wrong browser, chats missing from "To review" or shown there by mistake, matches that are missing or wrong, search losing your place in the chat, messages skipped while you scroll, typing lag, messages that don't send or stop updating, and anything that closes the app.
