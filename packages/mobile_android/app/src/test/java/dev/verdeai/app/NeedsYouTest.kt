@@ -30,12 +30,12 @@ private fun chat(id: String, status: String = "idle", subtitle: String = "") =
 
 private fun device(id: String, runtime: String? = "rt-$id", capabilities: List<String> = STRUCTURED, online: Boolean = true,
     questions: List<ChatQuestionCard> = emptyList(), feed: QuestionFeed = QuestionFeed(loaded = true),
-    cards: List<CompanionNeedsYouCard>? = emptyList(), waiting: List<String> = emptyList(), chats: List<ThreadSummary> = emptyList(),
+    cards: List<CompanionNeedsYouCard>? = emptyList(), waiting: List<String> = emptyList(), viaAgent: Set<String> = emptySet(), chats: List<ThreadSummary> = emptyList(),
     moss: CompanionEntry = CompanionEntry("moss", "Moss", thread_id = "moss-chat", workspace_id = "home"), inbox: QuestionInbox? = null) = DeviceProjection(id, id,
     HostRow(SavedHost(id, id), HostView(id, id, null, runtime, null, if (online) "ready" else "failed", Lifecycle.foreground, "paired", "ready", capabilities,
         listOf("chat:read", "chat:write"), null, null, false, null, connection = if (online) "ready" else "reconnecting", connection_notice = !online)),
     WorkspacesView(listOf(Workspace("ws", "Shovel Builder", "/ws", true, emptyList(), chats)), false, false, null, HistoryView("", emptyList(), null, false, null)),
-    AttentionView(emptyList(), 0, false, needs = waiting.map { AttentionNeed("ws", it, AttentionKind.`needs_approval`, it, "") }),
+    AttentionView(emptyList(), 0, false, needs = waiting.map { AttentionNeed("ws", it, AttentionKind.`needs_approval`, it, "", via_agent = it in viaAgent) }),
     synced = true, companions = CompanionView(loaded = true, supported = true, can_edit = true, companions = listOf(moss), crew = CompanionCrew()),
     questions = questions, inbox = inbox, needs = cards?.let { CompanionNeedsYouView(loaded = true, cards = it) }, questionFeed = feed)
 
@@ -80,11 +80,11 @@ class NeedsYouTest {
     }
 
     @Test fun aParentThatOnlyWaitsForItsAgentIsNotASecondApproval() {
-        val chats = listOf(chat("parent", "waiting", "1 agent needs approval"), chat("child", "waiting_approval"))
-        assertEquals(listOf("rt-a/chat/ws/child"), ids(state(device("a", waiting = listOf("parent", "child"), chats = chats))))
-        // Its own approval counts, and one whose agent isn't listed still shows.
+        val chats = listOf(chat("parent", "waiting", "1 agent needs approval"), chat("child", "waiting_approval"), chat("unrelated", "waiting_approval"))
+        assertEquals(listOf("rt-a/chat/ws/child"), ids(state(device("a", waiting = listOf("parent", "child"), viaAgent = setOf("parent"), chats = chats))))
+        // Its own approval counts, and an unrelated waiting chat never hides a parent whose child isn't listed.
         assertEquals(2, needsYouCount(state(device("a", waiting = listOf("parent", "child"), chats = listOf(chats[0].copy(status = "waiting_approval"), chats[1])))))
-        assertEquals(1, needsYouCount(state(device("a", waiting = listOf("parent"), chats = chats))))
+        assertEquals(2, needsYouCount(state(device("a", waiting = listOf("parent", "unrelated"), chats = chats))))
     }
 
     @Test fun beforeTheListsLoadTheHostsOwnNumbersStandIn() {

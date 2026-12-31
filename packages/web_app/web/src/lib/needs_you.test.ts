@@ -169,11 +169,11 @@ describe('paired machines', () => {
     expect(seen.at(-1)).toBe('studio:chat.question.answer')
     await expect(remote.call('gone')('chat.question.answer', {})).rejects.toThrow('no longer connected')
 
-    // A failed read keeps the card; a lost connection too, until it is removed.
+    // A failed read keeps the card; a lost connection (gateway sends runtime_id: null) too, until it is removed.
     over = { 'chat.question.list': error({ code: 'internal' }) }
     await remote.refresh(); await settle()
     expect(remote.hosts()[0]).toMatchObject({ status: 'stale', question_cards: [{ id: 'q' }] })
-    remote.sync([connection({ ready: false })], 'local')
+    remote.sync([connection({ ready: false, runtime_id: null })], 'local')
     expect(remote.hosts()[0]).toMatchObject({ status: 'offline', question_cards: [{ id: 'q' }] })
     remote.sync([], 'local')
     expect(remote.hosts()).toEqual([])

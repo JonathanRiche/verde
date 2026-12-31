@@ -3431,6 +3431,7 @@ data class AttentionNeed(
     val `kind`: AttentionKind,
     val `title`: String,
     val `deep_link`: String,
+    val `via_agent`: Boolean = false,
 )
 
 @Serializable

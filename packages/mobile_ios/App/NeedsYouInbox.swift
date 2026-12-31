@@ -38,7 +38,7 @@ func needsYouHosts(_ browse: BrowseModel, only: String? = nil) -> [NeedsYouHost]
         let owned = Set(rows.map(\.thread_id) + crew.filter { $0.host == nil }.map(\.thread_id)).subtracting([""])
         let labels = Dictionary((state.workspaces?.items ?? []).map { ($0.workspace_id, $0.label) }, uniquingKeysWith: { a, _ in a })
         func chats(_ kind: AttentionKind) -> [NeedsYouApproval] {
-            (state.attention?.needs ?? []).filter { $0.kind == kind }.map { need in
+            (state.attention?.needs ?? []).filter { $0.kind == kind && !$0.via_agent }.map { need in
                 NeedsYouApproval(workspaceID: need.workspace_id, threadID: need.thread_id,
                                  title: need.title.isEmpty ? "Untitled chat" : need.title,
                                  workspaceLabel: need.workspace_id == companionsWorkspaceID ? "" : labels[need.workspace_id] ?? "",

@@ -42,8 +42,13 @@ function PreferencesSection(props: { companion: Companion }) {
     () => (store.connected() ? { id: props.companion.id, rev: store.companionsRevision() } : null),
     (key) => fetchDelegations(call, key.id),
   )
+  const [lastGood, setLastGood] = createSignal<Delegation[] | null>(null)
+  createEffect(() => {
+    const now = result.latest
+    if (now?.status === 'ok') setLastGood(now.value)
+  })
   const latest = () => result.latest
-  const list = () => { const now = latest(); return now?.status === 'ok' ? now.value : [] }
+  const list = () => { const now = latest(); return now?.status === 'ok' ? now.value : (lastGood() ?? []) }
   // By ID: a refresh must not close an editor or a confirmation.
   const ids = () => list().map((row) => row.id)
   return (
@@ -51,7 +56,7 @@ function PreferencesSection(props: { companion: Companion }) {
       <h2 id="companion-decisions-heading" class={HEADING}>DECIDES FOR YOU</h2>
       <Show when={latest()?.status === 'unsupported'}><p class={`text-[12.5px] text-[var(--text-muted)] ${TEXT}`}>{DELEGATIONS_UNSUPPORTED}</p></Show>
       <Show when={latest()?.status === 'error'}><p class={`text-[12.5px] text-[var(--warning)] ${TEXT}`} role="alert">Could not load what {props.companion.name} may decide.</p></Show>
-      <Show when={latest()?.status === 'ok'}>
+      <Show when={latest()?.status === 'ok' || (latest()?.status === 'error' && lastGood() !== null)}>
         <ul class="flex flex-col gap-2" aria-label={`What ${props.companion.name} decides for you`}>
           <For each={ids()} fallback={
             <li class={`text-[12.5px] text-[var(--text-muted)] ${TEXT}`}>Nothing yet. Tick “Remember for similar decisions” when you let {props.companion.name} decide a question.</li>
@@ -66,11 +71,14 @@ function PreferencesSection(props: { companion: Companion }) {
 
 function DelegationRow(props: { row: Delegation; onChanged: () => void }) {
   const [mode, setMode] = createSignal<'view' | 'edit' | 'confirm'>('view')
+  // Snapshot the row at edit start so a background refresh cannot silently
+  // replace the revision underneath unsaved edits and overwrite another device.
+  const [editBase, setEditBase] = createSignal<Delegation | null>(null)
   const [busy, setBusy] = createSignal(false)
   const [error, setError] = createSignal<string | null>(null)
   let edit: HTMLButtonElement | undefined
   let remove: HTMLButtonElement | undefined
-  const back = (button: () => HTMLButtonElement | undefined) => { setMode('view'); setError(null); queueMicrotask(() => button()?.focus()) }
+  const back = (button: () => HTMLButtonElement | undefined) => { setMode('view'); setEditBase(null); setError(null); queueMicrotask(() => button()?.focus()) }
   const run = async (action: () => Promise<unknown>, fallback: string) => {
     if (busy()) return false
     setBusy(true)
@@ -86,11 +94,11 @@ function DelegationRow(props: { row: Delegation; onChanged: () => void }) {
       props.onChanged()
     }
   }
-  const save = (patch: DelegationPatch) => run(() => saveDelegation(call, props.row, patch), 'Could not save the preference')
+  const save = (patch: DelegationPatch, base: Delegation = props.row) => run(() => saveDelegation(call, base, patch), 'Could not save the preference')
   return (
     <li class="rounded-[10px] border border-[var(--border-muted)] p-2.5 text-[12.5px]">
       <Show when={mode() !== 'edit'} fallback={
-        <DelegationEditor row={props.row} busy={busy()} onCancel={() => back(() => edit)} onSave={(patch) => void save(patch).then((ok) => { if (ok) back(() => edit) })} />
+        <DelegationEditor row={editBase() ?? props.row} busy={busy()} onCancel={() => back(() => edit)} onSave={(patch) => void save(patch, editBase() ?? props.row).then((ok) => { if (ok) back(() => edit) })} />
       }>
         <div class="flex items-center gap-2">
           <span id={`delegation-${props.row.id}`} class={`min-w-0 flex-1 font-medium break-words ${TEXT}`}>{typeLabel(props.row)}</span>
@@ -109,7 +117,7 @@ function DelegationRow(props: { row: Delegation; onChanged: () => void }) {
         </p>
         <Show when={mode() === 'confirm'} fallback={
           <div class="mt-2 flex gap-1.5">
-            <button ref={(node) => { edit = node }} type="button" class={BUTTON} disabled={busy()} aria-label={`Edit: ${typeLabel(props.row)}`} onClick={() => setMode('edit')}>Edit</button>
+            <button ref={(node) => { edit = node }} type="button" class={BUTTON} disabled={busy()} aria-label={`Edit: ${typeLabel(props.row)}`} onClick={() => { setEditBase(props.row); setMode('edit') }}>Edit</button>
             <button ref={(node) => { remove = node }} type="button" class={BUTTON} disabled={busy()} aria-label={`Revoke: ${typeLabel(props.row)}`} onClick={() => setMode('confirm')}>Revoke</button>
           </div>
         }>

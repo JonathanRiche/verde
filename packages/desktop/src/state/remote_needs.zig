@@ -109,6 +109,7 @@ pub const State = struct {
                 const profile = slot.profile_id;
                 slot.free();
                 slot.profile_id = profile;
+                self.answer.dropProfile(profile_id);
             }
             slot.runtime_id.set(said.runtime_id);
             self.revision +%= 1;
@@ -355,9 +356,10 @@ test "paired needs: a failed read keeps the cards but nothing can be answered" {
     try applyText(&state, "p", .questions, ONE);
     try state.submit(state.hosts[0].questions[0], "{}", 0);
     try testing.expect(state.answer.needsProfile("p"));
-    // Another machine under the same profile: nothing of the old one stays.
+    // Another machine under the same profile: nothing of the old one stays, including a pending answer.
     state.noteHost("p", .{ .runtime_id = "rt-new", .label = "Lightning", .online = true, .questions = true });
     try testing.expectEqual(@as(usize, 0), state.questionCount());
+    try testing.expect(!state.answer.needsProfile("p"));
 }
 
 test "paired needs: decisions show as cards only on a host without questions" {

@@ -3104,7 +3104,14 @@ export function createAppStore() {
         } catch {
           continue
         }
-        if (event.kind === 'steer') followups.observeSteer(pane, tail.turn_id, payload, event.seq)
+        if (event.kind === 'steer') {
+          const steerId = typeof payload.steer_id === 'string' ? payload.steer_id : ''
+          const isDelegationSteer = Boolean(payload.system_event) || (steerId !== '' && delegationEvent({
+            message_id: `turn:${tail.turn_id}:steer:${steerId}`,
+            body: typeof payload.body === 'string' ? payload.body : '',
+          }) !== null)
+          if (!isDelegationSteer) followups.observeSteer(pane, tail.turn_id, payload, event.seq)
+        }
         applyTailEvent(tail, event.kind, payload)
       }
       batch(() => {

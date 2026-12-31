@@ -760,3 +760,63 @@ test "push open suppresses legacy automated completed pushes while keeping human
         try eql("completed", model.kind);
     }
 }
+
+test "remote crew approvals stay off this host's needs and via_agent marks only parents with a listed waiting child" {
+    var f = try Fixture.init(&.{"chat:read"});
+    defer f.deinit();
+    {
+        var tx = try h.Transaction.init(&f.host);
+        defer tx.deinit();
+        tx.state.sync.snapshot = try h.parse(tx.allocator(), try h.encode(f.a(), .{
+            .snapshot = .{ .workspaces = .{.{ .workspace_id = "ws", .label = "Repo", .path = "/repo", .threads = .{
+                .{ .local_thread_id = "parent_dedup", .title = "Parent dedup" },
+                .{ .local_thread_id = "child_waiting", .title = "Child waiting" },
+                .{ .local_thread_id = "parent_own", .title = "Parent own approval" },
+                .{ .local_thread_id = "parent_unlisted_child", .title = "Parent unlisted child" },
+            } }} },
+            .turns = .{
+                .{ .workspace_id = "ws", .local_thread_id = "parent_dedup", .turn_id = "u1", .status = "running", .started_at_ms = 10 },
+                .{ .workspace_id = "ws", .local_thread_id = "child_waiting", .turn_id = "u2", .status = "waiting_approval", .started_at_ms = 10 },
+                .{ .workspace_id = "ws", .local_thread_id = "parent_own", .turn_id = "u3", .status = "waiting_approval", .started_at_ms = 10 },
+                .{ .workspace_id = "ws", .local_thread_id = "parent_unlisted_child", .turn_id = "u4", .status = "running", .started_at_ms = 10 },
+            },
+        }));
+        tx.state.companion.view.crew.links = &.{
+            // Crew approval running on another machine must never appear as a local need on this host.
+            .{ .link_id = "remote-crew", .workspace_id = "ws", .local_thread_id = "crew_remote", .status = "waiting_approval", .host = .{ .runtime_id = "rt-other", .label = "Other" } },
+            // Local crew approval still counts.
+            .{ .link_id = "local-crew", .workspace_id = "ws", .local_thread_id = "crew_local", .status = "waiting_approval" },
+        };
+        tx.state.chat.orchestration = &.{
+            .{ .workspace_id = "ws", .thread_id = "parent_dedup", .view = .{ .approval_count = 1, .links = &.{
+                .{ .link_id = "a1", .workspace_id = "ws", .local_thread_id = "child_waiting", .status = "waiting_approval" },
+            } } },
+            .{ .workspace_id = "ws", .thread_id = "parent_own", .view = .{ .approval_count = 1, .links = &.{
+                .{ .link_id = "a2", .workspace_id = "ws", .local_thread_id = "child_waiting", .status = "waiting_approval" },
+            } } },
+            .{ .workspace_id = "ws", .thread_id = "parent_unlisted_child", .view = .{ .approval_count = 1, .links = &.{
+                .{ .link_id = "a3", .workspace_id = "ws", .local_thread_id = "child_missing", .status = "waiting_approval" },
+            } } },
+        };
+        f.a().free(try tx.commit(&f.host, f.a()));
+    }
+    const v = try attentionView(&f);
+    const needs = p.rows(p.get(v, "needs"));
+    var seen_remote = false;
+    var seen_local = false;
+    var dedup_via: ?bool = null;
+    var own_via: ?bool = null;
+    var unlisted_via: ?bool = null;
+    for (needs) |need| {
+        const tid = p.s(need, "thread_id");
+        if (h.eq(tid, "crew_remote")) seen_remote = true;
+        if (h.eq(tid, "crew_local")) seen_local = true;
+        if (h.eq(tid, "parent_dedup")) dedup_via = p.yes(p.get(need, "via_agent"));
+        if (h.eq(tid, "parent_own")) own_via = p.yes(p.get(need, "via_agent"));
+        if (h.eq(tid, "parent_unlisted_child")) unlisted_via = p.yes(p.get(need, "via_agent"));
+    }
+    try expect(!seen_remote and seen_local);
+    try expect(dedup_via == true);
+    try expect(own_via == false);
+    try expect(unlisted_via == false);
+}

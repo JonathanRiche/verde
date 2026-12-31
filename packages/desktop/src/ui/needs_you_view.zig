@@ -77,11 +77,11 @@ fn visibleHere(card: *const composer_mentions.Card) bool {
     return visibleCard(card, features.current().questions);
 }
 
-fn showInbox(row: *const companion_controller.ChatRow) bool {
+fn showInbox(state: *const runtime.AppState, row: *const companion_controller.ChatRow) bool {
     if (row.attention != .approval) return false;
-    for (composer_mentions.cards()) |*card| {
+    if (state.isCompanionEnabled()) for (composer_mentions.cards()) |*card| {
         if (card.kind == .approval and card.workspace_id.eql(row.workspace_id.slice()) and card.thread_id.eql(row.thread_id.slice())) return false;
-    }
+    };
     return true;
 }
 
@@ -94,7 +94,7 @@ pub const Owner = struct { id: []const u8, profile: ?[]const u8 = null };
 /// counts stand in for them. `owner` counts one companion of this machine.
 pub fn humanCount(state: *runtime.AppState, owner: ?[]const u8) usize {
     if (owner) |id| return ownerCount(state, .{ .id = id });
-    var count = localCount(state, null) + if (state.isCompanionEnabled()) otherChatCount(&state.companion_controller) else 0;
+    var count = localCount(state, null) + otherChatCount(state);
     const needs = &state.remote_companion_sync.needs;
     for (needs.hosts[0..needs.count], 0..) |*host, index| {
         if (needs.shown(index)) count += hostCount(state, host, null).total();
@@ -430,7 +430,7 @@ pub fn render(state: *runtime.AppState, rect: palette.Rect) void {
     const header_h = @round(theme.scaledUi(theme.ui.HEADER_H));
     const title_font = theme.scaledUi(theme.ui.FONT_TITLE);
     const cards = if (state.isCompanionEnabled()) composer_mentions.cards() else &.{};
-    const other = if (state.isCompanionEnabled()) otherChatCount(companion) else 0;
+    const other = otherChatCount(state);
     const asked = openQuestions(state);
     const total = humanCount(state, null);
     const sub_font = theme.scaledUi(theme.ui.FONT_META);
@@ -500,7 +500,7 @@ pub fn render(state: *runtime.AppState, rect: palette.Rect) void {
     if (other > 0) {
         y = groupHeader(state, column_x, y, column_w, "Other chats", other, null, body);
         for (companion.inbox[0..companion.inbox_count], 0..) |*row, index| {
-            if (!showInbox(row)) continue;
+            if (!showInbox(state, row)) continue;
             y = renderInboxRow(state, column_x, y, column_w, index, row, body);
         }
     }
@@ -590,10 +590,10 @@ fn finishBody(state: *runtime.AppState, body: palette.Rect, y: f32) void {
     text.drawMenu(state);
 }
 
-fn otherChatCount(companion: *const companion_controller) usize {
+fn otherChatCount(state: *const runtime.AppState) usize {
     var count: usize = 0;
-    for (companion.inbox[0..companion.inbox_count]) |row| {
-        if (showInbox(&row)) count += 1;
+    for (state.companion_controller.inbox[0..state.companion_controller.inbox_count]) |row| {
+        if (showInbox(state, &row)) count += 1;
     }
     return count;
 }
@@ -757,6 +757,11 @@ fn renderInboxRow(state: *runtime.AppState, x: f32, top: f32, w: f32, index: usi
 // Keep unclipped keyboard stops alive until the next frame, including
 // controls in long global lists and newly expanded Other fields.
 fn prepareStops(state: *runtime.AppState) void {
+    // Drop a stale delegation confirmation as soon as its card disappears so
+    // a later returned card never reopens with "Remember" already ticked.
+    if (view.confirm) |open| if (findCard(state, open.card) == null) {
+        view.confirm = null;
+    };
     var capacity: usize = BASE_STOPS + 4 * composer_mentions.cards().len;
     const needs = &state.remote_companion_sync.needs;
     for (needs.hosts[0..needs.count]) |*host| capacity += 5 * host.cards.len + 1;
@@ -1418,12 +1423,25 @@ pub fn delegationRowHeight() f32 {
     return theme.scaledUi(ANSWERED_ROW_H_CSS);
 }
 
-/// A committed row that shows nothing: Verde's own prompts, and a delegation
-/// whose answered card already stands in this transcript.
+/// A committed row that shows nothing: Verde's own prompts, a delegation
+/// whose answered card already stands in this transcript, and older duplicate
+/// delegation rows when the same decision was delegated more than once.
 pub fn hidesRow(state: *runtime.AppState, thread: anytype, msg: anytype) bool {
     const event = delegation_events.get(msg.message_id, msg.body) orelse return isSyntheticQuestionPrompt(msg);
     for (state.questions.history(thread.local_thread_id)) |card| {
         if (std.mem.eql(u8, card.id, event.decision_id.slice()) and answeredAnchorIndex(card, thread.messages.items) != null) return true;
+    }
+    const id = msg.message_id orelse "";
+    var seen_self = false;
+    for (thread.messages.items) |other| {
+        if (!seen_self) {
+            if (other.message_id) |oid| if (id.len > 0 and std.mem.eql(u8, oid, id)) {
+                seen_self = true;
+            };
+            continue;
+        }
+        const later = delegation_events.get(other.message_id, other.body) orelse continue;
+        if (later.decision_id.eql(event.decision_id.slice())) return true;
     }
     return false;
 }
@@ -1854,6 +1872,7 @@ fn showCompanion(state: *runtime.AppState, id: []const u8, message: ?[]const u8,
 }
 
 fn showRemoteCompanion(state: *runtime.AppState, machine: []const u8, profile: []const u8, id: []const u8) void {
+    if (!state.isCompanionEnabled()) return unavailable(state);
     for (state.companion_roster.items(), 0..) |*entry, index| {
         if (!onHost(entry, machine, profile) or !entry.id.eql(id)) continue;
         close(state);
@@ -3222,4 +3241,47 @@ test "delegation rows read as one neutral line, hide behind the settled card and
     try testing.expectEqualStrings("Juniper decided · Map size", delegationText(state, messages[0].message_id, body).?);
     try testing.expectEqualStrings("✓ Local question · Juniper decided: Large", answeredLineText(state, settled));
     if (answeredAnchorIndex(settled, thread.messages.items) != null) try testing.expect(hidesRow(state, thread, messages[0]));
+
+    // Delegating the same decision twice hides the older row while keeping the newer one.
+    const dup_base = thread.messages.items.len;
+    try thread.messages.append(testing.allocator, .{
+        .role = .system,
+        .author = try testing.allocator.dupeSentinel(u8, "System", 0),
+        .body = try testing.allocator.dupeSentinel(u8, "", 0),
+        .message_id = try testing.allocator.dupe(u8, "turn:decision-delegated:dec_dup:1:user"),
+    });
+    try thread.messages.append(testing.allocator, .{
+        .role = .system,
+        .author = try testing.allocator.dupeSentinel(u8, "System", 0),
+        .body = try testing.allocator.dupeSentinel(u8, "", 0),
+        .message_id = try testing.allocator.dupe(u8, "turn:decision-delegated:dec_dup:2:user"),
+    });
+    try testing.expect(hidesRow(state, thread, thread.messages.items[dup_base]));
+    try testing.expect(!hidesRow(state, thread, thread.messages.items[dup_base + 1]));
+}
+
+test "needs you counts and shows chat approvals when companions are disabled and clears stale confirm" {
+    var app: TestApp = undefined;
+    try app.init(.{ .companion = false });
+    defer app.deinit();
+    const state = &app.state;
+    var row: companion_controller.ChatRow = .{ .attention = .approval };
+    _ = row.workspace_id.set("ws");
+    _ = row.thread_id.set("plain-chat");
+    row.title.set("Deploy build");
+    state.companion_controller.setInbox(&.{row});
+    try testing.expectEqual(@as(usize, 1), humanCount(state, null));
+    openNeedsYouList(state);
+    defer close(state);
+    view.confirm = .{ .card = 42, .offer = 99, .remember = true };
+    render(state, TEST_WIDE);
+    try testing.expect(view.confirm == null);
+    var saw_title = false;
+    for (text.lines[0..text.line_count]) |*line| {
+        if (std.mem.indexOf(u8, line.value(), "Deploy build") != null) saw_title = true;
+    }
+    try testing.expect(saw_title);
+    // Remote companion links do not close the inbox when companions are turned off.
+    showRemoteCompanion(state, "rt-other", "ssh", "cmp_remote");
+    try testing.expect(isOpen());
 }

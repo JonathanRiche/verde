@@ -29118,7 +29118,7 @@ fn humanDecisionResponse(daemon: *Daemon, svc: *StoreService, arena: std.mem.All
         // A turn of its own, also when the companion is busy: a message that
         // joins a running turn can't carry the note.
         const key = try arena.print(delegation_event.TURN_PREFIX ++ "{s}:{d}", .{ result.card.id, now });
-        const outcome = deliverThreadPromptWithOptions(daemon, arena, svc, companions.HOME_WORKSPACE_ID, result.card.thread_id, key, delegation_event.PROMPT, note, .{ .queue = true, .steer = false }) catch ThreadPromptDelivery.deferred;
+        const outcome = deliverThreadPromptWithOptions(daemon, arena, svc, companions.HOME_WORKSPACE_ID, result.card.thread_id, key, delegation_event.PROMPT, note, .{ .queue = true, .steer = false, .honor_stop = false }) catch ThreadPromptDelivery.deferred;
         if (outcome == .deferred) {
             lockStoreService(svc);
             defer svc.mutex.unlock();

@@ -403,7 +403,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
             go()
         } else {
             val curRoute = nav.currentDestination?.route
-            if (curRoute != null && curRoute !in setOf(Routes.HOME, Routes.COMPANIONS, Routes.NEEDS_YOU, Routes.COMPANION, Routes.COMPANION_ON_HOST)) {
+            if (curRoute != null && curRoute !in setOf(Routes.HOME, Routes.COMPANIONS, Routes.COMPANION, Routes.COMPANION_ON_HOST)) {
                 val threadHost = nav.currentBackStackEntry?.arguments?.getString("host")?.takeIf { it.isNotEmpty() }
                 pendingReturnHost = threadHost ?: contentHost ?: now.active
             }

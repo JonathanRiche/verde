@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const chat_handoff = @import("../chat/handoff.zig");
+const delegation_events = @import("delegation_events.zig");
 const git_changes = @import("../daemon/git_changes.zig");
 const db_types = @import("../db/types.zig");
 const stack_config = @import("../workspace/stack.zig");
@@ -459,8 +460,9 @@ fn buildHandoffPreviewAlloc(self: anytype) ![:0]u8 {
     const project = &self.project_controller.projects.items[self.handoff_controller.project_index];
     const pane = project.workspace_layout.paneById(self.handoff_controller.source_pane_id) orelse return error.TargetPaneNotFound;
 
+    var message_views_buf: []chat_handoff.MessageView = &.{};
+    defer if (message_views_buf.len > 0) self.allocator.free(message_views_buf);
     var message_views: []chat_handoff.MessageView = &.{};
-    defer if (message_views.len > 0) self.allocator.free(message_views);
     var attachment_views: []chat_handoff.AttachmentView = &.{};
     defer if (attachment_views.len > 0) self.allocator.free(attachment_views);
     var terminal_history: ?[]u8 = null;
@@ -474,16 +476,20 @@ fn buildHandoffPreviewAlloc(self: anytype) ![:0]u8 {
     if (self.handoff_controller.source_thread_index) |thread_index| {
         if (thread_index >= project.threads.items.len) return error.ThreadNotFound;
         const thread = &project.threads.items[thread_index];
-        message_views = try self.allocator.alloc(chat_handoff.MessageView, thread.messages.items.len);
+        message_views_buf = try self.allocator.alloc(chat_handoff.MessageView, thread.messages.items.len);
         var attachment_count: usize = 0;
         for (thread.messages.items) |message| {
+            if (delegation_events.isEvent(message.message_id)) continue;
             if (message.image != null) attachment_count += 1;
             attachment_count += message.extra_images.len;
         }
         attachment_views = try self.allocator.alloc(chat_handoff.AttachmentView, attachment_count);
+        var message_count: usize = 0;
         var attachment_index: usize = 0;
-        for (thread.messages.items, 0..) |message, index| {
-            message_views[index] = .{
+        for (thread.messages.items) |message| {
+            // Delegation rows carry internal instructions for the companion, not user text.
+            if (delegation_events.isEvent(message.message_id)) continue;
+            message_views_buf[message_count] = .{
                 .role = switch (message.role) {
                     .user => .user,
                     .assistant => .assistant,
@@ -492,6 +498,7 @@ fn buildHandoffPreviewAlloc(self: anytype) ![:0]u8 {
                 .author = message.author,
                 .body = message.body,
             };
+            message_count += 1;
             if (message.image) |image| {
                 attachment_views[attachment_index] = .{ .file_name = image.file_name, .mime = image.mime, .byte_size = image.byte_size };
                 attachment_index += 1;
@@ -501,6 +508,7 @@ fn buildHandoffPreviewAlloc(self: anytype) ![:0]u8 {
                 attachment_index += 1;
             }
         }
+        message_views = message_views_buf[0..message_count];
         verde_thread_id = thread.local_thread_id;
         provider_thread_id = thread.provider_thread_id;
         title = thread.title;
@@ -620,4 +628,46 @@ test "a handoff starts no program that the repository names" {
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, ".git/ran", .{}));
     // Nor is a folder without a repository a failure.
     try std.testing.expect((try collectHandoffGitContextAlloc(struct { allocator: std.mem.Allocator }{ .allocator = arena }, "/")).len != 0);
+}
+
+test "handoff omits delegation rows so internal instructions never leak as user messages" {
+    const allocator = std.testing.allocator;
+    const storage_mod = @import("storage.zig");
+    const app_config = @import("../app/config.zig");
+    const AppState = @import("../state.zig").AppState;
+    const Project = @import("../state.zig").Project;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try AppState.init(allocator, &storage, app_config.AppConfig{}, .{ .gl_texture_uploads_enabled = false, .browser_textures_enabled = false });
+    defer {
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+    if (state.project_controller.projects.items.len == 0) try state.project_controller.projects.append(allocator, try Project.init(allocator, "ws", "Fixture", path_buf[0..path_len], 0));
+    const project = state.currentProject();
+    const thread = state.currentThreadMutable();
+    try thread.messages.append(allocator, .{
+        .role = .user,
+        .author = try allocator.dupeSentinel(u8, "You", 0),
+        .body = try allocator.dupeSentinel(u8, "The user asked you to decide dec_secret via resolve_decision", 0),
+        .message_id = try allocator.dupe(u8, "turn:decision-delegated:dec_secret:123:user"),
+    });
+    try thread.messages.append(allocator, .{
+        .role = .user,
+        .author = try allocator.dupeSentinel(u8, "You", 0),
+        .body = try allocator.dupeSentinel(u8, "Keep the blue theme", 0),
+        .message_id = try allocator.dupe(u8, "human-msg-1"),
+    });
+    state.handoff_controller.project_index = state.project_controller.selected_index;
+    state.handoff_controller.source_pane_id = project.workspace_layout.panes.items[0].id;
+    state.handoff_controller.source_thread_index = project.selected_thread_index;
+    const preview = try buildHandoffPreviewAlloc(&state);
+    defer allocator.free(preview);
+    try std.testing.expect(std.mem.indexOf(u8, preview, "Keep the blue theme") != null);
+    try std.testing.expect(std.mem.indexOf(u8, preview, "dec_secret") == null);
+    try std.testing.expect(std.mem.indexOf(u8, preview, "resolve_decision") == null);
 }

@@ -338,6 +338,13 @@ internal class AllDevicesModel(
                     op.state == "succeeded" -> null
                     else -> companionError(op.error)
                 }
+                if (error == null) {
+                    update(hostId) { prev ->
+                        val needs = prev.needs ?: return@update prev
+                        val remaining = needs.cards.filterNot { it == card }
+                        if (remaining.size == needs.cards.size) prev else prev.copy(needs = needs.copy(cards = remaining))
+                    }
+                }
                 refreshNeeds(hostId, core)
             } catch (e: CancellationException) { throw e } catch (_: Exception) {
             } finally {
@@ -383,8 +390,13 @@ internal class AllDevicesModel(
         }
     }
 
-    /** Retry for one device: skips its backoff and re-reads its snapshot; other devices are untouched. */
-    fun retry(id: String) = hosts.retry(id)
+    /** Retry for one device: skips its backoff and re-reads its snapshot and needs list; other devices are untouched. */
+    fun retry(id: String) {
+        hosts.retry(id)
+        val ready = state.value.devices.find { it.hostId == id }?.view?.let { it.phase == "ready" && it.auth_state == "paired" } == true
+        val core = hosts.core(id)
+        if (ready && core != null) scope.launch { refreshNeeds(id, core) }
+    }
 
     override fun onCleared() { scope.cancel() }
 }

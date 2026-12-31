@@ -61,6 +61,10 @@ interface Entry { connection: ChatConnection; host: NeedsHost; reading: Promise<
 /// Keeps one `NeedsHost` per paired machine. `changed` runs after every update.
 export function createRemoteHosts(rpc: HostRpc, changed: () => void) {
   const entries = new Map<string, Entry>()
+  // Remember the last known runtime_id for each profile_id: the gateway sends
+  // `runtime_id: null` while a paired host is disconnected, and we keep its
+  // cards marked offline/stale until the profile itself is removed.
+  const profileRuntime = new Map<string, string>()
   const usable = (connection: ChatConnection) => connection.ready && Boolean(connection.runtime_id)
 
   const read = (runtime_id: string): Promise<void> => {
@@ -92,9 +96,14 @@ export function createRemoteHosts(rpc: HostRpc, changed: () => void) {
   /// removed connection takes its cards with it.
   const sync = (connections: readonly ChatConnection[], local_runtime_id: string) => {
     if (!local_runtime_id) return
+    const presentProfiles = new Set(connections.map((c) => c.profile_id))
+    for (const profile of [...profileRuntime.keys()]) {
+      if (!presentProfiles.has(profile)) profileRuntime.delete(profile)
+    }
     const wanted = new Map<string, ChatConnection>()
     for (const connection of connections) {
-      const id = connection.runtime_id
+      if (connection.runtime_id) profileRuntime.set(connection.profile_id, connection.runtime_id)
+      const id = connection.runtime_id ?? profileRuntime.get(connection.profile_id) ?? null
       if (!id || id === local_runtime_id) continue
       if (!wanted.has(id) || (!usable(wanted.get(id)!) && usable(connection))) wanted.set(id, connection)
     }

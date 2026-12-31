@@ -317,6 +317,9 @@ pub fn refreshHits(state: *runtime.AppState, width: f32, height: f32) void {
     if (!state.isCompanionEnabled()) {
         if (state.live_voice.engine != null) state.live_voice.stop(state);
         state.reconcileCompanionAvailability();
+        // Approvals in ordinary chats still belong in the always-visible
+        // Needs-you count and inbox when companions are turned off.
+        state.syncCompanionInbox();
         // Still collects answers: a paired host's one request slot stays
         // taken until they are.
         skills_panel.tick(state, false);

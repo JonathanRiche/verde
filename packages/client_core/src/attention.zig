@@ -48,7 +48,9 @@ pub const State = struct {
 /// `attention` selector item; `kind` is the attention kind.
 pub const Item = struct { workspace_id: []const u8, thread_id: []const u8, turn_id: ?[]const u8, kind: Kind, status: Status, since_ms: i64, title: []const u8, deep_link: []const u8 };
 /// Provider approvals appear here. Human input comes from chat.question.list.
-pub const Need = struct { workspace_id: []const u8, thread_id: []const u8, kind: Kind, title: []const u8, deep_link: []const u8 };
+/// `via_agent` is true only when this chat has no approval of its own and one
+/// of its own waiting-approval child agents is also listed in `needs`.
+pub const Need = struct { workspace_id: []const u8, thread_id: []const u8, kind: Kind, title: []const u8, deep_link: []const u8, via_agent: bool = false };
 /// A chat's single state, by fixed precedence needs_you > running > failed > unread > idle:
 /// `needs_you` its turn waits for an approval (also via the companion crew); `running` a
 /// live turn; `failed` its latest turn failed and this device has not opened it since; `unread` it
@@ -473,18 +475,19 @@ pub fn view(a: A, state: *const h.State) E!View {
 }
 
 /// The one chat classifier every list, badge and row uses (see `ChatState`). `kind` is why a
-/// `needs_you` chat waits for approval.
-pub fn classify(state: *const h.State, ws: []const u8, thread_id: []const u8) struct { state: ChatState, kind: ?Kind = null, status: []const u8 = "" } {
+/// `needs_you` chat waits for approval. `via_agent` is true when `.needs_you` came only from a
+/// linked child agent waiting for approval, not from the chat itself.
+pub fn classify(state: *const h.State, ws: []const u8, thread_id: []const u8) struct { state: ChatState, kind: ?Kind = null, status: []const u8 = "", via_agent: bool = false } {
     const turn = current(state, ws, thread_id);
     const entry = if (find(state.attention.entries, ws, thread_id)) |i| visibleKind(state, state.attention.entries[i]) else null;
     if (turn.approval or eq(turn.status, "waiting_approval")) return .{ .state = .needs_you, .kind = .needs_approval, .status = turn.status };
     if (entry == .needs_approval) return .{ .state = .needs_you, .kind = entry, .status = turn.status };
     for (state.companion.view.crew.links) |link| {
-        if (link.hidden or !eq(link.workspace_id, ws) or !eq(link.local_thread_id, thread_id)) continue;
+        if (link.hidden or link.host != null or !eq(link.workspace_id, ws) or !eq(link.local_thread_id, thread_id)) continue;
         if (eq(link.status, "waiting_approval")) return .{ .state = .needs_you, .kind = .needs_approval, .status = turn.status };
     }
     const agents = @import("orchestration.zig").view(state, ws, thread_id);
-    if (agents.approval_count > 0) return .{ .state = .needs_you, .kind = .needs_approval, .status = turn.status };
+    if (agents.approval_count > 0) return .{ .state = .needs_you, .kind = .needs_approval, .status = turn.status, .via_agent = true };
     if (agents.waiting_count > 0) return .{ .state = .running, .status = turn.status };
     if (turn.status.len > 0 and activeStatus(turn.status)) return .{ .state = .running, .status = turn.status };
     if (entry == .failed) return .{ .state = .failed, .status = turn.status };
@@ -506,6 +509,16 @@ fn recentFirst(_: void, l: Chat, r: Chat) bool {
     const order = std.mem.order(u8, l.workspace_id, r.workspace_id);
     return if (order == .eq) std.mem.lessThan(u8, l.thread_id, r.thread_id) else order == .lt;
 }
+fn hasListedWaitingAgent(state: *const h.State, needs: []const Need, ws: []const u8, thread_id: []const u8) bool {
+    const agents = @import("orchestration.zig").view(state, ws, thread_id);
+    for (agents.links) |link| {
+        if (link.hidden or link.host != null) continue;
+        if (!eq(link.status, "waiting_approval")) continue;
+        if (eq(link.workspace_id, ws) and eq(link.local_thread_id, thread_id)) continue;
+        if (listedNeed(needs, link.workspace_id, link.local_thread_id)) return true;
+    }
+    return false;
+}
 fn classifyAll(a: A, state: *const h.State, out: *View) E!void {
     var needs: std.ArrayList(Need) = .empty;
     var running: std.ArrayList(Chat) = .empty;
@@ -513,9 +526,9 @@ fn classifyAll(a: A, state: *const h.State, out: *View) E!void {
     var unread: std.ArrayList(Chat) = .empty;
     var recent: std.ArrayList(Chat) = .empty;
     const Add = struct {
-        fn need(al: A, s: *const h.State, list: *std.ArrayList(Need), ws: []const u8, thread_id: []const u8, kind: Kind, title: []const u8) E!void {
+        fn need(al: A, s: *const h.State, list: *std.ArrayList(Need), ws: []const u8, thread_id: []const u8, kind: Kind, title: []const u8, via_agent: bool) E!void {
             if (ws.len == 0 or thread_id.len == 0 or listedNeed(list.items, ws, thread_id)) return;
-            try list.append(al, .{ .workspace_id = ws, .thread_id = thread_id, .kind = kind, .title = if (title.len > 0) title else "Chat", .deep_link = try push.deepLink(al, s.config.host_id, ws, thread_id) });
+            try list.append(al, .{ .workspace_id = ws, .thread_id = thread_id, .kind = kind, .title = if (title.len > 0) title else "Chat", .deep_link = try push.deepLink(al, s.config.host_id, ws, thread_id), .via_agent = via_agent });
         }
         fn chat(al: A, s: *const h.State, list: *std.ArrayList(Chat), ws: []const u8, thread_id: []const u8, st: ChatState, status: []const u8, title: []const u8, at: ?i64, human_initiated: bool) E!void {
             if (ws.len == 0 or thread_id.len == 0 or listedChat(list.items, ws, thread_id)) return;
@@ -535,7 +548,7 @@ fn classifyAll(a: A, state: *const h.State, out: *View) E!void {
             const human = p.isHumanInitiated(wid, thread_id, p.boolOpt(p.get(t, "human_initiated")));
             const c = classify(state, wid, thread_id);
             switch (c.state) {
-                .needs_you => try Add.need(a, state, &needs, wid, thread_id, c.kind.?, title),
+                .needs_you => try Add.need(a, state, &needs, wid, thread_id, c.kind.?, title, c.via_agent),
                 .running => try Add.chat(a, state, &running, wid, thread_id, .running, c.status, title, at, human),
                 .failed => try Add.chat(a, state, &failed, wid, thread_id, .failed, c.status, title, at, human),
                 .unread, .idle => {
@@ -555,15 +568,19 @@ fn classifyAll(a: A, state: *const h.State, out: *View) E!void {
         const human = threadHumanInitiated(state, e.workspace_id, e.thread_id);
         switch (kind) {
             .blocked => continue,
-            .needs_approval => try Add.need(a, state, &needs, e.workspace_id, e.thread_id, kind, title),
+            .needs_approval => try Add.need(a, state, &needs, e.workspace_id, e.thread_id, kind, title, false),
             .failed => try Add.chat(a, state, &failed, e.workspace_id, e.thread_id, .failed, "", title, null, human),
             .unread => try Add.chat(a, state, &unread, e.workspace_id, e.thread_id, .unread, "", title, null, human),
         }
     }
     for (state.companion.view.crew.links) |link| {
-        if (link.hidden or listedThread(state, link.workspace_id, link.local_thread_id)) continue;
+        if (link.hidden or link.host != null or listedThread(state, link.workspace_id, link.local_thread_id)) continue;
         if (!eq(link.status, "waiting_approval")) continue;
-        try Add.need(a, state, &needs, link.workspace_id, link.local_thread_id, .needs_approval, link.title);
+        try Add.need(a, state, &needs, link.workspace_id, link.local_thread_id, .needs_approval, link.title, false);
+    }
+    for (needs.items) |*need| {
+        if (!need.via_agent) continue;
+        need.via_agent = hasListedWaitingAgent(state, needs.items, need.workspace_id, need.thread_id);
     }
     std.mem.sort(Chat, recent.items, {}, recentFirst);
     out.needs = needs.items;

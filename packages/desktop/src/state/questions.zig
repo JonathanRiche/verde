@@ -413,7 +413,10 @@ pub const State = struct {
         const changed = self.cue.retain(state, Shown.keep);
         var buf: [320]u8 = undefined;
         const line = self.cue.takeAnnouncement(&buf) orelse return changed;
-        @import("../app/notifier.zig").notifyAgent(state.allocator, "Verde needs you", line, null, .waiting);
+        // Keep system notifications generic when Verde is not focused so
+        // companion names and question titles never leak to lock/background banners.
+        const body = if (state.window_input_focus) line else "Open Verde to answer.";
+        @import("../app/notifier.zig").notifyAgent(state.allocator, "Verde needs you", body, null, .waiting);
         return true;
     }
 

@@ -40,10 +40,23 @@ const MAX_LINES: usize = 24;
 
 pub const Control = enum(u8) { toggle, rename, delete, cancel, save, more, retry, open_chat };
 
-/// `decision_control` hit index: the control and its item (a preference or a
-/// log entry).
+/// `decision_control` hit index: the control and its item (a preference ID
+/// tag, or a log entry index for `.open_chat`/`.more`/`.retry`).
 pub fn code(control: Control, item: usize) usize {
     return item * 16 + @backingInt(control);
+}
+
+fn prefTag(id: []const u8) usize {
+    return @as(usize, @truncate(std.hash.Wyhash.hash(0xDE1E_9A7E, id) >> 4));
+}
+
+fn prefCode(control: Control, id: []const u8) usize {
+    return code(control, prefTag(id));
+}
+
+fn findByTag(tag: usize) ?*const store.Preference {
+    for (store.preferences()) |*item| if (prefTag(item.id.slice()) == tag) return item;
+    return null;
 }
 
 fn decode(index: usize) ?struct { control: Control, item: usize } {
@@ -64,6 +77,7 @@ var editing: store.Id = .{};
 var field: text_edit.Field = .{ .max_bytes = store.MAX_LABEL_BYTES };
 var field_focused: bool = false;
 var field_dragging: bool = false;
+var saving_edit: bool = false;
 
 /// Clears everything (tests).
 pub fn reset(allocator: std.mem.Allocator) void {
@@ -79,6 +93,7 @@ fn closeField() void {
     editing = .{};
     field_focused = false;
     field_dragging = false;
+    saving_edit = false;
     field.clear();
 }
 
@@ -94,11 +109,23 @@ pub fn tick(state: *runtime.AppState, shown: bool) void {
         selection.reset();
     }
     if (!shown) blurField();
-    if (store.tick(.{
+    const changed = store.tick(.{
         .pref_path = if (@import("builtin").is_test) "" else state.storage.pref_path,
         .service = state.runtime_service,
         .now_ms = platform_runtime.unixTimestampMs(),
-    }, wanted, shown)) state.markDirty();
+    }, wanted, shown);
+    // Keep the rename field open with the typed text when the daemon refuses a rename.
+    if (saving_edit and store.changing() == null) {
+        saving_edit = false;
+        if (store.changeError().len == 0) {
+            closeField();
+        } else if (shown and !editing.isEmpty()) {
+            focusField(state);
+        }
+        state.markDirty();
+    } else if (changed) {
+        state.markDirty();
+    }
 }
 
 pub fn beginFrame() void {
@@ -224,7 +251,7 @@ fn build(state: *runtime.AppState, body: palette.Rect) []const Element {
         b.note(draw.frameText(state, "Nothing remembered yet. When you let {s} decide a question, you can tick \u{201C}Remember for similar decisions\u{201D}, and it lands here.", .{name}), .muted);
     } else {
         b.note(draw.frameText(state, "{s} decides these itself instead of asking you. They never cover approvals or anything you must allow.", .{name}), .muted);
-        for (list, 0..) |*item, index| preferenceCard(&b, item, index);
+        for (list) |*item| preferenceCard(&b, item);
     }
     b.y += (SECTION_GAP - GAP) * b.s;
 
@@ -246,7 +273,7 @@ fn build(state: *runtime.AppState, body: palette.Rect) []const Element {
     return b.list.items;
 }
 
-fn preferenceCard(b: *Builder, item: *const store.Preference, index: usize) void {
+fn preferenceCard(b: *Builder, item: *const store.Preference) void {
     const card = b.openCard();
     const x = b.x + PAD * b.s;
     const w = b.w - PAD * 2.0 * b.s;
@@ -261,16 +288,18 @@ fn preferenceCard(b: *Builder, item: *const store.Preference, index: usize) void
     const when = draw.ago(b.state, item.updated_at_ms);
     b.meta(x, w, draw.frameText(b.state, "{s}{s}{s}", .{ item.decision_type.slice(), if (when.len > 0) " · changed " else "", when }));
     b.y += 6.0 * b.s;
-    if (renaming) {
-        const next = b.button(x, "Save", .primary, code(.save, index));
-        _ = b.button(next, "Cancel", .normal, code(.cancel, index));
+    if (renaming and saving_edit) {
+        b.meta(x, w, "Saving…");
+    } else if (renaming) {
+        const next = b.button(x, "Save", .primary, prefCode(.save, item.id.slice()));
+        _ = b.button(next, "Cancel", .normal, prefCode(.cancel, item.id.slice()));
         b.y += BUTTON_H * b.s;
     } else if (if (store.changing()) |id| item.id.eql(id) else false) {
         b.meta(x, w, "Saving…");
     } else {
-        var next = b.button(x, if (item.enabled) "Turn off" else "Turn on", if (item.enabled) .normal else .accent, code(.toggle, index));
-        next = b.button(next, "Rename", .normal, code(.rename, index));
-        _ = b.button(next, if (confirm_delete.eql(item.id.slice())) "Delete?" else "Delete", .danger, code(.delete, index));
+        var next = b.button(x, if (item.enabled) "Turn off" else "Turn on", if (item.enabled) .normal else .accent, prefCode(.toggle, item.id.slice()));
+        next = b.button(next, "Rename", .normal, prefCode(.rename, item.id.slice()));
+        _ = b.button(next, if (confirm_delete.eql(item.id.slice())) "Delete?" else "Delete", .danger, prefCode(.delete, item.id.slice()));
         b.y += BUTTON_H * b.s;
     }
     b.closeCard(card);
@@ -430,12 +459,12 @@ pub fn activate(state: *runtime.AppState, action: controller.HitAction, index: u
             state.selectThreadForProject(chat.project_index, chat.thread_index);
         },
         .toggle, .rename, .delete => {
-            if (hit.item >= store.preferences().len) return;
-            const item = &store.preferences()[hit.item];
+            const item = findByTag(hit.item) orelse return;
             switch (hit.control) {
                 .toggle => submitted(state, store.update(item, item.title(), !item.enabled)),
                 .rename => {
                     editing = item.id;
+                    saving_edit = false;
                     field.setText(state.allocator, item.title()) catch {};
                     field.moveTo(field.value().len, false);
                     focusField(state);
@@ -459,8 +488,10 @@ fn save(state: *runtime.AppState) void {
     const item = store.find(editing.slice()) orelse return closeField();
     const label = std.mem.trim(u8, field.value(), " ");
     if (label.len == 0) return;
-    if (!std.mem.eql(u8, label, item.title()) and !store.update(item, label, item.enabled)) return submitted(state, false);
-    closeField();
+    if (std.mem.eql(u8, label, item.title())) return closeField();
+    if (!store.update(item, label, item.enabled)) return submitted(state, false);
+    saving_edit = true;
+    field_focused = false;
 }
 
 fn focusField(state: *runtime.AppState) void {
@@ -657,22 +688,31 @@ test "Decisions tab: preferences first, each change is asked for once, the log h
     try testing.expectEqual(@as(usize, 4), said);
 
     // Delete asks first; Escape takes the question back.
-    activate(&state, .decision_control, code(.delete, 0));
+    activate(&state, .decision_control, prefCode(.delete, "dlg_1"));
     try testing.expect(store.changing() == null and escape(&state) and !escape(&state));
-    activate(&state, .decision_control, code(.delete, 0));
-    activate(&state, .decision_control, code(.delete, 0));
+    activate(&state, .decision_control, prefCode(.delete, "dlg_1"));
+    activate(&state, .decision_control, prefCode(.delete, "dlg_1"));
     try testing.expectEqualStrings("dlg_1", store.changing().?);
     tick(&state, true);
     store.deliver("{\"result\":{\"deleted\":true}}");
     try testing.expectEqual(@as(usize, 1), store.preferences().len);
 
-    // Rename by keyboard: type, then Enter saves the name and nothing else.
-    activate(&state, .decision_control, code(.rename, 0));
+    // Rename by keyboard: a refused rename keeps the typed text open; success closes it.
+    activate(&state, .decision_control, prefCode(.rename, "dlg_2"));
     try testing.expect(wantsTextInput(&state) and handleTextInput(&state, "!"));
     try testing.expect(handleKeyDown(&state, &.{ .key = .@"return", .down = true }));
     try testing.expect(!wantsTextInput(&state));
     tick(&state, true);
     try testing.expect(std.mem.indexOf(u8, store.lastRequest().?.params_json, "\"decision_type\":\"names\",\"label\":\"Names!\",\"enabled\":false,\"revision\":2") != null);
+    store.deliver("{\"error\":{\"code\":\"conflict\",\"message\":\"changed\"}}");
+    tick(&state, true);
+    try testing.expect(wantsTextInput(&state));
+    try testing.expectEqualStrings("Names!", field.value());
+    try testing.expect(handleKeyDown(&state, &.{ .key = .@"return", .down = true }));
+    tick(&state, true);
+    store.deliver("{\"result\":{\"item\":{\"id\":\"dlg_2\",\"workspace_id\":\"w\",\"decision_type\":\"names\",\"label\":\"Names!\",\"enabled\":false,\"revision\":3}}}");
+    tick(&state, true);
+    try testing.expect(!wantsTextInput(&state));
 
     // An older background service says what to do instead.
     _ = daemon_features.publish(.{ .known = true, .store = true });

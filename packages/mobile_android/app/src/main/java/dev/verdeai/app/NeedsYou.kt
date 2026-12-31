@@ -81,7 +81,7 @@ internal fun needsYouItems(state: DevicesState): List<NeedsYouItem> {
         val listed = needsListed(d)
         val questionsListed = d.questionFeed.loaded || d.questions.isNotEmpty() || !d.view.supportsQuestions()
         val own = if (listed) emptySet() else companionChats(d)
-        d.attention?.needs.orEmpty().filter { it.kind == AttentionKind.`needs_approval` && !waitsThroughChild(d, it) }.forEach { need ->
+        d.attention?.needs.orEmpty().filter { it.kind == AttentionKind.`needs_approval` && !it.via_agent }.forEach { need ->
             val chat = need.workspace_id to need.thread_id
             // Until its cards load, a companion's number already includes its own and its crew's approvals.
             if (Triple(canonicalHostIdOf(d), need.workspace_id, need.thread_id) !in carded && chat !in own) add(NeedsYouItem.Approval(d, need, offline))
@@ -104,14 +104,6 @@ private fun needsListed(d: DeviceProjection) = d.needs?.loaded == true && d.need
 private fun companionChats(d: DeviceProjection): Set<Pair<String, String>> =
     d.companions?.companions.orEmpty().filter { it.thread_id.isNotEmpty() }.map { it.workspace_id to it.thread_id }.toSet() +
         d.crewIndex?.crew.orEmpty().filter { it.host == null }.map { it.workspace_id to it.thread_id }
-
-/** A chat listed only because one of its agents waits, when that agent is listed too: one approval, not two. */
-private fun waitsThroughChild(d: DeviceProjection, need: AttentionNeed): Boolean {
-    fun chat(n: AttentionNeed) = d.workspaces?.items.orEmpty().firstOrNull { it.workspace_id == n.workspace_id }?.threads?.firstOrNull { it.thread_id == n.thread_id }
-    val own = chat(need) ?: return false
-    if (own.status == "waiting_approval" || own.orchestration_subtitle.isBlank()) return false
-    return d.attention?.needs.orEmpty().any { other -> other !== need && chat(other)?.let { it.status == "waiting_approval" } != false }
-}
 
 /** Computers that answer but haven't read their lists yet, so an empty inbox can say so. */
 internal fun needsYouLoading(state: DevicesState): List<DeviceProjection> = needsYouDevices(state).filter { d ->

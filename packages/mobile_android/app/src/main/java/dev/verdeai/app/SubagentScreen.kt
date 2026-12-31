@@ -171,7 +171,10 @@ internal fun SubagentScreen(
                     Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                 }
             },
-            actions = { ChatFindButton(openFind, enabled = view?.found == true) },
+            actions = {
+                ChatFindButton(openFind, enabled = view?.found == true)
+                LocalNeedsYou.current?.let { NeedsYouButton(it) }
+            },
             title = {
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(

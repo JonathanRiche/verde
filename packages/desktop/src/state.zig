@@ -15552,7 +15552,11 @@ pub const AppState = struct {
     }
 
     pub fn syncCompanionProjection(self: *AppState) void {
-        if (self.project_controller.projects.items.len == 0) return self.resetCompanionNoThreadPresentation();
+        if (self.project_controller.projects.items.len == 0) {
+            // Paired hosts' questions still need polling even when no local workspace is open.
+            if (self.runtime_service) |service| _ = self.remote_companion_sync.poll(self.allocator, service, &self.companion_roster, unixTimestampMs());
+            return self.resetCompanionNoThreadPresentation();
+        }
         self.ensureCompanionRoster();
         self.resolveCompanionHomes();
         self.reconcileCompanionMainViewIdentity();
@@ -15688,6 +15692,8 @@ pub const AppState = struct {
         const messages = thread.messages.items;
         fold.int(crew_exchange.layoutHash(thread));
         fold.int(crew_exchanges.currentRevision());
+        fold.int(self.questions.revision);
+        fold.int(@import("state/delegation_events.zig").currentRevision());
         fold.int(self.expanded_cards_revision);
         fold.int(messages.len);
         for (messages, 0..) |message, index| {
@@ -16177,7 +16183,7 @@ pub const AppState = struct {
 
     /// Every chat on the machine that is waiting on the user, so the
     /// companion can surface it no matter which workspace is on screen.
-    fn syncCompanionInbox(self: *AppState) void {
+    pub fn syncCompanionInbox(self: *AppState) void {
         var rows: [companion_controller.MAX_INBOX]companion_controller.ChatRow = undefined;
         var count: usize = 0;
         for (self.project_controller.projects.items) |*project| {

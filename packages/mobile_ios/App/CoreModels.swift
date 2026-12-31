@@ -14019,6 +14019,7 @@ struct AttentionNeed: Codable {
     var `kind`: AttentionKind
     var `title`: String
     var `deep_link`: String
+    var `via_agent`: Bool = false
 }
 
 extension AttentionNeed {
@@ -14028,6 +14029,7 @@ extension AttentionNeed {
         case `kind`
         case `title`
         case `deep_link`
+        case `via_agent`
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -14036,6 +14038,9 @@ extension AttentionNeed {
         self.`kind` = try c.decode(AttentionKind.self, forKey: .`kind`)
         self.`title` = try c.decode(String.self, forKey: .`title`)
         self.`deep_link` = try c.decode(String.self, forKey: .`deep_link`)
+        if !c.contains(.`via_agent`) { self.`via_agent` = false } else {
+        self.`via_agent` = try c.decode(Bool.self, forKey: .`via_agent`)
+        }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -14044,6 +14049,7 @@ extension AttentionNeed {
         try c.encode(self.`kind`, forKey: .`kind`)
         try c.encode(self.`title`, forKey: .`title`)
         try c.encode(self.`deep_link`, forKey: .`deep_link`)
+        try c.encode(self.`via_agent`, forKey: .`via_agent`)
     }
 }
 
