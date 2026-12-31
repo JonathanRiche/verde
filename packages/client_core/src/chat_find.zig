@@ -76,14 +76,16 @@ pub fn change(tx: *h.Transaction, t: *chat.Thread, tag: []const u8, event: std.j
         t.find.anchor = .{ .message_id = projected.hits[i].message_id, .occurrence = occurrence };
         t.find.reveal = true;
     } else {
+        const was_refused = t.find.refused;
         try close(tx, t);
         if (eq(tag, "chat_find_query")) {
             t.find.active = true;
+            t.find.refused = was_refused;
             t.find.query = std.mem.trim(u8, p.s(event, "query"), " \t\r\n");
             t.find.case_sensitive = p.yes(p.get(event, "case_sensitive"));
             t.find.include_tools = p.yes(p.get(event, "include_tools"));
             t.find.needs_search = validQuery(t.find.query);
-            t.find.reveal = t.find.needs_search;
+            t.find.reveal = !was_refused and t.find.needs_search;
         }
     }
     tx.changed = true;
@@ -97,6 +99,22 @@ pub fn close(tx: *h.Transaction, t: *chat.Thread) h.ApiError!void {
     if (t.find.request) |id| try tx.cancelRpc(id);
     if (t.find.debouncing) try tx.cancelTimer(try purpose(tx.allocator(), t));
     t.find = .{};
+    tx.changed = true;
+}
+
+/// Clears cached search hits and suppresses local matches after an access denial
+/// on either `chat.message.search` or a centered history reveal.
+pub fn refuse(tx: *h.Transaction, t: *chat.Thread) h.ApiError!void {
+    if (t.find.request) |id| try tx.cancelRpc(id);
+    if (t.find.debouncing) try tx.cancelTimer(try purpose(tx.allocator(), t));
+    t.find.request = null;
+    t.find.debouncing = false;
+    t.find.needs_search = false;
+    t.find.next_cursor = null;
+    t.find.remote = null;
+    t.find.anchor = null;
+    t.find.reveal = false;
+    t.find.refused = true;
     tx.changed = true;
 }
 
@@ -155,8 +173,7 @@ pub fn receive(tx: *h.Transaction, result: rpc.Result) h.ApiError!bool {
                 t.find.remote = null;
             } else {
                 // A refusal cannot grant access to search data.
-                t.find.refused = true;
-                t.find.remote = null;
+                try refuse(tx, t);
             }
             return true;
         }

@@ -1,6 +1,6 @@
 import { Show, batch, createContext, createEffect, createMemo, createSignal, on, onCleanup, untrack, useContext } from 'solid-js'
 import type { Accessor } from 'solid-js'
-import { createSearchRequest, loadedHits, matchOrdinal, mergeSearchHits, searchQuery, stepMatch, visibleSearchMessage } from '../lib/chat_find'
+import { SearchAccessDeniedError, createSearchRequest, loadedHits, matchOrdinal, mergeSearchHits, searchQuery, stepMatch, visibleSearchMessage } from '../lib/chat_find'
 import type { FindPosition, SearchHit, SearchOptions, SearchResult } from '../lib/chat_find'
 import { applyHighlights, textRanges } from '../lib/dom_highlight'
 import { store } from '../lib/store'
@@ -41,6 +41,7 @@ export function createChatFind(config: {
   const [open, setOpen] = createSignal(false)
   const [options, setOptions] = createSignal(DEFAULT_OPTIONS)
   const [durable, setDurable] = createSignal<SearchResult | null>(null)
+  const [refused, setRefused] = createSignal(false)
   const [loading, setLoading] = createSignal(false)
   const [notice, setNotice] = createSignal('')
   const [wrapped, setWrapped] = createSignal('')
@@ -54,11 +55,32 @@ export function createChatFind(config: {
   let manual = false
   let startNearViewport = false
 
-  const request = createSearchRequest((result, failed) => batch(() => {
-    setLoading(false)
-    setDurable(result)
-    setNotice(result ? '' : failed ? 'History search unavailable. Showing loaded messages.' : 'Searching loaded messages only.')
-  }))
+  const denySearch = () => {
+    request.cancel()
+    navigation++
+    scrollTarget = undefined
+    clearPaint?.()
+    clearPaint = undefined
+    batch(() => {
+      setRefused(true)
+      setLoading(false)
+      setDurable(null)
+      setActive(undefined)
+      setDomCounts(new Map())
+      setWrapped('')
+      setNotice('Search is not available for this chat.')
+    })
+  }
+
+  const request = createSearchRequest((result, failed, denied) => {
+    if (denied) { denySearch(); return }
+    batch(() => {
+      setLoading(false)
+      if (result) setRefused(false)
+      setDurable(result)
+      setNotice(result ? '' : failed ? 'History search unavailable. Showing loaded messages.' : 'Searching loaded messages only.')
+    })
+  })
   const identity = createMemo(() => {
     const pane = config.pane()
     return pane ? store.transcriptIdentity(pane) : ''
@@ -86,11 +108,13 @@ export function createChatFind(config: {
     search()
     return new WeakMap<Message, SearchHit>()
   })
-  const local = createMemo(() => query() ? loadedHits(rows(), search(), config.bodyFor, hitCache()) : [])
-  const index = createMemo(() => mergeSearchHits(local().map(hit => ({
-    ...hit,
-    match_count: hit.match_count === 0 ? 0 : (domCounts().get(hit.message_id) ?? hit.match_count),
-  })), durable(), options().includeTools))
+  const local = createMemo(() => (query() && !refused()) ? loadedHits(rows(), search(), config.bodyFor, hitCache()) : [])
+  const index = createMemo(() => refused()
+    ? { hits: [], count: 0, capped: false }
+    : mergeSearchHits(local().map(hit => ({
+        ...hit,
+        match_count: hit.match_count === 0 ? 0 : (domCounts().get(hit.message_id) ?? hit.match_count),
+      })), durable(), options().includeTools))
   const ordinal = () => matchOrdinal(index(), active())
   const displayed = () => {
     const pane = config.pane()
@@ -108,7 +132,7 @@ export function createChatFind(config: {
     clearPaint?.()
     clearPaint = undefined
     const host = config.scroller()
-    if (!host?.isConnected || !open() || !query()) return
+    if (!host?.isConnected || !open() || !query() || refused()) return
     const selected = active()
     const known = new Map(rows().map(row => [row.message_id, row]))
     const localCounts = new Map(local().map(hit => [hit.message_id, hit.match_count]))
@@ -170,6 +194,7 @@ export function createChatFind(config: {
       setOptions(DEFAULT_OPTIONS)
       setActive(undefined)
       setDurable(null)
+      setRefused(false)
       setDomCounts(new Map())
       setLoading(false)
       setNotice('')
@@ -221,7 +246,23 @@ export function createChatFind(config: {
         store.latestTranscript(pane, false)
       } else {
         const hit = index().hits.find(row => row.message_id === position.id)
-        if (hit?.sort_index == null || !await store.jumpTranscript(pane, hit.sort_index, position.id, current)) {
+        if (hit?.sort_index == null) {
+          if (current()) {
+            scrollTarget = undefined
+            setNotice('Could not locate that message in history.')
+          }
+          return
+        }
+        let jumped = false
+        try {
+          jumped = await store.jumpTranscript(pane, hit.sort_index, position.id, current)
+        } catch (error) {
+          if (error instanceof SearchAccessDeniedError) {
+            if (current()) denySearch()
+            return
+          }
+        }
+        if (!jumped) {
           if (current()) {
             scrollTarget = undefined
             setNotice('Could not locate that message in history.')
@@ -268,7 +309,7 @@ export function createChatFind(config: {
       setDurable(null)
       setActive(undefined)
       setDomCounts(new Map())
-      setNotice(opened && options().query.trim() && !terms.query ? 'Search text is too long.' : '')
+      setNotice(refused() ? 'Search is not available for this chat.' : opened && options().query.trim() && !terms.query ? 'Search text is too long.' : '')
       setWrapped('')
     })
   }))
@@ -313,7 +354,7 @@ export function createChatFind(config: {
       void reveal(next)
     }
   }))
-  createEffect(() => { open(); query(); options(); active(); rows(); queuePaint() })
+  createEffect(() => { open(); query(); options(); active(); rows(); refused(); queuePaint() })
   onCleanup(() => close(false))
 
   const api = {

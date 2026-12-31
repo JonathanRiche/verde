@@ -193,6 +193,7 @@ const FindState = struct {
     active_occurrence: usize = 0,
     capped: bool = false,
     loaded_only: bool = false,
+    refused: bool = false,
     loading: bool = false,
 
     /// Debounce + async daemon worker tracking.
@@ -515,6 +516,7 @@ pub fn close(state: *AppState, restore_focus: bool) void {
     find.active_occurrence = 0;
     find.capped = false;
     find.loaded_only = false;
+    find.refused = false;
     find.case_sensitive = false;
     find.include_tools = false;
     find.field.clear();
@@ -569,7 +571,7 @@ pub fn activeHit() ?ActiveHitInfo {
 /// True when the given message currently matches the active search query (used
 /// to bypass Palette's static replay cache ONLY for matching rows).
 pub fn messageHasMatch(workspace_id: []const u8, thread_id: []const u8, message_id: ?[]const u8, message_index: usize) bool {
-    if (!find.open or find.target != .chat_pane) return false;
+    if (!find.open or find.refused or find.target != .chat_pane) return false;
     const query = trimmedQuery();
     if (query.len == 0) return false;
     if (!std.mem.eql(u8, find.workspaceId(), workspace_id) or !std.mem.eql(u8, find.threadId(), thread_id)) return false;
@@ -616,7 +618,7 @@ pub fn highlightForMessage(
 
 /// Returns active occurrence for a Companion sidecar activity item, or null.
 pub fn companionItemHighlight(item_index: usize) ?struct { query: []const u8, case_sensitive: bool, active_occurrence: ?usize } {
-    if (!find.open or find.target != .companion_sidecar) return null;
+    if (!find.open or find.refused or find.target != .companion_sidecar) return null;
     const query = trimmedQuery();
     if (query.len == 0) return null;
     var found_hit = false;
@@ -709,16 +711,23 @@ fn triggerSearch(state: *AppState, reset_active: bool) void {
         }
     }
 
-    runLocalScan(state, query);
+    if (!find.refused) {
+        runLocalScan(state, query);
 
-    if (reset_active) {
-        // Default landing: newest match (`N / N`).
-        find.active_occurrence = if (find.total_occurrences > 0) find.total_occurrences - 1 else 0;
-    } else if (prev_msg_id_len > 0) {
-        restoreActiveAnchor(prev_msg_id[0..prev_msg_id_len], prev_local_occ);
+        if (reset_active) {
+            // Default landing: newest match (`N / N`).
+            find.active_occurrence = if (find.total_occurrences > 0) find.total_occurrences - 1 else 0;
+        } else if (prev_msg_id_len > 0) {
+            restoreActiveAnchor(prev_msg_id[0..prev_msg_id_len], prev_local_occ);
+        }
+
+        if (find.total_occurrences > 0) scheduleActiveReveal(state);
+    } else {
+        find.hits.clearRetainingCapacity();
+        find.total_occurrences = 0;
+        find.active_occurrence = 0;
+        find.reveal_pending = false;
     }
-
-    if (find.total_occurrences > 0) scheduleActiveReveal(state);
 
     // Schedule debounced daemon full-history search for committed chat panes.
     if (find.target == .chat_pane and state.project_controller.projects.items.len > 0) {
@@ -898,7 +907,7 @@ pub fn poll(state: *AppState) bool {
         if (was_open and !find.open) return true;
 
         // Keep local hits synchronized after hydration or new streamed messages.
-        if (trimmedQuery().len > 0) {
+        if (!find.refused and trimmedQuery().len > 0) {
             if (find.target == .companion_sidecar) {
                 if (state.companion_controller.presentation.activity_count != find.last_sidecar_count) {
                     triggerSearch(state, false);
@@ -949,8 +958,8 @@ pub fn poll(state: *AppState) bool {
             find.loaded_only = true;
             continue;
         });
-        if (resp.response.err != null) {
-            find.loaded_only = true;
+        if (resp.response.err) |rpc_err| {
+            handleDaemonError(rpc_err.code);
             continue;
         }
         const result_val = resp.response.result orelse continue;
@@ -962,6 +971,7 @@ pub fn poll(state: *AppState) bool {
         ) catch continue;
         defer parsed.deinit();
 
+        find.refused = false;
         const is_continuation = job.request.cursor != null;
         mergeDaemonResult(state, parsed.value, is_continuation);
 
@@ -1751,4 +1761,58 @@ test "chat_find chronological stepping wraps older and newer" {
     try std.testing.expectEqualStrings("m0", activeHit().?.hit.messageId());
     find.active_occurrence = if (find.active_occurrence == 0) 2 else find.active_occurrence - 1;
     try std.testing.expectEqual(@as(usize, 2), find.active_occurrence);
+}
+
+fn isAccessDenialCode(code: []const u8) bool {
+    return std.mem.eql(u8, code, "access_denied") or
+        std.mem.eql(u8, code, "permission_denied") or
+        std.mem.eql(u8, code, "forbidden") or
+        std.mem.eql(u8, code, "insufficient_scope") or
+        std.mem.eql(u8, code, "scope_denied");
+}
+
+fn handleDaemonError(code: []const u8) void {
+    if (isAccessDenialCode(code)) {
+        find.refused = true;
+        find.loaded_only = false;
+        find.capped = false;
+        find.hits.clearRetainingCapacity();
+        find.total_occurrences = 0;
+        find.active_occurrence = 0;
+        find.reveal_pending = false;
+        find.sidecar_reveal_item = null;
+        find.daemon_cursor_active = false;
+    } else {
+        find.loaded_only = true;
+    }
+}
+
+test "chat_find daemon access denial clears cached local hits while unknown_method keeps loaded_only" {
+    find = .{};
+    defer find = .{};
+    find.open = true;
+    find.target = .chat_pane;
+    find.setIdentity("ws-1", "th-1");
+    try find.field.setText(std.testing.allocator, "secret");
+    defer find.field.deinit(std.testing.allocator);
+    var hit: Hit = .{ .sort_index = 0, .loaded_index = 0, .match_count = 2 };
+    hit.setMessageId("m-1");
+    try find.hits.append(std.testing.allocator, hit);
+    defer find.hits.deinit(std.testing.allocator);
+    find.total_occurrences = 2;
+
+    // Transient / older-daemon errors preserve loaded-only fallback.
+    handleDaemonError("unknown_method");
+    try std.testing.expect(find.loaded_only);
+    try std.testing.expect(!find.refused);
+    try std.testing.expectEqual(@as(u32, 2), find.total_occurrences);
+    try std.testing.expect(messageHasMatch("ws-1", "th-1", "m-1", 0));
+
+    // Access refusal immediately clears cached hits and suppresses highlights.
+    handleDaemonError("access_denied");
+    try std.testing.expect(find.refused);
+    try std.testing.expect(!find.loaded_only);
+    try std.testing.expectEqual(@as(u32, 0), find.total_occurrences);
+    try std.testing.expectEqual(@as(usize, 0), find.hits.items.len);
+    try std.testing.expect(!messageHasMatch("ws-1", "th-1", "m-1", 0));
 }

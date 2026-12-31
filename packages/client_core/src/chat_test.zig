@@ -5719,6 +5719,144 @@ test "chat find window success and failure preserve turn reliability errors" {
     try eql("turn_updates_delayed", p.s(p.get(view, "error"), "code"));
 }
 
+test "chat find centered reveal denial clears cached hits and stays refused across edits" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    {
+        var tx = try h.Transaction.init(&f.host);
+        defer tx.deinit();
+        tx.state.rpc.runtime_capabilities = &.{@import("headless").protocol.CHAT_MESSAGE_SEARCH_CAPABILITY};
+        _ = try tx.commit(&f.host, f.a());
+    }
+    _ = try f.intent("chat_find_query", .{ .query = "secret" });
+    try fireFindTimer(&f);
+    // Search succeeds while chat is still authorized, returning both an unloaded hit and a loaded hit.
+    try f.reply("chat.message.search", .{
+        .matches = .{
+            .{ .message_id = "old-hit", .sort_index = 1, .match_count = 1 },
+            .{ .message_id = "m-1", .sort_index = 200, .match_count = 1 },
+        },
+        .total_occurrences = 2,
+        .capped = false,
+    });
+    var view = p.get(try f.query("thread"), "data");
+    try std.testing.expectEqual(@as(i64, 2), p.num(p.get(p.get(view, "find"), "total_occurrences")).?);
+
+    // Stepping to the unloaded hit triggers a centered reveal; chat became private mid-session.
+    _ = try f.intent("chat_find_step", .{ .direction = "older" });
+    _ = try f.response("chat.message.list", .null, .{ .code = "access_denied", .message = "private chat" });
+    view = p.get(try f.query("thread"), "data");
+    try std.testing.expectEqual(@as(i64, 0), p.num(p.get(p.get(view, "find"), "total_occurrences")).?);
+    try std.testing.expectEqual(@as(usize, 0), p.rows(p.get(p.get(view, "find"), "matches")).len);
+    try eql("remote_error", p.s(p.get(view, "error"), "code"));
+    try eql("access_denied", f.host.state.chat.threads[0].@"error".?.rpc_code.?);
+
+    // Editing the query while refused must not flash cached local hits before the server answers.
+    _ = try f.intent("chat_find_query", .{ .query = "hello" });
+    view = p.get(try f.query("thread"), "data");
+    try std.testing.expectEqual(@as(i64, 0), p.num(p.get(p.get(view, "find"), "total_occurrences")).?);
+    try std.testing.expectEqual(@as(usize, 0), p.rows(p.get(p.get(view, "find"), "matches")).len);
+}
+
+test "detached history trimming rebases cursors in both directions and offline latest keeps live oldest index" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    _ = try f.intent("thread_open", .{});
+    _ = try f.storage(null, false);
+    // Seed live tail starting at sort_index 900 with cursor b:900.
+    {
+        var tx = try h.Transaction.init(&f.host);
+        defer tx.deinit();
+        tx.state.rpc.runtime_capabilities = &.{@import("headless").protocol.CHAT_MESSAGE_SEARCH_CAPABILITY};
+        _ = try tx.commit(&f.host, f.a());
+    }
+    try f.reply("chat.message.list", .{
+        .messages = .{
+            .{ .message_id = "live-900", .sort_index = 900, .role = "assistant", .author = "Agent", .body = "tail" },
+            .{ .message_id = "live-901", .sort_index = 901, .role = "assistant", .author = "Agent", .body = "tail end" },
+        },
+        .next_cursor = "b:900",
+    });
+    if (@import("chat_catalogs.zig").supportsModelDiscovery(f.host.state.chat.threads[0].metadata.provider)) try f.reply("provider.models.list", .{ .models = .{} });
+    try std.testing.expectEqual(@as(?usize, 900), f.host.state.chat.threads[0].oldest_sort_index);
+
+    // Jump to an old detached window at sort_index 200..219 (saved_live_oldest_sort must stay 900, not 200).
+    _ = try f.intent("chat_find_query", .{ .query = "anchor" });
+    try fireFindTimer(&f);
+    try f.reply("chat.message.search", .{
+        .matches = .{.{ .message_id = "m-200", .sort_index = 200, .match_count = 1 }},
+        .total_occurrences = 1,
+        .capped = false,
+    });
+    var window_msgs: [20]struct { message_id: []const u8, sort_index: usize, role: []const u8, author: []const u8, body: []const u8 } = undefined;
+    for (0..20) |k| {
+        window_msgs[k] = .{
+            .message_id = try std.fmt.allocPrint(f.a(), "m-{d}", .{200 + k}),
+            .sort_index = 200 + k,
+            .role = "assistant",
+            .author = "Agent",
+            .body = if (k == 0) "anchor" else "row",
+        };
+    }
+    try f.reply("chat.message.list", .{
+        .messages = window_msgs,
+        .older_cursor = "b:200",
+        .newer_cursor = "f:219",
+    });
+    try std.testing.expectEqual(@as(?usize, 900), f.host.state.chat.threads[0].saved_live_oldest_sort);
+    try std.testing.expectEqual(@as(?usize, 200), f.host.state.chat.threads[0].oldest_sort_index);
+
+    // Page forward past 400 rows (10 pages x 40 rows = 420 total -> trims 200..219, rebasing cursor to b:220).
+    var next_start: usize = 220;
+    for (0..10) |_| {
+        _ = try f.intent("thread_load_newer", .{});
+        var batch: [40]struct { message_id: []const u8, sort_index: usize, role: []const u8, author: []const u8, body: []const u8 } = undefined;
+        for (0..40) |k| {
+            batch[k] = .{
+                .message_id = try std.fmt.allocPrint(f.a(), "m-{d}", .{next_start + k}),
+                .sort_index = next_start + k,
+                .role = "assistant",
+                .author = "Agent",
+                .body = "row",
+            };
+        }
+        const newer_cur = try std.fmt.allocPrint(f.a(), "f:{d}", .{next_start + 39});
+        try f.reply("chat.message.list", .{ .messages = batch, .next_cursor = newer_cur });
+        next_start += 40;
+    }
+    try std.testing.expectEqual(@as(usize, 400), f.host.state.chat.threads[0].rows.len);
+    try eql("b:220", f.host.state.chat.threads[0].cursor.?);
+    try std.testing.expectEqual(@as(?usize, 220), f.host.state.chat.threads[0].oldest_sort_index);
+
+    // Reversing to load older uses the rebased cursor b:220, trims the newest 40 rows (580..619),
+    // and rebases newer_cursor to f:579 without repeated_cursor errors.
+    _ = try f.intent("thread_load_older", .{});
+    try eql("b:220", p.s(try f.params("chat.message.list"), "cursor"));
+    var back_batch: [40]struct { message_id: []const u8, sort_index: usize, role: []const u8, author: []const u8, body: []const u8 } = undefined;
+    for (0..40) |k| {
+        back_batch[k] = .{
+            .message_id = try std.fmt.allocPrint(f.a(), "m-{d}", .{180 + k}),
+            .sort_index = 180 + k,
+            .role = "assistant",
+            .author = "Agent",
+            .body = "row",
+        };
+    }
+    try f.reply("chat.message.list", .{ .messages = back_batch, .next_cursor = "b:180" });
+    try std.testing.expectEqual(@as(usize, 400), f.host.state.chat.threads[0].rows.len);
+    try eql("b:180", f.host.state.chat.threads[0].cursor.?);
+    try eql("f:579", f.host.state.chat.threads[0].newer_cursor.?);
+    try std.testing.expectEqual(@as(?usize, 180), f.host.state.chat.threads[0].oldest_sort_index);
+
+    // Offline Jump to Latest restores the live tail AND its saved oldest_sort_index (900).
+    f.host.state.network_available = false;
+    _ = try f.intent("jump_to_latest", .{});
+    try expect(!f.host.state.chat.threads[0].detached_from_tail);
+    try std.testing.expectEqual(@as(?usize, 900), f.host.state.chat.threads[0].oldest_sort_index);
+    try eql("b:900", f.host.state.chat.threads[0].cursor.?);
+}
+
 fn fireFindTimer(f: *Fixture) !void {
     f.now += 200;
     for (f.host.state.pending) |pending| {

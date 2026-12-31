@@ -141,9 +141,24 @@ export function stepMatch(index: SearchIndex, active: FindPosition | undefined, 
   return { id: hit.message_id, occurrence: offset - hit.start }
 }
 
+const ACCESS_DENIED_CODES = new Set(['access_denied', 'permission_denied', 'forbidden', 'insufficient_scope', 'scope_denied'])
+
+export class SearchAccessDeniedError extends Error {
+  constructor(message = 'Search is not available for this chat.') {
+    super(message)
+    this.name = 'SearchAccessDeniedError'
+  }
+}
+
+export function isAccessDeniedRpc(response: { error?: { code?: string; message?: string } | string } | null | undefined): boolean {
+  const err = response?.error
+  const code = typeof err === 'string' ? err : err?.code
+  return typeof code === 'string' && ACCESS_DENIED_CODES.has(code)
+}
+
 /** Replacing or clearing a request invalidates both its timer and any response already in flight. */
 export function createSearchRequest(
-  result: (result: SearchResult | null, failed: boolean) => void,
+  result: (result: SearchResult | null, failed: boolean, denied?: boolean) => void,
   schedule = (run: () => void, ms: number) => setTimeout(run, ms),
   unschedule = (timer: ReturnType<typeof setTimeout>) => clearTimeout(timer),
 ) {
@@ -158,9 +173,9 @@ export function createSearchRequest(
       timer = undefined
       try {
         const value = await search(current)
-        if (current()) result(value, false)
-      } catch {
-        if (current()) result(null, true)
+        if (current()) result(value, false, false)
+      } catch (error) {
+        if (current()) result(null, true, error instanceof SearchAccessDeniedError)
       }
     }, remote ? 200 : 150)
   }

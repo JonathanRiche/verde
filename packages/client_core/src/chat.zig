@@ -61,6 +61,7 @@ pub const Thread = struct {
     storage_snapshot: ?Saved = null,
     storage_intents: []const []const u8 = &.{},
     rows: []const m.Row = &.{},
+    row_sort_indices: []const ?usize = &.{},
     overlay: []const m.Row = &.{},
     events: []const apply.ChatEvent = &.{},
     cursor: ?[]const u8 = null,
@@ -68,6 +69,7 @@ pub const Thread = struct {
     oldest_sort_index: ?usize = null,
     detached_from_tail: bool = false,
     saved_live_rows: ?[]const m.Row = null,
+    saved_live_sort_indices: ?[]const ?usize = null,
     saved_live_cursor: ?[]const u8 = null,
     saved_live_oldest_sort: ?usize = null,
     return_to_latest: bool = false,
@@ -508,19 +510,41 @@ fn isHistoryBrowseRequest(request: Request) bool {
         (request.kind == .page and request.cursor != null);
 }
 
+fn isAccessDenial(failure: h.LocalError) bool {
+    const rpc_code = failure.rpc_code orelse "";
+    return eq(rpc_code, "access_denied") or eq(rpc_code, "permission_denied") or
+        eq(rpc_code, "forbidden") or eq(rpc_code, "insufficient_scope") or eq(rpc_code, "scope_denied") or
+        eq(failure.code, "access_denied") or eq(failure.code, "permission_denied") or
+        eq(failure.code, "forbidden") or eq(failure.code, "insufficient_scope") or eq(failure.code, "scope_denied");
+}
+
+fn firstSortIndex(sorts: []const ?usize) ?usize {
+    for (sorts) |slot| if (slot) |pos| return pos;
+    return null;
+}
+
+fn pruneSeenCursors(a: A, seen: []const []const u8, prefix: []const u8) E![]const []const u8 {
+    var kept: []const []const u8 = &.{};
+    for (seen) |item| if (!std.mem.startsWith(u8, item, prefix)) try add([]const u8, a, &kept, item);
+    return kept;
+}
+
 pub fn jumpLatest(tx: *h.Transaction, i: usize, intent_id: []const u8) E!void {
     const t = &tx.state.chat.threads[i];
     try cancelFindWindow(tx, t);
     if (t.saved_live_rows) |saved| {
         t.rows = saved;
+        t.row_sort_indices = t.saved_live_sort_indices orelse &.{};
         t.cursor = t.saved_live_cursor;
         t.oldest_sort_index = t.saved_live_oldest_sort;
         t.saved_live_rows = null;
+        t.saved_live_sort_indices = null;
         t.saved_live_cursor = null;
         t.saved_live_oldest_sort = null;
         t.newer_cursor = null;
         t.detached_from_tail = false;
         t.return_to_latest = false;
+        t.seen_cursors = &.{};
         if (!isTurnReliabilityError(t.@"error")) t.@"error" = null;
         tx.changed = true;
         if (!canRead(tx)) {
@@ -2144,10 +2168,14 @@ fn receivePage(tx: *h.Transaction, request: Request, result: V) E!void {
     }
     const raw_messages = p.rows(p.get(source, "messages"));
     var next_list: std.ArrayList(m.Row) = .empty;
+    var next_sorts: std.ArrayList(?usize) = .empty;
     try next_list.ensureTotalCapacity(tx.allocator(), raw_messages.len + t.rows.len);
+    try next_sorts.ensureTotalCapacity(tx.allocator(), raw_messages.len + t.rows.len);
     for (raw_messages, 0..) |item, index| {
         const message = std.json.parseFromValueLeaky(store.Message, tx.allocator(), item, .{ .ignore_unknown_fields = true }) catch |e| return h.mapError(e);
-        const id = try chat_find.legacyId(tx.allocator(), t.id, if (p.get(item, "sort_index") != .null) message.sort_index else index);
+        const has_sort = p.get(item, "sort_index") != .null;
+        const sort_index: ?usize = if (has_sort) std.math.cast(usize, p.num(p.get(item, "sort_index")) orelse -1) else null;
+        const id = try chat_find.legacyId(tx.allocator(), t.id, if (has_sort) message.sort_index else index);
         var converted = try messageRow(tx.allocator(), message, id, "committed");
         converted.reactions = try reactionsOf(tx.allocator(), p.get(item, "reactions"));
         converted.reply_to = replyToOf(p.get(item, "reply_to"));
@@ -2156,27 +2184,45 @@ fn receivePage(tx: *h.Transaction, request: Request, result: V) E!void {
             duplicate = true;
             break;
         };
-        if (!duplicate) next_list.appendAssumeCapacity(converted);
+        if (!duplicate) {
+            next_list.appendAssumeCapacity(converted);
+            next_sorts.appendAssumeCapacity(sort_index);
+        }
     }
+    const raw_first_sort = firstSortIndex(next_sorts.items);
     // Fresh server rows replace matching IDs without reversing older history.
     var unmatched_list: std.ArrayList(m.Row) = .empty;
+    var unmatched_sorts: std.ArrayList(?usize) = .empty;
     try unmatched_list.ensureTotalCapacity(tx.allocator(), t.rows.len + next_list.items.len);
-    for (t.rows) |old| {
+    try unmatched_sorts.ensureTotalCapacity(tx.allocator(), t.rows.len + next_list.items.len);
+    for (t.rows, 0..) |old, old_idx| {
         var duplicate = false;
         for (next_list.items) |r| if (eq(r.id, old.id)) {
             duplicate = true;
             break;
         };
-        if (!duplicate) unmatched_list.appendAssumeCapacity(old);
+        if (!duplicate) {
+            unmatched_list.appendAssumeCapacity(old);
+            unmatched_sorts.appendAssumeCapacity(if (old_idx < t.row_sort_indices.len) t.row_sort_indices[old_idx] else null);
+        }
     }
     const replacing = request.kind == .window or request.kind == .latest;
-    const next: []const m.Row = if (replacing) next_list.items else if (request.kind != .newer and request.cursor != null) blk: {
+    var next: []const m.Row = undefined;
+    var merged_sorts: []const ?usize = undefined;
+    if (replacing) {
+        next = next_list.items;
+        merged_sorts = next_sorts.items;
+    } else if (request.kind != .newer and request.cursor != null) {
         next_list.appendSliceAssumeCapacity(unmatched_list.items);
-        break :blk next_list.items;
-    } else blk: {
+        next_sorts.appendSliceAssumeCapacity(unmatched_sorts.items);
+        next = next_list.items;
+        merged_sorts = next_sorts.items;
+    } else {
         unmatched_list.appendSliceAssumeCapacity(next_list.items);
-        break :blk unmatched_list.items;
-    };
+        unmatched_sorts.appendSliceAssumeCapacity(next_sorts.items);
+        next = unmatched_list.items;
+        merged_sorts = unmatched_sorts.items;
+    }
     const cursor = if (request.kind == .window) p.get(result, "older_cursor") else p.get(result, "next_cursor");
     const newer = if (request.kind == .window) p.get(result, "newer_cursor") else if (request.kind == .newer) cursor else .null;
     if (newer != .null and (newer != .string or newer.string.len == 0 or (request.cursor != null and eq(newer.string, request.cursor.?)))) {
@@ -2188,40 +2234,62 @@ fn receivePage(tx: *h.Transaction, request: Request, result: V) E!void {
             t.@"error" = err("invalid_cursor");
             return;
         }
-        if (request.cursor != null) for (t.seen_cursors) |seen| if (eq(seen, cursor.string)) {
+        if (request.cursor != null and !replacing) for (t.seen_cursors) |seen| if (eq(seen, cursor.string)) {
             t.find.reveal = false;
             t.@"error" = err("repeated_cursor");
             return;
         };
-        if (request.cursor == null) t.seen_cursors = &.{};
+        if (request.cursor == null or replacing) t.seen_cursors = &.{};
         try add([]const u8, tx.allocator(), &t.seen_cursors, cursor.string);
-    }
-    if (raw_messages.len > 0) {
-        if (p.num(p.get(raw_messages[0], "sort_index"))) |raw| {
-            if (std.math.cast(usize, raw)) |position| {
-                t.oldest_sort_index = if (replacing) position else @min(t.oldest_sort_index orelse position, position);
-            }
-        }
     } else if (replacing) {
-        t.oldest_sort_index = null;
+        t.seen_cursors = &.{};
     }
+    const prev_oldest_sort_index = t.oldest_sort_index;
     const MAX_DETACHED_ROWS: usize = 400;
     const will_detach = if (replacing or request.kind == .newer) newer == .string else t.detached_from_tail;
     if (request.kind == .window and !t.detached_from_tail and will_detach and t.rows.len > 0) {
         t.saved_live_rows = t.rows;
+        t.saved_live_sort_indices = t.row_sort_indices;
         t.saved_live_cursor = t.cursor;
-        t.saved_live_oldest_sort = t.oldest_sort_index;
+        t.saved_live_oldest_sort = prev_oldest_sort_index;
     }
     if (!will_detach) {
         t.saved_live_rows = null;
+        t.saved_live_sort_indices = null;
         t.saved_live_cursor = null;
         t.saved_live_oldest_sort = null;
     }
-    const bounded_next: []const m.Row = if (will_detach and next.len > MAX_DETACHED_ROWS)
-        (if (request.kind == .newer) next[next.len - MAX_DETACHED_ROWS ..] else next[0..MAX_DETACHED_ROWS])
-    else
-        next;
+    var bounded_next: []const m.Row = next;
+    var bounded_sorts: []const ?usize = merged_sorts;
+    var rebased_older_cursor: ?[]const u8 = null;
+    var rebased_newer_cursor: ?[]const u8 = null;
+    var trimmed_front = false;
+    if (will_detach and next.len > MAX_DETACHED_ROWS) {
+        if (request.kind == .newer) {
+            const trim_start = next.len - MAX_DETACHED_ROWS;
+            if (merged_sorts[trim_start]) |edge_sort| {
+                bounded_next = next[trim_start..];
+                bounded_sorts = merged_sorts[trim_start..];
+                rebased_older_cursor = try std.fmt.allocPrint(tx.allocator(), "b:{d}", .{edge_sort});
+                trimmed_front = true;
+            }
+        } else {
+            if (merged_sorts[MAX_DETACHED_ROWS - 1]) |edge_sort| {
+                bounded_next = next[0..MAX_DETACHED_ROWS];
+                bounded_sorts = merged_sorts[0..MAX_DETACHED_ROWS];
+                rebased_newer_cursor = try std.fmt.allocPrint(tx.allocator(), "f:{d}", .{edge_sort});
+            }
+        }
+    }
+    if (trimmed_front) {
+        t.oldest_sort_index = firstSortIndex(bounded_sorts);
+    } else if (raw_first_sort) |position| {
+        t.oldest_sort_index = if (replacing) position else @min(t.oldest_sort_index orelse position, position);
+    } else if (replacing) {
+        t.oldest_sort_index = null;
+    }
     t.rows = bounded_next;
+    t.row_sort_indices = bounded_sorts;
     t.retry_count = 0;
     // The page is the host's current reaction state; keep only overrides a pending react still owns.
     var kept: []const ReactionOverride = &.{};
@@ -2231,9 +2299,18 @@ fn receivePage(tx: *h.Transaction, request: Request, result: V) E!void {
     };
     t.reaction_overrides = kept;
     if (request.kind != .newer) t.cursor = if (cursor == .string) cursor.string else null;
+    if (rebased_older_cursor) |rebased| {
+        t.cursor = rebased;
+        t.seen_cursors = try pruneSeenCursors(tx.allocator(), t.seen_cursors, "b:");
+    }
     if (replacing or request.kind == .newer) {
         t.newer_cursor = if (newer == .string) newer.string else null;
         t.detached_from_tail = t.newer_cursor != null;
+    }
+    if (rebased_newer_cursor) |rebased| {
+        t.newer_cursor = rebased;
+        t.detached_from_tail = true;
+        t.seen_cursors = try pruneSeenCursors(tx.allocator(), t.seen_cursors, "f:");
     }
     if (request.cursor == null) t.page_refresh = false;
     if (request.reconcile) {
@@ -2550,8 +2627,10 @@ fn failed(tx: *h.Transaction, request: Request, failure: h.LocalError, fallback:
     const t = &tx.state.chat.threads[request.thread];
     if (request.kind == .window or request.kind == .newer or request.kind == .latest) {
         t.loading = false;
-        const failure_err = if (rpc.cancelled(failure)) null else err("could_not_load_history");
-        if (failure_err != null and !isTurnReliabilityError(t.@"error")) t.@"error" = failure_err;
+        const denied = !rpc.cancelled(failure) and isAccessDenial(failure);
+        if (denied) try chat_find.refuse(tx, t);
+        const failure_err = if (rpc.cancelled(failure)) null else if (denied) failure else err("could_not_load_history");
+        if (failure_err != null and (denied or !isTurnReliabilityError(t.@"error"))) t.@"error" = failure_err;
         operation(tx, request.intent, "failed", failure_err);
         return;
     }
@@ -2626,16 +2705,18 @@ fn failed(tx: *h.Transaction, request: Request, failure: h.LocalError, fallback:
     // connected (tails retry below; a cancelled page fails its focus receipt,
     // which the platform re-sends on the next ready edge).
     const quiet = rpc.cancelled(failure) and (request.kind == .page or request.kind == .legacy or request.kind == .tail);
+    const denied_page = !rpc.cancelled(failure) and (request.kind == .page or request.kind == .legacy) and isAccessDenial(failure);
     if (!quiet) {
         var notice = failure;
         if (request.kind == .tail and failure.retryable) {
             notice.code = "turn_updates_delayed";
             notice.message = "Updates are delayed. Verde is checking this turn. Check the conversation before sending again.";
         }
-        if (!(isHistoryBrowseRequest(request) and isTurnReliabilityError(t.@"error"))) t.@"error" = notice;
+        if (denied_page or !(isHistoryBrowseRequest(request) and isTurnReliabilityError(t.@"error"))) t.@"error" = notice;
     }
     operation(tx, request.intent, if (eq(failure.delivery orelse "", "uncertain")) "uncertain" else "failed", failure);
     if (request.kind == .page or request.kind == .legacy) {
+        if (denied_page) try chat_find.refuse(tx, t);
         if (request.cursor != null) t.find.reveal = false;
         t.loading = false;
         const backoff_ms: u32 = if (t.retry_count == 0) 150 else 1000;
@@ -2869,8 +2950,14 @@ fn receiveResult(tx: *h.Transaction, request: Request, result: V) E!void {
         .slash_run => {
             const body = if (p.get(result, "result") == .object) p.get(result, "result") else result;
             if (p.get(body, "handled") != .bool) return failed(tx, request, err("invalid_slash_result"), false);
-            if (p.s(body, "transcript_body").len > 0) try add(m.Row, tx.allocator(), &t.rows, .{ .id = request.intent, .role = "system", .author = p.s(body, "transcript_title"), .body = p.s(body, "transcript_body") });
-            if (p.s(body, "notice").len > 0) try add(m.Row, tx.allocator(), &t.rows, .{ .id = try std.fmt.allocPrint(tx.allocator(), "{s}:notice", .{request.intent}), .role = "system", .author = "Notice", .body = p.s(body, "notice") });
+            if (p.s(body, "transcript_body").len > 0) {
+                try add(m.Row, tx.allocator(), &t.rows, .{ .id = request.intent, .role = "system", .author = p.s(body, "transcript_title"), .body = p.s(body, "transcript_body") });
+                try add(?usize, tx.allocator(), &t.row_sort_indices, null);
+            }
+            if (p.s(body, "notice").len > 0) {
+                try add(m.Row, tx.allocator(), &t.rows, .{ .id = try std.fmt.allocPrint(tx.allocator(), "{s}:notice", .{request.intent}), .role = "system", .author = "Notice", .body = p.s(body, "notice") });
+                try add(?usize, tx.allocator(), &t.row_sort_indices, null);
+            }
         },
         .mentions => {
             if (request.epoch == t.search_epoch) {

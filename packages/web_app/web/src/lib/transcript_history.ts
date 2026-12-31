@@ -1,4 +1,5 @@
 import { batch, createSignal } from 'solid-js'
+import { SearchAccessDeniedError } from './chat_find'
 import type { Message } from './types'
 
 export interface TranscriptPage { messages: Message[]; cursor: string | null; newerCursor?: string | null }
@@ -178,7 +179,8 @@ export function createTranscriptHistory(options: {
       if (!page.messages.some(row => row.message_id === messageId)) return false
       publishWindow(context, page)
       return true
-    } catch {
+    } catch (error) {
+      if (error instanceof SearchAccessDeniedError) throw error
       return false
     } finally {
       if (windows.get(key) === request) windows.delete(key)

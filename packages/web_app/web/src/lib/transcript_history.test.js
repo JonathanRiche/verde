@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test'
 import { fetchTranscriptPage } from './store'
+import { SearchAccessDeniedError } from './chat_find'
 import { createTranscriptHistory, mergeTranscriptPage, reconcileOptimisticMessages } from './transcript_history'
 const message = (id, body = id) => ({ message_id: id, role: 'assistant', author: 'Codex', body })
 const page = (ids, cursor = null) => ({ messages: ids.map(id => message(id)), cursor })
@@ -227,4 +228,17 @@ test('centered and forward requests preserve the gateway cursors and legacy row 
     return { result: { messages: [{ sort_index: 1, body: 'next' }], next_cursor: 'f:1' } }
   }, args, centered.newerCursor, { direction: 'forward' })
   expect(newer).toMatchObject({ messages: [{ message_id: 'thread-1', sort_index: 1 }], cursor: 'f:1' })
+})
+
+test('access denial on centered history jump short-circuits and propagates SearchAccessDeniedError', async () => {
+  const args = { workspace_id: 'ws', local_thread_id: 'thread' }
+  let calls = 0
+  await expect(fetchTranscriptPage(async () => {
+    calls++
+    return { error: { code: 'access_denied', message: 'private chat' } }
+  }, args, undefined, { around: 5 })).rejects.toBeInstanceOf(SearchAccessDeniedError)
+  expect(calls).toBe(1)
+
+  const f = fixture(async () => { throw new SearchAccessDeniedError('private chat') })
+  await expect(f.api.jump(f.context(), 5, 'm-5', () => true)).rejects.toBeInstanceOf(SearchAccessDeniedError)
 })
