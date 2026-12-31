@@ -18,6 +18,7 @@ class FakeApple:
             "b124": {"version": "124", "processingState": "VALID", "expired": False},
             "b236": {"version": "236", "processingState": "VALID", "expired": False},
         }
+        self.internal_state, self.internal_members = "IN_BETA_TESTING", []
         self.states = {"b124": "IN_BETA_TESTING", "b236": "READY_FOR_BETA_SUBMISSION"}
         self.after_submit = "WAITING_FOR_BETA_REVIEW"
         self.groups = [self.group("internal", "Team", True), self.group("public", "Public Beta", False)]
@@ -30,7 +31,8 @@ class FakeApple:
     @staticmethod
     def group(id, name, internal):
         return {"id": id, "attributes": {"name": name, "isInternalGroup": internal, "publicLinkEnabled": not internal,
-                                         "publicLinkId": "secret-link", "publicLinkLimitEnabled": False}}
+                                         "publicLinkId": "secret-link", "publicLinkLimitEnabled": False,
+                                         "hasAccessToAllBuilds": internal or None}}
 
     def __call__(self, method, path, params=None, body=None):
         params = params or {}
@@ -65,6 +67,8 @@ class FakeApple:
                              if a["version"] == params["filter[version]"]]}
         if path == "/v1/betaGroups":
             return {"data": self.groups}
+        if path == "/v1/betaGroups/internal/builds":
+            return {"data": [{"id": i, "attributes": {"version": self.builds[i]["version"]}} for i in self.internal_members]}
         if path == "/v1/betaGroups/public/builds":
             # One build per page, so following pages is tested too.
             at = int(params.get("cursor", 0)) if params else 0
@@ -72,7 +76,8 @@ class FakeApple:
         if path.startswith("/next/"):
             return self.page(int(path.removeprefix("/next/")))
         if path.endswith("/buildBetaDetail"):
-            return {"data": {"attributes": {"externalBuildState": self.states[path.split("/")[3]]}}}
+            return {"data": {"attributes": {"externalBuildState": self.states[path.split("/")[3]],
+                                            "internalBuildState": self.internal_state}}}
         if path.endswith("/betaAppReviewDetail"):
             return {"data": {"attributes": {"contactFirstName": "Private", "contactEmail": "private@example.com"}}}
         if path.endswith("/betaAppLocalizations"):
@@ -223,6 +228,16 @@ class OutputTests(unittest.TestCase):
         self.assertIn("NOT available", text)
         for private in ("Private", "private@example.com", "secret-link", "Team"):
             self.assertNotIn(private, text)
+
+    def test_status_reports_the_internal_group_on_its_own(self):
+        self.assertIn("build 236 is available (IN_BETA_TESTING, in 1 of 1", self.run_main("status", "236")[1])
+        self.apple.groups[0]["attributes"]["hasAccessToAllBuilds"] = False
+        self.assertIn("build 236 is NOT available (IN_BETA_TESTING, in 0 of 1", self.run_main("status", "236")[1])
+        self.apple.internal_members = ["b236"]
+        self.assertIn("build 236 is available (IN_BETA_TESTING, in 1 of 1", self.run_main("status", "236")[1])
+        self.apple.internal_state = "PROCESSING"
+        self.assertIn("build 236 is NOT available (PROCESSING", self.run_main("status", "236")[1])
+        self.assertEqual(self.apple.writes, [])
 
     def test_a_stop_fails_the_job(self):
         self.apple.states["b236"] = "BETA_REJECTED"

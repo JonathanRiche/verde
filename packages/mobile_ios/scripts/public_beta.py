@@ -140,6 +140,16 @@ class PublicBeta:
         details = self.call("GET", f"/v1/builds/{build}/buildBetaDetail")["data"]["attributes"]
         return details["externalBuildState"]
 
+    def internal(self, build):
+        """Internal groups are only counted: their names are the team's business."""
+        details = self.call("GET", f"/v1/builds/{build}/buildBetaDetail")["data"]["attributes"]
+        groups = [g for g in self.call("GET", "/v1/betaGroups", {"filter[app]": self.app, "limit": "200"})["data"]
+                  if g["attributes"]["isInternalGroup"]]
+        having = [g for g in groups if g["attributes"].get("hasAccessToAllBuilds") or build in self.group_builds(g["id"])]
+        state = details.get("internalBuildState")
+        return (f"Internal testing: build {self.number} is {'' if state == AVAILABLE and having else 'NOT '}available "
+                f"({state}, in {len(having)} of {len(groups)} internal groups).")
+
     def wait_until_processed(self):
         for waited in range(0, PROCESSING_LIMIT_S + 1, POLL_S):
             build = self.build()
@@ -239,6 +249,7 @@ class PublicBeta:
         self.say("What to Test filled in:", {n["attributes"]["locale"]: bool(n["attributes"].get("whatsNew")) for n in notes})
         self.say(f"{GROUP}: builds", sorted(self.group_builds(group).values()), "| public link", settings["publicLinkEnabled"],
                  "| link limit", settings["publicLinkLimit"] if settings["publicLinkLimitEnabled"] else "none")
+        self.say(self.internal(build["id"]))
         for text in self.call("GET", f"/v1/apps/{self.app}/betaAppLocalizations")["data"]:
             self.say("Test information", text["attributes"]["locale"], "filled in:",
                      {k: bool(text["attributes"].get(k)) for k in ("description", "feedbackEmail", "privacyPolicyUrl")})
