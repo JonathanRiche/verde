@@ -902,7 +902,7 @@ fn syncMouseCursor(state: *AppState, cache: *CursorState) void {
         return;
     }
     if (!modalHitAtMouse(state) and toastMayOwnPointer(state)) {
-        if (ui_layout.providerUpdateToastSystemCursorAt(mouse_x, mouse_y)) |cursor| {
+        if (ui_layout.questionCueSystemCursorAt(mouse_x, mouse_y) orelse ui_layout.providerUpdateToastSystemCursorAt(mouse_x, mouse_y)) |cursor| {
             applySystemCursor(cache, cursor);
             return;
         }
@@ -2786,7 +2786,8 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
             }
             // The workspace strip sits above the pane region while the sidebar
             // is collapsed/hidden; it owns its own rows before pane routing.
-            if (button_event.button == 1 and workspace_strip_ui.handlePaletteMouseButton(state, button_event.x, button_event.y, button_event.down)) {
+            // Without the strip its Needs-you button floats, under open menus.
+            if (button_event.button == 1 and (workspace_strip_ui.isVisible(state) or toastMayOwnPointer(state)) and workspace_strip_ui.handlePaletteMouseButton(state, button_event.x, button_event.y, button_event.down)) {
                 syncWindowTextInput(window, state);
                 return true;
             }
@@ -2815,7 +2816,7 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
             }
             // Toasts paint below menus and pickers, so their hit regions must
             // yield to those same layers even where the rectangles overlap.
-            if (button_event.button == 1 and toastMayOwnPointer(state) and !modalHitAtMouse(state) and ui_layout.handleProviderUpdateToastMouseButton(state, button_event.x, button_event.y, button_event.down)) {
+            if (button_event.button == 1 and toastMayOwnPointer(state) and !modalHitAtMouse(state) and (ui_layout.handleQuestionCueMouseButton(state, button_event.x, button_event.y, button_event.down) or ui_layout.handleProviderUpdateToastMouseButton(state, button_event.x, button_event.y, button_event.down))) {
                 syncWindowTextInput(window, state);
                 return true;
             }

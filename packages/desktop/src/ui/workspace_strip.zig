@@ -16,6 +16,7 @@ const runtime = @import("runtime.zig");
 const sidebar = @import("sidebar.zig");
 const chat_panel = @import("chat_panel.zig");
 const companion_ui = @import("companion.zig");
+const needs_you_view = @import("needs_you_view.zig");
 const companion_roster = @import("../state/companion_roster.zig");
 const settings_controller = @import("../state/settings_controller.zig");
 const workspace_panes = @import("workspace_panes.zig");
@@ -59,6 +60,7 @@ const NF_COD_TERMINAL = "\u{EA85}";
 const NF_COD_SEARCH = "\u{EA6D}";
 const NF_COD_GEAR = "\u{EB51}";
 const NF_COD_HUBOT = "\u{EB08}";
+const NF_COD_BELL = "\u{EAA2}";
 /// Adjacent tabs are separated by a hairline gap instead of a border so they
 /// read as one tab row (Herdr-style) rather than floating pills.
 pub const TAB_GAP_UI: f32 = 4.0;
@@ -97,6 +99,7 @@ pub const HitKind = enum {
     add_tab,
     add_terminal,
     search,
+    needs_you,
     update_pill,
     update_dismiss,
     settings,
@@ -262,7 +265,10 @@ pub fn splitWorkspaceRect(state: *const runtime.AppState, workspace: palette.Rec
         strip_rect = .{};
         workspace_switcher_anchor = .{};
         strip_hit_count = 0;
-        keyboard_focus = null;
+        // Only the floating Needs-you button (`renderNeedsYouOverlay`) is left.
+        if (keyboard_focus) |focus| if (focus.kind != .needs_you or !needsYouFloats(state)) {
+            keyboard_focus = null;
+        };
         new_tab_drop_rects = .{ .{}, .{} };
         drop_project_index = null;
         return .{ .strip = null, .content = workspace };
@@ -337,14 +343,55 @@ pub fn tabLabel(state: *const runtime.AppState, project_index: usize, tab: runti
     return sidebar.paneTitle(state, project_index, project, pane, term_title_buf);
 }
 
+/// The Needs-you button floats over the panes when neither the strip nor an
+/// open sidebar can carry it.
+pub fn needsYouFloats(state: *const runtime.AppState) bool {
+    return !isVisible(state) and (state.isSidebarHidden() or state.isSidebarCollapsed()) and !needs_you_view.isOpen();
+}
+
+/// The strip or the floating button may take pointer and keyboard input.
+fn takesInput(state: *const runtime.AppState) bool {
+    return isVisible(state) or (strip_hit_count > 0 and needsYouFloats(state));
+}
+
+/// Draws that button at the top right of `area`, under the pane's header row
+/// of height `header_h`, and says where it is.
+pub fn renderNeedsYouOverlay(state: *runtime.AppState, area: palette.Rect, header_h: f32) ?palette.Rect {
+    if (!needsYouFloats(state)) return null;
+    const size = theme.scaledUi(PLUS_TAB_WIDTH_UI);
+    const margin = theme.scaledUi(10.0);
+    if (area.w < size + margin * 2.0 or area.h < header_h + size + margin * 2.0) return null;
+    const rect = theme.ui.snapEdges(palette.Rect{ .x = area.x + area.w - margin - size, .y = area.y + header_h + margin, .w = size, .h = size });
+    // The count badge hangs over the corner.
+    const clip: palette.Rect = .{ .x = rect.x - margin, .y = rect.y - margin, .w = rect.w + margin * 2.0, .h = rect.h + margin * 2.0 };
+    strip_hit_count = 0;
+    strip_rect = rect;
+    state.palette_overlay_batch.panel(state.allocator, rect, paletteColor(theme.ui.surfaceControl()), paletteColor(theme.ui.borderSubtle()), theme.scaledUi(TAB_RADIUS_UI), theme.ui.hairlineWidth()) catch {};
+    renderNeedsYouButton(state, rect, clip, 0);
+    renderKeyboardFocusRing(state, clip);
+    return rect;
+}
+
+/// "Needs you": always there, companions on or off, with the count of what
+/// waits for the user anywhere. A second press closes the list again.
+fn renderNeedsYouButton(state: *runtime.AppState, rect: palette.Rect, clip: palette.Rect, project_index: usize) void {
+    const total = companion_ui.sidebarNeedsYouTotal(state);
+    renderIconChip(state, rect, clip, NF_COD_BELL, true, hovered_hit == strip_hit_count, needs_you_view.isOpen());
+    queueCountBadge(state, rect, clip, total, theme.warning());
+    const arena = state.palette_frame_text_arena.allocator();
+    const name = if (total == 0) "Needs you" else std.fmt.allocPrint(arena, "Needs you · {d} waiting", .{total}) catch "Needs you";
+    addTabHit(rect, .needs_you, project_index, 0, 0, name);
+    offerStripTooltip(state, rect, name);
+}
+
 /// Primary Herdr-style top navigation bar:
 /// - Left cluster: optional sidebar toggle (when sidebar is closed) and active
 ///   workspace switcher pill (opens switcher popover anchored directly below).
 /// - Center cluster: scrollable workspace tabs (one per tile, with status pips,
 ///   draft cues, Ctrl+N key-tips, overflow chevrons + fades) plus pinned "+"
 ///   (new chat) and ">_" (new terminal) triggers.
-/// - Right cluster: global Search, Companion toggle with Needs-you badge,
-///   Settings (when sidebar is closed), and Right Inspector toggle.
+/// - Right cluster: global Search, Needs you with its count, Companion toggle,
+///   Settings, and Right Inspector toggle.
 pub fn render(state: *runtime.AppState, strip: palette.Rect) void {
     renderBesideSidebar(state, strip, 0.0);
 }
@@ -394,7 +441,6 @@ pub fn renderBesideSidebar(state: *runtime.AppState, strip: palette.Rect, sideba
     const show_settings_btn = true;
     const show_companion_btn = state.isCompanionEnabled();
     const companion_labeled = show_companion_btn and !narrow;
-    const needs_total = if (show_companion_btn) companion_ui.sidebarNeedsYouTotal(state) else 0;
 
     // ---- 1. Left cluster: [Verde] [Sidebar toggle] [Workspace switcher ▾] |
     var x = strip.x + strip_pad;
@@ -506,8 +552,7 @@ pub fn renderBesideSidebar(state: *runtime.AppState, strip: palette.Rect, sideba
         0.0
     else if (companion_labeled) blk: {
         const label_w = runtime.paletteUiTextPrefixWidth(comp_name, font_size, comp_name.len);
-        const badge_extra: f32 = if (needs_total > 0) theme.scaledUi(24.0) else 0.0;
-        break :blk theme.clampf(theme.scaledUi(10.0) + icon_slot + theme.scaledUi(6.0) + label_w + badge_extra + theme.scaledUi(10.0), theme.scaledUi(86.0), theme.scaledUi(160.0));
+        break :blk theme.clampf(theme.scaledUi(10.0) + icon_slot + theme.scaledUi(6.0) + label_w + theme.scaledUi(10.0), theme.scaledUi(86.0), theme.scaledUi(160.0));
     } else btn_w;
 
     const update_notice = settings_controller.updateShellNotice(state);
@@ -528,7 +573,7 @@ pub fn renderBesideSidebar(state: *runtime.AppState, strip: palette.Rect, sideba
     var right_cluster_w: f32 = btn_w; // side_panel_toggle
     if (show_settings_btn) right_cluster_w += btn_w + gap;
     if (show_companion_btn) right_cluster_w += comp_btn_w + gap;
-    right_cluster_w += btn_w + gap; // search button
+    right_cluster_w += (btn_w + gap) * 2.0; // search and Needs you
     if (show_update_pill) right_cluster_w += update_pill_w + gap;
     const right_cluster_left = strip.x + strip.w - strip_pad - right_cluster_w;
     const right_sep_x = right_cluster_left - sep_gap - sep_w;
@@ -705,7 +750,7 @@ pub fn renderBesideSidebar(state: *runtime.AppState, strip: palette.Rect, sideba
         drop_project_index = project_index;
     }
 
-    // ---- 4. Right cluster: | [Update] [🔍] [Companion (N)] [⚙] [◨] --------
+    // ---- 4. Right cluster: | [Update] [🔍] [Needs you (N)] [Companion] [⚙] [◨] --------
     queueVerticalDivider(state, right_sep_x, strip);
     var rx = right_cluster_left;
     if (show_update_pill) {
@@ -720,10 +765,13 @@ pub fn renderBesideSidebar(state: *runtime.AppState, strip: palette.Rect, sideba
     offerStripTooltip(state, search_rect, "Search chats & commands (Ctrl+Shift+P)");
     rx += btn_w + gap;
 
+    renderNeedsYouButton(state, tabRect(strip, rx, btn_w), strip, project_index);
+    rx += btn_w + gap;
+
     if (show_companion_btn) {
         const comp_rect = tabRect(strip, rx, comp_btn_w);
         const comp_hovered = hovered_hit == strip_hit_count;
-        renderCompanionButton(state, comp_rect, strip, comp, companion_labeled, in_companion, comp_hovered, needs_total);
+        renderCompanionButton(state, comp_rect, strip, comp, companion_labeled, in_companion, comp_hovered);
         addHit(comp_rect, .companion_tab, state.project_controller.selected_index, 0);
         offerStripTooltip(state, comp_rect, sidebar.shortcutTooltip(state, if (in_companion) "Return to workspace" else "Open companion", "companion"));
         rx += comp_btn_w + gap;
@@ -945,7 +993,7 @@ fn renderUpdatePill(
     if (pill_tip.len > 0) offerStripTooltip(state, snapped, pill_tip);
 }
 
-fn renderCompanionButton(state: *runtime.AppState, rect: palette.Rect, strip: palette.Rect, comp: SelectedCompanion, labeled: bool, active: bool, hovered: bool, needs_total: usize) void {
+fn renderCompanionButton(state: *runtime.AppState, rect: palette.Rect, strip: palette.Rect, comp: SelectedCompanion, labeled: bool, active: bool, hovered: bool) void {
     const name = comp.name;
     const snapped = theme.ui.snapEdges(rect);
     const radius = theme.scaledUi(TAB_RADIUS_UI);
@@ -968,7 +1016,6 @@ fn renderCompanionButton(state: *runtime.AppState, rect: palette.Rect, strip: pa
                 .h = icon_sz * 1.25,
             }, NF_COD_HUBOT, paletteColor(if (active) theme.accent() else theme.COLOR_WHITE), icon_sz, .icon, null, strip) catch {};
         }
-        if (needs_total > 0) queueCountBadge(state, snapped, strip, needs_total, theme.warning());
         return;
     }
 
@@ -986,30 +1033,9 @@ fn renderCompanionButton(state: *runtime.AppState, rect: palette.Rect, strip: pa
         }, NF_COD_HUBOT, paletteColor(theme.accent()), icon_sz, .icon, null, strip) catch {};
     }
 
-    var badge_w: f32 = 0.0;
-    if (needs_total > 0) {
-        var count_buf: [8]u8 = undefined;
-        const badge_label = countBadgeLabel(&count_buf, needs_total);
-        const badge_font = theme.scaledUi(COUNT_BADGE_FONT_UI);
-        const tw = runtime.paletteUiTextPrefixWidth(badge_label, badge_font, badge_label.len);
-        const bh = @round(theme.scaledUi(16.0));
-        badge_w = @round(@max(bh, tw + theme.scaledUi(8.0)));
-        const badge_rect: palette.Rect = .{
-            .x = snapped.x + snapped.w - pad - badge_w,
-            .y = @round(cy - bh * 0.5),
-            .w = badge_w,
-            .h = bh,
-        };
-        const warn = theme.warning();
-        const fill_c: [4]f32 = .{ warn[0], warn[1], warn[2], 1.0 };
-        queueRoundedRectClipped(state, badge_rect, paletteColor(fill_c), bh * 0.5, strip);
-        queueCenteredText(state, badge_rect, badge_label, tw, paletteColor(theme.foregroundOn(fill_c)), badge_font, strip);
-        badge_w += theme.scaledUi(6.0);
-    }
-
     const font_size = theme.scaledUi(LABEL_FONT_UI);
     const label_x = icon_rect.x + icon_sz + theme.scaledUi(6.0);
-    const label_w = @max(snapped.x + snapped.w - pad - badge_w - label_x, 0.0);
+    const label_w = @max(snapped.x + snapped.w - pad - label_x, 0.0);
     var name_buf: [LABEL_BUFFER_LEN]u8 = undefined;
     const shown = truncatedLabel(&name_buf, name, label_w, font_size);
     const line_h = font_size * LINE_HEIGHT_FACTOR;
@@ -1078,10 +1104,10 @@ fn leaveKeyboardFocus(state: *runtime.AppState) void {
 /// across every top-bar control in visual order; Enter/Space activates;
 /// Escape/F6 restores focus to the active pane.
 pub fn handleKeyboardFocusKeyDown(state: *runtime.AppState, event: *const palette.event.KeyEvent) bool {
-    if (!event.down or !isVisible(state)) return false;
+    if (!event.down or !takesInput(state)) return false;
     const shift_f6 = event.key == .f6 and event.mod.shift and !event.mod.primary() and !event.mod.alt;
     const alt_f6 = event.key == .f6 and event.mod.alt and !event.mod.primary() and !event.mod.shift;
-    const enter_key = (shift_f6 and state.isSidebarHidden()) or alt_f6;
+    const enter_key = (shift_f6 and (state.isSidebarHidden() or !isVisible(state))) or alt_f6;
 
     if (keyboard_focus == null) {
         if (!enter_key or event.repeat or strip_hit_count == 0) return false;
@@ -1720,7 +1746,7 @@ test "truncation never splits a multi-byte codepoint" {
 /// path as a sidebar pane row (which also reveals it in the scrolling
 /// strip); the "+" tab opens a new chat exactly like the sidebar "+".
 pub fn handlePaletteMouseButton(state: *runtime.AppState, x: f32, y: f32, down: bool) bool {
-    if (!isVisible(state) or !rectContains(strip_rect, x, y)) return false;
+    if (!takesInput(state) or !rectContains(strip_rect, x, y)) return false;
     if (!down) return true;
     clearKeyboardFocus(state);
     if (hitAt(x, y)) |hit| activateHit(state, hit);
@@ -1782,6 +1808,7 @@ pub fn activateHit(state: *runtime.AppState, hit: StripHit) void {
             }
         },
         .search => state.openCommandPalette(null),
+        .needs_you => if (needs_you_view.isOpen()) needs_you_view.close(state) else needs_you_view.openNeedsYouList(state),
         .update_pill => {
             const notice = settings_controller.updateShellNotice(state);
             switch (notice.kind) {
@@ -1815,7 +1842,7 @@ pub fn activateHit(state: *runtime.AppState, hit: StripHit) void {
 
 /// Tracks tab hover so the strip repaints only when the hovered tab changes.
 pub fn handlePaletteMouseMotion(state: *runtime.AppState, x: f32, y: f32) void {
-    const next = if (isVisible(state)) hitSlotAt(x, y) else null;
+    const next = if (takesInput(state)) hitSlotAt(x, y) else null;
     if (next == hovered_hit) return;
     hovered_hit = next;
     state.markDirty();
@@ -2806,4 +2833,79 @@ test "R4: update restart waits for active provider setup engine" {
     state.settings_controller.provider_setup.engine_active = false;
     state.settings_controller.update.self_update.phase = .idle;
     state.settings_controller.update_waiting_for_user_restart = false;
+}
+
+test "the Needs-you button is always reachable, with companions off and without the top bar" {
+    const allocator = std.testing.allocator;
+    theme.applyTheme(1.0);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try runtime.AppState.init(allocator, &storage, app_config.AppConfig{ .companion_enabled = false }, .{ .gl_texture_uploads_enabled = false, .browser_textures_enabled = false });
+    defer {
+        needs_you_view.close(&state);
+        clearKeyboardFocus(&state);
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+    const Find = struct {
+        fn button() ?StripHit {
+            var found: ?StripHit = null;
+            for (strip_hits[0..strip_hit_count]) |hit| if (hit.kind == .needs_you) {
+                if (found != null) return null;
+                found = hit;
+            };
+            return found;
+        }
+    };
+    for ([_]f32{ 420, 760, 1600 }) |width| {
+        state.palette_overlay_batch.clear();
+        render(&state, .{ .x = 0, .y = 0, .w = width, .h = height() });
+        const hit = Find.button() orelse return error.TestExpectedEqual;
+        try std.testing.expect(hit.rect.x >= 0 and hit.rect.x + hit.rect.w <= width);
+        try std.testing.expectEqualStrings("Needs you", hit.accessible_name);
+        try std.testing.expectEqual(@as(?palette.platform.CursorShape, .pointer), systemCursorAt(hit.rect.x + 4, hit.rect.y + 4));
+    }
+    // A question counts with companions off, and doesn't move the button.
+    const before = Find.button().?.rect;
+    const card: @import("../state/questions.zig").Card = .{ .id = "q", .thread_id = "t", .workspace_id = "w", .turn_id = "u", .title = "Q", .status = .open, .questions = &.{} };
+    try state.questions.installTestCards("t", &.{card});
+    render(&state, .{ .x = 0, .y = 0, .w = 1600, .h = height() });
+    try std.testing.expectEqualStrings("Needs you · 1 waiting", Find.button().?.accessible_name);
+    try std.testing.expectEqual(before, Find.button().?.rect);
+    // A click opens the list and a second one closes it.
+    try std.testing.expect(handlePaletteMouseButton(&state, before.x + 4, before.y + 4, true));
+    try std.testing.expect(needs_you_view.isOpen());
+    try std.testing.expect(handlePaletteMouseButton(&state, before.x + 4, before.y + 4, true));
+    try std.testing.expect(!needs_you_view.isOpen());
+
+    // Without the top bar the button floats under the pane's header row.
+    state.app_config.workspace_tabs = .disabled;
+    state.sidebar_hidden = true;
+    const area: palette.Rect = .{ .x = 0, .y = 0, .w = 500, .h = 400 };
+    for (0..2) |_| {
+        _ = splitWorkspaceRect(&state, area);
+        const rect = renderNeedsYouOverlay(&state, area, 40).?;
+        try std.testing.expect(rect.y >= 40 and rect.x + rect.w <= 500);
+        try std.testing.expectEqual(@as(usize, 1), strip_hit_count);
+    }
+    // Clicks beside it still reach the panes.
+    try std.testing.expect(!handlePaletteMouseButton(&state, 100, 200, true));
+    // Shift+F6 reaches it; the ring survives the next frame; Enter opens the list.
+    try std.testing.expect(handleKeyboardFocusKeyDown(&state, &.{ .key = .f6, .down = true, .mod = .{ .shift = true } }));
+    _ = splitWorkspaceRect(&state, area);
+    _ = renderNeedsYouOverlay(&state, area, 40);
+    try std.testing.expect(hasKeyboardFocus());
+    try std.testing.expect(handleKeyboardFocusKeyDown(&state, &.{ .key = .@"return", .down = true }));
+    try std.testing.expect(needs_you_view.isOpen());
+    _ = splitWorkspaceRect(&state, area);
+    try std.testing.expect(renderNeedsYouOverlay(&state, area, 40) == null);
+    // An open sidebar carries the row instead.
+    needs_you_view.close(&state);
+    try std.testing.expect(needsYouFloats(&state));
+    state.setSidebarHidden(false);
+    try std.testing.expect(!needsYouFloats(&state));
 }

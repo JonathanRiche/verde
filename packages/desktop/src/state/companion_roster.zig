@@ -268,6 +268,8 @@ pub const Companion = struct {
     /// R2: pending needs-you cards for this companion (approvals, routine
     /// proposals, workspace requests, budget warnings).
     needs_you: u32 = 0,
+    /// Open questions the host lists apart from `needs_you`.
+    questions_open: u32 = 0,
     /// R2 budget: background turns used today and the daily limit (0 = unknown).
     budget_used: u32 = 0,
     budget_limit: u32 = 0,
@@ -340,6 +342,8 @@ pub const RemoteCompanion = struct {
     last_active_ms: i64 = 0,
     lead: bool = false,
     needs_you: u32 = 0,
+    /// Open questions the host lists apart from `needs_you`.
+    questions_open: u32 = 0,
     routines_freely: bool = false,
 
     fn fromWire(wire: *const WireCompanion) RemoteCompanion {
@@ -354,6 +358,7 @@ pub const RemoteCompanion = struct {
             .last_active_ms = @max(wire.last_active_ms, wire.updated_at_ms),
             .lead = wire.lead,
             .needs_you = clampCount(wire.needs_you),
+            .questions_open = clampCount(wire.questions_open),
             .routines_freely = wire.routines_freely,
         };
         out.id.set(wire.id);
@@ -380,6 +385,7 @@ pub const RemoteCompanion = struct {
             .last_active_ms = self.last_active_ms,
             .lead = self.lead,
             .needs_you = self.needs_you,
+            .questions_open = self.questions_open,
             .routines_freely = self.routines_freely,
             .host_id = slot.host_id,
             .profile_id = slot.profile_id,
@@ -826,6 +832,7 @@ const WireCompanion = struct {
     lead: bool = false,
     routines_freely: bool = false,
     needs_you: i64 = 0,
+    questions_open: i64 = 0,
     budget: ?WireBudget = null,
     /// R3: reasoning effort and speed ("" = harness default).
     effort: []const u8 = "",
@@ -1111,6 +1118,7 @@ fn companionFromWire(wire: *const WireCompanion) Companion {
         .lead = wire.lead,
         .routines_freely = wire.routines_freely,
         .needs_you = clampCount(wire.needs_you),
+        .questions_open = clampCount(wire.questions_open),
         .budget_used = if (wire.budget) |budget| clampCount(budget.used) else 0,
         .budget_limit = if (wire.budget) |budget| clampCount(budget.limit) else 0,
     };

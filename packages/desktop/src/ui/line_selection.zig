@@ -157,6 +157,15 @@ pub fn dragTo(self: *Self, state: *runtime.AppState, x: f32, y: f32) bool {
     return true;
 }
 
+/// Selects a whole drawn line from the keyboard, so primary+C copies it.
+pub fn selectBlock(self: *Self, state: *runtime.AppState, block: u32) bool {
+    const index = self.lineIndexFor(block) orelse return false;
+    self.anchor = .{ .block = block, .offset = 0 };
+    self.focus = .{ .block = block, .offset = self.lines[index].len };
+    state.markDirty();
+    return true;
+}
+
 /// Copy / select-all / Escape (menu, then selection). True when consumed.
 pub fn handleKey(self: *Self, state: *runtime.AppState, event: *const palette.event.KeyEvent) bool {
     if (event.mod.primary()) {

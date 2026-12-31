@@ -169,6 +169,7 @@ pub fn isRewindTarget(message: anytype) bool {
     if (message.role != .user) return false;
     if (!std.mem.eql(u8, message.author, "You")) return false;
     const id = message.message_id orelse return false;
+    if (@import("delegation_events.zig").isEvent(id)) return false;
     return id.len != 0 and id.len <= MAX_ID_BYTES;
 }
 

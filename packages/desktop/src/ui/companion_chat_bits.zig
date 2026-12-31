@@ -31,8 +31,10 @@ const MAX_ASKED_CHIPS: usize = 3;
 /// `skill_use` is a "🧩 Using skill" chip of any chat (`skill_use_chips`).
 /// `exchange` is a folded companion ↔ crew exchange's line (`crew_exchange`);
 /// its index is the exchange's key.
+/// `delegation` is a "Delegated to Moss" line (index = message index): a stop
+/// for the keyboard only, the pointer selects its text.
 /// `change` is a Remembered chip's "🧠 Remembered" label (R10: opens what changed).
-pub const HitKind = enum { here, asked, back, crew, undo, approve, deny, open_chat, self_tool, live_status, reaction, react_add, rule, change, skill_use, exchange };
+pub const HitKind = enum { here, asked, back, crew, undo, approve, deny, open_chat, self_tool, live_status, reaction, react_add, rule, change, skill_use, exchange, delegation };
 
 pub const Hit = struct {
     rect: palette.Rect,
@@ -243,6 +245,7 @@ fn activate(state: *runtime.AppState, hit: Hit) void {
         .here, .asked, .back => companion_ui.openFullView(state, hit.index, null),
         .skill_use => skill_use_chips.activate(state, hit.index),
         .exchange => crew_exchange.toggle(state, hit.index),
+        .delegation => @import("needs_you_view.zig").activateDelegationRow(state, hit.index),
         .reaction, .react_add => @import("reaction_picker.zig").activate(state, hit.kind, hit.index, hit.rect),
         else => @import("companion_transcript.zig").activate(state, hit.kind, hit.index),
     }
@@ -407,7 +410,7 @@ fn hitAt(x: f32, y: f32) ?Hit {
     var index = hit_count;
     while (index > 0) {
         index -= 1;
-        if (contains(hits[index].visibleRect(), x, y)) return hits[index];
+        if (hits[index].kind != .delegation and contains(hits[index].visibleRect(), x, y)) return hits[index];
     }
     return null;
 }

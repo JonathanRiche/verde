@@ -10,6 +10,7 @@ const companion_roster = @import("../state/companion_roster.zig");
 const companion_controller = @import("../state/companion_controller.zig");
 const crew_exchange = @import("crew_exchange.zig");
 const crew_exchanges = @import("../state/crew_exchanges.zig");
+const delegation_events = @import("../state/delegation_events.zig");
 const message_senders = @import("../state/message_senders.zig");
 const message_reactions = @import("../state/message_reactions.zig");
 const message_videos = @import("../state/message_videos.zig");
@@ -4444,7 +4445,8 @@ fn transcriptMarkdownMessageSnapshot(arena: std.mem.Allocator, state: *app_state
         const m = thread.messages.items[message_index];
         if (m.role == .system and shouldHideCursorLifecycleSystemEvent(thread, m.author, m.body)) return null;
         if (m.role == .assistant and quiet_markers.isSuppressedQuietAssistant(m.body, false)) return null;
-        if (needs_you_view.isSyntheticQuestionPrompt(m)) return null;
+        // Its line is selected like the other neutral rows, never as a message.
+        if (delegation_events.isEvent(m.message_id) or needs_you_view.isSyntheticQuestionPrompt(m)) return null;
         if (needs_you_view.isDecisionResolvedPrompt(m.role, m.body)) return null;
         const kind = transcriptSelectableBodyKind(m.role, m.author, m.body, false, false) orelse return null;
         const body_trim = std.mem.trim(u8, transcriptDisplayBodyIn(state, m.role, m.body), "\n\r\t ");
@@ -4461,7 +4463,7 @@ fn transcriptMarkdownMessageSnapshot(arena: std.mem.Allocator, state: *app_state
         const ev = send_state.pending_events.items[pi];
         if (ev.role == .system and shouldSkipPendingTranscriptEvent(thread, ev.author, ev.body)) return null;
         if (ev.role == .assistant and quiet_markers.isSuppressedQuietAssistant(ev.body, false)) return null;
-        if (needs_you_view.isSyntheticQuestionPromptBody(ev.role, ev.body)) return null;
+        if (delegation_events.isEvent(ev.message_id) or needs_you_view.isSyntheticQuestionPromptBody(ev.role, ev.body)) return null;
         if (needs_you_view.isDecisionResolvedPrompt(ev.role, ev.body)) return null;
         const kind = transcriptSelectableBodyKind(ev.role, ev.author, ev.body, false, false) orelse return null;
         const body_rect = transcriptSelectableBodyRect(column, 0.0, 100000.0, ev.role, ev.author, ev.body) orelse return null;
@@ -5348,7 +5350,7 @@ fn lastHumanPrompt(messages: []const app_state.ChatMessage) ?[]const u8 {
     while (i > 0) {
         i -= 1;
         const msg = messages[i];
-        if (msg.role != .user or crew_exchanges.sentByAgent(msg.author, msg.message_id)) continue;
+        if (msg.role != .user or crew_exchanges.sentByAgent(msg.author, msg.message_id) or delegation_events.isEvent(msg.message_id)) continue;
         if (std.mem.trim(u8, msg.body, &std.ascii.whitespace).len != 0) return msg.body;
     }
     return null;
@@ -6143,6 +6145,9 @@ fn transcriptLayoutVariantHash(state: *app_state.AppState) u64 {
     }
     const answered_items = needs_you_view.answeredLayoutHash(state);
     hasher.update(std.mem.asBytes(&answered_items));
+    // A row turned out to be Verde's own delegation.
+    const delegations_revision = delegation_events.currentRevision();
+    hasher.update(std.mem.asBytes(&delegations_revision));
     // Preview tiles come and go as files are checked and folders load.
     hasher.update(std.mem.asBytes(&state.media_previews.revision));
     const roots_status = state.fileViewerRootsState().status;
@@ -6387,7 +6392,7 @@ fn ensureTranscriptLayout(
         }
         if ((previous.role == .system and shouldHideCursorLifecycleSystemEvent(thread, previous.author, previous.body)) or
             (previous.role == .assistant and quiet_markers.isSuppressedQuietAssistant(previous.body, false)) or
-            needs_you_view.isSyntheticQuestionPrompt(previous))
+            needs_you_view.hidesRow(state, thread, previous))
         {
             // The skill it opened still shows.
             const chips_h = skill_use_chips.blockHeight(thread.messages.items, previous_index, before);
@@ -7034,6 +7039,7 @@ fn pendingSingleRowHeight(
     column_width: f32,
     variant_hash: u64,
 ) f32 {
+    if (delegation_events.isEvent(event.message_id)) return needs_you_view.delegationRowHeight();
     const key = pendingRowHeightKey(
         PENDING_SINGLE_ROW_HEIGHT_SEED,
         variant_hash,
@@ -7141,7 +7147,7 @@ fn transcriptPendingStreamHeight(state: *app_state.AppState, thread: *const app_
         const event = &send_state.pending_events.items[pi];
         if ((event.role == .system and shouldSkipPendingTranscriptEvent(thread, event.author, event.body)) or
             (event.role == .assistant and quiet_markers.isSuppressedQuietAssistant(event.body, false)) or
-            needs_you_view.isSyntheticQuestionPromptBody(event.role, event.body))
+            needs_you_view.hidesPendingRow(event))
         {
             total += skill_use_chips.aloneHeight(send_state.pending_events.items, pi, pi + 1);
             pi += 1;
@@ -7340,7 +7346,7 @@ fn renderPendingTranscriptStream(state: *app_state.AppState, thread: *const app_
         const event = &send_state.pending_events.items[pi];
         if ((event.role == .system and shouldSkipPendingTranscriptEvent(thread, event.author, event.body)) or
             (event.role == .assistant and quiet_markers.isSuppressedQuietAssistant(event.body, false)) or
-            needs_you_view.isSyntheticQuestionPromptBody(event.role, event.body))
+            needs_you_view.hidesPendingRow(event))
         {
             skill_use_chips.renderBlock(state, thread, send_state.pending_events.items, pi, pi + 1, column, y, clip, chips);
             y += skill_use_chips.aloneHeight(send_state.pending_events.items, pi, pi + 1);
@@ -7404,7 +7410,9 @@ fn renderPendingTranscriptStream(state: *app_state.AppState, thread: *const app_
         // same way a running group does.
         const row_folds = pendingStreamFoldsIntoRow(send_state.pending_events.items, pi, stream_text.len);
         folded = row_folds;
-        if (event.role == .system and shouldRenderPaletteCommandRow(event.author, event.body)) {
+        if (delegation_events.isEvent(event.message_id)) {
+            _ = needs_you_view.renderDelegationRow(state, msg_idx, event.*, column, y, clip);
+        } else if (event.role == .system and shouldRenderPaletteCommandRow(event.author, event.body)) {
             const is_last = pi + 1 == pending_count;
             var row_lead_buf: [80]u8 = undefined;
             var row_elapsed_buf: [32]u8 = undefined;
@@ -7839,6 +7847,7 @@ fn isSubagentTimelineEntry(entry: anytype) bool {
 
 fn shouldGroupCommandRow(entry: anytype) bool {
     if (entry.role != .system) return false;
+    if (@hasField(@TypeOf(entry), "message_id") and delegation_events.isEvent(entry.message_id)) return false;
     if (needs_you_view.isDecisionResolvedPrompt(entry.role, entry.body)) return false;
     if (isSubagentTimelineEntry(entry)) return true;
     // Provider-supplied identity or kind already proves this is a tool row.
@@ -9064,7 +9073,7 @@ const OrchestrationRun = struct {
 };
 
 fn orchestrationNotificationCount(message: app_state.ChatMessage) u32 {
-    if (message.role != .user) return 0;
+    if (message.role != .user or delegation_events.isEvent(message.message_id)) return 0;
     // Marked exchanges each keep their own line.
     if (crew_exchanges.marked(message.message_id)) return 0;
     const batch = childNotificationBatch(.user, message.body) orelse return 0;
@@ -9524,6 +9533,7 @@ fn childNotificationIdentity(state: *app_state.AppState, notification: ChildNoti
 }
 
 fn transcriptCommittedMessageHeight(state: *app_state.AppState, message_index: usize, message: app_state.ChatMessage, column_width: f32) f32 {
+    if (delegation_events.isEvent(message.message_id)) return needs_you_view.delegationRowHeight();
     const image_present = message.image != null or message.extra_images.len > 0;
     // Command rows and diff cards have per-frame expand/collapse state that the
     // height cache key does not include — bypass the cache so toggles take
@@ -9706,6 +9716,7 @@ fn queueRoundedShellClipped(
 /// R8: chat messages (user and assistant rows with a durable id) can carry
 /// reactions; their strip sits under the bubble.
 fn messageReactable(message: app_state.ChatMessage) bool {
+    if (delegation_events.isEvent(message.message_id)) return false;
     return (message.role == .user or message.role == .assistant) and message.message_id != null;
 }
 
@@ -9720,6 +9731,7 @@ fn renderTranscriptMessage(state: *app_state.AppState, thread: *const app_state.
     const height = full_height - reactions_h;
     // Drawn after the bubble (every return path) so the button sits on top.
     defer if (messageReactable(message)) renderMessageReactions(state, thread, column, y, height, reactions_h, message, clip);
+    if (needs_you_view.renderDelegationRow(state, message_index, message, column, y, clip)) return;
     const batch_start = transcriptBatchStart(state);
     defer multiplyTranscriptBatchOpacity(
         state,
@@ -10161,6 +10173,7 @@ const MediaTiles = struct {
 /// drawing a row agree.
 fn mediaTiles(state: *app_state.AppState, message_index: usize, message: app_state.ChatMessage) MediaTiles {
     var tiles: MediaTiles = .{};
+    if (delegation_events.isEvent(message.message_id)) return tiles;
     if (!transcriptBodyUsesMarkdown(message.role, false)) return tiles;
     const attached: message_videos.Videos = if (message.role == .user) message_videos.get(message.message_id) else .{};
     const may_link = media_previews.mayMentionMedia(message.body);

@@ -30,6 +30,7 @@ const approval_card = @import("approval_card.zig");
 const companion_chat_bits = @import("companion_chat_bits.zig");
 const companion_transcript = @import("companion_transcript.zig");
 const companion_rules_panel = @import("companion_rules_panel.zig");
+const companion_delegations_panel = @import("companion_delegations_panel.zig");
 const reaction_picker = @import("reaction_picker.zig");
 const chat_panel = @import("chat_panel.zig");
 const side_panel = @import("side_panel.zig");
@@ -158,19 +159,19 @@ pub fn handleCompanionMouseButton(state: *runtime.AppState, x: f32, y: f32, butt
     if (down and side_panel.companionMoreMenuOpen(state)) return false;
     // The main-area Needs-you list sits under the Companion surface. The
     // Rules tab's selectable text sits on the panel's body hit, so it goes first.
-    return companion_rules_panel.handleMouseButton(state, x, y, button, down, clicks) or companion.handleMouseButton(state, x, y, button, down, clicks) or reaction_picker.handleMouseButton(state, x, y, button, down) or needs_you_view.handleMouseButton(state, x, y, button, down, clicks) or
+    return companion_rules_panel.handleMouseButton(state, x, y, button, down, clicks) or companion_delegations_panel.handleMouseButton(state, x, y, button, down, clicks) or companion.handleMouseButton(state, x, y, button, down, clicks) or reaction_picker.handleMouseButton(state, x, y, button, down) or needs_you_view.handleMouseButton(state, x, y, button, down, clicks) or
         companion_transcript.handleMouseButton(state, x, y, button, down, clicks);
 }
 
 /// Copy / select-all shortcuts for the Companion conversation text.
 pub fn handleCompanionTextShortcut(state: *runtime.AppState, event: *const palette.event.KeyEvent, primary: bool) bool {
-    return companion_rules_panel.handleKey(state, event) or companion.handleTextShortcut(state, event, primary) or reaction_picker.handleKeyDown(state, event) or needs_you_view.handleKeyDown(state, event) or
+    return companion_rules_panel.handleKey(state, event) or companion_delegations_panel.handleKey(state, event) or companion.handleTextShortcut(state, event, primary) or reaction_picker.handleKeyDown(state, event) or needs_you_view.handleKeyDown(state, event) or
         companion_transcript.handleKey(state, event) or companion_chat_bits.handleKeyDown(state, event);
 }
 
 /// Routes pointer motion to the visible Companion surface only.
 pub fn handleCompanionMouseMotion(state: *runtime.AppState, x: f32, y: f32, dragging: bool) bool {
-    return companion_rules_panel.handleMouseMotion(state, x, y) or companion.handleMouseMotion(state, x, y, dragging) or needs_you_view.handleMouseMotion(state, x, y, dragging) or
+    return companion_rules_panel.handleMouseMotion(state, x, y) or companion_delegations_panel.handleMouseMotion(state, x, y) or companion.handleMouseMotion(state, x, y, dragging) or needs_you_view.handleMouseMotion(state, x, y, dragging) or
         companion_transcript.handleMouseMotion(state, x, y, dragging);
 }
 
@@ -203,7 +204,7 @@ pub fn companionHitAt(state: *const runtime.AppState, x: f32, y: f32) ?companion
 
 /// OS cursor for the Companion surface under (x, y), null when not hit.
 pub fn companionSystemCursorAt(state: *runtime.AppState, x: f32, y: f32) ?palette.platform.CursorShape {
-    return companion_rules_panel.systemCursorAt(state, x, y) orelse companion.systemCursorAt(state, x, y) orelse reaction_picker.systemCursorAt(x, y) orelse needs_you_view.systemCursorAt(x, y) orelse companion_transcript.systemCursorAt(state, x, y);
+    return companion_rules_panel.systemCursorAt(state, x, y) orelse companion_delegations_panel.systemCursorAt(state, x, y) orelse companion.systemCursorAt(state, x, y) orelse reaction_picker.systemCursorAt(x, y) orelse needs_you_view.systemCursorAt(x, y) orelse companion_transcript.systemCursorAt(state, x, y);
 }
 
 /// Updates import-modal thread list hover using hits from `refreshPaletteModalHits`.
@@ -279,6 +280,7 @@ pub fn renderRoot(state: *runtime.AppState, width: f32, height: f32) void {
     sidebar.renderContextMenuOverlay(state);
     workspace_panes.renderPaneDragPreview(state);
     sidebar.renderFloatingDragPreview(state);
+    needs_you_button = workspace_strip.renderNeedsYouOverlay(state, toastArea(state, content_rect), chat_panel.paneHeaderHeight(content_rect));
     // Needs-you list (sidebar "Needs you"): over the panes, under the Companion.
     needs_you_view.render(state, content_rect);
     // R8 reaction picker: over the panes.
@@ -375,8 +377,8 @@ fn toastStackAnchor(pane: palette.Rect, area: palette.Rect, header_h: f32) struc
 /// zero when none is shown. Header tooltips steer clear of it. Uses the cards drawn last frame (toasts are drawn after
 /// the panes), so it trails a newly shown card by one frame.
 pub fn topCardReserve(state: *runtime.AppState, pane_rect: palette.Rect) f32 {
-    if (state.gitToastView() == null and state.providerUpdateToastView() == null) return 0.0;
-    return cardStackReserve(&.{ git_toast_card, provider_update_toast_card }, pane_rect, chat_panel.paneHeaderHeight(pane_rect));
+    if (state.gitToastView() == null and state.providerUpdateToastView() == null and question_cue.card == null) return 0.0;
+    return cardStackReserve(&.{ git_toast_card, question_cue.card, provider_update_toast_card }, pane_rect, chat_panel.paneHeaderHeight(pane_rect));
 }
 
 fn cardStackReserve(cards: []const ?palette.Rect, pane_rect: palette.Rect, header_h: f32) f32 {
@@ -436,8 +438,16 @@ fn renderToasts(state: *runtime.AppState, area: palette.Rect, width: f32, height
     // provider setup, folder browser): while a modal is open they draw above
     // it and its backdrop; otherwise they stay under menus and popovers.
     const notice_z = state.palette_overlay_batch.setZIndex(if (hasPaletteModal(state)) NOTICE_TOAST_Z else TOAST_Z);
+    // The floating Needs-you button keeps the corner; cards go below it.
+    if (needs_you_button) |button| {
+        const below = button.y + button.h + theme.scaledUi(TOAST_STACK_GAP_UI);
+        if (stack.right > button.x and stack.top < below) stack.top = below;
+    }
     renderNoticeToast(state, &stack, area);
     state.palette_overlay_batch.restoreZIndex(notice_z);
+    const cue_z = state.palette_overlay_batch.setZIndex(TOAST_Z);
+    renderQuestionCue(state, &stack);
+    state.palette_overlay_batch.restoreZIndex(cue_z);
     // The provider update card never outranks a dialog or palette.
     const provider_z = state.palette_overlay_batch.setZIndex(TOAST_Z);
     renderProviderUpdateToast(state, &stack);
@@ -713,6 +723,7 @@ const NF_COD_CHECK = "\u{EAB2}";
 const NF_COD_WARNING = "\u{EA6C}";
 const NF_COD_ERROR = "\u{EA87}";
 const NF_COD_CLOSE = "\u{EA76}";
+const NF_COD_BELL = "\u{EAA2}";
 
 /// Gap between a toast's close hit square and the card's top/right edges.
 fn toastCloseInset() f32 {
@@ -1028,6 +1039,88 @@ fn renderProviderUpdateChip(state: *runtime.AppState, view: anytype, slot: palet
     provider_update_toast_card = slot;
     provider_update_toast_close = close;
     provider_update_toast_action = main;
+}
+
+/// Where the floating Needs-you button was drawn this frame.
+var needs_you_button: ?palette.Rect = null;
+
+// "Moss asks: Map size": a card in the top-right stack for questions that are
+// new since this machine's list was first read (`state/needs_cue.zig`). It
+// never takes focus and never answers: Answer opens the Needs-you list at the
+// question, Dismiss hides the card only.
+const QuestionCue = struct {
+    card: ?palette.Rect = null,
+    answer: palette.Rect = .{},
+    dismiss: palette.Rect = .{},
+};
+var question_cue: QuestionCue = .{};
+const QUESTION_CUE_W_UI: f32 = 340.0;
+
+fn renderQuestionCue(state: *runtime.AppState, stack: *ToastStack) void {
+    question_cue = .{};
+    const cue = &state.questions.cue;
+    var text_buf: [320]u8 = undefined;
+    const text = cue.text(&text_buf) orelse return;
+    const pad = theme.scaledUi(GIT_TOAST_PAD_UI);
+    const gap = theme.scaledUi(GIT_TOAST_GAP_UI);
+    const card_w = @min(theme.scaledUi(QUESTION_CUE_W_UI), stack.max_w);
+    if (card_w < theme.scaledUi(200.0)) return;
+    const icon_size = theme.scaledUi(GIT_TOAST_ICON_UI);
+    const font = theme.scaledUi(GIT_TOAST_TITLE_FONT_UI);
+    const line_h = font * 1.25;
+    const text_w = card_w - pad * 2.0 - icon_size - gap;
+    const flat_w = runtime.paletteUiTextPrefixWidth(text, font, text.len) + font * 0.35;
+    // One line of headroom for ragged breaks, as notices do.
+    const lines: f32 = if (flat_w > text_w) @min(@ceil(flat_w / text_w) + 1.0, NOTICE_TOAST_MAX_LINES) else 1.0;
+    const button_h = theme.scaledUi(GIT_TOAST_BUTTON_H_UI);
+    const card_h = pad * 2.0 + line_h * lines + gap + button_h;
+    if (!stack.fits(card_h)) return;
+    const card = snapRect(stack.place(card_w, card_h));
+    queueToastShell(state, card, paletteColor(theme.COLOR_PANEL_ALT), paletteColor(toastBorder()), theme.scaledUi(GIT_TOAST_RADIUS_UI));
+    queuePaletteRoleText(state, .{ .x = card.x + pad, .y = card.y + pad + (line_h - icon_size * 1.25) * 0.5, .w = icon_size * 1.25, .h = icon_size * 1.25 }, NF_COD_BELL, paletteColor(theme.warning()), icon_size, .icon, card, false);
+    const text_x = card.x + pad + icon_size + gap;
+    queuePaletteRoleText(state, .{ .x = text_x, .y = card.y + pad, .w = text_w, .h = line_h * lines }, text, paletteColor(theme.COLOR_WHITE), font, .ui, card, lines > 1.0);
+
+    question_cue = .{ .card = card };
+    const answer_label = if (cue.items().len > 1) "Show" else "Answer";
+    question_cue.answer = queueCueButton(state, answer_label, text_x, card.y + card.h - pad - button_h, true);
+    question_cue.dismiss = queueCueButton(state, "Dismiss", question_cue.answer.x + question_cue.answer.w + theme.scaledUi(8.0), question_cue.answer.y, false);
+}
+
+fn queueCueButton(state: *runtime.AppState, label: []const u8, x: f32, y: f32, raised: bool) palette.Rect {
+    const font = theme.scaledUi(12.5);
+    const label_w = runtime.paletteUiTextPrefixWidth(label, font, label.len) + font * 0.35;
+    const button = snapRect(.{ .x = x, .y = y, .w = label_w + theme.scaledUi(22.0), .h = theme.scaledUi(GIT_TOAST_BUTTON_H_UI) });
+    const hovered = pointInRect(state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y, button);
+    // Same raised neutral button as the provider update card's.
+    if (raised or hovered) {
+        const lift: f32 = if (!raised) 0.13 else if (hovered) 0.22 else 0.16;
+        queueToastShell(state, button, paletteColor(theme.mix(theme.background(), theme.COLOR_WHITE, lift)), paletteColor(theme.withAlpha(theme.COLOR_WHITE, 30)), theme.scaledUi(6.0));
+    }
+    queuePaletteRoleText(state, .{ .x = button.x + (button.w - label_w) * 0.5, .y = button.y + (button.h - font * 1.25) * 0.5, .w = label_w, .h = font * 1.25 }, label, paletteColor(if (raised or hovered) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED), font, .ui, button, false);
+    return button;
+}
+
+/// Pointer input on the new-question card. Consumes presses inside it.
+pub fn handleQuestionCueMouseButton(state: *runtime.AppState, x: f32, y: f32, down: bool) bool {
+    const card = question_cue.card orelse return false;
+    if (!pointInRect(x, y, card)) return false;
+    if (!down) return true;
+    const cue = &state.questions.cue;
+    if (pointInRect(x, y, question_cue.answer)) {
+        if (cue.items().len > 0) needs_you_view.openCard(state, cue.items()[0].key);
+    } else if (pointInRect(x, y, question_cue.dismiss)) {
+        cue.dismiss();
+    } else return true;
+    question_cue = .{};
+    state.markDirty();
+    return true;
+}
+
+/// Cursor over the new-question card: its buttons, else the plain arrow.
+pub fn questionCueSystemCursorAt(x: f32, y: f32) ?palette.platform.CursorShape {
+    if (!pointInRect(x, y, question_cue.card orelse return null)) return null;
+    return if (pointInRect(x, y, question_cue.answer) or pointInRect(x, y, question_cue.dismiss)) .pointer else .default;
 }
 
 fn renderProviderUpdateToast(state: *runtime.AppState, stack: *ToastStack) void {
@@ -6065,4 +6158,59 @@ fn renderCookieImportModal(state: *runtime.AppState, width: f32, height: f32) vo
 
     drawActionButton(state, geo.cancel, "Cancel", theme.COLOR_PANEL_MUTED);
     drawActionButton(state, geo.submit, "Import selected", theme.COLOR_GREEN);
+}
+
+test "new-question card: Answer opens the list at the question, Dismiss only hides the card" {
+    const allocator = std.testing.allocator;
+    theme.applyTheme(1.0);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try @import("../state/storage.zig").Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try runtime.AppState.init(allocator, &storage, app_config.AppConfig{ .companion_enabled = false }, .{ .gl_texture_uploads_enabled = false, .browser_textures_enabled = false });
+    defer {
+        needs_you_view.close(&state);
+        question_cue = .{};
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+    const card: @import("../state/questions.zig").Card = .{ .id = "q", .thread_id = "t", .workspace_id = "w", .turn_id = "u", .title = "Map size", .status = .open, .companion_name = "Moss", .questions = &.{} };
+    try state.questions.installTestCards("t", &.{card});
+    const cue = &state.questions.cue;
+    const Draw = struct {
+        fn cards(app: *runtime.AppState, max_w: f32) void {
+            var stack: ToastStack = .{ .right = 1000, .top = 60, .bottom = 600, .max_w = max_w };
+            renderQuestionCue(app, &stack);
+        }
+    };
+    // What was already waiting makes no card.
+    cue.observe(allocator, "", &.{card});
+    Draw.cards(&state, 900);
+    try std.testing.expect(question_cue.card == null);
+    var second = card;
+    second.id = "q2";
+    state.composer_controller.focused = true;
+    for ([_]f32{ 220, 900 }) |max_w| {
+        cue.observe(allocator, "", &.{ card, second });
+        Draw.cards(&state, max_w);
+        const shown = question_cue.card orelse return error.TestExpectedEqual;
+        try std.testing.expect(shown.x >= 1000 - max_w and question_cue.dismiss.x + question_cue.dismiss.w <= shown.x + shown.w);
+        // It takes no focus.
+        try std.testing.expect(state.composer_controller.focused);
+        try std.testing.expectEqual(@as(?palette.platform.CursorShape, .pointer), questionCueSystemCursorAt(question_cue.answer.x + 2, question_cue.answer.y + 2));
+        try std.testing.expectEqual(@as(?palette.platform.CursorShape, .default), questionCueSystemCursorAt(shown.x + 2, shown.y + 2));
+        try std.testing.expect(!handleQuestionCueMouseButton(&state, shown.x - 5, shown.y, true));
+        if (max_w == 900) break;
+        try std.testing.expect(handleQuestionCueMouseButton(&state, question_cue.dismiss.x + 2, question_cue.dismiss.y + 2, true));
+        try std.testing.expect(cue.items().len == 0 and !needs_you_view.isOpen());
+        try std.testing.expectEqual(@as(usize, 1), needs_you_view.humanCount(&state, null));
+        // Dismissed is dismissed: the same question doesn't come back.
+        cue.observe(allocator, "", &.{ card, second });
+        try std.testing.expect(cue.items().len == 0);
+        second.id = "q3";
+    }
+    try std.testing.expect(handleQuestionCueMouseButton(&state, question_cue.answer.x + 2, question_cue.answer.y + 2, true));
+    try std.testing.expect(needs_you_view.isOpen() and state.questions.sending == null and cue.items().len == 0);
 }

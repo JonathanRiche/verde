@@ -949,6 +949,11 @@ pub fn drawSelectableLine(state: *runtime.AppState, block: u32, rect: palette.Re
     selectable(state, block, rect, value, value_color, font, clip);
 }
 
+/// Selects a drawn line from the keyboard.
+pub fn selectLine(state: *runtime.AppState, block: u32) bool {
+    return text.selectBlock(state, block);
+}
+
 fn selectable(state: *runtime.AppState, block: u32, rect: palette.Rect, value: []const u8, value_color: [4]f32, font: f32, clip: palette.Rect) void {
     if (rect.y + rect.h <= clip.y or rect.y >= clip.y + clip.h) return;
     text.recordLine(state, block, snap(rect), value, font, intersect(rect, clip));

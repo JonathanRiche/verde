@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const crew_exchanges = @import("crew_exchanges.zig");
+const delegation_events = @import("delegation_events.zig");
 const message_senders = @import("message_senders.zig");
 const message_reactions = @import("message_reactions.zig");
 const message_videos = @import("message_videos.zig");
@@ -7088,6 +7089,9 @@ pub fn applyDaemonChatTurnTailValue(self: anytype, thread: *ChatThread, root: st
     if (jsonValueString(result.object.get("user_message_id") orelse .null)) |user_message_id| {
         // R6: a companion-sent prompt carries its sender.
         message_senders.noteJson(user_message_id, result.object.get("user_sender"));
+        // What Verde wrote when the user left a decision to a companion: a new
+        // host says so and sends no prompt, an old one still sends the text.
+        delegation_events.noteJson(user_message_id, result.object.get("system_event"));
         // A routine run's prompt is drawn as the routine, not as the user's.
         if (jsonValueString(result.object.get("user_prompt") orelse .null)) |prompt| message_senders.noteRoutineJson(result.object.get("user_sender"), prompt);
         if (jsonValueString(result.object.get("user_prompt") orelse .null)) |user_prompt| {
@@ -7207,6 +7211,7 @@ fn applyDaemonMessageEventLocked(
     errdefer if (!event_owned) if (payload_message_id) |value| allocator.free(value);
     // R6: a companion's steer or message names its sender.
     if (payload_message_id) |value| message_senders.noteJson(value, object.get("sender"));
+    if (payload_message_id) |value| delegation_events.noteJson(value, object.get("system_event"));
     message_senders.noteRoutineJson(object.get("sender"), body);
     const side_role = jsonValueString(object.get("mid_task_role") orelse .null) orelse "";
     var event: PendingTimelineEvent = .{
@@ -7921,6 +7926,7 @@ fn adoptTranscriptIdentitiesFromStoreMessages(
         const store_id = jsonValueString(message_value.object.get("message_id") orelse .null) orelse continue;
         if (store_id.len == 0) continue;
         crew_exchanges.noteJson(store_id, message_value.object.get("crew_exchange"));
+        delegation_events.noteJson(store_id, message_value.object.get("system_event"));
         if (projectionMessageById(thread, store_id)) |row| {
             // A row adopted before the host recorded the skills it opened.
             skill_uses.fillCommitted(self.allocator, &row.skill_uses, message_value.object.get("skill_uses")) catch {
@@ -8110,6 +8116,7 @@ fn appendStoreMessageToThread(
     if (message_id) |value| {
         message_senders.noteJson(value, object.get("sender"));
         crew_exchanges.noteJson(value, object.get("crew_exchange"));
+        delegation_events.noteJson(value, object.get("system_event"));
         message_reactions.noteJson(value, object.get("reactions"), false);
         message_videos.noteJson(value, object.get("files"));
         message_senders.noteRoutineJson(object.get("sender"), body);

@@ -23,6 +23,7 @@ const text_edit = @import("text_edit.zig");
 const companion_art = @import("companion_art.zig");
 const companion_art_data = @import("companion_art_data.zig");
 const rules_panel = @import("companion_rules_panel.zig");
+const delegations_panel = @import("companion_delegations_panel.zig");
 const memory_panel = @import("companion_memory_panel.zig");
 const skills_panel = @import("companion_skills_panel.zig");
 const files_panel = @import("companion_files_panel.zig");
@@ -320,6 +321,7 @@ pub fn refreshHits(state: *runtime.AppState, width: f32, height: f32) void {
         // taken until they are.
         skills_panel.tick(state, false);
         files_panel.tick(state, false);
+        delegations_panel.tick(state, false);
         return;
     }
     state.syncCompanionProjection();
@@ -332,6 +334,7 @@ pub fn refreshHits(state: *runtime.AppState, width: f32, height: f32) void {
     rules_panel.tick(state);
     skills_panel.tick(state, inspectorTabShown(state, .skills));
     files_panel.tick(state, inspectorTabShown(state, .files));
+    delegations_panel.tick(state, inspectorTabShown(state, .decisions));
     companion.frame_width = width;
     companion.frame_height = height;
     const geometry = computeGeometry(state, width, height);
@@ -369,7 +372,7 @@ pub fn handleMouseButton(state: *runtime.AppState, x: f32, y: f32, button: u8, d
     }
     if (button == 1 and !down and memory_panel.endDrag()) return true;
     if (button == 1 and !down and skills_panel.endDrag()) return true;
-    if (button == 1 and !down and rules_panel.endFieldDrag()) return true;
+    if (button == 1 and !down and (rules_panel.endFieldDrag() or delegations_panel.endFieldDrag())) return true;
     // Any other click takes the keyboard from the text (Save leaves it there).
     if (down and result.action != .memory_text and result.action != .memory_save) memory_panel.blur();
     if (down and result.action != .skill_text and result.action != .skill_control) skills_panel.blur();
@@ -382,6 +385,7 @@ pub fn handleMouseButton(state: *runtime.AppState, x: f32, y: f32, button: u8, d
         return true;
     }
     if (down and !result.consumed) rules_panel.blurField();
+    if (down and result.action != .decision_field) delegations_panel.blurField();
     if (button == 1 and !down and companion.text_dragging) {
         companion.endTextDrag();
         state.markDirty();
@@ -460,6 +464,7 @@ pub fn handleMouseButton(state: *runtime.AppState, x: f32, y: f32, button: u8, d
                 const main = mainViewGeometry(state) orelse computeGeometry(state, companion.frame_width, companion.frame_height);
                 rules_panel.press(state, main.tab_body, action, result.index, x, y, clicks);
             },
+            .decision_control, .decision_field => if (down and button == 1) delegations_panel.press(state, inspectorTabBody(state), action, result.index, x, clicks),
             .budget_step => state.stepActiveCompanionBudget(result.index == 1),
             .routines_freely => state.toggleActiveCompanionRoutinesFreely(),
             .next_stop => if (state.companion_controller.handleScheduleAction(.schedule_toggle, result.index)) |intent| {
@@ -646,7 +651,7 @@ pub fn handleMouseMotion(state: *runtime.AppState, x: f32, y: f32, dragging: boo
     if (inspectorTabShown(state, .skills) and skills_panel.dragTo(state, inspectorTabBody(state), x, y)) return true;
     {
         const main = mainViewGeometry(state) orelse computeGeometry(state, companion.frame_width, companion.frame_height);
-        if (rules_panel.dragField(state, main.tab_body, x, y)) return true;
+        if (rules_panel.dragField(state, main.tab_body, x, y) or delegations_panel.dragField(state, main.tab_body, x)) return true;
     }
     if (companion.menu.isSheet() or companion.menu == .companions) {
         // Repaint hover only when the control under the pointer changes.
@@ -708,6 +713,11 @@ pub fn handleWheel(state: *runtime.AppState, x: f32, y: f32, wheel_y: f32) bool 
     if (companion.menu == .none and wheel_geometry.right_panel.w > 0.0 and companion.full_tab == .rules and pointInRect(wheel_geometry.tab_body, x, y)) {
         rules_panel.scrollBy(delta);
         refreshAfterAction(state);
+        return true;
+    }
+    if (companion.menu == .none and wheel_geometry.right_panel.w > 0.0 and companion.full_tab == .decisions and pointInRect(wheel_geometry.tab_body, x, y)) {
+        delegations_panel.scrollBy(delta);
+        refreshAfterKey(state);
         return true;
     }
     if (companion.menu.isSheet()) {
@@ -802,7 +812,7 @@ pub fn systemCursorAt(state: *runtime.AppState, x: f32, y: f32) ?palette.platfor
     const action = companion.hitAt(x, y) orelse return null;
     return switch (action) {
         .menu_dismiss, .live_pill, .sheet_backdrop, .sheet_body => .default,
-        .sheet_name_field, .rule_field => .text,
+        .sheet_name_field, .rule_field, .decision_field => .text,
         .memory_text => memory_panel.cursorAt(state, inspectorTabBody(state), x, y) orelse .default,
         .skill_text => skills_panel.cursorAt(state, inspectorTabBody(state), x, y) orelse .default,
         .body => if (companion.menu == .none and companion.view == .conversation and conversationMentionHitAt(x, y) != null)
@@ -862,6 +872,7 @@ pub fn render(state: *runtime.AppState, width: f32, height: f32) void {
     conversation_mention_hit_count = 0;
     if (!state.isCompanionEnabled()) return;
     rules_panel.beginFrame();
+    delegations_panel.beginFrame();
     const companion = &state.companion_controller;
     const opening = companion.visibility == .sidecar_open;
     const duration: i64 = if (state.app_config.reduced_motion.companion) 0 else if (opening) OPEN_MS else CLOSE_MS;
@@ -1305,21 +1316,21 @@ fn tabBadgeWidth(state: *runtime.AppState, tab: controller.FullTab, s: f32) f32 
     return @max(text_measure.textWidth(.ui_bold, 10.5 * s, badge) + 10.0 * s, 17.0 * s) + 6.0 * s;
 }
 
-/// Needs-you items a remote active companion's host reports, which this
-/// client cannot list (its cards are read from the local daemon only).
+/// Needs-you items a remote active companion's host reports while this
+/// client can't list them.
 pub const RemoteNeedsYou = struct { count: usize, host: []const u8 };
 
 pub fn remoteNeedsYouElsewhere(state: *const runtime.AppState) ?RemoteNeedsYou {
     const active = state.companion_roster.activeConst() orelse return null;
-    if (!active.is_remote or active.needs_you == 0) return null;
-    return .{ .count = active.needs_you, .host = active.hostLabelSlice() };
+    const count = active.needs_you + active.questions_open;
+    if (!active.is_remote or count == 0) return null;
+    return .{ .count = count, .host = active.hostLabelSlice() };
 }
 
-/// Needs-you cards for the active companion: its own count plus chats anywhere.
+/// What needs the user from the active companion, wherever it lives.
 pub fn fullNeedsYouCount(state: *runtime.AppState) usize {
-    if (sharedOwner(state)) |owner| return needs_view.humanCount(state, owner);
-    const own: usize = if (state.companion_roster.activeConst()) |active| active.needs_you else 0;
-    return @max(@max(own, state.companion_controller.card_count), dockNeedsYouCount(state));
+    const active = state.companion_roster.activeConst() orelse return needs_view.humanCount(state, null);
+    return needs_view.ownerCount(state, companionOwner(active));
 }
 
 /// Underlined tabs across the top of the right panel, wrapping when narrow.
@@ -1574,14 +1585,6 @@ fn dockStatus(state: *runtime.AppState) DockStatus {
     return .{ .text = "Ready when you are", .tone = .quiet };
 }
 
-fn crewNeedsYouCount(companion: *const controller) usize {
-    var count: usize = 0;
-    for (companion.crew[0..companion.crew_count]) |row| {
-        if (row.attention == .approval) count += 1;
-    }
-    return count;
-}
-
 // Collapsed dock: a round character bubble with a badge; a one-line
 // notification rides beside it only when something needs the user.
 fn renderDock(state: *runtime.AppState, geometry: Geometry) void {
@@ -1649,9 +1652,7 @@ fn renderDockTooltip(state: *runtime.AppState, geometry: Geometry) void {
 }
 
 fn dockNeedsYouCount(state: *runtime.AppState) usize {
-    const companion = &state.companion_controller;
-    if (daemon_features.current().questions) return needs_view.humanCount(state, null);
-    return companion.inboxNeedsYouCount() + @as(usize, if (companion.presentation.has_approval) 1 else 0) + crewNeedsYouCount(companion);
+    return needs_view.humanCount(state, null);
 }
 
 // ---- sidebar entry --------------------------------------------------------------
@@ -1680,8 +1681,6 @@ pub fn sidebarCompanion(state: *runtime.AppState, index: usize) SidebarCompanion
     const roster = &state.companion_roster;
     const entry = &roster.entries[@min(index, companion_roster.MAX_UNIFIED_COMPANIONS - 1)];
     const active = index == roster.active_index;
-    var needs: usize = entry.needs_you;
-    if (!entry.is_remote and daemon_features.current().questions) needs = needs_view.humanCount(state, entry.id.slice()) else if (active and !entry.is_remote) needs = @max(needs, dockNeedsYouCount(state) -| state.companion_controller.inboxNeedsYouCount());
     return .{
         .name = entry.name.slice(),
         .id = entry.id.slice(),
@@ -1691,7 +1690,7 @@ pub fn sidebarCompanion(state: *runtime.AppState, index: usize) SidebarCompanion
         .host_online = entry.host_online,
         .appearance = entry.appearance(),
         .lead = entry.lead,
-        .needs_you = needs,
+        .needs_you = needs_view.ownerCount(state, companionOwner(entry)),
         .workspaces = if (entry.is_remote) 0 else @max(if (active) crewWorkspaceCount(&state.companion_controller) else 0, indexWorkspaceCount(&state.companion_controller, entry.id.slice())),
         .active = active,
     };
@@ -1723,13 +1722,10 @@ fn crewWorkspaceCount(companion: *const controller) usize {
     return count;
 }
 
-/// The sidebar "Needs you" total: every companion's cards plus chats
-/// anywhere that need the user.
+/// The "Needs you" total of the sidebar row and the header button: the union
+/// `needs_you_view.humanCount` keeps.
 pub fn sidebarNeedsYouTotal(state: *runtime.AppState) usize {
-    if (daemon_features.current().questions) return needs_view.humanCount(state, null);
-    var total: usize = state.questions.open().len + state.companion_controller.inboxNeedsYouCount();
-    for (0..state.companion_roster.count) |index| total += sidebarCompanion(state, index).needs_you;
-    return total;
+    return needs_view.humanCount(state, null);
 }
 
 /// Avatar ring state for the active companion or any sidebar companion.
@@ -5186,11 +5182,19 @@ fn renderMainView(state: *runtime.AppState, geometry: Geometry) void {
 // enough, a right panel with Needs you · Activity · Crew · Routines ·
 // Memory · ⚙︎ tabs beside the conversation.
 
-fn sharedOwner(state: *runtime.AppState) ?[]const u8 {
-    if (!daemon_features.current().questions or !state.isCompanionEnabled()) return null;
+fn sharedOwner(state: *runtime.AppState) ?needs_view.Owner {
+    if (!state.isCompanionEnabled()) return null;
     const owner = state.companion_roster.activeConst() orelse return null;
-    if (owner.is_remote) return null;
-    return owner.id.slice();
+    if (owner.is_remote) {
+        // Its machine's own abilities decide; an old one keeps the plain note.
+        const host = state.remote_companion_sync.needs.host(owner.profile_id.slice()) orelse return null;
+        return if (host.needs_loaded or host.questions_loaded) companionOwner(owner) else null;
+    }
+    return if (daemon_features.current().questions) companionOwner(owner) else null;
+}
+
+fn companionOwner(entry: *const companion_roster.Companion) needs_view.Owner {
+    return .{ .id = entry.id.slice(), .profile = if (entry.is_remote) entry.profile_id.slice() else null };
 }
 
 pub fn sharedTabShown(state: *runtime.AppState) bool {
@@ -5243,6 +5247,7 @@ fn registerFullViewHits(state: *runtime.AppState, geometry: Geometry) void {
         .memory => memory_panel.registerHits(state, geometry.tab_body),
         .skills => skills_panel.registerHits(state, geometry.tab_body),
         .rules => rules_panel.registerHits(state, geometry.tab_body),
+        .decisions => delegations_panel.registerHits(state, geometry.tab_body),
         .files => files_panel.registerHits(state, geometry.tab_body),
         .activity => {},
     }
@@ -5345,6 +5350,8 @@ pub fn handleMainViewKeyDown(state: *runtime.AppState, event: *const palette.eve
         },
         .escape => if (companion.full_tab == .skills and skills_panel.isControl(companion.main_focus.?.action) and skills_panel.escape(state)) {
             // One layer closed: a question, the editor, or the open skill.
+        } else if (delegations_panel.isControl(companion.main_focus.?.action) and delegations_panel.escape(state)) {
+            // Likewise: the armed Delete, or the rename.
         } else if (rules_panel.isControl(companion.main_focus.?.action) and rules_panel.cancelEditorFromKeyboard(state)) {
             // R9: Escape closes the rule editor first; focus returns to the tab strip.
             companion.main_focus = for (companion.main_stops[0..companion.main_stop_count]) |stop| {
@@ -5437,6 +5444,7 @@ pub fn focusMainStop(state: *runtime.AppState, last: bool) bool {
 fn revealTabFocus(state: *runtime.AppState) void {
     const focus = state.companion_controller.main_focus orelse return;
     if (focus.action == .skill_row) skills_panel.revealFocus(focus.rect, inspectorTabBody(state));
+    if (delegations_panel.isControl(focus.action)) delegations_panel.revealFocus(focus.rect, inspectorTabBody(state));
     if (files_panel.isControl(focus.action)) files_panel.revealFocus(state, inspectorTabBody(state), focus.action, focus.rect);
 }
 
@@ -5483,6 +5491,7 @@ fn runMainAction(state: *runtime.AppState, action: controller.HitAction, index: 
         .memory_file, .memory_save, .memory_text => memory_panel.activate(state, action, index),
         .skill_row, .skill_control, .skill_text => skills_panel.activate(state, action, index),
         .shared_file_row, .shared_file_retry => files_panel.activate(state, action, index),
+        .decision_control, .decision_field => delegations_panel.activate(state, action, index),
         // Scope chips are one stop; arrows pick, Enter/Space do nothing more.
         .rule_scope => {},
         .rule_control, .rule_field => rules_panel.activate(state, action, index),
@@ -5823,7 +5832,7 @@ fn fullTabLayout(state: *runtime.AppState, geometry: Geometry) FullTabLayout {
         .routines => {
             _ = layoutCards(state, &layout, body, body.y, proposalCard);
         },
-        .activity, .files, .memory, .skills, .rules => {},
+        .activity, .files, .memory, .skills, .rules, .decisions => {},
     }
     if (companion.full_tab == .crew) if (nextRoutine(state)) |schedule| {
         const card_h = 96.0 * s;
@@ -6020,6 +6029,7 @@ fn renderRightPanel(state: *runtime.AppState, geometry: Geometry) void {
         .memory => memory_panel.render(state, body),
         .skills => skills_panel.render(state, body),
         .rules => rules_panel.render(state, body),
+        .decisions => delegations_panel.render(state, body),
         .settings => {
             renderTabMessage(state, .{ .x = body.x, .y = body.y, .w = body.w, .h = 60.0 * s }, "Appearance, which workspaces it works in, autonomy, and brain.");
             const hovered = headerButtonHovered(state, layout.button);
@@ -6455,6 +6465,7 @@ fn releaseHiddenInspectorInput(state: *runtime.AppState) bool {
     if (!inspectorTabShown(state, .memory)) memory_panel.blur();
     if (!inspectorTabShown(state, .skills)) skills_panel.blur();
     if (!inspectorTabShown(state, .rules)) rules_panel.blurField();
+    if (!inspectorTabShown(state, .decisions)) delegations_panel.blurField();
     return visible;
 }
 
@@ -6467,13 +6478,13 @@ pub fn sheetWantsTextInput(state: *const runtime.AppState) bool {
 
 /// Keeps platform text input on while a right-panel text field is focused.
 pub fn inspectorWantsTextInput(state: *const runtime.AppState) bool {
-    return inspectorFieldsVisible(state) and (rules_panel.wantsTextInput(state) or memory_panel.wantsTextInput(state) or skills_panel.wantsTextInput(state));
+    return inspectorFieldsVisible(state) and (rules_panel.wantsTextInput(state) or delegations_panel.wantsTextInput(state) or memory_panel.wantsTextInput(state) or skills_panel.wantsTextInput(state));
 }
 
 /// Keys for the focused text field of the Rules, Memory or Skills tab.
 pub fn handleInspectorKeyDown(state: *runtime.AppState, event: *const palette.event.KeyEvent) bool {
     if (!releaseHiddenInspectorInput(state)) return false;
-    if (rules_panel.handleKeyDown(state, event)) return true;
+    if (rules_panel.handleKeyDown(state, event) or delegations_panel.handleKeyDown(state, event)) return true;
     if (inspectorTabShown(state, .skills)) {
         if (!skills_panel.handleKey(state, inspectorTabBody(state), event)) return false;
         refreshAfterKey(state);
@@ -6484,7 +6495,7 @@ pub fn handleInspectorKeyDown(state: *runtime.AppState, event: *const palette.ev
 
 pub fn handleInspectorTextInput(state: *runtime.AppState, text: []const u8) bool {
     if (!releaseHiddenInspectorInput(state)) return false;
-    if (rules_panel.handleTextInput(state, text)) return true;
+    if (rules_panel.handleTextInput(state, text) or delegations_panel.handleTextInput(state, text)) return true;
     if (inspectorTabShown(state, .skills)) return skills_panel.handleTextInput(state, text);
     return inspectorTabShown(state, .memory) and memory_panel.handleTextInput(state, text);
 }
@@ -10805,6 +10816,9 @@ test "full view needs-you cards carry their actions and activity and memory rend
     openTestPanel(&state, 2000.0, 900.0);
     state.companion_controller.expanded = true;
     const companion = &state.companion_controller;
+    addTestCompanion(&state, 0, "cmp_j", "Juniper");
+    // What its machine reports: the badge counts that, not the cards drawn.
+    state.companion_roster.entries[0].needs_you = 2;
     companion.card_count = 2;
     companion.cards[0] = .{ .kind = .workspace_request };
     companion.cards[0].title.set("Juniper wants a new workspace");
@@ -10833,7 +10847,6 @@ test "full view needs-you cards carry their actions and activity and memory rend
 
     companion.full_tab = .memory;
     companion.memory_file = 0;
-    addTestCompanion(&state, 0, "cmp_j", "Juniper");
     defer memory_panel.reset(allocator);
     state.applyCompanionRead(.memory, "cmp_j", "{\"soul\":\"Calm and brief.\",\"user\":\"\",\"memory\":\"\"}");
     registerHits(&state, computeGeometry(&state, 2000.0, 900.0));

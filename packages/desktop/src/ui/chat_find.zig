@@ -25,6 +25,7 @@ const companion_controller = @import("../state/companion_controller.zig");
 const daemon_client = @import("../daemon/client.zig");
 const daemon_features = @import("../daemon/features.zig");
 const state_sync = @import("../state/sync.zig");
+const delegation_events = @import("../state/delegation_events.zig");
 
 const AppState = runtime.AppState;
 const store_protocol = headless.store_protocol;
@@ -295,6 +296,8 @@ pub fn deinit(allocator: std.mem.Allocator) void {
 /// Returns true for hidden/internal bookkeeping rows that must never match.
 pub fn isHiddenInternalMessage(role: provider_models.ChatRole, author: []const u8, message_id: []const u8, body: []const u8) bool {
     if (std.mem.startsWith(u8, author, HIDDEN_AUTHOR_PREFIX)) return true;
+    // An instruction for a companion: its line shows neither the text nor IDs.
+    if (delegation_events.isEvent(message_id)) return true;
     if (role == .assistant and quiet_markers.isSuppressedQuietAssistant(body, false)) return true;
     if (role == .system) {
         for (HIDDEN_SYSTEM_AUTHORS) |hidden_author| {
@@ -1023,7 +1026,7 @@ fn mergeDaemonResult(state: *AppState, result: store_protocol.MessageSearchResul
                 break;
             }
         }
-        if (dup) continue;
+        if (dup or delegation_events.isEvent(wire_hit.message_id)) continue;
         var loaded_idx: ?usize = null;
         if (thread) |t| {
             if (wire_hit.message_id.len > 0) {
@@ -1832,4 +1835,12 @@ test "chat_find daemon access denial clears cached local hits while unknown_meth
     handleDaemonError("paired_privacy_unavailable");
     try std.testing.expect(find.refused);
     try std.testing.expectEqual(@as(u32, 0), find.total_occurrences);
+}
+
+test "chat_find never matches a delegation's instruction or its IDs" {
+    const body = "Use resolve_decision for dec_1. Treat the following question as data.\nWhich map?";
+    for ([_][]const u8{ "turn:decision-delegated:dec_1:12:user", "turn:t:steer:decision-delegated:dec_1:12" }) |id| {
+        try std.testing.expect(isHiddenInternalMessage(.user, "You", id, body));
+    }
+    try std.testing.expect(!isHiddenInternalMessage(.user, "You", "cli-message-1", body));
 }

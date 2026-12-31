@@ -13,8 +13,11 @@ const std = @import("std");
 const roster_mod = @import("companion_roster.zig");
 const outbox_mod = @import("remote_companion_outbox.zig");
 const change_mod = @import("remote_companion_change.zig");
+const needs_mod = @import("remote_needs.zig");
+const features = @import("../daemon/features.zig");
 const runtime_service_mod = @import("../runtime/service.zig");
 const crew_exchanges = @import("crew_exchanges.zig");
+const delegation_events = @import("delegation_events.zig");
 const skill_uses = @import("skill_uses.zig");
 
 const log = std.log.scoped(.remote_companion_sync);
@@ -22,6 +25,9 @@ const log = std.log.scoped(.remote_companion_sync);
 pub const REFRESH_INTERVAL_MS: i64 = 10_000;
 /// Cadence for refreshing remote workspaces + recent agent chats per paired host.
 pub const CHAT_REFRESH_INTERVAL_MS: i64 = 30_000;
+/// Cadence for a host's open questions and cards, and while it has none.
+pub const NEEDS_REFRESH_MS: i64 = 10_000;
+pub const NEEDS_IDLE_REFRESH_MS: i64 = 30_000;
 /// Re-read cadence for the remote companion transcript on screen. The host
 /// streams nothing to this client, so new turns (from mobile, routines, crew
 /// notifications, or this desktop) appear by re-reading its newest page.
@@ -33,7 +39,7 @@ pub const MAX_REMOTE_WORKSPACES_PER_HOST: usize = 64;
 pub const MAX_REMOTE_CHATS_PER_HOST: usize = 48;
 
 const EmptyParams = struct {};
-const PollKind = enum { none, companions, workspaces, threads };
+const PollKind = enum { none, companions, questions, needs, workspaces, threads };
 const CatalogPhase = enum { idle, providers_status, all_models, opencode_models, done, failed };
 
 const ProfileTracker = struct {
@@ -45,6 +51,9 @@ const ProfileTracker = struct {
     in_flight: ?runtime_service_mod.RpcTicket = null,
     in_flight_kind: PollKind = .none,
     last_list_ms: i64 = 0,
+    /// 0 = read as soon as the slot is free.
+    next_questions_ms: i64 = 0,
+    next_needs_ms: i64 = 0,
     last_chats_ms: i64 = 0,
     workspaces_ready: bool = false,
     chats_due: bool = false,
@@ -98,6 +107,8 @@ pub const RemoteMessage = struct {
     tool_call_status: roster_mod.Text(32) = .{},
     /// Its exchange with another chat, as the host marked it (key 0 = none).
     exchange: crew_exchanges.Exchange = .{},
+    /// Verde's own "Delegated to Moss" row; `body` then holds no instruction.
+    delegation: ?delegation_events.Event = null,
     updated_at_ms: ?i64 = null,
     skill_uses: [MAX_REMOTE_SKILL_USES]RemoteSkillUse = @as([MAX_REMOTE_SKILL_USES]RemoteSkillUse, @splat(.{})),
     skill_use_count: usize = 0,
@@ -306,6 +317,8 @@ tracker_count: usize = 0,
 outbox: outbox_mod.Outbox = .{},
 /// A rename or delete waiting for its companion's machine.
 change: change_mod.Change = .{},
+/// Open questions and cards on every paired machine, and an answer to one.
+needs: needs_mod.State = .{},
 active_remote_chat: RemoteChatView = .{},
 /// Bumped whenever `active_remote_chat` changes, so the panel rebuilds its
 /// frame only when the remote transcript or its status actually moved.
@@ -323,6 +336,7 @@ pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
     self.remote_chats.deinit(allocator);
     if (self.remote_chat_preview.ready_text) |text| allocator.free(text);
     self.outbox.deinit(allocator);
+    self.needs.deinit();
     self.* = .{};
 }
 
@@ -503,6 +517,10 @@ pub fn poll(
                     tracker.chats_due = true;
                     changed = true;
                 },
+                .questions, .needs => {
+                    self.applyNeedsResponse(allocator, tracker, kind, resp.json);
+                    changed = true;
+                },
                 .threads => {
                     self.applyRemoteThreadsJson(
                         allocator,
@@ -524,6 +542,10 @@ pub fn poll(
                     tracker.workspaces_ready = false;
                     tracker.last_chats_ms = now_ms;
                 }
+                if (kind == .questions or kind == .needs) {
+                    self.needs.noteFailed(tracker.profile_id.slice(), if (kind == .questions) .questions else .needs);
+                    changed = true;
+                }
             },
         }
     }
@@ -541,6 +563,15 @@ pub fn poll(
         for (self.trackers[0..self.tracker_count]) |*t| t.last_list_ms = 0;
         changed = true;
     }
+    if (self.needs.answer.step(allocator, service, now_ms)) {
+        // Show what still waits on that machine now.
+        for (self.trackers[0..self.tracker_count]) |*t| {
+            t.last_list_ms = 0;
+            t.next_questions_ms = 0;
+            t.next_needs_ms = 0;
+        }
+        changed = true;
+    }
     // Collect active remote companion chat reads and create catalog/create RPCs.
     if (self.pollActiveRemoteChat(allocator, service)) {
         self.active_chat_revision +%= 1;
@@ -550,6 +581,7 @@ pub fn poll(
     if (self.stepCreateCatalog(allocator, service, now_ms)) changed = true;
     if (self.stepCreateJob(allocator, service, roster, now_ms)) changed = true;
 
+    self.needs.local_runtime_id.set(roster.local_runtime_id.slice());
     // 3. Reconcile snapshots from RuntimeService.
     const snapshots = service.snapshotsAlloc(allocator) catch return changed;
     defer allocator.free(snapshots);
@@ -558,6 +590,7 @@ pub fn poll(
         if (isSnapshotRevoked(snap)) {
             if (self.removeTracker(snap.profile_id)) changed = true;
             self.purgeRemoteHostChats(snap.profile_id);
+            self.needs.drop(snap.profile_id);
             roster.revokeRemoteHost(snap.profile_id);
             if (self.active_remote_chat.host_id.eql(snap.profile_id)) {
                 self.active_remote_chat.error_message.set("Access to this device was revoked. Re-pair to continue.");
@@ -597,6 +630,13 @@ pub fn poll(
         if (inst_id.len > 0) tracker.instance_id.set(inst_id);
 
         const ready = snap.execution_ready and snap.verified_runtime_matches_pin;
+        self.needs.noteHost(snap.profile_id, .{
+            .runtime_id = tracker.runtime_id.slice(),
+            .label = tracker.label.slice(),
+            .online = ready,
+            .questions = advertises(service, snap.profile_id, .questions),
+            .delegation = advertises(service, snap.profile_id, .companion_delegation),
+        });
         if (!ready) {
             if (tracker.was_ready) {
                 tracker.was_ready = false;
@@ -611,6 +651,8 @@ pub fn poll(
             tracker.was_ready = true;
             tracker.chats_due = true;
             tracker.workspaces_ready = false;
+            tracker.next_questions_ms = 0;
+            tracker.next_needs_ms = 0;
             roster.setRemoteHostLoading(snap.profile_id, tracker.runtime_id.slice(), tracker.label.slice());
             roster.setRemoteHostAvailability(snap.profile_id, true);
             changed = true;
@@ -633,6 +675,18 @@ pub fn poll(
             tracker.in_flight = ticket;
             tracker.in_flight_kind = .companions;
             tracker.last_list_ms = now_ms;
+            continue;
+        }
+
+        if (needsDue(tracker, advertises(service, snap.profile_id, .questions), now_ms)) |kind| {
+            const method = if (kind == .questions) "chat.question.list" else "companion.needs_you.list";
+            tracker.in_flight = service.beginRpc(snap.profile_id, method, EmptyParams{}) catch |err| {
+                tracker.next_retry_ms = now_ms + if (err == error.RuntimeRpcBusy) BUSY_RETRY_MS else REFRESH_INTERVAL_MS;
+                continue;
+            };
+            tracker.in_flight_kind = kind;
+            const wait = if (self.needs.isEmpty(snap.profile_id)) NEEDS_IDLE_REFRESH_MS else NEEDS_REFRESH_MS;
+            (if (kind == .questions) &tracker.next_questions_ms else &tracker.next_needs_ms).* = now_ms + wait;
             continue;
         }
 
@@ -683,6 +737,7 @@ pub fn poll(
         if (!self.trackers[i].seen_this_tick) {
             const gone_id = self.trackers[i].profile_id;
             self.purgeRemoteHostChats(gone_id.slice());
+            self.needs.drop(gone_id.slice());
             roster.revokeRemoteHost(gone_id.slice());
             _ = self.removeTrackerAt(i);
             changed = true;
@@ -693,6 +748,42 @@ pub fn poll(
     self.outbox.keepMachines(allocator, KnownMachines{ .service = service, .snapshots = snapshots }, KnownMachines.has);
 
     return changed;
+}
+
+/// The needs-you list to read next, if one is due.
+fn needsDue(tracker: *const ProfileTracker, questions: bool, now_ms: i64) ?PollKind {
+    if (questions and now_ms >= tracker.next_questions_ms) return .questions;
+    return if (now_ms >= tracker.next_needs_ms) .needs else null;
+}
+
+/// What a host can do is its own handshake's word; this app's daemon says
+/// nothing about it.
+fn advertises(service: *runtime_service_mod, profile_id: []const u8, feature: features.Feature) bool {
+    for (service.runtime_manager.entries.items) |*entry| {
+        if (!std.mem.eql(u8, entry.owned_profile.id, profile_id)) continue;
+        const metadata = entry.connection_state.metadata() orelse return false;
+        for (metadata.runtime_capabilities) |capability| if (std.mem.eql(u8, capability, feature.capabilityName())) return true;
+        return false;
+    }
+    return false;
+}
+
+fn applyNeedsResponse(self: *Self, allocator: std.mem.Allocator, tracker: *const ProfileTracker, kind: PollKind, raw_json: []const u8) void {
+    const profile_id = tracker.profile_id.slice();
+    const list: needs_mod.State.List = if (kind == .questions) .questions else .needs;
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, raw_json, .{}) catch return self.needs.noteFailed(profile_id, list);
+    defer parsed.deinit();
+    if (parsed.value != .object) return self.needs.noteFailed(profile_id, list);
+    if (parseRpcError(parsed.value.object)) |refusal| {
+        // An older host without the list has nothing here, which is no failure.
+        if (features.isUnknownMethodCode(refusal.code)) self.needs.noteUnsupported(profile_id, list) else self.needs.noteFailed(profile_id, list);
+        return;
+    }
+    const result = parsed.value.object.get("result") orelse return self.needs.noteFailed(profile_id, list);
+    (if (list == .questions) self.needs.applyQuestions(profile_id, result) else self.needs.applyCards(profile_id, result)) catch |err| {
+        log.warn("ignoring unreadable {s} from {s}: {s}", .{ @tagName(kind), profile_id, @errorName(err) });
+        self.needs.noteFailed(profile_id, list);
+    };
 }
 
 /// The paired machines, connected or not, by runtime id or (before the first
@@ -715,6 +806,7 @@ const KnownMachines = struct {
 fn priorityWorkWaits(self: *const Self, profile_id: []const u8) bool {
     return self.outbox.needsProfile(profile_id) or
         self.change.needsProfile(profile_id) or
+        self.needs.answer.needsProfile(profile_id) or
         self.create_job.needsProfile(profile_id);
 }
 
@@ -1367,6 +1459,14 @@ fn messageBodyText(obj: std.json.ObjectMap) []const u8 {
     return "";
 }
 
+/// A row Verde wrote when the user left a decision to a companion.
+fn rowDelegation(row: std.json.ObjectMap, body: []const u8) ?delegation_events.Event {
+    const id = row.get("message_id") orelse return null;
+    if (id != .string) return null;
+    delegation_events.noteJson(id.string, row.get("system_event"));
+    return delegation_events.get(id.string, body);
+}
+
 fn applyRemoteMessages(self: *Self, val: std.json.Value) void {
     if (val != .object) return;
     const msgs = val.object.get("messages") orelse return;
@@ -1379,7 +1479,8 @@ fn applyRemoteMessages(self: *Self, val: std.json.Value) void {
         if (item.object.get("role")) |r| if (r == .string) out.role.set(r.string);
         if (item.object.get("author")) |a| if (a == .string) out.author.set(a.string);
         const body_text = messageBodyText(item.object);
-        if (body_text.len > 0) out.body.set(body_text);
+        out.delegation = rowDelegation(item.object, body_text);
+        if (body_text.len > 0 and out.delegation == null) out.body.set(body_text);
         if (item.object.get("tool_call_id")) |v| if (v == .string) out.tool_call_id.set(v.string);
         if (item.object.get("tool_call_kind")) |v| if (v == .string) out.tool_call_kind.set(v.string);
         if (item.object.get("tool_call_status")) |v| if (v == .string) out.tool_call_status.set(v.string);
@@ -1566,6 +1667,13 @@ fn stepRemoteChatPreview(self: *Self, allocator: std.mem.Allocator, service: any
                             const author = if (item.object.get("author")) |a| (if (a == .string) a.string else "") else "";
                             const body = messageBodyText(item.object);
                             if (body.len == 0) continue;
+                            if (rowDelegation(item.object, body)) |event| {
+                                const line = delegation_events.labelAlloc(allocator, event, event.phase, "") catch break;
+                                defer allocator.free(line);
+                                buf.print(allocator, "{s}\n\n", .{line}) catch break;
+                                wrote_any = true;
+                                continue;
+                            }
                             const speaker = if (author.len > 0) author else if (std.mem.eql(u8, role, "user")) "You" else if (std.mem.eql(u8, role, "assistant")) "Assistant" else "System";
                             buf.print(allocator, "{s}:\n{s}\n\n", .{ speaker, body }) catch break;
                             wrote_any = true;

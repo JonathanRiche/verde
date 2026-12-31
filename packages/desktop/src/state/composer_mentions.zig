@@ -386,6 +386,18 @@ pub fn cardOffers(card: *const Card, action: CardAction) bool {
     return std.mem.indexOfScalar(CardAction, cardActions(card.kind), action) != null;
 }
 
+/// Identifies what a card asks: a refresh or an earlier click can put another
+/// one at the same index.
+pub fn cardKey(card: *const Card) u64 {
+    var hash = std.hash.Wyhash.init(@backingInt(card.kind));
+    inline for (.{ "id", "companion_id", "turn_id", "call_id", "request_id", "schedule_id", "decision_id", "title", "summary", "reason", "prompt", "schedule", "workspace_label" }) |field| {
+        const value = @field(card, field).slice();
+        hash.update(std.mem.asBytes(&value.len));
+        hash.update(value);
+    }
+    return hash.final();
+}
+
 /// The daemon request behind a card button; null for Open (local navigation)
 /// or an action the card does not offer.
 pub fn cardRequestAlloc(allocator: std.mem.Allocator, card: *const Card, action: CardAction) !?CardRequest {
@@ -509,14 +521,22 @@ pub fn applyCardsJson(allocator: std.mem.Allocator, json: []const u8) void {
     session.card_count = 0;
     session.cards_loaded = true;
     session.extras_revision +%= 1;
-    const list = parsed.value.object.get("cards") orelse return;
-    if (list != .array) return;
+    session.card_count = readCards(parsed.value, features.current().questions, &session.cards);
+}
+
+/// The human's cards in a `companion.needs_you.list` result, as many as fit.
+/// A host with `questions` lists its decisions in `chat.question.list`.
+pub fn readCards(result: std.json.Value, questions: bool, out: []Card) usize {
+    if (result != .object) return 0;
+    const list = result.object.get("cards") orelse return 0;
+    if (list != .array) return 0;
+    var count: usize = 0;
     for (list.array.items) |item| {
-        if (item != .object or session.card_count == MAX_CARDS) continue;
+        if (item != .object or count == out.len) continue;
         const object = item.object;
         var card: Card = .{ .kind = std.meta.stringToEnum(CardKind, jsonString(object, "kind")) orelse .other };
         // Hidden items must not crowd live approvals out of the bounded list.
-        if (card.kind == .budget or card.kind == .blocked or (card.kind == .decision and features.current().questions)) continue;
+        if (card.kind == .budget or card.kind == .blocked or (card.kind == .decision and questions)) continue;
         inline for (.{ "id", "companion_id", "title", "summary", "workspace_id", "thread_id", "turn_id", "call_id", "schedule_id", "request_id", "decision_id", "workspace_label", "reason", "waiting_on", "relevance", "schedule", "prompt" }) |field| {
             @field(card, field).set(jsonString(object, field));
         }
@@ -530,9 +550,10 @@ pub fn applyCardsJson(allocator: std.mem.Allocator, json: []const u8) void {
         card.limit = jsonU32(object, "limit");
         card.paused = if (object.get("paused")) |value| value == .bool and value.bool else false;
         card.created_at_ms = if (object.get("created_at_ms")) |value| (if (value == .integer) value.integer else 0) else 0;
-        session.cards[session.card_count] = card;
-        session.card_count += 1;
+        out[count] = card;
+        count += 1;
     }
+    return count;
 }
 
 /// Older daemons clip a summary to this many bytes and don't say so.

@@ -3268,14 +3268,19 @@ const SIDEBAR_SWITCHER_PAD_CSS: f32 = 20.0;
 const SIDEBAR_COMPANION_ROW_H_CSS: f32 = 30.0;
 const SIDEBAR_COMPANION_CAPTION_H_CSS: f32 = 24.0;
 
+/// The "Needs you" row shows while something needs the user or the list is
+/// open, and always when there is no top bar to carry the button.
+fn needsYouRowShown(state: *runtime.AppState) bool {
+    return companion_ui.sidebarNeedsYouTotal(state) > 0 or @import("needs_you_view.zig").isOpen() or !workspace_strip.isVisible(state);
+}
+
 /// Needs-you row + COMPANIONS caption + one row per companion (or the
 /// "New companion" row when there is none); folded, just the caption.
 fn companionsSectionHeight(state: *runtime.AppState) f32 {
     const row = theme.scaledUi(SIDEBAR_COMPANION_ROW_H_CSS);
     const rows: f32 = if (state.companion_controller.sidebar_collapsed) 0.0 else @floatFromInt(@max(companion_ui.sidebarCompanionCount(state), 1));
-    // The "Needs you" row shows while something needs the user or the view is open.
-    const needs_row: f32 = if (companion_ui.sidebarNeedsYouTotal(state) > 0 or @import("needs_you_view.zig").isOpen()) row else 0.0;
-    if (!state.companionSidebarEntryVisible()) return if (state.questions.open().len > 0 or @import("needs_you_view.zig").isOpen()) row else 0;
+    const needs_row: f32 = if (needsYouRowShown(state)) row else 0.0;
+    if (!state.companionSidebarEntryVisible()) return needs_row;
     return needs_row + theme.scaledUi(SIDEBAR_COMPANION_CAPTION_H_CSS) + rows * row;
 }
 
@@ -3294,10 +3299,10 @@ fn renderCompanionsSection(state: *runtime.AppState, rect: palette.Rect, clip: p
     const meta_font = theme.scaledUi(11.5);
     var y = rect.y;
 
-    // Needs you: only while something needs the user, with a warning badge.
+    // Needs you, with a warning badge.
     const needs_total = companion_ui.sidebarNeedsYouTotal(state);
     const needs_selected = @import("needs_you_view.zig").isOpen();
-    if (needs_total > 0 or needs_selected) {
+    if (needsYouRowShown(state)) {
         const row: palette.Rect = .{ .x = rect.x, .y = y, .w = rect.w, .h = row_h };
         const total = needs_total;
         const hovered = companionsHovered(.companions, 0);
@@ -6018,6 +6023,8 @@ test "pinned Companions row shows by default and hides with its setting" {
     renderPalette(&state, rail);
     for (palette_hits[0..palette_hit_count]) |hit| {
         try std.testing.expect(hit.kind != .workspace_switcher and hit.kind != .add_workspace);
+        // Nothing needs the user, and the top bar has the button: no row.
+        try std.testing.expect(hit.kind != .companions);
     }
     try std.testing.expect(hasCompanionsHit() != null);
     // Without the top bar the rail keeps its own switcher row.
@@ -6054,8 +6061,13 @@ test "pinned Companions row shows by default and hides with its setting" {
         stop_found = true;
     };
     try std.testing.expect(stop_found);
-    // Nothing needs the user yet: no "Needs you" row.
-    for (palette_hits[0..palette_hit_count]) |hit| try std.testing.expect(hit.kind != .companions);
+    // Without the top bar's button the "Needs you" row shows even at zero.
+    try std.testing.expectEqual(@as(usize, 0), companion_ui.sidebarNeedsYouTotal(&state));
+    var needs_row_found = false;
+    for (palette_hits[0..palette_hit_count]) |hit| if (hit.kind == .companions) {
+        needs_row_found = true;
+    };
+    try std.testing.expect(needs_row_found);
     try std.testing.expect(wantsPointerAt(&state, row.x + 4.0, row.y + 4.0));
 
     // COMPANIONS: the "+" caption button, and one row per companion.
@@ -6078,7 +6090,7 @@ test "pinned Companions row shows by default and hides with its setting" {
     };
     try std.testing.expectEqual(@as(usize, 2), rows);
     try std.testing.expectEqual(@as(usize, 1), companion_ui.sidebarNeedsYouTotal(&state));
-    // "Needs you" shows now that something needs the user (hidden at zero).
+    // Still one "Needs you" row once something needs the user.
     var needs_rows: usize = 0;
     for (palette_hits[0..palette_hit_count]) |hit| if (hit.kind == .companions) {
         needs_rows += 1;

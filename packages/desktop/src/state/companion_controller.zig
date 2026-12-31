@@ -119,6 +119,11 @@ pub const HitAction = enum {
     rule_scope,
     /// R9 rule editor chat picker row (index into the filtered chats).
     rule_pick,
+    /// Decisions tab control (index encodes control and item, see
+    /// `companion_delegations_panel`).
+    decision_control,
+    /// Decisions tab: a preference's name while it is renamed.
+    decision_field,
     /// Modal layer under a sheet: swallows clicks, does nothing.
     sheet_backdrop,
     /// The sheet surface itself (blocks clicks to what is under it).
@@ -883,6 +888,8 @@ pub const FullTab = enum {
     skills,
     /// R9: standing rules and commitments.
     rules,
+    /// What it may decide for good, and what it decided.
+    decisions,
     settings,
 
     pub fn label(self: FullTab) []const u8 {
@@ -895,6 +902,7 @@ pub const FullTab = enum {
             .memory => "Memory",
             .skills => "Skills",
             .rules => "Rules",
+            .decisions => "Decisions",
             .settings => "⚙︎",
         };
     }

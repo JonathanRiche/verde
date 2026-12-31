@@ -109,10 +109,12 @@ test {
     _ = @import("state/companion_skills.zig");
     _ = @import("state/companion_files.zig");
     _ = @import("ui/companion_text_editor.zig");
+    _ = @import("ui/companion_delegations_panel.zig");
     _ = @import("state/remote_companion_sync.zig");
     _ = @import("state/remote_companion_outbox.zig");
     _ = @import("state/remote_companion_change.zig");
     _ = @import("state/companion_rules.zig");
+    _ = @import("state/companion_delegations.zig");
     _ = @import("state/schedules_sync.zig");
     _ = @import("state/composer_mentions.zig");
     _ = @import("state/message_senders.zig");
@@ -126,6 +128,10 @@ test {
     _ = @import("ui/companion_chat_bits.zig");
     _ = @import("ui/needs_you_view.zig");
     _ = @import("state/questions.zig");
+    _ = @import("state/needs_cue.zig");
+    _ = @import("state/remote_needs.zig");
+    _ = @import("state/remote_needs_answer.zig");
+    _ = @import("state/delegation_events.zig");
     _ = @import("ui/companion_transcript.zig");
     _ = @import("ui/companion_change_detail.zig");
     _ = @import("state/companion_changes.zig");

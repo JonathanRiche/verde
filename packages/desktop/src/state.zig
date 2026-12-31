@@ -43,6 +43,7 @@ const text_measure = @import("ui/text_measure.zig");
 const companion_ui = @import("ui/companion.zig");
 const crew_exchange = @import("ui/crew_exchange.zig");
 const crew_exchanges = @import("state/crew_exchanges.zig");
+const delegation_events = @import("state/delegation_events.zig");
 const utils = @import("utils.zig");
 const browser_pane = @import("state/browser_pane.zig");
 const workspace_layout = @import("state/workspace_layout.zig");
@@ -14570,6 +14571,10 @@ pub const AppState = struct {
                 if (exchange.head == index) appendCompanionExchange(frame, exchange, exchanges.?.companion, open, @intCast(index));
                 if (!open) continue;
             }
+            if (delegation_events.get(message.message_id, message.body)) |event| {
+                appendCompanionDelegation(frame, event, if (exchanges) |shown| shown.state else null, if (exchanges) |shown| shown.companion else "", @intCast(index));
+                continue;
+            }
             projectCompanionRow(frame, .{
                 .role = message.role,
                 .author = message.author,
@@ -14581,6 +14586,15 @@ pub const AppState = struct {
                 .exchange = if (group) |exchange| exchange.key else 0,
             }, @intCast(index));
         }
+    }
+
+    /// A decision the user left to the companion: one neutral line, neither
+    /// their words nor the objective.
+    fn appendCompanionDelegation(frame: *companion_controller.Frame, event: delegation_events.Event, state: ?*AppState, companion: []const u8, sequence: i64) void {
+        var buf: [512]u8 = undefined;
+        var fixed: std.heap.FixedBufferAllocator = .init(&buf);
+        const phase = if (state) |self| self.questions.delegationPhase(event) else event.phase;
+        appendCompanionActivity(frame, "", "", delegation_events.labelAlloc(fixed.allocator(), event, phase, companion) catch return, .system, sequence);
     }
 
     /// The exchange's line, placed before the row it starts at.
@@ -14712,6 +14726,10 @@ pub const AppState = struct {
                 }
                 if (!open) continue;
             }
+            if (message.delegation) |event| {
+                appendCompanionDelegation(frame, event, null, exchanges.companion, @intCast(index));
+                continue;
+            }
             const role = std.meta.stringToEnum(@FieldType(ChatMessage, "role"), message.role.slice()) orelse .system;
             var uses_buf: [remote_companion_sync_mod.MAX_REMOTE_SKILL_USES]skill_uses.SkillUse = undefined;
             projectCompanionRow(frame, .{
@@ -14745,6 +14763,10 @@ pub const AppState = struct {
         for (send_state.pending_events.items, 0..) |event, index| {
             if (folded and crew_exchange.foldsLiveRow(&event)) continue;
             const sequence = base_sequence + @as(i64, @intCast(index));
+            if (delegation_events.get(event.message_id, event.body)) |delegation| {
+                appendCompanionDelegation(frame, delegation, null, "", sequence);
+                continue;
+            }
             if (event.tool_call_id) |call_id| {
                 appendCompanionTool(frame, call_id, event.author, event.body, event.tool_call_kind, event.tool_call_status, sequence, &event);
                 if (folded) for (frame.activity[0..frame.activity_count]) |*item| {
@@ -19139,6 +19161,7 @@ pub const AppState = struct {
     /// A command the human ran, not text another chat sent.
     fn isBangCommand(message: ChatMessage) bool {
         const body = message.body;
+        if (delegation_events.isEvent(message.message_id)) return false;
         return message.role == .user and body.len >= 2 and body[0] == '!' and body[1] != '!' and !crew_exchanges.sentByAgent(message.author, message.message_id);
     }
 
