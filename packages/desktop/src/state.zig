@@ -5580,6 +5580,8 @@ pub const AppState = struct {
     companion_controller: companion_controller,
     /// Machine-wide Companion roster, mirrored from the daemon's `companion.list`.
     companion_roster: companion_roster_mod = .{},
+    /// Newly created local companion id awaiting its follow-up `companion.list`.
+    pending_companion_select_id: companion_roster_mod.Text(companion_roster_mod.ID_CAPACITY) = .{},
     /// R3: the user's workspace (id) when the companion main view opened.
     /// The sidebar, switcher and palette keep showing it while the
     /// Companions workspace holds the chat machinery for the companion's
@@ -7601,6 +7603,7 @@ pub const AppState = struct {
         self.workspace_header_open_menu_open = false;
         self.workspace_header_open_menu_pane_id = null;
         self.sidebar_context_menu_open = false;
+        self.reconcileCompanionMainViewIdentity();
         self.syncRenameBuffer();
         self.markSelectionDirty(index);
         self.noteWorkspaceSwitchApplied(index);
@@ -9433,6 +9436,8 @@ pub const AppState = struct {
         _ = self.clearChatCompletion(project_index, thread_index);
         self.noteTranscriptSelectionChanged();
         if (project.workspace_layout.focused_pane_id) |pane_id| self.prepareTranscriptPaneFocus(project_index, pane_id);
+        self.syncPaletteComposerFromDraft();
+        self.reconcileCompanionMainViewIdentity();
         self.requestComposerFocus();
         self.syncRenameBuffer();
         self.markDirty();
@@ -15020,6 +15025,7 @@ pub const AppState = struct {
                 if (mutated.mutation == .create) {
                     var id_buffer: [96]u8 = undefined;
                     if (companion_roster_mod.companionIdFromResult(self.allocator, mutated.json, &id_buffer)) |id| {
+                        self.pending_companion_select_id.set(id);
                         _ = self.companion_sync.enqueue(.set_active, .{ .id = id });
                     }
                     if (self.companion_controller.menu == .create) self.companion_controller.closeMenu();
@@ -15036,9 +15042,13 @@ pub const AppState = struct {
                 defer self.allocator.free(read.json);
                 self.applyCompanionRead(read.read, read.id.slice(), read.json);
             },
-            .read_failed => |read| if (read == .memory and !self.companion_controller.memory_docs.read_failed) {
-                self.companion_controller.memory_docs.read_failed = true;
-                self.markDirty();
+            .read_failed => |failed| if (failed.read == .memory and !self.companion_controller.memory_docs.read_failed) {
+                if (self.companion_roster.activeConst()) |active| {
+                    if (!active.is_remote and active.id.eql(failed.id.slice())) {
+                        self.companion_controller.memory_docs.read_failed = true;
+                        self.markDirty();
+                    }
+                }
             },
         }
         self.companion_sync.pump(self.storage.pref_path, roster.loaded, unixTimestampMs());
@@ -15111,11 +15121,37 @@ pub const AppState = struct {
     }
 
     fn applyCompanionList(self: *AppState, json: []const u8) void {
+        var prev_host: companion_roster_mod.Text(companion_roster_mod.ID_CAPACITY) = .{};
+        var prev_id: companion_roster_mod.Text(companion_roster_mod.ID_CAPACITY) = .{};
+        const had_prev = if (self.companion_roster.activeConst()) |cur| blk: {
+            prev_host.set(cur.hostIdSlice());
+            prev_id = cur.id;
+            break :blk !cur.id.isEmpty();
+        } else false;
+
         self.companion_roster.applyList(self.allocator, json) catch |err| {
             log.warn("ignoring unreadable companion list: {s}", .{@errorName(err)});
             return;
         };
         self.resolveCompanionHomes();
+        if (!self.pending_companion_select_id.isEmpty()) {
+            if (self.companion_roster.indexForIdentity(companion_roster_mod.LOCAL_HOST_ID, self.pending_companion_select_id.slice())) |idx| {
+                self.pending_companion_select_id.set("");
+                _ = self.companion_roster.select(idx);
+                self.onActiveCompanionChanged();
+                if (self.companionMainViewActive()) self.syncCompanionMainViewToActive();
+                return;
+            }
+        }
+        const active_changed = blk: {
+            const now = self.companion_roster.activeConst() orelse break :blk had_prev;
+            break :blk !had_prev or !now.hasIdentity(prev_host.slice(), prev_id.slice());
+        };
+        if (active_changed) self.clearActiveCompanionTransientState();
+        self.reconcileCompanionMainViewIdentity();
+        self.syncCompanionIdentity();
+        self.syncCompanionCrew();
+        self.projectCompanionDraft();
         self.requestCompanionReads();
         // Companion roster lives in daemon tables (`companions`), not in
         // `state.snapshot.replace`; avoid scheduling full snapshot writes on list refreshes.
@@ -15148,6 +15184,10 @@ pub const AppState = struct {
         if (parsed.value != .object) return;
         const root = parsed.value.object;
         const panel = &self.companion_controller;
+        if (read != .crew) {
+            const active = self.companion_roster.activeConst() orelse return;
+            if (active.is_remote or !active.id.eql(id)) return;
+        }
         switch (read) {
             .crew => {
                 panel.crew_index_count = 0;
@@ -15485,6 +15525,8 @@ pub const AppState = struct {
     pub fn syncCompanionProjection(self: *AppState) void {
         if (self.project_controller.projects.items.len == 0) return self.resetCompanionNoThreadPresentation();
         self.ensureCompanionRoster();
+        self.resolveCompanionHomes();
+        self.reconcileCompanionMainViewIdentity();
         self.applyCompanionDesignations();
         self.syncCompanionIdentity();
         self.syncCompanionCrew();
@@ -16161,13 +16203,119 @@ pub const AppState = struct {
         return index < projects.len and isCompanionsWorkspace(&projects[index]);
     }
 
+    /// The companion index displayed right now: in Companion Main View, the
+    /// companion owning the displayed thread (if any), else `active_index`.
+    pub fn displayedCompanionIndex(self: *const AppState) ?usize {
+        if (self.companion_roster.count == 0) return null;
+        if (self.companionMainViewActive()) {
+            const project = self.currentProject();
+            if (project.threads.items.len > 0) {
+                if (self.companion_roster.indexForThread(project.id, project.currentThread().local_thread_id)) |idx| {
+                    return idx;
+                }
+            }
+        }
+        return @min(self.companion_roster.active_index, self.companion_roster.count - 1);
+    }
+
+    fn clearActiveCompanionTransientState(self: *AppState) void {
+        const panel = &self.companion_controller;
+        panel.card_count = 0;
+        panel.activity_event_count = 0;
+        panel.activity_loaded = false;
+        panel.crew_count = 0;
+        panel.crew_strip_open = false;
+        panel.remove_armed = false;
+        panel.ui_error = null;
+        panel.projection_signature = 0;
+        panel.stream_signature = 0;
+        panel.memory_docs.read_failed = false;
+        self.companion_sync.clearScopedReads();
+    }
+
+    fn onActiveCompanionChanged(self: *AppState) void {
+        self.clearActiveCompanionTransientState();
+        self.projectCompanionDraft();
+        self.syncCompanionIdentity();
+        self.syncCompanionCrew();
+        self.requestCompanionReads();
+        self.markDirty();
+    }
+
+    /// Moves the Companion Main View pane to the currently active companion's
+    /// thread (or exits the local main view if the active companion is remote
+    /// or its thread is not yet projected) so transcript and header never split.
+    fn syncCompanionMainViewToActive(self: *AppState) void {
+        if (!self.companionMainViewActive()) return;
+        const active = self.companion_roster.activeConst() orelse return;
+        if (active.is_remote) {
+            const returning = self.sidebarProjectIndex();
+            if (returning != self.project_controller.selected_index) _ = self.selectProjectAtIndex(returning);
+            return;
+        }
+        self.resolveCompanionHomes();
+        if (self.activeCompanionThreadLocation()) |location| {
+            if (location.project_index == self.project_controller.selected_index and
+                self.currentProject().selected_thread_index != location.thread_index)
+            {
+                self.selectThreadForProject(location.project_index, location.thread_index);
+            } else {
+                self.syncPaletteComposerFromDraft();
+            }
+            return;
+        }
+        // Active companion's thread is not in the local projection yet: do not
+        // display a different companion's transcript underneath its header.
+        const returning = self.sidebarProjectIndex();
+        if (returning != self.project_controller.selected_index) {
+            _ = self.selectProjectAtIndex(returning);
+            self.companion_controller.show();
+            self.companion_controller.expanded = true;
+            self.markDirty();
+        }
+    }
+
+    /// Enforces a single source of truth while Companion Main View is active:
+    /// if the displayed thread in `verde-companions` belongs to a local
+    /// companion, `companion_roster.active_index` aligns to it; if the
+    /// displayed thread is archived/orphaned (e.g. after `new_conversation` or
+    /// delete), the pane aligns to the active companion's current thread.
+    pub fn reconcileCompanionMainViewIdentity(self: *AppState) void {
+        if (!self.companionMainViewActive()) return;
+        self.resolveCompanionHomes();
+        const project = self.currentProject();
+        if (project.threads.items.len > 0) {
+            const current_thread = project.currentThread();
+            if (self.companion_roster.indexForThread(project.id, current_thread.local_thread_id)) |displayed_idx| {
+                if (displayed_idx != self.companion_roster.active_index) {
+                    if (self.companion_roster.select(displayed_idx)) self.onActiveCompanionChanged();
+                }
+                return;
+            }
+        }
+        self.syncCompanionMainViewToActive();
+    }
+
     /// Opens a companion's main view: its thread in a chat pane in the
     /// Companions workspace. False when the thread is not in the projection
     /// yet (callers fall back to the expanded panel).
     pub fn openCompanionMainView(self: *AppState, index: usize) bool {
-        if (index != self.companion_roster.active_index) self.selectCompanion(index);
+        if (index < self.companion_roster.count and index != self.companion_roster.active_index) {
+            self.companion_controller.rename_mode = false;
+            self.companion_controller.orders_mode = false;
+            if (self.companion_roster.select(index)) {
+                if (self.companion_roster.activeConst()) |next| {
+                    if (!next.is_remote) self.sendCompanionSetActive();
+                }
+                self.onActiveCompanionChanged();
+            }
+        }
         self.ensureCompanionRoster();
-        const location = self.activeCompanionThreadLocation() orelse return false;
+        self.resolveCompanionHomes();
+        const location = self.activeCompanionThreadLocation() orelse {
+            if (self.companionMainViewActive()) self.syncCompanionMainViewToActive();
+            return false;
+        };
         // Remember the user's workspace so the sidebar keeps showing it.
         const projects = self.project_controller.projects.items;
         const current = self.project_controller.selected_index;
@@ -16175,6 +16323,8 @@ pub const AppState = struct {
         self.selectThreadForProject(location.project_index, location.thread_index);
         self.companion_controller.collapse();
         self.blurCompanionComposer();
+        self.syncCompanionIdentity();
+        self.syncCompanionCrew();
         self.markDirty();
         return true;
     }
@@ -16536,8 +16686,9 @@ pub const AppState = struct {
             if (self.companion_roster.activeConst()) |next| {
                 if (!next.is_remote) self.sendCompanionSetActive();
             }
-            self.projectCompanionDraft();
+            self.onActiveCompanionChanged();
         }
+        if (self.companionMainViewActive()) self.syncCompanionMainViewToActive();
         self.afterCompanionRosterChange();
     }
 
@@ -16561,14 +16712,12 @@ pub const AppState = struct {
     }
 
     pub fn cycleCompanion(self: *AppState, forward: bool) void {
+        if (self.companion_roster.cycleTarget(forward)) |index| {
+            self.selectCompanion(index);
+            return;
+        }
         self.companion_controller.rename_mode = false;
         self.companion_controller.orders_mode = false;
-        if (self.companion_roster.cycleTarget(forward)) |index| {
-            if (self.companion_roster.select(index)) {
-                self.sendCompanionSetActive();
-                self.projectCompanionDraft();
-            }
-        }
         self.afterCompanionRosterChange();
     }
 
@@ -25044,4 +25193,161 @@ test "applyPersistedReusing restores borrowed threads when a later thread fails 
     );
     try std.testing.expect(!live_project.threads.items[0].projection_borrowed);
     try std.testing.expect(!live_project.archived_threads.items[0].projection_borrowed);
+}
+
+test "companion identity sync keeps header, top button, crew, drafts, and routing aligned across background polls, restore, rapid switches, and active turns" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+
+    var state = try AppState.init(allocator, &storage, app_config.AppConfig{ .companion_enabled = true }, .{
+        .gl_texture_uploads_enabled = false,
+        .browser_textures_enabled = false,
+    });
+    defer {
+        state.lifecycle.dirty = false;
+        state.deinit();
+    }
+
+    const initial_projects = [_]PersistedProject{
+        .{
+            .id = companion_roster_mod.HOME_WORKSPACE_ID,
+            .label = "Companions",
+            .path = "/tmp/companions",
+            .selected_thread_index = 0,
+            .threads = &.{
+                .{ .title = "Juniper", .local_thread_id = "th-juniper", .committed = true, .draft = "draft for juniper" },
+                .{ .title = "Moss", .local_thread_id = "th-moss", .committed = true, .draft = "draft for moss" },
+                .{ .title = "Juniper fresh", .local_thread_id = "th-juniper-2", .committed = true, .draft = "" },
+            },
+        },
+        .{
+            .id = "ws-main",
+            .label = "Main",
+            .path = "/tmp/ws-main",
+            .threads = &.{
+                .{ .title = "Work", .local_thread_id = "th-work", .committed = true },
+            },
+        },
+    };
+    try state.applyPersisted(.{ .projects = &initial_projects, .selected_project_index = 0 });
+
+    // Seed distinct crew links for Juniper (1 workspace) and Moss (2 workspaces)
+    // so crew projection proves which companion's status is shown.
+    const addLink = struct {
+        fn call(alloc: std.mem.Allocator, controller: *linked_chats_controller, parent_thread: []const u8, link_id: []const u8, ws_id: []const u8, child_thread: []const u8, title: []const u8) !void {
+            const parent = controller.markWanted(alloc, companion_roster_mod.HOME_WORKSPACE_ID, parent_thread, 1_000) orelse return error.OutOfMemory;
+            try parent.entries.append(alloc, .{
+                .link_id = try alloc.dupe(u8, link_id),
+                .local_thread_id = try alloc.dupe(u8, child_thread),
+                .title = try alloc.dupe(u8, title),
+                .provider = try alloc.dupe(u8, "codex"),
+                .status = .running,
+                .status_raw = try alloc.dupe(u8, "running"),
+                .summary = try alloc.dupe(u8, ""),
+                .updated_at_ms = 1_000,
+                .workspace_id = try alloc.dupe(u8, ws_id),
+            });
+        }
+    }.call;
+    try addLink(allocator, &state.linked_chats, "th-juniper", "lnk-j1", "ws-a", "crew-j1", "Juniper Crew");
+    try addLink(allocator, &state.linked_chats, "th-moss", "lnk-m1", "ws-a", "crew-m1", "Moss Crew A");
+    try addLink(allocator, &state.linked_chats, "th-moss", "lnk-m2", "ws-b", "crew-m2", "Moss Crew B");
+
+    // 1. Session restore case: Companions workspace restored onto th-juniper,
+    //    while initial daemon companion.list reports active_id = cmp_moss.
+    state.applyCompanionList(
+        \\{"revision":1,"active_id":"cmp_moss","companions":[
+        \\ {"id":"cmp_juniper","name":"Juniper","look":"sprout","thread_id":"th-juniper","workspace_id":"verde-companions"},
+        \\ {"id":"cmp_moss","name":"Moss","look":"moss","thread_id":"th-moss","workspace_id":"verde-companions"}
+        \\]}
+    );
+    try std.testing.expect(state.companionMainViewActive());
+    try std.testing.expectEqual(@as(usize, 0), state.companion_roster.active_index);
+    try std.testing.expectEqual(@as(?usize, 0), state.displayedCompanionIndex());
+    try std.testing.expectEqualStrings("Juniper", state.companion_controller.identity.name.slice());
+    try std.testing.expectEqualStrings("th-juniper", state.currentThread().local_thread_id);
+    try std.testing.expectEqualStrings("th-juniper", state.activeCompanionThread().?.local_thread_id);
+    try std.testing.expectEqual(@as(usize, 1), state.companion_controller.crew_count);
+    try std.testing.expectEqualStrings("Juniper Crew", state.companion_controller.crew[0].title.slice());
+
+    // 2. Background companion.list arrives with active_id = cmp_moss while
+    //    Juniper has an active turn and unsent draft. Must NOT hijack to Moss.
+    const juniper_thread = &state.project_controller.projects.items[0].threads.items[0];
+    juniper_thread.send_state.status = .pending;
+    defer juniper_thread.send_state.status = .idle;
+    state.syncPaletteComposerFromDraft();
+    try std.testing.expectEqualStrings("draft for juniper", state.composer_controller.composer.text());
+
+    state.applyCompanionList(
+        \\{"revision":2,"active_id":"cmp_moss","companions":[
+        \\ {"id":"cmp_juniper","name":"Juniper","look":"sprout","thread_id":"th-juniper","workspace_id":"verde-companions"},
+        \\ {"id":"cmp_moss","name":"Moss","look":"moss","thread_id":"th-moss","workspace_id":"verde-companions"}
+        \\]}
+    );
+    try std.testing.expectEqual(@as(usize, 0), state.companion_roster.active_index);
+    try std.testing.expectEqual(@as(?usize, 0), state.displayedCompanionIndex());
+    try std.testing.expectEqualStrings("Juniper", state.companion_controller.identity.name.slice());
+    try std.testing.expectEqualStrings("th-juniper", state.currentThread().local_thread_id);
+    try std.testing.expectEqualStrings("draft for juniper", state.composer_controller.composer.text());
+    try std.testing.expectEqual(@as(usize, 1), state.companion_controller.crew_count);
+
+    // Queueing a follow-up during Juniper's active turn routes strictly to Juniper, not Moss.
+    try std.testing.expect(state.storeThreadFollowupPrompt(0, state.currentProject().selected_thread_index, "follow-up for juniper"));
+    try std.testing.expectEqual(@as(usize, 1), state.project_controller.projects.items[0].threads.items[0].send_state.pending_followups.items.len);
+    try std.testing.expectEqualStrings("follow-up for juniper", state.project_controller.projects.items[0].threads.items[0].send_state.pending_followups.items[0].prompt);
+    try std.testing.expectEqual(@as(usize, 0), state.project_controller.projects.items[0].threads.items[1].send_state.pending_followups.items.len);
+
+    // Populate Juniper's needs-you card and activity, then rapidly switch to Moss.
+    state.applyCompanionRead(.needs_you, "cmp_juniper", "{\"cards\":[{\"id\":\"c1\",\"companion_id\":\"cmp_juniper\",\"kind\":\"other\",\"title\":\"Juniper card\",\"summary\":\"s\"}]}");
+    state.applyCompanionRead(.activity, "cmp_juniper", "{\"events\":[{\"ts_ms\":100,\"kind\":\"turn\",\"summary\":\"Juniper did work\"}]}");
+    try std.testing.expectEqual(@as(usize, 1), state.companion_controller.card_count);
+    try std.testing.expectEqual(@as(usize, 1), state.companion_controller.activity_event_count);
+
+    // 3. Explicit switch to Moss updates header, top button, transcript, crew,
+    //    clears stale Juniper reads, and preserves both companions' drafts.
+    state.selectCompanion(1);
+    try std.testing.expectEqual(@as(usize, 1), state.companion_roster.active_index);
+    try std.testing.expectEqual(@as(?usize, 1), state.displayedCompanionIndex());
+    try std.testing.expectEqualStrings("Moss", state.companion_controller.identity.name.slice());
+    try std.testing.expectEqualStrings("th-moss", state.currentThread().local_thread_id);
+    try std.testing.expectEqualStrings("th-moss", state.activeCompanionThread().?.local_thread_id);
+    try std.testing.expectEqual(@as(usize, 2), state.companion_controller.crew_count);
+    try std.testing.expectEqual(@as(usize, 0), state.companion_controller.card_count);
+    try std.testing.expectEqual(@as(usize, 0), state.companion_controller.activity_event_count);
+    try std.testing.expectEqualStrings("draft for moss", state.composer_controller.composer.text());
+    try std.testing.expectEqualStrings("draft for moss", state.companion_composer.text());
+    try std.testing.expectEqualStrings("draft for juniper", state.project_controller.projects.items[0].threads.items[0].currentDraft());
+
+    // Stale late reads for Juniper must be ignored while Moss is active.
+    state.applyCompanionRead(.needs_you, "cmp_juniper", "{\"cards\":[{\"id\":\"stale\",\"companion_id\":\"cmp_juniper\",\"kind\":\"other\",\"title\":\"Stale Juniper\",\"summary\":\"s\"}]}");
+    state.applyCompanionRead(.activity, "cmp_juniper", "{\"events\":[{\"ts_ms\":200,\"kind\":\"turn\",\"summary\":\"Stale Juniper\"}]}");
+    try std.testing.expectEqual(@as(usize, 0), state.companion_controller.card_count);
+    try std.testing.expectEqual(@as(usize, 0), state.companion_controller.activity_event_count);
+
+    // Edit Moss's draft, switch back to Juniper via cycleCompanion, and verify both drafts survive.
+    state.setDraft("updated moss draft");
+    state.cycleCompanion(true);
+    try std.testing.expectEqual(@as(usize, 0), state.companion_roster.active_index);
+    try std.testing.expectEqualStrings("Juniper", state.companion_controller.identity.name.slice());
+    try std.testing.expectEqualStrings("th-juniper", state.currentThread().local_thread_id);
+    try std.testing.expectEqualStrings("draft for juniper", state.composer_controller.composer.text());
+    try std.testing.expectEqualStrings("updated moss draft", state.project_controller.projects.items[0].threads.items[1].currentDraft());
+
+    // 4. companion.new_conversation moves Juniper's thread_id to th-juniper-2:
+    //    Main View pane follows the new thread instead of staying on the archived one.
+    state.applyCompanionList(
+        \\{"revision":3,"active_id":"cmp_moss","companions":[
+        \\ {"id":"cmp_juniper","name":"Juniper","look":"sprout","thread_id":"th-juniper-2","workspace_id":"verde-companions"},
+        \\ {"id":"cmp_moss","name":"Moss","look":"moss","thread_id":"th-moss","workspace_id":"verde-companions"}
+        \\]}
+    );
+    try std.testing.expectEqual(@as(usize, 0), state.companion_roster.active_index);
+    try std.testing.expectEqualStrings("Juniper", state.companion_controller.identity.name.slice());
+    try std.testing.expectEqualStrings("th-juniper-2", state.currentThread().local_thread_id);
+    try std.testing.expectEqualStrings("", state.composer_controller.composer.text());
 }

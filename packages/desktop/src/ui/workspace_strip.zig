@@ -825,9 +825,8 @@ const SelectedCompanion = struct {
 /// its sidebar row. Before the roster loads it falls back to the local
 /// identity, then to a generic "Companion".
 fn selectedCompanion(state: *runtime.AppState) SelectedCompanion {
-    const roster = &state.companion_roster;
-    if (roster.count > 0 and roster.active_index < roster.count) {
-        const row = companion_ui.sidebarCompanion(state, roster.active_index);
+    if (state.displayedCompanionIndex()) |index| {
+        const row = companion_ui.sidebarCompanion(state, index);
         if (row.name.len > 0) return .{ .name = row.name, .appearance = row.appearance };
     }
     const identity = &state.companion_controller.identity;
@@ -2526,6 +2525,14 @@ test "top-bar companion button follows the sidebar's selected companion and tabs
     const selected = selectedCompanion(&state);
     try std.testing.expectEqualStrings("Moss", selected.name);
     try std.testing.expect(std.meta.eql(companion_ui.sidebarCompanion(&state, 1).appearance, selected.appearance));
+
+    // When Companion Main View displays Juniper's thread, the top-bar button
+    // follows the displayed companion even if active_index had not reconciled yet.
+    const juniper_tid = state.project_controller.projects.items[0].threads.items[0].local_thread_id;
+    state.companion_roster.entries[0].thread_id.set(juniper_tid);
+    state.project_controller.selected_index = 0;
+    try std.testing.expectEqualStrings("Juniper", selectedCompanion(&state).name);
+    state.companion_roster.entries[0].thread_id.set("");
 
     state.project_controller.selected_index = 1;
     state.project_controller.projects.items[1].threads.items[0].committed = true;

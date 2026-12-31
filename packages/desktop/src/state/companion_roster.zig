@@ -882,14 +882,11 @@ pub fn applyList(self: *Self, allocator: std.mem.Allocator, result_json: []const
     self.revision = parsed.value.revision;
     self.local_active_id.set(parsed.value.active_id);
     if (self.local_label.isEmpty()) self.local_label.set(DEFAULT_LOCAL_LABEL);
-    // Keep legacy local active_id selection when no remote companion is currently active.
-    const preserve_remote = if (self.activeConst()) |cur| cur.is_remote else false;
+    // Keep this window's selected companion stable across background list
+    // refreshes (another device's `companion.set_active` must not hijack the
+    // active header/top button/target); `rebuildUnified` adopts
+    // `local_active_id` on initial load or if the selected companion vanished.
     self.rebuildUnified();
-    if (!preserve_remote and parsed.value.active_id.len > 0) {
-        if (self.indexForIdentity(LOCAL_HOST_ID, parsed.value.active_id)) |idx| {
-            self.active_index = idx;
-        }
-    }
 }
 
 /// Applies a connected remote daemon's `companion.list` result and rebuilds the
@@ -1217,6 +1214,28 @@ test "companion list applies v2 fields, the active pick, and tolerates unknown v
     try std.testing.expect(second.scopeIncludes("ws-2"));
     try std.testing.expectEqualStrings("Cubby", second.name.slice());
     try std.testing.expectEqualStrings("opus", second.model.slice());
+
+    // Subsequent background list refreshes with a different daemon active_id
+    // must keep this window's selected companion instead of hijacking it.
+    try std.testing.expect(roster.select(0));
+    try std.testing.expectEqualStrings("cmp_a", roster.activeConst().?.id.slice());
+    try roster.applyList(allocator,
+        \\{"revision":8,"active_id":"cmp_b","companions":[
+        \\ {"id":"cmp_a","name":"Juniper","thread_id":"t-1","workspace_id":"verde-companions"},
+        \\ {"id":"cmp_b","name":"Moss","thread_id":"t-2","workspace_id":"verde-companions"}
+        \\]}
+    );
+    try std.testing.expectEqual(@as(usize, 0), roster.active_index);
+    try std.testing.expectEqualStrings("cmp_a", roster.activeConst().?.id.slice());
+
+    // Deleting the selected companion cleanly falls back to daemon active_id.
+    try roster.applyList(allocator,
+        \\{"revision":9,"active_id":"cmp_b","companions":[
+        \\ {"id":"cmp_b","name":"Moss","thread_id":"t-2","workspace_id":"verde-companions"}
+        \\]}
+    );
+    try std.testing.expectEqual(@as(usize, 0), roster.active_index);
+    try std.testing.expectEqualStrings("cmp_b", roster.activeConst().?.id.slice());
 }
 
 test "companion list takes the daemon workspace, else keeps the resolved home while the thread is unchanged" {

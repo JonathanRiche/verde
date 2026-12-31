@@ -1164,6 +1164,7 @@ fn focusWorkspacePaneWithCompletionPolicy(
             if (self.project_controller.selected_index == project_index) {
                 if (thread_focus_changed) self.noteTranscriptSelectionChanged();
                 self.syncPaletteComposerFromDraft();
+                if (comptime @hasDecl(@TypeOf(self.*), "reconcileCompanionMainViewIdentity")) self.reconcileCompanionMainViewIdentity();
                 if (acknowledge_completion) {
                     self.requestComposerFocus();
                 } else {

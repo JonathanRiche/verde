@@ -143,7 +143,7 @@ pub const Outcome = union(enum) {
     /// An R2 read landed (result object, owned by the caller's allocator).
     read: struct { read: Read, id: ReadId, json: []u8 },
     /// An R2 read failed (older daemon: `unknown_method`); the view degrades.
-    read_failed: Read,
+    read_failed: struct { read: Read, id: ReadId },
 };
 
 var change_signal = std.atomic.Value(bool).init(false);
@@ -207,6 +207,14 @@ pub fn requestList(self: *Self) void {
     self.list_wanted = true;
 }
 
+/// Drops queued per-companion reads (preserving global `.crew`) on switch.
+pub fn clearScopedReads(self: *Self) void {
+    self.reads_wanted.remove(.needs_you);
+    self.reads_wanted.remove(.activity);
+    self.reads_wanted.remove(.memory);
+    self.read_id_len = 0;
+}
+
 /// Asks for an R2 read on the next idle pump (`companion_id` may be empty for crew).
 pub fn requestRead(self: *Self, read: Read, companion_id: []const u8) void {
     if (read != .crew) {
@@ -264,8 +272,8 @@ pub fn poll(self: *Self, allocator: std.mem.Allocator) Outcome {
     defer job.destroy();
     if (job.kind == .read) {
         const read = job.kind.read;
-        if (job.failed or job.error_code.len > 0) return .{ .read_failed = read };
-        const json = allocator.dupe(u8, job.result_json orelse return .{ .read_failed = read }) catch return .{ .read_failed = read };
+        if (job.failed or job.error_code.len > 0) return .{ .read_failed = .{ .read = read, .id = job.read_id } };
+        const json = allocator.dupe(u8, job.result_json orelse return .{ .read_failed = .{ .read = read, .id = job.read_id } }) catch return .{ .read_failed = .{ .read = read, .id = job.read_id } };
         return .{ .read = .{ .read = read, .id = job.read_id, .json = json } };
     }
     const mutation: ?Mutation = switch (job.kind) {

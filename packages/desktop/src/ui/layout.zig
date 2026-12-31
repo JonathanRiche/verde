@@ -248,6 +248,7 @@ pub fn renderRoot(state: *runtime.AppState, width: f32, height: f32) void {
     // so the composer's outside footer strip clears any floating corner dock.
     state.companion_controller.frame_width = width;
     state.companion_controller.frame_height = height;
+    state.reconcileCompanionMainViewIdentity();
     // Re-armed by the sidebar pass when it draws a pulsing pip; the main loop
     // reads the previous frame's value to pace its animation tick.
     state.sidebar_pulse_animating = false;
