@@ -27,6 +27,15 @@ struct NeedsYouApproval: Equatable {
     var owned = false
 }
 
+/// A browser waiting for a person to approve sign-in on a host this device may approve for.
+/// Carries no match code, address or login: those appear only in the dedicated sign-in sheet.
+struct NeedsYouSignIn: Equatable {
+    var requestID: String
+    var browser: String
+    var computer: String = ""
+    var expiresAtMs: Int64
+}
+
 /// One paired host's input.
 struct NeedsYouHost {
     /// The saved host's ID on this phone.
@@ -44,12 +53,16 @@ struct NeedsYouHost {
     var approvals: [NeedsYouApproval] = []
     /// Only from an older host: chats waiting for typed input there, no companion's among them.
     var waiting: [NeedsYouApproval] = []
+    /// Waiting browser sign-in requests on a host where this device may approve.
+    var signIns: [NeedsYouSignIn] = []
     /// The companions' own `needs_you + questions_open`, for before the lists arrive.
     var reported = 0
 }
 
 struct NeedsYouEntry: Identifiable {
     enum Content {
+        /// A pending browser sign-in; tapping opens the human-only sign-in sheet.
+        case signIn(NeedsYouSignIn)
         /// A tool approval on a companion's card, or anything a companion asks about itself (a routine, a workspace, its autonomy).
         case card(CompanionNeedsYouCard)
         /// A chat's approval that no card shows.
@@ -66,6 +79,7 @@ struct NeedsYouEntry: Identifiable {
 
     var id: String {
         switch content {
+        case .signIn(let req): return needsYouKey(runtimeID, "signin|" + req.requestID)
         case .card(let card): return needsYouKey(runtimeID, "card|" + card.cardKey)
         case .approval(let chat): return needsYouKey(runtimeID, "chat|" + chat.workspaceID + "|" + chat.threadID)
         case .question(let card): return needsYouKey(runtimeID, "question|" + card.id)
@@ -75,6 +89,7 @@ struct NeedsYouEntry: Identifiable {
     /// A tool approval, rather than a request about a companion.
     var isToolApproval: Bool {
         switch content {
+        case .signIn: return false
         case .card(let card): return card.cardKind == .approval
         case .approval: return true
         case .question: return false
@@ -82,6 +97,7 @@ struct NeedsYouEntry: Identifiable {
     }
     fileprivate var createdAt: Int64 {
         switch content {
+        case .signIn(let req): return req.expiresAtMs
         case .card(let card): return card.created_at_ms
         case .approval: return 0
         case .question(let card): return card.createdAt ?? 0
@@ -111,6 +127,8 @@ struct NeedsYouUnreachable: Equatable, Identifiable {
 }
 
 struct NeedsYouInbox {
+    /// Pending browser sign-ins, soonest expiry first. Never part of companion decisions.
+    var signIns: [NeedsYouEntry] = []
     /// Tool approvals, then requests about a companion; each oldest first.
     var approvals: [NeedsYouEntry] = []
     /// Oldest first. A question without a date goes last.
@@ -139,13 +157,13 @@ private func oldestFirst(_ entries: [NeedsYouEntry]) -> [NeedsYouEntry] {
     }.map(\.element)
 }
 
-/// The inbox and its count: the union of human questions, the companions' visible cards and the
-/// chat approvals no card shows. Lists that hold different things add up; the larger of two counts
-/// would hide one of them.
-func needsYouInbox(_ hosts: [NeedsYouHost]) -> NeedsYouInbox {
-    let hosts = distinctNeedsYouHosts(hosts)
+/// The inbox and its count: the union of pending browser sign-ins, human questions, the companions'
+/// visible cards and the chat approvals no card shows. Lists that hold different things add up; the
+/// larger of two counts would hide one of them.
+func needsYouInbox(_ rawHosts: [NeedsYouHost], nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) -> NeedsYouInbox {
+    let hosts = distinctNeedsYouHosts(rawHosts)
     var inbox = NeedsYouInbox()
-    var tools: [NeedsYouEntry] = [], requests: [NeedsYouEntry] = [], questions: [NeedsYouEntry] = []
+    var signIns: [NeedsYouEntry] = [], tools: [NeedsYouEntry] = [], requests: [NeedsYouEntry] = [], questions: [NeedsYouEntry] = []
     var seen = Set<String>()
     // A companion's card can be about a chat on another machine, which reports the same approval.
     var approvedChats = Set<String>(), approvedCalls = Set<String>()
@@ -154,6 +172,14 @@ func needsYouInbox(_ hosts: [NeedsYouHost]) -> NeedsYouInbox {
         NeedsYouEntry(host: host.id, hostLabel: host.label, runtimeID: host.runtimeID, reach: host.reach, content: content)
     }
 
+    for host in rawHosts where host.reach != .offline {
+        for req in host.signIns where req.expiresAtMs > nowMs {
+            let row = entry(host, .signIn(req))
+            guard seen.insert(row.id).inserted else { continue }
+            signIns.append(row)
+            inbox.total += 1
+        }
+    }
     for host in hosts {
         for card in host.cards where card.visibleToHuman(structured: host.structured) {
             // Prose decisions of an older host are answered there.
@@ -209,19 +235,22 @@ func needsYouInbox(_ hosts: [NeedsYouHost]) -> NeedsYouInbox {
             inbox.total += fallback > shown ? fallback : shown
         }
     }
+    inbox.signIns = oldestFirst(signIns)
     inbox.approvals = oldestFirst(tools) + oldestFirst(requests)
     inbox.questions = oldestFirst(questions)
     return inbox
 }
 
-/// Every row of the inbox: approvals and requests first, then questions, oldest first.
-func needsYouItems(_ hosts: [NeedsYouHost]) -> [NeedsYouEntry] {
-    let inbox = needsYouInbox(hosts)
-    return inbox.approvals + inbox.questions
+/// Every row of the inbox: browser sign-ins, approvals and requests first, then questions, oldest first.
+func needsYouItems(_ hosts: [NeedsYouHost], nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) -> [NeedsYouEntry] {
+    let inbox = needsYouInbox(hosts, nowMs: nowMs)
+    return inbox.signIns + inbox.approvals + inbox.questions
 }
 
 /// The one number every "Needs you" button and badge shows.
-func needsYouCount(_ hosts: [NeedsYouHost]) -> Int { needsYouInbox(hosts).total }
+func needsYouCount(_ hosts: [NeedsYouHost], nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) -> Int {
+    needsYouInbox(hosts, nowMs: nowMs).total
+}
 
 func needsYouBadgeText(_ count: Int) -> String? { count > 0 ? (count > 99 ? "99+" : String(count)) : nil }
 

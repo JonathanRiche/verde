@@ -155,6 +155,40 @@ class NeedsYouTest {
         assertFalse(cueAllowed(PushUiState(loaded = true, available = true, enabled = false, asked = true), true))
         assertFalse(cueAllowed(PushUiState(loaded = true, available = true, enabled = true, asked = true), false))
     }
+
+    @Test fun pendingBrowserSignInsCountDeduplicateExpireAndRespectHostAvailability() {
+        val now = 10_000L
+        fun req(id: String, browser: String, expires: Long) = SignInRequest(
+            request_id = id, browser = browser, requester_login = "user@example.com",
+            requester_address = "100.64.0.1", match_code = "4F2K", expires_at_ms = expires,
+        )
+        fun query(available: Boolean = true, state: String = "ready", host: String = "Studio",
+            requests: List<SignInRequest> = emptyList(), busy: List<String> = emptyList()) =
+            SignInQuery(api_version = 1L, revision = "1", data = SignInView(state = state, available = available, host = host, requests = requests, busy_ids = busy), error = null)
+
+        val aLimited = device("limited-a", runtime = "rt-a")
+        val a1 = device("lan", runtime = "rt-a")
+        val a2 = device("tail", runtime = "rt-a")
+        val b = device("b", runtime = "rt-b", questions = listOf(question("q1")))
+        val denied = device("denied", runtime = "rt-c")
+        val offline = device("off", runtime = "rt-d", online = false)
+        val signIns = mapOf(
+            "limited-a" to query(available = false, state = "denied"),
+            "lan" to query(host = "Lightning", requests = listOf(req("r1", "Chrome on Android", now + 60_000), req("exp", "Old", now), req("busy", "Busy", now + 60_000)), busy = listOf("busy")),
+            "tail" to query(host = "Lightning", requests = listOf(req("r1", "Chrome on Android", now + 60_000))),
+            "b" to query(host = "Studio", requests = listOf(req("r1", "Safari on iOS", now + 30_000))),
+            "denied" to query(available = false, state = "denied", requests = listOf(req("r2", "Blocked", now + 60_000))),
+            "off" to query(host = "Offline", requests = listOf(req("r3", "OfflineBrowser", now + 60_000))),
+        )
+        val s = state(aLimited, a1, a2, b, denied, offline)
+        val items = needsYouItems(s, signIns, now)
+        assertEquals(3, needsYouCount(items))
+        // Limited pairing of rt-a does not hide authorized pairing's sign-in; two authorized pairings dedupe; same id on rt-b is distinct.
+        assertEquals(listOf("rt-b/signin/r1", "rt-a/signin/r1", "rt-b/question/q1"), items.map { it.key })
+        assertEquals("lan", (items[1] as NeedsYouItem.SignIn).device.hostId)
+        // Expiry removes rt-b/signin/r1 at its deadline.
+        assertEquals(listOf("rt-a/signin/r1", "rt-b/question/q1"), needsYouItems(s, signIns, now + 30_000L).map { it.key })
+    }
 }
 
 @RunWith(RobolectricTestRunner::class)
@@ -242,5 +276,33 @@ class NeedsYouScreenTest {
         assertEquals("rt-Studio/question/q", answered)
         compose.onNodeWithText("Dismiss").performClick()
         assertEquals(1, dismissed)
+    }
+
+    @Test fun signInRowOpensHumanPromptHidesCodesAndRespectsAppLock() {
+        val now = 600_000L
+        val req = SignInRequest("req-1", "Chrome on Android", "user@example.com", null, "100.64.0.1", "4F2K", false, now + 125_000L)
+        val a = device("Studio")
+        val s = state(a)
+        val signIns = mapOf("Studio" to SignInQuery(api_version = 1L, revision = "1", data = SignInView(state = "ready", available = true, host = "Studio", requests = listOf(req)), error = null))
+        val opened = mutableListOf<Pair<String, String>>()
+        var locked by mutableStateOf(true)
+        compose.setContent {
+            VerdeTheme { CompositionLocalProvider(LocalUiClock provides clock, LocalAppLocked provides locked) {
+                NeedsYouScreen(s, needsYouItems(s, signIns, now), NeedsYouActions(onOpenSignIn = { h, r -> opened += h to r }), onBack = {})
+            } }
+        }
+        // While locked, browser details and Review action stay hidden.
+        compose.onNodeWithText("Unlock Verde to review").assertExists()
+        compose.onNodeWithText("Chrome on Android", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("Review").assertDoesNotExist()
+        compose.onNodeWithText("4F2K", substring = true).assertDoesNotExist()
+
+        compose.runOnUiThread { locked = false }
+        compose.onNodeWithText("Chrome on Android wants to sign in").assertExists()
+        compose.onNodeWithText("4F2K", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("Allow").assertDoesNotExist()
+        compose.onNodeWithText("Deny").assertDoesNotExist()
+        compose.onNodeWithText("Review").performClick()
+        assertEquals(listOf("Studio" to "req-1"), opened)
     }
 }

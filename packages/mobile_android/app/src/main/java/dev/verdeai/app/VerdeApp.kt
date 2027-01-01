@@ -798,7 +798,19 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
         listOfNotNull(name, owner?.label?.takeIf { pairedDevices(devices.devices).size > 1 }).joinToString(" · ").ifEmpty { null }
     }
     // One list behind the count, the inbox and the cue, over every computer.
-    val needsItems = remember(devices) { needsYouItems(devices) }
+    val signInState by signIn.state.collectAsState()
+    var signInNow by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    val nextSignInExpiry = signInState.hosts.values.mapNotNull { q ->
+        q.data?.takeIf { it.available && it.state == "ready" }?.requests?.minOfOrNull { it.expires_at_ms }
+    }.minOrNull()
+    LaunchedEffect(nextSignInExpiry) {
+        signInNow = System.currentTimeMillis()
+        val at = nextSignInExpiry ?: return@LaunchedEffect
+        val wait = at - signInNow
+        if (wait > 0) kotlinx.coroutines.delay(wait + 50L)
+        signInNow = System.currentTimeMillis()
+    }
+    val needsItems = remember(devices, signInState.hosts, signInNow) { needsYouItems(devices, signInState.hosts, signInNow) }
     val needsCount = needsYouCount(needsItems)
     var needsFocus by rememberSaveable { mutableStateOf<String?>(null) }
     fun openNeedsYou(key: String? = null) {
@@ -1023,7 +1035,8 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
                 if (entry != null) openCompanionTarget(device.hostId, entry.id) else openRoster()
             },
             onResolve = devicesModel::resolveCard,
-            onRetry = { devicesModel.retry(it.hostId) },
+            onOpenSignIn = { hostId, requestId -> signIn.open(SignInOpen(hostId = hostId, requestId = requestId)) },
+            onRetry = { devicesModel.retry(it.hostId); signIn.refresh(it.hostId) },
         ), onBack = { nav.popBackStack() }, work = cardWork, focus = needsFocus, onFocused = { needsFocus = null })
     }
     /** The card, or the chat it belongs to, is what the user is looking at. */

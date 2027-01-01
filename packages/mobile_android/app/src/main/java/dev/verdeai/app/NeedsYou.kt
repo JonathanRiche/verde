@@ -33,6 +33,11 @@ internal sealed interface NeedsYouItem {
         override val key get() = "${canonicalHostIdOf(device)}/chat/${need.workspace_id}/${need.thread_id}"
         override val approval get() = true
     }
+    /** A browser waiting for a human to approve sign-in on a host this phone may approve for. */
+    data class SignIn(override val device: DeviceProjection, val request: SignInRequest, val computer: String) : NeedsYouItem {
+        override val key get() = "${canonicalHostIdOf(device)}/signin/${request.request_id}"
+        override val atMs get() = request.expires_at_ms
+    }
     /** What a computer reports without listing it: its lists are still loading, or it is too old to send them. */
     data class Unlisted(override val device: DeviceProjection, override val count: Int, val loading: Boolean, override val stale: Boolean) : NeedsYouItem {
         override val key get() = "${canonicalHostIdOf(device)}/unlisted"
@@ -55,11 +60,22 @@ private fun needsOnline(d: DeviceProjection, network: Boolean) = when (deviceSta
     else -> true
 }
 
-/** Approvals first, then everything else with the oldest first; what has no time keeps its order after those. */
-internal fun needsYouItems(state: DevicesState): List<NeedsYouItem> {
+/** Browser sign-ins first, then approvals, then everything else oldest first; what has no time keeps its order after those. */
+internal fun needsYouItems(
+    state: DevicesState,
+    signIns: Map<String, SignInQuery> = emptyMap(),
+    nowMs: Long = System.currentTimeMillis(),
+): List<NeedsYouItem> {
     val devices = needsYouDevices(state)
     val out = LinkedHashMap<String, NeedsYouItem>()
     fun add(item: NeedsYouItem) { out.putIfAbsent(item.key, item) }
+    for (d in state.devices.filter { it.row?.let(::isPairedDevice) != false && !isCompanionHostRevoked(it) }) {
+        if (!needsOnline(d, state.networkAvailable)) continue
+        val view = signIns[d.hostId]?.data?.takeIf { it.available && it.state == "ready" } ?: continue
+        val computer = view.host.ifBlank { d.label }
+        view.requests.filter { it.expires_at_ms > nowMs && it.request_id !in view.busy_ids }
+            .forEach { add(NeedsYouItem.SignIn(d, it, computer)) }
+    }
     // Chats a companion card already stands for, on the computer they run on.
     val carded = HashSet<Triple<String, String, String>>()
     for (d in devices) {
@@ -91,12 +107,14 @@ internal fun needsYouItems(state: DevicesState): List<NeedsYouItem> {
         if (unlisted > 0) add(NeedsYouItem.Unlisted(d, unlisted.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
             loading = d.view.supportsQuestions() && d.needs?.error == null && !offline, stale = offline))
     }
-    return out.values.sortedWith(compareByDescending<NeedsYouItem> { it.approval }.thenBy { it is NeedsYouItem.Unlisted }.thenBy(nullsLast()) { it.atMs })
+    return out.values.sortedWith(compareByDescending<NeedsYouItem> { it is NeedsYouItem.SignIn }
+        .thenByDescending { it.approval }.thenBy { it is NeedsYouItem.Unlisted }.thenBy(nullsLast()) { it.atMs })
 }
 
 /** The union above, never the larger of two overlapping numbers. */
 internal fun needsYouCount(items: List<NeedsYouItem>): Int = items.sumOf { it.count.toLong() }.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-internal fun needsYouCount(state: DevicesState): Int = needsYouCount(needsYouItems(state))
+internal fun needsYouCount(state: DevicesState, signIns: Map<String, SignInQuery> = emptyMap(), nowMs: Long = System.currentTimeMillis()): Int =
+    needsYouCount(needsYouItems(state, signIns, nowMs))
 
 /** The device's cards for all its companions have been read (a read for one companion isn't the whole list). */
 private fun needsListed(d: DeviceProjection) = d.needs?.loaded == true && d.needs.companion_id == null

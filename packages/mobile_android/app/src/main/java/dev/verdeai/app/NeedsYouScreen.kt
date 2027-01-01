@@ -66,6 +66,7 @@ internal class NeedsYouActions(
     val onOpenChat: (NeedsYouItem, workspaceId: String, threadId: String) -> Unit = { _, _, _ -> },
     val onOpenHost: (DeviceProjection) -> Unit = {},
     val onResolve: (NeedsYouItem.Card, CardChoice) -> Unit = { _, _ -> },
+    val onOpenSignIn: (hostId: String, requestId: String) -> Unit = { _, _ -> },
     val onRetry: (DeviceProjection) -> Unit = {},
 )
 
@@ -81,17 +82,19 @@ internal sealed interface CardChoice {
 @Composable
 internal fun NeedsYouScreen(state: DevicesState, items: List<NeedsYouItem>, actions: NeedsYouActions, onBack: () -> Unit,
     work: Map<String, CardWork> = emptyMap(), focus: String? = null, onFocused: () -> Unit = {}) {
-    val now = rememberListNow(false)
+    val signIns = items.filterIsInstance<NeedsYouItem.SignIn>()
+    val now = rememberListNow(signIns.isNotEmpty())
     val list = rememberLazyListState()
     val multi = pairedDevices(state.devices).map(::canonicalHostIdOf).distinct().size > 1
     val approvals = items.filter { it.approval }
-    val others = items.filterNot { it.approval }
+    val others = items.filter { !it.approval && it !is NeedsYouItem.SignIn }
     LaunchedEffect(focus, items) {
         val key = focus ?: return@LaunchedEffect
         val at = others.indexOfFirst { it.key == key }
         if (at < 0) { if (items.isNotEmpty()) onFocused(); return@LaunchedEffect }
         // Section headers sit before the rows; one header comes with each group shown.
-        list.scrollToItem(at + (if (approvals.isEmpty()) 0 else approvals.size + 1) + 1)
+        val before = (if (signIns.isEmpty()) 0 else signIns.size + 1) + (if (approvals.isEmpty()) 0 else approvals.size + 1)
+        list.scrollToItem(at + before + 1)
         onFocused()
     }
     Column(Modifier.fillMaxSize().background(VerdeColors.Background).testTag(NEEDS_YOU_SCREEN)) {
@@ -121,6 +124,7 @@ internal fun NeedsYouScreen(state: DevicesState, items: List<NeedsYouItem>, acti
                     }
                 }
             }
+            group("Browser sign-in", signIns)
             group("Approvals", approvals)
             group("Questions", others)
         }
@@ -165,6 +169,17 @@ private fun NeedsYouRow(item: NeedsYouItem, hostLabel: String?, now: Long, actio
                 onSelfChange = { chosen(CardChoice.SelfChange(it)) }, onDecision = { action, snooze -> chosen(CardChoice.Decision(action, snooze)) })
             work?.error?.let { SelectionContainer { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) } }
             if (item.stale) StaleNote()
+        }
+        is NeedsYouItem.SignIn -> {
+            val locked = LocalAppLocked.current
+            val title = if (locked) "Browser sign-in" else "${item.request.browser.ifBlank { "Browser" }} wants to sign in"
+            val place = if (hostLabel != null) item.computer.ifBlank { hostLabel } else null
+            val detail = if (locked) "Unlock Verde to review"
+            else listOfNotNull("Browser sign-in", "Expires in ${signInTimeLeft(item.request.expires_at_ms, now)}",
+                place?.let { "on $it" }).joinToString(" · ")
+            PlainNeed(title, detail, if (locked) null else "Review", stale = false) {
+                actions.onOpenSignIn(item.device.hostId, item.request.request_id)
+            }
         }
         is NeedsYouItem.Approval -> PlainNeed(item.need.title.ifBlank { "Chat" },
             listOfNotNull("Waiting for approval", workspaceLabels(device.workspaces?.items.orEmpty())[item.need.workspace_id], hostLabel?.let { "on $it" }).joinToString(" · "),

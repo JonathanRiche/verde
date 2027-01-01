@@ -28,6 +28,7 @@ const LineSelection = @import("line_selection.zig");
 const wrapped_lines = @import("wrapped_lines.zig");
 const companion_chat_bits = @import("companion_chat_bits.zig");
 const delegation_events = @import("../state/delegation_events.zig");
+const pairing_approvals = @import("../state/pairing_approvals.zig");
 const profiler = @import("../runtime/profiler.zig");
 
 /// Between the workspace panes (and their popovers) and the Companion
@@ -55,6 +56,8 @@ pub const StopAction = union(enum) {
     host: u64,
     /// Open an inbox chat (`companion_controller.inbox` index).
     inbox: struct { index: usize, key: u64 },
+    /// Open the human-only browser sign-in prompt for a pending local request.
+    sign_in: [32]u8,
 };
 
 const Stop = struct { rect: palette.Rect, action: StopAction };
@@ -94,7 +97,7 @@ pub const Owner = struct { id: []const u8, profile: ?[]const u8 = null };
 /// counts stand in for them. `owner` counts one companion of this machine.
 pub fn humanCount(state: *runtime.AppState, owner: ?[]const u8) usize {
     if (owner) |id| return ownerCount(state, .{ .id = id });
-    var count = localCount(state, null) + otherChatCount(state);
+    var count = localCount(state, null) + otherChatCount(state) + state.pairing_approvals.pendingBrowserCount(unixMs());
     const needs = &state.remote_companion_sync.needs;
     for (needs.hosts[0..needs.count], 0..) |*host, index| {
         if (needs.shown(index)) count += hostCount(state, host, null).total();
@@ -455,10 +458,21 @@ pub fn render(state: *runtime.AppState, rect: palette.Rect) void {
     const header_stroke = theme.ui.hairlineWidth();
     queueRect(state, .{ .x = rect.x, .y = rect.y + header_h - header_stroke, .w = rect.w, .h = header_stroke }, color(theme.ui.dividerColor()));
 
-    // Body: groups by companion, then other chats; scrolls under the header.
+    // Body: browser sign-ins, then groups by companion, then other chats; scrolls under the header.
     const body: palette.Rect = .{ .x = rect.x, .y = rect.y + header_h, .w = rect.w, .h = @max(rect.h - header_h, 0.0) };
     view.body_rect = body;
     var y = body.y + theme.scaledUi(16.0) - view.scroll_y;
+    const now_ms = unixMs();
+    const sign_ins = state.pairing_approvals.pendingBrowserCount(now_ms);
+    if (sign_ins > 0) {
+        y = groupHeader(state, column_x, y, column_w, "Browser sign-in", sign_ins, null, body);
+        var sign_in_block: u32 = 2000;
+        for (state.pairing_approvals.requests[0..state.pairing_approvals.count], 0..) |*req, index| {
+            if (!state.pairing_approvals.isPendingBrowserAt(index, now_ms)) continue;
+            y = renderSignInRow(state, column_x, y, column_w, req, now_ms, body, &sign_in_block);
+        }
+        y += theme.scaledUi(10.0);
+    }
     // Requests come first, with their own controls, then questions.
     const roster = &state.companion_roster;
     var grouped: [composer_mentions.MAX_CARDS]bool = @as([composer_mentions.MAX_CARDS]bool, @splat(false));
@@ -754,6 +768,19 @@ fn renderInboxRow(state: *runtime.AppState, x: f32, top: f32, w: f32, index: usi
     return actions.bottom();
 }
 
+fn renderSignInRow(state: *runtime.AppState, x: f32, top: f32, w: f32, req: *const pairing_approvals.Request, now_ms: i64, clip: palette.Rect, block: *u32) f32 {
+    const gap = theme.scaledUi(6);
+    var head_buf: [256]u8 = undefined;
+    const head = req.headline(&head_buf);
+    const seconds_left = @max(@divFloor(req.expires_at_ms - now_ms, 1000), 0);
+    const detail = print(state, "Browser sign-in · Expires in {d}s", .{seconds_left});
+    var y = lines(state, x, top, w, head, false, clip, block) + gap;
+    y = lines(state, x, y, w, detail, true, clip, block) + gap;
+    var actions = Actions.init(state, x, y, w, clip);
+    actions.add("Review sign-in", .{ .sign_in = req.request_id }, true);
+    return actions.bottom();
+}
+
 // Keep unclipped keyboard stops alive until the next frame, including
 // controls in long global lists and newly expanded Other fields.
 fn prepareStops(state: *runtime.AppState) void {
@@ -762,7 +789,7 @@ fn prepareStops(state: *runtime.AppState) void {
     if (view.confirm) |open| if (findCard(state, open.card) == null) {
         view.confirm = null;
     };
-    var capacity: usize = BASE_STOPS + 4 * composer_mentions.cards().len;
+    var capacity: usize = BASE_STOPS + 4 * composer_mentions.cards().len + 2 * state.pairing_approvals.pendingBrowserCount(unixMs());
     const needs = &state.remote_companion_sync.needs;
     for (needs.hosts[0..needs.count]) |*host| capacity += 5 * host.cards.len + 1;
     for (openQuestions(state)) |c| {
@@ -904,6 +931,13 @@ fn run(state: *runtime.AppState, action: StopAction) void {
             close(state);
             state.openCompanionChatRow(true, item.index);
         },
+        .sign_in => |request_id| {
+            if (state.pairing_approvals.focusBrowserRequest(request_id, unixMs())) {
+                close(state);
+            } else {
+                state.setSidebarNotice("That sign-in request has expired or was already answered.");
+            }
+        },
     }
     state.markDirty();
 }
@@ -945,6 +979,7 @@ fn stopCard(action: StopAction) u64 {
         .remote_card => |card| card.key,
         .approval => |a| a.key,
         .inbox => |item| item.key,
+        .sign_in => |id| std.hash.Wyhash.hash(0x5169_0100, &id),
         .host => |key| key,
         // An opened request belongs to the buttons after it.
         .fold, .close, .history => 0,
@@ -3290,4 +3325,41 @@ test "needs you counts and shows chat approvals when companions are disabled and
     // Remote companion links do not close the inbox when companions are turned off.
     showRemoteCompanion(state, "rt-other", "ssh", "cmp_remote");
     try testing.expect(isOpen());
+}
+
+test "needs you counts pending browser sign-ins separately and activating only opens the human prompt" {
+    var app: TestApp = undefined;
+    try app.init(.{ .companions = true });
+    defer app.deinit();
+    const state = &app.state;
+    const now = unixMs();
+    const id_a: [32]u8 = @splat('a');
+    const id_b: [32]u8 = @splat('b');
+    var req_a: pairing_approvals.Request = .{ .kind = .browser, .request_id = id_a, .match_code = "4F2K".*, .created_at_ms = now - 5_000, .expires_at_ms = now + 60_000 };
+    req_a.device_label.set("Chrome on Android");
+    var req_b: pairing_approvals.Request = .{ .kind = .browser, .request_id = id_b, .match_code = "9Z8Q".*, .created_at_ms = now - 1_000, .expires_at_ms = now + 120_000 };
+    req_b.device_label.set("Safari on iOS");
+    state.pairing_approvals.apply(&.{ req_a, req_b }, now, now);
+
+    // Counted in global Needs you, never under a companion.
+    try testing.expectEqual(@as(usize, 2), humanCount(state, null));
+    try testing.expectEqual(@as(usize, 0), humanCount(state, "cmp_j"));
+
+    openNeedsYouList(state);
+    defer close(state);
+    render(state, TEST_WIDE);
+    var saw_browser = false;
+    for (text.lines[0..text.line_count]) |*line| {
+        if (std.mem.indexOf(u8, line.value(), "Chrome on Android wants to sign in") != null) saw_browser = true;
+        // Match codes stay in the dedicated prompt, never in the Needs-you list.
+        try testing.expect(std.mem.indexOf(u8, line.value(), "4F2K") == null);
+        try testing.expect(std.mem.indexOf(u8, line.value(), "9Z8Q") == null);
+    }
+    try testing.expect(saw_browser);
+
+    // Activating the second row focuses that exact request in the human prompt without deciding it.
+    try app.click(.{ .sign_in = id_b });
+    try testing.expect(!isOpen());
+    try testing.expect(state.pairing_approvals.deciding == null);
+    try testing.expectEqualSlices(u8, &id_b, &state.pairing_approvals.current(now).?.request_id);
 }

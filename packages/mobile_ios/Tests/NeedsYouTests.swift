@@ -285,4 +285,35 @@ final class NeedsYouTests: XCTestCase {
         XCTAssertEqual(old.reportedNeeds, 2)
         XCTAssertNil(old.questions_open)
     }
+
+    func testPendingBrowserSignInsCountDeduplicateAndExpireSeparately() {
+        let now: Int64 = 10_000
+        let aLimited = host("a-limited", runtime: "rt-a")
+        var a = host("a", runtime: "rt-a"), a2 = host("a2", runtime: "rt-a"), b = host("b", runtime: "rt-b")
+        a.signIns = [
+            NeedsYouSignIn(requestID: "r1", browser: "Chrome on Android", computer: "Lightning", expiresAtMs: now + 60_000),
+            NeedsYouSignIn(requestID: "r1", browser: "Chrome on Android", computer: "Lightning", expiresAtMs: now + 60_000),
+            NeedsYouSignIn(requestID: "expired", browser: "Firefox", computer: "Lightning", expiresAtMs: now),
+        ]
+        a2.signIns = [
+            NeedsYouSignIn(requestID: "r1", browser: "Chrome on Android", computer: "Lightning", expiresAtMs: now + 60_000),
+        ]
+        b.signIns = [
+            NeedsYouSignIn(requestID: "r1", browser: "Safari on iOS", computer: "Studio", expiresAtMs: now + 30_000),
+        ]
+        b.questions = [question("q1")]
+        // Limited pairing of rt-a doesn't hide authorized pairing's sign-in; two authorized pairings collapse to one; rt-b is distinct.
+        let inbox = needsYouInbox([aLimited, a, a2, b], nowMs: now)
+        XCTAssertEqual(inbox.signIns.count, 2)
+        XCTAssertEqual(inbox.questions.count, 1)
+        XCTAssertEqual(inbox.total, 3)
+        // Soonest expiry first; sign-ins lead the unified items list and keep the authorized host id.
+        XCTAssertEqual(inbox.signIns.map(\.host), ["b", "a"])
+        XCTAssertEqual(needsYouItems([aLimited, a, a2, b], nowMs: now).first?.host, "b")
+        // Offline host drops browser sign-ins; expired sign-ins disappear at their deadline.
+        a.reach = .offline
+        XCTAssertEqual(needsYouInbox([a, b], nowMs: now).signIns.count, 1)
+        XCTAssertEqual(needsYouInbox([b], nowMs: now + 30_000).signIns.count, 0)
+        XCTAssertEqual(needsYouInbox([b], nowMs: now + 30_000).total, 1)
+    }
 }

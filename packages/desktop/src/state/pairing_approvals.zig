@@ -42,7 +42,7 @@ fn Text(comptime capacity: usize) type {
         bytes: [capacity]u8 = undefined,
         len: usize = 0,
 
-        fn set(self: *@This(), value: []const u8) void {
+        pub fn set(self: *@This(), value: []const u8) void {
             const len = @min(value.len, capacity);
             @memcpy(self.bytes[0..len], value[0..len]);
             self.len = len;
@@ -113,6 +113,8 @@ pub const State = struct {
     /// for this one only.
     shown: ?[access.GRANT_ID_HEX_BYTES]u8 = null,
     shown_at_ms: i64 = 0,
+    /// Request chosen explicitly from Needs you, kept in front while unexpired.
+    preferred: ?[access.GRANT_ID_HEX_BYTES]u8 = null,
     focus: Focus = .none,
     focus_visible: bool = false,
     notice: []const u8 = "",
@@ -129,8 +131,16 @@ pub const State = struct {
         self.job = null;
     }
 
-    /// The prompt shown now: the oldest unexpired request not being decided.
+    /// The prompt shown now: the explicitly focused request if still waiting,
+    /// else the oldest unexpired request not being decided.
     pub fn current(self: *const State, now_ms: i64) ?*const Request {
+        if (self.preferred) |wanted| {
+            for (self.requests[0..self.count]) |*request| {
+                if (request.expires_at_ms <= now_ms) continue;
+                if (self.deciding) |id| if (std.mem.eql(u8, &id, &request.request_id)) continue;
+                if (std.mem.eql(u8, &wanted, &request.request_id)) return request;
+            }
+        }
         for (self.requests[0..self.count]) |*request| {
             if (request.expires_at_ms <= now_ms) continue;
             if (self.deciding) |id| if (std.mem.eql(u8, &id, &request.request_id)) continue;
@@ -142,6 +152,15 @@ pub const State = struct {
     /// Another request came up, however the one before it left: nothing that was
     /// chosen or focused goes over to it.
     fn present(self: *State, now_ms: i64) void {
+        if (self.preferred) |wanted| {
+            var still_waiting = false;
+            for (self.requests[0..self.count]) |*request| {
+                if (request.expires_at_ms <= now_ms) continue;
+                if (self.deciding) |id| if (std.mem.eql(u8, &id, &request.request_id)) continue;
+                if (std.mem.eql(u8, &wanted, &request.request_id)) still_waiting = true;
+            }
+            if (!still_waiting) self.preferred = null;
+        }
         const id = if (self.current(now_ms)) |request| request.request_id else null;
         if (self.shown) |shown| {
             if (id) |next| if (std.mem.eql(u8, &shown, &next)) return;
@@ -172,6 +191,40 @@ pub const State = struct {
             if (request.expires_at_ms > now_ms) count += 1;
         }
         return count;
+    }
+
+    /// Distinct unexpired browser sign-in requests not currently being decided.
+    pub fn pendingBrowserCount(self: *const State, now_ms: i64) usize {
+        var count: usize = 0;
+        for (self.requests[0..self.count], 0..) |_, index| {
+            if (!self.isPendingBrowserAt(index, now_ms)) continue;
+            count += 1;
+        }
+        return count;
+    }
+
+    pub fn isPendingBrowserAt(self: *const State, index: usize, now_ms: i64) bool {
+        if (index >= self.count) return false;
+        const request = &self.requests[index];
+        if (request.kind != .browser or request.expires_at_ms <= now_ms) return false;
+        if (self.deciding) |id| if (std.mem.eql(u8, &id, &request.request_id)) return false;
+        for (self.requests[0..index]) |*earlier| {
+            if (earlier.kind == .browser and earlier.expires_at_ms > now_ms and std.mem.eql(u8, &earlier.request_id, &request.request_id)) return false;
+        }
+        return true;
+    }
+
+    /// Brings a specific waiting browser sign-in request to the front of the
+    /// human-only prompt without answering it.
+    pub fn focusBrowserRequest(self: *State, request_id: [access.GRANT_ID_HEX_BYTES]u8, now_ms: i64) bool {
+        for (self.requests[0..self.count], 0..) |*request, index| {
+            if (!self.isPendingBrowserAt(index, now_ms)) continue;
+            if (!std.mem.eql(u8, &request.request_id, &request_id)) continue;
+            self.preferred = request_id;
+            self.present(now_ms);
+            return true;
+        }
+        return false;
     }
 
     /// When the access of this device ends, if it is a browser.
@@ -619,4 +672,32 @@ test "prompt keyboard order and preset arrows" {
     try std.testing.expectEqual(access.PairingPreset.monitor, state.preset);
     try std.testing.expect(isChangeEntry("notification", access.PAIRING_REQUEST_CHANGE_RESOURCE));
     try std.testing.expect(!isChangeEntry("process", access.PAIRING_REQUEST_CHANGE_RESOURCE));
+}
+
+test "browser sign-in count excludes device pairings, expired, duplicate and deciding requests and focus brings the chosen one forward" {
+    var state: State = .{};
+    defer state.deinit();
+    const id_a: [access.GRANT_ID_HEX_BYTES]u8 = @splat('a');
+    const id_b: [access.GRANT_ID_HEX_BYTES]u8 = @splat('b');
+    const id_dev: [access.GRANT_ID_HEX_BYTES]u8 = @splat('d');
+    const requests = [_]Request{
+        .{ .kind = .device, .request_id = id_dev, .created_at_ms = 1, .expires_at_ms = 60_000 },
+        .{ .kind = .browser, .request_id = id_a, .created_at_ms = 2, .expires_at_ms = 10_000 },
+        .{ .kind = .browser, .request_id = id_a, .created_at_ms = 3, .expires_at_ms = 10_000 },
+        .{ .kind = .browser, .request_id = id_b, .created_at_ms = 4, .expires_at_ms = 60_000 },
+    };
+    state.apply(&requests, 0, 0);
+    try std.testing.expectEqual(@as(usize, 2), state.pendingBrowserCount(1_000));
+    try std.testing.expect(state.focusBrowserRequest(id_b, 1_000));
+    try std.testing.expectEqualSlices(u8, &id_b, &state.current(1_000).?.request_id);
+    // Settling timer still protects the newly focused request.
+    try std.testing.expect(state.answerable(1_000 + SETTLE_MS - 1) == null);
+    try std.testing.expect(state.answerable(1_000 + SETTLE_MS) != null);
+    // Expiry drops id_a locally.
+    try std.testing.expectEqual(@as(usize, 1), state.pendingBrowserCount(10_000));
+    try std.testing.expect(!state.focusBrowserRequest(id_a, 10_000));
+    // Deciding hides id_b from both count and prompt.
+    state.deciding = id_b;
+    try std.testing.expectEqual(@as(usize, 0), state.pendingBrowserCount(10_000));
+    try std.testing.expect(!state.focusBrowserRequest(id_b, 10_000));
 }

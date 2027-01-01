@@ -10,9 +10,11 @@ import UIKit
 // MARK: - Inputs
 
 /// What each paired host reports now; `only` limits it to one saved host. A host this phone has no
-/// access to any more is left out, with everything it had.
+/// access to any more is left out, with everything it had. Pass `signIn` only for global human
+/// Needs-you surfaces so companion-only panels never see browser sign-ins.
 @MainActor
-func needsYouHosts(_ browse: BrowseModel, only: String? = nil) -> [NeedsYouHost] {
+func needsYouHosts(_ browse: BrowseModel, only: String? = nil, signIn: SignInModel? = nil,
+                   nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) -> [NeedsYouHost] {
     let wanted = only ?? browse.pinnedHost
     return browse.hosts.rows.compactMap { row in
         guard wanted == nil || wanted == row.saved.id, !isCompanionHostRevoked(row.view),
@@ -45,6 +47,16 @@ func needsYouHosts(_ browse: BrowseModel, only: String? = nil) -> [NeedsYouHost]
                                  owned: need.workspace_id == companionsWorkspaceID || owned.contains(need.thread_id))
             }
         }
+        let signIns: [NeedsYouSignIn] = {
+            guard status != .offline, status != .needsAttention,
+                  let view = signIn?.view(row.saved.id), view.available, view.state == "ready" else { return [] }
+            let busy = Set(view.busy_ids)
+            let computer = view.host.isEmpty ? row.saved.label : view.host
+            return view.requests.compactMap { req in
+                guard req.expires_at_ms > nowMs, !busy.contains(req.request_id) else { return nil }
+                return NeedsYouSignIn(requestID: req.request_id, browser: req.browser, computer: computer, expiresAtMs: req.expires_at_ms)
+            }
+        }()
         return NeedsYouHost(
             id: row.saved.id,
             label: row.saved.label,
@@ -58,6 +70,7 @@ func needsYouHosts(_ browse: BrowseModel, only: String? = nil) -> [NeedsYouHost]
             cardsLoaded: companions?.supported == false || (panel?.loaded == true && (panel?.companion_id ?? "").isEmpty),
             approvals: chats(.needs_approval),
             waiting: structured ? [] : chats(.blocked).filter { !$0.owned },
+            signIns: signIns,
             reported: rows.reduce(0) { $0 + $1.reportedNeeds }
         )
     }
@@ -103,11 +116,12 @@ struct NeedsYouRefresher: View {
 
 /// `questions`: also re-read the question lists, which otherwise poll by themselves.
 @MainActor
-func needsYouRefresh(_ hosts: HostsModel, questions: Bool = true) {
+func needsYouRefresh(_ hosts: HostsModel, questions: Bool = true, signIn: SignInModel? = nil) {
     for row in hosts.rows {
         guard let session = hosts.session(row.saved.id), !isCompanionHostRevoked(row.view) else { continue }
         if questions { session.questionRevision += 1 }
         CompanionModel.triggerNeedsRefresh(session)
+        if signIn?.view(row.saved.id)?.available == true { signIn?.refresh(row.saved.id) }
     }
 }
 
@@ -115,6 +129,7 @@ func needsYouRefresh(_ hosts: HostsModel, questions: Bool = true) {
 
 struct NeedsYouLauncher {
     let browse: BrowseModel
+    var signIn: SignInModel? = nil
     /// The inbox is on screen.
     var isOpen = false
     let open: () -> Void
@@ -141,7 +156,7 @@ struct NeedsYouButton: View {
 
     var body: some View {
         if let launcher {
-            let count = needsYouCount(needsYouHosts(launcher.browse))
+            let count = needsYouCount(needsYouHosts(launcher.browse, signIn: launcher.signIn))
             Button(action: launcher.open) {
                 Image(systemName: count > 0 ? "tray.full" : "tray")
                     .font(.system(size: 17, weight: .semibold))
@@ -194,18 +209,19 @@ struct NeedsYouToolbarModifier: ViewModifier {
 struct NeedsYouScreen: View {
     let browse: BrowseModel
     let navigation: AppNavigation
+    var signIn: SignInModel? = nil
     let open: (HostRoute) -> Void
     @AccessibilityFocusState private var focused: String?
 
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                NeedsYouList(browse: browse, open: open, focused: $focused)
+                NeedsYouList(browse: browse, signIn: signIn, open: open, focused: $focused)
                     .padding(.horizontal, 12).padding(.vertical, 12)
                     .frame(maxWidth: transcriptTextWidth)
                     .frame(maxWidth: .infinity)
             }
-            .refreshable { needsYouRefresh(browse.hosts) }
+            .refreshable { needsYouRefresh(browse.hosts, signIn: signIn) }
             // "Answer" on the cue leads to its card.
             .task(id: navigation.needsYouTarget) {
                 guard let target = navigation.needsYouTarget else { return }
@@ -219,7 +235,7 @@ struct NeedsYouScreen: View {
         .navigationTitle("Needs you")
         .navigationBarTitleDisplayMode(.inline)
         .accessibilityIdentifier("needs-you-inbox")
-        .onAppear { needsYouRefresh(browse.hosts) }
+        .onAppear { needsYouRefresh(browse.hosts, signIn: signIn) }
         .onDisappear { for row in browse.hosts.rows { browse.hosts.session(row.saved.id)?.questions.clearNotice() } }
     }
 }
@@ -239,6 +255,7 @@ struct NeedsYouList: View {
     }
 
     let browse: BrowseModel
+    var signIn: SignInModel? = nil
     let open: (HostRoute) -> Void
     var focused: AccessibilityFocusState<String?>.Binding? = nil
     @State private var models = CardModels()
@@ -248,7 +265,7 @@ struct NeedsYouList: View {
     @Environment(\.openLinkedChat) private var openLinkedChat
 
     var body: some View {
-        let hosts = needsYouHosts(browse)
+        let hosts = needsYouHosts(browse, signIn: signIn)
         let inbox = needsYouInbox(hosts)
         let several = distinctNeedsYouHosts(hosts).count > 1
         VStack(alignment: .leading, spacing: 12) {
@@ -262,11 +279,15 @@ struct NeedsYouList: View {
                     .accessibilityElement(children: .contain)
                 }
             }
-            if inbox.approvals.isEmpty && inbox.questions.isEmpty && inbox.onHost.isEmpty {
+            if inbox.signIns.isEmpty && inbox.approvals.isEmpty && inbox.questions.isEmpty && inbox.onHost.isEmpty {
                 Text(emptyText(hosts, total: inbox.total)).font(VerdeTheme.ui(15)).foregroundStyle(VerdeTheme.muted)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, minHeight: 88)
                     .accessibilityIdentifier("needs-you-empty")
+            }
+            if !inbox.signIns.isEmpty {
+                SectionTitle("Browser sign-in")
+                ForEach(inbox.signIns) { entry in row(entry, several: several) }
             }
             if !inbox.approvals.isEmpty {
                 SectionTitle("Approvals")
@@ -298,6 +319,7 @@ struct NeedsYouList: View {
     @ViewBuilder private func row(_ entry: NeedsYouEntry, several: Bool) -> some View {
         let content = Group {
             switch entry.content {
+            case .signIn(let req): signInRow(req, entry: entry, several: several)
             case .question(let card):
                 if let session = browse.hosts.session(entry.host) {
                     QuestionCardView(card: card, session: session, feed: session.questions, source: several ? entry.hostLabel : nil,
@@ -328,6 +350,29 @@ struct NeedsYouList: View {
                 Text(error).font(VerdeTheme.ui(13)).foregroundStyle(VerdeTheme.danger).textSelection(.enabled)
             }
         }
+    }
+
+    /// Pending browser sign-in: tapping opens the dedicated human-only sign-in sheet.
+    private func signInRow(_ req: NeedsYouSignIn, entry: NeedsYouEntry, several: Bool) -> some View {
+        let title = req.browser.isEmpty ? "Browser wants to sign in" : "\(req.browser) wants to sign in"
+        let hostText = several ? (req.computer.isEmpty ? entry.hostLabel : req.computer) : nil
+        return VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(VerdeTheme.ui(14, bold: true)).textSelection(.enabled)
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                let nowMs = Int64(context.date.timeIntervalSince1970 * 1000)
+                let left = "Expires in \(signInTimeLeft(req.expiresAtMs, nowMs))"
+                Text(rowSubtitle(["Browser sign-in", left, hostText]) ?? "Browser sign-in")
+                    .font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.muted).textSelection(.enabled)
+            }
+            Button("Review") { signIn?.open(.request(host: entry.host, id: req.requestID)) }
+                .buttonStyle(TonalButtonStyle(fullWidth: false))
+                .accessibilityHint("Opens the browser sign-in approval sheet.")
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(VerdeTheme.alternate, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(VerdeTheme.warning.opacity(0.6)))
+        .accessibilityElement(children: .contain)
     }
 
     /// The approval's own controls are in its chat, beside what it asks to run.

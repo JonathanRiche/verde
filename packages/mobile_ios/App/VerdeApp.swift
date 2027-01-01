@@ -222,7 +222,7 @@ struct RootView: View {
             .environment(\.companionDestination, { hostID, companionID in AnyView(companionScreen(hostID: hostID, companionID: companionID)) })
             .environment(\.companionsListDestination, { AnyView(companionsListScreen()) })
             .environment(\.needsYouDestination, { AnyView(needsYouScreen()) })
-            .environment(\.needsYouLauncher, NeedsYouLauncher(browse: browse, isOpen: navigation.needsYouOnTop, open: { openNeedsYou() }))
+            .environment(\.needsYouLauncher, NeedsYouLauncher(browse: browse, signIn: signIn, isOpen: navigation.needsYouOnTop, open: { openNeedsYou() }))
             .environment(\.adaptive, AdaptiveContext(tier: panes.tier, slotVisible: panes.showsChats,
                                                      contentWidth: geometry.size.width - panes.contentLeading))
             .onChange(of: geometry.size.width, initial: true) { _, width in windowWidth = width }
@@ -523,7 +523,7 @@ struct RootView: View {
     }
 
     private func needsYouScreen() -> some View {
-        NeedsYouScreen(browse: browse, navigation: navigation, open: { push($0) })
+        NeedsYouScreen(browse: browse, navigation: navigation, signIn: signIn, open: { push($0) })
     }
 
     /// On top of what is open, so Back returns there; a chat already under the inbox isn't opened twice.
