@@ -136,6 +136,7 @@ const provider_mcp = @import("../providers/mcp.zig");
 const provider_models = @import("../state/provider_models.zig");
 const send_runner = @import("../chat/send_runner.zig");
 const transcript_apply = @import("../chat/transcript_apply.zig");
+const quiet_markers = @import("../chat/quiet_markers.zig");
 const windows_conpty = @import("platform/windows_conpty.zig");
 const program_status = @import("program_status.zig");
 const resume_session = @import("program_resume_session.zig");
@@ -16962,7 +16963,16 @@ fn commitChatTurnDurable(daemon: *Daemon, turn: *ChatTurn) !void {
             (companions.parentForCrewChild(service.store.conn, arena, workspace_id, local_thread_id) catch null) != null or
             (companions.isCrewGrandchild(service.store.conn, workspace_id, local_thread_id) catch false));
     const suppress_automated_completion_push = status == .completed and !is_human_or_companion_chat;
-    if (chatTurnStatusIsTerminal(status) and blocked_reason == null and !interim_orchestration_reply and !silent_companion_reply and !suppress_crew_push and !suppress_automated_completion_push and !quiet) {
+    push_attention: {
+        if (!chatTurnStatusIsTerminal(status) or blocked_reason != null or interim_orchestration_reply or silent_companion_reply or suppress_crew_push or suppress_automated_completion_push or quiet) break :push_attention;
+        const snippet = error_message orelse if (crew_answer) |answer| push.plainPreviewAlloc(arena, answer) catch answer else written: {
+            const text = pushPreviewText(arena, messages, reply_text);
+            if (text) |value| if (value.len != 0) break :written value;
+            if (reactionPreview(service.store.conn, arena, workspace_id, local_thread_id, started_at_ms, finished_at_ms)) |reacted| break :written reacted;
+            // Only a quiet marker: there is nothing to tell the user.
+            if (text == null and status == .completed) break :push_attention;
+            break :written "";
+        };
         var threaded: std.Io.Threaded = .init(daemon.allocator, .{});
         defer threaded.deinit();
         enqueueAttentionPush(service.store.conn, arena, threaded.io(), .{
@@ -16972,7 +16982,7 @@ fn commitChatTurnDurable(daemon: *Daemon, turn: *ChatTurn) !void {
             .turn_id = turn_id,
             .kind = @tagName(status),
             .title = generated_title orelse thread_title,
-            .snippet = error_message orelse if (crew_answer) |answer| push.plainPreviewAlloc(arena, answer) catch answer else pushPreviewText(arena, messages, reply_text),
+            .snippet = snippet,
         }, nowMs()) catch |err| log.warn("attention enqueue failed: {s}", .{@errorName(err)});
         notePushOutboxEnqueued(daemon);
     }
@@ -24583,19 +24593,38 @@ fn isCompanionOpsMethod(method: []const u8) bool {
 
 /// Notification body for a finished turn: the last assistant message only
 /// (providers like Codex stream commentary and the final answer into one
-/// reply text with no separator), flattened to plain text.
-fn pushPreviewText(arena: std.mem.Allocator, messages: []const store_protocol.Message, reply_text: []const u8) []const u8 {
-    var source = reply_text;
+/// reply text with no separator), flattened to plain text. Quiet markers are
+/// never shown; null when the turn wrote nothing else.
+fn pushPreviewText(arena: std.mem.Allocator, messages: []const store_protocol.Message, reply_text: []const u8) ?[]const u8 {
+    var source: ?[]const u8 = if (isQuietReply(reply_text)) null else reply_text;
     var index = messages.len;
     while (index > 0) {
         index -= 1;
         const message = messages[index];
         if (!std.mem.eql(u8, message.role, "assistant") or message.tool_call_id != null) continue;
+        if (std.mem.indexOf(u8, message.message_id, ":mid-task:") != null) continue;
         if (std.mem.trim(u8, message.body, " \t\r\n").len == 0) continue;
+        if (isQuietReply(message.body)) {
+            source = null;
+            continue;
+        }
         source = message.body;
         break;
     }
-    return push.plainPreviewAlloc(arena, source) catch source;
+    const visible = quiet_markers.stripAssistantQuietMarker(source orelse return null, false);
+    return push.plainPreviewAlloc(arena, visible) catch visible;
+}
+
+fn isQuietReply(text: []const u8) bool {
+    return isSilentCompanionReply(text) or quiet_markers.isSuppressedQuietAssistant(text, false);
+}
+
+/// "Moss reacted 👍" for the reactions this companion left in its own chat
+/// during the turn and did not take back. Caller holds the store mutex.
+fn reactionPreview(conn: zqlite.Conn, arena: std.mem.Allocator, workspace_id: []const u8, thread_id: []const u8, started_at_ms: i64, finished_at_ms: i64) ?[]const u8 {
+    const companion = (companions.findByThread(conn, arena, workspace_id, thread_id) catch null) orelse return null;
+    const emoji = (message_reactions.byReactorBetweenAlloc(conn, arena, workspace_id, thread_id, companion.id, started_at_ms, finished_at_ms) catch null) orelse return null;
+    return std.fmt.allocPrint(arena, "{s} reacted {s}", .{ companion.name, emoji }) catch null;
 }
 
 test "push preview uses the last assistant message as plain text" {
@@ -24609,9 +24638,16 @@ test "push preview uses the last assistant message as plain text" {
         .{ .role = "assistant", .author = "Codex", .body = "", .tool_call_id = "call-1" },
         .{ .role = "assistant", .author = "Codex", .body = "**Android is ready to test.** It's on `Play` internal." },
     };
-    try std.testing.expectEqualStrings("Android is ready to test. It's on Play internal.", pushPreviewText(arena, &messages, "I'll check the final release status, starting with Android.**Android is ready to test.** It's on `Play` internal."));
+    try std.testing.expectEqualStrings("Android is ready to test. It's on Play internal.", pushPreviewText(arena, &messages, "I'll check the final release status, starting with Android.**Android is ready to test.** It's on `Play` internal.").?);
     // No assistant rows: the reply text itself, flattened.
-    try std.testing.expectEqualStrings("plain reply", pushPreviewText(arena, &.{}, "plain **reply**"));
+    try std.testing.expectEqualStrings("plain reply", pushPreviewText(arena, &.{}, "plain **reply**").?);
+    // Quiet markers never reach a phone, alone or after real text.
+    try std.testing.expectEqualStrings("All set.", pushPreviewText(arena, &.{}, "All set.\n\n<no_reply/>").?);
+    try std.testing.expectEqual(null, pushPreviewText(arena, &.{}, "<no_reply/>"));
+    try std.testing.expectEqualStrings("Done.", pushPreviewText(arena, &.{
+        .{ .role = "assistant", .author = "Codex", .body = "Done." },
+        .{ .role = "assistant", .author = "Codex", .body = "<no_reply/>" },
+    }, "Done.<no_reply/>").?);
 }
 
 /// A verified caller (contract R6): the thread behind the token, and the
@@ -65955,6 +65991,85 @@ test "companion completed push is not suppressed by hidden or sibling companion 
     }
     try H.commitTurn(&daemon, allocator, root, "turn-former-crew-after-rotate", "ws-work", "active-crew", "Active Crew", .completed, "Former crew done.", null);
     try std.testing.expect((try H.outboxRow(&daemon, arena, "turn-former-crew-after-rotate:completed")) != null);
+}
+
+test "a turn that ends in only a companion reaction pushes the reaction" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const service = daemon.store_service.?;
+    const conn = service.store.conn;
+    const key = headless.push_seal.generateKeyPair(std.testing.io);
+    const moss = blk: {
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        var grant = try access_store.createPairingGrant(std.testing.io, conn, .{
+            .access_protocol_version = 1,
+            .scopes = &.{ "device:read", "device:write" },
+        }, 1000);
+        defer grant.clear();
+        var device = try access_store.exchangePairingGrant(std.testing.io, conn, .{
+            .access_protocol_version = 1,
+            .grant_id = &grant.grant_id,
+            .pairing_token = .{ .bytes = &grant.pairing_token },
+            .device_label = "phone-fixture",
+        }, 2000);
+        defer device.clear();
+        var key_buf: [43]u8 = undefined;
+        try push.register(conn, allocator, std.testing.io, &device.device_id, "android", "fixture-send-token", std.base64.url_safe_no_pad.Encoder.encode(&key_buf, &key.public_key));
+        break :blk (try companions.create(&service.store, std.testing.io, arena, root, .{ .name = "Moss", .provider = "claude", .model = "sonnet" }, 1)).companion;
+    };
+
+    // A turn the user started that ends in only a reaction says so, on the
+    // companion's name and with the emoji, never with the quiet marker.
+    // A reaction taken back, an earlier turn's, and silence push nothing.
+    const reaction_cases = [_]struct { turn: []const u8, reply: []const u8, at: i64, on: bool = true, expect: ?[]const u8 }{
+        .{ .turn = "turn-moss-react", .reply = "<no_reply/>", .at = 5500, .expect = "Moss reacted 👍" },
+        .{ .turn = "turn-moss-react-empty", .reply = "", .at = 5500, .expect = "Moss reacted 👍" },
+        .{ .turn = "turn-moss-react-text", .reply = "On it.\n\n<no_reply/>", .at = 5500, .expect = "On it." },
+        .{ .turn = "turn-moss-unreact", .reply = "<no_reply/>", .at = 5500, .on = false, .expect = null },
+        .{ .turn = "turn-moss-old-react", .reply = "<no_reply/>", .at = 4000, .expect = null },
+    };
+    for (reaction_cases) |case| {
+        {
+            lockStoreService(service);
+            defer service.mutex.unlock();
+            const reactor: message_reactions.Reactor = .{ .kind = "companion", .id = moss.id, .name = "Moss" };
+            try message_reactions.purgeThread(conn, companions.HOME_WORKSPACE_ID, moss.thread_id);
+            _ = try message_reactions.set(conn, "user-thanks", companions.HOME_WORKSPACE_ID, moss.thread_id, reactor, "👍", true, case.at);
+            if (!case.on) _ = try message_reactions.set(conn, "user-thanks", companions.HOME_WORKSPACE_ID, moss.thread_id, reactor, "👍", false, case.at);
+            // Someone else's reaction is not Moss's.
+            _ = try message_reactions.set(conn, "user-thanks", companions.HOME_WORKSPACE_ID, moss.thread_id, message_reactions.USER, "🎉", true, 5600);
+        }
+        const turn = try appendTestChatTurn(&daemon, allocator, case.turn, companions.HOME_WORKSPACE_ID, root, "Moss", "thanks", .completed, 5000);
+        allocator.free(turn.local_thread_id);
+        turn.local_thread_id = try allocator.dupe(u8, moss.thread_id);
+        turn.finished_at_ms = 6000;
+        turn.result_reply_text = try allocator.dupe(u8, case.reply);
+        try commitChatTurnDurable(&daemon, turn);
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        var row = (try conn.row("select sealed_payload from device_push_outbox where dedupe_key=?", .{try arena.print("{s}:completed", .{case.turn})})) orelse {
+            try std.testing.expectEqual(null, case.expect);
+            continue;
+        };
+        defer row.deinit();
+        const expected = case.expect orelse return error.TestUnexpectedResult;
+        const payload = try std.json.parseFromSliceLeaky(std.json.Value, arena, try headless.push_seal.open(arena, key.secret_key, row.text(0)), .{});
+        try std.testing.expectEqualStrings("Moss", payload.object.get("title").?.string);
+        try std.testing.expectEqualStrings(expected, payload.object.get("snippet").?.string);
+    }
 }
 
 test "a reply to another chat folds and stays quiet, a message for the human shows and pushes" {

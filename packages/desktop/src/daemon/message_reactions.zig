@@ -135,6 +135,18 @@ pub fn forMessageAlloc(conn: zqlite.Conn, allocator: std.mem.Allocator, message_
     return parseColumnAlloc(allocator, row.nullableText(0));
 }
 
+/// The emoji a companion added in a thread within a time span and still shows,
+/// oldest first and separated by spaces. Null when there are none.
+pub fn byReactorBetweenAlloc(conn: zqlite.Conn, allocator: std.mem.Allocator, workspace_id: []const u8, thread_id: []const u8, companion_id: []const u8, from_ms: i64, to_ms: i64) !?[]const u8 {
+    var row = (try conn.row(
+        "select group_concat(emoji,' ') from (select emoji from message_reactions where workspace_id=? and thread_id=? " ++
+            "and reactor_kind='companion' and reactor_id=? and created_at_ms between ? and ? group by emoji order by min(created_at_ms), min(rowid))",
+        .{ workspace_id, thread_id, companion_id, from_ms, to_ms },
+    )) orelse return null;
+    defer row.deinit();
+    return try allocator.dupe(u8, row.nullableText(0) orelse return null);
+}
+
 // ---- emoji validation -----------------------------------------------------------
 
 fn isRegionalIndicator(cp: u21) bool {

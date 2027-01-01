@@ -521,7 +521,7 @@ test "push open passes the companion avatar through and degrades unknown values"
     };
     for (cases) |case| {
         const payload = if (case.companion) |c|
-            try std.fmt.allocPrint(a, "{{\"runtime_id\":\"{s}\",\"workspace_id\":\"verde-companions\",\"thread_id\":\"t1\",\"turn_id\":\"turn-9\",\"kind\":\"completed\",\"title\":\"Juniper · Fix CI\",\"snippet\":\"done\",\"companion\":{s}}}", .{ runtime_id, c })
+            try std.fmt.allocPrint(a, "{{\"runtime_id\":\"{s}\",\"workspace_id\":\"verde-companions\",\"thread_id\":\"t1\",\"turn_id\":\"turn-9\",\"kind\":\"completed\",\"title\":\"Juniper · Fix CI\",\"snippet\":\"Juniper reacted 👍\",\"companion\":{s}}}", .{ runtime_id, c })
         else
             try daemonPayload(a, "completed", runtime_id, "done");
         const model = try push.open(a, try request(a, try seal.seal(a, std.testing.io, device.public_key, payload), &keys, &.{}));
@@ -535,6 +535,8 @@ test "push open passes the companion avatar through and degrades unknown values"
             try expect(c.crew == case.crew);
             // The daemon's title is shown as is.
             try eql("Juniper · Fix CI", model.title);
+            // So is a reaction: no "Finished" in front, the emoji whole.
+            try eql("Juniper reacted 👍", model.body);
         } else try expect(model.companion == null);
     }
     // The generic (unopened) model never carries one.
