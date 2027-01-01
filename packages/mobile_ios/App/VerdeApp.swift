@@ -778,10 +778,10 @@ struct RootView: View {
     /// Focuses the chat list on one paired host (used from Machine drilldown "Open chats").
     private func openChatsForHost(_ hostID: String) {
         if hosts.active != hostID { _ = hosts.select(hostID) }
-        filterDevice = hostID
-        if filterWorkspaceHost != hostID {
-            filterWorkspaceHost = ""
-            filterWorkspaceID = ""
+        preferences.filterDevice = hostID
+        if preferences.filterWorkspaceHost != hostID {
+            preferences.filterWorkspaceHost = ""
+            preferences.filterWorkspaceID = ""
         }
         path = []
     }
