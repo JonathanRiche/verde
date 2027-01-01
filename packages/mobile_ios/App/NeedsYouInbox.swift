@@ -48,7 +48,7 @@ func needsYouHosts(_ browse: BrowseModel, only: String? = nil, signIn: SignInMod
             }
         }
         var signIns: [NeedsYouSignIn] = []
-        if status != .offline, status != .needsAttention,
+        if reach != .offline,
            let view = signIn?.view(row.saved.id), view.available, view.state == "ready" {
             let busy = Set(view.busy_ids)
             let computer = view.host.isEmpty ? row.saved.label : view.host
