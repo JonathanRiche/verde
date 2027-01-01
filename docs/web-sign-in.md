@@ -60,7 +60,7 @@ signed in before it says that it isn't.
 | Prompt | desktop dialog; phone sheet when Verde is open; push otherwise |
 | Same phone | **Open Verde** link `verde://signin?runtime_id=…&request_id=…` |
 | QR | the same link, scanned with the phone's camera or Verde's scanner |
-| Code | Verde → Settings → Browser sign-in lists what waits, each with its code |
+| Code | Verde → Settings → Manage devices → Browser sign-in lists what waits, each with its code |
 
 The link names a request. It carries no secret and approves nothing: the app
 fetches the request over its own paired connection and asks.
