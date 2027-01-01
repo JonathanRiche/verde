@@ -2775,13 +2775,16 @@ function buildClaudeResultUsageEvent(message, seq, sessionLastModifiedMs) {
   if (!hasModelUsage && !hasTurnUsage && totalCostUsd === null) return null;
 
   const rawBasis = nonEmptyString(message.costBasis ?? message.cost_basis)?.toLowerCase() ?? null;
-  const basisExplicitlyUnknown = rawBasis === "unknown" || rawBasis === "unavailable";
+  const topBasisUnknown = rawBasis === "unknown" || rawBasis === "unavailable";
 
   const models = [];
   if (hasModelUsage) {
     for (const [modelName, entry] of Object.entries(message.modelUsage)) {
       if (!isRecord(entry)) continue;
       const costUsd = finiteNumber(entry.costUSD ?? entry.cost_usd);
+      const entryRawBasis = nonEmptyString(entry.costBasis ?? entry.cost_basis)?.toLowerCase() ?? rawBasis;
+      const entryBasisUnknown = entryRawBasis === "unknown" || entryRawBasis === "unavailable";
+      const entryCostBasis = entryBasisUnknown || costUsd === null || costUsd <= 0 ? "unavailable" : "estimated";
       models.push({
         model: modelName,
         input_tokens: nonNegativeInt(entry.inputTokens ?? entry.input_tokens),
@@ -2789,13 +2792,14 @@ function buildClaudeResultUsageEvent(message, seq, sessionLastModifiedMs) {
         cache_read_tokens: nonNegativeInt(entry.cacheReadInputTokens ?? entry.cache_read_input_tokens),
         cache_write_tokens: nonNegativeInt(entry.cacheCreationInputTokens ?? entry.cache_creation_input_tokens),
         cost_usd: costUsd !== null && costUsd >= 0 ? costUsd : null,
+        cost_basis: entryCostBasis,
       });
     }
   }
 
-  const anyModelCost = models.some((m) => m.cost_usd !== null && m.cost_usd > 0);
-  const hasPositiveCost = (totalCostUsd !== null && totalCostUsd > 0) || anyModelCost;
-  const costBasis = basisExplicitlyUnknown || !hasPositiveCost ? "unavailable" : "estimated";
+  const anyPricedModel = models.some((m) => m.cost_basis !== "unavailable");
+  const hasPositiveCost = (totalCostUsd !== null && totalCostUsd > 0) || anyPricedModel;
+  const costBasis = topBasisUnknown || (models.length > 0 && !anyPricedModel) || !hasPositiveCost ? "unavailable" : "estimated";
 
   let turnUsage = null;
   if (hasTurnUsage) {

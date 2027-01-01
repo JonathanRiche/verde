@@ -148,12 +148,12 @@ test "web runtime routing exposes only chat execution and repository inspection"
     try std.testing.expect(allowedMethod("chat.issue.link"));
     // Plan limits are read-only, like providers.status (runtime_read when paired).
     try std.testing.expect(allowedMethod("providers.usage"));
-    // Machine status and measured usage are read-only too. The two overviews
-    // are refused by a remote gateway unless this connection is its owner.
+    // Machine status and measured usage are read-only per-host methods.
+    // Fleet overviews are owner-only on /api/rpc and never forwarded over chat connections.
     try std.testing.expect(allowedMethod("host.metrics"));
     try std.testing.expect(allowedMethod("usage.summary"));
-    try std.testing.expect(allowedMethod("machines.overview"));
-    try std.testing.expect(allowedMethod("usage.overview"));
+    try std.testing.expect(!allowedMethod("machines.overview"));
+    try std.testing.expect(!allowedMethod("usage.overview"));
     try std.testing.expect(!allowedMethod("config.commit.set"));
     try std.testing.expect(!allowedMethod("access.pairing.create"));
     try std.testing.expect(!allowedMethod("workspace.repository.binding.upsert"));

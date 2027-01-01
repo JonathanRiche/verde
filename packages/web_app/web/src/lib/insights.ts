@@ -294,7 +294,78 @@ export interface StorageLike {
   setItem(key: string, value: string): void
 }
 
-export type InsightsRpc = (method: string, params?: unknown) => Promise<RpcEnvelope>
+export type InsightsRpc = (
+  method: string,
+  params?: unknown,
+  options?: { signal?: AbortSignal },
+) => Promise<RpcEnvelope>
+
+export interface MeasuredFilterTag {
+  machine: string
+  provider: string
+  model: string
+  range: UsageRange
+}
+
+export function sameMeasuredFilterTag(
+  a: MeasuredFilterTag | null | undefined,
+  b: MeasuredFilterTag | null | undefined,
+): boolean {
+  if (!a || !b) return false
+  return (
+    a.machine === b.machine &&
+    a.provider === b.provider &&
+    a.model === b.model &&
+    a.range === b.range
+  )
+}
+
+export function filterTagOf(filters: InsightsFilters): MeasuredFilterTag {
+  return {
+    machine: filters.machine,
+    provider: filters.provider,
+    model: filters.model,
+    range: filters.range,
+  }
+}
+
+/// Let plain Tab / Shift+Tab navigate Insights controls natively instead of
+/// being captured by the global chat `focus_prompt` shortcut.
+export function shouldPassTabThroughForInsights(
+  event: Pick<KeyboardEvent, 'key' | 'ctrlKey' | 'metaKey' | 'altKey'>,
+  insightsOpen: boolean,
+  prefixMode: boolean,
+): boolean {
+  return (
+    insightsOpen &&
+    !prefixMode &&
+    event.key === 'Tab' &&
+    !event.ctrlKey &&
+    !event.metaKey &&
+    !event.altKey
+  )
+}
+
+/// Capture-phase Escape handler for the Insights page: ignores open menus,
+/// other modals/dialogs, and prefix mode; otherwise closes the machine sheet
+/// first and the Insights page second.
+export function handleInsightsEscape(
+  event: Pick<KeyboardEvent, 'key' | 'defaultPrevented' | 'isComposing' | 'preventDefault' | 'stopPropagation'>,
+  state: {
+    blocked: boolean
+    hasDrilldown: boolean
+    closeDrilldown: () => void
+    closePage: () => void
+  },
+): boolean {
+  if (event.defaultPrevented || event.isComposing || event.key !== 'Escape') return false
+  if (state.blocked) return false
+  event.preventDefault()
+  event.stopPropagation()
+  if (state.hasDrilldown) state.closeDrilldown()
+  else state.closePage()
+  return true
+}
 
 export interface InsightsControllerDeps {
   rpc?: InsightsRpc
@@ -355,7 +426,7 @@ export function parseCapabilitiesEnvelope(
     raw?.paired === true
 
   return {
-    loaded: Boolean(raw) || Array.isArray(fallbackCaps),
+    loaded: Boolean(raw),
     runtimeId,
     serverVersion,
     machineLabel: hostNameField || defaultMachineLabel(fallbackHostname),
@@ -408,6 +479,34 @@ export function isMethodUnavailableRpc(envelope: RpcEnvelope | null | undefined)
 
 export function machineRowKey(row: Pick<MachineOverviewRow, 'runtime_id' | 'profile_id' | 'label'>): string {
   return row.runtime_id || row.profile_id || row.label
+}
+
+export function resolveMachineFilterOptions(
+  hosts: readonly Pick<MachineOverviewRow, 'runtime_id' | 'profile_id' | 'label'>[],
+  usageHosts: readonly Pick<UsageOverviewHostStatus, 'runtime_id' | 'profile_id' | 'label'>[],
+  activeMachine: string,
+): Array<{ id: string; label: string }> {
+  const map = new Map<string, string>()
+  for (const h of hosts) {
+    const id = h.runtime_id || h.profile_id || ''
+    if (id) map.set(id, h.label)
+  }
+  for (const h of usageHosts) {
+    const id = h.runtime_id || h.profile_id || ''
+    if (id && !map.has(id)) map.set(id, h.label)
+  }
+  if (activeMachine && !map.has(activeMachine)) {
+    map.set(activeMachine, activeMachine)
+  }
+  return [...map.entries()].map(([id, label]) => ({ id, label }))
+}
+
+export function shouldShowMachineFilter(
+  mode: InsightsSessionMode,
+  optionsCount: number,
+  activeMachine: string,
+): boolean {
+  return Boolean(activeMachine) || (mode === 'owner_fleet' && optionsCount > 1)
 }
 
 // ---- Filter persistence -----------------------------------------------------
@@ -477,6 +576,21 @@ export function emptyTotals(): UsageTotals {
     cache_write: 0,
     reasoning: 0,
     cost: [],
+  }
+}
+
+export function emptyMeasuredOverview(hostsTotal = 0): MeasuredOverview {
+  return {
+    since_ms: 0,
+    from_ms: null,
+    to_ms: 0,
+    hosts_reporting: 0,
+    hosts_total: hostsTotal,
+    totals: emptyTotals(),
+    by_provider: [],
+    by_model: [],
+    by_machine: [],
+    series: [],
   }
 }
 
@@ -1091,11 +1205,17 @@ export function createInsightsController(deps: InsightsControllerDeps = {}) {
   const [mode, setMode] = createSignal<InsightsSessionMode>('unknown')
   const [machines, setMachines] = createSignal<MachinesOverviewResult | null>(null)
   const [usage, setUsage] = createSignal<UsageOverviewResult | null>(null)
+  const [measuredFilterTag, setMeasuredFilterTag] = createSignal<MeasuredFilterTag | null>(null)
   const [machinesLoading, setMachinesLoading] = createSignal(false)
-  const [usageLoading, setUsageLoading] = createSignal(false)
+  const [limitsLoading, setLimitsLoading] = createSignal(false)
+  const [measuredLoading, setMeasuredLoading] = createSignal(false)
+  const usageLoading = () => limitsLoading() || measuredLoading()
   const [refreshing, setRefreshing] = createSignal(false)
   const [machinesError, setMachinesError] = createSignal<string | null>(null)
-  const [usageError, setUsageError] = createSignal<string | null>(null)
+  const [limitsError, setLimitsError] = createSignal<string | null>(null)
+  const [measuredError, setMeasuredError] = createSignal<string | null>(null)
+  const usageError = () => (filters().view === 'limits' ? limitsError() : measuredError())
+  const measuredReady = () => sameMeasuredFilterTag(measuredFilterTag(), filterTagOf(filters()))
   const [nowMs, setNowMs] = createSignal(now())
   const [lastMachinesFetchMs, setLastMachinesFetchMs] = createSignal<number | null>(null)
   const [lastLimitsFetchMs, setLastLimitsFetchMs] = createSignal<number | null>(null)
@@ -1111,6 +1231,7 @@ export function createInsightsController(deps: InsightsControllerDeps = {}) {
     stale: false,
   }
   let cachedSingleMeasured: UsageSummaryResult | null = null
+  let cachedSingleMeasuredTag: MeasuredFilterTag | null = null
   let cachedSingleMeasuredState: { state: HostState; message: string | null; stale: boolean } = {
     state: 'ok',
     message: null,
@@ -1118,12 +1239,56 @@ export function createInsightsController(deps: InsightsControllerDeps = {}) {
   }
 
   let machinesGen = 0
-  let usageGen = 0
-  let capsPromise: Promise<InsightsCapabilities> | null = null
+  let limitsGen = 0
+  let measuredGen = 0
+  let capsPromise: Promise<{ caps: InsightsCapabilities; failed: boolean; errorMessage: string | null }> | null = null
+  const activeControllers = new Set<AbortController>()
   let metricsTimer: unknown = null
   let limitsTimer: unknown = null
   let tickTimer: unknown = null
   let docFocused = isDocVisible()
+
+  const abortInFlight = () => {
+    for (const controller of [...activeControllers]) {
+      activeControllers.delete(controller)
+      try {
+        controller.abort()
+      } catch {
+        // Ignore abort errors on already-settled controllers.
+      }
+    }
+  }
+
+  const callRpcAbortable = async (
+    method: string,
+    params: unknown,
+  ): Promise<RpcEnvelope | null> => {
+    const controller = new AbortController()
+    activeControllers.add(controller)
+    try {
+      return await new Promise<RpcEnvelope | null>((resolve, reject) => {
+        if (controller.signal.aborted) {
+          resolve(null)
+          return
+        }
+        const onAbort = () => resolve(null)
+        controller.signal.addEventListener('abort', onAbort, { once: true })
+        rpc(method, params, { signal: controller.signal }).then(
+          (result) => {
+            controller.signal.removeEventListener('abort', onAbort)
+            resolve(controller.signal.aborted ? null : result)
+          },
+          (err) => {
+            controller.signal.removeEventListener('abort', onAbort)
+            if (controller.signal.aborted) resolve(null)
+            else reject(err)
+          },
+        )
+      })
+    } finally {
+      activeControllers.delete(controller)
+    }
+  }
 
   const singleHostCaption = (): string | null => {
     const currentMode = mode()
@@ -1174,26 +1339,60 @@ export function createInsightsController(deps: InsightsControllerDeps = {}) {
     }
   }
 
-  const ensureCapabilities = async (force = false): Promise<InsightsCapabilities> => {
-    if (!force && capabilities().loaded) return capabilities()
+  const ensureCapabilities = async (
+    force = false,
+  ): Promise<{ caps: InsightsCapabilities; failed: boolean; errorMessage: string | null }> => {
+    if (!force && capabilities().loaded) {
+      return { caps: capabilities(), failed: false, errorMessage: null }
+    }
     if (!force && capsPromise) return capsPromise
-    let job!: Promise<InsightsCapabilities>
+    let job!: Promise<{ caps: InsightsCapabilities; failed: boolean; errorMessage: string | null }>
     job = (async () => {
       try {
         const env = await rpc('core.capabilities', {})
+        const raw = unwrapResult<Record<string, unknown>>(env)
+        if (!raw || env.error || env.ok === false) {
+          // Explicit method-unavailable means an ancient daemon without core.capabilities.
+          if (isMethodUnavailableRpc(env)) {
+            const fallback = parseCapabilitiesEnvelope(null, getHostname(), getInitialCaps())
+            const resolved: InsightsCapabilities = { ...fallback, loaded: true }
+            setCapabilities(resolved)
+            if (resolved.fleetOverview) {
+              if (mode() === 'legacy_single') setMode('unknown')
+            } else if (mode() !== 'paired_single') {
+              setMode('legacy_single')
+            }
+            return { caps: resolved, failed: false, errorMessage: null }
+          }
+          // Transient RPC error: never mark loaded or stick in legacy_single.
+          const fallback = parseCapabilitiesEnvelope(null, getHostname(), getInitialCaps())
+          if (fallback.fleetOverview && mode() === 'legacy_single') setMode('unknown')
+          return {
+            caps: { ...fallback, loaded: false },
+            failed: true,
+            errorMessage: rpcErrorMessage(env) || 'Could not check machine capabilities',
+          }
+        }
         const parsed = parseCapabilitiesEnvelope(env, getHostname(), getInitialCaps())
         setCapabilities(parsed)
         if (parsed.pairedHint) {
           setMode('paired_single')
-        } else if (!parsed.fleetOverview) {
-          if (mode() !== 'paired_single') setMode('legacy_single')
+        } else if (parsed.fleetOverview) {
+          // Recover from any earlier legacy_single state when fleet.overview.v1 is present.
+          if (mode() === 'legacy_single') setMode('unknown')
+        } else if (mode() !== 'paired_single') {
+          setMode('legacy_single')
         }
-        return parsed
-      } catch {
+        return { caps: parsed, failed: false, errorMessage: null }
+      } catch (err) {
+        // Transient network error: do NOT mark loaded and do NOT set legacy_single.
         const fallback = parseCapabilitiesEnvelope(null, getHostname(), getInitialCaps())
-        setCapabilities(fallback)
-        if (!fallback.fleetOverview && mode() === 'unknown') setMode('legacy_single')
-        return fallback
+        if (fallback.fleetOverview && mode() === 'legacy_single') setMode('unknown')
+        return {
+          caps: { ...fallback, loaded: false },
+          failed: true,
+          errorMessage: err instanceof Error ? err.message : 'Could not check machine capabilities',
+        }
       } finally {
         if (capsPromise === job) capsPromise = null
       }
@@ -1207,13 +1406,19 @@ export function createInsightsController(deps: InsightsControllerDeps = {}) {
     const machineId = caps.runtimeId || cachedSingleLimits?.runtime_id || cachedSingleMeasured?.runtime_id || 'local'
     const machineLabel = caps.machineLabel
     const limits = buildSingleHostLimits(cachedSingleLimits, machineId, machineLabel, ts, currentFilters.provider)
-    const measured = buildSingleHostMeasured(
-      cachedSingleMeasured,
-      machineId,
-      machineLabel,
-      currentFilters.provider,
-      currentFilters.model,
-    )
+    const currentTag = filterTagOf(currentFilters)
+    const matchingMeasured = sameMeasuredFilterTag(cachedSingleMeasuredTag, currentTag)
+      ? cachedSingleMeasured
+      : null
+    const measured = matchingMeasured
+      ? buildSingleHostMeasured(
+          matchingMeasured,
+          machineId,
+          machineLabel,
+          currentFilters.provider,
+          currentFilters.model,
+        )
+      : emptyMeasuredOverview(1)
     return {
       generated_at_ms: ts,
       restricted: false,
@@ -1243,6 +1448,7 @@ export function createInsightsController(deps: InsightsControllerDeps = {}) {
     const machineId = caps.runtimeId || cachedSingleMetrics?.runtime_id || 'local'
     if (!caps.hostMetrics) {
       if (gen !== machinesGen) return
+      setMachinesError(null)
       setMachines({
         generated_at_ms: ts,
         hosts: [{
@@ -1263,9 +1469,10 @@ export function createInsightsController(deps: InsightsControllerDeps = {}) {
       return
     }
     try {
-      const response = await rpc('host.metrics', {})
-      if (gen !== machinesGen) return
+      const response = await callRpcAbortable('host.metrics', {})
+      if (!response || gen !== machinesGen) return
       if (isInsufficientScopeRpc(response)) {
+        setMachinesError(null)
         setMachines({
           generated_at_ms: ts,
           hosts: [{
@@ -1285,6 +1492,7 @@ export function createInsightsController(deps: InsightsControllerDeps = {}) {
         return
       }
       if (isMethodUnavailableRpc(response)) {
+        setMachinesError(null)
         setMachines({
           generated_at_ms: ts,
           hosts: [{
@@ -1370,30 +1578,36 @@ export function createInsightsController(deps: InsightsControllerDeps = {}) {
     caps: InsightsCapabilities,
     parts: UsageParts,
     force: boolean,
-    gen: number,
+    lGen: number | null,
+    mGen: number | null,
+    requestFilters: InsightsFilters,
   ): Promise<void> => {
-    const currentFilters = filters()
+    const requestTag = filterTagOf(requestFilters)
     const ts = now()
     const tasks: Promise<void>[] = []
 
-    if (parts === 'limits' || parts === 'both') {
+    if (lGen !== null && (parts === 'limits' || parts === 'both')) {
       if (!caps.providersUsage) {
-        cachedSingleLimitsState = {
-          state: 'needs_update',
-          message: 'Update Verde on this machine',
-          stale: false,
+        if (lGen === limitsGen) {
+          cachedSingleLimitsState = {
+            state: 'needs_update',
+            message: 'Update Verde on this machine',
+            stale: false,
+          }
+          setLimitsError(null)
         }
       } else {
         tasks.push((async () => {
           try {
-            const response = await rpc('providers.usage', { refresh: force, wait_ms: PROVIDERS_WAIT_MS })
-            if (gen !== usageGen) return
+            const response = await callRpcAbortable('providers.usage', { refresh: force, wait_ms: PROVIDERS_WAIT_MS })
+            if (!response || lGen !== limitsGen) return
             if (isInsufficientScopeRpc(response)) {
               cachedSingleLimitsState = {
                 state: 'no_permission',
                 message: "This pairing can't read machine status",
                 stale: Boolean(cachedSingleLimits),
               }
+              setLimitsError(null)
               return
             }
             if (isMethodUnavailableRpc(response)) {
@@ -1402,92 +1616,130 @@ export function createInsightsController(deps: InsightsControllerDeps = {}) {
                 message: 'Update Verde on this machine',
                 stale: false,
               }
+              setLimitsError(null)
               return
             }
             const parsed = unwrapResult<ProvidersUsageResult>(response)
             if (!parsed || response.error || response.ok === false) {
+              const msg = rpcErrorMessage(response) || 'Could not read plan limits'
               cachedSingleLimitsState = {
                 state: 'unresponsive',
-                message: rpcErrorMessage(response) || 'Could not read plan limits',
+                message: msg,
                 stale: Boolean(cachedSingleLimits),
               }
+              setLimitsError(msg)
               return
             }
             cachedSingleLimits = parsed
             cachedSingleLimitsState = { state: 'ok', message: null, stale: false }
+            setLimitsError(null)
             setLastLimitsFetchMs(now())
           } catch (err) {
-            if (gen !== usageGen) return
+            if (lGen !== limitsGen) return
+            const msg = err instanceof Error ? err.message : 'Could not read plan limits'
             cachedSingleLimitsState = {
               state: 'offline',
-              message: err instanceof Error ? err.message : 'Could not read plan limits',
+              message: msg,
               stale: Boolean(cachedSingleLimits),
             }
+            setLimitsError(msg)
           }
         })())
       }
     }
 
-    if (parts === 'measured' || parts === 'both') {
+    if (mGen !== null && (parts === 'measured' || parts === 'both')) {
       if (!caps.usageSummary) {
-        cachedSingleMeasuredState = {
-          state: 'needs_update',
-          message: 'Update Verde on this machine',
-          stale: false,
+        if (mGen === measuredGen) {
+          cachedSingleMeasured = null
+          cachedSingleMeasuredTag = null
+          cachedSingleMeasuredState = {
+            state: 'needs_update',
+            message: 'Update Verde on this machine',
+            stale: false,
+          }
+          setMeasuredFilterTag(requestTag)
+          setMeasuredError(null)
         }
       } else {
         tasks.push((async () => {
           try {
-            const response = await rpc('usage.summary', {
-              range: currentFilters.range,
-              provider: currentFilters.provider || null,
-              model: currentFilters.model || null,
+            const response = await callRpcAbortable('usage.summary', {
+              range: requestFilters.range,
+              provider: requestFilters.provider || null,
+              model: requestFilters.model || null,
               tz_offset_min: tzOffsetMin(),
             })
-            if (gen !== usageGen) return
+            if (!response || mGen !== measuredGen) return
             if (isInsufficientScopeRpc(response)) {
               cachedSingleMeasuredState = {
                 state: 'no_permission',
                 message: "This pairing can't read machine status",
-                stale: Boolean(cachedSingleMeasured),
+                stale: sameMeasuredFilterTag(cachedSingleMeasuredTag, requestTag) && Boolean(cachedSingleMeasured),
               }
+              setMeasuredError(null)
               return
             }
             if (isMethodUnavailableRpc(response)) {
+              cachedSingleMeasured = null
+              cachedSingleMeasuredTag = null
               cachedSingleMeasuredState = {
                 state: 'needs_update',
                 message: 'Update Verde on this machine',
                 stale: false,
               }
+              setMeasuredFilterTag(requestTag)
+              setMeasuredError(null)
               return
             }
             const parsed = unwrapResult<UsageSummaryResult>(response)
             if (!parsed || response.error || response.ok === false) {
+              const msg = rpcErrorMessage(response) || 'Could not read measured usage'
+              const sameRange = sameMeasuredFilterTag(cachedSingleMeasuredTag, requestTag)
+              if (!sameRange) {
+                cachedSingleMeasured = null
+                cachedSingleMeasuredTag = null
+                setMeasuredFilterTag(null)
+              }
               cachedSingleMeasuredState = {
                 state: 'unresponsive',
-                message: rpcErrorMessage(response) || 'Could not read measured usage',
-                stale: Boolean(cachedSingleMeasured),
+                message: msg,
+                stale: sameRange && Boolean(cachedSingleMeasured),
               }
+              setMeasuredError(msg)
               return
             }
             cachedSingleMeasured = parsed
+            cachedSingleMeasuredTag = requestTag
             cachedSingleMeasuredState = { state: 'ok', message: null, stale: false }
+            setMeasuredFilterTag(requestTag)
+            setMeasuredError(null)
           } catch (err) {
-            if (gen !== usageGen) return
+            if (mGen !== measuredGen) return
+            const msg = err instanceof Error ? err.message : 'Could not read measured usage'
+            const sameRange = sameMeasuredFilterTag(cachedSingleMeasuredTag, requestTag)
+            if (!sameRange) {
+              cachedSingleMeasured = null
+              cachedSingleMeasuredTag = null
+              setMeasuredFilterTag(null)
+            }
             cachedSingleMeasuredState = {
               state: 'offline',
-              message: err instanceof Error ? err.message : 'Could not read measured usage',
-              stale: Boolean(cachedSingleMeasured),
+              message: msg,
+              stale: sameRange && Boolean(cachedSingleMeasured),
             }
+            setMeasuredError(msg)
           }
         })())
       }
     }
 
     await Promise.all(tasks)
-    if (gen !== usageGen) return
-    setUsageError(null)
-    setUsage(buildSingleHostUsageView(caps, currentFilters))
+    const stillValid =
+      (lGen !== null && lGen === limitsGen) ||
+      (mGen !== null && mGen === measuredGen)
+    if (!stillValid) return
+    setUsage(buildSingleHostUsageView(caps, filters()))
     setLastUpdatedMs(ts)
   }
 
@@ -1495,9 +1747,16 @@ export function createInsightsController(deps: InsightsControllerDeps = {}) {
     const gen = ++machinesGen
     setMachinesLoading(true)
     try {
-      const caps = await ensureCapabilities()
+      const capRes = await ensureCapabilities(force && (!capabilities().loaded || mode() === 'legacy_single'))
       if (gen !== machinesGen) return
 
+      if (capRes.failed && !capRes.caps.fleetOverview) {
+        // Transient capability failure: surface error without locking into legacy_single.
+        setMachinesError(capRes.errorMessage || 'Could not check machine capabilities')
+        return
+      }
+
+      const caps = capRes.caps
       const useFleet = caps.fleetOverview && mode() !== 'paired_single' && mode() !== 'legacy_single'
       if (!useFleet) {
         if (mode() === 'unknown') setMode(caps.pairedHint ? 'paired_single' : 'legacy_single')
@@ -1506,8 +1765,8 @@ export function createInsightsController(deps: InsightsControllerDeps = {}) {
       }
 
       // Owner fleet two-step paint: instant cached paint with wait_ms: 0 first.
-      const first = await rpc('machines.overview', { refresh: force, wait_ms: 0, hosts: [] })
-      if (gen !== machinesGen) return
+      const first = await callRpcAbortable('machines.overview', { refresh: force, wait_ms: 0, hosts: [] })
+      if (!first || gen !== machinesGen) return
 
       if (isForbiddenRpc(first)) {
         setMode('paired_single')
@@ -1534,9 +1793,9 @@ export function createInsightsController(deps: InsightsControllerDeps = {}) {
       setLastUpdatedMs(ts1)
 
       const hasPending = (firstResult.hosts ?? []).some((row) => row.pending)
-      if (hasPending || force) {
-        const second = await rpc('machines.overview', { refresh: false, wait_ms: FLEET_WAIT_MS, hosts: [] })
-        if (gen !== machinesGen) return
+      if ((hasPending || force) && isOpen() && gen === machinesGen) {
+        const second = await callRpcAbortable('machines.overview', { refresh: false, wait_ms: FLEET_WAIT_MS, hosts: [] })
+        if (!second || !isOpen() || gen !== machinesGen) return
         const secondResult = unwrapResult<MachinesOverviewResult>(second)
         if (secondResult && !second.error && second.ok !== false) {
           setMachines(secondResult)
@@ -1553,96 +1812,188 @@ export function createInsightsController(deps: InsightsControllerDeps = {}) {
     }
   }
 
-  const mergePartialUsage = (
+  const hostStatusKey = (h: UsageOverviewHostStatus) => h.runtime_id || h.profile_id || h.label
+
+  const mergeHostStatuses = (
+    previous: readonly UsageOverviewHostStatus[],
+    incoming: readonly UsageOverviewHostStatus[],
+    commitLimits: boolean,
+    commitMeasured: boolean,
+  ): UsageOverviewHostStatus[] => {
+    if (commitLimits && commitMeasured) return [...incoming]
+    const prevByKey = new Map(previous.map((h) => [hostStatusKey(h), h] as const))
+    const seen = new Set<string>()
+    const merged: UsageOverviewHostStatus[] = []
+
+    for (const next of incoming) {
+      const key = hostStatusKey(next)
+      seen.add(key)
+      const prev = prevByKey.get(key)
+      if (!prev) {
+        merged.push(next)
+        continue
+      }
+      merged.push({
+        ...prev,
+        ...next,
+        limits_state: commitLimits ? next.limits_state : prev.limits_state,
+        limits_message: commitLimits ? next.limits_message : prev.limits_message,
+        limits_pending: commitLimits ? next.limits_pending : prev.limits_pending,
+        limits_stale: commitLimits ? next.limits_stale : prev.limits_stale,
+        measured_state: commitMeasured ? next.measured_state : prev.measured_state,
+        measured_message: commitMeasured ? next.measured_message : prev.measured_message,
+        measured_pending: commitMeasured ? next.measured_pending : prev.measured_pending,
+        measured_stale: commitMeasured ? next.measured_stale : prev.measured_stale,
+        last_ok_ms: Math.max(prev.last_ok_ms ?? 0, next.last_ok_ms ?? 0) || null,
+      })
+    }
+    for (const prev of previous) {
+      if (!seen.has(hostStatusKey(prev))) merged.push(prev)
+    }
+    return merged
+  }
+
+  const mergeUsageByPart = (
     previous: UsageOverviewResult | null,
     incoming: UsageOverviewResult,
-    parts: UsageParts,
+    commitLimits: boolean,
+    commitMeasured: boolean,
   ): UsageOverviewResult => {
-    if (!previous || parts === 'both') return incoming
-    if (parts === 'limits') {
+    if (!previous) {
       return {
         ...incoming,
-        measured: previous.measured,
+        limits: commitLimits ? incoming.limits : [],
+        measured: commitMeasured ? incoming.measured : emptyMeasuredOverview(incoming.hosts.length),
       }
     }
+    if (commitLimits && commitMeasured) return incoming
     return {
-      ...incoming,
-      limits: previous.limits,
+      ...previous,
+      generated_at_ms: incoming.generated_at_ms,
+      restricted: incoming.restricted ?? previous.restricted,
+      range: commitMeasured ? incoming.range : previous.range,
+      hosts: mergeHostStatuses(previous.hosts, incoming.hosts, commitLimits, commitMeasured),
+      limits: commitLimits ? incoming.limits : previous.limits,
+      measured: commitMeasured ? incoming.measured : previous.measured,
     }
   }
 
   const loadUsage = async (parts: UsageParts = 'both', force = false): Promise<void> => {
-    const gen = ++usageGen
-    setUsageLoading(true)
-    try {
-      const caps = await ensureCapabilities()
-      if (gen !== usageGen) return
+    const wantsLimits = parts === 'limits' || parts === 'both'
+    const wantsMeasured = parts === 'measured' || parts === 'both'
+    const lGen = wantsLimits ? ++limitsGen : null
+    const mGen = wantsMeasured ? ++measuredGen : null
+    const requestFilters = filters()
+    const requestTag = filterTagOf(requestFilters)
 
-      const useFleet = caps.fleetOverview && mode() !== 'paired_single' && mode() !== 'legacy_single'
-      if (!useFleet) {
-        if (mode() === 'unknown') setMode(caps.pairedHint ? 'paired_single' : 'legacy_single')
-        await loadSingleHostUsage(caps, parts, force, gen)
+    if (wantsLimits) setLimitsLoading(true)
+    if (wantsMeasured) setMeasuredLoading(true)
+
+    const isLimitsCurrent = () => lGen !== null && lGen === limitsGen
+    const isMeasuredCurrent = () => mGen !== null && mGen === measuredGen
+    const anyCurrent = () => isLimitsCurrent() || isMeasuredCurrent()
+
+    try {
+      const capRes = await ensureCapabilities(force && (!capabilities().loaded || mode() === 'legacy_single'))
+      if (!anyCurrent()) return
+
+      if (capRes.failed && !capRes.caps.fleetOverview) {
+        const msg = capRes.errorMessage || 'Could not check machine capabilities'
+        if (isLimitsCurrent()) setLimitsError(msg)
+        if (isMeasuredCurrent()) setMeasuredError(msg)
         return
       }
 
-      const currentFilters = filters()
+      const caps = capRes.caps
+      const useFleet = caps.fleetOverview && mode() !== 'paired_single' && mode() !== 'legacy_single'
+      if (!useFleet) {
+        if (mode() === 'unknown') setMode(caps.pairedHint ? 'paired_single' : 'legacy_single')
+        await loadSingleHostUsage(caps, parts, force, lGen, mGen, requestFilters)
+        return
+      }
+
       const baseParams = {
-        hosts: currentFilters.machine ? [currentFilters.machine] : [],
-        range: currentFilters.range,
-        provider: currentFilters.provider || null,
-        model: currentFilters.model || null,
+        hosts: requestFilters.machine ? [requestFilters.machine] : [],
+        range: requestFilters.range,
+        provider: requestFilters.provider || null,
+        model: requestFilters.model || null,
         tz_offset_min: tzOffsetMin(),
         parts,
       }
 
       // Two-step paint: instant cached paint with wait_ms: 0 first.
-      const first = await rpc('usage.overview', { ...baseParams, refresh: force, wait_ms: 0 })
-      if (gen !== usageGen) return
+      const first = await callRpcAbortable('usage.overview', { ...baseParams, refresh: force, wait_ms: 0 })
+      if (!first || !anyCurrent()) return
 
       if (isForbiddenRpc(first)) {
         setMode('paired_single')
-        await loadSingleHostUsage(caps, parts, force, gen)
+        await loadSingleHostUsage(caps, parts, force, lGen, mGen, requestFilters)
         return
       }
       if (isMethodUnavailableRpc(first)) {
         setMode('legacy_single')
-        await loadSingleHostUsage(caps, parts, force, gen)
+        await loadSingleHostUsage(caps, parts, force, lGen, mGen, requestFilters)
         return
       }
 
       const firstResult = unwrapResult<UsageOverviewResult>(first)
       if (!firstResult || first.error || first.ok === false) {
-        setUsageError(rpcErrorMessage(first) || 'Could not load usage')
+        const msg = rpcErrorMessage(first) || 'Could not load usage'
+        if (isLimitsCurrent()) setLimitsError(msg)
+        if (isMeasuredCurrent()) setMeasuredError(msg)
         return
       }
 
+      const commitL1 = isLimitsCurrent()
+      const commitM1 = isMeasuredCurrent()
       setMode('owner_fleet')
-      setUsageError(null)
-      setUsage((prev) => mergePartialUsage(prev, firstResult, parts))
+      if (commitL1) setLimitsError(null)
+      if (commitM1) {
+        setMeasuredError(null)
+        setMeasuredFilterTag(requestTag)
+      }
+      setUsage((prev) => mergeUsageByPart(prev, firstResult, commitL1, commitM1))
       const ts1 = now()
-      if (parts === 'limits' || parts === 'both') setLastLimitsFetchMs(ts1)
+      if (commitL1) setLastLimitsFetchMs(ts1)
       setLastUpdatedMs(ts1)
 
       const hasPending = (firstResult.hosts ?? []).some((row) =>
-        ((parts === 'limits' || parts === 'both') && row.limits_pending) ||
-        ((parts === 'measured' || parts === 'both') && row.measured_pending),
+        (commitL1 && row.limits_pending) || (commitM1 && row.measured_pending),
       )
-      if (hasPending || force) {
-        const second = await rpc('usage.overview', { ...baseParams, refresh: false, wait_ms: FLEET_WAIT_MS })
-        if (gen !== usageGen) return
+      if ((hasPending || force) && isOpen() && anyCurrent()) {
+        const secondParts: UsageParts =
+          isLimitsCurrent() && isMeasuredCurrent()
+            ? 'both'
+            : isLimitsCurrent()
+              ? 'limits'
+              : 'measured'
+        const second = await callRpcAbortable('usage.overview', {
+          ...baseParams,
+          parts: secondParts,
+          refresh: false,
+          wait_ms: FLEET_WAIT_MS,
+        })
+        if (!second || !isOpen() || !anyCurrent()) return
         const secondResult = unwrapResult<UsageOverviewResult>(second)
         if (secondResult && !second.error && second.ok !== false) {
-          setUsage((prev) => mergePartialUsage(prev, secondResult, parts))
-          const ts2 = now()
-          if (parts === 'limits' || parts === 'both') setLastLimitsFetchMs(ts2)
-          setLastUpdatedMs(ts2)
+          const commitL2 = isLimitsCurrent() && (secondParts === 'limits' || secondParts === 'both')
+          const commitM2 = isMeasuredCurrent() && (secondParts === 'measured' || secondParts === 'both')
+          if (commitL2 || commitM2) {
+            setUsage((prev) => mergeUsageByPart(prev, secondResult, commitL2, commitM2))
+            if (commitM2) setMeasuredFilterTag(requestTag)
+            const ts2 = now()
+            if (commitL2) setLastLimitsFetchMs(ts2)
+            setLastUpdatedMs(ts2)
+          }
         }
       }
     } catch (err) {
-      if (gen !== usageGen) return
-      setUsageError(err instanceof Error ? err.message : 'Could not load usage')
+      const msg = err instanceof Error ? err.message : 'Could not load usage'
+      if (isLimitsCurrent()) setLimitsError(msg)
+      if (isMeasuredCurrent()) setMeasuredError(msg)
     } finally {
-      if (gen === usageGen) setUsageLoading(false)
+      if (isLimitsCurrent()) setLimitsLoading(false)
+      if (isMeasuredCurrent()) setMeasuredLoading(false)
     }
   }
 
@@ -1650,6 +2001,9 @@ export function createInsightsController(deps: InsightsControllerDeps = {}) {
     setRefreshing(true)
     setNowMs(now())
     try {
+      if (force && (!capabilities().loaded || mode() === 'legacy_single')) {
+        await ensureCapabilities(true)
+      }
       await Promise.all([loadMachines(force), loadUsage('both', force)])
     } finally {
       setRefreshing(false)
@@ -1669,11 +2023,20 @@ export function createInsightsController(deps: InsightsControllerDeps = {}) {
   }
 
   const close = () => {
+    // Invalidate all in-flight generations and abort any delayed wait_ms: 8000 reads.
+    machinesGen += 1
+    limitsGen += 1
+    measuredGen += 1
+    abortInFlight()
+    clearTimers()
     batch(() => {
       setSelectedMachineKey(null)
       setIsOpen(false)
+      setMachinesLoading(false)
+      setLimitsLoading(false)
+      setMeasuredLoading(false)
+      setRefreshing(false)
     })
-    clearTimers()
   }
 
   const updateFilters = (patch: Partial<InsightsFilters>) => {
@@ -1701,6 +2064,23 @@ export function createInsightsController(deps: InsightsControllerDeps = {}) {
       next.provider !== prev.provider ||
       next.model !== prev.model ||
       next.range !== prev.range
+
+    if (affectsMeasured) {
+      // Never leave previous range/filter measured totals displayed under the new filter.
+      setMeasuredFilterTag(null)
+      setMeasuredError(null)
+      cachedSingleMeasured = null
+      cachedSingleMeasuredTag = null
+      setUsage((current) =>
+        current
+          ? {
+              ...current,
+              range: next.range,
+              measured: emptyMeasuredOverview(current.hosts.length),
+            }
+          : current,
+      )
+    }
 
     if (!isOpen()) return
     if (affectsLimits && affectsMeasured) {
@@ -1762,10 +2142,16 @@ export function createInsightsController(deps: InsightsControllerDeps = {}) {
     singleHostCaption,
     machines,
     usage,
+    measuredFilterTag,
+    measuredReady,
     machinesLoading,
+    limitsLoading,
+    measuredLoading,
     usageLoading,
     refreshing,
     machinesError,
+    limitsError,
+    measuredError,
     usageError,
     nowMs,
     lastUpdatedMs,

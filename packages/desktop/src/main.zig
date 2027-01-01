@@ -548,10 +548,10 @@ fn mainInner(init: std.process.Init) !void {
                 if (@hasDecl(AppState, "pollFileViewer")) app_state.pollFileViewer();
                 native_state.media_previews.poll(app_state, platform_runtime.unixTimestampMs());
                 app_state.pollUpdateCheck();
-                app_state.pollInsights();
                 app_state.pollInterruptedChatResume();
             }
         }.run, .{&state});
+        if (pollInsights(&state)) presentation_demand.request();
         const runtime_now_ms: u64 = std.math.cast(
             u64,
             @divTrunc(loop_start_ns, std.time.ns_per_ms),
@@ -2291,6 +2291,7 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
                     return true;
                 }
             }
+            if (insightsSwallowsPaste(state, key_event)) return true;
             const paste_shortcut = shouldPasteClipboardImage(state, key_event);
             logPasteShortcutEvent(state, key_event, paste_shortcut);
             if (paste_shortcut) {
@@ -3862,6 +3863,61 @@ fn insightsOwnKeyboard(state: *const AppState) bool {
     const menu = state.companion_controller.menu;
     return (menu == .none or menu.isSheet()) and !state.companion_composer.focused and
         !agent_prompt_popover_ui.isOpen() and !chat_find_ui.isFocused();
+}
+
+/// The page covers the chat, whose composer takes a paste even without focus,
+/// so the chord would change a draft nobody can see. A text field drawn above
+/// the page keeps it. Held-down repeats count: they reach the composer too.
+fn insightsSwallowsPaste(state: *const AppState, event: *const palette.event.KeyEvent) bool {
+    if (!state.insights.open or !event.down) return false;
+    if (event.hidScancode() != .v and event.key != .v) return false;
+    if (state.palette_modal_text_focus != .none or state.browser_controller.address_focused or state.terminal_controller.focused) return false;
+    return isPrimaryModifierPressed(event.mod);
+}
+
+/// Machines & Usage tick; true when the page should redraw. Reads run only
+/// while it is open and this window has the user's attention. The numbers are
+/// never saved, so new ones ask for a frame and leave the app state clean.
+fn pollInsights(state: *AppState) bool {
+    const visible = state.window_input_focus and !state.settings_controller.modal_visible;
+    return state.insights.poll(state.storage.pref_path, platform_runtime.unixTimestampMs(), visible);
+}
+
+test "insights page redraws without saving and keeps paste out of the hidden chat" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try AppState.init(allocator, &storage, app_config.AppConfig{}, .{ .gl_texture_uploads_enabled = false, .browser_textures_enabled = false });
+    defer {
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+    const primary: palette.event.Mods = if (builtin.os.tag == .macos) .{ .super = true } else .{ .ctrl = true };
+    var paste: palette.event.KeyEvent = .{ .key = .v, .down = true, .mod = primary };
+    try std.testing.expect(!insightsSwallowsPaste(&state, &paste));
+    state.openInsights(.machines);
+    try std.testing.expect(insightsSwallowsPaste(&state, &paste));
+    paste.repeat = true;
+    try std.testing.expect(insightsSwallowsPaste(&state, &paste));
+    try std.testing.expect(!insightsSwallowsPaste(&state, &.{ .key = .c, .down = true, .mod = primary }));
+    // A dialog's field above the page still takes it.
+    state.palette_modal_text_focus = .bug_report_description;
+    try std.testing.expect(!insightsSwallowsPaste(&state, &paste));
+    state.palette_modal_text_focus = .none;
+
+    state.window_input_focus = true;
+    state.lifecycle.clearDirty();
+    const generation = state.lifecycle.dirty_generation;
+    try std.testing.expect(pollInsights(&state));
+    try std.testing.expect(!state.lifecycle.dirty);
+    try std.testing.expectEqual(generation, state.lifecycle.dirty_generation);
+
+    state.closeInsights();
+    try std.testing.expect(!insightsSwallowsPaste(&state, &paste));
 }
 
 fn isEscapeKey(event: *const palette.event.KeyEvent) bool {

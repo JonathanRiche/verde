@@ -208,6 +208,8 @@ pub const TurnUsageAccumulator = struct {
     /// Pre-turn session modification time (Unix ms) reported via `setSessionLastModifiedMs`
     /// or encoded as `;lm=<ms>` in `TurnUsage.key`.
     session_last_modified_ms: ?i64 = null,
+    /// Set when a provider process was SIGKILLed on Stop before saving session totals.
+    session_unsaved: bool = false,
 
     pub fn deinit(self: *TurnUsageAccumulator, allocator: std.mem.Allocator) void {
         self.mutex.lock();
@@ -237,6 +239,7 @@ pub const TurnUsageAccumulator = struct {
         if (self.session_total_batch_key) |k| allocator.free(k);
         self.session_total_batch_key = null;
         self.session_last_modified_ms = null;
+        self.session_unsaved = false;
     }
 
     /// Explicitly sets the pre-turn session `lastModified` timestamp (Unix ms).
@@ -261,6 +264,14 @@ pub const TurnUsageAccumulator = struct {
         const parsed_key = parseKeyMetadata(usage.key);
         if (parsed_key.last_modified_ms) |lm| {
             self.session_last_modified_ms = lm;
+        }
+        if (parsed_key.session_unsaved) {
+            self.session_unsaved = true;
+            if (usage.model.len == 0 and usage.input == null and usage.output == null and
+                usage.cache_read == null and usage.cache_write == null and usage.cost_micros == null)
+            {
+                return;
+            }
         }
 
         const sanitized = sanitizeTurnUsage(usage);
@@ -356,6 +367,7 @@ pub fn recordTurnRun(
         turn_total_main: []const Entry,
         session_total_entries: []const Entry,
         session_last_modified_ms: ?i64,
+        session_unsaved: bool,
     };
     const snap: Snapshot = blk: {
         accumulator.mutex.lock();
@@ -366,6 +378,7 @@ pub fn recordTurnRun(
             .turn_total_main = try cloneEntries(arena, accumulator.turn_total_main.items),
             .session_total_entries = try cloneEntries(arena, accumulator.session_total_entries.items),
             .session_last_modified_ms = ctx.session_last_modified_ms orelse accumulator.session_last_modified_ms,
+            .session_unsaved = accumulator.session_unsaved,
         };
     };
 
@@ -384,6 +397,7 @@ pub fn recordTurnRun(
             snap.session_total_entries,
             snap.turn_total_main,
             snap.session_last_modified_ms,
+            snap.session_unsaved,
         );
     } else if (snap.turn_total_all.len > 0) {
         try recordDirectRows(conn, ctx, snap.turn_total_all, false);
@@ -420,6 +434,7 @@ fn recordSessionTotalRun(
     session_entries: []const Entry,
     fallback_main: []const Entry,
     session_last_modified_ms: ?i64,
+    session_unsaved: bool,
 ) !void {
     // §4.3 step 4: All-zero cumulative (crash result) = unreported; keep old baseline.
     var all_zero = true;
@@ -583,30 +598,62 @@ fn recordSessionTotalRun(
         }
     }
 
-    // Store the new cumulative totals as baseline for subsequent turns.
+    // Store or reconcile baseline for subsequent turns.
     if (ctx.provider_thread_id) |ptid| if (ptid.len > 0) {
-        try conn.exec(
-            "delete from turn_usage_baseline where provider = ?1 and provider_thread_id = ?2",
-            .{ ctx.provider, ptid },
-        );
-        for (session_entries) |cur| {
+        if (session_unsaved) {
+            // Stop SIGKILLed Claude before it wrote its running totals to disk:
+            // - valid prior baseline: keep its values, bump recorded_at_ms so next turn diffs cleanly;
+            // - fresh session: store zeros so the next turn starts from 0;
+            // - otherwise: delete baseline so the next turn falls back to partial.
+            if (ctx.was_resumed and baselines.items.len > 0 and !used_elsewhere) {
+                try conn.exec(
+                    "update turn_usage_baseline set recorded_at_ms = ?1 where provider = ?2 and provider_thread_id = ?3",
+                    .{ ctx.finished_at_ms, ctx.provider, ptid },
+                );
+            } else if (!ctx.was_resumed) {
+                try conn.exec(
+                    "delete from turn_usage_baseline where provider = ?1 and provider_thread_id = ?2",
+                    .{ ctx.provider, ptid },
+                );
+                for (session_entries) |cur| {
+                    try conn.exec(
+                        \\insert or replace into turn_usage_baseline (
+                        \\  provider, provider_thread_id, model,
+                        \\  input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_micros,
+                        \\  recorded_at_ms
+                        \\) values (?1, ?2, ?3, 0, 0, 0, 0, 0, ?4)
+                    , .{ ctx.provider, ptid, cur.model, ctx.finished_at_ms });
+                }
+            } else {
+                try conn.exec(
+                    "delete from turn_usage_baseline where provider = ?1 and provider_thread_id = ?2",
+                    .{ ctx.provider, ptid },
+                );
+            }
+        } else {
             try conn.exec(
-                \\insert or replace into turn_usage_baseline (
-                \\  provider, provider_thread_id, model,
-                \\  input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_micros,
-                \\  recorded_at_ms
-                \\) values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-            , .{
-                ctx.provider,
-                ptid,
-                cur.model,
-                cur.input,
-                cur.output,
-                cur.cache_read,
-                cur.cache_write,
-                cur.cost_micros,
-                ctx.finished_at_ms,
-            });
+                "delete from turn_usage_baseline where provider = ?1 and provider_thread_id = ?2",
+                .{ ctx.provider, ptid },
+            );
+            for (session_entries) |cur| {
+                try conn.exec(
+                    \\insert or replace into turn_usage_baseline (
+                    \\  provider, provider_thread_id, model,
+                    \\  input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_micros,
+                    \\  recorded_at_ms
+                    \\) values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                , .{
+                    ctx.provider,
+                    ptid,
+                    cur.model,
+                    cur.input,
+                    cur.output,
+                    cur.cache_read,
+                    cur.cache_write,
+                    cur.cost_micros,
+                    ctx.finished_at_ms,
+                });
+            }
         }
     };
 }
@@ -831,6 +878,10 @@ pub fn querySummary(
         state: TokensState = .unavailable,
         has_cost: bool = false,
     };
+    const ProviderEntry = struct {
+        provider: []const u8,
+        acc: TotalsAccum = .{},
+    };
     const ModelEntry = struct {
         provider: []const u8,
         model: []const u8,
@@ -839,6 +890,8 @@ pub fn querySummary(
 
     var overall: TotalsAccum = .{};
     var turn_rollups: std.StringHashMapUnmanaged(TurnRollup) = .empty;
+    var provider_turn_rollups: std.StringHashMapUnmanaged(TurnRollup) = .empty;
+    var providers_list: std.ArrayList(ProviderEntry) = .empty;
     var models: std.ArrayList(ModelEntry) = .empty;
     var series: std.ArrayList(insights.UsageSeriesPoint) = .empty;
 
@@ -890,6 +943,30 @@ pub fn querySummary(
         if (has_cost) gop.value_ptr.has_cost = true;
 
         try overall.addTokensAndCost(arena, in_tok, out_tok, cr_tok, cw_tok, reas_tok, cost_basis, currency, eff_cost);
+
+        // Per-provider deduplicated turn rollup + tokens/cost.
+        const prov_run_key = try std.fmt.allocPrint(arena, "{s}\x00{s}\x00{d}", .{ provider, turn_id, run });
+        const pgop = try provider_turn_rollups.getOrPut(arena, prov_run_key);
+        if (!pgop.found_existing) pgop.value_ptr.* = .{};
+        if (state == .partial) {
+            pgop.value_ptr.state = .partial;
+        } else if (state == .measured and pgop.value_ptr.state == .unavailable) {
+            pgop.value_ptr.state = .measured;
+        }
+        if (has_cost) pgop.value_ptr.has_cost = true;
+
+        var prov_entry: ?*ProviderEntry = null;
+        for (providers_list.items) |*entry| {
+            if (std.mem.eql(u8, entry.provider, provider)) {
+                prov_entry = entry;
+                break;
+            }
+        }
+        if (prov_entry == null) {
+            try providers_list.append(arena, .{ .provider = try arena.dupe(u8, provider) });
+            prov_entry = &providers_list.items[providers_list.items.len - 1];
+        }
+        try prov_entry.?.acc.addTokensAndCost(arena, in_tok, out_tok, cr_tok, cw_tok, reas_tok, cost_basis, currency, eff_cost);
 
         // Per-model breakdown.
         var model_entry: ?*ModelEntry = null;
@@ -953,6 +1030,37 @@ pub fn querySummary(
         if (rollup.has_cost) overall.turns_with_cost += 1;
     }
 
+    var prov_rollup_it = provider_turn_rollups.iterator();
+    while (prov_rollup_it.next()) |entry| {
+        const sep = std.mem.indexOfScalar(u8, entry.key_ptr.*, 0) orelse continue;
+        const prov_name = entry.key_ptr.*[0..sep];
+        for (providers_list.items) |*p| {
+            if (std.mem.eql(u8, p.provider, prov_name)) {
+                p.acc.turns += 1;
+                switch (entry.value_ptr.state) {
+                    .measured => p.acc.turns_measured += 1,
+                    .partial => p.acc.turns_partial += 1,
+                    .unavailable => {},
+                }
+                if (entry.value_ptr.has_cost) p.acc.turns_with_cost += 1;
+                break;
+            }
+        }
+    }
+
+    std.mem.sort(ProviderEntry, providers_list.items, {}, struct {
+        fn lessThan(_: void, a: ProviderEntry, b: ProviderEntry) bool {
+            const ta = a.acc.totalTokens();
+            const tb = b.acc.totalTokens();
+            if (ta != tb) return ta > tb;
+            return std.mem.order(u8, a.provider, b.provider) == .lt;
+        }
+    }.lessThan);
+    const providers_out = try arena.alloc(insights.ProviderUsageRow, providers_list.items.len);
+    for (providers_list.items, providers_out) |*src, *dst| {
+        dst.* = .{ .provider = src.provider, .totals = try src.acc.finish(arena) };
+    }
+
     // Sort models by total tokens descending, then provider, then model.
     std.mem.sort(ModelEntry, models.items, {}, struct {
         fn lessThan(_: void, a: ModelEntry, b: ModelEntry) bool {
@@ -1004,6 +1112,7 @@ pub fn querySummary(
         .from_ms = range_info.from_ms,
         .to_ms = now_ms,
         .totals = try overall.finish(arena),
+        .by_provider = providers_out,
         .models = models_out,
         .series = series.items,
     };
@@ -1014,20 +1123,26 @@ pub fn querySummary(
 const KeyMetadata = struct {
     base_key: []const u8,
     last_modified_ms: ?i64 = null,
+    session_unsaved: bool = false,
 };
 
-/// Parses optional `;lm=<unix_ms>` suffix carried in `TurnUsage.key` by the
-/// Claude provider so `session_last_modified_ms` travels over the existing
-/// `on_usage` callback without changing `TurnUsage`.
+/// Parses optional `;lm=<unix_ms>` and `;unsaved=1` suffixes carried in
+/// `TurnUsage.key` by the Claude provider without widening `TurnUsage`.
 fn parseKeyMetadata(key: []const u8) KeyMetadata {
-    const marker = ";lm=";
-    const idx = std.mem.indexOf(u8, key, marker) orelse return .{ .base_key = key };
-    const tail = key[idx + marker.len ..];
-    const lm = std.fmt.parseInt(i64, tail, 10) catch return .{ .base_key = key };
-    return .{
-        .base_key = key[0..idx],
-        .last_modified_ms = if (lm > 0) lm else null,
-    };
+    const first_semi = std.mem.indexOfScalar(u8, key, ';') orelse return .{ .base_key = key };
+    var meta: KeyMetadata = .{ .base_key = key[0..first_semi] };
+    var rest = key[first_semi + 1 ..];
+    var it = std.mem.splitScalar(u8, rest, ';');
+    while (it.next()) |part| {
+        if (std.mem.startsWith(u8, part, "lm=")) {
+            const lm = std.fmt.parseInt(i64, part["lm=".len..], 10) catch continue;
+            if (lm > 0) meta.last_modified_ms = lm;
+        } else if (std.mem.eql(u8, part, "unsaved=1")) {
+            meta.session_unsaved = true;
+        }
+    }
+    _ = &rest;
+    return meta;
 }
 
 fn sanitizeCount(v: ?i64) ?i64 {
@@ -1933,4 +2048,202 @@ test "turn_usage prunes baselines older than 90 days" {
     var kept = (try conn.row("select provider_thread_id from turn_usage_baseline", .{})).?;
     defer kept.deinit();
     try testing.expectEqualStrings("ses-fresh", kept.text(0));
+}
+
+test "turn_usage preserves baseline on Claude interrupted unsaved turn (P1 #1)" {
+    const allocator = testing.allocator;
+    const t0: i64 = 1_700_000_000_000;
+    var conn = try openMemoryDb(t0);
+    defer conn.close();
+
+    // Turn 1: saved cumulative total = 1000 in / 200 out.
+    {
+        var acc: TurnUsageAccumulator = .{};
+        defer acc.deinit(allocator);
+        try acc.recordTry(allocator, .{
+            .mode = .session_total,
+            .key = "r1",
+            .model = "claude-opus-4-7",
+            .input = 1000,
+            .output = 200,
+        });
+        try recordTurnRun(conn, allocator, &acc, .{
+            .turn_id = "t-1",
+            .origin_runtime_id = "rt-1",
+            .provider = "claude",
+            .workspace_id = "ws-1",
+            .local_thread_id = "th-1",
+            .provider_thread_id = "ses-stop",
+            .started_at_ms = t0,
+            .finished_at_ms = t0 + 1000,
+            .status = "completed",
+        });
+    }
+
+    // Turn 2: interrupted (SIGKILL) -> Claude emitted cumulative 1500/300 in memory,
+    // marked unsaved=1 because Claude did not flush its session totals to disk.
+    {
+        var acc: TurnUsageAccumulator = .{};
+        defer acc.deinit(allocator);
+        try acc.recordTry(allocator, .{
+            .mode = .session_total,
+            .key = "claude:unsaved;unsaved=1",
+            .model = "claude-opus-4-7",
+            .input = 1500,
+            .output = 300,
+        });
+        try recordTurnRun(conn, allocator, &acc, .{
+            .turn_id = "t-2",
+            .origin_runtime_id = "rt-1",
+            .provider = "claude",
+            .workspace_id = "ws-1",
+            .local_thread_id = "th-1",
+            .provider_thread_id = "ses-stop",
+            .started_at_ms = t0 + 2000,
+            .finished_at_ms = t0 + 3000,
+            .status = "interrupted",
+        });
+    }
+
+    // Turn 3: resumes from disk (where totals were still 1000/200) and does a short
+    // turn adding 100/20 -> reports cumulative 1100/220 (< Turn 2's 1500/300).
+    // Must delta against Turn 1's preserved baseline (1000/200) -> 100/20, NOT re-book 1100/220!
+    {
+        var acc: TurnUsageAccumulator = .{};
+        defer acc.deinit(allocator);
+        try acc.recordTry(allocator, .{
+            .mode = .session_total,
+            .key = "r3",
+            .model = "claude-opus-4-7",
+            .input = 1100,
+            .output = 220,
+        });
+        try recordTurnRun(conn, allocator, &acc, .{
+            .turn_id = "t-3",
+            .origin_runtime_id = "rt-1",
+            .provider = "claude",
+            .workspace_id = "ws-1",
+            .local_thread_id = "th-1",
+            .provider_thread_id = "ses-stop",
+            .started_at_ms = t0 + 4000,
+            .finished_at_ms = t0 + 5000,
+            .status = "completed",
+        });
+    }
+
+    var r2 = (try conn.row("select input_tokens, output_tokens, tokens_state from turn_usage where turn_id = 't-2'", .{})).?;
+    defer r2.deinit();
+    try testing.expectEqual(@as(i64, 500), r2.int(0));
+    try testing.expectEqual(@as(i64, 100), r2.int(1));
+    try testing.expectEqualStrings("measured", r2.text(2));
+
+    var r3 = (try conn.row("select input_tokens, output_tokens, tokens_state from turn_usage where turn_id = 't-3'", .{})).?;
+    defer r3.deinit();
+    try testing.expectEqual(@as(i64, 100), r3.int(0));
+    try testing.expectEqual(@as(i64, 20), r3.int(1));
+    try testing.expectEqualStrings("measured", r3.text(2));
+}
+
+test "turn_usage preserves raw baseline cost across unknown costBasis turns (P1 #2)" {
+    const allocator = testing.allocator;
+    const t0: i64 = 1_700_000_000_000;
+    var conn = try openMemoryDb(t0);
+    defer conn.close();
+
+    // Turn 1: unknown costBasis with cumulative cost $1.00 -> stored row has unavailable cost,
+    // but baseline keeps 1_000_000 micros so Turn 2 doesn't double-count Turn 1's $1.00.
+    {
+        var acc: TurnUsageAccumulator = .{};
+        defer acc.deinit(allocator);
+        try acc.recordTry(allocator, .{
+            .mode = .session_total,
+            .key = "r1",
+            .model = "claude-opus-4-7",
+            .input = 500,
+            .output = 100,
+            .cost_micros = 1_000_000,
+            .currency = "USD",
+            .cost_basis = .unavailable,
+        });
+        try recordTurnRun(conn, allocator, &acc, .{
+            .turn_id = "t-1",
+            .origin_runtime_id = "rt-1",
+            .provider = "claude",
+            .workspace_id = "ws-1",
+            .local_thread_id = "th-1",
+            .provider_thread_id = "ses-cost",
+            .started_at_ms = t0,
+            .finished_at_ms = t0 + 1000,
+            .status = "completed",
+        });
+    }
+
+    // Turn 2: known estimated costBasis with cumulative cost $1.25 -> delta must be $0.25.
+    {
+        var acc: TurnUsageAccumulator = .{};
+        defer acc.deinit(allocator);
+        try acc.recordTry(allocator, .{
+            .mode = .session_total,
+            .key = "r2",
+            .model = "claude-opus-4-7",
+            .input = 700,
+            .output = 150,
+            .cost_micros = 1_250_000,
+            .currency = "USD",
+            .cost_basis = .estimated,
+        });
+        try recordTurnRun(conn, allocator, &acc, .{
+            .turn_id = "t-2",
+            .origin_runtime_id = "rt-1",
+            .provider = "claude",
+            .workspace_id = "ws-1",
+            .local_thread_id = "th-1",
+            .provider_thread_id = "ses-cost",
+            .started_at_ms = t0 + 2000,
+            .finished_at_ms = t0 + 3000,
+            .status = "completed",
+        });
+    }
+
+    var r1 = (try conn.row("select cost_micros, cost_basis from turn_usage where turn_id = 't-1'", .{})).?;
+    defer r1.deinit();
+    try testing.expect(r1.nullableInt(0) == null);
+    try testing.expectEqualStrings("unavailable", r1.text(1));
+
+    var r2 = (try conn.row("select cost_micros, cost_basis from turn_usage where turn_id = 't-2'", .{})).?;
+    defer r2.deinit();
+    try testing.expectEqual(@as(i64, 250_000), r2.int(0));
+    try testing.expectEqualStrings("estimated", r2.text(1));
+}
+
+test "querySummary deduplicates multi-model single turn in by_provider (P1 #3)" {
+    const allocator = testing.allocator;
+    const t0: i64 = 1_700_000_000_000;
+    var conn = try openMemoryDb(t0);
+    defer conn.close();
+
+    var acc: TurnUsageAccumulator = .{};
+    defer acc.deinit(allocator);
+    try acc.recordTry(allocator, .{ .mode = .turn_total, .model = "claude-opus-4-7", .input = 100, .output = 20 });
+    try acc.recordTry(allocator, .{ .mode = .turn_total, .model = "claude-haiku-4-5", .input = 50, .output = 10 });
+    try recordTurnRun(conn, allocator, &acc, .{
+        .turn_id = "t-multi",
+        .origin_runtime_id = "rt-1",
+        .provider = "claude",
+        .workspace_id = "ws-1",
+        .local_thread_id = "th-1",
+        .started_at_ms = t0,
+        .finished_at_ms = t0 + 1000,
+        .status = "completed",
+    });
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const summary = try querySummary(conn, arena_state.allocator(), "rt-1", .{ .range = "7d" }, t0 + 2000);
+    try testing.expectEqual(@as(u64, 1), summary.totals.turns);
+    try testing.expectEqual(@as(usize, 1), summary.by_provider.len);
+    try testing.expectEqualStrings("claude", summary.by_provider[0].provider);
+    try testing.expectEqual(@as(u64, 1), summary.by_provider[0].totals.turns);
+    try testing.expectEqual(@as(u64, 150), summary.by_provider[0].totals.input);
+    try testing.expectEqual(@as(usize, 2), summary.models.len);
 }

@@ -274,18 +274,59 @@ class InsightsTest {
         )
         assertEquals(listOf("Today", "Tomorrow"), agenda.map { it.first })
 
-        // Preserving last good view across offline transitions
+        // Preserving last good view across offline transitions (same filter only)
+        val summary7d = InsightsUsageSummary(
+            runtime_id = "rt-studio",
+            generated_at_ms = nowMs - 10_000L,
+            since_ms = nowMs - 24 * hourMs,
+            to_ms = nowMs - 10_000L,
+            totals = InsightsUsageTotals(turns = 5uL, input = 1_000uL, output = 500uL),
+        )
         val good = InsightsView(
             supported = InsightsSupported(metrics = true, limits = true, measured = true),
             can_read = true,
             metrics = sampleMetrics(),
             metrics_fetched_at_ms = nowMs - 10_000L,
             metrics_stale = false,
+            measured = summary7d,
+            measured_fetched_at_ms = nowMs - 10_000L,
+            measured_range = "7d",
         )
-        val preserved = mergePreservingLastGood(good, InsightsView(metrics = null, metrics_stale = true))
-        assertNotNull(preserved.metrics)
-        assertTrue(preserved.metrics_stale)
-        assertEquals(nowMs - 10_000L, preserved.metrics_fetched_at_ms)
+        val preservedSameRange = mergePreservingLastGood(good, InsightsView(metrics = null, metrics_stale = true, measured = null, measured_range = "7d"))
+        assertNotNull(preservedSameRange.metrics)
+        assertTrue(preservedSameRange.metrics_stale)
+        assertEquals(nowMs - 10_000L, preservedSameRange.metrics_fetched_at_ms)
+        assertNotNull(preservedSameRange.measured)
+        assertTrue(preservedSameRange.measured_stale)
+
+        // Switching range 7d -> 30d must NOT resurrect 7d measured totals.
+        val switchedRange = mergePreservingLastGood(good, InsightsView(measured = null, measured_range = "30d", measured_pending = true))
+        assertNull(switchedRange.measured)
+        assertEquals(0L, switchedRange.measured_fetched_at_ms)
+        assertFalse(switchedRange.measured_stale)
+
+        // toMergeHost omits cached 7d measured totals when merging for 30d (offline host protection).
+        val offline7dItem = HostInsightsItem(
+            hostId = "studio",
+            label = "Studio",
+            runtimeId = "rt-studio",
+            view = good.copy(measured_stale = true),
+            metricsState = "offline",
+            limitsState = "offline",
+            measuredState = "offline",
+            lastOkMs = nowMs - 10_000L,
+        )
+        assertNotNull(toMergeHost(offline7dItem, activeRange = "7d").measured)
+        assertNull(toMergeHost(offline7dItem, activeRange = "30d").measured)
+
+        // Saturating agent count addition never overflows.
+        assertEquals(Long.MAX_VALUE, saturatingAdd(Long.MAX_VALUE, 5L))
+        assertEquals(Long.MAX_VALUE, activeAgentCount(InsightsAgentCounts(working = Long.MAX_VALUE, waiting = 3L)))
+
+        // Cost chart series selector strictly separates reported vs estimated cost.
+        val pt = InsightsUsageSeriesPoint(nowMs, "claude", tokens = 1000uL, cost_estimated_micros = 400_000L, cost_reported_micros = 250_000L)
+        assertEquals(250_000.0, seriesPointValue(pt, SeriesChartMode.ReportedCost), 0.01)
+        assertEquals(400_000.0, seriesPointValue(pt, SeriesChartMode.EstimatedCost), 0.01)
     }
 
     // ---- Compose UI tests ----
@@ -402,7 +443,7 @@ class InsightsTest {
         compose.onNodeWithTag(insightsRangeChipTag(UsageRangeOption.D30)).performClick()
         assertEquals(UsageRangeOption.D30, selectedRange)
 
-        // Switch to Cost view -> separate Reported and Estimated lines + Not a bill
+        // Switch to Cost view -> separate Reported and Estimated lines + separate cost charts + Not a bill
         compose.onNodeWithTag(insightsViewChipTag(UsageViewMode.Cost)).performClick()
         compose.onNodeWithTag("insights-usage-list").performScrollToNode(hasTestTag("insights-cost-summary"))
         compose.onNodeWithTag("insights-cost-summary").assertIsDisplayed()
@@ -412,6 +453,11 @@ class InsightsTest {
         compose.onNodeWithText("Estimated").assertIsDisplayed()
         compose.onNodeWithText("$1.25").assertIsDisplayed()
         compose.onNodeWithText("36 of 41 turns have no cost").assertIsDisplayed()
+        compose.onNodeWithText("Cost over time").assertDoesNotExist()
+        compose.onNodeWithTag("insights-usage-list").performScrollToNode(hasTestTag(SeriesChartMode.ReportedCost.tag))
+        compose.onNodeWithText("Reported cost over time").assertIsDisplayed()
+        compose.onNodeWithTag("insights-usage-list").performScrollToNode(hasTestTag(SeriesChartMode.EstimatedCost.tag))
+        compose.onNodeWithText("Estimated cost over time").assertIsDisplayed()
 
         // Explicit refresh button
         compose.onNodeWithTag(INSIGHTS_REFRESH).performClick()
@@ -594,7 +640,7 @@ class InsightsTest {
                     ),
                 ),
                 series = listOf(
-                    InsightsUsageSeriesPoint(nowMs - 2 * hourMs, "claude", 75_000uL, 1_250_000L, 0L),
+                    InsightsUsageSeriesPoint(nowMs - 2 * hourMs, "claude", 75_000uL, 1_250_000L, 500_000L),
                     InsightsUsageSeriesPoint(nowMs - 2 * hourMs, "codex", 50_000uL, 0L, 0L),
                 ),
             ),

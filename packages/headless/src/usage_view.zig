@@ -398,11 +398,17 @@ pub fn mergeUsage(
 
         const windows = try arena.alloc(providers.UsageWindow, g.best.windows.len);
         for (g.best.windows, windows) |src_w, *dst_w| {
-            const pace = computePace(src_w, options.now_ms);
+            const clean_used: ?f64 = if (src_w.used_percent) |u|
+                (if (std.math.isFinite(u)) std.math.clamp(u, 0.0, 100.0) else null)
+            else
+                null;
+            var clean_src = src_w;
+            clean_src.used_percent = clean_used;
+            const pace = computePace(clean_src, options.now_ms);
             dst_w.* = .{
                 .id = try arena.dupe(u8, src_w.id),
                 .label = try arena.dupe(u8, src_w.label),
-                .used_percent = src_w.used_percent,
+                .used_percent = clean_used,
                 .resets_at_ms = src_w.resets_at_ms,
                 .window_minutes = src_w.window_minutes,
                 .severity = if (src_w.severity) |s| try arena.dupe(u8, s) else null,
@@ -415,11 +421,11 @@ pub fn mergeUsage(
         const credits_copy: ?providers.UsageCredits = if (g.best.credits) |c| .{
             .label = try arena.dupe(u8, c.label),
             .enabled = c.enabled,
-            .used = c.used,
-            .limit = c.limit,
-            .balance = c.balance,
+            .used = finiteOpt(c.used),
+            .limit = finiteOpt(c.limit),
+            .balance = finiteOpt(c.balance),
             .currency = if (c.currency) |cur| try arena.dupe(u8, cur) else null,
-            .used_percent = c.used_percent,
+            .used_percent = finiteOpt(c.used_percent),
             .unlimited = c.unlimited,
             .note = if (c.note) |n| try arena.dupe(u8, n) else null,
         } else null;
@@ -476,12 +482,40 @@ pub fn mergeUsage(
             .local = host.local,
         };
 
-        const has_filters = (options.provider_filter != null and options.provider_filter.?.len > 0) or
-            (options.model_filter != null and options.model_filter.?.len > 0);
+        const has_provider_filter = options.provider_filter != null and options.provider_filter.?.len > 0;
+        const has_model_filter = options.model_filter != null and options.model_filter.?.len > 0;
+        const has_filters = has_provider_filter or has_model_filter;
+        const use_host_by_provider = summary.by_provider.len > 0 and !has_model_filter;
 
         if (!has_filters) {
             try overall.add(arena, summary.totals);
             try machine_entry.acc.add(arena, summary.totals);
+        }
+
+        if (use_host_by_provider) {
+            for (summary.by_provider) |prow| {
+                if (options.provider_filter) |pf| {
+                    if (pf.len > 0 and !std.ascii.eqlIgnoreCase(pf, prow.provider)) continue;
+                }
+                if (has_provider_filter) {
+                    try overall.add(arena, prow.totals);
+                    try machine_entry.acc.add(arena, prow.totals);
+                }
+                var prov_found: ?*ProvEntry = null;
+                for (by_prov.items) |*p| {
+                    if (std.mem.eql(u8, p.provider, prow.provider)) {
+                        prov_found = p;
+                        break;
+                    }
+                }
+                if (prov_found) |p| {
+                    try p.acc.add(arena, prow.totals);
+                } else {
+                    var entry: ProvEntry = .{ .provider = try arena.dupe(u8, prow.provider) };
+                    try entry.acc.add(arena, prow.totals);
+                    try by_prov.append(arena, entry);
+                }
+            }
         }
 
         for (summary.models) |row| {
@@ -491,25 +525,27 @@ pub fn mergeUsage(
             if (options.model_filter) |mf| {
                 if (mf.len > 0 and !std.ascii.eqlIgnoreCase(mf, row.model)) continue;
             }
-            if (has_filters) {
+            if (has_filters and !use_host_by_provider) {
                 try overall.add(arena, row.totals);
                 try machine_entry.acc.add(arena, row.totals);
             }
 
-            // Provider bucket
-            var prov_found: ?*ProvEntry = null;
-            for (by_prov.items) |*p| {
-                if (std.mem.eql(u8, p.provider, row.provider)) {
-                    prov_found = p;
-                    break;
+            // Provider bucket (fallback for older hosts lacking `by_provider` or when filtered by model)
+            if (!use_host_by_provider) {
+                var prov_found: ?*ProvEntry = null;
+                for (by_prov.items) |*p| {
+                    if (std.mem.eql(u8, p.provider, row.provider)) {
+                        prov_found = p;
+                        break;
+                    }
                 }
-            }
-            if (prov_found) |p| {
-                try p.acc.add(arena, row.totals);
-            } else {
-                var entry: ProvEntry = .{ .provider = try arena.dupe(u8, row.provider) };
-                try entry.acc.add(arena, row.totals);
-                try by_prov.append(arena, entry);
+                if (prov_found) |p| {
+                    try p.acc.add(arena, row.totals);
+                } else {
+                    var entry: ProvEntry = .{ .provider = try arena.dupe(u8, row.provider) };
+                    try entry.acc.add(arena, row.totals);
+                    try by_prov.append(arena, entry);
+                }
             }
 
             // Model bucket
@@ -648,6 +684,11 @@ pub fn mergeUsage(
             .series = series_list.items,
         },
     };
+}
+
+fn finiteOpt(val: ?f64) ?f64 {
+    const v = val orelse return null;
+    return if (std.math.isFinite(v)) v else null;
 }
 
 fn preferHost(candidate: HostUsageInput, current: HostUsageInput) bool {
@@ -882,4 +923,74 @@ test "mergeUsage deduplicates shared accounts, flags null keys, collapses duplic
     try std.testing.expect(merged.limits[1].shared_uncertain);
     try std.testing.expectEqualStrings("antigravity-2", merged.limits[2].account_id);
     try std.testing.expect(merged.limits[2].shared_uncertain);
+}
+
+test "mergeUsage uses by_provider for multi-model single turn and sanitizes non-finite percents" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const now: i64 = 1_700_000_000_000;
+
+    const bad_limits = [_]providers.ProviderUsage{
+        .{
+            .provider = "codex",
+            .label = "Codex",
+            .status = "ok",
+            .fetched_at_ms = now,
+            .windows = &.{
+                .{ .id = "p", .label = "5-hour", .used_percent = std.math.inf(f64), .resets_at_ms = now + 60_000, .window_minutes = 300 },
+                .{ .id = "w", .label = "Weekly", .used_percent = std.math.nan(f64), .resets_at_ms = now + 60_000, .window_minutes = 10080 },
+            },
+            .credits = .{
+                .label = "Extra usage",
+                .enabled = true,
+                .used = std.math.inf(f64),
+                .limit = 100.0,
+                .used_percent = std.math.nan(f64),
+            },
+        },
+    };
+
+    const measured: insights.UsageSummaryResult = .{
+        .runtime_id = "rt-a",
+        .generated_at_ms = now,
+        .since_ms = now - 10_000,
+        .to_ms = now,
+        .totals = .{ .turns = 1, .turns_measured = 1, .input = 150, .output = 40 },
+        .by_provider = &.{
+            .{ .provider = "claude", .totals = .{ .turns = 1, .turns_measured = 1, .input = 150, .output = 40 } },
+        },
+        .models = &.{
+            .{ .provider = "claude", .model = "claude-opus-4-7", .totals = .{ .turns = 1, .turns_measured = 1, .input = 100, .output = 30 } },
+            .{ .provider = "claude", .model = "claude-haiku-4-5", .totals = .{ .turns = 1, .turns_measured = 1, .input = 50, .output = 10 } },
+        },
+    };
+
+    const merged = try mergeUsage(alloc, &.{.{
+        .runtime_id = "rt-a",
+        .label = "this machine",
+        .local = true,
+        .limits = &bad_limits,
+        .measured = measured,
+        .last_ok_ms = now,
+    }}, .{ .now_ms = now, .provider_filter = "claude" });
+
+    // Multi-model single turn stays 1 turn in both by_provider and provider-filtered headline.
+    try std.testing.expectEqual(@as(u64, 1), merged.measured.totals.turns);
+    try std.testing.expectEqual(@as(usize, 1), merged.measured.by_provider.len);
+    try std.testing.expectEqual(@as(u64, 1), merged.measured.by_provider[0].totals.turns);
+
+    // Non-finite percents and credits amounts are sanitized to null.
+    const merged_unfiltered = try mergeUsage(alloc, &.{.{
+        .runtime_id = "rt-a",
+        .label = "this machine",
+        .local = true,
+        .limits = &bad_limits,
+        .last_ok_ms = now,
+    }}, .{ .now_ms = now });
+    try std.testing.expectEqual(@as(usize, 1), merged_unfiltered.limits.len);
+    try std.testing.expect(merged_unfiltered.limits[0].windows[0].used_percent == null);
+    try std.testing.expect(merged_unfiltered.limits[0].windows[1].used_percent == null);
+    try std.testing.expect(merged_unfiltered.limits[0].credits.?.used == null);
+    try std.testing.expect(merged_unfiltered.limits[0].credits.?.used_percent == null);
 }

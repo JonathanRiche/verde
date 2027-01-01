@@ -1,6 +1,6 @@
 /// Reusable quiet instrument-panel parts for the Machines & Usage view.
 
-import { For, Show, createEffect, createMemo, createSignal, onCleanup } from 'solid-js'
+import { For, Index, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from 'solid-js'
 
 import {
   computeWindowPresentation,
@@ -348,8 +348,7 @@ export function MachineDrilldown(props: {
   let panelRef: HTMLDivElement | undefined
   let closeBtnRef: HTMLButtonElement | undefined
 
-  createEffect(() => {
-    props.row
+  onMount(() => {
     const prev = document.activeElement instanceof HTMLElement ? document.activeElement : null
     queueMicrotask(() => closeBtnRef?.focus())
     onCleanup(() => {
@@ -378,6 +377,7 @@ export function MachineDrilldown(props: {
     >
       <div
         ref={(el) => { panelRef = el }}
+        data-insights-drilldown=""
         role="dialog"
         aria-modal="true"
         aria-label={`${props.row.label} machine details`}
@@ -507,22 +507,22 @@ export function MachineDrilldown(props: {
               fallback={<p class="insights-text mt-2 text-[12.5px] text-[var(--text-subtle)]">No disk metrics reported.</p>}
             >
               <div class="mt-2 space-y-3">
-                <For each={metrics()!.disks}>
+                <Index each={metrics()!.disks ?? []}>
                   {(disk) => {
-                    const freePct = disk.total_bytes > 0 ? (disk.available_bytes / disk.total_bytes) * 100 : 0
-                    const usedPct = 100 - freePct
+                    const freePct = () => (disk().total_bytes > 0 ? (disk().available_bytes / disk().total_bytes) * 100 : 0)
+                    const usedPct = () => 100 - freePct()
                     return (
                       <ResourceMeter
-                        label={disk.label || disk.id}
-                        valueText={`${formatBytes(disk.available_bytes)} free / ${formatBytes(disk.total_bytes)}`}
-                        detailText={`${Math.round(freePct)}% free`}
-                        percent={usedPct}
-                        ariaText={`${disk.label || disk.id}: ${formatBytes(disk.available_bytes)} free of ${formatBytes(disk.total_bytes)}`}
-                        tone={meterTone('disk', freePct)}
+                        label={disk().label || disk().id}
+                        valueText={`${formatBytes(disk().available_bytes)} free / ${formatBytes(disk().total_bytes)}`}
+                        detailText={`${Math.round(freePct())}% free`}
+                        percent={usedPct()}
+                        ariaText={`${disk().label || disk().id}: ${formatBytes(disk().available_bytes)} free of ${formatBytes(disk().total_bytes)}`}
+                        tone={meterTone('disk', freePct())}
                       />
                     )
                   }}
-                </For>
+                </Index>
               </div>
             </Show>
           </section>
@@ -577,9 +577,9 @@ export function MachineDrilldown(props: {
               fallback={<p class="insights-text mt-2 text-[12.5px] text-[var(--text-subtle)]">No plan limits reported for this machine.</p>}
             >
               <div class="mt-2 space-y-2.5">
-                <For each={machineLimits()}>
-                  {(account) => <AccountLimitCard account={account} nowMs={props.nowMs} compact />}
-                </For>
+                <Index each={machineLimits()}>
+                  {(account) => <AccountLimitCard account={account()} nowMs={props.nowMs} compact />}
+                </Index>
               </div>
             </Show>
           </section>
@@ -818,15 +818,15 @@ export function AccountLimitCard(props: {
           }
         >
           <div class="mt-3 space-y-3">
-            <For each={props.account.windows}>
+            <Index each={props.account.windows}>
               {(win) => (
                 <LimitWindowBar
-                  window={win}
+                  window={win()}
                   nowMs={props.nowMs}
                   providerLabel={props.account.label || displayProviderName(props.account.provider)}
                 />
               )}
-            </For>
+            </Index>
           </div>
         </Show>
         <Show when={props.account.message && props.account.windows.length > 0}>
@@ -914,28 +914,28 @@ export function ResetsAgenda(props: {
         <div class="mt-3 hidden lg:block">
           <div class="relative h-6" role="group" aria-label="Reset timeline">
             <div class="absolute inset-x-0 top-1/2 h-[2px] -translate-y-1/2 rounded-full bg-[var(--panel-muted)]" />
-            <For each={timelineMarks()}>
+            <Index each={timelineMarks()}>
               {(mark, idx) => (
                 <button
                   type="button"
-                  data-reset-mark={mark.item.id}
+                  data-reset-mark={mark().item.id}
                   class={`insights-timeline-mark ${
-                    focusedId() === mark.item.id ? 'insights-timeline-mark-active' : ''
+                    focusedId() === mark().item.id ? 'insights-timeline-mark-active' : ''
                   } ${
-                    mark.item.severity === 'critical'
+                    mark().item.severity === 'critical'
                       ? 'bg-[var(--danger)]'
-                      : mark.item.severity === 'warning'
+                      : mark().item.severity === 'warning'
                         ? 'bg-[var(--warning)]'
                         : 'bg-[var(--accent)]'
                   }`}
-                  style={{ left: `${mark.posPct}%` }}
-                  title={`${formatResetTime(mark.item.resetsAtMs, props.nowMs)} · ${mark.item.providerLabel} ${mark.item.windowLabel}`}
-                  aria-label={`Jump to ${mark.item.providerLabel} ${mark.item.windowLabel}, resets ${formatResetTime(mark.item.resetsAtMs, props.nowMs)}`}
-                  onClick={() => focusRow(mark.item.id)}
-                  onKeyDown={(e) => onAxisKeyDown(e, idx())}
+                  style={{ left: `${mark().posPct}%` }}
+                  title={`${formatResetTime(mark().item.resetsAtMs, props.nowMs)} · ${mark().item.providerLabel} ${mark().item.windowLabel}`}
+                  aria-label={`Jump to ${mark().item.providerLabel} ${mark().item.windowLabel}, resets ${formatResetTime(mark().item.resetsAtMs, props.nowMs)}`}
+                  onClick={() => focusRow(mark().item.id)}
+                  onKeyDown={(e) => onAxisKeyDown(e, idx)}
                 />
               )}
-            </For>
+            </Index>
           </div>
           <div class="flex justify-between text-[10.5px] text-[var(--text-subtle)]">
             <span>Now</span>
@@ -945,55 +945,55 @@ export function ResetsAgenda(props: {
 
         {/* Grouped agenda list */}
         <div class="mt-3 space-y-3">
-          <For each={agenda().groups}>
+          <Index each={agenda().groups}>
             {(group) => (
               <div>
-                <div class="mb-1 text-[11px] font-semibold text-[var(--text-subtle)]">{group.bucket}</div>
+                <div class="mb-1 text-[11px] font-semibold text-[var(--text-subtle)]">{group().bucket}</div>
                 <ul class="space-y-1">
-                  <For each={group.items}>
-                    {(item: ResetAgendaItem) => (
+                  <Index each={group().items}>
+                    {(item: () => ResetAgendaItem) => (
                       <li
-                        data-reset-row={item.id}
+                        data-reset-row={item().id}
                         tabIndex={-1}
                         class={`flex flex-wrap items-baseline gap-x-2 gap-y-0.5 rounded-[6px] px-2 py-1 text-[12.5px] outline-none ${
-                          focusedId() === item.id ? 'bg-[var(--accent-wash)]' : ''
+                          focusedId() === item().id ? 'bg-[var(--accent-wash)]' : ''
                         }`}
                       >
                         <span class="mono insights-text shrink-0 text-[var(--time)]">
-                          {formatClockTime(item.resetsAtMs)}
+                          {formatClockTime(item().resetsAtMs)}
                         </span>
                         <span class="text-[var(--text-subtle)]" aria-hidden="true">·</span>
                         <span class="insights-text font-medium text-[var(--text)]">
-                          {item.providerLabel} {item.windowLabel}
+                          {item().providerLabel} {item().windowLabel}
                         </span>
                         <span class="text-[var(--text-subtle)]" aria-hidden="true">·</span>
                         <span
                           class={`mono insights-text ${
-                            item.resetDue
+                            item().resetDue
                               ? 'text-[var(--text-subtle)]'
-                              : item.severity === 'critical'
+                              : item().severity === 'critical'
                                 ? 'text-[var(--danger)]'
-                                : item.severity === 'warning'
+                                : item().severity === 'warning'
                                   ? 'text-[var(--warning)]'
                                   : 'text-[var(--text-muted)]'
                           }`}
                         >
-                          {item.resetDue
+                          {item().resetDue
                             ? 'Reset due · refresh'
-                            : item.leftPercent !== null
-                              ? `${Math.round(item.leftPercent)}% left`
+                            : item().leftPercent !== null
+                              ? `${Math.round(item().leftPercent!)}% left`
                               : '—'}
                         </span>
                         <span class="mono insights-text ml-auto text-[11px] text-[var(--text-subtle)]">
-                          {item.resetDue ? '' : formatCountdown(item.resetsAtMs, props.nowMs)}
+                          {item().resetDue ? '' : formatCountdown(item().resetsAtMs, props.nowMs)}
                         </span>
                       </li>
                     )}
-                  </For>
+                  </Index>
                 </ul>
               </div>
             )}
-          </For>
+          </Index>
         </div>
       </section>
     </Show>
@@ -1268,11 +1268,11 @@ export function UsageBreakdownTable(props: {
                 </tr>
               </thead>
               <tbody>
-                <For each={props.byProvider}>
+                <Index each={props.byProvider}>
                   {(provRow) => {
-                    const models = () => modelsForProvider(provRow.provider)
-                    const costs = () => splitCostAmounts(provRow.totals.cost)
-                    const noCost = () => provRow.totals.turns_with_cost === 0
+                    const models = () => modelsForProvider(provRow().provider)
+                    const costs = () => splitCostAmounts(provRow().totals.cost)
+                    const noCost = () => provRow().totals.turns_with_cost === 0
                     return (
                       <>
                         <tr class="border-b border-[var(--border-muted)] bg-[var(--panel)] hover:bg-[var(--accent-hover)]">
@@ -1280,15 +1280,15 @@ export function UsageBreakdownTable(props: {
                             <button
                               type="button"
                               class="flex items-center gap-2 text-left font-medium text-[var(--text)] cursor-pointer"
-                              aria-expanded={isExpanded(provRow.provider)}
-                              onClick={() => toggleProvider(provRow.provider)}
+                              aria-expanded={isExpanded(provRow().provider)}
+                              onClick={() => toggleProvider(provRow().provider)}
                             >
                               <Icon
-                                name={isExpanded(provRow.provider) ? 'chevronDown' : 'chevron'}
+                                name={isExpanded(provRow().provider) ? 'chevronDown' : 'chevron'}
                                 class="h-3.5 w-3.5 shrink-0 text-[var(--text-subtle)]"
                               />
-                              <ProviderGlyph provider={provRow.provider} class="h-4 w-4 shrink-0" />
-                              <span class="insights-text">{displayProviderName(provRow.provider)}</span>
+                              <ProviderGlyph provider={provRow().provider} class="h-4 w-4 shrink-0" />
+                              <span class="insights-text">{displayProviderName(provRow().provider)}</span>
                               <span class="text-[11px] font-normal text-[var(--text-subtle)]">
                                 ({models().length})
                               </span>
@@ -1305,36 +1305,36 @@ export function UsageBreakdownTable(props: {
                                   {noCost() ? '—' : formatCostCell(costs().reported, '—')}
                                 </td>
                                 <td class="mono insights-text px-4 py-2 text-right text-[var(--text-muted)]">
-                                  {provRow.totals.turns_with_cost} / {provRow.totals.turns}
+                                  {provRow().totals.turns_with_cost} / {provRow().totals.turns}
                                 </td>
                               </>
                             }
                           >
                             <td class="mono insights-text px-3 py-2 text-right font-medium text-[var(--text)]">
-                              {formatTokens(totalTokensOf(provRow.totals))}
+                              {formatTokens(totalTokensOf(provRow().totals))}
                             </td>
                             <td class="mono insights-text hidden px-3 py-2 text-right text-[var(--text-muted)] sm:table-cell">
-                              {formatTokens(provRow.totals.input)}
+                              {formatTokens(provRow().totals.input)}
                             </td>
                             <td class="mono insights-text hidden px-3 py-2 text-right text-[var(--text-muted)] sm:table-cell">
-                              {formatTokens(provRow.totals.output)}
+                              {formatTokens(provRow().totals.output)}
                             </td>
                             <td class="mono insights-text hidden px-3 py-2 text-right text-[var(--text-subtle)] md:table-cell">
-                              {formatTokens(provRow.totals.cache_read)} / {formatTokens(provRow.totals.cache_write)}
+                              {formatTokens(provRow().totals.cache_read)} / {formatTokens(provRow().totals.cache_write)}
                             </td>
                             <td class="mono insights-text px-4 py-2 text-right text-[var(--text-muted)]">
-                              {provRow.totals.turns_measured} / {provRow.totals.turns}
+                              {provRow().totals.turns_measured} / {provRow().totals.turns}
                             </td>
                           </Show>
                         </tr>
-                        <Show when={isExpanded(provRow.provider)}>
-                          <For each={models()}>
+                        <Show when={isExpanded(provRow().provider)}>
+                          <Index each={models()}>
                             {(modelRow) => {
-                              const mCosts = () => splitCostAmounts(modelRow.totals.cost)
-                              const mNoCost = () => modelRow.totals.turns_with_cost === 0
+                              const mCosts = () => splitCostAmounts(modelRow().totals.cost)
+                              const mNoCost = () => modelRow().totals.turns_with_cost === 0
                               const activeModel = () =>
-                                props.selectedModel.toLowerCase() === modelRow.model.toLowerCase() &&
-                                props.selectedProvider.toLowerCase() === modelRow.provider.toLowerCase()
+                                props.selectedModel.toLowerCase() === modelRow().model.toLowerCase() &&
+                                props.selectedProvider.toLowerCase() === modelRow().provider.toLowerCase()
                               return (
                                 <tr
                                   class={`border-b border-[var(--border-muted)] bg-[var(--chat-black)] hover:bg-[var(--accent-hover)] ${
@@ -1345,10 +1345,10 @@ export function UsageBreakdownTable(props: {
                                     <button
                                       type="button"
                                       class="mono insights-text text-left text-[12px] text-[var(--text-muted)] hover:text-[var(--text)] cursor-pointer"
-                                      onClick={() => props.onSelectModel(modelRow.provider, modelRow.model)}
-                                      title={`Filter to ${modelRow.model}`}
+                                      onClick={() => props.onSelectModel(modelRow().provider, modelRow().model)}
+                                      title={`Filter to ${modelRow().model}`}
                                     >
-                                      {modelRow.model || '(unknown model)'}
+                                      {modelRow().model || '(unknown model)'}
                                     </button>
                                   </td>
                                   <Show
@@ -1362,36 +1362,36 @@ export function UsageBreakdownTable(props: {
                                           {mNoCost() ? '—' : formatCostCell(mCosts().reported, '—')}
                                         </td>
                                         <td class="mono insights-text px-4 py-1.5 text-right text-[var(--text-subtle)]">
-                                          {modelRow.totals.turns_with_cost} / {modelRow.totals.turns}
+                                          {modelRow().totals.turns_with_cost} / {modelRow().totals.turns}
                                         </td>
                                       </>
                                     }
                                   >
                                     <td class="mono insights-text px-3 py-1.5 text-right text-[var(--text-muted)]">
-                                      {formatTokens(totalTokensOf(modelRow.totals))}
+                                      {formatTokens(totalTokensOf(modelRow().totals))}
                                     </td>
                                     <td class="mono insights-text hidden px-3 py-1.5 text-right text-[var(--text-subtle)] sm:table-cell">
-                                      {formatTokens(modelRow.totals.input)}
+                                      {formatTokens(modelRow().totals.input)}
                                     </td>
                                     <td class="mono insights-text hidden px-3 py-1.5 text-right text-[var(--text-subtle)] sm:table-cell">
-                                      {formatTokens(modelRow.totals.output)}
+                                      {formatTokens(modelRow().totals.output)}
                                     </td>
                                     <td class="mono insights-text hidden px-3 py-1.5 text-right text-[var(--text-subtle)] md:table-cell">
-                                      {formatTokens(modelRow.totals.cache_read)} / {formatTokens(modelRow.totals.cache_write)}
+                                      {formatTokens(modelRow().totals.cache_read)} / {formatTokens(modelRow().totals.cache_write)}
                                     </td>
                                     <td class="mono insights-text px-4 py-1.5 text-right text-[var(--text-subtle)]">
-                                      {modelRow.totals.turns_measured} / {modelRow.totals.turns}
+                                      {modelRow().totals.turns_measured} / {modelRow().totals.turns}
                                     </td>
                                   </Show>
                                 </tr>
                               )
                             }}
-                          </For>
+                          </Index>
                         </Show>
                       </>
                     )
                   }}
-                </For>
+                </Index>
               </tbody>
             </table>
           </div>
@@ -1425,20 +1425,20 @@ export function UsageBreakdownTable(props: {
                 </tr>
               </thead>
               <tbody>
-                <For each={props.byMachine}>
+                <Index each={props.byMachine}>
                   {(row) => {
-                    const costs = () => splitCostAmounts(row.totals.cost)
-                    const noCost = () => row.totals.turns_with_cost === 0
+                    const costs = () => splitCostAmounts(row().totals.cost)
+                    const noCost = () => row().totals.turns_with_cost === 0
                     return (
                       <tr class="border-b border-[var(--border-muted)] last:border-b-0 hover:bg-[var(--accent-hover)]">
                         <td class="px-4 py-2">
                           <button
                             type="button"
                             class="flex items-center gap-2 text-left text-[var(--text)] cursor-pointer"
-                            onClick={() => props.onSelectMachine(row.runtime_id)}
+                            onClick={() => props.onSelectMachine(row().runtime_id)}
                           >
-                            <span class="insights-text font-medium">{row.label}</span>
-                            <Show when={row.local}>
+                            <span class="insights-text font-medium">{row().label}</span>
+                            <Show when={row().local}>
                               <span class="insights-pill">this machine</span>
                             </Show>
                           </button>
@@ -1454,22 +1454,22 @@ export function UsageBreakdownTable(props: {
                                 {noCost() ? '—' : formatCostCell(costs().reported, '—')}
                               </td>
                               <td class="mono insights-text px-4 py-2 text-right text-[var(--text-muted)]">
-                                {row.totals.turns_with_cost} / {row.totals.turns}
+                                {row().totals.turns_with_cost} / {row().totals.turns}
                               </td>
                             </>
                           }
                         >
                           <td class="mono insights-text px-3 py-2 text-right font-medium text-[var(--text)]">
-                            {formatTokens(totalTokensOf(row.totals))}
+                            {formatTokens(totalTokensOf(row().totals))}
                           </td>
                           <td class="mono insights-text px-4 py-2 text-right text-[var(--text-muted)]">
-                            {row.totals.turns_measured} / {row.totals.turns}
+                            {row().totals.turns_measured} / {row().totals.turns}
                           </td>
                         </Show>
                       </tr>
                     )
                   }}
-                </For>
+                </Index>
               </tbody>
             </table>
           </div>

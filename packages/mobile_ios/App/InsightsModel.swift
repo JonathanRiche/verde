@@ -231,7 +231,21 @@ final class InsightsModel {
 
     func selectRange(_ range: UsageRangeOption) {
         guard filters.range != range else { return }
-        updateFilters { $0.range = range }
+        // Never carry old-range measured totals across a range switch (e.g. offline host 7d into 30d).
+        for (id, cached) in lastGoodViews where cached.measured_range != range.wire {
+            var cleared = cached
+            cleared.measured = nil
+            cleared.measured_fetched_at_ms = 0
+            cleared.measured_stale = false
+            cleared.measured_range = range.wire
+            lastGoodViews[id] = cleared
+        }
+        var next = filters
+        next.range = range
+        filters = next
+        nowMs = clockMs()
+        persistFilters(next)
+        rebuildHosts(hostsModel.rows.filter(isInsightsPairedHost))
         Task { await refresh(parts: "measured", force: false) }
     }
 
@@ -435,13 +449,19 @@ final class InsightsModel {
     private func rebuildHosts(_ pairedRows: [HostRow]) {
         let now = clockMs()
         let net = networkAvailable
+        let activeRange = filters.range.wire
         let items = pairedRows.map { row -> HostInsightsItem in
             let id = row.saved.id
             if shouldWipeInsightsCache(authState: row.view?.auth_state, trustProposal: row.view?.trust_proposal) {
                 lastGoodViews.removeValue(forKey: id)
                 lastSnapshotBytes.removeValue(forKey: id)
             }
-            return buildHostInsightsItem(row: row, insights: lastGoodViews[id], networkAvailable: net)
+            return buildHostInsightsItem(
+                row: row,
+                insights: lastGoodViews[id],
+                networkAvailable: net,
+                targetRange: activeRange
+            )
         }
 
         if let selected = filters.machineHostId, !items.contains(where: { $0.hostId == selected }) {
@@ -461,14 +481,15 @@ final class InsightsModel {
         } else {
             selectedHosts = hosts
         }
+        let rangeWire = filters.range.wire
         let request = InsightsMergeRequest(
             utility: "insights_merge",
             now_ms: nowMs,
-            range: filters.range.wire,
+            range: rangeWire,
             provider: filters.provider,
             model: filters.model,
             restricted: false,
-            hosts: selectedHosts.map(toMergeHost)
+            hosts: selectedHosts.map { toMergeHost($0, targetRange: rangeWire) }
         )
         guard let requestData = try? JSONEncoder().encode(request) else {
             mergeError = "Couldn't prepare usage data."
@@ -533,28 +554,39 @@ func mergePreservingLastGood(prev: InsightsView?, next: InsightsView) -> Insight
     }
     merged.limits_stale = next.limits_stale || (next.limits.isEmpty && !prev.limits.isEmpty)
 
-    if merged.measured == nil {
-        merged.measured = prev.measured
+    // Only preserve cached measured data when the range matches; never carry e.g. 7d totals into 30d.
+    if prev.measured_range == next.measured_range {
+        if merged.measured == nil {
+            merged.measured = prev.measured
+        }
+        if next.measured == nil && next.measured_fetched_at_ms <= 0 {
+            merged.measured_fetched_at_ms = prev.measured_fetched_at_ms
+        }
+        merged.measured_stale = next.measured_stale || (next.measured == nil && prev.measured != nil)
     }
-    if next.measured == nil && next.measured_fetched_at_ms <= 0 {
-        merged.measured_fetched_at_ms = prev.measured_fetched_at_ms
-    }
-    merged.measured_stale = next.measured_stale || (next.measured == nil && prev.measured != nil)
     return merged
 }
 
 func buildHostInsightsItem(
     row: HostRow,
     insights: InsightsView?,
-    networkAvailable: Bool
+    networkAvailable: Bool,
+    targetRange: String? = nil
 ) -> HostInsightsItem {
     let hv = row.view
     let ready = hv != nil && hv?.phase == "ready" && hv?.auth_state == "paired" && !row.fatal && networkAvailable
     var effectiveView = insights
-    if var v = effectiveView, !ready {
-        v.metrics_stale = v.metrics_stale || v.metrics != nil || v.metrics_fetched_at_ms > 0
-        v.limits_stale = v.limits_stale || !v.limits.isEmpty || v.limits_fetched_at_ms > 0
-        v.measured_stale = v.measured_stale || v.measured != nil || v.measured_fetched_at_ms > 0
+    if var v = effectiveView {
+        if let targetRange, v.measured_range != targetRange {
+            v.measured = nil
+            v.measured_fetched_at_ms = 0
+            v.measured_stale = false
+        }
+        if !ready {
+            v.metrics_stale = v.metrics_stale || v.metrics != nil || v.metrics_fetched_at_ms > 0
+            v.limits_stale = v.limits_stale || !v.limits.isEmpty || v.limits_fetched_at_ms > 0
+            v.measured_stale = v.measured_stale || v.measured != nil || v.measured_fetched_at_ms > 0
+        }
         effectiveView = v
     }
 
@@ -660,8 +692,11 @@ func deriveInsightsPartState(
     return ("ok", nil)
 }
 
-func toMergeHost(_ item: HostInsightsItem) -> InsightsMergeHost {
+func toMergeHost(_ item: HostInsightsItem, targetRange: String? = nil) -> InsightsMergeHost {
     let v = item.view
+    let rangeMatches = targetRange == nil || v?.measured_range == targetRange
+    let measured = rangeMatches ? v?.measured : nil
+    let measuredStale = rangeMatches ? (v?.measured_stale == true) : (v?.measured != nil || item.measuredState != "ok")
     return InsightsMergeHost(
         runtime_id: item.runtimeId,
         profile_id: item.hostId,
@@ -676,10 +711,57 @@ func toMergeHost(_ item: HostInsightsItem) -> InsightsMergeHost {
         measured_state: item.measuredState,
         measured_message: item.measuredMessage,
         measured_pending: v?.measured_pending == true,
-        measured_stale: v?.measured_stale == true,
-        measured: v?.measured,
+        measured_stale: measuredStale,
+        measured: measured,
         last_ok_ms: item.lastOkMs
     )
+}
+
+// MARK: - Safe numeric & percentage helpers
+
+func saturatingAdd(_ lhs: UInt64, _ rhs: UInt64) -> UInt64 {
+    let res = lhs.addingReportingOverflow(rhs)
+    return res.overflow ? UInt64.max : res.partialValue
+}
+
+func saturatingAdd(_ lhs: Int64, _ rhs: Int64) -> Int64 {
+    let res = lhs.addingReportingOverflow(rhs)
+    if !res.overflow { return res.partialValue }
+    return lhs < 0 ? Int64.min : Int64.max
+}
+
+func activeAgentsCount(_ agents: InsightsAgentCounts) -> UInt64 {
+    saturatingAdd(UInt64(agents.working), UInt64(agents.waiting))
+}
+
+/// Returns `value` clamped to `0...100` when finite, or `nil` for `NaN`/`Inf`/`nil`.
+func clampedPercent(_ value: Double?) -> Double? {
+    guard let value, value.isFinite else { return nil }
+    return min(max(value, 0.0), 100.0)
+}
+
+/// Safely converts a finite percentage clamped to `0...100` into an `Int` without trapping.
+func roundedPercentInt(_ value: Double?) -> Int? {
+    guard let clamped = clampedPercent(value) else { return nil }
+    return Int(clamped.rounded())
+}
+
+/// Returns a finite `0...1` meter fraction or `nil` for non-finite inputs.
+func normalizedFraction(_ percent: Double?) -> Double? {
+    guard let clamped = clampedPercent(percent) else { return nil }
+    return clamped / 100.0
+}
+
+func formatCpuPercent(_ usedPercent: Double?) -> String {
+    guard let pct = roundedPercentInt(usedPercent) else { return "Unavailable" }
+    return "\(pct)%"
+}
+
+func formatCpuDetail(_ cpu: InsightsCpuMetrics) -> String {
+    guard let pct = roundedPercentInt(cpu.used_percent) else {
+        return "Unavailable (\(cpu.cores) cores)"
+    }
+    return "\(pct)% across \(cpu.cores) cores"
 }
 
 // MARK: - Thresholds & formatting helpers
@@ -778,18 +860,16 @@ func formatTokens(_ tokens: UInt64) -> String {
 }
 
 func totalTokens(_ totals: InsightsUsageTotals) -> UInt64 {
-    let a = totals.input.addingReportingOverflow(totals.output)
-    let s1 = a.overflow ? UInt64.max : a.partialValue
-    let b = s1.addingReportingOverflow(totals.cache_read)
-    let s2 = b.overflow ? UInt64.max : b.partialValue
-    let c = s2.addingReportingOverflow(totals.cache_write)
-    return c.overflow ? UInt64.max : c.partialValue
+    saturatingAdd(
+        saturatingAdd(saturatingAdd(totals.input, totals.output), totals.cache_read),
+        totals.cache_write
+    )
 }
 
 /// Formats micro-units of currency (`1_000_000` = 1.00) using exact integer rounding.
 func formatMicros(_ micros: Int64, currency: String = "USD") -> String {
     let negative = micros < 0
-    let absMicros: UInt64 = micros == Int64.min ? UInt64(Int64.max) : UInt64(abs(micros))
+    let absMicros: UInt64 = micros == Int64.min ? UInt64(Int64.max) &+ 1 : UInt64(abs(micros))
     let upper = currency.uppercased()
     let prefix: String
     switch upper {
@@ -802,7 +882,7 @@ func formatMicros(_ micros: Int64, currency: String = "USD") -> String {
     if absMicros >= 1 && absMicros <= 9_999 {
         return "\(sign)<\(prefix)0.01"
     }
-    let cents = (absMicros + 5_000) / 10_000
+    let cents = saturatingAdd(absMicros, 5_000) / 10_000
     let whole = cents / 100
     let frac = cents % 100
     let fracText = frac < 10 ? "0\(frac)" : "\(frac)"
@@ -825,6 +905,7 @@ func formatSeparateCosts(_ costs: [InsightsCostAmount]) -> String {
 }
 
 func formatMajorCurrency(_ value: Double, currency: String) -> String {
+    guard value.isFinite else { return "Unavailable" }
     let posix = Locale(identifier: "en_US_POSIX")
     switch currency.uppercased() {
     case "USD": return String(format: "$%.2f", locale: posix, value)
@@ -836,21 +917,19 @@ func formatMajorCurrency(_ value: Double, currency: String) -> String {
 }
 
 func remainingPercent(_ usedPercent: Double?) -> Double? {
-    guard let usedPercent, usedPercent.isFinite else { return nil }
-    let clamped = min(max(usedPercent, 0.0), 100.0)
+    guard let clamped = clampedPercent(usedPercent) else { return nil }
     return ((100.0 - clamped) * 10.0).rounded() / 10.0
 }
 
 func formatLeftLabel(_ window: InsightsUsageWindow) -> String {
     if window.pace == "reset_due" { return "Reset due · refresh" }
-    guard let left = remainingPercent(window.used_percent) else { return "Unavailable" }
-    return "\(Int(left.rounded()))% left"
+    guard let pct = roundedPercentInt(remainingPercent(window.used_percent)) else { return "Unavailable" }
+    return "\(pct)% left"
 }
 
 func formatUsedLabel(_ window: InsightsUsageWindow) -> String? {
-    guard let used = window.used_percent, used.isFinite else { return nil }
-    let clamped = min(max(used, 0.0), 100.0)
-    return "\(Int(clamped.rounded()))% used"
+    guard let pct = roundedPercentInt(window.used_percent) else { return nil }
+    return "\(pct)% used"
 }
 
 func effectiveWindowSeverity(_ window: InsightsUsageWindow) -> String {
@@ -865,10 +944,7 @@ func effectiveWindowSeverity(_ window: InsightsUsageWindow) -> String {
 
 func paceSentence(_ window: InsightsUsageWindow) -> String? {
     guard let pace = window.pace else { return nil }
-    let evenLeft: Int? = window.elapsed_percent.flatMap { elapsed in
-        guard elapsed.isFinite else { return nil }
-        return Int((100.0 - min(max(elapsed, 0.0), 100.0)).rounded())
-    }
+    let evenLeft: Int? = clampedPercent(window.elapsed_percent).flatMap { roundedPercentInt(100.0 - $0) }
     switch pace {
     case "on_pace":
         return "On pace"
@@ -888,7 +964,8 @@ func paceSentence(_ window: InsightsUsageWindow) -> String? {
 }
 
 func formatRelativeAge(timestampMs: Int64, nowMs: Int64) -> String {
-    let diffMs = max(0, nowMs - timestampMs)
+    let sub = nowMs.subtractingReportingOverflow(timestampMs)
+    let diffMs: Int64 = sub.overflow ? (nowMs >= timestampMs ? Int64.max : 0) : max(0, sub.partialValue)
     let mins = diffMs / 60_000
     let hours = mins / 60
     let days = hours / 24
@@ -899,9 +976,10 @@ func formatRelativeAge(timestampMs: Int64, nowMs: Int64) -> String {
 }
 
 func formatCountdown(resetsAtMs: Int64, nowMs: Int64) -> String {
-    let remMs = resetsAtMs - nowMs
+    let sub = resetsAtMs.subtractingReportingOverflow(nowMs)
+    let remMs: Int64 = sub.overflow ? (resetsAtMs > nowMs ? Int64.max : 0) : sub.partialValue
     if remMs <= 0 { return "now" }
-    let mins = (remMs + 59_999) / 60_000
+    let mins = saturatingAdd(remMs, 59_999) / 60_000
     let hours = mins / 60
     let days = hours / 24
     if days >= 1 { return "\(days)d \(hours % 24)h" }
@@ -1036,4 +1114,102 @@ func agentSummaryText(_ agents: InsightsAgentCounts) -> String {
     if agents.queued > 0 { parts.append("\(agents.queued) queued") }
     if parts.isEmpty { return "No active agents" }
     return prefix + parts.joined(separator: ", ")
+}
+
+// MARK: - Overflow-safe, separated time-series chart models
+
+/// Reported and estimated cost stay separate series and are never summed together.
+enum SeriesChartMetric: Equatable {
+    case tokens
+    case reportedCost
+    case estimatedCost
+
+    var title: String {
+        switch self {
+        case .tokens: return "Tokens over time"
+        case .reportedCost: return "Reported cost over time"
+        case .estimatedCost: return "Estimated cost over time"
+        }
+    }
+}
+
+struct SeriesChartSegment: Identifiable, Equatable {
+    var id: String { provider }
+    let provider: String
+    let value: UInt64
+    let fraction: Double
+}
+
+struct SeriesChartBucket: Identifiable, Equatable {
+    var id: Int64 { startMs }
+    let startMs: Int64
+    let segments: [SeriesChartSegment]
+    let total: UInt64
+}
+
+struct SeriesChartModel: Equatable {
+    let metric: SeriesChartMetric
+    let providers: [String]
+    let buckets: [SeriesChartBucket]
+    let maxBucketTotal: UInt64
+}
+
+/// Builds one time-series bar chart strictly for a single metric (`tokens`, `reportedCost`,
+/// or `estimatedCost`) using saturating `UInt64` addition so huge values never trap.
+func buildSeriesChart(
+    _ series: [InsightsUsageSeriesPoint],
+    metric: SeriesChartMetric
+) -> SeriesChartModel? {
+    func extract(_ pt: InsightsUsageSeriesPoint) -> UInt64 {
+        switch metric {
+        case .tokens:
+            return pt.tokens
+        case .reportedCost:
+            return pt.cost_reported_micros > 0 ? UInt64(pt.cost_reported_micros) : 0
+        case .estimatedCost:
+            return pt.cost_estimated_micros > 0 ? UInt64(pt.cost_estimated_micros) : 0
+        }
+    }
+
+    var bucketProviders: [Int64: [String: UInt64]] = [:]
+    var activeProviders = Set<String>()
+    for pt in series {
+        let v = extract(pt)
+        if bucketProviders[pt.start_ms] == nil {
+            bucketProviders[pt.start_ms] = [:]
+        }
+        guard v > 0 else { continue }
+        activeProviders.insert(pt.provider)
+        let prev = bucketProviders[pt.start_ms]?[pt.provider] ?? 0
+        bucketProviders[pt.start_ms]?[pt.provider] = saturatingAdd(prev, v)
+    }
+
+    let sortedStarts = bucketProviders.keys.sorted()
+    var maxTotal: UInt64 = 0
+    for start in sortedStarts {
+        let map = bucketProviders[start] ?? [:]
+        let total = map.values.reduce(UInt64(0), saturatingAdd)
+        if total > maxTotal { maxTotal = total }
+    }
+    guard maxTotal > 0 else { return nil }
+
+    let maxDouble = Double(maxTotal)
+    let buckets: [SeriesChartBucket] = sortedStarts.map { start in
+        let map = bucketProviders[start] ?? [:]
+        let total = map.values.reduce(UInt64(0), saturatingAdd)
+        let segments = map.keys.sorted().compactMap { provider -> SeriesChartSegment? in
+            guard let val = map[provider], val > 0 else { return nil }
+            let rawFrac = Double(val) / maxDouble
+            let frac = rawFrac.isFinite ? min(max(rawFrac, 0.0), 1.0) : 0.0
+            return SeriesChartSegment(provider: provider, value: val, fraction: frac)
+        }
+        return SeriesChartBucket(startMs: start, segments: segments, total: total)
+    }
+
+    return SeriesChartModel(
+        metric: metric,
+        providers: activeProviders.sorted(),
+        buckets: buckets,
+        maxBucketTotal: maxTotal
+    )
 }

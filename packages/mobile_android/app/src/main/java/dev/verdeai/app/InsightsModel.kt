@@ -343,7 +343,7 @@ internal class InsightsModel(
             range = snapshot.filters.range.wire,
             provider = snapshot.filters.provider,
             model = snapshot.filters.model,
-            hosts = selectedHosts.map(::toMergeHost),
+            hosts = selectedHosts.map { toMergeHost(it, snapshot.filters.range.wire) },
         )
         mergeJob?.cancel()
         mergeJob = scope.launch {
@@ -376,9 +376,16 @@ internal class InsightsModel(
     }
 }
 
-/** Preserves previously fetched metrics/limits/measured values if a fresh view arrives empty while offline/loading. */
+/**
+ * Preserves previously fetched metrics/limits/measured values if a fresh view arrives empty
+ * while offline/loading. Measured totals are only restored when the filter `(range, provider,
+ * model)` matches, so switching ranges never resurrects stale totals from another window.
+ */
 internal fun mergePreservingLastGood(prev: InsightsView?, next: InsightsView): InsightsView {
     if (prev == null) return next
+    val sameMeasuredFilter = prev.measured_range == next.measured_range &&
+        prev.measured_provider == next.measured_provider &&
+        prev.measured_model == next.measured_model
     return next.copy(
         metrics = next.metrics ?: prev.metrics,
         metrics_fetched_at_ms = if (next.metrics != null || next.metrics_fetched_at_ms > 0) next.metrics_fetched_at_ms else prev.metrics_fetched_at_ms,
@@ -386,9 +393,13 @@ internal fun mergePreservingLastGood(prev: InsightsView?, next: InsightsView): I
         limits = if (next.limits.isNotEmpty() || next.limits_fetched_at_ms > 0) next.limits else prev.limits,
         limits_fetched_at_ms = if (next.limits.isNotEmpty() || next.limits_fetched_at_ms > 0) next.limits_fetched_at_ms else prev.limits_fetched_at_ms,
         limits_stale = next.limits_stale || (next.limits.isEmpty() && prev.limits.isNotEmpty()),
-        measured = next.measured ?: prev.measured,
-        measured_fetched_at_ms = if (next.measured != null || next.measured_fetched_at_ms > 0) next.measured_fetched_at_ms else prev.measured_fetched_at_ms,
-        measured_stale = next.measured_stale || (next.measured == null && prev.measured != null),
+        measured = next.measured ?: if (sameMeasuredFilter) prev.measured else null,
+        measured_fetched_at_ms = when {
+            next.measured != null || next.measured_fetched_at_ms > 0 -> next.measured_fetched_at_ms
+            sameMeasuredFilter -> prev.measured_fetched_at_ms
+            else -> 0L
+        },
+        measured_stale = next.measured_stale || (sameMeasuredFilter && next.measured == null && prev.measured != null),
     )
 }
 
@@ -483,8 +494,9 @@ internal fun derivePartState(
     }
 }
 
-internal fun toMergeHost(item: HostInsightsItem): InsightsMergeHost {
+internal fun toMergeHost(item: HostInsightsItem, activeRange: String = "7d"): InsightsMergeHost {
     val v = item.view
+    val rangeMatches = v != null && v.measured_range == activeRange
     return InsightsMergeHost(
         runtime_id = item.runtimeId,
         profile_id = item.hostId,
@@ -499,8 +511,8 @@ internal fun toMergeHost(item: HostInsightsItem): InsightsMergeHost {
         measured_state = item.measuredState,
         measured_message = item.measuredMessage,
         measured_pending = v?.measured_pending == true,
-        measured_stale = v?.measured_stale == true,
-        measured = v?.measured,
+        measured_stale = rangeMatches && v.measured_stale,
+        measured = if (rangeMatches) v.measured else null,
         last_ok_ms = item.lastOkMs,
     )
 }
@@ -717,12 +729,24 @@ internal fun buildResetsAgenda(
     }
 }
 
+internal fun saturatingAdd(a: Long, b: Long): Long {
+    if (b > 0 && a > Long.MAX_VALUE - b) return Long.MAX_VALUE
+    if (b < 0 && a < Long.MIN_VALUE - b) return Long.MIN_VALUE
+    return a + b
+}
+
+internal fun activeAgentCount(agents: InsightsAgentCounts): Long =
+    saturatingAdd(agents.working.coerceAtLeast(0L), agents.waiting.coerceAtLeast(0L))
+
 internal fun agentSummaryText(agents: InsightsAgentCounts): String {
-    val prefix = if (!agents.terminal_known && (agents.working > 0 || agents.waiting > 0)) "At least " else ""
+    val working = agents.working.coerceAtLeast(0L)
+    val waiting = agents.waiting.coerceAtLeast(0L)
+    val queued = agents.queued.coerceAtLeast(0L)
+    val prefix = if (!agents.terminal_known && activeAgentCount(agents) > 0L) "At least " else ""
     val parts = buildList {
-        if (agents.working > 0) add("${agents.working} working")
-        if (agents.waiting > 0) add("${agents.waiting} waiting")
-        if (agents.queued > 0) add("${agents.queued} queued")
+        if (working > 0L) add("$working working")
+        if (waiting > 0L) add("$waiting waiting")
+        if (queued > 0L) add("$queued queued")
     }
     if (parts.isEmpty()) return "No active agents"
     return prefix + parts.joinToString(", ")

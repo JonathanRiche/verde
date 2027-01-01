@@ -2085,9 +2085,8 @@ test('Claude sendPrompt emits usage on normal, steered, stopped, and error turns
         type: 'result',
         subtype: 'success',
         result: '',
-        total_cost_usd: 0,
-        costBasis: 'unknown',
-        modelUsage: { 'claude-opus-5-6': { inputTokens: 150, outputTokens: 30, costUSD: 0 } },
+        total_cost_usd: 0.05,
+        modelUsage: { 'claude-opus-5-6': { inputTokens: 150, outputTokens: 30, costUSD: 0.05, costBasis: 'unknown' } },
         usage: { input_tokens: 150, output_tokens: 30 },
       };
       yield state('idle');

@@ -67,7 +67,8 @@ internal fun InsightsRoute(
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
-    val initial = remember(context) { InsightsFilterPrefs.load(context) }
+    val appContext = context.applicationContext
+    val initial = remember(appContext) { InsightsFilterPrefs.load(appContext) }
     val model: InsightsModel = viewModel(
         key = "insights",
         factory = viewModelFactory {
@@ -75,7 +76,7 @@ internal fun InsightsRoute(
                 InsightsModel(
                     hosts = hosts,
                     initialFilters = initial,
-                    onPersistFilters = { InsightsFilterPrefs.save(context, it) },
+                    onPersistFilters = { InsightsFilterPrefs.save(appContext, it) },
                 )
             }
         },
@@ -321,7 +322,7 @@ private fun MachineCard(
         }
 
         if (metrics != null) {
-            val cpuPct = metrics.cpu?.used_percent
+            val cpuPct = metrics.cpu?.used_percent?.takeIf { it.isFinite() }?.coerceIn(0.0, 100.0)
             val mem = metrics.memory
             val memPct = mem?.let { if (it.total_bytes > 0uL) (it.used_bytes.toDouble() / it.total_bytes.toDouble()) * 100.0 else null }
             val primaryDisk = metrics.disks.firstOrNull()
@@ -354,9 +355,9 @@ private fun MachineCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                val activeCount = metrics.agents.working + metrics.agents.waiting
-                val badgeBg = if (activeCount > 0) VerdeColors.AccentWash else VerdeColors.PanelAlt
-                val badgeFg = if (activeCount > 0) VerdeColors.AccentHi else VerdeColors.Muted
+                val activeCount = activeAgentCount(metrics.agents)
+                val badgeBg = if (activeCount > 0L) VerdeColors.AccentWash else VerdeColors.PanelAlt
+                val badgeFg = if (activeCount > 0L) VerdeColors.AccentHi else VerdeColors.Muted
                 Text(
                     agentSummaryText(metrics.agents),
                     style = MaterialTheme.typography.labelMedium,
@@ -489,7 +490,12 @@ private fun MachineDrilldownSheet(
                     if (metrics != null) {
                         DetailLine("System", "${metrics.os} · ${metrics.arch}")
                         if (metrics.server_version.isNotBlank()) DetailLine("Verde", metrics.server_version)
-                        metrics.cpu?.let { DetailLine("CPU", "${it.used_percent.roundToInt()}% across ${it.cores} cores") }
+                        metrics.cpu?.let { cpu ->
+                            if (cpu.used_percent.isFinite()) {
+                                val pct = cpu.used_percent.coerceIn(0.0, 100.0).roundToInt()
+                                DetailLine("CPU", "$pct% across ${cpu.cores} cores")
+                            }
+                        }
                         metrics.memory?.let {
                             DetailLine(
                                 "Memory",
@@ -944,12 +950,15 @@ private fun AccountSpendBlock(credits: InsightsUsageCredits) {
     }
 }
 
-private fun formatMajor(value: Double, currency: String): String = when (currency.uppercase()) {
-    "USD" -> String.format(java.util.Locale.US, "$%.2f", value)
-    "EUR" -> String.format(java.util.Locale.US, "€%.2f", value)
-    "GBP" -> String.format(java.util.Locale.US, "£%.2f", value)
-    "" -> String.format(java.util.Locale.US, "%.2f", value)
-    else -> String.format(java.util.Locale.US, "%s %.2f", currency.uppercase(), value)
+private fun formatMajor(value: Double, currency: String): String {
+    if (!value.isFinite()) return "Unavailable"
+    return when (currency.uppercase()) {
+        "USD" -> String.format(java.util.Locale.US, "$%.2f", value)
+        "EUR" -> String.format(java.util.Locale.US, "€%.2f", value)
+        "GBP" -> String.format(java.util.Locale.US, "£%.2f", value)
+        "" -> String.format(java.util.Locale.US, "%.2f", value)
+        else -> String.format(java.util.Locale.US, "%s %.2f", currency.uppercase(), value)
+    }
 }
 
 private fun androidx.compose.foundation.lazy.LazyListScope.tokensItems(
@@ -1006,7 +1015,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.tokensItems(
 
     if (measured.series.isNotEmpty()) {
         item(key = "tokens-series") {
-            SeriesBarsCard(measured.series, costMode = false)
+            SeriesBarsCard(measured.series, SeriesChartMode.Tokens)
         }
     }
 
@@ -1112,9 +1121,15 @@ private fun androidx.compose.foundation.lazy.LazyListScope.costItems(
         }
     }
 
-    if (measured.series.any { it.cost_estimated_micros > 0 || it.cost_reported_micros > 0 }) {
-        item(key = "cost-series") {
-            SeriesBarsCard(measured.series, costMode = true)
+    // Reported and estimated costs are rendered as separate series and never summed.
+    if (measured.series.any { it.cost_reported_micros > 0L }) {
+        item(key = "cost-series-reported") {
+            SeriesBarsCard(measured.series, SeriesChartMode.ReportedCost)
+        }
+    }
+    if (measured.series.any { it.cost_estimated_micros > 0L }) {
+        item(key = "cost-series-estimated") {
+            SeriesBarsCard(measured.series, SeriesChartMode.EstimatedCost)
         }
     }
 
@@ -1176,15 +1191,25 @@ internal fun formatSeparateCosts(costs: List<InsightsCostAmount>): String {
     return if (parts.isEmpty()) "No cost reported" else parts.joinToString(" · ")
 }
 
+internal enum class SeriesChartMode(val title: String, val tag: String) {
+    Tokens("Tokens over time", "insights-series-tokens"),
+    ReportedCost("Reported cost over time", "insights-series-reported-cost"),
+    EstimatedCost("Estimated cost over time", "insights-series-estimated-cost"),
+}
+
+internal fun seriesPointValue(pt: InsightsUsageSeriesPoint, mode: SeriesChartMode): Double = when (mode) {
+    SeriesChartMode.Tokens -> pt.tokens.toDouble()
+    SeriesChartMode.ReportedCost -> pt.cost_reported_micros.coerceAtLeast(0L).toDouble()
+    SeriesChartMode.EstimatedCost -> pt.cost_estimated_micros.coerceAtLeast(0L).toDouble()
+}
+
 @Composable
-private fun SeriesBarsCard(series: List<InsightsUsageSeriesPoint>, costMode: Boolean) {
-    val providers = series.map { it.provider }.distinct().sorted()
+private fun SeriesBarsCard(series: List<InsightsUsageSeriesPoint>, mode: SeriesChartMode) {
+    val relevant = series.filter { seriesPointValue(it, mode) > 0.0 }
+    val providers = relevant.map { it.provider }.distinct().sorted()
     val buckets = series.groupBy { it.start_ms }.toSortedMap()
     val maxVal = buckets.values.maxOfOrNull { pts ->
-        pts.sumOf { pt ->
-            if (costMode) (pt.cost_estimated_micros.coerceAtLeast(0L) + pt.cost_reported_micros.coerceAtLeast(0L)).toDouble()
-            else pt.tokens.toDouble()
-        }
+        pts.sumOf { pt -> seriesPointValue(pt, mode) }
     }?.takeIf { it > 0.0 } ?: return
 
     val colors = listOf(VerdeColors.Accent, VerdeColors.Warning, VerdeColors.Heading1, VerdeColors.DiffAdd, VerdeColors.Subtle)
@@ -1196,11 +1221,12 @@ private fun SeriesBarsCard(series: List<InsightsUsageSeriesPoint>, costMode: Boo
             .clip(RoundedCornerShape(10.dp))
             .background(VerdeColors.Panel)
             .border(1.dp, VerdeColors.Border, RoundedCornerShape(10.dp))
-            .padding(14.dp),
+            .padding(14.dp)
+            .testTag(mode.tag),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Text(
-            if (costMode) "Cost over time" else "Tokens over time",
+            mode.title,
             style = MaterialTheme.typography.titleSmall,
             modifier = Modifier.semantics { heading() },
         )
@@ -1215,8 +1241,7 @@ private fun SeriesBarsCard(series: List<InsightsUsageSeriesPoint>, costMode: Boo
                     verticalArrangement = Arrangement.Bottom,
                 ) {
                     pts.forEach { pt ->
-                        val v = if (costMode) (pt.cost_estimated_micros.coerceAtLeast(0L) + pt.cost_reported_micros.coerceAtLeast(0L)).toDouble()
-                        else pt.tokens.toDouble()
+                        val v = seriesPointValue(pt, mode)
                         val hFrac = (v / maxVal).toFloat().coerceIn(0f, 1f)
                         if (hFrac > 0.01f) {
                             Box(

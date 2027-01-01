@@ -161,6 +161,8 @@ pub const UsageSummaryResult = struct {
     from_ms: ?i64 = null,
     to_ms: i64,
     totals: UsageTotals = .{},
+    /// Per-provider totals with exact deduplicated turn counts across multi-model turns.
+    by_provider: []const ProviderUsageRow = &.{},
     models: []const ModelUsageRow = &.{},
     series: []const UsageSeriesPoint = &.{},
 };

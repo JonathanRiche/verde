@@ -870,8 +870,54 @@ fn requestParams(arena: std.mem.Allocator, part: Part, query: Query, refresh: bo
 
 fn parseResult(comptime T: type, arena: std.mem.Allocator, json: []const u8) ?T {
     const Envelope = struct { result: T };
-    const parsed = std.json.parseFromSliceLeaky(Envelope, arena, json, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return null;
+    var parsed = std.json.parseFromSliceLeaky(Envelope, arena, json, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return null;
+    sanitizeIngested(T, arena, &parsed.result);
     return parsed.result;
+}
+
+fn sanitizeIngested(comptime T: type, arena: std.mem.Allocator, value: *T) void {
+    if (T == insights.HostMetrics) {
+        if (value.cpu) |*cpu| {
+            if (!std.math.isFinite(cpu.used_percent)) {
+                value.cpu = null;
+            } else {
+                cpu.used_percent = std.math.clamp(cpu.used_percent, 0.0, 100.0);
+            }
+        }
+        return;
+    }
+    if (T == providers.UsageResult) {
+        const clean_provs = arena.dupe(providers.ProviderUsage, value.providers) catch return;
+        for (clean_provs) |*prov| {
+            if (prov.windows.len > 0) {
+                const clean_wins = arena.dupe(providers.UsageWindow, prov.windows) catch continue;
+                for (clean_wins) |*win| {
+                    if (win.used_percent) |u| {
+                        win.used_percent = if (std.math.isFinite(u)) std.math.clamp(u, 0.0, 100.0) else null;
+                    }
+                    if (win.elapsed_percent) |e| {
+                        win.elapsed_percent = if (std.math.isFinite(e)) std.math.clamp(e, 0.0, 100.0) else null;
+                    }
+                }
+                prov.windows = clean_wins;
+            }
+            if (prov.credits) |*c| {
+                if (c.used) |v| if (!std.math.isFinite(v)) {
+                    c.used = null;
+                };
+                if (c.limit) |v| if (!std.math.isFinite(v)) {
+                    c.limit = null;
+                };
+                if (c.balance) |v| if (!std.math.isFinite(v)) {
+                    c.balance = null;
+                };
+                if (c.used_percent) |v| if (!std.math.isFinite(v)) {
+                    c.used_percent = null;
+                };
+            }
+        }
+        value.providers = clean_provs;
+    }
 }
 
 /// Two profiles may lead to one machine: it is listed once, by the profile

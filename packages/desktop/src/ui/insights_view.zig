@@ -110,7 +110,8 @@ const Stop = struct {
     clip: Rect,
     action: Action,
     layer: Layer,
-    /// Row key for actions that open something; frame-lifetime.
+    /// Row key for actions that open something. `Ctx.stop` copies it into the
+    /// frame: input arrives after a poll may have freed the row it came from.
     key: []const u8 = "",
     /// Current member of its group; Tab enters the group here.
     selected: bool = false,
@@ -228,7 +229,10 @@ const Ctx = struct {
     fn stop(self: *Ctx, value: Stop) bool {
         if (!self.draw) return false;
         if (view.stop_count < view.stops.len) {
-            view.stops[view.stop_count] = value;
+            var owned = value;
+            // Without its key a row would open the wrong thing; leave it inert.
+            owned.key = self.arena.dupe(u8, value.key) catch return false;
+            view.stops[view.stop_count] = owned;
             view.stop_count += 1;
         }
         return hoverable(self.layer) and contains(intersect(value.rect, value.clip), mouseX(self.state), mouseY(self.state));
@@ -699,7 +703,7 @@ fn lastValuesText(ctx: *const Ctx, host: *const insights.MachineOverviewRow) []c
     if (!std.mem.eql(u8, host.state, protocol.HostState.unresponsive)) {
         parts.appendSlice(ctx.arena, ctx.print("at {s}", .{widgets.dayTime(&buf, ctx.now, at)})) catch return "";
     }
-    if (metrics.cpu) |cpu| appendPart(ctx, &parts, ctx.print("CPU {d:.0}%", .{cpu.used_percent}));
+    if (metrics.cpu) |cpu| if (widgets.cpuPercent(cpu)) |percent| appendPart(ctx, &parts, ctx.print("CPU {d:.0}%", .{percent}));
     if (metrics.memory) |memory| appendPart(ctx, &parts, ctx.print("memory {d:.0}%", .{widgets.share(memory.used_bytes, memory.total_bytes) * 100.0}));
     if (metrics.disks.len > 0) appendPart(ctx, &parts, ctx.print("{s} free", .{widgets.bytesText(&buf, metrics.disks[0].available_bytes)}));
     return parts.items;
@@ -801,8 +805,9 @@ fn machineMeters(ctx: *Ctx, metrics: *const protocol.HostMetrics, first: Rect, g
 
 fn cpuMeter(ctx: *Ctx, cell: Rect, cpu: ?protocol.CpuMetrics) void {
     const value = cpu orelse return unavailableMeter(ctx, cell, "CPU");
+    const percent = widgets.cpuPercent(value) orelse return unavailableMeter(ctx, cell, "CPU");
     const busy = widgets.cpuBusy(value);
-    meter(ctx, cell, "CPU", &.{ctx.print("{d:.0}%{s}", .{ value.used_percent, if (busy) " · high" else "" })}, value.used_percent / 100.0, busy, ctx.print("{d} core{s}", .{ value.cores, plural(value.cores) }));
+    meter(ctx, cell, "CPU", &.{ctx.print("{d:.0}%{s}", .{ percent, if (busy) " · high" else "" })}, percent / 100.0, busy, ctx.print("{d} core{s}", .{ value.cores, plural(value.cores) }));
 }
 
 fn memoryMeter(ctx: *Ctx, cell: Rect, memory: ?protocol.MemoryMetrics) void {
@@ -1406,7 +1411,7 @@ fn chartsCard(ctx: *Ctx, measured: *const protocol.MeasuredOverview, cost: bool)
     const metrics: []const Metric = if (cost) &.{ .estimated, .reported } else &.{.tokens};
     for (metrics) |metric| {
         const currency = if (metric == .tokens) "" else chartCurrency(measured.totals.cost, metric) orelse continue;
-        const buckets = buildBuckets(ctx.arena, measured, ctx.state.insights.range, metric) orelse continue;
+        const buckets = buildBuckets(ctx.arena, measured, ctx.now, ctx.state.insights.range, metric) orelse continue;
         card(ctx, 16.0, null, chart, .{ buckets, metric, currency });
         ctx.gap(16.0);
     }
@@ -1423,27 +1428,30 @@ const Buckets = struct {
 
 /// Sums the series into calendar buckets. Empty buckets stay, so a quiet day
 /// reads as a gap instead of vanishing. Null when there is nothing to draw.
-fn buildBuckets(arena: std.mem.Allocator, measured: *const protocol.MeasuredOverview, range: insights.Range, metric: Metric) ?Buckets {
+///
+/// The axis never runs past `now_ms`: one machine with a wrong clock would
+/// otherwise push every other machine's bars off it. Its later points count in
+/// the newest bucket, as they do in the totals.
+fn buildBuckets(arena: std.mem.Allocator, measured: *const protocol.MeasuredOverview, now_ms: i64, range: insights.Range, metric: Metric) ?Buckets {
     if (measured.series.len == 0) return null;
-    var last: i64 = if (measured.to_ms > 0) widgets.bucketIndex(measured.to_ms, range) else std.math.minInt(i64);
-    var earliest: i64 = std.math.maxInt(i64);
-    for (measured.series) |point| {
-        const index = widgets.bucketIndex(point.start_ms, range);
-        earliest = @min(earliest, index);
-        last = @max(last, index);
-    }
+    const last = widgets.bucketIndex(if (measured.to_ms > 0) @min(measured.to_ms, now_ms) else now_ms, range);
+    var earliest: i64 = last;
+    for (measured.series) |point| earliest = @min(earliest, widgets.bucketIndex(point.start_ms, range));
     const nominal: i64 = switch (range) {
         .h24 => 24,
         .d7 => 7,
         .d30 => 30,
         .all => 1,
     };
-    const first = @max(@min(last - nominal + 1, earliest), last - @as(i64, MAX_BUCKETS) + 1);
+    // A fixed range can start partway into one more bucket. Anything older is
+    // a clock that runs behind, and must not squeeze the rest.
+    const most: i64 = if (range == .all) MAX_BUCKETS else nominal + 1;
+    const first = @max(@min(last - nominal + 1, earliest), last - most + 1);
     const values = arena.alloc([widgets.SLOT_COUNT]f64, @intCast(last - first + 1)) catch return null;
     for (values) |*row| row.* = @splat(0.0);
     var out: Buckets = .{ .first = first, .range = range, .values = values, .present = @splat(false), .peak = 0.0 };
     for (measured.series) |point| {
-        const index = widgets.bucketIndex(point.start_ms, range) - first;
+        const index = @min(widgets.bucketIndex(point.start_ms, range), last) - first;
         if (index < 0) continue;
         const value: f64 = switch (metric) {
             .tokens => @floatFromInt(point.tokens),
@@ -1473,8 +1481,9 @@ fn niceCeil(value: f64) f64 {
 
 fn metricText(ctx: *const Ctx, metric: Metric, value: f64, currency: []const u8) []const u8 {
     var buf: [48]u8 = undefined;
-    if (metric == .tokens) return ctx.dupe(widgets.tokensText(&buf, @intFromFloat(@max(value, 0.0))));
-    return ctx.dupe(widgets.moneyText(&buf, @intFromFloat(value), currency));
+    // Sums and axis tops are floats and can pass what an integer holds.
+    if (metric == .tokens) return ctx.dupe(widgets.tokensText(&buf, std.math.lossyCast(u64, value)));
+    return ctx.dupe(widgets.moneyText(&buf, std.math.lossyCast(i64, value), currency));
 }
 
 /// Stacked columns per bucket with a recessive axis, a legend for two or more
@@ -3009,13 +3018,13 @@ test "insights chart buckets keep quiet days and stack in a fixed order" {
         .{ .start_ms = now, .provider = "codex", .tokens = 10 },
         .{ .start_ms = now - 3 * day, .provider = "brand_new", .tokens = 5 },
     } };
-    const buckets = buildBuckets(arena, &measured, .d7, .tokens).?;
+    const buckets = buildBuckets(arena, &measured, now, .d7, .tokens).?;
     try testing.expectEqual(@as(usize, 7), buckets.values.len);
     try testing.expectEqual(@as(f64, 40.0), buckets.peak);
     try testing.expectEqual(@as(f64, 10.0), buckets.values[6][0]);
     try testing.expectEqual(@as(f64, 30.0), buckets.values[6][1]);
     try testing.expectEqual(@as(f64, 5.0), buckets.values[3][widgets.OTHER_SLOT]);
-    try testing.expect(buildBuckets(arena, &measured, .d7, .reported) == null);
+    try testing.expect(buildBuckets(arena, &measured, now, .d7, .reported) == null);
     try testing.expectEqual(@as(f64, 50.0), niceCeil(40.0));
     try testing.expectEqual(@as(f64, 2_500_000.0), niceCeil(2_100_000.0));
     try testing.expectEqual(@as(f64, 100.0), niceCeil(100.0));
@@ -3079,4 +3088,118 @@ test "insights page hides the native browser, yields to navigation, and returns 
     fixture.draw(1200, 900);
     try testing.expect(!handleKeyDown(state, &.{ .key = .escape, .down = true }));
     try testing.expect(!handleMouseButton(state, 50, 50, 1, true, 1));
+}
+
+test "insights a row still opens after a poll freed the answer it was drawn from" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const state = &fixture.state;
+    const id = try testing.allocator.dupe(u8, "rt-owned");
+    var freed = false;
+    defer if (!freed) testing.allocator.free(id);
+    insights.installForTesting(&state.insights, .metrics, insights.MachinesOverviewResult{ .generated_at_ms = 1, .hosts = &.{.{ .runtime_id = id, .label = "Studio", .state = "offline" }} });
+    fixture.draw(1200, 900);
+
+    // The main loop collects a newer answer between this frame and the click.
+    insights.installForTesting(&state.insights, .metrics, insights.MachinesOverviewResult{ .generated_at_ms = 2, .hosts = &.{} });
+    @memset(id, 'x');
+    testing.allocator.free(id);
+    freed = true;
+    const action: Action = .{ .machine = hash("rt-owned", "") };
+    try testing.expectEqualStrings("rt-owned", stopFor(action).?.key);
+    try fixture.click(action);
+    try testing.expectEqualStrings("rt-owned", state.insights.drilldown.?.machine);
+}
+
+test "insights page draws whatever numbers a machine sends" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const state = &fixture.state;
+    const late = std.math.maxInt(i64);
+    const most = std.math.maxInt(u64);
+    const hosts = [_]insights.MachineOverviewRow{
+        .{ .runtime_id = "bad", .label = "Bad", .state = "ok", .metrics = .{
+            .runtime_id = "bad",
+            .sampled_at_ms = late,
+            .os = "linux",
+            .arch = "x86_64",
+            .cpu = .{ .used_percent = std.math.nan(f64), .cores = 0 },
+            .memory = .{ .used_bytes = most, .total_bytes = 1, .available_bytes = most },
+            .disks = &.{.{ .id = "d", .label = "D", .available_bytes = most, .total_bytes = 1 }},
+            .agents = .{ .working = std.math.maxInt(u32), .waiting = std.math.maxInt(u32), .terminal_known = false },
+        } },
+        .{ .runtime_id = "old", .label = "Old", .state = "unresponsive", .sampled_at_ms = std.math.minInt(i64), .last_ok_ms = late, .metrics = .{
+            .runtime_id = "old",
+            .sampled_at_ms = late,
+            .os = "linux",
+            .arch = "x86_64",
+            .cpu = .{ .used_percent = std.math.inf(f64), .cores = 1 },
+        } },
+    };
+    const totals: protocol.UsageTotals = .{ .turns = most, .turns_measured = most, .turns_partial = most, .input = most, .output = most, .cost = &.{
+        .{ .basis = "estimated", .currency = "USD", .micros = late },
+        .{ .basis = "reported", .currency = "USD", .micros = std.math.minInt(i64) },
+    } };
+    const point: protocol.UsageSeriesPoint = .{ .start_ms = late, .provider = "codex", .tokens = most, .cost_estimated_micros = late, .cost_reported_micros = late };
+    const usage: insights.UsageOverviewResult = .{
+        .generated_at_ms = std.math.minInt(i64),
+        .limits = &.{.{
+            .account_id = "a",
+            .provider = "codex",
+            .label = "Codex",
+            .status = "ok",
+            .machines = &.{"bad"},
+            .windows = &.{
+                .{ .id = "x", .label = "X", .used_percent = std.math.inf(f64), .resets_at_ms = late, .window_minutes = std.math.maxInt(i64) },
+                .{ .id = "y", .label = "Y", .used_percent = -1e300, .resets_at_ms = std.math.minInt(i64), .window_minutes = -1 },
+            },
+        }},
+        // Every sum below is past what a u64 holds.
+        .measured = .{ .since_ms = late, .to_ms = late, .totals = totals, .by_provider = &.{.{ .provider = "codex", .totals = totals }}, .series = &.{ point, point, point } },
+    };
+    insights.installForTesting(&state.insights, .metrics, insights.MachinesOverviewResult{ .generated_at_ms = late, .hosts = &hosts });
+    insights.installForTesting(&state.insights, .limits, usage);
+    insights.installForTesting(&state.insights, .measured, usage);
+    for ([_]f32{ 1200, 700 }) |w| {
+        for ([_]insights.Tab{ .machines, .usage }) |tab| {
+            state.insights.active_tab = tab;
+            for ([_]insights.UsageView{ .limits, .tokens, .cost }) |value| {
+                state.insights.usage_view = value;
+                fixture.draw(w, 1600);
+                // The hovered bucket prints its exact sum.
+                if (view.chart_count > 0) {
+                    const plot = view.chart_rects[0];
+                    fixture.moveTo(plot.x + plot.w - 3.0, plot.y + plot.h * 0.5);
+                    fixture.draw(w, 1600);
+                }
+            }
+        }
+        state.insights.active_tab = .machines;
+        state.insights.openMachine("bad");
+        fixture.draw(w, 1600);
+        try testing.expect(fixture.drew("Unavailable"));
+        state.insights.openAccount("a");
+        fixture.draw(w, 1600);
+        state.insights.closeDrilldown();
+    }
+}
+
+test "insights chart axis stays on its range whatever time a machine reports" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const now: i64 = 1_796_212_800_000;
+    const measured: protocol.MeasuredOverview = .{ .to_ms = std.math.maxInt(i64), .series = &.{
+        .{ .start_ms = now - std.time.ms_per_day, .provider = "claude", .tokens = 30 },
+        .{ .start_ms = std.math.maxInt(i64), .provider = "codex", .tokens = 10 },
+        .{ .start_ms = std.math.minInt(i64), .provider = "codex", .tokens = 5 },
+    } };
+    const buckets = buildBuckets(arena_state.allocator(), &measured, now, .d7, .tokens).?;
+    try testing.expectEqual(@as(usize, 8), buckets.values.len);
+    try testing.expectEqual(widgets.bucketIndex(now, .d7), buckets.first + 7);
+    try testing.expectEqual(@as(f64, 30.0), buckets.values[6][1]);
+    try testing.expectEqual(@as(f64, 10.0), buckets.values[7][0]);
+    const all = buildBuckets(arena_state.allocator(), &measured, now, .all, .tokens).?;
+    try testing.expectEqual(MAX_BUCKETS, all.values.len);
 }

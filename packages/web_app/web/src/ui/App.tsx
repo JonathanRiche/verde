@@ -18,7 +18,7 @@ import { CompanionMainArea } from './CompanionMain'
 import { companion } from '../lib/companion_state'
 import { NeedsYouButton, NeedsYouCue } from './NeedsYou'
 import { InsightsView } from './Insights'
-import { insights } from '../lib/insights'
+import { insights, shouldPassTabThroughForInsights } from '../lib/insights'
 import { PrefixBar } from './PrefixBar'
 import { PaneActionsButton, Sidebar } from './Sidebar'
 import { WorkspaceCanvas } from './WorkspaceCanvas'
@@ -33,6 +33,7 @@ export function App() {
     store.start()
     const onKey = (event: KeyboardEvent) => {
       if (event.defaultPrevented || desktopViewerOpen()) return
+      if (shouldPassTabThroughForInsights(event, insights.isOpen(), Boolean(store.prefixMode()))) return
       if (chatFindKey(event)) {
         const target = event.target instanceof Element ? event.target : null
         const overlay = store.drawerOpen() || store.paletteOpen() || store.prefixMode() ||

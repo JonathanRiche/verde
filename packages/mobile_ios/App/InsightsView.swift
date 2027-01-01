@@ -349,26 +349,26 @@ private struct MachineCard: View {
 
         ResourceMeterRow(
             label: "CPU",
-            valueText: cpuPct.map { "\(Int($0.rounded()))%" } ?? "Unavailable",
-            fraction: cpuPct.map { min(max($0 / 100.0, 0.0), 1.0) },
+            valueText: formatCpuPercent(cpuPct),
+            fraction: normalizedFraction(cpuPct),
             alert: isCpuAlert(cpuPct)
         )
         ResourceMeterRow(
             label: "Memory",
             valueText: mem.map { formatMemoryRatio($0) } ?? "Unavailable",
-            fraction: memPct.map { min(max($0 / 100.0, 0.0), 1.0) },
+            fraction: normalizedFraction(memPct),
             alert: isMemoryAlert(mem)
         )
         ResourceMeterRow(
             label: primaryDisk?.label ?? "Disk",
             valueText: primaryDisk.map { "\(formatBytes($0.available_bytes)) free" } ?? "Unavailable",
-            fraction: diskUsedPct.map { min(max($0 / 100.0, 0.0), 1.0) },
+            fraction: normalizedFraction(diskUsedPct),
             alert: isDiskAlert(primaryDisk)
         )
     }
 
     private func agentsFooter(_ metrics: InsightsHostMetrics) -> some View {
-        let activeCount = UInt64(metrics.agents.working) + UInt64(metrics.agents.waiting)
+        let activeCount = activeAgentsCount(metrics.agents)
         let badgeBg = activeCount > 0 ? VerdeTheme.accent.opacity(0.16) : VerdeTheme.alternate
         let badgeFg = activeCount > 0 ? VerdeTheme.accent : VerdeTheme.muted
         let fetched = host.view?.metrics_fetched_at_ms ?? 0
@@ -486,7 +486,7 @@ struct MachineDrilldownView: View {
                             DetailLine(label: "Verde", value: metrics.server_version)
                         }
                         if let cpu = metrics.cpu {
-                            DetailLine(label: "CPU", value: "\(Int(cpu.used_percent.rounded()))% across \(cpu.cores) cores")
+                            DetailLine(label: "CPU", value: formatCpuDetail(cpu))
                         }
                         if let memory = metrics.memory {
                             DetailLine(label: "Memory", value: formatMemoryRatio(memory, detail: true))
@@ -1115,8 +1115,9 @@ private struct TokensSectionContent: View {
             .background(VerdeTheme.panel, in: RoundedRectangle(cornerRadius: 12))
             .overlay(RoundedRectangle(cornerRadius: 12).stroke(VerdeTheme.border))
 
-            if !measured.series.isEmpty {
-                SeriesBarsCard(series: measured.series, costMode: false)
+            if let tokensChart = buildSeriesChart(measured.series, metric: .tokens) {
+                SeriesBarsCard(chart: tokensChart)
+                    .accessibilityIdentifier("insights-tokens-series")
             }
 
             if !measured.by_provider.isEmpty {
@@ -1212,8 +1213,13 @@ private struct CostSectionContent: View {
             .overlay(RoundedRectangle(cornerRadius: 12).stroke(VerdeTheme.border))
             .accessibilityIdentifier("insights-cost-summary")
 
-            if measured.series.contains(where: { $0.cost_estimated_micros > 0 || $0.cost_reported_micros > 0 }) {
-                SeriesBarsCard(series: measured.series, costMode: true)
+            if let reportedChart = buildSeriesChart(measured.series, metric: .reportedCost) {
+                SeriesBarsCard(chart: reportedChart)
+                    .accessibilityIdentifier("insights-cost-series-reported")
+            }
+            if let estimatedChart = buildSeriesChart(measured.series, metric: .estimatedCost) {
+                SeriesBarsCard(chart: estimatedChart)
+                    .accessibilityIdentifier("insights-cost-series-estimated")
             }
 
             if !measured.by_provider.isEmpty {
@@ -1264,74 +1270,54 @@ private struct CostSectionContent: View {
 // MARK: - Shared visual blocks
 
 private struct SeriesBarsCard: View {
-    let series: [InsightsUsageSeriesPoint]
-    let costMode: Bool
+    let chart: SeriesChartModel
 
     var body: some View {
-        let providers = Array(Set(series.map(\.provider))).sorted()
-        let grouped = Dictionary(grouping: series, by: \.start_ms)
-        let sortedKeys = grouped.keys.sorted()
-        let maxValue = sortedKeys.compactMap { key -> Double? in
-            let pts = grouped[key] ?? []
-            return pts.reduce(0.0) { acc, pt in acc + pointValue(pt) }
-        }.max() ?? 0.0
+        let palette: [Color] = [VerdeTheme.accent, VerdeTheme.warning, VerdeTheme.heading1, VerdeTheme.diffAdd, VerdeTheme.subtle]
+        let colorFor: (String) -> Color = { provider in
+            let idx = chart.providers.firstIndex(of: provider) ?? 0
+            return palette[idx % palette.count]
+        }
 
-        if maxValue > 0 {
-            let palette: [Color] = [VerdeTheme.accent, VerdeTheme.warning, VerdeTheme.heading1, VerdeTheme.diffAdd, VerdeTheme.subtle]
-            let colorFor: (String) -> Color = { provider in
-                let idx = providers.firstIndex(of: provider) ?? 0
-                return palette[idx % palette.count]
-            }
+        VStack(alignment: .leading, spacing: 10) {
+            Text(chart.metric.title)
+                .font(VerdeTheme.ui(14, bold: true))
+                .accessibilityAddTraits(.isHeader)
 
-            VStack(alignment: .leading, spacing: 10) {
-                Text(costMode ? "Cost over time" : "Tokens over time")
-                    .font(VerdeTheme.ui(14, bold: true))
-                    .accessibilityAddTraits(.isHeader)
-
-                HStack(alignment: .bottom, spacing: 4) {
-                    ForEach(sortedKeys, id: \.self) { key in
-                        let pts = (grouped[key] ?? []).sorted { $0.provider < $1.provider }
-                        VStack(spacing: 0) {
-                            Spacer(minLength: 0)
-                            ForEach(Array(pts.enumerated()), id: \.offset) { _, pt in
-                                let fraction = min(max(pointValue(pt) / maxValue, 0.0), 1.0)
-                                if fraction > 0.01 {
-                                    Rectangle()
-                                        .fill(colorFor(pt.provider))
-                                        .frame(height: max(2, CGFloat(fraction) * 72))
-                                }
+            HStack(alignment: .bottom, spacing: 4) {
+                ForEach(chart.buckets) { bucket in
+                    VStack(spacing: 0) {
+                        Spacer(minLength: 0)
+                        ForEach(bucket.segments) { segment in
+                            if segment.fraction > 0.01 {
+                                Rectangle()
+                                    .fill(colorFor(segment.provider))
+                                    .frame(height: max(2, CGFloat(segment.fraction) * 72))
                             }
                         }
-                        .frame(maxWidth: .infinity, maxHeight: 72)
                     }
+                    .frame(maxWidth: .infinity, maxHeight: 72)
                 }
-                .frame(height: 72)
-                .accessibilityHidden(true)
+            }
+            .frame(height: 72)
+            .accessibilityHidden(true)
 
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 12) {
-                        ForEach(providers, id: \.self) { provider in
-                            HStack(spacing: 5) {
-                                Circle().fill(colorFor(provider)).frame(width: 8, height: 8).accessibilityHidden(true)
-                                Text(provider).font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.muted)
-                            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 12) {
+                    ForEach(chart.providers, id: \.self) { provider in
+                        HStack(spacing: 5) {
+                            Circle().fill(colorFor(provider)).frame(width: 8, height: 8).accessibilityHidden(true)
+                            Text(provider).font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.muted)
                         }
                     }
                 }
             }
-            .padding(14)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(VerdeTheme.panel, in: RoundedRectangle(cornerRadius: 12))
-            .overlay(RoundedRectangle(cornerRadius: 12).stroke(VerdeTheme.border))
-            .accessibilityElement(children: .combine)
         }
-    }
-
-    private func pointValue(_ pt: InsightsUsageSeriesPoint) -> Double {
-        if costMode {
-            return Double(max(0, pt.cost_estimated_micros) + max(0, pt.cost_reported_micros))
-        }
-        return Double(pt.tokens)
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(VerdeTheme.panel, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(VerdeTheme.border))
+        .accessibilityElement(children: .combine)
     }
 }
 

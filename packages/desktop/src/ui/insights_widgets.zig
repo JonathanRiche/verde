@@ -87,7 +87,7 @@ pub fn resetText(buf: []u8, window: UsageWindow, now_ms: i64) []const u8 {
     if (at <= now_ms) return "Reset due · refresh";
     var left_buf: [32]u8 = undefined;
     var time_buf: [32]u8 = undefined;
-    return std.fmt.bufPrint(buf, "Resets in {s} · {s}", .{ durationText(&left_buf, at - now_ms), dayTime(&time_buf, now_ms, at) }) catch "";
+    return std.fmt.bufPrint(buf, "Resets in {s} · {s}", .{ durationText(&left_buf, at -| now_ms), dayTime(&time_buf, now_ms, at) }) catch "";
 }
 
 pub const BarGeometry = struct {
@@ -151,13 +151,20 @@ pub fn paletteColor(value: [4]f32) palette.Color {
 
 // ---- machines -----------------------------------------------------------------
 
-pub fn cpuBusy(cpu: protocol.CpuMetrics) bool {
-    return cpu.used_percent / 100.0 >= BUSY_THRESHOLD;
+/// CPU use from 0 to 100, or null when the machine sent no usable number.
+pub fn cpuPercent(cpu: protocol.CpuMetrics) ?f64 {
+    if (!std.math.isFinite(cpu.used_percent)) return null;
+    return std.math.clamp(cpu.used_percent, 0.0, 100.0);
 }
 
+pub fn cpuBusy(cpu: protocol.CpuMetrics) bool {
+    return (cpuPercent(cpu) orelse return false) / 100.0 >= BUSY_THRESHOLD;
+}
+
+/// 0 to 1, also when a machine reports a part larger than its whole.
 pub fn share(part: u64, whole: u64) f64 {
     if (whole == 0) return 0.0;
-    return @as(f64, @floatFromInt(part)) / @as(f64, @floatFromInt(whole));
+    return @min(@as(f64, @floatFromInt(part)) / @as(f64, @floatFromInt(whole)), 1.0);
 }
 
 pub fn memoryBusy(memory: protocol.MemoryMetrics) bool {
@@ -196,7 +203,7 @@ pub fn agentsText(buf: []u8, agents: protocol.AgentCounts) []const u8 {
         return if (agents.terminal_known) "No agents running" else "No chats running";
     }
     var writer: std.Io.Writer = .fixed(buf);
-    if (!agents.terminal_known and agents.working + agents.waiting > 0) writer.writeAll("at least ") catch {};
+    if (!agents.terminal_known and agents.working +| agents.waiting > 0) writer.writeAll("at least ") catch {};
     var sep: []const u8 = "";
     inline for (.{ .{ agents.working, "working" }, .{ agents.waiting, "waiting" }, .{ agents.queued, "queued" } }) |part| {
         if (part[0] > 0) {
@@ -292,7 +299,7 @@ const MINUTE = std.time.ms_per_min;
 
 /// "3 h 12 m", "2 d 4 h", "5 m"; rounded up to the minute.
 pub fn durationText(buf: []u8, ms: i64) []const u8 {
-    const minutes = @divFloor(@max(ms, 0) + MINUTE - 1, MINUTE);
+    const minutes = @divFloor(@max(ms, 0) +| (MINUTE - 1), MINUTE);
     const days = @divFloor(minutes, 24 * 60);
     const hours = @divFloor(@mod(minutes, 24 * 60), 60);
     const mins = @mod(minutes, 60);
@@ -303,7 +310,7 @@ pub fn durationText(buf: []u8, ms: i64) []const u8 {
 
 /// "just now", "4 m ago", "2 h ago", "3 d ago".
 pub fn ageText(buf: []u8, now_ms: i64, then_ms: i64) []const u8 {
-    const minutes = @divFloor(@max(now_ms - then_ms, 0), MINUTE);
+    const minutes = @divFloor(@max(now_ms -| then_ms, 0), MINUTE);
     if (minutes < 1) return "just now";
     if (minutes < 60) return std.fmt.bufPrint(buf, "{d} m ago", .{minutes}) catch "";
     if (minutes < 24 * 60) return std.fmt.bufPrint(buf, "{d} h ago", .{@divFloor(minutes, 60)}) catch "";
@@ -315,9 +322,13 @@ const MONTHS = [_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "
 
 const Stamp = struct { local_day: i64, weekday: usize, day: u32, month: usize, year: u32, hour: u8, minute: u8 };
 
-/// Wall-clock parts `offset_min` ahead of UTC.
+/// 9999-12-31 23:59:59 UTC, the last second the calendar conversion takes.
+const MAX_EPOCH_S: i64 = 253_402_300_799;
+
+/// Wall-clock parts `offset_min` ahead of UTC. Times come from other machines,
+/// so anything outside 1970 to 9999 lands on the nearer end.
 fn stampAt(ms: i64, offset_min: i32) Stamp {
-    const local_s = @max(@divFloor(ms, std.time.ms_per_s) + @as(i64, offset_min) * 60, 0);
+    const local_s = std.math.clamp(@divFloor(ms, std.time.ms_per_s) + @as(i64, offset_min) * 60, 0, MAX_EPOCH_S);
     const epoch: std.time.epoch.EpochSeconds = .{ .secs = @intCast(local_s) };
     const day = epoch.getEpochDay();
     const year_day = day.calculateYearDay();
@@ -336,7 +347,8 @@ fn stampAt(ms: i64, offset_min: i32) Stamp {
 }
 
 fn stamp(ms: i64) Stamp {
-    return stampAt(ms, insights.offsetMinutes(ms));
+    const in_range = std.math.clamp(ms, 0, MAX_EPOCH_S * std.time.ms_per_s);
+    return stampAt(in_range, insights.offsetMinutes(in_range));
 }
 
 /// "18:40"
@@ -463,6 +475,56 @@ pub fn slotColor(slot: usize) [4]f32 {
 
 const testing = std.testing;
 const HOUR = 60 * MINUTE;
+
+test "insights text survives any time a machine can send" {
+    var buf: [192]u8 = undefined;
+    const now: i64 = 1_796_230_800_000;
+    const extremes = [_]i64{ std.math.minInt(i64), -1, 0, MAX_EPOCH_S * 1000, MAX_EPOCH_S * 1000 + 1, std.math.maxInt(i64) };
+    for (extremes) |at| {
+        for ([_]i64{ now, std.math.minInt(i64), std.math.maxInt(i64) }) |then| {
+            _ = dayTime(&buf, then, at);
+            _ = ageText(&buf, then, at);
+            _ = sinceText(&buf, then, at);
+            _ = resetGroup(then, at);
+            const window: UsageWindow = .{ .id = "w", .label = "W", .used_percent = 40, .resets_at_ms = at, .window_minutes = std.math.maxInt(i64) };
+            _ = resetText(&buf, window, then);
+            _ = paceText(&buf, window, then);
+            _ = barGeometry(.{ .x = 0, .y = 0, .w = 100, .h = 6 }, window, then);
+        }
+        _ = clockText(&buf, at);
+        _ = weekdayTime(&buf, at);
+        _ = durationText(&buf, at);
+        for ([_]insights.Range{ .h24, .d7, .d30, .all }) |range| _ = bucketLabel(&buf, bucketIndex(at, range), range);
+        _ = hostStateText(&buf, HostState.offline, at, at, now);
+        _ = hostStateText(&buf, HostState.unresponsive, at, at, now);
+    }
+    try testing.expectEqual(@as(u32, 9999), stampAt(std.math.maxInt(i64), 24 * 60).year);
+    try testing.expectEqual(@as(i64, 0), stampAt(std.math.minInt(i64), 0).local_day);
+}
+
+test "insights text survives extreme counts and readings that are not numbers" {
+    var buf: [192]u8 = undefined;
+    const max = std.math.maxInt(u32);
+    try testing.expectEqualStrings("at least 4294967295 working · 4294967295 waiting · 4294967295 queued", agentsText(&buf, .{ .working = max, .waiting = max, .queued = max, .terminal_known = false }));
+
+    for ([_]f64{ std.math.nan(f64), std.math.inf(f64), -std.math.inf(f64) }) |bad| {
+        try testing.expect(cpuPercent(.{ .used_percent = bad, .cores = 1 }) == null);
+        try testing.expect(!cpuBusy(.{ .used_percent = bad, .cores = 1 }));
+        const window: UsageWindow = .{ .id = "w", .label = "W", .used_percent = bad, .resets_at_ms = 2 * HOUR, .window_minutes = 300 };
+        try testing.expectEqualStrings("Unknown", leftText(&buf, window, HOUR));
+        try testing.expect(barGeometry(.{ .x = 0, .y = 0, .w = 100, .h = 6 }, window, HOUR).fill == null);
+        try testing.expect(fillRect(.{ .x = 0, .y = 0, .w = 100, .h = 6 }, bad) == null);
+    }
+    try testing.expectEqual(@as(?f64, 100.0), cpuPercent(.{ .used_percent = 1e300, .cores = 1 }));
+    try testing.expectEqual(@as(?f64, 0.0), cpuPercent(.{ .used_percent = -5, .cores = 1 }));
+
+    const most = std.math.maxInt(u64);
+    try testing.expectEqual(@as(f64, 1.0), share(most, 1));
+    try testing.expect(bytesText(&buf, most).len > 0);
+    try testing.expect(tokensText(&buf, most).len > 0);
+    try testing.expect(moneyText(&buf, std.math.minInt(i64), "USD").len > 0);
+    try testing.expect(moneyText(&buf, std.math.maxInt(i64), "USD").len > 0);
+}
 
 fn fiveHour(used: ?f64, now_ms: i64, left_ms: i64) UsageWindow {
     return .{ .id = "five_hour", .label = "5-hour", .used_percent = used, .resets_at_ms = now_ms + left_ms, .window_minutes = 300 };

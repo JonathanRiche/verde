@@ -720,6 +720,18 @@ pub const Client = struct {
             return;
         }
         if (std.mem.eql(u8, kind, "interrupted")) {
+            // Stop SIGKILLs Claude before it saves its cumulative session totals;
+            // tell the usage ledger so the prior saved baseline isn't overwritten.
+            if (stream_request) |request| {
+                if (request.on_usage) |on_usage| {
+                    on_usage(request.stream_context, .{
+                        .mode = .session_total,
+                        .key = "claude:unsaved;unsaved=1",
+                        .model = "",
+                        .cost_basis = .unavailable,
+                    });
+                }
+            }
             // The turn's commands have ended. SIGKILL, because Claude Code
             // ends its background commands too when it exits by itself.
             child.forceTerminateTree();
@@ -1269,12 +1281,20 @@ fn emitBridgeUsageEvent(root: std.json.Value, request: provider_types.SendPrompt
             if (entry != .object) continue;
             const model_name = getOptionalObjectString(entry, "model") orelse "";
             if (count == 1 and model_name.len > 0) single_model_name = model_name;
-            const model_cost = getOptionalUsdMicros(entry, "cost_usd") orelse
-                (if (count == 1) total_cost_micros else null);
-            const eff_basis: headless_provider_types.TurnCostBasis = if (cost_basis == .unavailable or model_cost == null or model_cost.? <= 0)
-                .unavailable
+            const model_basis = if (getOptionalObjectString(entry, "cost_basis")) |raw_b|
+                parseCostBasis(raw_b)
             else
                 cost_basis;
+            const raw_entry_cost = getOptionalUsdMicros(entry, "cost_usd");
+            // Never fall back to total_cost_usd when the model's costBasis is unknown/unavailable.
+            const model_cost = raw_entry_cost orelse
+                (if (count == 1 and model_basis != .unavailable) total_cost_micros else null);
+            const eff_basis: headless_provider_types.TurnCostBasis = if (model_basis == .unavailable or model_cost == null or model_cost.? <= 0)
+                .unavailable
+            else
+                model_basis;
+            // Preserve raw `model_cost` for cumulative baseline tracking even when
+            // `eff_basis` is `.unavailable` (the ledger writes null cost to turn_usage).
             on_usage(request.stream_context, .{
                 .mode = .session_total,
                 .key = key,
@@ -1283,7 +1303,7 @@ fn emitBridgeUsageEvent(root: std.json.Value, request: provider_types.SendPrompt
                 .output = getOptionalNonNegInt(entry, "output_tokens"),
                 .cache_read = getOptionalNonNegInt(entry, "cache_read_tokens"),
                 .cache_write = getOptionalNonNegInt(entry, "cache_write_tokens"),
-                .cost_micros = if (eff_basis == .unavailable) null else model_cost,
+                .cost_micros = model_cost,
                 .currency = "USD",
                 .cost_basis = eff_basis,
                 .coverage = .all_models,

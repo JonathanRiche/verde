@@ -1,4 +1,6 @@
+import { readFileSync } from 'node:fs'
 import { describe, expect, test } from 'bun:test'
+import { JSDOM } from 'jsdom'
 
 import { INSIGHTS_COMMANDS } from './commands.ts'
 import {
@@ -17,10 +19,14 @@ import {
   computeWindowPresentation,
   createInsightsController,
   groupResetsAgenda,
+  handleInsightsEscape,
   hostStateText,
   loadInsightsFilters,
   meterTone,
+  resolveMachineFilterOptions,
   saveInsightsFilters,
+  shouldPassTabThroughForInsights,
+  shouldShowMachineFilter,
   splitCostAmounts,
   sumUsageTotals,
 } from './insights.ts'
@@ -869,5 +875,430 @@ describe('polling lifecycle and zero polling when hidden', () => {
 describe('insights command palette entries', () => {
   test('exposes app.machines and app.usage palette commands', () => {
     expect(INSIGHTS_COMMANDS.map((c) => c.id)).toEqual(['app.machines', 'app.usage'])
+  })
+})
+
+describe('audit regression tests (P1 #8 - #13 & P2)', () => {
+  test('P1 #8: capture-phase Escape closes drilldown first, then Insights page, beating bubble handlers and yielding to overlays/prefix', () => {
+    const dom = new JSDOM('<!doctype html><html><body><button id="btn">x</button></body></html>')
+    const { window } = dom
+    const events = []
+    let blocked = false
+    let hasDrilldown = true
+
+    // Simulate App.tsx's earlier bubble-phase listener that calls preventDefault() on Escape.
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        events.push('app-bubble')
+      }
+    })
+
+    // Simulate Insights.tsx's capture-phase Escape listener.
+    window.addEventListener(
+      'keydown',
+      (e) => {
+        handleInsightsEscape(e, {
+          blocked,
+          hasDrilldown,
+          closeDrilldown: () => {
+            hasDrilldown = false
+            events.push('close-drilldown')
+          },
+          closePage: () => {
+            events.push('close-page')
+          },
+        })
+      },
+      true,
+    )
+
+    const target = window.document.getElementById('btn')
+
+    // When an overlay/menu/prefix is active, Insights yields Escape.
+    blocked = true
+    target.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    expect(events).toEqual(['app-bubble'])
+    expect(hasDrilldown).toBe(true)
+
+    // Unblocked: first Escape closes drilldown and stops propagation before App bubble runs.
+    blocked = false
+    events.length = 0
+    target.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    expect(events).toEqual(['close-drilldown'])
+    expect(hasDrilldown).toBe(false)
+
+    // Second Escape closes the Insights page itself.
+    events.length = 0
+    target.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    expect(events).toEqual(['close-page'])
+  })
+
+  test('P1 #9: plain Tab and Shift+Tab pass through natively while Insights is open and prefix mode is off', () => {
+    const plainTab = { key: 'Tab', ctrlKey: false, metaKey: false, altKey: false, shiftKey: false }
+    const shiftTab = { key: 'Tab', ctrlKey: false, metaKey: false, altKey: false, shiftKey: true }
+    const ctrlTab = { key: 'Tab', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false }
+
+    expect(shouldPassTabThroughForInsights(plainTab, true, false)).toBe(true)
+    expect(shouldPassTabThroughForInsights(shiftTab, true, false)).toBe(true)
+    expect(shouldPassTabThroughForInsights(ctrlTab, true, false)).toBe(false)
+    expect(shouldPassTabThroughForInsights(plainTab, true, true)).toBe(false)
+    expect(shouldPassTabThroughForInsights(plainTab, false, false)).toBe(false)
+  })
+
+  test('P1 #10: Insights lists use <Index>, drilldown drops keyed, and drilldown focuses only on mount', () => {
+    const insightsSrc = readFileSync(new URL('../ui/Insights.tsx', import.meta.url), 'utf8')
+    const partsSrc = readFileSync(new URL('../ui/InsightsParts.tsx', import.meta.url), 'utf8')
+
+    expect(insightsSrc).toContain('<Index each={hosts()}>')
+    expect(insightsSrc).toContain('<Index each={usageData()!.limits}>')
+    expect(insightsSrc).toContain('<Show when={selectedMachine()}>')
+    expect(insightsSrc).not.toContain('<Show when={selectedMachine()} keyed>')
+
+    expect(partsSrc).toContain('<Index each={props.byProvider}>')
+    expect(partsSrc).toContain('<Index each={models()}>')
+    expect(partsSrc).toContain('<Index each={props.account.windows}>')
+    expect(partsSrc).toContain('onMount(() => {')
+    expect(partsSrc).not.toContain('createEffect(() => {\n    props.row')
+  })
+
+  test('P1 #11: Machine filter stays visible and preserves active selection when only one machine remains', () => {
+    const options = resolveMachineFilterOptions(
+      [{ runtime_id: 'rt-local', label: 'workstation' }],
+      [],
+      'rt-studio',
+    )
+    expect(options).toEqual([
+      { id: 'rt-local', label: 'workstation' },
+      { id: 'rt-studio', label: 'rt-studio' },
+    ])
+
+    // Even when a single machine exists in paired/legacy/fleet mode, an active machine filter keeps the select visible.
+    expect(shouldShowMachineFilter('owner_fleet', 1, 'rt-studio')).toBe(true)
+    expect(shouldShowMachineFilter('paired_single', 1, 'rt-studio')).toBe(true)
+    expect(shouldShowMachineFilter('owner_fleet', 1, '')).toBe(false)
+    expect(shouldShowMachineFilter('owner_fleet', 2, '')).toBe(true)
+  })
+
+  test('P1 #12: changing range does not cancel in-flight limits, merges host status per part, clears mismatched range data, and surfaces reload errors', async () => {
+    let nowVal = 1_700_000_000_000
+    const timers = createFakeTimers()
+    let resolveLimitsInitial
+    let fail30d = false
+
+    const emptyTotalsObj = {
+      turns: 0,
+      turns_measured: 0,
+      turns_partial: 0,
+      turns_with_cost: 0,
+      input: 0,
+      output: 0,
+      cache_read: 0,
+      cache_write: 0,
+      reasoning: 0,
+      cost: [],
+    }
+
+    const rpc = async (method, params) => {
+      if (method === 'core.capabilities') {
+        return {
+          result: {
+            runtime_id: 'rt-1',
+            runtime_capabilities: [CAP_FLEET_OVERVIEW, CAP_HOST_METRICS, CAP_USAGE_SUMMARY, CAP_PROVIDERS_USAGE],
+          },
+        }
+      }
+      if (method === 'machines.overview') {
+        return { result: { generated_at_ms: nowVal, hosts: [{ runtime_id: 'rt-1', label: 'workstation', local: true, state: 'ok', pending: false }] } }
+      }
+      if (method === 'usage.overview') {
+        if (params.parts === 'both') {
+          return new Promise((resolve) => {
+            resolveLimitsInitial = () =>
+              resolve({
+                result: {
+                  generated_at_ms: nowVal,
+                  range: params.range,
+                  hosts: [
+                    {
+                      runtime_id: 'rt-1',
+                      label: 'workstation',
+                      local: true,
+                      limits_state: 'ok',
+                      measured_state: 'ok',
+                    },
+                  ],
+                  limits: [
+                    {
+                      account_id: 'codex-1',
+                      provider: 'codex',
+                      label: 'Codex',
+                      status: 'ok',
+                      plan: 'Plus',
+                      windows: [],
+                      fetched_at_ms: nowVal,
+                      stale: false,
+                      shared_uncertain: false,
+                      machines: ['rt-1'],
+                      machine_labels: ['workstation'],
+                    },
+                  ],
+                  measured: {
+                    since_ms: nowVal - 86_400_000,
+                    to_ms: nowVal,
+                    hosts_reporting: 1,
+                    hosts_total: 1,
+                    totals: { ...emptyTotalsObj, turns: 7, turns_measured: 7, input: 7000 },
+                    by_provider: [],
+                    by_model: [],
+                    by_machine: [],
+                    series: [],
+                  },
+                },
+              })
+          })
+        }
+        if (params.parts === 'measured' && params.range === '30d') {
+          if (fail30d) {
+            return { ok: false, error: { code: 'timeout', message: '30d query timed out' } }
+          }
+          return {
+            result: {
+              generated_at_ms: nowVal + 100,
+              range: '30d',
+              hosts: [
+                {
+                  runtime_id: 'rt-1',
+                  label: 'workstation',
+                  local: true,
+                  limits_state: 'needs_update', // should NOT overwrite limits_state when parts === 'measured'
+                  measured_state: 'ok',
+                },
+              ],
+              limits: [], // empty because parts === 'measured'
+              measured: {
+                since_ms: nowVal - 30 * 86_400_000,
+                to_ms: nowVal + 100,
+                hosts_reporting: 1,
+                hosts_total: 1,
+                totals: { ...emptyTotalsObj, turns: 30, turns_measured: 30, input: 30_000 },
+                by_provider: [],
+                by_model: [],
+                by_machine: [],
+                series: [],
+              },
+            },
+          }
+        }
+      }
+      return { result: {} }
+    }
+
+    const ctrl = createInsightsController({
+      rpc,
+      now: () => nowVal,
+      storage: createMemoryStorage(),
+      isDocumentVisible: () => true,
+      setIntervalFn: timers.setIntervalFn,
+      clearIntervalFn: timers.clearIntervalFn,
+    })
+
+    // 1. Open starts parts: 'both' (7d) which stays in flight while user switches to 30d.
+    ctrl.open('usage')
+    await flush()
+    ctrl.updateFilters({ view: 'tokens', range: '30d' })
+    await flush()
+
+    // Now the earlier 'both' response finishes: limits MUST commit, stale 7d measured MUST NOT overwrite 30d!
+    resolveLimitsInitial()
+    await flush()
+    expect(ctrl.usage()?.limits).toHaveLength(1)
+    expect(ctrl.usage()?.limits[0].account_id).toBe('codex-1')
+    expect(ctrl.usage()?.measured.totals.input).toBe(30_000)
+    expect(ctrl.measuredReady()).toBe(true)
+    expect(ctrl.usage()?.hosts[0].limits_state).toBe('ok')
+
+    // 2. Switching range again when the reload FAILS must clear old totals and surface the error while preserving limits.
+    fail30d = true
+    ctrl.updateFilters({ range: '24h' })
+    expect(ctrl.measuredReady()).toBe(false)
+    expect(ctrl.usage()?.measured.totals.turns).toBe(0)
+    expect(ctrl.usage()?.limits).toHaveLength(1)
+
+    ctrl.updateFilters({ range: '30d' })
+    await flush()
+    expect(ctrl.measuredReady()).toBe(false)
+    expect(ctrl.usage()?.measured.totals.turns).toBe(0)
+    expect(ctrl.measuredError()).toBe('30d query timed out')
+    expect(ctrl.usageError()).toBe('30d query timed out')
+    expect(ctrl.usage()?.limits).toHaveLength(1)
+
+    ctrl.close()
+  })
+
+  test('P1 #13: transient core.capabilities failure does not lock into legacy_single and recovers fleet overview on next read', async () => {
+    let failCaps = true
+    const nowVal = 1_700_000_000_000
+    const timers = createFakeTimers()
+
+    const rpc = async (method) => {
+      if (method === 'core.capabilities') {
+        if (failCaps) throw new Error('temporary gateway disconnect')
+        return {
+          result: {
+            runtime_id: 'rt-local',
+            runtime_capabilities: [CAP_FLEET_OVERVIEW, CAP_HOST_METRICS, CAP_USAGE_SUMMARY, CAP_PROVIDERS_USAGE],
+          },
+        }
+      }
+      if (method === 'machines.overview') {
+        return {
+          result: {
+            generated_at_ms: nowVal,
+            hosts: [
+              { runtime_id: 'rt-local', label: 'workstation', local: true, state: 'ok', pending: false },
+              { runtime_id: 'rt-studio', label: 'studio', local: false, state: 'ok', pending: false },
+            ],
+          },
+        }
+      }
+      if (method === 'usage.overview') {
+        return {
+          result: {
+            generated_at_ms: nowVal,
+            range: '7d',
+            hosts: [],
+            limits: [],
+            measured: {
+              since_ms: nowVal,
+              to_ms: nowVal,
+              hosts_reporting: 2,
+              hosts_total: 2,
+              totals: { turns: 0, turns_measured: 0, turns_partial: 0, turns_with_cost: 0, input: 0, output: 0, cache_read: 0, cache_write: 0, reasoning: 0, cost: [] },
+              by_provider: [],
+              by_model: [],
+              by_machine: [],
+              series: [],
+            },
+          },
+        }
+      }
+      throw new Error(`unexpected method ${method}`)
+    }
+
+    const ctrl = createInsightsController({
+      rpc,
+      now: () => nowVal,
+      storage: createMemoryStorage(),
+      isDocumentVisible: () => true,
+      setIntervalFn: timers.setIntervalFn,
+      clearIntervalFn: timers.clearIntervalFn,
+    })
+
+    ctrl.open('machines')
+    await flush()
+    await flush()
+
+    // Failed capability read must NOT lock into legacy_single or claim loaded.
+    expect(ctrl.mode()).toBe('unknown')
+    expect(ctrl.capabilities().loaded).toBe(false)
+    expect(ctrl.singleHostCaption()).toBeNull()
+    expect(ctrl.machinesError()).toContain('temporary gateway disconnect')
+
+    // Next load succeeds with fleet.overview.v1 and shows all fleet machines!
+    failCaps = false
+    await ctrl.refreshAll(true)
+    expect(ctrl.mode()).toBe('owner_fleet')
+    expect(ctrl.capabilities().loaded).toBe(true)
+    expect(ctrl.machines()?.hosts.map((h) => h.label)).toEqual(['workstation', 'studio'])
+    expect(ctrl.machinesError()).toBeNull()
+
+    ctrl.close()
+  })
+
+  test('P2: closing Insights cancels an in-flight delayed wait_ms: 8000 request cleanly', async () => {
+    const nowVal = 1_700_000_000_000
+    const timers = createFakeTimers()
+    const signals = []
+    let resolveDelayedMachines
+
+    const rpc = async (method, params, options) => {
+      if (method === 'core.capabilities') {
+        return {
+          result: {
+            runtime_id: 'rt-1',
+            runtime_capabilities: [CAP_FLEET_OVERVIEW, CAP_HOST_METRICS, CAP_USAGE_SUMMARY, CAP_PROVIDERS_USAGE],
+          },
+        }
+      }
+      if (method === 'machines.overview') {
+        if (params.wait_ms === 0) {
+          return {
+            result: {
+              generated_at_ms: nowVal,
+              hosts: [{ runtime_id: 'rt-1', label: 'studio', local: false, state: 'connecting', pending: true }],
+            },
+          }
+        }
+        signals.push(options?.signal)
+        return new Promise((resolve) => {
+          resolveDelayedMachines = () =>
+            resolve({
+              result: {
+                generated_at_ms: nowVal + 5000,
+                hosts: [{ runtime_id: 'rt-1', label: 'studio', local: false, state: 'ok', pending: false }],
+              },
+            })
+        })
+      }
+      if (method === 'usage.overview') {
+        return {
+          result: {
+            generated_at_ms: nowVal,
+            range: '7d',
+            hosts: [],
+            limits: [],
+            measured: {
+              since_ms: nowVal,
+              to_ms: nowVal,
+              hosts_reporting: 1,
+              hosts_total: 1,
+              totals: { turns: 0, turns_measured: 0, turns_partial: 0, turns_with_cost: 0, input: 0, output: 0, cache_read: 0, cache_write: 0, reasoning: 0, cost: [] },
+              by_provider: [],
+              by_model: [],
+              by_machine: [],
+              series: [],
+            },
+          },
+        }
+      }
+      return { result: {} }
+    }
+
+    const ctrl = createInsightsController({
+      rpc,
+      now: () => nowVal,
+      storage: createMemoryStorage(),
+      isDocumentVisible: () => true,
+      setIntervalFn: timers.setIntervalFn,
+      clearIntervalFn: timers.clearIntervalFn,
+    })
+
+    ctrl.open('machines')
+    await flush()
+    await flush()
+
+    // Delayed wait_ms: 8000 request is now in flight.
+    expect(signals).toHaveLength(1)
+    expect(signals[0]?.aborted).toBe(false)
+
+    // Closing Insights aborts its AbortSignal immediately and discards any late reply.
+    ctrl.close()
+    expect(signals[0]?.aborted).toBe(true)
+    expect(ctrl.machinesLoading()).toBe(false)
+
+    resolveDelayedMachines?.()
+    await flush()
+    expect(ctrl.machines()?.hosts[0].state).toBe('connecting')
   })
 })

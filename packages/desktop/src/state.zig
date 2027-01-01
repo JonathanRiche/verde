@@ -11388,13 +11388,6 @@ pub const AppState = struct {
         if (self.insights.open) self.closeInsights() else self.openInsights(null);
     }
 
-    /// Main-loop tick: reads run only while the page is open and this window
-    /// has the user's attention.
-    pub fn pollInsights(self: *AppState) void {
-        const visible = self.window_input_focus and !self.settings_controller.modal_visible;
-        if (self.insights.poll(self.storage.pref_path, platform_runtime.unixTimestampMs(), visible)) self.markDirty();
-    }
-
     pub fn closeSidebarContextMenu(self: *AppState) void {
         if (!self.sidebar_context_menu_open) return;
         self.sidebar_context_menu_open = false;

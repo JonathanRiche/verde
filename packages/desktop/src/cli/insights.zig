@@ -426,8 +426,19 @@ pub fn formatUsageHumanAlloc(
 
     switch (view) {
         .limits => {
+            var any_limits_pending = false;
+            for (overview.hosts) |h| {
+                if (h.limits_pending) {
+                    any_limits_pending = true;
+                    break;
+                }
+            }
             if (overview.limits.len == 0) {
-                try w.writeAll("No provider plan limits reported.\n");
+                if (any_limits_pending) {
+                    try w.writeAll("Still reading provider plan limits... try again in a moment.\n");
+                } else {
+                    try w.writeAll("No provider plan limits reported.\n");
+                }
             }
             for (overview.limits, 0..) |acct, idx| {
                 if (idx > 0) try w.writeByte('\n');
@@ -448,9 +459,15 @@ pub fn formatUsageHumanAlloc(
                     try w.writeAll("  Note: may be the same account as another machine.\n");
                 }
                 for (acct.windows) |win| {
-                    const left = usage_view.remainingPercent(win);
+                    const is_expired = (win.pace != null and std.mem.eql(u8, win.pace.?, insights_protocol.PaceStatus.reset_due)) or
+                        (win.resets_at_ms != null and win.resets_at_ms.? <= now_ms);
                     try w.writeAll("  ");
                     try writePadded(w, win.label, 20);
+                    if (is_expired) {
+                        try w.writeAll("reset due · refresh\n");
+                        continue;
+                    }
+                    const left = usage_view.remainingPercent(win);
                     if (left) |lp| {
                         var pbuf: [24]u8 = undefined;
                         const pstr = std.fmt.bufPrint(&pbuf, "{d:.0}% left", .{lp}) catch "n/a";
@@ -580,18 +597,23 @@ pub fn formatUsageHumanAlloc(
         },
     }
 
-    // Mention non-ok hosts explicitly so partial fleet data is never hidden.
+    // Mention non-ok or still-pending hosts explicitly so partial fleet data is never hidden.
     var saw_host_note = false;
     for (overview.hosts) |h| {
         const relevant_state = if (view == .limits) h.limits_state else h.measured_state;
         const relevant_msg = if (view == .limits) h.limits_message else h.measured_message;
-        if (!std.mem.eql(u8, relevant_state, insights_protocol.HostState.ok)) {
+        const relevant_pending = if (view == .limits) h.limits_pending else h.measured_pending;
+        if (!std.mem.eql(u8, relevant_state, insights_protocol.HostState.ok) or relevant_pending) {
             if (!saw_host_note) {
                 try w.writeAll("\nHost notes:\n");
                 saw_host_note = true;
             }
-            try w.print("  {s}: {s}", .{ h.label, relevant_state });
-            if (relevant_msg) |msg| try w.print(" — {s}", .{msg});
+            if (relevant_pending and std.mem.eql(u8, relevant_state, insights_protocol.HostState.ok)) {
+                try w.print("  {s}: still reading...", .{h.label});
+            } else {
+                try w.print("  {s}: {s}", .{ h.label, relevant_state });
+                if (relevant_msg) |msg| try w.print(" — {s}", .{msg});
+            }
             try w.writeByte('\n');
         }
     }
@@ -657,6 +679,8 @@ pub fn compactUsageMcpAlloc(
         fn minLeft(row: insights_protocol.MergedAccountLimit) f64 {
             var best: f64 = 101.0;
             for (row.windows) |w| {
+                // Skip expired windows whose percentage is no longer current.
+                if (w.pace) |p| if (std.mem.eql(u8, p, insights_protocol.PaceStatus.reset_due)) continue;
                 if (usage_view.remainingPercent(w)) |left| {
                     if (left < best) best = left;
                 }
@@ -672,6 +696,13 @@ pub fn compactUsageMcpAlloc(
     }.lessThan);
     const capped_limits = sorted_limits[0..@min(sorted_limits.len, MCP_MAX_LIMITS)];
     const capped_models = overview.measured.by_model[0..@min(overview.measured.by_model.len, MCP_MAX_MODELS)];
+
+    var limits_hosts_ok: u32 = 0;
+    var any_limits_pending = false;
+    for (overview.hosts) |h| {
+        if (std.mem.eql(u8, h.limits_state, insights_protocol.HostState.ok)) limits_hosts_ok += 1;
+        if (h.limits_pending) any_limits_pending = true;
+    }
 
     var writer: std.Io.Writer.Allocating = .init(allocator);
     defer writer.deinit();
@@ -694,24 +725,33 @@ pub fn compactUsageMcpAlloc(
     try s.write(overview.hosts);
     try s.objectField("coverage");
     try s.beginObject();
-    try s.objectField("hosts_reporting");
-    try s.write(overview.measured.hosts_reporting);
-    try s.objectField("hosts_total");
-    try s.write(overview.measured.hosts_total);
-    try s.objectField("since_ms");
-    try s.write(overview.measured.since_ms);
-    try s.objectField("turns");
-    try s.write(overview.measured.totals.turns);
-    try s.objectField("turns_measured");
-    try s.write(overview.measured.totals.turns_measured);
-    try s.objectField("turns_partial");
-    try s.write(overview.measured.totals.turns_partial);
-    try s.objectField("turns_with_cost");
-    try s.write(overview.measured.totals.turns_with_cost);
-    try s.objectField("limits_truncated");
-    try s.write(sorted_limits.len > MCP_MAX_LIMITS);
-    try s.objectField("models_truncated");
-    try s.write(overview.measured.by_model.len > MCP_MAX_MODELS);
+    if (view == .limits) {
+        try s.objectField("hosts_reporting");
+        try s.write(limits_hosts_ok);
+        try s.objectField("hosts_total");
+        try s.write(@as(u32, @intCast(overview.hosts.len)));
+        try s.objectField("limits_pending");
+        try s.write(any_limits_pending);
+        try s.objectField("limits_truncated");
+        try s.write(sorted_limits.len > MCP_MAX_LIMITS);
+    } else {
+        try s.objectField("hosts_reporting");
+        try s.write(overview.measured.hosts_reporting);
+        try s.objectField("hosts_total");
+        try s.write(overview.measured.hosts_total);
+        try s.objectField("since_ms");
+        try s.write(overview.measured.since_ms);
+        try s.objectField("turns");
+        try s.write(overview.measured.totals.turns);
+        try s.objectField("turns_measured");
+        try s.write(overview.measured.totals.turns_measured);
+        try s.objectField("turns_partial");
+        try s.write(overview.measured.totals.turns_partial);
+        try s.objectField("turns_with_cost");
+        try s.write(overview.measured.totals.turns_with_cost);
+        try s.objectField("models_truncated");
+        try s.write(overview.measured.by_model.len > MCP_MAX_MODELS);
+    }
     try s.endObject();
 
     if (view == .limits) {
@@ -751,23 +791,32 @@ pub fn compactUsageMcpAlloc(
 }
 
 fn writeHostStateSummary(w: *std.Io.Writer, row: insights_protocol.MachineOverviewRow, now_ms: i64) !void {
+    const State = insights_protocol.HostState;
+    const is_offline = std.mem.eql(u8, row.state, State.offline);
+    const is_unresponsive = std.mem.eql(u8, row.state, State.unresponsive);
     if (row.message) |msg| {
         try w.writeAll(msg);
+        if (is_offline and row.last_ok_ms != null and std.ascii.findIgnoreCase(msg, "last seen") == null) {
+            var age_buf: [32]u8 = undefined;
+            try w.print(" · last seen {s}", .{formatAge(&age_buf, now_ms, row.last_ok_ms.?)});
+        } else if (is_unresponsive and row.sampled_at_ms != null and std.ascii.findIgnoreCase(msg, "values from") == null) {
+            var age_buf: [32]u8 = undefined;
+            try w.print(" · values from {s}", .{formatAge(&age_buf, now_ms, row.sampled_at_ms.?)});
+        }
         return;
     }
-    const State = insights_protocol.HostState;
     if (std.mem.eql(u8, row.state, State.ok)) {
         try w.writeAll("online");
     } else if (std.mem.eql(u8, row.state, State.connecting)) {
         try w.writeAll("connecting");
-    } else if (std.mem.eql(u8, row.state, State.offline)) {
+    } else if (is_offline) {
         if (row.last_ok_ms) |last| {
             var age_buf: [32]u8 = undefined;
             try w.print("offline · last seen {s}", .{formatAge(&age_buf, now_ms, last)});
         } else {
             try w.writeAll("offline");
         }
-    } else if (std.mem.eql(u8, row.state, State.unresponsive)) {
+    } else if (is_unresponsive) {
         if (row.sampled_at_ms) |at| {
             var age_buf: [32]u8 = undefined;
             try w.print("not answering · values from {s}", .{formatAge(&age_buf, now_ms, at)});
@@ -807,7 +856,7 @@ fn currencyPrefix(cur: []const u8) []const u8 {
 }
 
 fn formatAgents(buf: []u8, agents: insights_protocol.AgentCounts) []const u8 {
-    const total = agents.working + agents.waiting;
+    const total = agents.working +| agents.waiting;
     if (total == 0 and agents.queued == 0) {
         return if (agents.terminal_known) "none" else "0 chats";
     }
@@ -994,4 +1043,94 @@ test "formatMachinesTableAlloc and compactUsageMcpAlloc enforce honesty and caps
     try std.testing.expect(claude_pos < codex_pos);
     try std.testing.expect(std.mem.indexOf(u8, compact, "\"series\"") == null);
     try std.testing.expect(std.mem.indexOf(u8, compact, "Restricted agent view") != null);
+}
+
+test "cli and mcp usage formatting handle offline message+age, reset_due, pending limits, and limits hosts_reporting" {
+    const alloc = std.testing.allocator;
+    const now: i64 = 1_700_000_000_000;
+
+    // P1 #14: offline machine with message still appends last seen age.
+    const machines_out = try formatMachinesTableAlloc(alloc, .{
+        .generated_at_ms = now,
+        .hosts = &.{.{
+            .runtime_id = "rt-off",
+            .label = "studio",
+            .local = false,
+            .state = "offline",
+            .message = "connection refused",
+            .last_ok_ms = now - 3 * 3_600_000,
+        }},
+    }, now);
+    defer alloc.free(machines_out);
+    try std.testing.expect(std.mem.indexOf(u8, machines_out, "connection refused · last seen 3h ago") != null);
+
+    // P1 #15 + #16: reset_due hides stale % left; limits_pending shows reading message.
+    const reset_out = try formatUsageHumanAlloc(alloc, .{
+        .generated_at_ms = now,
+        .range = "7d",
+        .limits = &.{.{
+            .account_id = "claude-1",
+            .provider = "claude",
+            .label = "Claude",
+            .status = "ok",
+            .windows = &.{.{
+                .id = "five_hour",
+                .label = "5-hour",
+                .used_percent = 95.0,
+                .resets_at_ms = now - 10_000,
+                .pace = "reset_due",
+            }},
+        }},
+    }, .limits, now);
+    defer alloc.free(reset_out);
+    try std.testing.expect(std.mem.indexOf(u8, reset_out, "reset due · refresh") != null);
+    try std.testing.expect(std.mem.indexOf(u8, reset_out, "5% left") == null);
+
+    const pending_out = try formatUsageHumanAlloc(alloc, .{
+        .generated_at_ms = now,
+        .range = "7d",
+        .hosts = &.{.{
+            .runtime_id = "rt-1",
+            .label = "this machine",
+            .local = true,
+            .limits_state = "pending",
+            .limits_pending = true,
+            .measured_state = "ok",
+        }},
+    }, .limits, now);
+    defer alloc.free(pending_out);
+    try std.testing.expect(std.mem.indexOf(u8, pending_out, "Still reading provider plan limits") != null);
+
+    // P1 #15 + #17: MCP limits view skips reset_due in min-left sorting, counts limits_state=="ok" hosts, and omits measured turn fields.
+    const mcp_limits = try compactUsageMcpAlloc(alloc, .{
+        .generated_at_ms = now,
+        .range = "7d",
+        .hosts = &.{
+            .{ .runtime_id = "rt-1", .label = "local", .local = true, .limits_state = "ok", .measured_state = "offline" },
+            .{ .runtime_id = "rt-2", .label = "remote", .local = false, .limits_state = "offline", .measured_state = "ok" },
+        },
+        .limits = &.{
+            .{
+                .account_id = "expired-1",
+                .provider = "claude",
+                .label = "Claude",
+                .status = "ok",
+                .windows = &.{.{ .id = "five_hour", .label = "5-hour", .used_percent = 99.0, .pace = "reset_due" }},
+            },
+            .{
+                .account_id = "active-1",
+                .provider = "codex",
+                .label = "Codex",
+                .status = "ok",
+                .windows = &.{.{ .id = "primary", .label = "5-hour", .used_percent = 60.0, .pace = "on_pace" }},
+            },
+        },
+    }, .limits);
+    defer alloc.free(mcp_limits);
+    const active_pos = std.mem.indexOf(u8, mcp_limits, "active-1").?;
+    const expired_pos = std.mem.indexOf(u8, mcp_limits, "expired-1").?;
+    try std.testing.expect(active_pos < expired_pos);
+    try std.testing.expect(std.mem.indexOf(u8, mcp_limits, "\"hosts_reporting\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mcp_limits, "\"turns\":") == null);
+    try std.testing.expect(std.mem.indexOf(u8, mcp_limits, "\"total_tokens\":") == null);
 }

@@ -24,7 +24,7 @@ Verde provides two integrated read-only observability views across Desktop, Web,
   - Providers with stable account identifiers (Codex `accountId`, Claude lower-cased email + organization hashed inside the local bridge) emit a 32-hex-char domain-separated SHA-256 `account_key` (`sha256("verde.usage.account.v1\0" ++ provider ++ "\0" ++ id)`). Raw emails never leave the bridge and raw hashes are replaced by display ordinals (`claude-1`, `codex-1`) in fleet outputs.
   - Matching `(provider, account_key)` rows collapse to the freshest non-stale read as a whole, listing all machines where the account was seen.
   - When `account_key` is unavailable (`null`), Verde never guesses from matching percentages or reset times; rows remain per-machine and set `shared_uncertain: true` when multiple machines report the same provider.
-- **Known exclusions (stated in UI, CLI, and MCP):** agents started directly in terminals, title generation, bug-report triage, turns interrupted by a daemon crash before flushing, and activity prior to `since_ms`.
+- **Known exclusions:** agents started directly in terminals, title generation, bug-report triage, turns interrupted by a daemon crash before flushing, and activity prior to `since_ms` (UI, CLI, and MCP note that terminal sessions aren't included).
 
 ## Provider Coverage Matrix
 
@@ -49,7 +49,7 @@ Verde provides two integrated read-only observability views across Desktop, Web,
 | --- | --- | --- | --- | --- |
 | `host.metrics` | `host.metrics.v1` (base, storeless) | 5 s | 3 s | Local CPU, RAM, disks, active agent counts. Never aggregates other hosts. |
 | `usage.summary` | `usage.summary.v1` (store-backed) | 30 s | 4 s | Local measured tokens/costs for `range` (`24h\|7d\|30d\|all`), optional `provider`, `model`, `tz_offset_min`. |
-| `providers.usage` | `providers.usage.v1` (base, storeless) | 60 s | 8 s (`wait_ms: 6000`) | Local turn-free plan limits. Additive `wait_ms`, `account_key`, `elapsed_percent`, `pace`. Forced refresh has a 10 s cooldown. |
+| `providers.usage` | `providers.usage.v1` (base, storeless) | 60 s | 8 s (`wait_ms: 6000`) | Local turn-free plan limits. Additive `wait_ms` and `account_key` (`elapsed_percent` and `pace` are computed during fleet/client merge in `usage_view.zig`). Forced refresh has a 10 s cooldown. |
 
 ### Fleet methods (local owner only — NOT in `PAIRED_RPC_METHODS`)
 
@@ -99,7 +99,7 @@ verde usage cost            [--host <name|id>]... [--provider <name>] [--model <
 ```
 
 - Exit `0` when the local daemon answers (even if individual paired hosts are offline/stale/older); exit `2` on invalid arguments or unknown/ambiguous `--host`; exit `3`/`4` on daemon transport/protocol errors.
-- Transport timeout is 15 s (daemon fleet wait defaults to 8 s).
+- Transport timeout is 15 s (CLI and MCP request `wait_ms: 8000`; daemon RPC default `wait_ms` is `0` for instant cached paints).
 
 ## MCP Tools
 

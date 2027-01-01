@@ -331,8 +331,8 @@ test "scope enforcement, validation, partial failure, and filter superseding" {
     _ = try f.reply("usage.summary", measured_json);
     try eql("succeeded", (try f.receipt(r2)).state);
 
-    // Partial failure preserves previous data as stale and surfaces failure on that part.
-    const mix = try f.intent("insights_refresh", .{ .parts = "all" });
+    // Partial failure with the same filter preserves previous data as stale and surfaces failure on that part.
+    const mix = try f.intent("insights_refresh", .{ .parts = "all", .range = "30d", .provider = "claude" });
     _ = try f.reply("host.metrics", metrics_json);
     _ = try f.reject("providers.usage", "timeout");
     _ = try f.reply("usage.summary", "{\"broken\":true}");
@@ -502,4 +502,103 @@ test "vc_render_query insights_merge deduplicates shared accounts, flags null ke
     try expect(ag1.machines.len == 1 and ag2.machines.len == 1);
     try eql(ip.PaceStatus.ahead, ag1.windows[0].pace.?);
     try eql(ip.PaceStatus.reset_due, ag2.windows[0].pace.?);
+}
+
+test "non-finite floats are nulled and CPU percent is clamped at ingest" {
+    var f = try Fixture.init(read_scopes, all_caps);
+    defer f.deinit();
+
+    // Non-finite CPU used_percent (1e400 -> +inf) nulls cpu instead of breaking JSON encoding.
+    _ = try f.intent("insights_refresh", .{ .parts = "metrics" });
+    _ = try f.reply("host.metrics",
+        \\{"runtime_id":"rt-studio","sampled_at_ms":1790000100000,"os":"linux","arch":"x86_64",
+        \\ "cpu":{"used_percent":1e400,"cores":8}}
+    );
+    var v = try f.view();
+    try expect(p.get(p.get(v, "metrics"), "cpu") == .null);
+
+    // Out-of-range finite CPU used_percent is clamped to 0..100.
+    _ = try f.intent("insights_refresh", .{ .parts = "metrics" });
+    _ = try f.reply("host.metrics",
+        \\{"runtime_id":"rt-studio","sampled_at_ms":1790000100001,"os":"linux","arch":"x86_64",
+        \\ "cpu":{"used_percent":185.5,"cores":8}}
+    );
+    v = try f.view();
+    const cpu_hi = p.get(p.get(v, "metrics"), "cpu");
+    try expect(cpu_hi != .null);
+    const hi_val = p.get(cpu_hi, "used_percent");
+    try expect((if (hi_val == .float) hi_val.float else @as(f64, @floatFromInt(hi_val.integer))) == 100.0);
+
+    _ = try f.intent("insights_refresh", .{ .parts = "metrics" });
+    _ = try f.reply("host.metrics",
+        \\{"runtime_id":"rt-studio","sampled_at_ms":1790000100002,"os":"linux","arch":"x86_64",
+        \\ "cpu":{"used_percent":-12.5,"cores":8}}
+    );
+    v = try f.view();
+    const cpu_lo = p.get(p.get(v, "metrics"), "cpu");
+    const lo_val = p.get(cpu_lo, "used_percent");
+    try expect((if (lo_val == .float) lo_val.float else @as(f64, @floatFromInt(lo_val.integer))) == 0.0);
+
+    // Non-finite floats in provider limits and credits are nulled cleanly.
+    _ = try f.intent("insights_refresh", .{ .parts = "limits" });
+    _ = try f.reply("providers.usage",
+        \\{"runtime_id":"rt-studio","generated_at_ms":1790000101000,"providers":[
+        \\  {"provider":"codex","label":"Codex","status":"ok","fetched_at_ms":1790000101000,
+        \\   "windows":[{"id":"primary","label":"5-hour","used_percent":1e400,"elapsed_percent":-1e400}],
+        \\   "credits":{"label":"Extra","used":1e400,"limit":-1e400,"balance":1e400,"used_percent":1e400,"currency":"USD"}}
+        \\]}
+    );
+    v = try f.view();
+    const lims = p.rows(p.get(v, "limits"));
+    try expect(lims.len == 1);
+    const win = p.rows(p.get(lims[0], "windows"))[0];
+    try expect(p.get(win, "used_percent") == .null);
+    try expect(p.get(win, "elapsed_percent") == .null);
+    const cred = p.get(lims[0], "credits");
+    try expect(p.get(cred, "used") == .null);
+    try expect(p.get(cred, "limit") == .null);
+    try expect(p.get(cred, "balance") == .null);
+    try expect(p.get(cred, "used_percent") == .null);
+}
+
+test "changing measured range or filter clears old cached measured totals immediately" {
+    var f = try Fixture.init(read_scopes, all_caps);
+    defer f.deinit();
+
+    // Load 7d measured totals first.
+    _ = try f.intent("insights_refresh", .{ .parts = "measured", .range = "7d" });
+    _ = try f.reply("usage.summary", measured_json);
+    var v = try f.view();
+    try eql("7d", p.s(v, "measured_range"));
+    try expect(p.get(v, "measured") != .null);
+    try expect(p.num(p.get(v, "measured_fetched_at_ms")).? == 1_790_000_102_000);
+
+    // Switch to 30d: old 7d totals and timestamp must clear immediately while 30d is pending.
+    const r30 = try f.intent("insights_refresh", .{ .parts = "measured", .range = "30d" });
+    v = try f.view();
+    try eql("30d", p.s(v, "measured_range"));
+    try expect(p.yes(p.get(v, "measured_pending")));
+    try expect(p.get(v, "measured") == .null);
+    try expect(p.num(p.get(v, "measured_fetched_at_ms")).? == 0);
+    try expect(!p.yes(p.get(v, "measured_stale")));
+    try expect(p.get(v, "measured_failure") == .null);
+
+    // Even if 30d fails, old 7d totals must not reappear.
+    _ = try f.reject("usage.summary", "timeout");
+    try eql("timeout", try f.failed(r30));
+    v = try f.view();
+    try expect(p.get(v, "measured") == .null);
+    try expect(!p.yes(p.get(v, "measured_stale")));
+    try eql("timeout", p.s(p.get(v, "measured_failure"), "code"));
+
+    // Load 30d, then switch provider filter -> clears unfiltered 30d totals immediately.
+    _ = try f.intent("insights_refresh", .{ .parts = "measured", .range = "30d" });
+    _ = try f.reply("usage.summary", measured_json);
+    try expect(p.get(try f.view(), "measured") != .null);
+
+    _ = try f.intent("insights_refresh", .{ .parts = "measured", .range = "30d", .provider = "claude" });
+    v = try f.view();
+    try eql("claude", p.s(v, "measured_provider"));
+    try expect(p.get(v, "measured") == .null);
+    try expect(p.num(p.get(v, "measured_fetched_at_ms")).? == 0);
 }

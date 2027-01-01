@@ -40311,7 +40311,11 @@ fn insightsSummaryCallback(
     lockDaemon(self);
     const service = self.store_service;
     if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
-    const runtime_id = try arena.dupe(u8, self.runtime_id);
+    const runtime_id = arena.dupe(u8, self.runtime_id) catch |err| {
+        if (service) |svc| _ = svc.in_flight.fetchSub(1, .monotonic);
+        self.mutex.unlock();
+        return err;
+    };
     self.mutex.unlock();
     const svc = service orelse return error.StoreUnavailable;
     defer _ = svc.in_flight.fetchSub(1, .monotonic);

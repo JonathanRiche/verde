@@ -2662,6 +2662,7 @@ enum Event: Codable {
     case `schedule_update`(EventScheduleUpdate)
     case `schedule_delete`(EventScheduleDelete)
     case `schedule_run`(EventScheduleRun)
+    case `insights_refresh`(EventInsightsRefresh)
     case `push_received`(EventPushReceived)
     case `terminal_input`(EventTerminalInput)
     init(from decoder: Decoder) throws {
@@ -2829,6 +2830,7 @@ enum Event: Codable {
         case "schedule_update": self = .`schedule_update`(try EventScheduleUpdate(from: decoder))
         case "schedule_delete": self = .`schedule_delete`(try EventScheduleDelete(from: decoder))
         case "schedule_run": self = .`schedule_run`(try EventScheduleRun(from: decoder))
+        case "insights_refresh": self = .`insights_refresh`(try EventInsightsRefresh(from: decoder))
         case "push_received": self = .`push_received`(try EventPushReceived(from: decoder))
         case "terminal_input": self = .`terminal_input`(try EventTerminalInput(from: decoder))
         default: throw DecodingError.dataCorruptedError(forKey: .type, in: c, debugDescription: "Unknown model tag")
@@ -2997,6 +2999,7 @@ enum Event: Codable {
         case .`schedule_update`(let value): try value.encode(to: encoder)
         case .`schedule_delete`(let value): try value.encode(to: encoder)
         case .`schedule_run`(let value): try value.encode(to: encoder)
+        case .`insights_refresh`(let value): try value.encode(to: encoder)
         case .`push_received`(let value): try value.encode(to: encoder)
         case .`terminal_input`(let value): try value.encode(to: encoder)
         }
@@ -10569,6 +10572,76 @@ extension EventScheduleRun {
         try c.encode(self.`id`, forKey: .`id`)
         var tag = encoder.container(keyedBy: ModelDiscriminator.self)
         try tag.encode("schedule_run", forKey: .type)
+    }
+}
+
+struct EventInsightsRefresh: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `intent_id`: String
+    var `parts`: String = "all"
+    var `range`: String? = nil
+    var `provider`: String? = nil
+    var `model`: String? = nil
+    var `tz_offset_min`: Int32? = nil
+    var `refresh`: Bool = false
+}
+
+extension EventInsightsRefresh {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `intent_id`
+        case `parts`
+        case `range`
+        case `provider`
+        case `model`
+        case `tz_offset_min`
+        case `refresh`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
+        if !c.contains(.`parts`) { self.`parts` = "all" } else {
+        self.`parts` = try c.decode(String.self, forKey: .`parts`)
+        }
+        if !c.contains(.`range`) { self.`range` = nil } else {
+        self.`range` = try c.decodeIfPresent(String.self, forKey: .`range`)
+        }
+        if !c.contains(.`provider`) { self.`provider` = nil } else {
+        self.`provider` = try c.decodeIfPresent(String.self, forKey: .`provider`)
+        }
+        if !c.contains(.`model`) { self.`model` = nil } else {
+        self.`model` = try c.decodeIfPresent(String.self, forKey: .`model`)
+        }
+        if !c.contains(.`tz_offset_min`) { self.`tz_offset_min` = nil } else {
+        self.`tz_offset_min` = try c.decodeIfPresent(Int32.self, forKey: .`tz_offset_min`)
+        }
+        if !c.contains(.`refresh`) { self.`refresh` = false } else {
+        self.`refresh` = try c.decode(Bool.self, forKey: .`refresh`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`intent_id`, forKey: .`intent_id`)
+        try c.encode(self.`parts`, forKey: .`parts`)
+        try c.encode(self.`range`, forKey: .`range`)
+        try c.encode(self.`provider`, forKey: .`provider`)
+        try c.encode(self.`model`, forKey: .`model`)
+        try c.encode(self.`tz_offset_min`, forKey: .`tz_offset_min`)
+        try c.encode(self.`refresh`, forKey: .`refresh`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("insights_refresh", forKey: .type)
     }
 }
 
@@ -20583,6 +20656,1348 @@ extension SchedulesQuery {
         self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
         self.`revision` = try c.decode(String.self, forKey: .`revision`)
         self.`data` = try c.decodeIfPresent(SchedulesView.self, forKey: .`data`)
+        self.`error` = try c.decodeIfPresent(LocalError.self, forKey: .`error`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`revision`, forKey: .`revision`)
+        try c.encode(self.`data`, forKey: .`data`)
+        try c.encode(self.`error`, forKey: .`error`)
+    }
+}
+
+struct InsightsCpuMetrics: Codable {
+    var `used_percent`: Double
+    var `cores`: UInt32
+}
+
+extension InsightsCpuMetrics {
+    private enum CodingKeys: String, CodingKey {
+        case `used_percent`
+        case `cores`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`used_percent` = try c.decode(Double.self, forKey: .`used_percent`)
+        self.`cores` = try c.decode(UInt32.self, forKey: .`cores`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`used_percent`, forKey: .`used_percent`)
+        try c.encode(self.`cores`, forKey: .`cores`)
+    }
+}
+
+struct InsightsMemoryMetrics: Codable {
+    var `used_bytes`: UInt64
+    var `total_bytes`: UInt64
+    var `available_bytes`: UInt64? = nil
+    var `limited`: Bool = false
+}
+
+extension InsightsMemoryMetrics {
+    private enum CodingKeys: String, CodingKey {
+        case `used_bytes`
+        case `total_bytes`
+        case `available_bytes`
+        case `limited`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`used_bytes` = try c.decode(UInt64.self, forKey: .`used_bytes`)
+        self.`total_bytes` = try c.decode(UInt64.self, forKey: .`total_bytes`)
+        if !c.contains(.`available_bytes`) { self.`available_bytes` = nil } else {
+        self.`available_bytes` = try c.decodeIfPresent(UInt64.self, forKey: .`available_bytes`)
+        }
+        if !c.contains(.`limited`) { self.`limited` = false } else {
+        self.`limited` = try c.decode(Bool.self, forKey: .`limited`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`used_bytes`, forKey: .`used_bytes`)
+        try c.encode(self.`total_bytes`, forKey: .`total_bytes`)
+        try c.encode(self.`available_bytes`, forKey: .`available_bytes`)
+        try c.encode(self.`limited`, forKey: .`limited`)
+    }
+}
+
+struct InsightsDiskMetrics: Codable {
+    var `id`: String
+    var `label`: String
+    var `available_bytes`: UInt64
+    var `total_bytes`: UInt64
+}
+
+extension InsightsDiskMetrics {
+    private enum CodingKeys: String, CodingKey {
+        case `id`
+        case `label`
+        case `available_bytes`
+        case `total_bytes`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`id` = try c.decode(String.self, forKey: .`id`)
+        self.`label` = try c.decode(String.self, forKey: .`label`)
+        self.`available_bytes` = try c.decode(UInt64.self, forKey: .`available_bytes`)
+        self.`total_bytes` = try c.decode(UInt64.self, forKey: .`total_bytes`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`id`, forKey: .`id`)
+        try c.encode(self.`label`, forKey: .`label`)
+        try c.encode(self.`available_bytes`, forKey: .`available_bytes`)
+        try c.encode(self.`total_bytes`, forKey: .`total_bytes`)
+    }
+}
+
+struct InsightsAgentCounts: Codable {
+    var `working`: UInt32 = 0
+    var `waiting`: UInt32 = 0
+    var `queued`: UInt32 = 0
+    var `terminal_known`: Bool = true
+}
+
+extension InsightsAgentCounts {
+    private enum CodingKeys: String, CodingKey {
+        case `working`
+        case `waiting`
+        case `queued`
+        case `terminal_known`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`working`) { self.`working` = 0 } else {
+        self.`working` = try c.decode(UInt32.self, forKey: .`working`)
+        }
+        if !c.contains(.`waiting`) { self.`waiting` = 0 } else {
+        self.`waiting` = try c.decode(UInt32.self, forKey: .`waiting`)
+        }
+        if !c.contains(.`queued`) { self.`queued` = 0 } else {
+        self.`queued` = try c.decode(UInt32.self, forKey: .`queued`)
+        }
+        if !c.contains(.`terminal_known`) { self.`terminal_known` = true } else {
+        self.`terminal_known` = try c.decode(Bool.self, forKey: .`terminal_known`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`working`, forKey: .`working`)
+        try c.encode(self.`waiting`, forKey: .`waiting`)
+        try c.encode(self.`queued`, forKey: .`queued`)
+        try c.encode(self.`terminal_known`, forKey: .`terminal_known`)
+    }
+}
+
+struct InsightsHostMetrics: Codable {
+    var `runtime_id`: String
+    var `sampled_at_ms`: Int64
+    var `os`: String
+    var `arch`: String
+    var `server_version`: String = ""
+    var `cpu`: InsightsCpuMetrics? = nil
+    var `memory`: InsightsMemoryMetrics? = nil
+    var `disks`: [InsightsDiskMetrics] = []
+    var `agents`: InsightsAgentCounts = InsightsAgentCounts(`working`: 0, `waiting`: 0, `queued`: 0, `terminal_known`: true)
+}
+
+extension InsightsHostMetrics {
+    private enum CodingKeys: String, CodingKey {
+        case `runtime_id`
+        case `sampled_at_ms`
+        case `os`
+        case `arch`
+        case `server_version`
+        case `cpu`
+        case `memory`
+        case `disks`
+        case `agents`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`runtime_id` = try c.decode(String.self, forKey: .`runtime_id`)
+        self.`sampled_at_ms` = try c.decode(Int64.self, forKey: .`sampled_at_ms`)
+        self.`os` = try c.decode(String.self, forKey: .`os`)
+        self.`arch` = try c.decode(String.self, forKey: .`arch`)
+        if !c.contains(.`server_version`) { self.`server_version` = "" } else {
+        self.`server_version` = try c.decode(String.self, forKey: .`server_version`)
+        }
+        if !c.contains(.`cpu`) { self.`cpu` = nil } else {
+        self.`cpu` = try c.decodeIfPresent(InsightsCpuMetrics.self, forKey: .`cpu`)
+        }
+        if !c.contains(.`memory`) { self.`memory` = nil } else {
+        self.`memory` = try c.decodeIfPresent(InsightsMemoryMetrics.self, forKey: .`memory`)
+        }
+        if !c.contains(.`disks`) { self.`disks` = [] } else {
+        self.`disks` = try c.decode([InsightsDiskMetrics].self, forKey: .`disks`)
+        }
+        if !c.contains(.`agents`) { self.`agents` = InsightsAgentCounts(`working`: 0, `waiting`: 0, `queued`: 0, `terminal_known`: true) } else {
+        self.`agents` = try c.decode(InsightsAgentCounts.self, forKey: .`agents`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`runtime_id`, forKey: .`runtime_id`)
+        try c.encode(self.`sampled_at_ms`, forKey: .`sampled_at_ms`)
+        try c.encode(self.`os`, forKey: .`os`)
+        try c.encode(self.`arch`, forKey: .`arch`)
+        try c.encode(self.`server_version`, forKey: .`server_version`)
+        try c.encode(self.`cpu`, forKey: .`cpu`)
+        try c.encode(self.`memory`, forKey: .`memory`)
+        try c.encode(self.`disks`, forKey: .`disks`)
+        try c.encode(self.`agents`, forKey: .`agents`)
+    }
+}
+
+struct InsightsCostAmount: Codable {
+    var `basis`: String
+    var `currency`: String
+    var `micros`: Int64
+}
+
+extension InsightsCostAmount {
+    private enum CodingKeys: String, CodingKey {
+        case `basis`
+        case `currency`
+        case `micros`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`basis` = try c.decode(String.self, forKey: .`basis`)
+        self.`currency` = try c.decode(String.self, forKey: .`currency`)
+        self.`micros` = try c.decode(Int64.self, forKey: .`micros`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`basis`, forKey: .`basis`)
+        try c.encode(self.`currency`, forKey: .`currency`)
+        try c.encode(self.`micros`, forKey: .`micros`)
+    }
+}
+
+struct InsightsUsageTotals: Codable {
+    var `turns`: UInt64 = 0
+    var `turns_measured`: UInt64 = 0
+    var `turns_partial`: UInt64 = 0
+    var `turns_with_cost`: UInt64 = 0
+    var `input`: UInt64 = 0
+    var `output`: UInt64 = 0
+    var `cache_read`: UInt64 = 0
+    var `cache_write`: UInt64 = 0
+    var `reasoning`: UInt64 = 0
+    var `cost`: [InsightsCostAmount] = []
+}
+
+extension InsightsUsageTotals {
+    private enum CodingKeys: String, CodingKey {
+        case `turns`
+        case `turns_measured`
+        case `turns_partial`
+        case `turns_with_cost`
+        case `input`
+        case `output`
+        case `cache_read`
+        case `cache_write`
+        case `reasoning`
+        case `cost`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`turns`) { self.`turns` = 0 } else {
+        self.`turns` = try c.decode(UInt64.self, forKey: .`turns`)
+        }
+        if !c.contains(.`turns_measured`) { self.`turns_measured` = 0 } else {
+        self.`turns_measured` = try c.decode(UInt64.self, forKey: .`turns_measured`)
+        }
+        if !c.contains(.`turns_partial`) { self.`turns_partial` = 0 } else {
+        self.`turns_partial` = try c.decode(UInt64.self, forKey: .`turns_partial`)
+        }
+        if !c.contains(.`turns_with_cost`) { self.`turns_with_cost` = 0 } else {
+        self.`turns_with_cost` = try c.decode(UInt64.self, forKey: .`turns_with_cost`)
+        }
+        if !c.contains(.`input`) { self.`input` = 0 } else {
+        self.`input` = try c.decode(UInt64.self, forKey: .`input`)
+        }
+        if !c.contains(.`output`) { self.`output` = 0 } else {
+        self.`output` = try c.decode(UInt64.self, forKey: .`output`)
+        }
+        if !c.contains(.`cache_read`) { self.`cache_read` = 0 } else {
+        self.`cache_read` = try c.decode(UInt64.self, forKey: .`cache_read`)
+        }
+        if !c.contains(.`cache_write`) { self.`cache_write` = 0 } else {
+        self.`cache_write` = try c.decode(UInt64.self, forKey: .`cache_write`)
+        }
+        if !c.contains(.`reasoning`) { self.`reasoning` = 0 } else {
+        self.`reasoning` = try c.decode(UInt64.self, forKey: .`reasoning`)
+        }
+        if !c.contains(.`cost`) { self.`cost` = [] } else {
+        self.`cost` = try c.decode([InsightsCostAmount].self, forKey: .`cost`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`turns`, forKey: .`turns`)
+        try c.encode(self.`turns_measured`, forKey: .`turns_measured`)
+        try c.encode(self.`turns_partial`, forKey: .`turns_partial`)
+        try c.encode(self.`turns_with_cost`, forKey: .`turns_with_cost`)
+        try c.encode(self.`input`, forKey: .`input`)
+        try c.encode(self.`output`, forKey: .`output`)
+        try c.encode(self.`cache_read`, forKey: .`cache_read`)
+        try c.encode(self.`cache_write`, forKey: .`cache_write`)
+        try c.encode(self.`reasoning`, forKey: .`reasoning`)
+        try c.encode(self.`cost`, forKey: .`cost`)
+    }
+}
+
+struct InsightsModelUsageRow: Codable {
+    var `provider`: String
+    var `model`: String
+    var `totals`: InsightsUsageTotals = InsightsUsageTotals(`turns`: 0, `turns_measured`: 0, `turns_partial`: 0, `turns_with_cost`: 0, `input`: 0, `output`: 0, `cache_read`: 0, `cache_write`: 0, `reasoning`: 0, `cost`: [])
+}
+
+extension InsightsModelUsageRow {
+    private enum CodingKeys: String, CodingKey {
+        case `provider`
+        case `model`
+        case `totals`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`provider` = try c.decode(String.self, forKey: .`provider`)
+        self.`model` = try c.decode(String.self, forKey: .`model`)
+        if !c.contains(.`totals`) { self.`totals` = InsightsUsageTotals(`turns`: 0, `turns_measured`: 0, `turns_partial`: 0, `turns_with_cost`: 0, `input`: 0, `output`: 0, `cache_read`: 0, `cache_write`: 0, `reasoning`: 0, `cost`: []) } else {
+        self.`totals` = try c.decode(InsightsUsageTotals.self, forKey: .`totals`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`provider`, forKey: .`provider`)
+        try c.encode(self.`model`, forKey: .`model`)
+        try c.encode(self.`totals`, forKey: .`totals`)
+    }
+}
+
+struct InsightsUsageSeriesPoint: Codable {
+    var `start_ms`: Int64
+    var `provider`: String
+    var `tokens`: UInt64 = 0
+    var `cost_estimated_micros`: Int64 = 0
+    var `cost_reported_micros`: Int64 = 0
+}
+
+extension InsightsUsageSeriesPoint {
+    private enum CodingKeys: String, CodingKey {
+        case `start_ms`
+        case `provider`
+        case `tokens`
+        case `cost_estimated_micros`
+        case `cost_reported_micros`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`start_ms` = try c.decode(Int64.self, forKey: .`start_ms`)
+        self.`provider` = try c.decode(String.self, forKey: .`provider`)
+        if !c.contains(.`tokens`) { self.`tokens` = 0 } else {
+        self.`tokens` = try c.decode(UInt64.self, forKey: .`tokens`)
+        }
+        if !c.contains(.`cost_estimated_micros`) { self.`cost_estimated_micros` = 0 } else {
+        self.`cost_estimated_micros` = try c.decode(Int64.self, forKey: .`cost_estimated_micros`)
+        }
+        if !c.contains(.`cost_reported_micros`) { self.`cost_reported_micros` = 0 } else {
+        self.`cost_reported_micros` = try c.decode(Int64.self, forKey: .`cost_reported_micros`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`start_ms`, forKey: .`start_ms`)
+        try c.encode(self.`provider`, forKey: .`provider`)
+        try c.encode(self.`tokens`, forKey: .`tokens`)
+        try c.encode(self.`cost_estimated_micros`, forKey: .`cost_estimated_micros`)
+        try c.encode(self.`cost_reported_micros`, forKey: .`cost_reported_micros`)
+    }
+}
+
+struct InsightsUsageSummary: Codable {
+    var `runtime_id`: String
+    var `generated_at_ms`: Int64
+    var `since_ms`: Int64
+    var `from_ms`: Int64? = nil
+    var `to_ms`: Int64
+    var `totals`: InsightsUsageTotals = InsightsUsageTotals(`turns`: 0, `turns_measured`: 0, `turns_partial`: 0, `turns_with_cost`: 0, `input`: 0, `output`: 0, `cache_read`: 0, `cache_write`: 0, `reasoning`: 0, `cost`: [])
+    var `models`: [InsightsModelUsageRow] = []
+    var `series`: [InsightsUsageSeriesPoint] = []
+}
+
+extension InsightsUsageSummary {
+    private enum CodingKeys: String, CodingKey {
+        case `runtime_id`
+        case `generated_at_ms`
+        case `since_ms`
+        case `from_ms`
+        case `to_ms`
+        case `totals`
+        case `models`
+        case `series`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`runtime_id` = try c.decode(String.self, forKey: .`runtime_id`)
+        self.`generated_at_ms` = try c.decode(Int64.self, forKey: .`generated_at_ms`)
+        self.`since_ms` = try c.decode(Int64.self, forKey: .`since_ms`)
+        if !c.contains(.`from_ms`) { self.`from_ms` = nil } else {
+        self.`from_ms` = try c.decodeIfPresent(Int64.self, forKey: .`from_ms`)
+        }
+        self.`to_ms` = try c.decode(Int64.self, forKey: .`to_ms`)
+        if !c.contains(.`totals`) { self.`totals` = InsightsUsageTotals(`turns`: 0, `turns_measured`: 0, `turns_partial`: 0, `turns_with_cost`: 0, `input`: 0, `output`: 0, `cache_read`: 0, `cache_write`: 0, `reasoning`: 0, `cost`: []) } else {
+        self.`totals` = try c.decode(InsightsUsageTotals.self, forKey: .`totals`)
+        }
+        if !c.contains(.`models`) { self.`models` = [] } else {
+        self.`models` = try c.decode([InsightsModelUsageRow].self, forKey: .`models`)
+        }
+        if !c.contains(.`series`) { self.`series` = [] } else {
+        self.`series` = try c.decode([InsightsUsageSeriesPoint].self, forKey: .`series`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`runtime_id`, forKey: .`runtime_id`)
+        try c.encode(self.`generated_at_ms`, forKey: .`generated_at_ms`)
+        try c.encode(self.`since_ms`, forKey: .`since_ms`)
+        try c.encode(self.`from_ms`, forKey: .`from_ms`)
+        try c.encode(self.`to_ms`, forKey: .`to_ms`)
+        try c.encode(self.`totals`, forKey: .`totals`)
+        try c.encode(self.`models`, forKey: .`models`)
+        try c.encode(self.`series`, forKey: .`series`)
+    }
+}
+
+struct InsightsUsageWindow: Codable {
+    var `id`: String
+    var `label`: String
+    var `used_percent`: Double? = nil
+    var `resets_at_ms`: Int64? = nil
+    var `window_minutes`: Int64? = nil
+    var `severity`: String? = nil
+    var `active`: Bool = false
+    var `elapsed_percent`: Double? = nil
+    var `pace`: String? = nil
+}
+
+extension InsightsUsageWindow {
+    private enum CodingKeys: String, CodingKey {
+        case `id`
+        case `label`
+        case `used_percent`
+        case `resets_at_ms`
+        case `window_minutes`
+        case `severity`
+        case `active`
+        case `elapsed_percent`
+        case `pace`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`id` = try c.decode(String.self, forKey: .`id`)
+        self.`label` = try c.decode(String.self, forKey: .`label`)
+        if !c.contains(.`used_percent`) { self.`used_percent` = nil } else {
+        self.`used_percent` = try c.decodeIfPresent(Double.self, forKey: .`used_percent`)
+        }
+        if !c.contains(.`resets_at_ms`) { self.`resets_at_ms` = nil } else {
+        self.`resets_at_ms` = try c.decodeIfPresent(Int64.self, forKey: .`resets_at_ms`)
+        }
+        if !c.contains(.`window_minutes`) { self.`window_minutes` = nil } else {
+        self.`window_minutes` = try c.decodeIfPresent(Int64.self, forKey: .`window_minutes`)
+        }
+        if !c.contains(.`severity`) { self.`severity` = nil } else {
+        self.`severity` = try c.decodeIfPresent(String.self, forKey: .`severity`)
+        }
+        if !c.contains(.`active`) { self.`active` = false } else {
+        self.`active` = try c.decode(Bool.self, forKey: .`active`)
+        }
+        if !c.contains(.`elapsed_percent`) { self.`elapsed_percent` = nil } else {
+        self.`elapsed_percent` = try c.decodeIfPresent(Double.self, forKey: .`elapsed_percent`)
+        }
+        if !c.contains(.`pace`) { self.`pace` = nil } else {
+        self.`pace` = try c.decodeIfPresent(String.self, forKey: .`pace`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`id`, forKey: .`id`)
+        try c.encode(self.`label`, forKey: .`label`)
+        try c.encode(self.`used_percent`, forKey: .`used_percent`)
+        try c.encode(self.`resets_at_ms`, forKey: .`resets_at_ms`)
+        try c.encode(self.`window_minutes`, forKey: .`window_minutes`)
+        try c.encode(self.`severity`, forKey: .`severity`)
+        try c.encode(self.`active`, forKey: .`active`)
+        try c.encode(self.`elapsed_percent`, forKey: .`elapsed_percent`)
+        try c.encode(self.`pace`, forKey: .`pace`)
+    }
+}
+
+struct InsightsUsageCredits: Codable {
+    var `label`: String
+    var `enabled`: Bool? = nil
+    var `used`: Double? = nil
+    var `limit`: Double? = nil
+    var `balance`: Double? = nil
+    var `currency`: String? = nil
+    var `used_percent`: Double? = nil
+    var `unlimited`: Bool = false
+    var `note`: String? = nil
+}
+
+extension InsightsUsageCredits {
+    private enum CodingKeys: String, CodingKey {
+        case `label`
+        case `enabled`
+        case `used`
+        case `limit`
+        case `balance`
+        case `currency`
+        case `used_percent`
+        case `unlimited`
+        case `note`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`label` = try c.decode(String.self, forKey: .`label`)
+        if !c.contains(.`enabled`) { self.`enabled` = nil } else {
+        self.`enabled` = try c.decodeIfPresent(Bool.self, forKey: .`enabled`)
+        }
+        if !c.contains(.`used`) { self.`used` = nil } else {
+        self.`used` = try c.decodeIfPresent(Double.self, forKey: .`used`)
+        }
+        if !c.contains(.`limit`) { self.`limit` = nil } else {
+        self.`limit` = try c.decodeIfPresent(Double.self, forKey: .`limit`)
+        }
+        if !c.contains(.`balance`) { self.`balance` = nil } else {
+        self.`balance` = try c.decodeIfPresent(Double.self, forKey: .`balance`)
+        }
+        if !c.contains(.`currency`) { self.`currency` = nil } else {
+        self.`currency` = try c.decodeIfPresent(String.self, forKey: .`currency`)
+        }
+        if !c.contains(.`used_percent`) { self.`used_percent` = nil } else {
+        self.`used_percent` = try c.decodeIfPresent(Double.self, forKey: .`used_percent`)
+        }
+        if !c.contains(.`unlimited`) { self.`unlimited` = false } else {
+        self.`unlimited` = try c.decode(Bool.self, forKey: .`unlimited`)
+        }
+        if !c.contains(.`note`) { self.`note` = nil } else {
+        self.`note` = try c.decodeIfPresent(String.self, forKey: .`note`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`label`, forKey: .`label`)
+        try c.encode(self.`enabled`, forKey: .`enabled`)
+        try c.encode(self.`used`, forKey: .`used`)
+        try c.encode(self.`limit`, forKey: .`limit`)
+        try c.encode(self.`balance`, forKey: .`balance`)
+        try c.encode(self.`currency`, forKey: .`currency`)
+        try c.encode(self.`used_percent`, forKey: .`used_percent`)
+        try c.encode(self.`unlimited`, forKey: .`unlimited`)
+        try c.encode(self.`note`, forKey: .`note`)
+    }
+}
+
+struct InsightsProviderUsage: Codable {
+    var `provider`: String
+    var `label`: String
+    var `status`: String
+    var `message`: String? = nil
+    var `plan`: String? = nil
+    var `windows`: [InsightsUsageWindow] = []
+    var `credits`: InsightsUsageCredits? = nil
+    var `fetched_at_ms`: Int64 = 0
+    var `stale`: Bool = false
+    var `account_key`: String? = nil
+}
+
+extension InsightsProviderUsage {
+    private enum CodingKeys: String, CodingKey {
+        case `provider`
+        case `label`
+        case `status`
+        case `message`
+        case `plan`
+        case `windows`
+        case `credits`
+        case `fetched_at_ms`
+        case `stale`
+        case `account_key`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`provider` = try c.decode(String.self, forKey: .`provider`)
+        self.`label` = try c.decode(String.self, forKey: .`label`)
+        self.`status` = try c.decode(String.self, forKey: .`status`)
+        if !c.contains(.`message`) { self.`message` = nil } else {
+        self.`message` = try c.decodeIfPresent(String.self, forKey: .`message`)
+        }
+        if !c.contains(.`plan`) { self.`plan` = nil } else {
+        self.`plan` = try c.decodeIfPresent(String.self, forKey: .`plan`)
+        }
+        if !c.contains(.`windows`) { self.`windows` = [] } else {
+        self.`windows` = try c.decode([InsightsUsageWindow].self, forKey: .`windows`)
+        }
+        if !c.contains(.`credits`) { self.`credits` = nil } else {
+        self.`credits` = try c.decodeIfPresent(InsightsUsageCredits.self, forKey: .`credits`)
+        }
+        if !c.contains(.`fetched_at_ms`) { self.`fetched_at_ms` = 0 } else {
+        self.`fetched_at_ms` = try c.decode(Int64.self, forKey: .`fetched_at_ms`)
+        }
+        if !c.contains(.`stale`) { self.`stale` = false } else {
+        self.`stale` = try c.decode(Bool.self, forKey: .`stale`)
+        }
+        if !c.contains(.`account_key`) { self.`account_key` = nil } else {
+        self.`account_key` = try c.decodeIfPresent(String.self, forKey: .`account_key`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`provider`, forKey: .`provider`)
+        try c.encode(self.`label`, forKey: .`label`)
+        try c.encode(self.`status`, forKey: .`status`)
+        try c.encode(self.`message`, forKey: .`message`)
+        try c.encode(self.`plan`, forKey: .`plan`)
+        try c.encode(self.`windows`, forKey: .`windows`)
+        try c.encode(self.`credits`, forKey: .`credits`)
+        try c.encode(self.`fetched_at_ms`, forKey: .`fetched_at_ms`)
+        try c.encode(self.`stale`, forKey: .`stale`)
+        try c.encode(self.`account_key`, forKey: .`account_key`)
+    }
+}
+
+struct InsightsSupported: Codable {
+    var `metrics`: Bool = false
+    var `limits`: Bool = false
+    var `measured`: Bool = false
+}
+
+extension InsightsSupported {
+    private enum CodingKeys: String, CodingKey {
+        case `metrics`
+        case `limits`
+        case `measured`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`metrics`) { self.`metrics` = false } else {
+        self.`metrics` = try c.decode(Bool.self, forKey: .`metrics`)
+        }
+        if !c.contains(.`limits`) { self.`limits` = false } else {
+        self.`limits` = try c.decode(Bool.self, forKey: .`limits`)
+        }
+        if !c.contains(.`measured`) { self.`measured` = false } else {
+        self.`measured` = try c.decode(Bool.self, forKey: .`measured`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`metrics`, forKey: .`metrics`)
+        try c.encode(self.`limits`, forKey: .`limits`)
+        try c.encode(self.`measured`, forKey: .`measured`)
+    }
+}
+
+struct InsightsView: Codable {
+    var `supported`: InsightsSupported = InsightsSupported(`metrics`: false, `limits`: false, `measured`: false)
+    var `can_read`: Bool = false
+    var `metrics`: InsightsHostMetrics? = nil
+    var `metrics_fetched_at_ms`: Int64 = 0
+    var `metrics_stale`: Bool = false
+    var `metrics_pending`: Bool = false
+    var `metrics_failure`: LocalError? = nil
+    var `limits`: [InsightsProviderUsage] = []
+    var `limits_fetched_at_ms`: Int64 = 0
+    var `limits_stale`: Bool = false
+    var `limits_pending`: Bool = false
+    var `limits_failure`: LocalError? = nil
+    var `measured`: InsightsUsageSummary? = nil
+    var `measured_fetched_at_ms`: Int64 = 0
+    var `measured_stale`: Bool = false
+    var `measured_pending`: Bool = false
+    var `measured_failure`: LocalError? = nil
+    var `measured_range`: String = "7d"
+    var `measured_provider`: String? = nil
+    var `measured_model`: String? = nil
+}
+
+extension InsightsView {
+    private enum CodingKeys: String, CodingKey {
+        case `supported`
+        case `can_read`
+        case `metrics`
+        case `metrics_fetched_at_ms`
+        case `metrics_stale`
+        case `metrics_pending`
+        case `metrics_failure`
+        case `limits`
+        case `limits_fetched_at_ms`
+        case `limits_stale`
+        case `limits_pending`
+        case `limits_failure`
+        case `measured`
+        case `measured_fetched_at_ms`
+        case `measured_stale`
+        case `measured_pending`
+        case `measured_failure`
+        case `measured_range`
+        case `measured_provider`
+        case `measured_model`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`supported`) { self.`supported` = InsightsSupported(`metrics`: false, `limits`: false, `measured`: false) } else {
+        self.`supported` = try c.decode(InsightsSupported.self, forKey: .`supported`)
+        }
+        if !c.contains(.`can_read`) { self.`can_read` = false } else {
+        self.`can_read` = try c.decode(Bool.self, forKey: .`can_read`)
+        }
+        if !c.contains(.`metrics`) { self.`metrics` = nil } else {
+        self.`metrics` = try c.decodeIfPresent(InsightsHostMetrics.self, forKey: .`metrics`)
+        }
+        if !c.contains(.`metrics_fetched_at_ms`) { self.`metrics_fetched_at_ms` = 0 } else {
+        self.`metrics_fetched_at_ms` = try c.decode(Int64.self, forKey: .`metrics_fetched_at_ms`)
+        }
+        if !c.contains(.`metrics_stale`) { self.`metrics_stale` = false } else {
+        self.`metrics_stale` = try c.decode(Bool.self, forKey: .`metrics_stale`)
+        }
+        if !c.contains(.`metrics_pending`) { self.`metrics_pending` = false } else {
+        self.`metrics_pending` = try c.decode(Bool.self, forKey: .`metrics_pending`)
+        }
+        if !c.contains(.`metrics_failure`) { self.`metrics_failure` = nil } else {
+        self.`metrics_failure` = try c.decodeIfPresent(LocalError.self, forKey: .`metrics_failure`)
+        }
+        if !c.contains(.`limits`) { self.`limits` = [] } else {
+        self.`limits` = try c.decode([InsightsProviderUsage].self, forKey: .`limits`)
+        }
+        if !c.contains(.`limits_fetched_at_ms`) { self.`limits_fetched_at_ms` = 0 } else {
+        self.`limits_fetched_at_ms` = try c.decode(Int64.self, forKey: .`limits_fetched_at_ms`)
+        }
+        if !c.contains(.`limits_stale`) { self.`limits_stale` = false } else {
+        self.`limits_stale` = try c.decode(Bool.self, forKey: .`limits_stale`)
+        }
+        if !c.contains(.`limits_pending`) { self.`limits_pending` = false } else {
+        self.`limits_pending` = try c.decode(Bool.self, forKey: .`limits_pending`)
+        }
+        if !c.contains(.`limits_failure`) { self.`limits_failure` = nil } else {
+        self.`limits_failure` = try c.decodeIfPresent(LocalError.self, forKey: .`limits_failure`)
+        }
+        if !c.contains(.`measured`) { self.`measured` = nil } else {
+        self.`measured` = try c.decodeIfPresent(InsightsUsageSummary.self, forKey: .`measured`)
+        }
+        if !c.contains(.`measured_fetched_at_ms`) { self.`measured_fetched_at_ms` = 0 } else {
+        self.`measured_fetched_at_ms` = try c.decode(Int64.self, forKey: .`measured_fetched_at_ms`)
+        }
+        if !c.contains(.`measured_stale`) { self.`measured_stale` = false } else {
+        self.`measured_stale` = try c.decode(Bool.self, forKey: .`measured_stale`)
+        }
+        if !c.contains(.`measured_pending`) { self.`measured_pending` = false } else {
+        self.`measured_pending` = try c.decode(Bool.self, forKey: .`measured_pending`)
+        }
+        if !c.contains(.`measured_failure`) { self.`measured_failure` = nil } else {
+        self.`measured_failure` = try c.decodeIfPresent(LocalError.self, forKey: .`measured_failure`)
+        }
+        if !c.contains(.`measured_range`) { self.`measured_range` = "7d" } else {
+        self.`measured_range` = try c.decode(String.self, forKey: .`measured_range`)
+        }
+        if !c.contains(.`measured_provider`) { self.`measured_provider` = nil } else {
+        self.`measured_provider` = try c.decodeIfPresent(String.self, forKey: .`measured_provider`)
+        }
+        if !c.contains(.`measured_model`) { self.`measured_model` = nil } else {
+        self.`measured_model` = try c.decodeIfPresent(String.self, forKey: .`measured_model`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`supported`, forKey: .`supported`)
+        try c.encode(self.`can_read`, forKey: .`can_read`)
+        try c.encode(self.`metrics`, forKey: .`metrics`)
+        try c.encode(self.`metrics_fetched_at_ms`, forKey: .`metrics_fetched_at_ms`)
+        try c.encode(self.`metrics_stale`, forKey: .`metrics_stale`)
+        try c.encode(self.`metrics_pending`, forKey: .`metrics_pending`)
+        try c.encode(self.`metrics_failure`, forKey: .`metrics_failure`)
+        try c.encode(self.`limits`, forKey: .`limits`)
+        try c.encode(self.`limits_fetched_at_ms`, forKey: .`limits_fetched_at_ms`)
+        try c.encode(self.`limits_stale`, forKey: .`limits_stale`)
+        try c.encode(self.`limits_pending`, forKey: .`limits_pending`)
+        try c.encode(self.`limits_failure`, forKey: .`limits_failure`)
+        try c.encode(self.`measured`, forKey: .`measured`)
+        try c.encode(self.`measured_fetched_at_ms`, forKey: .`measured_fetched_at_ms`)
+        try c.encode(self.`measured_stale`, forKey: .`measured_stale`)
+        try c.encode(self.`measured_pending`, forKey: .`measured_pending`)
+        try c.encode(self.`measured_failure`, forKey: .`measured_failure`)
+        try c.encode(self.`measured_range`, forKey: .`measured_range`)
+        try c.encode(self.`measured_provider`, forKey: .`measured_provider`)
+        try c.encode(self.`measured_model`, forKey: .`measured_model`)
+    }
+}
+
+struct InsightsQuery: Codable {
+    var `api_version`: UInt32
+    var `revision`: String
+    var `data`: InsightsView?
+    var `error`: LocalError?
+}
+
+extension InsightsQuery {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `revision`
+        case `data`
+        case `error`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        self.`revision` = try c.decode(String.self, forKey: .`revision`)
+        self.`data` = try c.decodeIfPresent(InsightsView.self, forKey: .`data`)
+        self.`error` = try c.decodeIfPresent(LocalError.self, forKey: .`error`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`revision`, forKey: .`revision`)
+        try c.encode(self.`data`, forKey: .`data`)
+        try c.encode(self.`error`, forKey: .`error`)
+    }
+}
+
+struct InsightsMergeHost: Codable {
+    var `runtime_id`: String? = nil
+    var `profile_id`: String? = nil
+    var `label`: String
+    var `local`: Bool = false
+    var `limits_state`: String = "ok"
+    var `limits_message`: String? = nil
+    var `limits_pending`: Bool = false
+    var `limits_stale`: Bool = false
+    var `limits_fetched_at_ms`: Int64 = 0
+    var `limits`: [InsightsProviderUsage] = []
+    var `measured_state`: String = "ok"
+    var `measured_message`: String? = nil
+    var `measured_pending`: Bool = false
+    var `measured_stale`: Bool = false
+    var `measured`: InsightsUsageSummary? = nil
+    var `last_ok_ms`: Int64? = nil
+}
+
+extension InsightsMergeHost {
+    private enum CodingKeys: String, CodingKey {
+        case `runtime_id`
+        case `profile_id`
+        case `label`
+        case `local`
+        case `limits_state`
+        case `limits_message`
+        case `limits_pending`
+        case `limits_stale`
+        case `limits_fetched_at_ms`
+        case `limits`
+        case `measured_state`
+        case `measured_message`
+        case `measured_pending`
+        case `measured_stale`
+        case `measured`
+        case `last_ok_ms`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`runtime_id`) { self.`runtime_id` = nil } else {
+        self.`runtime_id` = try c.decodeIfPresent(String.self, forKey: .`runtime_id`)
+        }
+        if !c.contains(.`profile_id`) { self.`profile_id` = nil } else {
+        self.`profile_id` = try c.decodeIfPresent(String.self, forKey: .`profile_id`)
+        }
+        self.`label` = try c.decode(String.self, forKey: .`label`)
+        if !c.contains(.`local`) { self.`local` = false } else {
+        self.`local` = try c.decode(Bool.self, forKey: .`local`)
+        }
+        if !c.contains(.`limits_state`) { self.`limits_state` = "ok" } else {
+        self.`limits_state` = try c.decode(String.self, forKey: .`limits_state`)
+        }
+        if !c.contains(.`limits_message`) { self.`limits_message` = nil } else {
+        self.`limits_message` = try c.decodeIfPresent(String.self, forKey: .`limits_message`)
+        }
+        if !c.contains(.`limits_pending`) { self.`limits_pending` = false } else {
+        self.`limits_pending` = try c.decode(Bool.self, forKey: .`limits_pending`)
+        }
+        if !c.contains(.`limits_stale`) { self.`limits_stale` = false } else {
+        self.`limits_stale` = try c.decode(Bool.self, forKey: .`limits_stale`)
+        }
+        if !c.contains(.`limits_fetched_at_ms`) { self.`limits_fetched_at_ms` = 0 } else {
+        self.`limits_fetched_at_ms` = try c.decode(Int64.self, forKey: .`limits_fetched_at_ms`)
+        }
+        if !c.contains(.`limits`) { self.`limits` = [] } else {
+        self.`limits` = try c.decode([InsightsProviderUsage].self, forKey: .`limits`)
+        }
+        if !c.contains(.`measured_state`) { self.`measured_state` = "ok" } else {
+        self.`measured_state` = try c.decode(String.self, forKey: .`measured_state`)
+        }
+        if !c.contains(.`measured_message`) { self.`measured_message` = nil } else {
+        self.`measured_message` = try c.decodeIfPresent(String.self, forKey: .`measured_message`)
+        }
+        if !c.contains(.`measured_pending`) { self.`measured_pending` = false } else {
+        self.`measured_pending` = try c.decode(Bool.self, forKey: .`measured_pending`)
+        }
+        if !c.contains(.`measured_stale`) { self.`measured_stale` = false } else {
+        self.`measured_stale` = try c.decode(Bool.self, forKey: .`measured_stale`)
+        }
+        if !c.contains(.`measured`) { self.`measured` = nil } else {
+        self.`measured` = try c.decodeIfPresent(InsightsUsageSummary.self, forKey: .`measured`)
+        }
+        if !c.contains(.`last_ok_ms`) { self.`last_ok_ms` = nil } else {
+        self.`last_ok_ms` = try c.decodeIfPresent(Int64.self, forKey: .`last_ok_ms`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`runtime_id`, forKey: .`runtime_id`)
+        try c.encode(self.`profile_id`, forKey: .`profile_id`)
+        try c.encode(self.`label`, forKey: .`label`)
+        try c.encode(self.`local`, forKey: .`local`)
+        try c.encode(self.`limits_state`, forKey: .`limits_state`)
+        try c.encode(self.`limits_message`, forKey: .`limits_message`)
+        try c.encode(self.`limits_pending`, forKey: .`limits_pending`)
+        try c.encode(self.`limits_stale`, forKey: .`limits_stale`)
+        try c.encode(self.`limits_fetched_at_ms`, forKey: .`limits_fetched_at_ms`)
+        try c.encode(self.`limits`, forKey: .`limits`)
+        try c.encode(self.`measured_state`, forKey: .`measured_state`)
+        try c.encode(self.`measured_message`, forKey: .`measured_message`)
+        try c.encode(self.`measured_pending`, forKey: .`measured_pending`)
+        try c.encode(self.`measured_stale`, forKey: .`measured_stale`)
+        try c.encode(self.`measured`, forKey: .`measured`)
+        try c.encode(self.`last_ok_ms`, forKey: .`last_ok_ms`)
+    }
+}
+
+struct InsightsMergeRequest: Codable {
+    var `utility`: String = "insights_merge"
+    var `now_ms`: Int64
+    var `range`: String = "7d"
+    var `provider`: String? = nil
+    var `model`: String? = nil
+    var `restricted`: Bool = false
+    var `hosts`: [InsightsMergeHost] = []
+}
+
+extension InsightsMergeRequest {
+    private enum CodingKeys: String, CodingKey {
+        case `utility`
+        case `now_ms`
+        case `range`
+        case `provider`
+        case `model`
+        case `restricted`
+        case `hosts`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`utility`) { self.`utility` = "insights_merge" } else {
+        self.`utility` = try c.decode(String.self, forKey: .`utility`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        if !c.contains(.`range`) { self.`range` = "7d" } else {
+        self.`range` = try c.decode(String.self, forKey: .`range`)
+        }
+        if !c.contains(.`provider`) { self.`provider` = nil } else {
+        self.`provider` = try c.decodeIfPresent(String.self, forKey: .`provider`)
+        }
+        if !c.contains(.`model`) { self.`model` = nil } else {
+        self.`model` = try c.decodeIfPresent(String.self, forKey: .`model`)
+        }
+        if !c.contains(.`restricted`) { self.`restricted` = false } else {
+        self.`restricted` = try c.decode(Bool.self, forKey: .`restricted`)
+        }
+        if !c.contains(.`hosts`) { self.`hosts` = [] } else {
+        self.`hosts` = try c.decode([InsightsMergeHost].self, forKey: .`hosts`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`utility`, forKey: .`utility`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`range`, forKey: .`range`)
+        try c.encode(self.`provider`, forKey: .`provider`)
+        try c.encode(self.`model`, forKey: .`model`)
+        try c.encode(self.`restricted`, forKey: .`restricted`)
+        try c.encode(self.`hosts`, forKey: .`hosts`)
+    }
+}
+
+struct InsightsMergedAccountLimit: Codable {
+    var `account_id`: String
+    var `provider`: String
+    var `label`: String
+    var `status`: String
+    var `message`: String? = nil
+    var `plan`: String? = nil
+    var `windows`: [InsightsUsageWindow] = []
+    var `credits`: InsightsUsageCredits? = nil
+    var `fetched_at_ms`: Int64 = 0
+    var `stale`: Bool = false
+    var `shared_uncertain`: Bool = false
+    var `machines`: [String] = []
+    var `machine_labels`: [String] = []
+}
+
+extension InsightsMergedAccountLimit {
+    private enum CodingKeys: String, CodingKey {
+        case `account_id`
+        case `provider`
+        case `label`
+        case `status`
+        case `message`
+        case `plan`
+        case `windows`
+        case `credits`
+        case `fetched_at_ms`
+        case `stale`
+        case `shared_uncertain`
+        case `machines`
+        case `machine_labels`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`account_id` = try c.decode(String.self, forKey: .`account_id`)
+        self.`provider` = try c.decode(String.self, forKey: .`provider`)
+        self.`label` = try c.decode(String.self, forKey: .`label`)
+        self.`status` = try c.decode(String.self, forKey: .`status`)
+        if !c.contains(.`message`) { self.`message` = nil } else {
+        self.`message` = try c.decodeIfPresent(String.self, forKey: .`message`)
+        }
+        if !c.contains(.`plan`) { self.`plan` = nil } else {
+        self.`plan` = try c.decodeIfPresent(String.self, forKey: .`plan`)
+        }
+        if !c.contains(.`windows`) { self.`windows` = [] } else {
+        self.`windows` = try c.decode([InsightsUsageWindow].self, forKey: .`windows`)
+        }
+        if !c.contains(.`credits`) { self.`credits` = nil } else {
+        self.`credits` = try c.decodeIfPresent(InsightsUsageCredits.self, forKey: .`credits`)
+        }
+        if !c.contains(.`fetched_at_ms`) { self.`fetched_at_ms` = 0 } else {
+        self.`fetched_at_ms` = try c.decode(Int64.self, forKey: .`fetched_at_ms`)
+        }
+        if !c.contains(.`stale`) { self.`stale` = false } else {
+        self.`stale` = try c.decode(Bool.self, forKey: .`stale`)
+        }
+        if !c.contains(.`shared_uncertain`) { self.`shared_uncertain` = false } else {
+        self.`shared_uncertain` = try c.decode(Bool.self, forKey: .`shared_uncertain`)
+        }
+        if !c.contains(.`machines`) { self.`machines` = [] } else {
+        self.`machines` = try c.decode([String].self, forKey: .`machines`)
+        }
+        if !c.contains(.`machine_labels`) { self.`machine_labels` = [] } else {
+        self.`machine_labels` = try c.decode([String].self, forKey: .`machine_labels`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`account_id`, forKey: .`account_id`)
+        try c.encode(self.`provider`, forKey: .`provider`)
+        try c.encode(self.`label`, forKey: .`label`)
+        try c.encode(self.`status`, forKey: .`status`)
+        try c.encode(self.`message`, forKey: .`message`)
+        try c.encode(self.`plan`, forKey: .`plan`)
+        try c.encode(self.`windows`, forKey: .`windows`)
+        try c.encode(self.`credits`, forKey: .`credits`)
+        try c.encode(self.`fetched_at_ms`, forKey: .`fetched_at_ms`)
+        try c.encode(self.`stale`, forKey: .`stale`)
+        try c.encode(self.`shared_uncertain`, forKey: .`shared_uncertain`)
+        try c.encode(self.`machines`, forKey: .`machines`)
+        try c.encode(self.`machine_labels`, forKey: .`machine_labels`)
+    }
+}
+
+struct InsightsProviderUsageRow: Codable {
+    var `provider`: String
+    var `totals`: InsightsUsageTotals = InsightsUsageTotals(`turns`: 0, `turns_measured`: 0, `turns_partial`: 0, `turns_with_cost`: 0, `input`: 0, `output`: 0, `cache_read`: 0, `cache_write`: 0, `reasoning`: 0, `cost`: [])
+}
+
+extension InsightsProviderUsageRow {
+    private enum CodingKeys: String, CodingKey {
+        case `provider`
+        case `totals`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`provider` = try c.decode(String.self, forKey: .`provider`)
+        if !c.contains(.`totals`) { self.`totals` = InsightsUsageTotals(`turns`: 0, `turns_measured`: 0, `turns_partial`: 0, `turns_with_cost`: 0, `input`: 0, `output`: 0, `cache_read`: 0, `cache_write`: 0, `reasoning`: 0, `cost`: []) } else {
+        self.`totals` = try c.decode(InsightsUsageTotals.self, forKey: .`totals`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`provider`, forKey: .`provider`)
+        try c.encode(self.`totals`, forKey: .`totals`)
+    }
+}
+
+struct InsightsMachineUsageRow: Codable {
+    var `runtime_id`: String
+    var `label`: String
+    var `local`: Bool = false
+    var `totals`: InsightsUsageTotals = InsightsUsageTotals(`turns`: 0, `turns_measured`: 0, `turns_partial`: 0, `turns_with_cost`: 0, `input`: 0, `output`: 0, `cache_read`: 0, `cache_write`: 0, `reasoning`: 0, `cost`: [])
+}
+
+extension InsightsMachineUsageRow {
+    private enum CodingKeys: String, CodingKey {
+        case `runtime_id`
+        case `label`
+        case `local`
+        case `totals`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`runtime_id` = try c.decode(String.self, forKey: .`runtime_id`)
+        self.`label` = try c.decode(String.self, forKey: .`label`)
+        if !c.contains(.`local`) { self.`local` = false } else {
+        self.`local` = try c.decode(Bool.self, forKey: .`local`)
+        }
+        if !c.contains(.`totals`) { self.`totals` = InsightsUsageTotals(`turns`: 0, `turns_measured`: 0, `turns_partial`: 0, `turns_with_cost`: 0, `input`: 0, `output`: 0, `cache_read`: 0, `cache_write`: 0, `reasoning`: 0, `cost`: []) } else {
+        self.`totals` = try c.decode(InsightsUsageTotals.self, forKey: .`totals`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`runtime_id`, forKey: .`runtime_id`)
+        try c.encode(self.`label`, forKey: .`label`)
+        try c.encode(self.`local`, forKey: .`local`)
+        try c.encode(self.`totals`, forKey: .`totals`)
+    }
+}
+
+struct InsightsMeasuredOverview: Codable {
+    var `since_ms`: Int64 = 0
+    var `from_ms`: Int64? = nil
+    var `to_ms`: Int64 = 0
+    var `hosts_reporting`: UInt32 = 0
+    var `hosts_total`: UInt32 = 0
+    var `totals`: InsightsUsageTotals = InsightsUsageTotals(`turns`: 0, `turns_measured`: 0, `turns_partial`: 0, `turns_with_cost`: 0, `input`: 0, `output`: 0, `cache_read`: 0, `cache_write`: 0, `reasoning`: 0, `cost`: [])
+    var `by_provider`: [InsightsProviderUsageRow] = []
+    var `by_model`: [InsightsModelUsageRow] = []
+    var `by_machine`: [InsightsMachineUsageRow] = []
+    var `series`: [InsightsUsageSeriesPoint] = []
+}
+
+extension InsightsMeasuredOverview {
+    private enum CodingKeys: String, CodingKey {
+        case `since_ms`
+        case `from_ms`
+        case `to_ms`
+        case `hosts_reporting`
+        case `hosts_total`
+        case `totals`
+        case `by_provider`
+        case `by_model`
+        case `by_machine`
+        case `series`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`since_ms`) { self.`since_ms` = 0 } else {
+        self.`since_ms` = try c.decode(Int64.self, forKey: .`since_ms`)
+        }
+        if !c.contains(.`from_ms`) { self.`from_ms` = nil } else {
+        self.`from_ms` = try c.decodeIfPresent(Int64.self, forKey: .`from_ms`)
+        }
+        if !c.contains(.`to_ms`) { self.`to_ms` = 0 } else {
+        self.`to_ms` = try c.decode(Int64.self, forKey: .`to_ms`)
+        }
+        if !c.contains(.`hosts_reporting`) { self.`hosts_reporting` = 0 } else {
+        self.`hosts_reporting` = try c.decode(UInt32.self, forKey: .`hosts_reporting`)
+        }
+        if !c.contains(.`hosts_total`) { self.`hosts_total` = 0 } else {
+        self.`hosts_total` = try c.decode(UInt32.self, forKey: .`hosts_total`)
+        }
+        if !c.contains(.`totals`) { self.`totals` = InsightsUsageTotals(`turns`: 0, `turns_measured`: 0, `turns_partial`: 0, `turns_with_cost`: 0, `input`: 0, `output`: 0, `cache_read`: 0, `cache_write`: 0, `reasoning`: 0, `cost`: []) } else {
+        self.`totals` = try c.decode(InsightsUsageTotals.self, forKey: .`totals`)
+        }
+        if !c.contains(.`by_provider`) { self.`by_provider` = [] } else {
+        self.`by_provider` = try c.decode([InsightsProviderUsageRow].self, forKey: .`by_provider`)
+        }
+        if !c.contains(.`by_model`) { self.`by_model` = [] } else {
+        self.`by_model` = try c.decode([InsightsModelUsageRow].self, forKey: .`by_model`)
+        }
+        if !c.contains(.`by_machine`) { self.`by_machine` = [] } else {
+        self.`by_machine` = try c.decode([InsightsMachineUsageRow].self, forKey: .`by_machine`)
+        }
+        if !c.contains(.`series`) { self.`series` = [] } else {
+        self.`series` = try c.decode([InsightsUsageSeriesPoint].self, forKey: .`series`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`since_ms`, forKey: .`since_ms`)
+        try c.encode(self.`from_ms`, forKey: .`from_ms`)
+        try c.encode(self.`to_ms`, forKey: .`to_ms`)
+        try c.encode(self.`hosts_reporting`, forKey: .`hosts_reporting`)
+        try c.encode(self.`hosts_total`, forKey: .`hosts_total`)
+        try c.encode(self.`totals`, forKey: .`totals`)
+        try c.encode(self.`by_provider`, forKey: .`by_provider`)
+        try c.encode(self.`by_model`, forKey: .`by_model`)
+        try c.encode(self.`by_machine`, forKey: .`by_machine`)
+        try c.encode(self.`series`, forKey: .`series`)
+    }
+}
+
+struct InsightsUsageHostStatus: Codable {
+    var `runtime_id`: String? = nil
+    var `profile_id`: String? = nil
+    var `label`: String
+    var `local`: Bool = false
+    var `limits_state`: String
+    var `limits_message`: String? = nil
+    var `limits_pending`: Bool = false
+    var `limits_stale`: Bool = false
+    var `measured_state`: String
+    var `measured_message`: String? = nil
+    var `measured_pending`: Bool = false
+    var `measured_stale`: Bool = false
+    var `last_ok_ms`: Int64? = nil
+}
+
+extension InsightsUsageHostStatus {
+    private enum CodingKeys: String, CodingKey {
+        case `runtime_id`
+        case `profile_id`
+        case `label`
+        case `local`
+        case `limits_state`
+        case `limits_message`
+        case `limits_pending`
+        case `limits_stale`
+        case `measured_state`
+        case `measured_message`
+        case `measured_pending`
+        case `measured_stale`
+        case `last_ok_ms`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`runtime_id`) { self.`runtime_id` = nil } else {
+        self.`runtime_id` = try c.decodeIfPresent(String.self, forKey: .`runtime_id`)
+        }
+        if !c.contains(.`profile_id`) { self.`profile_id` = nil } else {
+        self.`profile_id` = try c.decodeIfPresent(String.self, forKey: .`profile_id`)
+        }
+        self.`label` = try c.decode(String.self, forKey: .`label`)
+        if !c.contains(.`local`) { self.`local` = false } else {
+        self.`local` = try c.decode(Bool.self, forKey: .`local`)
+        }
+        self.`limits_state` = try c.decode(String.self, forKey: .`limits_state`)
+        if !c.contains(.`limits_message`) { self.`limits_message` = nil } else {
+        self.`limits_message` = try c.decodeIfPresent(String.self, forKey: .`limits_message`)
+        }
+        if !c.contains(.`limits_pending`) { self.`limits_pending` = false } else {
+        self.`limits_pending` = try c.decode(Bool.self, forKey: .`limits_pending`)
+        }
+        if !c.contains(.`limits_stale`) { self.`limits_stale` = false } else {
+        self.`limits_stale` = try c.decode(Bool.self, forKey: .`limits_stale`)
+        }
+        self.`measured_state` = try c.decode(String.self, forKey: .`measured_state`)
+        if !c.contains(.`measured_message`) { self.`measured_message` = nil } else {
+        self.`measured_message` = try c.decodeIfPresent(String.self, forKey: .`measured_message`)
+        }
+        if !c.contains(.`measured_pending`) { self.`measured_pending` = false } else {
+        self.`measured_pending` = try c.decode(Bool.self, forKey: .`measured_pending`)
+        }
+        if !c.contains(.`measured_stale`) { self.`measured_stale` = false } else {
+        self.`measured_stale` = try c.decode(Bool.self, forKey: .`measured_stale`)
+        }
+        if !c.contains(.`last_ok_ms`) { self.`last_ok_ms` = nil } else {
+        self.`last_ok_ms` = try c.decodeIfPresent(Int64.self, forKey: .`last_ok_ms`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`runtime_id`, forKey: .`runtime_id`)
+        try c.encode(self.`profile_id`, forKey: .`profile_id`)
+        try c.encode(self.`label`, forKey: .`label`)
+        try c.encode(self.`local`, forKey: .`local`)
+        try c.encode(self.`limits_state`, forKey: .`limits_state`)
+        try c.encode(self.`limits_message`, forKey: .`limits_message`)
+        try c.encode(self.`limits_pending`, forKey: .`limits_pending`)
+        try c.encode(self.`limits_stale`, forKey: .`limits_stale`)
+        try c.encode(self.`measured_state`, forKey: .`measured_state`)
+        try c.encode(self.`measured_message`, forKey: .`measured_message`)
+        try c.encode(self.`measured_pending`, forKey: .`measured_pending`)
+        try c.encode(self.`measured_stale`, forKey: .`measured_stale`)
+        try c.encode(self.`last_ok_ms`, forKey: .`last_ok_ms`)
+    }
+}
+
+struct InsightsUsageOverview: Codable {
+    var `generated_at_ms`: Int64
+    var `restricted`: Bool = false
+    var `range`: String = "7d"
+    var `hosts`: [InsightsUsageHostStatus] = []
+    var `limits`: [InsightsMergedAccountLimit] = []
+    var `measured`: InsightsMeasuredOverview = InsightsMeasuredOverview(`since_ms`: 0, `from_ms`: nil, `to_ms`: 0, `hosts_reporting`: 0, `hosts_total`: 0, `totals`: InsightsUsageTotals(`turns`: 0, `turns_measured`: 0, `turns_partial`: 0, `turns_with_cost`: 0, `input`: 0, `output`: 0, `cache_read`: 0, `cache_write`: 0, `reasoning`: 0, `cost`: []), `by_provider`: [], `by_model`: [], `by_machine`: [], `series`: [])
+}
+
+extension InsightsUsageOverview {
+    private enum CodingKeys: String, CodingKey {
+        case `generated_at_ms`
+        case `restricted`
+        case `range`
+        case `hosts`
+        case `limits`
+        case `measured`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`generated_at_ms` = try c.decode(Int64.self, forKey: .`generated_at_ms`)
+        if !c.contains(.`restricted`) { self.`restricted` = false } else {
+        self.`restricted` = try c.decode(Bool.self, forKey: .`restricted`)
+        }
+        if !c.contains(.`range`) { self.`range` = "7d" } else {
+        self.`range` = try c.decode(String.self, forKey: .`range`)
+        }
+        if !c.contains(.`hosts`) { self.`hosts` = [] } else {
+        self.`hosts` = try c.decode([InsightsUsageHostStatus].self, forKey: .`hosts`)
+        }
+        if !c.contains(.`limits`) { self.`limits` = [] } else {
+        self.`limits` = try c.decode([InsightsMergedAccountLimit].self, forKey: .`limits`)
+        }
+        if !c.contains(.`measured`) { self.`measured` = InsightsMeasuredOverview(`since_ms`: 0, `from_ms`: nil, `to_ms`: 0, `hosts_reporting`: 0, `hosts_total`: 0, `totals`: InsightsUsageTotals(`turns`: 0, `turns_measured`: 0, `turns_partial`: 0, `turns_with_cost`: 0, `input`: 0, `output`: 0, `cache_read`: 0, `cache_write`: 0, `reasoning`: 0, `cost`: []), `by_provider`: [], `by_model`: [], `by_machine`: [], `series`: []) } else {
+        self.`measured` = try c.decode(InsightsMeasuredOverview.self, forKey: .`measured`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`generated_at_ms`, forKey: .`generated_at_ms`)
+        try c.encode(self.`restricted`, forKey: .`restricted`)
+        try c.encode(self.`range`, forKey: .`range`)
+        try c.encode(self.`hosts`, forKey: .`hosts`)
+        try c.encode(self.`limits`, forKey: .`limits`)
+        try c.encode(self.`measured`, forKey: .`measured`)
+    }
+}
+
+struct InsightsMergeQuery: Codable {
+    var `api_version`: UInt32
+    var `revision`: String
+    var `data`: InsightsUsageOverview?
+    var `error`: LocalError?
+}
+
+extension InsightsMergeQuery {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `revision`
+        case `data`
+        case `error`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        self.`revision` = try c.decode(String.self, forKey: .`revision`)
+        self.`data` = try c.decodeIfPresent(InsightsUsageOverview.self, forKey: .`data`)
         self.`error` = try c.decodeIfPresent(LocalError.self, forKey: .`error`)
     }
     func encode(to encoder: Encoder) throws {

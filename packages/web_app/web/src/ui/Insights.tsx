@@ -1,16 +1,19 @@
 /// Full-canvas Machines & Usage view for the Verde web client.
 /// Replaces the workspace canvas cleanly like CompanionMainArea.
 
-import { For, Match, Show, Switch, createMemo, createSignal, onCleanup, onMount } from 'solid-js'
+import { For, Index, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, onMount } from 'solid-js'
 
 import {
   formatCostMicros,
   formatRelativeAge,
   formatSinceDate,
   formatTokens,
+  handleInsightsEscape,
   hostStateText,
   insights,
   machineRowKey,
+  resolveMachineFilterOptions,
+  shouldShowMachineFilter,
   splitCostAmounts,
   totalTokensOf,
   type InsightsSectionTab,
@@ -64,27 +67,36 @@ export function InsightsView() {
   let sectionTablistRef: HTMLDivElement | undefined
   let viewTablistRef: HTMLDivElement | undefined
   let rangeGroupRef: HTMLDivElement | undefined
+  let machineSelectRef: HTMLSelectElement | undefined
+  let providerSelectRef: HTMLSelectElement | undefined
 
   onMount(() => {
     const unbindWindow = insights.bindWindowEvents()
+    // Capture phase so Escape runs before App.tsx's bubble-phase listener,
+    // while yielding to open menus, prefix mode, and any modal above Insights.
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.key !== 'Escape') return
-      // Let overlays above this page (Palette, Settings, dialogs) own Escape first.
-      if (store.paletteOpen() || store.settingsOpen() || store.workspaceDialogOpen() || store.drawerOpen()) return
-      if (insights.selectedMachineKey()) {
-        event.preventDefault()
-        event.stopPropagation()
-        insights.setSelectedMachineKey(null)
-        return
-      }
-      event.preventDefault()
-      event.stopPropagation()
-      insights.close()
+      const blocked =
+        Boolean(store.prefixMode()) ||
+        store.paletteOpen() ||
+        store.settingsOpen() ||
+        store.workspaceDialogOpen() ||
+        store.drawerOpen() ||
+        Boolean(
+          document.querySelector(
+            '[role="menu"], dialog[open], [aria-modal="true"]:not([data-insights-drilldown])',
+          ),
+        )
+      handleInsightsEscape(event, {
+        blocked,
+        hasDrilldown: Boolean(insights.selectedMachineKey()),
+        closeDrilldown: () => insights.setSelectedMachineKey(null),
+        closePage: () => insights.close(),
+      })
     }
-    window.addEventListener('keydown', onKeyDown)
+    window.addEventListener('keydown', onKeyDown, true)
     onCleanup(() => {
       unbindWindow()
-      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('keydown', onKeyDown, true)
     })
   })
 
@@ -105,18 +117,12 @@ export function InsightsView() {
     return list.find((row) => row.runtime_id === machine.runtime_id || row.label === machine.label) ?? null
   })
 
-  const machineFilterOptions = createMemo(() => {
-    const map = new Map<string, string>()
-    for (const h of hosts()) {
-      const id = h.runtime_id || h.profile_id || ''
-      if (id) map.set(id, h.label)
-    }
-    for (const h of usageData()?.hosts ?? []) {
-      const id = h.runtime_id || h.profile_id || ''
-      if (id && !map.has(id)) map.set(id, h.label)
-    }
-    return [...map.entries()].map(([id, label]) => ({ id, label }))
-  })
+  const machineFilterOptions = createMemo(() =>
+    resolveMachineFilterOptions(hosts(), usageData()?.hosts ?? [], filters().machine),
+  )
+  const showMachineFilter = createMemo(() =>
+    shouldShowMachineFilter(insights.mode(), machineFilterOptions().length, filters().machine),
+  )
 
   const providerFilterOptions = createMemo(() => {
     const map = new Map<string, string>()
@@ -136,6 +142,23 @@ export function InsightsView() {
     return [...map.entries()]
       .map(([id, label]) => ({ id, label }))
       .sort((a, b) => a.label.localeCompare(b.label))
+  })
+
+  // Keep native <select> elements synced across background poll option updates.
+  createEffect(() => {
+    const activeMachine = filters().machine
+    showMachineFilter()
+    machineFilterOptions()
+    if (machineSelectRef && machineSelectRef.value !== activeMachine) {
+      machineSelectRef.value = activeMachine
+    }
+  })
+  createEffect(() => {
+    const activeProvider = filters().provider
+    providerFilterOptions()
+    if (providerSelectRef && providerSelectRef.value !== activeProvider) {
+      providerSelectRef.value = activeProvider
+    }
   })
 
   const machinesSummary = createMemo(() => {
@@ -305,7 +328,7 @@ export function InsightsView() {
                 </Show>
               </div>
 
-              <Show when={insights.machinesError() && hosts().length === 0}>
+              <Show when={insights.machinesError()}>
                 <div class="insights-card flex items-center justify-between gap-3 px-4 py-3 text-[12.5px] text-[var(--warning)]" role="alert">
                   <span class="insights-text">{insights.machinesError()}</span>
                   <button
@@ -327,16 +350,16 @@ export function InsightsView() {
                 }
               >
                 <div class="space-y-2.5">
-                  <For each={hosts()}>
+                  <Index each={hosts()}>
                     {(row) => (
                       <MachineRow
-                        row={row}
+                        row={row()}
                         nowMs={insights.nowMs()}
-                        selected={insights.selectedMachineKey() === machineRowKey(row)}
-                        onSelect={() => insights.setSelectedMachineKey(machineRowKey(row))}
+                        selected={insights.selectedMachineKey() === machineRowKey(row())}
+                        onSelect={() => insights.setSelectedMachineKey(machineRowKey(row()))}
                       />
                     )}
-                  </For>
+                  </Index>
                 </div>
               </Show>
             </section>
@@ -391,19 +414,24 @@ export function InsightsView() {
 
               {/* Filter bar */}
               <div class="flex flex-wrap items-center gap-2">
-                <Show when={insights.mode() === 'owner_fleet' && machineFilterOptions().length > 1}>
+                <Show when={showMachineFilter()}>
                   <label class="flex items-center gap-1.5 text-[12px] text-[var(--text-subtle)]">
                     <span>Machine</span>
                     <select
+                      ref={(el) => { machineSelectRef = el }}
                       aria-label="Filter by machine"
                       class="insights-select"
                       value={filters().machine}
                       onChange={(e) => insights.updateFilters({ machine: e.currentTarget.value })}
                     >
-                      <option value="">All machines</option>
-                      <For each={machineFilterOptions()}>
-                        {(opt) => <option value={opt.id}>{opt.label}</option>}
-                      </For>
+                      <option value="" selected={filters().machine === ''}>All machines</option>
+                      <Index each={machineFilterOptions()}>
+                        {(opt) => (
+                          <option value={opt().id} selected={filters().machine === opt().id}>
+                            {opt().label}
+                          </option>
+                        )}
+                      </Index>
                     </select>
                   </label>
                 </Show>
@@ -411,15 +439,20 @@ export function InsightsView() {
                 <label class="flex items-center gap-1.5 text-[12px] text-[var(--text-subtle)]">
                   <span>Provider</span>
                   <select
+                    ref={(el) => { providerSelectRef = el }}
                     aria-label="Filter by provider"
                     class="insights-select"
                     value={filters().provider}
                     onChange={(e) => insights.updateFilters({ provider: e.currentTarget.value })}
                   >
-                    <option value="">All providers</option>
-                    <For each={providerFilterOptions()}>
-                      {(opt) => <option value={opt.id}>{opt.label}</option>}
-                    </For>
+                    <option value="" selected={filters().provider === ''}>All providers</option>
+                    <Index each={providerFilterOptions()}>
+                      {(opt) => (
+                        <option value={opt().id} selected={filters().provider === opt().id}>
+                          {opt().label}
+                        </option>
+                      )}
+                    </Index>
                   </select>
                 </label>
 
@@ -478,13 +511,13 @@ export function InsightsView() {
                 </Show>
               </div>
 
-              <Show when={insights.usageError() && !usageData()}>
+              <Show when={insights.usageError()}>
                 <div class="insights-card flex items-center justify-between gap-3 px-4 py-3 text-[12.5px] text-[var(--warning)]" role="alert">
                   <span class="insights-text">{insights.usageError()}</span>
                   <button
                     type="button"
                     class="rounded-[6px] border border-[var(--border-muted)] px-2.5 py-1 text-[12px] text-[var(--text)] hover:bg-[var(--accent-hover)] cursor-pointer"
-                    onClick={() => void insights.loadUsage('both', true)}
+                    onClick={() => void insights.loadUsage(filters().view === 'limits' ? 'limits' : 'measured', true)}
                   >
                     Retry
                   </button>
@@ -497,20 +530,20 @@ export function InsightsView() {
                   <div class="space-y-4">
                     <Show when={limitHostNotes().length > 0}>
                       <div class="space-y-1.5">
-                        <For each={limitHostNotes()}>
+                        <Index each={limitHostNotes()}>
                           {(h) => (
                             <div class="insights-card flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 text-[12px] text-[var(--text-muted)]">
-                              <span class="insights-text font-medium text-[var(--text)]">{h.label}</span>
+                              <span class="insights-text font-medium text-[var(--text)]">{h().label}</span>
                               <span class="insights-text">
-                                {hostStateText(h.limits_state, {
-                                  message: h.limits_message,
-                                  lastOkMs: h.last_ok_ms,
+                                {hostStateText(h().limits_state, {
+                                  message: h().limits_message,
+                                  lastOkMs: h().last_ok_ms,
                                   nowMs: insights.nowMs(),
                                 })}
                               </span>
                             </div>
                           )}
-                        </For>
+                        </Index>
                       </div>
                     </Show>
 
@@ -520,7 +553,7 @@ export function InsightsView() {
                       when={(usageData()?.limits?.length ?? 0) > 0}
                       fallback={
                         <div class="insights-card px-4 py-6 text-center text-[13px] text-[var(--text-subtle)] insights-text">
-                          {insights.usageLoading()
+                          {insights.limitsLoading()
                             ? 'Reading plan limits…'
                             : limitHostNotes().length > 0
                               ? hostStateText(limitHostNotes()[0]!.limits_state, {
@@ -532,9 +565,9 @@ export function InsightsView() {
                       }
                     >
                       <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
-                        <For each={usageData()!.limits}>
-                          {(account) => <AccountLimitCard account={account} nowMs={insights.nowMs()} />}
-                        </For>
+                        <Index each={usageData()!.limits}>
+                          {(account) => <AccountLimitCard account={account()} nowMs={insights.nowMs()} />}
+                        </Index>
                       </div>
                     </Show>
                   </div>
@@ -573,11 +606,11 @@ export function InsightsView() {
         </div>
       </div>
 
-      {/* Machine drilldown sheet */}
-      <Show when={selectedMachine()} keyed>
+      {/* Machine drilldown sheet (non-keyed so 10s polls update in place without remounting) */}
+      <Show when={selectedMachine()}>
         {(row) => (
           <MachineDrilldown
-            row={row}
+            row={row()}
             limits={usageData()?.limits ?? []}
             measuredRow={selectedMachineMeasured()}
             nowMs={insights.nowMs()}
@@ -628,28 +661,32 @@ function MeasuredTokensView(props: {
     <div class="space-y-4">
       <Show when={props.notes.length > 0}>
         <div class="space-y-1.5">
-          <For each={props.notes}>
+          <Index each={props.notes}>
             {(h) => (
               <div class="insights-card flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 text-[12px] text-[var(--text-muted)]">
-                <span class="insights-text font-medium text-[var(--text)]">{h.label}</span>
+                <span class="insights-text font-medium text-[var(--text)]">{h().label}</span>
                 <span class="insights-text">
-                  {hostStateText(h.measured_state, {
-                    message: h.measured_message,
-                    lastOkMs: h.last_ok_ms,
+                  {hostStateText(h().measured_state, {
+                    message: h().measured_message,
+                    lastOkMs: h().last_ok_ms,
                     nowMs: insights.nowMs(),
                   })}
                 </span>
               </div>
             )}
-          </For>
+          </Index>
         </div>
       </Show>
 
       <Show
-        when={measured() && totals()}
+        when={insights.measuredReady() && measured() && totals()}
         fallback={
           <div class="insights-card px-4 py-6 text-center text-[13px] text-[var(--text-subtle)] insights-text">
-            {insights.usageLoading() ? 'Reading measured tokens…' : 'No measured token data available.'}
+            {insights.measuredLoading()
+              ? 'Reading measured tokens…'
+              : insights.measuredError()
+                ? 'Could not load measured token data for this range.'
+                : 'No measured token data available.'}
           </div>
         }
       >
@@ -717,28 +754,32 @@ function MeasuredCostView(props: {
     <div class="space-y-4">
       <Show when={props.notes.length > 0}>
         <div class="space-y-1.5">
-          <For each={props.notes}>
+          <Index each={props.notes}>
             {(h) => (
               <div class="insights-card flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 text-[12px] text-[var(--text-muted)]">
-                <span class="insights-text font-medium text-[var(--text)]">{h.label}</span>
+                <span class="insights-text font-medium text-[var(--text)]">{h().label}</span>
                 <span class="insights-text">
-                  {hostStateText(h.measured_state, {
-                    message: h.measured_message,
-                    lastOkMs: h.last_ok_ms,
+                  {hostStateText(h().measured_state, {
+                    message: h().measured_message,
+                    lastOkMs: h().last_ok_ms,
                     nowMs: insights.nowMs(),
                   })}
                 </span>
               </div>
             )}
-          </For>
+          </Index>
         </div>
       </Show>
 
       <Show
-        when={measured() && totals()}
+        when={insights.measuredReady() && measured() && totals()}
         fallback={
           <div class="insights-card px-4 py-6 text-center text-[13px] text-[var(--text-subtle)] insights-text">
-            {insights.usageLoading() ? 'Reading measured cost…' : 'No measured cost data available.'}
+            {insights.measuredLoading()
+              ? 'Reading measured cost…'
+              : insights.measuredError()
+                ? 'Could not load measured cost data for this range.'
+                : 'No measured cost data available.'}
           </div>
         }
       >
@@ -841,9 +882,9 @@ function MeasuredCostView(props: {
               Account-level credits and spend caps reported by providers, shown separately from measured turns.
             </p>
             <div class="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-              <For each={accountsWithSpend()}>
-                {(acct) => <AccountLimitCard account={acct} nowMs={insights.nowMs()} compact />}
-              </For>
+              <Index each={accountsWithSpend()}>
+                {(acct) => <AccountLimitCard account={acct()} nowMs={insights.nowMs()} compact />}
+              </Index>
             </div>
           </section>
         </Show>

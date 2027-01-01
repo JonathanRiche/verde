@@ -180,6 +180,12 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!void {
                 s.measured_rpc_id = null;
                 try resolveBit(tx, BIT_MEASURED, true, null);
             }
+            if (!same_filter) {
+                s.view.measured = null;
+                s.view.measured_fetched_at_ms = 0;
+                s.view.measured_stale = false;
+                s.view.measured_failure = null;
+            }
             var params: std.json.ObjectMap = .empty;
             try params.put(a, "range", .{ .string = next_range });
             try params.put(a, "tz_offset_min", .{ .integer = next_tz });
@@ -301,7 +307,7 @@ fn handleMetricsResult(tx: *h.Transaction, result: rpc.Result) E!void {
         return resolveBit(tx, BIT_METRICS, false, err);
     }
     const v = result.value orelse .null;
-    const parsed = std.json.parseFromValueLeaky(ip.HostMetrics, tx.allocator(), v, .{
+    var parsed = std.json.parseFromValueLeaky(ip.HostMetrics, tx.allocator(), v, .{
         .ignore_unknown_fields = true,
         .allocate = .alloc_always,
     }) catch |err| switch (err) {
@@ -313,6 +319,16 @@ fn handleMetricsResult(tx: *h.Transaction, result: rpc.Result) E!void {
             return resolveBit(tx, BIT_METRICS, false, local);
         },
     };
+    if (parsed.cpu) |cpu| {
+        if (!std.math.isFinite(cpu.used_percent)) {
+            parsed.cpu = null;
+        } else {
+            parsed.cpu = .{
+                .used_percent = std.math.clamp(cpu.used_percent, 0.0, 100.0),
+                .cores = cpu.cores,
+            };
+        }
+    }
     s.view.metrics = parsed;
     s.view.metrics_fetched_at_ms = if (parsed.sampled_at_ms > 0) parsed.sampled_at_ms else tx.state.wall_time_ms;
     s.view.metrics_stale = false;
@@ -329,8 +345,9 @@ fn handleLimitsResult(tx: *h.Transaction, result: rpc.Result) E!void {
         if (s.view.limits.len > 0 or s.view.limits_fetched_at_ms > 0) s.view.limits_stale = true;
         return resolveBit(tx, BIT_LIMITS, false, err);
     }
+    const a = tx.allocator();
     const v = result.value orelse .null;
-    const parsed = std.json.parseFromValueLeaky(pp.UsageResult, tx.allocator(), v, .{
+    const parsed = std.json.parseFromValueLeaky(pp.UsageResult, a, v, .{
         .ignore_unknown_fields = true,
         .allocate = .alloc_always,
     }) catch |err| switch (err) {
@@ -342,11 +359,39 @@ fn handleLimitsResult(tx: *h.Transaction, result: rpc.Result) E!void {
             return resolveBit(tx, BIT_LIMITS, false, local);
         },
     };
-    s.view.limits = parsed.providers;
+    s.view.limits = try sanitizeProviders(a, parsed.providers);
     s.view.limits_fetched_at_ms = if (parsed.generated_at_ms > 0) parsed.generated_at_ms else tx.state.wall_time_ms;
     s.view.limits_stale = false;
     s.view.limits_failure = null;
     try resolveBit(tx, BIT_LIMITS, true, null);
+}
+
+fn sanitizeFloat(value: ?f64) ?f64 {
+    const v = value orelse return null;
+    return if (std.math.isFinite(v)) v else null;
+}
+
+fn sanitizeProviders(a: A, providers: []const pp.ProviderUsage) E![]const pp.ProviderUsage {
+    const out = try a.alloc(pp.ProviderUsage, providers.len);
+    for (providers, out) |src, *dst| {
+        const windows = try a.alloc(pp.UsageWindow, src.windows.len);
+        for (src.windows, windows) |w, *dw| {
+            dw.* = w;
+            dw.used_percent = sanitizeFloat(w.used_percent);
+            dw.elapsed_percent = sanitizeFloat(w.elapsed_percent);
+        }
+        dst.* = src;
+        dst.windows = windows;
+        if (src.credits) |c| {
+            var clean = c;
+            clean.used = sanitizeFloat(c.used);
+            clean.limit = sanitizeFloat(c.limit);
+            clean.balance = sanitizeFloat(c.balance);
+            clean.used_percent = sanitizeFloat(c.used_percent);
+            dst.credits = clean;
+        }
+    }
+    return out;
 }
 
 fn handleMeasuredResult(tx: *h.Transaction, result: rpc.Result) E!void {
