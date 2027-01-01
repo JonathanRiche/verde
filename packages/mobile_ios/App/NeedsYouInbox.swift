@@ -16,7 +16,7 @@ import UIKit
 func needsYouHosts(_ browse: BrowseModel, only: String? = nil, signIn: SignInModel? = nil,
                    nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) -> [NeedsYouHost] {
     let wanted = only ?? browse.pinnedHost
-    return browse.hosts.rows.compactMap { row in
+    return browse.hosts.rows.compactMap { row -> NeedsYouHost? in
         guard wanted == nil || wanted == row.saved.id, !isCompanionHostRevoked(row.view),
               let session = browse.hosts.session(row.saved.id) else { return nil }
         let state = browse.pinned(row.saved.id).state
@@ -47,16 +47,16 @@ func needsYouHosts(_ browse: BrowseModel, only: String? = nil, signIn: SignInMod
                                  owned: need.workspace_id == companionsWorkspaceID || owned.contains(need.thread_id))
             }
         }
-        let signIns: [NeedsYouSignIn] = {
-            guard status != .offline, status != .needsAttention,
-                  let view = signIn?.view(row.saved.id), view.available, view.state == "ready" else { return [] }
+        var signIns: [NeedsYouSignIn] = []
+        if status != .offline, status != .needsAttention,
+           let view = signIn?.view(row.saved.id), view.available, view.state == "ready" {
             let busy = Set(view.busy_ids)
             let computer = view.host.isEmpty ? row.saved.label : view.host
-            return view.requests.compactMap { req in
+            signIns = view.requests.compactMap { req -> NeedsYouSignIn? in
                 guard req.expires_at_ms > nowMs, !busy.contains(req.request_id) else { return nil }
                 return NeedsYouSignIn(requestID: req.request_id, browser: req.browser, computer: computer, expiresAtMs: req.expires_at_ms)
             }
-        }()
+        }
         return NeedsYouHost(
             id: row.saved.id,
             label: row.saved.label,
