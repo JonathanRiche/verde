@@ -27738,7 +27738,7 @@ fn answerForPerson(svc: *StoreService, arena: std.mem.Allocator, params: std.jso
     try conn.execNoArgs("begin immediate");
     errdefer conn.rollback();
     const remember = try card_details.rememberScope(conn, arena, params);
-    if (remember != null and access_protocol.fromAgent(params.object)) return error.AccessDenied;
+    if (remember != null and isMarkedCaller(params.object)) return error.AccessDenied;
     const was_open = try chat_questions.openRoute(conn, arena, params) != null;
     var entry = try chat_questions.answer(conn, arena, params, null, now);
     try noteLeft(conn, arena, params, entry.card.id, remember, was_open, now);
@@ -29028,7 +29028,7 @@ fn companionDelegationResult(conn: zqlite.Conn, arena: std.mem.Allocator, method
         return .{ .companion_id = actor.companion.id, .value = try encoded(arena, .{ .recorded = true, .event = @tagName(event) }) };
     }
     // The gate refuses agents before this; a token here is one that got past it.
-    if (access_protocol.fromAgent(object)) return error.InvalidParams;
+    if (isMarkedCaller(object)) return error.InvalidParams;
     const companion_id = (try id(object, "companion_id")) orelse return error.InvalidParams;
     if (try companions.find(conn, arena, companion_id) == null) return error.NotFound;
     if (std.mem.eql(u8, method, companion_delegation.METHOD_DELETE)) {
@@ -29099,7 +29099,7 @@ fn humanDecisionResponse(daemon: *Daemon, svc: *StoreService, arena: std.mem.All
             if (goes_on) |turn_id| limited_device.forget(conn, turn_id);
             return null;
         };
-        if (remember != null and (limited_device.isFrom(params) or access_protocol.fromAgent(params.object))) return error.AccessDenied;
+        if (remember != null and (limited_device.isFrom(params) or isMarkedCaller(params.object))) return error.AccessDenied;
         try noteLeft(conn, arena, params, result.card.id, remember, true, now);
         var cards = [_]chat_questions.Card{result.card};
         try card_details.fill(conn, arena, &cards, localMinuteOfDay(now));
@@ -49868,6 +49868,15 @@ test "needs you: what the user leaves to a companion for good covers exactly tha
     try n.fails("scope_changed", N.ANSWER, .{ .id = id, .answers = .{}, .action = "delegate", .remember = .{ .workspace_id = "ws", .decision_type = "ui-copy" } });
     try n.fails("invalid_params", N.ANSWER, .{ .id = id, .answers = N.yes, .remember = scope });
     try std.testing.expect((try n.rpc(N.ANSWER, .{ .id = id, .caller_token = n.token, .action = "delegate", .remember = scope })).object.get("error") != null);
+    // An agent whose mark arrives beside `params` (`caller_beside`) is also refused on both question and decision paths.
+    const beside_question = try GateTest.asks(&n.t.daemon, n.a, N.ANSWER, .{ .id = id, .answers = .{}, .action = "delegate", .remember = scope }, "{\"via_agent\":true}");
+    try std.testing.expectEqualStrings("access_denied", testPrErrorCode(beside_question));
+    const dec_created = try n.ok(companion_decisions.METHOD_CREATE, .{ .caller_token = n.token, .title = "Biome colors", .question = "Which palette?", .contract = 1, .escalation_reason = "material_tradeoff", .decision_type = kind, .about_workspace_id = "ws" });
+    const dec_id = N.str(dec_created.get("decision").?.object, "id");
+    try std.testing.expect((try n.card(dec_id)).?.get("remember") != null);
+    const beside_decision = try GateTest.asks(&n.t.daemon, n.a, N.ANSWER, .{ .id = dec_id, .answers = .{}, .action = "delegate", .remember = scope }, "{\"via_agent\":true}");
+    try std.testing.expectEqualStrings("access_denied", testPrErrorCode(beside_decision));
+    try std.testing.expectEqualStrings("open", N.str((try n.card(dec_id)).?, "status"));
     try std.testing.expectEqualStrings("open", N.str((try n.card(id)).?, "status"));
     try std.testing.expectEqual(@as(usize, 0), (try n.ok(LIST, .{})).get("items").?.array.items.len);
     try n.forget();
