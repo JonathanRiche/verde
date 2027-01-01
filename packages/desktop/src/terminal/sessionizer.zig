@@ -66684,15 +66684,19 @@ test "companion completed push is not suppressed by hidden or sibling companion 
         try std.testing.expect((try H.outboxRow(&daemon, arena, try arena.print("{s}:completed", .{turn.turn_id}))) == null);
     }
 
-    // 7. Historical link from a rotated companion thread no longer suppresses
-    //    `completed` pushes for its former crew child.
+    // 7. Historical link from a rotated companion thread no longer triggers
+    //    active-crew suppression (`suppress_crew_push`), so a post-rotate
+    //    failure pushes, while automated/crew-origin chats still suppress
+    //    routine `completed` pushes even after rotation.
     {
         lockStoreService(service);
         defer service.mutex.unlock();
         _ = try companions.newConversation(&service.store, std.testing.io, arena, root, setup.juniper.id, 7000);
     }
     try H.commitTurn(&daemon, allocator, root, "turn-former-crew-after-rotate", "ws-work", "active-crew", "Active Crew", .completed, "Former crew done.", null);
-    try std.testing.expect((try H.outboxRow(&daemon, arena, "turn-former-crew-after-rotate:completed")) != null);
+    try std.testing.expect((try H.outboxRow(&daemon, arena, "turn-former-crew-after-rotate:completed")) == null);
+    try H.commitTurn(&daemon, allocator, root, "turn-former-crew-fail-after-rotate", "ws-work", "active-crew", "Active Crew", .failed, "", "post-rotate fail");
+    try std.testing.expect((try H.outboxRow(&daemon, arena, "turn-former-crew-fail-after-rotate:failed")) != null);
 }
 
 test "a turn that ends in only a companion reaction pushes the reaction" {
