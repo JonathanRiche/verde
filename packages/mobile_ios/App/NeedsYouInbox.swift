@@ -235,7 +235,9 @@ struct NeedsYouScreen: View {
         .navigationTitle("Needs you")
         .navigationBarTitleDisplayMode(.inline)
         .accessibilityIdentifier("needs-you-inbox")
-        .onAppear { needsYouRefresh(browse.hosts, signIn: signIn) }
+        // Sign-ins keep themselves current. Asking again hides their rows until the computer answers,
+        // so only a pull does that.
+        .onAppear { needsYouRefresh(browse.hosts) }
         .onDisappear { for row in browse.hosts.rows { browse.hosts.session(row.saved.id)?.questions.clearNotice() } }
     }
 }

@@ -449,6 +449,39 @@ final class SignInTests: XCTestCase {
         XCTAssertEqual(desk.decisions.map(\.remember), [true])
     }
 
+    // MARK: Needs you
+
+    /// Opening the inbox must not ask again: a list that is loading shows no rows.
+    func testOpeningNeedsYouKeepsTheRowsThisPhoneMayAnswer() async throws {
+        try await launch()
+        cores["lab"]!.view = SignInView(state: "denied", available: false, host: "Lab", requests: [third], browsers: [])
+        var waiting = ready([first, second])
+        waiting.busy_ids = [second.request_id]
+        try await announce(waiting)
+        try await waitUntil("lab denied") { self.model.view("lab")?.state == "denied" }
+        let browse = BrowseModel(hosts: hosts)
+        func rows() -> [String] { needsYouHosts(browse, signIn: model).flatMap { $0.signIns.map(\.requestID) } }
+        XCTAssertEqual(rows(), [first.request_id], "Not the one being answered, nor one this phone may not approve")
+
+        waiting.state = "loading"
+        desk.refreshed = waiting
+        let session = try XCTUnwrap(hosts.session("desk"))
+        let revision = session.questionRevision
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else { throw XCTSkip("needs a window scene") }
+        let window = UIWindow(windowScene: scene)
+        windows.append(window)
+        window.rootViewController = UIHostingController(rootView: NeedsYouScreen(browse: browse, navigation: AppNavigation(), signIn: model, open: { _ in }))
+        window.makeKeyAndVisible()
+        try await waitUntil("opened") { session.questionRevision > revision }
+        func asked(_ host: String) -> Bool { cores[host]!.events.all.contains { if case .signin_refresh = $0 { return true }; return false } }
+        // Sent after anything the screen sent.
+        model.refresh("lab")
+        try await waitUntil("lab asked") { asked("lab") }
+        XCTAssertFalse(asked("desk"))
+        XCTAssertEqual(rows(), [first.request_id])
+        XCTAssertTrue(desk.decisions.isEmpty)
+    }
+
     // MARK: Links and notifications
 
     /// The strict link rules through the real core.
