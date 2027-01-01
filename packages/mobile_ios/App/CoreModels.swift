@@ -21026,6 +21026,7 @@ struct InsightsUsageSummary: Codable {
     var `from_ms`: Int64? = nil
     var `to_ms`: Int64
     var `totals`: InsightsUsageTotals = InsightsUsageTotals(`turns`: 0, `turns_measured`: 0, `turns_partial`: 0, `turns_with_cost`: 0, `input`: 0, `output`: 0, `cache_read`: 0, `cache_write`: 0, `reasoning`: 0, `cost`: [])
+    var `by_provider`: [InsightsProviderUsageRow] = []
     var `models`: [InsightsModelUsageRow] = []
     var `series`: [InsightsUsageSeriesPoint] = []
 }
@@ -21038,6 +21039,7 @@ extension InsightsUsageSummary {
         case `from_ms`
         case `to_ms`
         case `totals`
+        case `by_provider`
         case `models`
         case `series`
     }
@@ -21052,6 +21054,9 @@ extension InsightsUsageSummary {
         self.`to_ms` = try c.decode(Int64.self, forKey: .`to_ms`)
         if !c.contains(.`totals`) { self.`totals` = InsightsUsageTotals(`turns`: 0, `turns_measured`: 0, `turns_partial`: 0, `turns_with_cost`: 0, `input`: 0, `output`: 0, `cache_read`: 0, `cache_write`: 0, `reasoning`: 0, `cost`: []) } else {
         self.`totals` = try c.decode(InsightsUsageTotals.self, forKey: .`totals`)
+        }
+        if !c.contains(.`by_provider`) { self.`by_provider` = [] } else {
+        self.`by_provider` = try c.decode([InsightsProviderUsageRow].self, forKey: .`by_provider`)
         }
         if !c.contains(.`models`) { self.`models` = [] } else {
         self.`models` = try c.decode([InsightsModelUsageRow].self, forKey: .`models`)
@@ -21068,6 +21073,7 @@ extension InsightsUsageSummary {
         try c.encode(self.`from_ms`, forKey: .`from_ms`)
         try c.encode(self.`to_ms`, forKey: .`to_ms`)
         try c.encode(self.`totals`, forKey: .`totals`)
+        try c.encode(self.`by_provider`, forKey: .`by_provider`)
         try c.encode(self.`models`, forKey: .`models`)
         try c.encode(self.`series`, forKey: .`series`)
     }

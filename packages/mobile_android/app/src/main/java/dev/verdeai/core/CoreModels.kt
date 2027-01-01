@@ -5012,6 +5012,7 @@ data class InsightsUsageSummary(
     val `from_ms`: Long? = null,
     val `to_ms`: Long,
     val `totals`: InsightsUsageTotals = InsightsUsageTotals(`turns` = 0uL, `turns_measured` = 0uL, `turns_partial` = 0uL, `turns_with_cost` = 0uL, `input` = 0uL, `output` = 0uL, `cache_read` = 0uL, `cache_write` = 0uL, `reasoning` = 0uL, `cost` = emptyList()),
+    val `by_provider`: List<InsightsProviderUsageRow> = emptyList(),
     val `models`: List<InsightsModelUsageRow> = emptyList(),
     val `series`: List<InsightsUsageSeriesPoint> = emptyList(),
 )
