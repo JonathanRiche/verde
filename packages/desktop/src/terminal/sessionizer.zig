@@ -4514,7 +4514,7 @@ pub const Daemon = struct {
         if (std.mem.eql(u8, method, headless.providers_protocol.METHOD_PROVIDERS_STATUS)) return try self.providerStatusResponse(id_value, params);
         if (std.mem.eql(u8, method, headless.providers_protocol.METHOD_PROVIDERS_USAGE)) return try self.providersUsageResponse(id_value, params);
         if (insights_rpc.isMethod(method)) {
-            const from_agent = caller_beside != null or (params == .object and isMarkedCaller(params.object));
+            const from_agent = caller_beside != null or !mayBePerson() or (params == .object and isMarkedCaller(params.object));
             return try insights_rpc.handle(self.allocator, .{
                 .context = self,
                 .runtime_id = self.runtime_id,
@@ -13966,11 +13966,30 @@ pub const Daemon = struct {
         defer arena_state.deinit();
         const providers = provider_usage.daemonService().collectWithin(arena_state.allocator(), request.refresh, request.wait_ms) catch |err|
             return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_PROVIDER_UNAVAILABLE, @errorName(err));
+        const is_paired = params == .object and params.object.contains("_gateway_actor");
+        const visible_providers = try redactPairedProviderUsage(arena_state.allocator(), providers, is_paired);
         return try okValueResponse(self.allocator, id_value, headless.providers_protocol.UsageResult{
             .runtime_id = self.runtime_id,
             .generated_at_ms = nowMs(),
-            .providers = providers,
+            .providers = visible_providers,
         });
+    }
+
+    /// Strips Claude's `account_key` for paired callers: unlike Codex's opaque
+    /// UUID `accountId`, Claude's key is an unsalted SHA-256 of email/org, so
+    /// omitting it on paired `providers.usage` prevents an email-confirmation
+    /// oracle; multi-machine Claude falls back honestly to `shared_uncertain`.
+    fn redactPairedProviderUsage(
+        arena: std.mem.Allocator,
+        providers: []const headless.providers_protocol.ProviderUsage,
+        is_paired: bool,
+    ) ![]const headless.providers_protocol.ProviderUsage {
+        if (!is_paired or providers.len == 0) return providers;
+        const out = try arena.dupe(headless.providers_protocol.ProviderUsage, providers);
+        for (out) |*row| {
+            if (std.mem.eql(u8, row.provider, "claude")) row.account_key = null;
+        }
+        return out;
     }
 
     fn providerStatusResponse(self: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
@@ -69473,4 +69492,65 @@ test "human_initiated projects accurately across snapshot, list, and get for mix
     const snap_completions = snap_res.get("snapshot").?.object.get("chat_completions").?.array.items;
     try std.testing.expectEqual(@as(usize, 1), snap_completions.len);
     try std.testing.expectEqualStrings("web-thread-human", snap_completions[0].object.get("local_thread_id").?.string);
+}
+
+test "insights fleet overview restricts unmarked own_agent and program callers via mayBePerson" {
+    const allocator = std.testing.allocator;
+    var daemon = Daemon.init(allocator);
+    defer daemon.deinit();
+    // Hermetic: never read the user's real runtime profiles, OS keyring, or network.
+    daemon.remote_hosts.config.enabled_override = false;
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    defer caller_check.end();
+    const restricted_callers = [_]caller_check.Caller{
+        .own_agent,
+        .program,
+        .{ .unclear = .hidden },
+    };
+    for (restricted_callers) |who| {
+        caller_check.beginForTest(.{ .caller = who });
+        const machines = try testIssueResult(try testPrRpc(&daemon, arena, headless.insights_protocol.METHOD_MACHINES_OVERVIEW, .{
+            .wait_ms = 0,
+        }));
+        try std.testing.expect(machines.get("restricted").?.bool);
+        const hosts = machines.get("hosts").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), hosts.len);
+        try std.testing.expect(hosts[0].object.get("local").?.bool);
+
+        caller_check.beginForTest(.{ .caller = who });
+        const usage = try testIssueResult(try testPrRpc(&daemon, arena, headless.insights_protocol.METHOD_USAGE_OVERVIEW, .{
+            .parts = "measured",
+            .wait_ms = 0,
+        }));
+        try std.testing.expect(usage.get("restricted").?.bool);
+    }
+
+    caller_check.beginForTest(.{ .caller = .person });
+    const person_machines = try testIssueResult(try testPrRpc(&daemon, arena, headless.insights_protocol.METHOD_MACHINES_OVERVIEW, .{
+        .wait_ms = 0,
+    }));
+    try std.testing.expect(!person_machines.get("restricted").?.bool);
+}
+
+test "providers.usage omits Claude account_key for paired callers while preserving local and Codex keys" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const rows = [_]headless.providers_protocol.ProviderUsage{
+        .{ .provider = "claude", .label = "Claude", .status = "ok", .account_key = "0123456789abcdef0123456789abcdef" },
+        .{ .provider = "codex", .label = "Codex", .status = "ok", .account_key = "fedcba9876543210fedcba9876543210" },
+    };
+
+    const local = try Daemon.redactPairedProviderUsage(arena, &rows, false);
+    try std.testing.expectEqualStrings("0123456789abcdef0123456789abcdef", local[0].account_key.?);
+    try std.testing.expectEqualStrings("fedcba9876543210fedcba9876543210", local[1].account_key.?);
+
+    const paired = try Daemon.redactPairedProviderUsage(arena, &rows, true);
+    try std.testing.expect(paired[0].account_key == null);
+    try std.testing.expectEqualStrings("fedcba9876543210fedcba9876543210", paired[1].account_key.?);
 }
