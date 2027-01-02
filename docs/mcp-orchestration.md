@@ -238,10 +238,7 @@ result's `access_mode` says what the chat got, and `access_note` why.
   and what it hands on is held to the same limit. See
   [Devices limited to supervised work](serve-pair-connect.md#devices-limited-to-supervised-work).
 
-Nothing changes for chats the user opens in an app or at a shell prompt.
-Command-line chats (`verde live chat open`) and schedules (`verde schedule add`)
-created by the user without `--access` keep full access even when the desktop
-new-chat default is Supervised. The
+Nothing changes for chats the user opens in an app or at a shell prompt. The
 rule is `packages/desktop/src/daemon/access_level.zig`. It covers opening chats.
 What a supervised chat may do with Verde's tools is in
 `packages/desktop/src/daemon/action_gate.zig`. Neither can see an agent that

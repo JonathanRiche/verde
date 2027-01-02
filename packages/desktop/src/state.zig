@@ -3491,10 +3491,8 @@ fn paletteComposerPromptEvent(context: ?*anyopaque, event: palette.ComposerPromp
         .access_changed => |enabled| {
             const next: AccessMode = if (enabled) .full_access else .supervised;
             const thread = state.currentThreadMutable();
-            if (!ChatThread.providerSupportsSupervised(thread.provider) and next == .supervised) return;
             if (thread.access_mode == next) return;
             thread.access_mode = next;
-            thread.access_mode_before_unsupervised_provider = null;
             state.markDirty();
             // The daemon goes by the saved level for slash commands, so save now.
             if (!builtin.is_test) state.flushDirtyNow();
@@ -6091,10 +6089,6 @@ pub const AppState = struct {
             state.lifecycle.projection_baseline_revision = storage.currentProjectionObservedRevision();
             try state.seedDefaultState();
         }
-        // Decide the new-chat access default once at startup after workspaces
-        // are loaded, never inside addProject. Existing or unreadable configs
-        // keep full access.
-        state.resolveInitialDefaultChatAccessOnStartup();
         // Reattach daemon-owned turns before the asynchronous projection loop
         // starts. The composite snapshot remains authoritative for durable
         // state, but a live turn must be visible immediately after relaunch.
@@ -8305,7 +8299,6 @@ pub const AppState = struct {
         }
 
         imported.provider = request.provider;
-        imported.access_mode = self.defaultAccessForProvider(imported.provider);
         if (imported.model_ref) |model_ref| self.allocator.free(model_ref);
         const model_ref = imported_thread.model_id orelse self.cachedDefaultModelRefForProvider(request.provider);
         imported.model_ref = self.allocator.dupeSentinel(u8, model_ref, 0) catch {
@@ -8464,7 +8457,7 @@ pub const AppState = struct {
         if (created_default_thread) {
             _ = try restored.addThread(self.allocator);
         }
-        try restored.normalizeWithAccess(self.allocator, self.app_config.terminal_font_size, self.defaultChatAccessMode());
+        try restored.normalize(self.allocator, self.app_config.terminal_font_size);
         try self.project_controller.projects.append(self.allocator, restored);
         restored_appended = true;
         self.project_controller.selected_index = self.project_controller.projects.items.len - 1;
@@ -9254,30 +9247,6 @@ pub const AppState = struct {
     }
 
     /// Applies user-configured provider/model/reasoning defaults to a newly
-    pub fn defaultChatAccessMode(self: *const AppState) AccessMode {
-        return if (self.app_config.defaultChatAccess() == .supervised) .supervised else .full_access;
-    }
-
-    pub fn defaultAccessForProvider(self: *const AppState, provider: Provider) AccessMode {
-        if (!ChatThread.providerSupportsSupervised(provider)) return .full_access;
-        return self.defaultChatAccessMode();
-    }
-
-    /// Decides `chat.default_access` once at startup after workspaces are loaded.
-    /// Brand-new installs default to Supervised; existing installs keep Full access;
-    /// unreadable configs are left untouched.
-    pub fn resolveInitialDefaultChatAccessOnStartup(self: *AppState) void {
-        const has_any_workspace = self.project_controller.projects.items.len > 0 or
-            self.project_controller.archived_projects.items.len > 0;
-        if (!self.app_config.resolveInitialDefaultChatAccess(has_any_workspace)) return;
-        if (builtin.is_test) return;
-        app_config.saveAppConfig(self.allocator, &self.app_config) catch |err| {
-            log.warn("failed to persist initial default chat access: {s}", .{@errorName(err)});
-            return;
-        };
-        self.app_config_file_mtime = app_config.configFileMtime(self.allocator) catch self.app_config_file_mtime;
-    }
-
     /// created GUI chat without changing restored, imported, or CLI threads.
     pub fn applyNewChatDefaults(self: *AppState, project_index: usize, thread_index: usize) !void {
         if (project_index >= self.project_controller.projects.items.len) return;
@@ -9285,7 +9254,6 @@ pub const AppState = struct {
         if (thread_index >= project.threads.items.len) return;
 
         const thread = &project.threads.items[thread_index];
-        const keep_supervised = thread.access_mode == .supervised;
         // A GUI choice carries its provider as well as its model into the next chat.
         // Configured defaults bootstrap chats until the user makes that choice.
         var last_provider = self.app_config.last_chat_provider;
@@ -9296,16 +9264,8 @@ pub const AppState = struct {
         const preferred = providerFromConfig(last_provider orelse self.app_config.new_chat_provider);
         // A new chat should not land on a provider the user cannot run yet:
         // a ready one wins, else an installed one beats one that is missing.
-        const fallback = self.betterChatProviderThanForAccess(preferred, keep_supervised);
-        const chosen = fallback orelse preferred;
-        if (keep_supervised and !ChatThread.providerSupportsSupervised(chosen)) {
-            // Never switch a Supervised chat to a provider that cannot ask.
-            _ = try self.applyWorkspaceRuntimeDefaultToThread(project.id, thread);
-            return;
-        }
-        try self.applyProviderModelDefaults(thread, chosen, fallback == null and last_provider == null);
-        // Raising never happens by itself: preserve Supervised if the chat already had it.
-        thread.access_mode = if (keep_supervised) .supervised else self.defaultAccessForProvider(thread.provider);
+        const fallback = self.betterChatProviderThan(preferred);
+        try self.applyProviderModelDefaults(thread, fallback orelse preferred, fallback == null and last_provider == null);
         _ = try self.applyWorkspaceRuntimeDefaultToThread(project.id, thread);
     }
 
@@ -9321,8 +9281,7 @@ pub const AppState = struct {
                 if (thread.committed or thread.archived or thread.projection_borrowed) continue;
                 if (thread.messages.items.len != 0 or thread.persisted_message_offset != 0) continue;
                 if (thread.provider_thread_id != null) continue;
-                const keep_supervised = thread.access_mode == .supervised;
-                if (self.betterChatProviderThanForAccess(thread.provider, keep_supervised) == null) continue;
+                if (self.betterChatProviderThan(thread.provider) == null) continue;
                 self.applyNewChatDefaults(project_index, thread_index) catch |err| {
                     log.warn("failed to re-apply new-chat defaults: {s}", .{@errorName(err)});
                     continue;
@@ -9353,16 +9312,11 @@ pub const AppState = struct {
     /// or ready `current` is never replaced, and neither is anything by a
     /// provider that is missing too.
     fn betterChatProviderThan(self: *AppState, current: Provider) ?Provider {
-        return self.betterChatProviderThanForAccess(current, false);
-    }
-
-    fn betterChatProviderThanForAccess(self: *AppState, current: Provider, must_ask: bool) ?Provider {
         const snapshot = self.providerReadinessSnapshot();
         var best: ?Provider = null;
         var best_rank = snapshot.setupRank(current);
         for (COMPOSER_PROVIDER_OPTIONS) |candidate| {
             if (!self.chatProviderEnabled(candidate)) continue;
-            if (must_ask and !ChatThread.providerSupportsSupervised(candidate)) continue;
             const rank = snapshot.setupRank(candidate);
             // Custom ACP agents have nothing to install; only a ready one counts.
             if (candidate == .custom_acp and rank != 0) continue;
@@ -18760,13 +18714,8 @@ pub const AppState = struct {
             out[count] = .speed;
             count += 1;
         }
-        const thread = self.currentThread();
-        // Providers that cannot ask hide the switch once on Full access; a chat
-        // already saved as Supervised keeps the switch so it can be moved.
-        if (ChatThread.providerSupportsSupervised(thread.provider) or thread.access_mode == .supervised) {
-            out[count] = .access;
-            count += 1;
-        }
+        out[count] = .access;
+        count += 1;
         return count;
     }
 
@@ -19080,8 +19029,6 @@ pub const AppState = struct {
 
     pub fn openRunConfigPopover(self: *AppState) void {
         if (self.project_controller.projects.items.len == 0) return;
-        var kinds: [3]RunConfigRowKind = undefined;
-        if (self.runConfigVisibleRows(&kinds) == 0) return;
         self.composer_controller.popover_restore_focus = false;
         self.closePaletteModelPicker();
         self.closePaletteDirectoryPicker();
@@ -19794,23 +19741,10 @@ pub const AppState = struct {
             if (companionBrainRefusal(thread, provider)) |refusal| return self.setSidebarNotice(refusal);
         }
 
-        const prev_supports = ChatThread.providerSupportsSupervised(thread.provider);
-        const next_supports = ChatThread.providerSupportsSupervised(provider);
         self.applyProviderModelDefaults(thread, provider, false) catch |err| {
             log.warn("failed to restore provider model options: {s}", .{@errorName(err)});
             return;
         };
-        if (prev_supports and !next_supports) {
-            thread.access_mode_before_unsupervised_provider = thread.access_mode;
-            thread.access_mode = .full_access;
-        } else if (!prev_supports and next_supports) {
-            if (thread.access_mode_before_unsupervised_provider) |saved| {
-                thread.access_mode = saved;
-                thread.access_mode_before_unsupervised_provider = null;
-            } else if (thread.access_mode != .supervised) {
-                thread.access_mode = self.defaultAccessForProvider(provider);
-            }
-        }
         self.markDirty();
     }
 
@@ -25503,206 +25437,4 @@ test "companion identity sync keeps header, top button, crew, drafts, and routin
     try std.testing.expectEqualStrings("Juniper", state.companion_controller.identity.name.slice());
     try std.testing.expectEqualStrings("th-juniper-2", state.currentThread().local_thread_id);
     try std.testing.expectEqualStrings("", state.composer_controller.composer.text());
-}
-
-test "supervised default v2: new install startup and unsent provider readiness" {
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const pref_path = path_buf[0..try tmp.dir.realPath(std.testing.io, &path_buf)];
-    var storage = try Storage.initWithPrefPath(allocator, pref_path);
-    defer storage.deinit();
-
-    // 1. Brand-new install decides Supervised once at startup; existing or broken config keeps Full access.
-    {
-        var fresh = try AppState.init(allocator, &storage, app_config.AppConfig{}, .{
-            .gl_texture_uploads_enabled = false,
-            .browser_textures_enabled = false,
-        });
-        defer {
-            fresh.lifecycle.dirty = false;
-            fresh.deinit();
-        }
-        try std.testing.expectEqual(@as(?app_config.ChatAccess, .supervised), fresh.app_config.default_chat_access);
-        try std.testing.expectEqual(AccessMode.supervised, fresh.defaultChatAccessMode());
-    }
-    {
-        var broken = try AppState.init(allocator, &storage, app_config.AppConfig{ .config_load_failed = true }, .{
-            .gl_texture_uploads_enabled = false,
-            .browser_textures_enabled = false,
-        });
-        defer {
-            broken.lifecycle.dirty = false;
-            broken.deinit();
-        }
-        try std.testing.expectEqual(@as(?app_config.ChatAccess, null), broken.app_config.default_chat_access);
-        try std.testing.expectEqual(AccessMode.full_access, broken.defaultChatAccessMode());
-    }
-
-    // 2. Unsent Supervised chat stays Supervised when a provider becomes ready (default unset and default Full access),
-    //    and is never auto-switched to Pi or custom ACP.
-    for ([_]?app_config.ChatAccess{ null, .full_access }) |cfg_default| {
-        var state = try AppState.init(allocator, &storage, app_config.AppConfig{ .default_chat_access = cfg_default, .last_chat_provider = .codex }, .{
-            .gl_texture_uploads_enabled = false,
-            .browser_textures_enabled = false,
-        });
-        defer {
-            state.lifecycle.dirty = false;
-            state.deinit();
-        }
-        _ = try state.addProject("One", "/tmp/ws-1", 0);
-        const thread = state.currentThreadMutable();
-        thread.provider = .codex;
-        thread.access_mode = .supervised;
-
-        // Only Pi and custom_acp become ready: must NOT switch a Supervised chat to either.
-        state.provider_controller.readiness.mutex.lock();
-        state.provider_controller.readiness.snapshot = .{};
-        for (std.enums.values(Provider)) |p| state.provider_controller.readiness.snapshot.setForProvider(p, .missing);
-        state.provider_controller.readiness.snapshot.setForProvider(.pi, .ready);
-        state.provider_controller.readiness.snapshot.setForProvider(.custom_acp, .ready);
-        state.provider_controller.readiness.mutex.unlock();
-
-        state.reapplyDefaultsToUnstartedChats();
-        try std.testing.expectEqual(Provider.codex, state.currentThread().provider);
-        try std.testing.expectEqual(AccessMode.supervised, state.currentThread().access_mode);
-
-        // Claude becomes ready: switches provider to Claude, MUST keep Supervised even when default is full_access/unset.
-        state.provider_controller.readiness.mutex.lock();
-        state.provider_controller.readiness.snapshot.setForProvider(.claude, .ready);
-        state.provider_controller.readiness.mutex.unlock();
-
-        state.reapplyDefaultsToUnstartedChats();
-        try std.testing.expectEqual(Provider.claude, state.currentThread().provider);
-        try std.testing.expectEqual(AccessMode.supervised, state.currentThread().access_mode);
-    }
-}
-
-test "supervised default v2: Pi and custom ACP round-trip and saved Supervised Pi" {
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const pref_path = path_buf[0..try tmp.dir.realPath(std.testing.io, &path_buf)];
-    var storage = try Storage.initWithPrefPath(allocator, pref_path);
-    defer storage.deinit();
-
-    // 3. Claude Supervised -> Pi -> Claude is Supervised again (even when default is Full access),
-    //    and Claude Supervised -> Custom ACP -> Claude is Supervised again.
-    {
-        var state = try AppState.init(allocator, &storage, app_config.AppConfig{ .default_chat_access = .full_access }, .{
-            .gl_texture_uploads_enabled = false,
-            .browser_textures_enabled = false,
-        });
-        defer {
-            state.lifecycle.dirty = false;
-            state.deinit();
-        }
-        _ = try state.addProject("RT", "/tmp/ws-rt", 0);
-        state.currentThreadMutable().provider = .claude;
-        state.currentThreadMutable().access_mode = .supervised;
-
-        state.setCurrentThreadProvider(.pi);
-        try std.testing.expectEqual(AccessMode.full_access, state.currentThread().access_mode);
-        state.setCurrentThreadProvider(.claude);
-        try std.testing.expectEqual(AccessMode.supervised, state.currentThread().access_mode);
-
-        state.setCurrentThreadProvider(.custom_acp);
-        try std.testing.expectEqual(AccessMode.full_access, state.currentThread().access_mode);
-        state.setCurrentThreadProvider(.claude);
-        try std.testing.expectEqual(AccessMode.supervised, state.currentThread().access_mode);
-    }
-
-    // 4. Pi (and Custom ACP) chat already saved as Supervised shows its real level and keeps
-    //    the access switch until moved to Full access.
-    for ([_]Provider{ .pi, .custom_acp }) |unsupervised_provider| {
-        var state = try AppState.init(allocator, &storage, app_config.AppConfig{ .default_chat_access = .supervised }, .{
-            .gl_texture_uploads_enabled = false,
-            .browser_textures_enabled = false,
-        });
-        defer {
-            state.lifecycle.dirty = false;
-            state.deinit();
-        }
-        _ = try state.addProject("SavedPi", "/tmp/ws-saved-pi", 0);
-        const thread = state.currentThreadMutable();
-        thread.provider = unsupervised_provider;
-        thread.access_mode = .supervised;
-
-        try std.testing.expectEqualStrings("Supervised", state.currentComposerAccessLabel());
-        var kinds: [3]RunConfigRowKind = undefined;
-        const count_before = state.runConfigVisibleRows(&kinds);
-        try std.testing.expect(std.mem.indexOfScalar(RunConfigRowKind, kinds[0..count_before], .access) != null);
-        state.syncRunConfigSteppers();
-        try std.testing.expectEqual(@as(?usize, 0), state.composer_controller.run_steppers[@backingInt(RunConfigRowKind.access)].selected);
-
-        // User moves it to Full access: now it shows Full access and hides the switch.
-        paletteComposerPromptEvent(&state, .{ .access_changed = true });
-        try std.testing.expectEqual(AccessMode.full_access, state.currentThread().access_mode);
-        try std.testing.expectEqualStrings("Full access", state.currentComposerAccessLabel());
-        const count_after = state.runConfigVisibleRows(&kinds);
-        try std.testing.expect(std.mem.indexOfScalar(RunConfigRowKind, kinds[0..count_after], .access) == null);
-        // Switching back to Supervised on Pi/custom_acp is ignored.
-        paletteComposerPromptEvent(&state, .{ .access_changed = false });
-        try std.testing.expectEqual(AccessMode.full_access, state.currentThread().access_mode);
-    }
-}
-
-test "supervised default v2: per-chat switch, Settings default, and synced empty workspace" {
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const pref_path = path_buf[0..try tmp.dir.realPath(std.testing.io, &path_buf)];
-    var storage = try Storage.initWithPrefPath(allocator, pref_path);
-    defer storage.deinit();
-
-    // 5. Switching one chat does NOT change the default; Settings > Chat updates the default.
-    {
-        var state = try AppState.init(allocator, &storage, app_config.AppConfig{ .default_chat_access = .supervised }, .{
-            .gl_texture_uploads_enabled = false,
-            .browser_textures_enabled = false,
-        });
-        defer {
-            state.lifecycle.dirty = false;
-            state.deinit();
-        }
-        _ = try state.addProject("PerChat", "/tmp/ws-pc", 0);
-        state.currentThreadMutable().provider = .claude;
-        state.currentThreadMutable().access_mode = .supervised;
-
-        paletteComposerPromptEvent(&state, .{ .access_changed = true });
-        try std.testing.expectEqual(AccessMode.full_access, state.currentThread().access_mode);
-        try std.testing.expectEqual(@as(?app_config.ChatAccess, .supervised), state.app_config.default_chat_access);
-
-        // Settings > Chat changes the default.
-        state.settings_controller.persist_to_disk = false;
-        state.syncSettingsDraftFromConfig();
-        state.settings_controller.draft.default_chat_access = .full_access;
-        state.commitSettingsPreference();
-        try std.testing.expectEqual(@as(?app_config.ChatAccess, .full_access), state.app_config.default_chat_access);
-    }
-
-    // 6. Synced workspace without chats (empty threads) follows the default.
-    {
-        var state = try AppState.init(allocator, &storage, app_config.AppConfig{ .default_chat_access = .supervised }, .{
-            .gl_texture_uploads_enabled = false,
-            .browser_textures_enabled = false,
-        });
-        defer {
-            state.lifecycle.dirty = false;
-            state.deinit();
-        }
-        const empty_threads: []const PersistedThread = &.{};
-        const synced_projects = [_]PersistedProject{.{
-            .id = "ws-synced-empty",
-            .label = "Synced Empty",
-            .path = "/tmp/ws-synced-empty",
-            .threads = empty_threads,
-        }};
-        try state.applyPersisted(.{ .projects = &synced_projects });
-        try std.testing.expectEqual(@as(usize, 1), state.project_controller.projects.items[0].threads.items.len);
-        try std.testing.expectEqual(AccessMode.supervised, state.project_controller.projects.items[0].threads.items[0].access_mode);
-    }
 }

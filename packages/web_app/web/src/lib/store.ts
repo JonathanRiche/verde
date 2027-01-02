@@ -18,7 +18,7 @@ import { parseSender, tailUserRow } from './message_sender'
 import { parseReactions, type Reaction } from './reactions'
 import { parseSkillUses, updatedSkillUses } from './skill_uses'
 import { COMPANIONS_WORKSPACE_ID, selectableWorkspaceId, userWorkspaces } from './companion_ids'
-import { dynamicModelOptions, newChatAccess, newChatSettings, preservedChatAccess, type DynamicModelRow, type ModelOption } from './models'
+import { dynamicModelOptions, newChatSettings, type DynamicModelRow, type ModelOption } from './models'
 import { writePane } from './pty'
 import { sidePanel } from './side_panel'
 import { APPROVAL_GONE, approvalCardText, approvalRefusal, createApprovalTracker, readApprovalRequest, sameApproval } from './approvals'
@@ -1309,7 +1309,7 @@ export function panesForWorkspace(
             reasoning_effort,
             reasoning_variant,
             fast_mode,
-            access_mode: preservedChatAccess(undefined, thread.access_mode, undefined),
+            access_mode: thread.access_mode ?? 'full_access',
             // Live desktop activity beats the store-turn heuristic, which can
             // report long-finished turns as active while the flush lags.
             ...(pane.send_pending !== undefined
@@ -4165,10 +4165,7 @@ export function createAppStore() {
       const { response: saved, thread } = await saveThread(pane.workspace_id, pane, (row) => {
         // Another provider can't continue the session, and may have no fast mode.
         const switched = patch.provider && patch.provider !== row.provider
-        const next_access = preservedChatAccess(patch.access_mode, row.access_mode, pane.access_mode)
-        return switched
-          ? { fast_mode: 'off', ...patch, access_mode: next_access, provider_thread_id: null }
-          : { ...patch, access_mode: next_access }
+        return switched ? { fast_mode: 'off', ...patch, provider_thread_id: null } : patch
       })
       if (!thread || saved.error || saved.ok === false) {
         setNotice(saved.error?.message ?? 'model change did not apply')
@@ -4297,7 +4294,6 @@ export function createAppStore() {
     const profile_id = connections()?.defaults.find((row) => row.workspace_id === current.workspace_id)?.profile_id ?? 'local'
     const repository_id = 'primary'
     const settings = newChatSettings(hostConfig, provider, providerModels(provider))
-    const access_mode = newChatAccess(hostConfig, provider)
     const opened = await requestNewThread(interactiveCall, async () => ({
       request_key: `web:chat.open:${local_thread_id}`,
       client_id,
@@ -4310,7 +4306,9 @@ export function createAppStore() {
       provider,
       ...settings,
       harness: 'local_cli',
-      access_mode,
+      // Match the desktop and daemon default (full access) so a new web chat
+      // runs with the same access the desktop pane shows for it.
+      access_mode: 'full_access',
       last_activity_at: Date.now(),
     })
     if (opened.error || opened.ok === false) {
@@ -4326,7 +4324,7 @@ export function createAppStore() {
       repository_id,
       provider,
       ...settings,
-      access_mode,
+      access_mode: 'full_access',
       last_activity_at: Date.now(),
     }
     setThreadsByWorkspace((prev) => ({
@@ -4743,7 +4741,7 @@ export function createAppStore() {
       workspace_id: ws.workspace_id,
       thread: {
         local_thread_id, title, committed: true, profile_id: 'local', repository_id: 'primary',
-        provider, harness: 'local_cli', access_mode: newChatAccess(hostConfig, provider),
+        provider, harness: 'local_cli', access_mode: 'full_access',
         provider_thread_id: picked.id, last_activity_at: Math.floor(Date.now() / 1000),
       },
     })

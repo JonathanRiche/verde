@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { dynamicModelOptions, effortLabel, effortOptionsFor, modelOptionsFor, modelRow, newChatAccess, newChatSettings, preservedChatAccess } from './models'
+import { dynamicModelOptions, effortLabel, effortOptionsFor, modelOptionsFor, modelRow, newChatSettings } from './models'
 
 test('Muse Ember has exact efforts in static and live catalogs without changing Wonder', () => {
   const expected = [null, 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
@@ -121,24 +121,4 @@ test('a new chat stores the remembered model it will run, unless the live list d
   expect(newChatSettings(null, 'claude', null)).toEqual({})
   // The default, by any of its names, is the first row.
   for (const model of [null, 'default', 'opus']) expect(modelRow([opus, pinned], 'claude', model)).toBe(opus)
-})
-
-test('a new web chat follows host new_chat_access, keeps Pi/custom full access, and never raises Supervised', () => {
-  const supervisedHost = { chat: { new_chat_access: 'supervised' } }
-  expect(newChatAccess(supervisedHost, 'claude')).toBe('supervised')
-  expect(newChatAccess(supervisedHost, 'codex')).toBe('supervised')
-  expect(newChatAccess(supervisedHost, 'opencode')).toBe('supervised')
-  expect(newChatAccess(supervisedHost, 'pi')).toBe('full_access')
-  expect(newChatAccess(supervisedHost, 'custom_acp')).toBe('full_access')
-
-  // Older daemon without new_chat_access or explicit full_access keeps full access.
-  expect(newChatAccess({}, 'claude')).toBe('full_access')
-  expect(newChatAccess(null, 'claude')).toBe('full_access')
-  expect(newChatAccess({ chat: { new_chat_access: 'full_access' } }, 'claude')).toBe('full_access')
-
-  // Missing thread access never raises a Supervised pane to full access.
-  expect(preservedChatAccess(undefined, undefined, 'supervised')).toBe('supervised')
-  expect(preservedChatAccess(undefined, 'supervised', 'full_access')).toBe('supervised')
-  expect(preservedChatAccess('full_access', 'supervised', 'supervised')).toBe('full_access')
-  expect(preservedChatAccess(undefined, undefined, undefined)).toBe('full_access')
 })

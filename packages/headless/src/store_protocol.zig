@@ -930,9 +930,6 @@ pub const ConfigChatSnapshot = struct {
     /// Provider a new chat starts on: the last explicit choice, else the
     /// configured default.
     new_chat_provider: []const u8 = "codex",
-    /// Default access level for new chats (`supervised` or `full_access`).
-    /// Null from an older daemon; detached clients keep `full_access` then.
-    new_chat_access: ?[]const u8 = null,
     /// Providers with a configured or remembered starting model; any other
     /// provider starts on its CLI default.
     new_chat_defaults: []const ConfigNewChatDefault = &.{},

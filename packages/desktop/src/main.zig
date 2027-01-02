@@ -305,7 +305,7 @@ fn mainInner(init: std.process.Init) !void {
 
     const loaded_app_config = app_config.loadAppConfig(allocator) catch |err| blk: {
         log.warn("failed to load app config: {s}", .{@errorName(err)});
-        break :blk app_config.AppConfig{ .font_size = DEFAULT_FONT_SIZE, .config_load_failed = true };
+        break :blk app_config.AppConfig{ .font_size = DEFAULT_FONT_SIZE };
     };
     _ = syncSystemAppearance();
     ui_theme.applyConfigTheme(allocator, loaded_app_config.theme_config);

@@ -15996,59 +15996,10 @@ pub fn maybeInitStoreService(daemon: *Daemon) !void {
     service.has_workspace_aliases.store(service.store.hasWorkspaceAliases(), .release);
     service.has_message_reactions.store(storeHasAnyReactions(&service.store), .release);
     service.read_pool.enable(service.store.path);
-    if (!builtin.is_test) {
-        resolveInitialDefaultChatAccessForStore(daemon.allocator, &service.store, effective_dir.path);
-    }
 
     lockDaemon(daemon);
     daemon.store_service = service;
     daemon.mutex.unlock();
-}
-
-fn storeHasAnyWorkspaces(store: *const daemon_store.Store) bool {
-    const row = (store.conn.row("select exists(select 1 from workspaces)", .{}) catch return true) orelse return false;
-    defer row.deinit();
-    return row.int(0) != 0;
-}
-
-fn storeDirHasLegacyState(allocator: std.mem.Allocator, dir_path: []const u8) bool {
-    const legacy_path = std.fs.path.join(allocator, &.{ dir_path, "state.json" }) catch return true;
-    defer allocator.free(legacy_path);
-    var threaded: std.Io.Threaded = .init(allocator, .{});
-    defer threaded.deinit();
-    std.Io.Dir.accessAbsolute(threaded.io(), legacy_path, .{}) catch |err| switch (err) {
-        error.FileNotFound => return false,
-        else => return true,
-    };
-    return true;
-}
-
-/// Decides `chat.default_access` once against `store` (open or archived
-/// workspaces, plus any pre-migration `state.json`). Returns true if `config`
-/// changed. If the store cannot be read or `config` failed to load, treats the
-/// install as existing without changing `config`.
-fn resolveInitialDefaultChatAccessInConfig(
-    store: *const daemon_store.Store,
-    has_legacy_state: bool,
-    config: *app_config.AppConfig,
-) bool {
-    if (config.default_chat_access != null or config.config_load_failed) return false;
-    const has_any_workspace = has_legacy_state or storeHasAnyWorkspaces(store);
-    return config.resolveInitialDefaultChatAccess(has_any_workspace);
-}
-
-fn resolveInitialDefaultChatAccessForStore(
-    allocator: std.mem.Allocator,
-    store: *const daemon_store.Store,
-    store_dir_path: []const u8,
-) void {
-    var config = app_config.loadAppConfig(allocator) catch return;
-    defer config.deinit(allocator);
-    const has_legacy = storeDirHasLegacyState(allocator, store_dir_path);
-    if (!resolveInitialDefaultChatAccessInConfig(store, has_legacy, &config)) return;
-    app_config.saveAppConfig(allocator, &config) catch |err| {
-        log.warn("failed to persist initial default chat access from daemon: {s}", .{@errorName(err)});
-    };
 }
 
 fn replaceDaemonRuntimeIdentity(daemon: *Daemon, identity: daemon_runtime_identity.OwnedIdentity) void {
@@ -18625,7 +18576,6 @@ fn configSnapshotFromApp(allocator: std.mem.Allocator, config: *const app_config
         .chat = .{
             .favorite_models = favorites,
             .new_chat_provider = @tagName(config.nextChatProvider()),
-            .new_chat_access = @tagName(config.defaultChatAccess()),
             .new_chat_defaults = new_chat_defaults_slice,
             .mid_task_replies = config.mid_task_replies,
             .title_provider = @tagName(config.chat_title_provider),
@@ -69525,122 +69475,4 @@ test "human_initiated projects accurately across snapshot, list, and get for mix
     const snap_completions = snap_res.get("snapshot").?.object.get("chat_completions").?.array.items;
     try std.testing.expectEqual(@as(usize, 1), snap_completions.len);
     try std.testing.expectEqualStrings("web-thread-human", snap_completions[0].object.get("local_thread_id").?.string);
-}
-
-test "supervised default: daemon resolves new install before first CLI or phone workspace and preserves existing installs" {
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const db_path = try testStoreDbPath(&tmp);
-    defer allocator.free(db_path);
-
-    var store = try daemon_store.Store.init(allocator, db_path);
-    defer store.deinit();
-
-    // 1. Fresh install (0 workspaces, unset config): daemon decides Supervised
-    //    before CLI or phone creates the first workspace, and advertises it.
-    var fresh_cfg: app_config.AppConfig = .{};
-    defer fresh_cfg.deinit(allocator);
-    try std.testing.expect(resolveInitialDefaultChatAccessInConfig(&store, false, &fresh_cfg));
-    try std.testing.expectEqual(@as(?app_config.ChatAccess, .supervised), fresh_cfg.default_chat_access);
-    const fresh_snap = try configSnapshotFromApp(allocator, &fresh_cfg);
-    defer freeConfigSnapshot(allocator, fresh_snap);
-    try std.testing.expectEqualStrings("supervised", fresh_snap.chat.new_chat_access.?);
-
-    // 2. First workspace arrives from CLI/phone afterwards: already decided, stays Supervised.
-    try store.conn.exec("insert into workspaces(workspace_id,sort_index,label,path,archived) values('ws-cli',0,'CLI','/cli',0)", .{});
-    try std.testing.expect(!resolveInitialDefaultChatAccessInConfig(&store, false, &fresh_cfg));
-    try std.testing.expectEqual(@as(?app_config.ChatAccess, .supervised), fresh_cfg.default_chat_access);
-
-    // 3. Existing install (workspace already present, default unset): resolves to Full access.
-    var existing_cfg: app_config.AppConfig = .{};
-    defer existing_cfg.deinit(allocator);
-    try std.testing.expect(resolveInitialDefaultChatAccessInConfig(&store, false, &existing_cfg));
-    try std.testing.expectEqual(@as(?app_config.ChatAccess, .full_access), existing_cfg.default_chat_access);
-    const existing_snap = try configSnapshotFromApp(allocator, &existing_cfg);
-    defer freeConfigSnapshot(allocator, existing_snap);
-    try std.testing.expectEqualStrings("full_access", existing_snap.chat.new_chat_access.?);
-
-    // 4. Legacy pre-migration state.json on disk or failed config load: never flipped to Supervised.
-    var broken_cfg: app_config.AppConfig = .{ .config_load_failed = true };
-    try std.testing.expect(!resolveInitialDefaultChatAccessInConfig(&store, false, &broken_cfg));
-    try std.testing.expectEqual(@as(?app_config.ChatAccess, null), broken_cfg.default_chat_access);
-    try std.testing.expectEqual(app_config.ChatAccess.full_access, broken_cfg.defaultChatAccess());
-}
-
-test "supervised agent without a level gets Supervised for CLI chat, schedule, and later scheduled run" {
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
-    const db_path = try testStoreDbPath(&tmp);
-    defer allocator.free(db_path);
-    var arena_state = std.heap.ArenaAllocator.init(allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    var daemon = Daemon.initWithPrefPath(allocator, root);
-    daemon.test_force_chat_stub = true;
-    defer daemon.deinit();
-    try attachTestRuntimeStoreService(&daemon, db_path);
-    defer detachTestStoreService(&daemon);
-    const A = AccessTest;
-    try A.addWorkspace(&daemon, root);
-
-    // Running Supervised Claude turn with its chat key.
-    const sup_turn = try A.running(&daemon, "ws", "sup-owner", .claude, .supervised);
-    ToolTest.hasNoCard(&daemon, sup_turn);
-    const sup_key = try A.key(&daemon, arena, sup_turn);
-
-    // 1. Supervised agent via CLI (`via_agent`, no access_mode) opening a chat -> Supervised; asking full_access -> refused.
-    try A.gets(&daemon, arena, "thr-cli-1", try A.open(&daemon, arena, "thr-cli-1", "claude", null, .{ .via_agent = true }), .supervised);
-    try A.refused(&daemon, arena, "thr-cli-2", try A.open(&daemon, arena, "thr-cli-2", "claude", "full_access", .{ .via_agent = true }));
-
-    // 2. Supervised agent via CLI (`via_agent`, no access_mode) creating a schedule -> refused.
-    const every_hour = .{ .kind = "interval", .every_minutes = @as(i64, 60) };
-    const cli_sched_refused = try testPrRpc(&daemon, arena, schedules.METHOD_CREATE, .{
-        .name = "CLI sched",
-        .prompt = "Check logs",
-        .target = .{ .kind = "new_chat", .workspace_id = "ws", .provider = "claude" },
-        .repeat = every_hour,
-        .via_agent = true,
-    });
-    try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(cli_sched_refused));
-
-    // 3. Supervised agent via tool (with chat_key, no access_mode) creating a schedule -> Supervised
-    //    (once the user approves the tool call), and running that schedule later after the opener's turn ended -> Supervised.
-    const tool_sched_params = try std.json.parseFromSliceLeaky(std.json.Value, arena, try std.json.Stringify.valueAlloc(arena, .{
-        .name = "Tool sched",
-        .prompt = "Check logs",
-        .target = .{ .kind = "new_chat", .workspace_id = "ws", .provider = "claude" },
-        .repeat = every_hour,
-        .via_mcp = true,
-        .chat_key = sup_key,
-    }, .{}), .{});
-    const tool_sched_marks = try std.json.Stringify.valueAlloc(arena, .{ .via_mcp = true, .chat_key = sup_key }, .{});
-    const tool_sched = (try testIssueResult(try ToolTest.allowed(&daemon, arena, schedules.METHOD_CREATE, tool_sched_params, tool_sched_marks))).get("schedule").?.object;
-    try std.testing.expectEqualStrings("supervised", tool_sched.get(access_level.FIELD).?.string);
-    const sched_id = tool_sched.get("id").?.string;
-
-    sup_turn.status = .completed;
-    const later_run = try testIssueResult(try testPrRpc(&daemon, arena, schedules.METHOD_RUN, .{ .id = sched_id }));
-    const later_turn = try A.settled(&daemon, later_run.get("turn_id").?.string);
-    try std.testing.expectEqual(access_level.Level.supervised, later_turn.request.access_mode);
-    try std.testing.expectEqualStrings("supervised", try A.saved(&daemon, arena, later_run.get("thread_id").?.string));
-
-    // 4. Unchanged: the person's own CLI chat and schedule without a level get Full access.
-    const human_chat = try testIssueResult(try A.open(&daemon, arena, "thr-human-1", "claude", null, .{}));
-    try std.testing.expect(human_chat.get(access_level.FIELD) == null);
-    try std.testing.expectEqualStrings("unset", try A.saved(&daemon, arena, "thr-human-1"));
-    const human_sched = (try testIssueResult(try testPrRpc(&daemon, arena, schedules.METHOD_CREATE, .{
-        .name = "Human sched",
-        .prompt = "Check logs",
-        .target = .{ .kind = "new_chat", .workspace_id = "ws", .provider = "claude" },
-        .repeat = every_hour,
-    }))).get("schedule").?.object;
-    try std.testing.expect(human_sched.get(access_level.FIELD) == null);
-    const human_run = try testIssueResult(try testPrRpc(&daemon, arena, schedules.METHOD_RUN, .{ .id = human_sched.get("id").?.string }));
-    const human_turn = try A.settled(&daemon, human_run.get("turn_id").?.string);
-    try std.testing.expectEqual(access_level.Level.full_access, human_turn.request.access_mode);
 }

@@ -18,7 +18,7 @@ const state_sync = @import("sync.zig");
 const log = std.log.scoped(.native_shell);
 const ReasoningEffort = provider_models.ReasoningEffort;
 const FastMode = provider_models.FastMode;
-pub const AccessMode = provider_models.AccessMode;
+const AccessMode = provider_models.AccessMode;
 const ChatRole = provider_models.ChatRole;
 const Provider = provider_models.Provider;
 const Harness = provider_models.Harness;
@@ -376,10 +376,6 @@ pub const ChatThread = struct {
     cwd: ?[:0]const u8 = null,
     fast_mode: FastMode = .off,
     access_mode: AccessMode = .full_access,
-    /// Runtime-only: access mode held before switching to a provider that
-    /// cannot ask (Pi or custom ACP), so switching back restores this chat's
-    /// own level rather than the global default.
-    access_mode_before_unsupervised_provider: ?AccessMode = null,
     provider: Provider = .opencode,
     harness: Harness = .local_cli,
     /// Runtime/repository routing is independently selectable while this is a
@@ -626,10 +622,6 @@ pub const ChatThread = struct {
 
     pub fn touch(self: *ChatThread) void {
         self.last_activity_at = unixTimestampSeconds();
-    }
-
-    pub fn providerSupportsSupervised(provider: Provider) bool {
-        return provider != .pi and provider != .custom_acp;
     }
 
     pub fn isSubagentView(self: *const ChatThread) bool {
