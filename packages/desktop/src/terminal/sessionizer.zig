@@ -24794,10 +24794,8 @@ const REST_ALLOWED_EVENT = "{\"title\":\"Not asking\",\"body\":\"Not asking: you
 /// True when `params` carries any run-number or agent-origin field (including
 /// garbled values), or `caller` beside `params`.
 fn hasRunNumberOrAgentField(params: std.json.ObjectMap) bool {
-    for ([_][]const u8{
-        "agent_run",   "run_number",          "run_id",       "agent_run_id",
-        "codex_call",  "opencode_session",    "agent_access", "agent_conversations",
-        "_from_agent", "_held_to_supervised",
+    for (request_caller.SAID_FIELDS ++ [_][]const u8{
+        "run_number", "run_id", "agent_run_id", "_from_agent", "_held_to_supervised",
     }) |name| {
         switch (params.get(name) orelse .null) {
             .null => {},

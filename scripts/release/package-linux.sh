@@ -221,4 +221,60 @@ Terminal=false
 MimeType=x-scheme-handler/verde;
 EOF
 
+verify_package_layout() {
+  local root="$1"
+  local bad=""
+
+  bad="$(find "$root" -type l -print -quit)"
+  if [[ -n "$bad" ]]; then
+    echo "package unexpectedly contains a symlink: $bad" >&2
+    exit 1
+  fi
+
+  bad="$(find "$root" -type f -links +1 -print -quit)"
+  if [[ -n "$bad" ]]; then
+    echo "package unexpectedly contains a hard link: $bad" >&2
+    exit 1
+  fi
+
+  for dir in bin lib; do
+    if [[ -d "$root/$dir" ]]; then
+      bad="$(find "$root/$dir" -type f -empty -print -quit)"
+      if [[ -n "$bad" ]]; then
+        echo "package unexpectedly contains an empty file in $dir/: $bad" >&2
+        exit 1
+      fi
+    fi
+  done
+
+  local entry base
+  for entry in "$root"/* "$root"/.[!.]* "$root"/..?*; do
+    [[ -e "$entry" || -L "$entry" ]] || continue
+    base="$(basename "$entry")"
+    case "$base" in
+      bin|lib|share|install-local.sh|README.md) ;;
+      *)
+        echo "package contains unexpected top-level entry: $base" >&2
+        exit 1
+        ;;
+    esac
+  done
+
+  if [[ -d "$root/share" ]]; then
+    for entry in "$root/share"/* "$root/share"/.[!.]* "$root/share"/..?*; do
+      [[ -e "$entry" || -L "$entry" ]] || continue
+      base="$(basename "$entry")"
+      case "$base" in
+        verde|applications|pixmaps|icons) ;;
+        *)
+          echo "package contains unexpected share/ entry: $base" >&2
+          exit 1
+          ;;
+      esac
+    done
+  fi
+}
+
+verify_package_layout "$PACKAGE_ROOT"
+
 tar -C "$WORK_DIR" -czf "$OUTPUT_DIR/verde-${VERSION}-linux-${ARCH}.tar.gz" "$(basename "$PACKAGE_ROOT")"

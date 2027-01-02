@@ -459,6 +459,7 @@ const CheckContext = struct {
         var pending_two_word: ?TwoWordWrapper = null;
         var expecting_cmd_slash_c = false;
         var shell_c_pending = false;
+        var via_pkg_runner = false;
 
         while (i < text.len) {
             // Skip horizontal whitespace.
@@ -489,6 +490,7 @@ const CheckContext = struct {
                 pending_two_word = null;
                 expecting_cmd_slash_c = false;
                 shell_c_pending = false;
+                via_pkg_runner = false;
                 in_condition_parens = false;
                 i += 1;
                 continue;
@@ -509,6 +511,7 @@ const CheckContext = struct {
                 pending_two_word = null;
                 expecting_cmd_slash_c = false;
                 shell_c_pending = false;
+                via_pkg_runner = false;
                 at_cmd_start = true;
                 if (i + 1 < text.len and text[i + 1] == '|') {
                     after_pipe = false;
@@ -540,6 +543,7 @@ const CheckContext = struct {
                     pending_two_word = null;
                     expecting_cmd_slash_c = false;
                     shell_c_pending = false;
+                    via_pkg_runner = false;
                     i += 2;
                     continue;
                 }
@@ -579,6 +583,7 @@ const CheckContext = struct {
                 pending_two_word = null;
                 expecting_cmd_slash_c = false;
                 shell_c_pending = false;
+                via_pkg_runner = false;
                 i += 1;
                 continue;
             }
@@ -616,6 +621,7 @@ const CheckContext = struct {
                 pending_two_word = null;
                 expecting_cmd_slash_c = false;
                 shell_c_pending = false;
+                via_pkg_runner = false;
                 i += 1;
                 continue;
             }
@@ -633,6 +639,7 @@ const CheckContext = struct {
                 cmd_args.clearRetainingCapacity();
                 pending_two_word = null;
                 expecting_redir_target = false;
+                via_pkg_runner = false;
                 at_cmd_start = true;
                 i += 1;
                 continue;
@@ -647,6 +654,7 @@ const CheckContext = struct {
                 current_cmd = "";
                 cmd_args.clearRetainingCapacity();
                 pending_two_word = null;
+                via_pkg_runner = false;
                 i += 2;
                 at_cmd_start = true;
                 continue;
@@ -711,6 +719,7 @@ const CheckContext = struct {
                 if (tw.isUnwrapSubcommand(cleaned)) {
                     // Unwrap e.g. `pnpm exec/dlx`, `npm exec`, `yarn dlx/exec`, `bun x`, `uv run`, `bundle exec`.
                     if (self.skipWrapperFlags(text, &i, "npx")) |r| return r;
+                    via_pkg_runner = true;
                     at_cmd_start = true;
                     continue;
                 }
@@ -772,6 +781,7 @@ const CheckContext = struct {
                     continue;
                 }
                 if (isWrapperSkipNoArg(base)) {
+                    if (inListIgnoreCase(base, &.{ "npx", "pnpx", "bunx", "uvx" })) via_pkg_runner = true;
                     if (self.skipWrapperFlags(text, &i, base)) |r| return r;
                     continue;
                 }
@@ -802,6 +812,7 @@ const CheckContext = struct {
                 if (self.finishSimpleCommand(current_cmd, cmd_args.items, &cur_folder, &cd_count, depth)) |r| return r;
                 current_cmd = "";
                 cmd_args.clearRetainingCapacity();
+                via_pkg_runner = false;
                 at_cmd_start = true;
                 continue;
             }
@@ -817,6 +828,16 @@ const CheckContext = struct {
 
             // `-delete` flag anywhere (e.g. `find . -name '*.map' -delete`).
             if (std.ascii.eqlIgnoreCase(cleaned, "-delete")) return .deleting;
+
+            // Any tool invoked through `npx`/`pnpx`/`bunx`/`uvx`/`dlx`/`exec` running `deploy` or `publish`.
+            if (via_pkg_runner and cleaned.len > 0 and cleaned[0] != '-') {
+                var parts = std.mem.tokenizeAny(u8, cleaned, ":.-");
+                while (parts.next()) |part| {
+                    if (std.ascii.eqlIgnoreCase(part, "deploy") or std.ascii.eqlIgnoreCase(part, "publish")) {
+                        return .publishing;
+                    }
+                }
+            }
 
             // Check path / settings / outside on this argument.
             if (self.checkArgToken(cur_folder, tok.raw, cleaned, tok.quoted)) |r| return r;
@@ -1176,6 +1197,7 @@ const CheckContext = struct {
         };
         const is_js_pm = inListIgnoreCase(cmd, &.{ "npm", "pnpm", "yarn", "bun" });
         var saw_run = false;
+        var flags_only = false;
         var checked_prisma = false;
         for (args) |arg| {
             const a = arg.clean;
@@ -1189,8 +1211,13 @@ const CheckContext = struct {
                 return .settings;
             }
             if (a[0] == '-') continue;
+            if (flags_only) continue;
             if (std.ascii.eqlIgnoreCase(a, "run")) {
                 saw_run = true;
+                continue;
+            }
+            if (!saw_run and inListIgnoreCase(a, &.{ "install", "i", "add", "remove", "uninstall", "view" })) {
+                flags_only = true;
                 continue;
             }
             if (std.ascii.startsWithIgnoreCase(a, "publish")) return .publishing;
@@ -1402,6 +1429,43 @@ const CheckContext = struct {
                     break;
                 };
                 i = close + 1;
+                continue;
+            }
+            if (!self.is_powershell and !in_backtick and c == '$' and i + 1 < text.len and text[i + 1] == '{') {
+                var depth_b: usize = 1;
+                var j = i + 2;
+                var pb_single = false;
+                var pb_double = false;
+                while (j < text.len and depth_b > 0) : (j += 1) {
+                    const ch = text[j];
+                    if (pb_single) {
+                        if (ch == '\'') pb_single = false;
+                        continue;
+                    }
+                    if (ch == '\\' and j + 1 < text.len) {
+                        j += 1;
+                        continue;
+                    }
+                    if (pb_double) {
+                        if (ch == '"') pb_double = false;
+                        continue;
+                    }
+                    if (ch == '\'') {
+                        pb_single = true;
+                    } else if (ch == '"') {
+                        pb_double = true;
+                    } else if (ch == '{') {
+                        depth_b += 1;
+                    } else if (ch == '}') {
+                        depth_b -= 1;
+                    }
+                }
+                if (depth_b != 0 or pb_single or pb_double) {
+                    unclosed = true;
+                    i = text.len;
+                    break;
+                }
+                i = j;
                 continue;
             }
             if (!self.is_powershell and c == '`') {
@@ -2192,7 +2256,7 @@ fn preCleanPowerShell(arena: std.mem.Allocator, text: []const u8) PreCleanError!
 }
 
 fn isCommentLeadChar(c: u8) bool {
-    return c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == ';' or c == '&' or c == '|' or c == '(' or c == '{';
+    return c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == ';' or c == '&' or c == '|' or c == '(';
 }
 
 /// Finds the matching `)` of a bash `$(...)` starting right after `$(`,
@@ -3211,11 +3275,11 @@ fn isConditionKeyword(base: []const u8) bool {
 
 fn isWrapperSkipNoArg(base: []const u8) bool {
     return inListIgnoreCase(base, &.{
-        "env",        "exec",      "command", "builtin", "coproc",
-        "nohup",      "nice",      "setsid",  "time",    "xargs",
-        "npx",        "bunx",      "uvx",     "stdbuf",  "unbuffer",
-        "busybox",    "cross-env", "dotenv",  "watch",   "parallel",
-        "caffeinate",
+        "env",      "exec",       "command",   "builtin", "coproc",
+        "nohup",    "nice",       "setsid",    "time",    "xargs",
+        "npx",      "pnpx",       "bunx",      "uvx",     "stdbuf",
+        "unbuffer", "busybox",    "cross-env", "dotenv",  "watch",
+        "parallel", "caffeinate",
     });
 }
 
@@ -3956,4 +4020,40 @@ test "turn_yes enforces command length, folder length, and folder-change bounds 
     try testing.expectEqual(Verdict.runs, try testBash(many_prisma.items, .linux));
     const prisma_ms = (platform_runtime.monotonicTimestampNs() - prisma_start) / std.time.ns_per_ms;
     try testing.expect(prisma_ms < 500);
+}
+
+test "turn_yes package install names, runner deploy/publish, pnpx, and parameter length expansion" {
+    // Package names after install/add/remove/view do not trigger tool-name prompts.
+    for ([_][]const u8{
+        "npm install stripe",
+        "npm install firebase",
+        "npm install -D gh-pages",
+        "npm i vercel",
+        "pnpm add @railway/cli",
+        "yarn remove firebase-tools",
+        "npm view stripe",
+    }) |cmd| {
+        try testing.expectEqual(Verdict.runs, try testBash(cmd, .linux));
+    }
+    // Global/system flags on install still ask.
+    try testing.expectEqual(Verdict{ .asks = .publishing }, try testBash("npm install -g stripe", .linux));
+    try testing.expectEqual(Verdict{ .asks = .settings }, try testBash("pip install --user requests", .linux));
+
+    // Any tool invoked via npx/pnpx/dlx/exec with deploy or publish asks, and pnpx matches npx.
+    for ([_][]const u8{
+        "npx convex deploy",
+        "npx sst deploy",
+        "npx @netlify/cli deploy",
+        "pnpx vercel@latest",
+        "pnpm dlx convex deploy",
+        "bun x custom-tool publish",
+    }) |cmd| {
+        try testing.expectEqual(Verdict{ .asks = .publishing }, try testBash(cmd, .linux));
+    }
+    try testing.expectEqual(Verdict.runs, try testBash("npx tsc --noEmit", .linux));
+    try testing.expectEqual(Verdict.runs, try testBash("pnpx tsc --noEmit", .linux));
+
+    // `${#X}` is parameter length expansion, not a comment start.
+    try testing.expectEqual(Verdict{ .asks = .deleting }, try testBash("[ ${#X} -gt 1 ] && rm a", .linux));
+    try testing.expectEqual(Verdict.runs, try testBash("[ ${#X} -gt 1 ] && echo ok", .linux));
 }

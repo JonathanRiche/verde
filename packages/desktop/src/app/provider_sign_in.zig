@@ -490,7 +490,7 @@ pub const HiddenPty = struct {
             }
             // Child process: start a new session and attach the slave PTY as controlling TTY.
             _ = posix_pty.setsid();
-            const slave_fd = posix_pty.open(slave_name.ptr, posix_pty.O_RDWR, 0);
+            const slave_fd = posix_pty.open(slave_name.ptr, posix_pty.O_RDWR);
             if (slave_fd < 0) posix_pty._exit(126);
             _ = posix_pty.ioctl(slave_fd, posix_pty.TIOCSCTTY, @as(c_int, 0));
             _ = std.c.dup2(slave_fd, 0);
@@ -540,7 +540,7 @@ const posix_pty = if (builtin.os.tag != .windows) struct {
     extern "c" fn setsid() std.posix.pid_t;
     extern "c" fn setpgid(pid: std.posix.pid_t, pgid: std.posix.pid_t) c_int;
     extern "c" fn fork() std.posix.pid_t;
-    extern "c" fn open(path: [*:0]const u8, flags: c_int, mode: std.c.mode_t) c_int;
+    extern "c" fn open(path: [*:0]const u8, flags: c_int, ...) c_int;
     extern "c" fn ioctl(fd: c_int, request: c_ulong, ...) c_int;
     extern "c" fn execve(path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8) c_int;
     extern "c" fn _exit(status: c_int) noreturn;
@@ -1852,7 +1852,7 @@ pub const BrowserUrlCapture = if (builtin.os.tag != .windows) struct {
         const helper_z = try allocator.dupeSentinel(u8, helper_path, 0);
         defer allocator.free(helper_z);
         const flags: c_int = @bitCast(std.c.O{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true });
-        const fd = posix_pty.open(helper_z.ptr, flags, @as(std.c.mode_t, 0o700));
+        const fd = posix_pty.open(helper_z.ptr, flags, @as(c_uint, 0o700));
         if (fd < 0) return error.BrowserCaptureInitFailed;
         errdefer {
             _ = std.c.close(fd);
@@ -1885,7 +1885,7 @@ pub const BrowserUrlCapture = if (builtin.os.tag != .windows) struct {
         defer allocator.free(url_z);
 
         const flags: c_int = @bitCast(std.c.O{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true });
-        const fd = posix_pty.open(url_z.ptr, flags, 0);
+        const fd = posix_pty.open(url_z.ptr, flags);
         if (fd < 0) return null;
 
         var buf: [8192]u8 = undefined;
@@ -1927,7 +1927,7 @@ pub const BrowserUrlCapture = if (builtin.os.tag != .windows) struct {
 
     fn wipeAndUnlinkPosix(path_z: [*:0]const u8) void {
         const flags: c_int = @bitCast(std.c.O{ .ACCMODE = .WRONLY, .NOFOLLOW = true, .CLOEXEC = true });
-        const fd = posix_pty.open(path_z, flags, 0);
+        const fd = posix_pty.open(path_z, flags);
         if (fd >= 0) {
             const zeros: [512]u8 = @splat(0);
             _ = std.c.write(fd, &zeros, zeros.len);

@@ -1479,7 +1479,7 @@ pub const State = struct {
                         result.reason == .disable_transport_stopped or
                         result.reason == .disable_transport_missing)
                     {
-                        if (self.external_watch_until_awake_ms <= now_awake_ms) {
+                        if (kind != .watch_external and self.external_watch_until_awake_ms <= now_awake_ms) {
                             self.external_watch_until_awake_ms = now_awake_ms + EXTERNAL_WATCH_WINDOW_MS;
                         }
                         self.external_watch_last_awake_ms = now_awake_ms;
@@ -5488,4 +5488,22 @@ test "external fix watch finishes setup automatically once Tailscale HTTPS Certi
     try std.testing.expectEqual(Status.ready, state.status);
     try std.testing.expectEqual(@as(i64, 0), state.external_watch_until_awake_ms);
     try std.testing.expectEqualStrings("https://box.ts.net:8443", state.origin().?);
+}
+
+test "pending disable watch slows down after the initial watch window expires" {
+    if (!supported) return error.SkipZigTest;
+    var state: State = .{ .desired_enabled = false, .status = .not_working };
+    const stopped: Outcome = .{ .kind = .blocked, .reason = .disable_transport_stopped };
+
+    // Initial disable arms the short watch window.
+    state.apply(.disable, .{}, stopped, false, 10_000);
+    const initial_until = state.external_watch_until_awake_ms;
+    try std.testing.expectEqual(@as(i64, 10_000 + EXTERNAL_WATCH_WINDOW_MS), initial_until);
+
+    // Subsequent watch_external results after the window expires do NOT re-arm it,
+    // so polling drops to PERIODIC_CHECK_INTERVAL_MS (60 s).
+    const after_window = initial_until + 1_000;
+    state.apply(.watch_external, .{}, stopped, false, after_window);
+    try std.testing.expectEqual(initial_until, state.external_watch_until_awake_ms);
+    try std.testing.expect(state.external_watch_until_awake_ms <= after_window);
 }
